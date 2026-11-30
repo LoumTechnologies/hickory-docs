@@ -6524,7 +6524,8 @@ def outer(args):
             result = subprocess.run(["dbus-run-session", "--", sys.executable, str(Path(__file__).resolve()),
                 str(args.editor), str(args.ibus), str(args.xvfb), str(args.output), "--frontend", args.frontend,
                 *(["--room-host", str(args.room_host)] if args.room_host else []),
-                *(["--anthy", str(args.anthy)] if args.anthy else []), "--inside"], env=environment)
+                *(["--anthy", str(args.anthy)] if args.anthy else []),
+                *(["--wide-only"] if args.wide_only else []), "--inside"], env=environment)
             return result.returncode
         finally:
             stop(display)
@@ -6595,7 +6596,8 @@ def inside(args):
                 subprocess.run(["xdotool", "key", "Shift_L"], check=True)
                 until(lambda: raw_key_count(args) > 0, raw_process, "The owned raw-key observer did not see its server probe")
             records = []
-            for profile in ["stock", "rust", "rust-prose", "rust-code"]:
+            profiles = ["stock-wide", "rust-wide"] if args.wide_only else ["stock", "rust", "rust-prose", "rust-code"]
+            for profile in profiles:
                 for scenario in ["cancel", "commit"]:
                     records.append(replay(args, bus, profile, scenario))
             if args.room_host:
@@ -6606,7 +6608,7 @@ def inside(args):
                 module.run(args, bus, until, stop)
             result = {"engine": bus.get_global_engine().get_name(), "display": os.environ["DISPLAY"], "frontend": args.frontend, "cases": records}
             (args.output / "ime.json").write_text(json.dumps(result, ensure_ascii=False, indent=2) + "\n")
-            print(f"Real IBus/X11 composition, cancellation, commit and history passed for stock and three mounted {args.frontend} profiles.", flush=True)
+            print(f"Real IBus/X11 composition, cancellation, commit and history passed for {len(profiles)} {args.frontend} profiles.", flush=True)
         finally:
             if raw_process is not None: stop(raw_process)
             if raw_stream is not None: raw_stream.close()
@@ -6628,9 +6630,28 @@ observations separately when its native convention differs. Wrapped profiles mus
 really project additional display rows. Private output contains every source,
 selection and incoming event alongside native captures.
 
+The optional GTK `--wide-only` replay takes selection endpoints from the native
+fixture's receipt and treats them as UTF-16 source offsets, not Python character
+indices. A Greek/emoji prefix makes those coordinate systems differ. Resize and
+request a distant source pan while the actual service owns preedit, checking
+that the same native control and draft text remain in place. After finishing
+composition, locate the uniquely numbered native tail slice in the source and
+require GTK's visible native offset to map to the requested UTF-16 column. A changed scrollbar value
+alone is insufficient. Require exact source history before accepting the run. Other profiles retain their original scope and input-delivery checks.
+
 <qthost:copy id="editor-qt-service-ime-replay">
+def source_slice(text, start, end):
+    return text.encode("utf-16-le")[start * 2:end * 2].decode("utf-16-le")
+
+
+def source_replace(text, start, end, inserted):
+    encoded = text.encode("utf-16-le")
+    return (encoded[:start * 2] + inserted.encode("utf-16-le") + encoded[end * 2:]).decode("utf-16-le")
+
+
 def replay(args, bus, profile, scenario):
     directory = args.output / (profile + "-" + scenario)
+    stock = profile.startswith("stock")
     before_context = bus.current_input_context()
     with (args.output / (directory.name + ".log")).open("wb") as log:
         client = subprocess.Popen([str(args.editor), "--ime-client", profile, str(directory)],
@@ -6662,6 +6683,17 @@ def replay(args, bus, profile, scenario):
             except BaseException:
                 (directory / "last-state.json").write_text(json.dumps(latest, ensure_ascii=False, indent=2) + "\n")
                 raise
+        def wide_pan_mounted(state):
+            text = state["nativeText"]
+            native_units = len(text.encode("utf-16-le")) // 2
+            if not 256 <= native_units <= 512:
+                return False
+            first = state["source"].find(text)
+            if first < 0 or state["source"].find(text, first + 1) >= 0:
+                return False
+            start = len(state["source"][:first].encode("utf-16-le")) // 2
+            return start <= 90000 < start + native_units and start + state["visibleNativeUtf16"] == 90000
+
         def key(sequence):
             subprocess.run(["xdotool", "key", "--clearmodifiers", sequence], check=True)
         def type_hex(text):
@@ -6683,9 +6715,11 @@ def replay(args, bus, profile, scenario):
             assert plugin in maps, "The native IBus module was not loaded"
             (directory / "input-context.json").write_text(json.dumps({"path": context, "engine": bus.get_global_engine().get_name(),
                 "enabled": bus.is_global_engine_enabled(), "pluginLoaded": True}, indent=2) + "\n")
-            assert initial["focused"] and [initial["anchor"], initial["caret"]] == [4, 8]
+            start, end = info.get("selectionStart", 4), info.get("selectionEnd", 8)
+            assert initial["focused"] and [initial["anchor"], initial["caret"]] == [start, end]
             original = info["source"]
-            normalize = lambda text: text.replace("\r\n", "\n") if profile == "stock" else text
+            assert source_slice(original, start, end) == "café", "The native fixture selected the wrong source word"
+            normalize = lambda text: text.replace("\r\n", "\n") if stock else text
             assert initial["source"] == normalize(original)
             if profile in ["rust-prose", "rust-code"]:
                 wrapped = initial["nativeText"].count("\n") > original.count("\n") if args.frontend == "qt" else initial["visualRows"] > initial["logicalRows"]
@@ -6695,8 +6729,8 @@ def replay(args, bus, profile, scenario):
             if args.anthy:
                 type_hex("nihon")
                 phonetic = wait(lambda state: state["events"] and state["events"][-1]["preedit"] in ["にほん", "にほn"], "Japanese phonetic preedit")
-                if profile != "stock":
-                    assert phonetic["source"] == original and [phonetic["anchor"], phonetic["caret"]] == [4, 8], "Japanese phonetic preedit escaped into source or selection"
+                if not stock:
+                    assert phonetic["source"] == original and [phonetic["anchor"], phonetic["caret"]] == [start, end], "Japanese phonetic preedit escaped into source or selection"
                 key("space")
                 pending = wait(lambda state: state["events"] and state["events"][-1]["preedit"] == candidate, "Japanese conversion preedit")
             else:
@@ -6705,34 +6739,47 @@ def replay(args, bus, profile, scenario):
                 type_hex(code)
                 pending = wait(lambda state: state["events"] and state["events"][-1]["preedit"].lower().endswith(code), "service preedit")
             assert pending["control"] == initial["control"]
-            if profile != "stock":
+            if not stock:
                 assert pending["source"] == original, "Service preedit escaped into authored source"
-                assert [pending["anchor"], pending["caret"]] == [4, 8], "Service preedit lost the source selection"
+                assert [pending["anchor"], pending["caret"]] == [start, end], "Service preedit lost the source selection"
+            if args.wide_only:
+                resized = command("pan-resize")
+                assert resized["width"] == 640, "The live IME resize did not reach native allocation"
+                if not stock:
+                    assert resized["source"] == original and [resized["anchor"], resized["caret"]] == [start, end]
+                    assert resized["nativeText"] == pending["nativeText"], "Panning remounted the composing native text"
+                    assert resized["control"] == initial["control"] and resized["sourceColumn"] == 90000
             if scenario == "cancel":
                 key("Escape")
                 if args.anthy: key("Escape")
                 final = wait(lambda state: state["events"] and not state["events"][-1]["preedit"], "cancelled preedit")
-                if profile != "stock":
-                    assert final["source"] == original and [final["anchor"], final["caret"]] == [4, 8], "Cancel lost source or selection"
+                if not stock:
+                    assert final["source"] == original and [final["anchor"], final["caret"]] == [start, end], "Cancel lost source or selection"
                 else:
-                    assert final["source"] in [normalize(original), normalize(original[:4] + original[8:])], "Unexpected stock cancellation source"
+                    assert final["source"] in [normalize(original), normalize(source_replace(original, start, end, ""))], "Unexpected stock cancellation source"
+                if args.wide_only and not stock:
+                    final = wait(lambda state: state["sourceColumn"] >= 89900 and wide_pan_mounted(state), "mounted deferred pan after cancellation")
+                    assert final["source"] == original and [final["anchor"], final["caret"]] == [start, end]
                 undos = 0
             else:
                 key("Return")
-                expected = original[:4] + candidate + original[8:]
+                expected = source_replace(original, start, end, candidate)
                 final = wait(lambda state: state["source"] == normalize(expected), "candidate commit")
                 if args.frontend == "qt":
                     assert [event["commit"] for event in final["events"] if event["commit"]] == [candidate]
                 else:
                     assert candidate in final["insertions"], "The native GTK buffer did not receive the candidate"
+                if args.wide_only and not stock:
+                    final = wait(lambda state: state["sourceColumn"] >= 89900 and wide_pan_mounted(state), "mounted deferred pan after commit")
+                    assert final["source"] == expected
                 key("ctrl+z")
                 undone = command()
                 undos = 1
-                while profile == "stock" and undone["source"] != normalize(original) and undos < 3:
+                while stock and undone["source"] != normalize(original) and undos < 3:
                     key("ctrl+z"); undone = command(); undos += 1
                 assert undone["source"] == normalize(original), "Service commit Undo did not restore exact source"
-                if profile != "stock":
-                    assert [undone["anchor"], undone["caret"]] == [4, 8], "Service Undo lost the selected source range"
+                if not stock:
+                    assert [undone["anchor"], undone["caret"]] == [start, end], "Service Undo lost the selected source range"
                 for _ in range(undos): key("ctrl+shift+z")
                 final = wait(lambda state: state["source"] == normalize(expected), "candidate Redo")
             assert final["control"] == initial["control"]
@@ -6769,8 +6816,11 @@ def main():
     parser.add_argument("--frontend", choices=["qt", "gtk"], default="qt")
     parser.add_argument("--room-host", type=Path, help="Also replay native composition with two processes on this workspace host")
     parser.add_argument("--anthy", type=Path, help="Use an extracted Japanese Anthy SDK instead of Simple Unicode entry")
+    parser.add_argument("--wide-only", action="store_true", help="GTK stock/source composition on an oversized row with deferred pan and resize")
     parser.add_argument("--inside", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()
+    if args.wide_only and (args.frontend != "gtk" or args.room_host):
+        parser.error("--wide-only requires standalone GTK")
     for name in ["editor", "ibus", "xvfb", "output"]:
         setattr(args, name, getattr(args, name).resolve())
     if args.anthy:

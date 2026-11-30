@@ -1375,6 +1375,75 @@ Wayland and remaining cross-platform/host acceptance remain open. The complete
 goal remains active. Broad regressions and post-commit monitoring remain with
 the maintainer through `just checks-status`.
 
+### GTK real service IME on an oversized Unicode row
+
+Extended the existing private IBus replay with GTK `--wide-only` profiles for
+stock GtkTextView and the Rust-backed control. The fixture is 165,109 UTF-8
+bytes. Its Greek/emoji prefix occupies 60,000 UTF-16 units but only 45,000 GTK
+scalars. Both controls select the same `café` at source range 60004–60008;
+source assertions and replacements now use UTF-16 slicing rather than Python
+character indices. The driver also verifies that the declared source range
+actually selects that word.
+
+During real service preedit, request source column 90000 and resize the existing
+window from width 320 to 640. The Rust source and selection must remain unchanged,
+and the same native control and composing text buffer must survive the resize.
+After cancellation or commit, require the deferred pan to finish. The initial
+assertion checked only the changed scrollbar value, which was insufficient:
+the thumb moves before the deferred display operation. The final fixture uses
+uniquely numbered tail blocks. The driver finds the actual native slice in the
+source, converts its address to UTF-16, and combines it with GTK's visible native
+offset. Thus column 90000 must be at the painted reading edge, not merely in a
+requested adjustment or somewhere in the mounted buffer.
+
+Executed focused checks on owned Xvfb displays, private D-Bus sessions and IBus
+profiles with the existing extracted SDKs:
+
+- Four full-build wide cases with the Simple Unicode-entry engine: stock and
+  Rust cancellation/commit, including resize, deferred pan and history.
+- Four full-build wide cases with packaged Anthy: phonetic preedit `にほn` or
+  `にほん`, conversion to `日本`, cancellation/commit and history.
+- The same four Anthy cases in the FFI-only GTK build, with Markdown, Yrs and
+  room support OFF.
+- The original GTK Simple replay passed its eight standalone cases and twelve
+  live-room cases, including peer edits, local history and reconnect. The
+  original Qt Simple replay passed its eight standalone cases using the shared
+  updated driver. These controls retain their original widget-key checks.
+
+All forty final cases passed. In the wide Rust cases, the deferred native slice
+starts at UTF-16 offset 89872, contains 512 units, and reports its visible source
+edge at exactly 90000. Control identity remains unchanged. The Japanese commit
+keeps the original 165,109 source bytes throughout both preedit stages and resize,
+then produces 165,110 bytes only after Return. One Undo restores every original
+byte and range 60004–60008; Redo restores the candidate. Stock GTK still removes
+its selected word on cancellation and needs two Undo commands for commit on
+this runtime. Hickory intentionally preserves the authored selection on cancel
+and groups a candidate into one source Undo.
+
+Final receipts live under `target/editor-linux/ime/gtk-wide-final-simple`,
+`gtk-wide-final-anthy`, `gtk-wide-final-plain`, `gtk-wide-final-control` and
+`qt-wide-final-control`. They retain source/native snapshots, control identities,
+plugin/context evidence, native key events, raw Japanese key traces, engine logs
+and PNGs. `gtk-wide-final-evidence.json` summarizes the observed mounted ranges;
+`gtk-wide-final-build.json` records source/library/verifier hashes. Converted
+preedit after resize and the painted numbered-tail pan were inspected. Earlier
+`gtk-wide-first`, `gtk-wide-unicode`, `gtk-wide-anthy` and related controls retain
+the preliminary fixtures; they are not the final numbered-tail assertion.
+
+Reproduce with the existing service driver command and `--frontend gtk
+--wide-only`; add `--anthy 'target/editor-linux/ime/anthy SDK space'` for Japanese
+conversion. The entry point creates the private X11/bus/profile environment;
+`--wide-only` refuses Qt or room-host combinations. Python compilation, full
+and plain native builds, reconstruction and editorial audit passed. No product
+change was required by these selected interactions.
+
+This closes the selected oversized-row standalone composition/pan/resize
+coverage gap. Wide-row peer traffic, multi-segment/reconversion behavior,
+Wayland and remaining rich/performance/native acceptance across the required
+platforms remain open, including Apple/Windows host checks. The full goal stays
+active. Broad regressions and post-commit monitoring remain with the maintainer
+via `just checks-status`.
+
 ### GTK native accessibility-interface witness
 
 The verifier now provides `--accessibility-only NEW_DIRECTORY` for GTK 4.22

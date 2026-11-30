@@ -7779,6 +7779,17 @@ without a new source revision, ambiguous-map refusal and disposal with an idle
 cancel outstanding. The service replay below remains the proof of actual IBus
 transport and rendering.
 
+The oversized IME profiles put the same selected word after 60,000 UTF-16 units
+of Greek/emoji text: GTK's native scalar index there is only 45,000. This tests
+source-coordinate mapping as well as a bounded native window. During real
+preedit, request column 90000 and resize the existing window. The Rust source selection and composing native buffer must remain in place
+until cancellation or commit; then the deferred pan must take effect. Numbered
+tail blocks let the driver locate the actual mounted text in source coordinates,
+rather than trusting a scrollbar thumb which moved before the display did. The
+receipt also reports GTK's visible native offset, so the requested source column
+must be at the painted reading edge, not merely present in the buffer. Keep the stock control as a comparison,
+and require source commit/Undo/Redo to preserve every surrounding Unicode byte.
+
 <gtkhost:copy id="editor-gtk-service-ime">
 void check_ime_lifecycle(GtkWindow* window) {
     const std::string source = "one café 🐝\r\nlast";
@@ -7882,19 +7893,30 @@ std::string ime_json(std::string_view value) {
 
 #ifdef GDK_WINDOWING_X11
 int service_ime_client(const std::string& profile, const std::filesystem::path& directory, const char* endpoint = nullptr, uint32_t actor = 0) {
-    require(profile == "stock" || profile == "rust" || profile == "rust-prose" || profile == "rust-code", "Unknown GTK service IME profile");
+    require(profile == "stock" || profile == "rust" || profile == "rust-prose" || profile == "rust-code" || profile == "stock-wide" || profile == "rust-wide", "Unknown GTK service IME profile");
     require(std::filesystem::create_directory(directory), "Use a fresh GTK service IME directory");
     require(gtk_init_check() && GDK_IS_X11_DISPLAY(gdk_display_get_default()), "Run GTK service IME on private X11");
-    const std::string source = "one café 🐝 with alpha, beta, gamma, delta, epsilon, zeta, eta, theta, iota, kappa, lambda.\r\nsecond line\r\n";
+    const bool stock_profile = profile == "stock" || profile == "stock-wide";
+    const bool wide = profile == "stock-wide" || profile == "rust-wide";
+    require(!wide || !endpoint, "The wide service IME fixture is standalone");
+    const std::string prose = "one café 🐝 with alpha, beta, gamma, delta, epsilon, zeta, eta, theta, iota, kappa, lambda.";
+    std::string prefix;
+    if (wide) for (int repeat = 0; repeat < 15000; ++repeat) prefix += "α🐝 ";
+    std::string suffix;
+    if (wide) {
+        for (int block = 0; suffix.size() < 60000; ++block) suffix += "block " + std::to_string(block) + " " + std::string(48, 'b') + " ";
+        suffix.resize(60000);
+    }
+    const std::string source = prefix + prose + suffix + "\r\nsecond line\r\n";
     auto display = source;
     for (std::size_t at = 0; (at = display.find("\r\n", at)) != std::string::npos;) display.erase(at, 1);
     auto* window = GTK_WINDOW(gtk_window_new());
     gtk_window_set_default_size(window, 320, 216);
     gtk_window_set_title(window, ("Hickory GTK IME " + profile).c_str());
-    require(!endpoint || profile != "stock", "A stock control cannot join a Hickory room");
-    GtkWidget* editor = profile == "stock" ? nullptr
+    require(!endpoint || !stock_profile, "A stock control cannot join a Hickory room");
+    GtkWidget* editor = stock_profile ? nullptr
         : endpoint ? create_collaborative_editor(actor) : create_editor(source);
-    require(profile == "stock" || editor, "Could not create GTK IME editor");
+    require(stock_profile || editor, "Could not create GTK IME editor");
     auto* view = editor ? editor_text_view(editor) : GTK_TEXT_VIEW(gtk_text_view_new());
     auto* buffer = gtk_text_view_get_buffer(view);
     if (!editor) {
@@ -7944,7 +7966,8 @@ int service_ime_client(const std::string& profile, const std::filesystem::path& 
     }), &state);
     gtk_widget_add_controller(GTK_WIDGET(view), keys);
     auto* surface = gtk_native_get_surface(GTK_NATIVE(window));
-    save(directory / "ready.json", "{\"window\":" + std::to_string(gdk_x11_surface_get_xid(surface)) + ",\"source\":" + ime_json(source) + "}");
+    save(directory / "ready.json", "{\"window\":" + std::to_string(gdk_x11_surface_get_xid(surface)) + ",\"source\":" + ime_json(source)
+        + ",\"selectionStart\":" + (wide ? "60004" : "4") + ",\"selectionEnd\":" + (wide ? "60008" : "8") + "}");
     const auto poll = g_timeout_add(10, +[](gpointer data) -> gboolean {
         auto& state = *static_cast<State*>(data);
         try {
@@ -7957,9 +7980,20 @@ int service_ime_client(const std::string& profile, const std::filesystem::path& 
             if (action && std::string_view(action.get()) == "quit") { g_main_loop_quit(state.loop); return G_SOURCE_CONTINUE; }
             if (action && std::string_view(action.get()) == "select") {
                 GtkTextIter first, last;
-                gtk_text_buffer_get_iter_at_offset(state.buffer, &first, 4);
-                gtk_text_buffer_get_iter_at_offset(state.buffer, &last, 8);
-                gtk_text_buffer_select_range(state.buffer, &last, &first);
+                const bool wide = state.profile == "stock-wide" || state.profile == "rust-wide";
+                if (wide && state.editor) {
+                    require(editor_reveal(state.editor, 60004), "Could not reveal the distant IME selection");
+                    g_signal_emit_by_name(state.view, "move-cursor", GTK_MOVEMENT_LOGICAL_POSITIONS, 4, TRUE);
+                } else {
+                    gtk_text_buffer_get_iter_at_offset(state.buffer, &first, wide ? 45004 : 4);
+                    gtk_text_buffer_get_iter_at_offset(state.buffer, &last, wide ? 45008 : 8);
+                    gtk_text_buffer_select_range(state.buffer, &last, &first);
+                    if (wide) gtk_text_view_scroll_to_mark(state.view, gtk_text_buffer_get_insert(state.buffer), 0, TRUE, .5, 0);
+                }
+            }
+            if (action && std::string_view(action.get()) == "pan-resize") {
+                if (state.editor) gtk_adjustment_set_value(editor_source_columns(state.editor), 90000);
+                gtk_window_set_default_size(state.window, 640, 280);
             }
 #ifdef HICK_EDITOR_GTK_ROOMS
             if (action && std::string_view(action.get()) == "peer-edit") {
@@ -7983,6 +8017,10 @@ int service_ime_client(const std::string& profile, const std::filesystem::path& 
             gtk_text_buffer_get_iter_at_mark(state.buffer, &caret, gtk_text_buffer_get_insert(state.buffer));
             gtk_text_buffer_get_iter_at_mark(state.buffer, &anchor, gtk_text_buffer_get_selection_bound(state.buffer));
             const auto offset = [&](const GtkTextIter& iterator) { return utf16(text.get(), g_utf8_offset_to_pointer(text.get(), gtk_text_iter_get_offset(&iterator)) - text.get()); };
+            GdkRectangle visible;
+            GtkTextIter visible_native;
+            gtk_text_view_get_visible_rect(state.view, &visible);
+            gtk_text_view_get_iter_at_location(state.view, &visible_native, visible.x, visible.y);
             auto selection = SourceSelection{offset(anchor), offset(caret)};
             auto source = std::string(text.get());
             if (state.editor) {
@@ -8006,6 +8044,9 @@ int service_ime_client(const std::string& profile, const std::filesystem::path& 
             }
 #endif
             const auto json = "{\"serial\":" + std::to_string(serial) + ",\"source\":" + ime_json(source) + ",\"nativeText\":" + ime_json(text.get())
+                + ",\"sourceColumn\":" + (state.editor ? std::to_string(gtk_adjustment_get_value(editor_source_columns(state.editor))) : "null")
+                + ",\"width\":" + std::to_string(gtk_widget_get_width(GTK_WIDGET(state.window)))
+                + ",\"visibleNativeUtf16\":" + std::to_string(offset(visible_native))
                 + ",\"anchor\":" + std::to_string(selection.anchor) + ",\"caret\":" + std::to_string(selection.caret)
                 + ",\"control\":" + ime_json(std::to_string(reinterpret_cast<std::uintptr_t>(state.view))) + ",\"focused\":" + (gtk_widget_has_focus(GTK_WIDGET(state.view)) ? "true" : "false")
                 + ",\"visualRows\":" + std::to_string(rows) + ",\"logicalRows\":" + std::to_string(gtk_text_buffer_get_line_count(state.buffer))
