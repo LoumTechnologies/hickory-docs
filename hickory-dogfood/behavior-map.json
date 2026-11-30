@@ -36667,6 +36667,7 @@
       "fragments": [
         "editor-qt-replay",
         "editor-qt-large-workload",
+        "editor-qt-katex-loading",
         "editor-qt-service-ime-client",
         "editor-qt-accessibility",
         "editor-qt-benchmark",

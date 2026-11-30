@@ -4034,6 +4034,7 @@ same sparse ranges and revision sequence an embedding workspace receives.
 #include <QTextCursor>
 #include <QWheelEvent>
 #ifdef HICK_EDITOR_QT_KATEX
+#include <QPointer>
 #include <QSignalSpy>
 #include <QWebEnginePage>
 #include <QWebEngineView>
@@ -6439,6 +6440,127 @@ void verifyLarge(const QByteArray& demo, const QDir& dir, const QFont& font) {
 
 </qthost:copy>
 
+## Keep native typing ahead of a local KaTeX page
+
+For a maintainer changing preview lifecycle, `--katex-loading-only ASSETS NEW_DIR`
+uses the production WebEngine renderer. Queue a native key from the first
+renderer mount, and require it to run before that page finishes loading. The
+edit must retire the old preview and produce the current revision's formula;
+DOM superscripts and loaded local fonts distinguish typesetting from a label.
+Then resize a backwards source selection, Copy its literal syntax, and Undo the
+adjacent edit. Retain native screenshots and exact source beside the receipt.
+This is a capability-ordering witness, not a latency percentile or a screen-reader
+acceptance test. It makes no claim about network equation services.
+
+<qthost:copy id="editor-qt-katex-loading">
+#ifdef HICK_EDITOR_QT_KATEX
+void verifyKatexLoading(const QFont& font, const QString& assets, const QDir& output) {
+    const auto original = QStringLiteral("😀 Before $x^2$ after words that wrap beside the formula.\r\nSecond row\r\n");
+    Editor editor(original.toUtf8());
+    auto* input = editor.textControl();
+    input->setFont(font);
+    editor.resize(350, 250);
+    editor.show();
+    input->setFocus();
+    QApplication::processEvents();
+    require(editor.setSoftWrap(Editor::SoftWrap::Prose), "Could not wrap the KaTeX loading fixture.");
+    auto renderer = Editor::katexRenderer(assets, true);
+    require(bool(renderer), "Local KaTeX assets are required.");
+    QPointer<QWebEngineView> obsolete;
+    bool first = true, completed = false, typed = false, pendingAtInput = false;
+    editor.setMarkdownEquationRenderer({}, [&](const QString& formula, QWidget* parent) {
+        auto* view = qobject_cast<QWebEngineView*>(renderer(formula, parent));
+        require(view != nullptr, "The production KaTeX renderer did not return WebEngine.");
+        if (std::exchange(first, false)) {
+            obsolete = view;
+            QObject::connect(view, &QWebEngineView::loadFinished, &editor, [&](bool) { completed = true; });
+            QTimer::singleShot(0, &editor, [&] {
+                pendingAtInput = !completed;
+                QTest::keyClick(input, Qt::Key_Q);
+                typed = true;
+            });
+        }
+        return view;
+    });
+    editor.setMarkdownTablesEnabled(true);
+    const auto until = [](auto ready) {
+        QElapsedTimer timer; timer.start();
+        while (!ready() && timer.elapsed() < 10'000) QTest::qWait(5);
+        return ready();
+    };
+    require(until([&] { return typed; }) && pendingAtInput,
+            "The native edit did not run while the first KaTeX page was pending.");
+    if (obsolete) QObject::disconnect(obsolete, nullptr, &editor, nullptr);
+    const auto changed = QStringLiteral("q") + original;
+    require(editor.readLine(0) == changed.left(changed.indexOf(QStringLiteral("Second row")))
+            && editor.sourceSelection().anchor == 1 && editor.sourceSelection().caret == 1,
+            "Pending KaTeX displaced or delayed the adjacent native edit.");
+    const auto start = changed.indexOf(QStringLiteral("$x^2$"));
+    const auto preview = [&]() -> QWebEngineView* {
+        const auto id = QStringLiteral("markdown-inline-equation-%1").arg(start);
+        for (auto* view : input->viewport()->findChildren<QWebEngineView*>(id))
+            if (view->isVisible()) return view;
+        return nullptr;
+    };
+    require(until([&] { return preview() && (!obsolete || !obsolete->isVisible()); }),
+            "The new source did not replace the obsolete equation page.");
+    auto* current = preview();
+    require(current != obsolete, "The source edit reused an obsolete equation page.");
+    bool rendered = false;
+    require(until([&] {
+        auto result = std::make_shared<std::optional<bool>>();
+        current->page()->runJavaScript(QStringLiteral(
+            "Boolean(document.querySelector('.katex-html .msupsub')) && "
+            "document.querySelector('.katex-mathml annotation')?.textContent === 'x^2' && "
+            "Array.from(document.fonts).some(f => f.family.includes('KaTeX_') && f.status === 'loaded')"),
+            [result](const QVariant& value) { *result = value.toBool(); });
+        if (!until([&] { return result->has_value(); })) return false;
+        rendered = result->value();
+        return rendered;
+    }), "The current equation did not typeset with local KaTeX fonts.");
+    require(editor.sourceSelection().anchor == 1 && editor.sourceSelection().caret == 1
+            && editor.documentScrollBar()->value() == 0,
+            "The completed equation moved the native reading position or caret.");
+    require(editor.grab().save(output.filePath(QStringLiteral("typeset.png"))), "Could not save the typeset viewport.");
+    require(editor.reveal(std::size_t(start + 5)), "Could not reveal the formula selection.");
+    auto cursor = input->textCursor();
+    const auto local = input->toPlainText().indexOf(QStringLiteral("$x^2$"));
+    require(local >= 0, "The formula source was not available for native selection.");
+    cursor.setPosition(int(local + 5));
+    cursor.setPosition(int(local), QTextCursor::KeepAnchor);
+    input->setTextCursor(cursor);
+    const auto selection = editor.sourceSelection();
+    require(selection.anchor == std::size_t(start + 5) && selection.caret == std::size_t(start),
+            "The backwards native selection missed authored formula syntax.");
+    for (int width : {220, 430}) {
+        editor.resize(width, 250);
+        QApplication::processEvents();
+        const auto selected = editor.sourceSelection();
+        require(selected.anchor == selection.anchor && selected.caret == selection.caret,
+                "KaTeX reflow changed directed source selection.");
+        QTest::keySequence(input, QKeySequence(QKeySequence::Copy));
+        require(QApplication::clipboard()->text() == QStringLiteral("$x^2$"), "Copy returned projected formula content.");
+    }
+    require(editor.grab().save(output.filePath(QStringLiteral("selected.png"))), "Could not save the source selection.");
+    require(editor.undo() && editor.readLine(0) == original.left(original.indexOf(QStringLiteral("Second row"))),
+            "Undo did not restore the authored CRLF formula row.");
+    QTest::keySequence(input, QKeySequence(QKeySequence::SelectAll));
+    QTest::keySequence(input, QKeySequence(QKeySequence::Copy));
+    require(QApplication::clipboard()->text() == original, "Final Copy did not restore exact authored bytes.");
+    QFile source(output.filePath(QStringLiteral("source.txt")));
+    require(source.open(QIODevice::WriteOnly) && source.write(original.toUtf8()) == original.toUtf8().size(),
+            "Could not retain the exact final source.");
+    QFile receipt(output.filePath(QStringLiteral("result.json")));
+    require(receipt.open(QIODevice::WriteOnly), "Could not retain the KaTeX loading receipt.");
+    receipt.write(QJsonDocument(QJsonObject{{"pendingAtInput", pendingAtInput}, {"typeset", rendered},
+        {"selectionAnchor", qint64(selection.anchor)}, {"selectionCaret", qint64(selection.caret)},
+        {"exactUndoCopy", true}}).toJson());
+    std::puts("Typed before local KaTeX finished, retired its stale page, and preserved source selection through resize and Undo.");
+}
+#endif
+
+</qthost:copy>
+
 ## Measure the embedded native control
 
 Run `--benchmark UTF8_FILE NEW_DIRECTORY` in a fresh process per workload.
@@ -7782,6 +7904,12 @@ int main(int argc, char** argv) {
             return 0;
         }
 #ifdef HICK_EDITOR_QT_KATEX
+        if (args.size() == 4 && args.at(1) == QStringLiteral("--katex-loading-only")) {
+            const QDir output(args.at(3));
+            require(!output.exists() && QDir().mkpath(output.path()), "Use a new KaTeX capture directory.");
+            verifyKatexLoading(QFontDatabase::systemFont(QFontDatabase::FixedFont), args.at(2), output);
+            return 0;
+        }
         if (args.size() == 3 && args.at(1) == QStringLiteral("--equations-only")) {
             auto renderer = Editor::katexRenderer(args.at(2));
             const auto font = QFontDatabase::systemFont(QFontDatabase::FixedFont);
@@ -7848,7 +7976,7 @@ int main(int argc, char** argv) {
 <qthost:file path="crates/hick-editor/examples/qt/rust_editor.hpp"><qthost:paste select="#editor-qt-widget-interface"/></qthost:file>
 <qthost:file path="crates/hick-editor/examples/qt/rust_editor.cpp"><qthost:paste select="#editor-qt-edit-span"/><qthost:paste select="#editor-qt-mount"/><qthost:paste select="#editor-qt-window"/><qthost:paste select="#editor-qt-scroll"/><qthost:paste select="#editor-qt-replica"/><qthost:paste select="#editor-qt-commit"/><qthost:paste select="#editor-qt-room"/></qthost:file>
 <qthost:file path="crates/hick-editor/examples/qt/CMakeLists.txt"><qthost:paste select="#editor-qt-cmake"/></qthost:file>
-<qthost:file path="crates/hick-editor/examples/qt/verify.cpp"><qthost:paste select="#editor-qt-replay"/><qthost:paste select="#editor-qt-large-workload"/><qthost:paste select="#editor-qt-service-ime-client"/><qthost:paste select="#editor-qt-accessibility"/><qthost:paste select="#editor-qt-benchmark"/><qthost:paste select="#editor-qt-room-process-replay"/><qthost:paste select="#editor-qt-verifier-main"/></qthost:file>
+<qthost:file path="crates/hick-editor/examples/qt/verify.cpp"><qthost:paste select="#editor-qt-replay"/><qthost:paste select="#editor-qt-large-workload"/><qthost:paste select="#editor-qt-katex-loading"/><qthost:paste select="#editor-qt-service-ime-client"/><qthost:paste select="#editor-qt-accessibility"/><qthost:paste select="#editor-qt-benchmark"/><qthost:paste select="#editor-qt-room-process-replay"/><qthost:paste select="#editor-qt-verifier-main"/></qthost:file>
 
 From the repository root, build with a Qt 6.8 or newer SDK. Set the
 `CMAKE_PREFIX_PATH` environment variable to its installation prefix when Qt

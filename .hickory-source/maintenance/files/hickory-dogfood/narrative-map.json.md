@@ -143671,6 +143671,14 @@ The entry below owns this output. Its metadata is separate from semantic verific
       "symbol": "Reject stale and split native coordinates without changing readonly source",
       "basis": "explained-behavior",
       "original_range": null
+    },
+    {
+      "id": "editor-qt-katex-loading",
+      "output": "crates/hick-editor/examples/qt/verify.cpp",
+      "page": ".hickory-source/mechanisms/crates/hick-editor/qt-host.md",
+      "symbol": "Keep native typing ahead of a local KaTeX page",
+      "basis": "explained-behavior",
+      "original_range": null
     }
   ],
   "explanation_gaps": {

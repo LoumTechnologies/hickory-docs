@@ -16,6 +16,43 @@ and linked against the installed native libraries because system package
 installation requires authentication. No application source was changed for
 that SDK setup.
 
+### Qt local KaTeX while the native source remains interactive
+
+The Qt host now has a focused `--katex-loading-only ASSETS NEW_DIRECTORY`
+replay, maintained beside its source-backed explanation. It uses the production
+WebEngine renderer and local KaTeX assets, queues native typing from the first
+renderer mount, and requires that edit to happen before the first page's
+`loadFinished`. The edited revision retires that obsolete preview and creates a
+new formula at its shifted UTF-16 source offset. A DOM superscript, the exact
+MathML annotation `x^2`, and loaded KaTeX fonts prove actual typesetting.
+Completion leaves the caret at offset 1 and the reading position at the top.
+
+The final X11 replay passed. Balanced prose wrapping stays enabled while a
+backwards formula selection (anchor 16, caret 11) survives 220- and 430-pixel
+widths. Copy returns literal `$x^2$`, and Undo plus full Copy restores the exact
+original Unicode/CRLF source. The typeset and selected-source screenshots were
+inspected; the final typeset screenshot was also inspected after the added
+caret/reading-position assertion. This is a capability-ordering and source-map
+witness, not a typing-latency percentile or broad rich-layout acceptance result.
+No production behavior changed.
+
+The same final executable passed `--equations-only ASSETS`: display and inline
+math used actual KaTeX, including local-font checks and adjacent native edits,
+Undo and exact Copy. That existing command's wrapped and bidirectional preview
+subcases still use label renderers; do not attribute actual KaTeX acceptance to
+those subcases. The FFI-only/Markdown-off verifier also rebuilt successfully,
+which checks compilation of the feature boundary rather than native behavior.
+
+Build: CMake Release with `HICK_EDITOR_QT_MARKDOWN=ON` and
+`HICK_EDITOR_QT_KATEX=ON`, Qt 6.10.2, the existing Rust release library and local
+`apps/web/node_modules/katex/dist`. Both commands used `DISPLAY=:1` and
+`QT_QPA_PLATFORM=xcb`. Captures, exact final source, source/library/asset hashes,
+KaTeX package version and command receipts are retained under
+`target/editor-linux/qt-katex-loading-final`; the configured standalone build is
+`target/editor-linux/qt-katex`. This does not establish KDE rich workspace
+behavior or remaining Apple/Windows runtime acceptance. Broad checks and
+post-commit monitoring remain with the maintainer via `just checks-status`.
+
 ### Qt oversized-row composition preserves the requested reading position
 
 The real IBus replay now accepts Qt `--wide-only`, with optional
