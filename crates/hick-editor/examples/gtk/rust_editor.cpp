@@ -192,6 +192,7 @@ public:
           snapshot(source ? hick_editor_snapshot(source.get()) : nullptr, hick_editor_release) {}
 
     ~Editor() {
+        release_ime();
         if (find_job)
             g_cancellable_cancel(find_job.get());
         release_presence();
@@ -506,6 +507,16 @@ public:
     bool grouping = false;
     bool refused = false;
     bool preediting = false;
+    GtkIMContext* ime_context = nullptr; // Borrowed from GtkTextView's controller.
+    std::vector<std::pair<guint, gulong>> ime_hooks;
+    std::optional<Checkpoint> ime_checkpoint;
+    guint ime_idle = 0;
+    bool ime_committing = false;
+    std::string ime_candidate;
+    void attach_ime();
+    void release_ime();
+    void begin_ime();
+    void finish_ime(const char* candidate);
 };
 bool Editor::replace(int first, int end, std::string_view text) {
     if (!gtk_text_view_get_editable(view) || parked || first < 0 || end < first ||
@@ -1169,7 +1180,114 @@ void history_text_view_class_init(HistoryTextViewClass *klass) {
                 editor->show_equation_preview();
         });
 }
+void Editor::release_ime() {
+    if (ime_idle) g_source_remove(std::exchange(ime_idle, 0));
+    for (const auto [signal, hook] : ime_hooks) g_signal_remove_emission_hook(signal, hook);
+    ime_hooks.clear();
+    if (ime_context) {
+        g_signal_handlers_disconnect_by_data(ime_context, this);
+        g_object_remove_weak_pointer(G_OBJECT(ime_context), reinterpret_cast<gpointer*>(&ime_context));
+        ime_context = nullptr;
+    }
+}
+
+void Editor::attach_ime() {
+    const std::unique_ptr<GListModel, decltype(&g_object_unref)> controllers(
+        gtk_widget_observe_controllers(GTK_WIDGET(view)), g_object_unref);
+    for (guint i = 0; i < g_list_model_get_n_items(controllers.get()); ++i) {
+        const std::unique_ptr<GObject, decltype(&g_object_unref)> controller(
+            G_OBJECT(g_list_model_get_item(controllers.get(), i)), g_object_unref);
+        if (GTK_IS_EVENT_CONTROLLER_KEY(controller.get())) {
+            ime_context = gtk_event_controller_key_get_im_context(GTK_EVENT_CONTROLLER_KEY(controller.get()));
+            if (ime_context) break;
+        }
+    }
+    if (!ime_context) return;
+    g_object_add_weak_pointer(G_OBJECT(ime_context), reinterpret_cast<gpointer*>(&ime_context));
+    for (const auto* name : {"preedit-start", "commit"}) {
+        const auto signal = g_signal_lookup(name, GTK_TYPE_IM_CONTEXT);
+        const auto hook = g_signal_add_emission_hook(signal, 0, +[](GSignalInvocationHint* hint, guint count, const GValue* values, gpointer data) -> gboolean {
+            auto& editor = *static_cast<Editor*>(data);
+            if (!count || g_value_get_object(values) != editor.ime_context) return TRUE;
+            if (g_str_equal(g_signal_name(hint->signal_id), "preedit-start")) editor.begin_ime();
+            else if (editor.ime_checkpoint) {
+                if (editor.ime_idle) g_source_remove(std::exchange(editor.ime_idle, 0));
+                editor.ime_committing = true;
+            }
+            return TRUE;
+        }, this, nullptr);
+        if (hook) ime_hooks.emplace_back(signal, hook);
+    }
+    g_signal_connect(ime_context, "preedit-end", G_CALLBACK(+[](GtkIMContext*, gpointer data) {
+        auto& editor = *static_cast<Editor*>(data);
+        if (!editor.ime_checkpoint || editor.ime_committing || editor.ime_idle) return;
+        editor.ime_idle = g_idle_add_full(G_PRIORITY_DEFAULT_IDLE, +[](gpointer data) -> gboolean {
+            auto& editor = *static_cast<Editor*>(data);
+            editor.ime_idle = 0;
+            if (editor.ime_checkpoint && !editor.ime_committing) editor.finish_ime(nullptr);
+            return G_SOURCE_REMOVE;
+        }, &editor, nullptr);
+    }), this);
+    g_signal_connect_after(ime_context, "commit", G_CALLBACK(+[](GtkIMContext*, const char* text, gpointer data) {
+        auto& editor = *static_cast<Editor*>(data);
+        if (!editor.ime_committing) return;
+        editor.ime_candidate += text ? text : "";
+        if (editor.ime_idle) g_source_remove(std::exchange(editor.ime_idle, 0));
+        // GTK may finish changing marks in another commit handler. Reconcile
+        // once the complete native emission has returned, retaining the draft
+        // checkpoint and authoritative permission check until then.
+        editor.ime_idle = g_idle_add_full(G_PRIORITY_DEFAULT_IDLE, +[](gpointer data) -> gboolean {
+            auto& editor = *static_cast<Editor*>(data);
+            editor.ime_idle = 0;
+            auto candidate = std::exchange(editor.ime_candidate, {});
+            editor.finish_ime(candidate.c_str());
+            return G_SOURCE_REMOVE;
+        }, &editor, nullptr);
+    }), this);
+}
+
+void Editor::begin_ime() {
+    if (ime_committing) {
+        auto candidate = std::exchange(ime_candidate, {});
+        finish_ime(candidate.c_str());
+    }
+    if (ime_idle) g_source_remove(std::exchange(ime_idle, 0));
+    if (!ime_checkpoint && !installing && !grouping && !pending && gtk_text_view_get_editable(view))
+        ime_checkpoint = checkpoint();
+    if (ime_checkpoint) {
+        preediting = true;
+        update_history_actions();
+    }
+}
+
+void Editor::finish_ime(const char* candidate) {
+    if (ime_idle) g_source_remove(std::exchange(ime_idle, 0));
+    ime_committing = false;
+    ime_candidate.clear();
+    if (!ime_checkpoint) return;
+    auto before = std::move(*ime_checkpoint);
+    ime_checkpoint.reset();
+    preediting = false;
+    const bool current = hick_editor_snapshot_matches(before.source.get(), snapshot.get());
+    const auto first = std::min(before.selection.anchor, before.selection.caret);
+    const auto last = std::max(before.selection.anchor, before.selection.caret);
+    const auto inserted = candidate && *candidate ? native_input(first, candidate) : std::nullopt;
+    const bool applied = current && gtk_text_view_get_editable(view) && inserted
+        && replace_source(before.source.get(), first, last, *inserted);
+    if (applied) {
+        rich_changed();
+        const auto caret = first + utf16_units(*inserted);
+        size_t row = 0;
+        if (hick_editor_line_at(snapshot.get(), caret, &row) != HICK_EDITOR_OK || !show(row, caret)) show(0);
+        if (!is_collaborative()) { pending = std::move(before); finish_action(); }
+    } else if (!current || !show_checkpoint(before)) show(0);
+    update_history_actions();
+    schedule_scroll();
+    schedule_presence();
+}
+
 Selection Editor::selection() const {
+    if (ime_checkpoint) return ime_checkpoint->selection;
     if (parked)
         return *parked;
     GtkTextIter anchor, caret;
@@ -2630,6 +2748,7 @@ void Editor::mount(GtkWidget *root) {
     gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(scroller), GTK_POLICY_AUTOMATIC,
                                    GTK_POLICY_EXTERNAL);
     view = GTK_TEXT_VIEW(g_object_new(history_text_view_get_type(), nullptr));
+    attach_ime();
     g_object_set_data(G_OBJECT(view), owner_key, this);
     g_object_ref_sink(view);
     gtk_text_view_set_monospace(view, TRUE);
@@ -2713,7 +2832,7 @@ void Editor::mount(GtkWidget *root) {
     g_signal_connect(buffer, "mark-set", G_CALLBACK(+[](GtkTextBuffer *native, const GtkTextIter *,
                                                          GtkTextMark *mark, gpointer data) {
         auto &editor = *static_cast<Editor *>(data);
-        if (!editor.installing &&
+        if (!editor.installing && !editor.ime_checkpoint &&
             (mark == gtk_text_buffer_get_insert(native) || mark == gtk_text_buffer_get_selection_bound(native))) {
             ++editor.selection_version;
             editor.parked.reset();
@@ -2746,6 +2865,7 @@ void Editor::mount(GtkWidget *root) {
     }), this);
     g_signal_connect(view, "preedit-changed", G_CALLBACK(+[](GtkTextView *, const char *text, gpointer data) {
         auto &editor = *static_cast<Editor *>(data);
+        if (editor.ime_checkpoint) return; // The context lifecycle owns the draft.
         const bool active = text && *text;
         if (editor.preediting == active)
             return;
@@ -2756,14 +2876,14 @@ void Editor::mount(GtkWidget *root) {
     }), this);
     g_signal_connect(buffer, "begin-user-action", G_CALLBACK(+[](GtkTextBuffer *, gpointer data) {
         auto &editor = *static_cast<Editor *>(data);
-        if (!editor.installing) {
+        if (!editor.installing && !editor.ime_checkpoint) {
             editor.grouping = true;
             editor.pending = editor.checkpoint();
         }
     }), this);
     g_signal_connect_after(buffer, "end-user-action", G_CALLBACK(+[](GtkTextBuffer *, gpointer data) {
         auto &editor = *static_cast<Editor *>(data);
-        if (!editor.installing && editor.grouping) {
+        if (!editor.installing && !editor.ime_checkpoint && editor.grouping) {
             editor.grouping = false;
             editor.finish_action();
             if (editor.deferred_wrap || editor.deferred_source_row)
@@ -2773,7 +2893,7 @@ void Editor::mount(GtkWidget *root) {
     }), this);
     g_signal_connect_after(buffer, "changed", G_CALLBACK(+[](GtkTextBuffer *, gpointer data) {
         auto &editor = *static_cast<Editor *>(data);
-        if (!editor.installing && !editor.grouping)
+        if (!editor.installing && !editor.ime_checkpoint && !editor.grouping)
             editor.finish_action();
     }), this);
     g_signal_connect(rows, "value-changed", G_CALLBACK(+[](GtkAdjustment *adjustment, gpointer data) {
@@ -2785,7 +2905,7 @@ void Editor::mount(GtkWidget *root) {
                                                           gchar *text, gint length, gpointer data) {
         auto &editor = *static_cast<Editor *>(data);
         const auto offset = gtk_text_iter_get_offset(at);
-        if (!editor.installing && (editor.refused || !editor.replace(offset, offset, {text, static_cast<size_t>(length)}))) {
+        if (!editor.installing && !editor.ime_checkpoint && (editor.refused || !editor.replace(offset, offset, {text, static_cast<size_t>(length)}))) {
             editor.refused = editor.grouping;
             g_signal_stop_emission_by_name(native, "insert-text");
         }
@@ -2793,7 +2913,7 @@ void Editor::mount(GtkWidget *root) {
     g_signal_connect(buffer, "delete-range", G_CALLBACK(+[](GtkTextBuffer *native, GtkTextIter *first,
                                                            GtkTextIter *end, gpointer data) {
         auto &editor = *static_cast<Editor *>(data);
-        if (!editor.installing && (editor.refused ||
+        if (!editor.installing && !editor.ime_checkpoint && (editor.refused ||
             !editor.replace(gtk_text_iter_get_offset(first), gtk_text_iter_get_offset(end), {}))) {
             editor.refused = editor.grouping;
             g_signal_stop_emission_by_name(native, "delete-range");
@@ -2890,7 +3010,7 @@ std::optional<SourceSelection> editor_source_selection(GtkWidget *widget) {
 
 std::optional<size_t> editor_source_offset(GtkWidget *widget, int native_scalar_offset) {
     auto &editor = *owner(widget);
-    if (editor.grouping || editor.pending || editor.installing || native_scalar_offset < 0
+    if (editor.grouping || editor.pending || editor.installing || editor.ime_checkpoint || native_scalar_offset < 0
         || size_t(native_scalar_offset) >= editor.boundaries.size()) return std::nullopt;
     return editor.boundaries[size_t(native_scalar_offset)];
 }

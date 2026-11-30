@@ -1,4 +1,7 @@
 #include "rust_editor.hpp"
+#ifdef GDK_WINDOWING_X11
+#include <gdk/x11/gdkx.h>
+#endif
 
 #ifdef HICK_EDITOR_GTK_ROOMS
 #include "editor_room.hpp"
@@ -2535,6 +2538,210 @@ void check_accessible_text(GtkWindow *window, const std::filesystem::path &direc
 #endif
 }
 
+void check_ime_lifecycle(GtkWindow* window) {
+    const std::string source = "one café 🐝\r\nlast";
+    const auto context_for = [](GtkTextView* view) {
+        GtkIMContext* context = nullptr;
+        const std::unique_ptr<GListModel, decltype(&g_object_unref)> controllers(gtk_widget_observe_controllers(GTK_WIDGET(view)), g_object_unref);
+        for (guint i = 0; i < g_list_model_get_n_items(controllers.get()); ++i) {
+            const std::unique_ptr<GObject, decltype(&g_object_unref)> item(G_OBJECT(g_list_model_get_item(controllers.get(), i)), g_object_unref);
+            if (GTK_IS_EVENT_CONTROLLER_KEY(item.get())) context = gtk_event_controller_key_get_im_context(GTK_EVENT_CONTROLLER_KEY(item.get()));
+            if (context) break;
+        }
+        require(context, "GTK has no public native IM context");
+        return context;
+    };
+    auto* editor = mount(window, source);
+    auto* view = editor_text_view(editor);
+    auto* buffer = native(editor);
+    auto* context = context_for(view);
+    const auto selected = [&] {
+        const auto value = editor_source_selection(editor);
+        return value && value->anchor == 4 && value->caret == 8;
+    };
+    const auto start = [&] {
+        GtkTextIter first, last;
+        gtk_text_buffer_get_iter_at_offset(buffer, &first, 4);
+        gtk_text_buffer_get_iter_at_offset(buffer, &last, 8);
+        gtk_text_buffer_select_range(buffer, &last, &first);
+        finish_native_gesture(GTK_WIDGET(view));
+        require(selected(), "Could not select GTK IME source");
+        const auto before = editor_capture_source(editor);
+        g_signal_emit_by_name(context, "preedit-start");
+        // Exercise GTK's selection preparation, not a synthesized service event.
+        gtk_text_buffer_delete_selection(buffer, TRUE, TRUE);
+        require(hick_editor_snapshot_matches(before.get(), editor_snapshot(editor)) && selected(),
+                "Native composition preparation published a source revision or lost selection");
+        require(!editor_source_offset(editor, 0), "Private native draft exposed a stale source offset map");
+        return before;
+    };
+    const auto readonly = start();
+    gtk_text_view_set_editable(view, FALSE);
+    g_signal_emit_by_name(context, "commit", "🐝");
+    settle_viewport();
+    require(hick_editor_snapshot_matches(readonly.get(), editor_snapshot(editor)),
+            "A pending IME commit bypassed readonly");
+    require(selected(), "A refused IME commit changed its source selection");
+    gtk_text_view_set_editable(view, TRUE);
+    gtk_widget_activate_action(GTK_WIDGET(view), "text.undo", nullptr);
+    require(hick_editor_snapshot_matches(readonly.get(), editor_snapshot(editor)), "A refused IME commit added source history");
+    require(editor_source_offset(editor, 0) == 0, "IME refusal did not restore source mapping");
+    start();
+    g_signal_emit_by_name(context, "preedit-end");
+    g_signal_emit_by_name(context, "commit", "🐝");
+    settle_viewport();
+    check_text(editor, "one 🐝 🐝\r\nlast");
+    gtk_widget_activate_action(GTK_WIDGET(view), "text.undo", nullptr);
+    check_text(editor, source);
+    require(selected(), "One IME Undo did not restore its selected source");
+    gtk_widget_activate_action(GTK_WIDGET(view), "text.redo", nullptr);
+    check_text(editor, "one 🐝 🐝\r\nlast");
+    gtk_widget_activate_action(GTK_WIDGET(view), "text.undo", nullptr);
+    start();
+    g_signal_emit_by_name(context, "commit", "🐝");
+    g_signal_emit_by_name(context, "commit", "!");
+    settle_viewport();
+    check_text(editor, "one 🐝! 🐝\r\nlast");
+    gtk_widget_activate_action(GTK_WIDGET(view), "text.undo", nullptr);
+    check_text(editor, source);
+    const auto cancelled = start();
+    g_signal_emit_by_name(context, "preedit-end");
+    settle_viewport();
+    require(hick_editor_snapshot_matches(cancelled.get(), editor_snapshot(editor)) && selected(),
+            "IME cancellation changed source identity or selection");
+    const auto retained = start();
+    g_signal_emit_by_name(context, "preedit-end");
+    gtk_window_set_child(window, nullptr);
+    settle_viewport();
+    require(hick_editor_snapshot_equal_bytes(retained.get(), reinterpret_cast<const uint8_t*>(source.data()), source.size()),
+            "Destroying a pending composition damaged its retained source");
+    std::cout << "Verified GTK IME readonly refusal, end-before-commit, single Undo/Redo, cancellation identity, busy mapping and pending-close lifetime\n";
+}
+
+std::string ime_json(std::string_view value) {
+    std::string result = "\"";
+    for (const unsigned char byte : value) {
+        if (byte == '"' || byte == '\\') { result += '\\'; result += char(byte); }
+        else if (byte < 32) { char escaped[7]; g_snprintf(escaped, sizeof escaped, "\\u%04x", unsigned(byte)); result += escaped; }
+        else result += char(byte);
+    }
+    return result + '"';
+}
+
+#ifdef GDK_WINDOWING_X11
+int service_ime_client(const std::string& profile, const std::filesystem::path& directory) {
+    require(profile == "stock" || profile == "rust" || profile == "rust-prose" || profile == "rust-code", "Unknown GTK service IME profile");
+    require(std::filesystem::create_directory(directory), "Use a fresh GTK service IME directory");
+    require(gtk_init_check() && GDK_IS_X11_DISPLAY(gdk_display_get_default()), "Run GTK service IME on private X11");
+    const std::string source = "one café 🐝 with alpha, beta, gamma, delta, epsilon, zeta, eta, theta, iota, kappa, lambda.\r\nsecond line\r\n";
+    auto display = source;
+    for (std::size_t at = 0; (at = display.find("\r\n", at)) != std::string::npos;) display.erase(at, 1);
+    auto* window = GTK_WINDOW(gtk_window_new());
+    gtk_window_set_default_size(window, 320, 216);
+    gtk_window_set_title(window, ("Hickory GTK IME " + profile).c_str());
+    GtkWidget* editor = profile == "stock" ? nullptr : create_editor(source);
+    auto* view = editor ? editor_text_view(editor) : GTK_TEXT_VIEW(gtk_text_view_new());
+    auto* buffer = gtk_text_view_get_buffer(view);
+    if (!editor) {
+        gtk_text_buffer_set_text(buffer, display.data(), display.size());
+        gtk_text_buffer_set_enable_undo(buffer, TRUE);
+        gtk_text_view_set_monospace(view, TRUE);
+    }
+    gtk_window_set_child(window, editor ? editor : GTK_WIDGET(view));
+    if (profile == "rust-prose") editor_set_prose_wrap(editor, true);
+    if (profile == "rust-code") editor_set_code_wrap(editor, true);
+    gtk_window_present(window);
+    gtk_widget_grab_focus(GTK_WIDGET(view));
+    settle_viewport();
+    struct State {
+        GtkWindow* window; GtkTextView* view; GtkTextBuffer* buffer; GtkWidget* editor;
+        std::filesystem::path directory; std::string profile, source;
+        GMainLoop* loop; int serial = 0; std::string error;
+        std::vector<std::string> events, keys, insertions;
+    } state{window, view, buffer, editor, directory, profile, source, g_main_loop_new(nullptr, FALSE)};
+    const auto save = [](const std::filesystem::path& path, const std::string& text) {
+        require(g_file_set_contents_full(path.c_str(), text.data(), text.size(), G_FILE_SET_CONTENTS_CONSISTENT, 0600, nullptr), "Could not save GTK service IME receipt");
+    };
+    g_signal_connect(view, "preedit-changed", G_CALLBACK(+[](GtkTextView*, const char* text, gpointer data) {
+        auto& state = *static_cast<State*>(data);
+        state.events.push_back("{\"preedit\":" + ime_json(text ? text : "") + ",\"commit\":\"\"}");
+    }), &state);
+    g_signal_connect(buffer, "insert-text", G_CALLBACK(+[](GtkTextBuffer*, GtkTextIter*, gchar* text, gint length, gpointer data) {
+        static_cast<State*>(data)->insertions.push_back(ime_json(std::string_view(text, length)));
+    }), &state);
+    auto* keys = gtk_event_controller_key_new();
+    gtk_event_controller_set_propagation_phase(keys, GTK_PHASE_CAPTURE);
+    g_signal_connect(keys, "key-pressed", G_CALLBACK(+[](GtkEventControllerKey* controller, guint key, guint, GdkModifierType, gpointer data) -> gboolean {
+        auto* event = gtk_event_controller_get_current_event(GTK_EVENT_CONTROLLER(controller));
+        static_cast<State*>(data)->keys.push_back("{\"key\":" + std::to_string(key) + ",\"serverEvent\":" + (event && gdk_event_get_surface(event) ? "true" : "false") + "}");
+        return FALSE;
+    }), &state);
+    gtk_widget_add_controller(GTK_WIDGET(view), keys);
+    auto* surface = gtk_native_get_surface(GTK_NATIVE(window));
+    save(directory / "ready.json", "{\"window\":" + std::to_string(gdk_x11_surface_get_xid(surface)) + ",\"source\":" + ime_json(source) + "}");
+    const auto poll = g_timeout_add(10, +[](gpointer data) -> gboolean {
+        auto& state = *static_cast<State*>(data);
+        try {
+            const std::unique_ptr<GKeyFile, decltype(&g_key_file_unref)> command(g_key_file_new(), g_key_file_unref);
+            if (!g_key_file_load_from_file(command.get(), (state.directory / "command.ini").c_str(), G_KEY_FILE_NONE, nullptr)) return G_SOURCE_CONTINUE;
+            const auto serial = g_key_file_get_integer(command.get(), "command", "serial", nullptr);
+            if (serial <= state.serial) return G_SOURCE_CONTINUE;
+            state.serial = serial;
+            const std::unique_ptr<gchar, decltype(&g_free)> action(g_key_file_get_string(command.get(), "command", "action", nullptr), g_free);
+            if (action && std::string_view(action.get()) == "quit") { g_main_loop_quit(state.loop); return G_SOURCE_CONTINUE; }
+            if (action && std::string_view(action.get()) == "select") {
+                GtkTextIter first, last;
+                gtk_text_buffer_get_iter_at_offset(state.buffer, &first, 4);
+                gtk_text_buffer_get_iter_at_offset(state.buffer, &last, 8);
+                gtk_text_buffer_select_range(state.buffer, &last, &first);
+            }
+            settle_viewport();
+            GtkTextIter first, last, caret, anchor;
+            gtk_text_buffer_get_bounds(state.buffer, &first, &last);
+            const std::unique_ptr<gchar, decltype(&g_free)> text(gtk_text_buffer_get_text(state.buffer, &first, &last, TRUE), g_free);
+            const auto utf16 = [](const char* text, glong length = -1) {
+                glong units = 0; auto* value = g_utf8_to_utf16(text, length, nullptr, &units, nullptr); g_free(value); return std::size_t(units);
+            };
+            gtk_text_buffer_get_iter_at_mark(state.buffer, &caret, gtk_text_buffer_get_insert(state.buffer));
+            gtk_text_buffer_get_iter_at_mark(state.buffer, &anchor, gtk_text_buffer_get_selection_bound(state.buffer));
+            const auto offset = [&](const GtkTextIter& iterator) { return utf16(text.get(), g_utf8_offset_to_pointer(text.get(), gtk_text_iter_get_offset(&iterator)) - text.get()); };
+            auto selection = SourceSelection{offset(anchor), offset(caret)};
+            auto source = std::string(text.get());
+            if (state.editor) {
+                const auto* snapshot = editor_snapshot(state.editor);
+                HickEditorRange range;
+                require(hick_editor_utf8_range(snapshot, 0, hick_editor_utf16_length(snapshot), &range) == HICK_EDITOR_OK, "Could not map GTK IME source");
+                source.resize(range.end);
+                require(hick_editor_read_utf8(snapshot, 0, range.end, reinterpret_cast<uint8_t*>(source.data()), source.size()) == HICK_EDITOR_OK, "Could not read GTK IME source");
+                const auto selected = editor_source_selection(state.editor);
+                require(selected.has_value(), "GTK IME source selection was unavailable"); selection = *selected;
+            }
+            int rows = 1; auto row = first;
+            while (gtk_text_view_forward_display_line(state.view, &row) && !gtk_text_iter_is_end(&row)) ++rows;
+            const auto array = [](const auto& values) { std::string result = "["; for (const auto& value : values) { if (result.size() > 1) result += ','; result += value; } return result + ']'; };
+            const auto json = "{\"serial\":" + std::to_string(serial) + ",\"source\":" + ime_json(source) + ",\"nativeText\":" + ime_json(text.get())
+                + ",\"anchor\":" + std::to_string(selection.anchor) + ",\"caret\":" + std::to_string(selection.caret)
+                + ",\"control\":" + ime_json(std::to_string(reinterpret_cast<std::uintptr_t>(state.view))) + ",\"focused\":" + (gtk_widget_has_focus(GTK_WIDGET(state.view)) ? "true" : "false")
+                + ",\"visualRows\":" + std::to_string(rows) + ",\"logicalRows\":" + std::to_string(gtk_text_buffer_get_line_count(state.buffer))
+                + ",\"events\":" + array(state.events) + ",\"keys\":" + array(state.keys) + ",\"insertions\":" + array(state.insertions) + '}';
+            capture_text_view(state.window, state.view, state.directory / ("frame-" + std::to_string(serial) + ".png"));
+            require(g_file_set_contents_full((state.directory / ("state-" + std::to_string(serial) + ".json")).c_str(), json.data(), json.size(), G_FILE_SET_CONTENTS_CONSISTENT, 0600, nullptr), "Could not save GTK IME state");
+        } catch (const std::exception& error) { state.error = error.what(); g_main_loop_quit(state.loop); }
+        return G_SOURCE_CONTINUE;
+    }, &state);
+    g_main_loop_run(state.loop);
+    g_source_remove(poll);
+    gtk_window_destroy(window);
+    g_main_loop_unref(state.loop);
+    require(state.error.empty(), state.error.c_str());
+    return 0;
+}
+#else
+int service_ime_client(const std::string&, const std::filesystem::path&) {
+    throw std::runtime_error("The service IME witness requires the GTK X11 backend");
+}
+#endif
+
 void benchmark_gtk(const char *input, const char *output) {
     const auto directory = std::filesystem::path(output);
     require(std::filesystem::create_directory(directory), "Supply a new GTK benchmark directory");
@@ -2655,6 +2862,16 @@ void benchmark_gtk(const char *input, const char *output) {
 
 int main(int argc, char **argv) {
     try {
+        if (argc == 4 && std::string_view(argv[1]) == "--ime-client")
+            return service_ime_client(argv[2], argv[3]);
+        if (argc == 2 && std::string_view(argv[1]) == "--ime-lifecycle-only") {
+            require(gtk_init_check(), "GTK could not open a display");
+            auto* window = GTK_WINDOW(gtk_window_new());
+            gtk_window_set_default_size(window, 320, 216);
+            check_ime_lifecycle(window);
+            gtk_window_destroy(window);
+            return 0;
+        }
         if (argc == 2 && std::string_view(argv[1]) == "--plain-only") {
 #if !defined(HICK_EDITOR_GTK_MARKDOWN) && !defined(HICK_EDITOR_GTK_COLLABORATION)
             require(gtk_init_check(), "GTK could not open a display");

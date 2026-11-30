@@ -6403,7 +6403,7 @@ and disable portal use in this X11 test session. Stop only owned process groups 
 retain diagnostics on failure; observation timeouts never replay a key.
 
 <qthost:copy id="editor-qt-service-ime-processes">
-"""Drive real IBus composition through a private X11 server and mounted Qt controls."""
+"""Drive real IBus composition through a private X11 server and mounted native controls."""
 import argparse
 import json
 import os
@@ -6465,7 +6465,7 @@ def outer(args):
                 GI_TYPELIB_PATH=str(args.ibus / "usr/lib/x86_64-linux-gnu/girepository-1.0"))
             environment.pop("WAYLAND_DISPLAY", None)
             result = subprocess.run(["dbus-run-session", "--", sys.executable, str(Path(__file__).resolve()),
-                str(args.editor), str(args.ibus), str(args.xvfb), str(args.output), "--inside"], env=environment)
+                str(args.editor), str(args.ibus), str(args.xvfb), str(args.output), "--frontend", args.frontend, "--inside"], env=environment)
             return result.returncode
         finally:
             stop(display)
@@ -6487,6 +6487,7 @@ def inside(args):
         os.environ.update(IBUS_ADDRESS=address, IBUS_COMPONENT_PATH=str(component),
             XDG_CONFIG_HOME=str(args.output / "config"), XDG_CACHE_HOME=str(args.output / "cache"),
             QT_QPA_PLATFORM="xcb", QT_IM_MODULE="ibus", XMODIFIERS="@im=ibus",
+            GDK_BACKEND="x11", GTK_IM_MODULE="ibus", GSK_RENDERER="cairo",
             QT_NO_XDG_DESKTOP_PORTAL="1", QT_QPA_PLATFORMTHEME="", XDG_CURRENT_DESKTOP="",
             QT_LOGGING_RULES="qt.qpa.input.methods=true")
         os.environ["PATH"] = str(args.ibus / "usr/bin") + os.pathsep + os.environ["PATH"]
@@ -6517,9 +6518,9 @@ def inside(args):
             for profile in ["stock", "rust", "rust-prose", "rust-code"]:
                 for scenario in ["cancel", "commit"]:
                     records.append(replay(args, bus, profile, scenario))
-            result = {"engine": bus.get_global_engine().get_name(), "display": os.environ["DISPLAY"], "cases": records}
+            result = {"engine": bus.get_global_engine().get_name(), "display": os.environ["DISPLAY"], "frontend": args.frontend, "cases": records}
             (args.output / "ime.json").write_text(json.dumps(result, ensure_ascii=False, indent=2) + "\n")
-            print("Real IBus/X11 composition, cancellation, commit and history passed for stock and three mounted Qt profiles.", flush=True)
+            print(f"Real IBus/X11 composition, cancellation, commit and history passed for stock and three mounted {args.frontend} profiles.", flush=True)
         finally:
             stop(daemon)
 
@@ -6550,8 +6551,12 @@ def replay(args, bus, profile, scenario):
             nonlocal serial
             serial += 1
             temporary = directory / "command.tmp"
-            temporary.write_text(json.dumps({"serial": serial, "action": action}))
-            temporary.replace(directory / "command.json")
+            if args.frontend == "gtk":
+                temporary.write_text(f"[command]\nserial={serial}\naction={action}\n")
+                temporary.replace(directory / "command.ini")
+            else:
+                temporary.write_text(json.dumps({"serial": serial, "action": action}))
+                temporary.replace(directory / "command.json")
             if action == "quit":
                 return
             state = directory / f"state-{serial}.json"
@@ -6574,18 +6579,19 @@ def replay(args, bus, profile, scenario):
             subprocess.run(["xdotool", "type", "--clearmodifiers", "--delay", "60", text], check=True)
         try:
             ready = directory / "ready.json"
-            until(ready.exists, client, "Qt IME client did not mount")
+            until(ready.exists, client, "Native IME client did not mount")
             info = json.loads(ready.read_text())
             subprocess.run(["xdotool", "windowfocus", "--sync", str(info["window"])], check=True)
             initial = command("select")
             (directory / "context-before.json").write_text(json.dumps({"before": before_context, "current": bus.current_input_context(), "focused": initial["focused"]}, indent=2) + "\n")
             maps = Path(f"/proc/{client.pid}/maps").read_text()
-            (directory / "input-plugin.txt").write_text("\n".join(line for line in maps.splitlines() if "inputcontext" in line))
+            (directory / "input-plugin.txt").write_text("\n".join(line for line in maps.splitlines() if "inputcontext" in line or "libim-ibus" in line))
             context = until(lambda: bus.current_input_context() if bus.current_input_context() != before_context else None,
-                client, "The Qt client did not focus an IBus input context")
+                client, "The native client did not focus an IBus input context")
             assert bus.get_global_engine().get_name() == "xkb:us::eng"
             until(bus.is_global_engine_enabled, client, "The focused IBus engine did not enable")
-            assert "libibusplatforminputcontextplugin.so" in maps, "The Qt IBus plugin was not loaded"
+            plugin = "libibusplatforminputcontextplugin.so" if args.frontend == "qt" else "libim-ibus.so"
+            assert plugin in maps, "The native IBus module was not loaded"
             (directory / "input-context.json").write_text(json.dumps({"path": context, "engine": bus.get_global_engine().get_name(),
                 "enabled": bus.is_global_engine_enabled(), "pluginLoaded": True}, indent=2) + "\n")
             assert initial["focused"] and [initial["anchor"], initial["caret"]] == [4, 8]
@@ -6593,7 +6599,8 @@ def replay(args, bus, profile, scenario):
             normalize = lambda text: text.replace("\r\n", "\n") if profile == "stock" else text
             assert initial["source"] == normalize(original)
             if profile in ["rust-prose", "rust-code"]:
-                assert initial["nativeText"].count("\n") > original.count("\n"), "The IME profile did not actually wrap"
+                wrapped = initial["nativeText"].count("\n") > original.count("\n") if args.frontend == "qt" else initial["visualRows"] > initial["logicalRows"]
+                assert wrapped, "The IME profile did not actually wrap"
             code = "20ac" if scenario == "cancel" else "1f41d"
             key("ctrl+shift+u")
             type_hex(code)
@@ -6614,7 +6621,10 @@ def replay(args, bus, profile, scenario):
                 key("Return")
                 expected = original[:4] + "🐝" + original[8:]
                 final = wait(lambda state: state["source"] == normalize(expected), "candidate commit")
-                assert [event["commit"] for event in final["events"] if event["commit"]] == ["🐝"]
+                if args.frontend == "qt":
+                    assert [event["commit"] for event in final["events"] if event["commit"]] == ["🐝"]
+                else:
+                    assert "🐝" in final["insertions"], "The native GTK buffer did not receive the candidate"
                 key("ctrl+z")
                 undone = command()
                 undos = 1
@@ -6626,7 +6636,7 @@ def replay(args, bus, profile, scenario):
                 for _ in range(undos): key("ctrl+shift+z")
                 final = wait(lambda state: state["source"] == normalize(expected), "candidate Redo")
             assert final["control"] == initial["control"]
-            assert any(event["spontaneous"] for event in final["keys"]), "No spontaneous server key arrived"
+            assert any(event.get("spontaneous", event.get("serverEvent", False)) for event in final["keys"]), "No server key event arrived"
             result = {"profile": profile, "scenario": scenario, "source": final["source"], "anchor": final["anchor"],
                 "caret": final["caret"], "undoCommands": undos, "events": final["events"]}
             (directory / "result.json").write_text(json.dumps(result, ensure_ascii=False, indent=2) + "\n")
@@ -6651,6 +6661,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     for name in ["editor", "ibus", "xvfb", "output"]:
         parser.add_argument(name, type=Path)
+    parser.add_argument("--frontend", choices=["qt", "gtk"], default="qt")
     parser.add_argument("--inside", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()
     for name in ["editor", "ibus", "xvfb", "output"]:

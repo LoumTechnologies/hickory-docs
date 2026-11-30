@@ -556,6 +556,73 @@ GTK/browser/mobile/Apple/Windows service paths. The full goal remains active.
 Broad regressions and post-commit monitoring remain with the maintainer through
 `just checks-status`.
 
+### GTK composition through the real IBus service
+
+The shared private X11/IBus driver now mounts stock GTK and three embedded GTK
+profiles (plain, balanced prose and code wrapping). Each fresh control replays
+cancellation and emoji commit through XTest server keys and the installed IBus
+module. File commands select, observe and close; they do not manufacture input
+method events. GTK buffer insertions are recorded separately from preedit events
+because projection/history repair also inserts buffer text.
+
+The first mounted run exposed a product defect: GtkTextView deletes the selected
+word before its view-level preedit signal. That deletion had already reached the
+Rust source. The adapter now captures the source revision and logical selection
+from its native key controller's public IM context before preparation handlers.
+Native draft changes remain private. After all native commit handlers return, an
+idle callback validates the captured revision and current write permission,
+applies one candidate replacement and records one source history action.
+Cancellation reprojects current source without restoring an obsolete revision.
+Native offset mapping refuses the private draft; source selection remains the
+captured logical selection. Borrowed context hooks and pending callbacks are
+removed on disposal.
+
+Executed focused checks on GTK 4.22.4:
+
+- Full and ffi-only/plain GTK builds each passed all eight real service cases:
+  stock plus three embedded modes, cancellation and commit. Exact CRLF/Unicode
+  source and selection remain unchanged during preedit and cancellation. One
+  Undo restores the original selected word and one Redo restores the candidate.
+  The same native editor remains mounted; both wrapping profiles prove extra
+  native display rows. Stock GTK cancels by deleting the selected word and needs
+  two Undo commands for the candidate on this runtime; these are recorded
+  differences. Pending prose/code PNGs were inspected for underlined preedit.
+- Both builds passed the separate synthetic context lifecycle replay: readonly
+  refusal preserves source identity and selection without adding history;
+  preedit-end immediately followed by commit wins over pending cancellation;
+  multiple candidate chunks before the idle boundary are retained in one Undo;
+  cancellation preserves identity; private native offsets are busy; closing with
+  cancellation pending leaves the retained source valid. This replay deliberately
+  emits context signals and is not counted as real service evidence. It also
+  caught GTK changing marks after an early commit callback; idle reconciliation
+  fixed the refused candidate's collapsed selection.
+- The existing focused composition, code wrapping, replica scalar/mark and
+  paragraph reading/resize checks passed. Stock GTK comparison matched text,
+  selection, caret geometry and pixels in nine action states.
+- The modified shared driver passed all eight real Qt service cases again, and
+  Python compilation passed.
+
+Reproduce with the existing extracted SDK and a new output directory:
+
+```sh
+/usr/bin/python3 crates/hick-editor/examples/qt/verify_ime.py target/editor-linux/gtk/hick_editor_gtk_verify 'target/editor-linux/ime/sdk space' /tmp/hickory-editor-gtk-sdk/sysroot/usr/bin/Xvfb NEW_DIRECTORY --frontend gtk
+DISPLAY=:1 GDK_BACKEND=x11 GSK_RENDERER=cairo target/editor-linux/gtk/hick_editor_gtk_verify --ime-lifecycle-only
+```
+
+Receipts are under `target/editor-linux/ime/gtk-final-v2`, `gtk-plain-final-v2` and
+`qt-shared-gtk-driver`: source/native states, server key observations, module and
+engine metadata, PNGs and driver logs. GTK build evidence includes source,
+binary and library hashes. Earlier `gtk-first` (capture before a frame) and
+`gtk-settled` (real source leak) failures remain for diagnosis and are excluded
+from acceptance. The fixture's X11 capture path is conditional; other GDK
+backends report the unsupported focused replay rather than acquiring X11 linkage.
+
+These checks establish this Unicode-entry engine on X11, not CJK candidate
+engines, Wayland, physical hardware, surrounding-text/overwrite composition,
+composition across live peer edits, or the remaining Apple/Windows/mobile
+platform acceptance. The full goal remains active. Broad regressions and
+post-commit monitoring remain with the maintainer via `just checks-status`.
+
 ### Qt large-file measurements and Unicode shaping
 
 The Qt verifier now accepts `--benchmark UTF8_FILE NEW_DIRECTORY`. Each fresh

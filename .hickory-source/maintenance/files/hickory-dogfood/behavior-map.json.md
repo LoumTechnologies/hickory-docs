@@ -36539,6 +36539,7 @@ The entry below owns this output. Its metadata is separate from semantic verific
         "editor-gtk-prose-restrictions",
         "editor-gtk-wrap-reading",
         "editor-gtk-history",
+        "editor-gtk-ime",
         "editor-gtk-clipboard",
         "editor-gtk-tables",
         "editor-gtk-equations",
@@ -36628,6 +36629,7 @@ The entry below owns this output. Its metadata is separate from semantic verific
         "editor-gtk-paragraph-replay",
         "editor-gtk-rich-prose-replay",
         "editor-gtk-accessibility",
+        "editor-gtk-service-ime",
         "editor-gtk-benchmark",
         "editor-gtk-verifier-main"
       ],
