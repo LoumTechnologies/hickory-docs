@@ -42,6 +42,8 @@ std::optional<std::vector<uint8_t>> editor_update_since(GtkWidget *editor, std::
 ReplicaUpdate editor_apply_update(GtkWidget *editor, std::span<const uint8_t> update);
 GtkTextView *editor_text_view(GtkWidget *editor);
 GtkAdjustment *editor_source_rows(GtkWidget *editor);
+// UTF-16 columns for the visible oversized unwrapped row; range is zero otherwise.
+GtkAdjustment *editor_source_columns(GtkWidget *editor);
 // Read current source coordinates on the GTK thread outside native edit dispatch.
 // Offscreen selection endpoints remain source positions; invalid/busy queries return nullopt.
 std::optional<SourceSelection> editor_source_selection(GtkWidget *editor);

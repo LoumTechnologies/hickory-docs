@@ -36632,6 +36632,7 @@ The entry below owns this output. Its metadata is separate from semantic verific
         "editor-gtk-rich-prose-replay",
         "editor-gtk-accessibility",
         "editor-gtk-service-ime",
+        "editor-gtk-horizontal-replay",
         "editor-gtk-benchmark",
         "editor-gtk-verifier-main",
         "editor-gtk-selection-island-replay"

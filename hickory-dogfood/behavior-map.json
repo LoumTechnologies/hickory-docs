@@ -36624,6 +36624,7 @@
         "editor-gtk-rich-prose-replay",
         "editor-gtk-accessibility",
         "editor-gtk-service-ime",
+        "editor-gtk-horizontal-replay",
         "editor-gtk-benchmark",
         "editor-gtk-verifier-main",
         "editor-gtk-selection-island-replay"

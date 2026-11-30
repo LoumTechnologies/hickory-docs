@@ -2848,6 +2848,133 @@ void check_selection_island(GtkWindow* window) {
 }
 #endif
 
+// A distant marker must be at the painted reading edge, not merely somewhere
+// in a newly mounted slice. Keep the directed source selection while panning.
+void check_horizontal_source(GtkWindow *window, const std::filesystem::path &directory) {
+    const std::string head(40000, 'a'), body(55000, 'b');
+    const std::string source = head + "😀middle " + body + "GTK tail\r\nShort row\r\n";
+    auto *editor = mount(window, source);
+    auto *view = editor_text_view(editor);
+    auto *columns = editor_source_columns(editor);
+    auto *buffer = native(editor);
+    require(editor_reveal(editor, 0), "Could not reveal horizontal source start");
+    settle_viewport();
+    require(gtk_adjustment_get_upper(columns) > 95000 && gtk_adjustment_get_page_size(columns) > 1,
+        "The horizontal adjustment does not cover the source row");
+    GtkTextIter anchor, caret;
+    gtk_text_buffer_get_iter_at_offset(buffer, &anchor, 9);
+    gtk_text_buffer_get_iter_at_offset(buffer, &caret, 3);
+    gtk_text_buffer_select_range(buffer, &caret, &anchor);
+    const auto selected = editor_source_selection(editor);
+    for (const auto column : {40000.0, gtk_adjustment_get_upper(columns) - gtk_adjustment_get_page_size(columns), 0.0}) {
+        gtk_adjustment_set_value(columns, column);
+        settle_viewport();
+        const auto after = editor_source_selection(editor);
+        require(selected && after && selected->anchor == after->anchor && selected->caret == after->caret,
+            "Global GTK pan lost its directed source selection");
+        require(gtk_text_buffer_get_char_count(buffer) <= 1024, "Global GTK pan mounted excessive native text");
+        GtkTextIter first, last; gtk_text_buffer_get_bounds(buffer, &first, &last);
+        const std::unique_ptr<char, decltype(&g_free)> text(gtk_text_buffer_get_text(buffer, &first, &last, TRUE), g_free);
+        require(std::string_view(text.get()).find(column == 40000 ? "😀middle" : column == 0 ? "aaaa" : "GTK tail") != std::string_view::npos,
+            "Global GTK pan did not mount the requested distant source");
+        if (column == 40000) {
+            GdkRectangle visible; GtkTextIter first;
+            gtk_text_view_get_visible_rect(view, &visible);
+            gtk_text_view_get_iter_at_location(view, &first, visible.x, visible.y);
+            require(gtk_text_iter_get_char(&first) == 0x1f600, "Global GTK pan did not put the requested glyph at the reading edge");
+            gtk_window_set_default_size(window, 560, 360); settle_viewport();
+            gtk_text_view_get_visible_rect(view, &visible);
+            gtk_text_view_get_iter_at_location(view, &first, visible.x, visible.y);
+            require(gtk_text_iter_get_char(&first) == 0x1f600, "Resize displaced the horizontal reading glyph");
+        }
+        check_text(editor, source);
+        capture_text_view(window, view, directory / (column == 40000 ? "middle.png" : column == 0 ? "head.png" : "tail.png"));
+        capture_widget(window, editor, directory / (column == 40000 ? "middle-widget.png" : column == 0 ? "head-widget.png" : "tail-widget.png"));
+    }
+    gtk_adjustment_set_value(columns, 40001); settle_viewport();
+    require(gtk_adjustment_get_value(columns) == 40000, "Global pan retained a split-surrogate source column");
+    check_text(editor, source);
+    require(editor_reveal(editor, 40002), "Could not reveal the source immediately after emoji");
+    settle_viewport();
+    g_signal_emit_by_name(view, "insert-at-cursor", "x");
+    check_text(editor, head + "😀xmiddle " + body + "GTK tail\r\nShort row\r\n");
+    gtk_widget_activate_action(GTK_WIDGET(view), "text.undo", nullptr);
+    settle_viewport();
+    check_text(editor, source);
+    require(editor_source_selection(editor)->caret == 40002, "Horizontal source Undo lost its caret");
+    gtk_adjustment_set_value(columns, 40000);
+    settle_viewport();
+    editor_set_native_wrap(editor, GTK_WRAP_WORD_CHAR);
+    settle_viewport();
+    require(gtk_adjustment_get_upper(columns) == 0, "Wrapped GTK source retained its global horizontal rail");
+    editor_set_native_wrap(editor, GTK_WRAP_NONE);
+    settle_viewport();
+    require(gtk_adjustment_get_upper(columns) > 95000, "Unwrapping did not restore global source columns");
+    g_printerr("GTK wrap-return source column %.17g\n", gtk_adjustment_get_value(columns));
+    capture_text_view(window, view, directory / "wrap-return.png");
+    require(gtk_adjustment_get_value(columns) > 39800 && gtk_adjustment_get_value(columns) <= 40000,
+        "Wrap switching lost the horizontal source reading region");
+    gtk_text_view_set_editable(view, FALSE);
+    gtk_adjustment_set_value(columns, 40000); settle_viewport();
+    require(!gtk_text_view_get_editable(view), "Panning changed native readonly permission");
+    require(editor_reveal(editor, hick_editor_utf16_length(editor_snapshot(editor)) - 2), "Could not reveal the following short row");
+    settle_viewport();
+    require(gtk_adjustment_get_upper(columns) == 0 && gtk_adjustment_get_value(gtk_scrollable_get_hadjustment(GTK_SCROLLABLE(view))) == 0,
+        "Leaving an oversized row retained its horizontal source range or pixel offset");
+    check_text(editor, source);
+#ifdef HICK_EDITOR_GTK_COLLABORATION
+    using Replica = std::unique_ptr<HickEditorReplica, decltype(&hick_editor_replica_close)>;
+    using Snap = std::unique_ptr<HickEditorSnapshot, decltype(&hick_editor_release)>;
+    using Packet = std::unique_ptr<HickEditorBlob, decltype(&hick_editor_blob_close)>;
+    const Replica peer(hick_editor_replica_open(99002), hick_editor_replica_close);
+    const auto edit = [&](std::string_view text) {
+        const Snap base(hick_editor_replica_snapshot(peer.get()), hick_editor_release);
+        Packet update(hick_editor_replica_replace(peer.get(), base.get(), 0, 0,
+            reinterpret_cast<const uint8_t *>(text.data()), text.size()), hick_editor_blob_close);
+        require(bool(update), "Could not author horizontal-source peer edit");
+        return update;
+    };
+    const auto seed = edit(source);
+    auto *replica = mount_widget(window, create_collaborative_editor(99001));
+    require(editor_apply_update(replica, {hick_editor_blob_data(seed.get()), hick_editor_blob_len(seed.get())}) == ReplicaUpdate::Applied,
+        "Could not seed the horizontal source replica");
+    require(editor_reveal(replica, 0), "Could not reveal the replica source head");
+    settle_viewport();
+    auto *replica_columns = editor_source_columns(replica);
+    gtk_adjustment_set_value(replica_columns, 40000); settle_viewport();
+    const auto prefix = edit("Peer ");
+    require(editor_apply_update(replica, {hick_editor_blob_data(prefix.get()), hick_editor_blob_len(prefix.get())}) == ReplicaUpdate::Applied,
+        "Could not apply a peer prefix while horizontally panned");
+    settle_viewport();
+    check_text(replica, "Peer " + source);
+    require(gtk_adjustment_get_value(replica_columns) == 40005, "Peer prefix displaced the anchored horizontal reading position");
+    GdkRectangle visible; GtkTextIter first;
+    gtk_text_view_get_visible_rect(editor_text_view(replica), &visible);
+    gtk_text_view_get_iter_at_location(editor_text_view(replica), &first, visible.x, visible.y);
+    require(gtk_text_iter_get_char(&first) == 0x1f600, "Peer prefix displaced the painted horizontal reading glyph");
+    capture_text_view(window, editor_text_view(replica), directory / "peer-prefix.png");
+#endif
+    std::string rtl;
+    for (int repeat = 0; repeat < 20000; ++repeat) rtl += "אבג ";
+    auto *rtl_editor = mount(window, rtl);
+    require(editor_reveal(rtl_editor, 0), "Could not reveal the RTL source head");
+    settle_viewport();
+    auto *rtl_pixels = gtk_scrollable_get_hadjustment(GTK_SCROLLABLE(editor_text_view(rtl_editor)));
+    const auto before_rtl = gtk_adjustment_get_value(rtl_pixels);
+    require(before_rtl > 100, "The RTL source head was not on the visual right");
+    GtkTextIter rtl_head; gtk_text_buffer_get_start_iter(native(rtl_editor), &rtl_head);
+    GdkRectangle rtl_glyph; gtk_text_view_get_iter_location(editor_text_view(rtl_editor), &rtl_head, &rtl_glyph);
+    g_printerr("RTL head x=%d widget=%d page=%.17g before=%.17g\n", rtl_glyph.x, gtk_widget_get_width(GTK_WIDGET(editor_text_view(rtl_editor))), gtk_adjustment_get_page_size(rtl_pixels), before_rtl);
+    gtk_adjustment_set_value(rtl_pixels, before_rtl - 60); settle_viewport();
+    g_printerr("RTL after=%.17g source=%.17g\n", gtk_adjustment_get_value(rtl_pixels), gtk_adjustment_get_value(editor_source_columns(rtl_editor)));
+    capture_widget(window, rtl_editor, directory / "rtl-native-pan.png");
+    require(gtk_adjustment_get_value(rtl_pixels) < before_rtl,
+        "Source-head reconciliation prevented native RTL scrolling");
+    check_text(rtl_editor, rtl);
+    capture_widget(window, rtl_editor, directory / "rtl-native-pan.png");
+    std::cout << "GTK global horizontal source traversal retained Unicode, directed selection, source history and wrap policy\n";
+}
+
 void benchmark_gtk(const char *input, const char *output, bool wheel_replay = false) {
     const auto directory = std::filesystem::path(output);
     require(std::filesystem::create_directory(directory), "Supply a new GTK benchmark directory");
@@ -2923,7 +3050,8 @@ void benchmark_gtk(const char *input, const char *output, bool wheel_replay = fa
         require(editor_reveal(editor, length), "GTK scroll preparation failed");
         frame(editor);
         auto *adjustment = lines > 1 ? editor_source_rows(editor)
-            : gtk_scrollable_get_hadjustment(GTK_SCROLLABLE(view));
+            : gtk_adjustment_get_upper(editor_source_columns(editor)) > 0 ? editor_source_columns(editor)
+                : gtk_scrollable_get_hadjustment(GTK_SCROLLABLE(view));
         require(gtk_adjustment_get_value(adjustment) > 0, "GTK scroll measurement would be a no-op");
         std::cerr << "benchmark scroll " << sample << "\n";
         measure(scroll, [&] { gtk_adjustment_set_value(adjustment, 0); }, editor);
@@ -2954,7 +3082,9 @@ void benchmark_gtk(const char *input, const char *output, bool wheel_replay = fa
         std::cerr << "benchmark wheel prepare\n";
         require(editor_reveal(editor, 0), "Could not reveal the wheel source origin");
         frame(editor);
-        auto *adjustment = lines > 1 ? editor_source_rows(editor) : gtk_scrollable_get_hadjustment(GTK_SCROLLABLE(view));
+        auto *adjustment = lines > 1 ? editor_source_rows(editor)
+            : gtk_adjustment_get_upper(editor_source_columns(editor)) > 0 ? editor_source_columns(editor)
+                : gtk_scrollable_get_hadjustment(GTK_SCROLLABLE(view));
         wheel_origin = gtk_adjustment_get_value(adjustment);
         const auto selection = editor_source_selection(editor);
         require(selection.has_value(), "Wheel replay has no source selection");
@@ -3005,7 +3135,7 @@ void benchmark_gtk(const char *input, const char *output, bool wheel_replay = fa
         if (wheel_returned != wheel_origin)
             g_printerr("Wheel origin %.17g returned %.17g difference %.17g\n", wheel_origin, wheel_returned, wheel_returned - wheel_origin);
         capture_text_view(window, view, directory / "wheel-returned.png");
-        require(lines > 1 ? wheel_returned == wheel_origin : std::abs(wheel_returned - wheel_origin) < 0.000001,
+        require(lines > 1 || adjustment == editor_source_columns(editor) ? wheel_returned == wheel_origin : std::abs(wheel_returned - wheel_origin) < 0.000001,
             "Wheel replay did not return to its reading origin");
         gtk_widget_remove_controller(editor, observer);
 #else
@@ -3019,7 +3149,7 @@ void benchmark_gtk(const char *input, const char *output, bool wheel_replay = fa
     g_key_file_set_string(receipt.get(), "run", "display", G_OBJECT_TYPE_NAME(gdk_display_get_default()));
     g_key_file_set_string(receipt.get(), "run", "timing", "next GTK after-paint plus offscreen viewport capture");
     g_key_file_set_string(receipt.get(), "run", "wrap", "off");
-    g_key_file_set_string(receipt.get(), "run", "scrollAxis", lines > 1 ? "source-rows" : "native-slice-horizontal");
+    g_key_file_set_string(receipt.get(), "run", "scrollAxis", lines > 1 ? "source-rows" : gtk_adjustment_get_upper(editor_source_columns(editor)) > 0 ? "source-columns" : "native-slice-horizontal");
     g_key_file_set_double(receipt.get(), "run", "fileReadMs", read_ms);
     integer("sourceBytes", source.size()); integer("sourceUtf16", length);
     integer("gtkMajor", gtk_get_major_version()); integer("gtkMinor", gtk_get_minor_version()); integer("gtkMicro", gtk_get_micro_version());
@@ -3129,6 +3259,14 @@ int main(int argc, char **argv) {
             check_accessible_text(window, directory);
             gtk_window_destroy(window);
             return 0;
+        }
+        if (argc == 3 && std::string_view(argv[1]) == "--horizontal-source-only") {
+            const auto directory = std::filesystem::path(argv[2]);
+            require(std::filesystem::create_directory(directory), "Supply a new GTK horizontal-source directory");
+            require(gtk_init_check(), "GTK could not open a display");
+            g_object_set(gtk_settings_get_default(), "gtk-enable-animations", FALSE, "gtk-cursor-blink", FALSE, nullptr);
+            auto *window = GTK_WINDOW(gtk_window_new()); gtk_window_set_default_size(window, 800, 500);
+            check_horizontal_source(window, directory); gtk_window_destroy(window); return 0;
         }
         if (argc == 4 && (std::string_view(argv[1]) == "--benchmark" || std::string_view(argv[1]) == "--benchmark-wheel")) {
             benchmark_gtk(argv[2], argv[3], std::string_view(argv[1]) == "--benchmark-wheel");

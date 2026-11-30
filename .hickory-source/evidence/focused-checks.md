@@ -1300,6 +1300,81 @@ interference, Wayland and remaining platform/host acceptance stay open. The
 complete goal remains active. Broad regressions and post-commit monitoring stay
 with the maintainer through `just checks-status`.
 
+### GTK full-source horizontal traversal with bounded native text
+
+The GTK component now exposes `editor_source_columns` for the visible oversized
+unwrapped row. Its range covers that whole row in UTF-16 source units. A bottom
+scrollbar labelled Horizontal source position replaces the native slice's
+horizontal rail only for those rows; ordinary rows keep GTK's pixel scrollbar.
+Panning preserves directed source selection, including off-screen endpoints,
+and reloads a four-viewport-width window with a 512-unit floor and overlap.
+Native GTK still processes wheel speed and pixel deltas; the adapter mirrors the
+visible source glyph and rebases near the native slice's edges. Source bytes,
+Undo and write authority remain independent of this display state.
+
+The focused `--horizontal-source-only NEW_DIRECTORY` witness passed in the full
+and plain builds. The latter links the FFI-only Rust archive with GTK Markdown,
+collaboration and rooms all OFF. The full build additionally checks a replica
+peer prefix. Executed assertions cover:
+
+- A source adjustment spanning a 95,000-unit row, with head/middle/tail native
+  captures. The middle emoji is at the painted reading edge, not merely somewhere
+  in the mounted slice. Native text stays at most 1024 scalars in this fixture.
+- A directed 9→3 source selection surviving every pan, a split-surrogate column
+  request normalizing from 40001 to 40000, exact original bytes, typing after the
+  distant emoji, and Undo restoring both bytes and caret.
+- Resize preserving the painted reading glyph; wrap/unwrap retaining its source
+  reading region; readonly navigation retaining permission; leaving the giant
+  row restoring the ordinary horizontal range and zero native pixel offset.
+- A real Yrs update adding `Peer ` before a panned row. The reading source column
+  moves from 40000 to 40005 while the same emoji remains at the painted edge.
+- A pure RTL row whose native visual head is on the right. A 60-pixel native pan
+  remains effective (545→485), rather than being pulled back by head correction.
+  This is a scoped movement check, not complete mixed-bidi acceptance.
+
+Several failures strengthened the implementation. The first wrap transition
+returned to source column 39746: a 512-unit unwrapped slice could fit entirely
+inside the wrapped viewport, leaving insufficient content around the reading
+mark. Mode changes now reload the appropriate bounded context and preserve that
+mark; the final fixture returns to the nearby display-line start at 39988.
+The initial native-wheel round trip returned one character from source zero.
+Tracking accumulated native pixel travel across rebases reconciles the known
+LTR source head without loosening the exact source-coordinate assertion. That
+reference is revision-bound and invalidated on jumps, resize and wrapping.
+The first RTL check then caught inappropriate head reconciliation. Pango must
+identify an LTR base direction in a bounded prefix before the reference is
+admitted; RTL/neutral prefixes retain native movement without it.
+
+Final traversal captures/logs are in `target/editor-linux/gtk-horizontal-direction-final`
+and `gtk-horizontal-plain-direction-final`. Earlier diagnostic artifacts retain
+the failed cases under `gtk-horizontal-wrap*`, `gtk-horizontal-final/unicode`
+and `gtk-horizontal-rtl*`. `gtk-horizontal-accepted` records focused passing
+composition, oversized input, native/code wrapping and native-parity checks;
+its final-build hashes distinguish the final full and plain binaries. Native
+middle/tail widget captures and the RTL pan capture were visually inspected.
+The new scrollbar has a native accessible label; this run does not establish
+screen-reader interaction with it.
+
+The final `--benchmark-wheel` run on the same 15,000,000-byte Unicode file now
+uses **source columns**, not the old slice-local adjustment. It observed 256
+real GDK wheel events, reached column 1484 across multiple 512-unit windows,
+and returned exactly to column zero. Source and selection checks passed, with
+a maximum 466 native scalars. It also exercised full-source tail seek, typing,
+Undo, tail-to-head scrolling and resize. Receipts and captures are in
+`target/editor-linux/gtk-horizontal-wheel-final`. On this shared Linux host,
+p95 seek/type/scroll/resize were 19.61/19.25/22.79/32.54 ms. Forward/reverse wheel
+p95 were 45.95/60.83 ms including `xdotool` dispatch, GTK frame waiting and
+capture; peak parent RSS was 263.19 MiB. These are observations, not a 60 Hz
+rendering or universal latency guarantee. The earlier `gtk-horizontal-wheel-reference`
+run also passed the exact return check before the final direction guard.
+
+This supersedes the previous missing full-source horizontal traversal for the
+selected GTK scrollbar, native-wheel, selection/history and peer-prefix flows.
+Neutral/mixed-bidi round trips, giant-line service IME, rich-preview interference,
+Wayland and remaining cross-platform/host acceptance remain open. The complete
+goal remains active. Broad regressions and post-commit monitoring remain with
+the maintainer through `just checks-status`.
+
 ### GTK native accessibility-interface witness
 
 The verifier now provides `--accessibility-only NEW_DIRECTORY` for GTK 4.22
