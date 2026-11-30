@@ -16,6 +16,56 @@ and linked against the installed native libraries because system package
 installation requires authentication. No application source was changed for
 that SDK setup.
 
+### Qt oversized-row composition preserves the requested reading position
+
+The real IBus replay now accepts Qt `--wide-only`, with optional
+`--wide-profile stock|rust` for focused diagnosis. The 165,109-byte fixture
+selects café at UTF-16 range 60004–60008 after a Greek/emoji prefix. While the
+input method owns preedit, request columns 85000 then 90000 and resize the same
+control from 320 to 640 pixels. Source and selection remain private until
+commit; the composing native document must remain mounted. After cancellation
+or commit, the latest pan must put source column 90000 at the visible edge.
+Unique numbered text and native hit testing verify that edge, rather than
+accepting a scrollbar value alone. The observed final native window held 512
+UTF-16 units. These are standalone wide-composition checks, not wide peer tests.
+
+The replay exposed two Qt defects. Panning replaced the native document during
+preedit; it now coalesces the latest request until composition finishes, after
+applying deferred geometry. A subsequent empty platform cleanup packet then
+revealed the parked selection and displaced that pan; inactive, empty packets
+now leave the viewport intact. Meaningful input-method attributes, replacements
+and active cancellation still use the native event path. The focused horizontal
+replay also asserts that empty cleanup preserves source selection and pan.
+
+Executed focused checks, with private X11/IBus sessions:
+
+- Full Qt Simple-engine cancel/commit: two cases passed, including one-command exact Undo/Redo. Full Qt Anthy Japanese cancel/commit: two cases passed, including 日本, private preedit, exact selection/history and the final mounted pan.
+- FFI-only Qt Anthy cancel/commit: two cases passed with the same source and viewport assertions. GTK wide Simple controls: four cases passed after the shared driver change.
+- Normal Qt room-enabled control replay: eight standalone and twelve room cases passed, retaining prose/code composition, real peer edits, reconnect and local history checks.
+- Qt `--horizontal-only`, `--composition-only`, `--unicode-window-only`, `--key-undo-only` and `--large-input-only` all passed. The rebuilt KDE embedding passed its real 30,477,708-byte open/EOF/edit/exact-save flow, Undo/Redo, Unicode clipboard/cut Undo, canceled-open reuse and generated read-only guard.
+
+The stock baseline is mixed, and is not accepted as a responsiveness result.
+Stock wide Simple cancel/commit passed in an earlier fixture run, requiring
+three Undo commands for commit. In the final Anthy stock run cancellation
+passed, but commit did not restore the original selected word within the
+existing three-Undo bound. Preserve that failed baseline rather than increasing
+the bound to manufacture parity. Stock readiness took roughly 15–16 seconds;
+wide stock operations have a bounded 90-second diagnostic allowance. Rust
+profiles no longer populate an unused hidden stock widget: observed readiness
+was 0.28–0.45 seconds across these runs, which is fixture timing rather than a
+component performance benchmark.
+
+Local artifacts are under `target/editor-linux/ime/qt-wide-final-simple`,
+`qt-wide-final-anthy-rust`, `qt-wide-final-plain`,
+`qt-wide-fixed-room-control`, `gtk-qt-wide-driver-control`, and the failed
+`qt-wide-final-anthy`; stock Simple evidence is `qt-wide-stock-control`.
+Focused flag receipts are `target/editor-linux/qt-wide-safety/runs.json` and
+KDE receipts/screenshots are `target/editor-linux/kde-native/smoke-ime-defer`.
+The Japanese mounted-pan frame and KDE saved frame were visually inspected.
+Apple/Windows runtime evidence and the remaining cross-platform editor goal
+remain open. Broad and post-commit checks remain with the maintainer through
+`just checks-status`.
+
 ### Android native rich editing and local math previews
 
 The focused `verify.py --rich-only` replay passed on the existing Android 16,

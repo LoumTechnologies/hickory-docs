@@ -186,6 +186,7 @@ private:
     void install(int top, Selection selection, bool force = false, bool followCaret = false,
                  std::optional<std::size_t> reading = std::nullopt);
     void refreshViewport(std::optional<std::size_t> reading = std::nullopt);
+    void finishCompositionViewport();
     void resizeRange();
     int horizontalColumns() const;
     std::size_t horizontalBudget() const;
@@ -308,6 +309,7 @@ private:
     bool installing_ = false;
     bool resizeQueued_ = false;
     bool resizeDeferred_ = false;
+    std::optional<int> deferredHorizontal_;
 };
 
 #ifdef HICK_EDITOR_QT_ROOMS

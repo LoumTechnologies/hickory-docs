@@ -1794,6 +1794,13 @@ void verifyHorizontalPan(const QFont& font) {
     require(input.toPlainText().size() <= 32'768, "The giant row was loaded in full.");
     horizontal->setValue(head.size());
     QApplication::processEvents();
+    const auto priorSelection = editor.sourceSelection();
+    const auto priorColumn = horizontal->value();
+    QInputMethodEvent cleanup;
+    QApplication::sendEvent(&input, &cleanup);
+    require(horizontal->value() == priorColumn && editor.sourceSelection().anchor == priorSelection.anchor
+            && editor.sourceSelection().caret == priorSelection.caret,
+            "An empty input-method cleanup revealed the parked source caret.");
     const QPoint left(int(input.document()->documentMargin()), QFontMetrics(font).lineSpacing() / 2 + 5);
     const auto hit = input.cursorForPosition(left).position();
     require(input.toPlainText().mid(hit, marker.size()) == marker, "Panning missed the Unicode marker at the left edge.");
@@ -2441,12 +2448,22 @@ protected:
 };
 
 int serviceImeClient(QApplication& app, const QString& profile, const QDir& directory, const QUrl& endpoint = {}, std::uint32_t actor = 0) {
-    require(QStringList{"stock", "rust", "rust-prose", "rust-code"}.contains(profile), "Unknown service IME profile.");
-    const auto source = QStringLiteral("one café 🐝 with alpha, beta, gamma, delta, epsilon, zeta, eta, theta, iota, kappa, lambda.\r\nsecond line\r\n");
+    require(QStringList{"stock", "rust", "rust-prose", "rust-code", "stock-wide", "rust-wide"}.contains(profile), "Unknown service IME profile.");
+    const bool stockProfile = profile == "stock" || profile == "stock-wide";
+    const bool wide = profile == "stock-wide" || profile == "rust-wide";
+    require(!wide || endpoint.isEmpty(), "The wide service IME fixture is standalone.");
+    const auto prefix = wide ? QStringLiteral("α🐝 ").repeated(15000) : QString{};
+    QString suffix;
+    if (wide) {
+        for (int block = 0; suffix.size() < 60000; ++block) suffix += QStringLiteral("block %1 ").arg(block) + QString(48, u'b') + u' ';
+        suffix.truncate(60000);
+    }
+    const auto source = prefix + QStringLiteral("one café 🐝 with alpha, beta, gamma, delta, epsilon, zeta, eta, theta, iota, kappa, lambda.")
+        + suffix + QStringLiteral("\r\nsecond line\r\n");
     QWidget stockSurface;
     QHBoxLayout layout(&stockSurface);
     layout.setContentsMargins(0, 0, 0, 0);
-    QPlainTextEdit stock(source);
+    QPlainTextEdit stock(stockProfile ? source : QString{});
     stock.setLineWrapMode(QPlainTextEdit::NoWrap);
     layout.addWidget(&stock);
     std::unique_ptr<Editor> editor;
@@ -2456,7 +2473,7 @@ int serviceImeClient(QApplication& app, const QString& profile, const QDir& dire
 #else
     require(endpoint.isEmpty(), "The IME room replay requires Qt room support.");
 #endif
-    if (profile != "stock") editor = std::make_unique<Editor>(source.toUtf8());
+    if (!stockProfile) editor = std::make_unique<Editor>(source.toUtf8());
 #ifdef HICK_EDITOR_QT_ROOMS
     std::unique_ptr<hick_editor::EditorRoom> room;
 #endif
@@ -2489,7 +2506,8 @@ int serviceImeClient(QApplication& app, const QString& profile, const QDir& dire
         }
     }
 #endif
-    save("ready.json", QJsonObject{{"window", qint64(surface->winId())}, {"profile", profile}, {"source", source}});
+    save("ready.json", QJsonObject{{"window", qint64(surface->winId())}, {"profile", profile}, {"source", source},
+        {"selectionStart", wide ? 60004 : 4}, {"selectionEnd", wide ? 60008 : 8}});
     int serial = 0;
     QTimer poll;
     QObject::connect(&poll, &QTimer::timeout, &app, [&] {
@@ -2501,7 +2519,23 @@ int serviceImeClient(QApplication& app, const QString& profile, const QDir& dire
         serial = next;
         const auto action = object.value("action").toString();
         if (action == "quit") { app.quit(); return; }
-        if (action == "select") place(*input, 4, 4);
+        if (action == "select") {
+            int at = wide ? 60004 : 4;
+            if (wide && editor) {
+                require(editor->reveal(60004), "Could not reveal the distant Qt IME selection.");
+                at = input->toPlainText().indexOf(QStringLiteral("café"));
+                require(at >= 0, "The distant Qt window did not contain the source word.");
+            }
+            place(*input, at, 4);
+        }
+        if (action == "pan-resize") {
+            if (editor) {
+                editor->longLineScrollBar()->setValue(85000);
+                editor->longLineScrollBar()->setValue(90000);
+            }
+            surface->resize(640, 280);
+            QApplication::processEvents();
+        }
 #ifdef HICK_EDITOR_QT_ROOMS
         if (action == "offline") { require(bool(room), "No IME room to suspend."); room->suspend(); }
         if (action == "online") { require(bool(room), "No IME room to resume."); room->resume(); }
@@ -2527,6 +2561,8 @@ int serviceImeClient(QApplication& app, const QString& profile, const QDir& dire
 #endif
         const auto state = QJsonObject{{"serial", serial}, {"profile", profile}, {"source", authored},
             {"nativeText", input->toPlainText()}, {"anchor", qint64(selection.anchor)}, {"caret", qint64(selection.caret)},
+            {"width", surface->width()}, {"sourceColumn", editor ? QJsonValue(editor->longLineScrollBar()->value()) : QJsonValue()},
+            {"visibleNativeUtf16", input->cursorForPosition(QPoint(int(input->document()->documentMargin()), int(input->document()->documentMargin()))).position()},
             {"focused", input->hasFocus()}, {"control", QString::number(quintptr(input), 16)},
             {"events", trace.events}, {"keys", trace.keys}, {"roomState", roomState}, {"peerCaret", peerCaret},
             {"visualRows", input->toPlainText().count(u'\n') + 1}, {"logicalRows", source.count(u'\n') + 1}};

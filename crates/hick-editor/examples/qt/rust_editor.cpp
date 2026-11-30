@@ -420,12 +420,12 @@ protected:
                 owner_->beforeEdit_.reset();
                 owner_->install(top, selected, true);
             }
-            if (!composing_ && owner_->resizeDeferred_) owner_->refreshViewport();
+            if (!composing_) owner_->finishCompositionViewport();
             return;
         }
         QPlainTextEdit::inputMethodEvent(event);
         composing_ = next;
-        if (!composing_ && owner_->resizeDeferred_) owner_->refreshViewport();
+        if (!composing_) owner_->finishCompositionViewport();
     }
 
     void focusOutEvent(QFocusEvent* event) override {
@@ -435,7 +435,7 @@ protected:
             owner_->beforeEdit_.reset();
             owner_->install(owner_->scroll_->value(), *selected, true);
         }
-        if (owner_->resizeDeferred_) owner_->refreshViewport();
+        owner_->finishCompositionViewport();
     }
 
     void mousePressEvent(QMouseEvent* event) override {
@@ -1781,6 +1781,13 @@ void Editor::selectAll() {
     control_->horizontalScrollBar()->setValue(h);
 }
 
+void Editor::finishCompositionViewport() {
+    if (control_->composing()) return;
+    const auto column = std::exchange(deferredHorizontal_, std::nullopt);
+    if (resizeDeferred_) refreshViewport();
+    if (column) panHorizontal(*column, selection());
+}
+
 void Editor::refreshViewport(std::optional<std::size_t> reading) {
     resizeDeferred_ = control_->composing();
     if (resizeDeferred_) return;
@@ -1847,6 +1854,7 @@ void Editor::configureHorizontal(int top, Selection selected, bool followCaret) 
 }
 
 void Editor::panHorizontal(int column, Selection selected) {
+    if (control_->composing()) { deferredHorizontal_ = column; return; }
     QScopedValueRollback guard(installing_, true);
     if (!horizontalRow_) return;
     const auto top = *horizontalRow_;
@@ -2192,6 +2200,14 @@ bool Editor::eventFilter(QObject* target, QEvent* event) {
                 }
             }
             key->accept();
+            return true;
+        }
+    }
+    if (target == control_ && event->type() == QEvent::InputMethod && !control_->composing()) {
+        const auto *input = static_cast<QInputMethodEvent *>(event);
+        if (input->preeditString().isEmpty() && input->commitString().isEmpty() && input->attributes().isEmpty()
+            && input->replacementStart() == 0 && input->replacementLength() == 0) {
+            event->accept();
             return true;
         }
     }

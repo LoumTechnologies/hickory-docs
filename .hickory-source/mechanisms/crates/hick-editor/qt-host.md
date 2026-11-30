@@ -201,6 +201,7 @@ private:
     void install(int top, Selection selection, bool force = false, bool followCaret = false,
                  std::optional<std::size_t> reading = std::nullopt);
     void refreshViewport(std::optional<std::size_t> reading = std::nullopt);
+    void finishCompositionViewport();
     void resizeRange();
     int horizontalColumns() const;
     std::size_t horizontalBudget() const;
@@ -323,6 +324,7 @@ private:
     bool installing_ = false;
     bool resizeQueued_ = false;
     bool resizeDeferred_ = false;
+    std::optional<int> deferredHorizontal_;
 };
 
 #ifdef HICK_EDITOR_QT_ROOMS
@@ -888,12 +890,12 @@ protected:
                 owner_->beforeEdit_.reset();
                 owner_->install(top, selected, true);
             }
-            if (!composing_ && owner_->resizeDeferred_) owner_->refreshViewport();
+            if (!composing_) owner_->finishCompositionViewport();
             return;
         }
         QPlainTextEdit::inputMethodEvent(event);
         composing_ = next;
-        if (!composing_ && owner_->resizeDeferred_) owner_->refreshViewport();
+        if (!composing_) owner_->finishCompositionViewport();
     }
 
     void focusOutEvent(QFocusEvent* event) override {
@@ -903,7 +905,7 @@ protected:
             owner_->beforeEdit_.reset();
             owner_->install(owner_->scroll_->value(), *selected, true);
         }
-        if (owner_->resizeDeferred_) owner_->refreshViewport();
+        owner_->finishCompositionViewport();
     }
 
     void mousePressEvent(QMouseEvent* event) override {
@@ -2298,6 +2300,16 @@ that same budget and pan with a quarter-window overlap. Keep the 32,768-unit
 ceiling and existing wrapped-row policy. Source selection and history remain
 in the Rust document, independently of the smaller native shaping window.
 
+The horizontal source scrollbar can request a different native text slice while
+an IME owns preedit. Do not replace that composing document. Coalesce the latest
+horizontal request and apply it after commit, cancellation or focus-out cleanup.
+Refresh deferred viewport geometry first, then use the current source selection
+for the pan. Moving the scrollbar is display state; it does not authorize a
+source edit or publish a candidate before the input method commits it. The
+platform may send a trailing empty cleanup after commit. When there is no active
+composition, text, replacement or attribute request, accept it without revealing
+a parked source caret or disturbing the viewport the user requested.
+
 <qthost:copy id="editor-qt-scroll">
 int Editor::visibleRows() const {
     const int height = std::max(1, QFontMetrics(control_->font()).lineSpacing());
@@ -2338,6 +2350,13 @@ void Editor::selectAll() {
     projectSelection({0, hick_editor_utf16_length(snapshot_.get())});
     control_->verticalScrollBar()->setValue(v);
     control_->horizontalScrollBar()->setValue(h);
+}
+
+void Editor::finishCompositionViewport() {
+    if (control_->composing()) return;
+    const auto column = std::exchange(deferredHorizontal_, std::nullopt);
+    if (resizeDeferred_) refreshViewport();
+    if (column) panHorizontal(*column, selection());
 }
 
 void Editor::refreshViewport(std::optional<std::size_t> reading) {
@@ -2406,6 +2425,7 @@ void Editor::configureHorizontal(int top, Selection selected, bool followCaret) 
 }
 
 void Editor::panHorizontal(int column, Selection selected) {
+    if (control_->composing()) { deferredHorizontal_ = column; return; }
     QScopedValueRollback guard(installing_, true);
     if (!horizontalRow_) return;
     const auto top = *horizontalRow_;
@@ -2751,6 +2771,14 @@ bool Editor::eventFilter(QObject* target, QEvent* event) {
                 }
             }
             key->accept();
+            return true;
+        }
+    }
+    if (target == control_ && event->type() == QEvent::InputMethod && !control_->composing()) {
+        const auto *input = static_cast<QInputMethodEvent *>(event);
+        if (input->preeditString().isEmpty() && input->commitString().isEmpty() && input->attributes().isEmpty()
+            && input->replacementStart() == 0 && input->replacementLength() == 0) {
+            event->accept();
             return true;
         }
     }
@@ -5774,6 +5802,13 @@ void verifyHorizontalPan(const QFont& font) {
     require(input.toPlainText().size() <= 32'768, "The giant row was loaded in full.");
     horizontal->setValue(head.size());
     QApplication::processEvents();
+    const auto priorSelection = editor.sourceSelection();
+    const auto priorColumn = horizontal->value();
+    QInputMethodEvent cleanup;
+    QApplication::sendEvent(&input, &cleanup);
+    require(horizontal->value() == priorColumn && editor.sourceSelection().anchor == priorSelection.anchor
+            && editor.sourceSelection().caret == priorSelection.caret,
+            "An empty input-method cleanup revealed the parked source caret.");
     const QPoint left(int(input.document()->documentMargin()), QFontMetrics(font).lineSpacing() / 2 + 5);
     const auto hit = input.cursorForPosition(left).position();
     require(input.toPlainText().mid(hit, marker.size()) == marker, "Panning missed the Unicode marker at the left edge.");
@@ -6525,7 +6560,8 @@ def outer(args):
                 str(args.editor), str(args.ibus), str(args.xvfb), str(args.output), "--frontend", args.frontend,
                 *(["--room-host", str(args.room_host)] if args.room_host else []),
                 *(["--anthy", str(args.anthy)] if args.anthy else []),
-                *(["--wide-only"] if args.wide_only else []), "--inside"], env=environment)
+                *(["--wide-only"] if args.wide_only else []),
+                *(["--wide-profile", args.wide_profile] if args.wide_profile else []), "--inside"], env=environment)
             return result.returncode
         finally:
             stop(display)
@@ -6597,6 +6633,7 @@ def inside(args):
                 until(lambda: raw_key_count(args) > 0, raw_process, "The owned raw-key observer did not see its server probe")
             records = []
             profiles = ["stock-wide", "rust-wide"] if args.wide_only else ["stock", "rust", "rust-prose", "rust-code"]
+            if args.wide_profile: profiles = [args.wide_profile + "-wide"]
             for profile in profiles:
                 for scenario in ["cancel", "commit"]:
                     records.append(replay(args, bus, profile, scenario))
@@ -6630,7 +6667,7 @@ observations separately when its native convention differs. Wrapped profiles mus
 really project additional display rows. Private output contains every source,
 selection and incoming event alongside native captures.
 
-The optional GTK `--wide-only` replay takes selection endpoints from the native
+The optional `--wide-only` replay takes selection endpoints from the native
 fixture's receipt and treats them as UTF-16 source offsets, not Python character
 indices. A Greek/emoji prefix makes those coordinate systems differ. Resize and
 request a distant source pan while the actual service owns preedit, checking
@@ -6653,6 +6690,8 @@ def replay(args, bus, profile, scenario):
     directory = args.output / (profile + "-" + scenario)
     stock = profile.startswith("stock")
     before_context = bus.current_input_context()
+    launched = time.monotonic()
+    timeout = 90 if args.wide_only and stock else 15
     with (args.output / (directory.name + ".log")).open("wb") as log:
         client = subprocess.Popen([str(args.editor), "--ime-client", profile, str(directory)],
             stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
@@ -6670,7 +6709,7 @@ def replay(args, bus, profile, scenario):
             if action == "quit":
                 return
             state = directory / f"state-{serial}.json"
-            until(state.exists, client, f"No {profile}/{scenario} receipt {serial}")
+            until(state.exists, client, f"No {profile}/{scenario} receipt {serial}", timeout)
             return json.loads(state.read_text())
         def wait(predicate, label):
             latest = None
@@ -6679,7 +6718,7 @@ def replay(args, bus, profile, scenario):
                 latest = command()
                 return latest if predicate(latest) else None
             try:
-                return until(read, client, f"{profile}/{scenario} did not reach {label}")
+                return until(read, client, f"{profile}/{scenario} did not reach {label}", timeout)
             except BaseException:
                 (directory / "last-state.json").write_text(json.dumps(latest, ensure_ascii=False, indent=2) + "\n")
                 raise
@@ -6700,7 +6739,9 @@ def replay(args, bus, profile, scenario):
             subprocess.run(["xdotool", "type", "--clearmodifiers", "--delay", "60", text], check=True)
         try:
             ready = directory / "ready.json"
-            until(ready.exists, client, "Native IME client did not mount")
+            until(ready.exists, client, "Native IME client did not mount", 90 if args.wide_only else 15)
+            ready_seconds = time.monotonic() - launched
+            (directory / "launch.json").write_text(json.dumps({"readySeconds": ready_seconds}) + "\n")
             info = json.loads(ready.read_text())
             subprocess.run(["xdotool", "windowfocus", "--sync", str(info["window"])], check=True)
             initial = command("select")
@@ -6788,7 +6829,7 @@ def replay(args, bus, profile, scenario):
                 assert raw_keys > 0, "No raw server key event reached the owned X11 display"
             else:
                 assert any(event.get("spontaneous", event.get("serverEvent", False)) for event in final["keys"]), "No server key event arrived"
-            result = {"profile": profile, "scenario": scenario, "source": final["source"], "anchor": final["anchor"],
+            result = {"profile": profile, "scenario": scenario, "readySeconds": ready_seconds, "source": final["source"], "anchor": final["anchor"],
                 "caret": final["caret"], "undoCommands": undos, "events": final["events"], "rawKeyPresses": raw_keys,
                 "widgetKeyPresses": len(final["keys"])}
             (directory / "result.json").write_text(json.dumps(result, ensure_ascii=False, indent=2) + "\n")
@@ -6816,11 +6857,14 @@ def main():
     parser.add_argument("--frontend", choices=["qt", "gtk"], default="qt")
     parser.add_argument("--room-host", type=Path, help="Also replay native composition with two processes on this workspace host")
     parser.add_argument("--anthy", type=Path, help="Use an extracted Japanese Anthy SDK instead of Simple Unicode entry")
-    parser.add_argument("--wide-only", action="store_true", help="GTK stock/source composition on an oversized row with deferred pan and resize")
+    parser.add_argument("--wide-only", action="store_true", help="Stock/source composition on an oversized row with deferred pan and resize")
+    parser.add_argument("--wide-profile", choices=["stock", "rust"], help="Select one oversized fixture for focused diagnosis")
     parser.add_argument("--inside", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()
-    if args.wide_only and (args.frontend != "gtk" or args.room_host):
-        parser.error("--wide-only requires standalone GTK")
+    if args.wide_only and args.room_host:
+        parser.error("--wide-only requires standalone clients")
+    if args.wide_profile and not args.wide_only:
+        parser.error("--wide-profile requires --wide-only")
     for name in ["editor", "ibus", "xvfb", "output"]:
         setattr(args, name, getattr(args, name).resolve())
     if args.anthy:
@@ -6961,6 +7005,15 @@ Observe its public peer caret and room state, while file commands only select,
 snapshot, suspend/resume or author the other actor's native prefix/suffix actions.
 All composition still arrives through the real input method and server keys.
 
+The wide Qt profiles use the same Greek/emoji prefix and uniquely numbered tail
+as GTK. Select source UTF-16 range 60004–60008, keep the source private during
+real preedit, then request columns 85000 and 90000 before resizing. The latest
+request must win after composition, with its source glyph at the visible edge.
+Only populate the stock document for the stock profile: laying out an inactive
+full native control would confound the bounded editor fixture's readiness.
+Wide stock readiness/actions have a bounded 90-second allowance; record startup
+latency and retain normal controls so this does not imply responsive stock UI.
+
 <qthost:copy id="editor-qt-service-ime-client">
 class ServiceImeTrace final : public QObject {
 public:
@@ -6981,12 +7034,22 @@ protected:
 };
 
 int serviceImeClient(QApplication& app, const QString& profile, const QDir& directory, const QUrl& endpoint = {}, std::uint32_t actor = 0) {
-    require(QStringList{"stock", "rust", "rust-prose", "rust-code"}.contains(profile), "Unknown service IME profile.");
-    const auto source = QStringLiteral("one café 🐝 with alpha, beta, gamma, delta, epsilon, zeta, eta, theta, iota, kappa, lambda.\r\nsecond line\r\n");
+    require(QStringList{"stock", "rust", "rust-prose", "rust-code", "stock-wide", "rust-wide"}.contains(profile), "Unknown service IME profile.");
+    const bool stockProfile = profile == "stock" || profile == "stock-wide";
+    const bool wide = profile == "stock-wide" || profile == "rust-wide";
+    require(!wide || endpoint.isEmpty(), "The wide service IME fixture is standalone.");
+    const auto prefix = wide ? QStringLiteral("α🐝 ").repeated(15000) : QString{};
+    QString suffix;
+    if (wide) {
+        for (int block = 0; suffix.size() < 60000; ++block) suffix += QStringLiteral("block %1 ").arg(block) + QString(48, u'b') + u' ';
+        suffix.truncate(60000);
+    }
+    const auto source = prefix + QStringLiteral("one café 🐝 with alpha, beta, gamma, delta, epsilon, zeta, eta, theta, iota, kappa, lambda.")
+        + suffix + QStringLiteral("\r\nsecond line\r\n");
     QWidget stockSurface;
     QHBoxLayout layout(&stockSurface);
     layout.setContentsMargins(0, 0, 0, 0);
-    QPlainTextEdit stock(source);
+    QPlainTextEdit stock(stockProfile ? source : QString{});
     stock.setLineWrapMode(QPlainTextEdit::NoWrap);
     layout.addWidget(&stock);
     std::unique_ptr<Editor> editor;
@@ -6996,7 +7059,7 @@ int serviceImeClient(QApplication& app, const QString& profile, const QDir& dire
 #else
     require(endpoint.isEmpty(), "The IME room replay requires Qt room support.");
 #endif
-    if (profile != "stock") editor = std::make_unique<Editor>(source.toUtf8());
+    if (!stockProfile) editor = std::make_unique<Editor>(source.toUtf8());
 #ifdef HICK_EDITOR_QT_ROOMS
     std::unique_ptr<hick_editor::EditorRoom> room;
 #endif
@@ -7029,7 +7092,8 @@ int serviceImeClient(QApplication& app, const QString& profile, const QDir& dire
         }
     }
 #endif
-    save("ready.json", QJsonObject{{"window", qint64(surface->winId())}, {"profile", profile}, {"source", source}});
+    save("ready.json", QJsonObject{{"window", qint64(surface->winId())}, {"profile", profile}, {"source", source},
+        {"selectionStart", wide ? 60004 : 4}, {"selectionEnd", wide ? 60008 : 8}});
     int serial = 0;
     QTimer poll;
     QObject::connect(&poll, &QTimer::timeout, &app, [&] {
@@ -7041,7 +7105,23 @@ int serviceImeClient(QApplication& app, const QString& profile, const QDir& dire
         serial = next;
         const auto action = object.value("action").toString();
         if (action == "quit") { app.quit(); return; }
-        if (action == "select") place(*input, 4, 4);
+        if (action == "select") {
+            int at = wide ? 60004 : 4;
+            if (wide && editor) {
+                require(editor->reveal(60004), "Could not reveal the distant Qt IME selection.");
+                at = input->toPlainText().indexOf(QStringLiteral("café"));
+                require(at >= 0, "The distant Qt window did not contain the source word.");
+            }
+            place(*input, at, 4);
+        }
+        if (action == "pan-resize") {
+            if (editor) {
+                editor->longLineScrollBar()->setValue(85000);
+                editor->longLineScrollBar()->setValue(90000);
+            }
+            surface->resize(640, 280);
+            QApplication::processEvents();
+        }
 #ifdef HICK_EDITOR_QT_ROOMS
         if (action == "offline") { require(bool(room), "No IME room to suspend."); room->suspend(); }
         if (action == "online") { require(bool(room), "No IME room to resume."); room->resume(); }
@@ -7067,6 +7147,8 @@ int serviceImeClient(QApplication& app, const QString& profile, const QDir& dire
 #endif
         const auto state = QJsonObject{{"serial", serial}, {"profile", profile}, {"source", authored},
             {"nativeText", input->toPlainText()}, {"anchor", qint64(selection.anchor)}, {"caret", qint64(selection.caret)},
+            {"width", surface->width()}, {"sourceColumn", editor ? QJsonValue(editor->longLineScrollBar()->value()) : QJsonValue()},
+            {"visibleNativeUtf16", input->cursorForPosition(QPoint(int(input->document()->documentMargin()), int(input->document()->documentMargin()))).position()},
             {"focused", input->hasFocus()}, {"control", QString::number(quintptr(input), 16)},
             {"events", trace.events}, {"keys", trace.keys}, {"roomState", roomState}, {"peerCaret", peerCaret},
             {"visualRows", input->toPlainText().count(u'\n') + 1}, {"logicalRows", source.count(u'\n') + 1}};

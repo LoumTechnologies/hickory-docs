@@ -68,7 +68,8 @@ def outer(args):
                 str(args.editor), str(args.ibus), str(args.xvfb), str(args.output), "--frontend", args.frontend,
                 *(["--room-host", str(args.room_host)] if args.room_host else []),
                 *(["--anthy", str(args.anthy)] if args.anthy else []),
-                *(["--wide-only"] if args.wide_only else []), "--inside"], env=environment)
+                *(["--wide-only"] if args.wide_only else []),
+                *(["--wide-profile", args.wide_profile] if args.wide_profile else []), "--inside"], env=environment)
             return result.returncode
         finally:
             stop(display)
@@ -140,6 +141,7 @@ def inside(args):
                 until(lambda: raw_key_count(args) > 0, raw_process, "The owned raw-key observer did not see its server probe")
             records = []
             profiles = ["stock-wide", "rust-wide"] if args.wide_only else ["stock", "rust", "rust-prose", "rust-code"]
+            if args.wide_profile: profiles = [args.wide_profile + "-wide"]
             for profile in profiles:
                 for scenario in ["cancel", "commit"]:
                     records.append(replay(args, bus, profile, scenario))
@@ -172,6 +174,8 @@ def replay(args, bus, profile, scenario):
     directory = args.output / (profile + "-" + scenario)
     stock = profile.startswith("stock")
     before_context = bus.current_input_context()
+    launched = time.monotonic()
+    timeout = 90 if args.wide_only and stock else 15
     with (args.output / (directory.name + ".log")).open("wb") as log:
         client = subprocess.Popen([str(args.editor), "--ime-client", profile, str(directory)],
             stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
@@ -189,7 +193,7 @@ def replay(args, bus, profile, scenario):
             if action == "quit":
                 return
             state = directory / f"state-{serial}.json"
-            until(state.exists, client, f"No {profile}/{scenario} receipt {serial}")
+            until(state.exists, client, f"No {profile}/{scenario} receipt {serial}", timeout)
             return json.loads(state.read_text())
         def wait(predicate, label):
             latest = None
@@ -198,7 +202,7 @@ def replay(args, bus, profile, scenario):
                 latest = command()
                 return latest if predicate(latest) else None
             try:
-                return until(read, client, f"{profile}/{scenario} did not reach {label}")
+                return until(read, client, f"{profile}/{scenario} did not reach {label}", timeout)
             except BaseException:
                 (directory / "last-state.json").write_text(json.dumps(latest, ensure_ascii=False, indent=2) + "\n")
                 raise
@@ -219,7 +223,9 @@ def replay(args, bus, profile, scenario):
             subprocess.run(["xdotool", "type", "--clearmodifiers", "--delay", "60", text], check=True)
         try:
             ready = directory / "ready.json"
-            until(ready.exists, client, "Native IME client did not mount")
+            until(ready.exists, client, "Native IME client did not mount", 90 if args.wide_only else 15)
+            ready_seconds = time.monotonic() - launched
+            (directory / "launch.json").write_text(json.dumps({"readySeconds": ready_seconds}) + "\n")
             info = json.loads(ready.read_text())
             subprocess.run(["xdotool", "windowfocus", "--sync", str(info["window"])], check=True)
             initial = command("select")
@@ -307,7 +313,7 @@ def replay(args, bus, profile, scenario):
                 assert raw_keys > 0, "No raw server key event reached the owned X11 display"
             else:
                 assert any(event.get("spontaneous", event.get("serverEvent", False)) for event in final["keys"]), "No server key event arrived"
-            result = {"profile": profile, "scenario": scenario, "source": final["source"], "anchor": final["anchor"],
+            result = {"profile": profile, "scenario": scenario, "readySeconds": ready_seconds, "source": final["source"], "anchor": final["anchor"],
                 "caret": final["caret"], "undoCommands": undos, "events": final["events"], "rawKeyPresses": raw_keys,
                 "widgetKeyPresses": len(final["keys"])}
             (directory / "result.json").write_text(json.dumps(result, ensure_ascii=False, indent=2) + "\n")
@@ -325,11 +331,14 @@ def main():
     parser.add_argument("--frontend", choices=["qt", "gtk"], default="qt")
     parser.add_argument("--room-host", type=Path, help="Also replay native composition with two processes on this workspace host")
     parser.add_argument("--anthy", type=Path, help="Use an extracted Japanese Anthy SDK instead of Simple Unicode entry")
-    parser.add_argument("--wide-only", action="store_true", help="GTK stock/source composition on an oversized row with deferred pan and resize")
+    parser.add_argument("--wide-only", action="store_true", help="Stock/source composition on an oversized row with deferred pan and resize")
+    parser.add_argument("--wide-profile", choices=["stock", "rust"], help="Select one oversized fixture for focused diagnosis")
     parser.add_argument("--inside", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()
-    if args.wide_only and (args.frontend != "gtk" or args.room_host):
-        parser.error("--wide-only requires standalone GTK")
+    if args.wide_only and args.room_host:
+        parser.error("--wide-only requires standalone clients")
+    if args.wide_profile and not args.wide_only:
+        parser.error("--wide-profile requires --wide-only")
     for name in ["editor", "ibus", "xvfb", "output"]:
         setattr(args, name, getattr(args, name).resolve())
     if args.anthy:
