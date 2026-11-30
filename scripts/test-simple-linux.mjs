@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { execFile, spawn } from "node:child_process";
 import { once } from "node:events";
-import { access, mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { access, mkdir, mkdtemp, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
 import { createWriteStream } from "node:fs";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
@@ -13,6 +13,8 @@ import { chromium, expect } from "../apps/web/node_modules/@playwright/test/inde
 
 const hostOnly = process.argv.includes("--host-only");
 const nativeEditor = !hostOnly && process.env.HICKORY_RUST_EDITOR === "1";
+const nativeRoom = process.argv.includes("--native-room-only");
+if (nativeRoom) assert.ok(nativeEditor && process.env.HICKORY_RUST_ROOM === "1", "Native room checks require both Rust editor and room opt-ins.");
 const run = promisify(execFile);
 const binary = resolve(process.env.HICKORY_LINUX_TEST_BINARY ?? (hostOnly
   ? "target/debug/examples/simple_dev"
@@ -25,9 +27,9 @@ const temporary = artifacts ? join(artifacts, "run") : await mkdtemp(join(tmpdir
 if (artifacts) await mkdir(temporary);
 const project = join(temporary, "workspace");
 await mkdir(project);
-const file = "note + #é.txt";
+const file = nativeRoom ? "room.md" : "note + #é.txt";
 const source = join(project, file);
-const fixture = nativeEditor
+const fixture = nativeRoom ? Buffer.from('<h:doc xmlns:h="http://www.hickorydocs.com/1.0">\n# Room\n\ncafé 😀\n</h:doc>\n') : nativeEditor
   ? Buffer.from("first line\r\n" + (await readFile("examples/projects/blazor-todos/README.md", "utf8") + "\r\n").repeat(128))
   : Buffer.from("first line\n");
 await writeFile(source, fixture);
@@ -211,6 +213,116 @@ async function verifyNativeEditor(page) {
   console.log(`KDE native source smoke saved an exact edit in ${fixture.length} bytes.`);
 }
 
+async function verifyNativeRoom(page) {
+  const roomSource = fixture.toString("utf8");
+  const xdotool = args => run("xdotool", args, { timeout: 3000 });
+  const status = page.locator('[aria-label="Document status"]');
+  await expect(page.locator(".simple-rust-source-host").filter({ hasNot: page.locator("pre") })).toBeVisible({ timeout: 25000 });
+  await expect(status.locator('[title="Live room · saved"]')).toBeVisible({ timeout: 25000 });
+  await page.evaluate(async initial => {
+    const bridge = await window.hickoryQtSource;
+    window.nativeRoomTrace = { source: initial, edits: [], states: [], selections: [] };
+    bridge.roomEdited.connect((id, revision, edits) => {
+      const trace = window.nativeRoomTrace;
+      for (const edit of edits) trace.source = trace.source.slice(0, edit.start) + edit.text + trace.source.slice(edit.end);
+      trace.edits.push({ id, revision, edits });
+    });
+    bridge.roomState.connect((id, state) => window.nativeRoomTrace.states.push({ id, state }));
+    bridge.sourceSelectionChanged.connect((id, revision, anchor, caret) => window.nativeRoomTrace.selections.push({ id, revision, anchor, caret }));
+  }, roomSource);
+  const window = await until(async () => (await xdotool(["search", "--onlyvisible", "--all", "--pid", String(app.pid), "--name", "^Hickory Docs"]).catch(() => null))?.stdout.trim().split("\n")[0], "the KDE room window");
+  const focus = async (window, x, y) => xdotool(["windowraise", String(window), "windowfocus", "--sync", String(window), "mousemove", "--window", String(window), String(x), String(y), "click", "1"]);
+  const focusApp = async () => {
+    const rectangle = await page.locator(".simple-rust-source-host").boundingBox();
+    assert.ok(rectangle);
+    await focus(window, Math.round(rectangle.x + 20), Math.round(rectangle.y + 10));
+  };
+  const keys = (...sequence) => xdotool(["key", "--clearmodifiers", ...sequence]);
+  const captureRoom = async name => {
+    if (!artifacts) return;
+    await xdotool(["windowraise", window]);
+    const geometry = (await xdotool(["getwindowgeometry", "--shell", window])).stdout;
+    const values = Object.fromEntries(geometry.trim().split("\n").map(line => line.split("=")));
+    await run("python3", ["-c", "from PIL import ImageGrab; import sys,os; x,y,w,h=map(int,sys.argv[2:]); ImageGrab.grab(bbox=(x,y,x+w,y+h),xdisplay=os.environ['DISPLAY']).save(sys.argv[1])",
+      join(artifacts, name + ".png"), values.X, values.Y, values.WIDTH, values.HEIGHT]);
+  };
+  const listing = await (await fetch(new URL("/api/files", page.url()))).json();
+  const document = listing.tree.find(item => item.path === file)?.doc_id;
+  assert.ok(document, "The mounted file needs a real room identity.");
+  const endpoint = new URL("/api/ws", page.url()); endpoint.protocol = "ws:"; endpoint.searchParams.set("doc", "doc:" + document);
+  const peerDirectory = join(temporary, "peer");
+  const peerBinary = resolve(process.env.HICKORY_LINUX_TEST_QT_PEER ?? "target/editor-linux/qt-rooms/hick-editor-qt-verify");
+  await access(peerBinary);
+  const peer = spawn(peerBinary, ["--ime-room-client", "rust", peerDirectory, endpoint.href, "42042"], { env: settings, stdio: ["pipe", "pipe", "pipe"] });
+  const peerStopped = once(peer, "exit");
+  const peerLog = createWriteStream(join(temporary, "peer.log"));
+  peer.stdout.pipe(peerLog, { end: false }); peer.stderr.pipe(peerLog, { end: false });
+  let serial = 0;
+  const readJson = path => readFile(path, "utf8").then(JSON.parse).catch(() => undefined);
+  const command = async action => {
+    const next = ++serial;
+    await writeFile(join(peerDirectory, "command.tmp"), JSON.stringify({ serial: next, action }));
+    await rename(join(peerDirectory, "command.tmp"), join(peerDirectory, "command.json"));
+    return until(() => readJson(join(peerDirectory, `state-${next}.json`)), `native peer ${action}`);
+  };
+  const converged = async expected => {
+    await until(async () => (await readFile(source, "utf8")) === expected && await page.evaluate(() => window.nativeRoomTrace.source) === expected && (await command("snapshot")).source === expected, "native room drafts and saved source");
+    await expect(status.locator('[title="Live room · saved"]')).toBeVisible({ timeout: 25000 });
+  };
+  try {
+    const ready = await until(() => readJson(join(peerDirectory, "ready.json")), "the independent Qt room client");
+    const focusPeer = () => focus(ready.window, 20, 10);
+    await converged(roomSource);
+    await focusApp(); await keys("ctrl+Home", "A");
+    await converged("A" + roomSource);
+    await focusPeer(); await keys("ctrl+End", "B");
+    await converged("A" + roomSource + "B");
+    await focusApp(); await keys("ctrl+z");
+    await converged(roomSource + "B");
+    await page.locator('[aria-label="Files"] [title="sibling.txt"]').click();
+    await expect(page.getByRole("tab", { name: /sibling\.txt/ })).toHaveAttribute("aria-selected", "true");
+    await focusPeer(); await keys("ctrl+End", "C");
+    await until(async () => await readFile(source, "utf8") === roomSource + "BC", "the hidden-tab peer edit");
+    await page.locator('[aria-label="Files"] [title="room.md"]').click();
+    await converged(roomSource + "BC");
+    await focusApp(); await keys("ctrl+shift+z");
+    await converged("A" + roomSource + "BC");
+    await captureRoom("room-connected");
+    const disconnected = await command("offline");
+    assert.equal(disconnected.roomState, 2, "The independent peer must actually be offline.");
+    await focusPeer(); await keys("ctrl+End", "D");
+    const offlineDraft = await command("snapshot");
+    assert.equal(offlineDraft.source, "A" + roomSource + "BCD");
+    assert.equal(await readFile(source, "utf8"), "A" + roomSource + "BC", "An offline peer edit reached disk before reconnect.");
+    await focusApp(); await keys("ctrl+Home", "E");
+    await until(async () => await readFile(source, "utf8") === "EA" + roomSource + "BC", "the connected edit while its peer is offline");
+    assert.equal((await command("snapshot")).source, offlineDraft.source, "The offline peer received a connected edit.");
+    await command("online");
+    await converged("EA" + roomSource + "BCD");
+    await focusApp(); await keys("ctrl+z");
+    await converged("A" + roomSource + "BCD");
+    await keys("ctrl+shift+z");
+    await converged("EA" + roomSource + "BCD");
+    await captureRoom("room-reconnected");
+    const trace = await page.evaluate(() => window.nativeRoomTrace);
+    const peerState = await command("snapshot");
+    assert.equal(new Set(trace.edits.map(edit => edit.id)).size, 1, "Tab switching replaced the native room pane.");
+    assert.deepEqual(trace.edits.map(edit => edit.revision), trace.edits.map((_, index) => index), "Room revisions were lost, reordered or restarted.");
+    assert.equal(peerState.roomState, 1, "The independent peer did not confirm Synced after reconnect.");
+    assert.ok(peerState.keys.length > 0 && peerState.keys.every(key => key.spontaneous), "Peer edits did not receive native window-system keys.");
+    if (artifacts) await writeFile(join(artifacts, "room-result.json"), JSON.stringify({ binary, peerBinary, pids: [app.pid, peer.pid], trace, peer: peerState, offlineDraft, localUndo: true, hiddenTab: true, reconnect: true }, null, 2) + "\n");
+    console.log("KDE native room converged through peer edits, local Undo, hidden tabs and offline reconnect.");
+  } finally {
+    try {
+      if (artifacts) await writeFile(join(artifacts, "room-trace.json"), JSON.stringify(await page.evaluate(() => window.nativeRoomTrace), null, 2) + "\n");
+    } finally {
+      peer.stdin.end(); peer.kill("SIGTERM");
+      if (!await Promise.race([peerStopped.then(() => true), delay(9000, false, { ref: false })])) { peer.kill("SIGKILL"); await peerStopped; }
+      peerLog.end(); await once(peerLog, "finish");
+    }
+  }
+}
+
 async function verifyBrowserEditor(page) {
   const editor = page.locator(".cm-content").and(page.locator(`[aria-label=${JSON.stringify(file)}]`));
   const tree = page.locator('[aria-label="Files"]');
@@ -304,7 +416,8 @@ try {
     page = await until(() => browser.contexts().flatMap(context => context.pages())
       .find(candidate => new URL(candidate.url()).pathname === "/simple.html"), "the workspace window");
   }
-  if (nativeEditor) await verifyNativeEditor(page);
+  if (nativeRoom) await verifyNativeRoom(page);
+  else if (nativeEditor) await verifyNativeEditor(page);
   else await verifyBrowserEditor(page);
 } finally {
   try {

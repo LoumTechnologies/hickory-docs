@@ -976,6 +976,64 @@ KDE rooms, full accessibility and remaining platform acceptance remain open.
 Broad regressions and post-commit monitoring stay with the maintainer through
 `just checks-status`.
 
+### KDE workspace live room with an independent Qt editor
+
+Added the focused `--native-room-only` branch to the maintained Linux application
+smoke. Both `HICKORY_RUST_EDITOR=1` and `HICKORY_RUST_ROOM=1` are required. The
+actual KDE workspace opens a small literate `room.md`; a separate room-enabled
+Qt verifier mounts a native editor as another client of that document's real
+WebSocket room. Its existing `--ime-room-client` command protocol supplies
+snapshots and explicit suspend/resume; this check does not synthesize IME.
+`HICKORY_LINUX_TEST_QT_PEER` can select that verifier build. The KDE application
+and Qt peer use different actor identities and independent processes.
+
+The initial attempt to open a second complete KDE workspace was refused with
+“That workspace is already open in another window.” This is the host's existing
+single-workspace-window policy, not a failed room admission. `room-first` retains
+that failed setup. The final check preserves the policy and tests two real
+editor instances: one embedded in the KDE application and one native component
+client. It does not claim two complete workspace windows are supported.
+
+Executed the focused branch on Xvfb/X11 with private D-Bus and XDG state, using
+the previously staged native-enabled KDE build and Qt room verifier:
+
+- KDE inserts `A`, the peer inserts `B`, then KDE Undo removes only `A`.
+  The workspace room event stream, peer source snapshot and disk must agree at
+  every phase, and the workspace must confirm Live room · saved.
+- Hide the workspace room tab by opening `sibling.txt`; the peer inserts `C`.
+  Reopen `room.md` and Redo the local `A`. The native pane ID must stay the same
+  and source revisions must remain contiguous; peer text and local history
+  survive the tab transition.
+- Suspend the peer room and assert Offline. Its native `D` edit remains only
+  in its draft, while KDE inserts and persists `E`. A second peer snapshot must
+  still exclude `E`. Resume, require both drafts and disk to converge, and
+  require the peer to confirm Synced. KDE Undo/Redo of `E` must preserve the
+  peer's `D`. Peer key traces require actual spontaneous window-system input.
+- Native connected and reconnected captures were inspected. The KDE screenshot
+  includes the Qt child editor, a green peer caret at the peer's end position,
+  the source-level workspace caret and Live room · saved status. This is a
+  visual presence observation, not a full presence geometry/accessibility test.
+
+`room-peer-before` passed the initial edit/hidden-tab flow; `room-reconnect`
+passed the added offline flow. The final `room-final` run adds explicit pane-ID,
+revision sequence, Synced and spontaneous-key assertions. These directories
+under `target/editor-linux/kde-native` retain event traces, peer command/state
+receipts, source workspaces, application/peer logs and native captures. Cleanup
+reaps the peer even if retaining the final workspace trace fails. No product
+change was needed for these selected room interactions.
+
+Reproduce with the same isolated native build, extracted QtWebSockets runtime,
+X11 display, private XDG paths set before `dbus-run-session`, and a fresh
+artifact directory, as in the preceding KDE receipts, adding
+`HICKORY_RUST_ROOM=1` and `--native-room-only` to the Node invocation.
+This closes the KDE embedding evidence gap for these room-edit, hidden-tab,
+local-history and explicit suspend/resume flows. Abrupt/silent network faults
+still have component-level rather than KDE application evidence. Full native
+accessibility, remaining rich/performance acceptance and Apple/Windows host
+checks remain open. The complete cross-platform goal remains active. Broad
+regressions and post-commit monitoring remain with the maintainer through
+`just checks-status`.
+
 ### Qt large-file measurements and Unicode shaping
 
 The Qt verifier now accepts `--benchmark UTF8_FILE NEW_DIRECTORY`. Each fresh
