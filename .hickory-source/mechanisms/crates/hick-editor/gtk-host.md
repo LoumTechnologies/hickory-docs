@@ -6136,6 +6136,58 @@ void check_code_wrap(GtkWindow *window) {
 
 </gtkhost:copy>
 
+## Mount readable source without Markdown or Yrs
+
+Build the Rust library with `--no-default-features --features ffi` in a separate
+Cargo target directory and configure GTK with Markdown, collaboration and rooms
+all OFF. The library path must name that plain artifact; compiling a plain C++
+host against the full library would not prove the optional dependency boundary.
+Run `--plain-only` on that configuration. It must retain native input, exact
+Unicode/CRLF source, Undo and Copy while unsupported rich/replica APIs refuse
+without moving selection, changing revision or making the editor read-only.
+The focused mode explicitly refuses feature-enabled builds rather than passing
+by skipping those assertions.
+
+<gtkhost:copy id="editor-gtk-plain-replay">
+#if !defined(HICK_EDITOR_GTK_MARKDOWN) && !defined(HICK_EDITOR_GTK_COLLABORATION)
+void check_plain_editor(GtkWindow *window) {
+    const std::string source = "one 😀\r\nsecond café e\u0301\r\n";
+    auto *editor = mount(window, source);
+    auto *view = editor_text_view(editor);
+    const auto revision = editor_capture_source(editor);
+    require(bool(revision), "Could not capture plain source revision");
+    const auto selection = editor_source_selection(editor);
+    bool called = false;
+    require(!create_collaborative_editor(123), "Plain host created a Yrs replica");
+    require(!editor_enable_table_preview(editor, true) && !editor_show_table_preview(editor),
+            "Plain host enabled unavailable Markdown tables");
+    require(!editor_set_equation_renderer(editor, [&](std::string_view, bool) {
+        called = true; return gtk_label_new("unavailable");
+    }) && !editor_show_equation_preview(editor) && !mathjax_renderer("node", "helper"),
+            "Plain host enabled unavailable equations");
+    require(!editor_on_local_update(editor, [&](auto) { called = true; }) &&
+            !editor_on_local_caret(editor, [&](auto) { called = true; }) &&
+            !editor_state_vector(editor) && !editor_update_since(editor, {}) &&
+            !editor_replica_actor(editor) && editor_apply_update(editor, {}) == ReplicaUpdate::Refused,
+            "Plain host exposed unavailable replica state");
+    const auto after = editor_source_selection(editor);
+    require(!called && selection && after && selection->anchor == after->anchor && selection->caret == after->caret &&
+            hick_editor_snapshot_matches(revision.get(), editor_snapshot(editor)) && gtk_text_view_get_editable(view),
+            "Unavailable capability disturbed readable editable source");
+    check_text(editor, source);
+    g_signal_emit_by_name(view, "insert-at-cursor", "ok");
+    check_text(editor, "ok" + source);
+    require(gtk_widget_activate_action(GTK_WIDGET(view), "text.undo", nullptr), "Plain native Undo was unavailable");
+    check_text(editor, source);
+    g_signal_emit_by_name(view, "select-all", TRUE);
+    g_signal_emit_by_name(view, "copy-clipboard");
+    require(clipboard_text(editor) == source, "Plain source Copy lost Unicode or CRLF");
+    std::cout << "Plain GTK host refused unavailable capabilities and retained native input, Undo and exact source Copy\n";
+}
+#endif
+
+</gtkhost:copy>
+
 ## Recover two independent GTK editor processes
 
 The room driver also accepts `--separate-processes`: each actor mounts one
@@ -7345,6 +7397,18 @@ run a workload measurement, and measurement does not claim native parity.
 <gtkhost:copy id="editor-gtk-verifier-main">
 int main(int argc, char **argv) {
     try {
+        if (argc == 2 && std::string_view(argv[1]) == "--plain-only") {
+#if !defined(HICK_EDITOR_GTK_MARKDOWN) && !defined(HICK_EDITOR_GTK_COLLABORATION)
+            require(gtk_init_check(), "GTK could not open a display");
+            auto *window = GTK_WINDOW(gtk_window_new());
+            gtk_window_set_default_size(window, 640, 360);
+            check_plain_editor(window);
+            gtk_window_destroy(window);
+            return 0;
+#else
+            throw std::runtime_error("The plain replay requires Markdown and collaboration disabled");
+#endif
+        }
         if (argc == 3 && std::string_view(argv[1]) == "--primary-only") {
             const auto directory = std::filesystem::path(argv[2]);
             require(std::filesystem::create_directory(directory), "Supply a new GTK PRIMARY capture directory");
@@ -7690,5 +7754,5 @@ int main(int argc, char **argv) {
 <gtkhost:file path="crates/hick-editor/examples/gtk/editor_room.cpp"><gtkhost:paste select="#editor-gtk-room-transport"/></gtkhost:file>
 <gtkhost:file path="crates/hick-editor/examples/gtk/verify_room.py"><gtkhost:paste select="#editor-gtk-room-driver"/></gtkhost:file>
 <gtkhost:file path="crates/hick-editor/examples/gtk/CMakeLists.txt"><gtkhost:paste select="#editor-gtk-cmake"/></gtkhost:file>
-<gtkhost:file path="crates/hick-editor/examples/gtk/verify.cpp"><gtkhost:paste select="#editor-gtk-replay"/><gtkhost:paste select="#editor-gtk-room-process-replay"/><gtkhost:paste select="#editor-gtk-primary-replay"/><gtkhost:paste select="#editor-gtk-prose-replay"/><gtkhost:paste select="#editor-gtk-prose-replicas"/><gtkhost:paste select="#editor-gtk-paragraph-replay"/><gtkhost:paste select="#editor-gtk-rich-prose-replay"/><gtkhost:paste select="#editor-gtk-accessibility"/><gtkhost:paste select="#editor-gtk-benchmark"/><gtkhost:paste select="#editor-gtk-verifier-main"/></gtkhost:file>
+<gtkhost:file path="crates/hick-editor/examples/gtk/verify.cpp"><gtkhost:paste select="#editor-gtk-replay"/><gtkhost:paste select="#editor-gtk-plain-replay"/><gtkhost:paste select="#editor-gtk-room-process-replay"/><gtkhost:paste select="#editor-gtk-primary-replay"/><gtkhost:paste select="#editor-gtk-prose-replay"/><gtkhost:paste select="#editor-gtk-prose-replicas"/><gtkhost:paste select="#editor-gtk-paragraph-replay"/><gtkhost:paste select="#editor-gtk-rich-prose-replay"/><gtkhost:paste select="#editor-gtk-accessibility"/><gtkhost:paste select="#editor-gtk-benchmark"/><gtkhost:paste select="#editor-gtk-verifier-main"/></gtkhost:file>
 </gtkhost:doc>

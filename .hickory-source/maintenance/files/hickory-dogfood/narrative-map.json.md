@@ -662,6 +662,14 @@ The entry below owns this output. Its metadata is separate from semantic verific
       "original_range": null
     },
     {
+      "id": "editor-gtk-plain-replay",
+      "output": "crates/hick-editor/examples/gtk/verify.cpp",
+      "page": ".hickory-source/mechanisms/crates/hick-editor/gtk-host.md",
+      "symbol": "Refuse unavailable capabilities without disturbing plain native editing",
+      "basis": "explained-behavior",
+      "original_range": null
+    },
+    {
       "id": "editor-gtk-room-process-replay",
       "output": "crates/hick-editor/examples/gtk/verify.cpp",
       "page": ".hickory-source/mechanisms/crates/hick-editor/gtk-host.md",

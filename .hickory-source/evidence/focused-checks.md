@@ -798,6 +798,56 @@ budgets. Full platform, large-file balanced/rich performance, accessibility,
 real IME and remaining rich-layout acceptance are still open. Broad regressions
 and post-commit monitoring remain with the maintainer via `just checks-status`.
 
+### Plain GTK and Qt hosts without Markdown or Yrs
+
+The optional-dependency check now includes mounted Linux hosts, rather than only
+a Rust `cargo check`. A separate release cdylib was built with:
+
+```sh
+cargo rustc --locked -p hick-editor --release --no-default-features --features ffi --target-dir target/editor-linux/plain-rust --lib --crate-type cdylib
+```
+
+`cargo tree --locked -p hick-editor --no-default-features --features ffi --edges normal`
+contains only Ropey, its small helpers and Unicode support; it contains no Yrs,
+Markdown parser or Hickory language crate. GTK and Qt were configured Release
+with every host Markdown/collaboration/room option OFF (and Qt KaTeX OFF), naming
+this isolated `plain-rust/release/libhick_editor.so` as `HICK_EDITOR_LIBRARY`.
+The retained `ldd.txt` for each verifier resolves that exact library path. The
+full-feature library used by the earlier tests was not overwritten.
+
+The [GTK maintained replay](../mechanisms/crates/hick-editor/gtk-host.md) adds
+`--plain-only`. A mounted plain editor refuses table/equation activation,
+collaborative construction, local replica callbacks, state-vector/diff/actor
+queries and update application without invoking callbacks, moving the source
+selection, changing revision identity or making source read-only. Native typing,
+Undo and whole-source Copy then preserve exact Unicode and CRLF. Invoking this
+witness on the enabled GTK build explicitly refuses instead of passing through
+skipped assertions. The first new test build referenced a nonexistent retain
+function; it was corrected to the existing owned `editor_capture_source` API
+before execution.
+
+Eight focused plain GTK cases passed on X11: `--plain-only`,
+`--native-parity-only`, `--prose-only`, `--paragraph-only`, `--code-wrap-only`,
+`--composition-only`, `--wrap-only` and `--large-input-only`. The prose and
+paragraph runs execute their standalone paths; the absent collaboration branches
+are not collaboration evidence. Five plain Qt cases passed with the xcb backend:
+`--native-parity-only`, `--composition-only`, `--key-undo-only`,
+`--large-input-only` and `--wrap-only examples/projects/blazor-todos/README.md`.
+That Qt wrap replay retained source reading position and offscreen selection,
+edited/restored a 26,889-unit code row, and exercised 30,477,480 source bytes.
+Its mount/render and seek/render observations were 25.33 ms and 2.71 ms;
+these are single observations, not comparative speed claims or latency budgets.
+
+Commands, zero exit statuses, source/binary hashes, actual link dependencies,
+CMake configuration and native stock/embedded PNG/state pairs remain under
+`target/editor-linux/{gtk,qt}-plain-evidence/`. The final directed-selection PNGs
+for each host were inspected. This verifies component operation with optional
+features absent on GTK 4.22.4 and Qt 6.10.2. It does not establish physical IME,
+AT-SPI/screen-reader or KDE application embedding acceptance, or optional-build
+runtime coverage on Apple, Windows, Android and React. Those requirements and
+the complete shared-editor goal remain open. Broad post-commit checks remain
+with the maintainer through `just checks-status`.
+
 ## Interpret the results within their scope
 
 These checks exercise core reconstruction and byte mapping; failed saves and discard ordering; serialized generated saves; selected-context coordinates and stale folds; debugger prerequisite setup and dismissal; and disabled actions during a run. They do not certify every clause, native window destruction, real adapter downloads, paid-provider behavior or released-package acceptance.
