@@ -591,7 +591,6 @@ mod replica {
         unsafe { replace_replica(replica, base, start, end, data, len, false) }
     }
 
-    #[cfg(not(target_family = "wasm"))]
     #[unsafe(no_mangle)]
     unsafe extern "C" fn hick_editor_replica_replace_joining_history(
         replica: *mut Collaboration,

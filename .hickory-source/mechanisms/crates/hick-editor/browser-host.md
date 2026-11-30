@@ -605,6 +605,7 @@ type ReplicaExports = EditorExports & {
   hick_editor_replica_close(handle: number): void;
   hick_editor_replica_snapshot(handle: number): number;
   hick_editor_replica_replace(handle: number, snapshot: number, start: number, end: number, data: number, size: number): number;
+  hick_editor_replica_replace_joining_history?(handle: number, snapshot: number, start: number, end: number, data: number, size: number): number;
   hick_editor_replica_replace_utf16_many?(handle: number, snapshot: number, data: number, size: number, count: number): number;
   hick_editor_replica_apply(handle: number, data: number, size: number): number;
   hick_editor_wasm_apply_changes(handle: number, data: number, size: number): number;
@@ -1088,6 +1089,7 @@ export interface EditorDocument {
   localHistory?: {
     canReplay(backward: boolean): boolean;
     replay(backward: boolean): readonly SourceReplacement[] | undefined;
+    replaceJoining?(snapshot: EditorSnapshot, range: Span, text: string): boolean;
   };
   initialCaret?(): number;
   observeRemote?(listener: (track: TrackPosition) => () => void): () => void;
@@ -1139,6 +1141,9 @@ export class EditorReplica implements EditorDocument {
           return edits;
         },
       };
+      if (api.hick_editor_replica_replace_joining_history) {
+        this.localHistory.replaceJoining = (snapshot, range, text) => this.replace(snapshot, range, text, true);
+      }
     } else this.handle = api.hick_editor_replica_open(clientID) >>> 0;
   }
 
@@ -1182,10 +1187,11 @@ export class EditorReplica implements EditorDocument {
     }
   }
 
-  replace(snapshot: EditorSnapshot, range: Span, text: string): boolean {
-    if (this.preview || !snapshot.ownedBy(this.memory) || /[\uD800-\uDFFF]/u.test(text) || !validRange(range)) return false;
+  replace(snapshot: EditorSnapshot, range: Span, text: string, joining = false): boolean {
+    const send = joining ? this.api.hick_editor_replica_replace_joining_history : this.api.hick_editor_replica_replace;
+    if (!send || this.preview || !snapshot.ownedBy(this.memory) || /[\uD800-\uDFFF]/u.test(text) || !validRange(range)) return false;
     const update = this.memory.write(encoder.encode(text), (input, size) => this.blob(
-      this.api.hick_editor_replica_replace(this.handle, snapshot.handle, range.start, range.end, input, size),
+      send(this.handle, snapshot.handle, range.start, range.end, input, size),
     ));
     return this.publishLocalUpdate(update);
   }
@@ -2107,6 +2113,7 @@ function mount(buffer: EditorDocument, viewport: HTMLDivElement, spacer: HTMLDiv
   let detached = initially?.viewport;
   const undo = initially?.undo ?? [];
   const redo = initially?.redo ?? [];
+  let historyRun: { edit: SourceEdit; kind: string } | undefined;
   let interaction = 0;
   let publishedHistory = 0;
 
@@ -2146,6 +2153,9 @@ function mount(buffer: EditorDocument, viewport: HTMLDivElement, spacer: HTMLDiv
   let caretFrame: number | undefined;
   let hasCaret = false;
   const view = input.ownerDocument.defaultView!;
+  const geckoHistory = view.navigator.userAgent.includes("Firefox/");
+  const webkitHistory = view.navigator.userAgent.includes("AppleWebKit/")
+    && !/(Chrome|Chromium|Edg|OPR)\//.test(view.navigator.userAgent);
   let horizontal: { row: number; scale: number; startX: number; position: number; nativeLeft: number } | undefined;
   let verticalSlice: { row: number; firstPart: number; lastPart: number; y: number } | undefined;
   let columnWidth: number | undefined;
@@ -3131,6 +3141,7 @@ function mount(buffer: EditorDocument, viewport: HTMLDivElement, spacer: HTMLDiv
   }
 
   function pointer(event: PointerEvent) {
+    historyRun = undefined;
     interaction++;
     parked = undefined;
     verticalGoal = undefined;
@@ -3287,6 +3298,7 @@ function mount(buffer: EditorDocument, viewport: HTMLDivElement, spacer: HTMLDiv
   }
 
   function key(event: KeyboardEvent) {
+    if (!geckoHistory && /^(Arrow|Home$|End$|Page|Escape$|Tab$)/.test(event.key)) historyRun = undefined;
     interaction++;
     if (goToDocumentBoundary(event)) {
       event.preventDefault();
@@ -3319,7 +3331,8 @@ function mount(buffer: EditorDocument, viewport: HTMLDivElement, spacer: HTMLDiv
       if (!composing && !event.isComposing && !event.shiftKey && !event.altKey && !event.metaKey && !event.ctrlKey) {
         if (event.key === "Backspace" || event.key === "Delete") {
           event.preventDefault();
-          replaceSelection(parked, "");
+          replaceSelection(parked, "", undefined,
+            event.key === "Backspace" ? "deleteContentBackward" : "deleteContentForward");
         } else if (["ArrowLeft", "ArrowRight", "Home", "End"].includes(event.key)) {
           event.preventDefault();
           const offset = event.key === "ArrowLeft" || event.key === "Home" ? parked.start : parked.end;
@@ -3546,7 +3559,7 @@ function mount(buffer: EditorDocument, viewport: HTMLDivElement, spacer: HTMLDiv
       && input.value.length - (input.selectionEnd - input.selectionStart) + event.data.length > MAX_WINDOW_UNITS) {
       event.preventDefault();
       pending = undefined;
-      replaceSelection(selected(), window.replacement(event.data.replace(/\r\n?/g, "\n")));
+      replaceSelection(selected(), window.replacement(event.data.replace(/\r\n?/g, "\n")), undefined, event.inputType);
       return;
     }
     if (event.cancelable && !event.isComposing && !input.readOnly
@@ -3574,7 +3587,7 @@ function mount(buffer: EditorDocument, viewport: HTMLDivElement, spacer: HTMLDiv
             event.preventDefault();
             pending = undefined;
             commit({ changes: [{ at: range.start, removed, inserted: "" }], before: selected(),
-              after: { start: range.start, end: range.start, direction: "none" } }, true);
+              after: { start: range.start, end: range.start, direction: "none" } }, true, event.inputType);
             return;
           }
         }
@@ -3642,7 +3655,8 @@ function mount(buffer: EditorDocument, viewport: HTMLDivElement, spacer: HTMLDiv
       return window.source(edit.old.end + offset - end) + replacement.length - (source.end - source.start);
     };
     const selection = { start: map(selectionStart), end: map(selectionEnd), direction };
-    commit({ changes: [{ at: source.start, removed, inserted: replacement }], before, after: selection });
+    commit({ changes: [{ at: source.start, removed, inserted: replacement }], before, after: selection }, false,
+      compositionSelection ? undefined : kind ?? prior?.kind);
   }
 
   function replacementRanges(changes: readonly SourceChange[], backward: boolean) {
@@ -3655,25 +3669,94 @@ function mount(buffer: EditorDocument, viewport: HTMLDivElement, spacer: HTMLDiv
     });
   }
 
-  function applyReplacements(edits: readonly SourceReplacement[]) {
+  function applyReplacements(edits: readonly SourceReplacement[], joining = false) {
+    if (joining && buffer.localHistory?.replaceJoining && edits.length === 1)
+      return buffer.localHistory.replaceJoining(snapshot, edits[0], edits[0].text);
     return edits.length === 1 ? buffer.replace(snapshot, edits[0], edits[0].text)
       : buffer.replaceMany?.(snapshot, edits) === true;
   }
 
-  function commit(edit: SourceEdit, revealCaret = false) {
+</webhost:copy>
+
+## Group native history without delaying peer updates
+
+Retain a source edit for each native typing or deletion run, rather than one
+Undo step per key. Join only when the next edit begins at the run's current
+selection and extends the same insertion or deletion direction. Navigation,
+pointer input, composition, history replay and remote revisions end the run.
+Paste, table/source replacements and drag moves stay atomic actions. Preserve
+the first pre-edit selection and latest post-edit selection for local replay.
+The Chromium stock replay also groups Return and the first character after it
+with the preceding typing command, then starts a new command. Firefox keeps
+that run together, joins word deletions and permits navigation away and back to
+the same caret without ending the run. WebKit keeps Return in the run, permits
+Backspace within newly typed text, and selects the restored range when undoing
+a deletion. Keep these observed engine boundaries explicit; the focused replay
+compares both source text and selection direction instead of imposing one
+engine's behavior on the others.
+For Yrs, request joining history while publishing each individual source update
+immediately. An older archive without that capability keeps per-input capture.
+Keep lightweight before/after selection metadata beside Yrs history only while
+those coordinates remain local. A peer revision retires that metadata and the
+next replay translates the live selection through Yrs' returned edits instead.
+It must not restore an absolute coordinate recorded before a remote insertion.
+
+<webhost:copy id="editor-browser-history-grouping">
+  function mergedHistory(edit: SourceEdit, kind?: string): SourceEdit | undefined {
+    const run = historyRun;
+    const prior = run?.edit;
+    if (!run || !prior || prior.changes.length !== 1 || edit.changes.length !== 1
+      || prior.after.start !== edit.before.start || prior.after.end !== edit.before.end
+      || edit.before.start !== edit.before.end) return;
+    const a = prior.changes[0], b = edit.changes[0];
+    const typing = kind === "insertText" || kind === "insertLineBreak";
+    const wasTyping = run.kind === "insertText" || run.kind === "insertLineBreak";
+    let change: SourceChange | undefined;
+    if (typing && wasTyping && !b.removed && b.at === a.at + a.inserted.length) {
+      change = { ...a, inserted: a.inserted + b.inserted };
+    } else if (webkitHistory && wasTyping && kind === "deleteContentBackward" && !b.inserted
+      && b.at >= a.at && b.at + b.removed.length === a.at + a.inserted.length && a.inserted.endsWith(b.removed)) {
+      change = { ...a, inserted: a.inserted.slice(0, a.inserted.length - b.removed.length) };
+    } else if ((kind === run.kind || webkitHistory && kind?.startsWith("deleteContent")
+      && run.kind.startsWith("deleteContent")) && !a.inserted && !b.inserted) {
+      if ((kind === "deleteContentBackward" || geckoHistory && kind === "deleteWordBackward")
+        && b.at + b.removed.length === a.at)
+        change = { at: b.at, removed: b.removed + a.removed, inserted: "" };
+      else if ((kind === "deleteContentForward" || geckoHistory && kind === "deleteWordForward") && b.at === a.at)
+        change = { ...a, removed: a.removed + b.removed };
+    }
+    return change ? { changes: [change], before: prior.before, after: edit.after } : undefined;
+  }
+
+  function commit(edit: SourceEdit, revealCaret = false, kind?: string) {
     interaction++;
     verticalGoal = undefined;
     const replacements = replacementRanges(edit.changes, false);
     const provisional = visibleParagraphsAfterEdit(replacements);
-    if (input.readOnly || !applyReplacements(replacements)) {
+    if (buffer.localHistory && !buffer.localHistory.replaceJoining) kind = undefined;
+    const merged = mergedHistory(edit, kind);
+    const joining = !!merged && (!!buffer.localHistory || undo.at(-1) === historyRun?.edit);
+    const afterBreak = !geckoHistory && !webkitHistory && historyRun?.kind === "insertLineBreak" && kind === "insertText";
+    if (input.readOnly || !applyReplacements(replacements, joining)) {
+      historyRun = undefined;
       install(edit.before, true);
       return false;
     }
-    if (!buffer.localHistory) {
-      undo.push(edit);
-      if (undo.length > 256) undo.shift();
-      redo.length = 0;
+    const recorded = joining ? merged! : edit;
+    const deleted = recorded.changes.length === 1 ? recorded.changes[0] : undefined;
+    if (webkitHistory && kind?.startsWith("delete") && deleted && !deleted.inserted && deleted.removed) {
+      recorded.before = { start: deleted.at, end: deleted.at + deleted.removed.length,
+        direction: kind.endsWith("Backward") ? "backward" : "forward" };
     }
+    // Yrs owns source history. Keep only its selections here, and retire
+    // those absolute coordinates whenever a remote revision arrives.
+    const entry = buffer.localHistory ? { changes: [], before: recorded.before, after: recorded.after } : recorded;
+    if (joining) undo[undo.length - 1] = entry;
+    else undo.push(entry);
+    if (undo.length > 256) undo.shift();
+    redo.length = 0;
+    historyRun = kind && !afterBreak ? { edit: recorded,
+      kind: webkitHistory && joining && recorded.changes[0]?.inserted ? "insertText" : kind } : undefined;
     snapshot.close();
     snapshot = buffer.snapshot();
     renewWrapIndex(provisional);
@@ -3682,23 +3765,32 @@ function mount(buffer: EditorDocument, viewport: HTMLDivElement, spacer: HTMLDiv
     return true;
   }
 
-  function replaceSelection(before: Selection, inserted: string, removed?: string) {
+</webhost:copy>
+
+Clipboard and explicit source replacements enter the same guarded commit without
+a native typing kind, so they form their own actions. Replay plain history only
+when its expected source still matches. For Yrs, use fresh local selection
+metadata when available; after a remote revision translate the live selection
+through the replica's actual returned edits.
+
+<webhost:copy id="editor-browser-transactions">
+  function replaceSelection(before: Selection, inserted: string, removed?: string, kind?: string) {
     if (input.readOnly) { install(before, true); return; }
     const original = removed ?? snapshot.read(before);
     if (original === undefined) { install(before, true); return; }
     if (!original && !inserted) return;
     const end = before.start + inserted.length;
-    commit({ changes: [{ at: before.start, removed: original, inserted }], before, after: { start: end, end, direction: "none" } }, true);
+    commit({ changes: [{ at: before.start, removed: original, inserted }], before, after: { start: end, end, direction: "none" } }, true, kind);
   }
 
   function replaceOutsideWindow(selection: Selection, event: InputEvent): boolean {
     const kind = event.inputType;
-    if (kind.startsWith("delete")) replaceSelection(selection, "");
+    if (kind.startsWith("delete")) replaceSelection(selection, "", undefined, kind);
     else if ((kind === "insertText" || kind === "insertReplacementText" || kind === "insertCompositionText"
       || kind === "insertFromComposition") && event.data !== null) {
-      replaceSelection(selection, window.replacement(event.data));
+      replaceSelection(selection, window.replacement(event.data), undefined, kind);
     } else if (kind === "insertLineBreak" || kind === "insertParagraph") {
-      replaceSelection(selection, window.replacement("\n"));
+      replaceSelection(selection, window.replacement("\n"), undefined, kind);
     } else return false;
     return true;
   }
@@ -3724,6 +3816,7 @@ function mount(buffer: EditorDocument, viewport: HTMLDivElement, spacer: HTMLDiv
   }
 
   function replay(backward: boolean, fallback = selected()) {
+    historyRun = undefined;
     pending = undefined;
     if (detached || composing || input.readOnly) { install(fallback, true); return false; }
     if (buffer.localHistory) {
@@ -3736,7 +3829,13 @@ function mount(buffer: EditorDocument, viewport: HTMLDivElement, spacer: HTMLDiv
       snapshot.close();
       snapshot = buffer.snapshot();
       renewWrapIndex();
-      showSelection({ start: Math.min(start, end), end: Math.max(start, end), direction: fallback.direction }, true);
+      const from = backward ? undo : redo;
+      const to = backward ? redo : undo;
+      const metadata = from.pop();
+      if (metadata) to.push(metadata);
+      const selection = metadata ? backward ? metadata.before : metadata.after
+        : { start: Math.min(start, end), end: Math.max(start, end), direction: fallback.direction };
+      showSelection(selection, true);
       publishHistory();
       return true;
     }
@@ -3882,6 +3981,7 @@ function mount(buffer: EditorDocument, viewport: HTMLDivElement, spacer: HTMLDiv
   }
 
   function revealLocation(row: number, character = 0) {
+    historyRun = undefined;
     if (detached || composing || !Number.isSafeInteger(row) || row < 0
       || !Number.isSafeInteger(character) || character < 0) return false;
     const line = snapshot.line(row);
@@ -3896,6 +3996,7 @@ function mount(buffer: EditorDocument, viewport: HTMLDivElement, spacer: HTMLDiv
   }
 
   function selectRange(range: Span) {
+    historyRun = undefined;
     if (detached || composing || !Number.isSafeInteger(range.start) || !Number.isSafeInteger(range.end)
       || range.start < 0 || range.end < range.start || range.end > snapshot.length
       || snapshot.lineAt(range.start) === undefined || snapshot.lineAt(range.end) === undefined) return false;
@@ -3956,6 +4057,7 @@ function mount(buffer: EditorDocument, viewport: HTMLDivElement, spacer: HTMLDiv
     return () => {
       // These transactions use absolute source offsets from the old revision.
       undo.length = redo.length = 0;
+      historyRun = undefined;
       verticalGoal = undefined;
       cancelDrag();
       snapshot.close();
@@ -3984,6 +4086,7 @@ function mount(buffer: EditorDocument, viewport: HTMLDivElement, spacer: HTMLDiv
     };
   });
   const compositionStart = () => {
+    historyRun = undefined;
     // Subsequent beforeinput events address the marked draft. Retain the
     // original window range so the final diff cannot reinterpret a folded CRLF.
     compositionSelection = { source: selected(), local: parked ? undefined : {
@@ -4048,6 +4151,7 @@ function mount(buffer: EditorDocument, viewport: HTMLDivElement, spacer: HTMLDiv
     showSelection({ start: initial, end: initial, direction: "none" }, true);
   } else resize();
   function suspend() {
+    historyRun = undefined;
     // Uncommitted IME input cannot be carried into a different tab focus.
     if (composing) return false;
     detached = { selection: selected(), top: viewport.scrollTop, left: viewport.scrollLeft, inputLeft: input.scrollLeft,
@@ -4235,6 +4339,8 @@ let read: (full: boolean) => string | undefined;
 let clientID: number | undefined;
 let peerCaret: (() => number | undefined) | undefined;
 let peerEdit: ((start: number, end: number, text: string) => boolean) | undefined;
+let peerSource: (() => string | undefined) | undefined;
+let peerUpdates = 0;
 let shape: ((...args: Parameters<EditorSnapshot["wrap"]>) => ReturnType<EditorSnapshot["wrap"]>) | undefined;
 
 function roomEndpoint() {
@@ -4284,7 +4390,8 @@ if (mode === "native") {
 } else {
   const bindingsPath = "/fixture-room.js";
   const packaged = params.get("roomAssets");
-  const isolatedRoom = mode === "replica-wrap-code" ? await loadPackagedEditorRoom(location.href) : undefined;
+  const isolatedRoom = mode === "replica-wrap-code" || mode === "replica-history"
+    ? await loadPackagedEditorRoom(location.href) : undefined;
   const replica = isolatedRoom ? isolatedRoom.openReplica() : mode !== "room" ? undefined
     : packaged ? await loadPackagedEditorReplica(packaged, source)
     : openReplica(await (await import(/* @vite-ignore */ bindingsPath)).default(), source);
@@ -4293,7 +4400,15 @@ if (mode === "native") {
     const other = isolatedRoom.openReplica();
     peer = other;
     other.onUpdate = update => { if (!replica.apply(update)) throw new Error("Room rejected the peer edit."); };
-    replica.onUpdate = update => { if (!other.apply(update)) throw new Error("Peer rejected the room edit."); };
+    replica.onUpdate = update => {
+      peerUpdates++;
+      if (!other.apply(update)) throw new Error("Peer rejected the room edit.");
+    };
+    peerSource = () => {
+      const view = other.snapshot();
+      try { return view.read({ start: 0, end: view.length }); }
+      finally { view.close(); }
+    };
     peerEdit = (start, end, text) => {
       const base = other.snapshot();
       try { return other.replace(base, { start, end }, text); }
@@ -4305,7 +4420,7 @@ if (mode === "native") {
   const app = createRoot(root);
   let closeRoom: (() => void) | undefined;
   const softWrap = mode === "wrap-prose" || mode === "wrap-paragraph" ? "prose"
-    : mode === "wrap-code" || isolatedRoom ? "code" : undefined;
+    : mode === "wrap-code" || mode === "replica-wrap-code" ? "code" : undefined;
   if (softWrap) root.style.width = "100vw";
   const paragraph = mode === "wrap-paragraph" && source
     ? new TextDecoder().decode(source).split("\r\n\r\n", 1)[0] : undefined;
@@ -4341,7 +4456,7 @@ if (mode === "native") {
   }, { once: true });
 }
 
-Object.assign(window, { editorFixture: { read, clientID, peerCaret, peerEdit, shape } });
+Object.assign(window, { editorFixture: { read, clientID, peerCaret, peerEdit, peerSource, peerUpdateCount: () => peerUpdates, shape } });
 root.dataset.ready = "true";
 </webhost:copy>
 
@@ -4388,26 +4503,55 @@ and selection, and read Rust source during both input events. The source must
 contain the selection until the insertion arrives. Undo and Redo each restore a
 complete version, including the moved CRLF and emoji.
 
+Use `HICKORY_RUST_KEY_UNDO_ONLY=1` to compare real key sequences against the
+engine's stock textarea history. Retain text and directed selections through
+Undo and Redo, including typing, deletion, replacement and navigation that
+returns the caret to its original position. This checks the host's grouping
+policy rather than merely proving that one input event can be undone.
+Serve the fixture through a Node HTTP server bound to port zero, with Vite as
+middleware. Vite's standalone listener treats zero as its default port; the
+Node listener actually requests an ephemeral port, so independent focused
+replays do not collide. An explicitly supplied room UI port remains authoritative.
+Give each replay a separate Vite dependency cache and remove it on close so a
+parallel fixture cannot invalidate the modules another browser is comparing.
+
 <webhost:copy id="editor-browser-fixture-replay">
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
-import { mkdir, readFile, writeFile } from "node:fs/promises";
-import { join } from "node:path";
+import { mkdir, readFile, writeFile, rm } from "node:fs/promises";
+import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
+import { createServer as createHttpServer } from "node:http";
 import { chromium, firefox, webkit } from "playwright";
 import { createServer } from "vite";
 
 const [, , archive, output, engine = "chromium"] = process.argv;
 const browserType = new Map([["chromium", chromium], ["firefox", firefox], ["webkit", webkit]]).get(engine);
 assert(archive && output && browserType, "Usage: node verify.mjs EDITOR_WASM NEW_OUTPUT_DIRECTORY [chromium|firefox|webkit]");
+function binaryFlag(name) {
+  const raw = process.env[name];
+  assert(raw === undefined || raw === "" || raw === "0" || raw === "1", `${name} must be 0 or 1.`);
+  return raw === "1";
+}
+const uiPort = process.env.HICKORY_RUST_ROOM_UI_PORT ?? "0";
+assert(/^(0|[1-9][0-9]*)$/.test(uiPort) && Number(uiPort) <= 65535,
+  "HICKORY_RUST_ROOM_UI_PORT must be an integer from 0 through 65535.");
+const replayConfig = Object.freeze({
+  keyUndo: binaryFlag("HICKORY_RUST_KEY_UNDO_ONLY"),
+  roomHistory: binaryFlag("HICKORY_RUST_ROOM_HISTORY_ONLY"),
+  roomCodeContext: binaryFlag("HICKORY_RUST_ROOM_CODE_CONTEXT_ONLY"),
+  uiPort: Number(uiPort),
+});
 await mkdir(output);
 const wasm = await readFile(archive);
 const project = new URL("../../../../examples/projects/blazor-todos/README.md", import.meta.url);
 const demo = await readFile(project, "utf8");
-const roomCodeContextOnly = process.env.HICKORY_RUST_ROOM_CODE_CONTEXT_ONLY === "1";
+const roomCodeContextOnly = replayConfig.roomCodeContext;
+const roomHistoryOnly = replayConfig.roomHistory;
+const packagedFixture = roomCodeContextOnly || roomHistoryOnly;
 const roomCodeAssets = new Map();
-if (roomCodeContextOnly) {
+if (packagedFixture) {
   const bindings = process.env.HICKORY_RUST_ROOM_BINDINGS;
   const binary = process.env.HICKORY_RUST_ROOM_WASM;
   assert(bindings && binary, "Supply the packaged room's generated bindings and Wasm.");
@@ -4416,13 +4560,15 @@ if (roomCodeContextOnly) {
   roomCodeAssets.set("/hick_editor_room/hick_editor.js", ["text/javascript", await readFile(bindings)]);
   roomCodeAssets.set("/hick_editor_room/hick_editor_bg.wasm", ["application/wasm", await readFile(binary)]);
 }
+const http = createHttpServer();
+const cacheDir = resolve(output, "vite-cache");
 const vite = await createServer({
   configFile: false,
   root: fileURLToPath(new URL(".", import.meta.url)),
-  cacheDir: fileURLToPath(new URL("../../node_modules/.vite-rust-editor-fixture", import.meta.url)),
+  cacheDir,
   // Compile the fixture's React dependencies before comparing any screenshots.
   optimizeDeps: { noDiscovery: true, include: ["react", "react-dom", "react-dom/client", "react/jsx-dev-runtime"] },
-  plugins: roomCodeContextOnly ? [{
+  plugins: packagedFixture ? [{
     name: "room-code-wrap-fixture-assets",
     configureServer(server) {
       server.middlewares.use((request, response, next) => {
@@ -4432,16 +4578,26 @@ const vite = await createServer({
       });
     },
   }] : [],
-  server: { host: "127.0.0.1", port: Number(process.env.HICKORY_RUST_ROOM_UI_PORT ?? 0), strictPort: true },
+  server: { middlewareMode: true, hmr: { server: http } },
 });
-await vite.listen();
-const browser = await browserType.launch();
-const url = vite.resolvedUrls.local[0];
+http.on("request", vite.middlewares);
+await new Promise((resolve, reject) => {
+  http.once("error", reject);
+  http.listen(replayConfig.uiPort, "127.0.0.1", () => {
+    http.off("error", reject);
+    resolve();
+  });
+}).catch(async error => { await vite.close(); await rm(cacheDir, { recursive: true, force: true }); throw error; });
+const url = `http://127.0.0.1:${http.address().port}/`;
+let browser;
 const nativeCompare = process.env.HICKORY_RUST_ROOM_NATIVE_COMPARE;
 const roomOnly = process.env.HICKORY_RUST_ROOM_ONLY === "1";
 
 try {
+  browser = await browserType.launch();
   if (process.env.HICKORY_RUST_NATIVE_REPLAY_ONLY === "1") await verifyNativeReplay();
+  else if (roomHistoryOnly) await verifyKeyUndo();
+  else if (replayConfig.keyUndo) await verifyKeyUndo();
   else if (process.env.HICKORY_RUST_WRAPPED_POINTER_ONLY === "1") await verifyWrappedPointer();
   else if (process.env.HICKORY_RUST_DROP_ONLY === "1") await verifyTextMove();
   else if (process.env.HICKORY_RUST_PROSE_EDIT_ONLY === "1") {
@@ -4470,8 +4626,10 @@ try {
     if (nativeCompare || roomOnly || process.env.HICKORY_RUST_ROOM_ORIGIN) await verifyRoom();
   }
 } finally {
-  await browser.close();
+  await browser?.close();
   await vite.close();
+  await new Promise((resolve, reject) => http.close(error => error ? reject(error) : resolve()));
+  await rm(cacheDir, { recursive: true, force: true });
 }
 
 async function verifyProseEdit() {
@@ -5409,6 +5567,85 @@ async function verifyTextMove() {
   console.log(`${engine}: matched the native drop and selection, kept the move atomic, and restored exact source with Undo and Redo.`);
 }
 
+</webhost:copy>
+
+## Compare typing commands with the stock engine
+
+Send the same keys to a stock textarea and the embedded editor. Capture text
+and directed selections after editing, four Undo commands and four Redo
+commands, so exhausted history must leave the state alone. In the Yrs variant,
+a second replica must receive each input packet immediately and agree after
+every captured state. The stock trace defines the expected engine behavior.
+
+<webhost:copy id="editor-browser-history-replay">
+async function verifyKeyUndo() {
+  const cases = [
+    { name: "typing", source: "", actions: [["type", "red green"]] },
+    { name: "return", source: "", actions: [["type", "red"], ["press", "Enter"], ["type", "blue"]] },
+    { name: "backspace", source: "red green", actions: [["press", "Backspace"], ["press", "Backspace"]] },
+    { name: "delete", source: "red green", at: 0, actions: [["press", "Delete"], ["press", "Delete"]] },
+    { name: "replacement", source: "red green", range: [4, 9], actions: [["type", "blue"]] },
+    { name: "backward-replacement", source: "red green", range: [4, 9], direction: "backward", actions: [["type", "blue"]] },
+    { name: "selected-backspace", source: "red green", range: [4, 9], actions: [["press", "Backspace"], ["press", "Backspace"]] },
+    { name: "selected-delete", source: "red green blue", range: [4, 9], actions: [["press", "Delete"], ["press", "Delete"]] },
+    { name: "word-backspace", source: "red green blue", actions: [["press", "Control+Backspace"], ["press", "Control+Backspace"]] },
+    { name: "word-delete", source: "red green blue", at: 0, actions: [["press", "Control+Delete"], ["press", "Control+Delete"]] },
+    { name: "navigation", source: "", actions: [["type", "red"], ["press", "ArrowLeft"], ["press", "ArrowRight"], ["type", "blue"]] },
+    { name: "change-direction", source: "", actions: [["type", "red"], ["press", "Backspace"], ["press", "Backspace"]] },
+  ];
+  const evidence = [];
+  for (const scenario of cases) {
+    const pair = { name: scenario.name };
+    for (const mode of ["native", "rust"]) {
+      const page = await open(mode === "rust" && roomHistoryOnly ? "replica-history" : mode, scenario.source);
+      try {
+        const input = page.getByRole("textbox", { name: "Source editor" });
+        const [modifier] = await wholeDocumentKeys(page);
+        await input.focus();
+        await input.evaluate((field, { range, direction }) => field.setSelectionRange(...range, direction), {
+          range: scenario.range ?? [scenario.at ?? scenario.source.length, scenario.at ?? scenario.source.length],
+          direction: scenario.direction ?? "forward",
+        });
+        for (const [action, value] of scenario.actions) {
+          if (action === "type") await input.pressSequentially(value);
+          else await input.press(value);
+        }
+        if (mode === "rust" && roomHistoryOnly) {
+          const expected = scenario.actions.reduce((count, [action, value]) => count +
+            (action === "type" ? value.length : /^(Backspace|Delete|Enter|Control\+(Backspace|Delete))$/.test(value) ? 1 : 0), 0);
+          assert.equal(await page.evaluate(() => window.editorFixture.peerUpdateCount()), expected,
+            `Grouping delayed or combined the individual peer updates for ${scenario.name}`);
+        }
+        const states = [];
+        const capture = async action => {
+          const state = await input.evaluate(field => ({ text: field.value,
+            selection: [field.selectionStart, field.selectionEnd, field.selectionDirection] }));
+          assert.equal(await page.evaluate(() => window.editorFixture.read(true)), state.text);
+          if (mode === "rust" && roomHistoryOnly)
+            assert.equal(await page.evaluate(() => window.editorFixture.peerSource()), state.text);
+          states.push({ action, ...state });
+        };
+        await capture("edited");
+        for (let i = 0; i < 4; i++) { await input.press(`${modifier}+z`); await capture("undo"); }
+        for (let i = 0; i < 4; i++) { await input.press(`${modifier}+Shift+z`); await capture("redo"); }
+        pair[mode] = states;
+      } finally { await page.close(); }
+    }
+    evidence.push(pair);
+  }
+  await writeFile(join(output, "key-undo.json"), JSON.stringify({ engine, version: browser.version(), collaborative: roomHistoryOnly, cases: evidence }, null, 2));
+  for (const pair of evidence) assert.deepEqual(pair.rust, pair.native, `Native history differs for ${pair.name}`);
+  console.log(`${engine}: matched native history text and directed selections in ${cases.length} key sequences.`);
+}
+
+</webhost:copy>
+
+The remaining native replays compare pixels, keyboard and pointer state, then
+exercise source selection, clipboard and history across bounded windows. The
+live room replay introduces stalled sockets and checks convergence separately
+from the engine's typing-command boundaries.
+
+<webhost:copy id="editor-browser-native-replays">
 async function verifyNativeReplay() {
   const evidence = [];
   for (const mode of ["native", "rust"]) {
@@ -5462,7 +5699,7 @@ async function verifyNativeReplay() {
     const rust = await readFile(join(output, `rust-${i}.png`));
     equalPixels += Number(native.equals(rust));
   }
-  await writeFile(join(output, "trace.json"), JSON.stringify({ engine, native: evidence[0], rust: evidence[1], equalPixels }, null, 2));
+  await writeFile(join(output, "trace.json"), JSON.stringify({ engine, version: browser.version(), native: evidence[0], rust: evidence[1], equalPixels }, null, 2));
   for (const steps of evidence) {
     const hover = steps.find(step => step.action === "hover");
     assert.equal(hover.hover, true);
@@ -5606,6 +5843,10 @@ async function verifyBrowser() {
   await input.focus();
   await input.evaluate((element) => element.setSelectionRange(1, 3));
   await mixed.keyboard.insertText("🐾");
+  // This source-mapping witness needs two distinct actions. Navigation ends
+  // the typing run; the separate native-history witness checks grouping.
+  await input.press("ArrowLeft");
+  await input.press("ArrowRight");
   await input.press("Enter");
   assert.equal(await mixed.evaluate(() => window.editorFixture.read(true)), "a🐾\r\n\r\nb\r\n");
   await input.press("Meta+z");
@@ -5644,6 +5885,8 @@ async function verifyBrowser() {
   assert.equal(await large.evaluate(() => window.editorFixture.read(false)), "xBrowser workload end");
   assert.ok(await largeInput.evaluate((element) => element.value.endsWith("xBrowser workload end")));
   await large.locator("#fixture").screenshot({ path: join(output, "large-tail.png"), caret: "hide" });
+  await largeInput.press("ArrowLeft");
+  await largeInput.press("ArrowRight");
   await viewport.evaluate((element) => { element.scrollTop = 0; });
   await large.waitForFunction(() => !document.querySelector("textarea").value.includes("Browser workload end"));
   await large.keyboard.press("y");
@@ -6120,8 +6363,23 @@ async function verifyRoom() {
     await expectSource(second, "~" + recovered);
     await first.input.press(`${modifier}+z`);
     await replay(recovered);
-    await writeFile(join(output, "collaboration.json"), JSON.stringify({ engine, seed, concurrent, recovered, reopened: true, peerCaret: { offset: peerOffset, afterEdit: peerOffset + 1, expired: true, reconnected: recovered.length - 2 } }, null, 2));
-    console.log(`${engine}: recovered socket stalls, merged offline edits, verified relative carets, and replayed local history with peer edits intact.`);
+    const updatePackets = () => first.link.frames.filter(([direction, frame]) => direction === "out"
+      && Array.isArray(frame) && frame[1] === 0 && frame[2] === 0 && frame[3] === 2).length;
+    const beforeTyping = updatePackets();
+    await first.input.evaluate(input => input.setSelectionRange(0, 0));
+    await first.input.pressSequentially("abc");
+    await replay("abc" + recovered);
+    assert.equal(updatePackets() - beforeTyping, 3, "A typing group did not stream three distinct room updates");
+    await first.input.press(`${modifier}+z`);
+    await replay(recovered);
+    await first.input.press(`${modifier}+Shift+z`);
+    await replay("abc" + recovered);
+    await first.input.press(`${modifier}+z`);
+    await replay(recovered);
+    await writeFile(join(output, "collaboration.json"), JSON.stringify({ engine, version: browser.version(), seed, concurrent, recovered, reopened: true,
+      streamedTypingUpdates: 3, groupedTypingHistory: true,
+      peerCaret: { offset: peerOffset, afterEdit: peerOffset + 1, expired: true, reconnected: recovered.length - 2 } }, null, 2));
+    console.log(`${engine}: recovered socket stalls, merged offline edits, verified relative carets, and replayed local history and streamed typing groups with peer edits intact.`);
 
     const previewRoom = process.env.HICKORY_RUST_PREVIEW_ROOM_ID;
     if (previewRoom) {
@@ -6294,12 +6552,12 @@ async function receive(message: CodeWrapWorkerRequest) {
 
 <webhost:file path="crates/hick-editor/src/wasm.rs"><webhost:paste select="#editor-browser-wasm-allocation"/><webhost:paste select="#editor-browser-wrap-abi"/></webhost:file>
 <webhost:file path="apps/web/examples/rust-editor/buffer.ts"><webhost:paste select="#editor-browser-wasm-memory"/><webhost:paste select="#editor-browser-snapshot"/><webhost:paste select="#editor-browser-room-transport"/></webhost:file>
-<webhost:file path="apps/web/examples/rust-editor/Editor.tsx"><webhost:paste select="#editor-browser-mount"/><webhost:paste select="#editor-browser-coordinates"/><webhost:paste select="#editor-browser-input"/></webhost:file>
+<webhost:file path="apps/web/examples/rust-editor/Editor.tsx"><webhost:paste select="#editor-browser-mount"/><webhost:paste select="#editor-browser-coordinates"/><webhost:paste select="#editor-browser-input"/><webhost:paste select="#editor-browser-history-grouping"/><webhost:paste select="#editor-browser-transactions"/></webhost:file>
 <webhost:file path="apps/web/examples/rust-editor/code-wrap-worker.ts"><webhost:paste select="#editor-browser-code-wrap-worker"/></webhost:file>
 <webhost:file path="apps/web/examples/rust-editor/editor.css"><webhost:paste select="#editor-browser-style"/></webhost:file>
 <webhost:file path="apps/web/examples/rust-editor/index.html"><webhost:paste select="#editor-browser-fixture-page"/></webhost:file>
 <webhost:file path="apps/web/examples/rust-editor/fixture.tsx"><webhost:paste select="#editor-browser-fixture-modes"/></webhost:file>
-<webhost:file path="apps/web/examples/rust-editor/verify.mjs"><webhost:paste select="#editor-browser-fixture-replay"/></webhost:file>
+<webhost:file path="apps/web/examples/rust-editor/verify.mjs"><webhost:paste select="#editor-browser-fixture-replay"/><webhost:paste select="#editor-browser-history-replay"/><webhost:paste select="#editor-browser-native-replays"/></webhost:file>
 
 Run from the repository root with the installed web dependencies and Chromium.
 
@@ -6360,6 +6618,11 @@ two Yrs replicas. A peer edit lands while a large source revision is being
 indexed. Check that only the new index reaches the textarea, the caret
 stays on its source boundary, and the CRLF file is preserved byte for byte.
 
+Set `HICKORY_RUST_ROOM_HISTORY_ONLY=1` with the same bindings to compare the
+engine's stock history against a mounted Yrs editor. A second replica receives
+every individual input update and is checked after edits, Undo and Redo. This
+isolates native grouping from the live-room transport witness below.
+
 Run the same driver with `HICKORY_RUST_ROOM_ORIGIN` and `HICKORY_RUST_ROOM_ID`
 pointing to a disposable Hickory document containing `one 😀` and `second line`
 with CRLF endings. Set `HICKORY_RUST_ROOM_BINDINGS` and `HICKORY_RUST_ROOM_WASM`
@@ -6403,11 +6666,11 @@ checks opening Markdown previews, guarded table edits, and viewport
 preservation in Simple Browser.
 
 Home, End and horizontal panning reach oversized lines through a bounded
-source window. History spans window swaps and retains one entry per input
-transaction. Select All, vertical Shift-arrow selection, and primary mouse
+source window. History spans window swaps, retaining native typing groups and
+atomic source commands. Select All, vertical Shift-arrow selection, and primary mouse
 drag span window swaps. Distant horizontal positions are estimated from the
 monospaced advance. Bidirectional shaping, exact global widths for tabs and
-mixed glyph advances, touch selection across windows, native undo grouping,
+mixed glyph advances, touch selection across windows, additional history sequences,
 browser height limits, and broader native behavior still need implementation
 or verification.
 

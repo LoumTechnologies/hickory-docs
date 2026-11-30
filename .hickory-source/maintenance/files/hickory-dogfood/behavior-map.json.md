@@ -36408,7 +36408,9 @@ The entry below owns this output. Its metadata is separate from semantic verific
       "fragments": [
         "editor-browser-mount",
         "editor-browser-coordinates",
-        "editor-browser-input"
+        "editor-browser-input",
+        "editor-browser-history-grouping",
+        "editor-browser-transactions"
       ],
       "narrative_owner": "mechanism:crates/hick-editor"
     },
@@ -36468,7 +36470,9 @@ The entry below owns this output. Its metadata is separate from semantic verific
       "sha256": "3326d90c28d87844d262e2e47acd8a9b328f95a9d0e40d6e0bf59419b711c686",
       "construction": "fragments",
       "fragments": [
-        "editor-browser-fixture-replay"
+        "editor-browser-fixture-replay",
+        "editor-browser-history-replay",
+        "editor-browser-native-replays"
       ],
       "narrative_owner": "mechanism:crates/hick-editor"
     },

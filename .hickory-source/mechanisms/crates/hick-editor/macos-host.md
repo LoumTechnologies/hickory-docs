@@ -793,6 +793,10 @@ buffer. Use UTF-16 boundaries when editing or resolving a relative position.
 The host supplies a 32-bit actor ID for compatibility with the room's Yrs v1
 decoder. Copy each returned binary response before releasing its allocation.
 A failed request keeps the last readable snapshot.
+Expose the joining-history replacement on WebAssembly as well as native hosts.
+Each call still publishes its own update immediately; only actor-local Undo
+capture joins the preceding action. Browser hosts detect this optional export
+before offering grouped history with an older archive.
 
 <host:copy id="editor-browser-wasm-collaboration">
 #[cfg(feature = "collaboration")]
@@ -909,7 +913,6 @@ mod replica {
         unsafe { replace_replica(replica, base, start, end, data, len, false) }
     }
 
-    #[cfg(not(target_family = "wasm"))]
     #[unsafe(no_mangle)]
     unsafe extern "C" fn hick_editor_replica_replace_joining_history(
         replica: *mut Collaboration,

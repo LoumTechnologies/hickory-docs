@@ -694,6 +694,38 @@
       "original_range": null
     },
     {
+      "id": "editor-browser-history-grouping",
+      "output": "apps/web/examples/rust-editor/Editor.tsx",
+      "page": ".hickory-source/mechanisms/crates/hick-editor/browser-host.md",
+      "symbol": "Match engine typing groups while streaming individual peer updates",
+      "basis": "explained-behavior",
+      "original_range": null
+    },
+    {
+      "id": "editor-browser-transactions",
+      "output": "apps/web/examples/rust-editor/Editor.tsx",
+      "page": ".hickory-source/mechanisms/crates/hick-editor/browser-host.md",
+      "symbol": "Guard source commands and replay selection metadata safely",
+      "basis": "explained-behavior",
+      "original_range": null
+    },
+    {
+      "id": "editor-browser-history-replay",
+      "output": "apps/web/examples/rust-editor/verify.mjs",
+      "page": ".hickory-source/mechanisms/crates/hick-editor/browser-host.md",
+      "symbol": "Compare stock and embedded history text and directed selections",
+      "basis": "explained-behavior",
+      "original_range": null
+    },
+    {
+      "id": "editor-browser-native-replays",
+      "output": "apps/web/examples/rust-editor/verify.mjs",
+      "page": ".hickory-source/mechanisms/crates/hick-editor/browser-host.md",
+      "symbol": "Compare pixels and drive bounded input and live room recovery",
+      "basis": "explained-behavior",
+      "original_range": null
+    },
+    {
       "id": "editor-browser-input",
       "output": "apps/web/examples/rust-editor/Editor.tsx",
       "page": ".hickory-source/mechanisms/crates/hick-editor/browser-host.md",

@@ -43,6 +43,7 @@ type ReplicaExports = EditorExports & {
   hick_editor_replica_close(handle: number): void;
   hick_editor_replica_snapshot(handle: number): number;
   hick_editor_replica_replace(handle: number, snapshot: number, start: number, end: number, data: number, size: number): number;
+  hick_editor_replica_replace_joining_history?(handle: number, snapshot: number, start: number, end: number, data: number, size: number): number;
   hick_editor_replica_replace_utf16_many?(handle: number, snapshot: number, data: number, size: number, count: number): number;
   hick_editor_replica_apply(handle: number, data: number, size: number): number;
   hick_editor_wasm_apply_changes(handle: number, data: number, size: number): number;
@@ -519,6 +520,7 @@ export interface EditorDocument {
   localHistory?: {
     canReplay(backward: boolean): boolean;
     replay(backward: boolean): readonly SourceReplacement[] | undefined;
+    replaceJoining?(snapshot: EditorSnapshot, range: Span, text: string): boolean;
   };
   initialCaret?(): number;
   observeRemote?(listener: (track: TrackPosition) => () => void): () => void;
@@ -570,6 +572,9 @@ export class EditorReplica implements EditorDocument {
           return edits;
         },
       };
+      if (api.hick_editor_replica_replace_joining_history) {
+        this.localHistory.replaceJoining = (snapshot, range, text) => this.replace(snapshot, range, text, true);
+      }
     } else this.handle = api.hick_editor_replica_open(clientID) >>> 0;
   }
 
@@ -613,10 +618,11 @@ export class EditorReplica implements EditorDocument {
     }
   }
 
-  replace(snapshot: EditorSnapshot, range: Span, text: string): boolean {
-    if (this.preview || !snapshot.ownedBy(this.memory) || /[\uD800-\uDFFF]/u.test(text) || !validRange(range)) return false;
+  replace(snapshot: EditorSnapshot, range: Span, text: string, joining = false): boolean {
+    const send = joining ? this.api.hick_editor_replica_replace_joining_history : this.api.hick_editor_replica_replace;
+    if (!send || this.preview || !snapshot.ownedBy(this.memory) || /[\uD800-\uDFFF]/u.test(text) || !validRange(range)) return false;
     const update = this.memory.write(encoder.encode(text), (input, size) => this.blob(
-      this.api.hick_editor_replica_replace(this.handle, snapshot.handle, range.start, range.end, input, size),
+      send(this.handle, snapshot.handle, range.start, range.end, input, size),
     ));
     return this.publishLocalUpdate(update);
   }

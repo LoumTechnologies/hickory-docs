@@ -60,8 +60,8 @@ screenshots and observable state. Composition failed on both backends with
 | Qt/KDE and GTK native behavior | Resolve the failures above; broaden stock comparisons to clipboard, scrolling, real IME and accessibility; inspect screenshots and record intentional differences. Qt standalone-widget evidence does not prove the KDE application embedding. |
 | Large files on embedded hosts | Benchmark the actual and scaled Blazor document plus many-line and oversized Unicode inputs for open, seek, typing, scroll, resize and memory. Prove input remains responsive while rich features load; retain source bytes, selection and reading position through wrapping. |
 | Wrapping and rich editing | Verify paragraph balancing and syntax-aware wrapping in each required host, plus tables, inline content, equations, adjacent editing and source-selection mapping. A core implementation or one host's passing replay does not establish every host. |
-| Optional Yrs and collaboration | Check a build without Yrs; run two live editor instances through peer cursors/selections, local Undo and disconnect/reconnect convergence. In-process update exchange is partial evidence. |
-| React/browser | Build and drive the mounted React editor; retain stock-control comparisons and the same performance/rich/collaboration evidence. Not executed in this continuation yet. |
+| Optional Yrs and collaboration | Plain core/WASM builds and scoped GTK/browser live-room checks passed below. Live collaboration coverage on the other required hosts remains open. |
+| React/browser | Scoped native comparisons, history and live-room checks passed in Chromium, Firefox and WebKit below. Complete performance, accessibility, real IME and workspace rich-editing evidence remains open. |
 | Jetpack Compose/Android | Discover an available emulator and execute the mounted fixture. No `adb` was found on PATH during this continuation; SDK/emulator availability remains to be inspected. |
 | SwiftUI macOS and iOS | Locate and validate prior runtime artifacts against their source revision, or run the focused fixtures on an appropriate host. Maintained fixture code alone is not runtime evidence. |
 | WinForms/Windows | Locate and validate prior Windows runtime artifacts, or run the focused fixture on Windows. Linux compilation cannot establish native behavior. |
@@ -146,6 +146,85 @@ history across viewport windows on 30,477,584 source bytes, with 1,082 native
 characters mounted at the tail. Generation, `behavior.py check`, `behavior.py
 audit` and `git diff --check` passed. These are component and construction
 checks, not the broad post-commit regressions.
+
+### Browser native history and room verification
+
+For maintainers following the [browser host's history construction](../mechanisms/crates/hick-editor/browser-host.md).
+The original host made each key a separate source Undo action. It now groups
+contiguous native typing and deletion runs, retains before/after selections,
+and follows the engine's observed command boundaries. Firefox keeps Return and
+word-deletion runs together; Chromium splits typing after the first character
+following Return; WebKit groups Backspace within newly typed text and selects
+restored deletions during Undo. These are finite observed comparisons, not a
+claim of complete native-history equivalence.
+
+The optional Yrs WASM now exports the existing joining-history replacement.
+Grouping affects actor-local Undo while every individual edit is published
+immediately. Local selection metadata is retired on a peer revision so replay
+cannot restore stale absolute coordinates. The fixture now owns an ephemeral
+Node HTTP port, shares it with Vite's WebSocket server, and isolates/cleans its
+dependency cache. Earlier parallel fixture runs collided on Vite's default
+ports; those harness failures are not counted as behavioral results.
+
+The final focused runs passed on Linux with Node 26.13.0:
+
+| Browser runtime | Native comparison | Plain and Yrs history |
+|---|---|---|
+| Chromium 153.0.8010.12 | Eight matching keyboard, hover and physical pointer-selection states, including byte-identical PNGs. | Twelve sequences each, matching text and directed selections after editing, four Undo commands and four Redo commands. |
+| Firefox 155.0 | Same eight-state comparison and matching PNGs. | Same twelve-sequence checks, using Firefox's observed history boundaries. |
+| WebKit 26.6 | Same eight-state comparison and matching PNGs. | Same twelve-sequence checks, including WebKit's restored deletion selection. |
+
+The sequences include typing, Return, forward/backward deletion, forward and
+backward selection replacement, selected-text deletion, word deletion,
+navigation away and back, and changing from typing to Backspace. In each Yrs
+case a second replica receives a separate packet for each authored input and
+matches the source after edits, Undo and Redo. Final records and screenshots
+are under `target/editor-browser/final-{chromium,firefox,webkit}/`; the final
+Firefox and WebKit selection screenshots were visually inspected. WebKit used
+locally extracted `libmanette-0.2-0` and `libhidapi-hidraw0` libraries linked into
+the downloaded Playwright bundle; no system package installation was performed.
+
+For each engine, these flags select the independent focused replays:
+
+```sh
+HICKORY_RUST_NATIVE_REPLAY_ONLY=1 node apps/web/examples/rust-editor/verify.mjs EDITOR_WASM NEW_DIRECTORY ENGINE
+HICKORY_RUST_KEY_UNDO_ONLY=1 node apps/web/examples/rust-editor/verify.mjs EDITOR_WASM NEW_DIRECTORY ENGINE
+HICKORY_RUST_ROOM_HISTORY_ONLY=1 node apps/web/examples/rust-editor/verify.mjs EDITOR_WASM NEW_DIRECTORY ENGINE
+```
+
+The last command additionally needs `HICKORY_RUST_ROOM_BINDINGS` and
+`HICKORY_RUST_ROOM_WASM` pointing to the collaboration build's generated files.
+The room WASM was built with `ffi,collaboration` and wasm-bindgen-cli 0.2.126,
+matching Cargo.lock. A separate plain `ffi` WASM build passed; inspection found
+no replica API in that archive and the normal Cargo dependency tree contained
+no Yrs. The optional room archive exposed joining history at runtime.
+
+The live-room replay also passed independently in all three engines against a
+fresh isolated `engine_client` workspace. Multiple mounted clients recovered
+from stalled initial sync and admitted connections, merged concurrent/offline
+edits, expired and restored relative carets, and preserved peer edits through
+local Undo/Redo. Three separately transmitted keystrokes then undid and redid
+as one group on every client. The final merged Unicode and CRLF bytes were
+verified on disk. Receipts are under `target/editor-browser/live-room-final/`.
+
+Chromium's focused browser safety replay passed exact CRLF/supplementary edits,
+global selection and clipboard across native windows, 30,477,461-byte Blazor
+source editing, a 900,006-unit line and a 2,400,000-unit row. Incremental opening,
+prose editing/composition, balanced prose/code wrapping near the end of the
+scaled Blazor source, font/reading-position changes and oversized input also
+passed. Clipboard checks use private event payloads. Chromium composition uses
+the browser protocol; these checks do not establish a real desktop IME service.
+
+Retained Hickory differences include exact authored CRLF in source/clipboard,
+balanced/folded prose projections, and global source selections across bounded
+native text windows. After a peer revision, actor-local Undo translates the live
+selection rather than restoring coordinates recorded before the peer edit.
+Those differences do not exempt accessibility or native input from further
+verification. Full open/seek/typing/scroll/resize/memory benchmarks, global
+accessibility, real IME and Simple Browser's table/equation editing remain open,
+as do the other required native hosts. The browser replay durations are not
+editor latency or memory measurements. All `target/` artifacts are local,
+disposable receipts, not a committed archive.
 
 - [Engineer-first dogfooding readiness](engineer-first-readiness.md).
 <book:include file="engineer-first-readiness.md" />

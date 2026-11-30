@@ -1,22 +1,39 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
-import { mkdir, readFile, writeFile } from "node:fs/promises";
-import { join } from "node:path";
+import { mkdir, readFile, writeFile, rm } from "node:fs/promises";
+import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
+import { createServer as createHttpServer } from "node:http";
 import { chromium, firefox, webkit } from "playwright";
 import { createServer } from "vite";
 
 const [, , archive, output, engine = "chromium"] = process.argv;
 const browserType = new Map([["chromium", chromium], ["firefox", firefox], ["webkit", webkit]]).get(engine);
 assert(archive && output && browserType, "Usage: node verify.mjs EDITOR_WASM NEW_OUTPUT_DIRECTORY [chromium|firefox|webkit]");
+function binaryFlag(name) {
+  const raw = process.env[name];
+  assert(raw === undefined || raw === "" || raw === "0" || raw === "1", `${name} must be 0 or 1.`);
+  return raw === "1";
+}
+const uiPort = process.env.HICKORY_RUST_ROOM_UI_PORT ?? "0";
+assert(/^(0|[1-9][0-9]*)$/.test(uiPort) && Number(uiPort) <= 65535,
+  "HICKORY_RUST_ROOM_UI_PORT must be an integer from 0 through 65535.");
+const replayConfig = Object.freeze({
+  keyUndo: binaryFlag("HICKORY_RUST_KEY_UNDO_ONLY"),
+  roomHistory: binaryFlag("HICKORY_RUST_ROOM_HISTORY_ONLY"),
+  roomCodeContext: binaryFlag("HICKORY_RUST_ROOM_CODE_CONTEXT_ONLY"),
+  uiPort: Number(uiPort),
+});
 await mkdir(output);
 const wasm = await readFile(archive);
 const project = new URL("../../../../examples/projects/blazor-todos/README.md", import.meta.url);
 const demo = await readFile(project, "utf8");
-const roomCodeContextOnly = process.env.HICKORY_RUST_ROOM_CODE_CONTEXT_ONLY === "1";
+const roomCodeContextOnly = replayConfig.roomCodeContext;
+const roomHistoryOnly = replayConfig.roomHistory;
+const packagedFixture = roomCodeContextOnly || roomHistoryOnly;
 const roomCodeAssets = new Map();
-if (roomCodeContextOnly) {
+if (packagedFixture) {
   const bindings = process.env.HICKORY_RUST_ROOM_BINDINGS;
   const binary = process.env.HICKORY_RUST_ROOM_WASM;
   assert(bindings && binary, "Supply the packaged room's generated bindings and Wasm.");
@@ -25,13 +42,15 @@ if (roomCodeContextOnly) {
   roomCodeAssets.set("/hick_editor_room/hick_editor.js", ["text/javascript", await readFile(bindings)]);
   roomCodeAssets.set("/hick_editor_room/hick_editor_bg.wasm", ["application/wasm", await readFile(binary)]);
 }
+const http = createHttpServer();
+const cacheDir = resolve(output, "vite-cache");
 const vite = await createServer({
   configFile: false,
   root: fileURLToPath(new URL(".", import.meta.url)),
-  cacheDir: fileURLToPath(new URL("../../node_modules/.vite-rust-editor-fixture", import.meta.url)),
+  cacheDir,
   // Compile the fixture's React dependencies before comparing any screenshots.
   optimizeDeps: { noDiscovery: true, include: ["react", "react-dom", "react-dom/client", "react/jsx-dev-runtime"] },
-  plugins: roomCodeContextOnly ? [{
+  plugins: packagedFixture ? [{
     name: "room-code-wrap-fixture-assets",
     configureServer(server) {
       server.middlewares.use((request, response, next) => {
@@ -41,16 +60,26 @@ const vite = await createServer({
       });
     },
   }] : [],
-  server: { host: "127.0.0.1", port: Number(process.env.HICKORY_RUST_ROOM_UI_PORT ?? 0), strictPort: true },
+  server: { middlewareMode: true, hmr: { server: http } },
 });
-await vite.listen();
-const browser = await browserType.launch();
-const url = vite.resolvedUrls.local[0];
+http.on("request", vite.middlewares);
+await new Promise((resolve, reject) => {
+  http.once("error", reject);
+  http.listen(replayConfig.uiPort, "127.0.0.1", () => {
+    http.off("error", reject);
+    resolve();
+  });
+}).catch(async error => { await vite.close(); await rm(cacheDir, { recursive: true, force: true }); throw error; });
+const url = `http://127.0.0.1:${http.address().port}/`;
+let browser;
 const nativeCompare = process.env.HICKORY_RUST_ROOM_NATIVE_COMPARE;
 const roomOnly = process.env.HICKORY_RUST_ROOM_ONLY === "1";
 
 try {
+  browser = await browserType.launch();
   if (process.env.HICKORY_RUST_NATIVE_REPLAY_ONLY === "1") await verifyNativeReplay();
+  else if (roomHistoryOnly) await verifyKeyUndo();
+  else if (replayConfig.keyUndo) await verifyKeyUndo();
   else if (process.env.HICKORY_RUST_WRAPPED_POINTER_ONLY === "1") await verifyWrappedPointer();
   else if (process.env.HICKORY_RUST_DROP_ONLY === "1") await verifyTextMove();
   else if (process.env.HICKORY_RUST_PROSE_EDIT_ONLY === "1") {
@@ -79,8 +108,10 @@ try {
     if (nativeCompare || roomOnly || process.env.HICKORY_RUST_ROOM_ORIGIN) await verifyRoom();
   }
 } finally {
-  await browser.close();
+  await browser?.close();
   await vite.close();
+  await new Promise((resolve, reject) => http.close(error => error ? reject(error) : resolve()));
+  await rm(cacheDir, { recursive: true, force: true });
 }
 
 async function verifyProseEdit() {
@@ -1018,6 +1049,66 @@ async function verifyTextMove() {
   console.log(`${engine}: matched the native drop and selection, kept the move atomic, and restored exact source with Undo and Redo.`);
 }
 
+async function verifyKeyUndo() {
+  const cases = [
+    { name: "typing", source: "", actions: [["type", "red green"]] },
+    { name: "return", source: "", actions: [["type", "red"], ["press", "Enter"], ["type", "blue"]] },
+    { name: "backspace", source: "red green", actions: [["press", "Backspace"], ["press", "Backspace"]] },
+    { name: "delete", source: "red green", at: 0, actions: [["press", "Delete"], ["press", "Delete"]] },
+    { name: "replacement", source: "red green", range: [4, 9], actions: [["type", "blue"]] },
+    { name: "backward-replacement", source: "red green", range: [4, 9], direction: "backward", actions: [["type", "blue"]] },
+    { name: "selected-backspace", source: "red green", range: [4, 9], actions: [["press", "Backspace"], ["press", "Backspace"]] },
+    { name: "selected-delete", source: "red green blue", range: [4, 9], actions: [["press", "Delete"], ["press", "Delete"]] },
+    { name: "word-backspace", source: "red green blue", actions: [["press", "Control+Backspace"], ["press", "Control+Backspace"]] },
+    { name: "word-delete", source: "red green blue", at: 0, actions: [["press", "Control+Delete"], ["press", "Control+Delete"]] },
+    { name: "navigation", source: "", actions: [["type", "red"], ["press", "ArrowLeft"], ["press", "ArrowRight"], ["type", "blue"]] },
+    { name: "change-direction", source: "", actions: [["type", "red"], ["press", "Backspace"], ["press", "Backspace"]] },
+  ];
+  const evidence = [];
+  for (const scenario of cases) {
+    const pair = { name: scenario.name };
+    for (const mode of ["native", "rust"]) {
+      const page = await open(mode === "rust" && roomHistoryOnly ? "replica-history" : mode, scenario.source);
+      try {
+        const input = page.getByRole("textbox", { name: "Source editor" });
+        const [modifier] = await wholeDocumentKeys(page);
+        await input.focus();
+        await input.evaluate((field, { range, direction }) => field.setSelectionRange(...range, direction), {
+          range: scenario.range ?? [scenario.at ?? scenario.source.length, scenario.at ?? scenario.source.length],
+          direction: scenario.direction ?? "forward",
+        });
+        for (const [action, value] of scenario.actions) {
+          if (action === "type") await input.pressSequentially(value);
+          else await input.press(value);
+        }
+        if (mode === "rust" && roomHistoryOnly) {
+          const expected = scenario.actions.reduce((count, [action, value]) => count +
+            (action === "type" ? value.length : /^(Backspace|Delete|Enter|Control\+(Backspace|Delete))$/.test(value) ? 1 : 0), 0);
+          assert.equal(await page.evaluate(() => window.editorFixture.peerUpdateCount()), expected,
+            `Grouping delayed or combined the individual peer updates for ${scenario.name}`);
+        }
+        const states = [];
+        const capture = async action => {
+          const state = await input.evaluate(field => ({ text: field.value,
+            selection: [field.selectionStart, field.selectionEnd, field.selectionDirection] }));
+          assert.equal(await page.evaluate(() => window.editorFixture.read(true)), state.text);
+          if (mode === "rust" && roomHistoryOnly)
+            assert.equal(await page.evaluate(() => window.editorFixture.peerSource()), state.text);
+          states.push({ action, ...state });
+        };
+        await capture("edited");
+        for (let i = 0; i < 4; i++) { await input.press(`${modifier}+z`); await capture("undo"); }
+        for (let i = 0; i < 4; i++) { await input.press(`${modifier}+Shift+z`); await capture("redo"); }
+        pair[mode] = states;
+      } finally { await page.close(); }
+    }
+    evidence.push(pair);
+  }
+  await writeFile(join(output, "key-undo.json"), JSON.stringify({ engine, version: browser.version(), collaborative: roomHistoryOnly, cases: evidence }, null, 2));
+  for (const pair of evidence) assert.deepEqual(pair.rust, pair.native, `Native history differs for ${pair.name}`);
+  console.log(`${engine}: matched native history text and directed selections in ${cases.length} key sequences.`);
+}
+
 async function verifyNativeReplay() {
   const evidence = [];
   for (const mode of ["native", "rust"]) {
@@ -1071,7 +1162,7 @@ async function verifyNativeReplay() {
     const rust = await readFile(join(output, `rust-${i}.png`));
     equalPixels += Number(native.equals(rust));
   }
-  await writeFile(join(output, "trace.json"), JSON.stringify({ engine, native: evidence[0], rust: evidence[1], equalPixels }, null, 2));
+  await writeFile(join(output, "trace.json"), JSON.stringify({ engine, version: browser.version(), native: evidence[0], rust: evidence[1], equalPixels }, null, 2));
   for (const steps of evidence) {
     const hover = steps.find(step => step.action === "hover");
     assert.equal(hover.hover, true);
@@ -1215,6 +1306,10 @@ async function verifyBrowser() {
   await input.focus();
   await input.evaluate((element) => element.setSelectionRange(1, 3));
   await mixed.keyboard.insertText("🐾");
+  // This source-mapping witness needs two distinct actions. Navigation ends
+  // the typing run; the separate native-history witness checks grouping.
+  await input.press("ArrowLeft");
+  await input.press("ArrowRight");
   await input.press("Enter");
   assert.equal(await mixed.evaluate(() => window.editorFixture.read(true)), "a🐾\r\n\r\nb\r\n");
   await input.press("Meta+z");
@@ -1253,6 +1348,8 @@ async function verifyBrowser() {
   assert.equal(await large.evaluate(() => window.editorFixture.read(false)), "xBrowser workload end");
   assert.ok(await largeInput.evaluate((element) => element.value.endsWith("xBrowser workload end")));
   await large.locator("#fixture").screenshot({ path: join(output, "large-tail.png"), caret: "hide" });
+  await largeInput.press("ArrowLeft");
+  await largeInput.press("ArrowRight");
   await viewport.evaluate((element) => { element.scrollTop = 0; });
   await large.waitForFunction(() => !document.querySelector("textarea").value.includes("Browser workload end"));
   await large.keyboard.press("y");
@@ -1729,8 +1826,23 @@ async function verifyRoom() {
     await expectSource(second, "~" + recovered);
     await first.input.press(`${modifier}+z`);
     await replay(recovered);
-    await writeFile(join(output, "collaboration.json"), JSON.stringify({ engine, seed, concurrent, recovered, reopened: true, peerCaret: { offset: peerOffset, afterEdit: peerOffset + 1, expired: true, reconnected: recovered.length - 2 } }, null, 2));
-    console.log(`${engine}: recovered socket stalls, merged offline edits, verified relative carets, and replayed local history with peer edits intact.`);
+    const updatePackets = () => first.link.frames.filter(([direction, frame]) => direction === "out"
+      && Array.isArray(frame) && frame[1] === 0 && frame[2] === 0 && frame[3] === 2).length;
+    const beforeTyping = updatePackets();
+    await first.input.evaluate(input => input.setSelectionRange(0, 0));
+    await first.input.pressSequentially("abc");
+    await replay("abc" + recovered);
+    assert.equal(updatePackets() - beforeTyping, 3, "A typing group did not stream three distinct room updates");
+    await first.input.press(`${modifier}+z`);
+    await replay(recovered);
+    await first.input.press(`${modifier}+Shift+z`);
+    await replay("abc" + recovered);
+    await first.input.press(`${modifier}+z`);
+    await replay(recovered);
+    await writeFile(join(output, "collaboration.json"), JSON.stringify({ engine, version: browser.version(), seed, concurrent, recovered, reopened: true,
+      streamedTypingUpdates: 3, groupedTypingHistory: true,
+      peerCaret: { offset: peerOffset, afterEdit: peerOffset + 1, expired: true, reconnected: recovered.length - 2 } }, null, 2));
+    console.log(`${engine}: recovered socket stalls, merged offline edits, verified relative carets, and replayed local history and streamed typing groups with peer edits intact.`);
 
     const previewRoom = process.env.HICKORY_RUST_PREVIEW_ROOM_ID;
     if (previewRoom) {

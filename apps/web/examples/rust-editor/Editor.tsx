@@ -380,6 +380,7 @@ function mount(buffer: EditorDocument, viewport: HTMLDivElement, spacer: HTMLDiv
   let detached = initially?.viewport;
   const undo = initially?.undo ?? [];
   const redo = initially?.redo ?? [];
+  let historyRun: { edit: SourceEdit; kind: string } | undefined;
   let interaction = 0;
   let publishedHistory = 0;
 
@@ -419,6 +420,9 @@ function mount(buffer: EditorDocument, viewport: HTMLDivElement, spacer: HTMLDiv
   let caretFrame: number | undefined;
   let hasCaret = false;
   const view = input.ownerDocument.defaultView!;
+  const geckoHistory = view.navigator.userAgent.includes("Firefox/");
+  const webkitHistory = view.navigator.userAgent.includes("AppleWebKit/")
+    && !/(Chrome|Chromium|Edg|OPR)\//.test(view.navigator.userAgent);
   let horizontal: { row: number; scale: number; startX: number; position: number; nativeLeft: number } | undefined;
   let verticalSlice: { row: number; firstPart: number; lastPart: number; y: number } | undefined;
   let columnWidth: number | undefined;
@@ -1404,6 +1408,7 @@ function mount(buffer: EditorDocument, viewport: HTMLDivElement, spacer: HTMLDiv
   }
 
   function pointer(event: PointerEvent) {
+    historyRun = undefined;
     interaction++;
     parked = undefined;
     verticalGoal = undefined;
@@ -1560,6 +1565,7 @@ function mount(buffer: EditorDocument, viewport: HTMLDivElement, spacer: HTMLDiv
   }
 
   function key(event: KeyboardEvent) {
+    if (!geckoHistory && /^(Arrow|Home$|End$|Page|Escape$|Tab$)/.test(event.key)) historyRun = undefined;
     interaction++;
     if (goToDocumentBoundary(event)) {
       event.preventDefault();
@@ -1592,7 +1598,8 @@ function mount(buffer: EditorDocument, viewport: HTMLDivElement, spacer: HTMLDiv
       if (!composing && !event.isComposing && !event.shiftKey && !event.altKey && !event.metaKey && !event.ctrlKey) {
         if (event.key === "Backspace" || event.key === "Delete") {
           event.preventDefault();
-          replaceSelection(parked, "");
+          replaceSelection(parked, "", undefined,
+            event.key === "Backspace" ? "deleteContentBackward" : "deleteContentForward");
         } else if (["ArrowLeft", "ArrowRight", "Home", "End"].includes(event.key)) {
           event.preventDefault();
           const offset = event.key === "ArrowLeft" || event.key === "Home" ? parked.start : parked.end;
@@ -1819,7 +1826,7 @@ function mount(buffer: EditorDocument, viewport: HTMLDivElement, spacer: HTMLDiv
       && input.value.length - (input.selectionEnd - input.selectionStart) + event.data.length > MAX_WINDOW_UNITS) {
       event.preventDefault();
       pending = undefined;
-      replaceSelection(selected(), window.replacement(event.data.replace(/\r\n?/g, "\n")));
+      replaceSelection(selected(), window.replacement(event.data.replace(/\r\n?/g, "\n")), undefined, event.inputType);
       return;
     }
     if (event.cancelable && !event.isComposing && !input.readOnly
@@ -1847,7 +1854,7 @@ function mount(buffer: EditorDocument, viewport: HTMLDivElement, spacer: HTMLDiv
             event.preventDefault();
             pending = undefined;
             commit({ changes: [{ at: range.start, removed, inserted: "" }], before: selected(),
-              after: { start: range.start, end: range.start, direction: "none" } }, true);
+              after: { start: range.start, end: range.start, direction: "none" } }, true, event.inputType);
             return;
           }
         }
@@ -1915,7 +1922,8 @@ function mount(buffer: EditorDocument, viewport: HTMLDivElement, spacer: HTMLDiv
       return window.source(edit.old.end + offset - end) + replacement.length - (source.end - source.start);
     };
     const selection = { start: map(selectionStart), end: map(selectionEnd), direction };
-    commit({ changes: [{ at: source.start, removed, inserted: replacement }], before, after: selection });
+    commit({ changes: [{ at: source.start, removed, inserted: replacement }], before, after: selection }, false,
+      compositionSelection ? undefined : kind ?? prior?.kind);
   }
 
   function replacementRanges(changes: readonly SourceChange[], backward: boolean) {
@@ -1928,25 +1936,68 @@ function mount(buffer: EditorDocument, viewport: HTMLDivElement, spacer: HTMLDiv
     });
   }
 
-  function applyReplacements(edits: readonly SourceReplacement[]) {
+  function applyReplacements(edits: readonly SourceReplacement[], joining = false) {
+    if (joining && buffer.localHistory?.replaceJoining && edits.length === 1)
+      return buffer.localHistory.replaceJoining(snapshot, edits[0], edits[0].text);
     return edits.length === 1 ? buffer.replace(snapshot, edits[0], edits[0].text)
       : buffer.replaceMany?.(snapshot, edits) === true;
   }
 
-  function commit(edit: SourceEdit, revealCaret = false) {
+  function mergedHistory(edit: SourceEdit, kind?: string): SourceEdit | undefined {
+    const run = historyRun;
+    const prior = run?.edit;
+    if (!run || !prior || prior.changes.length !== 1 || edit.changes.length !== 1
+      || prior.after.start !== edit.before.start || prior.after.end !== edit.before.end
+      || edit.before.start !== edit.before.end) return;
+    const a = prior.changes[0], b = edit.changes[0];
+    const typing = kind === "insertText" || kind === "insertLineBreak";
+    const wasTyping = run.kind === "insertText" || run.kind === "insertLineBreak";
+    let change: SourceChange | undefined;
+    if (typing && wasTyping && !b.removed && b.at === a.at + a.inserted.length) {
+      change = { ...a, inserted: a.inserted + b.inserted };
+    } else if (webkitHistory && wasTyping && kind === "deleteContentBackward" && !b.inserted
+      && b.at >= a.at && b.at + b.removed.length === a.at + a.inserted.length && a.inserted.endsWith(b.removed)) {
+      change = { ...a, inserted: a.inserted.slice(0, a.inserted.length - b.removed.length) };
+    } else if ((kind === run.kind || webkitHistory && kind?.startsWith("deleteContent")
+      && run.kind.startsWith("deleteContent")) && !a.inserted && !b.inserted) {
+      if ((kind === "deleteContentBackward" || geckoHistory && kind === "deleteWordBackward")
+        && b.at + b.removed.length === a.at)
+        change = { at: b.at, removed: b.removed + a.removed, inserted: "" };
+      else if ((kind === "deleteContentForward" || geckoHistory && kind === "deleteWordForward") && b.at === a.at)
+        change = { ...a, removed: a.removed + b.removed };
+    }
+    return change ? { changes: [change], before: prior.before, after: edit.after } : undefined;
+  }
+
+  function commit(edit: SourceEdit, revealCaret = false, kind?: string) {
     interaction++;
     verticalGoal = undefined;
     const replacements = replacementRanges(edit.changes, false);
     const provisional = visibleParagraphsAfterEdit(replacements);
-    if (input.readOnly || !applyReplacements(replacements)) {
+    if (buffer.localHistory && !buffer.localHistory.replaceJoining) kind = undefined;
+    const merged = mergedHistory(edit, kind);
+    const joining = !!merged && (!!buffer.localHistory || undo.at(-1) === historyRun?.edit);
+    const afterBreak = !geckoHistory && !webkitHistory && historyRun?.kind === "insertLineBreak" && kind === "insertText";
+    if (input.readOnly || !applyReplacements(replacements, joining)) {
+      historyRun = undefined;
       install(edit.before, true);
       return false;
     }
-    if (!buffer.localHistory) {
-      undo.push(edit);
-      if (undo.length > 256) undo.shift();
-      redo.length = 0;
+    const recorded = joining ? merged! : edit;
+    const deleted = recorded.changes.length === 1 ? recorded.changes[0] : undefined;
+    if (webkitHistory && kind?.startsWith("delete") && deleted && !deleted.inserted && deleted.removed) {
+      recorded.before = { start: deleted.at, end: deleted.at + deleted.removed.length,
+        direction: kind.endsWith("Backward") ? "backward" : "forward" };
     }
+    // Yrs owns source history. Keep only its selections here, and retire
+    // those absolute coordinates whenever a remote revision arrives.
+    const entry = buffer.localHistory ? { changes: [], before: recorded.before, after: recorded.after } : recorded;
+    if (joining) undo[undo.length - 1] = entry;
+    else undo.push(entry);
+    if (undo.length > 256) undo.shift();
+    redo.length = 0;
+    historyRun = kind && !afterBreak ? { edit: recorded,
+      kind: webkitHistory && joining && recorded.changes[0]?.inserted ? "insertText" : kind } : undefined;
     snapshot.close();
     snapshot = buffer.snapshot();
     renewWrapIndex(provisional);
@@ -1955,23 +2006,23 @@ function mount(buffer: EditorDocument, viewport: HTMLDivElement, spacer: HTMLDiv
     return true;
   }
 
-  function replaceSelection(before: Selection, inserted: string, removed?: string) {
+  function replaceSelection(before: Selection, inserted: string, removed?: string, kind?: string) {
     if (input.readOnly) { install(before, true); return; }
     const original = removed ?? snapshot.read(before);
     if (original === undefined) { install(before, true); return; }
     if (!original && !inserted) return;
     const end = before.start + inserted.length;
-    commit({ changes: [{ at: before.start, removed: original, inserted }], before, after: { start: end, end, direction: "none" } }, true);
+    commit({ changes: [{ at: before.start, removed: original, inserted }], before, after: { start: end, end, direction: "none" } }, true, kind);
   }
 
   function replaceOutsideWindow(selection: Selection, event: InputEvent): boolean {
     const kind = event.inputType;
-    if (kind.startsWith("delete")) replaceSelection(selection, "");
+    if (kind.startsWith("delete")) replaceSelection(selection, "", undefined, kind);
     else if ((kind === "insertText" || kind === "insertReplacementText" || kind === "insertCompositionText"
       || kind === "insertFromComposition") && event.data !== null) {
-      replaceSelection(selection, window.replacement(event.data));
+      replaceSelection(selection, window.replacement(event.data), undefined, kind);
     } else if (kind === "insertLineBreak" || kind === "insertParagraph") {
-      replaceSelection(selection, window.replacement("\n"));
+      replaceSelection(selection, window.replacement("\n"), undefined, kind);
     } else return false;
     return true;
   }
@@ -1997,6 +2048,7 @@ function mount(buffer: EditorDocument, viewport: HTMLDivElement, spacer: HTMLDiv
   }
 
   function replay(backward: boolean, fallback = selected()) {
+    historyRun = undefined;
     pending = undefined;
     if (detached || composing || input.readOnly) { install(fallback, true); return false; }
     if (buffer.localHistory) {
@@ -2009,7 +2061,13 @@ function mount(buffer: EditorDocument, viewport: HTMLDivElement, spacer: HTMLDiv
       snapshot.close();
       snapshot = buffer.snapshot();
       renewWrapIndex();
-      showSelection({ start: Math.min(start, end), end: Math.max(start, end), direction: fallback.direction }, true);
+      const from = backward ? undo : redo;
+      const to = backward ? redo : undo;
+      const metadata = from.pop();
+      if (metadata) to.push(metadata);
+      const selection = metadata ? backward ? metadata.before : metadata.after
+        : { start: Math.min(start, end), end: Math.max(start, end), direction: fallback.direction };
+      showSelection(selection, true);
       publishHistory();
       return true;
     }
@@ -2155,6 +2213,7 @@ function mount(buffer: EditorDocument, viewport: HTMLDivElement, spacer: HTMLDiv
   }
 
   function revealLocation(row: number, character = 0) {
+    historyRun = undefined;
     if (detached || composing || !Number.isSafeInteger(row) || row < 0
       || !Number.isSafeInteger(character) || character < 0) return false;
     const line = snapshot.line(row);
@@ -2169,6 +2228,7 @@ function mount(buffer: EditorDocument, viewport: HTMLDivElement, spacer: HTMLDiv
   }
 
   function selectRange(range: Span) {
+    historyRun = undefined;
     if (detached || composing || !Number.isSafeInteger(range.start) || !Number.isSafeInteger(range.end)
       || range.start < 0 || range.end < range.start || range.end > snapshot.length
       || snapshot.lineAt(range.start) === undefined || snapshot.lineAt(range.end) === undefined) return false;
@@ -2229,6 +2289,7 @@ function mount(buffer: EditorDocument, viewport: HTMLDivElement, spacer: HTMLDiv
     return () => {
       // These transactions use absolute source offsets from the old revision.
       undo.length = redo.length = 0;
+      historyRun = undefined;
       verticalGoal = undefined;
       cancelDrag();
       snapshot.close();
@@ -2257,6 +2318,7 @@ function mount(buffer: EditorDocument, viewport: HTMLDivElement, spacer: HTMLDiv
     };
   });
   const compositionStart = () => {
+    historyRun = undefined;
     // Subsequent beforeinput events address the marked draft. Retain the
     // original window range so the final diff cannot reinterpret a folded CRLF.
     compositionSelection = { source: selected(), local: parked ? undefined : {
@@ -2321,6 +2383,7 @@ function mount(buffer: EditorDocument, viewport: HTMLDivElement, spacer: HTMLDiv
     showSelection({ start: initial, end: initial, direction: "none" }, true);
   } else resize();
   function suspend() {
+    historyRun = undefined;
     // Uncommitted IME input cannot be carried into a different tab focus.
     if (composing) return false;
     detached = { selection: selected(), top: viewport.scrollTop, left: viewport.scrollLeft, inputLeft: input.scrollLeft,

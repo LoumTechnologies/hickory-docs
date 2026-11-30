@@ -14,6 +14,8 @@ let read: (full: boolean) => string | undefined;
 let clientID: number | undefined;
 let peerCaret: (() => number | undefined) | undefined;
 let peerEdit: ((start: number, end: number, text: string) => boolean) | undefined;
+let peerSource: (() => string | undefined) | undefined;
+let peerUpdates = 0;
 let shape: ((...args: Parameters<EditorSnapshot["wrap"]>) => ReturnType<EditorSnapshot["wrap"]>) | undefined;
 
 function roomEndpoint() {
@@ -63,7 +65,8 @@ if (mode === "native") {
 } else {
   const bindingsPath = "/fixture-room.js";
   const packaged = params.get("roomAssets");
-  const isolatedRoom = mode === "replica-wrap-code" ? await loadPackagedEditorRoom(location.href) : undefined;
+  const isolatedRoom = mode === "replica-wrap-code" || mode === "replica-history"
+    ? await loadPackagedEditorRoom(location.href) : undefined;
   const replica = isolatedRoom ? isolatedRoom.openReplica() : mode !== "room" ? undefined
     : packaged ? await loadPackagedEditorReplica(packaged, source)
     : openReplica(await (await import(/* @vite-ignore */ bindingsPath)).default(), source);
@@ -72,7 +75,15 @@ if (mode === "native") {
     const other = isolatedRoom.openReplica();
     peer = other;
     other.onUpdate = update => { if (!replica.apply(update)) throw new Error("Room rejected the peer edit."); };
-    replica.onUpdate = update => { if (!other.apply(update)) throw new Error("Peer rejected the room edit."); };
+    replica.onUpdate = update => {
+      peerUpdates++;
+      if (!other.apply(update)) throw new Error("Peer rejected the room edit.");
+    };
+    peerSource = () => {
+      const view = other.snapshot();
+      try { return view.read({ start: 0, end: view.length }); }
+      finally { view.close(); }
+    };
     peerEdit = (start, end, text) => {
       const base = other.snapshot();
       try { return other.replace(base, { start, end }, text); }
@@ -84,7 +95,7 @@ if (mode === "native") {
   const app = createRoot(root);
   let closeRoom: (() => void) | undefined;
   const softWrap = mode === "wrap-prose" || mode === "wrap-paragraph" ? "prose"
-    : mode === "wrap-code" || isolatedRoom ? "code" : undefined;
+    : mode === "wrap-code" || mode === "replica-wrap-code" ? "code" : undefined;
   if (softWrap) root.style.width = "100vw";
   const paragraph = mode === "wrap-paragraph" && source
     ? new TextDecoder().decode(source).split("\r\n\r\n", 1)[0] : undefined;
@@ -120,5 +131,5 @@ if (mode === "native") {
   }, { once: true });
 }
 
-Object.assign(window, { editorFixture: { read, clientID, peerCaret, peerEdit, shape } });
+Object.assign(window, { editorFixture: { read, clientID, peerCaret, peerEdit, peerSource, peerUpdateCount: () => peerUpdates, shape } });
 root.dataset.ready = "true";
