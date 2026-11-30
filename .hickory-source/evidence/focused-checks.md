@@ -693,6 +693,59 @@ pass; unrestricted same-turn PRIMARY retention is not promised because it would
 contradict the stock-control observations. Physical input/IME delivery, other
 compositors, remaining host checks and the full editor goal remain open.
 
+### GTK recovery with one mounted editor per OS process
+
+The [GTK room replay](../mechanisms/crates/hick-editor/gtk-host.md) now accepts
+`--separate-processes --artifacts NEW_DIRECTORY`. Each actor mounts one editor
+with its own GTK event loop, source replica and transport. Empty phase-marker
+files order the test commands; document edits and relative selections travel
+only through the real local WebSocket room. One process connects through the
+fault proxy and the other connects directly. This closes the earlier
+same-process-only limitation for this GTK scenario; cross-device execution and
+other hosts remain separate checks.
+
+Both commands passed on X11 with the Release host and real workspace server:
+
+```sh
+DISPLAY=:1 GDK_BACKEND=x11 python3 crates/hick-editor/examples/gtk/verify_room.py target/debug/examples/simple_dev target/editor-linux/gtk/hick_editor_gtk_verify --fault disconnect --separate-processes --artifacts target/editor-linux/gtk-process-confirmed
+DISPLAY=:1 GDK_BACKEND=x11 python3 crates/hick-editor/examples/gtk/verify_room.py target/debug/examples/simple_dev target/editor-linux/gtk/hick_editor_gtk_verify --fault silent --separate-processes --artifacts target/editor-linux/gtk-process-silent
+```
+
+The first actor selects an emoji, detects the outage and inserts an offline
+prefix. The other inserts a suffix from the disconnected base. Reconnect must
+merge both while preserving the first actor's directed UTF-16 selection and
+native reading mark. The observer must receive the actual peer selection before
+letting the first actor Undo and Redo its own prefix; the suffix survives each
+operation. A final delete-only edit removes that suffix. Both actors wait for
+server-confirmed close, and the Python driver checks exact persisted Unicode
+and CRLF source. `processes.json` retains distinct PIDs, commands and zero exit
+statuses; separate peer logs and merged/final PNGs remain beside the synthetic
+workspace. The disconnect observer screenshot was inspected and showed the
+peer's emoji range beside the converged source. These remain GTK action-signal
+replays, not proof of physical keyboard or real IME delivery.
+
+Two failed fixture iterations remain in `gtk-process-disconnect` and
+`gtk-process-frames`. Receiving source/presence did not guarantee a paint frame
+was ready, so captures now settle GTK before snapshotting. The next failure was
+an inverted expectation for the close API: its boolean reports request
+acceptance, while `Closing` and subsequent `Closed` establish confirmation. The
+corrected replay checks those states rather than weakening final persistence.
+The driver now fails promptly on a nonzero actor exit and cleans up both actors
+and the workspace host; it retains per-process status even when a phase fails.
+
+An existing artifact directory was refused before launching the test; a full
+file inventory and SHA-256 comparison showed all retained bytes unchanged.
+A focused failure run with `/bin/false` as both peers exited in 0.29 seconds,
+recorded both status-1 exits, reaped both processes and left the synthetic source
+unchanged (`gtk-process-refused`).
+The original two-view invocation also passed after the driver changes. Focused
+syntax checking, literate reconstruction and editorial audit passed. Source,
+verifier/host/library hashes and the run summary are retained in
+`target/editor-linux/gtk-process-evidence/`. No production editor or clipboard
+behavior changed in this checkpoint. The full platform, rich-editing,
+performance, accessibility and IME requirements remain open; broad regressions
+and their monitoring remain with the maintainer through `just checks-status`.
+
 ## Interpret the results within their scope
 
 These checks exercise core reconstruction and byte mapping; failed saves and discard ordering; serialized generated saves; selected-context coordinates and stale folds; debugger prerequisite setup and dismissal; and disabled actions during a run. They do not certify every clause, native window destruction, real adapter downloads, paid-provider behavior or released-package acceptance.

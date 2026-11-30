@@ -4271,6 +4271,11 @@ with the built `simple_dev` workspace host and GTK replay executable.
 Use `--fault silent` with libsoup 3.6 or newer to blackhole an open socket
 and exercise the keepalive timeout. The driver uses a temporary workspace
 and a loopback proxy. The other peer talks directly to the same server.
+Add `--separate-processes --artifacts NEW_DIRECTORY` to give each mounted actor
+an independent GTK event loop and retain its output, process identities,
+merged/final PNGs and the synthetic workspace. Refuse an existing artifacts
+directory rather than overwriting evidence. The phase markers do not carry
+source or presence; only the room carries those updates.
 
 <gtkhost:copy id="editor-gtk-room-driver">
 import argparse
@@ -4363,10 +4368,10 @@ async def wait_for_room(port):
         await asyncio.sleep(0.1)
 
 
-async def wait_for_marker(path, process):
+async def wait_for_marker(path, processes):
     while not path.is_file():
-        if process.returncode is not None:
-            raise RuntimeError(f"The GTK replay exited before {path.name}")
+        if any(process.returncode is not None for process in processes):
+            raise RuntimeError(f"A GTK replay process exited before {path.name}")
         await asyncio.sleep(0.025)
 
 
@@ -4380,7 +4385,14 @@ async def stop(process):
             await process.wait()
 
 
-async def replay(host_path, editor_path, fault, directory):
+async def successful_exit(process):
+    status = await process.wait()
+    if status:
+        raise RuntimeError(f"GTK replay process {process.pid} exited with status {status}")
+    return status
+
+
+async def replay(host_path, editor_path, fault, directory, separate_processes=False):
     workspace = directory / "workspace"
     workspace.mkdir()
     document = workspace / "room.md"
@@ -4388,7 +4400,7 @@ async def replay(host_path, editor_path, fault, directory):
     env = {**os.environ, "HICKORY_STATE_DIR": str(directory / "state")}
     host = await asyncio.create_subprocess_exec(
         host_path, "--workspace-host", str(workspace), "0", env=env,
-        stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
+        stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, start_new_session=True,
     )
     try:
         port = await asyncio.wait_for(host_port(host), 20)
@@ -4399,20 +4411,39 @@ async def replay(host_path, editor_path, fault, directory):
         server = await asyncio.start_server(proxy.connect, "127.0.0.1", 0)
         async with server:
             proxy_port = server.sockets[0].getsockname()[1]
-            peer = await asyncio.create_subprocess_exec(
-                editor_path, "--room-drop-only", direct, f"ws://127.0.0.1:{proxy_port}{route}",
-                str(directory), env=env,
-            )
+            peers, logs = [], []
             try:
-                await asyncio.wait_for(wait_for_marker(directory / "cut-socket", peer), 18)
+                proxied = f"ws://127.0.0.1:{proxy_port}{route}"
+                commands = ([
+                    [editor_path, "--room-process", "first", proxied, str(directory)],
+                    [editor_path, "--room-process", "second", direct, str(directory)],
+                ] if separate_processes else [[editor_path, "--room-drop-only", direct, proxied, str(directory)]])
+                for number, command in enumerate(commands):
+                    log = (directory / f"peer-{number}.log").open("wb")
+                    logs.append(log)
+                    peers.append(await asyncio.create_subprocess_exec(*command, env=env, stdout=log, stderr=log,
+                                                                      start_new_session=True))
+                await asyncio.wait_for(wait_for_marker(directory / "cut-socket", peers), 18)
                 proxy.interrupt(fault)
-                await asyncio.wait_for(wait_for_marker(directory / "offline-edits", peer), 35)
+                await asyncio.wait_for(wait_for_marker(directory / "offline-edits", peers), 35)
                 await asyncio.wait_for(proxy.refused.wait(), 5)
                 proxy.blocked = False
-                if await asyncio.wait_for(peer.wait(), 28):
-                    raise RuntimeError("The GTK room replay failed")
+                statuses = await asyncio.wait_for(asyncio.gather(*(successful_exit(peer) for peer in peers)), 45)
+                if any(statuses):
+                    raise RuntimeError(f"The GTK room replay failed; inspect peer logs in {directory}")
             finally:
-                await stop(peer)
+                for peer in peers:
+                    await stop(peer)
+                for log in logs:
+                    log.close()
+                (directory / "processes.json").write_text(json.dumps({
+                    "separateProcesses": separate_processes, "fault": fault,
+                    "commands": [[str(value) for value in command] for command in commands],
+                    "processes": [{"pid": peer.pid, "status": peer.returncode} for peer in peers],
+                }, indent=2) + "\n")
+                for number, peer in enumerate(peers):
+                    if peer.returncode:
+                        print((directory / f"peer-{number}.log").read_text(errors="replace")[-8192:])
         expected = "Offline one 😀\r\nsecond line\r\n".encode()
         for _ in range(120):
             if document.read_bytes() == expected:
@@ -4429,9 +4460,18 @@ def main():
     parser.add_argument("host", type=Path)
     parser.add_argument("editor", type=Path)
     parser.add_argument("--fault", choices=("disconnect", "silent"), default="disconnect")
+    parser.add_argument("--separate-processes", action="store_true",
+                        help="Run one mounted editor per OS process and GTK event loop")
+    parser.add_argument("--artifacts", type=Path, help="Retain synthetic workspace, peer logs and captures in a new directory")
     args = parser.parse_args()
-    with tempfile.TemporaryDirectory(prefix="hickory-gtk-room-") as path:
-        asyncio.run(replay(args.host.resolve(), args.editor.resolve(), args.fault, Path(path)))
+    if args.artifacts:
+        args.artifacts.mkdir()
+        asyncio.run(replay(args.host.resolve(), args.editor.resolve(), args.fault,
+                           args.artifacts.resolve(), args.separate_processes))
+    else:
+        with tempfile.TemporaryDirectory(prefix="hickory-gtk-room-") as path:
+            asyncio.run(replay(args.host.resolve(), args.editor.resolve(), args.fault,
+                               Path(path), args.separate_processes))
 
 
 if __name__ == "__main__":
@@ -6092,6 +6132,151 @@ void check_code_wrap(GtkWindow *window) {
 
 </gtkhost:copy>
 
+## Recover two independent GTK editor processes
+
+The room driver also accepts `--separate-processes`: each actor mounts one
+editor in its own OS process and GTK context. Files synchronize replay phases,
+not document data. Both actors exchange source and presence only through the
+real room. The offline actor retains its emoji selection/reading mark, undoes
+and redoes only its prefix, then waits for final delete confirmation before
+closing. The observer must see each phase and peer selection before permitting
+the next command. Persist merged/final views and per-process output when the
+driver receives `--artifacts NEW_DIRECTORY`.
+
+Wait for GTK's paint frame before taking each capture: receiving the new source
+and presence does not prove that the native snapshot is ready. A close request's
+boolean says it was accepted; require the separate `Closing` state and then
+`Closed` confirmation rather than treating acceptance as completed persistence.
+
+<gtkhost:copy id="editor-gtk-room-process-replay">
+#ifdef HICK_EDITOR_GTK_ROOMS
+// Markers coordinate replay phases only; document and presence cross the real
+// WebSocket server. Keep pumping this process's own GTK context while waiting.
+void await_room_marker(const std::filesystem::path &directory, const char *name) {
+    const auto limit = g_get_monotonic_time() + 40 * G_TIME_SPAN_SECOND;
+    while (g_get_monotonic_time() < limit) {
+        if (std::filesystem::is_regular_file(directory / name)) return;
+        if (!g_main_context_iteration(nullptr, FALSE)) g_usleep(2000);
+    }
+    throw std::runtime_error(std::string("Timed out waiting for peer process phase: ") + name);
+}
+
+void check_room_process(bool first, const char *endpoint, const std::filesystem::path &markers) {
+    auto *window = GTK_WINDOW(gtk_window_new());
+    gtk_window_set_default_size(window, 800, 500);
+    auto *editor = mount_widget(window, create_collaborative_editor(first ? 10001 : 10002));
+    auto *view = editor_text_view(editor);
+    auto *buffer = native(editor);
+    require(editor_join_room(editor, endpoint), "Independent GTK process could not join room");
+    require(!gtk_text_view_get_editable(view), "Independent GTK process edited before admission");
+    await_room(editor, editor);
+    const std::string initial = "one 😀\r\nsecond line\r\n";
+    const std::string merged = "Offline one 😀\r\nsecond line!\r\n";
+    const std::string undone = "one 😀\r\nsecond line!\r\n";
+    const std::string final_source = "Offline one 😀\r\nsecond line\r\n";
+    await_text(editor, initial);
+    if (first) {
+        select_emoji(editor, 4);
+        await_room_marker(markers, "second-ready");
+        room_marker(markers, "cut-socket");
+        await_offline(editor);
+        require(gtk_text_view_get_editable(view), "Disconnected process lost its editable draft");
+        require(editor_reveal(editor, 0), "Could not reveal independent offline insertion");
+        g_signal_emit_by_name(view, "insert-at-cursor", "Offline ");
+        finish_native_gesture(editor);
+        select_emoji(editor, 12);
+        check_text(editor, "Offline " + initial);
+        GtkTextIter reading;
+        gtk_text_buffer_get_iter_at_mark(buffer, &reading, gtk_text_buffer_get_insert(buffer));
+        auto *mark = gtk_text_buffer_create_mark(buffer, nullptr, &reading, TRUE);
+        const auto mark_offset = [&] {
+            GtkTextIter at;
+            gtk_text_buffer_get_iter_at_mark(buffer, &at, mark);
+            return gtk_text_iter_get_offset(&at);
+        };
+        room_marker(markers, "offline-selected");
+        await_room_marker(markers, "online-edited");
+        require(gtk_text_buffer_get_has_selection(buffer), "Other process cleared the offline selection");
+        room_marker(markers, "offline-edits");
+        await_text(editor, merged);
+        await_room(editor, editor);
+        const auto retained = editor_source_selection(editor);
+        require(retained && retained->anchor == 14 && retained->caret == 12 && mark_offset() == 12,
+                "Independent reconnect changed source selection or native reading mark");
+        await_room_marker(markers, "merge-observed");
+        settle_viewport();
+        capture_text_view(window, view, markers / "first-merged.png");
+        gtk_widget_activate_action(GTK_WIDGET(view), "text.undo", nullptr);
+        await_text(editor, undone);
+        require(mark_offset() == 4, "Independent local Undo lost the native reading mark");
+        room_marker(markers, "undone");
+        await_room_marker(markers, "undo-observed");
+        gtk_widget_activate_action(GTK_WIDGET(view), "text.redo", nullptr);
+        await_text(editor, merged);
+        require(mark_offset() == 12, "Independent local Redo lost the native reading mark");
+        room_marker(markers, "redone");
+        await_room_marker(markers, "redo-observed");
+        const auto end = hick_editor_utf16_length(editor_snapshot(editor)) - 2;
+        require(editor_reveal(editor, end), "Could not reveal independent final deletion");
+        GtkTextIter bang, after;
+        gtk_text_buffer_get_iter_at_mark(buffer, &after, gtk_text_buffer_get_insert(buffer));
+        bang = after;
+        require(gtk_text_iter_backward_char(&bang) && gtk_text_iter_get_char(&bang) == '!',
+                "Independent final edit was not a delete-only edit");
+        gtk_text_buffer_delete(buffer, &bang, &after);
+        check_text(editor, final_source);
+        require(editor_request_room_close(editor) && editor_room_state(editor) == RoomState::Closing,
+                "Independent process did not enter confirmation wait after accepting close");
+        require(!gtk_text_view_get_editable(view), "Independent closing process remained editable");
+        const auto limit = g_get_monotonic_time() + 12 * G_TIME_SPAN_SECOND;
+        while (editor_room_state(editor) == RoomState::Closing && g_get_monotonic_time() < limit) {
+            if (!g_main_context_iteration(nullptr, FALSE)) g_usleep(2000);
+        }
+        require(editor_room_state(editor) == RoomState::Closed, "Independent final deletion was not confirmed");
+        room_marker(markers, "first-closed");
+    } else {
+        await_peer_selection(editor, 10001, SourceSelection{6, 4});
+        room_marker(markers, "second-ready");
+        await_room_marker(markers, "offline-selected");
+        require(editor_reveal(editor, hick_editor_utf16_length(editor_snapshot(editor)) - 2),
+                "Could not reveal independent online insertion");
+        g_signal_emit_by_name(view, "insert-at-cursor", "!");
+        await_text(editor, undone);
+        room_marker(markers, "online-edited");
+        await_text(editor, merged);
+        await_peer_selection(editor, 10001, SourceSelection{14, 12});
+        settle_viewport();
+        capture_text_view(window, view, markers / "second-merged.png");
+        room_marker(markers, "merge-observed");
+        await_room_marker(markers, "undone");
+        await_text(editor, undone);
+        await_peer_selection(editor, 10001, SourceSelection{6, 4});
+        room_marker(markers, "undo-observed");
+        await_room_marker(markers, "redone");
+        await_text(editor, merged);
+        await_peer_selection(editor, 10001, SourceSelection{14, 12});
+        room_marker(markers, "redo-observed");
+        await_room_marker(markers, "first-closed");
+        await_text(editor, final_source);
+        await_peer_selection(editor, 10001, std::nullopt);
+        settle_viewport();
+        capture_text_view(window, view, markers / "second-final.png");
+        require(editor_request_room_close(editor), "Converged independent observer refused close");
+        const auto limit = g_get_monotonic_time() + 12 * G_TIME_SPAN_SECOND;
+        while (editor_room_state(editor) == RoomState::Closing && g_get_monotonic_time() < limit) {
+            if (!g_main_context_iteration(nullptr, FALSE)) g_usleep(2000);
+        }
+        require(editor_room_state(editor) == RoomState::Closed, "Independent observer closed before confirmation");
+    }
+    gtk_window_destroy(window);
+    std::cout << "Independent GTK process " << (first ? 10001 : 10002)
+              << " verified real-room edits, presence, local history and confirmed source\n";
+}
+
+#endif
+
+</gtkhost:copy>
+
 ## Separate native selection ownership from replica recovery
 
 The live-room replay collapses a selection, types a prefix and immediately
@@ -7115,6 +7300,14 @@ int main(int argc, char **argv) {
             return 0;
         }
 #ifdef HICK_EDITOR_GTK_ROOMS
+        if (argc == 5 && std::string_view(argv[1]) == "--room-process") {
+            require(std::string_view(argv[2]) == "first" || std::string_view(argv[2]) == "second",
+                    "Supply first or second as the independent room actor");
+            require(gtk_init_check(), "GTK could not open a display");
+            g_object_set(gtk_settings_get_default(), "gtk-enable-animations", FALSE, nullptr);
+            check_room_process(std::string_view(argv[2]) == "first", argv[3], argv[4]);
+            return 0;
+        }
         const bool direct_room = argc == 3 && std::string_view(argv[1]) == "--room-only";
         const bool dropped_room = argc == 5 && std::string_view(argv[1]) == "--room-drop-only";
         if (direct_room || dropped_room) {
@@ -7291,5 +7484,5 @@ int main(int argc, char **argv) {
 <gtkhost:file path="crates/hick-editor/examples/gtk/editor_room.cpp"><gtkhost:paste select="#editor-gtk-room-transport"/></gtkhost:file>
 <gtkhost:file path="crates/hick-editor/examples/gtk/verify_room.py"><gtkhost:paste select="#editor-gtk-room-driver"/></gtkhost:file>
 <gtkhost:file path="crates/hick-editor/examples/gtk/CMakeLists.txt"><gtkhost:paste select="#editor-gtk-cmake"/></gtkhost:file>
-<gtkhost:file path="crates/hick-editor/examples/gtk/verify.cpp"><gtkhost:paste select="#editor-gtk-replay"/><gtkhost:paste select="#editor-gtk-primary-replay"/><gtkhost:paste select="#editor-gtk-prose-replay"/><gtkhost:paste select="#editor-gtk-prose-replicas"/><gtkhost:paste select="#editor-gtk-paragraph-replay"/><gtkhost:paste select="#editor-gtk-accessibility"/><gtkhost:paste select="#editor-gtk-benchmark"/><gtkhost:paste select="#editor-gtk-verifier-main"/></gtkhost:file>
+<gtkhost:file path="crates/hick-editor/examples/gtk/verify.cpp"><gtkhost:paste select="#editor-gtk-replay"/><gtkhost:paste select="#editor-gtk-room-process-replay"/><gtkhost:paste select="#editor-gtk-primary-replay"/><gtkhost:paste select="#editor-gtk-prose-replay"/><gtkhost:paste select="#editor-gtk-prose-replicas"/><gtkhost:paste select="#editor-gtk-paragraph-replay"/><gtkhost:paste select="#editor-gtk-accessibility"/><gtkhost:paste select="#editor-gtk-benchmark"/><gtkhost:paste select="#editor-gtk-verifier-main"/></gtkhost:file>
 </gtkhost:doc>

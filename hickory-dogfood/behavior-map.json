@@ -36611,6 +36611,7 @@
       "construction": "fragments",
       "fragments": [
         "editor-gtk-replay",
+        "editor-gtk-room-process-replay",
         "editor-gtk-primary-replay",
         "editor-gtk-prose-replay",
         "editor-gtk-prose-replicas",

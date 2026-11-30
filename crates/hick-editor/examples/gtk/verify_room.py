@@ -88,10 +88,10 @@ async def wait_for_room(port):
         await asyncio.sleep(0.1)
 
 
-async def wait_for_marker(path, process):
+async def wait_for_marker(path, processes):
     while not path.is_file():
-        if process.returncode is not None:
-            raise RuntimeError(f"The GTK replay exited before {path.name}")
+        if any(process.returncode is not None for process in processes):
+            raise RuntimeError(f"A GTK replay process exited before {path.name}")
         await asyncio.sleep(0.025)
 
 
@@ -105,7 +105,14 @@ async def stop(process):
             await process.wait()
 
 
-async def replay(host_path, editor_path, fault, directory):
+async def successful_exit(process):
+    status = await process.wait()
+    if status:
+        raise RuntimeError(f"GTK replay process {process.pid} exited with status {status}")
+    return status
+
+
+async def replay(host_path, editor_path, fault, directory, separate_processes=False):
     workspace = directory / "workspace"
     workspace.mkdir()
     document = workspace / "room.md"
@@ -113,7 +120,7 @@ async def replay(host_path, editor_path, fault, directory):
     env = {**os.environ, "HICKORY_STATE_DIR": str(directory / "state")}
     host = await asyncio.create_subprocess_exec(
         host_path, "--workspace-host", str(workspace), "0", env=env,
-        stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
+        stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, start_new_session=True,
     )
     try:
         port = await asyncio.wait_for(host_port(host), 20)
@@ -124,20 +131,39 @@ async def replay(host_path, editor_path, fault, directory):
         server = await asyncio.start_server(proxy.connect, "127.0.0.1", 0)
         async with server:
             proxy_port = server.sockets[0].getsockname()[1]
-            peer = await asyncio.create_subprocess_exec(
-                editor_path, "--room-drop-only", direct, f"ws://127.0.0.1:{proxy_port}{route}",
-                str(directory), env=env,
-            )
+            peers, logs = [], []
             try:
-                await asyncio.wait_for(wait_for_marker(directory / "cut-socket", peer), 18)
+                proxied = f"ws://127.0.0.1:{proxy_port}{route}"
+                commands = ([
+                    [editor_path, "--room-process", "first", proxied, str(directory)],
+                    [editor_path, "--room-process", "second", direct, str(directory)],
+                ] if separate_processes else [[editor_path, "--room-drop-only", direct, proxied, str(directory)]])
+                for number, command in enumerate(commands):
+                    log = (directory / f"peer-{number}.log").open("wb")
+                    logs.append(log)
+                    peers.append(await asyncio.create_subprocess_exec(*command, env=env, stdout=log, stderr=log,
+                                                                      start_new_session=True))
+                await asyncio.wait_for(wait_for_marker(directory / "cut-socket", peers), 18)
                 proxy.interrupt(fault)
-                await asyncio.wait_for(wait_for_marker(directory / "offline-edits", peer), 35)
+                await asyncio.wait_for(wait_for_marker(directory / "offline-edits", peers), 35)
                 await asyncio.wait_for(proxy.refused.wait(), 5)
                 proxy.blocked = False
-                if await asyncio.wait_for(peer.wait(), 28):
-                    raise RuntimeError("The GTK room replay failed")
+                statuses = await asyncio.wait_for(asyncio.gather(*(successful_exit(peer) for peer in peers)), 45)
+                if any(statuses):
+                    raise RuntimeError(f"The GTK room replay failed; inspect peer logs in {directory}")
             finally:
-                await stop(peer)
+                for peer in peers:
+                    await stop(peer)
+                for log in logs:
+                    log.close()
+                (directory / "processes.json").write_text(json.dumps({
+                    "separateProcesses": separate_processes, "fault": fault,
+                    "commands": [[str(value) for value in command] for command in commands],
+                    "processes": [{"pid": peer.pid, "status": peer.returncode} for peer in peers],
+                }, indent=2) + "\n")
+                for number, peer in enumerate(peers):
+                    if peer.returncode:
+                        print((directory / f"peer-{number}.log").read_text(errors="replace")[-8192:])
         expected = "Offline one 😀\r\nsecond line\r\n".encode()
         for _ in range(120):
             if document.read_bytes() == expected:
@@ -154,9 +180,18 @@ def main():
     parser.add_argument("host", type=Path)
     parser.add_argument("editor", type=Path)
     parser.add_argument("--fault", choices=("disconnect", "silent"), default="disconnect")
+    parser.add_argument("--separate-processes", action="store_true",
+                        help="Run one mounted editor per OS process and GTK event loop")
+    parser.add_argument("--artifacts", type=Path, help="Retain synthetic workspace, peer logs and captures in a new directory")
     args = parser.parse_args()
-    with tempfile.TemporaryDirectory(prefix="hickory-gtk-room-") as path:
-        asyncio.run(replay(args.host.resolve(), args.editor.resolve(), args.fault, Path(path)))
+    if args.artifacts:
+        args.artifacts.mkdir()
+        asyncio.run(replay(args.host.resolve(), args.editor.resolve(), args.fault,
+                           args.artifacts.resolve(), args.separate_processes))
+    else:
+        with tempfile.TemporaryDirectory(prefix="hickory-gtk-room-") as path:
+            asyncio.run(replay(args.host.resolve(), args.editor.resolve(), args.fault,
+                               Path(path), args.separate_processes))
 
 
 if __name__ == "__main__":
