@@ -37,6 +37,7 @@
 #include <QHash>
 #include <QKeyEvent>
 #include <QPromise>
+#include <QPointer>
 #include <QRandomGenerator>
 #include <QThreadPool>
 #include <QVariant>
@@ -113,6 +114,7 @@ private:
         prepareEditor(editor, caret, markdown);
         panes.insert(id, {editor, 0, std::shared_ptr<HickEditorSnapshot>(editor->captureSource())});
         owned.release();
+        watchSelection(id, editor);
         editor->onWorkspaceEdit([this, id, editor](hick_editor::Editor::WorkspaceEdit edit) {
             auto pane = panes.find(id);
             if (pane == panes.end() || pane->editor != editor) return;
@@ -159,9 +161,11 @@ private:
         auto pane = panes.insert(id, {editor, 0, {}});
         owned.release();
         pane->room = room;
+        watchSelection(id, editor);
         editor->onReplicaSourceEdits([this, id, editor](const auto &edits) {
             auto current = panes.find(id);
             if (current == panes.end() || current->editor != editor) return;
+            current->delivered = std::shared_ptr<HickEditorSnapshot>(editor->captureSource());
             QVariantList batch;
             for (const auto &edit : edits) batch.push_back(QVariantMap{
                 {QStringLiteral("start"), double(edit.range.start)}, {QStringLiteral("end"), double(edit.range.end)},
@@ -169,9 +173,16 @@ private:
             emit roomEdited(id, current->revision++, batch);
         });
         room->onAdmissionRequested([this, id](int ticket) { emit roomAdmission(id, ticket); });
-        room->onStateChanged([this, id](auto state) {
+        room->onStateChanged([this, id, editor](auto state) {
             using State = hick_editor::EditorRoom::State;
-            if (state == State::Synced) emit roomState(id, QStringLiteral("synced"));
+            if (state == State::Synced) {
+                const auto current = panes.find(id);
+                if (current != panes.end() && current->editor == editor) {
+                    current->delivered = std::shared_ptr<HickEditorSnapshot>(editor->captureSource());
+                    queueSelection(id, editor);
+                }
+                emit roomState(id, QStringLiteral("synced"));
+            }
             else if (state == State::Offline) emit roomState(id, QStringLiteral("offline"));
             else if (state == State::Connecting) emit roomState(id, QStringLiteral("connecting"));
             else if (state == State::Failed) emit roomState(id, QStringLiteral("failed"));
@@ -269,6 +280,7 @@ protected:
 
 signals:
     void sourceEdited(const QString &id, int base, double start, double end, const QString &text);
+    void sourceSelectionChanged(const QString &id, int base, double anchor, double caret);
     void sourceBatchEdited(const QString &id, int base, const QVariantList &edits, double caret);
     void saveRequested(const QString &id);
 #ifdef HICK_EDITOR_QT_ROOMS
@@ -312,6 +324,31 @@ private:
         return request->future();
     }
 
+    void queueSelection(const QString &id, hick_editor::Editor *editor)
+    {
+        auto pane = panes.find(id);
+        if (pane == panes.end() || pane->editor != editor || pane->selectionPending) return;
+        pane->selectionPending = true;
+        const QPointer<hick_editor::Editor> retained(editor);
+        QTimer::singleShot(0, this, [this, id, retained] {
+            auto pane = panes.find(id);
+            if (!retained || pane == panes.end() || pane->editor != retained.data()) return;
+            pane->selectionPending = false;
+            const auto source = retained->captureSource();
+            if (!pane->delivered || !hick_editor_snapshot_matches(source.get(), pane->delivered.get())) return;
+            const auto selected = retained->sourceSelection();
+            emit sourceSelectionChanged(id, pane->revision, double(selected.anchor), double(selected.caret));
+        });
+    }
+
+    void watchSelection(const QString &id, hick_editor::Editor *editor)
+    {
+        const auto observe = [this, id, editor] { queueSelection(id, editor); };
+        connect(editor->textControl(), &QPlainTextEdit::cursorPositionChanged, this, observe);
+        connect(editor->textControl(), &QPlainTextEdit::selectionChanged, this, observe);
+        observe();
+    }
+
     void prepareEditor(hick_editor::Editor *editor, int caret, bool markdown)
     {
         editor->hide();
@@ -337,6 +374,7 @@ private:
         hick_editor::Editor *editor = nullptr;
         int revision = 0;
         std::shared_ptr<HickEditorSnapshot> delivered;
+        bool selectionPending = false;
 #ifdef HICK_EDITOR_QT_ROOMS
         hick_editor::EditorRoom *room = nullptr;
 #endif

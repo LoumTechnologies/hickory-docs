@@ -69727,6 +69727,28 @@
         "editor-qt-anthy-process"
       ],
       "narrative_owner": "mechanism:crates/hick-editor"
+    },
+    "apps/web/src/simple/DesktopSourceSelection.ts": {
+      "source": ".hickory-source/frontends/apps/web/src/simple/Document.tsx.md",
+      "owner": "simple-frontends",
+      "used_by": [],
+      "role": "implementation",
+      "sha256": "5b7dbd431f07a8a9e2df587033548745979736c07705ca7f49214eda81ceff0c",
+      "construction": "fragments",
+      "fragments": [
+        "simple-desktop-source-selection"
+      ]
+    },
+    "apps/web/src/simple/DesktopSourceSelection.test.ts": {
+      "source": ".hickory-source/frontends/apps/web/src/simple/Document.tsx.md",
+      "owner": "simple-frontends",
+      "used_by": [],
+      "role": "test",
+      "sha256": "6c14fd6b25da2148194340ea90f5e2e017f261fb028e352667ea8063fa059ac5",
+      "construction": "fragments",
+      "fragments": [
+        "simple-desktop-source-selection-test"
+      ]
     }
   },
   "evidence_records": [

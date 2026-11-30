@@ -127,6 +127,14 @@ before admitting writes. Keep the room mounted when switching tabs, mirror
 its ordered edits into the draft, and use the engine's saved source to
 confirm persistence. Plain files and larger documents use standalone editing.
 
+Native cursor movement is an observation, not an edit. Coalesce cursor and
+selection signals until Qt completes its native handler, then query the editor's
+logical source selection (including private composition/repair state). Keep the
+callback bound to the bridge, retain only a weak editor pointer and reject
+closed/replaced panes or a snapshot different from the one delivered to the
+workspace. Publish the current pane revision with both UTF-16 endpoints. This
+updates status and command context without granting write permission.
+
 <ui:copy id="linux-simple-workspace-window">
 #include <KAboutData>
 #include <KMainWindow>
@@ -167,6 +175,7 @@ confirm persistence. Plain files and larger documents use standalone editing.
 #include <QHash>
 #include <QKeyEvent>
 #include <QPromise>
+#include <QPointer>
 #include <QRandomGenerator>
 #include <QThreadPool>
 #include <QVariant>
@@ -243,6 +252,7 @@ private:
         prepareEditor(editor, caret, markdown);
         panes.insert(id, {editor, 0, std::shared_ptr<HickEditorSnapshot>(editor->captureSource())});
         owned.release();
+        watchSelection(id, editor);
         editor->onWorkspaceEdit([this, id, editor](hick_editor::Editor::WorkspaceEdit edit) {
             auto pane = panes.find(id);
             if (pane == panes.end() || pane->editor != editor) return;
@@ -289,9 +299,11 @@ private:
         auto pane = panes.insert(id, {editor, 0, {}});
         owned.release();
         pane->room = room;
+        watchSelection(id, editor);
         editor->onReplicaSourceEdits([this, id, editor](const auto &edits) {
             auto current = panes.find(id);
             if (current == panes.end() || current->editor != editor) return;
+            current->delivered = std::shared_ptr<HickEditorSnapshot>(editor->captureSource());
             QVariantList batch;
             for (const auto &edit : edits) batch.push_back(QVariantMap{
                 {QStringLiteral("start"), double(edit.range.start)}, {QStringLiteral("end"), double(edit.range.end)},
@@ -299,9 +311,16 @@ private:
             emit roomEdited(id, current->revision++, batch);
         });
         room->onAdmissionRequested([this, id](int ticket) { emit roomAdmission(id, ticket); });
-        room->onStateChanged([this, id](auto state) {
+        room->onStateChanged([this, id, editor](auto state) {
             using State = hick_editor::EditorRoom::State;
-            if (state == State::Synced) emit roomState(id, QStringLiteral("synced"));
+            if (state == State::Synced) {
+                const auto current = panes.find(id);
+                if (current != panes.end() && current->editor == editor) {
+                    current->delivered = std::shared_ptr<HickEditorSnapshot>(editor->captureSource());
+                    queueSelection(id, editor);
+                }
+                emit roomState(id, QStringLiteral("synced"));
+            }
             else if (state == State::Offline) emit roomState(id, QStringLiteral("offline"));
             else if (state == State::Connecting) emit roomState(id, QStringLiteral("connecting"));
             else if (state == State::Failed) emit roomState(id, QStringLiteral("failed"));
@@ -399,6 +418,7 @@ protected:
 
 signals:
     void sourceEdited(const QString &id, int base, double start, double end, const QString &text);
+    void sourceSelectionChanged(const QString &id, int base, double anchor, double caret);
     void sourceBatchEdited(const QString &id, int base, const QVariantList &edits, double caret);
     void saveRequested(const QString &id);
 #ifdef HICK_EDITOR_QT_ROOMS
@@ -442,6 +462,31 @@ private:
         return request->future();
     }
 
+    void queueSelection(const QString &id, hick_editor::Editor *editor)
+    {
+        auto pane = panes.find(id);
+        if (pane == panes.end() || pane->editor != editor || pane->selectionPending) return;
+        pane->selectionPending = true;
+        const QPointer<hick_editor::Editor> retained(editor);
+        QTimer::singleShot(0, this, [this, id, retained] {
+            auto pane = panes.find(id);
+            if (!retained || pane == panes.end() || pane->editor != retained.data()) return;
+            pane->selectionPending = false;
+            const auto source = retained->captureSource();
+            if (!pane->delivered || !hick_editor_snapshot_matches(source.get(), pane->delivered.get())) return;
+            const auto selected = retained->sourceSelection();
+            emit sourceSelectionChanged(id, pane->revision, double(selected.anchor), double(selected.caret));
+        });
+    }
+
+    void watchSelection(const QString &id, hick_editor::Editor *editor)
+    {
+        const auto observe = [this, id, editor] { queueSelection(id, editor); };
+        connect(editor->textControl(), &QPlainTextEdit::cursorPositionChanged, this, observe);
+        connect(editor->textControl(), &QPlainTextEdit::selectionChanged, this, observe);
+        observe();
+    }
+
     void prepareEditor(hick_editor::Editor *editor, int caret, bool markdown)
     {
         editor->hide();
@@ -467,6 +512,7 @@ private:
         hick_editor::Editor *editor = nullptr;
         int revision = 0;
         std::shared_ptr<HickEditorSnapshot> delivered;
+        bool selectionPending = false;
 #ifdef HICK_EDITOR_QT_ROOMS
         hick_editor::EditorRoom *room = nullptr;
 #endif
@@ -1081,6 +1127,16 @@ X11 mouse and keyboard input to the installed Qt window. Open the Blazor demo
 text at large-file scale, jump to the true document end, and require the guarded
 Save shortcut to publish just the intended edit while preserving line endings.
 
+Set `HICKORY_LINUX_TEST_BINARY` to an isolated staged application instead of
+reusing the ordinary build prefix. `HICKORY_LINUX_TEST_ARTIFACTS` names a fresh
+directory to retain the synthetic workspace, application logs, observed bounds
+and exact-save receipt. Native captures use the X11 window pixels, including the
+child Qt editor; a WebEngine page screenshot alone cannot show that child.
+Default runs retain their existing temporary-directory cleanup. Before typing,
+require the footer to observe the source-level Ctrl+End position. After saving,
+Undo must first remain a draft, then save back to the exact original bytes;
+Redo and Save must restore the exact edited bytes.
+
 The same rendered witness checks the shadow-root boundary in both system color
 schemes. Table furniture must inherit the surrounding scheme and retain readable
 contrast; changing the scheme must keep the mounted widget and source intact.
@@ -1091,6 +1147,7 @@ import assert from "node:assert/strict";
 import { execFile, spawn } from "node:child_process";
 import { once } from "node:events";
 import { access, mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { createWriteStream } from "node:fs";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -1102,11 +1159,15 @@ import { chromium, expect } from "../apps/web/node_modules/@playwright/test/inde
 const hostOnly = process.argv.includes("--host-only");
 const nativeEditor = !hostOnly && process.env.HICKORY_RUST_EDITOR === "1";
 const run = promisify(execFile);
-const binary = resolve(hostOnly
+const binary = resolve(process.env.HICKORY_LINUX_TEST_BINARY ?? (hostOnly
   ? "target/debug/examples/simple_dev"
-  : "target/simple-linux/app/bin/hickory-simple");
+  : "target/simple-linux/app/bin/hickory-simple"));
 await access(binary);
-const temporary = await mkdtemp(join(tmpdir(), "hickory-linux-"));
+const artifacts = process.env.HICKORY_LINUX_TEST_ARTIFACTS
+  ? resolve(process.env.HICKORY_LINUX_TEST_ARTIFACTS) : null;
+if (artifacts) await mkdir(artifacts); // Refuse to overwrite an earlier receipt.
+const temporary = artifacts ? join(artifacts, "run") : await mkdtemp(join(tmpdir(), "hickory-linux-"));
+if (artifacts) await mkdir(temporary);
 const project = join(temporary, "workspace");
 await mkdir(project);
 const file = "note + #é.txt";
@@ -1166,7 +1227,12 @@ if (debug) settings.QTWEBENGINE_REMOTE_DEBUGGING = new URL(debug).host;
 const args = hostOnly
   ? ["--linux-host", project, resolve("target/simple-linux/web"), "0"]
   : ["--port", "0", source];
-const app = spawn(binary, args, { env: settings, stdio: ["pipe", "pipe", "inherit"] });
+const app = spawn(binary, args, { env: settings, stdio: ["pipe", "pipe", artifacts ? "pipe" : "inherit"] });
+const appLog = artifacts ? createWriteStream(join(artifacts, "application.log")) : null;
+if (appLog) {
+  app.stdout.pipe(appLog, { end: false });
+  app.stderr.pipe(appLog, { end: false });
+}
 const stopped = once(app, "exit");
 let port;
 const output = createInterface({ input: app.stdout });
@@ -1205,14 +1271,45 @@ async function verifyNativeEditor(page) {
     const result = await xdotool(["search", "--onlyvisible", "--all", "--pid", String(app.pid), "--name", "^Hickory Docs"]).catch(() => null);
     return result?.stdout.trim().split("\n")[0];
   }, "the native KDE window");
+  const capture = async name => {
+    if (!artifacts) return;
+    const geometry = (await xdotool(["getwindowgeometry", "--shell", window])).stdout;
+    const values = Object.fromEntries(geometry.trim().split("\n").map(line => line.split("=")));
+    await run("python3", ["-c", "from PIL import ImageGrab; import sys,os; x,y,w,h=map(int,sys.argv[2:]); ImageGrab.grab(bbox=(x,y,x+w,y+h),xdisplay=os.environ['DISPLAY']).save(sys.argv[1])",
+      join(artifacts, name + ".png"), values.X, values.Y, values.WIDTH, values.HEIGHT]);
+  };
+  await capture("native-open");
   await xdotool(["windowfocus", "--sync", window, "mousemove", "--window", window,
     String(Math.round(bounds.x + 20)), String(Math.round(bounds.y + 10)), "click", "1",
-    "key", "--clearmodifiers", "ctrl+End", "x"]);
+    "key", "--clearmodifiers", "ctrl+End"]);
+  const endLine = 1 + fixture.reduce((count, byte) => count + (byte === 10 ? 1 : 0), 0);
+  await expect(page.getByLabel("Document status", { exact: true }).getByLabel("Editor position", { exact: true })).toHaveText(`Ln ${endLine}, Col 1`);
+  await capture("native-end");
+  await xdotool(["key", "--clearmodifiers", "x"]);
   assert.ok((await readFile(source)).equals(fixture), "Typing must only change the editor draft.");
   await xdotool(["key", "--clearmodifiers", "ctrl+s"]);
   const expected = Buffer.concat([fixture, Buffer.from("x")]);
   await until(async () => (await stat(source)).size === expected.length, "the native guarded save");
   assert.ok((await readFile(source)).equals(expected), "Save must preserve every byte outside the native edit.");
+  await expect(page.locator('[aria-label="Document status"] [title="Saved"]')).toBeVisible({ timeout: 25000 });
+  await capture("native-saved");
+  await xdotool(["key", "--clearmodifiers", "ctrl+z"]);
+  await expect(page.getByLabel("Document status", { exact: true }).getByLabel("Editor position", { exact: true })).toHaveText(`Ln ${endLine}, Col 1`);
+  assert.ok((await readFile(source)).equals(expected), "Undo must remain a draft until saved.");
+  await xdotool(["key", "--clearmodifiers", "ctrl+s"]);
+  await until(async () => (await stat(source)).size === fixture.length, "the saved native Undo");
+  await expect(page.locator('[aria-label="Document status"] [title="Saved"]')).toBeVisible({ timeout: 25000 });
+  assert.ok((await readFile(source)).equals(fixture), "Saved Undo must restore every original byte.");
+  await xdotool(["key", "--clearmodifiers", "ctrl+shift+z"]);
+  await expect(page.getByLabel("Document status", { exact: true }).getByLabel("Editor position", { exact: true })).toHaveText(`Ln ${endLine}, Col 2`);
+  await xdotool(["key", "--clearmodifiers", "ctrl+s"]);
+  await expect(page.locator('[aria-label="Document status"] [title="Saved"]')).toBeVisible({ timeout: 25000 });
+  await until(async () => (await stat(source)).size === expected.length, "the saved native Redo");
+  assert.ok((await readFile(source)).equals(expected), "Redo and Save must restore the exact native edit.");
+  if (artifacts) await writeFile(join(artifacts, "result.json"), JSON.stringify({
+    binary, pid: app.pid, window, file, fixtureBytes: fixture.length, savedBytes: expected.length,
+    nativeBounds: bounds, canceledOpen: admission, exactSave: true, nativeUndoRedo: true,
+  }, null, 2) + "\n");
   console.log(`KDE native source smoke saved an exact edit in ${fixture.length} bytes.`);
 }
 
@@ -1322,7 +1419,8 @@ try {
       app.kill("SIGKILL");
       await stopped;
     }
-    await rm(temporary, { recursive: true, force: true });
+    if (appLog) { appLog.end(); await once(appLog, "finish"); }
+    if (!artifacts) await rm(temporary, { recursive: true, force: true });
   }
 }
 </ui:copy>

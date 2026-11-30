@@ -143639,6 +143639,22 @@
       "symbol": "Run packaged Anthy with relocated dictionaries and isolated user state",
       "basis": "explained-behavior",
       "original_range": null
+    },
+    {
+      "id": "simple-desktop-source-selection",
+      "output": "apps/web/src/simple/DesktopSourceSelection.ts",
+      "page": ".hickory-source/frontends/apps/web/src/simple/Document.tsx.md",
+      "symbol": "Observe native caret only for matching source and safe source endpoints",
+      "basis": "explained-behavior",
+      "original_range": null
+    },
+    {
+      "id": "simple-desktop-source-selection-test",
+      "output": "apps/web/src/simple/DesktopSourceSelection.test.ts",
+      "page": ".hickory-source/frontends/apps/web/src/simple/Document.tsx.md",
+      "symbol": "Reject stale and split native coordinates without changing readonly source",
+      "basis": "explained-behavior",
+      "original_range": null
     }
   ],
   "explanation_gaps": {

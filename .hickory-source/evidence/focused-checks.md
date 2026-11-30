@@ -881,6 +881,63 @@ rich/performance/native acceptance across the required platforms stays open.
 The full goal remains active. Broad regressions and post-commit monitoring remain
 with the maintainer via `just checks-status`.
 
+### KDE application embedding and native caret status
+
+Built the actual `apps/linux-simple` KMainWindow application in the isolated
+`target/editor-linux/kde-native` prefix with the shared Rust library and Qt
+native source editor enabled. This uses KDE Frameworks 6.24.0, Qt/WebEngine
+6.10.2 and the extracted QtWebSockets SDK. The generated compile flags include
+native source, Markdown, KaTeX and room support; this run selects standalone
+editing, not a live room. The staged application links its own `libhick_editor.so`.
+
+The focused native smoke found a workspace integration bug: Ctrl+End moved the
+Qt editor to EOF while the footer remained at line 1. The scoped pre-fix failure
+is retained in `smoke-caret-scoped-before`. The bridge now coalesces native
+selection signals until Qt finishes its handler, then emits logical UTF-16
+source selection with the delivered snapshot and current revision. A weak
+editor reference and pane identity reject replaced or closed editors. The
+workspace also checks the current source, revision, lease and both endpoint
+boundaries. Observation changes only the caret and publication, including for
+readonly buffers; it does not grant write permission or dirty the document.
+
+Executed focused checks:
+
+- Nine `DesktopSourceSelection.test.ts` tests passed: caret publication without
+  text/dirty/readonly mutation, duplicate suppression, stale revision/source
+  rejection, and invalid, fractional, nonfinite, split-surrogate and split-CRLF
+  endpoints.
+- Web TypeScript checking, the isolated Vite build and native CMake build/install
+  passed. The first Vite invocation used the repository root and failed to find
+  `index.html`; rebuilding from `apps/web` resolved that invocation error.
+- `HICKORY_RUST_EDITOR=1` with `HICKORY_LINUX_TEST_BINARY` pointing at the isolated
+  app passed the focused native branch of `scripts/test-simple-linux.mjs`.
+  The final run used a private D-Bus session and XDG profile on Xvfb/X11.
+  Real X11 mouse/keyboard input opened the native editor with its containing
+  file tree, navigated the 30,477,708-byte scaled Blazor fixture to line 815234,
+  observed Col 1 before typing, typed `x` and saved exactly 30,477,709 bytes.
+  Every original byte, including CRLF, remained unchanged. Undo stayed a draft
+  until Save, then restored the exact original bytes; Redo and Save restored
+  the exact edited bytes. A canceled asynchronous native open still refused
+  its old request and admitted a replacement with the same pane ID.
+- Native window captures were inspected, including the file tree, Qt child
+  editor, EOF caret and Saved status. Receipts, workspace, logs and PNGs are
+  retained in `target/editor-linux/kde-native/smoke-final`; earlier after-fix
+  runs are in `smoke-caret-after` and `smoke-history`. Portal/PipeWire/wallet
+  warnings are retained in the isolated session log.
+
+To repeat, set `DISPLAY`, the extracted QtWebSockets `LD_LIBRARY_PATH`,
+`HICKORY_RUST_EDITOR=1`, `HICKORY_LINUX_TEST_BINARY` and a fresh
+`HICKORY_LINUX_TEST_ARTIFACTS` directory. Set private XDG config/cache/data/runtime
+paths before `dbus-run-session -- node scripts/test-simple-linux.mjs` so activated
+session helpers inherit them too. Native captures require Pillow's X11 ImageGrab.
+
+This supersedes the untested KDE application-embedding gap only for this
+standalone navigation/edit/save/history/canceled-open flow. It does not establish
+KDE room integration, clipboard, full native accessibility, Wayland, all rich
+content or remaining performance behavior. Apple/Windows runtime evidence and
+the full cross-platform goal remain open. Broad regressions and post-commit
+monitoring remain with the maintainer via `just checks-status`.
+
 ### Qt large-file measurements and Unicode shaping
 
 The Qt verifier now accepts `--benchmark UTF8_FILE NEW_DIRECTORY`. Each fresh

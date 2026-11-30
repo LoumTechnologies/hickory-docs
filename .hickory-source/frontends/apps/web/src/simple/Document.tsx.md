@@ -77,6 +77,7 @@ do not request the catalog.
 
 <ui:copy id="simple-browser-semantic-locations">
 import { useElementAuthoring } from './ElementAuthoring';
+import { applyDesktopSelection } from "./DesktopSourceSelection";
 import {sourceText,authoredSource,authoredOffset,editorOffset,editorOffsetIn,authoredChanges,authoredInsert,authoredReplacement} from './SourceText';
 import {sourceSnippets,moveSourceSnippet,finishSourceSnippet,openSourceSnippetChoices,sourceSnippetMenuState,readSourceEditorIntent,dispatchSourceSnippetTransactions} from './SourceSnippets';
 import {useCoverageLineActions} from "./SourceCoverage";
@@ -827,6 +828,83 @@ The desktop workspace mirrors Qt's Replace All as one source revision.
 Check every range against the original draft before changing the buffer,
 then compose the new draft once from the ranges and untouched segments.
 
+## Accept native selection only for the current source
+
+The native desktop pane must update the workspace caret even when no text was
+typed. A source revision is part of this observation: equal bytes alone do not
+make an old event current. Validate both source UTF-16 endpoints, refusing split
+surrogates and CRLF boundaries. Publish only a changed caret, leaving text,
+dirty state and readonly permissions untouched. Closed-pane/namespace leases
+remain checked by the receiver before calling this shared guard.
+
+<ui:copy id="simple-desktop-source-selection">
+export function applyDesktopSelection(
+  target: { text: string; caretOffset: number; publish(): void },
+  current: { source: string; revision: number },
+  observed: { revision: number; anchor: number; caret: number },
+): boolean {
+  if (!Number.isSafeInteger(current.revision) || current.revision < 0 || observed.revision !== current.revision
+    || target.text !== current.source) return false;
+  const boundary = (offset: number) => {
+    if (!Number.isSafeInteger(offset) || offset < 0 || offset > current.source.length) return false;
+    const left = current.source.charCodeAt(offset - 1), right = current.source.charCodeAt(offset);
+    return !(left === 13 && right === 10)
+      && !(left >= 0xd800 && left <= 0xdbff && right >= 0xdc00 && right <= 0xdfff);
+  };
+  if (!boundary(observed.anchor) || !boundary(observed.caret)) return false;
+  if (target.caretOffset !== observed.caret) {
+    target.caretOffset = observed.caret;
+    target.publish();
+  }
+  return true;
+}
+
+</ui:copy>
+
+A readonly buffer still permits caret observation. Check that publication cannot
+change its permissions or text, and reject a stale revision despite identical
+source, a changed source and each invalid endpoint independently.
+
+<ui:copy id="simple-desktop-source-selection-test">
+import { expect, it } from "vitest";
+import { applyDesktopSelection } from "./DesktopSourceSelection";
+
+function setup() {
+  let publications = 0;
+  const target = { text: "a🐝\r\nb", caretOffset: 0, readonly: true, dirty: false,
+    publish() { publications++; } };
+  return { target, current: { source: target.text, revision: 7 }, publications: () => publications };
+}
+
+it("publishes a native caret without editing source, dirty state or readonly permission", () => {
+  const { target, current, publications } = setup();
+  expect(applyDesktopSelection(target, current, { revision: 7, anchor: 1, caret: 5 })).toBe(true);
+  expect(target).toMatchObject({ text: "a🐝\r\nb", caretOffset: 5, readonly: true, dirty: false });
+  expect(publications()).toBe(1);
+  expect(applyDesktopSelection(target, current, { revision: 7, anchor: 3, caret: 5 })).toBe(true);
+  expect(publications()).toBe(1);
+});
+
+it("rejects an old revision even when source bytes agree, and a changed current source", () => {
+  const { target, current, publications } = setup();
+  expect(applyDesktopSelection(target, current, { revision: 6, anchor: 0, caret: 5 })).toBe(false);
+  target.text += "!";
+  expect(applyDesktopSelection(target, current, { revision: 7, anchor: 0, caret: 5 })).toBe(false);
+  expect(target.caretOffset).toBe(0);
+  expect(publications()).toBe(0);
+});
+
+it.each([-1, 2, 4, 7, 1.5, NaN, Infinity])("rejects invalid or split UTF-16/CRLF endpoint %s", offset => {
+  const { target, current, publications } = setup();
+  for (const [anchor, caret] of [[0, offset], [offset, 5]]) {
+    expect(applyDesktopSelection(target, current, { revision: 7, anchor, caret })).toBe(false);
+  }
+  expect(target.caretOffset).toBe(0);
+  expect(publications()).toBe(0);
+});
+
+</ui:copy>
+
 <ui:copy id="simple-browser-rust-source">
 import type { EditorBuffer, EditorDocument, EditorSnapshot, SourceReplacement, Span } from "../../examples/rust-editor/buffer";
 
@@ -955,6 +1033,7 @@ type DesktopSourceBridge = {
   closePane(id: string): void;
   sourceEdited: DesktopSignal<[string, number, number, number, string]>;
   sourceBatchEdited?: DesktopSignal<[string, number, SourceReplacement[], number]>;
+  sourceSelectionChanged?: DesktopSignal<[string, number, number, number]>;
   saveRequested: DesktopSignal<[string]>;
 };
 type DesktopRoomBridge = DesktopSourceBridge & {
@@ -1041,6 +1120,9 @@ function openDesktopRoom(bridge: DesktopRoomBridge, buffer: Buffer, current: () 
       : buffer.dirty ? "Live room · offline draft" : "Live room · offline");
     queueConfirmation();
   };
+  const selected = (pane: string, base: number, anchor: number, caret: number) => {
+    if (pane === id && owns()) applyDesktopSelection(buffer, { source, revision }, { revision: base, anchor, caret });
+  };
   const save = (pane: string) => { if (pane === id) void room.confirm(); };
   const room = {
     status: "Live room · connecting", pending: false,
@@ -1056,6 +1138,7 @@ function openDesktopRoom(bridge: DesktopRoomBridge, buffer: Buffer, current: () 
       bridge.roomEdited.disconnect(edited);
       bridge.roomState.disconnect(state);
       bridge.saveRequested.disconnect(save);
+      bridge.sourceSelectionChanged?.disconnect(selected);
       bridge.closePane(id);
       desktopRooms.delete(buffer);
       if (!buffer.dirty && buffer.liveRoom === room) { buffer.liveRoom = undefined; buffer.publish(); }
@@ -1069,6 +1152,7 @@ function openDesktopRoom(bridge: DesktopRoomBridge, buffer: Buffer, current: () 
   bridge.roomEdited.connect(edited);
   bridge.roomState.connect(state);
   bridge.saveRequested.connect(save);
+  bridge.sourceSelectionChanged?.connect(selected);
   const ready = new Promise<boolean>(resolve => bridge.openRoomPane(id, document, base, caret, accepted => {
     if (!accepted) room.close();
     if (closed && accepted) bridge.closePane(id);
@@ -1230,6 +1314,10 @@ function DesktopSourcePane(props: WorkspaceDocumentProps) {
         buffer.caretOffset = selection;
         buffer.edit(text);
       };
+      const selected = (pane: string, base: number, anchor: number, caret: number) => {
+        if (disposed || conflict || pending || pane !== id || lease.current?.() === false) return;
+        applyDesktopSelection(buffer, { source: text, revision }, { revision: base, anchor, caret });
+      };
       const save = (pane: string) => {
         if (pane === id && opened && !disposed && !conflict && !pending && allowed() && buffer.text === text) void buffer.save();
       };
@@ -1239,6 +1327,7 @@ function DesktopSourcePane(props: WorkspaceDocumentProps) {
       };
       bridge.sourceEdited.connect(edited);
       bridge.sourceBatchEdited?.connect(batchEdited);
+      bridge.sourceSelectionChanged?.connect(selected);
       bridge.saveRequested.connect(save);
       const unsubscribe = buffer.subscribe(synchronize);
       refresh.current = synchronize;
@@ -1250,6 +1339,7 @@ function DesktopSourcePane(props: WorkspaceDocumentProps) {
         if (refresh.current === synchronize) refresh.current = undefined;
         bridge.sourceEdited.disconnect(edited);
         bridge.sourceBatchEdited?.disconnect(batchEdited);
+        bridge.sourceSelectionChanged?.disconnect(selected);
         bridge.saveRequested.disconnect(save);
         bridge.closePane(id);
       };
@@ -2901,5 +2991,8 @@ export {};
 Keep construction order explicit; the explanations above describe the decisions at each boundary.
 
 <ui:file path="apps/web/src/simple/Document.tsx"><ui:paste select="#simple-browser-semantic-locations"/><ui:paste select="#simple-browser-rust-source"/><ui:paste select="#simple-browser-rust-find"/><ui:paste select="#simple-1a4a59fc95-0"/><ui:paste select="#simple-document-minimap"/></ui:file>
+
+<ui:file path="apps/web/src/simple/DesktopSourceSelection.ts"><ui:paste select="#simple-desktop-source-selection"/></ui:file>
+<ui:file path="apps/web/src/simple/DesktopSourceSelection.test.ts"><ui:paste select="#simple-desktop-source-selection-test"/></ui:file>
 
 </ui:doc>

@@ -1,4 +1,5 @@
 import { useElementAuthoring } from './ElementAuthoring';
+import { applyDesktopSelection } from "./DesktopSourceSelection";
 import {sourceText,authoredSource,authoredOffset,editorOffset,editorOffsetIn,authoredChanges,authoredInsert,authoredReplacement} from './SourceText';
 import {sourceSnippets,moveSourceSnippet,finishSourceSnippet,openSourceSnippetChoices,sourceSnippetMenuState,readSourceEditorIntent,dispatchSourceSnippetTransactions} from './SourceSnippets';
 import {useCoverageLineActions} from "./SourceCoverage";
@@ -138,6 +139,7 @@ type DesktopSourceBridge = {
   closePane(id: string): void;
   sourceEdited: DesktopSignal<[string, number, number, number, string]>;
   sourceBatchEdited?: DesktopSignal<[string, number, SourceReplacement[], number]>;
+  sourceSelectionChanged?: DesktopSignal<[string, number, number, number]>;
   saveRequested: DesktopSignal<[string]>;
 };
 type DesktopRoomBridge = DesktopSourceBridge & {
@@ -224,6 +226,9 @@ function openDesktopRoom(bridge: DesktopRoomBridge, buffer: Buffer, current: () 
       : buffer.dirty ? "Live room · offline draft" : "Live room · offline");
     queueConfirmation();
   };
+  const selected = (pane: string, base: number, anchor: number, caret: number) => {
+    if (pane === id && owns()) applyDesktopSelection(buffer, { source, revision }, { revision: base, anchor, caret });
+  };
   const save = (pane: string) => { if (pane === id) void room.confirm(); };
   const room = {
     status: "Live room · connecting", pending: false,
@@ -239,6 +244,7 @@ function openDesktopRoom(bridge: DesktopRoomBridge, buffer: Buffer, current: () 
       bridge.roomEdited.disconnect(edited);
       bridge.roomState.disconnect(state);
       bridge.saveRequested.disconnect(save);
+      bridge.sourceSelectionChanged?.disconnect(selected);
       bridge.closePane(id);
       desktopRooms.delete(buffer);
       if (!buffer.dirty && buffer.liveRoom === room) { buffer.liveRoom = undefined; buffer.publish(); }
@@ -252,6 +258,7 @@ function openDesktopRoom(bridge: DesktopRoomBridge, buffer: Buffer, current: () 
   bridge.roomEdited.connect(edited);
   bridge.roomState.connect(state);
   bridge.saveRequested.connect(save);
+  bridge.sourceSelectionChanged?.connect(selected);
   const ready = new Promise<boolean>(resolve => bridge.openRoomPane(id, document, base, caret, accepted => {
     if (!accepted) room.close();
     if (closed && accepted) bridge.closePane(id);
@@ -413,6 +420,10 @@ function DesktopSourcePane(props: WorkspaceDocumentProps) {
         buffer.caretOffset = selection;
         buffer.edit(text);
       };
+      const selected = (pane: string, base: number, anchor: number, caret: number) => {
+        if (disposed || conflict || pending || pane !== id || lease.current?.() === false) return;
+        applyDesktopSelection(buffer, { source: text, revision }, { revision: base, anchor, caret });
+      };
       const save = (pane: string) => {
         if (pane === id && opened && !disposed && !conflict && !pending && allowed() && buffer.text === text) void buffer.save();
       };
@@ -422,6 +433,7 @@ function DesktopSourcePane(props: WorkspaceDocumentProps) {
       };
       bridge.sourceEdited.connect(edited);
       bridge.sourceBatchEdited?.connect(batchEdited);
+      bridge.sourceSelectionChanged?.connect(selected);
       bridge.saveRequested.connect(save);
       const unsubscribe = buffer.subscribe(synchronize);
       refresh.current = synchronize;
@@ -433,6 +445,7 @@ function DesktopSourcePane(props: WorkspaceDocumentProps) {
         if (refresh.current === synchronize) refresh.current = undefined;
         bridge.sourceEdited.disconnect(edited);
         bridge.sourceBatchEdited?.disconnect(batchEdited);
+        bridge.sourceSelectionChanged?.disconnect(selected);
         bridge.saveRequested.disconnect(save);
         bridge.closePane(id);
       };
