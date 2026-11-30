@@ -127,6 +127,7 @@ def main():
     parser.add_argument("--room-host", type=Path)
     parser.add_argument("--room-fault", choices=("disconnect", "silent"), default="disconnect")
     focus = parser.add_mutually_exclusive_group()
+    focus.add_argument("--accessibility-only", action="store_true")
     focus.add_argument("--native-parity-only", action="store_true")
     focus.add_argument("--live-room-only", action="store_true")
     focus.add_argument("--long-line-only", action="store_true")
@@ -185,7 +186,7 @@ def main():
                 image = adb("exec-out", "run-as", PACKAGE, "cat", f"files/{token}.png").stdout
                 assert image.startswith(b"\x89PNG\r\n\x1a\n"), f"Missing editor image for {name}"
                 (args.output / f"{name}.png").write_bytes(image)
-                if args.native_parity_only:
+                if args.native_parity_only or args.accessibility_only:
                     (args.output / f"{name}.json").write_text(json.dumps(state, ensure_ascii=False, indent=2) + "\n")
                 return state
             extras = ()
@@ -717,6 +718,70 @@ def main():
     try:
         if args.live_room_only:
             asyncio.run(replay_live_pair(args, adb, shell, read))
+            return
+        if args.accessibility_only:
+            traces = {}
+            original = "one 😀\r\nsecond café e\u0301\r\n"
+            for profile in ("native-accessibility", "accessibility"):
+                pid_path = "/data/local/tmp/hick-editor-accessibility-events.pid"
+                shell("rm", "-f", pid_path)
+                events_log = (args.output / (profile + "-events.txt")).open("wb")
+                events = subprocess.Popen([str(args.adb), "-s", args.serial, "shell",
+                    "echo $$ > " + pid_path + "; exec uiautomator events"], stdout=events_log, stderr=events_log)
+                try:
+                    ready = activate(profile)
+                    states = [record(profile + "-initial", accept=lambda state: state["accessibility"]["serviceEnabled"])]
+                    for label, extras in (
+                        ("select", ("--es", "accessibilityAction", "select", "--ei", "from", "4", "--ei", "to", "6")),
+                        ("copy", ("--es", "accessibilityAction", "copy")),
+                        ("next", ("--es", "accessibilityAction", "next")),
+                        ("text", ("--es", "accessibilityAction", "text", "--es", "accessibilityText", "changed🐝café")),
+                    ):
+                        state = record(profile + "-" + label, *extras)
+                        assert state["accessibilityActionResult"], (profile, label, state)
+                        assert state["accessibility"]["selection"] == state["selection"]
+                        if label == "copy":
+                            assert state["clipboard"] == "😀"
+                        if label != "text":
+                            assert state["source"] == (original if profile == "accessibility" else original.replace("\r\n", "\n"))
+                            if profile == "accessibility":
+                                text = state["accessibility"]["text"].encode("utf-16-le")
+                                mapped = [at + text[:2 * at].decode("utf-16-le").count("\n") for at in state["selection"]]
+                                assert state["sourceSelection"] == mapped
+                        else:
+                            assert state["source"] == "changed🐝café"
+                        states.append(state)
+                    assert all(state["accessibility"]["editable"] and state["accessibility"]["enabled"] for state in states)
+                    traces[profile] = [state["accessibility"] for state in states]
+                finally:
+                    # Only terminate the remote shell process this invocation recorded.
+                    pid = adb("exec-out", "cat", pid_path, check=False).stdout.strip()
+                    if pid.isdigit():
+                        adb("shell", "kill", "-TERM", pid.decode(), check=False)
+                    try:
+                        events.wait(timeout=5)
+                    except subprocess.TimeoutExpired:
+                        events.kill()
+                        events.wait()
+                    events_log.close()
+                    (args.output / (profile + "-listener.json")).write_text(json.dumps({
+                        "remotePid": pid.decode(), "adbExit": events.returncode,
+                    }, indent=2) + "\n")
+                events_text = (args.output / (profile + "-events.txt")).read_text(errors="replace")
+                assert "TYPE_VIEW_TEXT_TRAVERSED_AT_MOVEMENT_GRANULARITY" in events_text, events_text
+                shell("rm", "-f", "/sdcard/hick-editor-accessibility.xml")
+                shell("uiautomator", "dump", "/sdcard/hick-editor-accessibility.xml")
+                xml = adb("exec-out", "cat", "/sdcard/hick-editor-accessibility.xml").stdout
+                (args.output / (profile + "-hierarchy.xml")).write_bytes(xml)
+                import xml.etree.ElementTree as ET
+                nodes = [node for node in ET.fromstring(xml).iter("node") if node.get("class") == "android.widget.EditText"]
+                assert any(node.get("text") == "changed🐝café" for node in nodes), xml
+            assert traces["native-accessibility"] == traces["accessibility"], traces
+            for step in ("initial", "select", "copy", "next", "text"):
+                assert (args.output / ("native-accessibility-" + step + ".png")).read_bytes() == \
+                    (args.output / ("accessibility-" + step + ".png")).read_bytes(), step
+            (args.output / "accessibility.json").write_text(json.dumps(traces, ensure_ascii=False, indent=2) + "\n")
+            print("Android native accessible text, selections, Copy, movement and replacement matched stock EditText; external hierarchy retained exact Unicode.")
             return
         if args.wrapped_touch_only:
             verify_wrapped_touch(evidence)

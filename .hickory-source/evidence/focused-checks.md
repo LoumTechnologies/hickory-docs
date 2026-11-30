@@ -906,6 +906,57 @@ KDE application embedding, remaining rich/performance/accessibility coverage and
 other platform requirements remain open. Broad regressions and post-commit
 monitoring remain with the maintainer through `just checks-status`.
 
+### Android native accessibility actions, events and external hierarchy
+
+The [Android fixture](../mechanisms/crates/hick-editor/android-host.md) now has
+`--accessibility-only`, comparing stock EditText and the mounted RustEditorView.
+The fixture captures actual `AccessibilityNodeInfo` text, EditText role,
+edit/enabled flags, UTF-16 selection, movement granularities and action IDs. It
+invokes native selection, Copy, next-character and text-replacement actions once
+per step. The driver polls only after sending an action; it never retries an
+edit to reach the expected state.
+
+The final focused command passed on Android 16/API 36, x86_64, 4 KB pages:
+
+```sh
+python3 crates/hick-editor/examples/android/verify.py target/editor-android/sdk/platform-tools/adb emulator-5554 target/editor-android/app/outputs/apk/debug/HickEditorAndroid-debug.apk examples/projects/blazor-todos/README.md target/editor-android/accessibility-final --expect-page-size 4096 --accessibility-only
+```
+
+All five stock/embedded node states matched, and all five viewport PNG pairs
+were byte-identical. The selected-emoji capture was inspected. The initial
+selection is UTF-16 `[3,3]`; selecting `[4,6]` selects the whole emoji, and Copy
+returns that emoji and collapses to `[6,6]` in both controls. Next-character
+traversal crosses the native LF to `[7,7]`, while Hickory's authored CRLF maps to
+source `[8,8]`. Exact authored Unicode, combining text and CRLF remain unchanged
+until explicit replacement with `changed🐝café`; both nodes then report caret 13.
+The external UIAutomator hierarchy for each control also contains that exact
+replacement under the EditText role.
+
+UIAutomator's event listener stays alive during each native-action sequence,
+and the fixture requires `AccessibilityManager.isEnabled` before actions. Both
+listeners recorded `TYPE_VIEW_TEXT_TRAVERSED_AT_MOVEMENT_GRANULARITY`, so the
+checks include actual dispatched Android accessibility events. Listener PIDs
+and exit statuses are retained, and a separate check confirmed both recorded
+remote PIDs stopped. Each stale hierarchy file is removed before obtaining a
+new dump. This is native interface plus event/hierarchy evidence; the actions
+are invoked by the fixture, not through TalkBack or an independent service's
+remote action connection. Large virtual windows, full-source exposure,
+permission-denial accessibility actions, real IME, ARM/16 KB devices and
+screen-reader usability remain unverified.
+
+The first fixture build had an unclosed JSON expression, corrected before
+execution. The initial runtime under `accessibility-first` reached selection
+and Copy, then the stock control threw “Accessibility off” on traversal.
+The crash log confirmed a missing test prerequisite, not a Rust-editor-only
+failure. The service-enabled replay in `accessibility-service` passed, followed
+by the final replay with explicit PNG equality assertions. The reusable editor
+implementation was not changed. Final source/APK/JNI hashes, device properties,
+per-step state/PNG files, external XML and raw event logs remain under
+`target/editor-android/accessibility-final/`. Gradle assembly, Python syntax,
+literate reconstruction and editorial checks passed. The overall shared-editor
+goal remains open; broad regressions and post-commit monitoring remain with the
+maintainer via `just checks-status`.
+
 ## Interpret the results within their scope
 
 These checks exercise core reconstruction and byte mapping; failed saves and discard ordering; serialized generated saves; selected-context coordinates and stale folds; debugger prerequisite setup and dismissal; and disabled actions during a run. They do not certify every clause, native window destruction, real adapter downloads, paid-provider behavior or released-package acceptance.

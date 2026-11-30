@@ -8,6 +8,8 @@ import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Rect
 import android.os.Bundle
+import android.view.accessibility.AccessibilityNodeInfo
+import android.view.accessibility.AccessibilityManager
 import android.os.Handler
 import android.os.SystemClock
 import android.util.TypedValue
@@ -55,6 +57,7 @@ class FixtureActivity : ComponentActivity() {
     private var retainedSource: EditorSnapshot? = null
     private var wrappingImeHeld = false
     private val widthFraction = mutableFloatStateOf(1f)
+    private var accessibilityActionResult: Boolean? = null
     private var sourceCommandResult = false
     private var denyEdits = false
     private var denyOffset = -1L
@@ -94,6 +97,9 @@ class FixtureActivity : ComponentActivity() {
             }
             "wrap-capped" -> "run(alpha, beta, gamma, delta); ".repeat(1020) + "exactTail\r\nFollowing row."
             "wrap-viewport" -> "\$early\$ " + "aa bb cc dddd eeeeee ".repeat(65) + "\$late\$\r\nlast 😀"
+            "accessibility", "native-accessibility" -> "one 😀\r\nsecond café e\u0301\r\n".let {
+                if (profile.startsWith("native")) it.replace("\r\n", "\n") else it
+            }
             "crlf" -> "a😀\r\nb\r\n"
             "host" -> "a😀\r\nsecond café\r\n"
             "selection", "native-selection", "native-selection-lf" ->
@@ -403,6 +409,30 @@ class FixtureActivity : ComponentActivity() {
         if (profile == "live-pair") { recordLivePair(token, intent); return }
         val view = control ?: return
         val rust = view as? RustEditorView
+        intent.getStringExtra("accessibilityAction")?.let { action ->
+            val arguments = Bundle()
+            val id = when (action) {
+                "select" -> {
+                    arguments.putInt(AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_START_INT, intent.getIntExtra("from", -1))
+                    arguments.putInt(AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_END_INT, intent.getIntExtra("to", -1))
+                    AccessibilityNodeInfo.ACTION_SET_SELECTION
+                }
+                "next" -> {
+                    arguments.putInt(AccessibilityNodeInfo.ACTION_ARGUMENT_MOVEMENT_GRANULARITY_INT,
+                        AccessibilityNodeInfo.MOVEMENT_GRANULARITY_CHARACTER)
+                    arguments.putBoolean(AccessibilityNodeInfo.ACTION_ARGUMENT_EXTEND_SELECTION_BOOLEAN, false)
+                    AccessibilityNodeInfo.ACTION_NEXT_AT_MOVEMENT_GRANULARITY
+                }
+                "copy" -> AccessibilityNodeInfo.ACTION_COPY
+                "text" -> {
+                    arguments.putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE,
+                        checkNotNull(intent.getStringExtra("accessibilityText")))
+                    AccessibilityNodeInfo.ACTION_SET_TEXT
+                }
+                else -> error("Unknown accessibility action")
+            }
+            accessibilityActionResult = view.performAccessibilityAction(id, arguments)
+        }
         liveRoom?.let { room ->
             when (intent.getStringExtra("roomAction")) {
                 "join" -> room.attach(checkNotNull(rust))
@@ -615,7 +645,19 @@ class FixtureActivity : ComponentActivity() {
                 }))
             }
         }
-        if (profile == "selection" || profile == "wrap-prose" || profile == "wrap-bidi") {
+        if (profile.endsWith("accessibility")) {
+            val node = view.createAccessibilityNodeInfo()
+            trace.put("accessibility", JSONObject()
+                .put("text", node.text?.toString())
+                .put("class", node.className?.toString())
+                .put("editable", node.isEditable).put("enabled", node.isEnabled)
+                .put("serviceEnabled", getSystemService(AccessibilityManager::class.java).isEnabled)
+                .put("selection", JSONArray(listOf(node.textSelectionStart, node.textSelectionEnd)))
+                .put("granularities", node.movementGranularities)
+                .put("actions", JSONArray(node.actionList.map { it.id }.sorted())))
+            trace.put("accessibilityActionResult", accessibilityActionResult)
+        }
+        if (profile == "selection" || profile == "wrap-prose" || profile == "wrap-bidi" || profile.endsWith("accessibility")) {
             val clip = getSystemService(ClipboardManager::class.java).primaryClip
             trace.put("clipboard", clip?.getItemAt(0)?.text?.toString() ?: JSONObject.NULL)
         }

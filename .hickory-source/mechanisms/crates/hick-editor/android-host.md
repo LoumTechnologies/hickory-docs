@@ -3331,6 +3331,8 @@ import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Rect
 import android.os.Bundle
+import android.view.accessibility.AccessibilityNodeInfo
+import android.view.accessibility.AccessibilityManager
 import android.os.Handler
 import android.os.SystemClock
 import android.util.TypedValue
@@ -3378,6 +3380,7 @@ class FixtureActivity : ComponentActivity() {
     private var retainedSource: EditorSnapshot? = null
     private var wrappingImeHeld = false
     private val widthFraction = mutableFloatStateOf(1f)
+    private var accessibilityActionResult: Boolean? = null
     private var sourceCommandResult = false
     private var denyEdits = false
     private var denyOffset = -1L
@@ -3417,6 +3420,9 @@ class FixtureActivity : ComponentActivity() {
             }
             "wrap-capped" -> "run(alpha, beta, gamma, delta); ".repeat(1020) + "exactTail\r\nFollowing row."
             "wrap-viewport" -> "\$early\$ " + "aa bb cc dddd eeeeee ".repeat(65) + "\$late\$\r\nlast 😀"
+            "accessibility", "native-accessibility" -> "one 😀\r\nsecond café e\u0301\r\n".let {
+                if (profile.startsWith("native")) it.replace("\r\n", "\n") else it
+            }
             "crlf" -> "a😀\r\nb\r\n"
             "host" -> "a😀\r\nsecond café\r\n"
             "selection", "native-selection", "native-selection-lf" ->
@@ -3751,6 +3757,18 @@ at the top of the viewport to check both exact copying and scroll stability.
 The host fixture submits commands through the public API and records the same
 deltas a workspace would receive.
 
+The accessibility profiles capture the actual native node's text, class, edit
+state, UTF-16 selection, movement granularities and advertised action IDs.
+The fixture invokes native accessibility actions on stock and embedded controls;
+all edits still pass through the real Rust source authority. The device driver
+also runs UIAutomator's event listener while sending actions, verifies the
+accessibility manager is enabled and retains traversal events. A stock
+movement action can throw when accessibility is off, so that prerequisite is
+checked before input. Stop only the recorded listener process before obtaining
+an external UIAutomator hierarchy after replacement. This is not
+TalkBack, a full accessibility-service gesture replay, or whole-source exposure
+through a bounded window. Keep those acceptance gaps explicit.
+
 <androideditor:copy id="editor-android-fixture-record">
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
@@ -3759,6 +3777,30 @@ deltas a workspace would receive.
         if (profile == "live-pair") { recordLivePair(token, intent); return }
         val view = control ?: return
         val rust = view as? RustEditorView
+        intent.getStringExtra("accessibilityAction")?.let { action ->
+            val arguments = Bundle()
+            val id = when (action) {
+                "select" -> {
+                    arguments.putInt(AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_START_INT, intent.getIntExtra("from", -1))
+                    arguments.putInt(AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_END_INT, intent.getIntExtra("to", -1))
+                    AccessibilityNodeInfo.ACTION_SET_SELECTION
+                }
+                "next" -> {
+                    arguments.putInt(AccessibilityNodeInfo.ACTION_ARGUMENT_MOVEMENT_GRANULARITY_INT,
+                        AccessibilityNodeInfo.MOVEMENT_GRANULARITY_CHARACTER)
+                    arguments.putBoolean(AccessibilityNodeInfo.ACTION_ARGUMENT_EXTEND_SELECTION_BOOLEAN, false)
+                    AccessibilityNodeInfo.ACTION_NEXT_AT_MOVEMENT_GRANULARITY
+                }
+                "copy" -> AccessibilityNodeInfo.ACTION_COPY
+                "text" -> {
+                    arguments.putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE,
+                        checkNotNull(intent.getStringExtra("accessibilityText")))
+                    AccessibilityNodeInfo.ACTION_SET_TEXT
+                }
+                else -> error("Unknown accessibility action")
+            }
+            accessibilityActionResult = view.performAccessibilityAction(id, arguments)
+        }
         liveRoom?.let { room ->
             when (intent.getStringExtra("roomAction")) {
                 "join" -> room.attach(checkNotNull(rust))
@@ -3971,7 +4013,19 @@ deltas a workspace would receive.
                 }))
             }
         }
-        if (profile == "selection" || profile == "wrap-prose" || profile == "wrap-bidi") {
+        if (profile.endsWith("accessibility")) {
+            val node = view.createAccessibilityNodeInfo()
+            trace.put("accessibility", JSONObject()
+                .put("text", node.text?.toString())
+                .put("class", node.className?.toString())
+                .put("editable", node.isEditable).put("enabled", node.isEnabled)
+                .put("serviceEnabled", getSystemService(AccessibilityManager::class.java).isEnabled)
+                .put("selection", JSONArray(listOf(node.textSelectionStart, node.textSelectionEnd)))
+                .put("granularities", node.movementGranularities)
+                .put("actions", JSONArray(node.actionList.map { it.id }.sorted())))
+            trace.put("accessibilityActionResult", accessibilityActionResult)
+        }
+        if (profile == "selection" || profile == "wrap-prose" || profile == "wrap-bidi" || profile.endsWith("accessibility")) {
             val clip = getSystemService(ClipboardManager::class.java).primaryClip
             trace.put("clipboard", clip?.getItemAt(0)?.text?.toString() ?: JSONObject.NULL)
         }
@@ -4196,6 +4250,14 @@ Select this focused room scenario before the independent native/window replays.
 Require an explicit workspace-host binary rather than discovering or reusing a
 server that might own a developer's real project.
 
+Use `--accessibility-only` for five matching stock/embedded node and viewport
+states. Keep UIAutomator's event listener alive while invoking actions, require
+an enabled accessibility manager and a traversal event, then stop that exact
+remote process before dumping the external hierarchy. A sampled native UTF-16
+selection must map across authored CRLF without changing source. Apply each
+action once; poll only the resulting state. This focused mode does not run the
+broader device suite or claim TalkBack and whole-source accessibility coverage.
+
 <androideditor:copy id="editor-android-adb-main">
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
@@ -4208,6 +4270,7 @@ def main():
     parser.add_argument("--room-host", type=Path)
     parser.add_argument("--room-fault", choices=("disconnect", "silent"), default="disconnect")
     focus = parser.add_mutually_exclusive_group()
+    focus.add_argument("--accessibility-only", action="store_true")
     focus.add_argument("--native-parity-only", action="store_true")
     focus.add_argument("--live-room-only", action="store_true")
     focus.add_argument("--long-line-only", action="store_true")
@@ -4266,7 +4329,7 @@ def main():
                 image = adb("exec-out", "run-as", PACKAGE, "cat", f"files/{token}.png").stdout
                 assert image.startswith(b"\x89PNG\r\n\x1a\n"), f"Missing editor image for {name}"
                 (args.output / f"{name}.png").write_bytes(image)
-                if args.native_parity_only:
+                if args.native_parity_only or args.accessibility_only:
                     (args.output / f"{name}.json").write_text(json.dumps(state, ensure_ascii=False, indent=2) + "\n")
                 return state
             extras = ()
@@ -4798,6 +4861,70 @@ def main():
     try:
         if args.live_room_only:
             asyncio.run(replay_live_pair(args, adb, shell, read))
+            return
+        if args.accessibility_only:
+            traces = {}
+            original = "one 😀\r\nsecond café e\u0301\r\n"
+            for profile in ("native-accessibility", "accessibility"):
+                pid_path = "/data/local/tmp/hick-editor-accessibility-events.pid"
+                shell("rm", "-f", pid_path)
+                events_log = (args.output / (profile + "-events.txt")).open("wb")
+                events = subprocess.Popen([str(args.adb), "-s", args.serial, "shell",
+                    "echo $$ > " + pid_path + "; exec uiautomator events"], stdout=events_log, stderr=events_log)
+                try:
+                    ready = activate(profile)
+                    states = [record(profile + "-initial", accept=lambda state: state["accessibility"]["serviceEnabled"])]
+                    for label, extras in (
+                        ("select", ("--es", "accessibilityAction", "select", "--ei", "from", "4", "--ei", "to", "6")),
+                        ("copy", ("--es", "accessibilityAction", "copy")),
+                        ("next", ("--es", "accessibilityAction", "next")),
+                        ("text", ("--es", "accessibilityAction", "text", "--es", "accessibilityText", "changed🐝café")),
+                    ):
+                        state = record(profile + "-" + label, *extras)
+                        assert state["accessibilityActionResult"], (profile, label, state)
+                        assert state["accessibility"]["selection"] == state["selection"]
+                        if label == "copy":
+                            assert state["clipboard"] == "😀"
+                        if label != "text":
+                            assert state["source"] == (original if profile == "accessibility" else original.replace("\r\n", "\n"))
+                            if profile == "accessibility":
+                                text = state["accessibility"]["text"].encode("utf-16-le")
+                                mapped = [at + text[:2 * at].decode("utf-16-le").count("\n") for at in state["selection"]]
+                                assert state["sourceSelection"] == mapped
+                        else:
+                            assert state["source"] == "changed🐝café"
+                        states.append(state)
+                    assert all(state["accessibility"]["editable"] and state["accessibility"]["enabled"] for state in states)
+                    traces[profile] = [state["accessibility"] for state in states]
+                finally:
+                    # Only terminate the remote shell process this invocation recorded.
+                    pid = adb("exec-out", "cat", pid_path, check=False).stdout.strip()
+                    if pid.isdigit():
+                        adb("shell", "kill", "-TERM", pid.decode(), check=False)
+                    try:
+                        events.wait(timeout=5)
+                    except subprocess.TimeoutExpired:
+                        events.kill()
+                        events.wait()
+                    events_log.close()
+                    (args.output / (profile + "-listener.json")).write_text(json.dumps({
+                        "remotePid": pid.decode(), "adbExit": events.returncode,
+                    }, indent=2) + "\n")
+                events_text = (args.output / (profile + "-events.txt")).read_text(errors="replace")
+                assert "TYPE_VIEW_TEXT_TRAVERSED_AT_MOVEMENT_GRANULARITY" in events_text, events_text
+                shell("rm", "-f", "/sdcard/hick-editor-accessibility.xml")
+                shell("uiautomator", "dump", "/sdcard/hick-editor-accessibility.xml")
+                xml = adb("exec-out", "cat", "/sdcard/hick-editor-accessibility.xml").stdout
+                (args.output / (profile + "-hierarchy.xml")).write_bytes(xml)
+                import xml.etree.ElementTree as ET
+                nodes = [node for node in ET.fromstring(xml).iter("node") if node.get("class") == "android.widget.EditText"]
+                assert any(node.get("text") == "changed🐝café" for node in nodes), xml
+            assert traces["native-accessibility"] == traces["accessibility"], traces
+            for step in ("initial", "select", "copy", "next", "text"):
+                assert (args.output / ("native-accessibility-" + step + ".png")).read_bytes() == \
+                    (args.output / ("accessibility-" + step + ".png")).read_bytes(), step
+            (args.output / "accessibility.json").write_text(json.dumps(traces, ensure_ascii=False, indent=2) + "\n")
+            print("Android native accessible text, selections, Copy, movement and replacement matched stock EditText; external hierarchy retained exact Unicode.")
             return
         if args.wrapped_touch_only:
             verify_wrapped_touch(evidence)
