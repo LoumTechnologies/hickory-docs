@@ -1811,7 +1811,7 @@ int Editor::horizontalColumns() const {
 }
 
 std::size_t Editor::horizontalBudget() const {
-    return std::min(windowLimit, std::max<std::size_t>(1024, units(horizontalColumns()) * 4));
+    return std::min(windowLimit, std::max<std::size_t>(512, units(horizontalColumns()) * 4));
 }
 
 void Editor::configureHorizontal(int top, Selection selected, bool followCaret) {

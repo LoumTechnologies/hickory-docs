@@ -2290,7 +2290,10 @@ ordinary lines on the platform's own horizontal scrollbar.
 A fixed 32,768-unit native slice is still too expensive for an oversized line
 with many color emoji: Qt can decode glyph PNGs while recomputing advances for
 each key. In unwrapped oversized rows, budget four viewport widths with a
-1,024-unit floor and retain nearby source context. Center distant carets using
+512-unit floor and retain nearby source context. Steady horizontal wheel
+replay showed that the earlier 1,024-unit floor still shaped too many color
+glyphs per paint on narrow viewports; four viewport widths retain room for
+panning while the smaller floor bounds that work more tightly. Center distant carets using
 that same budget and pan with a quarter-window overlap. Keep the 32,768-unit
 ceiling and existing wrapped-row policy. Source selection and history remain
 in the Rust document, independently of the smaller native shaping window.
@@ -2367,7 +2370,7 @@ int Editor::horizontalColumns() const {
 }
 
 std::size_t Editor::horizontalBudget() const {
-    return std::min(windowLimit, std::max<std::size_t>(1024, units(horizontalColumns()) * 4));
+    return std::min(windowLimit, std::max<std::size_t>(512, units(horizontalColumns()) * 4));
 }
 
 void Editor::configureHorizontal(int top, Selection selected, bool followCaret) {
@@ -7192,6 +7195,17 @@ void verifyAccessible(const QDir& directory, const QFont& font) {
 
 </qthost:copy>
 
+The endpoint benchmark also has an explicit `--benchmark-wheel` mode. Endpoint
+jumps cannot reveal stalls or lost deltas at native-window seams. Send 128
+forward and 128 reverse wheel updates to the real viewport, painting each one.
+Use vertical angle deltas for multi-line source and horizontal pixel deltas for
+one oversized row. Every update away from the source boundary must move monotonically; count
+clamped updates separately. Unicode surrogate snapping may reach the origin
+before the last reverse tick. Every update must retain the logical selection and stay within the native text cap; returning to the origin must
+restore the reading position and leave the source byte-exact. Keep event/layout/
+capture timings separate from the assertions, and retain all samples. This is a
+synchronous toolkit replay, not physical input or compositor frame timing.
+
 <qthost:copy id="editor-qt-benchmark">
 void verifyUnicodeWindow() {
     const auto source = QStringLiteral("café 🐝 e\u0301 ").repeated(20'000);
@@ -7234,7 +7248,7 @@ QJsonValue residentMemory(const char *field) {
     return QJsonValue::Null;
 }
 
-void benchmarkEditor(const QString &path, const QDir &output) {
+void benchmarkEditor(const QString &path, const QDir &output, bool wheelReplay = false) {
     const auto baselineRss = residentMemory("VmRSS:");
     QFile file(path);
     require(file.open(QIODevice::ReadOnly), "Open an existing UTF-8 benchmark file.");
@@ -7296,6 +7310,58 @@ void benchmarkEditor(const QString &path, const QDir &output) {
                 "Benchmark changed source bytes after Undo or layout.");
         require(input->toPlainText().size() <= 32768, "Benchmark exceeded the native text window.");
     }
+    QJsonObject wheelReceipt;
+    if (wheelReplay) {
+        require(editor->reveal(0), "Wheel replay could not reveal source start.");
+        paint();
+        const bool horizontal = editor->documentScrollBar()->maximum() == 0;
+        auto *bar = horizontal ? editor->longLineScrollBar() : editor->documentScrollBar();
+        const auto origin = bar->value();
+        const auto selection = editor->sourceSelection();
+        int maximumNativeUnits = input->toPlainText().size();
+        int reached = origin;
+        int clampedReverseUpdates = 0;
+        for (const auto direction : {-1, 1}) {
+            for (int tick = 0; tick < 128; ++tick) {
+                const auto before = bar->value();
+                measure(direction < 0 ? "wheelForwardPaintMs" : "wheelReversePaintMs", [&] {
+                    const QPoint local(20, 20);
+                    QWheelEvent wheel(QPointF(local), QPointF(input->viewport()->mapToGlobal(local)),
+                        horizontal ? QPoint(direction * 240, 0) : QPoint(),
+                        horizontal ? QPoint() : QPoint(0, direction * 120), Qt::NoButton, Qt::NoModifier,
+                        Qt::ScrollUpdate, false);
+                    QApplication::sendEvent(input->viewport(), &wheel);
+                    paint();
+                });
+                const auto after = bar->value();
+                const bool clamped = direction > 0 && before == bar->minimum() && after == before;
+                if (clamped) ++clampedReverseUpdates;
+                if (!(direction < 0 ? after > before : after < before || clamped)) {
+                    std::fprintf(stderr, "Wheel axis=%s direction=%d tick=%d before=%d after=%d maximum=%d\n",
+                        horizontal ? "horizontal" : "vertical", direction, tick, before, after, bar->maximum());
+                    editor->grab().save(output.filePath("wheel-failed.png"));
+                    require(false, "Wheel update stalled, reversed direction or failed to cross a native window.");
+                }
+                const auto selected = editor->sourceSelection();
+                require(selected.anchor == selection.anchor && selected.caret == selection.caret,
+                        "Wheel replay moved the logical source selection.");
+                maximumNativeUnits = std::max(maximumNativeUnits, int(input->toPlainText().size()));
+                require(maximumNativeUnits <= 32768, "Wheel replay exceeded the native text window.");
+            }
+            if (direction < 0) {
+                reached = bar->value();
+                require(editor->grab().save(output.filePath("wheel-forward.png")), "Could not capture forward wheel position.");
+            }
+            const auto snapshot = editor->captureSource();
+            require(hick_editor_snapshot_equal_bytes(snapshot.get(), reinterpret_cast<const uint8_t *>(source.constData()), source.size()),
+                    "Wheel replay changed source bytes.");
+        }
+        require(bar->value() == origin, "Reverse wheel updates lost the original reading position.");
+        wheelReceipt = QJsonObject{{"axis", horizontal ? "horizontal-pixels" : "vertical-angle"},
+            {"eventsPerDirection", 128}, {"origin", origin}, {"forwardPosition", reached},
+            {"returnedPosition", bar->value()}, {"clampedReverseUpdates", clampedReverseUpdates},
+            {"maximumNativeUtf16Units", maximumNativeUnits}};
+    }
     require(editor->grab().save(output.filePath("viewport.png")), "Could not save benchmark viewport.");
     QJsonObject summary;
     for (auto it = observations.begin(); it != observations.end(); ++it) {
@@ -7311,7 +7377,7 @@ void benchmarkEditor(const QString &path, const QDir &output) {
         {"scrollAxis", editor->documentScrollBar()->maximum() > 0 ? "source-rows" : "long-line"},
         {"fileReadMs", readMs}, {"baselineRssBytes", baselineRss}, {"mountedRssBytes", mountedRss},
         {"finalRssBytes", residentMemory("VmRSS:")}, {"processPeakRssBytes", residentMemory("VmHWM:")},
-        {"nativeUtf16Units", input->toPlainText().size()}, {"operations", summary}};
+        {"nativeUtf16Units", input->toPlainText().size()}, {"operations", summary}, {"wheelReplay", wheelReceipt}};
     QFile result(output.filePath("benchmark.json"));
     require(result.open(QIODevice::WriteOnly | QIODevice::NewOnly), "Use a fresh benchmark output directory.");
     const auto bytes = QJsonDocument(receipt).toJson();
@@ -7492,9 +7558,9 @@ int main(int argc, char** argv) {
             verifyAccessible(QDir(args.at(2)), QFontDatabase::systemFont(QFontDatabase::FixedFont));
             return 0;
         }
-        if (args.size() == 4 && args.at(1) == QStringLiteral("--benchmark")) {
+        if (args.size() == 4 && (args.at(1) == QStringLiteral("--benchmark") || args.at(1) == QStringLiteral("--benchmark-wheel"))) {
             require(QDir().mkdir(args.at(3)), "Use a fresh benchmark output directory.");
-            benchmarkEditor(args.at(2), QDir(args.at(3)));
+            benchmarkEditor(args.at(2), QDir(args.at(3)), args.at(1) == QStringLiteral("--benchmark-wheel"));
             return 0;
         }
         if (args.size() == 3 && args.at(1) == QStringLiteral("--find-only")) {

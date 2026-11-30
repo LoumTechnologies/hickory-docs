@@ -1093,6 +1093,68 @@ separate check. Wrapped/rich-analysis timing, memory under collaboration,
 steady wheel scrolling and the KDE application's embedding remain open, as do
 equivalent GTK/browser and remaining host measurements.
 
+### Qt steady wheel replay and a smaller Unicode shaping window
+
+The Qt verifier's `--benchmark-wheel UTF8_FILE NEW_DIRECTORY` mode extends the
+existing focused benchmark with 128 forward and 128 reverse updates delivered
+to the mounted native viewport. Multi-line source uses vertical wheel angle
+deltas; an oversized single row uses horizontal pixel deltas. Each measured
+sample includes toolkit event handling, synchronous layout and a widget grab.
+Checks outside timing require monotonic source scrolling away from a boundary,
+unchanged logical selection, bounded native text, exact source bytes and return
+to the original reading position. Forward and returned captures are retained.
+This does not measure physical input delivery, compositor presentation or an
+independently paced 60 Hz stream.
+
+The initial Unicode run failed an overly strict assertion on its final reverse
+tick: `before=0 after=0`, tick 127. Surrogate-boundary snapping had already
+returned to the source start. The diagnostic is retained in
+`qt-wheel-unicode-diagnostic`; the initial four-workload run is in
+`qt-wheel-measurements`. The corrected witness permits and counts updates
+clamped at the minimum, but still refuses interior stalls and wrong-direction
+movement. The final Unicode run records one clamped update; other files record
+none. Horizontal source position is measured in UTF-16 units; converting pixel
+deltas and snapping scalar boundaries is not pixel-identical to stock Qt.
+
+A fresh Release process per workload then passed the full wheel replay with the
+previous 1,024-unit minimum window. Values below are milliseconds; p95 uses 128
+samples per direction. RSS is whole-process high-water memory, including Qt,
+font/graphics caches, verification input and the Rust source.
+
+| Source bytes | Forward p95 | Reverse p95 | Maximum event/layout/capture | Peak RSS MiB |
+|---|---:|---:|---:|---:|
+| Blazor README, 238,105 | 2.39 | 2.34 | 2.62 | 136.94 |
+| Blazor ×128, 30,477,440 | 2.48 | 2.43 | 3.46 | 190.05 |
+| 1M CRLF rows, 16,000,000 | 7.04 | 6.36 | 21.98 | 164.98 |
+| One Unicode row, 15,000,000 | 18.77 | 49.48 | 49.76 | 162.86 |
+
+All vertical replays reached source row 384 and returned to zero. The Unicode
+replay reached UTF-16 column 3822 and returned to zero while retaining source
+selection at zero. Receipts, all timing samples, source/binary hashes, commands
+and screenshots are in `target/editor-linux/qt-wheel-final`.
+
+The Unicode result still showed excessive shaping cost. Reduced the minimum
+unwrapped oversized-row window to 512 UTF-16 units while retaining the existing
+four-viewport-width budget, 32,768 ceiling, quarter-window overlap and wrapped
+policy. On the same Release configuration and Unicode input, a fresh process
+passed the replay with a maximum 512-unit native window. Forward/reverse wheel
+p95 became 9.92/24.56 ms (maximum 25.18 ms). Typing p95 became 12.57 ms versus
+26.08 ms in the preceding baseline; endpoint scroll p95 became 24.27 ms.
+Those are observed samples on an uncontrolled shared host, not a universal
+latency guarantee or a claim of smooth 60 Hz rendering. Evidence is in
+`qt-wheel-unicode-512` and its build hashes are retained with
+`qt-wheel-512-safety`.
+
+Focused `--unicode-window-only`, `--horizontal-only`, `--large-input-only`,
+`--key-undo-only` and `--composition-only` checks passed after the change.
+They cover distant Unicode edits with exact Undo, horizontal panning and drag,
+oversized native input, grouped source/replica history and composition selection
+safety. Returned Unicode and forward-scrolled native captures were inspected.
+No broad regression was run. Wrapped/rich-analysis interference, KDE wheel
+embedding and corresponding GTK/browser/mobile measurements remain open, along
+with Apple/Windows host acceptance. The complete goal remains active; monitor
+post-commit checks yourself with `just checks-status`.
+
 - [Engineer-first dogfooding readiness](engineer-first-readiness.md).
 <book:include file="engineer-first-readiness.md" />
 
