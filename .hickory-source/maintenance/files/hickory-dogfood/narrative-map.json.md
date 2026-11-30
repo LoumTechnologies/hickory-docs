@@ -143599,6 +143599,46 @@ The entry below owns this output. Its metadata is separate from semantic verific
       "symbol": "Measure the mounted Apple editor on Blazor",
       "basis": "explained-behavior",
       "original_range": null
+    },
+    {
+      "id": "editor-gtk-ime-room-processes",
+      "output": "crates/hick-editor/examples/gtk/verify_ime_room.py",
+      "page": ".hickory-source/mechanisms/crates/hick-editor/gtk-host.md",
+      "symbol": "Own independent GTK IME actors and a disposable real workspace host",
+      "basis": "explained-behavior",
+      "original_range": null
+    },
+    {
+      "id": "editor-gtk-ime-room-replay",
+      "output": "crates/hick-editor/examples/gtk/verify_ime_room.py",
+      "page": ".hickory-source/mechanisms/crates/hick-editor/gtk-host.md",
+      "symbol": "Reconcile service composition, peer history and reconnect without leaking preedit",
+      "basis": "explained-behavior",
+      "original_range": null
+    },
+    {
+      "id": "editor-collaboration-history",
+      "output": "crates/hick-editor/src/collaboration.rs",
+      "page": ".hickory-source/mechanisms/crates/hick-editor/collaboration.md",
+      "symbol": "Identify the local history item actually replayed after peer deletion",
+      "basis": "explained-behavior",
+      "original_range": null
+    },
+    {
+      "id": "editor-collaboration-history-test",
+      "output": "crates/hick-editor/tests/collaboration.rs",
+      "page": ".hickory-source/mechanisms/crates/hick-editor/collaboration.md",
+      "symbol": "Verify joined, skipped, inverse, empty and branched history tokens",
+      "basis": "explained-behavior",
+      "original_range": null
+    },
+    {
+      "id": "editor-gtk-selection-island-replay",
+      "output": "crates/hick-editor/examples/gtk/verify.cpp",
+      "page": ".hickory-source/mechanisms/crates/hick-editor/gtk-host.md",
+      "symbol": "Keep selected native interiors and Copy through one disjoint peer packet",
+      "basis": "explained-behavior",
+      "original_range": null
     }
   ],
   "explanation_gaps": {

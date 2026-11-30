@@ -1,8 +1,12 @@
 use crate::{Buffer, Change, EditError, Snapshot};
 use std::{
     ops::Range,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
 };
+use yrs::undo::{Options as UndoOptions, UndoManager};
 use yrs::{
     Any, Assoc, Doc, OffsetKind, Options, Out, ReadTxn, StateVector, StickyIndex, Subscription,
     Text, TextRef, Transact, Update,
@@ -10,7 +14,6 @@ use yrs::{
     types::{Delta, Observable},
     updates::{decoder::Decode, encoder::Encode},
 };
-use yrs::{UndoManager, undo::Options as UndoOptions};
 
 const LOCAL_ORIGIN: &str = "hick-editor-local";
 
@@ -35,7 +38,8 @@ pub struct LocalEdit {
 /// incompatible update invalidates the collaborative session.
 pub struct Collaboration {
     _listener: Subscription,
-    history: Option<UndoManager>,
+    history: Option<UndoManager<Arc<AtomicU64>>>,
+    history_tokens: Arc<HistoryTokens>,
     buffer: Buffer,
     doc: Doc,
     text: TextRef,
@@ -83,6 +87,7 @@ impl Collaboration {
             incoming,
             _listener: listener,
             history: None,
+            history_tokens: Arc::new(HistoryTokens::default()),
             needs_resync: false,
         }
     }
@@ -313,6 +318,35 @@ impl Collaboration {
             }
         }
     }
+}
+
+#[derive(Default)]
+struct HistoryTokens {
+    next: AtomicU64,
+    replayed: AtomicU64,
+    added: Mutex<Option<Arc<AtomicU64>>>,
+}
+
+impl Collaboration {
+    /// Nonzero identity of the next local undo/redo step, scoped to this replica.
+    pub fn history_token(&self, backward: bool) -> u64 {
+        self.history
+            .as_ref()
+            .and_then(|history| {
+                if backward {
+                    history.undo_stack().last()
+                } else {
+                    history.redo_stack().last()
+                }
+            })
+            .map_or(0, |item| item.meta.load(Ordering::Relaxed))
+    }
+
+    /// The item actually replayed by the last history request; zero if none.
+    /// Yrs may skip items already deleted by a peer, so a stack peek is insufficient.
+    pub fn replayed_history_token(&self) -> u64 {
+        self.history_tokens.replayed.load(Ordering::Relaxed)
+    }
 
     pub fn enable_local_history(&mut self) {
         if self.history.is_none() {
@@ -324,8 +358,32 @@ impl Collaboration {
                 tracked_origins: Default::default(),
                 capture_transaction: None,
             };
-            let mut history = UndoManager::with_scope_and_options(&self.doc, &self.text, options);
+            let mut history: UndoManager<Arc<AtomicU64>> =
+                UndoManager::with_scope_and_options(&self.doc, &self.text, options);
             history.include_origin(LOCAL_ORIGIN);
+            history.observe_item_added_with("hickory-history-token", {
+                let tokens = Arc::clone(&self.history_tokens);
+                move |_, event| {
+                    let id = tokens
+                        .next
+                        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |value| {
+                            value.checked_add(1)
+                        })
+                        .map_or(0, |value| value + 1);
+                    event.meta().store(id, Ordering::Relaxed);
+                    *tokens.added.lock().unwrap() = Some(Arc::clone(event.meta()));
+                }
+            });
+            history.observe_item_popped_with("hickory-history-token", {
+                let tokens = Arc::clone(&self.history_tokens);
+                move |_, event| {
+                    let id = event.meta().load(Ordering::Relaxed);
+                    tokens.replayed.store(id, Ordering::Relaxed);
+                    if let Some(inverse) = tokens.added.lock().unwrap().take() {
+                        inverse.store(id, Ordering::Relaxed);
+                    }
+                }
+            });
             self.history = Some(history);
         }
     }
@@ -352,6 +410,8 @@ impl Collaboration {
         backward: bool,
         map: impl FnMut(Change, Range<usize>, &str) -> T,
     ) -> Result<(Vec<u8>, Vec<T>), CollaborationError> {
+        self.history_tokens.replayed.store(0, Ordering::Relaxed);
+        self.history_tokens.added.lock().unwrap().take();
         self.require_synced()?;
         if !self.can_replay_history(backward) {
             return Ok((Vec::new(), Vec::new()));

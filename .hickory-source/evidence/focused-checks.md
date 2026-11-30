@@ -623,6 +623,106 @@ composition across live peer edits, or the remaining Apple/Windows/mobile
 platform acceptance. The full goal remains active. Broad regressions and
 post-commit monitoring remain with the maintainer via `just checks-status`.
 
+### GTK service composition during real room traffic
+
+The real IBus driver now optionally starts the existing `simple_dev` workspace
+host and two GTK processes with separate actors/event loops. The first actor
+selects café and receives XTest/IBus Unicode preedit; the second authors a prefix
+and suffix through native insert-at-cursor actions. In online cases, the driver
+waits until the host has persisted the peer's exact bytes before checking that
+the first actor still holds original source, selection and the underlined draft.
+The peer sees its own edits and the rebased original selection, never candidate
+preparation as a source edit or collapsed presence. In reconnect cases, the peer
+suspends its room, edits offline, stays isolated until explicit resume, then
+converges through the actual WebSocket transport. This is public suspend/resume
+coverage; the earlier independent socket-fault replay remains separate evidence.
+
+A later fresh run (`gtk-rooms-final`) also exposed intermittent cancellation/
+reconnect selection loss. A combined prefix/suffix packet made the old single
+middle patch delete the unchanged selected word, release PRIMARY and collapse
+the reselected range after an ownership notification. Projection now preserves
+an unchanged selected native island when both logical endpoints map, and patches
+its surroundings right-first. Eight direct replica trials require the interior
+never to be deleted, its native reading mark to shift correctly and Copy still
+to return café. The final twelve real service/room cases passed with this fix.
+
+The new replay exposed a collaborative history gap: Undo restored café but left
+a collapsed caret. GTK now records composition selection boundaries as relative
+anchors against surviving outer neighbors, associated with the actual Yrs
+history item. Local Undo/Redo resolve those boundaries in current peer history;
+they do not restore an old source revision or remove either peer insertion.
+The peer's prefix shifts the restored selection from source 4..8 to 9..13, so
+absolute-offset restoration cannot pass.
+
+Host-side stack counting would misidentify an Undo when Yrs skips a local item
+already deleted by a peer. The optional Rust collaboration engine therefore
+assigns opaque history tokens, preserves them across joined transactions and
+inverse items, and reports the item actually popped. Two additive native C
+queries expose the stack token and last replay token; null handles return zero.
+Tokens and GTK's relative selection records never enter the source or wire
+protocol. Other replica history retains its existing selection policy when no
+composition record exists.
+
+Executed focused checks:
+
+- Twelve real room/IBus cases passed: plain, balanced prose and code wrapping ×
+  cancellation/commit × online peer/reconnect. Both wrapping profiles prove
+  additional native display rows. All cases keep the same control objects in
+  both processes, converge exact Unicode/CRLF source and relative peer carets,
+  and persist the merged bytes. One local candidate Undo/Redo preserves both
+  peer insertions and restores rebased selection. Cancellation adds no local
+  source history. Pending prose and post-Undo PNGs were inspected.
+- The final full build also passed the eight standalone stock/embedded service
+  cases. The plain ffi-only build passed its eight service cases and lifecycle
+  safety replay; the shared driver passed eight Qt service cases with the new
+  optional history mechanism.
+- `cargo test --locked -p hick-editor --features collaboration,ffi --test collaboration history_tokens_follow_joined_actions_and_actual_skipped_replay -- --exact` passed: joined actions retain identity, peer-deleted items are skipped, inverse replay keeps identity, empty replay clears it, and branching gets a new identity.
+- The focused `replica_history_tokens_refuse_null_and_report_actual_replay` C-boundary test and existing `local_undo_keeps_peer_text_between_the_reverted_characters` test passed. The collaboration/ffi/Markdown WebAssembly build check passed.
+- The selected-island regression passed eight fresh replicas. Stock/native
+  comparison matched text, selection, caret geometry and pixels in nine states;
+  paragraph reading/resize and lifecycle safety passed. The focused PRIMARY
+  witness recorded zero selection loss with event boundaries in 30 stock and
+  30 embedded trials; the intentionally boundary-free comparison still loses
+  selections in both, so this does not claim to override ordinary native gesture
+  semantics.
+- Existing GTK composition and replica checks passed. The independent two-process
+  room replay also passed an actual socket disconnect, offline editing, local
+  history and exact persistence. This checks ordinary replica history alongside
+  the new composition selection records.
+
+The lifecycle fixture now drains the preceding simulated history/PRIMARY gesture
+before starting another selection. The earlier plain failure occurred when an
+old ownership-release notification was deliberately left queued across both
+operations in one C++ stack; the corrected fixture still requires exact selected
+source and private revision identity. The first room-driver attempts also made
+two invalid observations: GTK preedit is drawn outside its text buffer, and
+suspension intentionally removes peer presence. The driver now checks the latest
+actual preedit signal/unchanged buffer draft, and absence of presence while
+offline. The intermediate artifacts retain those failures. They are not counted
+as editor acceptance. The genuine collaborative Undo selection failure remains
+in `gtk-rooms-offline`; `gtk-rooms-history` and `gtk-rooms-prefix` retain subsequent
+successful intermediate runs.
+
+Reproduce using the existing IBus SDK, Xvfb and built workspace host:
+
+```sh
+/usr/bin/python3 crates/hick-editor/examples/qt/verify_ime.py target/editor-linux/gtk/hick_editor_gtk_verify 'target/editor-linux/ime/sdk space' /tmp/hickory-editor-gtk-sdk/sysroot/usr/bin/Xvfb NEW_DIRECTORY --frontend gtk --room-host target/debug/examples/simple_dev
+```
+
+Final room/native receipts are under `target/editor-linux/ime/gtk-rooms-reviewed`;
+plain and Qt receipts are in `gtk-plain-island-reviewed` and `qt-tokens-reviewed`.
+Artifacts include independent PIDs, engine/context observations, source and
+selection states, PNGs, exact workspace bytes, build/library hashes and logs.
+The optional path waits for actual host registration without replaying failed
+input and tears down its owned actors and host on every exit.
+
+This renews GTK's scoped live-peer IME evidence for the stock Unicode engine on
+X11. It does not establish language-specific candidate engines, Wayland,
+physical keyboards, surrounding-text/overwrite composition, or Apple/Windows
+and other platform acceptance. The full goal remains active. Broad regression
+and post-commit status monitoring remain with the maintainer through
+`just checks-status`.
+
 ### Qt large-file measurements and Unicode shaping
 
 The Qt verifier now accepts `--benchmark UTF8_FILE NEW_DIRECTORY`. Each fresh

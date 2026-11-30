@@ -97,34 +97,48 @@ struct Projection {
     }
 };
 
-void install_native_text(GtkTextBuffer *buffer, std::string_view next) {
+void patch_native_text(GtkTextBuffer *buffer, std::string_view prior, std::string_view next, int base) {
+    if (prior == next) return;
+    size_t prefix = 0;
+    while (prefix < std::min(prior.size(), next.size()) && prior[prefix] == next[prefix]) ++prefix;
+    const auto continuation = [](char byte) { return (static_cast<unsigned char>(byte) & 0xc0) == 0x80; };
+    while (prefix && ((prefix < prior.size() && continuation(prior[prefix])) ||
+                      (prefix < next.size() && continuation(next[prefix])))) --prefix;
+    size_t suffix = 0;
+    while (suffix < std::min(prior.size(), next.size()) - prefix &&
+           prior[prior.size() - suffix - 1] == next[next.size() - suffix - 1]) ++suffix;
+    while (suffix && continuation(prior[prior.size() - suffix])) --suffix;
+    GtkTextIter first, last;
+    gtk_text_buffer_get_iter_at_offset(buffer, &first, base + g_utf8_strlen(prior.data(), prefix));
+    gtk_text_buffer_get_iter_at_offset(buffer, &last, base + g_utf8_strlen(prior.data(), prior.size() - suffix));
+    if (!gtk_text_iter_equal(&first, &last)) gtk_text_buffer_delete(buffer, &first, &last);
+    const auto inserted = next.substr(prefix, next.size() - prefix - suffix);
+    if (!inserted.empty()) gtk_text_buffer_insert(buffer, &first, inserted.data(), static_cast<int>(inserted.size()));
+}
+
+void install_native_text(GtkTextBuffer *buffer, std::string_view next,
+                         std::optional<std::pair<int, int>> preserved = std::nullopt) {
     GtkTextIter first, last;
     gtk_text_buffer_get_bounds(buffer, &first, &last);
     const std::unique_ptr<char, decltype(&g_free)> owned(
         gtk_text_buffer_get_text(buffer, &first, &last, TRUE), g_free);
     const std::string_view prior(owned.get());
-    if (prior == next)
-        return;
-    size_t prefix = 0;
-    while (prefix < std::min(prior.size(), next.size()) && prior[prefix] == next[prefix])
-        ++prefix;
-    const auto continuation = [](char byte) { return (static_cast<unsigned char>(byte) & 0xc0) == 0x80; };
-    while (prefix && ((prefix < prior.size() && continuation(prior[prefix])) ||
-                      (prefix < next.size() && continuation(next[prefix]))))
-        --prefix;
-    size_t suffix = 0;
-    while (suffix < std::min(prior.size(), next.size()) - prefix &&
-           prior[prior.size() - suffix - 1] == next[next.size() - suffix - 1])
-        ++suffix;
-    while (suffix && continuation(prior[prior.size() - suffix]))
-        --suffix;
-    gtk_text_buffer_get_iter_at_offset(buffer, &first, g_utf8_strlen(prior.data(), prefix));
-    gtk_text_buffer_get_iter_at_offset(buffer, &last, g_utf8_strlen(prior.data(), prior.size() - suffix));
-    if (!gtk_text_iter_equal(&first, &last))
-        gtk_text_buffer_delete(buffer, &first, &last);
-    const auto inserted = next.substr(prefix, next.size() - prefix - suffix);
-    if (!inserted.empty())
-        gtk_text_buffer_insert(buffer, &first, inserted.data(), static_cast<int>(inserted.size()));
+    if (prior == next) return;
+    if (preserved && gtk_text_buffer_get_selection_bounds(buffer, &first, &last)) {
+        const auto old_first = gtk_text_iter_get_offset(&first), old_last = gtk_text_iter_get_offset(&last);
+        const auto start = g_utf8_offset_to_pointer(prior.data(), old_first) - prior.data();
+        const auto end = g_utf8_offset_to_pointer(prior.data(), old_last) - prior.data();
+        const auto next_start = g_utf8_offset_to_pointer(next.data(), preserved->first) - next.data();
+        const auto next_end = g_utf8_offset_to_pointer(next.data(), preserved->second) - next.data();
+        if (end > start && prior.substr(start, end - start) == next.substr(next_start, next_end - next_start)) {
+            // Patch right first so the old left offsets still refer to the same
+            // selected island. Never delete it merely because both ends changed.
+            patch_native_text(buffer, prior.substr(end), next.substr(next_end), old_last);
+            patch_native_text(buffer, prior.substr(0, start), next.substr(0, next_start), 0);
+            return;
+        }
+    }
+    patch_native_text(buffer, prior, next, 0);
 }
 
 using Selection = SourceSelection;
@@ -289,7 +303,15 @@ public:
         boundaries = std::move(next.boundaries);
         projected_soft = next.folded;
         projection_dirty = false;
-        install_native_text(buffer, next.text);
+        std::optional<std::pair<int, int>> preserved;
+        const auto selected = keep.value_or(Selection{anchor.value_or(position), position});
+        if (selected.anchor != selected.caret) {
+            const auto a = std::lower_bound(boundaries.begin(), boundaries.end(), selected.anchor);
+            const auto c = std::lower_bound(boundaries.begin(), boundaries.end(), selected.caret);
+            if (a != boundaries.end() && c != boundaries.end() && *a == selected.anchor && *c == selected.caret)
+                preserved = std::minmax(static_cast<int>(a - boundaries.begin()), static_cast<int>(c - boundaries.begin()));
+        }
+        install_native_text(buffer, next.text, preserved);
         wrap_dirty = code_wrap || prose_wrap;
         GtkTextIter iter;
         gtk_text_buffer_get_iter_at_offset(buffer, &iter, static_cast<int>(display));
@@ -486,6 +508,9 @@ public:
     std::deque<std::vector<uint8_t>> pending_updates;
     guint update_idle = 0;
     uint32_t replica_actor = 0;
+    struct CompositionSelection { RelativeSelection before, after; };
+    std::map<uint64_t, CompositionSelection> composition_selections;
+    std::optional<RelativeSelection> relative_selection(const HickEditorSnapshot* base, Selection selected) const;
     std::map<uint32_t, PeerCaret> peers;
     LocalReplicaUpdate local_caret;
     std::vector<uint8_t> sent_caret;
@@ -1272,11 +1297,21 @@ void Editor::finish_ime(const char* candidate) {
     const auto first = std::min(before.selection.anchor, before.selection.caret);
     const auto last = std::max(before.selection.anchor, before.selection.caret);
     const auto inserted = candidate && *candidate ? native_input(first, candidate) : std::nullopt;
+#ifdef HICK_EDITOR_GTK_COLLABORATION
+    const auto history_before = replica ? relative_selection(before.source.get(), before.selection) : std::nullopt;
+#endif
     const bool applied = current && gtk_text_view_get_editable(view) && inserted
         && replace_source(before.source.get(), first, last, *inserted);
     if (applied) {
         rich_changed();
         const auto caret = first + utf16_units(*inserted);
+#ifdef HICK_EDITOR_GTK_COLLABORATION
+        if (replica && history_before) {
+            const auto after = relative_selection(snapshot.get(), Selection{caret, caret});
+            const auto token = hick_editor_replica_history_token(replica.get(), true);
+            if (token && after) composition_selections[token] = {*history_before, *after};
+        }
+#endif
         size_t row = 0;
         if (hick_editor_line_at(snapshot.get(), caret, &row) != HICK_EDITOR_OK || !show(row, caret)) show(0);
         if (!is_collaborative()) { pending = std::move(before); finish_action(); }
@@ -2177,6 +2212,17 @@ std::optional<std::vector<uint8_t>> replica_bytes(HickEditorBlob *raw) {
     return std::vector<uint8_t>(data, data + length);
 }
 
+std::optional<RelativeSelection> Editor::relative_selection(const HickEditorSnapshot* base, Selection selected) const {
+    // Keep a replacement's boundaries attached to surviving outer neighbors.
+    // References into the deleted candidate/word need not survive Yrs Undo.
+    const bool forward = selected.anchor <= selected.caret;
+    auto anchor = replica_bytes(hick_editor_replica_anchor(replica.get(), base, selected.anchor,
+        selected.anchor == selected.caret || !forward));
+    auto caret = replica_bytes(hick_editor_replica_anchor(replica.get(), base, selected.caret, forward));
+    if (!anchor || !caret) return std::nullopt;
+    return RelativeSelection{std::move(*anchor), std::move(*caret)};
+}
+
 bool Editor::is_collaborative() const { return bool(replica); }
 bool Editor::replica_idle() const {
     return replica && !draft && !installing && !grouping && !pending && !preediting;
@@ -2313,13 +2359,25 @@ bool Editor::can_replay_replica(bool backward) const {
 void Editor::replay_replica(bool backward) {
     if (!can_replay_replica(backward))
         return;
-    update_replica([&] {
+    const auto result = update_replica([&] {
         const Blob update(hick_editor_replica_replay_history(replica.get(), backward), hick_editor_blob_close);
         if (!update)
             return ReplicaUpdate::Refused;
         queue_local_update(update.get());
         return hick_editor_blob_len(update.get()) ? ReplicaUpdate::Applied : ReplicaUpdate::Unchanged;
     });
+    if (result == ReplicaUpdate::Applied) {
+        const auto found = composition_selections.find(hick_editor_replica_replayed_history_token(replica.get()));
+        if (found != composition_selections.end()) {
+            const auto& saved = backward ? found->second.before : found->second.after;
+            size_t anchor, caret, row;
+            if (hick_editor_replica_resolve(replica.get(), saved.anchor.data(), saved.anchor.size(), &anchor) == HICK_EDITOR_OK
+                && hick_editor_replica_resolve(replica.get(), saved.caret.data(), saved.caret.size(), &caret) == HICK_EDITOR_OK
+                && hick_editor_line_at(snapshot.get(), caret, &row) == HICK_EDITOR_OK)
+                show(row, caret, anchor);
+            schedule_presence();
+        }
+    }
 }
 
 void Editor::finish_replica_action(const Checkpoint &before, bool failed) {

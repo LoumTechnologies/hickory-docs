@@ -1,5 +1,6 @@
 """Drive real IBus composition through a private X11 server and mounted native controls."""
 import argparse
+import importlib.util
 import json
 import os
 from pathlib import Path
@@ -60,7 +61,8 @@ def outer(args):
                 GI_TYPELIB_PATH=str(args.ibus / "usr/lib/x86_64-linux-gnu/girepository-1.0"))
             environment.pop("WAYLAND_DISPLAY", None)
             result = subprocess.run(["dbus-run-session", "--", sys.executable, str(Path(__file__).resolve()),
-                str(args.editor), str(args.ibus), str(args.xvfb), str(args.output), "--frontend", args.frontend, "--inside"], env=environment)
+                str(args.editor), str(args.ibus), str(args.xvfb), str(args.output), "--frontend", args.frontend,
+                *(["--room-host", str(args.room_host)] if args.room_host else []), "--inside"], env=environment)
             return result.returncode
         finally:
             stop(display)
@@ -113,6 +115,12 @@ def inside(args):
             for profile in ["stock", "rust", "rust-prose", "rust-code"]:
                 for scenario in ["cancel", "commit"]:
                     records.append(replay(args, bus, profile, scenario))
+            if args.room_host:
+                path = Path(__file__).resolve().parent.parent / "gtk/verify_ime_room.py"
+                spec = importlib.util.spec_from_file_location("hickory_gtk_ime_room", path)
+                module = importlib.util.module_from_spec(spec)
+                spec.loader.exec_module(module)
+                module.run(args, bus, until, stop)
             result = {"engine": bus.get_global_engine().get_name(), "display": os.environ["DISPLAY"], "frontend": args.frontend, "cases": records}
             (args.output / "ime.json").write_text(json.dumps(result, ensure_ascii=False, indent=2) + "\n")
             print(f"Real IBus/X11 composition, cancellation, commit and history passed for stock and three mounted {args.frontend} profiles.", flush=True)
@@ -232,10 +240,15 @@ def main():
     for name in ["editor", "ibus", "xvfb", "output"]:
         parser.add_argument(name, type=Path)
     parser.add_argument("--frontend", choices=["qt", "gtk"], default="qt")
+    parser.add_argument("--room-host", type=Path, help="Also replay GTK composition with two processes on this workspace host")
     parser.add_argument("--inside", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()
     for name in ["editor", "ibus", "xvfb", "output"]:
         setattr(args, name, getattr(args, name).resolve())
+    if args.room_host:
+        if args.frontend != "gtk":
+            parser.error("The IME room replay currently requires --frontend gtk")
+        args.room_host = args.room_host.resolve()
     if not args.inside and args.output.exists():
         parser.error("Use a new output directory")
     try:

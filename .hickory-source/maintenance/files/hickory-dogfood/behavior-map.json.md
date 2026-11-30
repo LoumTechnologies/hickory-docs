@@ -36273,7 +36273,8 @@ The entry below owns this output. Its metadata is separate from semantic verific
         "editor-collaboration-local",
         "editor-collaboration-merge",
         "editor-collaboration-delta",
-        "editor-collaboration-anchor"
+        "editor-collaboration-anchor",
+        "editor-collaboration-history"
       ],
       "narrative_owner": "mechanism:crates/hick-editor"
     },
@@ -36289,7 +36290,8 @@ The entry below owns this output. Its metadata is separate from semantic verific
         "editor-collaboration-delivery-test",
         "editor-collaboration-recovery-test",
         "editor-collaboration-wire-test",
-        "editor-collaboration-anchor-test"
+        "editor-collaboration-anchor-test",
+        "editor-collaboration-history-test"
       ],
       "narrative_owner": "mechanism:crates/hick-editor"
     },
@@ -36631,7 +36633,8 @@ The entry below owns this output. Its metadata is separate from semantic verific
         "editor-gtk-accessibility",
         "editor-gtk-service-ime",
         "editor-gtk-benchmark",
-        "editor-gtk-verifier-main"
+        "editor-gtk-verifier-main",
+        "editor-gtk-selection-island-replay"
       ],
       "narrative_owner": "mechanism:crates/hick-editor"
     },
@@ -69707,6 +69710,19 @@ The entry below owns this output. Its metadata is separate from semantic verific
       "role": "implementation",
       "construction": "raw-file",
       "sha256": "e29fd51883ede540d13057d74be20d83156abe243ce51e465c4844b737555352"
+    },
+    "crates/hick-editor/examples/gtk/verify_ime_room.py": {
+      "source": ".hickory-source/mechanisms/crates/hick-editor/gtk-host.md",
+      "owner": "shared",
+      "used_by": [],
+      "role": "test",
+      "sha256": "25aef68cc4f127e240cb7ff9fe8808663c732805d2b4456e53c9665414ffda7a",
+      "construction": "fragments",
+      "fragments": [
+        "editor-gtk-ime-room-processes",
+        "editor-gtk-ime-room-replay"
+      ],
+      "narrative_owner": "mechanism:crates/hick-editor"
     }
   },
   "evidence_records": [

@@ -213,35 +213,58 @@ middle. GTK's marks then follow edits outside the selection naturally. The
 window is bounded, so this comparison never scans the complete source rope.
 Cut both edges at UTF-8 scalar boundaries before converting them to GTK offsets.
 
+A reconnect can deliver edits to both ends in one packet. One common-prefix/
+suffix replacement would delete the unchanged selected middle, release PRIMARY,
+and later collapse the restored selection. When both logical selection endpoints
+map into the new projection and the selected bytes are unchanged, preserve that
+native island. Patch its right and left surroundings separately, trimming each
+at scalar boundaries. Right-first order leaves the old left offsets valid.
+The final mapped selection remains authoritative; this fast path changes only
+how exact projected bytes enter GTK, not the source or Yrs transaction.
+
 <gtkhost:copy id="editor-gtk-native-text">
-void install_native_text(GtkTextBuffer *buffer, std::string_view next) {
+void patch_native_text(GtkTextBuffer *buffer, std::string_view prior, std::string_view next, int base) {
+    if (prior == next) return;
+    size_t prefix = 0;
+    while (prefix < std::min(prior.size(), next.size()) && prior[prefix] == next[prefix]) ++prefix;
+    const auto continuation = [](char byte) { return (static_cast<unsigned char>(byte) & 0xc0) == 0x80; };
+    while (prefix && ((prefix < prior.size() && continuation(prior[prefix])) ||
+                      (prefix < next.size() && continuation(next[prefix])))) --prefix;
+    size_t suffix = 0;
+    while (suffix < std::min(prior.size(), next.size()) - prefix &&
+           prior[prior.size() - suffix - 1] == next[next.size() - suffix - 1]) ++suffix;
+    while (suffix && continuation(prior[prior.size() - suffix])) --suffix;
+    GtkTextIter first, last;
+    gtk_text_buffer_get_iter_at_offset(buffer, &first, base + g_utf8_strlen(prior.data(), prefix));
+    gtk_text_buffer_get_iter_at_offset(buffer, &last, base + g_utf8_strlen(prior.data(), prior.size() - suffix));
+    if (!gtk_text_iter_equal(&first, &last)) gtk_text_buffer_delete(buffer, &first, &last);
+    const auto inserted = next.substr(prefix, next.size() - prefix - suffix);
+    if (!inserted.empty()) gtk_text_buffer_insert(buffer, &first, inserted.data(), static_cast<int>(inserted.size()));
+}
+
+void install_native_text(GtkTextBuffer *buffer, std::string_view next,
+                         std::optional<std::pair<int, int>> preserved = std::nullopt) {
     GtkTextIter first, last;
     gtk_text_buffer_get_bounds(buffer, &first, &last);
     const std::unique_ptr<char, decltype(&g_free)> owned(
         gtk_text_buffer_get_text(buffer, &first, &last, TRUE), g_free);
     const std::string_view prior(owned.get());
-    if (prior == next)
-        return;
-    size_t prefix = 0;
-    while (prefix < std::min(prior.size(), next.size()) && prior[prefix] == next[prefix])
-        ++prefix;
-    const auto continuation = [](char byte) { return (static_cast<unsigned char>(byte) & 0xc0) == 0x80; };
-    while (prefix && ((prefix < prior.size() && continuation(prior[prefix])) ||
-                      (prefix < next.size() && continuation(next[prefix]))))
-        --prefix;
-    size_t suffix = 0;
-    while (suffix < std::min(prior.size(), next.size()) - prefix &&
-           prior[prior.size() - suffix - 1] == next[next.size() - suffix - 1])
-        ++suffix;
-    while (suffix && continuation(prior[prior.size() - suffix]))
-        --suffix;
-    gtk_text_buffer_get_iter_at_offset(buffer, &first, g_utf8_strlen(prior.data(), prefix));
-    gtk_text_buffer_get_iter_at_offset(buffer, &last, g_utf8_strlen(prior.data(), prior.size() - suffix));
-    if (!gtk_text_iter_equal(&first, &last))
-        gtk_text_buffer_delete(buffer, &first, &last);
-    const auto inserted = next.substr(prefix, next.size() - prefix - suffix);
-    if (!inserted.empty())
-        gtk_text_buffer_insert(buffer, &first, inserted.data(), static_cast<int>(inserted.size()));
+    if (prior == next) return;
+    if (preserved && gtk_text_buffer_get_selection_bounds(buffer, &first, &last)) {
+        const auto old_first = gtk_text_iter_get_offset(&first), old_last = gtk_text_iter_get_offset(&last);
+        const auto start = g_utf8_offset_to_pointer(prior.data(), old_first) - prior.data();
+        const auto end = g_utf8_offset_to_pointer(prior.data(), old_last) - prior.data();
+        const auto next_start = g_utf8_offset_to_pointer(next.data(), preserved->first) - next.data();
+        const auto next_end = g_utf8_offset_to_pointer(next.data(), preserved->second) - next.data();
+        if (end > start && prior.substr(start, end - start) == next.substr(next_start, next_end - next_start)) {
+            // Patch right first so the old left offsets still refer to the same
+            // selected island. Never delete it merely because both ends changed.
+            patch_native_text(buffer, prior.substr(end), next.substr(next_end), old_last);
+            patch_native_text(buffer, prior.substr(0, start), next.substr(0, next_start), 0);
+            return;
+        }
+    }
+    patch_native_text(buffer, prior, next, 0);
 }
 
 </gtkhost:copy>
@@ -414,7 +437,15 @@ public:
         boundaries = std::move(next.boundaries);
         projected_soft = next.folded;
         projection_dirty = false;
-        install_native_text(buffer, next.text);
+        std::optional<std::pair<int, int>> preserved;
+        const auto selected = keep.value_or(Selection{anchor.value_or(position), position});
+        if (selected.anchor != selected.caret) {
+            const auto a = std::lower_bound(boundaries.begin(), boundaries.end(), selected.anchor);
+            const auto c = std::lower_bound(boundaries.begin(), boundaries.end(), selected.caret);
+            if (a != boundaries.end() && c != boundaries.end() && *a == selected.anchor && *c == selected.caret)
+                preserved = std::minmax(static_cast<int>(a - boundaries.begin()), static_cast<int>(c - boundaries.begin()));
+        }
+        install_native_text(buffer, next.text, preserved);
         wrap_dirty = code_wrap || prose_wrap;
         GtkTextIter iter;
         gtk_text_buffer_get_iter_at_offset(buffer, &iter, static_cast<int>(display));
@@ -611,6 +642,9 @@ public:
     std::deque<std::vector<uint8_t>> pending_updates;
     guint update_idle = 0;
     uint32_t replica_actor = 0;
+    struct CompositionSelection { RelativeSelection before, after; };
+    std::map<uint64_t, CompositionSelection> composition_selections;
+    std::optional<RelativeSelection> relative_selection(const HickEditorSnapshot* base, Selection selected) const;
     std::map<uint32_t, PeerCaret> peers;
     LocalReplicaUpdate local_caret;
     std::vector<uint8_t> sent_caret;
@@ -1513,6 +1547,15 @@ preedit retain the existing typing path. Keep the native context borrowed, remov
 all hooks/handlers/idles on disposal, and refuse native-offset queries while the
 private draft makes the old display map ambiguous.
 
+For collaborative composition, remember relative selection boundaries under the
+actual Yrs history token. Use surviving outer neighbors for the old selected
+word; anchors inside deleted characters can no longer identify both ends after
+Undo. On history replay, resolve the record for the item Yrs actually popped,
+including when it skips an already deleted action. Keep generic replica history's
+existing selection policy when no composition record exists. Only the local
+candidate is undone; these selection records never restore a source snapshot or
+enter the room protocol.
+
 <gtkhost:copy id="editor-gtk-ime">
 void Editor::release_ime() {
     if (ime_idle) g_source_remove(std::exchange(ime_idle, 0));
@@ -1606,11 +1649,21 @@ void Editor::finish_ime(const char* candidate) {
     const auto first = std::min(before.selection.anchor, before.selection.caret);
     const auto last = std::max(before.selection.anchor, before.selection.caret);
     const auto inserted = candidate && *candidate ? native_input(first, candidate) : std::nullopt;
+#ifdef HICK_EDITOR_GTK_COLLABORATION
+    const auto history_before = replica ? relative_selection(before.source.get(), before.selection) : std::nullopt;
+#endif
     const bool applied = current && gtk_text_view_get_editable(view) && inserted
         && replace_source(before.source.get(), first, last, *inserted);
     if (applied) {
         rich_changed();
         const auto caret = first + utf16_units(*inserted);
+#ifdef HICK_EDITOR_GTK_COLLABORATION
+        if (replica && history_before) {
+            const auto after = relative_selection(snapshot.get(), Selection{caret, caret});
+            const auto token = hick_editor_replica_history_token(replica.get(), true);
+            if (token && after) composition_selections[token] = {*history_before, *after};
+        }
+#endif
         size_t row = 0;
         if (hick_editor_line_at(snapshot.get(), caret, &row) != HICK_EDITOR_OK || !show(row, caret)) show(0);
         if (!is_collaborative()) { pending = std::move(before); finish_action(); }
@@ -2672,6 +2725,17 @@ std::optional<std::vector<uint8_t>> replica_bytes(HickEditorBlob *raw) {
     return std::vector<uint8_t>(data, data + length);
 }
 
+std::optional<RelativeSelection> Editor::relative_selection(const HickEditorSnapshot* base, Selection selected) const {
+    // Keep a replacement's boundaries attached to surviving outer neighbors.
+    // References into the deleted candidate/word need not survive Yrs Undo.
+    const bool forward = selected.anchor <= selected.caret;
+    auto anchor = replica_bytes(hick_editor_replica_anchor(replica.get(), base, selected.anchor,
+        selected.anchor == selected.caret || !forward));
+    auto caret = replica_bytes(hick_editor_replica_anchor(replica.get(), base, selected.caret, forward));
+    if (!anchor || !caret) return std::nullopt;
+    return RelativeSelection{std::move(*anchor), std::move(*caret)};
+}
+
 bool Editor::is_collaborative() const { return bool(replica); }
 bool Editor::replica_idle() const {
     return replica && !draft && !installing && !grouping && !pending && !preediting;
@@ -2808,13 +2872,25 @@ bool Editor::can_replay_replica(bool backward) const {
 void Editor::replay_replica(bool backward) {
     if (!can_replay_replica(backward))
         return;
-    update_replica([&] {
+    const auto result = update_replica([&] {
         const Blob update(hick_editor_replica_replay_history(replica.get(), backward), hick_editor_blob_close);
         if (!update)
             return ReplicaUpdate::Refused;
         queue_local_update(update.get());
         return hick_editor_blob_len(update.get()) ? ReplicaUpdate::Applied : ReplicaUpdate::Unchanged;
     });
+    if (result == ReplicaUpdate::Applied) {
+        const auto found = composition_selections.find(hick_editor_replica_replayed_history_token(replica.get()));
+        if (found != composition_selections.end()) {
+            const auto& saved = backward ? found->second.before : found->second.after;
+            size_t anchor, caret, row;
+            if (hick_editor_replica_resolve(replica.get(), saved.anchor.data(), saved.anchor.size(), &anchor) == HICK_EDITOR_OK
+                && hick_editor_replica_resolve(replica.get(), saved.caret.data(), saved.caret.size(), &caret) == HICK_EDITOR_OK
+                && hick_editor_line_at(snapshot.get(), caret, &row) == HICK_EDITOR_OK)
+                show(row, caret, anchor);
+            schedule_presence();
+        }
+    }
 }
 
 void Editor::finish_replica_action(const Checkpoint &before, bool failed) {
@@ -7446,12 +7522,6 @@ without a new source revision, ambiguous-map refusal and disposal with an idle
 cancel outstanding. The service replay below remains the proof of actual IBus
 transport and rendering.
 
-The separate lifecycle replay emits context signals deliberately. It is a focused
-safety witness, not service-input evidence: hold selected-source identity during
-native preparation, refuse a candidate after readonly changes, reconcile marks
-after every native commit handler, and cancel pending work when the widget closes.
-The real service replay below supplies the independent input-path evidence.
-
 <gtkhost:copy id="editor-gtk-service-ime">
 void check_ime_lifecycle(GtkWindow* window) {
     const std::string source = "one café 🐝\r\nlast";
@@ -7474,13 +7544,23 @@ void check_ime_lifecycle(GtkWindow* window) {
         const auto value = editor_source_selection(editor);
         return value && value->anchor == 4 && value->caret == 8;
     };
+    unsigned composition_step = 0;
     const auto start = [&] {
+        ++composition_step;
+        // Finish the previous simulated history/PRIMARY gesture before selecting
+        // again; an old server ownership-release notification can clear a newer
+        // selection if both gestures are deliberately issued in one C++ stack.
+        finish_native_gesture(GTK_WIDGET(view));
         GtkTextIter first, last;
         gtk_text_buffer_get_iter_at_offset(buffer, &first, 4);
         gtk_text_buffer_get_iter_at_offset(buffer, &last, 8);
         gtk_text_buffer_select_range(buffer, &last, &first);
         finish_native_gesture(GTK_WIDGET(view));
-        require(selected(), "Could not select GTK IME source");
+        if (!selected()) {
+            const auto value = editor_source_selection(editor);
+            throw std::runtime_error("Could not select GTK IME source at lifecycle step " + std::to_string(composition_step)
+                + " (" + (value ? std::to_string(value->anchor) + ":" + std::to_string(value->caret) : "busy") + ")");
+        }
         const auto before = editor_capture_source(editor);
         g_signal_emit_by_name(context, "preedit-start");
         // Exercise GTK's selection preparation, not a synthesized service event.
@@ -7544,7 +7624,7 @@ std::string ime_json(std::string_view value) {
 }
 
 #ifdef GDK_WINDOWING_X11
-int service_ime_client(const std::string& profile, const std::filesystem::path& directory) {
+int service_ime_client(const std::string& profile, const std::filesystem::path& directory, const char* endpoint = nullptr, uint32_t actor = 0) {
     require(profile == "stock" || profile == "rust" || profile == "rust-prose" || profile == "rust-code", "Unknown GTK service IME profile");
     require(std::filesystem::create_directory(directory), "Use a fresh GTK service IME directory");
     require(gtk_init_check() && GDK_IS_X11_DISPLAY(gdk_display_get_default()), "Run GTK service IME on private X11");
@@ -7554,7 +7634,10 @@ int service_ime_client(const std::string& profile, const std::filesystem::path& 
     auto* window = GTK_WINDOW(gtk_window_new());
     gtk_window_set_default_size(window, 320, 216);
     gtk_window_set_title(window, ("Hickory GTK IME " + profile).c_str());
-    GtkWidget* editor = profile == "stock" ? nullptr : create_editor(source);
+    require(!endpoint || profile != "stock", "A stock control cannot join a Hickory room");
+    GtkWidget* editor = profile == "stock" ? nullptr
+        : endpoint ? create_collaborative_editor(actor) : create_editor(source);
+    require(profile == "stock" || editor, "Could not create GTK IME editor");
     auto* view = editor ? editor_text_view(editor) : GTK_TEXT_VIEW(gtk_text_view_new());
     auto* buffer = gtk_text_view_get_buffer(view);
     if (!editor) {
@@ -7568,12 +7651,23 @@ int service_ime_client(const std::string& profile, const std::filesystem::path& 
     gtk_window_present(window);
     gtk_widget_grab_focus(GTK_WIDGET(view));
     settle_viewport();
+#ifdef HICK_EDITOR_GTK_ROOMS
+    if (endpoint) {
+        require(editor_join_room(editor, endpoint), "Could not join IME room");
+        await_room(editor, editor);
+        await_text(editor, source);
+    }
+#else
+    require(!endpoint, "The IME room replay requires collaboration and rooms");
+#endif
     struct State {
         GtkWindow* window; GtkTextView* view; GtkTextBuffer* buffer; GtkWidget* editor;
         std::filesystem::path directory; std::string profile, source;
         GMainLoop* loop; int serial = 0; std::string error;
         std::vector<std::string> events, keys, insertions;
+        uint32_t actor = 0;
     } state{window, view, buffer, editor, directory, profile, source, g_main_loop_new(nullptr, FALSE)};
+    state.actor = actor;
     const auto save = [](const std::filesystem::path& path, const std::string& text) {
         require(g_file_set_contents_full(path.c_str(), text.data(), text.size(), G_FILE_SET_CONTENTS_CONSISTENT, 0600, nullptr), "Could not save GTK service IME receipt");
     };
@@ -7610,6 +7704,18 @@ int service_ime_client(const std::string& profile, const std::filesystem::path& 
                 gtk_text_buffer_get_iter_at_offset(state.buffer, &last, 8);
                 gtk_text_buffer_select_range(state.buffer, &last, &first);
             }
+#ifdef HICK_EDITOR_GTK_ROOMS
+            if (action && std::string_view(action.get()) == "peer-edit") {
+                require(state.actor && editor_reveal(state.editor, 0), "Could not reveal peer prefix");
+                g_signal_emit_by_name(state.view, "insert-at-cursor", "Peer ");
+                finish_native_gesture(state.editor);
+                require(editor_reveal(state.editor, hick_editor_utf16_length(editor_snapshot(state.editor)) - 2), "Could not reveal peer suffix");
+                g_signal_emit_by_name(state.view, "insert-at-cursor", "!");
+                finish_native_gesture(state.editor);
+            }
+            if (action && std::string_view(action.get()) == "offline") editor_suspend_room(state.editor);
+            if (action && std::string_view(action.get()) == "online") editor_resume_room(state.editor);
+#endif
             settle_viewport();
             GtkTextIter first, last, caret, anchor;
             gtk_text_buffer_get_bounds(state.buffer, &first, &last);
@@ -7634,10 +7740,19 @@ int service_ime_client(const std::string& profile, const std::filesystem::path& 
             int rows = 1; auto row = first;
             while (gtk_text_view_forward_display_line(state.view, &row) && !gtk_text_iter_is_end(&row)) ++rows;
             const auto array = [](const auto& values) { std::string result = "["; for (const auto& value : values) { if (result.size() > 1) result += ','; result += value; } return result + ']'; };
+            std::string room = "null", peer = "null";
+#ifdef HICK_EDITOR_GTK_ROOMS
+            if (state.actor) {
+                if (const auto status = editor_room_state(state.editor)) room = std::to_string(static_cast<int>(*status));
+                if (const auto selection = editor_peer_selection(state.editor, state.actor == 10001 ? 10002 : 10001))
+                    peer = "[" + std::to_string(selection->anchor) + "," + std::to_string(selection->caret) + "]";
+            }
+#endif
             const auto json = "{\"serial\":" + std::to_string(serial) + ",\"source\":" + ime_json(source) + ",\"nativeText\":" + ime_json(text.get())
                 + ",\"anchor\":" + std::to_string(selection.anchor) + ",\"caret\":" + std::to_string(selection.caret)
                 + ",\"control\":" + ime_json(std::to_string(reinterpret_cast<std::uintptr_t>(state.view))) + ",\"focused\":" + (gtk_widget_has_focus(GTK_WIDGET(state.view)) ? "true" : "false")
                 + ",\"visualRows\":" + std::to_string(rows) + ",\"logicalRows\":" + std::to_string(gtk_text_buffer_get_line_count(state.buffer))
+                + ",\"roomState\":" + room + ",\"peerSelection\":" + peer
                 + ",\"events\":" + array(state.events) + ",\"keys\":" + array(state.keys) + ",\"insertions\":" + array(state.insertions) + '}';
             capture_text_view(state.window, state.view, state.directory / ("frame-" + std::to_string(serial) + ".png"));
             require(g_file_set_contents_full((state.directory / ("state-" + std::to_string(serial) + ".json")).c_str(), json.data(), json.size(), G_FILE_SET_CONTENTS_CONSISTENT, 0600, nullptr), "Could not save GTK IME state");
@@ -7652,7 +7767,7 @@ int service_ime_client(const std::string& profile, const std::filesystem::path& 
     return 0;
 }
 #else
-int service_ime_client(const std::string&, const std::filesystem::path&) {
+int service_ime_client(const std::string&, const std::filesystem::path&, const char* = nullptr, uint32_t = 0) {
     throw std::runtime_error("The service IME witness requires the GTK X11 backend");
 }
 #endif
@@ -7780,6 +7895,283 @@ void benchmark_gtk(const char *input, const char *output) {
 
 </gtkhost:copy>
 
+## Preserve a selected island across a disjoint peer packet
+
+A direct regression witness delivers one Yrs packet with a prefix and suffix
+insertion around café. After GTK has processed ownership notifications, require
+the rebased directed selection, unchanged selected text for Copy and a native
+reading mark inside that word. Observe native deletions too: the unchanged
+interior must never be deleted and recreated. Repeat with fresh replicas to
+cover selection-provider disposal as well as the exact source/mark result.
+
+<gtkhost:copy id="editor-gtk-selection-island-replay">
+#ifdef HICK_EDITOR_GTK_COLLABORATION
+void check_selection_island(GtkWindow* window) {
+    const std::string source = "one café 🐝\r\nlast\r\n";
+    using Replica = std::unique_ptr<HickEditorReplica, decltype(&hick_editor_replica_close)>;
+    using Snap = std::unique_ptr<HickEditorSnapshot, decltype(&hick_editor_release)>;
+    using Packet = std::unique_ptr<HickEditorBlob, decltype(&hick_editor_blob_close)>;
+    for (uint32_t trial = 0; trial < 8; ++trial) {
+        const Replica peer(hick_editor_replica_open(9000 + trial * 2), hick_editor_replica_close);
+        const auto edit = [&](size_t first, size_t last, std::string_view text) {
+            const Snap base(hick_editor_replica_snapshot(peer.get()), hick_editor_release);
+            const Packet packet(hick_editor_replica_replace(peer.get(), base.get(), first, last,
+                reinterpret_cast<const uint8_t*>(text.data()), text.size()), hick_editor_blob_close);
+            require(bool(packet), "Could not author selected-island peer update");
+        };
+        edit(0, 0, source);
+        auto* editor = mount_widget(window, create_collaborative_editor(9001 + trial * 2));
+        const Packet seed(hick_editor_replica_diff(peer.get(), nullptr, 0), hick_editor_blob_close);
+        require(seed && editor_apply_update(editor, {hick_editor_blob_data(seed.get()), hick_editor_blob_len(seed.get())}) == ReplicaUpdate::Applied,
+                "Could not seed selected-island editor");
+        auto* buffer = native(editor);
+        finish_native_gesture(editor);
+        GtkTextIter first, last, middle;
+        gtk_text_buffer_get_iter_at_offset(buffer, &first, 4);
+        gtk_text_buffer_get_iter_at_offset(buffer, &last, 8);
+        gtk_text_buffer_select_range(buffer, &last, &first);
+        gtk_text_buffer_get_iter_at_offset(buffer, &middle, 6);
+        auto* mark = gtk_text_buffer_create_mark(buffer, nullptr, &middle, TRUE);
+        settle_viewport();
+        struct Observation { GtkTextMark* mark; bool deleted = false; } observation{mark};
+        const auto handler = g_signal_connect(buffer, "delete-range", G_CALLBACK(+[](GtkTextBuffer* buffer, GtkTextIter* first, GtkTextIter* last, gpointer data) {
+            auto& observation = *static_cast<Observation*>(data);
+            GtkTextIter at;
+            gtk_text_buffer_get_iter_at_mark(buffer, &at, observation.mark);
+            if (gtk_text_iter_compare(first, &at) <= 0 && gtk_text_iter_compare(&at, last) < 0) observation.deleted = true;
+        }), &observation);
+        const auto vector = editor_state_vector(editor).value();
+        edit(0, 0, "Peer ");
+        const Snap with_prefix(hick_editor_replica_snapshot(peer.get()), hick_editor_release);
+        const auto end = hick_editor_utf16_length(with_prefix.get()) - 2;
+        edit(end, end, "!");
+        const Packet both(hick_editor_replica_diff(peer.get(), vector.data(), vector.size()), hick_editor_blob_close);
+        require(both && editor_apply_update(editor, {hick_editor_blob_data(both.get()), hick_editor_blob_len(both.get())}) == ReplicaUpdate::Applied,
+                "Could not deliver both peer edits in one packet");
+        settle_viewport();
+        check_text(editor, "Peer one café 🐝\r\nlast!\r\n");
+        const auto selected = editor_source_selection(editor);
+        require(selected && selected->anchor == 9 && selected->caret == 13,
+                "Disjoint peer edits collapsed the unchanged selected source");
+        gtk_text_buffer_get_iter_at_mark(buffer, &middle, mark);
+        require(!observation.deleted && gtk_text_iter_get_offset(&middle) == 11,
+                "A disjoint native patch deleted or displaced the selected interior");
+        g_signal_emit_by_name(editor_text_view(editor), "copy-clipboard");
+        require(clipboard_text(editor) == "café", "Disjoint peer edits changed selected-source Copy");
+        g_signal_handler_disconnect(buffer, handler);
+        gtk_text_buffer_delete_mark(buffer, mark);
+    }
+    std::cout << "GTK preserved selected native interiors, PRIMARY, reading marks and Copy across eight disjoint peer packets\n";
+}
+#endif
+
+</gtkhost:copy>
+
+## Keep a real composition private while a peer edits
+
+A standalone IME pass cannot show whether native preparation leaks a Yrs update
+or whether queued room traffic destroys the native draft. Give two processes
+distinct actors on the real workspace host. Extend the passive IME fixture with
+room admission, observed room/presence state and explicit peer editing/suspension
+commands. Candidate entry on the first editor still comes only from real IBus
+server keys. The peer's insertions use its native insert-at-cursor action; it is
+not a claim of physical keyboard input on that peer.
+
+Start an ephemeral host with exact CRLF source and capture both process logs.
+Keep command serials independent, publish complete state files and retain failed
+observations. The process helper owns teardown even when mounting fails.
+
+<gtkhost:copy id="editor-gtk-ime-room-processes">
+"""Observe real IBus preedit while two GTK processes exchange real room updates."""
+import json
+import os
+from pathlib import Path
+import selectors
+import subprocess
+import time
+import urllib.request
+
+SOURCE = "one café 🐝 with alpha, beta, gamma, delta, epsilon, zeta, eta, theta, iota, kappa, lambda.\r\nsecond line\r\n"
+
+
+def room_endpoint(host, log, until):
+    with selectors.DefaultSelector() as selector:
+        selector.register(host.stdout, selectors.EVENT_READ)
+        deadline = time.monotonic() + 20
+        while time.monotonic() < deadline:
+            if not selector.select(0.1):
+                if host.poll() is not None:
+                    raise RuntimeError("IME workspace host exited before publishing its port")
+                continue
+            line = host.stdout.readline()
+            log.write(line)
+            log.flush()
+            if line.startswith(b"HICKORY_SIMPLE_PORT "):
+                port = int(line.split()[1])
+                def registered():
+                    try:
+                        with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/files", timeout=2) as response:
+                            files = json.load(response)
+                        return next((item["doc_id"] for item in files["tree"] if item["path"] == "room.md"), None)
+                    except OSError:
+                        return None
+                entry = until(registered, host, "IME room was not registered by the live workspace host", 20)
+                return f"ws://127.0.0.1:{port}/api/ws?doc=doc:{entry}"
+    raise TimeoutError("IME workspace host did not publish its port")
+
+
+class Client:
+    def __init__(self, args, profile, directory, endpoint, actor, until, stop):
+        self.directory, self.until, self.stop, self.serial = directory, until, stop, 0
+        self.log = directory.with_suffix(".log").open("wb")
+        self.process = subprocess.Popen([str(args.editor), "--ime-room-client", profile,
+            str(directory), endpoint, str(actor)], stdout=self.log, stderr=subprocess.STDOUT, start_new_session=True)
+        try:
+            until(lambda: (directory / "ready.json").exists(), self.process, "GTK IME room client did not mount", 30)
+            self.info = json.loads((directory / "ready.json").read_text())
+        except BaseException:
+            self.close()
+            raise
+
+    def command(self, action="snapshot"):
+        self.serial += 1
+        temporary = self.directory / "command.tmp"
+        temporary.write_text(f"[command]\nserial={self.serial}\naction={action}\n")
+        temporary.replace(self.directory / "command.ini")
+        if action == "quit":
+            return
+        state = self.directory / f"state-{self.serial}.json"
+        self.until(state.exists, self.process, "GTK IME room did not acknowledge command")
+        return json.loads(state.read_text())
+
+    def wait(self, predicate, label):
+        def read():
+            state = self.command()
+            (self.directory / "last-state.json").write_text(json.dumps(state, ensure_ascii=False, indent=2) + "\n")
+            return state if predicate(state) else None
+        return self.until(read, self.process, label)
+
+    def close(self):
+        self.stop(self.process)
+        self.log.close()
+
+
+def key(sequence):
+    subprocess.run(["xdotool", "key", "--clearmodifiers", sequence], check=True)
+
+
+def units(text):
+    return len(text.encode("utf-16-le")) // 2
+
+</gtkhost:copy>
+
+Select café in the first editor and wait until the second receives that source
+selection. While real Unicode preedit remains mounted, let the peer insert a
+prefix and suffix, either online or after explicit suspension. Online cases wait for actual
+workspace persistence before asserting the first editor still holds its draft;
+offline cases prove the peer sees no hidden candidate before reconnecting.
+Finish or cancel composition, converge both sources and relative selections,
+then Undo locally: both independent peer insertions must survive and the
+restored selection must include the prefix displacement. Redo restores
+only the local candidate. Inspect exact persisted bytes as the final boundary.
+This is a room reconnect witness through the public suspend/resume API, not a
+network-blackhole or platform-specific candidate-engine witness.
+
+<gtkhost:copy id="editor-gtk-ime-room-replay">
+def replay_room(args, bus, until, stop, profile, scenario, disconnected):
+    directory = args.output / f"room-{profile}-{scenario}-{'reconnect' if disconnected else 'online'}"
+    directory.mkdir()
+    workspace = directory / "workspace"
+    workspace.mkdir()
+    document = workspace / "room.md"
+    document.write_bytes(SOURCE.encode())
+    clients = []
+    with (directory / "host.log").open("wb") as log:
+        host = subprocess.Popen([str(args.room_host), "--workspace-host", str(workspace), "0"],
+            env={**os.environ, "HICKORY_STATE_DIR": str(directory / "host-state")}, stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE, stderr=log, start_new_session=True)
+        try:
+            endpoint = room_endpoint(host, log, until)
+            for actor, name, mode in [(10001, "first", profile), (10002, "second", "rust")]:
+                clients.append(Client(args, mode, directory / name, endpoint, actor, until, stop))
+            first, second = clients
+            assert first.process.pid != second.process.pid
+            subprocess.run(["xdotool", "windowfocus", "--sync", str(first.info["window"])], check=True)
+            first.command("select")
+            first.wait(lambda state: state["focused"] and [state["anchor"], state["caret"]] == [4, 8], "IME actor did not retain focus and selection")
+            second.wait(lambda state: state["peerSelection"] == [4, 8], "Peer never received original selected source")
+            if profile != "rust":
+                first.wait(lambda state: state["visualRows"] > state["logicalRows"], "Collaborative IME profile did not actually wrap")
+            context = bus.current_input_context()
+            assert context and bus.is_global_engine_enabled()
+            key("ctrl+shift+u")
+            code = "20ac" if scenario == "cancel" else "1f41d"
+            subprocess.run(["xdotool", "type", "--clearmodifiers", "--delay", "60", code], check=True)
+            pending = first.wait(lambda state: any(event["preedit"] == "u" + code for event in state["events"]), "Real IBus preedit did not reach collaborative GTK")
+            assert pending["source"] == SOURCE and [pending["anchor"], pending["caret"]] == [4, 8]
+            assert any(event["serverEvent"] for event in pending["keys"]), "No server key reached collaborative GTK"
+            if disconnected:
+                second.command("offline")
+                second.wait(lambda state: state["roomState"] == 2, "Peer did not become offline")
+            remote = "Peer " + SOURCE[:-2] + "!\r\n"
+            second.command("peer-edit")
+            second.wait(lambda state: state["source"] == remote, "Peer did not author its independent insertion")
+            if not disconnected:
+                until(lambda: document.read_bytes() == remote.encode(), host, "Workspace never accepted peer insertion during composition")
+            # Poll a fresh observation after the online host has accepted the edit.
+            # This proves a queued update does not end or overwrite local preedit.
+            for _ in range(3):
+                retained = first.command()
+                assert retained["source"] == SOURCE and [retained["anchor"], retained["caret"]] == [4, 8]
+                assert retained["control"] == pending["control"] and retained["focused"]
+                assert retained["events"][-1]["preedit"] == "u" + code and retained["nativeText"] == pending["nativeText"], "Peer activity ended or replaced native preedit"
+                peer = second.command()
+                assert peer["source"] == remote and peer["peerSelection"] == (None if disconnected else [9, 13]), "Private preedit leaked to peer source/presence"
+            key("Escape" if scenario == "cancel" else "Return")
+            local = SOURCE if scenario == "cancel" else SOURCE[:4] + "🐝" + SOURCE[8:]
+            if disconnected:
+                first.wait(lambda state: state["source"] == local, "Offline peer altered local composition outcome")
+                assert second.command()["source"] == remote, "Disconnected peer received a hidden local update"
+                second.command("online")
+            merged = "Peer " + local[:-2] + "!\r\n"
+            first_state = first.wait(lambda state: state["source"] == merged and state["roomState"] == 1, "First IME actor did not converge")
+            second_state = second.wait(lambda state: state["source"] == merged and state["roomState"] == 1, "Second IME actor did not converge")
+            selected = [9, 13] if scenario == "cancel" else [11, 11]
+            assert [first_state["anchor"], first_state["caret"]] == selected
+            second.wait(lambda state: state["peerSelection"] == selected, "Final IME source selection did not reach peer")
+            first.wait(lambda state: state["peerSelection"] == [units(merged) - 2] * 2, "Peer caret did not rebase through composition")
+            key("ctrl+z")
+            first.wait(lambda state: state["source"] == remote, "Local IME Undo removed or changed the peer insertion")
+            second.wait(lambda state: state["source"] == remote, "Peer did not receive local IME Undo")
+            if scenario == "commit":
+                first.wait(lambda state: [state["anchor"], state["caret"]] == [9, 13], "Local IME Undo did not restore rebased selected source")
+                key("ctrl+shift+z")
+                first.wait(lambda state: state["source"] == merged, "Local IME Redo did not restore candidate")
+                second.wait(lambda state: state["source"] == merged, "Peer did not receive IME Redo")
+            until(lambda: document.read_bytes() == merged.encode(), host, "Workspace persistence did not match converged IME source")
+            result = {"profile": profile, "scenario": scenario, "disconnected": disconnected,
+                "pids": [client.process.pid for client in clients], "endpoint": endpoint, "context": context,
+                "source": merged, "sourceSelection": selected, "localUndoPreservedPeer": True}
+            (directory / "result.json").write_text(json.dumps(result, ensure_ascii=False, indent=2) + "\n")
+            for client in clients:
+                client.command("quit")
+                assert client.process.wait(timeout=5) == 0
+            return result
+        finally:
+            for client in clients:
+                client.close()
+            stop(host)
+
+
+def run(args, bus, until, stop):
+    records = [replay_room(args, bus, until, stop, profile, scenario, disconnected)
+        for profile in ["rust", "rust-prose", "rust-code"]
+        for scenario in ["cancel", "commit"] for disconnected in [False, True]]
+    (args.output / "ime-rooms.json").write_text(json.dumps(records, ensure_ascii=False, indent=2) + "\n")
+    print("Real IBus GTK composition retained private source through peer edits, local history and room reconnect in 12 cases.", flush=True)
+
+</gtkhost:copy>
+
 ## Select one focused GTK replay
 
 Keep benchmark dispatch explicit so normal behavior checks do not accidentally
@@ -7788,6 +8180,8 @@ run a workload measurement, and measurement does not claim native parity.
 <gtkhost:copy id="editor-gtk-verifier-main">
 int main(int argc, char **argv) {
     try {
+        if (argc == 6 && std::string_view(argv[1]) == "--ime-room-client")
+            return service_ime_client(argv[2], argv[3], argv[4], static_cast<uint32_t>(std::stoul(argv[5])));
         if (argc == 4 && std::string_view(argv[1]) == "--ime-client")
             return service_ime_client(argv[2], argv[3]);
         if (argc == 2 && std::string_view(argv[1]) == "--ime-lifecycle-only") {
@@ -7878,6 +8272,7 @@ int main(int argc, char **argv) {
             auto *window = GTK_WINDOW(gtk_window_new());
             gtk_window_set_default_size(window, 800, 500);
             check_collaboration(window);
+            check_selection_island(window);
             gtk_window_destroy(window);
             return 0;
         }
@@ -8153,7 +8548,9 @@ int main(int argc, char **argv) {
 <gtkhost:file path="crates/hick-editor/examples/gtk/mathjax_equation.cjs"><gtkhost:paste select="#editor-gtk-mathjax-helper"/></gtkhost:file>
 <gtkhost:file path="crates/hick-editor/examples/gtk/editor_room.hpp"><gtkhost:paste select="#editor-gtk-room-interface"/></gtkhost:file>
 <gtkhost:file path="crates/hick-editor/examples/gtk/editor_room.cpp"><gtkhost:paste select="#editor-gtk-room-transport"/></gtkhost:file>
+<gtkhost:file path="crates/hick-editor/examples/gtk/verify_ime_room.py"><gtkhost:paste select="#editor-gtk-ime-room-processes"/><gtkhost:paste select="#editor-gtk-ime-room-replay"/></gtkhost:file>
+
 <gtkhost:file path="crates/hick-editor/examples/gtk/verify_room.py"><gtkhost:paste select="#editor-gtk-room-driver"/></gtkhost:file>
 <gtkhost:file path="crates/hick-editor/examples/gtk/CMakeLists.txt"><gtkhost:paste select="#editor-gtk-cmake"/></gtkhost:file>
-<gtkhost:file path="crates/hick-editor/examples/gtk/verify.cpp"><gtkhost:paste select="#editor-gtk-replay"/><gtkhost:paste select="#editor-gtk-plain-replay"/><gtkhost:paste select="#editor-gtk-room-process-replay"/><gtkhost:paste select="#editor-gtk-primary-replay"/><gtkhost:paste select="#editor-gtk-prose-replay"/><gtkhost:paste select="#editor-gtk-prose-replicas"/><gtkhost:paste select="#editor-gtk-paragraph-replay"/><gtkhost:paste select="#editor-gtk-rich-prose-replay"/><gtkhost:paste select="#editor-gtk-accessibility"/><gtkhost:paste select="#editor-gtk-service-ime"/><gtkhost:paste select="#editor-gtk-benchmark"/><gtkhost:paste select="#editor-gtk-verifier-main"/></gtkhost:file>
+<gtkhost:file path="crates/hick-editor/examples/gtk/verify.cpp"><gtkhost:paste select="#editor-gtk-replay"/><gtkhost:paste select="#editor-gtk-plain-replay"/><gtkhost:paste select="#editor-gtk-room-process-replay"/><gtkhost:paste select="#editor-gtk-primary-replay"/><gtkhost:paste select="#editor-gtk-prose-replay"/><gtkhost:paste select="#editor-gtk-prose-replicas"/><gtkhost:paste select="#editor-gtk-paragraph-replay"/><gtkhost:paste select="#editor-gtk-rich-prose-replay"/><gtkhost:paste select="#editor-gtk-accessibility"/><gtkhost:paste select="#editor-gtk-service-ime"/><gtkhost:paste select="#editor-gtk-selection-island-replay"/><gtkhost:paste select="#editor-gtk-benchmark"/><gtkhost:paste select="#editor-gtk-verifier-main"/></gtkhost:file>
 </gtkhost:doc>

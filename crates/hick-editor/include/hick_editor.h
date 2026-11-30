@@ -116,6 +116,9 @@ typedef struct HickEditorBlob HickEditorBlob;
 HickEditorReplica *hick_editor_replica_open(uint32_t client_id);
 HickEditorReplica *hick_editor_replica_open_with_history(uint32_t client_id);
 bool hick_editor_replica_can_replay_history(const HickEditorReplica *replica, bool backward);
+// Opaque identities scoped to one replica; zero means no action. They are not wire IDs.
+uint64_t hick_editor_replica_history_token(const HickEditorReplica *replica, bool backward);
+uint64_t hick_editor_replica_replayed_history_token(const HickEditorReplica *replica);
 HickEditorBlob *hick_editor_replica_replay_history(HickEditorReplica *replica, bool backward);
 /* Changes arrive only after a successful transaction, in application order.
  * Each UTF-16 range addresses the source left by the preceding callback.

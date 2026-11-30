@@ -18,8 +18,12 @@ with its own insertion would duplicate the text after synchronization.
 use crate::{Buffer, Change, EditError, Snapshot};
 use std::{
     ops::Range,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
 };
+use yrs::undo::{Options as UndoOptions, UndoManager};
 use yrs::{
     Any, Assoc, Doc, OffsetKind, Options, Out, ReadTxn, StateVector, StickyIndex, Subscription,
     Text, TextRef, Transact, Update,
@@ -27,7 +31,6 @@ use yrs::{
     types::{Delta, Observable},
     updates::{decoder::Decode, encoder::Encode},
 };
-use yrs::{UndoManager, undo::Options as UndoOptions};
 
 const LOCAL_ORIGIN: &str = "hick-editor-local";
 
@@ -52,7 +55,8 @@ pub struct LocalEdit {
 /// incompatible update invalidates the collaborative session.
 pub struct Collaboration {
     _listener: Subscription,
-    history: Option<UndoManager>,
+    history: Option<UndoManager<Arc<AtomicU64>>>,
+    history_tokens: Arc<HistoryTokens>,
     buffer: Buffer,
     doc: Doc,
     text: TextRef,
@@ -100,6 +104,7 @@ impl Collaboration {
             incoming,
             _listener: listener,
             history: None,
+            history_tokens: Arc::new(HistoryTokens::default()),
             needs_resync: false,
         }
     }
@@ -368,6 +373,50 @@ where Yrs requires the caller to supply a clock.
             }
         }
     }
+}
+
+</collab:copy>
+
+## Identify the history item Yrs actually replays
+
+An editor may attach selection state to a local history action. Counting host
+pushes/pops is unsafe: Yrs skips an action whose inserted content a peer has
+already deleted. Give each newly added stack item an opaque nonzero token.
+Joined transactions keep that item's token; replay reports the item actually
+popped. Its newly created inverse receives the same token, so Redo finds the same
+selection record. The callbacks share only atomics and one pending inverse
+handle; they do not retain the document or manager. Clear the last replay token
+before every request, including an empty or refused request. Tokens are private
+to one replica and never enter the wire update or authored source.
+
+<collab:copy id="editor-collaboration-history">
+#[derive(Default)]
+struct HistoryTokens {
+    next: AtomicU64,
+    replayed: AtomicU64,
+    added: Mutex<Option<Arc<AtomicU64>>>,
+}
+
+impl Collaboration {
+    /// Nonzero identity of the next local undo/redo step, scoped to this replica.
+    pub fn history_token(&self, backward: bool) -> u64 {
+        self.history
+            .as_ref()
+            .and_then(|history| {
+                if backward {
+                    history.undo_stack().last()
+                } else {
+                    history.redo_stack().last()
+                }
+            })
+            .map_or(0, |item| item.meta.load(Ordering::Relaxed))
+    }
+
+    /// The item actually replayed by the last history request; zero if none.
+    /// Yrs may skip items already deleted by a peer, so a stack peek is insufficient.
+    pub fn replayed_history_token(&self) -> u64 {
+        self.history_tokens.replayed.load(Ordering::Relaxed)
+    }
 
     pub fn enable_local_history(&mut self) {
         if self.history.is_none() {
@@ -379,8 +428,32 @@ where Yrs requires the caller to supply a clock.
                 tracked_origins: Default::default(),
                 capture_transaction: None,
             };
-            let mut history = UndoManager::with_scope_and_options(&self.doc, &self.text, options);
+            let mut history: UndoManager<Arc<AtomicU64>> =
+                UndoManager::with_scope_and_options(&self.doc, &self.text, options);
             history.include_origin(LOCAL_ORIGIN);
+            history.observe_item_added_with("hickory-history-token", {
+                let tokens = Arc::clone(&self.history_tokens);
+                move |_, event| {
+                    let id = tokens
+                        .next
+                        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |value| {
+                            value.checked_add(1)
+                        })
+                        .map_or(0, |value| value + 1);
+                    event.meta().store(id, Ordering::Relaxed);
+                    *tokens.added.lock().unwrap() = Some(Arc::clone(event.meta()));
+                }
+            });
+            history.observe_item_popped_with("hickory-history-token", {
+                let tokens = Arc::clone(&self.history_tokens);
+                move |_, event| {
+                    let id = event.meta().load(Ordering::Relaxed);
+                    tokens.replayed.store(id, Ordering::Relaxed);
+                    if let Some(inverse) = tokens.added.lock().unwrap().take() {
+                        inverse.store(id, Ordering::Relaxed);
+                    }
+                }
+            });
             self.history = Some(history);
         }
     }
@@ -407,6 +480,8 @@ where Yrs requires the caller to supply a clock.
         backward: bool,
         map: impl FnMut(Change, Range<usize>, &str) -> T,
     ) -> Result<(Vec<u8>, Vec<T>), CollaborationError> {
+        self.history_tokens.replayed.store(0, Ordering::Relaxed);
+        self.history_tokens.added.lock().unwrap().take();
         self.require_synced()?;
         if !self.can_replay_history(backward) {
             return Ok((Vec::new(), Vec::new()));
@@ -433,6 +508,63 @@ where Yrs requires the caller to supply a clock.
         let changes = self.publish_observed_change(map)?;
         Ok((std::mem::take(&mut *packet.lock().unwrap()), changes))
     }
+}
+
+</collab:copy>
+
+Exercise the skipped-item case rather than assuming that a stack peek predicts
+Undo. Join two local insertions, add a separate newest action, then let a peer
+delete that newest action. One Undo must skip it, report the older token and
+leave the seed intact. Redo keeps the original token; an empty request clears
+the last replay identity and branching gets a fresh identity.
+
+<collab:copy id="editor-collaboration-history-test">
+#[test]
+fn history_tokens_follow_joined_actions_and_actual_skipped_replay() {
+    let mut local = Collaboration::with_client_id(10);
+    let mut peer = Collaboration::with_client_id(20);
+    local.enable_local_history();
+    let seed = peer.replace(&peer.snapshot(), 0..0, "z\r\n").unwrap();
+    local.apply(&seed.update).unwrap();
+    assert_eq!(local.history_token(true), 0);
+    assert_eq!(local.replayed_history_token(), 0);
+    let first = local.replace(&local.snapshot(), 0..0, "a").unwrap();
+    peer.apply(&first.update).unwrap();
+    let a = local.history_token(true);
+    assert_ne!(a, 0);
+    let joined = local
+        .replace_in_history_group(&local.snapshot(), 1..1, "b", true)
+        .unwrap();
+    peer.apply(&joined.update).unwrap();
+    assert_eq!(local.history_token(true), a);
+    let second = local.replace(&local.snapshot(), 2..2, "c").unwrap();
+    peer.apply(&second.update).unwrap();
+    let c = local.history_token(true);
+    assert_ne!(a, c);
+    assert_ne!(c, 0);
+    // The newest local action no longer has any live content to undo.
+    let removed = peer.replace(&peer.snapshot(), 2..3, "").unwrap();
+    local.apply(&removed.update).unwrap();
+    assert_eq!(local.history_token(true), c);
+    let undo = local.replay_history(true).unwrap();
+    peer.apply(&undo).unwrap();
+    assert_eq!(read(&local.snapshot()), "z\r\n");
+    assert_eq!(local.replayed_history_token(), a);
+    assert_eq!(local.history_token(false), a);
+    let redo = local.replay_history(false).unwrap();
+    peer.apply(&redo).unwrap();
+    assert_eq!(read(&local.snapshot()), "abz\r\n");
+    assert_eq!(local.replayed_history_token(), a);
+    assert_eq!(local.history_token(true), a);
+    assert!(local.snapshot().same_text(&peer.snapshot()));
+    assert!(local.replay_history(false).unwrap().is_empty());
+    assert_eq!(local.replayed_history_token(), 0);
+    local.replay_history(true).unwrap();
+    let branch = local.replace(&local.snapshot(), 0..0, "new").unwrap();
+    assert!(!branch.update.is_empty());
+    assert_ne!(local.history_token(true), a);
+    assert_ne!(local.history_token(true), c);
+    assert_eq!(local.history_token(false), 0);
 }
 
 </collab:copy>
@@ -841,8 +973,8 @@ fn presence_follows_concurrent_inserts_and_waits_for_unknown_history() {
 }
 </collab:copy>
 
-<collab:file path="crates/hick-editor/src/collaboration.rs"><collab:paste select="#editor-collaboration-replica"/><collab:paste select="#editor-collaboration-local"/><collab:paste select="#editor-collaboration-merge"/><collab:paste select="#editor-collaboration-delta"/><collab:paste select="#editor-collaboration-anchor"/></collab:file>
-<collab:file path="crates/hick-editor/tests/collaboration.rs"><collab:paste select="#editor-collaboration-convergence-test"/><collab:paste select="#editor-collaboration-delivery-test"/><collab:paste select="#editor-collaboration-recovery-test"/><collab:paste select="#editor-collaboration-wire-test"/><collab:paste select="#editor-collaboration-anchor-test"/></collab:file>
+<collab:file path="crates/hick-editor/src/collaboration.rs"><collab:paste select="#editor-collaboration-replica"/><collab:paste select="#editor-collaboration-local"/><collab:paste select="#editor-collaboration-merge"/><collab:paste select="#editor-collaboration-history"/><collab:paste select="#editor-collaboration-delta"/><collab:paste select="#editor-collaboration-anchor"/></collab:file>
+<collab:file path="crates/hick-editor/tests/collaboration.rs"><collab:paste select="#editor-collaboration-convergence-test"/><collab:paste select="#editor-collaboration-history-test"/><collab:paste select="#editor-collaboration-delivery-test"/><collab:paste select="#editor-collaboration-recovery-test"/><collab:paste select="#editor-collaboration-wire-test"/><collab:paste select="#editor-collaboration-anchor-test"/></collab:file>
 
 Run the focused witness with
 `cargo test --locked -p hick-editor --features collaboration --test collaboration`.

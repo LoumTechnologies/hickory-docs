@@ -534,6 +534,25 @@ mod replica {
 
     #[cfg(not(target_family = "wasm"))]
     #[unsafe(no_mangle)]
+    unsafe extern "C" fn hick_editor_replica_history_token(
+        replica: *const Collaboration,
+        backward: bool,
+    ) -> u64 {
+        // SAFETY: the caller retains this replica for the query.
+        unsafe { replica.as_ref() }.map_or(0, |replica| replica.history_token(backward))
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[unsafe(no_mangle)]
+    unsafe extern "C" fn hick_editor_replica_replayed_history_token(
+        replica: *const Collaboration,
+    ) -> u64 {
+        // SAFETY: the caller retains this replica for the query.
+        unsafe { replica.as_ref() }.map_or(0, Collaboration::replayed_history_token)
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[unsafe(no_mangle)]
     unsafe extern "C" fn hick_editor_replica_replay_history(
         replica: *mut Collaboration,
         backward: bool,
@@ -680,6 +699,24 @@ mod replica {
         let changed = !changes.is_empty();
         report_changes(changes, context, observe);
         i32::from(changed)
+    }
+
+    #[cfg(all(test, not(target_family = "wasm")))]
+    #[test]
+    fn replica_history_tokens_refuse_null_and_report_actual_replay() {
+        assert_eq!(unsafe { hick_editor_replica_history_token(ptr::null(), true) }, 0);
+        assert_eq!(unsafe { hick_editor_replica_replayed_history_token(ptr::null()) }, 0);
+        let mut author = Collaboration::with_client_id(41);
+        author.enable_local_history();
+        assert_eq!(unsafe { hick_editor_replica_history_token(&author, true) }, 0);
+        author.replace(&author.snapshot(), 0..0, "🐝").unwrap();
+        let id = unsafe { hick_editor_replica_history_token(&author, true) };
+        assert_ne!(id, 0);
+        let packet = unsafe { hick_editor_replica_replay_history(&mut author, true) };
+        assert!(!packet.is_null());
+        unsafe { hick_editor_blob_close(packet) };
+        assert_eq!(unsafe { hick_editor_replica_replayed_history_token(&author) }, id);
+        assert_eq!(unsafe { hick_editor_replica_history_token(&author, false) }, id);
     }
 
     #[cfg(all(test, not(target_family = "wasm")))]

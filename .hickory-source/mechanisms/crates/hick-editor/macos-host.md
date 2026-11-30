@@ -642,6 +642,9 @@ typedef struct HickEditorBlob HickEditorBlob;
 HickEditorReplica *hick_editor_replica_open(uint32_t client_id);
 HickEditorReplica *hick_editor_replica_open_with_history(uint32_t client_id);
 bool hick_editor_replica_can_replay_history(const HickEditorReplica *replica, bool backward);
+// Opaque identities scoped to one replica; zero means no action. They are not wire IDs.
+uint64_t hick_editor_replica_history_token(const HickEditorReplica *replica, bool backward);
+uint64_t hick_editor_replica_replayed_history_token(const HickEditorReplica *replica);
 HickEditorBlob *hick_editor_replica_replay_history(HickEditorReplica *replica, bool backward);
 /* Changes arrive only after a successful transaction, in application order.
  * Each UTF-16 range addresses the source left by the preceding callback.
@@ -798,6 +801,12 @@ Each call still publishes its own update immediately; only actor-local Undo
 capture joins the preceding action. Browser hosts detect this optional export
 before offering grouped history with an older archive.
 
+Native hosts may associate selection data with an opaque local history token.
+The two read-only token queries return zero for a null replica. Use the token
+reported after replay, rather than assuming that the previously peeked item was
+popped: Yrs can skip an item already removed by a peer. The focused C-boundary
+witness below checks null refusal and identity across an inverse action.
+
 <host:copy id="editor-browser-wasm-collaboration">
 #[cfg(feature = "collaboration")]
 mod replica {
@@ -852,6 +861,25 @@ mod replica {
     ) -> bool {
         // SAFETY: the caller retains the replica for this query.
         unsafe { replica.as_ref() }.is_some_and(|replica| replica.can_replay_history(backward))
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[unsafe(no_mangle)]
+    unsafe extern "C" fn hick_editor_replica_history_token(
+        replica: *const Collaboration,
+        backward: bool,
+    ) -> u64 {
+        // SAFETY: the caller retains this replica for the query.
+        unsafe { replica.as_ref() }.map_or(0, |replica| replica.history_token(backward))
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[unsafe(no_mangle)]
+    unsafe extern "C" fn hick_editor_replica_replayed_history_token(
+        replica: *const Collaboration,
+    ) -> u64 {
+        // SAFETY: the caller retains this replica for the query.
+        unsafe { replica.as_ref() }.map_or(0, Collaboration::replayed_history_token)
     }
 
     #[cfg(not(target_family = "wasm"))]
@@ -1002,6 +1030,24 @@ mod replica {
         let changed = !changes.is_empty();
         report_changes(changes, context, observe);
         i32::from(changed)
+    }
+
+    #[cfg(all(test, not(target_family = "wasm")))]
+    #[test]
+    fn replica_history_tokens_refuse_null_and_report_actual_replay() {
+        assert_eq!(unsafe { hick_editor_replica_history_token(ptr::null(), true) }, 0);
+        assert_eq!(unsafe { hick_editor_replica_replayed_history_token(ptr::null()) }, 0);
+        let mut author = Collaboration::with_client_id(41);
+        author.enable_local_history();
+        assert_eq!(unsafe { hick_editor_replica_history_token(&author, true) }, 0);
+        author.replace(&author.snapshot(), 0..0, "🐝").unwrap();
+        let id = unsafe { hick_editor_replica_history_token(&author, true) };
+        assert_ne!(id, 0);
+        let packet = unsafe { hick_editor_replica_replay_history(&mut author, true) };
+        assert!(!packet.is_null());
+        unsafe { hick_editor_blob_close(packet) };
+        assert_eq!(unsafe { hick_editor_replica_replayed_history_token(&author) }, id);
+        assert_eq!(unsafe { hick_editor_replica_history_token(&author, false) }, id);
     }
 
     #[cfg(all(test, not(target_family = "wasm")))]

@@ -150,6 +150,54 @@ fn concurrent_actors_converge_and_sync_with_plain_y_text() {
 }
 
 #[test]
+fn history_tokens_follow_joined_actions_and_actual_skipped_replay() {
+    let mut local = Collaboration::with_client_id(10);
+    let mut peer = Collaboration::with_client_id(20);
+    local.enable_local_history();
+    let seed = peer.replace(&peer.snapshot(), 0..0, "z\r\n").unwrap();
+    local.apply(&seed.update).unwrap();
+    assert_eq!(local.history_token(true), 0);
+    assert_eq!(local.replayed_history_token(), 0);
+    let first = local.replace(&local.snapshot(), 0..0, "a").unwrap();
+    peer.apply(&first.update).unwrap();
+    let a = local.history_token(true);
+    assert_ne!(a, 0);
+    let joined = local
+        .replace_in_history_group(&local.snapshot(), 1..1, "b", true)
+        .unwrap();
+    peer.apply(&joined.update).unwrap();
+    assert_eq!(local.history_token(true), a);
+    let second = local.replace(&local.snapshot(), 2..2, "c").unwrap();
+    peer.apply(&second.update).unwrap();
+    let c = local.history_token(true);
+    assert_ne!(a, c);
+    assert_ne!(c, 0);
+    // The newest local action no longer has any live content to undo.
+    let removed = peer.replace(&peer.snapshot(), 2..3, "").unwrap();
+    local.apply(&removed.update).unwrap();
+    assert_eq!(local.history_token(true), c);
+    let undo = local.replay_history(true).unwrap();
+    peer.apply(&undo).unwrap();
+    assert_eq!(read(&local.snapshot()), "z\r\n");
+    assert_eq!(local.replayed_history_token(), a);
+    assert_eq!(local.history_token(false), a);
+    let redo = local.replay_history(false).unwrap();
+    peer.apply(&redo).unwrap();
+    assert_eq!(read(&local.snapshot()), "abz\r\n");
+    assert_eq!(local.replayed_history_token(), a);
+    assert_eq!(local.history_token(true), a);
+    assert!(local.snapshot().same_text(&peer.snapshot()));
+    assert!(local.replay_history(false).unwrap().is_empty());
+    assert_eq!(local.replayed_history_token(), 0);
+    local.replay_history(true).unwrap();
+    let branch = local.replace(&local.snapshot(), 0..0, "new").unwrap();
+    assert!(!branch.update.is_empty());
+    assert_ne!(local.history_token(true), a);
+    assert_ne!(local.history_token(true), c);
+    assert_eq!(local.history_token(false), 0);
+}
+
+#[test]
 fn out_of_order_and_duplicate_updates_keep_the_published_revision() {
     let mut actor = Collaboration::new();
     let a = actor
