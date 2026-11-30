@@ -62,7 +62,7 @@ screenshots and observable state. Composition failed on both backends with
 | Wrapping and rich editing | Verify paragraph balancing and syntax-aware wrapping in each required host, plus tables, inline content, equations, adjacent editing and source-selection mapping. A core implementation or one host's passing replay does not establish every host. |
 | Optional Yrs and collaboration | Plain core/WASM builds and scoped GTK/browser live-room checks passed below. Live collaboration coverage on the other required hosts remains open. |
 | React/browser | Scoped native comparisons, history and live-room checks passed in Chromium, Firefox and WebKit below. Complete performance, accessibility, real IME and workspace rich-editing evidence remains open. |
-| Jetpack Compose/Android | Scoped Android 16 x86_64 native input, host-command, paste, wrapping and mounted replica checks passed below. Complete 16 KB/ARM coverage, rich editing, accessibility, real IME, performance and live-room recovery remain open. |
+| Jetpack Compose/Android | Scoped Android 16 x86_64 native input, host-command, paste, wrapping, mounted replicas and live-room recovery passed below. Complete 16 KB/ARM coverage, rich editing, accessibility, real IME and performance remain open. |
 | SwiftUI macOS and iOS | Locate and validate prior runtime artifacts against their source revision, or run the focused fixtures on an appropriate host. Maintained fixture code alone is not runtime evidence. |
 | WinForms/Windows | Locate and validate prior Windows runtime artifacts, or run the focused fixture on Windows. Linux compilation cannot establish native behavior. |
 
@@ -455,6 +455,66 @@ Apple and Windows evidence was not found in the inspected maintained editor
 pages and local artifacts; those host checks remain pending. The overall goal
 stays open under the requirements table above. Broad post-commit monitoring stays
 with the maintainer via `just checks-status`.
+
+### Android live-room recovery and composed peer-caret captures
+
+The Android fixture now mounts two independent `EditorRoom` sessions in two
+full-width Compose views. Its `--live-room-only` driver starts a disposable
+workspace host and reuses the GTK fixture's real TCP fault proxy. Each Android
+endpoint uses the emulator's `10.0.2.2` alias through a loopback proxy, preserving
+the workspace host's Host validation; only the second proxy is interrupted.
+The driver records both native identities, attachment state, exact source,
+directed selection, history availability and resolved peer carets. Each view's
+composed window region is captured with `PixelCopy`, and the JSON receipt follows
+both asynchronous image writes. Polls never repeat edit actions.
+
+Both final commands exited zero unattended on the Android 16 x86_64/4 KB emulator:
+
+| Fault | Final artifact directory | Verified outcome |
+|---|---|---|
+| `disconnect` | `target/editor-android/live-pair-isolated-disconnect/` | Abort the second socket, observe automatic retry, edit both actors while partitioned, reconnect and converge. |
+| `silent` | `target/editor-android/live-pair-isolated-silent/` | Drop traffic without closing the socket, observe the Android client's automatic failure/retry and recover the partitioned edits. |
+
+`target/editor-android/live-pair-results.json` retains the exact commands, exit
+codes, record counts and persisted-source digest. Each directory keeps all
+sampled state JSONs, both view PNGs, `live-room.json`, the disposable workspace
+and source/APK/JNI/host/proxy hashes in `source-and-binaries.json`. Neither final
+run needed manual app or host cleanup. The same rebuilt APK and updated driver
+also passed `--native-parity-only`, matching six text/selection states and six
+byte-identical stock/Rust PNG pairs; its records, hashes and log are in
+`target/editor-android/live-pair-native-safety/`. The host runs in its own process session;
+clients stop before async server contexts wait for their active transports.
+
+In each run, a peer caret resolved at UTF-16 offset 6, immediately after the
+emoji. The composed PNG was visually inspected and shows the caret beside the
+rendered emoji on the actual window backdrop. During the partition the first
+actor remained `SYNCED` with its appended `N`, while the second stayed offline
+with a local `O` prefix. Recovery restored the peer caret at the new local
+position 1. Both actors' Undo/Redo preserved the other's insertion; both native
+view identities stayed attached and unchanged. The final source and on-disk
+bytes were exactly `Oone 😀\r\nsecond line\r\nN`. This is real WebSocket room
+traffic and disk persistence using two mounted Android editors in one Activity,
+not two OS processes or devices.
+
+Earlier artifacts remain distinct from these final results. `live-pair-disconnect`
+failed when the new fixture queried a buffer after closing its owner. That invalid
+post-close query was removed; final state is captured and persistence checked
+before stopping the app. `live-pair-disconnect-fixed` and `live-pair-silent`
+reached their scenario assertions but needed manual cleanup because async server
+shutdown waited on clients that were only stopped after the wait. Moving client
+cleanup inside the server contexts fixed that deadlock, including failure paths.
+`live-pair-final-*` completed unattended but child-only transparent captures
+omitted the window backdrop; `PixelCopy` replaced those captures. A later
+`live-pair-pixels-silent` attempt was terminated with exit 143 before a final
+receipt; its cause was not established and it is not counted as successful.
+The final isolated runs above supersede these attempts without deleting them.
+
+This follow-up closes the scoped Android peer-caret/reconnect evidence gap from
+the preceding section. It does not establish peer range rendering, cross-process
+or cross-device operation, real IME/accessibility, large-file collaboration costs,
+rich-feature interference or the other hosts' remaining room checks. The overall
+editor goal remains open; broad regression and post-commit monitoring remain with
+the maintainer through `just checks-status`.
 
 ## Interpret the results within their scope
 

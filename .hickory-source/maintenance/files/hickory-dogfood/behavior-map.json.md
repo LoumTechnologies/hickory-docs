@@ -36790,6 +36790,8 @@ The entry below owns this output. Its metadata is separate from semantic verific
       "construction": "fragments",
       "fragments": [
         "editor-android-fixture-mount",
+        "editor-android-live-pair",
+        "editor-android-fixture-open",
         "editor-android-fixture-record"
       ],
       "narrative_owner": "mechanism:crates/hick-editor"
@@ -36802,7 +36804,9 @@ The entry below owns this output. Its metadata is separate from semantic verific
       "sha256": "d78fc0ef965228dceb1a77ab9d57bc0708fcda01496d95bd3dd033fc661c3b93",
       "construction": "fragments",
       "fragments": [
-        "editor-android-adb-replay"
+        "editor-android-adb-replay",
+        "editor-android-room-replay",
+        "editor-android-adb-main"
       ],
       "narrative_owner": "mechanism:crates/hick-editor"
     },

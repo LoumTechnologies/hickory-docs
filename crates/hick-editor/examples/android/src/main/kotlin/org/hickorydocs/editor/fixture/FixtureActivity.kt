@@ -47,6 +47,8 @@ class FixtureActivity : ComponentActivity() {
     private var buffer: EditorBuffer? = null
     private var otherReplica: EditorBuffer? = null
     private var liveRoom: EditorRoom? = null
+    private val pairRooms = mutableListOf<EditorRoom>()
+    private val pairViews = arrayOfNulls<RustEditorView>(2)
     private var control: EditText? = null
     private var profile = "rust"
     private var initialRenderMs = 0.0
@@ -63,6 +65,7 @@ class FixtureActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         profile = intent.getStringExtra("profile") ?: "rust"
         if (profile == "replicas") { mountReplicas(); return }
+        if (profile == "live-pair") { mountLivePair(); return }
         if (profile == "live-room") {
             val staged = intent.getBooleanExtra("stageRoom", false)
             val preview = if (staged) File(filesDir, "saved-preview.md").readBytes() else null
@@ -260,6 +263,93 @@ class FixtureActivity : ComponentActivity() {
         }
     }
 
+    private fun mountLivePair() {
+        pairRooms += EditorRoom(checkNotNull(intent.getStringExtra("firstEndpoint")))
+        pairRooms += EditorRoom(checkNotNull(intent.getStringExtra("secondEndpoint")))
+        setContent {
+            Column(Modifier.fillMaxSize()) {
+                pairRooms.forEachIndexed { index, room ->
+                    RustEditor(room.buffer, Modifier.fillMaxWidth().weight(1f)) { view ->
+                        pairViews[index] = view
+                        view.showSoftInputOnFocus = false
+                        view.isCursorVisible = false
+                        room.attach(view)
+                        if (pairViews.all { it != null }) view.postOnAnimation { recordLivePair("ready", null) }
+                    }
+                }
+            }
+        }
+    }
+
+    private fun recordLivePair(token: String, command: Intent?) {
+        val views = pairViews.map { checkNotNull(it) }
+        val actor = command?.getIntExtra("actor", 0) ?: 0
+        val result = runCatching {
+            require(actor in views.indices)
+            val view = views[actor]
+            when (command?.getStringExtra("pairAction")) {
+                "select" -> {
+                    view.requestFocus()
+                    view.sourceSnapshot().use {
+                        view.selectSource(it, SourceSelection(command.getLongExtra("from", -1), command.getLongExtra("to", -1)))
+                    }
+                }
+                "insert" -> view.sourceSnapshot().use {
+                    val at = if (command.getBooleanExtra("tail", false)) it.length else command.getLongExtra("from", 0)
+                    view.replaceSource(it, at, at, checkNotNull(command.getStringExtra("pairText")))
+                }
+                "undo" -> view.undoSource()
+                "redo" -> view.redoSource()
+                else -> true
+            }
+        }
+        views[0].postOnAnimation {
+            val receipt = JSONObject().put("actionAccepted", result.getOrDefault(false))
+            result.exceptionOrNull()?.let { receipt.put("error", it.stackTraceToString()) }
+            val states = JSONArray()
+            receipt.put("actors", states)
+            var remaining = views.size
+            fun complete() {
+                if (--remaining != 0) return
+                val temp = File(filesDir, "$token.tmp")
+                temp.writeText(receipt.toString())
+                check(temp.renameTo(File(filesDir, "$token.json")))
+            }
+            views.forEachIndexed { index, view ->
+                val room = pairRooms[index]
+                val state = JSONObject().put("roomState", room.state.name)
+                    .put("view", System.identityHashCode(view)).put("attached", view.isAttachedToWindow)
+                    .put("width", view.width).put("height", view.height)
+                    .put("selection", JSONArray(listOf(view.sourceSelection().anchor, view.sourceSelection().caret)))
+                    .put("top", view.firstVisibleSourceLine).put("canUndo", view.canUndoSource())
+                    .put("canRedo", view.canRedoSource())
+                    .put("peers", JSONObject(room.peerCaretOffsets.mapKeys { it.key.toString() }))
+                view.sourceSnapshot().use { state.put("source", it.read(0, it.length)) }
+                states.put(state)
+                val bitmap = Bitmap.createBitmap(view.width, view.height, Bitmap.Config.ARGB_8888)
+                val origin = IntArray(2)
+                view.getLocationInWindow(origin)
+                val bounds = Rect(origin[0], origin[1], origin[0] + view.width, origin[1] + view.height)
+                try {
+                    PixelCopy.request(window, bounds, bitmap, { status ->
+                        try {
+                            check(status == PixelCopy.SUCCESS) { "Pair PixelCopy failed: $status" }
+                            File(filesDir, "$token-$index.png").outputStream().use {
+                                check(bitmap.compress(Bitmap.CompressFormat.PNG, 100, it))
+                            }
+                        } catch (error: Exception) {
+                            receipt.put("error", error.stackTraceToString())
+                        } finally { bitmap.recycle(); complete() }
+                    }, Handler(mainLooper))
+                } catch (error: Exception) {
+                    receipt.put("error", error.stackTraceToString())
+                    bitmap.recycle()
+                    complete()
+                }
+            }
+        }
+    }
+
     private fun mount(source: EditorBuffer, start: Long) {
         buffer = source
         val wrap = when (profile) {
@@ -310,6 +400,7 @@ class FixtureActivity : ComponentActivity() {
         super.onNewIntent(intent)
         val token = intent.getStringExtra("record") ?: return
         if (!token.matches(Regex("[a-z0-9-]+"))) return
+        if (profile == "live-pair") { recordLivePair(token, intent); return }
         val view = control ?: return
         val rust = view as? RustEditorView
         liveRoom?.let { room ->
@@ -577,6 +668,8 @@ class FixtureActivity : ComponentActivity() {
 
     override fun onDestroy() {
         super.onDestroy()
+        pairRooms.forEach { it.close() }
+        pairRooms.clear()
         val room = liveRoom
         if (room != null) room.close() else buffer?.close()
         otherReplica?.close()

@@ -1,12 +1,119 @@
 """Drive the installed Compose fixture through Android's input dispatcher."""
 import argparse
+import asyncio
 import json
+import os
 from pathlib import Path
 import subprocess
+import sys
 import time
 
 PACKAGE = "org.hickorydocs.editor"
 ACTIVITY = PACKAGE + "/org.hickorydocs.editor.fixture.FixtureActivity"
+
+
+async def replay_live_pair(args, adb, shell, read):
+    # Reuse the established workspace host and real TCP fault proxy; no fake Yrs server.
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "gtk"))
+    from verify_room import RoomProxy, host_port, wait_for_room, stop
+
+    workspace = args.output / "workspace"
+    workspace.mkdir()
+    seed = "one 😀\r\nsecond line\r\n"
+    document = workspace / "room.md"
+    document.write_bytes(seed.encode())
+    env = {**os.environ, "HICKORY_STATE_DIR": str((args.output / "state").resolve())}
+    log = (args.output / "host.log").open("wb")
+    host = await asyncio.create_subprocess_exec(str(args.room_host.resolve()), "--workspace-host", str(workspace.resolve()), "0",
+        env=env, stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=log, start_new_session=True)
+    serial = 0
+    records = []
+
+    async def snapshot(label, *extras):
+        nonlocal serial
+        serial += 1
+        token = f"pair-{serial}-{label}"
+        await asyncio.to_thread(shell, "am", "start", "-W", "-n", ACTIVITY, "--es", "record", token, *extras)
+        state = await asyncio.to_thread(read, token)
+        assert "error" not in state, state
+        for index in range(2):
+            image = await asyncio.to_thread(adb, "exec-out", "run-as", PACKAGE, "cat", f"files/{token}-{index}.png")
+            assert image.stdout.startswith(b"\x89PNG\r\n\x1a\n")
+            (args.output / f"{token}-{index}.png").write_bytes(image.stdout)
+        (args.output / f"{token}.json").write_text(json.dumps(state, ensure_ascii=False, indent=2) + "\n")
+        records.append(dict(label=label, token=token))
+        return state
+
+    async def wait(label, predicate, seconds=35):
+        deadline = time.monotonic() + seconds
+        while time.monotonic() < deadline:
+            state = await snapshot(label)
+            if predicate(state): return state
+            await asyncio.sleep(0.2)
+        raise AssertionError(f"Android live pair did not reach {label}: {state}")
+
+    def sources(state, expected):
+        return all(a["source"] == expected for a in state["actors"])
+
+    async def action(label, actor, command, *extras):
+        state = await snapshot(label, "--ei", "actor", str(actor), "--es", "pairAction", command, *extras)
+        assert state["actionAccepted"], state
+        return state
+
+    try:
+        port = await asyncio.wait_for(host_port(host), 20)
+        entry = await asyncio.wait_for(wait_for_room(port), 20)
+        route = f"/api/ws?doc=doc:{entry}"
+        first, second = RoomProxy(port), RoomProxy(port)
+        first_server = await asyncio.start_server(first.connect, "127.0.0.1", 0)
+        second_server = await asyncio.start_server(second.connect, "127.0.0.1", 0)
+        async with first_server, second_server:
+            try:
+                endpoints = [f"ws://10.0.2.2:{server.sockets[0].getsockname()[1]}{route}" for server in (first_server, second_server)]
+                await asyncio.to_thread(shell, "am", "start", "-W", "-n", ACTIVITY, "--es", "profile", "live-pair",
+                                        "--es", "firstEndpoint", endpoints[0], "--es", "secondEndpoint", endpoints[1])
+                await asyncio.to_thread(read, "ready")
+                joined = await wait("joined", lambda s: sources(s, seed) and all(a["roomState"] == "SYNCED" for a in s["actors"]))
+                identities = [a["view"] for a in joined["actors"]]
+                assert len(set(identities)) == 2 and all(a["attached"] and a["width"] > 500 for a in joined["actors"])
+                await action("caret", 1, "select", "--el", "from", "6", "--el", "to", "6")
+                await wait("peer-caret", lambda s: 6 in s["actors"][0]["peers"].values())
+                second.interrupt(args.room_fault)
+                await wait("offline", lambda s: s["actors"][1]["roomState"] in ("OFFLINE", "CONNECTING"), 40)
+                await action("offline-edit", 1, "insert", "--el", "from", "0", "--es", "pairText", "O")
+                await action("online-edit", 0, "insert", "--ez", "tail", "true", "--es", "pairText", "N")
+                await wait("partitioned", lambda s: [a["source"] for a in s["actors"]] == [seed + "N", "O" + seed])
+                await asyncio.wait_for(second.refused.wait(), 6)
+                second.blocked = False
+                merged = "O" + seed + "N"
+                await wait("reconnected", lambda s: sources(s, merged) and all(a["roomState"] == "SYNCED" for a in s["actors"]))
+                await wait("peer-caret-restored", lambda s: 1 in s["actors"][0]["peers"].values())
+                await action("second-undo", 1, "undo")
+                await wait("second-undone", lambda s: sources(s, seed + "N"))
+                await action("second-redo", 1, "redo")
+                await wait("second-redone", lambda s: sources(s, merged))
+                await action("first-undo", 0, "undo")
+                await wait("first-undone", lambda s: sources(s, "O" + seed))
+                await action("first-redo", 0, "redo")
+                final = await wait("converged", lambda s: sources(s, merged))
+                assert [a["view"] for a in final["actors"]] == identities and all(a["attached"] for a in final["actors"])
+                deadline = time.monotonic() + 12
+                while document.read_bytes() != merged.encode() and time.monotonic() < deadline: await asyncio.sleep(0.1)
+                assert document.read_bytes() == merged.encode(), "Android room source did not persist exact Unicode and CRLF"
+                (args.output / "live-room.json").write_text(json.dumps(dict(fault=args.room_fault, records=records, final=final,
+                    persisted=merged, endpoints=endpoints), ensure_ascii=False, indent=2) + "\n")
+                print(f"Verified two Android room views, peer caret, offline edits, local Undo/Redo and exact persistence after {args.room_fault}.")
+            finally:
+                # Server.wait_closed waits for active transports, so stop clients
+                # before exiting the server contexts, including failed scenarios.
+                try:
+                    await asyncio.to_thread(shell, "am", "force-stop", PACKAGE)
+                finally:
+                    for proxy in (first, second):
+                        for writer in list(proxy.clients): writer.transport.abort()
+    finally:
+        await stop(host)
+        log.close()
 
 
 def main():
@@ -17,8 +124,11 @@ def main():
     parser.add_argument("readme", type=Path)
     parser.add_argument("output", type=Path)
     parser.add_argument("--expect-page-size", type=int, choices=(4096, 16384))
+    parser.add_argument("--room-host", type=Path)
+    parser.add_argument("--room-fault", choices=("disconnect", "silent"), default="disconnect")
     focus = parser.add_mutually_exclusive_group()
     focus.add_argument("--native-parity-only", action="store_true")
+    focus.add_argument("--live-room-only", action="store_true")
     focus.add_argument("--long-line-only", action="store_true")
     focus.add_argument("--selection-only", action="store_true")
     focus.add_argument("--large-paste-only", action="store_true")
@@ -34,6 +144,8 @@ def main():
     focus.add_argument("--wrap-anchor-only", action="store_true")
     focus.add_argument("--wrap-bidi-only", action="store_true")
     args = parser.parse_args()
+    if args.live_room_only and args.room_host is None:
+        parser.error("--live-room-only needs --room-host for an isolated workspace")
     args.output.mkdir()
 
     def adb(*command, data=None, check=True):
@@ -603,6 +715,9 @@ def main():
     shell("pm", "clear", PACKAGE)
     evidence = {"pageSize": page_size}
     try:
+        if args.live_room_only:
+            asyncio.run(replay_live_pair(args, adb, shell, read))
+            return
         if args.wrapped_touch_only:
             verify_wrapped_touch(evidence)
             (args.output / "wrapped-touch.json").write_text(json.dumps(evidence, indent=2))

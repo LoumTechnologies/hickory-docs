@@ -318,6 +318,38 @@ The entry below owns this output. Its metadata is separate from semantic verific
       "original_range": null
     },
     {
+      "id": "editor-android-live-pair",
+      "output": "crates/hick-editor/examples/android/src/main/kotlin/org/hickorydocs/editor/fixture/FixtureActivity.kt",
+      "page": ".hickory-source/mechanisms/crates/hick-editor/android-host.md",
+      "symbol": "Mount independent Android room views and retain their state",
+      "basis": "explained-behavior",
+      "original_range": null
+    },
+    {
+      "id": "editor-android-fixture-open",
+      "output": "crates/hick-editor/examples/android/src/main/kotlin/org/hickorydocs/editor/fixture/FixtureActivity.kt",
+      "page": ".hickory-source/mechanisms/crates/hick-editor/android-host.md",
+      "symbol": "Open and position the single-editor Android fixtures",
+      "basis": "explained-behavior",
+      "original_range": null
+    },
+    {
+      "id": "editor-android-room-replay",
+      "output": "crates/hick-editor/examples/android/verify.py",
+      "page": ".hickory-source/mechanisms/crates/hick-editor/android-host.md",
+      "symbol": "Drive Android room fault recovery through the real host",
+      "basis": "explained-behavior",
+      "original_range": null
+    },
+    {
+      "id": "editor-android-adb-main",
+      "output": "crates/hick-editor/examples/android/verify.py",
+      "page": ".hickory-source/mechanisms/crates/hick-editor/android-host.md",
+      "symbol": "Select focused Android runtime replays",
+      "basis": "explained-behavior",
+      "original_range": null
+    },
+    {
       "id": "editor-android-adb-replay",
       "output": "crates/hick-editor/examples/android/verify.py",
       "page": ".hickory-source/mechanisms/crates/hick-editor/android-host.md",
