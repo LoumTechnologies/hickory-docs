@@ -158,6 +158,57 @@ struct Projection {
     }
 };
 
+</gtkhost:copy>
+
+## Retain native marks when a source window changes
+
+A remote edit can change text beside a selected emoji. Replacing the entire
+GtkTextBuffer first deletes that selection and releases primary-selection
+ownership, even if the new view immediately selects the same source again.
+Keep the unchanged prefix and suffix in place and replace only the changed
+middle. GTK's marks then follow edits outside the selection naturally. The
+window is bounded, so this comparison never scans the complete source rope.
+Cut both edges at UTF-8 scalar boundaries before converting them to GTK offsets.
+
+<gtkhost:copy id="editor-gtk-native-text">
+void install_native_text(GtkTextBuffer *buffer, std::string_view next) {
+    GtkTextIter first, last;
+    gtk_text_buffer_get_bounds(buffer, &first, &last);
+    const std::unique_ptr<char, decltype(&g_free)> owned(
+        gtk_text_buffer_get_text(buffer, &first, &last, TRUE), g_free);
+    const std::string_view prior(owned.get());
+    if (prior == next)
+        return;
+    size_t prefix = 0;
+    while (prefix < std::min(prior.size(), next.size()) && prior[prefix] == next[prefix])
+        ++prefix;
+    const auto continuation = [](char byte) { return (static_cast<unsigned char>(byte) & 0xc0) == 0x80; };
+    while (prefix && ((prefix < prior.size() && continuation(prior[prefix])) ||
+                      (prefix < next.size() && continuation(next[prefix]))))
+        --prefix;
+    size_t suffix = 0;
+    while (suffix < std::min(prior.size(), next.size()) - prefix &&
+           prior[prior.size() - suffix - 1] == next[next.size() - suffix - 1])
+        ++suffix;
+    while (suffix && continuation(prior[prior.size() - suffix]))
+        --suffix;
+    gtk_text_buffer_get_iter_at_offset(buffer, &first, g_utf8_strlen(prior.data(), prefix));
+    gtk_text_buffer_get_iter_at_offset(buffer, &last, g_utf8_strlen(prior.data(), prior.size() - suffix));
+    if (!gtk_text_iter_equal(&first, &last))
+        gtk_text_buffer_delete(buffer, &first, &last);
+    const auto inserted = next.substr(prefix, next.size() - prefix - suffix);
+    if (!inserted.empty())
+        gtk_text_buffer_insert(buffer, &first, inserted.data(), static_cast<int>(inserted.size()));
+}
+
+</gtkhost:copy>
+
+The editor retains the authoritative snapshot and projects source endpoints into
+that native window. While installing text, ignore native change notifications
+so a display update cannot become another authored edit. If GTK's marks already
+match the projected selection, leave them untouched and retain their ownership.
+
+<gtkhost:copy id="editor-gtk-editor">
 using Selection = SourceSelection;
 
 using Snapshot = std::unique_ptr<HickEditorSnapshot, decltype(&hick_editor_release)>;
@@ -306,7 +357,7 @@ public:
         queued_viewport = viewport;
         ++selection_version;
         boundaries = std::move(next.boundaries);
-        gtk_text_buffer_set_text(buffer, next.text.data(), static_cast<int>(next.text.size()));
+        install_native_text(buffer, next.text);
         code_wrap_dirty = code_wrap;
         GtkTextIter iter;
         gtk_text_buffer_get_iter_at_offset(buffer, &iter, static_cast<int>(display));
@@ -329,7 +380,11 @@ public:
             if (!project(*anchor, bound))
                 parked = Selection{*anchor, position};
         }
-        gtk_text_buffer_select_range(buffer, &insert, &bound);
+        GtkTextIter current_insert, current_bound;
+        gtk_text_buffer_get_iter_at_mark(buffer, &current_insert, gtk_text_buffer_get_insert(buffer));
+        gtk_text_buffer_get_iter_at_mark(buffer, &current_bound, gtk_text_buffer_get_selection_bound(buffer));
+        if (!gtk_text_iter_equal(&insert, &current_insert) || !gtk_text_iter_equal(&bound, &current_bound))
+            gtk_text_buffer_select_range(buffer, &insert, &bound);
         whole_selection = false;
         if (select_document)
             select_all();
@@ -3997,6 +4052,19 @@ movement, selection, deletion and typing. Compare the directed selection,
 caret geometry, native text and viewport pixels after each action. Also read
 the Rust source after each step to catch a native edit that appears on screen
 without reaching the document. This replay starts at GTK's text actions.
+Pass a fresh output directory after `--native-parity-only` to retain each
+stock and embedded viewport as PNG, with native text, directed character
+offsets and caret/viewport geometry in adjacent GLib key files. GTK offsets
+count Unicode scalars here; they are not source UTF-16 coordinates.
+The composition replay first checks a stock control's selection across event
+processing. On a desktop that cannot retain that baseline selection, report the
+native failure before interpreting composition assertions as editor evidence.
+These signal replays do not establish physical keyboard delivery to an active
+window; a compositor can withhold activation from a test process.
+With collaboration enabled, `--replicas-only` checks two mounted replicas,
+peer highlights and caret pixels, refused edits, history and a remote emoji
+replacement with shared UTF-8 prefix bytes. A native reading mark outside that
+replacement must stay in place rather than being reset by a buffer rebuild.
 
 <gtkhost:copy id="editor-gtk-replay">
 #include "rust_editor.hpp"
@@ -4095,7 +4163,8 @@ void settle_viewport() {
     }
 }
 
-std::vector<uint8_t> capture_text_view(GtkWindow *window, GtkTextView *view) {
+std::vector<uint8_t> capture_text_view(GtkWindow *window, GtkTextView *view,
+                                     const std::filesystem::path &path = {}) {
     auto *widget = GTK_WIDGET(view);
     const auto width = gtk_widget_get_width(widget), height = gtk_widget_get_height(widget);
     const std::unique_ptr<GdkPaintable, decltype(&g_object_unref)> paintable(
@@ -4111,13 +4180,15 @@ std::vector<uint8_t> capture_text_view(GtkWindow *window, GtkTextView *view) {
         gsk_renderer_render_texture(gtk_native_get_renderer(GTK_NATIVE(window)), scene.get(), &bounds),
         g_object_unref);
     require(bool(texture), "Could not render the GTK editor snapshot");
+    if (!path.empty())
+        require(gdk_texture_save_to_png(texture.get(), path.c_str()), "Could not save the GTK viewport");
     const auto stride = static_cast<size_t>(gdk_texture_get_width(texture.get())) * 4;
     std::vector<uint8_t> pixels(stride * gdk_texture_get_height(texture.get()));
     gdk_texture_download(texture.get(), pixels.data(), stride);
     return pixels;
 }
 
-void check_native_action_parity(GtkWindow *window) {
+void check_native_action_parity(GtkWindow *window, const std::filesystem::path &directory = {}) {
     std::string source = "one café 😀 e\u0301 abc אבג ";
     for (int word = 0; word < 90; ++word)
         source += "wrap ";
@@ -4127,7 +4198,7 @@ void check_native_action_parity(GtkWindow *window) {
         int anchor, caret, x, y, height, viewport_width, viewport_height;
         std::vector<uint8_t> pixels;
     };
-    const auto replay = [&](GtkTextView *view, GtkWidget *editor) {
+    const auto replay = [&](GtkTextView *view, GtkWidget *editor, const char *name) {
         auto *buffer = gtk_text_view_get_buffer(view);
         GtkTextIter start;
         gtk_text_buffer_get_start_iter(buffer, &start);
@@ -4144,9 +4215,25 @@ void check_native_action_parity(GtkWindow *window) {
             GdkRectangle location, viewport;
             gtk_text_view_get_iter_location(view, &caret, &location);
             gtk_text_view_get_visible_rect(view, &viewport);
+            const auto stem = std::string(name) + "-" + std::to_string(states.size() + 1);
+            const auto path = directory.empty() ? std::filesystem::path{} : directory / (stem + ".png");
             states.push_back({text.get(), gtk_text_iter_get_offset(&anchor), gtk_text_iter_get_offset(&caret),
                 location.x - viewport.x, location.y - viewport.y, location.height, viewport.width,
-                viewport.height, capture_text_view(window, view)});
+                viewport.height, capture_text_view(window, view, path)});
+            if (!directory.empty()) {
+                const auto &state = states.back();
+                const std::unique_ptr<GKeyFile, decltype(&g_key_file_unref)> receipt(g_key_file_new(), g_key_file_unref);
+                g_key_file_set_string(receipt.get(), "state", "text", state.text.c_str());
+                g_key_file_set_integer(receipt.get(), "state", "anchorScalars", state.anchor);
+                g_key_file_set_integer(receipt.get(), "state", "caretScalars", state.caret);
+                g_key_file_set_integer(receipt.get(), "state", "caretX", state.x);
+                g_key_file_set_integer(receipt.get(), "state", "caretY", state.y);
+                g_key_file_set_integer(receipt.get(), "state", "caretHeight", state.height);
+                g_key_file_set_integer(receipt.get(), "state", "viewportWidth", state.viewport_width);
+                g_key_file_set_integer(receipt.get(), "state", "viewportHeight", state.viewport_height);
+                require(g_key_file_save_to_file(receipt.get(), (directory / (stem + ".ini")).c_str(), nullptr),
+                        "Could not save the GTK observable state");
+            }
             if (editor)
                 check_text(editor, states.back().text);
         };
@@ -4182,10 +4269,10 @@ void check_native_action_parity(GtkWindow *window) {
     gtk_box_append(GTK_BOX(box), scroll);
     gtk_box_append(GTK_BOX(box), gtk_scrollbar_new(GTK_ORIENTATION_VERTICAL, nullptr));
     mount_widget(window, box);
-    const auto expected = replay(stock, nullptr);
+    const auto expected = replay(stock, nullptr, "stock");
     auto *editor = mount(window, source);
     editor_set_native_wrap(editor, GTK_WRAP_WORD_CHAR);
-    const auto actual = replay(editor_text_view(editor), editor);
+    const auto actual = replay(editor_text_view(editor), editor, "rust");
     for (size_t step = 0; step < expected.size(); ++step) {
         const auto &a = expected[step], &b = actual[step];
         const auto suffix = " at GTK action step " + std::to_string(step);
@@ -4291,6 +4378,18 @@ void check_scrolling(GtkWindow *window, bool wrap) {
 // Exercise the GTK preedit signal and the buffer actions used to commit it.
 // The signal replay checks the host's edit and layout boundaries.
 void check_composition(GtkWindow *window) {
+    auto *stock = GTK_TEXT_VIEW(gtk_text_view_new());
+    auto *stock_buffer = gtk_text_view_get_buffer(stock);
+    gtk_text_buffer_set_text(stock_buffer, "!😀head\n", -1);
+    mount_widget(window, GTK_WIDGET(stock));
+    settle_viewport();
+    GtkTextIter stock_anchor, stock_caret;
+    gtk_text_buffer_get_iter_at_offset(stock_buffer, &stock_anchor, 1);
+    gtk_text_buffer_get_iter_at_offset(stock_buffer, &stock_caret, 2);
+    gtk_text_buffer_select_range(stock_buffer, &stock_caret, &stock_anchor);
+    settle_viewport();
+    require(gtk_text_buffer_get_has_selection(stock_buffer),
+            "Stock GTK lost its selection during event processing; check desktop focus and selection ownership");
     const std::string source = "😀head\r\n";
     std::string tail;
     for (int n = 0; n < 900; ++n) tail += "row " + std::to_string(n) + "\r\n";
@@ -4309,8 +4408,11 @@ void check_composition(GtkWindow *window) {
     select_emoji();
     for (const char *candidate : {"候補", "確認"}) {
         g_signal_emit_by_name(view, "preedit-changed", candidate);
+        require(gtk_text_buffer_get_has_selection(buffer), "GTK preedit notification cleared the selection");
         gtk_widget_activate_action(GTK_WIDGET(view), "text.undo", nullptr);
+        require(gtk_text_buffer_get_has_selection(buffer), "GTK composition Undo cleared the selection");
         g_signal_emit_by_name(view, "cut-clipboard");
+        require(gtk_text_buffer_get_has_selection(buffer), "GTK composition Cut cleared the selection");
         check_text(editor, before);
     }
     editor_set_native_wrap(editor, GTK_WRAP_WORD_CHAR);
@@ -4318,8 +4420,9 @@ void check_composition(GtkWindow *window) {
     gtk_adjustment_set_value(rows, 800);
     settle_viewport();
     require(!editor_reveal(editor, 0), "GTK revealed source during native preedit");
-    require(gtk_text_view_get_wrap_mode(view) == GTK_WRAP_NONE && gtk_text_buffer_get_has_selection(buffer),
-            "GTK rebuilt the composing viewport or selection");
+    require(gtk_text_view_get_wrap_mode(view) == GTK_WRAP_NONE,
+            "GTK rebuilt the composing viewport");
+    require(gtk_text_buffer_get_has_selection(buffer), "GTK composing layout changed the selection");
     g_signal_emit_by_name(view, "preedit-changed", "");
     settle_viewport();
     require(gtk_text_view_get_wrap_mode(view) == GTK_WRAP_CHAR && gtk_adjustment_get_value(rows) >= 790,
@@ -5074,12 +5177,31 @@ void check_collaboration(GtkWindow *first_window) {
     editor_on_local_caret(first, {});
     editor_on_local_caret(second, {});
     editor_on_local_selection(second, {});
+    require(editor_reveal(first, 4) && editor_reveal(second, 1), "Could not reveal the Unicode replacement");
+    GtkTextIter reading, emoji, after_emoji;
+    gtk_text_buffer_get_iter_at_offset(native(first), &reading, 3);
+    auto *reading_mark = gtk_text_buffer_create_mark(native(first), nullptr, &reading, TRUE);
+    gtk_text_buffer_get_iter_at_offset(native(second), &emoji, 1);
+    gtk_text_buffer_get_iter_at_offset(native(second), &after_emoji, 2);
+    gtk_text_buffer_select_range(native(second), &after_emoji, &emoji);
+    gtk_text_buffer_begin_user_action(native(second));
+    gtk_text_buffer_delete_selection(native(second), TRUE, TRUE);
+    gtk_text_buffer_insert_at_cursor(native(second), "😃", -1);
+    gtk_text_buffer_end_user_action(native(second));
+    const auto replacement = editor_update_since(second, editor_state_vector(first).value()).value();
+    require(editor_apply_update(first, replacement) == ReplicaUpdate::Applied, "Could not merge the remote emoji");
+    check_text(first, "a😃b\r\nsecondY\r\n" + tail);
+    check_text(second, "a😃b\r\nsecondY\r\n" + tail);
+    gtk_text_buffer_get_iter_at_mark(native(first), &reading, reading_mark);
+    require(gtk_text_iter_get_offset(&reading) == 3, "A remote emoji replacement discarded an unchanged native mark");
     gtk_window_destroy(second_window);
+    std::cout << "GTK replicas retained native marks through a scalar-safe remote emoji replacement\n";
 }
 #endif
 
 #ifdef HICK_EDITOR_GTK_ROOMS
-void await_peer_selection(GtkWidget *editor, uint32_t actor, std::optional<SourceSelection> expected) {
+void await_peer_selection(GtkWidget *editor, uint32_t actor, std::optional<SourceSelection> expected,
+                          std::source_location at = std::source_location::current()) {
     const auto limit = g_get_monotonic_time() + 5 * G_TIME_SPAN_SECOND;
     while (g_get_monotonic_time() < limit) {
         const auto actual = editor_peer_selection(editor, actor);
@@ -5089,7 +5211,14 @@ void await_peer_selection(GtkWidget *editor, uint32_t actor, std::optional<Sourc
         if (!g_main_context_iteration(nullptr, FALSE))
             g_usleep(2000);
     }
-    throw std::runtime_error("The remote room selection did not reach its expected position");
+    const auto actual = editor_peer_selection(editor, actor);
+    std::cerr << "Actor " << actor << " selection: expected ";
+    if (expected) std::cerr << expected->anchor << ':' << expected->caret;
+    else std::cerr << "absent";
+    std::cerr << ", got ";
+    if (actual) std::cerr << actual->anchor << ':' << actual->caret;
+    else std::cerr << "absent";
+    throw std::runtime_error("; remote room selection timed out at replay line " + std::to_string(at.line()));
 }
 
 void select_emoji(GtkWidget *editor, int at) {
@@ -5160,9 +5289,19 @@ void check_live_room(const char *endpoint, const char *proxied = nullptr,
     require(editor_reveal(first, 0), "Could not reveal the offline insertion");
     g_signal_emit_by_name(editor_text_view(first), "insert-at-cursor", "Offline ");
     select_emoji(first, 12);
+    require(gtk_text_buffer_get_has_selection(native(first)), "The offline emoji selection was not installed");
+    GtkTextIter tracked;
+    gtk_text_buffer_get_iter_at_mark(native(first), &tracked, gtk_text_buffer_get_insert(native(first)));
+    auto *reading_mark = gtk_text_buffer_create_mark(native(first), nullptr, &tracked, TRUE);
+    const auto reading_offset = [&] {
+        GtkTextIter at;
+        gtk_text_buffer_get_iter_at_mark(native(first), &at, reading_mark);
+        return gtk_text_iter_get_offset(&at);
+    };
     gtk_text_buffer_begin_user_action(native(first));
     require(!editor_request_room_close(first), "Room close interrupted a native edit group");
     gtk_text_buffer_end_user_action(native(first));
+    require(gtk_text_buffer_get_has_selection(native(first)), "An empty offline user action cleared the selection");
     if (!proxied) {
         require(editor_request_room_close(first) && editor_room_state(first) == RoomState::CloseUnconfirmed &&
                 gtk_text_view_get_editable(editor_text_view(first)), "An offline close lost its editable draft");
@@ -5172,22 +5311,28 @@ void check_live_room(const char *endpoint, const char *proxied = nullptr,
     g_signal_emit_by_name(editor_text_view(second), "insert-at-cursor", "!");
     check_text(first, "Offline " + source);
     check_text(second, "one 😀\r\nsecond line!\r\n");
+    require(gtk_text_buffer_get_has_selection(native(first)), "The online edit immediately cleared the offline selection");
     settle_viewport();
+    require(gtk_text_buffer_get_has_selection(native(first)), "The offline selection vanished while processing the online edit");
     if (proxied)
         room_marker(markers, "offline-edits");
     else
         editor_resume_room(first);
     await_room(first, second);
+    require(gtk_text_buffer_get_has_selection(native(first)), "Reconnect cleared the local emoji selection");
     const std::string merged = "Offline one 😀\r\nsecond line!\r\n";
     await_text(first, merged);
+    require(reading_offset() == 12, "A remote suffix edit discarded an unchanged native reading mark");
     await_text(second, merged);
     await_peer_selection(second, 10001, SourceSelection{14, 12});
     gtk_widget_activate_action(GTK_WIDGET(editor_text_view(first)), "text.undo", nullptr);
     await_text(first, "one 😀\r\nsecond line!\r\n");
+    require(reading_offset() == 4, "Local Undo did not translate the native reading mark");
     await_text(second, "one 😀\r\nsecond line!\r\n");
     await_peer_selection(second, 10001, SourceSelection{6, 4});
     gtk_widget_activate_action(GTK_WIDGET(editor_text_view(first)), "text.redo", nullptr);
     await_text(first, merged);
+    require(reading_offset() == 12, "Local Redo did not translate the native reading mark");
     await_text(second, merged);
     await_peer_selection(second, 10001, SourceSelection{14, 12});
 
@@ -5481,6 +5626,17 @@ void check_code_wrap(GtkWindow *window) {
 
 int main(int argc, char **argv) {
     try {
+#ifdef HICK_EDITOR_GTK_COLLABORATION
+        if (argc == 2 && std::string_view(argv[1]) == "--replicas-only") {
+            require(gtk_init_check(), "GTK could not open a display");
+            g_object_set(gtk_settings_get_default(), "gtk-enable-animations", FALSE, nullptr);
+            auto *window = GTK_WINDOW(gtk_window_new());
+            gtk_window_set_default_size(window, 800, 500);
+            check_collaboration(window);
+            gtk_window_destroy(window);
+            return 0;
+        }
+#endif
         if (argc == 2 && std::string_view(argv[1]) == "--code-wrap-only") {
             require(gtk_init_check(), "GTK could not open a display");
             auto *window = GTK_WINDOW(gtk_window_new());
@@ -5500,12 +5656,15 @@ int main(int argc, char **argv) {
             gtk_window_destroy(window);
             return 0;
         }
-        if (argc == 2 && std::string_view(argv[1]) == "--native-parity-only") {
+        if ((argc == 2 || argc == 3) && std::string_view(argv[1]) == "--native-parity-only") {
+            const auto directory = argc == 3 ? std::filesystem::path(argv[2]) : std::filesystem::path{};
+            if (!directory.empty())
+                require(std::filesystem::create_directory(directory), "Supply a new GTK capture directory");
             require(gtk_init_check(), "GTK could not open a display");
             g_object_set(gtk_settings_get_default(), "gtk-enable-animations", FALSE, "gtk-cursor-blink", FALSE, nullptr);
             auto *window = GTK_WINDOW(gtk_window_new());
             gtk_window_set_default_size(window, 560, 216);
-            check_native_action_parity(window);
+            check_native_action_parity(window, directory);
             gtk_window_destroy(window);
             return 0;
         }
@@ -5726,7 +5885,7 @@ int main(int argc, char **argv) {
 </gtkhost:copy>
 
 <gtkhost:file path="crates/hick-editor/examples/gtk/rust_editor.hpp"><gtkhost:paste select="#editor-gtk-interface"/></gtkhost:file>
-<gtkhost:file path="crates/hick-editor/examples/gtk/rust_editor.cpp"><gtkhost:paste select="#editor-gtk-window"/><gtkhost:paste select="#editor-gtk-edits"/><gtkhost:paste select="#editor-gtk-scroll"/><gtkhost:paste select="#editor-gtk-native-wrap"/><gtkhost:paste select="#editor-gtk-history"/><gtkhost:paste select="#editor-gtk-clipboard"/><gtkhost:paste select="#editor-gtk-find"/><gtkhost:paste select="#editor-gtk-tables"/><gtkhost:paste select="#editor-gtk-equations"/><gtkhost:paste select="#editor-gtk-mathjax"/><gtkhost:paste select="#editor-gtk-collaboration"/><gtkhost:paste select="#editor-gtk-presence"/><gtkhost:paste select="#editor-gtk-mount"/></gtkhost:file>
+<gtkhost:file path="crates/hick-editor/examples/gtk/rust_editor.cpp"><gtkhost:paste select="#editor-gtk-window"/><gtkhost:paste select="#editor-gtk-native-text"/><gtkhost:paste select="#editor-gtk-editor"/><gtkhost:paste select="#editor-gtk-edits"/><gtkhost:paste select="#editor-gtk-scroll"/><gtkhost:paste select="#editor-gtk-native-wrap"/><gtkhost:paste select="#editor-gtk-history"/><gtkhost:paste select="#editor-gtk-clipboard"/><gtkhost:paste select="#editor-gtk-find"/><gtkhost:paste select="#editor-gtk-tables"/><gtkhost:paste select="#editor-gtk-equations"/><gtkhost:paste select="#editor-gtk-mathjax"/><gtkhost:paste select="#editor-gtk-collaboration"/><gtkhost:paste select="#editor-gtk-presence"/><gtkhost:paste select="#editor-gtk-mount"/></gtkhost:file>
 <gtkhost:file path="crates/hick-editor/examples/gtk/mathjax_equation.cjs"><gtkhost:paste select="#editor-gtk-mathjax-helper"/></gtkhost:file>
 <gtkhost:file path="crates/hick-editor/examples/gtk/editor_room.hpp"><gtkhost:paste select="#editor-gtk-room-interface"/></gtkhost:file>
 <gtkhost:file path="crates/hick-editor/examples/gtk/editor_room.cpp"><gtkhost:paste select="#editor-gtk-room-transport"/></gtkhost:file>

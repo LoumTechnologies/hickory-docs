@@ -36523,6 +36523,8 @@ The entry below owns this output. Its metadata is separate from semantic verific
       "construction": "fragments",
       "fragments": [
         "editor-gtk-window",
+        "editor-gtk-native-text",
+        "editor-gtk-editor",
         "editor-gtk-edits",
         "editor-gtk-scroll",
         "editor-gtk-native-wrap",

@@ -73,6 +73,36 @@ struct Projection {
     }
 };
 
+void install_native_text(GtkTextBuffer *buffer, std::string_view next) {
+    GtkTextIter first, last;
+    gtk_text_buffer_get_bounds(buffer, &first, &last);
+    const std::unique_ptr<char, decltype(&g_free)> owned(
+        gtk_text_buffer_get_text(buffer, &first, &last, TRUE), g_free);
+    const std::string_view prior(owned.get());
+    if (prior == next)
+        return;
+    size_t prefix = 0;
+    while (prefix < std::min(prior.size(), next.size()) && prior[prefix] == next[prefix])
+        ++prefix;
+    const auto continuation = [](char byte) { return (static_cast<unsigned char>(byte) & 0xc0) == 0x80; };
+    while (prefix && ((prefix < prior.size() && continuation(prior[prefix])) ||
+                      (prefix < next.size() && continuation(next[prefix]))))
+        --prefix;
+    size_t suffix = 0;
+    while (suffix < std::min(prior.size(), next.size()) - prefix &&
+           prior[prior.size() - suffix - 1] == next[next.size() - suffix - 1])
+        ++suffix;
+    while (suffix && continuation(prior[prior.size() - suffix]))
+        --suffix;
+    gtk_text_buffer_get_iter_at_offset(buffer, &first, g_utf8_strlen(prior.data(), prefix));
+    gtk_text_buffer_get_iter_at_offset(buffer, &last, g_utf8_strlen(prior.data(), prior.size() - suffix));
+    if (!gtk_text_iter_equal(&first, &last))
+        gtk_text_buffer_delete(buffer, &first, &last);
+    const auto inserted = next.substr(prefix, next.size() - prefix - suffix);
+    if (!inserted.empty())
+        gtk_text_buffer_insert(buffer, &first, inserted.data(), static_cast<int>(inserted.size()));
+}
+
 using Selection = SourceSelection;
 
 using Snapshot = std::unique_ptr<HickEditorSnapshot, decltype(&hick_editor_release)>;
@@ -221,7 +251,7 @@ public:
         queued_viewport = viewport;
         ++selection_version;
         boundaries = std::move(next.boundaries);
-        gtk_text_buffer_set_text(buffer, next.text.data(), static_cast<int>(next.text.size()));
+        install_native_text(buffer, next.text);
         code_wrap_dirty = code_wrap;
         GtkTextIter iter;
         gtk_text_buffer_get_iter_at_offset(buffer, &iter, static_cast<int>(display));
@@ -244,7 +274,11 @@ public:
             if (!project(*anchor, bound))
                 parked = Selection{*anchor, position};
         }
-        gtk_text_buffer_select_range(buffer, &insert, &bound);
+        GtkTextIter current_insert, current_bound;
+        gtk_text_buffer_get_iter_at_mark(buffer, &current_insert, gtk_text_buffer_get_insert(buffer));
+        gtk_text_buffer_get_iter_at_mark(buffer, &current_bound, gtk_text_buffer_get_selection_bound(buffer));
+        if (!gtk_text_iter_equal(&insert, &current_insert) || !gtk_text_iter_equal(&bound, &current_bound))
+            gtk_text_buffer_select_range(buffer, &insert, &bound);
         whole_selection = false;
         if (select_document)
             select_all();

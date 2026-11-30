@@ -74,6 +74,79 @@ After the Qt trace change, generation, source/output `check`, editorial `audit`
 and `git diff --check` passed. Those checks establish construction agreement,
 not native behavioral acceptance.
 
+### GTK native refresh and live-room follow-up
+
+The [GTK host](../mechanisms/crates/hick-editor/gtk-host.md) now replaces only
+the changed middle of its bounded native text window. Unchanged GTK marks and
+matching selections survive a replica refresh. Previously the whole buffer was
+replaced even for a remote suffix insertion; tracing showed correct resolved
+source endpoints and immediate native selection followed by a collapsed range.
+The new witnesses check a reading mark through remote edits and local Undo/Redo,
+and replace one emoji with another whose UTF-8 bytes share a prefix.
+
+The GTK replay now optionally retains PNGs and `.ini` state records. On X11,
+all nine stock/embedded pairs matched byte-for-byte for native text, directed
+scalar offsets, caret/viewport geometry and PNGs. The final selected-text image
+was visually inspected. Reusing the capture directory refused without changing
+any retained artifact. The maintained composition witness now probes a stock
+GtkTextView's selection before testing Hickory. On this inactive Wayland
+session the stock selection also disappeared during event processing, so that
+run now reports the native baseline failure. A direct stock-only probe confirmed
+the same result. The Wayland pixel-capture failure remains unresolved.
+
+To isolate X11 selection ownership from the shared desktop, Xvfb was extracted
+locally from the Ubuntu package and started with `-displayfd 1 -screen 0
+1280x900x24 -nolisten tcp -noreset`. It selected display `:1`. The following
+focused checks passed sequentially with `DISPLAY=:1 GDK_BACKEND=x11` against
+the changed native host; Xvfb/software-renderer evidence does not establish
+compositor focus, hardware rendering or physical keyboard/IME delivery.
+
+| Verifier arguments | Exercised outcome |
+|---|---|
+| `--native-parity-only target/editor-linux/gtk-native-refresh-checks/captures` | Nine persisted stock/native state and PNG pairs. |
+| `--composition-only` | Stock selection baseline, private preedit, deferred wrap/scroll, exact CRLF commit and Undo/Redo. |
+| `--replicas-only` | Two mounted replicas, peer caret/selection pixels, guarded edits and history, then a scalar-safe remote emoji replacement retaining an unchanged native mark. |
+| `--wrap-only` | Native wrap modes, navigation across bounded slices of one logical line, reading position, pixel inset and offscreen directed selection across resize. This uses GTK's native prose wrapping; it does not prove Typst-style balancing. |
+| `--code-wrap-only` | Protected multiline code runs, exact CRLF and a changed distant opener across 36,000 source lines. |
+| `--large-input-only` | Oversized insertion with bounded native text, exact source and Undo. |
+| `--rich-only` | Guarded table cell edits, stale preview refusal, Undo and indexed inline/display equations. Equation renderers in these cases are test labels, not a real typesetter. |
+| `--opening-markdown-only examples/projects/blazor-todos/README.md` | 30,477,533-byte repeated Blazor source, editable heading and exact cell Undo, staged preview upgrade without moving caret/viewport, then a distant equation. A read-only table opened at 102 ms, the edited heading reopened in 99 ms and the same popover upgraded at 419 ms. These are single observations, not responsiveness or memory benchmarks. |
+
+Commands, exit codes and logs are retained locally in
+`target/editor-linux/gtk-native-refresh-checks/results.json` and adjacent files.
+The directory is a disposable artifact, not a committed receipt archive.
+
+After rebuilding the current workspace host, both live fault replays passed:
+
+```sh
+DISPLAY=:1 GDK_BACKEND=x11 python3 crates/hick-editor/examples/gtk/verify_room.py target/debug/examples/simple_dev target/editor-linux/gtk/hick_editor_gtk_verify --fault disconnect
+DISPLAY=:1 GDK_BACKEND=x11 python3 crates/hick-editor/examples/gtk/verify_room.py target/debug/examples/simple_dev target/editor-linux/gtk/hick_editor_gtk_verify --fault silent
+```
+
+Each drives two mounted GTK editor instances through a real local WebSocket
+room and a fault-injecting TCP proxy. It checks offline and online edits,
+peer selections, convergence, actor-local Undo/Redo, preserved reading marks,
+server-confirmed close and exact persisted Unicode/CRLF source. The instances
+share one process; cross-process and cross-device runs remain separate evidence
+work. Earlier runs failed with peer selections `12:12` or `4:4` instead of the
+expected emoji ranges. Those failures motivated the native refresh change and
+are not counted as passing results.
+
+`cargo check --locked -p hick-editor --no-default-features` passed, and
+`cargo tree --locked -p hick-editor --no-default-features --edges normal`
+contained Ropey and Unicode support, with no Yrs dependency. This proves the
+core's optional dependency boundary; native host builds without collaboration
+still need focused mounting checks. Browser, Android, Apple and Windows runtime
+work, broad performance measurements, real accessibility/IME checks and balanced
+GTK prose remain open under the requirements table above.
+
+The focused GTK native safety replay with the Blazor README also passed after
+the refresh change. It exercised CRLF boundaries, whole-source Cut/Paste and
+history across viewport windows on 30,477,584 source bytes, with 1,082 native
+characters mounted at the tail. Generation, `behavior.py check`, `behavior.py
+audit` and `git diff --check` passed. These are component and construction
+checks, not the broad post-commit regressions.
+
 - [Engineer-first dogfooding readiness](engineer-first-readiness.md).
 <book:include file="engineer-first-readiness.md" />
 
