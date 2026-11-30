@@ -195,7 +195,17 @@ class FixtureActivity : ComponentActivity() {
                             check(a.isAttachedToWindow && b.isAttachedToWindow)
                             // Android can scroll farther to expose the selected
                             // continuation. Compare replay with that settled row.
-                            check(before in 87L..91L) { "Replica fixture did not reach the selected region (line $before)" }
+                            val selectedBounds = b.sourceSnapshot().use {
+                                b.visibleInlineSourceRect(it, minOf(selected.anchor, selected.caret) until maxOf(selected.anchor, selected.caret))
+                            }
+                            check(before > 0 && selectedBounds != null) {
+                                "Replica fixture did not expose the selected source span (top line $before; " +
+                                        "native=${b.selectionStart}:${b.selectionEnd}, scroll=${b.scrollX}:${b.scrollY}, " +
+                                        "size=${b.width}:${b.height}, padding=${b.totalPaddingTop}:${b.totalPaddingBottom}, " +
+                                        "viewport=${b.sourceSnapshot().use { b.visibleSourceViewport(it) }}, " +
+                                        "caretRow=${b.layout?.getLineForOffset(b.selectionEnd.coerceAtLeast(0))}, " +
+                                        "caretY=${b.layout?.let { it.getLineTop(it.getLineForOffset(b.selectionEnd.coerceAtLeast(0))) }})"
+                            }
                             check(sentA.size == 1 && sentB.size == 1)
                             check(b.sourceSelection() == selected) {
                                 "Replica fixture expected selection $selected, found ${b.sourceSelection()}"
@@ -231,7 +241,7 @@ class FixtureActivity : ComponentActivity() {
                                     "Replica replay moved the viewport from line $before to ${b.firstVisibleSourceLine}"
                                 }
                                 if (wrap) check((b.layout?.lineCount ?: 0) > 70)
-                                JSONObject().put("source", merged).put("top", before)
+                                JSONObject().put("source", merged).put("top", before).put("selectedVisible", true)
                                     .put("wrapped", wrap)
                                     .put("selection", JSONArray(listOf(b.sourceSelection().anchor, b.sourceSelection().caret)))
                                     .put("outgoing", JSONArray(listOf(sentA.size, sentB.size)))
@@ -244,8 +254,8 @@ class FixtureActivity : ComponentActivity() {
         setContent {
             Column(Modifier.fillMaxSize()) {
                 val policy = if (wrap) SoftWrap.PROSE else SoftWrap.OFF
-                RustEditor(left, Modifier.weight(1f), softWrap = policy) { first = it; ready() }
-                RustEditor(right, Modifier.weight(1f), softWrap = policy) { second = it; ready() }
+                RustEditor(left, Modifier.fillMaxWidth().weight(1f), softWrap = policy) { first = it; ready() }
+                RustEditor(right, Modifier.fillMaxWidth().weight(1f), softWrap = policy) { second = it; ready() }
             }
         }
     }

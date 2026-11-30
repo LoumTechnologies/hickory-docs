@@ -62,7 +62,7 @@ screenshots and observable state. Composition failed on both backends with
 | Wrapping and rich editing | Verify paragraph balancing and syntax-aware wrapping in each required host, plus tables, inline content, equations, adjacent editing and source-selection mapping. A core implementation or one host's passing replay does not establish every host. |
 | Optional Yrs and collaboration | Plain core/WASM builds and scoped GTK/browser live-room checks passed below. Live collaboration coverage on the other required hosts remains open. |
 | React/browser | Scoped native comparisons, history and live-room checks passed in Chromium, Firefox and WebKit below. Complete performance, accessibility, real IME and workspace rich-editing evidence remains open. |
-| Jetpack Compose/Android | Discover an available emulator and execute the mounted fixture. No `adb` was found on PATH during this continuation; SDK/emulator availability remains to be inspected. |
+| Jetpack Compose/Android | Scoped Android 16 x86_64 native input, host-command, paste, wrapping and mounted replica checks passed below. Complete 16 KB/ARM coverage, rich editing, accessibility, real IME, performance and live-room recovery remain open. |
 | SwiftUI macOS and iOS | Locate and validate prior runtime artifacts against their source revision, or run the focused fixtures on an appropriate host. Maintained fixture code alone is not runtime evidence. |
 | WinForms/Windows | Locate and validate prior Windows runtime artifacts, or run the focused fixture on Windows. Linux compilation cannot establish native behavior. |
 
@@ -390,6 +390,71 @@ ordering, screen-reader acceptance or accessibility across virtual window
 boundaries. The native interface currently sees the mounted GTK text window;
 whole-source accessible navigation remains required. Synthetic composition and
 small native accessibility checks do not close real IME or assistive-client work.
+
+### Mounted Android Compose continuation
+
+No existing SDK or emulator was found on PATH or in the usual local SDK
+locations. `/dev/kvm` was accessible and the downloaded emulator reported KVM
+version 12 usable. The Android command-line archive and Gradle archive were
+verified against their published SHA-256 values. Tools and extracted Java 21
+packages are isolated under `target/editor-android/`; no system Java or package
+installation was replaced. The dedicated `hickory-editor-api36` AVD uses Android
+16/API 36, x86_64, Pixel 7 dimensions (1080×2400), software rendering, 2 GiB guest
+RAM and observed 4,096-byte pages. The fixture disables emulator animations.
+`runtime-environment.json` retains the device fingerprint and SDK package
+properties: emulator 37.3.10, platform tools 37.0.3, SDK 37.0 and NDK
+29.0.14206865. Java 21.0.13.1 and Gradle 9.5.0 built the APK and reusable release
+AAR successfully. The JNI Rust build enabled `ffi,markdown,collaboration`.
+
+The [Android driver](../mechanisms/crates/hick-editor/android-host.md) gained
+`--native-parity-only`: it retains six accepted full observable states beside
+PNGs for each stock/embedded profile, then writes `native-parity.json` only after
+all assertions pass. Polling samples the result without repeating an edit.
+The mounted replay sends Android input-dispatcher events for insertion, Left,
+Shift-Right, Backspace and Return. All six text/selection states and six PNG pairs
+matched exactly. The final rendered state was visually inspected. Complete
+records and source/APK/JNI hashes are in
+`target/editor-android/native-parity-persisted/`; an earlier successful run is in
+`native-parity/`. These are emulator input-dispatcher and native-rendering
+witnesses, not physical device or real input-method-service acceptance.
+
+The initial focused mounted commands and statuses are retained in
+`target/editor-android/focused-mounted/results.json`, with source/binary hashes,
+logs and per-case artifacts. Four cases passed:
+
+| Verifier flag | Exercised outcome |
+|---|---|
+| `--host-only` | Guarded source replacements, stale revision refusal, atomic batches and exact Undo/Redo notifications. |
+| `--replicas-only` | Two attached Compose views exchange concurrent grouped edits and a peer append; refused/replayed updates, actor-local history, directed selection and settled top row. |
+| `--large-paste-only` | Paste 5,000 Unicode/CRLF rows into a 4,000-row document, bound immediate/native work and restore exact source and selection with Undo. |
+| `--wrap-only` | Balanced prose and code projection, wrap affinity through resize, tap/edit/Undo at continuations, exact source Copy, synthetic input-connection composition, inline-equation viewport lookup and a distant edit in 30,477,519 bytes of repeated Blazor source. Equation lookup is not typesetting. This run reports no latency percentiles or memory measurements. |
+
+The initial `--wrapped-replicas-only` failed its hard-coded top-row range before
+applying replica edits. Replacing that range with a stronger visible-source-span
+check also failed. Native geometry in `wrapped-replicas-detail` showed an editor
+only 89 pixels wide and a selected region outside the viewport. The two-editor
+fixture used `Modifier.weight(1f)` inside a Column: height was allocated but the
+AndroidView retained EditText's narrow intrinsic width. Both instances now use
+`fillMaxWidth()` as well. The setup asserts an actual fully visible native
+rectangle for the selected source span; the exact post-history top-row assertion
+remains intact. It does not merely enlarge the accepted row range.
+
+After the fixture fix, both `--wrapped-replicas-only` and `--replicas-only` passed
+against the rebuilt APK. `target/editor-android/wrapped-replicas-width/` and
+`replicas-width/` retain each receipt and source/binary hashes. Both report
+`selectedVisible: true`, exact convergence and expected outgoing update counts
+`[1, 3]`. These are two running views exchanging Yrs packets in one process;
+Android peer-cursor rendering and live WebSocket disconnect/reconnect still need
+separate evidence. No editor-library implementation was changed for this fixture
+layout repair.
+
+Android 16 KB pages, ARM hardware, accessibility, real IME, touch/hover breadth,
+tables/real equation rendering, responsiveness while rich features load, full
+large-file operation/memory distributions and live-room recovery remain open.
+Apple and Windows evidence was not found in the inspected maintained editor
+pages and local artifacts; those host checks remain pending. The overall goal
+stays open under the requirements table above. Broad post-commit monitoring stays
+with the maintainer via `just checks-status`.
 
 ## Interpret the results within their scope
 

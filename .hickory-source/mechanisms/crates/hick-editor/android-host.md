@@ -3311,6 +3311,15 @@ The wrap replay also scrolls within one authored line. Its visible source
 range should leave the early formula behind while admitting the later formula,
 even though both formulas still belong to the same source row.
 
+Give each editor the column's width explicitly: `weight` fills height but an
+AndroidView can otherwise keep EditText's narrow intrinsic width. For two
+mounted replicas, require the directed selection's source span to have a
+fully visible native rectangle after scrolling. A fixed top-row range depends on
+font metrics and device geometry and can reject a valid wrapped selection. Keep
+the settled top row as the baseline and require exact equality after remote
+updates and local history replay; a geometry-aware setup must not relax that
+preservation check.
+
 <androideditor:copy id="editor-android-fixture-mount">
 package org.hickorydocs.editor.fixture
 
@@ -3509,7 +3518,17 @@ class FixtureActivity : ComponentActivity() {
                             check(a.isAttachedToWindow && b.isAttachedToWindow)
                             // Android can scroll farther to expose the selected
                             // continuation. Compare replay with that settled row.
-                            check(before in 87L..91L) { "Replica fixture did not reach the selected region (line $before)" }
+                            val selectedBounds = b.sourceSnapshot().use {
+                                b.visibleInlineSourceRect(it, minOf(selected.anchor, selected.caret) until maxOf(selected.anchor, selected.caret))
+                            }
+                            check(before > 0 && selectedBounds != null) {
+                                "Replica fixture did not expose the selected source span (top line $before; " +
+                                        "native=${b.selectionStart}:${b.selectionEnd}, scroll=${b.scrollX}:${b.scrollY}, " +
+                                        "size=${b.width}:${b.height}, padding=${b.totalPaddingTop}:${b.totalPaddingBottom}, " +
+                                        "viewport=${b.sourceSnapshot().use { b.visibleSourceViewport(it) }}, " +
+                                        "caretRow=${b.layout?.getLineForOffset(b.selectionEnd.coerceAtLeast(0))}, " +
+                                        "caretY=${b.layout?.let { it.getLineTop(it.getLineForOffset(b.selectionEnd.coerceAtLeast(0))) }})"
+                            }
                             check(sentA.size == 1 && sentB.size == 1)
                             check(b.sourceSelection() == selected) {
                                 "Replica fixture expected selection $selected, found ${b.sourceSelection()}"
@@ -3545,7 +3564,7 @@ class FixtureActivity : ComponentActivity() {
                                     "Replica replay moved the viewport from line $before to ${b.firstVisibleSourceLine}"
                                 }
                                 if (wrap) check((b.layout?.lineCount ?: 0) > 70)
-                                JSONObject().put("source", merged).put("top", before)
+                                JSONObject().put("source", merged).put("top", before).put("selectedVisible", true)
                                     .put("wrapped", wrap)
                                     .put("selection", JSONArray(listOf(b.sourceSelection().anchor, b.sourceSelection().caret)))
                                     .put("outgoing", JSONArray(listOf(sentA.size, sentB.size)))
@@ -3558,8 +3577,8 @@ class FixtureActivity : ComponentActivity() {
         setContent {
             Column(Modifier.fillMaxSize()) {
                 val policy = if (wrap) SoftWrap.PROSE else SoftWrap.OFF
-                RustEditor(left, Modifier.weight(1f), softWrap = policy) { first = it; ready() }
-                RustEditor(right, Modifier.weight(1f), softWrap = policy) { second = it; ready() }
+                RustEditor(left, Modifier.fillMaxWidth().weight(1f), softWrap = policy) { first = it; ready() }
+                RustEditor(right, Modifier.fillMaxWidth().weight(1f), softWrap = policy) { second = it; ready() }
             }
         }
     }
@@ -3908,6 +3927,11 @@ and undo state after the native commands. The fixture includes accented and
 supplementary characters to catch mismatched offsets and altered line endings.
 Check guarded workspace edits through the consumer app. In particular, Undo
 returns the original bytes but invalidates the snapshot captured before the edit.
+Use `--native-parity-only` to retain just the six stock/embedded dispatcher
+states and their pixel comparison. Save each accepted full observable state
+beside its PNG; retain only the accepted poll rather than repeating input. Write
+the summary receipt only after all native assertions pass; longer source/window
+checks remain separately selectable.
 
 <androideditor:copy id="editor-android-adb-replay">
 """Drive the installed Compose fixture through Android's input dispatcher."""
@@ -3930,6 +3954,7 @@ def main():
     parser.add_argument("output", type=Path)
     parser.add_argument("--expect-page-size", type=int, choices=(4096, 16384))
     focus = parser.add_mutually_exclusive_group()
+    focus.add_argument("--native-parity-only", action="store_true")
     focus.add_argument("--long-line-only", action="store_true")
     focus.add_argument("--selection-only", action="store_true")
     focus.add_argument("--large-paste-only", action="store_true")
@@ -3984,6 +4009,8 @@ def main():
                 image = adb("exec-out", "run-as", PACKAGE, "cat", f"files/{token}.png").stdout
                 assert image.startswith(b"\x89PNG\r\n\x1a\n"), f"Missing editor image for {name}"
                 (args.output / f"{name}.png").write_bytes(image)
+                if args.native_parity_only:
+                    (args.output / f"{name}.json").write_text(json.dumps(state, ensure_ascii=False, indent=2) + "\n")
                 return state
             extras = ()
         details = {field: value for field, value in state.items() if field not in ("source", "clipboard", "wrappedText")}
@@ -4679,7 +4706,7 @@ def main():
                   "--ez", "wrapReplicas", str(args.wrapped_replicas_only).lower())
             result = read("replicas")
             assert "error" not in result, result
-            assert result["outgoing"] == [1, 3] and result["top"] > 0, result
+            assert result["outgoing"] == [1, 3] and result["top"] > 0 and result["selectedVisible"], result
             assert result["source"].startswith("title 😀\r\n") and result["source"].endswith("tail\r\n"), result
             assert result["selection"][0] > result["selection"][1], result
             assert result["wrapped"] == args.wrapped_replicas_only, result
@@ -4723,6 +4750,9 @@ def main():
         evidence["byteIdenticalImages"] = exact_pixels
         assert exact_pixels == len(evidence["native"]), evidence
         print(f"Matched six Android text and selection states with {exact_pixels} byte-identical PNGs.", flush=True)
+        if args.native_parity_only:
+            (args.output / "native-parity.json").write_text(json.dumps(evidence, ensure_ascii=False, indent=2) + "\n")
+            return
 
         activate("crlf")
         key("keyevent", "KEYCODE_X")

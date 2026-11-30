@@ -18,6 +18,7 @@ def main():
     parser.add_argument("output", type=Path)
     parser.add_argument("--expect-page-size", type=int, choices=(4096, 16384))
     focus = parser.add_mutually_exclusive_group()
+    focus.add_argument("--native-parity-only", action="store_true")
     focus.add_argument("--long-line-only", action="store_true")
     focus.add_argument("--selection-only", action="store_true")
     focus.add_argument("--large-paste-only", action="store_true")
@@ -72,6 +73,8 @@ def main():
                 image = adb("exec-out", "run-as", PACKAGE, "cat", f"files/{token}.png").stdout
                 assert image.startswith(b"\x89PNG\r\n\x1a\n"), f"Missing editor image for {name}"
                 (args.output / f"{name}.png").write_bytes(image)
+                if args.native_parity_only:
+                    (args.output / f"{name}.json").write_text(json.dumps(state, ensure_ascii=False, indent=2) + "\n")
                 return state
             extras = ()
         details = {field: value for field, value in state.items() if field not in ("source", "clipboard", "wrappedText")}
@@ -767,7 +770,7 @@ def main():
                   "--ez", "wrapReplicas", str(args.wrapped_replicas_only).lower())
             result = read("replicas")
             assert "error" not in result, result
-            assert result["outgoing"] == [1, 3] and result["top"] > 0, result
+            assert result["outgoing"] == [1, 3] and result["top"] > 0 and result["selectedVisible"], result
             assert result["source"].startswith("title 😀\r\n") and result["source"].endswith("tail\r\n"), result
             assert result["selection"][0] > result["selection"][1], result
             assert result["wrapped"] == args.wrapped_replicas_only, result
@@ -811,6 +814,9 @@ def main():
         evidence["byteIdenticalImages"] = exact_pixels
         assert exact_pixels == len(evidence["native"]), evidence
         print(f"Matched six Android text and selection states with {exact_pixels} byte-identical PNGs.", flush=True)
+        if args.native_parity_only:
+            (args.output / "native-parity.json").write_text(json.dumps(evidence, ensure_ascii=False, indent=2) + "\n")
+            return
 
         activate("crlf")
         key("keyevent", "KEYCODE_X")
