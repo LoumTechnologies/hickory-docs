@@ -723,6 +723,72 @@ and other platform acceptance. The full goal remains active. Broad regression
 and post-commit status monitoring remain with the maintainer through
 `just checks-status`.
 
+### Qt service composition through peer history and reconnect
+
+Qt now uses the same real-room/IBus replay as GTK, with its own JSON command
+fixture and public peer-caret observations. Two Qt processes join the existing
+workspace host with distinct actors. The fixture explicitly resumes its room
+and waits for admission before publishing readiness. Only server keys and real
+IBus deliver composition; the other actor authors prefix/suffix edits through
+QPlainTextEdit's native insertPlainText action. Qt exposes a peer caret here,
+while GTK's branch continues to assert its complete peer selection. The shared
+driver preserves that distinction rather than fabricating a Qt selection API.
+
+The first admitted run reproduced a Qt history gap: after candidate Undo, exact
+source returned but the original selected word was collapsed. During a
+composition commit, Qt now captures relative selection boundaries against
+surviving outer neighbors, associates before/after state with the actual local
+Yrs history token immediately after replacement and before host callbacks, and
+resolves that record when the corresponding item is replayed. The record also
+retains the captured wrap-edge affinity. It never restores an old source
+snapshot or removes a peer edit. Normal replica actions without a composition
+record keep their existing selection policy. No Rust dependency or wire-format
+change was needed; this uses the optional history-token ABI from the preceding
+checkpoint.
+
+Executed focused checks on Qt 6.10.2:
+
+- Twelve real Qt room/IBus cases passed: plain, balanced prose and code wrapping ×
+  cancellation/commit × online peer/reconnect. Each process keeps its mounted
+  native editor. Preedit remains private while the online host persists peer
+  edits, or while the peer authors its offline draft. Reconnect converges exact
+  Unicode/CRLF source and relative peer carets. One local Undo preserves both
+  peer insertions and restores the selected word at source 9..13 after the
+  peer's prefix shifts it; one Redo restores the candidate and caret. Cancellation
+  adds no local source history. Both wrapping profiles prove extra native rows.
+- The final full build and ffi-only/plain Qt build each passed all eight
+  standalone stock/embedded IBus cases. Markdown, collaboration and rooms remain
+  disabled in the plain build. The shared GTK branch passed its eight standalone
+  and twelve actual two-process room cases after the driver changes.
+- Focused Qt composition and replica checks passed; they retain synthetic input
+  as separate safety evidence. Stock comparison matched text, selection,
+  navigation, pointer behavior and pixels in seven action states.
+- Pending balanced-prose preedit and rebased post-Undo PNGs were inspected.
+  Python compilation, literate reconstruction and ownership/link audits passed.
+
+Reproduce with the built workspace host, extracted IBus SDK and Xvfb:
+
+```sh
+/usr/bin/python3 crates/hick-editor/examples/qt/verify_ime.py target/editor-linux/qt-rooms/hick-editor-qt-verify 'target/editor-linux/ime/sdk space' /tmp/hickory-editor-gtk-sdk/sysroot/usr/bin/Xvfb NEW_DIRECTORY --frontend qt --room-host target/debug/examples/simple_dev
+```
+
+Final receipts are under `target/editor-linux/ime/qt-peer-final`, `qt-peer-plain`
+and `gtk-shared-qt-peer`: independent process identities, context/engine data,
+native/source states, relative caret observations, PNGs, exact persisted
+workspace bytes, source/binary/library hashes and logs. The first fixture run in
+`qt-peer-first` omitted the room's explicit resume and never admitted a client;
+it is setup failure, not editor evidence. `qt-peer-admitted` retains the genuine
+collapsed-selection failure. `qt-peer-history` retains the first successful
+room run before the final capture-affinity/explicit-header cleanup.
+
+This establishes the scoped stock Unicode-entry engine on X11 with live Qt
+peers and public suspend/resume reconnect. It does not establish physical input,
+Wayland, language-specific candidate engines, surrounding-text/overwrite
+composition, every wrap-boundary geometry case, a complete KDE application,
+or Apple/Windows and other platform acceptance. The full goal remains active.
+Broad regressions and post-commit status monitoring remain with the maintainer
+through `just checks-status`.
+
 ### Qt large-file measurements and Unicode shaping
 
 The Qt verifier now accepts `--benchmark UTF8_FILE NEW_DIRECTORY`. Each fresh

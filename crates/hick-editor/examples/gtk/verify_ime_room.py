@@ -1,4 +1,4 @@
-"""Observe real IBus preedit while two GTK processes exchange real room updates."""
+"""Observe real IBus preedit while two native processes exchange real room updates."""
 import json
 import os
 from pathlib import Path
@@ -39,11 +39,12 @@ def room_endpoint(host, log, until):
 class Client:
     def __init__(self, args, profile, directory, endpoint, actor, until, stop):
         self.directory, self.until, self.stop, self.serial = directory, until, stop, 0
+        self.frontend = args.frontend
         self.log = directory.with_suffix(".log").open("wb")
         self.process = subprocess.Popen([str(args.editor), "--ime-room-client", profile,
             str(directory), endpoint, str(actor)], stdout=self.log, stderr=subprocess.STDOUT, start_new_session=True)
         try:
-            until(lambda: (directory / "ready.json").exists(), self.process, "GTK IME room client did not mount", 30)
+            until(lambda: (directory / "ready.json").exists(), self.process, "Native IME room client did not mount", 30)
             self.info = json.loads((directory / "ready.json").read_text())
         except BaseException:
             self.close()
@@ -52,12 +53,16 @@ class Client:
     def command(self, action="snapshot"):
         self.serial += 1
         temporary = self.directory / "command.tmp"
-        temporary.write_text(f"[command]\nserial={self.serial}\naction={action}\n")
-        temporary.replace(self.directory / "command.ini")
+        if self.frontend == "gtk":
+            temporary.write_text(f"[command]\nserial={self.serial}\naction={action}\n")
+            temporary.replace(self.directory / "command.ini")
+        else:
+            temporary.write_text(json.dumps({"serial": self.serial, "action": action}))
+            temporary.replace(self.directory / "command.json")
         if action == "quit":
             return
         state = self.directory / f"state-{self.serial}.json"
-        self.until(state.exists, self.process, "GTK IME room did not acknowledge command")
+        self.until(state.exists, self.process, "Native IME room did not acknowledge command")
         return json.loads(state.read_text())
 
     def wait(self, predicate, label):
@@ -96,11 +101,15 @@ def replay_room(args, bus, until, stop, profile, scenario, disconnected):
             for actor, name, mode in [(10001, "first", profile), (10002, "second", "rust")]:
                 clients.append(Client(args, mode, directory / name, endpoint, actor, until, stop))
             first, second = clients
+            def presence(state, selected):
+                if args.frontend == "gtk":
+                    return state["peerSelection"] == selected
+                return state["peerCaret"] == (None if selected is None else selected[1])
             assert first.process.pid != second.process.pid
             subprocess.run(["xdotool", "windowfocus", "--sync", str(first.info["window"])], check=True)
             first.command("select")
             first.wait(lambda state: state["focused"] and [state["anchor"], state["caret"]] == [4, 8], "IME actor did not retain focus and selection")
-            second.wait(lambda state: state["peerSelection"] == [4, 8], "Peer never received original selected source")
+            second.wait(lambda state: presence(state, [4, 8]), "Peer never received original selected source")
             if profile != "rust":
                 first.wait(lambda state: state["visualRows"] > state["logicalRows"], "Collaborative IME profile did not actually wrap")
             context = bus.current_input_context()
@@ -108,9 +117,9 @@ def replay_room(args, bus, until, stop, profile, scenario, disconnected):
             key("ctrl+shift+u")
             code = "20ac" if scenario == "cancel" else "1f41d"
             subprocess.run(["xdotool", "type", "--clearmodifiers", "--delay", "60", code], check=True)
-            pending = first.wait(lambda state: any(event["preedit"] == "u" + code for event in state["events"]), "Real IBus preedit did not reach collaborative GTK")
+            pending = first.wait(lambda state: any(event["preedit"] == "u" + code for event in state["events"]), "Real IBus preedit did not reach collaborative native control")
             assert pending["source"] == SOURCE and [pending["anchor"], pending["caret"]] == [4, 8]
-            assert any(event["serverEvent"] for event in pending["keys"]), "No server key reached collaborative GTK"
+            assert any(event.get("serverEvent", event.get("spontaneous", False)) for event in pending["keys"]), "No server key reached collaborative native control"
             if disconnected:
                 second.command("offline")
                 second.wait(lambda state: state["roomState"] == 2, "Peer did not become offline")
@@ -127,7 +136,7 @@ def replay_room(args, bus, until, stop, profile, scenario, disconnected):
                 assert retained["control"] == pending["control"] and retained["focused"]
                 assert retained["events"][-1]["preedit"] == "u" + code and retained["nativeText"] == pending["nativeText"], "Peer activity ended or replaced native preedit"
                 peer = second.command()
-                assert peer["source"] == remote and peer["peerSelection"] == (None if disconnected else [9, 13]), "Private preedit leaked to peer source/presence"
+                assert peer["source"] == remote and presence(peer, None if disconnected else [9, 13]), "Private preedit leaked to peer source/presence"
             key("Escape" if scenario == "cancel" else "Return")
             local = SOURCE if scenario == "cancel" else SOURCE[:4] + "🐝" + SOURCE[8:]
             if disconnected:
@@ -139,8 +148,8 @@ def replay_room(args, bus, until, stop, profile, scenario, disconnected):
             second_state = second.wait(lambda state: state["source"] == merged and state["roomState"] == 1, "Second IME actor did not converge")
             selected = [9, 13] if scenario == "cancel" else [11, 11]
             assert [first_state["anchor"], first_state["caret"]] == selected
-            second.wait(lambda state: state["peerSelection"] == selected, "Final IME source selection did not reach peer")
-            first.wait(lambda state: state["peerSelection"] == [units(merged) - 2] * 2, "Peer caret did not rebase through composition")
+            second.wait(lambda state: presence(state, selected), "Final IME source selection did not reach peer")
+            first.wait(lambda state: presence(state, [units(merged) - 2] * 2), "Peer caret did not rebase through composition")
             key("ctrl+z")
             first.wait(lambda state: state["source"] == remote, "Local IME Undo removed or changed the peer insertion")
             second.wait(lambda state: state["source"] == remote, "Peer did not receive local IME Undo")
@@ -169,5 +178,5 @@ def run(args, bus, until, stop):
         for profile in ["rust", "rust-prose", "rust-code"]
         for scenario in ["cancel", "commit"] for disconnected in [False, True]]
     (args.output / "ime-rooms.json").write_text(json.dumps(records, ensure_ascii=False, indent=2) + "\n")
-    print("Real IBus GTK composition retained private source through peer edits, local history and room reconnect in 12 cases.", flush=True)
+    print("Real IBus native composition retained private source through peer edits, local history and room reconnect in 12 cases.", flush=True)
 

@@ -20,6 +20,7 @@
 #include <memory>
 #include <optional>
 #include <variant>
+#include <utility>
 #include <vector>
 #ifdef HICK_EDITOR_QT_ROOMS
 #include <QElapsedTimer>
@@ -219,6 +220,11 @@ private:
     ReplicaUpdate applyReplicaChange(const std::function<ReplicaUpdate()>& change);
     void publishReplicaPacket(QByteArray packet);
     Replica replica_{nullptr, hick_editor_replica_close};
+    struct RelativeSelection { QByteArray anchor, caret; bool beforeWrap; };
+    struct CompositionHistory { RelativeSelection before, after; };
+    std::optional<RelativeSelection> relativeSelection(Selection selected) const;
+    std::optional<RelativeSelection> compositionBefore_;
+    QHash<quint64, CompositionHistory> compositionHistory_;
     std::uint32_t actor_ = 0;
     QHash<std::uint32_t, QByteArray> peerCarets_;
     std::function<void(QByteArray)> localUpdate_;

@@ -20,6 +20,7 @@
 #include <QLineEdit>
 #include <QHBoxLayout>
 #include <QInputMethodEvent>
+#include <QUrl>
 #include <QKeySequence>
 #include <QMenu>
 #include <QMouseEvent>
@@ -2439,7 +2440,7 @@ protected:
     }
 };
 
-int serviceImeClient(QApplication& app, const QString& profile, const QDir& directory) {
+int serviceImeClient(QApplication& app, const QString& profile, const QDir& directory, const QUrl& endpoint = {}, std::uint32_t actor = 0) {
     require(QStringList{"stock", "rust", "rust-prose", "rust-code"}.contains(profile), "Unknown service IME profile.");
     const auto source = QStringLiteral("one café 🐝 with alpha, beta, gamma, delta, epsilon, zeta, eta, theta, iota, kappa, lambda.\r\nsecond line\r\n");
     QWidget stockSurface;
@@ -2449,7 +2450,16 @@ int serviceImeClient(QApplication& app, const QString& profile, const QDir& dire
     stock.setLineWrapMode(QPlainTextEdit::NoWrap);
     layout.addWidget(&stock);
     std::unique_ptr<Editor> editor;
+#ifdef HICK_EDITOR_QT_ROOMS
+    if (!endpoint.isEmpty()) editor = std::make_unique<Editor>(actor);
+    else
+#else
+    require(endpoint.isEmpty(), "The IME room replay requires Qt room support.");
+#endif
     if (profile != "stock") editor = std::make_unique<Editor>(source.toUtf8());
+#ifdef HICK_EDITOR_QT_ROOMS
+    std::unique_ptr<hick_editor::EditorRoom> room;
+#endif
     auto* surface = editor ? static_cast<QWidget*>(editor.get()) : &stockSurface;
     auto* input = editor ? editor->textControl() : &stock;
     input->setFont(QFontDatabase::systemFont(QFontDatabase::FixedFont));
@@ -2468,6 +2478,17 @@ int serviceImeClient(QApplication& app, const QString& profile, const QDir& dire
                 "Could not retain the service IME state.");
     };
     QApplication::processEvents();
+#ifdef HICK_EDITOR_QT_ROOMS
+    if (!endpoint.isEmpty()) {
+        room = std::make_unique<hick_editor::EditorRoom>(*editor, endpoint);
+        room->resume();
+        QElapsedTimer elapsed; elapsed.start();
+        while (room->state() != hick_editor::EditorRoom::State::Synced) {
+            require(elapsed.elapsed() < 20'000 && room->state() != hick_editor::EditorRoom::State::Failed, "Qt IME room admission failed.");
+            QTest::qWait(10);
+        }
+    }
+#endif
     save("ready.json", QJsonObject{{"window", qint64(surface->winId())}, {"profile", profile}, {"source", source}});
     int serial = 0;
     QTimer poll;
@@ -2481,15 +2502,34 @@ int serviceImeClient(QApplication& app, const QString& profile, const QDir& dire
         const auto action = object.value("action").toString();
         if (action == "quit") { app.quit(); return; }
         if (action == "select") place(*input, 4, 4);
+#ifdef HICK_EDITOR_QT_ROOMS
+        if (action == "offline") { require(bool(room), "No IME room to suspend."); room->suspend(); }
+        if (action == "online") { require(bool(room), "No IME room to resume."); room->resume(); }
+        if (action == "peer-edit") {
+            require(editor && editor->reveal(0), "Could not reveal peer prefix.");
+            input->insertPlainText(QStringLiteral("Peer "));
+            const auto snapshot = editor->captureSource();
+            require(editor->reveal(hick_editor_utf16_length(snapshot.get()) - 2), "Could not reveal peer suffix.");
+            input->insertPlainText(QStringLiteral("!"));
+        }
+#endif
         QString authored;
         if (editor) for (std::size_t line = 0; line < editor->lineCount(); ++line) authored += editor->readLine(line).value_or(QString{});
         else authored = input->toPlainText();
         const auto selection = editor ? editor->sourceSelection()
             : Editor::Selection{std::size_t(input->textCursor().anchor()), std::size_t(input->textCursor().position())};
+        QJsonValue roomState, peerCaret;
+#ifdef HICK_EDITOR_QT_ROOMS
+        if (room) {
+            roomState = int(room->state());
+            if (const auto at = editor->peerCaret(actor == 10001 ? 10002 : 10001)) peerCaret = qint64(*at);
+        }
+#endif
         const auto state = QJsonObject{{"serial", serial}, {"profile", profile}, {"source", authored},
             {"nativeText", input->toPlainText()}, {"anchor", qint64(selection.anchor)}, {"caret", qint64(selection.caret)},
             {"focused", input->hasFocus()}, {"control", QString::number(quintptr(input), 16)},
-            {"events", trace.events}, {"keys", trace.keys}};
+            {"events", trace.events}, {"keys", trace.keys}, {"roomState", roomState}, {"peerCaret", peerCaret},
+            {"visualRows", input->toPlainText().count(u'\n') + 1}, {"logicalRows", source.count(u'\n') + 1}};
         require(input->viewport()->grab().save(directory.filePath(QStringLiteral("frame-%1.png").arg(serial))),
                 "Could not capture the service IME viewport.");
         save(QStringLiteral("state-%1.json").arg(serial), state);
@@ -2915,6 +2955,11 @@ int main(int argc, char** argv) {
         if (args == QStringList{args.first(), QStringLiteral("--unicode-window-only")}) {
             verifyUnicodeWindow();
             return 0;
+        }
+        if (args.size() == 6 && args.at(1) == QStringLiteral("--ime-room-client")) {
+            require(QApplication::platformName() == QStringLiteral("xcb") && QDir().mkdir(args.at(3)), "Use private X11 and a fresh IME room directory.");
+            app.setCursorFlashTime(0);
+            return serviceImeClient(app, args.at(2), QDir(args.at(3)), QUrl(args.at(4)), args.at(5).toUInt());
         }
         if (args.size() == 4 && args.at(1) == QStringLiteral("--ime-client")) {
             require(QApplication::platformName() == QStringLiteral("xcb"), "Run the service IME witness on its private X11 display.");

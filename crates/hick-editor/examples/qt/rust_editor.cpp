@@ -401,6 +401,10 @@ protected:
             const bool committed = !event->commitString().isEmpty() || event->replacementLength() != 0;
             compositionSelection_.reset();
             if (committed) {
+#ifdef HICK_EDITOR_QT_COLLABORATION
+                QScopedValueRollback composition(owner_->compositionBefore_, owner_->replica_
+                    ? owner_->relativeSelection(selected) : std::nullopt);
+#endif
                 owner_->beforeEdit_ = selected;
                 const auto from = owner_->window_.local(std::min(selected.anchor, selected.caret));
                 const auto until = owner_->window_.local(std::max(selected.anchor, selected.caret));
@@ -2308,6 +2312,15 @@ void Editor::publishReplicaPacket(QByteArray packet) {
     });
 }
 
+std::optional<Editor::RelativeSelection> Editor::relativeSelection(Selection selected) const {
+    const bool forward = selected.anchor <= selected.caret;
+    auto anchor = copyReplicaBlob(hick_editor_replica_anchor(replica_.get(), snapshot_.get(), selected.anchor,
+        selected.anchor == selected.caret || !forward));
+    auto caret = copyReplicaBlob(hick_editor_replica_anchor(replica_.get(), snapshot_.get(), selected.caret, forward));
+    if (!anchor || !caret) return std::nullopt;
+    return RelativeSelection{std::move(*anchor), std::move(*caret), selected.beforeWrap};
+}
+
 Editor::ReplicaUpdate Editor::applyReplicaChange(const std::function<ReplicaUpdate()>& change) {
     const auto before = selection();
     const auto top = scroll_->value();
@@ -2590,6 +2603,12 @@ bool Editor::replace(HickEditorRange range, const QString& replacement, bool joi
         if (!packet) return false;
         keyEditRun_.reset();
         snapshot_.reset(hick_editor_replica_snapshot(replica_.get()));
+        if (compositionBefore_) {
+            const auto caret = range.start + std::size_t(replacement.size());
+            const auto after = relativeSelection({caret, caret});
+            const auto token = hick_editor_replica_history_token(replica_.get(), true);
+            if (token && after) compositionHistory_.insert(token, {*compositionBefore_, *after});
+        }
         if (sourceStyles_) refreshStyles();
         scheduleBlocks();
 #ifdef HICK_EDITOR_QT_MARKDOWN
@@ -2754,7 +2773,17 @@ bool Editor::replay(bool backward) {
             publishReplicaPacket(*packet);
             return ReplicaUpdate::Applied;
         });
-        if (result == ReplicaUpdate::Applied) publishReplicaSourceEdits(std::move(edits));
+        if (result == ReplicaUpdate::Applied) {
+            const auto found = compositionHistory_.constFind(hick_editor_replica_replayed_history_token(replica_.get()));
+            if (found != compositionHistory_.cend()) {
+                const auto& saved = backward ? found->before : found->after;
+                std::size_t anchor, caret;
+                if (hick_editor_replica_resolve(replica_.get(), reinterpret_cast<const uint8_t*>(saved.anchor.constData()), saved.anchor.size(), &anchor) == HICK_EDITOR_OK
+                    && hick_editor_replica_resolve(replica_.get(), reinterpret_cast<const uint8_t*>(saved.caret.constData()), saved.caret.size(), &caret) == HICK_EDITOR_OK)
+                    installNearSelection({anchor, caret, saved.beforeWrap});
+            }
+            publishReplicaSourceEdits(std::move(edits));
+        }
         return result == ReplicaUpdate::Applied;
     }
 #endif

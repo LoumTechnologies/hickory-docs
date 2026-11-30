@@ -35,6 +35,7 @@ the selection's absolute source offsets.
 #include <memory>
 #include <optional>
 #include <variant>
+#include <utility>
 #include <vector>
 #ifdef HICK_EDITOR_QT_ROOMS
 #include <QElapsedTimer>
@@ -234,6 +235,11 @@ private:
     ReplicaUpdate applyReplicaChange(const std::function<ReplicaUpdate()>& change);
     void publishReplicaPacket(QByteArray packet);
     Replica replica_{nullptr, hick_editor_replica_close};
+    struct RelativeSelection { QByteArray anchor, caret; bool beforeWrap; };
+    struct CompositionHistory { RelativeSelection before, after; };
+    std::optional<RelativeSelection> relativeSelection(Selection selected) const;
+    std::optional<RelativeSelection> compositionBefore_;
+    QHash<quint64, CompositionHistory> compositionHistory_;
     std::uint32_t actor_ = 0;
     QHash<std::uint32_t, QByteArray> peerCarets_;
     std::function<void(QByteArray)> localUpdate_;
@@ -863,6 +869,10 @@ protected:
             const bool committed = !event->commitString().isEmpty() || event->replacementLength() != 0;
             compositionSelection_.reset();
             if (committed) {
+#ifdef HICK_EDITOR_QT_COLLABORATION
+                QScopedValueRollback composition(owner_->compositionBefore_, owner_->replica_
+                    ? owner_->relativeSelection(selected) : std::nullopt);
+#endif
                 owner_->beforeEdit_ = selected;
                 const auto from = owner_->window_.local(std::min(selected.anchor, selected.caret));
                 const auto until = owner_->window_.local(std::max(selected.anchor, selected.caret));
@@ -3003,6 +3013,12 @@ bool Editor::replace(HickEditorRange range, const QString& replacement, bool joi
         if (!packet) return false;
         keyEditRun_.reset();
         snapshot_.reset(hick_editor_replica_snapshot(replica_.get()));
+        if (compositionBefore_) {
+            const auto caret = range.start + std::size_t(replacement.size());
+            const auto after = relativeSelection({caret, caret});
+            const auto token = hick_editor_replica_history_token(replica_.get(), true);
+            if (token && after) compositionHistory_.insert(token, {*compositionBefore_, *after});
+        }
         if (sourceStyles_) refreshStyles();
         scheduleBlocks();
 #ifdef HICK_EDITOR_QT_MARKDOWN
@@ -3167,7 +3183,17 @@ bool Editor::replay(bool backward) {
             publishReplicaPacket(*packet);
             return ReplicaUpdate::Applied;
         });
-        if (result == ReplicaUpdate::Applied) publishReplicaSourceEdits(std::move(edits));
+        if (result == ReplicaUpdate::Applied) {
+            const auto found = compositionHistory_.constFind(hick_editor_replica_replayed_history_token(replica_.get()));
+            if (found != compositionHistory_.cend()) {
+                const auto& saved = backward ? found->before : found->after;
+                std::size_t anchor, caret;
+                if (hick_editor_replica_resolve(replica_.get(), reinterpret_cast<const uint8_t*>(saved.anchor.constData()), saved.anchor.size(), &anchor) == HICK_EDITOR_OK
+                    && hick_editor_replica_resolve(replica_.get(), reinterpret_cast<const uint8_t*>(saved.caret.constData()), saved.caret.size(), &caret) == HICK_EDITOR_OK)
+                    installNearSelection({anchor, caret, saved.beforeWrap});
+            }
+            publishReplicaSourceEdits(std::move(edits));
+        }
         return result == ReplicaUpdate::Applied;
     }
 #endif
@@ -3233,6 +3259,15 @@ Resolve both after a merge or a local history command. The replica's undo
 manager tracks the actor's own changes by identity, so the same native undo
 shortcut continues to work after peer text arrives.
 Duplicate packets produce neither a new view nor an outgoing update.
+
+A composition also retains its before/after selection under the actual Yrs
+history token. Capture outward-facing boundaries on surviving neighbors before
+publishing the candidate; references into the deleted word cannot identify both
+ends after Undo. Associate the record immediately after the guarded replacement,
+before host callbacks, and resolve it after the item actually replayed by Yrs.
+This restores the selected word after peer prefixes without restoring old source
+or undoing peer edits. Ordinary replica history keeps its existing selection
+policy when no composition record exists.
 
 <qthost:copy id="editor-qt-replica">
 #ifdef HICK_EDITOR_QT_COLLABORATION
@@ -3342,6 +3377,15 @@ void Editor::publishReplicaPacket(QByteArray packet) {
         // Let Qt finish the window and cursor update before delivery.
         if (localUpdate_) localUpdate_(packet);
     });
+}
+
+std::optional<Editor::RelativeSelection> Editor::relativeSelection(Selection selected) const {
+    const bool forward = selected.anchor <= selected.caret;
+    auto anchor = copyReplicaBlob(hick_editor_replica_anchor(replica_.get(), snapshot_.get(), selected.anchor,
+        selected.anchor == selected.caret || !forward));
+    auto caret = copyReplicaBlob(hick_editor_replica_anchor(replica_.get(), snapshot_.get(), selected.caret, forward));
+    if (!anchor || !caret) return std::nullopt;
+    return RelativeSelection{std::move(*anchor), std::move(*caret), selected.beforeWrap};
 }
 
 Editor::ReplicaUpdate Editor::applyReplicaChange(const std::function<ReplicaUpdate()>& change) {
@@ -3945,6 +3989,7 @@ same sparse ranges and revision sequence an embedding workspace receives.
 #include <QLineEdit>
 #include <QHBoxLayout>
 #include <QInputMethodEvent>
+#include <QUrl>
 #include <QKeySequence>
 #include <QMenu>
 #include <QMouseEvent>
@@ -6402,9 +6447,9 @@ put the SDK daemon on its executable search path. Strip inherited Wayland state
 and disable portal use in this X11 test session. Stop only owned process groups and
 retain diagnostics on failure; observation timeouts never replay a key.
 The same driver accepts `--frontend gtk`. Adding `--room-host HOST` loads the
-GTK room replay beside its owning fixture: two native processes share a real
+shared room replay beside the GTK fixture: two native processes share a real
 workspace host while only the selected actor receives the IBus composition.
-The default Qt replay still needs no workspace host.
+The standalone replay needs no workspace host.
 
 <qthost:copy id="editor-qt-service-ime-processes">
 """Drive real IBus composition through a private X11 server and mounted native controls."""
@@ -6674,14 +6719,12 @@ def main():
     for name in ["editor", "ibus", "xvfb", "output"]:
         parser.add_argument(name, type=Path)
     parser.add_argument("--frontend", choices=["qt", "gtk"], default="qt")
-    parser.add_argument("--room-host", type=Path, help="Also replay GTK composition with two processes on this workspace host")
+    parser.add_argument("--room-host", type=Path, help="Also replay native composition with two processes on this workspace host")
     parser.add_argument("--inside", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()
     for name in ["editor", "ibus", "xvfb", "output"]:
         setattr(args, name, getattr(args, name).resolve())
     if args.room_host:
-        if args.frontend != "gtk":
-            parser.error("The IME room replay currently requires --frontend gtk")
         args.room_host = args.room_host.resolve()
     if not args.inside and args.output.exists():
         parser.error("Use a new output directory")
@@ -6713,6 +6756,12 @@ shutdown use that same explicit command boundary; source mutations come only
 through the native input path. Save state atomically so polling cannot accept a
 partial receipt. Plain, prose and code profiles retain the actual component.
 
+The optional room fixture gives two processes distinct actors on the real
+workspace host. Readiness includes explicit room resume and successful admission.
+Observe its public peer caret and room state, while file commands only select,
+snapshot, suspend/resume or author the other actor's native prefix/suffix actions.
+All composition still arrives through the real input method and server keys.
+
 <qthost:copy id="editor-qt-service-ime-client">
 class ServiceImeTrace final : public QObject {
 public:
@@ -6732,7 +6781,7 @@ protected:
     }
 };
 
-int serviceImeClient(QApplication& app, const QString& profile, const QDir& directory) {
+int serviceImeClient(QApplication& app, const QString& profile, const QDir& directory, const QUrl& endpoint = {}, std::uint32_t actor = 0) {
     require(QStringList{"stock", "rust", "rust-prose", "rust-code"}.contains(profile), "Unknown service IME profile.");
     const auto source = QStringLiteral("one café 🐝 with alpha, beta, gamma, delta, epsilon, zeta, eta, theta, iota, kappa, lambda.\r\nsecond line\r\n");
     QWidget stockSurface;
@@ -6742,7 +6791,16 @@ int serviceImeClient(QApplication& app, const QString& profile, const QDir& dire
     stock.setLineWrapMode(QPlainTextEdit::NoWrap);
     layout.addWidget(&stock);
     std::unique_ptr<Editor> editor;
+#ifdef HICK_EDITOR_QT_ROOMS
+    if (!endpoint.isEmpty()) editor = std::make_unique<Editor>(actor);
+    else
+#else
+    require(endpoint.isEmpty(), "The IME room replay requires Qt room support.");
+#endif
     if (profile != "stock") editor = std::make_unique<Editor>(source.toUtf8());
+#ifdef HICK_EDITOR_QT_ROOMS
+    std::unique_ptr<hick_editor::EditorRoom> room;
+#endif
     auto* surface = editor ? static_cast<QWidget*>(editor.get()) : &stockSurface;
     auto* input = editor ? editor->textControl() : &stock;
     input->setFont(QFontDatabase::systemFont(QFontDatabase::FixedFont));
@@ -6761,6 +6819,17 @@ int serviceImeClient(QApplication& app, const QString& profile, const QDir& dire
                 "Could not retain the service IME state.");
     };
     QApplication::processEvents();
+#ifdef HICK_EDITOR_QT_ROOMS
+    if (!endpoint.isEmpty()) {
+        room = std::make_unique<hick_editor::EditorRoom>(*editor, endpoint);
+        room->resume();
+        QElapsedTimer elapsed; elapsed.start();
+        while (room->state() != hick_editor::EditorRoom::State::Synced) {
+            require(elapsed.elapsed() < 20'000 && room->state() != hick_editor::EditorRoom::State::Failed, "Qt IME room admission failed.");
+            QTest::qWait(10);
+        }
+    }
+#endif
     save("ready.json", QJsonObject{{"window", qint64(surface->winId())}, {"profile", profile}, {"source", source}});
     int serial = 0;
     QTimer poll;
@@ -6774,15 +6843,34 @@ int serviceImeClient(QApplication& app, const QString& profile, const QDir& dire
         const auto action = object.value("action").toString();
         if (action == "quit") { app.quit(); return; }
         if (action == "select") place(*input, 4, 4);
+#ifdef HICK_EDITOR_QT_ROOMS
+        if (action == "offline") { require(bool(room), "No IME room to suspend."); room->suspend(); }
+        if (action == "online") { require(bool(room), "No IME room to resume."); room->resume(); }
+        if (action == "peer-edit") {
+            require(editor && editor->reveal(0), "Could not reveal peer prefix.");
+            input->insertPlainText(QStringLiteral("Peer "));
+            const auto snapshot = editor->captureSource();
+            require(editor->reveal(hick_editor_utf16_length(snapshot.get()) - 2), "Could not reveal peer suffix.");
+            input->insertPlainText(QStringLiteral("!"));
+        }
+#endif
         QString authored;
         if (editor) for (std::size_t line = 0; line < editor->lineCount(); ++line) authored += editor->readLine(line).value_or(QString{});
         else authored = input->toPlainText();
         const auto selection = editor ? editor->sourceSelection()
             : Editor::Selection{std::size_t(input->textCursor().anchor()), std::size_t(input->textCursor().position())};
+        QJsonValue roomState, peerCaret;
+#ifdef HICK_EDITOR_QT_ROOMS
+        if (room) {
+            roomState = int(room->state());
+            if (const auto at = editor->peerCaret(actor == 10001 ? 10002 : 10001)) peerCaret = qint64(*at);
+        }
+#endif
         const auto state = QJsonObject{{"serial", serial}, {"profile", profile}, {"source", authored},
             {"nativeText", input->toPlainText()}, {"anchor", qint64(selection.anchor)}, {"caret", qint64(selection.caret)},
             {"focused", input->hasFocus()}, {"control", QString::number(quintptr(input), 16)},
-            {"events", trace.events}, {"keys", trace.keys}};
+            {"events", trace.events}, {"keys", trace.keys}, {"roomState", roomState}, {"peerCaret", peerCaret},
+            {"visualRows", input->toPlainText().count(u'\n') + 1}, {"logicalRows", source.count(u'\n') + 1}};
         require(input->viewport()->grab().save(directory.filePath(QStringLiteral("frame-%1.png").arg(serial))),
                 "Could not capture the service IME viewport.");
         save(QStringLiteral("state-%1.json").arg(serial), state);
@@ -7239,6 +7327,11 @@ int main(int argc, char** argv) {
         if (args == QStringList{args.first(), QStringLiteral("--unicode-window-only")}) {
             verifyUnicodeWindow();
             return 0;
+        }
+        if (args.size() == 6 && args.at(1) == QStringLiteral("--ime-room-client")) {
+            require(QApplication::platformName() == QStringLiteral("xcb") && QDir().mkdir(args.at(3)), "Use private X11 and a fresh IME room directory.");
+            app.setCursorFlashTime(0);
+            return serviceImeClient(app, args.at(2), QDir(args.at(3)), QUrl(args.at(4)), args.at(5).toUInt());
         }
         if (args.size() == 4 && args.at(1) == QStringLiteral("--ime-client")) {
             require(QApplication::platformName() == QStringLiteral("xcb"), "Run the service IME witness on its private X11 display.");
