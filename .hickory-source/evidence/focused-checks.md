@@ -586,6 +586,67 @@ real IME/accessibility and broader balancing quality acceptance remain open.
 These limits preserve readable source and do not close the full cross-host
 wrapping requirement. The overall editor goal remains active.
 
+### GTK revision-bound paragraphs across soft source endings
+
+The [GTK host](../mechanisms/crates/hick-editor/gtk-host.md) now accepts an
+immutable classification of soft LF, CRLF and CR endings prepared from an owned
+source snapshot on a worker. The caller supplies paragraph semantics; this API
+does not discover Markdown paragraphs. Admission compares revision identity and
+refuses stale or busy results, including after Undo restores equal bytes. A
+valid empty classification clears folding. Default-font prose mode presents
+classified endings as native spaces while source boundaries, saves and Copy
+retain their original endings. The public source-offset/selection queries report
+UTF-16 source coordinates, including parked offscreen endpoints.
+
+The focused `--paragraph-only` replay passed delayed worker preparation alongside
+a native edit; stale/duplicate/unsorted/surrogate/partial-CRLF refusals; exact
+CRLF Copy, insertion, deletion and Undo; mode changes; preedit/action refusal;
+read-only attachment; and snapshot lifetime after widget destruction. A lone CR
+also folds without changing source. The 128-line paragraph replay attaches from
+its middle, preserving the top source display row, three-pixel inset and directed
+offscreen selection through folding, resize and clearing. A newer explicit
+navigation wins over deferred pixel restoration. The same reading scenario
+passed with two mounted Yrs actors, remote source mutation, retirement of stale
+classification and fresh attachment. PNGs of folded text and the resized reading
+position were inspected under
+`target/editor-linux/gtk-paragraph-reveal-checks/paragraph/`.
+
+The investigation found two actual viewport defects: restoring the pixel inset
+before GTK validated changed paragraph heights jumped toward EOF, and anchoring
+a remote update to a logical source row lost continuation position and inset.
+The correction waits one GTK main-loop turn and retains the actual source display
+anchor across Yrs updates. Revision changes and newer navigation cancel obsolete
+corrections. An existing replica test then caught a pending-reveal regression;
+reading-position capture now honors the pending reveal mark, including reveals
+without a supplied pixel viewport. The failed runs remain in
+`gtk-paragraph-reading`, `gtk-paragraph-peer-positioned` and
+`gtk-paragraph-final-checks` rather than being counted as passes.
+
+The final implementation passed seven direct focused cases: `--paragraph-only`,
+`--prose-only`, `--code-wrap-only`, `--native-parity-only`,
+`--composition-only`, `--wrap-only` and `--replicas-only`. Their exact commands,
+exit statuses, source/binary hashes, logs and native captures are in
+`target/editor-linux/gtk-paragraph-reveal-checks/`. Its live disconnect case
+failed, and unchanged repeats both passed and failed with “The offline selection
+vanished while processing the online edit”. A temporary native selection trace
+observed GTK clearing the selection from a later native event. Waiting for initial
+layout did not cure it and was removed. Rebuilding the previous commit
+`bec86987` header, implementation and verifier against the same room object and
+Rust library reproduced that exact failure on the first run; the baseline build
+and log are retained in `target/editor-linux/gtk-paragraph-baseline/`.
+**Live-room offline-selection retention is therefore unresolved**; the earlier
+passing recovery observations do not establish timing-independent retention.
+No selection assertion was weakened and no native clipboard behavior was
+replaced. The paragraph/Yrs witness uses in-process packets and does not close
+this live-room gap.
+
+A complete paragraph must fit the bounded native window; oversized clipped
+paragraphs retain native fallback. Arbitrary span fonts, automatic Markdown
+classification, rich/table/equation coupling, large-file balanced-mode latency
+and remaining platform acceptance are still open. These checks do not complete
+the shared-editor goal. Broad regressions and post-commit monitoring remain with
+the maintainer through `just checks-status`.
+
 ## Interpret the results within their scope
 
 These checks exercise core reconstruction and byte mapping; failed saves and discard ordering; serialized generated saves; selected-context coordinates and stale folds; debugger prerequisite setup and dismissal; and disabled actions during a run. They do not certify every clause, native window destruction, real adapter downloads, paid-provider behavior or released-package acceptance.

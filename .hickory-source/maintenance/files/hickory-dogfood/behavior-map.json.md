@@ -36531,6 +36531,7 @@ The entry below owns this output. Its metadata is separate from semantic verific
         "editor-gtk-editor",
         "editor-gtk-edits",
         "editor-gtk-scroll",
+        "editor-gtk-paragraph-projection",
         "editor-gtk-native-wrap",
         "editor-gtk-balanced-prose",
         "editor-gtk-prose-measurements",
@@ -36543,7 +36544,9 @@ The entry below owns this output. Its metadata is separate from semantic verific
         "editor-gtk-mathjax",
         "editor-gtk-collaboration",
         "editor-gtk-presence",
-        "editor-gtk-mount"
+        "editor-gtk-mount",
+        "editor-gtk-paragraph-api",
+        "editor-gtk-wrap-api"
       ],
       "narrative_owner": "mechanism:crates/hick-editor"
     },
@@ -36618,6 +36621,7 @@ The entry below owns this output. Its metadata is separate from semantic verific
         "editor-gtk-replay",
         "editor-gtk-prose-replay",
         "editor-gtk-prose-replicas",
+        "editor-gtk-paragraph-replay",
         "editor-gtk-accessibility",
         "editor-gtk-benchmark",
         "editor-gtk-verifier-main"

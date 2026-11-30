@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <filesystem>
 #include <fstream>
+#include <future>
 #include <iostream>
 #include <iterator>
 #include <memory>
@@ -1744,6 +1745,302 @@ void check_balanced_prose_replicas(GtkWindow *window) {
 }
 #endif
 
+void check_prose_paragraphs(GtkWindow *window, const std::filesystem::path &directory) {
+    const std::string source = "One café 🐝 e\u0301\r\nsecond words\nthird words.\r\n\r\n```text\r\ncode\r\n```\r\n";
+    const std::string folded = "One café 🐝 e\u0301 second words third words.\n\n```text\ncode\n```\n";
+    auto *editor = mount(window, source);
+    auto *view = editor_text_view(editor);
+    auto *buffer = native(editor);
+    editor_set_prose_wrap(editor, true);
+    settle_viewport();
+    const auto native_text = [&] {
+        GtkTextIter first, last;
+        gtk_text_buffer_get_bounds(buffer, &first, &last);
+        const std::unique_ptr<char, decltype(&g_free)> text(gtk_text_iter_get_text(&first, &last), g_free);
+        return std::string(text.get());
+    };
+    const auto literal = native_text();
+    const auto source_lines = gtk_text_buffer_get_line_count(buffer);
+    const auto endings = [&](SharedSource base) {
+        HickEditorRange first{}, second{};
+        require(hick_editor_line_utf16(base.get(), 0, &first) == HICK_EDITOR_OK &&
+                hick_editor_line_utf16(base.get(), 1, &second) == HICK_EDITOR_OK, "Could not read paragraph ending bounds");
+        return std::vector<size_t>{first.end - 2, second.end - 1};
+    };
+    const auto finish = [&](auto &future) {
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        while (future.wait_for(std::chrono::milliseconds(0)) != std::future_status::ready) {
+            require(std::chrono::steady_clock::now() < deadline, "Paragraph preparation did not finish");
+            if (!g_main_context_iteration(nullptr, FALSE)) g_usleep(1000);
+        }
+        return future.get();
+    };
+    auto captured = editor_capture_source(editor);
+    require(bool(captured), "Could not retain a source for paragraph preparation");
+    const auto starts = endings(captured);
+    const auto first_break_byte = source.find("\r\n");
+    const auto split_emoji = size_t(g_utf8_strlen(source.data(), source.find("🐝"))) + 1;
+    require(!prepare_prose_endings(captured, {starts[0], starts[0]}) &&
+            !prepare_prose_endings(captured, {starts[1], starts[0]}) &&
+            !prepare_prose_endings(captured, {starts[0] + 1}) &&
+            !prepare_prose_endings(captured, {split_emoji}) && !prepare_prose_endings(captured, {0}),
+            "Paragraph preparation admitted duplicate, unsorted, partial-CRLF, surrogate or non-ending offsets");
+    std::promise<void> gate;
+    auto held = gate.get_future().share();
+    auto pending = std::async(std::launch::async, [captured, starts, held] {
+        held.wait();
+        return prepare_prose_endings(captured, starts);
+    });
+    g_signal_emit_by_name(view, "insert-at-cursor", "O");
+    check_text(editor, "O" + source);
+    gate.set_value();
+    auto old = finish(pending);
+    require(bool(old) && !editor_set_prose_endings(editor, old), "A delayed old paragraph classification was admitted");
+    require(gtk_widget_activate_action(GTK_WIDGET(view), "text.undo", nullptr), "Could not Undo the edit made during preparation");
+    settle_viewport();
+    check_text(editor, source);
+    require(!editor_set_prose_endings(editor, old), "Undo revived old paragraph classification by equal bytes");
+    const auto prepare_current = [&] {
+        const auto current = editor_capture_source(editor);
+        auto future = std::async(std::launch::async, [current, &endings] { return prepare_prose_endings(current, endings(current)); });
+        return finish(future);
+    };
+    auto current = prepare_current();
+    require(bool(current) && editor_set_prose_endings(editor, current), "Could not attach current paragraph classification");
+    settle_viewport();
+    require(native_text() == folded && gtk_text_buffer_get_line_count(buffer) == source_lines - 2,
+            "GTK did not fold only the classified source endings");
+    check_text(editor, source);
+    require(!editor_set_prose_endings(editor, {}) && native_text() == folded,
+            "A failed preparation changed the current paragraph view");
+    capture_text_view(window, view, directory / "folded.png");
+    const auto folded_space = int(g_utf8_strlen(source.data(), first_break_byte));
+    GtkTextIter first, last;
+    gtk_text_buffer_get_iter_at_offset(buffer, &first, folded_space);
+    last = first; gtk_text_iter_forward_char(&last);
+    gtk_text_buffer_select_range(buffer, &last, &first);
+    const auto selected_ending = editor_source_selection(editor).value();
+    require(selected_ending.anchor == starts[0] && selected_ending.caret == starts[0] + 2 &&
+            editor_source_offset(editor, folded_space) == starts[0] && editor_source_offset(editor, folded_space + 1) == starts[0] + 2,
+            "Native paragraph selection did not map to the whole source CRLF");
+    g_signal_emit_by_name(view, "copy-clipboard");
+    require(clipboard_text(editor) == "\r\n", "Copy of one folded native space did not return the whole source CRLF");
+    gtk_text_buffer_place_cursor(buffer, &last);
+    g_signal_emit_by_name(view, "insert-at-cursor", "X");
+    auto inserted = source; inserted.insert(first_break_byte + 2, "X");
+    check_text(editor, inserted);
+    settle_viewport();
+    require(gtk_text_buffer_get_line_count(buffer) == source_lines && native_text().find("\nXsecond") != std::string::npos,
+            "An edit kept stale soft-ending presentation");
+    require(!editor_set_prose_endings(editor, current), "An old paragraph model survived an edit");
+    gtk_widget_activate_action(GTK_WIDGET(view), "text.undo", nullptr);
+    settle_viewport(); check_text(editor, source);
+    require(!editor_set_prose_endings(editor, current), "Undo re-admitted retired paragraph metadata");
+    current = prepare_current();
+    require(editor_set_prose_endings(editor, current), "Could not reclassify restored paragraph source");
+    settle_viewport();
+    gtk_text_buffer_get_iter_at_offset(buffer, &first, folded_space);
+    last = first; gtk_text_iter_forward_char(&last);
+    gtk_text_buffer_select_range(buffer, &last, &first);
+    g_signal_emit_by_name(view, "backspace");
+    auto joined = source; joined.erase(first_break_byte, 2);
+    check_text(editor, joined);
+    settle_viewport();
+    gtk_widget_activate_action(GTK_WIDGET(view), "text.undo", nullptr);
+    settle_viewport(); check_text(editor, source);
+    current = prepare_current();
+    require(editor_set_prose_endings(editor, current), "Could not reapply paragraph classification after native deletion Undo");
+    settle_viewport();
+    const auto unchanged = editor_capture_source(editor);
+    editor_set_prose_wrap(editor, false);
+    settle_viewport(); require(native_text() == literal, "Turning prose off did not restore literal source endings");
+    editor_set_prose_wrap(editor, true);
+    settle_viewport(); require(native_text() == folded, "Turning prose on lost current paragraph classification");
+    require(hick_editor_snapshot_matches(unchanged.get(), editor_snapshot(editor)), "A projection toggle changed source revision or history");
+    g_signal_emit_by_name(view, "preedit-changed", "候補");
+    require(!editor_set_prose_endings(editor, current), "Paragraph layout changed during native preedit");
+    settle_viewport(); require(native_text() == folded, "Preedit changed the folded paragraph");
+    g_signal_emit_by_name(view, "preedit-changed", "");
+    settle_viewport();
+    gtk_text_buffer_begin_user_action(buffer);
+    require(!editor_capture_source(editor) && !editor_set_prose_endings(editor, current)
+            && !editor_source_selection(editor) && !editor_source_offset(editor, 0),
+            "Paragraph admission or mapping exposed an active native edit");
+    gtk_text_buffer_end_user_action(buffer);
+    settle_viewport();
+    gtk_text_view_set_editable(view, FALSE);
+    require(editor_set_prose_endings(editor, prepare_prose_endings(unchanged, {})), "Read-only source could not clear presentation with current metadata");
+    settle_viewport(); require(native_text() == literal, "An empty classification did not clear folding");
+    require(editor_set_prose_endings(editor, current), "Read-only source could not attach paragraph presentation");
+    settle_viewport(); require(native_text() == folded, "Read-only paragraph presentation did not arrive");
+    check_text(editor, source);
+    capture_text_view(window, view, directory / "readonly-folded.png");
+    const std::unique_ptr<GKeyFile, decltype(&g_key_file_unref)> receipt(g_key_file_new(), g_key_file_unref);
+    g_key_file_set_string(receipt.get(), "paragraph", "source", source.c_str());
+    g_key_file_set_string(receipt.get(), "paragraph", "nativeText", native_text().c_str());
+    g_key_file_set_int64(receipt.get(), "paragraph", "sourceUtf16", hick_editor_utf16_length(editor_snapshot(editor)));
+    g_key_file_set_integer(receipt.get(), "paragraph", "literalNativeLines", source_lines);
+    g_key_file_set_integer(receipt.get(), "paragraph", "foldedNativeLines", gtk_text_buffer_get_line_count(buffer));
+    require(g_key_file_save_to_file(receipt.get(), (directory / "paragraph.ini").c_str(), nullptr), "Could not retain paragraph source/native evidence");
+    require(!editor_source_offset(editor, -1) && !editor_source_offset(editor, gtk_text_buffer_get_char_count(buffer) + 1),
+            "Paragraph mapping accepted an out-of-window native offset");
+    auto owned_after_close = editor_capture_source(editor);
+    auto *other = mount(window, source);
+    auto late = prepare_prose_endings(owned_after_close, starts);
+    require(bool(late) && !editor_set_prose_endings(other, late), "A classification crossed document identity after its original view closed");
+    editor = mount(window, "x\ry");
+    view = editor_text_view(editor);
+    buffer = native(editor);
+    auto lone_source = editor_capture_source(editor);
+    auto lone = prepare_prose_endings(lone_source, {1});
+    require(bool(lone), "Paragraph preparation refused a whole lone CR ending");
+    editor_set_prose_wrap(editor, true);
+    require(editor_set_prose_endings(editor, lone), "Could not attach a soft lone CR");
+    settle_viewport();
+    require(native_text() == "x y", "A soft lone CR did not become one mapped native space");
+    check_text(editor, "x\ry");
+    std::cout << "GTK folded mixed source endings into a native paragraph, kept exact CRLF editing/Copy/Undo, and refused stale or busy metadata\n";
+}
+
+void check_paragraph_reading(GtkWindow *window, const std::filesystem::path &directory, bool collaborative = false) {
+    std::string source;
+    for (int row = 0; row < 128; ++row)
+        source += "row " + std::to_string(row) + " café 🐝 aa bb cc dddd eeeeee together as one paragraph\r\n";
+    GtkWidget *editor = nullptr;
+#ifdef HICK_EDITOR_GTK_COLLABORATION
+    GtkWindow *peer_window = nullptr;
+    GtkWidget *peer = nullptr;
+    if (collaborative) {
+        peer_window = GTK_WINDOW(gtk_window_new());
+        gtk_window_set_default_size(peer_window, 300, 216);
+        editor = mount_widget(window, create_collaborative_editor(401));
+        peer = mount_widget(peer_window, create_collaborative_editor(402));
+        const std::unique_ptr<HickEditorReplica, decltype(&hick_editor_replica_close)> seed(hick_editor_replica_open(403), hick_editor_replica_close);
+        const std::unique_ptr<HickEditorSnapshot, decltype(&hick_editor_release)> empty(hick_editor_replica_snapshot(seed.get()), hick_editor_release);
+        const std::unique_ptr<HickEditorBlob, decltype(&hick_editor_blob_close)> packet(
+            hick_editor_replica_replace(seed.get(), empty.get(), 0, 0, reinterpret_cast<const uint8_t *>(source.data()), source.size()), hick_editor_blob_close);
+        require(bool(packet), "Could not seed the collaborative source paragraph");
+        const std::span<const uint8_t> bytes(hick_editor_blob_data(packet.get()), hick_editor_blob_len(packet.get()));
+        require(editor_apply_update(editor, bytes) == ReplicaUpdate::Applied && editor_apply_update(peer, bytes) == ReplicaUpdate::Applied,
+                "Could not mount two paragraph peers from shared history");
+        require(editor_reveal(editor, 0), "Could not position the paragraph peer at its source head");
+    } else
+#endif
+        editor = mount(window, source);
+    auto *view = editor_text_view(editor);
+    auto *buffer = native(editor);
+    editor_set_prose_wrap(editor, true);
+    settle_viewport();
+    auto captured = editor_capture_source(editor);
+    std::vector<size_t> endings;
+    for (size_t row = 0; row < 127; ++row) {
+        HickEditorRange line{};
+        require(hick_editor_line_utf16(captured.get(), row, &line) == HICK_EDITOR_OK, "Could not classify the long paragraph");
+        endings.push_back(line.end - 2);
+    }
+    auto future = std::async(std::launch::async, [captured, endings] { return prepare_prose_endings(captured, endings); });
+    const auto prepared_by = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (future.wait_for(std::chrono::milliseconds(0)) != std::future_status::ready) {
+        require(std::chrono::steady_clock::now() < prepared_by, "Long paragraph preparation did not finish");
+        if (!g_main_context_iteration(nullptr, FALSE)) g_usleep(1000);
+    }
+    auto metadata = future.get();
+    require(bool(metadata), "Could not prepare the long source paragraph");
+    GtkTextIter caret, anchor, seek;
+    gtk_text_buffer_get_iter_at_offset(buffer, &caret, 3);
+    gtk_text_buffer_get_iter_at_offset(buffer, &anchor, 10);
+    gtk_text_buffer_select_range(buffer, &caret, &anchor);
+    gtk_text_buffer_get_iter_at_line(buffer, &seek, 64);
+    GdkRectangle glyph;
+    gtk_text_view_get_iter_location(view, &seek, &glyph);
+    gtk_adjustment_set_value(gtk_scrollable_get_vadjustment(GTK_SCROLLABLE(view)), glyph.y + 3);
+    settle_viewport();
+    const auto selected = editor_source_selection(editor).value();
+    struct Spot { size_t first, end; int inset; };
+    const auto spot = [&] {
+        GdkRectangle visible, glyph;
+        GtkTextIter first;
+        gtk_text_view_get_visible_rect(view, &visible);
+        gtk_text_view_get_iter_at_location(view, &first, 0, visible.y);
+        if (!gtk_text_view_starts_display_line(view, &first)) gtk_text_view_backward_display_line_start(view, &first);
+        gtk_text_view_get_iter_location(view, &first, &glyph);
+        auto next = first; gtk_text_view_forward_display_line(view, &next);
+        return Spot{editor_source_offset(editor, gtk_text_iter_get_offset(&first)).value(),
+                    editor_source_offset(editor, gtk_text_iter_get_offset(&next)).value(), visible.y - glyph.y};
+    };
+    const auto check = [&](Spot before) {
+        const auto after = spot();
+        if (!(before.first >= after.first && before.first < after.end && before.inset == after.inset))
+            std::cerr << "Paragraph source " << before.first << " inset " << before.inset << " moved to [" << after.first << ", " << after.end << ") inset " << after.inset << "\n";
+        require(before.first >= after.first && before.first < after.end && before.inset == after.inset,
+                "Paragraph projection/reflow moved the reading source or pixel inset");
+        const auto after_selection = editor_source_selection(editor).value();
+        require(after_selection.anchor == selected.anchor && after_selection.caret == selected.caret,
+                "Paragraph projection/reflow lost the offscreen directed source selection");
+        check_text(editor, source);
+    };
+    const auto before = spot();
+    require(before.first > 3000 && before.inset == 3, "The paragraph fixture did not reach a deep display row");
+    require(editor_set_prose_endings(editor, metadata), "Could not attach the long paragraph from its middle");
+    settle_viewport();
+    check(before);
+    require(gtk_text_buffer_get_line_count(buffer) == 2 && gtk_text_buffer_get_char_count(buffer) < 24576,
+            "The bounded paragraph did not retain its full context when folding from the middle");
+#ifdef HICK_EDITOR_GTK_COLLABORATION
+    if (peer) {
+        const auto before_remote = spot();
+        const auto vector = editor_state_vector(editor).value();
+        require(editor_reveal(peer, hick_editor_utf16_length(editor_snapshot(peer))), "Could not position a remote paragraph edit");
+        g_signal_emit_by_name(editor_text_view(peer), "insert-at-cursor", "N");
+        settle_viewport();
+        require(editor_apply_update(editor, editor_update_since(peer, vector).value()) == ReplicaUpdate::Applied,
+                "Could not deliver the remote paragraph edit");
+        source += "N";
+        settle_viewport();
+        check(before_remote);
+        require(!editor_set_prose_endings(editor, metadata) && gtk_text_buffer_get_line_count(buffer) > 2,
+                "A remote edit retained stale paragraph classification");
+        captured = editor_capture_source(editor);
+        auto refresh = std::async(std::launch::async, [captured, endings] { return prepare_prose_endings(captured, endings); });
+        while (refresh.wait_for(std::chrono::milliseconds(0)) != std::future_status::ready)
+            if (!g_main_context_iteration(nullptr, FALSE)) g_usleep(1000);
+        metadata = refresh.get();
+        const auto before_refresh = spot();
+        require(editor_set_prose_endings(editor, metadata), "Could not attach new paragraph classification after a remote edit");
+        settle_viewport(); check(before_refresh);
+    }
+#endif
+    capture_text_view(window, view, directory / "middle-folded.png");
+    const auto prior_width = gtk_widget_get_width(GTK_WIDGET(view));
+    const auto before_resize = spot();
+    gtk_window_set_default_size(window, 220, 216);
+    settle_viewport();
+    require(gtk_widget_get_width(GTK_WIDGET(view)) < prior_width, "The paragraph fixture did not resize");
+    check(before_resize);
+    capture_text_view(window, view, directory / "middle-resized.png");
+    const auto before_clear = spot();
+    require(editor_set_prose_endings(editor, prepare_prose_endings(captured, {})), "Could not clear current paragraph presentation");
+    settle_viewport(); check(before_clear);
+    size_t first_source_row = 0;
+    require(hick_editor_line_at(captured.get(), editor_source_offset(editor, 0).value(), &first_source_row) == HICK_EDITOR_OK &&
+            gtk_text_buffer_get_line_count(buffer) == int(hick_editor_line_count(captured.get()) - first_source_row),
+            "Clearing paragraph presentation did not restore the bounded source endings");
+    require(editor_set_prose_endings(editor, metadata), "Could not stage paragraph reattachment before navigation");
+    const auto folded_by = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (gtk_text_buffer_get_line_count(buffer) != 2) {
+        require(std::chrono::steady_clock::now() < folded_by, "Paragraph reattachment did not run");
+        if (!g_main_context_iteration(nullptr, FALSE)) g_usleep(1000);
+    }
+    require(editor_reveal(editor, 0), "Could not navigate while paragraph scroll validation was pending");
+    settle_viewport();
+    require(editor_source_selection(editor)->caret == 0 && spot().first == 0,
+            "A deferred paragraph scroll correction overrode newer source navigation");
+#ifdef HICK_EDITOR_GTK_COLLABORATION
+    if (peer_window) gtk_window_destroy(peer_window);
+#endif
+    std::cout << "GTK folded a 128-line paragraph from its middle and retained source reading position, pixel inset and offscreen selection across resize/clear\n";
+}
+
 void check_accessible_text(GtkWindow *window, const std::filesystem::path &directory) {
 #if GTK_CHECK_VERSION(4, 22, 0)
     require(gtk_check_version(4, 22, 0) == nullptr, "GTK accessible selection replay needs runtime 4.22 or newer");
@@ -1948,6 +2245,25 @@ void benchmark_gtk(const char *input, const char *output) {
 
 int main(int argc, char **argv) {
     try {
+        if (argc == 3 && std::string_view(argv[1]) == "--paragraph-only") {
+            const auto directory = std::filesystem::path(argv[2]);
+            require(std::filesystem::create_directory(directory), "Supply a new GTK paragraph capture directory");
+            require(gtk_init_check(), "GTK could not open a display");
+            g_object_set(gtk_settings_get_default(), "gtk-enable-animations", FALSE, "gtk-cursor-blink", FALSE, nullptr);
+            auto *window = GTK_WINDOW(gtk_window_new());
+            gtk_window_set_default_size(window, 300, 500);
+            check_prose_paragraphs(window, directory);
+            gtk_window_set_default_size(window, 560, 216);
+            check_paragraph_reading(window, directory);
+#ifdef HICK_EDITOR_GTK_COLLABORATION
+            gtk_window_set_default_size(window, 560, 216);
+            const auto replicas = directory / "replicas";
+            require(std::filesystem::create_directory(replicas), "Could not create paragraph peer captures");
+            check_paragraph_reading(window, replicas, true);
+#endif
+            gtk_window_destroy(window);
+            return 0;
+        }
         if (argc == 3 && std::string_view(argv[1]) == "--prose-only") {
             const auto directory = std::filesystem::path(argv[2]);
             require(std::filesystem::create_directory(directory), "Supply a new GTK prose capture directory");

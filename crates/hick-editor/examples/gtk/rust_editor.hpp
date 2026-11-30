@@ -5,6 +5,7 @@
 #include <gtk/gtk.h>
 
 #include <functional>
+#include <memory>
 #include <optional>
 #include <span>
 #include <string>
@@ -41,6 +42,10 @@ std::optional<std::vector<uint8_t>> editor_update_since(GtkWidget *editor, std::
 ReplicaUpdate editor_apply_update(GtkWidget *editor, std::span<const uint8_t> update);
 GtkTextView *editor_text_view(GtkWidget *editor);
 GtkAdjustment *editor_source_rows(GtkWidget *editor);
+// Read current source coordinates on the GTK thread outside native edit dispatch.
+// Offscreen selection endpoints remain source positions; invalid/busy queries return nullopt.
+std::optional<SourceSelection> editor_source_selection(GtkWidget *editor);
+std::optional<size_t> editor_source_offset(GtkWidget *editor, int native_scalar_offset);
 bool editor_reveal(GtkWidget *editor, size_t utf16);
 void editor_open_find(GtkWidget *editor);
 // GTK shapes and wraps the mounted source window in this mode.
@@ -49,6 +54,18 @@ void editor_set_native_wrap(GtkWidget *editor, GtkWrapMode mode);
 void editor_set_code_wrap(GtkWidget *editor, bool enabled);
 // Balance complete mounted prose lines using native glyph advances; source stays literal.
 void editor_set_prose_wrap(GtkWidget *editor, bool enabled);
+// Capture on the GTK thread outside an active native edit; nullptr while busy.
+// This independently retained source can be read on workers.
+using SharedSource = std::shared_ptr<const HickEditorSnapshot>;
+SharedSource editor_capture_source(GtkWidget *editor);
+class ProseEndings;
+// Worker-safe: sorted UTF-16 starts of model-classified soft LF, CRLF or CR endings.
+// Invalid, duplicate or partial-CRLF positions return nullptr without changing a view.
+std::shared_ptr<const ProseEndings> prepare_prose_endings(SharedSource source, std::vector<size_t> starts);
+// GTK-thread admission is constant-time. False for stale source or an active native edit/IME.
+// nullptr is refused; a valid empty classification clears folding.
+// The document model owns classification and ordering of same-revision requests.
+bool editor_set_prose_endings(GtkWidget *editor, std::shared_ptr<const ProseEndings> endings);
 // False when this build has no Markdown support.
 bool editor_enable_table_preview(GtkWidget *editor, bool enabled);
 // Open the native preview beside the caret when its table index is ready.
