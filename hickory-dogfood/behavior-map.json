@@ -36603,7 +36603,9 @@
       "sha256": "596cb096b3d4423b0f1d968f150fb8dda8b96f33492cac90e14d3c6d3f88eaa8",
       "construction": "fragments",
       "fragments": [
-        "editor-gtk-replay"
+        "editor-gtk-replay",
+        "editor-gtk-benchmark",
+        "editor-gtk-verifier-main"
       ],
       "narrative_owner": "mechanism:crates/hick-editor"
     },

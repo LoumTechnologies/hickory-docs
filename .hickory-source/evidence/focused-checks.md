@@ -314,6 +314,59 @@ Seventeen focused witnesses passed against the integrated generated source on 20
 
 Exact commands, observed output and cited-source hashes are retained in the outer focused-results.json record. Cited-file hashes are not a complete transitive source/environment closure. Frontend checks used the integrated source with already installed local dependencies; temporary links and cache files were cleaned up.
 
+### GTK painted large-file measurements
+
+The [GTK verifier](../mechanisms/crates/hick-editor/gtk-host.md) now accepts
+`--benchmark UTF8_FILE NEW_DIRECTORY`. The Release build uses the same four
+input files and SHA-256 identities as the Qt measurement above. The final runs
+used `DISPLAY=:1 GDK_BACKEND=x11`; commands, statuses and input hashes are in
+`target/editor-linux/gtk-final-measurements/runs.json`. Every case exited zero.
+Each case retains `benchmark.ini` with raw samples, nearest-rank summaries,
+process RSS and a final `viewport.png`. `source-and-binaries.json` records source
+and binary hashes and `CMakeCache.txt` retains the build configuration. The
+Blazor viewport was visually inspected. These local artifacts are disposable.
+
+Each timed operation waits for GTK's next `after-paint` and captures the native
+text-view texture. Open is one mount/frame/capture observation; each other column
+is p95 of twenty operations. Seek alternates source head and tail (the first head
+reveal may already be visible), typing inserts at the source tail, and resize
+alternates 560×360 and 800×500 with checked allocations. Multiple-row inputs
+scroll the global source-row adjustment from tail to head. The single Unicode
+line instead scrolls the mounted slice horizontally to its left edge: this is
+not a full-source horizontal scrollbar measurement. Byte equality after typing,
+Undo and resize and the 32,768-native-scalar ceiling are checked outside timing.
+
+| Input | Source bytes | Open ms | Seek p95 ms | Typing p95 ms | Scroll p95 ms | Resize p95 ms | Mounted / peak RSS MiB |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Actual Blazor README | 238,105 | 173.537 | 21.261 | 19.699 | 24.925 | 32.628 | 208.61 / 245.78 |
+| Blazor repeated 128 times | 30,477,440 | 191.632 | 17.978 | 19.253 | 23.833 | 32.528 | 270.31 / 336.25 |
+| One million CRLF rows | 16,000,000 | 217.633 | 18.672 | 18.957 | 22.529 | 32.984 | 246.84 / 268.32 |
+| Oversized Unicode line | 15,000,000 | 299.561 | 77.349 | 47.274 | 28.048 | 67.639 | 248.45 / 299.90 |
+
+The first benchmark attempt in `target/editor-linux/gtk-measurements/` failed
+three cases during resize capture; its Unicode case passed. A diagnostic replay
+in `gtk-benchmark-debug` localized the first failure to resize, after open,
+seek, typing and scrolling completed. A GTK frame notification can arrive before
+X11 acknowledges `gtk_window_set_default_size`. The benchmark now waits for the
+requested editor allocation before requesting the measured painted frame; a
+five-second deadline refuses missing allocation or painting. The corrected
+Blazor diagnostic and all four final cases passed without capture retries or
+suppressed render failures. This changed the verifier, not the GTK editor.
+
+The final binary also passed `--native-parity-only` with nine retained stock/Rust
+PNG/state pairs, `--composition-only` and `--wrap-only`; commands and exit codes
+are in `safety-results.json` beside their logs. These are focused checks, not a
+broad regression run. Generation, source/output check and editorial audit must
+also pass before committing the maintained verifier and generated output.
+
+Frame scheduling and texture download are included here; Qt's synchronous
+paint/capture costs are a different protocol. The software display, warm caches
+and shared machine load are uncontrolled. RSS includes the retained fixture,
+GTK, fonts, renderer and allocator; it is not editor-only memory. These runs use
+unwrapped plain text and do not establish rich-feature interference, balanced
+prose, real input/IME/accessibility latency, collaboration memory or steady
+wheel scrolling. The remaining cross-host requirements above stay open.
+
 ## Interpret the results within their scope
 
 These checks exercise core reconstruction and byte mapping; failed saves and discard ordering; serialized generated saves; selected-context coordinates and stale folds; debugger prerequisite setup and dismissal; and disabled actions during a run. They do not certify every clause, native window destruction, real adapter downloads, paid-provider behavior or released-package acceptance.

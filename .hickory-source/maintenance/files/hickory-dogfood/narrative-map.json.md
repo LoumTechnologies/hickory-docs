@@ -566,6 +566,22 @@ The entry below owns this output. Its metadata is separate from semantic verific
       "original_range": null
     },
     {
+      "id": "editor-gtk-benchmark",
+      "output": "crates/hick-editor/examples/gtk/verify.cpp",
+      "page": ".hickory-source/mechanisms/crates/hick-editor/gtk-host.md",
+      "symbol": "Measure painted GTK operations with retained samples",
+      "basis": "explained-behavior",
+      "original_range": null
+    },
+    {
+      "id": "editor-gtk-verifier-main",
+      "output": "crates/hick-editor/examples/gtk/verify.cpp",
+      "page": ".hickory-source/mechanisms/crates/hick-editor/gtk-host.md",
+      "symbol": "Select a focused GTK replay",
+      "basis": "explained-behavior",
+      "original_range": null
+    },
+    {
       "id": "editor-qt-cmake",
       "output": "crates/hick-editor/examples/qt/CMakeLists.txt",
       "page": ".hickory-source/mechanisms/crates/hick-editor/qt-host.md",

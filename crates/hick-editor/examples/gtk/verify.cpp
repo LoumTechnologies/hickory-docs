@@ -1555,8 +1555,130 @@ void check_code_wrap(GtkWindow *window) {
     std::cout << "GTK kept multiline code runs intact with native wrapping and exact CRLF across a distant edit\n";
 }
 
+void benchmark_gtk(const char *input, const char *output) {
+    const auto directory = std::filesystem::path(output);
+    require(std::filesystem::create_directory(directory), "Supply a new GTK benchmark directory");
+    const auto now = [] { return g_get_monotonic_time(); };
+    const auto read_start = now();
+    std::ifstream file(input, std::ios::binary);
+    require(bool(file), "Could not read the GTK benchmark input");
+    const std::string source((std::istreambuf_iterator<char>(file)), {});
+    require(!source.empty(), "GTK benchmark input is empty");
+    const auto read_ms = (now() - read_start) / 1000.0;
+    const auto rss = [](const char *key) -> gint64 {
+        std::ifstream status("/proc/self/status");
+        std::string line;
+        while (std::getline(status, line))
+            if (line.starts_with(key)) return std::stoll(line.substr(std::string(key).size()));
+        return -1;
+    };
+    require(gtk_init_check(), "GTK could not open a display");
+    g_object_set(gtk_settings_get_default(), "gtk-enable-animations", FALSE, "gtk-cursor-blink", FALSE, nullptr);
+    auto *window = GTK_WINDOW(gtk_window_new());
+    gtk_window_set_default_size(window, 800, 500);
+    const auto baseline = rss("VmRSS:");
+    const auto frame = [&](GtkWidget *editor) {
+        auto *clock = gtk_widget_get_frame_clock(editor);
+        require(clock, "GTK benchmark has no frame clock");
+        bool painted = false;
+        const auto handler = g_signal_connect(clock, "after-paint", G_CALLBACK(+[](GdkFrameClock *, gpointer data) {
+            *static_cast<bool *>(data) = true;
+        }), &painted);
+        gtk_widget_queue_draw(editor);
+        gdk_frame_clock_request_phase(clock, GDK_FRAME_CLOCK_PHASE_AFTER_PAINT);
+        const auto deadline = now() + 5 * G_TIME_SPAN_SECOND;
+        while (!painted && now() < deadline) {
+            while (g_main_context_iteration(nullptr, FALSE)) {}
+            if (!painted) g_usleep(1000);
+        }
+        g_signal_handler_disconnect(clock, handler);
+        require(painted, "GTK benchmark frame did not finish");
+        capture_text_view(window, editor_text_view(editor));
+    };
+    std::vector<double> open, seek, typing, scroll, resize;
+    const auto measure = [&](std::vector<double> &samples, auto action, GtkWidget *editor) {
+        const auto start = now();
+        action();
+        frame(editor);
+        samples.push_back((now() - start) / 1000.0);
+    };
+    std::cerr << "benchmark open\n";
+    const auto open_start = now();
+    auto *editor = mount(window, source);
+    frame(editor);
+    open.push_back((now() - open_start) / 1000.0);
+    const auto mounted = rss("VmRSS:");
+    const auto length = hick_editor_utf16_length(editor_snapshot(editor));
+    const auto lines = hick_editor_line_count(editor_snapshot(editor));
+    auto *view = editor_text_view(editor);
+    for (int sample = 0; sample < 20; ++sample) {
+        std::cerr << "benchmark seek " << sample << "\n";
+        measure(seek, [&] { require(editor_reveal(editor, sample % 2 ? length : 0), "GTK seek failed"); }, editor);
+        require(editor_reveal(editor, length), "GTK tail preparation failed");
+        frame(editor);
+        std::cerr << "benchmark typing " << sample << "\n";
+        measure(typing, [&] { g_signal_emit_by_name(view, "insert-at-cursor", "x"); }, editor);
+        check_text(editor, source + "x");
+        gtk_widget_activate_action(GTK_WIDGET(view), "text.undo", nullptr);
+        frame(editor);
+        check_text(editor, source);
+        require(editor_reveal(editor, length), "GTK scroll preparation failed");
+        frame(editor);
+        auto *adjustment = lines > 1 ? editor_source_rows(editor)
+            : gtk_scrollable_get_hadjustment(GTK_SCROLLABLE(view));
+        require(gtk_adjustment_get_value(adjustment) > 0, "GTK scroll measurement would be a no-op");
+        std::cerr << "benchmark scroll " << sample << "\n";
+        measure(scroll, [&] { gtk_adjustment_set_value(adjustment, 0); }, editor);
+        require(gtk_adjustment_get_value(adjustment) == 0, "GTK scroll adjustment failed");
+        std::cerr << "benchmark resize " << sample << "\n";
+        measure(resize, [&] {
+            const auto width = sample % 2 ? 800 : 560, height = sample % 2 ? 500 : 360;
+            gtk_window_set_default_size(window, width, height);
+            const auto deadline = now() + 5 * G_TIME_SPAN_SECOND;
+            while ((gtk_widget_get_width(editor) != width || gtk_widget_get_height(editor) != height) && now() < deadline) {
+                while (g_main_context_iteration(nullptr, FALSE)) {}
+                g_usleep(1000);
+            }
+            require(gtk_widget_get_width(editor) == width && gtk_widget_get_height(editor) == height,
+                    "GTK benchmark resize allocation timed out");
+        }, editor);
+        check_text(editor, source);
+        require(gtk_widget_get_width(editor) == (sample % 2 ? 800 : 560)
+                && gtk_widget_get_height(editor) == (sample % 2 ? 500 : 360), "GTK benchmark resize did not change allocation");
+        require(gtk_text_buffer_get_char_count(native(editor)) <= 32768, "GTK benchmark exceeded its native text bound");
+    }
+    capture_text_view(window, view, directory / "viewport.png");
+    const std::unique_ptr<GKeyFile, decltype(&g_key_file_unref)> receipt(g_key_file_new(), g_key_file_unref);
+    const auto integer = [&](const char *key, gint64 value) { g_key_file_set_int64(receipt.get(), "run", key, value); };
+    g_key_file_set_string(receipt.get(), "run", "source", input);
+    g_key_file_set_string(receipt.get(), "run", "display", G_OBJECT_TYPE_NAME(gdk_display_get_default()));
+    g_key_file_set_string(receipt.get(), "run", "timing", "next GTK after-paint plus offscreen viewport capture");
+    g_key_file_set_string(receipt.get(), "run", "wrap", "off");
+    g_key_file_set_string(receipt.get(), "run", "scrollAxis", lines > 1 ? "source-rows" : "native-slice-horizontal");
+    g_key_file_set_double(receipt.get(), "run", "fileReadMs", read_ms);
+    integer("sourceBytes", source.size()); integer("sourceUtf16", length);
+    integer("gtkMajor", gtk_get_major_version()); integer("gtkMinor", gtk_get_minor_version()); integer("gtkMicro", gtk_get_micro_version());
+    integer("baselineRssKiB", baseline); integer("mountedRssKiB", mounted);
+    integer("finalRssKiB", rss("VmRSS:")); integer("processPeakRssKiB", rss("VmHWM:"));
+    integer("nativeScalars", gtk_text_buffer_get_char_count(native(editor)));
+    const auto record = [&](const char *name, std::vector<double> values) {
+        g_key_file_set_double_list(receipt.get(), name, "samplesMs", values.data(), values.size());
+        std::sort(values.begin(), values.end());
+        g_key_file_set_double(receipt.get(), name, "p50Ms", values[(values.size() - 1) / 2]);
+        g_key_file_set_double(receipt.get(), name, "p95Ms", values[(values.size() * 95 + 99) / 100 - 1]);
+        g_key_file_set_double(receipt.get(), name, "maxMs", values.back());
+    };
+    record("open", open); record("seek", seek); record("typing", typing); record("scroll", scroll); record("resize", resize);
+    require(g_key_file_save_to_file(receipt.get(), (directory / "benchmark.ini").c_str(), nullptr), "Could not save GTK benchmark observations");
+    gtk_window_destroy(window);
+}
+
 int main(int argc, char **argv) {
     try {
+        if (argc == 4 && std::string_view(argv[1]) == "--benchmark") {
+            benchmark_gtk(argv[2], argv[3]);
+            return 0;
+        }
 #ifdef HICK_EDITOR_GTK_COLLABORATION
         if (argc == 2 && std::string_view(argv[1]) == "--replicas-only") {
             require(gtk_init_check(), "GTK could not open a display");
