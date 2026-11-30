@@ -127,6 +127,7 @@ def main():
     parser.add_argument("--room-host", type=Path)
     parser.add_argument("--room-fault", choices=("disconnect", "silent"), default="disconnect")
     focus = parser.add_mutually_exclusive_group()
+    focus.add_argument("--benchmark-only", action="store_true")
     focus.add_argument("--accessibility-only", action="store_true")
     focus.add_argument("--native-parity-only", action="store_true")
     focus.add_argument("--live-room-only", action="store_true")
@@ -305,7 +306,7 @@ def main():
         record("anchor-ready", accept=lambda state: state["nativeRows"] > 200)
         first = record("anchor-before", "--ei", "wrapScrollRow", "180")
         assert first["readingOffset"] > 1_000 and first["readingInset"] == 3
-        grown = record("anchor-grown", "--ef", "wrapFontPx", str(first["fontPx"] * 1.6),
+        grown = record("anchor-grown", "--ef", "wrapFontPx", str(first["fontPx"] * 1.2),
                        accept=lambda state: state["nativeRows"] > first["nativeRows"])
         assert grown["contentWidth"] == first["contentWidth"]
         narrowed = record("anchor-narrowed", "--ef", "wrapWidthFraction", "0.75",
@@ -719,6 +720,53 @@ def main():
         if args.live_room_only:
             asyncio.run(replay_live_pair(args, adb, shell, read))
             return
+        if args.benchmark_only:
+            import hashlib
+            source = args.readme.read_bytes()
+            expected = hashlib.sha256(source).hexdigest()
+            shell("am", "start", "-W", "-n", ACTIVITY)
+            shell("am", "force-stop", PACKAGE)
+            adb("shell", "-T", f"run-as {PACKAGE} sh -c 'cat > files/benchmark.md'", data=source)
+            results = []
+            for run in range(3):
+                shell("am", "force-stop", PACKAGE)
+                shell("run-as", PACKAGE, "rm", "-f", "files/benchmark.json")
+                shell("am", "start", "-W", "-n", ACTIVITY, "--es", "profile", "benchmark")
+                limit = time.monotonic() + 90
+                while True:
+                    reply = adb("exec-out", "run-as", PACKAGE, "cat", "files/benchmark.json", check=False)
+                    if reply.returncode == 0 and reply.stdout.startswith(b"{"):
+                        result = json.loads(reply.stdout)
+                        break
+                    assert time.monotonic() < limit, "Android benchmark did not finish"
+                    assert shell("pidof", PACKAGE).strip(), "Android benchmark process exited"
+                    time.sleep(.2)
+                (args.output / f"run-{run}.json").write_text(json.dumps(result, indent=2) + "\n")
+                assert "error" not in result, result
+                assert result["sourceExact"] and result["sha256"] == expected and result["inputBytes"] == len(source)
+                assert {name: len(values) for name, values in result["samplesMs"].items()} == {
+                    "read": 1, "open": 1, "seek": 5, "typing": 5, "undo": 5, "scroll": 5, "resize": 5, "resizeNavigation": 1,
+                }
+                (args.output / f"run-{run}.png").write_bytes(adb("exec-out", "run-as", PACKAGE, "cat", "files/benchmark.png").stdout)
+                for attempt in range(3):
+                    memory = adb("shell", "dumpsys", "meminfo", PACKAGE, check=False)
+                    if memory.returncode == 0:
+                        break
+                    (args.output / f"run-{run}-meminfo-error-{attempt}.txt").write_bytes(memory.stdout + memory.stderr)
+                    time.sleep(.2)
+                memory.check_returncode()
+                (args.output / f"run-{run}-meminfo.txt").write_bytes(memory.stdout)
+                results.append(result)
+            summary = {}
+            for name in results[0]["samplesMs"]:
+                values = sorted(value for result in results for value in result["samplesMs"][name])
+                import math
+                summary[name] = {"samplesMs": values, "p50Ms": values[(len(values) - 1) // 2],
+                                 "p95Ms": values[math.ceil(len(values) * .95) - 1], "maxMs": values[-1]}
+            evidence.update(input=str(args.readme), inputBytes=len(source), sha256=expected, runs=results, operations=summary)
+            (args.output / "benchmark.json").write_text(json.dumps(evidence, indent=2) + "\n")
+            print(f"Android measured native frame-committed operations on {len(source)} bytes in three fresh processes; exact source retained.")
+            return
         if args.accessibility_only:
             traces = {}
             original = "one 😀\r\nsecond café e\u0301\r\n"
@@ -1052,7 +1100,16 @@ def main():
         (args.output / "trace.json").write_text(json.dumps(evidence, ensure_ascii=False, indent=2) + "\n")
         (args.output / "screen.png").write_bytes(adb("exec-out", "screencap", "-p").stdout)
     finally:
-        shell("am", "force-stop", PACKAGE)
+        active_error = sys.exc_info()[0] is not None
+        for attempt in range(3):
+            cleanup = adb("shell", "am", "force-stop", PACKAGE, check=False)
+            if cleanup.returncode == 0:
+                break
+            time.sleep(.2)
+        if cleanup.returncode:
+            print("Android fixture cleanup failed: " + cleanup.stderr.decode(errors="replace"), file=sys.stderr)
+            if not active_error:
+                cleanup.check_returncode()
 
 
 if __name__ == "__main__":

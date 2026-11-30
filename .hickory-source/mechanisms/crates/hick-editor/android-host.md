@@ -1085,6 +1085,24 @@ changing the buffer and report the committed ranges together. Undo maps the
 inverse ranges through the preceding replacements, so length changes earlier
 in the document cannot shift the wrong span.
 
+Android targets 35 and later default to ink-bounds width calculation. On the
+API 36 emulator, a huge Unicode line's bounded window failed a 90-second
+benchmark deadline; its sampled UI stack was in Minikin's overhang-bounds line
+breaker. Select the
+platform's advance-width layout for the source editor on API 35+, retaining
+native glyph shaping and the same window capacity. This is an intentional
+configuration difference from a current stock default; the stock comparison
+keeps its default flag. Test Unicode rendering and source mappings rather than
+claiming identical overhang/clipping behavior for every font.
+
+An unwrapped width change can make TextView reveal a visible caret again and
+move the reader up part of a source row. Capture its native scroll before
+measurement, suppress that redundant caret reveal during layout and restore the
+same viewport afterward. Bind the pending correction to snapshot identity,
+window generation and directed selection. Source installs and new key, touch or
+wheel navigation cancel it; an intervening edit or selection makes it obsolete.
+Do not recreate the editor or add a history action to preserve a viewport.
+
 <androideditor:copy id="editor-android-view">
 // The loaded window records its actual coverage after the UTF-16 cap.
 class RustEditorView(context: Context, private val buffer: EditorBuffer) : EditText(context) {
@@ -1195,6 +1213,12 @@ class RustEditorView(context: Context, private val buffer: EditorBuffer) : EditT
     private var layoutGeneration = 0L
     private data class PendingViewport(val generation: Long, val line: Long, val inset: Int)
     private var pendingViewport: PendingViewport? = null
+    private data class PlainResize(val revision: EditorSnapshot, val generation: Long,
+                                   val selection: SourceSelection, val x: Int, val y: Int)
+    private var plainResize: PlainResize? = null
+    private fun PlainResize.current(): Boolean = active && revision === snapshot &&
+        generation == layoutGeneration && selection == sourceSelection() && wrapPolicy == SoftWrap.OFF
+
     private var reportingSelection = false
     private var inSourceCallback = false
     private var restoringRejectedEdit = false
@@ -1211,6 +1235,9 @@ class RustEditorView(context: Context, private val buffer: EditorBuffer) : EditT
 
     init {
         configureSourceEdit(this)
+        // API 35's ink-bounds line breaker can repeatedly scan an oversized
+        // Unicode run. Retain native shaping with advance-width layout.
+        if (Build.VERSION.SDK_INT >= 35) setUseBoundsForWidth(false)
         setText(window.text)
         addTextChangedListener(object : TextWatcher {
             override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {
@@ -1562,12 +1589,32 @@ class RustEditorView(context: Context, private val buffer: EditorBuffer) : EditT
     override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
         val anchor = anchorBeforeMeasure()
         val previousWidth = width
+        if (active && !installing && wrapPolicy == SoftWrap.OFF && width > 0 && height > 0 &&
+            composition == null && BaseInputConnection.getComposingSpanStart(editableText) < 0 &&
+            android.view.View.MeasureSpec.getSize(widthMeasureSpec) != width
+        ) {
+            if (plainResize?.current() != true)
+                plainResize = PlainResize(snapshot, layoutGeneration, sourceSelection(), scrollX, scrollY)
+        }
         super.onMeasure(widthMeasureSpec, heightMeasureSpec)
         if (anchor != null && measuredWidth != previousWidth) pendingReadingAnchor = anchor
     }
 
     override fun onLayout(changed: Boolean, left: Int, top: Int, right: Int, bottom: Int) {
         super.onLayout(changed, left, top, right, bottom)
+        if (active && !installing && wrapPolicy == SoftWrap.OFF) {
+            val retained = plainResize ?: return
+            post {
+                if (plainResize === retained) {
+                    plainResize = null
+                    if (retained.current()) {
+                        installing = true
+                        try { scrollTo(retained.x, retained.y) } finally { installing = false }
+                    }
+                }
+            }
+            return
+        }
         if (!active || installing || wrapPolicy == SoftWrap.OFF) return
         if (wrapMetricsMatch(wrapWidthUnits())) {
             pendingReadingAnchor = null
@@ -1772,6 +1819,7 @@ class RustEditorView(context: Context, private val buffer: EditorBuffer) : EditT
                         nativeCaretScroll: Boolean = false, topInset: Int = 0, restoreDirection: Boolean = false,
                         reading: ReadingAnchor? = null) {
         if (composition != null) return
+        plainResize = null
         pendingReadingAnchor = null
         val visible = maxOf(1, height / maxOf(1, lineHeight)).toLong()
         var first = maxOf(0, top - OVER_SCAN)
@@ -1874,7 +1922,12 @@ interval so the next native event cannot republish the rejected text.
 
 <androideditor:copy id="editor-android-native-input">
     override fun bringPointIntoView(offset: Int): Boolean =
-        if (active && parked != null) false else super.bringPointIntoView(offset)
+        if (active && (parked != null || plainResize?.current() == true)) false else super.bringPointIntoView(offset)
+
+    override fun onGenericMotionEvent(event: MotionEvent): Boolean {
+        if (event.actionMasked == MotionEvent.ACTION_SCROLL) plainResize = null
+        return super.onGenericMotionEvent(event)
+    }
 
     override fun onScrollChanged(left: Int, top: Int, oldLeft: Int, oldTop: Int) {
         super.onScrollChanged(left, top, oldLeft, oldTop)
@@ -1896,6 +1949,7 @@ interval so the next native event cannot republish the rejected text.
 
     override fun onTouchEvent(event: MotionEvent): Boolean {
         if (event.actionMasked == MotionEvent.ACTION_DOWN) {
+            plainResize = null
             flushWrapProjection()
             parked = null
             pageLayout = null
@@ -2123,6 +2177,7 @@ interval so the next native event cannot republish the rejected text.
     }
 
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+        if (event.action == KeyEvent.ACTION_DOWN) plainResize = null
         if (active && event.action == KeyEvent.ACTION_DOWN) {
             flushWrapProjection()
             if (handleWrapKey(event)) return true
@@ -3331,6 +3386,8 @@ import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Rect
 import android.os.Bundle
+import android.os.Build
+import java.security.MessageDigest
 import android.view.accessibility.AccessibilityNodeInfo
 import android.view.accessibility.AccessibilityManager
 import android.os.Handler
@@ -3390,6 +3447,7 @@ class FixtureActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         profile = intent.getStringExtra("profile") ?: "rust"
+        if (profile == "benchmark") { startBenchmark(); return }
         if (profile == "replicas") { mountReplicas(); return }
         if (profile == "live-pair") { mountLivePair(); return }
         if (profile == "live-room") {
@@ -3768,6 +3826,228 @@ checked before input. Stop only the recorded listener process before obtaining
 an external UIAutomator hierarchy after replacement. This is not
 TalkBack, a full accessibility-service gesture replay, or whole-source exposure
 through a bounded window. Keep those acceptance gaps explicit.
+
+## Measure Android operations through submitted native frames
+
+The benchmark runs one fresh process per open sample. Time file reading
+separately, then compute the expected hash outside measurement. Construct the
+source on a worker, mount the same Compose RustEditor, then measure seek,
+input-connection typing, Undo, source-row scrolling and width changes on the UI
+thread. End samples at Android's frame-commit callback; resize waits until the
+new width is observable before accepting a committed frame. A forced redraw
+makes even an unchanged scroll submit a frame. These are native command-to-frame
+measurements, not ADB transport timings or physical touch/IME latency. A final
+layout listener navigates to source zero during resize, before the deferred
+restore runs; that newer request must win before a committed frame is accepted.
+
+Keep verification outside the timed intervals. Type one character and Undo it
+in separate samples, then stream the final snapshot through bounded UTF-16
+reads on a worker and require its UTF-8 hash to match the input. Capture the
+submitted surface with PixelCopy afterward. Read RSS and peak RSS before that
+verification/capture allocation, without forced GC. The input file's decoded
+source and the framework's memory are part of this fresh-process observation;
+this is not an isolated Rope allocation benchmark. Refuse older/nonaccelerated
+rendering rather than counting a missing frame callback as success.
+
+<androideditor:copy id="editor-android-fixture-benchmark">
+    private fun startBenchmark() {
+        check(Build.VERSION.SDK_INT >= 29) { "Frame benchmarks require Android 10 or newer" }
+        val samples = JSONObject()
+        fun memory(name: String): Long = File("/proc/self/status").useLines { lines ->
+            lines.firstOrNull { it.startsWith("$name:") }?.trim()?.split(Regex("\\s+"))?.getOrNull(1)?.toLong() ?: -1
+        }
+        val baseline = memory("VmRSS")
+        fun publish(value: JSONObject) {
+            val pending = File(filesDir, "benchmark.tmp")
+            pending.writeText(value.toString())
+            check(pending.renameTo(File(filesDir, "benchmark.json")))
+        }
+        fun failed(error: Throwable) = publish(JSONObject().put("error", error.stackTraceToString()).put("samplesMs", samples))
+        Thread {
+            try {
+                val reading = SystemClock.elapsedRealtimeNanos()
+                val bytes = File(filesDir, "benchmark.md").readBytes()
+                samples.put("read", JSONArray().put((SystemClock.elapsedRealtimeNanos() - reading) / 1_000_000.0))
+                val byteCount = bytes.size
+                val expectedHash = MessageDigest.getInstance("SHA-256").digest(bytes).joinToString("") { "%02x".format(it) }
+                val started = SystemClock.elapsedRealtimeNanos()
+                val source = EditorBuffer(bytes)
+                runOnUiThread {
+                    buffer = source
+                    setContent {
+                        RustEditor(source, Modifier.fillMaxWidth(widthFraction.floatValue).fillMaxHeight()) { view ->
+                            control = view
+                            view.showSoftInputOnFocus = false
+                            view.isCursorVisible = false
+                            view.post {
+                                try {
+                                    check(view.isHardwareAccelerated)
+                                    view.requestFocus()
+                                    fun sample(name: String, elapsed: Double) {
+                                        val values = samples.optJSONArray(name) ?: JSONArray().also { samples.put(name, it) }
+                                        values.put(elapsed)
+                                    }
+                                    val handler = Handler(mainLooper)
+                                    fun frame(name: String, start: Long, ready: () -> Boolean = { true }, next: () -> Unit) {
+                                        var finished = false
+                                        lateinit var callback: Runnable
+                                        val timeout = Runnable {
+                                            if (!finished) {
+                                                finished = true
+                                                view.viewTreeObserver.unregisterFrameCommitCallback(callback)
+                                                failed(IllegalStateException("No committed frame for $name"))
+                                            }
+                                        }
+                                        callback = Runnable {
+                                            view.post {
+                                                if (!finished) {
+                                                    try {
+                                                        if (!ready()) {
+                                                            view.viewTreeObserver.registerFrameCommitCallback(callback)
+                                                            view.invalidate()
+                                                        } else {
+                                                            finished = true
+                                                            handler.removeCallbacks(timeout)
+                                                            sample(name, (SystemClock.elapsedRealtimeNanos() - start) / 1_000_000.0)
+                                                            next()
+                                                        }
+                                                    } catch (error: Throwable) { failed(error) }
+                                                }
+                                            }
+                                        }
+                                        handler.postDelayed(timeout, 20_000)
+                                        view.viewTreeObserver.registerFrameCommitCallback(callback)
+                                        view.invalidate()
+                                    }
+                                    fun finish(mountedRss: Long, units: Long, lines: Long) {
+                                        val rss = memory("VmRSS")
+                                        val peak = memory("VmHWM")
+                                        val retained = view.sourceSnapshot()
+                                        Thread {
+                                            try {
+                                                val hash = MessageDigest.getInstance("SHA-256")
+                                                retained.use { base ->
+                                                    var at = 0L
+                                                    while (at < base.length) {
+                                                        val end = base.utf16Boundary(minOf(base.length, at + 65_536).toInt()).toLong()
+                                                        check(end > at)
+                                                        hash.update(checkNotNull(base.read(at, end)).toByteArray(Charsets.UTF_8))
+                                                        at = end
+                                                    }
+                                                }
+                                                val actual = hash.digest().joinToString("") { "%02x".format(it) }
+                                                check(actual == expectedHash) { "Benchmark changed authored source bytes" }
+                                                runOnUiThread {
+                                                    val origin = IntArray(2)
+                                                    view.getLocationInWindow(origin)
+                                                    val bounds = Rect(origin[0], origin[1], origin[0] + view.width, origin[1] + view.height)
+                                                    val image = Bitmap.createBitmap(view.width, view.height, Bitmap.Config.ARGB_8888)
+                                                    PixelCopy.request(window, bounds, image, { result ->
+                                                        try {
+                                                            check(result == PixelCopy.SUCCESS) { "Benchmark surface capture failed: $result" }
+                                                            File(filesDir, "benchmark.png").outputStream().use { image.compress(Bitmap.CompressFormat.PNG, 100, it) }
+                                                            publish(JSONObject().put("samplesMs", samples).put("inputBytes", byteCount)
+                                                                .put("sourceUtf16Units", units).put("sourceLines", lines)
+                                                                .put("sha256", actual).put("sourceExact", true)
+                                                                .put("baselineRssKiB", baseline).put("mountedRssKiB", mountedRss)
+                                                                .put("finalRssKiB", rss).put("peakRssKiB", peak)
+                                                                .put("nativeUnits", view.length()).put("frameProtocol", "registerFrameCommitCallback"))
+                                                        } catch (error: Throwable) { failed(error) }
+                                                        finally { image.recycle() }
+                                                    }, handler)
+                                                }
+                                            } catch (error: Throwable) { runOnUiThread { failed(error) } }
+                                        }.start()
+                                    }
+                                    frame("open", started) {
+                                        val mounted = memory("VmRSS")
+                                        val units = source.snapshot().use { it.length }
+                                        val lines = source.snapshot().use { it.lineCount }
+                                        val positions = source.snapshot().use { base ->
+                                            (1..5).map { part ->
+                                                var at = base.utf16Boundary((units * part / 6).toInt()).toLong()
+                                                if (at > 0 && at < units && base.read(at - 1, at + 1) == "\r\n") ++at
+                                                at
+                                            }
+                                        }
+                                        var step = 0
+                                        fun advance() {
+                                            try {
+                                                if (step == 25) {
+                                                    val oldWidth = view.width
+                                                    var navigated = false
+                                                    val listener = object : android.view.View.OnLayoutChangeListener {
+                                                        override fun onLayoutChange(v: android.view.View, left: Int, top: Int, right: Int, bottom: Int,
+                                                                                    oldLeft: Int, oldTop: Int, oldRight: Int, oldBottom: Int) {
+                                                            if (!navigated && right - left != oldRight - oldLeft) {
+                                                                view.removeOnLayoutChangeListener(this)
+                                                                navigated = true
+                                                                check(view.revealSourceOffset(0))
+                                                            }
+                                                        }
+                                                    }
+                                                    view.addOnLayoutChangeListener(listener)
+                                                    val start = SystemClock.elapsedRealtimeNanos()
+                                                    widthFraction.floatValue = 1f
+                                                    frame("resizeNavigation", start, {
+                                                        navigated && view.width != oldWidth &&
+                                                            view.sourceSelection().caret == 0L && view.firstVisibleSourceLine == 0L
+                                                    }) { finish(mounted, units, lines) }
+                                                    return
+                                                }
+                                                val current = step++
+                                                val start = SystemClock.elapsedRealtimeNanos()
+                                                var changedWidth: Int? = null
+                                                var keptSelection: SourceSelection? = null
+                                                var keptLine: Long? = null
+                                                var keptInset: Int? = null
+                                                val name = when (current) {
+                                                    in 0..4 -> { check(view.revealSourceOffset(positions[current])); "seek" }
+                                                    in 5..14 -> {
+                                                        if (current % 2 == 1) {
+                                                            check(checkNotNull(view.onCreateInputConnection(EditorInfo())).commitText("x", 1))
+                                                            "typing"
+                                                        } else { check(view.undoSource()); "undo" }
+                                                    }
+                                                    in 15..19 -> {
+                                                        view.scrollToSourceLine((lines - 1) * (current - 14) / 6)
+                                                        "scroll"
+                                                    }
+                                                    else -> {
+                                                        changedWidth = view.width
+                                                        keptSelection = view.sourceSelection()
+                                                        keptLine = view.firstVisibleSourceLine
+                                                        keptInset = view.firstVisibleSourceLineInset
+                                                        widthFraction.floatValue = if (current % 2 == 0) 0.65f else 1f
+                                                        "resize"
+                                                    }
+                                                }
+                                                frame(name, start, { changedWidth == null || view.width != changedWidth }) {
+                                                    check(view.length() <= 32_768)
+                                                    if (name == "resize") {
+                                                        check(view.sourceSelection() == keptSelection)
+                                                        check(view.firstVisibleSourceLine == keptLine && view.firstVisibleSourceLineInset == keptInset) {
+                                                            "Resize moved source $keptLine inset $keptInset to ${view.firstVisibleSourceLine} inset ${view.firstVisibleSourceLineInset}; nativeY=${view.scrollY}, width=${view.width}"
+                                                        }
+                                                    }
+                                                    if (name == "typing") source.snapshot().use { check(it.length == units + 1) }
+                                                    if (name == "undo") source.snapshot().use { check(it.length == units) }
+                                                    advance()
+                                                }
+                                            } catch (error: Throwable) { failed(error) }
+                                        }
+                                        advance()
+                                    }
+                                } catch (error: Throwable) { failed(error) }
+                            }
+                        }
+                    }
+                }
+            } catch (error: Throwable) { runOnUiThread { failed(error) } }
+        }.start()
+    }
+
+</androideditor:copy>
 
 <androideditor:copy id="editor-android-fixture-record">
     override fun onNewIntent(intent: Intent) {
@@ -4270,6 +4550,7 @@ def main():
     parser.add_argument("--room-host", type=Path)
     parser.add_argument("--room-fault", choices=("disconnect", "silent"), default="disconnect")
     focus = parser.add_mutually_exclusive_group()
+    focus.add_argument("--benchmark-only", action="store_true")
     focus.add_argument("--accessibility-only", action="store_true")
     focus.add_argument("--native-parity-only", action="store_true")
     focus.add_argument("--live-room-only", action="store_true")
@@ -4448,7 +4729,7 @@ def main():
         record("anchor-ready", accept=lambda state: state["nativeRows"] > 200)
         first = record("anchor-before", "--ei", "wrapScrollRow", "180")
         assert first["readingOffset"] > 1_000 and first["readingInset"] == 3
-        grown = record("anchor-grown", "--ef", "wrapFontPx", str(first["fontPx"] * 1.6),
+        grown = record("anchor-grown", "--ef", "wrapFontPx", str(first["fontPx"] * 1.2),
                        accept=lambda state: state["nativeRows"] > first["nativeRows"])
         assert grown["contentWidth"] == first["contentWidth"]
         narrowed = record("anchor-narrowed", "--ef", "wrapWidthFraction", "0.75",
@@ -4862,6 +5143,53 @@ def main():
         if args.live_room_only:
             asyncio.run(replay_live_pair(args, adb, shell, read))
             return
+        if args.benchmark_only:
+            import hashlib
+            source = args.readme.read_bytes()
+            expected = hashlib.sha256(source).hexdigest()
+            shell("am", "start", "-W", "-n", ACTIVITY)
+            shell("am", "force-stop", PACKAGE)
+            adb("shell", "-T", f"run-as {PACKAGE} sh -c 'cat > files/benchmark.md'", data=source)
+            results = []
+            for run in range(3):
+                shell("am", "force-stop", PACKAGE)
+                shell("run-as", PACKAGE, "rm", "-f", "files/benchmark.json")
+                shell("am", "start", "-W", "-n", ACTIVITY, "--es", "profile", "benchmark")
+                limit = time.monotonic() + 90
+                while True:
+                    reply = adb("exec-out", "run-as", PACKAGE, "cat", "files/benchmark.json", check=False)
+                    if reply.returncode == 0 and reply.stdout.startswith(b"{"):
+                        result = json.loads(reply.stdout)
+                        break
+                    assert time.monotonic() < limit, "Android benchmark did not finish"
+                    assert shell("pidof", PACKAGE).strip(), "Android benchmark process exited"
+                    time.sleep(.2)
+                (args.output / f"run-{run}.json").write_text(json.dumps(result, indent=2) + "\n")
+                assert "error" not in result, result
+                assert result["sourceExact"] and result["sha256"] == expected and result["inputBytes"] == len(source)
+                assert {name: len(values) for name, values in result["samplesMs"].items()} == {
+                    "read": 1, "open": 1, "seek": 5, "typing": 5, "undo": 5, "scroll": 5, "resize": 5, "resizeNavigation": 1,
+                }
+                (args.output / f"run-{run}.png").write_bytes(adb("exec-out", "run-as", PACKAGE, "cat", "files/benchmark.png").stdout)
+                for attempt in range(3):
+                    memory = adb("shell", "dumpsys", "meminfo", PACKAGE, check=False)
+                    if memory.returncode == 0:
+                        break
+                    (args.output / f"run-{run}-meminfo-error-{attempt}.txt").write_bytes(memory.stdout + memory.stderr)
+                    time.sleep(.2)
+                memory.check_returncode()
+                (args.output / f"run-{run}-meminfo.txt").write_bytes(memory.stdout)
+                results.append(result)
+            summary = {}
+            for name in results[0]["samplesMs"]:
+                values = sorted(value for result in results for value in result["samplesMs"][name])
+                import math
+                summary[name] = {"samplesMs": values, "p50Ms": values[(len(values) - 1) // 2],
+                                 "p95Ms": values[math.ceil(len(values) * .95) - 1], "maxMs": values[-1]}
+            evidence.update(input=str(args.readme), inputBytes=len(source), sha256=expected, runs=results, operations=summary)
+            (args.output / "benchmark.json").write_text(json.dumps(evidence, indent=2) + "\n")
+            print(f"Android measured native frame-committed operations on {len(source)} bytes in three fresh processes; exact source retained.")
+            return
         if args.accessibility_only:
             traces = {}
             original = "one 😀\r\nsecond café e\u0301\r\n"
@@ -5195,7 +5523,16 @@ def main():
         (args.output / "trace.json").write_text(json.dumps(evidence, ensure_ascii=False, indent=2) + "\n")
         (args.output / "screen.png").write_bytes(adb("exec-out", "screencap", "-p").stdout)
     finally:
-        shell("am", "force-stop", PACKAGE)
+        active_error = sys.exc_info()[0] is not None
+        for attempt in range(3):
+            cleanup = adb("shell", "am", "force-stop", PACKAGE, check=False)
+            if cleanup.returncode == 0:
+                break
+            time.sleep(.2)
+        if cleanup.returncode:
+            print("Android fixture cleanup failed: " + cleanup.stderr.decode(errors="replace"), file=sys.stderr)
+            if not active_error:
+                cleanup.check_returncode()
 
 
 if __name__ == "__main__":
@@ -5213,7 +5550,7 @@ if __name__ == "__main__":
 <androideditor:file path="crates/hick-editor/examples/android/build.gradle.kts"><androideditor:paste select="#editor-android-gradle-build"/></androideditor:file>
 <androideditor:file path="crates/hick-editor/examples/android/gradle.properties"><androideditor:paste select="#editor-android-gradle-properties"/></androideditor:file>
 <androideditor:file path="crates/hick-editor/examples/android/src/main/AndroidManifest.xml"><androideditor:paste select="#editor-android-fixture-manifest"/></androideditor:file>
-<androideditor:file path="crates/hick-editor/examples/android/src/main/kotlin/org/hickorydocs/editor/fixture/FixtureActivity.kt"><androideditor:paste select="#editor-android-fixture-mount"/><androideditor:paste select="#editor-android-live-pair"/><androideditor:paste select="#editor-android-fixture-open"/><androideditor:paste select="#editor-android-fixture-record"/></androideditor:file>
+<androideditor:file path="crates/hick-editor/examples/android/src/main/kotlin/org/hickorydocs/editor/fixture/FixtureActivity.kt"><androideditor:paste select="#editor-android-fixture-mount"/><androideditor:paste select="#editor-android-live-pair"/><androideditor:paste select="#editor-android-fixture-open"/><androideditor:paste select="#editor-android-fixture-benchmark"/><androideditor:paste select="#editor-android-fixture-record"/></androideditor:file>
 <androideditor:file path="crates/hick-editor/examples/android/verify.py"><androideditor:paste select="#editor-android-adb-replay"/><androideditor:paste select="#editor-android-room-replay"/><androideditor:paste select="#editor-android-adb-main"/></androideditor:file>
 
 From the repository root, set `ANDROID_HOME` and `ANDROID_NDK_HOME`, use Java

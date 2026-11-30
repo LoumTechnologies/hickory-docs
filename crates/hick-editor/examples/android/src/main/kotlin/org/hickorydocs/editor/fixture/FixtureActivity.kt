@@ -8,6 +8,8 @@ import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Rect
 import android.os.Bundle
+import android.os.Build
+import java.security.MessageDigest
 import android.view.accessibility.AccessibilityNodeInfo
 import android.view.accessibility.AccessibilityManager
 import android.os.Handler
@@ -67,6 +69,7 @@ class FixtureActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         profile = intent.getStringExtra("profile") ?: "rust"
+        if (profile == "benchmark") { startBenchmark(); return }
         if (profile == "replicas") { mountReplicas(); return }
         if (profile == "live-pair") { mountLivePair(); return }
         if (profile == "live-room") {
@@ -400,6 +403,203 @@ class FixtureActivity : ComponentActivity() {
                 record("ready")
             }
         }
+    }
+
+    private fun startBenchmark() {
+        check(Build.VERSION.SDK_INT >= 29) { "Frame benchmarks require Android 10 or newer" }
+        val samples = JSONObject()
+        fun memory(name: String): Long = File("/proc/self/status").useLines { lines ->
+            lines.firstOrNull { it.startsWith("$name:") }?.trim()?.split(Regex("\\s+"))?.getOrNull(1)?.toLong() ?: -1
+        }
+        val baseline = memory("VmRSS")
+        fun publish(value: JSONObject) {
+            val pending = File(filesDir, "benchmark.tmp")
+            pending.writeText(value.toString())
+            check(pending.renameTo(File(filesDir, "benchmark.json")))
+        }
+        fun failed(error: Throwable) = publish(JSONObject().put("error", error.stackTraceToString()).put("samplesMs", samples))
+        Thread {
+            try {
+                val reading = SystemClock.elapsedRealtimeNanos()
+                val bytes = File(filesDir, "benchmark.md").readBytes()
+                samples.put("read", JSONArray().put((SystemClock.elapsedRealtimeNanos() - reading) / 1_000_000.0))
+                val byteCount = bytes.size
+                val expectedHash = MessageDigest.getInstance("SHA-256").digest(bytes).joinToString("") { "%02x".format(it) }
+                val started = SystemClock.elapsedRealtimeNanos()
+                val source = EditorBuffer(bytes)
+                runOnUiThread {
+                    buffer = source
+                    setContent {
+                        RustEditor(source, Modifier.fillMaxWidth(widthFraction.floatValue).fillMaxHeight()) { view ->
+                            control = view
+                            view.showSoftInputOnFocus = false
+                            view.isCursorVisible = false
+                            view.post {
+                                try {
+                                    check(view.isHardwareAccelerated)
+                                    view.requestFocus()
+                                    fun sample(name: String, elapsed: Double) {
+                                        val values = samples.optJSONArray(name) ?: JSONArray().also { samples.put(name, it) }
+                                        values.put(elapsed)
+                                    }
+                                    val handler = Handler(mainLooper)
+                                    fun frame(name: String, start: Long, ready: () -> Boolean = { true }, next: () -> Unit) {
+                                        var finished = false
+                                        lateinit var callback: Runnable
+                                        val timeout = Runnable {
+                                            if (!finished) {
+                                                finished = true
+                                                view.viewTreeObserver.unregisterFrameCommitCallback(callback)
+                                                failed(IllegalStateException("No committed frame for $name"))
+                                            }
+                                        }
+                                        callback = Runnable {
+                                            view.post {
+                                                if (!finished) {
+                                                    try {
+                                                        if (!ready()) {
+                                                            view.viewTreeObserver.registerFrameCommitCallback(callback)
+                                                            view.invalidate()
+                                                        } else {
+                                                            finished = true
+                                                            handler.removeCallbacks(timeout)
+                                                            sample(name, (SystemClock.elapsedRealtimeNanos() - start) / 1_000_000.0)
+                                                            next()
+                                                        }
+                                                    } catch (error: Throwable) { failed(error) }
+                                                }
+                                            }
+                                        }
+                                        handler.postDelayed(timeout, 20_000)
+                                        view.viewTreeObserver.registerFrameCommitCallback(callback)
+                                        view.invalidate()
+                                    }
+                                    fun finish(mountedRss: Long, units: Long, lines: Long) {
+                                        val rss = memory("VmRSS")
+                                        val peak = memory("VmHWM")
+                                        val retained = view.sourceSnapshot()
+                                        Thread {
+                                            try {
+                                                val hash = MessageDigest.getInstance("SHA-256")
+                                                retained.use { base ->
+                                                    var at = 0L
+                                                    while (at < base.length) {
+                                                        val end = base.utf16Boundary(minOf(base.length, at + 65_536).toInt()).toLong()
+                                                        check(end > at)
+                                                        hash.update(checkNotNull(base.read(at, end)).toByteArray(Charsets.UTF_8))
+                                                        at = end
+                                                    }
+                                                }
+                                                val actual = hash.digest().joinToString("") { "%02x".format(it) }
+                                                check(actual == expectedHash) { "Benchmark changed authored source bytes" }
+                                                runOnUiThread {
+                                                    val origin = IntArray(2)
+                                                    view.getLocationInWindow(origin)
+                                                    val bounds = Rect(origin[0], origin[1], origin[0] + view.width, origin[1] + view.height)
+                                                    val image = Bitmap.createBitmap(view.width, view.height, Bitmap.Config.ARGB_8888)
+                                                    PixelCopy.request(window, bounds, image, { result ->
+                                                        try {
+                                                            check(result == PixelCopy.SUCCESS) { "Benchmark surface capture failed: $result" }
+                                                            File(filesDir, "benchmark.png").outputStream().use { image.compress(Bitmap.CompressFormat.PNG, 100, it) }
+                                                            publish(JSONObject().put("samplesMs", samples).put("inputBytes", byteCount)
+                                                                .put("sourceUtf16Units", units).put("sourceLines", lines)
+                                                                .put("sha256", actual).put("sourceExact", true)
+                                                                .put("baselineRssKiB", baseline).put("mountedRssKiB", mountedRss)
+                                                                .put("finalRssKiB", rss).put("peakRssKiB", peak)
+                                                                .put("nativeUnits", view.length()).put("frameProtocol", "registerFrameCommitCallback"))
+                                                        } catch (error: Throwable) { failed(error) }
+                                                        finally { image.recycle() }
+                                                    }, handler)
+                                                }
+                                            } catch (error: Throwable) { runOnUiThread { failed(error) } }
+                                        }.start()
+                                    }
+                                    frame("open", started) {
+                                        val mounted = memory("VmRSS")
+                                        val units = source.snapshot().use { it.length }
+                                        val lines = source.snapshot().use { it.lineCount }
+                                        val positions = source.snapshot().use { base ->
+                                            (1..5).map { part ->
+                                                var at = base.utf16Boundary((units * part / 6).toInt()).toLong()
+                                                if (at > 0 && at < units && base.read(at - 1, at + 1) == "\r\n") ++at
+                                                at
+                                            }
+                                        }
+                                        var step = 0
+                                        fun advance() {
+                                            try {
+                                                if (step == 25) {
+                                                    val oldWidth = view.width
+                                                    var navigated = false
+                                                    val listener = object : android.view.View.OnLayoutChangeListener {
+                                                        override fun onLayoutChange(v: android.view.View, left: Int, top: Int, right: Int, bottom: Int,
+                                                                                    oldLeft: Int, oldTop: Int, oldRight: Int, oldBottom: Int) {
+                                                            if (!navigated && right - left != oldRight - oldLeft) {
+                                                                view.removeOnLayoutChangeListener(this)
+                                                                navigated = true
+                                                                check(view.revealSourceOffset(0))
+                                                            }
+                                                        }
+                                                    }
+                                                    view.addOnLayoutChangeListener(listener)
+                                                    val start = SystemClock.elapsedRealtimeNanos()
+                                                    widthFraction.floatValue = 1f
+                                                    frame("resizeNavigation", start, {
+                                                        navigated && view.width != oldWidth &&
+                                                            view.sourceSelection().caret == 0L && view.firstVisibleSourceLine == 0L
+                                                    }) { finish(mounted, units, lines) }
+                                                    return
+                                                }
+                                                val current = step++
+                                                val start = SystemClock.elapsedRealtimeNanos()
+                                                var changedWidth: Int? = null
+                                                var keptSelection: SourceSelection? = null
+                                                var keptLine: Long? = null
+                                                var keptInset: Int? = null
+                                                val name = when (current) {
+                                                    in 0..4 -> { check(view.revealSourceOffset(positions[current])); "seek" }
+                                                    in 5..14 -> {
+                                                        if (current % 2 == 1) {
+                                                            check(checkNotNull(view.onCreateInputConnection(EditorInfo())).commitText("x", 1))
+                                                            "typing"
+                                                        } else { check(view.undoSource()); "undo" }
+                                                    }
+                                                    in 15..19 -> {
+                                                        view.scrollToSourceLine((lines - 1) * (current - 14) / 6)
+                                                        "scroll"
+                                                    }
+                                                    else -> {
+                                                        changedWidth = view.width
+                                                        keptSelection = view.sourceSelection()
+                                                        keptLine = view.firstVisibleSourceLine
+                                                        keptInset = view.firstVisibleSourceLineInset
+                                                        widthFraction.floatValue = if (current % 2 == 0) 0.65f else 1f
+                                                        "resize"
+                                                    }
+                                                }
+                                                frame(name, start, { changedWidth == null || view.width != changedWidth }) {
+                                                    check(view.length() <= 32_768)
+                                                    if (name == "resize") {
+                                                        check(view.sourceSelection() == keptSelection)
+                                                        check(view.firstVisibleSourceLine == keptLine && view.firstVisibleSourceLineInset == keptInset) {
+                                                            "Resize moved source $keptLine inset $keptInset to ${view.firstVisibleSourceLine} inset ${view.firstVisibleSourceLineInset}; nativeY=${view.scrollY}, width=${view.width}"
+                                                        }
+                                                    }
+                                                    if (name == "typing") source.snapshot().use { check(it.length == units + 1) }
+                                                    if (name == "undo") source.snapshot().use { check(it.length == units) }
+                                                    advance()
+                                                }
+                                            } catch (error: Throwable) { failed(error) }
+                                        }
+                                        advance()
+                                    }
+                                } catch (error: Throwable) { failed(error) }
+                            }
+                        }
+                    }
+                }
+            } catch (error: Throwable) { runOnUiThread { failed(error) } }
+        }.start()
     }
 
     override fun onNewIntent(intent: Intent) {

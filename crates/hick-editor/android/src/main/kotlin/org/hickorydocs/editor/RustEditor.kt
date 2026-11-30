@@ -387,6 +387,12 @@ class RustEditorView(context: Context, private val buffer: EditorBuffer) : EditT
     private var layoutGeneration = 0L
     private data class PendingViewport(val generation: Long, val line: Long, val inset: Int)
     private var pendingViewport: PendingViewport? = null
+    private data class PlainResize(val revision: EditorSnapshot, val generation: Long,
+                                   val selection: SourceSelection, val x: Int, val y: Int)
+    private var plainResize: PlainResize? = null
+    private fun PlainResize.current(): Boolean = active && revision === snapshot &&
+        generation == layoutGeneration && selection == sourceSelection() && wrapPolicy == SoftWrap.OFF
+
     private var reportingSelection = false
     private var inSourceCallback = false
     private var restoringRejectedEdit = false
@@ -403,6 +409,9 @@ class RustEditorView(context: Context, private val buffer: EditorBuffer) : EditT
 
     init {
         configureSourceEdit(this)
+        // API 35's ink-bounds line breaker can repeatedly scan an oversized
+        // Unicode run. Retain native shaping with advance-width layout.
+        if (Build.VERSION.SDK_INT >= 35) setUseBoundsForWidth(false)
         setText(window.text)
         addTextChangedListener(object : TextWatcher {
             override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {
@@ -754,12 +763,32 @@ class RustEditorView(context: Context, private val buffer: EditorBuffer) : EditT
     override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
         val anchor = anchorBeforeMeasure()
         val previousWidth = width
+        if (active && !installing && wrapPolicy == SoftWrap.OFF && width > 0 && height > 0 &&
+            composition == null && BaseInputConnection.getComposingSpanStart(editableText) < 0 &&
+            android.view.View.MeasureSpec.getSize(widthMeasureSpec) != width
+        ) {
+            if (plainResize?.current() != true)
+                plainResize = PlainResize(snapshot, layoutGeneration, sourceSelection(), scrollX, scrollY)
+        }
         super.onMeasure(widthMeasureSpec, heightMeasureSpec)
         if (anchor != null && measuredWidth != previousWidth) pendingReadingAnchor = anchor
     }
 
     override fun onLayout(changed: Boolean, left: Int, top: Int, right: Int, bottom: Int) {
         super.onLayout(changed, left, top, right, bottom)
+        if (active && !installing && wrapPolicy == SoftWrap.OFF) {
+            val retained = plainResize ?: return
+            post {
+                if (plainResize === retained) {
+                    plainResize = null
+                    if (retained.current()) {
+                        installing = true
+                        try { scrollTo(retained.x, retained.y) } finally { installing = false }
+                    }
+                }
+            }
+            return
+        }
         if (!active || installing || wrapPolicy == SoftWrap.OFF) return
         if (wrapMetricsMatch(wrapWidthUnits())) {
             pendingReadingAnchor = null
@@ -964,6 +993,7 @@ class RustEditorView(context: Context, private val buffer: EditorBuffer) : EditT
                         nativeCaretScroll: Boolean = false, topInset: Int = 0, restoreDirection: Boolean = false,
                         reading: ReadingAnchor? = null) {
         if (composition != null) return
+        plainResize = null
         pendingReadingAnchor = null
         val visible = maxOf(1, height / maxOf(1, lineHeight)).toLong()
         var first = maxOf(0, top - OVER_SCAN)
@@ -1039,7 +1069,12 @@ class RustEditorView(context: Context, private val buffer: EditorBuffer) : EditT
     }
 
     override fun bringPointIntoView(offset: Int): Boolean =
-        if (active && parked != null) false else super.bringPointIntoView(offset)
+        if (active && (parked != null || plainResize?.current() == true)) false else super.bringPointIntoView(offset)
+
+    override fun onGenericMotionEvent(event: MotionEvent): Boolean {
+        if (event.actionMasked == MotionEvent.ACTION_SCROLL) plainResize = null
+        return super.onGenericMotionEvent(event)
+    }
 
     override fun onScrollChanged(left: Int, top: Int, oldLeft: Int, oldTop: Int) {
         super.onScrollChanged(left, top, oldLeft, oldTop)
@@ -1061,6 +1096,7 @@ class RustEditorView(context: Context, private val buffer: EditorBuffer) : EditT
 
     override fun onTouchEvent(event: MotionEvent): Boolean {
         if (event.actionMasked == MotionEvent.ACTION_DOWN) {
+            plainResize = null
             flushWrapProjection()
             parked = null
             pageLayout = null
@@ -1288,6 +1324,7 @@ class RustEditorView(context: Context, private val buffer: EditorBuffer) : EditT
     }
 
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+        if (event.action == KeyEvent.ACTION_DOWN) plainResize = null
         if (active && event.action == KeyEvent.ACTION_DOWN) {
             flushWrapProjection()
             if (handleWrapKey(event)) return true

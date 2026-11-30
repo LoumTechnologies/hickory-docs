@@ -957,6 +957,103 @@ literate reconstruction and editorial checks passed. The overall shared-editor
 goal remains open; broad regressions and post-commit monitoring remain with the
 maintainer via `just checks-status`.
 
+### Android frame-committed workloads, resize repair and native Unicode layout
+
+The [Android maintained fixture](../mechanisms/crates/hick-editor/android-host.md)
+now exposes `--benchmark-only`. It consumes the supplied UTF-8 input directly,
+runs three fresh app processes, and retains raw samples plus nearest-rank
+p50/p95/max. File reading is separate from preloaded UTF-8 construction and
+mounting. Seek, input-connection typing, Undo, source-row scrolling and resize
+finish only after a submitted frame callback; resize also waits for the new
+native width. Android documents this callback as suitable for reliable capture
+with PixelCopy ([ViewTreeObserver reference](https://developer.android.com/reference/android/view/ViewTreeObserver#registerFrameCommitCallback(java.lang.Runnable))).
+Final hashing and PixelCopy occur outside the timing intervals. The final
+snapshot is streamed through bounded UTF-16 reads on a worker and must reconstruct
+the exact original UTF-8 hash. Each typed character is undone in a separately
+timed frame, native windows stay at most 32,768 UTF-16 units, and resize retains
+the directed source selection, visible source line and pixel inset. An extra
+layout-time navigation to source zero must supersede a pending resize correction.
+
+All four final workloads passed on the Android 16/API 36 x86_64 emulator with
+4 KB pages and software GPU, using the **debug Compose fixture**. Values below
+are observed p95 milliseconds; read/open have three samples each, and the other
+columns have fifteen each. Peak RSS is the largest whole-process value across
+three runs, sampled before final verification and capture allocation, without
+forced GC. These are small-sample observations, not performance budgets,
+physical-device predictions or a comparison with a stock control.
+
+| Workload | Bytes | Read | Construct + frame | Seek | Type + frame | Source-row scroll | Resize | Peak RSS MiB |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| Actual Blazor README | 238,105 | 1.23 | 521.48 | 77.56 | 38.52 | 33.05 | 43.91 | 196.5 |
+| Blazor ×128 | 30,477,440 | 101.08 | 444.82 | 58.87 | 34.51 | 33.01 | 42.47 | 260.6 |
+| 1,000,000 CRLF rows | 16,000,000 | 34.71 | 536.82 | 60.85 | 37.11 | 30.15 | 41.72 | 231.9 |
+| One oversized Unicode line | 15,000,000 | 29.96 | 667.77 | 86.19 | 87.73 | 38.92 | 52.17 | 272.1 |
+
+The measurements found two actual editor problems. First, native caret reveal
+on an unwrapped width change moved the reader from source line 833333/inset 0
+to line 833332/inset 24. The editor now retains the plain viewport before
+measurement, suppresses redundant caret reveal during layout and restores it
+without an edit/history entry. Snapshot identity, window generation and source
+selection guard the deferred correction. New key/touch/wheel input and source
+installs cancel it. The million-line replay and the newer-navigation probe now
+pass. The failed observations remain in `benchmark-many-lines` and
+`benchmark-many-lines-detail`.
+
+Second, the Unicode workload failed a 90-second deadline while the app consumed
+a CPU core. A sampled Java/native trace placed the UI thread in Minikin's
+overhang-bounds greedy line breaker under TextView measurement. On API 35+,
+RustEditorView now selects the native **advance-width** mode, keeping the same
+window capacity and native glyph shaping. Android targets 35+ otherwise default
+to bounds-based width calculation; the API documents that these modes differ in
+overhang space and possible clipping ([TextView reference](https://developer.android.com/reference/android/widget/TextView#setUseBoundsForWidth(boolean))).
+This is an intentional configuration difference from the current stock default,
+not a claim that every font's overhang behavior is identical. The final Unicode
+runs completed with exact source; its native surface capture was inspected.
+No viewport-size reduction or skipped Unicode workload was used. The failed
+`benchmark-final/unicode` run and the sampled trace remain retained. A temporary
+ADB root session retrieved that trace after the failed run ended; ADB was then
+returned to its prior non-root state without restarting the emulator.
+
+The initial benchmark build caught a nullable input-connection call. The first
+resize-fix build duplicated an existing key-dispatch override; that cancellation
+was moved into the existing override. An older APK ran after the failed build
+and is not fix evidence; subsequent build/run commands were gated on build
+success. Three fixed many-line receipts completed, but a final read-only ADB
+`dumpsys meminfo` call failed. The same live process answered a later read.
+The driver now retries only that read and idempotent cleanup, retaining failure
+output; it does not repeat measured edits. The failed directory remains
+`benchmark-many-lines-guarded`.
+
+Six final stock/embedded native-parity states and PNGs matched. The existing
+wrapped-anchor replay initially failed its strict row-growth condition because
+the enlarged protected-token rows saturated at 1412 rows even after narrowing.
+Rebuilding commit `4fea4cbba` reproduced the identical failure. A smaller font
+change (1.2× rather than 1.6×) makes both font growth and width reduction produce
+actual additional rows; all original growth, source, selection, reading-span
+and three-pixel inset assertions remain. That replay and bidi wrapping,
+seam navigation, tap, input, Undo and exact CRLF Copy passed. The benchmark
+branch's exact hash was checked unchanged across this fixture-only adjustment.
+The baseline and failed runs were preserved rather than counted as passes.
+
+Final benchmark records are under
+`target/editor-android/benchmark-advances-final/{blazor,scaled,many-lines}` and
+`target/editor-android/benchmark-unicode-advances/`. Each retains three frame
+captures, raw memory reports, RSS readings and original source hash. The first
+directory also contains the combined summary and source/APK/JNI hashes; its
+initial failed wrapped-anchor status remains visible. Final wrapping checks are
+under `benchmark-safety-final/`. The command shape is:
+
+```sh
+python3 crates/hick-editor/examples/android/verify.py target/editor-android/sdk/platform-tools/adb emulator-5554 target/editor-android/app/outputs/apk/debug/HickEditorAndroid-debug.apk INPUT_FILE NEW_OUTPUT_DIRECTORY --expect-page-size 4096 --benchmark-only
+```
+
+The fixture is unwrapped and uses native commands, not physical IME/touch latency.
+Cold storage/cache control, shipping-build performance, steady gesture scrolling,
+input while rich parsing runs, balanced/rich-mode distributions, arbitrary-font
+overhang acceptance, ARM/16 KB devices and other platform checks remain open.
+The complete shared-editor goal remains active. Broad regressions and post-commit
+monitoring remain with the maintainer through `just checks-status`.
+
 ## Interpret the results within their scope
 
 These checks exercise core reconstruction and byte mapping; failed saves and discard ordering; serialized generated saves; selected-context coordinates and stale folds; debugger prerequisite setup and dismissal; and disabled actions during a run. They do not certify every clause, native window destruction, real adapter downloads, paid-provider behavior or released-package acceptance.
