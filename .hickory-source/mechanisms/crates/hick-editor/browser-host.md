@@ -3835,6 +3835,13 @@ when its expected source still matches. For Yrs, use fresh local selection
 metadata when available; after a remote revision translate the live selection
 through the replica's actual returned edits.
 
+Inline-preview visibility depends on the current visual rows. While a visible
+long row is being measured for wrapping, the readable fallback still describes
+that entire authored row as visible. Do not use those provisional bounds to
+decode every inline entry, including distant formulas. Defer that preview query
+until the measured rows publish; source input and selection stay available.
+The wrapped workspace replay exercises this ordering in all browser engines.
+
 <webhost:copy id="editor-browser-transactions">
   function replaceSelection(before: Selection, inserted: string, removed?: string, kind?: string) {
     if (input.readOnly) { install(before, true); return; }
@@ -3961,6 +3968,9 @@ through the replica's actual returned edits.
 
   function visiblePreviewOffsets(): Span | undefined {
     if (detached || viewport.clientHeight === 0) return undefined;
+    // The readable fallback is still one long row while its wrap job runs.
+    // Its bounds cannot authorize decoding every offscreen inline preview.
+    if (measuringLongWrapRow !== undefined && longWrapRowIsVisible(measuringLongWrapRow)) return undefined;
     const top = verticalViewport.top;
     const bottom = top + viewport.clientHeight - 1;
     const first = visualSliceAtY(Math.min(snapshot.lines - 1, logicalAt(top)), top);

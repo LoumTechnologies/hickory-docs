@@ -35,6 +35,15 @@ Set `HICKORY_SIMPLE_BROWSER` to the engine name and run
 `python3 scripts/test-simple-browser.py --rust-opening-markdown-only`.
 It delays final preview replies while the native field stays editable.
 
+The wrapped-equation replay also clicks through the actual KaTeX overlay into
+native source, retains backwards formula selection through resize, inserts beside
+its closing delimiter and undoes that edit before saving. Native selected text
+and the copied payload must remain literal Markdown. Optional captures and a
+state receipt use `HICKORY_SIMPLE_RICH_ARTIFACTS`; the Python flow checks exact
+Unicode/CRLF bytes on disk. This extends rich source mapping, not real-IME or
+latency acceptance. Fixture selections use the native textarea selection API;
+all changes still enter through keyboard input and the visible Save action.
+
 <ui:copy id="simple-b622660cef-0">
 import { chromium, expect, firefox, webkit } from "../apps/web/node_modules/@playwright/test/index.mjs";
 import { createInterface } from "node:readline";
@@ -259,18 +268,68 @@ try {
           const viewport = page.locator(".rust-editor");
           const equation = formula => page.locator(`.simple-rust-inline-equation[data-equation="${formula}"] .katex`);
           await expect(equation("e^2")).toBeVisible({ timeout: 10_000 });
-          expect(await page.evaluate(() => window.inlinePreviewDecodes("z^2"))).toBe(0);
+          expect(await page.evaluate(() => window.inlinePreviewDecodes("z^2")), "The trailing formula decoded before scrolling").toBe(0);
           const earlier = await viewport.evaluate(node => {
             if (node.scrollHeight <= node.clientHeight) throw new Error("The authored line did not wrap far enough");
             node.scrollTop = node.scrollHeight;
             return window.inlinePreviewDecodes("e^2");
           });
           await expect(equation("z^2")).toBeVisible({ timeout: 10_000 });
-          await expect(equation("e^2")).toHaveCount(0);
+          await expect(equation("e^2"), "The leading formula remained mounted at the tail").toHaveCount(0);
           expect(await page.evaluate(() => window.inlinePreviewDecodes("e^2"))).toBe(earlier);
           await viewport.evaluate(node => { node.scrollTop = 0; });
           await expect(equation("e^2")).toBeVisible();
           expect(await field.evaluate((node, previous) => node === previous, original)).toBe(true);
+          if (request.artifacts) await page.screenshot({ path: `${request.artifacts}/typeset.png` });
+          const box = await equation("e^2").boundingBox();
+          expect(box).not.toBeNull();
+          await page.mouse.click(box.x + box.width / 2, box.y + box.height / 2);
+          await expect(equation("e^2")).toHaveCount(0);
+          const clicked = await field.evaluate(node => {
+            const start = node.value.indexOf("$e^2$");
+            return { start, caret: node.selectionEnd, focused: document.activeElement === node };
+          });
+          expect(clicked.focused).toBe(true);
+          expect(clicked.start).toBeGreaterThanOrEqual(0);
+          expect(clicked.caret).toBeGreaterThanOrEqual(clicked.start);
+          expect(clicked.caret).toBeLessThanOrEqual(clicked.start + 5);
+          await field.evaluate(node => {
+            const start = node.value.indexOf("$e^2$");
+            node.setSelectionRange(start, start + 5, "backward");
+          });
+          const selected = () => field.evaluate(node => ({
+            text: node.value.slice(node.selectionStart, node.selectionEnd), direction: node.selectionDirection,
+          }));
+          const widths = [];
+          for (const width of [510, 770]) {
+            await page.setViewportSize({ width, height: 350 });
+            await expect.poll(() => viewport.evaluate(node => node.scrollHeight > node.clientHeight),
+              { message: "The resized paragraph never published its wrapped rows" }).toBe(true);
+            await expect.poll(selected).toEqual({ text: "$e^2$", direction: "backward" });
+            widths.push({ width, ...await selected() });
+          }
+          const copied = await field.evaluate(node => {
+            const data = new DataTransfer();
+            const event = new ClipboardEvent("copy", { bubbles: true, cancelable: true });
+            Object.defineProperty(event, "clipboardData", { value: data });
+            node.dispatchEvent(event);
+            return data.getData("text/plain");
+          });
+          expect(copied).toBe("$e^2$");
+          if (request.artifacts) await page.screenshot({ path: `${request.artifacts}/selected.png` });
+          await field.evaluate(node => {
+            const end = node.value.indexOf("$e^2$") + 5;
+            node.setSelectionRange(end, end);
+          });
+          await page.keyboard.insertText("β");
+          await expect(field).toHaveValue(/Start \$e\^2\$β/);
+          await menu("File", "Save");
+          await expect(page.getByLabel("Document status").getByText("Saved", { exact: true })).toBeVisible();
+          await menu("Edit", "Undo text edit");
+          await expect(field).toHaveValue(/Start \$e\^2\$ /);
+          expect(await field.evaluate((node, previous) => node === previous, original)).toBe(true);
+          await menu("File", "Save");
+          value = { clicked, widths, copied, sameNativeField: true, adjacentEditUndone: true };
           break;
         }
         case "rust-code-model-preview": {

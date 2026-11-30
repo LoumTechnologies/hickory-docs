@@ -1805,9 +1805,15 @@ raise RuntimeError('wrong assistant fence')
                 driver.act("rust-opening-markdown", url=driver.url, path=opening_path)
                 print("Browser: opening table and equation appeared early, stale results were refused, and the current table upgraded in place")
             elif rust_inline_viewport:
-                driver.act("rust-inline-viewport", url=driver.url, path=inline_path)
-                assert (folder / inline_path).read_bytes() == inline_source
-                print("Browser: decoded inline previews only on visible continuations of one authored line")
+                artifacts = os.environ.get("HICKORY_SIMPLE_RICH_ARTIFACTS")
+                if artifacts:
+                    artifacts = str(Path(artifacts).resolve())
+                    Path(artifacts).mkdir(parents=True)
+                result = driver.act("rust-inline-viewport", url=driver.url, path=inline_path, artifacts=artifacts)
+                eventually((folder / inline_path).read_bytes, inline_source)
+                if artifacts:
+                    (Path(artifacts) / "result.json").write_text(json.dumps(result, indent=2) + "\n")
+                print("Browser: wrapped formula previews stayed lazy; pointer editing, backwards resize selection, Undo and exact disk save passed")
             elif rust_code_model:
                 driver.act("rust-code-model-preview", url=driver.url, path="rust-model.md")
                 print("Browser: verified Rust code-model diagram loading, obsolete result rejection, source reveal and workspace links")

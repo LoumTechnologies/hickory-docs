@@ -2175,6 +2175,9 @@ function mount(buffer: EditorDocument, viewport: HTMLDivElement, spacer: HTMLDiv
 
   function visiblePreviewOffsets(): Span | undefined {
     if (detached || viewport.clientHeight === 0) return undefined;
+    // The readable fallback is still one long row while its wrap job runs.
+    // Its bounds cannot authorize decoding every offscreen inline preview.
+    if (measuringLongWrapRow !== undefined && longWrapRowIsVisible(measuringLongWrapRow)) return undefined;
     const top = verticalViewport.top;
     const bottom = top + viewport.clientHeight - 1;
     const first = visualSliceAtY(Math.min(snapshot.lines - 1, logicalAt(top)), top);

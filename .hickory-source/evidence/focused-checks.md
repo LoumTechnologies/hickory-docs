@@ -16,6 +16,52 @@ and linked against the installed native libraries because system package
 installation requires authentication. No application source was changed for
 that SDK setup.
 
+### Browser wrapped equation editing and pending-layout preview bounds
+
+The real workspace `--rust-inline-viewport-only` replay now extends lazy inline
+rendering with physical pointer placement through KaTeX, backwards selection of
+literal `$e^2$`, resize to 510 and 770 pixels, adjacent Unicode typing, Save,
+Undo and Save. Each resize waits for wrapped rows before checking selection.
+The Python owner verifies exact original Unicode/CRLF bytes on disk. Optional
+`HICKORY_SIMPLE_RICH_ARTIFACTS=NEW_DIRECTORY` retains typeset/selected screenshots
+and observed native selection state. Copy uses a private ClipboardEvent payload;
+this is not a system-clipboard or real-IME claim.
+
+The expanded fixture initially attempted Save after Undo had made the document
+clean, and correctly found Save disabled. It now saves the adjacent edit first,
+then undoes and saves the exact original. Chromium and Firefox passed that
+corrected flow. WebKit exposed an existing preview-ordering defect before the
+new edit checks: its distant `z^2` entry decoded two to four times before any
+scroll. A diagnostic captured a 266-pixel-high viewport, equal scroll height,
+and the still-unwrapped authored line while its deferred wrap job was pending.
+
+The browser surface now declines inline-preview offset queries while a visible
+row's wrap measurement is pending. The fallback remains readable and editable;
+its provisional whole-line bounds no longer authorize decoding distant inline
+entries. Measured rows subsequently restore previews. No source bytes, wrapping
+algorithm or write authority changed.
+
+Final focused replays passed in Chromium, Firefox and WebKit. All clicked the
+first formula at native offset 8 within its literal span starting at 6; retained
+backwards formula selection after both measured reflows; copied `$e^2$`; kept
+the same textarea; and saved the exact original after the adjacent β edit and
+Undo. Both WebKit typeset/selected screenshots were inspected, including the
+final selection after wrapped rows published. The focused WebKit
+`--rust-opening-markdown-only` replay also passed: opening table/equation,
+obsolete-result refusal and exact table upgrade remained intact. TypeScript
+checking passed.
+Receipts, hashes and commands are in
+`target/editor-browser/rich-mapped-evidence.json`; the final capture directories
+are `rich-mapped-chromium-reflow`, `rich-mapped-firefox-reflow` and
+`rich-mapped-webkit-final`. Failed baseline/diagnostic logs remain under
+`/tmp/hickory-browser-rich-*` for this session.
+
+This proves the scoped wrapped equation flow and pending-layout boundary,
+not full rich-mode performance, tables under wrapping, screen-reader usability,
+real service IME or remaining host acceptance. The overall editor goal remains
+open; broad and post-commit checks remain with the maintainer via
+`just checks-status`.
+
 ### Qt local KaTeX while the native source remains interactive
 
 The Qt host now has a focused `--katex-loading-only ASSETS NEW_DIRECTORY`
