@@ -1,0 +1,242 @@
+"""Drive real IBus composition through a private X11 server and mounted Qt controls."""
+import argparse
+import json
+import os
+from pathlib import Path
+import signal
+import shlex
+import subprocess
+import sys
+import tempfile
+import time
+import traceback
+import xml.etree.ElementTree as ET
+
+
+def stop(process):
+    if process.poll() is None:
+        try:
+            os.killpg(process.pid, signal.SIGTERM)
+        except ProcessLookupError:
+            process.wait(timeout=5)
+            return
+        try:
+            process.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            os.killpg(process.pid, signal.SIGKILL)
+            process.wait(timeout=5)
+
+
+def until(predicate, process, message, seconds=15):
+    deadline = time.monotonic() + seconds
+    while True:
+        value = predicate()
+        if value:
+            return value
+        if process.poll() is not None:
+            raise RuntimeError(f"{message}: process exited {process.returncode}")
+        if time.monotonic() >= deadline:
+            raise TimeoutError(message)
+        time.sleep(0.04)
+
+
+def outer(args):
+    args.output.mkdir()
+    with (args.output / "xvfb.log").open("wb") as log:
+        display = subprocess.Popen([str(args.xvfb), "-displayfd", "1", "-screen", "0", "1280x900x24",
+            "-nolisten", "tcp", "-noreset"], stdout=subprocess.PIPE, stderr=log, text=True, start_new_session=True)
+        try:
+            number = display.stdout.readline().strip()
+            assert number.isdecimal(), "Xvfb did not allocate a private display"
+            runtime = args.output / "runtime"
+            runtime.mkdir(mode=0o700)
+            environment = dict(os.environ, XDG_CONFIG_HOME=str(args.output / "config"),
+                XDG_CACHE_HOME=str(args.output / "cache"), XDG_DATA_HOME=str(args.output / "data"),
+                XDG_RUNTIME_DIR=str(runtime), QT_NO_XDG_DESKTOP_PORTAL="1",
+                GTK_USE_PORTAL="0", GIO_USE_PORTALS="0", XDG_CURRENT_DESKTOP="",
+                XDG_SESSION_DESKTOP="", XDG_SESSION_TYPE="x11",
+                DISPLAY=":" + number, HICKORY_IME_OWNED_DISPLAY=":" + number,
+                HICKORY_IME_HOST_BUS=os.environ.get("DBUS_SESSION_BUS_ADDRESS", ""),
+                GI_TYPELIB_PATH=str(args.ibus / "usr/lib/x86_64-linux-gnu/girepository-1.0"))
+            environment.pop("WAYLAND_DISPLAY", None)
+            result = subprocess.run(["dbus-run-session", "--", sys.executable, str(Path(__file__).resolve()),
+                str(args.editor), str(args.ibus), str(args.xvfb), str(args.output), "--inside"], env=environment)
+            return result.returncode
+        finally:
+            stop(display)
+
+
+def inside(args):
+    assert os.environ.get("HICKORY_IME_OWNED_DISPLAY") == os.environ.get("DISPLAY"), "Use the private-display entry point"
+    assert os.environ.get("DBUS_SESSION_BUS_ADDRESS") != os.environ.get("HICKORY_IME_HOST_BUS"), "Use a private session bus"
+    import gi
+    gi.require_version("IBus", "1.0")
+    from gi.repository import IBus
+    component = args.output / "components"
+    component.mkdir()
+    data = ET.parse("/usr/share/ibus/component/simple.xml")
+    data.getroot().find("exec").text = shlex.quote(str(args.ibus / "usr/libexec/ibus-engine-simple"))
+    data.write(component / "simple.xml", encoding="utf-8", xml_declaration=True)
+    with tempfile.TemporaryDirectory(prefix="hickory-ime-") as runtime, (args.output / "ibus.log").open("wb") as log:
+        address = "unix:path=" + runtime + "/bus"
+        os.environ.update(IBUS_ADDRESS=address, IBUS_COMPONENT_PATH=str(component),
+            XDG_CONFIG_HOME=str(args.output / "config"), XDG_CACHE_HOME=str(args.output / "cache"),
+            QT_QPA_PLATFORM="xcb", QT_IM_MODULE="ibus", XMODIFIERS="@im=ibus",
+            QT_NO_XDG_DESKTOP_PORTAL="1", QT_QPA_PLATFORMTHEME="", XDG_CURRENT_DESKTOP="",
+            QT_LOGGING_RULES="qt.qpa.input.methods=true")
+        os.environ["PATH"] = str(args.ibus / "usr/bin") + os.pathsep + os.environ["PATH"]
+        os.environ.pop("IBUS_USE_PORTAL", None)
+        os.environ.pop("WAYLAND_DISPLAY", None)
+        daemon = subprocess.Popen([str(args.ibus / "usr/bin/ibus-daemon"),
+            "--panel", shlex.quote(str(args.ibus / "usr/libexec/ibus-ui-gtk3")),
+            "--emoji-extension", shlex.quote(str(args.ibus / "usr/libexec/ibus-extension-gtk3")),
+            "--config", shlex.quote(str(args.ibus / "usr/libexec/ibus-dconf")), "--address", address, "--cache", "none"],
+            stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
+        try:
+            # IBus.Bus is a singleton. Construct it only after the socket exists,
+            # rather than leaving the first failed connection waiting for a GLib loop.
+            until(lambda: Path(runtime, "bus").exists(), daemon, "IBus socket did not become ready")
+            IBus.init()
+            bus = IBus.Bus.new()
+            assert bus.is_connected(), "IBus did not connect to its private address"
+            assert any(engine.get_name() == "xkb:us::eng" for engine in bus.list_engines())
+            assert bus.set_global_engine("xkb:us::eng"), "The stock Simple engine did not activate"
+            until(lambda: bus.name_has_owner("org.freedesktop.IBus.Panel"), daemon, "The stock IBus panel did not become ready")
+            until(lambda: bus.name_has_owner("org.freedesktop.IBus.Config"), daemon, "The private IBus config service did not become ready")
+            # Qt reads the address-file protocol, not the library's IBUS_ADDRESS
+            # variable. Give it the same owned socket and verified daemon PID.
+            address_file = args.output / "ibus-address"
+            address_file.write_text(f"IBUS_ADDRESS={address}\nIBUS_DAEMON_PID={daemon.pid}\n")
+            os.environ["IBUS_ADDRESS_FILE"] = str(address_file)
+            records = []
+            for profile in ["stock", "rust", "rust-prose", "rust-code"]:
+                for scenario in ["cancel", "commit"]:
+                    records.append(replay(args, bus, profile, scenario))
+            result = {"engine": bus.get_global_engine().get_name(), "display": os.environ["DISPLAY"], "cases": records}
+            (args.output / "ime.json").write_text(json.dumps(result, ensure_ascii=False, indent=2) + "\n")
+            print("Real IBus/X11 composition, cancellation, commit and history passed for stock and three mounted Qt profiles.", flush=True)
+        finally:
+            stop(daemon)
+
+
+def replay(args, bus, profile, scenario):
+    directory = args.output / (profile + "-" + scenario)
+    before_context = bus.current_input_context()
+    with (args.output / (directory.name + ".log")).open("wb") as log:
+        client = subprocess.Popen([str(args.editor), "--ime-client", profile, str(directory)],
+            stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
+        serial = 0
+        def command(action="snapshot"):
+            nonlocal serial
+            serial += 1
+            temporary = directory / "command.tmp"
+            temporary.write_text(json.dumps({"serial": serial, "action": action}))
+            temporary.replace(directory / "command.json")
+            if action == "quit":
+                return
+            state = directory / f"state-{serial}.json"
+            until(state.exists, client, f"No {profile}/{scenario} receipt {serial}")
+            return json.loads(state.read_text())
+        def wait(predicate, label):
+            latest = None
+            def read():
+                nonlocal latest
+                latest = command()
+                return latest if predicate(latest) else None
+            try:
+                return until(read, client, f"{profile}/{scenario} did not reach {label}")
+            except BaseException:
+                (directory / "last-state.json").write_text(json.dumps(latest, ensure_ascii=False, indent=2) + "\n")
+                raise
+        def key(sequence):
+            subprocess.run(["xdotool", "key", "--clearmodifiers", sequence], check=True)
+        def type_hex(text):
+            subprocess.run(["xdotool", "type", "--clearmodifiers", "--delay", "60", text], check=True)
+        try:
+            ready = directory / "ready.json"
+            until(ready.exists, client, "Qt IME client did not mount")
+            info = json.loads(ready.read_text())
+            subprocess.run(["xdotool", "windowfocus", "--sync", str(info["window"])], check=True)
+            initial = command("select")
+            (directory / "context-before.json").write_text(json.dumps({"before": before_context, "current": bus.current_input_context(), "focused": initial["focused"]}, indent=2) + "\n")
+            maps = Path(f"/proc/{client.pid}/maps").read_text()
+            (directory / "input-plugin.txt").write_text("\n".join(line for line in maps.splitlines() if "inputcontext" in line))
+            context = until(lambda: bus.current_input_context() if bus.current_input_context() != before_context else None,
+                client, "The Qt client did not focus an IBus input context")
+            assert bus.get_global_engine().get_name() == "xkb:us::eng"
+            until(bus.is_global_engine_enabled, client, "The focused IBus engine did not enable")
+            assert "libibusplatforminputcontextplugin.so" in maps, "The Qt IBus plugin was not loaded"
+            (directory / "input-context.json").write_text(json.dumps({"path": context, "engine": bus.get_global_engine().get_name(),
+                "enabled": bus.is_global_engine_enabled(), "pluginLoaded": True}, indent=2) + "\n")
+            assert initial["focused"] and [initial["anchor"], initial["caret"]] == [4, 8]
+            original = info["source"]
+            normalize = lambda text: text.replace("\r\n", "\n") if profile == "stock" else text
+            assert initial["source"] == normalize(original)
+            if profile in ["rust-prose", "rust-code"]:
+                assert initial["nativeText"].count("\n") > original.count("\n"), "The IME profile did not actually wrap"
+            code = "20ac" if scenario == "cancel" else "1f41d"
+            key("ctrl+shift+u")
+            type_hex(code)
+            pending = wait(lambda state: state["events"] and state["events"][-1]["preedit"].lower().endswith(code), "service preedit")
+            assert pending["control"] == initial["control"]
+            if profile != "stock":
+                assert pending["source"] == original, "Service preedit escaped into authored source"
+                assert [pending["anchor"], pending["caret"]] == [4, 8], "Service preedit lost the source selection"
+            if scenario == "cancel":
+                key("Escape")
+                final = wait(lambda state: state["events"] and not state["events"][-1]["preedit"], "cancelled preedit")
+                if profile != "stock":
+                    assert final["source"] == original and [final["anchor"], final["caret"]] == [4, 8], "Cancel lost source or selection"
+                else:
+                    assert final["source"] in [normalize(original), normalize(original[:4] + original[8:])], "Unexpected stock cancellation source"
+                undos = 0
+            else:
+                key("Return")
+                expected = original[:4] + "🐝" + original[8:]
+                final = wait(lambda state: state["source"] == normalize(expected), "candidate commit")
+                assert [event["commit"] for event in final["events"] if event["commit"]] == ["🐝"]
+                key("ctrl+z")
+                undone = command()
+                undos = 1
+                while profile == "stock" and undone["source"] != normalize(original) and undos < 3:
+                    key("ctrl+z"); undone = command(); undos += 1
+                assert undone["source"] == normalize(original), "Service commit Undo did not restore exact source"
+                if profile != "stock":
+                    assert [undone["anchor"], undone["caret"]] == [4, 8], "Service Undo lost the selected source range"
+                for _ in range(undos): key("ctrl+shift+z")
+                final = wait(lambda state: state["source"] == normalize(expected), "candidate Redo")
+            assert final["control"] == initial["control"]
+            assert any(event["spontaneous"] for event in final["keys"]), "No spontaneous server key arrived"
+            result = {"profile": profile, "scenario": scenario, "source": final["source"], "anchor": final["anchor"],
+                "caret": final["caret"], "undoCommands": undos, "events": final["events"]}
+            (directory / "result.json").write_text(json.dumps(result, ensure_ascii=False, indent=2) + "\n")
+            command("quit")
+            assert client.wait(timeout=5) == 0
+            return result
+        finally:
+            stop(client)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    for name in ["editor", "ibus", "xvfb", "output"]:
+        parser.add_argument(name, type=Path)
+    parser.add_argument("--inside", action="store_true", help=argparse.SUPPRESS)
+    args = parser.parse_args()
+    for name in ["editor", "ibus", "xvfb", "output"]:
+        setattr(args, name, getattr(args, name).resolve())
+    if not args.inside and args.output.exists():
+        parser.error("Use a new output directory")
+    try:
+        if args.inside:
+            inside(args)
+            return 0
+        return outer(args)
+    except BaseException:
+        if args.output.exists():
+            (args.output / "failure.txt").write_text(traceback.format_exc())
+        raise
+
+
+if __name__ == "__main__":
+    sys.exit(main())

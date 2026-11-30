@@ -758,6 +758,38 @@
       "original_range": null
     },
     {
+      "id": "editor-qt-service-ime-processes",
+      "output": "crates/hick-editor/examples/qt/verify_ime.py",
+      "page": ".hickory-source/mechanisms/crates/hick-editor/qt-host.md",
+      "symbol": "Own the isolated X11 and IBus lifecycle",
+      "basis": "explained-behavior",
+      "original_range": null
+    },
+    {
+      "id": "editor-qt-service-ime-replay",
+      "output": "crates/hick-editor/examples/qt/verify_ime.py",
+      "page": ".hickory-source/mechanisms/crates/hick-editor/qt-host.md",
+      "symbol": "Observe service preedit, cancel, commit and history through server keys",
+      "basis": "explained-behavior",
+      "original_range": null
+    },
+    {
+      "id": "editor-qt-service-ime-main",
+      "output": "crates/hick-editor/examples/qt/verify_ime.py",
+      "page": ".hickory-source/mechanisms/crates/hick-editor/qt-host.md",
+      "symbol": "Validate the private test entry point and preserve failure evidence",
+      "basis": "explained-behavior",
+      "original_range": null
+    },
+    {
+      "id": "editor-qt-service-ime-client",
+      "output": "crates/hick-editor/examples/qt/verify.cpp",
+      "page": ".hickory-source/mechanisms/crates/hick-editor/qt-host.md",
+      "symbol": "Observe service-delivered IME events without perturbing composition",
+      "basis": "explained-behavior",
+      "original_range": null
+    },
+    {
       "id": "editor-qt-accessibility",
       "output": "crates/hick-editor/examples/qt/verify.cpp",
       "page": ".hickory-source/mechanisms/crates/hick-editor/qt-host.md",

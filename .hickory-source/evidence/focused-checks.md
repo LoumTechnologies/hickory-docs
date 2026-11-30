@@ -486,6 +486,76 @@ runtime dependency was added. Literate checks accompany this checkpoint; broad
 regression execution and post-commit monitoring remain with the maintainer via
 `just checks-status`. The full cross-platform goal stays open.
 
+### Qt input through a real private IBus service
+
+The new `verify_ime.py` driver passed sixteen real-service cases: cancel and
+commit for stock Qt and Hickory plain/prose/code controls, once in the full Qt
+build and once in the plain ffi build without Markdown, rooms or Yrs. The host
+uses Qt 6.10.2/XCB, IBus 1.5.34-rc2 and an owned Xvfb display. This goes beyond the
+earlier synthetic QInputMethodEvent witness: XTest server keys enter the actual
+Qt IBus plugin and the stock US Simple engine/Unicode extension. The fixture
+only observes delivered preedit/commit events; it never constructs one to drive
+the control. Every case records its focused IBus context, enabled engine, loaded
+plugin, spontaneous keys, source, source selection, native text and viewport.
+
+The flow selects `café`, enters Ctrl+Shift+U and `20ac`, observes real `u20ac`
+preedit, then cancels. A separate fresh control enters `1f41d` and commits the
+bee emoji, then uses actual keyboard Undo/Redo. Each Hickory mode keeps exact
+original CRLF/Unicode source and the selected source range during preedit and
+cancellation. One delivered candidate commit replaces the selected range, one
+Undo restores exact source and selection, and one Redo restores the candidate.
+The same native editor object persists throughout. Prose and code profiles must
+have additional projected rows, so they cannot pass by silently remaining plain.
+The pending prose capture was inspected: native underlined `u20ac` appears in the
+existing text, while the retained source receipt still contains the selected
+original word. Native composition drafts can differ from authored source.
+
+The stock comparison records intentional Hickory differences. On this Qt/IBus
+runtime, cancellation removes the selected word and collapses its caret; the
+stock commit requires two Undo commands. Hickory retains its private source and
+selection on cancellation and groups the candidate into one source Undo action.
+Each scenario starts from a fresh mounted control, so the stock cancellation
+cannot change the next scenario's initial document. The raw traces retain these
+observations rather than claiming stock/Hickory equality during composition.
+
+The driver owns a private X11 display, session bus and IBus socket. Config,
+cache, data and runtime directories are set before creating the session bus, so
+activated helpers also use the private state. It relocates only the executable
+path in the installed stock Simple component metadata. The stock panel, Unicode
+extension and dconf provider are required; removing them caused earlier setup
+attempts to deliver ordinary keys without preedit. Qt also requires the daemon
+on PATH and its address-file protocol; inheriting a Wayland display or supplying
+only IBUS_ADDRESS left its input context unconnected. Those failed setup runs
+remain under `target/editor-linux/ime/qt-{first,context,address,path,extension,panel}`;
+none is counted as editor acceptance. The final driver waits for actual service,
+context and engine readiness, never replays a failed key sequence, and tears down
+owned processes. Private helper shutdown warnings remain in the raw logs.
+
+Reproduce with an existing extracted IBus sysroot and Xvfb executable:
+
+```sh
+/usr/bin/python3 crates/hick-editor/examples/qt/verify_ime.py target/editor-linux/qt-rooms/hick-editor-qt-verify target/editor-linux/ime/sysroot /tmp/hickory-editor-gtk-sdk/sysroot/usr/bin/Xvfb NEW_DIRECTORY
+```
+
+This machine extracted `ibus` and `gir1.2-ibus-1.0` packages with `apt-get download`
+and `dpkg-deb -x` under `target/editor-linux/ime`; it performed no system package
+installation. Installed ibus-data, libibus, GTK 3, Python GI, dbus-run-session,
+xdotool and the Qt IBus plugin provide the other runtime dependencies. Package
+versions/hashes are in `target/editor-linux/ime/packages.json`. Final full and
+plain receipts are in `qt-quoted` and `qt-plain-quoted` under that directory:
+eight cases each, native PNG/state pairs, incoming events, IBus context metadata,
+source/build hashes, environment, command and logs. These final runs also use an
+SDK directory containing spaces, checking the IBus command-line quoting. The Python driver syntax
+check and the existing focused Qt composition witness also passed. Core editor
+code and its runtime dependencies did not change in this checkpoint.
+
+This establishes the scoped real IBus Unicode-entry path on X11 with server
+injection, not physical keyboard delivery, Wayland, language-specific candidate
+engines, composition across live peer edits, a whole KDE application, or the
+GTK/browser/mobile/Apple/Windows service paths. The full goal remains active.
+Broad regressions and post-commit monitoring remain with the maintainer through
+`just checks-status`.
+
 ### Qt large-file measurements and Unicode shaping
 
 The Qt verifier now accepts `--benchmark UTF8_FILE NEW_DIRECTORY`. Each fresh

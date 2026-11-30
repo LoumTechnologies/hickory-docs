@@ -2,6 +2,7 @@
 
 #include <QApplication>
 #include <QAccessible>
+#include <QSaveFile>
 #include <QAction>
 #include <QCheckBox>
 #include <QClipboard>
@@ -2420,6 +2421,83 @@ void verifyLarge(const QByteArray& demo, const QDir& dir, const QFont& font) {
                 static_cast<long long>(source.size()), static_cast<long long>(localUnits), mountMs, seekMs);
 }
 
+class ServiceImeTrace final : public QObject {
+public:
+    QJsonArray events;
+    QJsonArray keys;
+protected:
+    bool eventFilter(QObject*, QEvent* event) override {
+        if (event->type() == QEvent::InputMethod) {
+            const auto* input = static_cast<QInputMethodEvent*>(event);
+            events.append(QJsonObject{{"preedit", input->preeditString()}, {"commit", input->commitString()},
+                {"replacementStart", input->replacementStart()}, {"replacementLength", input->replacementLength()}});
+        } else if (event->type() == QEvent::KeyPress) {
+            const auto* key = static_cast<QKeyEvent*>(event);
+            keys.append(QJsonObject{{"key", key->key()}, {"text", key->text()}, {"spontaneous", event->spontaneous()}});
+        }
+        return false;
+    }
+};
+
+int serviceImeClient(QApplication& app, const QString& profile, const QDir& directory) {
+    require(QStringList{"stock", "rust", "rust-prose", "rust-code"}.contains(profile), "Unknown service IME profile.");
+    const auto source = QStringLiteral("one café 🐝 with alpha, beta, gamma, delta, epsilon, zeta, eta, theta, iota, kappa, lambda.\r\nsecond line\r\n");
+    QWidget stockSurface;
+    QHBoxLayout layout(&stockSurface);
+    layout.setContentsMargins(0, 0, 0, 0);
+    QPlainTextEdit stock(source);
+    stock.setLineWrapMode(QPlainTextEdit::NoWrap);
+    layout.addWidget(&stock);
+    std::unique_ptr<Editor> editor;
+    if (profile != "stock") editor = std::make_unique<Editor>(source.toUtf8());
+    auto* surface = editor ? static_cast<QWidget*>(editor.get()) : &stockSurface;
+    auto* input = editor ? editor->textControl() : &stock;
+    input->setFont(QFontDatabase::systemFont(QFontDatabase::FixedFont));
+    surface->resize(320, 216);
+    surface->setWindowTitle("Hickory IME " + profile);
+    surface->show();
+    if (profile == "rust-prose") require(editor->setSoftWrap(Editor::SoftWrap::Prose), "Could not enable IME prose wrapping.");
+    if (profile == "rust-code") require(editor->setSoftWrap(Editor::SoftWrap::Code), "Could not enable IME code wrapping.");
+    surface->activateWindow();
+    input->setFocus();
+    ServiceImeTrace trace;
+    input->installEventFilter(&trace);
+    const auto save = [&](const QString& name, const QJsonObject& state) {
+        QSaveFile output(directory.filePath(name));
+        require(output.open(QIODevice::WriteOnly) && output.write(QJsonDocument(state).toJson()) > 0 && output.commit(),
+                "Could not retain the service IME state.");
+    };
+    QApplication::processEvents();
+    save("ready.json", QJsonObject{{"window", qint64(surface->winId())}, {"profile", profile}, {"source", source}});
+    int serial = 0;
+    QTimer poll;
+    QObject::connect(&poll, &QTimer::timeout, &app, [&] {
+        QFile command(directory.filePath("command.json"));
+        if (!command.open(QIODevice::ReadOnly)) return;
+        const auto object = QJsonDocument::fromJson(command.readAll()).object();
+        const auto next = object.value("serial").toInt();
+        if (next <= serial) return;
+        serial = next;
+        const auto action = object.value("action").toString();
+        if (action == "quit") { app.quit(); return; }
+        if (action == "select") place(*input, 4, 4);
+        QString authored;
+        if (editor) for (std::size_t line = 0; line < editor->lineCount(); ++line) authored += editor->readLine(line).value_or(QString{});
+        else authored = input->toPlainText();
+        const auto selection = editor ? editor->sourceSelection()
+            : Editor::Selection{std::size_t(input->textCursor().anchor()), std::size_t(input->textCursor().position())};
+        const auto state = QJsonObject{{"serial", serial}, {"profile", profile}, {"source", authored},
+            {"nativeText", input->toPlainText()}, {"anchor", qint64(selection.anchor)}, {"caret", qint64(selection.caret)},
+            {"focused", input->hasFocus()}, {"control", QString::number(quintptr(input), 16)},
+            {"events", trace.events}, {"keys", trace.keys}};
+        require(input->viewport()->grab().save(directory.filePath(QStringLiteral("frame-%1.png").arg(serial))),
+                "Could not capture the service IME viewport.");
+        save(QStringLiteral("state-%1.json").arg(serial), state);
+    });
+    poll.start(10);
+    return app.exec();
+}
+
 void verifyAccessible(const QDir& directory, const QFont& font) {
     const auto source = QStringLiteral("one café 🐝 e\u0301 אבג\r\nsecond\r\n");
     const auto display = QString(source).replace(QStringLiteral("\r\n"), QStringLiteral("\n"));
@@ -2837,6 +2915,12 @@ int main(int argc, char** argv) {
         if (args == QStringList{args.first(), QStringLiteral("--unicode-window-only")}) {
             verifyUnicodeWindow();
             return 0;
+        }
+        if (args.size() == 4 && args.at(1) == QStringLiteral("--ime-client")) {
+            require(QApplication::platformName() == QStringLiteral("xcb"), "Run the service IME witness on its private X11 display.");
+            require(QDir().mkdir(args.at(3)), "Use a fresh service IME profile directory.");
+            app.setCursorFlashTime(0);
+            return serviceImeClient(app, args.at(2), QDir(args.at(3)));
         }
         if (args.size() == 3 && args.at(1) == QStringLiteral("--accessibility-only")) {
             require(QApplication::platformName() != QStringLiteral("offscreen"), "Mount Qt accessibility on a desktop.");

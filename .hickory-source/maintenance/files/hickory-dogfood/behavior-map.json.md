@@ -36645,6 +36645,20 @@ The entry below owns this output. Its metadata is separate from semantic verific
       ],
       "narrative_owner": "mechanism:crates/hick-editor"
     },
+    "crates/hick-editor/examples/qt/verify_ime.py": {
+      "source": ".hickory-source/mechanisms/crates/hick-editor/qt-host.md",
+      "owner": "shared",
+      "used_by": [],
+      "role": "test",
+      "sha256": "1e940e8fa24fefe88c3153e1b3640e8ff60166ee83b524d8a69ec66e5ea628e9",
+      "construction": "fragments",
+      "fragments": [
+        "editor-qt-service-ime-processes",
+        "editor-qt-service-ime-replay",
+        "editor-qt-service-ime-main"
+      ],
+      "narrative_owner": "mechanism:crates/hick-editor"
+    },
     "crates/hick-editor/examples/qt/verify.cpp": {
       "source": ".hickory-source/mechanisms/crates/hick-editor/qt-host.md",
       "owner": "shared",
@@ -36655,6 +36669,7 @@ The entry below owns this output. Its metadata is separate from semantic verific
       "fragments": [
         "editor-qt-replay",
         "editor-qt-large-workload",
+        "editor-qt-service-ime-client",
         "editor-qt-accessibility",
         "editor-qt-benchmark",
         "editor-qt-room-process-replay",

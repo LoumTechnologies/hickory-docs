@@ -3927,6 +3927,7 @@ same sparse ranges and revision sequence an embedding workspace receives.
 
 #include <QApplication>
 #include <QAccessible>
+#include <QSaveFile>
 #include <QAction>
 #include <QCheckBox>
 #include <QClipboard>
@@ -6387,6 +6388,383 @@ current bounded native window. Compare that value with stock containing the same
 window; do not describe it as whole-source accessibility. This in-process replay
 is not an AT-SPI service, event-delivery or screen-reader acceptance result.
 
+## Own a private IBus/X11 test session
+
+The service driver extracts no packages and changes no desktop configuration.
+Supply an existing IBus package sysroot and Xvfb executable. It owns a private
+display, private session bus, temporary IBus socket and isolated config/cache.
+Register the stock Simple component with only its executable path relocated to
+the supplied sysroot. The normal stock panel, Unicode extension and dconf
+provider run with that private configuration; their readiness is a prerequisite,
+not a skipped check. Wait for the socket before constructing the singleton
+client, then activate the real US engine. Give Qt its address-file protocol and
+put the SDK daemon on its executable search path. Strip inherited Wayland state
+and disable portal use in this X11 test session. Stop only owned process groups and
+retain diagnostics on failure; observation timeouts never replay a key.
+
+<qthost:copy id="editor-qt-service-ime-processes">
+"""Drive real IBus composition through a private X11 server and mounted Qt controls."""
+import argparse
+import json
+import os
+from pathlib import Path
+import signal
+import shlex
+import subprocess
+import sys
+import tempfile
+import time
+import traceback
+import xml.etree.ElementTree as ET
+
+
+def stop(process):
+    if process.poll() is None:
+        try:
+            os.killpg(process.pid, signal.SIGTERM)
+        except ProcessLookupError:
+            process.wait(timeout=5)
+            return
+        try:
+            process.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            os.killpg(process.pid, signal.SIGKILL)
+            process.wait(timeout=5)
+
+
+def until(predicate, process, message, seconds=15):
+    deadline = time.monotonic() + seconds
+    while True:
+        value = predicate()
+        if value:
+            return value
+        if process.poll() is not None:
+            raise RuntimeError(f"{message}: process exited {process.returncode}")
+        if time.monotonic() >= deadline:
+            raise TimeoutError(message)
+        time.sleep(0.04)
+
+
+def outer(args):
+    args.output.mkdir()
+    with (args.output / "xvfb.log").open("wb") as log:
+        display = subprocess.Popen([str(args.xvfb), "-displayfd", "1", "-screen", "0", "1280x900x24",
+            "-nolisten", "tcp", "-noreset"], stdout=subprocess.PIPE, stderr=log, text=True, start_new_session=True)
+        try:
+            number = display.stdout.readline().strip()
+            assert number.isdecimal(), "Xvfb did not allocate a private display"
+            runtime = args.output / "runtime"
+            runtime.mkdir(mode=0o700)
+            environment = dict(os.environ, XDG_CONFIG_HOME=str(args.output / "config"),
+                XDG_CACHE_HOME=str(args.output / "cache"), XDG_DATA_HOME=str(args.output / "data"),
+                XDG_RUNTIME_DIR=str(runtime), QT_NO_XDG_DESKTOP_PORTAL="1",
+                GTK_USE_PORTAL="0", GIO_USE_PORTALS="0", XDG_CURRENT_DESKTOP="",
+                XDG_SESSION_DESKTOP="", XDG_SESSION_TYPE="x11",
+                DISPLAY=":" + number, HICKORY_IME_OWNED_DISPLAY=":" + number,
+                HICKORY_IME_HOST_BUS=os.environ.get("DBUS_SESSION_BUS_ADDRESS", ""),
+                GI_TYPELIB_PATH=str(args.ibus / "usr/lib/x86_64-linux-gnu/girepository-1.0"))
+            environment.pop("WAYLAND_DISPLAY", None)
+            result = subprocess.run(["dbus-run-session", "--", sys.executable, str(Path(__file__).resolve()),
+                str(args.editor), str(args.ibus), str(args.xvfb), str(args.output), "--inside"], env=environment)
+            return result.returncode
+        finally:
+            stop(display)
+
+
+def inside(args):
+    assert os.environ.get("HICKORY_IME_OWNED_DISPLAY") == os.environ.get("DISPLAY"), "Use the private-display entry point"
+    assert os.environ.get("DBUS_SESSION_BUS_ADDRESS") != os.environ.get("HICKORY_IME_HOST_BUS"), "Use a private session bus"
+    import gi
+    gi.require_version("IBus", "1.0")
+    from gi.repository import IBus
+    component = args.output / "components"
+    component.mkdir()
+    data = ET.parse("/usr/share/ibus/component/simple.xml")
+    data.getroot().find("exec").text = shlex.quote(str(args.ibus / "usr/libexec/ibus-engine-simple"))
+    data.write(component / "simple.xml", encoding="utf-8", xml_declaration=True)
+    with tempfile.TemporaryDirectory(prefix="hickory-ime-") as runtime, (args.output / "ibus.log").open("wb") as log:
+        address = "unix:path=" + runtime + "/bus"
+        os.environ.update(IBUS_ADDRESS=address, IBUS_COMPONENT_PATH=str(component),
+            XDG_CONFIG_HOME=str(args.output / "config"), XDG_CACHE_HOME=str(args.output / "cache"),
+            QT_QPA_PLATFORM="xcb", QT_IM_MODULE="ibus", XMODIFIERS="@im=ibus",
+            QT_NO_XDG_DESKTOP_PORTAL="1", QT_QPA_PLATFORMTHEME="", XDG_CURRENT_DESKTOP="",
+            QT_LOGGING_RULES="qt.qpa.input.methods=true")
+        os.environ["PATH"] = str(args.ibus / "usr/bin") + os.pathsep + os.environ["PATH"]
+        os.environ.pop("IBUS_USE_PORTAL", None)
+        os.environ.pop("WAYLAND_DISPLAY", None)
+        daemon = subprocess.Popen([str(args.ibus / "usr/bin/ibus-daemon"),
+            "--panel", shlex.quote(str(args.ibus / "usr/libexec/ibus-ui-gtk3")),
+            "--emoji-extension", shlex.quote(str(args.ibus / "usr/libexec/ibus-extension-gtk3")),
+            "--config", shlex.quote(str(args.ibus / "usr/libexec/ibus-dconf")), "--address", address, "--cache", "none"],
+            stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
+        try:
+            # IBus.Bus is a singleton. Construct it only after the socket exists,
+            # rather than leaving the first failed connection waiting for a GLib loop.
+            until(lambda: Path(runtime, "bus").exists(), daemon, "IBus socket did not become ready")
+            IBus.init()
+            bus = IBus.Bus.new()
+            assert bus.is_connected(), "IBus did not connect to its private address"
+            assert any(engine.get_name() == "xkb:us::eng" for engine in bus.list_engines())
+            assert bus.set_global_engine("xkb:us::eng"), "The stock Simple engine did not activate"
+            until(lambda: bus.name_has_owner("org.freedesktop.IBus.Panel"), daemon, "The stock IBus panel did not become ready")
+            until(lambda: bus.name_has_owner("org.freedesktop.IBus.Config"), daemon, "The private IBus config service did not become ready")
+            # Qt reads the address-file protocol, not the library's IBUS_ADDRESS
+            # variable. Give it the same owned socket and verified daemon PID.
+            address_file = args.output / "ibus-address"
+            address_file.write_text(f"IBUS_ADDRESS={address}\nIBUS_DAEMON_PID={daemon.pid}\n")
+            os.environ["IBUS_ADDRESS_FILE"] = str(address_file)
+            records = []
+            for profile in ["stock", "rust", "rust-prose", "rust-code"]:
+                for scenario in ["cancel", "commit"]:
+                    records.append(replay(args, bus, profile, scenario))
+            result = {"engine": bus.get_global_engine().get_name(), "display": os.environ["DISPLAY"], "cases": records}
+            (args.output / "ime.json").write_text(json.dumps(result, ensure_ascii=False, indent=2) + "\n")
+            print("Real IBus/X11 composition, cancellation, commit and history passed for stock and three mounted Qt profiles.", flush=True)
+        finally:
+            stop(daemon)
+
+
+</qthost:copy>
+
+## Send keys once and observe private composition separately
+
+Focus the actual IBus input context and require the loaded Qt IBus plugin. XTest
+keys enter the service; the driver never fabricates QInputMethodEvents. Snapshot
+commands poll the unchanged mounted editor without moving focus. Each cancel or
+commit scenario gets a fresh control, so native cancellation/history conventions
+cannot change the next scenario's starting source. Require Hickory's private
+preedit, exact cancel/selection restoration and single-commit Undo; retain stock
+observations separately when its native convention differs. Wrapped profiles must
+really project additional display rows. Private output contains every source,
+selection and incoming event alongside native captures.
+
+<qthost:copy id="editor-qt-service-ime-replay">
+def replay(args, bus, profile, scenario):
+    directory = args.output / (profile + "-" + scenario)
+    before_context = bus.current_input_context()
+    with (args.output / (directory.name + ".log")).open("wb") as log:
+        client = subprocess.Popen([str(args.editor), "--ime-client", profile, str(directory)],
+            stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
+        serial = 0
+        def command(action="snapshot"):
+            nonlocal serial
+            serial += 1
+            temporary = directory / "command.tmp"
+            temporary.write_text(json.dumps({"serial": serial, "action": action}))
+            temporary.replace(directory / "command.json")
+            if action == "quit":
+                return
+            state = directory / f"state-{serial}.json"
+            until(state.exists, client, f"No {profile}/{scenario} receipt {serial}")
+            return json.loads(state.read_text())
+        def wait(predicate, label):
+            latest = None
+            def read():
+                nonlocal latest
+                latest = command()
+                return latest if predicate(latest) else None
+            try:
+                return until(read, client, f"{profile}/{scenario} did not reach {label}")
+            except BaseException:
+                (directory / "last-state.json").write_text(json.dumps(latest, ensure_ascii=False, indent=2) + "\n")
+                raise
+        def key(sequence):
+            subprocess.run(["xdotool", "key", "--clearmodifiers", sequence], check=True)
+        def type_hex(text):
+            subprocess.run(["xdotool", "type", "--clearmodifiers", "--delay", "60", text], check=True)
+        try:
+            ready = directory / "ready.json"
+            until(ready.exists, client, "Qt IME client did not mount")
+            info = json.loads(ready.read_text())
+            subprocess.run(["xdotool", "windowfocus", "--sync", str(info["window"])], check=True)
+            initial = command("select")
+            (directory / "context-before.json").write_text(json.dumps({"before": before_context, "current": bus.current_input_context(), "focused": initial["focused"]}, indent=2) + "\n")
+            maps = Path(f"/proc/{client.pid}/maps").read_text()
+            (directory / "input-plugin.txt").write_text("\n".join(line for line in maps.splitlines() if "inputcontext" in line))
+            context = until(lambda: bus.current_input_context() if bus.current_input_context() != before_context else None,
+                client, "The Qt client did not focus an IBus input context")
+            assert bus.get_global_engine().get_name() == "xkb:us::eng"
+            until(bus.is_global_engine_enabled, client, "The focused IBus engine did not enable")
+            assert "libibusplatforminputcontextplugin.so" in maps, "The Qt IBus plugin was not loaded"
+            (directory / "input-context.json").write_text(json.dumps({"path": context, "engine": bus.get_global_engine().get_name(),
+                "enabled": bus.is_global_engine_enabled(), "pluginLoaded": True}, indent=2) + "\n")
+            assert initial["focused"] and [initial["anchor"], initial["caret"]] == [4, 8]
+            original = info["source"]
+            normalize = lambda text: text.replace("\r\n", "\n") if profile == "stock" else text
+            assert initial["source"] == normalize(original)
+            if profile in ["rust-prose", "rust-code"]:
+                assert initial["nativeText"].count("\n") > original.count("\n"), "The IME profile did not actually wrap"
+            code = "20ac" if scenario == "cancel" else "1f41d"
+            key("ctrl+shift+u")
+            type_hex(code)
+            pending = wait(lambda state: state["events"] and state["events"][-1]["preedit"].lower().endswith(code), "service preedit")
+            assert pending["control"] == initial["control"]
+            if profile != "stock":
+                assert pending["source"] == original, "Service preedit escaped into authored source"
+                assert [pending["anchor"], pending["caret"]] == [4, 8], "Service preedit lost the source selection"
+            if scenario == "cancel":
+                key("Escape")
+                final = wait(lambda state: state["events"] and not state["events"][-1]["preedit"], "cancelled preedit")
+                if profile != "stock":
+                    assert final["source"] == original and [final["anchor"], final["caret"]] == [4, 8], "Cancel lost source or selection"
+                else:
+                    assert final["source"] in [normalize(original), normalize(original[:4] + original[8:])], "Unexpected stock cancellation source"
+                undos = 0
+            else:
+                key("Return")
+                expected = original[:4] + "🐝" + original[8:]
+                final = wait(lambda state: state["source"] == normalize(expected), "candidate commit")
+                assert [event["commit"] for event in final["events"] if event["commit"]] == ["🐝"]
+                key("ctrl+z")
+                undone = command()
+                undos = 1
+                while profile == "stock" and undone["source"] != normalize(original) and undos < 3:
+                    key("ctrl+z"); undone = command(); undos += 1
+                assert undone["source"] == normalize(original), "Service commit Undo did not restore exact source"
+                if profile != "stock":
+                    assert [undone["anchor"], undone["caret"]] == [4, 8], "Service Undo lost the selected source range"
+                for _ in range(undos): key("ctrl+shift+z")
+                final = wait(lambda state: state["source"] == normalize(expected), "candidate Redo")
+            assert final["control"] == initial["control"]
+            assert any(event["spontaneous"] for event in final["keys"]), "No spontaneous server key arrived"
+            result = {"profile": profile, "scenario": scenario, "source": final["source"], "anchor": final["anchor"],
+                "caret": final["caret"], "undoCommands": undos, "events": final["events"]}
+            (directory / "result.json").write_text(json.dumps(result, ensure_ascii=False, indent=2) + "\n")
+            command("quit")
+            assert client.wait(timeout=5) == 0
+            return result
+        finally:
+            stop(client)
+
+
+</qthost:copy>
+
+## Reenter only the owned display and report failures
+
+The public command creates a new output directory and reexecutes inside the
+private bus. Its internal branch rejects an inherited desktop bus/display.
+Keep the traceback with partial receipts and return failure instead of treating
+a missing IME service or an unobserved preedit as a skipped success.
+
+<qthost:copy id="editor-qt-service-ime-main">
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    for name in ["editor", "ibus", "xvfb", "output"]:
+        parser.add_argument(name, type=Path)
+    parser.add_argument("--inside", action="store_true", help=argparse.SUPPRESS)
+    args = parser.parse_args()
+    for name in ["editor", "ibus", "xvfb", "output"]:
+        setattr(args, name, getattr(args, name).resolve())
+    if not args.inside and args.output.exists():
+        parser.error("Use a new output directory")
+    try:
+        if args.inside:
+            inside(args)
+            return 0
+        return outer(args)
+    except BaseException:
+        if args.output.exists():
+            (args.output / "failure.txt").write_text(traceback.format_exc())
+        raise
+
+
+if __name__ == "__main__":
+    sys.exit(main())
+</qthost:copy>
+
+<qthost:file path="crates/hick-editor/examples/qt/verify_ime.py"><qthost:paste select="#editor-qt-service-ime-processes"/><qthost:paste select="#editor-qt-service-ime-replay"/><qthost:paste select="#editor-qt-service-ime-main"/></qthost:file>
+
+## Let an external input-method service drive the mounted control
+
+Keep a stock or embedded control mounted while a private X11/IBus driver sends
+real server key events. The fixture observes incoming QInputMethodEvents and
+spontaneous key events without synthesizing a preedit or commit. A file command
+poll captures source, native text, selection, control identity and screenshots
+without moving focus or disturbing an active composition. Selection setup and
+shutdown use that same explicit command boundary; source mutations come only
+through the native input path. Save state atomically so polling cannot accept a
+partial receipt. Plain, prose and code profiles retain the actual component.
+
+<qthost:copy id="editor-qt-service-ime-client">
+class ServiceImeTrace final : public QObject {
+public:
+    QJsonArray events;
+    QJsonArray keys;
+protected:
+    bool eventFilter(QObject*, QEvent* event) override {
+        if (event->type() == QEvent::InputMethod) {
+            const auto* input = static_cast<QInputMethodEvent*>(event);
+            events.append(QJsonObject{{"preedit", input->preeditString()}, {"commit", input->commitString()},
+                {"replacementStart", input->replacementStart()}, {"replacementLength", input->replacementLength()}});
+        } else if (event->type() == QEvent::KeyPress) {
+            const auto* key = static_cast<QKeyEvent*>(event);
+            keys.append(QJsonObject{{"key", key->key()}, {"text", key->text()}, {"spontaneous", event->spontaneous()}});
+        }
+        return false;
+    }
+};
+
+int serviceImeClient(QApplication& app, const QString& profile, const QDir& directory) {
+    require(QStringList{"stock", "rust", "rust-prose", "rust-code"}.contains(profile), "Unknown service IME profile.");
+    const auto source = QStringLiteral("one café 🐝 with alpha, beta, gamma, delta, epsilon, zeta, eta, theta, iota, kappa, lambda.\r\nsecond line\r\n");
+    QWidget stockSurface;
+    QHBoxLayout layout(&stockSurface);
+    layout.setContentsMargins(0, 0, 0, 0);
+    QPlainTextEdit stock(source);
+    stock.setLineWrapMode(QPlainTextEdit::NoWrap);
+    layout.addWidget(&stock);
+    std::unique_ptr<Editor> editor;
+    if (profile != "stock") editor = std::make_unique<Editor>(source.toUtf8());
+    auto* surface = editor ? static_cast<QWidget*>(editor.get()) : &stockSurface;
+    auto* input = editor ? editor->textControl() : &stock;
+    input->setFont(QFontDatabase::systemFont(QFontDatabase::FixedFont));
+    surface->resize(320, 216);
+    surface->setWindowTitle("Hickory IME " + profile);
+    surface->show();
+    if (profile == "rust-prose") require(editor->setSoftWrap(Editor::SoftWrap::Prose), "Could not enable IME prose wrapping.");
+    if (profile == "rust-code") require(editor->setSoftWrap(Editor::SoftWrap::Code), "Could not enable IME code wrapping.");
+    surface->activateWindow();
+    input->setFocus();
+    ServiceImeTrace trace;
+    input->installEventFilter(&trace);
+    const auto save = [&](const QString& name, const QJsonObject& state) {
+        QSaveFile output(directory.filePath(name));
+        require(output.open(QIODevice::WriteOnly) && output.write(QJsonDocument(state).toJson()) > 0 && output.commit(),
+                "Could not retain the service IME state.");
+    };
+    QApplication::processEvents();
+    save("ready.json", QJsonObject{{"window", qint64(surface->winId())}, {"profile", profile}, {"source", source}});
+    int serial = 0;
+    QTimer poll;
+    QObject::connect(&poll, &QTimer::timeout, &app, [&] {
+        QFile command(directory.filePath("command.json"));
+        if (!command.open(QIODevice::ReadOnly)) return;
+        const auto object = QJsonDocument::fromJson(command.readAll()).object();
+        const auto next = object.value("serial").toInt();
+        if (next <= serial) return;
+        serial = next;
+        const auto action = object.value("action").toString();
+        if (action == "quit") { app.quit(); return; }
+        if (action == "select") place(*input, 4, 4);
+        QString authored;
+        if (editor) for (std::size_t line = 0; line < editor->lineCount(); ++line) authored += editor->readLine(line).value_or(QString{});
+        else authored = input->toPlainText();
+        const auto selection = editor ? editor->sourceSelection()
+            : Editor::Selection{std::size_t(input->textCursor().anchor()), std::size_t(input->textCursor().position())};
+        const auto state = QJsonObject{{"serial", serial}, {"profile", profile}, {"source", authored},
+            {"nativeText", input->toPlainText()}, {"anchor", qint64(selection.anchor)}, {"caret", qint64(selection.caret)},
+            {"focused", input->hasFocus()}, {"control", QString::number(quintptr(input), 16)},
+            {"events", trace.events}, {"keys", trace.keys}};
+        require(input->viewport()->grab().save(directory.filePath(QStringLiteral("frame-%1.png").arg(serial))),
+                "Could not capture the service IME viewport.");
+        save(QStringLiteral("state-%1.json").arg(serial), state);
+    });
+    poll.start(10);
+    return app.exec();
+}
+
+</qthost:copy>
+
 <qthost:copy id="editor-qt-accessibility">
 void verifyAccessible(const QDir& directory, const QFont& font) {
     const auto source = QStringLiteral("one café 🐝 e\u0301 אבג\r\nsecond\r\n");
@@ -6834,6 +7212,12 @@ int main(int argc, char** argv) {
             verifyUnicodeWindow();
             return 0;
         }
+        if (args.size() == 4 && args.at(1) == QStringLiteral("--ime-client")) {
+            require(QApplication::platformName() == QStringLiteral("xcb"), "Run the service IME witness on its private X11 display.");
+            require(QDir().mkdir(args.at(3)), "Use a fresh service IME profile directory.");
+            app.setCursorFlashTime(0);
+            return serviceImeClient(app, args.at(2), QDir(args.at(3)));
+        }
         if (args.size() == 3 && args.at(1) == QStringLiteral("--accessibility-only")) {
             require(QApplication::platformName() != QStringLiteral("offscreen"), "Mount Qt accessibility on a desktop.");
             require(QDir().mkdir(args.at(2)), "Use a fresh accessibility capture directory.");
@@ -6999,7 +7383,7 @@ int main(int argc, char** argv) {
 <qthost:file path="crates/hick-editor/examples/qt/rust_editor.hpp"><qthost:paste select="#editor-qt-widget-interface"/></qthost:file>
 <qthost:file path="crates/hick-editor/examples/qt/rust_editor.cpp"><qthost:paste select="#editor-qt-edit-span"/><qthost:paste select="#editor-qt-mount"/><qthost:paste select="#editor-qt-window"/><qthost:paste select="#editor-qt-scroll"/><qthost:paste select="#editor-qt-replica"/><qthost:paste select="#editor-qt-commit"/><qthost:paste select="#editor-qt-room"/></qthost:file>
 <qthost:file path="crates/hick-editor/examples/qt/CMakeLists.txt"><qthost:paste select="#editor-qt-cmake"/></qthost:file>
-<qthost:file path="crates/hick-editor/examples/qt/verify.cpp"><qthost:paste select="#editor-qt-replay"/><qthost:paste select="#editor-qt-large-workload"/><qthost:paste select="#editor-qt-accessibility"/><qthost:paste select="#editor-qt-benchmark"/><qthost:paste select="#editor-qt-room-process-replay"/><qthost:paste select="#editor-qt-verifier-main"/></qthost:file>
+<qthost:file path="crates/hick-editor/examples/qt/verify.cpp"><qthost:paste select="#editor-qt-replay"/><qthost:paste select="#editor-qt-large-workload"/><qthost:paste select="#editor-qt-service-ime-client"/><qthost:paste select="#editor-qt-accessibility"/><qthost:paste select="#editor-qt-benchmark"/><qthost:paste select="#editor-qt-room-process-replay"/><qthost:paste select="#editor-qt-verifier-main"/></qthost:file>
 
 From the repository root, build with a Qt 6.8 or newer SDK. Set the
 `CMAKE_PREFIX_PATH` environment variable to its installation prefix when Qt
