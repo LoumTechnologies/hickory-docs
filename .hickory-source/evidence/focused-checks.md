@@ -203,6 +203,47 @@ characters mounted at the tail. Generation, `behavior.py check`, `behavior.py
 audit` and `git diff --check` passed. These are component and construction
 checks, not the broad post-commit regressions.
 
+### Chromium accessibility tree against the stock textarea
+
+The focused browser `HICKORY_RUST_ACCESSIBILITY_ONLY=1` replay passed on Linux
+with Chromium 153.0.8010.12 and Node 26.13.0. It reads the actual CDP
+[Accessibility tree](https://chromedevtools.github.io/devtools-protocol/tot/Accessibility/),
+retaining complete raw trees and comparing exposed role, name, value and
+properties. Ten stock/embedded states matched: initial, keyboard Tab focus and
+selection, native insertion, Undo and blur in editable and read-only mounts.
+The latter uses the real React readOnly prop; attempted input leaves source
+unchanged and the tree reports readonly. Directed native selections match after
+each action. One backend DOM node persists throughout each mounted sequence.
+
+The first run retained a fixture initialization difference: assigning the stock
+textarea's value leaves its caret at EOF, while Hickory opens at zero. The
+accessible properties and all later action states already matched. The final
+replay explicitly gives both controls the same initial selection before driving
+focus and keys; it does not change the component's default caret behavior.
+The failed comparison remains under `target/editor-browser/accessibility-first`.
+
+A 5,000-line Unicode source then navigates from start to EOF and back without
+replacing its native node or changing source. The three tree values exactly
+match the current native windows (905, 608 and 905 UTF-16 units), and each
+matches a separately mounted stock textarea containing that window. The EOF
+capture was visually inspected. This establishes bounded accessibility exposure,
+not whole-file screen-reader navigation, AT-SPI selection events or speech.
+Firefox/WebKit platform trees and assistive-technology acceptance remain open.
+
+```sh
+HICKORY_RUST_ACCESSIBILITY_ONLY=1 node apps/web/examples/rust-editor/verify.mjs target/editor-browser/wasm32-unknown-unknown/release/hick_editor.wasm target/editor-browser/accessibility-aligned chromium
+```
+
+The existing plain ffi WASM was rebuilt against current source with the owning
+page's release command and remained byte-identical. Raw trees, normalized state,
+DOM selections, screenshots, source/WASM hashes and environment are retained in
+`target/editor-browser/accessibility-aligned`. The same sources also passed the
+focused Chromium `HICKORY_RUST_NATIVE_REPLAY_ONLY=1` comparison in
+`target/editor-browser/accessibility-native-safety`: eight matching native
+keyboard/pointer/hover states and PNGs. No production component code changed.
+This scoped receipt leaves full cross-platform editor acceptance open; broad
+regressions and post-commit monitoring remain with the maintainer.
+
 ### Browser native history and room verification
 
 For maintainers following the [browser host's history construction](../mechanisms/crates/hick-editor/browser-host.md).

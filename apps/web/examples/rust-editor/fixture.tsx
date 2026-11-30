@@ -31,6 +31,7 @@ if (mode === "native") {
   native.setAttribute("aria-label", "Source editor");
   native.wrap = "off";
   native.spellcheck = false;
+  native.readOnly = params.has("readonly");
   native.value = new TextDecoder().decode(source!);
   root.append(native);
   read = () => native.value;
@@ -99,7 +100,7 @@ if (mode === "native") {
   if (softWrap) root.style.width = "100vw";
   const paragraph = mode === "wrap-paragraph" && source
     ? new TextDecoder().decode(source).split("\r\n\r\n", 1)[0] : undefined;
-  flushSync(() => app.render(<RustEditor buffer={buffer} readOnly={mode === "room"} softWrap={softWrap}
+  flushSync(() => app.render(<RustEditor buffer={buffer} readOnly={mode === "room" || params.has("readonly")} softWrap={softWrap}
     proseParagraphs={paragraph ? [{ start: 0, end: paragraph.length }] : undefined} />));
   if (replica && !isolatedRoom) {
     clientID = replica.clientID;

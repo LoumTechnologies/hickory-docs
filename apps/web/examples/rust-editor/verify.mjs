@@ -20,6 +20,7 @@ const uiPort = process.env.HICKORY_RUST_ROOM_UI_PORT ?? "0";
 assert(/^(0|[1-9][0-9]*)$/.test(uiPort) && Number(uiPort) <= 65535,
   "HICKORY_RUST_ROOM_UI_PORT must be an integer from 0 through 65535.");
 const replayConfig = Object.freeze({
+  accessibility: binaryFlag("HICKORY_RUST_ACCESSIBILITY_ONLY"),
   keyUndo: binaryFlag("HICKORY_RUST_KEY_UNDO_ONLY"),
   roomHistory: binaryFlag("HICKORY_RUST_ROOM_HISTORY_ONLY"),
   roomCodeContext: binaryFlag("HICKORY_RUST_ROOM_CODE_CONTEXT_ONLY"),
@@ -77,7 +78,8 @@ const roomOnly = process.env.HICKORY_RUST_ROOM_ONLY === "1";
 
 try {
   browser = await browserType.launch();
-  if (process.env.HICKORY_RUST_NATIVE_REPLAY_ONLY === "1") await verifyNativeReplay();
+  if (replayConfig.accessibility) await verifyAccessibility();
+  else if (process.env.HICKORY_RUST_NATIVE_REPLAY_ONLY === "1") await verifyNativeReplay();
   else if (roomHistoryOnly) await verifyKeyUndo();
   else if (replayConfig.keyUndo) await verifyKeyUndo();
   else if (process.env.HICKORY_RUST_WRAPPED_POINTER_ONLY === "1") await verifyWrappedPointer();
@@ -1107,6 +1109,108 @@ async function verifyKeyUndo() {
   await writeFile(join(output, "key-undo.json"), JSON.stringify({ engine, version: browser.version(), collaborative: roomHistoryOnly, cases: evidence }, null, 2));
   for (const pair of evidence) assert.deepEqual(pair.rust, pair.native, `Native history differs for ${pair.name}`);
   console.log(`${engine}: matched native history text and directed selections in ${cases.length} key sequences.`);
+}
+
+async function verifyAccessibility() {
+  assert.equal(engine, "chromium", "This replay requires Chromium's actual CDP Accessibility tree.");
+  const evidence = { engine, version: browser.version(), small: {}, windows: [] };
+  async function attach(page, label) {
+    const session = await page.context().newCDPSession(page);
+    await session.send("Accessibility.enable");
+    const { root } = await session.send("DOM.getDocument");
+    const { nodeId } = await session.send("DOM.querySelector", { nodeId: root.nodeId, selector: "textarea" });
+    const { node } = await session.send("DOM.describeNode", { nodeId });
+    const backendNodeId = node.backendNodeId;
+    let sequence = 0;
+    return async action => {
+      const input = page.getByRole("textbox", { name: "Source editor" });
+      const dom = await input.evaluate(element => ({
+        value: element.value, selection: [element.selectionStart, element.selectionEnd, element.selectionDirection],
+        focused: document.activeElement === element, readonly: element.readOnly,
+      }));
+      const raw = await session.send("Accessibility.getFullAXTree");
+      const matches = raw.nodes.filter(node => !node.ignored && node.role?.value === "textbox");
+      assert.equal(matches.length, 1, "Exactly one editor must be exposed.");
+      const ax = matches[0];
+      assert.equal(ax.backendDOMNodeId, backendNodeId, "The mounted native node was replaced.");
+      const properties = Object.fromEntries((ax.properties ?? []).map(property => [property.name, property.value.value]));
+      const normalized = { role: ax.role.value, name: ax.name?.value, value: ax.value?.value ?? "", properties };
+      const prefix = `${label}-${sequence++}-${action}`;
+      await writeFile(join(output, prefix + ".json"), JSON.stringify({ raw, normalized, dom }, null, 2));
+      await page.locator("#fixture").screenshot({ path: join(output, prefix + ".png"), caret: "hide" });
+      assert.equal(normalized.name, "Source editor");
+      assert.equal(normalized.value, dom.value, "Accessible value differs from the native window.");
+      assert.equal(properties.multiline, true);
+      assert.equal(properties.focusable, true);
+      assert.equal(properties.readonly, dom.readonly);
+      assert.equal(properties.focused === true, dom.focused);
+      return { normalized, dom };
+    };
+  }
+  const source = "one café 😀\nsecond line\n";
+  for (const readonly of [false, true]) {
+    const pair = {};
+    for (const mode of ["native", "rust"]) {
+      const page = await open(mode + (readonly ? "&readonly=1" : ""), source);
+      try {
+        // Assigning .value initializes the stock caret at EOF. Compare the
+        // same explicit starting selection before driving native focus/keys.
+        await page.getByRole("textbox").evaluate(input => input.setSelectionRange(0, 0));
+        const capture = await attach(page, `${mode}-${readonly ? "readonly" : "editable"}`);
+        const states = [];
+        states.push(await capture("initial"));
+        await page.keyboard.press("Tab");
+        const input = page.getByRole("textbox", { name: "Source editor" });
+        assert.equal(await input.evaluate(element => element === document.activeElement), true);
+        const [modifier, home] = await wholeDocumentKeys(page);
+        await input.press(`${modifier}+${home}`);
+        await input.press("Shift+ArrowRight");
+        await input.press("Shift+ArrowRight");
+        states.push(await capture("selection"));
+        await page.keyboard.insertText("X");
+        states.push(await capture("input"));
+        assert.equal(await page.evaluate(() => window.editorFixture.read(true)), readonly ? source : source.replace("on", "X"));
+        await input.press(`${modifier}+z`);
+        states.push(await capture("undo"));
+        assert.equal(await page.evaluate(() => window.editorFixture.read(true)), source);
+        await input.press("Tab");
+        states.push(await capture("blur"));
+        pair[mode] = states;
+      } finally { await page.close(); }
+    }
+    assert.deepEqual(pair.rust, pair.native, "Stock and embedded accessible state or selection differ.");
+    evidence.small[readonly ? "readonly" : "editable"] = pair;
+  }
+  const longSource = Array.from({ length: 5000 }, (_, i) => `row ${i} café 😀\n`).join("") + "document tail";
+  const page = await open("rust", longSource);
+  try {
+    const capture = await attach(page, "windowed");
+    const input = page.getByRole("textbox", { name: "Source editor" });
+    await input.focus();
+    const [modifier, home, end] = await wholeDocumentKeys(page);
+    for (const location of ["start", "end", "return"]) {
+      if (location !== "start") {
+        await input.press(`${modifier}+${location === "end" ? end : home}`);
+        await page.waitForFunction(atEnd => {
+          const value = document.querySelector("textarea").value;
+          return atEnd ? value.endsWith("document tail") : value.startsWith("row 0 café 😀\n");
+        }, location === "end");
+      }
+      const actual = await capture(location);
+      assert.ok(actual.dom.value.length < longSource.length && actual.dom.value.length <= 32768);
+      const native = await open("native", actual.dom.value);
+      try {
+        await native.getByRole("textbox").focus();
+        const read = await attach(native, `window-stock-${location}`);
+        const stock = await read(location);
+        assert.deepEqual(actual.normalized, stock.normalized);
+      } finally { await native.close(); }
+      assert.equal(await page.evaluate(() => window.editorFixture.read(true)), longSource);
+      evidence.windows.push({ location, ...actual });
+    }
+  } finally { await page.close(); }
+  await writeFile(join(output, "accessibility.json"), JSON.stringify(evidence, null, 2));
+  console.log(`${engine}: ten stock/embedded accessibility states matched; three bounded windows retained one native node and exact source.`);
 }
 
 async function verifyNativeReplay() {
