@@ -3566,7 +3566,8 @@ class FixtureActivity : ComponentActivity() {
             val start = SystemClock.elapsedRealtimeNanos()
             setContent {
                 AndroidView(
-                    modifier = Modifier.fillMaxSize(),
+                    modifier = if (profile == "native-service-ime")
+                        Modifier.fillMaxWidth(widthFraction.floatValue).fillMaxHeight() else Modifier.fillMaxSize(),
                     factory = { context ->
                         EditText(context).also {
                             configureSourceEdit(it)
@@ -3831,8 +3832,13 @@ The service-IME profiles select café in stock EditText and the Rust view, with
 the same prediction-capable native input type. This explicit fixture configuration
 allows LatinIME to supply a composing word; the normal source-control default
 still disables suggestions. A show command only requests the real system keyboard.
-State reads expose composing spans, native text and stable view identity without
-calling an input connection or authoring an edit. Source CRLF stays exact on the
+State reads expose composing spans, native text, allocated width and stable view
+identity without calling an input connection or authoring an edit. After the
+third real key, shrink both controls to 60 percent width and restore them before
+continuing. The native composing text and spans must survive both allocations;
+Rust must also retain its private source and original selected range. Compare the
+captured native viewport PNGs byte for byte at both widths; real keyboard
+screenshots remain separate from these editor-only PixelCopy captures. Source CRLF stays exact on the
 Rust side; the stock comparison uses native LF.
 
 <androideditor:copy id="editor-android-fixture-open">
@@ -3846,7 +3852,7 @@ Rust side; the stock comparison uses native LF.
         setContent {
             val surface = when (profile) {
                 "wrap-viewport" -> Modifier.width(300.dp).height(140.dp)
-                "wrap-complete", "wrap-prose" -> Modifier.fillMaxWidth(widthFraction.floatValue).fillMaxHeight()
+                "wrap-complete", "wrap-prose", "service-ime" -> Modifier.fillMaxWidth(widthFraction.floatValue).fillMaxHeight()
                 else -> Modifier.fillMaxSize()
             }
             RustEditor(source, surface, allowSourceChange = { !denyEdits && it.start != denyOffset },
@@ -4365,7 +4371,7 @@ rendering rather than counting a missing frame callback as success.
         if (profile.startsWith("wrap-") && intent.hasExtra("wrapFontPx")) {
             view.setTextSize(TypedValue.COMPLEX_UNIT_PX, intent.getFloatExtra("wrapFontPx", view.textSize))
         }
-        if (profile in listOf("wrap-complete", "wrap-prose") && intent.hasExtra("wrapWidthFraction")) {
+        if (profile in listOf("wrap-complete", "wrap-prose", "service-ime", "native-service-ime") && intent.hasExtra("wrapWidthFraction")) {
             widthFraction.floatValue = intent.getFloatExtra("wrapWidthFraction", 1f)
         }
         val wrapCommit = intent.getStringExtra("wrapCommit")
@@ -4511,7 +4517,8 @@ rendering rather than counting a missing frame callback as success.
             .put("tailVisible", view.text.endsWith("Android workload end"))
             .put("initialRenderMs", initialRenderMs)
         if (profile.endsWith("service-ime")) {
-            trace.put("nativeText", view.text.toString())
+            trace.put("width", view.width)
+                .put("nativeText", view.text.toString())
                 .put("composingStart", BaseInputConnection.getComposingSpanStart(view.editableText))
                 .put("composingEnd", BaseInputConnection.getComposingSpanEnd(view.editableText))
                 .put("control", System.identityHashCode(view))
@@ -5481,6 +5488,16 @@ def main():
                         if not native:
                             assert pending["source"] == original and pending["sourceSelection"] == [4, 8]
                         states.append(pending)
+                        if index == 3:
+                            for step, fraction in enumerate((.6, 1.0)):
+                                resized = record(f"{profile}-preedit-resize-{step}", "--ef", "wrapWidthFraction", str(fraction),
+                                    accept=lambda state: abs(state["width"] - shown["width"] * fraction) <= 1)
+                                assert resized["nativeText"] == pending["nativeText"]
+                                assert (resized["composingStart"], resized["composingEnd"]) == (4, 7)
+                                assert resized["control"] == shown["control"]
+                                if not native:
+                                    assert resized["source"] == original and resized["sourceSelection"] == [4, 8]
+                                states.append(resized)
                     (args.output / (profile + "-preedit-screen.png")).write_bytes(adb("exec-out", "screencap", "-p").stdout)
                     x, y = locations["space"]
                     shell("input", "tap", str(round(left + width * x)), str(round(top + height * y)))
@@ -5506,6 +5523,11 @@ def main():
                     evidence[profile] = {"bounds": [left, top, right, bottom], "undoCommands": undos,
                         "pending": states, "committed": committed, "redone": redone}
                     key("keyevent", "KEYCODE_BACK")
+                for step in range(2):
+                    reference = (args.output / f"native-service-ime-preedit-resize-{step}.png").read_bytes()
+                    actual = (args.output / f"service-ime-preedit-resize-{step}.png").read_bytes()
+                    assert actual == reference, "Resized real-IME viewport pixels differ from stock EditText"
+                evidence["resizePixelPairs"] = 2
                 activate("service-ime")
                 readonly = record("service-ime-readonly-shown", "--ez", "showServiceIme", "true")
                 limit = time.monotonic() + 10

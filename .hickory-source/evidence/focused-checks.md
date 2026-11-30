@@ -16,6 +16,34 @@ and linked against the installed native libraries because system package
 installation requires authentication. No application source was changed for
 that SDK setup.
 
+### Android real-IME preedit through native allocation changes
+
+The real LatinIME replay now shrinks both the stock EditText and the
+Compose-mounted RustEditorView to 60 percent width after typing hel, then
+restores full width before the remaining real keyboard taps. The final Android
+16/API 36 x86_64, 4 KB-page run passed. Actual native widths were 648 and 1080
+pixels; composing spans stayed at 4–7 with identical native text and stable
+control identity. Rust retained exact authored Unicode/CRLF source and its
+original selected range 4–8 throughout both allocations. No editor-library
+behavior changed in this follow-up.
+
+At each width, the captured native viewport PNGs were byte-identical between
+stock and Rust, now enforced by the replay. The narrow Rust viewport was
+visually inspected and shows the underlined composing hel beside the original
+bee and second line. The same final run also passed the remaining hello/Space
+commit, correction-region Undo availability, exact Undo/Redo, original selected
+range restoration and read-only preedit history guard. The dedicated emulator's
+software-keyboard visibility setting was restored.
+
+Build and replay commands, APK/source hashes, editor-only PixelCopy captures,
+full keyboard screenshots and state receipts are retained under
+`target/editor-android/service-ime-resize-final`. The command remains
+`--service-ime-only` as recorded below. This is an allocation-change witness on
+that real AOSP input method, not a device rotation, oversized-line, balanced
+wrapping, ARM/16 KB or hardware-input latency result. Remaining platform and
+behavior requirements keep the overall editor goal open. Broad and post-commit
+monitoring remain with the maintainer via `just checks-status`.
+
 ### Android real LatinIME composition and correction-region history
 
 The Android fixture now has `--service-ime-only`, exercised on the dedicated

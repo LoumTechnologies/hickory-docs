@@ -766,6 +766,16 @@ def main():
                         if not native:
                             assert pending["source"] == original and pending["sourceSelection"] == [4, 8]
                         states.append(pending)
+                        if index == 3:
+                            for step, fraction in enumerate((.6, 1.0)):
+                                resized = record(f"{profile}-preedit-resize-{step}", "--ef", "wrapWidthFraction", str(fraction),
+                                    accept=lambda state: abs(state["width"] - shown["width"] * fraction) <= 1)
+                                assert resized["nativeText"] == pending["nativeText"]
+                                assert (resized["composingStart"], resized["composingEnd"]) == (4, 7)
+                                assert resized["control"] == shown["control"]
+                                if not native:
+                                    assert resized["source"] == original and resized["sourceSelection"] == [4, 8]
+                                states.append(resized)
                     (args.output / (profile + "-preedit-screen.png")).write_bytes(adb("exec-out", "screencap", "-p").stdout)
                     x, y = locations["space"]
                     shell("input", "tap", str(round(left + width * x)), str(round(top + height * y)))
@@ -791,6 +801,11 @@ def main():
                     evidence[profile] = {"bounds": [left, top, right, bottom], "undoCommands": undos,
                         "pending": states, "committed": committed, "redone": redone}
                     key("keyevent", "KEYCODE_BACK")
+                for step in range(2):
+                    reference = (args.output / f"native-service-ime-preedit-resize-{step}.png").read_bytes()
+                    actual = (args.output / f"service-ime-preedit-resize-{step}.png").read_bytes()
+                    assert actual == reference, "Resized real-IME viewport pixels differ from stock EditText"
+                evidence["resizePixelPairs"] = 2
                 activate("service-ime")
                 readonly = record("service-ime-readonly-shown", "--ez", "showServiceIme", "true")
                 limit = time.monotonic() + 10

@@ -152,7 +152,8 @@ class FixtureActivity : ComponentActivity() {
             val start = SystemClock.elapsedRealtimeNanos()
             setContent {
                 AndroidView(
-                    modifier = Modifier.fillMaxSize(),
+                    modifier = if (profile == "native-service-ime")
+                        Modifier.fillMaxWidth(widthFraction.floatValue).fillMaxHeight() else Modifier.fillMaxSize(),
                     factory = { context ->
                         EditText(context).also {
                             configureSourceEdit(it)
@@ -401,7 +402,7 @@ class FixtureActivity : ComponentActivity() {
         setContent {
             val surface = when (profile) {
                 "wrap-viewport" -> Modifier.width(300.dp).height(140.dp)
-                "wrap-complete", "wrap-prose" -> Modifier.fillMaxWidth(widthFraction.floatValue).fillMaxHeight()
+                "wrap-complete", "wrap-prose", "service-ime" -> Modifier.fillMaxWidth(widthFraction.floatValue).fillMaxHeight()
                 else -> Modifier.fillMaxSize()
             }
             RustEditor(source, surface, allowSourceChange = { !denyEdits && it.start != denyOffset },
@@ -853,7 +854,7 @@ class FixtureActivity : ComponentActivity() {
         if (profile.startsWith("wrap-") && intent.hasExtra("wrapFontPx")) {
             view.setTextSize(TypedValue.COMPLEX_UNIT_PX, intent.getFloatExtra("wrapFontPx", view.textSize))
         }
-        if (profile in listOf("wrap-complete", "wrap-prose") && intent.hasExtra("wrapWidthFraction")) {
+        if (profile in listOf("wrap-complete", "wrap-prose", "service-ime", "native-service-ime") && intent.hasExtra("wrapWidthFraction")) {
             widthFraction.floatValue = intent.getFloatExtra("wrapWidthFraction", 1f)
         }
         val wrapCommit = intent.getStringExtra("wrapCommit")
@@ -999,7 +1000,8 @@ class FixtureActivity : ComponentActivity() {
             .put("tailVisible", view.text.endsWith("Android workload end"))
             .put("initialRenderMs", initialRenderMs)
         if (profile.endsWith("service-ime")) {
-            trace.put("nativeText", view.text.toString())
+            trace.put("width", view.width)
+                .put("nativeText", view.text.toString())
                 .put("composingStart", BaseInputConnection.getComposingSpanStart(view.editableText))
                 .put("composingEnd", BaseInputConnection.getComposingSpanEnd(view.editableText))
                 .put("control", System.identityHashCode(view))
