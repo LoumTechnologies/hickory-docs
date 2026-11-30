@@ -226,6 +226,65 @@ as do the other required native hosts. The browser replay durations are not
 editor latency or memory measurements. All `target/` artifacts are local,
 disposable receipts, not a committed archive.
 
+### Qt large-file measurements and Unicode shaping
+
+The Qt verifier now accepts `--benchmark UTF8_FILE NEW_DIRECTORY`. Each fresh
+process reads one file, mounts the actual embedded widget, then measures
+head/tail seeks, tail key insertion, tail-to-head scrolling and resize between
+800×500 and 560×360 with synchronous native layout/painting.
+The JSON keeps every sample and nearest-rank p50/p95/max. Open and file-read
+times have one observation; the other operations have twenty. Verification
+outside the timed interval checks the inserted source-tail byte, exact source
+restoration after Undo, retained source selection and bounded native text.
+
+The first oversized Unicode run exceeded its 90-second limit. A stopped
+debugger run showed the main thread inside FreeType/PNG color-glyph loading
+through Qt's text shaping during a keypress. The previous fixed native window
+could contain 32,768 units of that line. Unwrapped oversized rows now retain
+four viewport widths of text with a 1,024-unit floor, under the existing
+32,768-unit ceiling. Caret centering and horizontal overlap use the same budget.
+The source and history remain in Rust. A stronger test also exposed a lost
+typing group after deferred display repair; repairs now preserve the group
+current at dispatch while retaining their generation check.
+
+Final measurements used a CMake **Release** Qt host, the release Rust library,
+Qt 6.10.2, X11/Xvfb and unwrapped text. Each row used a fresh process on the
+shared Linux host. Values below are milliseconds; open is one observation,
+and seek/type/scroll/resize are p95 of twenty samples.
+
+| Workload (source bytes) | Open | Seek | Type | Scroll | Resize | RSS mounted / peak MiB |
+|---|---:|---:|---:|---:|---:|---:|
+| Blazor README (238,105) | 21.42 | 2.56 | 0.94 | 2.09 | 2.72 | 136.38 / 137.41 |
+| Blazor ×128 (30,477,440) | 50.07 | 2.80 | 0.83 | 2.09 | 2.72 | 189.77 / 190.29 |
+| 1M CRLF rows (16,000,000) | 68.63 | 17.44 | 3.55 | 17.22 | 23.13 | 164.09 / 164.70 |
+| One Unicode row (15,000,000) | 126.32 | 24.55 | 25.66 | 49.94 | 34.35 | 162.19 / 162.96 |
+
+The many-line input repeats `row café 🐝\r\n` one million times. The oversized
+row repeats `café 🐝 é ` one million times, retaining the combining accent.
+Scaled input repeats the actual tracked Blazor README bytes 128 times. Receipts,
+input hashes, samples and screenshots are in
+`target/editor-linux/qt-final-measurements/`. Earlier diagnostic runs under
+`benchmarks-qt/` and `benchmarks-qt-release/` are separate observations, not
+additional samples for the final table. The initial timeout used the original
+default CMake fixture build, so it is not a controlled Release-to-Release ratio.
+
+RSS is the whole process, including Qt, graphics/font caches, the retained
+original input used for verification and the Rust buffer. Baselines were about
+124 MiB; JSON records baseline, mounted, final and process high-water RSS.
+These numbers are not editor-only allocation counts. Files may be in the OS
+cache, background host load is uncontrolled, and the measurements do not set a
+release latency budget. Scrolling uses source rows for the first three files
+and the global horizontal source scrollbar for the single oversized row.
+
+`--unicode-window-only` passed exact three-key edits and single-step Undo at
+the head, middle and tail of a Unicode line while limiting native shaping
+work. The final horizontal/drag, composition, oversized-input, grouped-history,
+workspace-source, wrapping and native pixel-comparison replays also passed.
+QtTest delivers control key events; physical keyboard/OS IME delivery is a
+separate check. Wrapped/rich-analysis timing, memory under collaboration,
+steady wheel scrolling and the KDE application's embedding remain open, as do
+equivalent GTK/browser and remaining host measurements.
+
 - [Engineer-first dogfooding readiness](engineer-first-readiness.md).
 <book:include file="engineer-first-readiness.md" />
 

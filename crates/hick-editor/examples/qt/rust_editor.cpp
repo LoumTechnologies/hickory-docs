@@ -1466,7 +1466,11 @@ Editor::Window Editor::readWindow(int first, int last, std::size_t start) const 
     if (hick_editor_line_utf16(snapshot_.get(), units(last), &tail) != HICK_EDITOR_OK || start > tail.end) {
         return {};
     }
-    auto stop = start + std::min(tail.end - start, windowLimit);
+    HickEditorRange head{};
+    const auto budget = softWrap_ == SoftWrap::Off
+        && hick_editor_line_utf16(snapshot_.get(), units(first), &head) == HICK_EDITOR_OK
+        && head.end - head.start > windowLimit ? horizontalBudget() : windowLimit;
+    auto stop = start + std::min(tail.end - start, budget);
     auto raw = read({start, stop});
     if (!raw && stop > start) raw = read({start, --stop});
     Window result{first, first, start, {}, {}};
@@ -1802,6 +1806,10 @@ int Editor::horizontalColumns() const {
     return std::max(1, (control_->viewport()->width() - 2 * int(control_->document()->documentMargin())) / width);
 }
 
+std::size_t Editor::horizontalBudget() const {
+    return std::min(windowLimit, std::max<std::size_t>(1024, units(horizontalColumns()) * 4));
+}
+
 void Editor::configureHorizontal(int top, Selection selected, bool followCaret) {
     HickEditorRange row{};
     const bool oversized = hick_editor_line_utf16(snapshot_.get(), units(top), &row) == HICK_EDITOR_OK
@@ -1847,7 +1855,7 @@ void Editor::panHorizontal(int column, Selection selected) {
     const auto needed = origin + std::min(row.end - origin, units(horizontalColumns()) * 2);
     if (repairSelection_ || window_.first != top || !window_.local(origin) || windowEnd < needed) {
         const auto distance = origin - row.start;
-        auto start = origin - std::min(distance, windowLimit / 4);
+        auto start = origin - std::min(distance, horizontalBudget() / 4);
         if (hick_editor_line_at(snapshot_.get(), start, &line) != HICK_EDITOR_OK) ++start;
         const auto last = int(std::min<qint64>(qint64(lineCount() - 1), qint64(top) + visibleRows() + overscan));
         window_ = readWindow(top, last, start);
@@ -1886,19 +1894,21 @@ void Editor::install(int top, Selection selected, bool force, bool followCaret,
         if (hick_editor_line_utf16(snapshot_.get(), units(first), &head) != HICK_EDITOR_OK
             || hick_editor_line_utf16(snapshot_.get(), units(top), &visible) != HICK_EDITOR_OK) return;
         auto start = head.start;
+        const bool wide = softWrap_ == SoftWrap::Off && visible.end - visible.start > windowLimit;
+        const auto budget = wide ? horizontalBudget() : windowLimit;
         // Earlier overscan must leave space for the requested visible rows.
-        if (visible.start - start >= windowLimit / 2) {
+        if (wide || visible.start - start >= budget / 2) {
             first = top;
             start = visible.start;
         }
         std::size_t caretLine = 0;
-        if (followCaret && selected.caret >= start && selected.caret - start >= windowLimit - 2
+        if (followCaret && selected.caret >= start && selected.caret - start >= budget - 2
             && hick_editor_line_at(snapshot_.get(), selected.caret, &caretLine) == HICK_EDITOR_OK
             && caretLine >= units(top) && caretLine < units(top) + units(rows)) {
             HickEditorRange row{};
             if (hick_editor_line_utf16(snapshot_.get(), caretLine, &row) != HICK_EDITOR_OK) return;
             first = int(caretLine);
-            start = std::max(row.start, selected.caret - windowLimit / 2);
+            start = std::max(row.start, selected.caret - budget / 2);
             std::size_t unused = 0;
             if (hick_editor_line_at(snapshot_.get(), start, &unused) != HICK_EDITOR_OK) ++start;
         }
@@ -2360,7 +2370,11 @@ void Editor::queueWindowRepair(Selection selected, bool followCaret) {
     repairSelection_ = selected;
     const auto generation = ++windowGeneration_;
     QTimer::singleShot(0, this, [this, selected, followCaret, generation] {
-        if (generation == windowGeneration_) install(scroll_->value(), selected, true, followCaret);
+        if (generation == windowGeneration_) {
+            const auto run = keyEditRun_;
+            install(scroll_->value(), selected, true, followCaret);
+            keyEditRun_ = run;
+        }
     });
 }
 

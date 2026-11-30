@@ -202,6 +202,7 @@ private:
     void refreshViewport(std::optional<std::size_t> reading = std::nullopt);
     void resizeRange();
     int horizontalColumns() const;
+    std::size_t horizontalBudget() const;
     void configureHorizontal(int top, Selection selected, bool followCaret);
     void panHorizontal(int column, Selection selected);
     void revealParkedSelection();
@@ -1984,7 +1985,11 @@ Editor::Window Editor::readWindow(int first, int last, std::size_t start) const 
     if (hick_editor_line_utf16(snapshot_.get(), units(last), &tail) != HICK_EDITOR_OK || start > tail.end) {
         return {};
     }
-    auto stop = start + std::min(tail.end - start, windowLimit);
+    HickEditorRange head{};
+    const auto budget = softWrap_ == SoftWrap::Off
+        && hick_editor_line_utf16(snapshot_.get(), units(first), &head) == HICK_EDITOR_OK
+        && head.end - head.start > windowLimit ? horizontalBudget() : windowLimit;
+    auto stop = start + std::min(tail.end - start, budget);
     auto raw = read({start, stop});
     if (!raw && stop > start) raw = read({start, --stop});
     Window result{first, first, start, {}, {}};
@@ -2272,6 +2277,14 @@ and reload around a distant destination. Qt still supplies the pixel
 geometry for that span. Keep the authored selection while panning and leave
 ordinary lines on the platform's own horizontal scrollbar.
 
+A fixed 32,768-unit native slice is still too expensive for an oversized line
+with many color emoji: Qt can decode glyph PNGs while recomputing advances for
+each key. In unwrapped oversized rows, budget four viewport widths with a
+1,024-unit floor and retain nearby source context. Center distant carets using
+that same budget and pan with a quarter-window overlap. Keep the 32,768-unit
+ceiling and existing wrapped-row policy. Source selection and history remain
+in the Rust document, independently of the smaller native shaping window.
+
 <qthost:copy id="editor-qt-scroll">
 int Editor::visibleRows() const {
     const int height = std::max(1, QFontMetrics(control_->font()).lineSpacing());
@@ -2343,6 +2356,10 @@ int Editor::horizontalColumns() const {
     return std::max(1, (control_->viewport()->width() - 2 * int(control_->document()->documentMargin())) / width);
 }
 
+std::size_t Editor::horizontalBudget() const {
+    return std::min(windowLimit, std::max<std::size_t>(1024, units(horizontalColumns()) * 4));
+}
+
 void Editor::configureHorizontal(int top, Selection selected, bool followCaret) {
     HickEditorRange row{};
     const bool oversized = hick_editor_line_utf16(snapshot_.get(), units(top), &row) == HICK_EDITOR_OK
@@ -2388,7 +2405,7 @@ void Editor::panHorizontal(int column, Selection selected) {
     const auto needed = origin + std::min(row.end - origin, units(horizontalColumns()) * 2);
     if (repairSelection_ || window_.first != top || !window_.local(origin) || windowEnd < needed) {
         const auto distance = origin - row.start;
-        auto start = origin - std::min(distance, windowLimit / 4);
+        auto start = origin - std::min(distance, horizontalBudget() / 4);
         if (hick_editor_line_at(snapshot_.get(), start, &line) != HICK_EDITOR_OK) ++start;
         const auto last = int(std::min<qint64>(qint64(lineCount() - 1), qint64(top) + visibleRows() + overscan));
         window_ = readWindow(top, last, start);
@@ -2427,19 +2444,21 @@ void Editor::install(int top, Selection selected, bool force, bool followCaret,
         if (hick_editor_line_utf16(snapshot_.get(), units(first), &head) != HICK_EDITOR_OK
             || hick_editor_line_utf16(snapshot_.get(), units(top), &visible) != HICK_EDITOR_OK) return;
         auto start = head.start;
+        const bool wide = softWrap_ == SoftWrap::Off && visible.end - visible.start > windowLimit;
+        const auto budget = wide ? horizontalBudget() : windowLimit;
         // Earlier overscan must leave space for the requested visible rows.
-        if (visible.start - start >= windowLimit / 2) {
+        if (wide || visible.start - start >= budget / 2) {
             first = top;
             start = visible.start;
         }
         std::size_t caretLine = 0;
-        if (followCaret && selected.caret >= start && selected.caret - start >= windowLimit - 2
+        if (followCaret && selected.caret >= start && selected.caret - start >= budget - 2
             && hick_editor_line_at(snapshot_.get(), selected.caret, &caretLine) == HICK_EDITOR_OK
             && caretLine >= units(top) && caretLine < units(top) + units(rows)) {
             HickEditorRange row{};
             if (hick_editor_line_utf16(snapshot_.get(), caretLine, &row) != HICK_EDITOR_OK) return;
             first = int(caretLine);
-            start = std::max(row.start, selected.caret - windowLimit / 2);
+            start = std::max(row.start, selected.caret - budget / 2);
             std::size_t unused = 0;
             if (hick_editor_line_at(snapshot_.get(), start, &unused) != HICK_EDITOR_OK) ++start;
         }
@@ -2742,7 +2761,11 @@ commands for hosts with their own Edit menus.
 
 Keep the native window's undo disabled. Group consecutive key edits only
 when their source ranges can be represented by a single guarded replacement.
-A newline, guarded command, window remount or history replay ends the group.
+A newline, guarded command, user navigation/window remount or history replay
+ends the group. A deferred display repair after native input retains the key
+run current when that repair executes, under the existing generation check.
+It must not turn a continuous typing run into one Undo step per key, or
+resurrect a run that an intervening user action already ended.
 Keep the selection before the first edit and after the last edit so Undo
 can restore the directed source range even after it leaves the viewport.
 Replica editors pass the same boundary to Yrs while broadcasting each key as
@@ -2754,7 +2777,11 @@ void Editor::queueWindowRepair(Selection selected, bool followCaret) {
     repairSelection_ = selected;
     const auto generation = ++windowGeneration_;
     QTimer::singleShot(0, this, [this, selected, followCaret, generation] {
-        if (generation == windowGeneration_) install(scroll_->value(), selected, true, followCaret);
+        if (generation == windowGeneration_) {
+            const auto run = keyEditRun_;
+            install(scroll_->value(), selected, true, followCaret);
+            keyEditRun_ = run;
+        }
     });
 }
 
@@ -6319,12 +6346,173 @@ void verifyLarge(const QByteArray& demo, const QDir& dir, const QFont& font) {
                 static_cast<long long>(source.size()), static_cast<long long>(localUnits), mountMs, seekMs);
 }
 
+</qthost:copy>
+
+## Measure the embedded native control
+
+Run `--benchmark UTF8_FILE NEW_DIRECTORY` in a fresh process per workload.
+Measure file reading separately, then time mounted native layout/paint for open,
+seek, a real key insertion, source-row scrolling and resize. Preserve all samples;
+verify exact source bytes after Undo outside the timing interval. Linux RSS
+includes the fixture's original byte array, Qt and allocator caches, so report
+process baseline, mounted, final and high-water values rather than calling the
+whole process footprint editor-only memory. Missing `/proc` data stays null.
+These unwrapped measurements do not establish wrapping or background-analysis
+responsiveness; those require their own focused runs.
+
+The Unicode witness first bounds native shaping work and verifies source edits
+at three distant offsets. It does not replace color emoji with ASCII or change
+the font to hide expensive shaping. The benchmark then records operations on
+the same mounted component. Run `--unicode-window-only` for the focused safety
+check without collecting timings.
+
+<qthost:copy id="editor-qt-benchmark">
+void verifyUnicodeWindow() {
+    const auto source = QStringLiteral("café 🐝 e\u0301 ").repeated(20'000);
+    const auto bytes = source.toUtf8();
+    Editor editor(bytes);
+    auto *input = editor.textControl();
+    input->setFont(QFontDatabase::systemFont(QFontDatabase::FixedFont));
+    editor.resize(800, 500);
+    editor.show();
+    QApplication::processEvents();
+    for (const auto at : {qsizetype(0), source.size() / 2, source.size()}) {
+        require(editor.reveal(std::size_t(at)), "Could not reveal the Unicode source boundary.");
+        QApplication::processEvents();
+        require(input->toPlainText().size() <= 4096, "The Unicode line mounted excessive native shaping work.");
+        for (const auto key : {Qt::Key_X, Qt::Key_Y, Qt::Key_Z}) {
+            QTest::keyClick(input, key);
+            QApplication::processEvents();
+        }
+        const auto expected = QString(source).insert(at, QStringLiteral("xyz")).toUtf8();
+        auto snapshot = editor.captureSource();
+        require(hick_editor_snapshot_equal_bytes(snapshot.get(), reinterpret_cast<const uint8_t *>(expected.constData()), expected.size()),
+                "Typing in the Unicode window changed the wrong source bytes.");
+        require(editor.undo() && editor.sourceSelection().caret == std::size_t(at), "Unicode Undo lost the source caret.");
+        snapshot = editor.captureSource();
+        require(hick_editor_snapshot_equal_bytes(snapshot.get(), reinterpret_cast<const uint8_t *>(bytes.constData()), bytes.size()),
+                "Unicode Undo did not restore the exact source.");
+    }
+    std::puts("Verified bounded Unicode shaping and exact edits/Undo at the head, middle and tail.");
+}
+
+// Timings include native layout and a synchronous paint, but exclude byte verification.
+QJsonValue residentMemory(const char *field) {
+    QFile status(QStringLiteral("/proc/self/status"));
+    if (!status.open(QIODevice::ReadOnly)) return QJsonValue::Null;
+    for (const auto &line : status.readAll().split('\n')) {
+        if (!line.startsWith(field)) continue;
+        const auto columns = line.simplified().split(' ');
+        if (columns.size() >= 2) return double(columns[1].toLongLong()) * 1024;
+    }
+    return QJsonValue::Null;
+}
+
+void benchmarkEditor(const QString &path, const QDir &output) {
+    const auto baselineRss = residentMemory("VmRSS:");
+    QFile file(path);
+    require(file.open(QIODevice::ReadOnly), "Open an existing UTF-8 benchmark file.");
+    QElapsedTimer elapsed;
+    elapsed.start();
+    const auto source = file.readAll();
+    const auto readMs = elapsed.nsecsElapsed() / 1e6;
+    QJsonObject observations;
+    const auto measure = [&](const char *name, auto action) {
+        elapsed.restart();
+        action();
+        const auto ms = elapsed.nsecsElapsed() / 1e6;
+        auto values = observations.value(name).toArray();
+        values.append(ms);
+        observations.insert(name, values);
+    };
+    std::unique_ptr<Editor> editor;
+    measure("openPaintMs", [&] {
+        editor = std::make_unique<Editor>(source);
+        editor->textControl()->setFont(QFontDatabase::systemFont(QFontDatabase::FixedFont));
+        editor->resize(800, 500);
+        editor->show();
+        QApplication::processEvents();
+        editor->grab();
+    });
+    const auto mountedRss = residentMemory("VmRSS:");
+    auto *input = editor->textControl();
+    const auto length = hick_editor_utf16_length(editor->captureSource().get());
+    const auto paint = [&] { QApplication::processEvents(); editor->grab(); };
+    for (int sample = 0; sample < 20; ++sample) {
+        measure("seekPaintMs", [&] { require(editor->reveal(sample % 2 ? 0 : length), "Benchmark seek refused."); paint(); });
+        require(editor->reveal(length), "Benchmark tail refused.");
+        paint();
+        measure("typePaintMs", [&] { QTest::keyClick(input, Qt::Key_X); paint(); });
+        const auto typed = editor->captureSource();
+        HickEditorRange inserted{};
+        uint8_t byte = 0;
+        require(hick_editor_utf16_length(typed.get()) == length + 1
+                && editor->sourceSelection().caret == length + 1
+                && hick_editor_utf8_range(typed.get(), length, length + 1, &inserted) == HICK_EDITOR_OK
+                && inserted.end - inserted.start == 1
+                && hick_editor_read_utf8(typed.get(), inserted.start, inserted.end, &byte, 1) == HICK_EDITOR_OK && byte == 'x',
+                "Benchmark typing missed the source tail.");
+        require(editor->undo(), "Benchmark Undo refused.");
+        paint();
+        measure("scrollPaintMs", [&] {
+            auto *bar = editor->documentScrollBar();
+            if (bar->maximum() == 0) bar = editor->longLineScrollBar();
+            require(bar->maximum() > 0 && bar->value() > bar->minimum(), "Benchmark needs a scrollable tail.");
+            bar->setValue(bar->minimum());
+            paint();
+        });
+        const auto selected = editor->sourceSelection();
+        measure("resizePaintMs", [&] { editor->resize(sample % 2 ? 800 : 560, sample % 2 ? 500 : 360); paint(); });
+        const auto after = editor->sourceSelection();
+        require(after.anchor == selected.anchor && after.caret == selected.caret, "Benchmark resize changed source selection.");
+        const auto snapshot = editor->captureSource();
+        require(hick_editor_snapshot_equal_bytes(snapshot.get(), reinterpret_cast<const uint8_t *>(source.constData()), source.size()),
+                "Benchmark changed source bytes after Undo or layout.");
+        require(input->toPlainText().size() <= 32768, "Benchmark exceeded the native text window.");
+    }
+    require(editor->grab().save(output.filePath("viewport.png")), "Could not save benchmark viewport.");
+    QJsonObject summary;
+    for (auto it = observations.begin(); it != observations.end(); ++it) {
+        auto samples = it.value().toArray();
+        std::vector<double> sorted;
+        for (const auto &sample : samples) sorted.push_back(sample.toDouble());
+        std::sort(sorted.begin(), sorted.end());
+        summary.insert(it.key(), QJsonObject{{"samples", samples}, {"p50", sorted[(sorted.size() - 1) / 2]},
+            {"p95", sorted[(sorted.size() * 95 + 99) / 100 - 1]}, {"max", sorted.back()}});
+    }
+    QJsonObject receipt{{"source", path}, {"sourceBytes", double(source.size())}, {"sourceUtf16", double(length)},
+        {"qtVersion", qVersion()}, {"platform", QApplication::platformName()}, {"policy", "off"},
+        {"scrollAxis", editor->documentScrollBar()->maximum() > 0 ? "source-rows" : "long-line"},
+        {"fileReadMs", readMs}, {"baselineRssBytes", baselineRss}, {"mountedRssBytes", mountedRss},
+        {"finalRssBytes", residentMemory("VmRSS:")}, {"processPeakRssBytes", residentMemory("VmHWM:")},
+        {"nativeUtf16Units", input->toPlainText().size()}, {"operations", summary}};
+    QFile result(output.filePath("benchmark.json"));
+    require(result.open(QIODevice::WriteOnly | QIODevice::NewOnly), "Use a fresh benchmark output directory.");
+    const auto bytes = QJsonDocument(receipt).toJson();
+    require(result.write(bytes) == bytes.size() && result.flush(), "Could not persist benchmark measurements.");
+}
+
+</qthost:copy>
+
+Select one focused replay or a benchmark explicitly. A benchmark refuses an
+existing output directory and keeps verification outside its measured samples.
+
+<qthost:copy id="editor-qt-verifier-main">
 } // namespace
 
 int main(int argc, char** argv) {
     QApplication app(argc, argv);
     try {
         const auto args = app.arguments();
+        if (args == QStringList{args.first(), QStringLiteral("--unicode-window-only")}) {
+            verifyUnicodeWindow();
+            return 0;
+        }
+        if (args.size() == 4 && args.at(1) == QStringLiteral("--benchmark")) {
+            require(QDir().mkdir(args.at(3)), "Use a fresh benchmark output directory.");
+            benchmarkEditor(args.at(2), QDir(args.at(3)));
+            return 0;
+        }
         if (args.size() == 3 && args.at(1) == QStringLiteral("--find-only")) {
             QFile demo(args.at(2));
             require(demo.open(QIODevice::ReadOnly), "Could not read the .NET benchmark source.");
@@ -6478,7 +6666,7 @@ int main(int argc, char** argv) {
 <qthost:file path="crates/hick-editor/examples/qt/rust_editor.hpp"><qthost:paste select="#editor-qt-widget-interface"/></qthost:file>
 <qthost:file path="crates/hick-editor/examples/qt/rust_editor.cpp"><qthost:paste select="#editor-qt-edit-span"/><qthost:paste select="#editor-qt-mount"/><qthost:paste select="#editor-qt-window"/><qthost:paste select="#editor-qt-scroll"/><qthost:paste select="#editor-qt-replica"/><qthost:paste select="#editor-qt-commit"/><qthost:paste select="#editor-qt-room"/></qthost:file>
 <qthost:file path="crates/hick-editor/examples/qt/CMakeLists.txt"><qthost:paste select="#editor-qt-cmake"/></qthost:file>
-<qthost:file path="crates/hick-editor/examples/qt/verify.cpp"><qthost:paste select="#editor-qt-replay"/><qthost:paste select="#editor-qt-large-workload"/></qthost:file>
+<qthost:file path="crates/hick-editor/examples/qt/verify.cpp"><qthost:paste select="#editor-qt-replay"/><qthost:paste select="#editor-qt-large-workload"/><qthost:paste select="#editor-qt-benchmark"/><qthost:paste select="#editor-qt-verifier-main"/></qthost:file>
 
 From the repository root, build with a Qt 6.8 or newer SDK. Set the
 `CMAKE_PREFIX_PATH` environment variable to its installation prefix when Qt

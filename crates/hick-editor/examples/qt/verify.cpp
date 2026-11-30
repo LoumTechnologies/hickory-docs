@@ -2419,12 +2419,146 @@ void verifyLarge(const QByteArray& demo, const QDir& dir, const QFont& font) {
                 static_cast<long long>(source.size()), static_cast<long long>(localUnits), mountMs, seekMs);
 }
 
+void verifyUnicodeWindow() {
+    const auto source = QStringLiteral("café 🐝 e\u0301 ").repeated(20'000);
+    const auto bytes = source.toUtf8();
+    Editor editor(bytes);
+    auto *input = editor.textControl();
+    input->setFont(QFontDatabase::systemFont(QFontDatabase::FixedFont));
+    editor.resize(800, 500);
+    editor.show();
+    QApplication::processEvents();
+    for (const auto at : {qsizetype(0), source.size() / 2, source.size()}) {
+        require(editor.reveal(std::size_t(at)), "Could not reveal the Unicode source boundary.");
+        QApplication::processEvents();
+        require(input->toPlainText().size() <= 4096, "The Unicode line mounted excessive native shaping work.");
+        for (const auto key : {Qt::Key_X, Qt::Key_Y, Qt::Key_Z}) {
+            QTest::keyClick(input, key);
+            QApplication::processEvents();
+        }
+        const auto expected = QString(source).insert(at, QStringLiteral("xyz")).toUtf8();
+        auto snapshot = editor.captureSource();
+        require(hick_editor_snapshot_equal_bytes(snapshot.get(), reinterpret_cast<const uint8_t *>(expected.constData()), expected.size()),
+                "Typing in the Unicode window changed the wrong source bytes.");
+        require(editor.undo() && editor.sourceSelection().caret == std::size_t(at), "Unicode Undo lost the source caret.");
+        snapshot = editor.captureSource();
+        require(hick_editor_snapshot_equal_bytes(snapshot.get(), reinterpret_cast<const uint8_t *>(bytes.constData()), bytes.size()),
+                "Unicode Undo did not restore the exact source.");
+    }
+    std::puts("Verified bounded Unicode shaping and exact edits/Undo at the head, middle and tail.");
+}
+
+// Timings include native layout and a synchronous paint, but exclude byte verification.
+QJsonValue residentMemory(const char *field) {
+    QFile status(QStringLiteral("/proc/self/status"));
+    if (!status.open(QIODevice::ReadOnly)) return QJsonValue::Null;
+    for (const auto &line : status.readAll().split('\n')) {
+        if (!line.startsWith(field)) continue;
+        const auto columns = line.simplified().split(' ');
+        if (columns.size() >= 2) return double(columns[1].toLongLong()) * 1024;
+    }
+    return QJsonValue::Null;
+}
+
+void benchmarkEditor(const QString &path, const QDir &output) {
+    const auto baselineRss = residentMemory("VmRSS:");
+    QFile file(path);
+    require(file.open(QIODevice::ReadOnly), "Open an existing UTF-8 benchmark file.");
+    QElapsedTimer elapsed;
+    elapsed.start();
+    const auto source = file.readAll();
+    const auto readMs = elapsed.nsecsElapsed() / 1e6;
+    QJsonObject observations;
+    const auto measure = [&](const char *name, auto action) {
+        elapsed.restart();
+        action();
+        const auto ms = elapsed.nsecsElapsed() / 1e6;
+        auto values = observations.value(name).toArray();
+        values.append(ms);
+        observations.insert(name, values);
+    };
+    std::unique_ptr<Editor> editor;
+    measure("openPaintMs", [&] {
+        editor = std::make_unique<Editor>(source);
+        editor->textControl()->setFont(QFontDatabase::systemFont(QFontDatabase::FixedFont));
+        editor->resize(800, 500);
+        editor->show();
+        QApplication::processEvents();
+        editor->grab();
+    });
+    const auto mountedRss = residentMemory("VmRSS:");
+    auto *input = editor->textControl();
+    const auto length = hick_editor_utf16_length(editor->captureSource().get());
+    const auto paint = [&] { QApplication::processEvents(); editor->grab(); };
+    for (int sample = 0; sample < 20; ++sample) {
+        measure("seekPaintMs", [&] { require(editor->reveal(sample % 2 ? 0 : length), "Benchmark seek refused."); paint(); });
+        require(editor->reveal(length), "Benchmark tail refused.");
+        paint();
+        measure("typePaintMs", [&] { QTest::keyClick(input, Qt::Key_X); paint(); });
+        const auto typed = editor->captureSource();
+        HickEditorRange inserted{};
+        uint8_t byte = 0;
+        require(hick_editor_utf16_length(typed.get()) == length + 1
+                && editor->sourceSelection().caret == length + 1
+                && hick_editor_utf8_range(typed.get(), length, length + 1, &inserted) == HICK_EDITOR_OK
+                && inserted.end - inserted.start == 1
+                && hick_editor_read_utf8(typed.get(), inserted.start, inserted.end, &byte, 1) == HICK_EDITOR_OK && byte == 'x',
+                "Benchmark typing missed the source tail.");
+        require(editor->undo(), "Benchmark Undo refused.");
+        paint();
+        measure("scrollPaintMs", [&] {
+            auto *bar = editor->documentScrollBar();
+            if (bar->maximum() == 0) bar = editor->longLineScrollBar();
+            require(bar->maximum() > 0 && bar->value() > bar->minimum(), "Benchmark needs a scrollable tail.");
+            bar->setValue(bar->minimum());
+            paint();
+        });
+        const auto selected = editor->sourceSelection();
+        measure("resizePaintMs", [&] { editor->resize(sample % 2 ? 800 : 560, sample % 2 ? 500 : 360); paint(); });
+        const auto after = editor->sourceSelection();
+        require(after.anchor == selected.anchor && after.caret == selected.caret, "Benchmark resize changed source selection.");
+        const auto snapshot = editor->captureSource();
+        require(hick_editor_snapshot_equal_bytes(snapshot.get(), reinterpret_cast<const uint8_t *>(source.constData()), source.size()),
+                "Benchmark changed source bytes after Undo or layout.");
+        require(input->toPlainText().size() <= 32768, "Benchmark exceeded the native text window.");
+    }
+    require(editor->grab().save(output.filePath("viewport.png")), "Could not save benchmark viewport.");
+    QJsonObject summary;
+    for (auto it = observations.begin(); it != observations.end(); ++it) {
+        auto samples = it.value().toArray();
+        std::vector<double> sorted;
+        for (const auto &sample : samples) sorted.push_back(sample.toDouble());
+        std::sort(sorted.begin(), sorted.end());
+        summary.insert(it.key(), QJsonObject{{"samples", samples}, {"p50", sorted[(sorted.size() - 1) / 2]},
+            {"p95", sorted[(sorted.size() * 95 + 99) / 100 - 1]}, {"max", sorted.back()}});
+    }
+    QJsonObject receipt{{"source", path}, {"sourceBytes", double(source.size())}, {"sourceUtf16", double(length)},
+        {"qtVersion", qVersion()}, {"platform", QApplication::platformName()}, {"policy", "off"},
+        {"scrollAxis", editor->documentScrollBar()->maximum() > 0 ? "source-rows" : "long-line"},
+        {"fileReadMs", readMs}, {"baselineRssBytes", baselineRss}, {"mountedRssBytes", mountedRss},
+        {"finalRssBytes", residentMemory("VmRSS:")}, {"processPeakRssBytes", residentMemory("VmHWM:")},
+        {"nativeUtf16Units", input->toPlainText().size()}, {"operations", summary}};
+    QFile result(output.filePath("benchmark.json"));
+    require(result.open(QIODevice::WriteOnly | QIODevice::NewOnly), "Use a fresh benchmark output directory.");
+    const auto bytes = QJsonDocument(receipt).toJson();
+    require(result.write(bytes) == bytes.size() && result.flush(), "Could not persist benchmark measurements.");
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
     QApplication app(argc, argv);
     try {
         const auto args = app.arguments();
+        if (args == QStringList{args.first(), QStringLiteral("--unicode-window-only")}) {
+            verifyUnicodeWindow();
+            return 0;
+        }
+        if (args.size() == 4 && args.at(1) == QStringLiteral("--benchmark")) {
+            require(QDir().mkdir(args.at(3)), "Use a fresh benchmark output directory.");
+            benchmarkEditor(args.at(2), QDir(args.at(3)));
+            return 0;
+        }
         if (args.size() == 3 && args.at(1) == QStringLiteral("--find-only")) {
             QFile demo(args.at(2));
             require(demo.open(QIODevice::ReadOnly), "Could not read the .NET benchmark source.");

@@ -187,6 +187,7 @@ private:
     void refreshViewport(std::optional<std::size_t> reading = std::nullopt);
     void resizeRange();
     int horizontalColumns() const;
+    std::size_t horizontalBudget() const;
     void configureHorizontal(int top, Selection selected, bool followCaret);
     void panHorizontal(int column, Selection selected);
     void revealParkedSelection();

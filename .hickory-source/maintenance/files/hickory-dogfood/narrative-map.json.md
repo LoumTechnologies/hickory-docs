@@ -582,6 +582,22 @@ The entry below owns this output. Its metadata is separate from semantic verific
       "original_range": null
     },
     {
+      "id": "editor-qt-benchmark",
+      "output": "crates/hick-editor/examples/qt/verify.cpp",
+      "page": ".hickory-source/mechanisms/crates/hick-editor/qt-host.md",
+      "symbol": "Measure mounted native operations and bound Unicode shaping work",
+      "basis": "explained-behavior",
+      "original_range": null
+    },
+    {
+      "id": "editor-qt-verifier-main",
+      "output": "crates/hick-editor/examples/qt/verify.cpp",
+      "page": ".hickory-source/mechanisms/crates/hick-editor/qt-host.md",
+      "symbol": "Select focused Qt witnesses and fresh benchmark captures",
+      "basis": "explained-behavior",
+      "original_range": null
+    },
+    {
       "id": "editor-qt-large-workload",
       "output": "crates/hick-editor/examples/qt/verify.cpp",
       "page": ".hickory-source/mechanisms/crates/hick-editor/qt-host.md",
