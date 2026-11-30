@@ -36472,6 +36472,7 @@ The entry below owns this output. Its metadata is separate from semantic verific
       "fragments": [
         "editor-browser-fixture-replay",
         "editor-browser-history-replay",
+        "editor-browser-large-range-replays",
         "editor-browser-native-replays"
       ],
       "narrative_owner": "mechanism:crates/hick-editor"

@@ -11,6 +11,7 @@ const MAX_WINDOWED_LINE_UNITS = 262_144;
 const LINE_SHAPE_UNITS = 4096;
 const HORIZONTAL_WINDOW_UNITS = 4096;
 const MAX_SCROLL_WIDTH = 8_000_000;
+const MAX_SCROLL_HEIGHT = 8_000_000;
 
 export type SoftWrap = "prose" | "code";
 
@@ -461,6 +462,48 @@ function mount(buffer: EditorDocument, viewport: HTMLDivElement, spacer: HTMLDiv
   };
   const logicalAt = (y: number) => wrapRows?.lineAt(y) ?? Math.max(0, Math.floor(y / ROW_HEIGHT));
   const displayHeight = () => Math.max(viewport.clientHeight, lineTop(snapshot.lines));
+  let verticalScale = 1;
+  let physicalTop = 0;
+  let retainedTop = 0;
+  let nativeInputTop = 0;
+  const verticalViewport = {
+    get top() {
+      return viewport.scrollTop === physicalTop ? retainedTop : viewport.scrollTop * verticalScale;
+    },
+    set top(value: number) {
+      const target = Math.max(0, Math.min(displayHeight() - viewport.clientHeight, value));
+      const physical = target / verticalScale;
+      viewport.scrollTop = physical;
+      physicalTop = viewport.scrollTop;
+      retainedTop = Math.abs(physicalTop - physical) <= 1 ? target : physicalTop * verticalScale;
+      rebaseNativeTop();
+    },
+  };
+  const nativeY = (y: number) => y - verticalViewport.top + viewport.scrollTop;
+  function rebaseNativeTop() { input.style.top = `${nativeY(nativeInputTop)}px`; }
+  function setNativeTop(y: number) { nativeInputTop = y; rebaseNativeTop(); }
+  function updateScrollHeight() {
+    const top = verticalViewport.top;
+    const logicalHeight = displayHeight();
+    const physicalHeight = Math.min(MAX_SCROLL_HEIGHT, logicalHeight);
+    verticalScale = Math.max(1, (logicalHeight - viewport.clientHeight) / Math.max(1, physicalHeight - viewport.clientHeight));
+    spacer.style.height = `${physicalHeight}px`;
+    // An overscanned native window must not extend the physical scroll range.
+    spacer.style.overflow = verticalScale > 1 ? "clip" : "";
+    verticalViewport.top = top;
+  }
+  function wheel(event: WheelEvent) {
+    if (verticalScale <= 1 || composing || event.ctrlKey || !event.deltaY) return;
+    const unit = event.deltaMode === 1 ? ROW_HEIGHT : event.deltaMode === 2 ? viewport.clientHeight : 1;
+    const before = verticalViewport.top;
+    verticalViewport.top += event.deltaY * unit;
+    if (verticalViewport.top !== before) {
+      // Preventing the vertical default also suppresses a diagonal wheel's X.
+      if (event.deltaX) (horizontal ? viewport : input).scrollLeft += event.deltaX * unit;
+      event.preventDefault();
+    }
+  }
+
 
   function paragraphSlice(group: WrappedParagraph, offset: number) {
     const part = wrappedPart(group.breaks, offset);
@@ -596,10 +639,10 @@ function mount(buffer: EditorDocument, viewport: HTMLDivElement, spacer: HTMLDiv
     const index = snapshot.importCodeWindow(range, packet);
     if (!index) return;
     const old = largeCodeWindow;
-    const top = logicalAt(viewport.scrollTop);
-    const inset = viewport.scrollTop - lineTop(top);
+    const top = logicalAt(verticalViewport.top);
+    const inset = verticalViewport.top - lineTop(top);
     const selection = selected();
-    const fragment = visualSliceAtY(top, viewport.scrollTop);
+    const fragment = visualSliceAtY(top, verticalViewport.top);
     retainLongWrapAnchor(top, inset);
     cancelLongWrap();
     for (let line = snapshot.lineAt(range.start) ?? 0; line < snapshot.lines; line++) {
@@ -640,20 +683,20 @@ function mount(buffer: EditorDocument, viewport: HTMLDivElement, spacer: HTMLDiv
     cancelLongWrap();
     releaseCodeContext();
     if (!wrapRows) return;
-    const row = Math.min(snapshot.lines - 1, logicalAt(viewport.scrollTop));
-    const inset = Math.max(0, viewport.scrollTop - lineTop(row));
+    const row = Math.min(snapshot.lines - 1, logicalAt(verticalViewport.top));
+    const inset = Math.max(0, verticalViewport.top - lineTop(row));
     wrapRows = new SoftRowIndex(snapshot.lines);
     if (detached) return;
     wrapAnchor = { row, inset };
-    spacer.style.height = `${displayHeight()}px`;
-    viewport.scrollTop = lineTop(row);
+    updateScrollHeight();
+    verticalViewport.top = lineTop(row);
   }
 
   function setProseParagraphs(next?: readonly Span[]) {
     requestedParagraphs = next;
     if (composing || paragraphs === next) return;
-    const row = logicalAt(viewport.scrollTop);
-    const inset = viewport.scrollTop - layoutTop(row);
+    const row = logicalAt(verticalViewport.top);
+    const inset = verticalViewport.top - layoutTop(row);
     paragraphs = next;
     if (softWrap !== "prose" || detached) return;
     retainLongWrapAnchor(row, inset);
@@ -679,7 +722,7 @@ function mount(buffer: EditorDocument, viewport: HTMLDivElement, spacer: HTMLDiv
 
   function longWrapRowIsVisible(row: number) {
     const y = lineTop(row);
-    return y + ROW_HEIGHT > viewport.scrollTop && y < viewport.scrollTop + viewport.clientHeight;
+    return y + ROW_HEIGHT > verticalViewport.top && y < verticalViewport.top + viewport.clientHeight;
   }
 
   function beginLongWrap(row: number) {
@@ -794,20 +837,20 @@ function mount(buffer: EditorDocument, viewport: HTMLDivElement, spacer: HTMLDiv
     const caret = selection.direction === "backward" ? selection.start : selection.end;
     const top = lineTop(line);
     const anchor = longWrapAnchor?.row === line && longWrapAnchor.fallbackTop !== undefined
-      && Math.abs(viewport.scrollTop - longWrapAnchor.fallbackTop) < 1
+      && Math.abs(verticalViewport.top - longWrapAnchor.fallbackTop) < 1
       ? longWrapAnchor : undefined;
     if (longWrapAnchor?.row === line) longWrapAnchor = undefined;
-    const wasVisible = anchor ? anchor.caret === caret : caret >= range.start && caret <= range.end && top + ROW_HEIGHT > viewport.scrollTop
-      && top < viewport.scrollTop + viewport.clientHeight;
+    const wasVisible = anchor ? anchor.caret === caret : caret >= range.start && caret <= range.end && top + ROW_HEIGHT > verticalViewport.top
+      && top < verticalViewport.top + viewport.clientHeight;
     if (windowed?.length && wrapRows) {
-      const scrollY = viewport.scrollTop;
+      const scrollY = verticalViewport.top;
       const readingRow = logicalAt(scrollY);
       const oldTop = lineTop(readingRow);
       wrapRows.add(line, windowed);
       const shift = lineTop(readingRow) - oldTop;
       if (shift) {
-        spacer.style.height = `${displayHeight()}px`;
-        viewport.scrollTop = scrollY + shift;
+        updateScrollHeight();
+        verticalViewport.top = scrollY + shift;
       }
     }
     install(selection, true, wasVisible);
@@ -816,7 +859,7 @@ function mount(buffer: EditorDocument, viewport: HTMLDivElement, spacer: HTMLDiv
       const y = visualSlice(line, anchor.offset)?.y;
       const caretY = wasVisible ? visualSlice(line, caret, selection.upstream)?.y : undefined;
       if (y !== undefined) {
-        viewport.scrollTop = caretY === undefined ? y + anchor.inset
+        verticalViewport.top = caretY === undefined ? y + anchor.inset
           : Math.min(caretY, Math.max(y + anchor.inset, caretY + ROW_HEIGHT - viewport.clientHeight));
         if (verticalSlice) install(selection);
       }
@@ -912,7 +955,7 @@ function mount(buffer: EditorDocument, viewport: HTMLDivElement, spacer: HTMLDiv
     if (!softWrap || detached || width <= 24
       || measuringLongWrapRow !== undefined && longWrapRowIsVisible(measuringLongWrapRow)) return;
     const stop = text.source(text.text.length);
-    for (let line = top; line <= text.last && lineTop(line) < viewport.scrollTop + viewport.clientHeight; line++) {
+    for (let line = top; line <= text.last && lineTop(line) < verticalViewport.top + viewport.clientHeight; line++) {
       const span = snapshot.line(line);
       if (!span || paragraphAt(line) || wrapRows?.breaks.has(line)) continue;
       if (span.end - span.start <= IMMEDIATE_WRAP_UNITS) continue;
@@ -942,8 +985,8 @@ function mount(buffer: EditorDocument, viewport: HTMLDivElement, spacer: HTMLDiv
       const selection = selected();
       const caret = selection.direction === "backward" ? selection.start : selection.end;
       const caretY = snapshot.lineAt(caret) === top ? visualSlice(top, caret, selection.upstream)?.y : undefined;
-      const visible = caretY !== undefined && caretY + ROW_HEIGHT > viewport.scrollTop
-        && caretY < viewport.scrollTop + viewport.clientHeight;
+      const visible = caretY !== undefined && caretY + ROW_HEIGHT > verticalViewport.top
+        && caretY < verticalViewport.top + viewport.clientHeight;
       longWrapAnchor = { row: top, offset: previous[part - 1]?.at ?? span.start,
         inset: Math.max(0, inset) % ROW_HEIGHT, caret: visible ? caret : undefined };
     } else if (longWrapAnchor?.row !== top) longWrapAnchor = undefined;
@@ -952,7 +995,7 @@ function mount(buffer: EditorDocument, viewport: HTMLDivElement, spacer: HTMLDiv
   function resetWrapMetrics(top: number, inset: number, width: number) {
     retainLongWrapAnchor(top, inset);
     if (longWrapAnchor?.row !== top && (wrapRows?.breaks.has(top) || wrapRows?.paragraphs.has(top))) {
-      const slice = visualSliceAtY(top, viewport.scrollTop);
+      const slice = visualSliceAtY(top, verticalViewport.top);
       if (slice) wrapAnchor = { row: top, inset, source: slice.start };
     }
     wrapWidth = width;
@@ -968,7 +1011,7 @@ function mount(buffer: EditorDocument, viewport: HTMLDivElement, spacer: HTMLDiv
   function wrapWindow(text: TextWindow, top: number): { window: TextWindow; scrollTop?: number } {
     const width = input.clientWidth - 4;
     const anchor = wrapAnchor;
-    const inset = anchor?.inset ?? viewport.scrollTop - lineTop(top);
+    const inset = anchor?.inset ?? verticalViewport.top - lineTop(top);
     wrapAnchor = undefined;
     if (!wrapRows || !softWrap || width <= 24) return { window: text };
     const breaks: SoftBreak[] = [];
@@ -1057,7 +1100,7 @@ function mount(buffer: EditorDocument, viewport: HTMLDivElement, spacer: HTMLDiv
   function setSoftWrap(next?: SoftWrap) {
     requestedSoftWrap = next;
     if (softWrap === next || composing) return;
-    const top = logicalAt(viewport.scrollTop);
+    const top = logicalAt(verticalViewport.top);
     const selection = selected();
     softWrap = next;
     pending = undefined;
@@ -1070,8 +1113,8 @@ function mount(buffer: EditorDocument, viewport: HTMLDivElement, spacer: HTMLDiv
     attemptedWindowedLines.clear();
     cancelLongWrap();
     releaseCodeContext();
-    spacer.style.height = `${displayHeight()}px`;
-    viewport.scrollTop = lineTop(top);
+    updateScrollHeight();
+    verticalViewport.top = lineTop(top);
     install(selection, true);
   }
 
@@ -1090,23 +1133,23 @@ function mount(buffer: EditorDocument, viewport: HTMLDivElement, spacer: HTMLDiv
   }
 
   function install(selection: Selection, force = false, revealHorizontal = false) {
-    const top = wrapAnchor?.row ?? logicalAt(viewport.scrollTop);
+    const top = wrapAnchor?.row ?? logicalAt(verticalViewport.top);
     if (softWrap && input.clientWidth - 4 !== wrapWidth) {
-      wrapAnchor ??= { row: top, inset: viewport.scrollTop - lineTop(top) };
+      wrapAnchor ??= { row: top, inset: verticalViewport.top - lineTop(top) };
       resetWrapMetrics(top, wrapAnchor.inset, input.clientWidth - 4);
     }
     const visible = Math.ceil(viewport.clientHeight / ROW_HEIGHT);
     requestCodeWindow(top, visible);
     const caret = selection.direction === "backward" ? selection.start : selection.end;
     const row = snapshot.lineAt(caret);
-    const visibleCaret = row !== undefined && row >= top && lineTop(row) < viewport.scrollTop + viewport.clientHeight ? row : undefined;
-    const bottom = logicalAt(viewport.scrollTop + Math.max(0, viewport.clientHeight - 1));
+    const visibleCaret = row !== undefined && row >= top && lineTop(row) < verticalViewport.top + viewport.clientHeight ? row : undefined;
+    const bottom = logicalAt(verticalViewport.top + Math.max(0, viewport.clientHeight - 1));
     const wrappedRow = softWrap ? firstWindowedLine(top, bottom) : undefined;
     if (wrappedRow !== undefined) {
       wrapAnchor = undefined;
       clearHorizontal();
       installVerticalSlice(selection, wrappedRow, top, visible, force, revealHorizontal && row === wrappedRow);
-      prepareVisibleLongWrap(window, logicalAt(viewport.scrollTop));
+      prepareVisibleLongWrap(window, logicalAt(verticalViewport.top));
       return;
     }
     const hadVerticalSlice = verticalSlice !== undefined;
@@ -1115,7 +1158,7 @@ function mount(buffer: EditorDocument, viewport: HTMLDivElement, spacer: HTMLDiv
     const activeRow = (revealHorizontal || hadVerticalSlice) && visibleCaret !== undefined ? visibleCaret
       : horizontal && horizontal.row >= top && horizontal.row < top + visible ? horizontal.row
       : firstOversizedLine(visibleCaret === window.first ? visibleCaret : top,
-        Math.min(top + visible, logicalAt(viewport.scrollTop + Math.max(0, viewport.clientHeight - 1)) + 1));
+        Math.min(top + visible, logicalAt(verticalViewport.top + Math.max(0, viewport.clientHeight - 1)) + 1));
     const activeLine = activeRow === undefined ? undefined : snapshot.line(activeRow);
     if (activeRow !== undefined && activeLine && activeLine.end - activeLine.start > MAX_WINDOW_UNITS) {
       wrapAnchor = undefined;
@@ -1125,7 +1168,7 @@ function mount(buffer: EditorDocument, viewport: HTMLDivElement, spacer: HTMLDiv
       installHorizontal(shown, activeRow, activeLine, top, visible, force,
         reading !== undefined || (revealHorizontal || hadVerticalSlice) && row === activeRow);
       if (reading !== undefined) setWindowSelection(selection);
-      if (longWrapAnchor && longWrapAnchor.fallbackTop === undefined) longWrapAnchor.fallbackTop = viewport.scrollTop;
+      if (longWrapAnchor && longWrapAnchor.fallbackTop === undefined) longWrapAnchor.fallbackTop = verticalViewport.top;
       prepareWindowedLine(activeRow, activeLine);
       return;
     }
@@ -1146,26 +1189,26 @@ function mount(buffer: EditorDocument, viewport: HTMLDivElement, spacer: HTMLDiv
     const next = windowAt(snapshot, first, last - first + 1, paragraphAt(top)?.first ?? top, focus, !!softWrap);
     const wrapped = softWrap ? wrapWindow(next, top) : undefined;
     window = wrapped?.window ?? next;
-    spacer.style.height = `${displayHeight()}px`;
-    input.style.top = `${lineTop(window.first)}px`;
+    updateScrollHeight();
+    setNativeTop(lineTop(window.first));
     input.style.height = `${Math.max(viewport.clientHeight, layoutTop(window.last + 1) - lineTop(window.first))}px`;
     if (input.value !== window.text) input.value = window.text;
     setWindowSelection(selection);
-    if (wrapped?.scrollTop !== undefined && viewport.scrollTop !== wrapped.scrollTop) {
-      viewport.scrollTop = wrapped.scrollTop;
+    if (wrapped?.scrollTop !== undefined && verticalViewport.top !== wrapped.scrollTop) {
+      verticalViewport.top = wrapped.scrollTop;
     }
     if (softWrap && revealHorizontal && row !== undefined) {
       const y = visualSlice(row, caret, selection.upstream)?.y ?? lineTop(row);
-      if (y < viewport.scrollTop) viewport.scrollTop = y;
-      else if (y + ROW_HEIGHT > viewport.scrollTop + viewport.clientHeight) {
-        viewport.scrollTop = y + ROW_HEIGHT - viewport.clientHeight;
+      if (y < verticalViewport.top) verticalViewport.top = y;
+      else if (y + ROW_HEIGHT > verticalViewport.top + viewport.clientHeight) {
+        verticalViewport.top = y + ROW_HEIGHT - viewport.clientHeight;
       }
     }
     if (pinnedRight && window.first === previous.first && !parked) input.scrollLeft = input.scrollWidth;
     // The textarea's old visual height can still keep the scrollbar alive
     // until its fallback text and height are installed.
-    if (longWrapAnchor && longWrapAnchor.fallbackTop === undefined) longWrapAnchor.fallbackTop = viewport.scrollTop;
-    prepareVisibleLongWrap(window, logicalAt(viewport.scrollTop));
+    if (longWrapAnchor && longWrapAnchor.fallbackTop === undefined) longWrapAnchor.fallbackTop = verticalViewport.top;
+    prepareVisibleLongWrap(window, logicalAt(verticalViewport.top));
   }
 
   function clearHorizontal() {
@@ -1191,19 +1234,19 @@ function mount(buffer: EditorDocument, viewport: HTMLDivElement, spacer: HTMLDiv
     const layout = wrapRows!;
     const breaks = layout.breaks.get(row)!;
     const rowTop = layoutTop(row);
-    spacer.style.height = `${displayHeight()}px`;
+    updateScrollHeight();
     if (reveal) {
       const caret = selection.direction === "backward" ? selection.start : selection.end;
       const y = visualSlice(row, caret, selection.upstream)!.y;
-      if (y < viewport.scrollTop || y + ROW_HEIGHT > viewport.scrollTop + viewport.clientHeight) {
-        viewport.scrollTop = Math.max(rowTop, y - viewport.clientHeight + ROW_HEIGHT);
+      if (y < verticalViewport.top || y + ROW_HEIGHT > verticalViewport.top + viewport.clientHeight) {
+        verticalViewport.top = Math.max(rowTop, y - viewport.clientHeight + ROW_HEIGHT);
       }
     }
-    const part = Math.max(0, Math.min(breaks.length, Math.floor((viewport.scrollTop - rowTop) / ROW_HEIGHT)));
+    const part = Math.max(0, Math.min(breaks.length, Math.floor((verticalViewport.top - rowTop) / ROW_HEIGHT)));
     const firstPart = Math.max(0, part - OVERSCAN);
     const lastPart = Math.min(breaks.length, part + visible + OVERSCAN);
-    if (!force && verticalSlice?.row === row && viewport.scrollTop >= verticalSlice.y
-      && viewport.scrollTop + viewport.clientHeight <= verticalSlice.y + input.clientHeight
+    if (!force && verticalSlice?.row === row && verticalViewport.top >= verticalSlice.y
+      && verticalViewport.top + viewport.clientHeight <= verticalSlice.y + input.clientHeight
       && (verticalSlice.firstPart === 0 || part >= verticalSlice.firstPart + 4)
       && (verticalSlice.lastPart === breaks.length || part + visible + 4 <= verticalSlice.lastPart)) return;
     const first = firstPart > 0 ? row : top;
@@ -1211,7 +1254,7 @@ function mount(buffer: EditorDocument, viewport: HTMLDivElement, spacer: HTMLDiv
     const following = Math.min(snapshot.lines - 1, row + visible);
     let end = breaks[lastPart]?.at ?? Math.min(snapshot.line(following)!.end, line.end + 2048);
     if (lastPart === breaks.length) {
-      const throughY = viewport.scrollTop + (visible + OVERSCAN) * ROW_HEIGHT - 1;
+      const throughY = verticalViewport.top + (visible + OVERSCAN) * ROW_HEIGHT - 1;
       const through = logicalAt(throughY);
       for (let next = row + 1; next <= through; next++) {
         if (!layout.breaks.has(next) && !layout.paragraphs.has(next)) continue;
@@ -1239,7 +1282,7 @@ function mount(buffer: EditorDocument, viewport: HTMLDivElement, spacer: HTMLDiv
     window = raw.projected(snapshot, projected, folds, breaks[firstPart - 1]?.indent ?? 0);
     const mountedEnd = window.source(window.text.length);
     verticalSlice = { row, firstPart, lastPart: Math.min(lastPart, wrappedPart(breaks, mountedEnd)), y };
-    input.style.top = `${y}px`;
+    setNativeTop(y);
     input.style.height = `${Math.max(ROW_HEIGHT, (window.text.split("\n").length) * ROW_HEIGHT)}px`;
     if (input.value !== window.text) input.value = window.text;
     setWindowSelection(selection);
@@ -1266,7 +1309,7 @@ function mount(buffer: EditorDocument, viewport: HTMLDivElement, spacer: HTMLDiv
     const sameRow = horizontal?.row === row;
     const previousX = sameRow ? viewport.scrollLeft * (horizontal?.scale ?? scale) : 0;
     spacer.style.width = `${physicalWidth}px`;
-    spacer.style.height = `${displayHeight()}px`;
+    updateScrollHeight();
     input.classList.add("rust-editor-field--horizontal");
     if (!sameRow || reveal) {
       let x = previousX;
@@ -1298,7 +1341,7 @@ function mount(buffer: EditorDocument, viewport: HTMLDivElement, spacer: HTMLDiv
       setWindowSelection(selection);
     }
     input.style.left = `${position}px`;
-    input.style.top = `${lineTop(window.first)}px`;
+    setNativeTop(lineTop(window.first));
     input.style.width = `${width}px`;
     input.style.height = `${viewport.clientHeight}px`;
     const startX = Math.max(0, window.start - line.start) * columnWidth;
@@ -1342,7 +1385,7 @@ function mount(buffer: EditorDocument, viewport: HTMLDivElement, spacer: HTMLDiv
   function paintCarets() {
     if (!presence) return;
     const visible = new Set<number>();
-    const top = viewport.scrollTop;
+    const top = verticalViewport.top;
     const bottom = top + viewport.clientHeight;
     for (const { client, offset } of buffer.remoteCarets?.() ?? []) {
       const row = snapshot.lineAt(offset);
@@ -1370,7 +1413,7 @@ function mount(buffer: EditorDocument, viewport: HTMLDivElement, spacer: HTMLDiv
         markers.set(client, marker);
       }
       marker.dataset.offset = String(offset);
-      marker.style.transform = `translate(${x + (horizontal?.position ?? 0)}px, ${part.y}px)`;
+      marker.style.transform = `translate(${x + (horizontal?.position ?? 0)}px, ${nativeY(part.y)}px)`;
     }
     for (const [client, marker] of markers) {
       if (visible.has(client)) continue;
@@ -1384,6 +1427,7 @@ function mount(buffer: EditorDocument, viewport: HTMLDivElement, spacer: HTMLDiv
 
   function scroll() {
     if (detached) return;
+    rebaseNativeTop();
     interaction++;
     if (!composing) install(selected());
     else if (horizontal && viewport.scrollLeft !== horizontal.position) viewport.scrollLeft = horizontal.position;
@@ -1399,8 +1443,8 @@ function mount(buffer: EditorDocument, viewport: HTMLDivElement, spacer: HTMLDiv
       columnWidth = undefined;
       sliceAdvances.clear();
       if (softWrap) {
-        const row = logicalAt(viewport.scrollTop);
-        wrapAnchor = { row, inset: viewport.scrollTop - lineTop(row) };
+        const row = logicalAt(verticalViewport.top);
+        wrapAnchor = { row, inset: verticalViewport.top - lineTop(row) };
         resetWrapMetrics(row, wrapAnchor.inset, input.clientWidth - 4);
       }
     }
@@ -1460,12 +1504,12 @@ function mount(buffer: EditorDocument, viewport: HTMLDivElement, spacer: HTMLDiv
       dragFrame = undefined;
       if (drag?.anchor === undefined) return;
       const top = viewport.getBoundingClientRect().top;
-      const before = viewport.scrollTop;
+      const before = verticalViewport.top;
       const overflow = drag.y - Math.max(top, Math.min(top + viewport.clientHeight - 1, drag.y));
-      if (overflow) viewport.scrollTop += Math.sign(overflow) * Math.min(144, ROW_HEIGHT + Math.abs(overflow));
+      if (overflow) verticalViewport.top += Math.sign(overflow) * Math.min(144, ROW_HEIGHT + Math.abs(overflow));
       install(selected());
       placeDrag(drag, top);
-      if (viewport.scrollTop !== before) scheduleDrag();
+      if (verticalViewport.top !== before) scheduleDrag();
     });
   }
 
@@ -1473,7 +1517,7 @@ function mount(buffer: EditorDocument, viewport: HTMLDivElement, spacer: HTMLDiv
     const anchor = active.anchor;
     if (anchor === undefined) return;
     const relative = Math.min(viewport.clientHeight - 1, Math.max(0, active.y - top));
-    const y = viewport.scrollTop + relative;
+    const y = verticalViewport.top + relative;
     const row = Math.min(snapshot.lines - 1, logicalAt(y));
     const focus = hitOffset(row, active.x, y);
     if (focus === undefined) return;
@@ -1530,7 +1574,7 @@ function mount(buffer: EditorDocument, viewport: HTMLDivElement, spacer: HTMLDiv
     const caret = selection.direction === "backward" ? selection.start : selection.end;
     const line = snapshot.lineAt(caret);
     if (line === undefined) return;
-    viewport.scrollTop = lineTop(line);
+    verticalViewport.top = lineTop(line);
     install(selection, true, true);
   }
 
@@ -1633,7 +1677,7 @@ function mount(buffer: EditorDocument, viewport: HTMLDivElement, spacer: HTMLDiv
     if (row === undefined || !line || line.end - line.start <= MAX_WINDOW_UNITS) return;
     const destination = event.key === "End" ? contentEnd(line) : line.start;
     event.preventDefault();
-    viewport.scrollTop = lineTop(row);
+    verticalViewport.top = lineTop(row);
     install({ start: destination, end: destination, direction: "none" }, true, true);
     if (!horizontal) input.scrollLeft = event.key === "End" ? input.scrollWidth : 0;
   }
@@ -1663,7 +1707,7 @@ function mount(buffer: EditorDocument, viewport: HTMLDivElement, spacer: HTMLDiv
       const y = (verticalSlice?.y ?? lineTop(window.first)) + (nativeText.match(/\n/g)?.length ?? 0) * ROW_HEIGHT;
       const targetY = y + (down ? ROW_HEIGHT : -ROW_HEIGHT);
       const targetRow = logicalAt(Math.max(0, targetY));
-      if (targetY >= viewport.scrollTop && targetY + ROW_HEIGHT <= viewport.scrollTop + viewport.clientHeight) {
+      if (targetY >= verticalViewport.top && targetY + ROW_HEIGHT <= verticalViewport.top + viewport.clientHeight) {
         return false; // Native textarea already contains those visual lines.
       }
       const x = verticalGoal?.x ?? (() => {
@@ -1677,7 +1721,7 @@ function mount(buffer: EditorDocument, viewport: HTMLDivElement, spacer: HTMLDiv
         return true;
       }
       const inset = targetY - lineTop(targetRow);
-      viewport.scrollTop = down ? targetY + ROW_HEIGHT - viewport.clientHeight : targetY;
+      verticalViewport.top = down ? targetY + ROW_HEIGHT - viewport.clientHeight : targetY;
       install(selection, true);
       const left = input.getBoundingClientRect().left + 2 - input.scrollLeft;
       const target = hitOffset(targetRow, left + x, lineTop(targetRow) + inset);
@@ -1694,7 +1738,7 @@ function mount(buffer: EditorDocument, viewport: HTMLDivElement, spacer: HTMLDiv
     }
     const nextRow = row + (down ? 1 : -1);
     const nextLine = nextRow >= 0 && nextRow < snapshot.lines ? snapshot.line(nextRow) : undefined;
-    const top = viewport.scrollTop;
+    const top = verticalViewport.top;
     const bottom = top + viewport.clientHeight;
     if (nextLine && !parked && !verticalGoal.inSource && lineTop(nextRow) >= top
       && lineTop(nextRow + 1) <= bottom && window.local(nextLine.start) !== undefined
@@ -1711,8 +1755,8 @@ function mount(buffer: EditorDocument, viewport: HTMLDivElement, spacer: HTMLDiv
       if (snapshot.lineAt(target) === undefined) target--;
     }
     const targetRow = nextLine ? nextRow : down ? snapshot.lines - 1 : 0;
-    if (lineTop(targetRow) < top) viewport.scrollTop = lineTop(targetRow);
-    else if (lineTop(targetRow + 1) > bottom) viewport.scrollTop = lineTop(targetRow + 1) - viewport.clientHeight;
+    if (lineTop(targetRow) < top) verticalViewport.top = lineTop(targetRow);
+    else if (lineTop(targetRow + 1) > bottom) verticalViewport.top = lineTop(targetRow + 1) - viewport.clientHeight;
     install({ start: Math.min(anchor, target), end: Math.max(anchor, target), direction: target < anchor ? "backward" : "forward" }, true, true);
     return true;
   }
@@ -2117,7 +2161,7 @@ function mount(buffer: EditorDocument, viewport: HTMLDivElement, spacer: HTMLDiv
 
   function visibleRows() {
     if (detached) return [];
-    const top = viewport.scrollTop;
+    const top = verticalViewport.top;
     const first = logicalAt(top);
     const last = logicalAt(top + Math.max(0, viewport.clientHeight - 1));
     const end = Math.min(snapshot.lines, (wrapRows?.paragraphs.get(last)?.last ?? last) + 1);
@@ -2131,7 +2175,7 @@ function mount(buffer: EditorDocument, viewport: HTMLDivElement, spacer: HTMLDiv
 
   function visiblePreviewOffsets(): Span | undefined {
     if (detached || viewport.clientHeight === 0) return undefined;
-    const top = viewport.scrollTop;
+    const top = verticalViewport.top;
     const bottom = top + viewport.clientHeight - 1;
     const first = visualSliceAtY(Math.min(snapshot.lines - 1, logicalAt(top)), top);
     const last = visualSliceAtY(Math.min(snapshot.lines - 1, logicalAt(bottom)), bottom);
@@ -2145,7 +2189,7 @@ function mount(buffer: EditorDocument, viewport: HTMLDivElement, spacer: HTMLDiv
     if (detached) return undefined;
     const row = snapshot.lineAt(offset);
     const part = row === undefined ? undefined : visualSlice(row, offset);
-    return part ? part.y - viewport.scrollTop : undefined;
+    return part ? part.y - verticalViewport.top : undefined;
   }
 
   function projectionAvailable(range: Span) {
@@ -2159,7 +2203,7 @@ function mount(buffer: EditorDocument, viewport: HTMLDivElement, spacer: HTMLDiv
   function blockRect(range: Span) {
     const first = snapshot.lineAt(range.start), last = snapshot.lineAt(range.end);
     if (first === undefined || last === undefined) return;
-    const y = lineTop(first) - viewport.scrollTop;
+    const y = lineTop(first) - verticalViewport.top;
     if (wrapRows?.paragraphs.has(first) || wrapRows?.paragraphs.has(last)) return;
     const height = layoutTop(last + 1) - lineTop(first);
     const width = viewport.clientWidth;
@@ -2182,7 +2226,7 @@ function mount(buffer: EditorDocument, viewport: HTMLDivElement, spacer: HTMLDiv
     const line = snapshot.line(row);
     const part = visualSlice(row, range.start);
     if (!line || !part || range.end > part.end) return;
-    const y = part.y - viewport.scrollTop;
+    const y = part.y - verticalViewport.top;
     if (y < 0 || y + ROW_HEIGHT > viewport.clientHeight) return;
     const from = nativePartStart(Math.max(part.start, window.start), part.continuation);
     const to = window.local(Math.min(part.end, window.source(window.text.length)), true);
@@ -2269,10 +2313,10 @@ function mount(buffer: EditorDocument, viewport: HTMLDivElement, spacer: HTMLDiv
       const caret = selection.direction === "backward" ? selection.start : selection.end;
       const line = snapshot.lineAt(caret);
       const y = line === undefined ? undefined : visualSlice(line, caret, selection.upstream)?.y;
-      if (y !== undefined && (y < viewport.scrollTop || y + ROW_HEIGHT > viewport.scrollTop + viewport.clientHeight)) {
+      if (y !== undefined && (y < verticalViewport.top || y + ROW_HEIGHT > verticalViewport.top + viewport.clientHeight)) {
         wrapAnchor = undefined;
-        spacer.style.height = `${displayHeight()}px`;
-        viewport.scrollTop = y;
+        updateScrollHeight();
+        verticalViewport.top = y;
       }
     }
     install(selection, true, revealCaret);
@@ -2283,7 +2327,7 @@ function mount(buffer: EditorDocument, viewport: HTMLDivElement, spacer: HTMLDiv
     const populated = snapshot.length !== 0;
     const start = populated ? track(selection.start) : undefined;
     const end = selection.start === selection.end ? start : track(selection.end, false);
-    const top = detached?.top ?? viewport.scrollTop;
+    const top = detached?.top ?? verticalViewport.top;
     const lineOffset = snapshot.line(detached?.logicalTop ?? logicalAt(top))?.start;
     const origin = !populated || lineOffset === undefined ? undefined : track(lineOffset);
     return () => {
@@ -2310,8 +2354,8 @@ function mount(buffer: EditorDocument, viewport: HTMLDivElement, spacer: HTMLDiv
         return;
       }
       // Update spacer height before restoring the viewport anchor.
-      spacer.style.height = `${displayHeight()}px`;
-      if (row !== undefined) viewport.scrollTop = mappedTop;
+      updateScrollHeight();
+      if (row !== undefined) verticalViewport.top = mappedTop;
       if (row !== undefined && wrapRows) wrapAnchor = { row, inset: top % ROW_HEIGHT };
       install(mapped, true);
       publishHistory();
@@ -2351,6 +2395,7 @@ function mount(buffer: EditorDocument, viewport: HTMLDivElement, spacer: HTMLDiv
   observer.observe(viewport);
   observer.observe(fontProbe);
   viewport.addEventListener("scroll", scroll);
+  viewport.addEventListener("wheel", wheel, { passive: false });
   input.addEventListener("scroll", nativeHorizontalScroll);
   input.addEventListener("pointerdown", pointer);
   view.addEventListener("pointermove", dragMove, true);
@@ -2386,8 +2431,8 @@ function mount(buffer: EditorDocument, viewport: HTMLDivElement, spacer: HTMLDiv
     historyRun = undefined;
     // Uncommitted IME input cannot be carried into a different tab focus.
     if (composing) return false;
-    detached = { selection: selected(), top: viewport.scrollTop, left: viewport.scrollLeft, inputLeft: input.scrollLeft,
-      logicalTop: softWrap ? logicalAt(viewport.scrollTop) : undefined };
+    detached = { selection: selected(), top: verticalViewport.top, left: viewport.scrollLeft, inputLeft: input.scrollLeft,
+      logicalTop: softWrap ? logicalAt(verticalViewport.top) : undefined };
     pending = undefined;
     cancelLongWrap();
     releaseCodeContext();
@@ -2401,8 +2446,8 @@ function mount(buffer: EditorDocument, viewport: HTMLDivElement, spacer: HTMLDiv
     const saved = detached;
     if (!saved) return;
     detached = undefined;
-    spacer.style.height = `${displayHeight()}px`;
-    viewport.scrollTop = saved.top;
+    updateScrollHeight();
+    verticalViewport.top = saved.top;
     viewport.scrollLeft = saved.left;
     install(saved.selection, true);
     // Recreated panes need a measured spacer before the browser can pan.
@@ -2419,6 +2464,7 @@ function mount(buffer: EditorDocument, viewport: HTMLDivElement, spacer: HTMLDiv
     overlay.remove();
     observer.disconnect();
     viewport.removeEventListener("scroll", scroll);
+    viewport.removeEventListener("wheel", wheel);
     input.removeEventListener("scroll", nativeHorizontalScroll);
     input.removeEventListener("pointerdown", pointer);
     view.removeEventListener("pointermove", dragMove, true);

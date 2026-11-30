@@ -5,6 +5,7 @@ import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { createServer as createHttpServer } from "node:http";
+import { createHash } from "node:crypto";
 import { chromium, firefox, webkit } from "playwright";
 import { createServer } from "vite";
 
@@ -20,6 +21,8 @@ const uiPort = process.env.HICKORY_RUST_ROOM_UI_PORT ?? "0";
 assert(/^(0|[1-9][0-9]*)$/.test(uiPort) && Number(uiPort) <= 65535,
   "HICKORY_RUST_ROOM_UI_PORT must be an integer from 0 through 65535.");
 const replayConfig = Object.freeze({
+  verticalRange: binaryFlag("HICKORY_RUST_VERTICAL_RANGE_ONLY"),
+  benchmark: binaryFlag("HICKORY_RUST_BENCHMARK_ONLY"),
   accessibility: binaryFlag("HICKORY_RUST_ACCESSIBILITY_ONLY"),
   keyUndo: binaryFlag("HICKORY_RUST_KEY_UNDO_ONLY"),
   roomHistory: binaryFlag("HICKORY_RUST_ROOM_HISTORY_ONLY"),
@@ -77,8 +80,10 @@ const nativeCompare = process.env.HICKORY_RUST_ROOM_NATIVE_COMPARE;
 const roomOnly = process.env.HICKORY_RUST_ROOM_ONLY === "1";
 
 try {
-  browser = await browserType.launch();
-  if (replayConfig.accessibility) await verifyAccessibility();
+  browser = replayConfig.benchmark ? undefined : await browserType.launch();
+  if (replayConfig.benchmark) await verifyBenchmarks();
+  else if (replayConfig.verticalRange) await verifyVerticalRange();
+  else if (replayConfig.accessibility) await verifyAccessibility();
   else if (process.env.HICKORY_RUST_NATIVE_REPLAY_ONLY === "1") await verifyNativeReplay();
   else if (roomHistoryOnly) await verifyKeyUndo();
   else if (replayConfig.keyUndo) await verifyKeyUndo();
@@ -1109,6 +1114,243 @@ async function verifyKeyUndo() {
   await writeFile(join(output, "key-undo.json"), JSON.stringify({ engine, version: browser.version(), collaborative: roomHistoryOnly, cases: evidence }, null, 2));
   for (const pair of evidence) assert.deepEqual(pair.rust, pair.native, `Native history differs for ${pair.name}`);
   console.log(`${engine}: matched native history text and directed selections in ${cases.length} key sequences.`);
+}
+
+async function verifyVerticalRange() {
+  const source = Array.from({ length: 1_000_000 }, (_, i) => `row ${String(i).padStart(7, "0")} café 😀\r\n`).join("") + "document tail";
+  const expected = createHash("sha256").update(source).digest("hex");
+  const page = await open("benchmark", source);
+  const records = [];
+  try {
+    const field = page.getByRole("textbox", { name: "Source editor" });
+    await field.evaluate(input => { window.retainedEditorNode = input; });
+    const settle = () => page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+    async function record(label) {
+      const state = await field.evaluate(input => {
+        const viewport = input.closest(".rust-editor");
+        const localY = viewport.getBoundingClientRect().top - input.getBoundingClientRect().top + input.scrollTop;
+        const row = Math.floor((localY + 0.01) / 18);
+        return { sameNode: input === window.retainedEditorNode, units: input.value.length, value: input.value,
+          firstVisible: input.value.split("\n")[row], inset: localY - row * 18,
+          physicalTop: viewport.scrollTop, physicalHeight: viewport.scrollHeight,
+          selection: [input.selectionStart, input.selectionEnd, input.selectionDirection] };
+      });
+      records.push({ label, ...state });
+      await writeFile(join(output, "vertical-range.json"), JSON.stringify({ engine, version: browser.version(), records }, null, 2));
+      await page.locator("#fixture").screenshot({ path: join(output, `range-${label}.png`), caret: "hide" });
+      assert.equal(state.sameNode, true);
+      assert.ok(state.units <= 32768 && state.physicalHeight <= 8_000_001);
+      return state;
+    }
+    const hash = copied => field.evaluate(async (input, copied) => {
+      let text;
+      if (copied) {
+        const clipboardData = new DataTransfer();
+        const event = new ClipboardEvent("copy", { bubbles: true, cancelable: true });
+        Object.defineProperty(event, "clipboardData", { value: clipboardData });
+        input.dispatchEvent(event);
+        text = clipboardData.getData("text/plain");
+      } else text = window.editorFixture.read(true);
+      const bytes = new TextEncoder().encode(text);
+      return Array.from(new Uint8Array(await crypto.subtle.digest("SHA-256", bytes)), byte => byte.toString(16).padStart(2, "0")).join("");
+    }, copied);
+    await field.focus();
+    const [modifier, home, end] = await wholeDocumentKeys(page);
+    await field.press(`${modifier}+${end}`);
+    await settle();
+    assert.ok((await record("end")).value.endsWith("document tail"));
+    await page.keyboard.insertText("x");
+    assert.equal(await hash(false), createHash("sha256").update(source + "x").digest("hex"));
+    await field.press(`${modifier}+z`);
+    assert.equal(await hash(false), expected);
+    await field.evaluate(input => { const v = input.closest(".rust-editor"); v.scrollTop = (v.scrollHeight - v.clientHeight) / 2; });
+    await settle();
+    const middle = await record("middle");
+    const row = Number(middle.firstVisible.match(/^row (\d+)/)?.[1]);
+    assert.ok(Math.abs(row - 500_000) < 10, "The physical scrollbar did not reach the middle source rows.");
+    await page.mouse.move(200, 100);
+    await page.mouse.wheel(0, 72);
+    await settle();
+    const wheel = await record("wheel");
+    assert.equal(Number(wheel.firstVisible.match(/^row (\d+)/)?.[1]), row + 4);
+    assert.ok(Math.abs(wheel.inset - middle.inset) < 0.1, "Wheel delta lost its native pixel size.");
+    await page.mouse.wheel(0, 5);
+    await settle();
+    const inset = await record("inset");
+    await page.setViewportSize({ width: 420, height: 216 });
+    await settle();
+    const resized = await record("resize");
+    assert.equal(resized.firstVisible, inset.firstVisible);
+    assert.ok(Math.abs(resized.inset - inset.inset) < 0.1);
+    await page.mouse.click(16, 45);
+    const local = await field.evaluate(input => ({ value: input.value, at: input.selectionStart, end: input.selectionEnd }));
+    assert.equal(local.at, local.end);
+    const first = source.indexOf(local.value.split("\n")[0] + "\r\n");
+    assert.ok(first >= 0);
+    const at = first + local.value.slice(0, local.at).replaceAll("\n", "\r\n").length;
+    await page.keyboard.insertText("x");
+    assert.equal(await hash(false), createHash("sha256").update(source.slice(0, at) + "x" + source.slice(at)).digest("hex"));
+    await field.press(`${modifier}+z`);
+    assert.equal(await hash(false), expected);
+    await field.press(`${modifier}+${end}`);
+    await field.press(`${modifier}+Shift+${home}`);
+    await settle();
+    assert.equal(await hash(true), expected, "Backward global Copy lost authored CRLF/Unicode source.");
+    await page.setViewportSize({ width: 560, height: 216 });
+    await settle();
+    assert.equal(await hash(true), expected, "Resize lost the parked source selection.");
+    assert.equal((await record("backward-selection")).selection[2], "backward");
+    await field.press(`${modifier}+${home}`);
+    await settle();
+    assert.ok((await record("home")).value.startsWith("row 0000000"));
+    assert.equal(await hash(false), expected);
+    console.log(`${engine}: virtual vertical range retained native wheel units, reading inset, mapped pointer edits, global Copy and exact Undo.`);
+  } finally { await page.close(); }
+}
+
+async function verifyBenchmarks() {
+  assert.equal(process.platform, "linux", "Process-family RSS observations currently require Linux /proc.");
+  const requested = process.env.HICKORY_RUST_BENCHMARK_INPUT;
+  const definitions = {
+    blazor: () => demo,
+    scaled: () => demo.repeat(128),
+    "many-lines": () => "row café 🐝\r\n".repeat(1_000_000),
+    unicode: () => "😀 café 🐝".repeat(1_000_000),
+  };
+  assert(!requested || Object.hasOwn(definitions, requested), "Select blazor, scaled, many-lines or unicode.");
+  const summary = { engine, version: undefined, runs: [] };
+  const digest = source => createHash("sha256").update(source).digest("hex");
+  async function memory(pid) {
+    const { stdout } = await promisify(execFile)("ps", ["-eo", "pid=,ppid="]);
+    const rows = stdout.trim().split("\n").map(row => row.trim().split(/\s+/).map(Number));
+    const family = new Set([pid]);
+    for (let changed = true; changed;) {
+      changed = false;
+      for (const [child, parent] of rows) if (family.has(parent) && !family.has(child)) { family.add(child); changed = true; }
+    }
+    const processes = (await Promise.all([...family].map(async pid => {
+      try {
+        const status = await readFile(`/proc/${pid}/status`, "utf8");
+        const read = name => Number(status.match(new RegExp(`^${name}:\\s+(\\d+)`, "m"))?.[1] ?? 0);
+        return { pid, rssKiB: read("VmRSS"), highWaterKiB: read("VmHWM") };
+      } catch (error) { if (error.code === "ENOENT" || error.code === "ESRCH") return; throw error; }
+    }))).filter(Boolean);
+    assert(processes.some(row => row.pid === pid), "The owned browser process vanished.");
+    return { rssKiB: processes.reduce((sum, row) => sum + row.rssKiB, 0), processes };
+  }
+  for (const [name, construct] of Object.entries(definitions)) {
+    if (requested && name !== requested) continue;
+    const input = join(output, name + ".txt");
+    await writeFile(input, construct());
+    for (let run = 0; run < 3; run++) {
+      const started = performance.now();
+      const source = await readFile(input, "utf8");
+      const fileReadMs = performance.now() - started;
+      const expected = digest(source);
+      const result = { name, run, bytes: Buffer.byteLength(source), units: source.length, sha256: expected, fileReadMs, operations: [], memory: [] };
+      const save = () => writeFile(join(output, `${name}-${run}.json`), JSON.stringify(result, null, 2));
+      const server = await browserType.launchServer();
+      try {
+        browser = await browserType.connect(server.wsEndpoint());
+        summary.version = browser.version();
+        result.memory.push({ at: "baseline", ...await memory(server.process().pid) });
+        const page = await open("benchmark", source);
+        const errors = [];
+        page.on("pageerror", error => errors.push(error.message));
+        result.open = await page.evaluate(() => window.editorFixture.benchmark);
+        result.memory.push({ at: "open", ...await memory(server.process().pid) });
+        const field = page.getByRole("textbox", { name: "Source editor" });
+        await field.focus();
+        const [modifier, home, end] = await wholeDocumentKeys(page);
+        const frame = () => page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+        async function measure(kind, event, action) {
+          await page.evaluate(event => {
+            window.benchmarkStart = undefined;
+            const target = event === "resize" ? window : document.querySelector(event === "wheel" ? ".rust-editor" : "textarea");
+            target.addEventListener(event, () => { window.benchmarkStart = performance.now(); }, { once: true, capture: true });
+          }, event);
+          await action();
+          const elapsedMs = await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(() => {
+            if (window.benchmarkStart === undefined) resolve(null);
+            else resolve(performance.now() - window.benchmarkStart);
+          }))));
+          assert.notEqual(elapsedMs, null, `No native ${event} arrived for ${kind}.`);
+          result.operations.push({ kind, elapsedMs });
+          result.memory.push({ at: kind, ...await memory(server.process().pid) });
+          assert.ok(await field.evaluate(input => input.value.length <= 32768), "Native window exceeded its bound.");
+          await save();
+        }
+        const position = () => field.evaluate(input => {
+          const viewport = input.closest(".rust-editor");
+          return { x: viewport.scrollLeft + input.scrollLeft, y: viewport.scrollTop + input.scrollTop,
+            width: viewport.clientWidth, selection: [input.selectionStart, input.selectionEnd, input.selectionDirection],
+            before: input.value.slice(Math.max(0, input.selectionStart - 32), input.selectionStart),
+            after: input.value.slice(input.selectionEnd, input.selectionEnd + 32) };
+        });
+        await save();
+        for (let sample = 0; sample < 5; sample++) {
+          await measure("seek", "keydown", () => field.press(`${modifier}+${sample % 2 ? home : end}`));
+          await field.press(`${modifier}+${end}`);
+          await frame();
+          const tail = source.slice(-64).replaceAll("\r\n", "\n");
+          assert.ok((await field.inputValue()).endsWith(tail), "Seek did not expose the source tail.");
+          await measure("type", "beforeinput", () => page.keyboard.insertText("x"));
+          assert.ok((await field.inputValue()).endsWith(tail + "x"));
+          await field.press(`${modifier}+z`);
+          await frame();
+          assert.ok((await field.inputValue()).endsWith(tail), "Undo did not restore the tail.");
+          const beforeScroll = await position();
+          await page.mouse.move(200, 100);
+          await measure("scroll", "wheel", () => page.mouse.wheel(name === "unicode" ? -72 : 0, name === "unicode" ? 0 : -72));
+          const afterScroll = await position();
+          assert.ok(beforeScroll.x !== afterScroll.x || beforeScroll.y !== afterScroll.y, "Wheel did not move the mounted viewport.");
+          await field.press(`${modifier}+${end}`);
+          await frame();
+          const beforeResize = await position();
+          await measure("resize", "resize", () => page.setViewportSize({ width: sample % 2 ? 560 : 420, height: 216 }));
+          const afterResize = await position();
+          assert.equal(afterResize.width, sample % 2 ? 560 : 420);
+          assert.deepEqual([afterResize.before, afterResize.after], [beforeResize.before, beforeResize.after], "Resize moved the source caret.");
+        }
+        // Hash after memory/timing capture so full-source verification allocations
+        // cannot inflate the reported browser working set.
+        const actual = await page.evaluate(async () => {
+          const bytes = new TextEncoder().encode(window.editorFixture.read(true));
+          return Array.from(new Uint8Array(await crypto.subtle.digest("SHA-256", bytes)), byte => byte.toString(16).padStart(2, "0")).join("");
+        });
+        assert.equal(actual, expected, "Final source bytes changed during the benchmark.");
+        assert.deepEqual(errors, []);
+        result.sourceExact = true;
+        result.maxObservedRssKiB = Math.max(...result.memory.map(row => row.rssKiB));
+        await page.locator("#fixture").screenshot({ path: join(output, `${name}-${run}.png`), caret: "hide" });
+        await save();
+        summary.runs.push({ ...result, memory: undefined });
+        await writeFile(join(output, "benchmark.json"), JSON.stringify(summary, null, 2));
+        console.log(`${engine}: ${name} process ${run + 1}/3 passed, ${result.bytes} bytes, max observed family RSS ${result.maxObservedRssKiB} KiB.`);
+      } catch (error) {
+        result.failure = String(error.stack ?? error);
+        const page = browser?.contexts().flatMap(context => context.pages()).at(-1);
+        if (page) {
+          result.failureState = await page.evaluate(() => {
+            const input = document.querySelector("textarea");
+            const viewport = input.closest(".rust-editor");
+            const source = window.editorFixture.read(true);
+            return { value: input.value, selection: [input.selectionStart, input.selectionEnd, input.selectionDirection],
+              inputTop: input.offsetTop, inputStyle: input.style.cssText, viewportTop: viewport.scrollTop,
+              viewportHeight: viewport.scrollHeight, spacerHeight: input.parentElement.style.height,
+              sourceLength: source.length, sourceTail: source.slice(-256), firstX: source.indexOf("x") };
+          });
+          await page.locator("#fixture").screenshot({ path: join(output, `${name}-${run}-failure.png`), caret: "hide" });
+        }
+        await save();
+        throw error;
+      } finally {
+        await browser?.close();
+        browser = undefined;
+        await server.close();
+      }
+    }
+  }
 }
 
 async function verifyAccessibility() {

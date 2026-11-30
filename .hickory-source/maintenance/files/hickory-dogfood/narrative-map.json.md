@@ -934,6 +934,14 @@ The entry below owns this output. Its metadata is separate from semantic verific
       "original_range": null
     },
     {
+      "id": "editor-browser-large-range-replays",
+      "output": "apps/web/examples/rust-editor/verify.mjs",
+      "page": ".hickory-source/mechanisms/crates/hick-editor/browser-host.md",
+      "symbol": "Measure mounted browser workloads and verify virtual vertical coordinates",
+      "basis": "explained-behavior",
+      "original_range": null
+    },
+    {
       "id": "editor-browser-native-replays",
       "output": "apps/web/examples/rust-editor/verify.mjs",
       "page": ".hickory-source/mechanisms/crates/hick-editor/browser-host.md",

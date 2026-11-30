@@ -1601,6 +1601,7 @@ const MAX_WINDOWED_LINE_UNITS = 262_144;
 const LINE_SHAPE_UNITS = 4096;
 const HORIZONTAL_WINDOW_UNITS = 4096;
 const MAX_SCROLL_WIDTH = 8_000_000;
+const MAX_SCROLL_HEIGHT = 8_000_000;
 
 export type SoftWrap = "prose" | "code";
 
@@ -2024,6 +2025,24 @@ transaction. The original source provides the moved text, including any line
 endings or spaces the native window projected. A stale snapshot or incomplete
 sequence restores the display from the source.
 
+### Keep large vertical source coordinates out of CSS geometry
+
+A million CRLF rows exceed Gecko's accepted element height at the default font.
+The source tail could be installed while its enormous spacer collapsed, allowing
+a later scroll event to retire the intended input window. Source guards refused
+the edit, but typing at EOF did not work. Cap the physical spacer at eight million
+pixels and keep source layout, selection, wrapping and reading anchors in logical
+pixels through `verticalViewport.top`.
+
+Map scrollbar positions proportionally over the complete source range. Rebase
+only the mounted textarea and peer markers into physical coordinates; their
+native glyphs and line height stay unchanged. Retain an exact requested logical
+position across browser scroll quantization. A wheel delta still advances native
+logical pixels (or native line/page units), while dragging the scrollbar covers
+the full source. Clip overscan at the physical spacer boundary so a child cannot
+silently enlarge that range. Small sources keep scale one and their existing
+geometry. Release the wheel listener with the rest of the mounted surface.
+
 <webhost:copy id="editor-browser-input">
 interface SourceViewport { selection: Selection; top: number; left: number; inputLeft: number; logicalTop?: number }
 interface SourceSession { viewport: SourceViewport; undo: SourceEdit[]; redo: SourceEdit[] }
@@ -2194,6 +2213,48 @@ function mount(buffer: EditorDocument, viewport: HTMLDivElement, spacer: HTMLDiv
   };
   const logicalAt = (y: number) => wrapRows?.lineAt(y) ?? Math.max(0, Math.floor(y / ROW_HEIGHT));
   const displayHeight = () => Math.max(viewport.clientHeight, lineTop(snapshot.lines));
+  let verticalScale = 1;
+  let physicalTop = 0;
+  let retainedTop = 0;
+  let nativeInputTop = 0;
+  const verticalViewport = {
+    get top() {
+      return viewport.scrollTop === physicalTop ? retainedTop : viewport.scrollTop * verticalScale;
+    },
+    set top(value: number) {
+      const target = Math.max(0, Math.min(displayHeight() - viewport.clientHeight, value));
+      const physical = target / verticalScale;
+      viewport.scrollTop = physical;
+      physicalTop = viewport.scrollTop;
+      retainedTop = Math.abs(physicalTop - physical) <= 1 ? target : physicalTop * verticalScale;
+      rebaseNativeTop();
+    },
+  };
+  const nativeY = (y: number) => y - verticalViewport.top + viewport.scrollTop;
+  function rebaseNativeTop() { input.style.top = `${nativeY(nativeInputTop)}px`; }
+  function setNativeTop(y: number) { nativeInputTop = y; rebaseNativeTop(); }
+  function updateScrollHeight() {
+    const top = verticalViewport.top;
+    const logicalHeight = displayHeight();
+    const physicalHeight = Math.min(MAX_SCROLL_HEIGHT, logicalHeight);
+    verticalScale = Math.max(1, (logicalHeight - viewport.clientHeight) / Math.max(1, physicalHeight - viewport.clientHeight));
+    spacer.style.height = `${physicalHeight}px`;
+    // An overscanned native window must not extend the physical scroll range.
+    spacer.style.overflow = verticalScale > 1 ? "clip" : "";
+    verticalViewport.top = top;
+  }
+  function wheel(event: WheelEvent) {
+    if (verticalScale <= 1 || composing || event.ctrlKey || !event.deltaY) return;
+    const unit = event.deltaMode === 1 ? ROW_HEIGHT : event.deltaMode === 2 ? viewport.clientHeight : 1;
+    const before = verticalViewport.top;
+    verticalViewport.top += event.deltaY * unit;
+    if (verticalViewport.top !== before) {
+      // Preventing the vertical default also suppresses a diagonal wheel's X.
+      if (event.deltaX) (horizontal ? viewport : input).scrollLeft += event.deltaX * unit;
+      event.preventDefault();
+    }
+  }
+
 
   function paragraphSlice(group: WrappedParagraph, offset: number) {
     const part = wrappedPart(group.breaks, offset);
@@ -2329,10 +2390,10 @@ function mount(buffer: EditorDocument, viewport: HTMLDivElement, spacer: HTMLDiv
     const index = snapshot.importCodeWindow(range, packet);
     if (!index) return;
     const old = largeCodeWindow;
-    const top = logicalAt(viewport.scrollTop);
-    const inset = viewport.scrollTop - lineTop(top);
+    const top = logicalAt(verticalViewport.top);
+    const inset = verticalViewport.top - lineTop(top);
     const selection = selected();
-    const fragment = visualSliceAtY(top, viewport.scrollTop);
+    const fragment = visualSliceAtY(top, verticalViewport.top);
     retainLongWrapAnchor(top, inset);
     cancelLongWrap();
     for (let line = snapshot.lineAt(range.start) ?? 0; line < snapshot.lines; line++) {
@@ -2373,20 +2434,20 @@ function mount(buffer: EditorDocument, viewport: HTMLDivElement, spacer: HTMLDiv
     cancelLongWrap();
     releaseCodeContext();
     if (!wrapRows) return;
-    const row = Math.min(snapshot.lines - 1, logicalAt(viewport.scrollTop));
-    const inset = Math.max(0, viewport.scrollTop - lineTop(row));
+    const row = Math.min(snapshot.lines - 1, logicalAt(verticalViewport.top));
+    const inset = Math.max(0, verticalViewport.top - lineTop(row));
     wrapRows = new SoftRowIndex(snapshot.lines);
     if (detached) return;
     wrapAnchor = { row, inset };
-    spacer.style.height = `${displayHeight()}px`;
-    viewport.scrollTop = lineTop(row);
+    updateScrollHeight();
+    verticalViewport.top = lineTop(row);
   }
 
   function setProseParagraphs(next?: readonly Span[]) {
     requestedParagraphs = next;
     if (composing || paragraphs === next) return;
-    const row = logicalAt(viewport.scrollTop);
-    const inset = viewport.scrollTop - layoutTop(row);
+    const row = logicalAt(verticalViewport.top);
+    const inset = verticalViewport.top - layoutTop(row);
     paragraphs = next;
     if (softWrap !== "prose" || detached) return;
     retainLongWrapAnchor(row, inset);
@@ -2412,7 +2473,7 @@ function mount(buffer: EditorDocument, viewport: HTMLDivElement, spacer: HTMLDiv
 
   function longWrapRowIsVisible(row: number) {
     const y = lineTop(row);
-    return y + ROW_HEIGHT > viewport.scrollTop && y < viewport.scrollTop + viewport.clientHeight;
+    return y + ROW_HEIGHT > verticalViewport.top && y < verticalViewport.top + viewport.clientHeight;
   }
 
   function beginLongWrap(row: number) {
@@ -2527,20 +2588,20 @@ function mount(buffer: EditorDocument, viewport: HTMLDivElement, spacer: HTMLDiv
     const caret = selection.direction === "backward" ? selection.start : selection.end;
     const top = lineTop(line);
     const anchor = longWrapAnchor?.row === line && longWrapAnchor.fallbackTop !== undefined
-      && Math.abs(viewport.scrollTop - longWrapAnchor.fallbackTop) < 1
+      && Math.abs(verticalViewport.top - longWrapAnchor.fallbackTop) < 1
       ? longWrapAnchor : undefined;
     if (longWrapAnchor?.row === line) longWrapAnchor = undefined;
-    const wasVisible = anchor ? anchor.caret === caret : caret >= range.start && caret <= range.end && top + ROW_HEIGHT > viewport.scrollTop
-      && top < viewport.scrollTop + viewport.clientHeight;
+    const wasVisible = anchor ? anchor.caret === caret : caret >= range.start && caret <= range.end && top + ROW_HEIGHT > verticalViewport.top
+      && top < verticalViewport.top + viewport.clientHeight;
     if (windowed?.length && wrapRows) {
-      const scrollY = viewport.scrollTop;
+      const scrollY = verticalViewport.top;
       const readingRow = logicalAt(scrollY);
       const oldTop = lineTop(readingRow);
       wrapRows.add(line, windowed);
       const shift = lineTop(readingRow) - oldTop;
       if (shift) {
-        spacer.style.height = `${displayHeight()}px`;
-        viewport.scrollTop = scrollY + shift;
+        updateScrollHeight();
+        verticalViewport.top = scrollY + shift;
       }
     }
     install(selection, true, wasVisible);
@@ -2549,7 +2610,7 @@ function mount(buffer: EditorDocument, viewport: HTMLDivElement, spacer: HTMLDiv
       const y = visualSlice(line, anchor.offset)?.y;
       const caretY = wasVisible ? visualSlice(line, caret, selection.upstream)?.y : undefined;
       if (y !== undefined) {
-        viewport.scrollTop = caretY === undefined ? y + anchor.inset
+        verticalViewport.top = caretY === undefined ? y + anchor.inset
           : Math.min(caretY, Math.max(y + anchor.inset, caretY + ROW_HEIGHT - viewport.clientHeight));
         if (verticalSlice) install(selection);
       }
@@ -2645,7 +2706,7 @@ function mount(buffer: EditorDocument, viewport: HTMLDivElement, spacer: HTMLDiv
     if (!softWrap || detached || width <= 24
       || measuringLongWrapRow !== undefined && longWrapRowIsVisible(measuringLongWrapRow)) return;
     const stop = text.source(text.text.length);
-    for (let line = top; line <= text.last && lineTop(line) < viewport.scrollTop + viewport.clientHeight; line++) {
+    for (let line = top; line <= text.last && lineTop(line) < verticalViewport.top + viewport.clientHeight; line++) {
       const span = snapshot.line(line);
       if (!span || paragraphAt(line) || wrapRows?.breaks.has(line)) continue;
       if (span.end - span.start <= IMMEDIATE_WRAP_UNITS) continue;
@@ -2675,8 +2736,8 @@ function mount(buffer: EditorDocument, viewport: HTMLDivElement, spacer: HTMLDiv
       const selection = selected();
       const caret = selection.direction === "backward" ? selection.start : selection.end;
       const caretY = snapshot.lineAt(caret) === top ? visualSlice(top, caret, selection.upstream)?.y : undefined;
-      const visible = caretY !== undefined && caretY + ROW_HEIGHT > viewport.scrollTop
-        && caretY < viewport.scrollTop + viewport.clientHeight;
+      const visible = caretY !== undefined && caretY + ROW_HEIGHT > verticalViewport.top
+        && caretY < verticalViewport.top + viewport.clientHeight;
       longWrapAnchor = { row: top, offset: previous[part - 1]?.at ?? span.start,
         inset: Math.max(0, inset) % ROW_HEIGHT, caret: visible ? caret : undefined };
     } else if (longWrapAnchor?.row !== top) longWrapAnchor = undefined;
@@ -2685,7 +2746,7 @@ function mount(buffer: EditorDocument, viewport: HTMLDivElement, spacer: HTMLDiv
   function resetWrapMetrics(top: number, inset: number, width: number) {
     retainLongWrapAnchor(top, inset);
     if (longWrapAnchor?.row !== top && (wrapRows?.breaks.has(top) || wrapRows?.paragraphs.has(top))) {
-      const slice = visualSliceAtY(top, viewport.scrollTop);
+      const slice = visualSliceAtY(top, verticalViewport.top);
       if (slice) wrapAnchor = { row: top, inset, source: slice.start };
     }
     wrapWidth = width;
@@ -2701,7 +2762,7 @@ function mount(buffer: EditorDocument, viewport: HTMLDivElement, spacer: HTMLDiv
   function wrapWindow(text: TextWindow, top: number): { window: TextWindow; scrollTop?: number } {
     const width = input.clientWidth - 4;
     const anchor = wrapAnchor;
-    const inset = anchor?.inset ?? viewport.scrollTop - lineTop(top);
+    const inset = anchor?.inset ?? verticalViewport.top - lineTop(top);
     wrapAnchor = undefined;
     if (!wrapRows || !softWrap || width <= 24) return { window: text };
     const breaks: SoftBreak[] = [];
@@ -2790,7 +2851,7 @@ function mount(buffer: EditorDocument, viewport: HTMLDivElement, spacer: HTMLDiv
   function setSoftWrap(next?: SoftWrap) {
     requestedSoftWrap = next;
     if (softWrap === next || composing) return;
-    const top = logicalAt(viewport.scrollTop);
+    const top = logicalAt(verticalViewport.top);
     const selection = selected();
     softWrap = next;
     pending = undefined;
@@ -2803,8 +2864,8 @@ function mount(buffer: EditorDocument, viewport: HTMLDivElement, spacer: HTMLDiv
     attemptedWindowedLines.clear();
     cancelLongWrap();
     releaseCodeContext();
-    spacer.style.height = `${displayHeight()}px`;
-    viewport.scrollTop = lineTop(top);
+    updateScrollHeight();
+    verticalViewport.top = lineTop(top);
     install(selection, true);
   }
 
@@ -2823,23 +2884,23 @@ function mount(buffer: EditorDocument, viewport: HTMLDivElement, spacer: HTMLDiv
   }
 
   function install(selection: Selection, force = false, revealHorizontal = false) {
-    const top = wrapAnchor?.row ?? logicalAt(viewport.scrollTop);
+    const top = wrapAnchor?.row ?? logicalAt(verticalViewport.top);
     if (softWrap && input.clientWidth - 4 !== wrapWidth) {
-      wrapAnchor ??= { row: top, inset: viewport.scrollTop - lineTop(top) };
+      wrapAnchor ??= { row: top, inset: verticalViewport.top - lineTop(top) };
       resetWrapMetrics(top, wrapAnchor.inset, input.clientWidth - 4);
     }
     const visible = Math.ceil(viewport.clientHeight / ROW_HEIGHT);
     requestCodeWindow(top, visible);
     const caret = selection.direction === "backward" ? selection.start : selection.end;
     const row = snapshot.lineAt(caret);
-    const visibleCaret = row !== undefined && row >= top && lineTop(row) < viewport.scrollTop + viewport.clientHeight ? row : undefined;
-    const bottom = logicalAt(viewport.scrollTop + Math.max(0, viewport.clientHeight - 1));
+    const visibleCaret = row !== undefined && row >= top && lineTop(row) < verticalViewport.top + viewport.clientHeight ? row : undefined;
+    const bottom = logicalAt(verticalViewport.top + Math.max(0, viewport.clientHeight - 1));
     const wrappedRow = softWrap ? firstWindowedLine(top, bottom) : undefined;
     if (wrappedRow !== undefined) {
       wrapAnchor = undefined;
       clearHorizontal();
       installVerticalSlice(selection, wrappedRow, top, visible, force, revealHorizontal && row === wrappedRow);
-      prepareVisibleLongWrap(window, logicalAt(viewport.scrollTop));
+      prepareVisibleLongWrap(window, logicalAt(verticalViewport.top));
       return;
     }
     const hadVerticalSlice = verticalSlice !== undefined;
@@ -2848,7 +2909,7 @@ function mount(buffer: EditorDocument, viewport: HTMLDivElement, spacer: HTMLDiv
     const activeRow = (revealHorizontal || hadVerticalSlice) && visibleCaret !== undefined ? visibleCaret
       : horizontal && horizontal.row >= top && horizontal.row < top + visible ? horizontal.row
       : firstOversizedLine(visibleCaret === window.first ? visibleCaret : top,
-        Math.min(top + visible, logicalAt(viewport.scrollTop + Math.max(0, viewport.clientHeight - 1)) + 1));
+        Math.min(top + visible, logicalAt(verticalViewport.top + Math.max(0, viewport.clientHeight - 1)) + 1));
     const activeLine = activeRow === undefined ? undefined : snapshot.line(activeRow);
     if (activeRow !== undefined && activeLine && activeLine.end - activeLine.start > MAX_WINDOW_UNITS) {
       wrapAnchor = undefined;
@@ -2858,7 +2919,7 @@ function mount(buffer: EditorDocument, viewport: HTMLDivElement, spacer: HTMLDiv
       installHorizontal(shown, activeRow, activeLine, top, visible, force,
         reading !== undefined || (revealHorizontal || hadVerticalSlice) && row === activeRow);
       if (reading !== undefined) setWindowSelection(selection);
-      if (longWrapAnchor && longWrapAnchor.fallbackTop === undefined) longWrapAnchor.fallbackTop = viewport.scrollTop;
+      if (longWrapAnchor && longWrapAnchor.fallbackTop === undefined) longWrapAnchor.fallbackTop = verticalViewport.top;
       prepareWindowedLine(activeRow, activeLine);
       return;
     }
@@ -2879,26 +2940,26 @@ function mount(buffer: EditorDocument, viewport: HTMLDivElement, spacer: HTMLDiv
     const next = windowAt(snapshot, first, last - first + 1, paragraphAt(top)?.first ?? top, focus, !!softWrap);
     const wrapped = softWrap ? wrapWindow(next, top) : undefined;
     window = wrapped?.window ?? next;
-    spacer.style.height = `${displayHeight()}px`;
-    input.style.top = `${lineTop(window.first)}px`;
+    updateScrollHeight();
+    setNativeTop(lineTop(window.first));
     input.style.height = `${Math.max(viewport.clientHeight, layoutTop(window.last + 1) - lineTop(window.first))}px`;
     if (input.value !== window.text) input.value = window.text;
     setWindowSelection(selection);
-    if (wrapped?.scrollTop !== undefined && viewport.scrollTop !== wrapped.scrollTop) {
-      viewport.scrollTop = wrapped.scrollTop;
+    if (wrapped?.scrollTop !== undefined && verticalViewport.top !== wrapped.scrollTop) {
+      verticalViewport.top = wrapped.scrollTop;
     }
     if (softWrap && revealHorizontal && row !== undefined) {
       const y = visualSlice(row, caret, selection.upstream)?.y ?? lineTop(row);
-      if (y < viewport.scrollTop) viewport.scrollTop = y;
-      else if (y + ROW_HEIGHT > viewport.scrollTop + viewport.clientHeight) {
-        viewport.scrollTop = y + ROW_HEIGHT - viewport.clientHeight;
+      if (y < verticalViewport.top) verticalViewport.top = y;
+      else if (y + ROW_HEIGHT > verticalViewport.top + viewport.clientHeight) {
+        verticalViewport.top = y + ROW_HEIGHT - viewport.clientHeight;
       }
     }
     if (pinnedRight && window.first === previous.first && !parked) input.scrollLeft = input.scrollWidth;
     // The textarea's old visual height can still keep the scrollbar alive
     // until its fallback text and height are installed.
-    if (longWrapAnchor && longWrapAnchor.fallbackTop === undefined) longWrapAnchor.fallbackTop = viewport.scrollTop;
-    prepareVisibleLongWrap(window, logicalAt(viewport.scrollTop));
+    if (longWrapAnchor && longWrapAnchor.fallbackTop === undefined) longWrapAnchor.fallbackTop = verticalViewport.top;
+    prepareVisibleLongWrap(window, logicalAt(verticalViewport.top));
   }
 
   function clearHorizontal() {
@@ -2924,19 +2985,19 @@ function mount(buffer: EditorDocument, viewport: HTMLDivElement, spacer: HTMLDiv
     const layout = wrapRows!;
     const breaks = layout.breaks.get(row)!;
     const rowTop = layoutTop(row);
-    spacer.style.height = `${displayHeight()}px`;
+    updateScrollHeight();
     if (reveal) {
       const caret = selection.direction === "backward" ? selection.start : selection.end;
       const y = visualSlice(row, caret, selection.upstream)!.y;
-      if (y < viewport.scrollTop || y + ROW_HEIGHT > viewport.scrollTop + viewport.clientHeight) {
-        viewport.scrollTop = Math.max(rowTop, y - viewport.clientHeight + ROW_HEIGHT);
+      if (y < verticalViewport.top || y + ROW_HEIGHT > verticalViewport.top + viewport.clientHeight) {
+        verticalViewport.top = Math.max(rowTop, y - viewport.clientHeight + ROW_HEIGHT);
       }
     }
-    const part = Math.max(0, Math.min(breaks.length, Math.floor((viewport.scrollTop - rowTop) / ROW_HEIGHT)));
+    const part = Math.max(0, Math.min(breaks.length, Math.floor((verticalViewport.top - rowTop) / ROW_HEIGHT)));
     const firstPart = Math.max(0, part - OVERSCAN);
     const lastPart = Math.min(breaks.length, part + visible + OVERSCAN);
-    if (!force && verticalSlice?.row === row && viewport.scrollTop >= verticalSlice.y
-      && viewport.scrollTop + viewport.clientHeight <= verticalSlice.y + input.clientHeight
+    if (!force && verticalSlice?.row === row && verticalViewport.top >= verticalSlice.y
+      && verticalViewport.top + viewport.clientHeight <= verticalSlice.y + input.clientHeight
       && (verticalSlice.firstPart === 0 || part >= verticalSlice.firstPart + 4)
       && (verticalSlice.lastPart === breaks.length || part + visible + 4 <= verticalSlice.lastPart)) return;
     const first = firstPart > 0 ? row : top;
@@ -2944,7 +3005,7 @@ function mount(buffer: EditorDocument, viewport: HTMLDivElement, spacer: HTMLDiv
     const following = Math.min(snapshot.lines - 1, row + visible);
     let end = breaks[lastPart]?.at ?? Math.min(snapshot.line(following)!.end, line.end + 2048);
     if (lastPart === breaks.length) {
-      const throughY = viewport.scrollTop + (visible + OVERSCAN) * ROW_HEIGHT - 1;
+      const throughY = verticalViewport.top + (visible + OVERSCAN) * ROW_HEIGHT - 1;
       const through = logicalAt(throughY);
       for (let next = row + 1; next <= through; next++) {
         if (!layout.breaks.has(next) && !layout.paragraphs.has(next)) continue;
@@ -2972,7 +3033,7 @@ function mount(buffer: EditorDocument, viewport: HTMLDivElement, spacer: HTMLDiv
     window = raw.projected(snapshot, projected, folds, breaks[firstPart - 1]?.indent ?? 0);
     const mountedEnd = window.source(window.text.length);
     verticalSlice = { row, firstPart, lastPart: Math.min(lastPart, wrappedPart(breaks, mountedEnd)), y };
-    input.style.top = `${y}px`;
+    setNativeTop(y);
     input.style.height = `${Math.max(ROW_HEIGHT, (window.text.split("\n").length) * ROW_HEIGHT)}px`;
     if (input.value !== window.text) input.value = window.text;
     setWindowSelection(selection);
@@ -2999,7 +3060,7 @@ function mount(buffer: EditorDocument, viewport: HTMLDivElement, spacer: HTMLDiv
     const sameRow = horizontal?.row === row;
     const previousX = sameRow ? viewport.scrollLeft * (horizontal?.scale ?? scale) : 0;
     spacer.style.width = `${physicalWidth}px`;
-    spacer.style.height = `${displayHeight()}px`;
+    updateScrollHeight();
     input.classList.add("rust-editor-field--horizontal");
     if (!sameRow || reveal) {
       let x = previousX;
@@ -3031,7 +3092,7 @@ function mount(buffer: EditorDocument, viewport: HTMLDivElement, spacer: HTMLDiv
       setWindowSelection(selection);
     }
     input.style.left = `${position}px`;
-    input.style.top = `${lineTop(window.first)}px`;
+    setNativeTop(lineTop(window.first));
     input.style.width = `${width}px`;
     input.style.height = `${viewport.clientHeight}px`;
     const startX = Math.max(0, window.start - line.start) * columnWidth;
@@ -3075,7 +3136,7 @@ function mount(buffer: EditorDocument, viewport: HTMLDivElement, spacer: HTMLDiv
   function paintCarets() {
     if (!presence) return;
     const visible = new Set<number>();
-    const top = viewport.scrollTop;
+    const top = verticalViewport.top;
     const bottom = top + viewport.clientHeight;
     for (const { client, offset } of buffer.remoteCarets?.() ?? []) {
       const row = snapshot.lineAt(offset);
@@ -3103,7 +3164,7 @@ function mount(buffer: EditorDocument, viewport: HTMLDivElement, spacer: HTMLDiv
         markers.set(client, marker);
       }
       marker.dataset.offset = String(offset);
-      marker.style.transform = `translate(${x + (horizontal?.position ?? 0)}px, ${part.y}px)`;
+      marker.style.transform = `translate(${x + (horizontal?.position ?? 0)}px, ${nativeY(part.y)}px)`;
     }
     for (const [client, marker] of markers) {
       if (visible.has(client)) continue;
@@ -3117,6 +3178,7 @@ function mount(buffer: EditorDocument, viewport: HTMLDivElement, spacer: HTMLDiv
 
   function scroll() {
     if (detached) return;
+    rebaseNativeTop();
     interaction++;
     if (!composing) install(selected());
     else if (horizontal && viewport.scrollLeft !== horizontal.position) viewport.scrollLeft = horizontal.position;
@@ -3132,8 +3194,8 @@ function mount(buffer: EditorDocument, viewport: HTMLDivElement, spacer: HTMLDiv
       columnWidth = undefined;
       sliceAdvances.clear();
       if (softWrap) {
-        const row = logicalAt(viewport.scrollTop);
-        wrapAnchor = { row, inset: viewport.scrollTop - lineTop(row) };
+        const row = logicalAt(verticalViewport.top);
+        wrapAnchor = { row, inset: verticalViewport.top - lineTop(row) };
         resetWrapMetrics(row, wrapAnchor.inset, input.clientWidth - 4);
       }
     }
@@ -3193,12 +3255,12 @@ function mount(buffer: EditorDocument, viewport: HTMLDivElement, spacer: HTMLDiv
       dragFrame = undefined;
       if (drag?.anchor === undefined) return;
       const top = viewport.getBoundingClientRect().top;
-      const before = viewport.scrollTop;
+      const before = verticalViewport.top;
       const overflow = drag.y - Math.max(top, Math.min(top + viewport.clientHeight - 1, drag.y));
-      if (overflow) viewport.scrollTop += Math.sign(overflow) * Math.min(144, ROW_HEIGHT + Math.abs(overflow));
+      if (overflow) verticalViewport.top += Math.sign(overflow) * Math.min(144, ROW_HEIGHT + Math.abs(overflow));
       install(selected());
       placeDrag(drag, top);
-      if (viewport.scrollTop !== before) scheduleDrag();
+      if (verticalViewport.top !== before) scheduleDrag();
     });
   }
 
@@ -3206,7 +3268,7 @@ function mount(buffer: EditorDocument, viewport: HTMLDivElement, spacer: HTMLDiv
     const anchor = active.anchor;
     if (anchor === undefined) return;
     const relative = Math.min(viewport.clientHeight - 1, Math.max(0, active.y - top));
-    const y = viewport.scrollTop + relative;
+    const y = verticalViewport.top + relative;
     const row = Math.min(snapshot.lines - 1, logicalAt(y));
     const focus = hitOffset(row, active.x, y);
     if (focus === undefined) return;
@@ -3263,7 +3325,7 @@ function mount(buffer: EditorDocument, viewport: HTMLDivElement, spacer: HTMLDiv
     const caret = selection.direction === "backward" ? selection.start : selection.end;
     const line = snapshot.lineAt(caret);
     if (line === undefined) return;
-    viewport.scrollTop = lineTop(line);
+    verticalViewport.top = lineTop(line);
     install(selection, true, true);
   }
 
@@ -3366,7 +3428,7 @@ function mount(buffer: EditorDocument, viewport: HTMLDivElement, spacer: HTMLDiv
     if (row === undefined || !line || line.end - line.start <= MAX_WINDOW_UNITS) return;
     const destination = event.key === "End" ? contentEnd(line) : line.start;
     event.preventDefault();
-    viewport.scrollTop = lineTop(row);
+    verticalViewport.top = lineTop(row);
     install({ start: destination, end: destination, direction: "none" }, true, true);
     if (!horizontal) input.scrollLeft = event.key === "End" ? input.scrollWidth : 0;
   }
@@ -3396,7 +3458,7 @@ function mount(buffer: EditorDocument, viewport: HTMLDivElement, spacer: HTMLDiv
       const y = (verticalSlice?.y ?? lineTop(window.first)) + (nativeText.match(/\n/g)?.length ?? 0) * ROW_HEIGHT;
       const targetY = y + (down ? ROW_HEIGHT : -ROW_HEIGHT);
       const targetRow = logicalAt(Math.max(0, targetY));
-      if (targetY >= viewport.scrollTop && targetY + ROW_HEIGHT <= viewport.scrollTop + viewport.clientHeight) {
+      if (targetY >= verticalViewport.top && targetY + ROW_HEIGHT <= verticalViewport.top + viewport.clientHeight) {
         return false; // Native textarea already contains those visual lines.
       }
       const x = verticalGoal?.x ?? (() => {
@@ -3410,7 +3472,7 @@ function mount(buffer: EditorDocument, viewport: HTMLDivElement, spacer: HTMLDiv
         return true;
       }
       const inset = targetY - lineTop(targetRow);
-      viewport.scrollTop = down ? targetY + ROW_HEIGHT - viewport.clientHeight : targetY;
+      verticalViewport.top = down ? targetY + ROW_HEIGHT - viewport.clientHeight : targetY;
       install(selection, true);
       const left = input.getBoundingClientRect().left + 2 - input.scrollLeft;
       const target = hitOffset(targetRow, left + x, lineTop(targetRow) + inset);
@@ -3427,7 +3489,7 @@ function mount(buffer: EditorDocument, viewport: HTMLDivElement, spacer: HTMLDiv
     }
     const nextRow = row + (down ? 1 : -1);
     const nextLine = nextRow >= 0 && nextRow < snapshot.lines ? snapshot.line(nextRow) : undefined;
-    const top = viewport.scrollTop;
+    const top = verticalViewport.top;
     const bottom = top + viewport.clientHeight;
     if (nextLine && !parked && !verticalGoal.inSource && lineTop(nextRow) >= top
       && lineTop(nextRow + 1) <= bottom && window.local(nextLine.start) !== undefined
@@ -3444,8 +3506,8 @@ function mount(buffer: EditorDocument, viewport: HTMLDivElement, spacer: HTMLDiv
       if (snapshot.lineAt(target) === undefined) target--;
     }
     const targetRow = nextLine ? nextRow : down ? snapshot.lines - 1 : 0;
-    if (lineTop(targetRow) < top) viewport.scrollTop = lineTop(targetRow);
-    else if (lineTop(targetRow + 1) > bottom) viewport.scrollTop = lineTop(targetRow + 1) - viewport.clientHeight;
+    if (lineTop(targetRow) < top) verticalViewport.top = lineTop(targetRow);
+    else if (lineTop(targetRow + 1) > bottom) verticalViewport.top = lineTop(targetRow + 1) - viewport.clientHeight;
     install({ start: Math.min(anchor, target), end: Math.max(anchor, target), direction: target < anchor ? "backward" : "forward" }, true, true);
     return true;
   }
@@ -3885,7 +3947,7 @@ through the replica's actual returned edits.
 
   function visibleRows() {
     if (detached) return [];
-    const top = viewport.scrollTop;
+    const top = verticalViewport.top;
     const first = logicalAt(top);
     const last = logicalAt(top + Math.max(0, viewport.clientHeight - 1));
     const end = Math.min(snapshot.lines, (wrapRows?.paragraphs.get(last)?.last ?? last) + 1);
@@ -3899,7 +3961,7 @@ through the replica's actual returned edits.
 
   function visiblePreviewOffsets(): Span | undefined {
     if (detached || viewport.clientHeight === 0) return undefined;
-    const top = viewport.scrollTop;
+    const top = verticalViewport.top;
     const bottom = top + viewport.clientHeight - 1;
     const first = visualSliceAtY(Math.min(snapshot.lines - 1, logicalAt(top)), top);
     const last = visualSliceAtY(Math.min(snapshot.lines - 1, logicalAt(bottom)), bottom);
@@ -3913,7 +3975,7 @@ through the replica's actual returned edits.
     if (detached) return undefined;
     const row = snapshot.lineAt(offset);
     const part = row === undefined ? undefined : visualSlice(row, offset);
-    return part ? part.y - viewport.scrollTop : undefined;
+    return part ? part.y - verticalViewport.top : undefined;
   }
 
   function projectionAvailable(range: Span) {
@@ -3927,7 +3989,7 @@ through the replica's actual returned edits.
   function blockRect(range: Span) {
     const first = snapshot.lineAt(range.start), last = snapshot.lineAt(range.end);
     if (first === undefined || last === undefined) return;
-    const y = lineTop(first) - viewport.scrollTop;
+    const y = lineTop(first) - verticalViewport.top;
     if (wrapRows?.paragraphs.has(first) || wrapRows?.paragraphs.has(last)) return;
     const height = layoutTop(last + 1) - lineTop(first);
     const width = viewport.clientWidth;
@@ -3950,7 +4012,7 @@ through the replica's actual returned edits.
     const line = snapshot.line(row);
     const part = visualSlice(row, range.start);
     if (!line || !part || range.end > part.end) return;
-    const y = part.y - viewport.scrollTop;
+    const y = part.y - verticalViewport.top;
     if (y < 0 || y + ROW_HEIGHT > viewport.clientHeight) return;
     const from = nativePartStart(Math.max(part.start, window.start), part.continuation);
     const to = window.local(Math.min(part.end, window.source(window.text.length)), true);
@@ -4037,10 +4099,10 @@ through the replica's actual returned edits.
       const caret = selection.direction === "backward" ? selection.start : selection.end;
       const line = snapshot.lineAt(caret);
       const y = line === undefined ? undefined : visualSlice(line, caret, selection.upstream)?.y;
-      if (y !== undefined && (y < viewport.scrollTop || y + ROW_HEIGHT > viewport.scrollTop + viewport.clientHeight)) {
+      if (y !== undefined && (y < verticalViewport.top || y + ROW_HEIGHT > verticalViewport.top + viewport.clientHeight)) {
         wrapAnchor = undefined;
-        spacer.style.height = `${displayHeight()}px`;
-        viewport.scrollTop = y;
+        updateScrollHeight();
+        verticalViewport.top = y;
       }
     }
     install(selection, true, revealCaret);
@@ -4051,7 +4113,7 @@ through the replica's actual returned edits.
     const populated = snapshot.length !== 0;
     const start = populated ? track(selection.start) : undefined;
     const end = selection.start === selection.end ? start : track(selection.end, false);
-    const top = detached?.top ?? viewport.scrollTop;
+    const top = detached?.top ?? verticalViewport.top;
     const lineOffset = snapshot.line(detached?.logicalTop ?? logicalAt(top))?.start;
     const origin = !populated || lineOffset === undefined ? undefined : track(lineOffset);
     return () => {
@@ -4078,8 +4140,8 @@ through the replica's actual returned edits.
         return;
       }
       // Update spacer height before restoring the viewport anchor.
-      spacer.style.height = `${displayHeight()}px`;
-      if (row !== undefined) viewport.scrollTop = mappedTop;
+      updateScrollHeight();
+      if (row !== undefined) verticalViewport.top = mappedTop;
       if (row !== undefined && wrapRows) wrapAnchor = { row, inset: top % ROW_HEIGHT };
       install(mapped, true);
       publishHistory();
@@ -4119,6 +4181,7 @@ through the replica's actual returned edits.
   observer.observe(viewport);
   observer.observe(fontProbe);
   viewport.addEventListener("scroll", scroll);
+  viewport.addEventListener("wheel", wheel, { passive: false });
   input.addEventListener("scroll", nativeHorizontalScroll);
   input.addEventListener("pointerdown", pointer);
   view.addEventListener("pointermove", dragMove, true);
@@ -4154,8 +4217,8 @@ through the replica's actual returned edits.
     historyRun = undefined;
     // Uncommitted IME input cannot be carried into a different tab focus.
     if (composing) return false;
-    detached = { selection: selected(), top: viewport.scrollTop, left: viewport.scrollLeft, inputLeft: input.scrollLeft,
-      logicalTop: softWrap ? logicalAt(viewport.scrollTop) : undefined };
+    detached = { selection: selected(), top: verticalViewport.top, left: viewport.scrollLeft, inputLeft: input.scrollLeft,
+      logicalTop: softWrap ? logicalAt(verticalViewport.top) : undefined };
     pending = undefined;
     cancelLongWrap();
     releaseCodeContext();
@@ -4169,8 +4232,8 @@ through the replica's actual returned edits.
     const saved = detached;
     if (!saved) return;
     detached = undefined;
-    spacer.style.height = `${displayHeight()}px`;
-    viewport.scrollTop = saved.top;
+    updateScrollHeight();
+    verticalViewport.top = saved.top;
     viewport.scrollLeft = saved.left;
     install(saved.selection, true);
     // Recreated panes need a measured spacer before the browser can pan.
@@ -4187,6 +4250,7 @@ through the replica's actual returned edits.
     overlay.remove();
     observer.disconnect();
     viewport.removeEventListener("scroll", scroll);
+    viewport.removeEventListener("wheel", wheel);
     input.removeEventListener("scroll", nativeHorizontalScroll);
     input.removeEventListener("pointerdown", pointer);
     view.removeEventListener("pointermove", dragMove, true);
@@ -4320,7 +4384,10 @@ until the driver supplies it.
 </webhost:copy>
 
 Use the same source bytes for the two editors. Expose full document reads for
-the small trace and the final source row for the large check.
+the small trace and the final source row for the large check. The benchmark mode
+separates source fetch, WASM fetch/instantiation and buffer construction. Its open
+measurement continues through mounting and two animation frames; fixture module
+loading precedes these clocks. Normal editing modes retain the same buffer path.
 
 <webhost:copy id="editor-browser-fixture-modes">
 import { createRoot } from "react-dom/client";
@@ -4333,8 +4400,11 @@ const root = document.querySelector<HTMLElement>("#fixture")!;
 const params = new URLSearchParams(location.search);
 const mode = params.get("mode");
 const usesPreview = mode === "room" && params.has("savedPreview");
+const sourceReadStarted = performance.now();
 const source = mode === "yjs" || mode === "room" && !usesPreview ? undefined
   : new Uint8Array(await (await fetch("/fixture-source")).arrayBuffer());
+const sourceReadMs = performance.now() - sourceReadStarted;
+let benchmark: unknown;
 let read: (full: boolean) => string | undefined;
 let clientID: number | undefined;
 let peerCaret: (() => number | undefined) | undefined;
@@ -4417,12 +4487,17 @@ if (mode === "native") {
     };
     if (!peerEdit(0, 0, new TextDecoder().decode(source!))) throw new Error("Could not seed the replica fixture.");
   }
-  const buffer = replica ?? (await loadEditor(await (await fetch("/fixture-editor.wasm")).arrayBuffer()))(source!);
+  const runtimeStarted = performance.now();
+  const opener = replica ? undefined : await loadEditor(await (await fetch("/fixture-editor.wasm")).arrayBuffer());
+  const runtimeMs = performance.now() - runtimeStarted;
+  const openStarted = performance.now();
+  const buffer = replica ?? opener!(source!);
+  const bufferOpenMs = performance.now() - openStarted;
   const app = createRoot(root);
   let closeRoom: (() => void) | undefined;
   const softWrap = mode === "wrap-prose" || mode === "wrap-paragraph" ? "prose"
     : mode === "wrap-code" || mode === "replica-wrap-code" ? "code" : undefined;
-  if (softWrap) root.style.width = "100vw";
+  if (softWrap || mode === "benchmark") root.style.width = "100vw";
   const paragraph = mode === "wrap-paragraph" && source
     ? new TextDecoder().decode(source).split("\r\n\r\n", 1)[0] : undefined;
   flushSync(() => app.render(<RustEditor buffer={buffer} readOnly={mode === "room" || params.has("readonly")} softWrap={softWrap}
@@ -4449,6 +4524,10 @@ if (mode === "native") {
     try { return view.wrap(...args); }
     finally { view.close(); }
   };
+  if (mode === "benchmark") {
+    await new Promise<void>(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve())));
+    benchmark = { sourceReadMs, runtimeMs, bufferOpenMs, openFrameMs: performance.now() - openStarted };
+  }
   addEventListener("pagehide", () => {
     closeRoom?.();
     app.unmount();
@@ -4457,7 +4536,7 @@ if (mode === "native") {
   }, { once: true });
 }
 
-Object.assign(window, { editorFixture: { read, clientID, peerCaret, peerEdit, peerSource, peerUpdateCount: () => peerUpdates, shape } });
+Object.assign(window, { editorFixture: { read, benchmark, clientID, peerCaret, peerEdit, peerSource, peerUpdateCount: () => peerUpdates, shape } });
 root.dataset.ready = "true";
 </webhost:copy>
 
@@ -4524,6 +4603,7 @@ import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { createServer as createHttpServer } from "node:http";
+import { createHash } from "node:crypto";
 import { chromium, firefox, webkit } from "playwright";
 import { createServer } from "vite";
 
@@ -4539,6 +4619,8 @@ const uiPort = process.env.HICKORY_RUST_ROOM_UI_PORT ?? "0";
 assert(/^(0|[1-9][0-9]*)$/.test(uiPort) && Number(uiPort) <= 65535,
   "HICKORY_RUST_ROOM_UI_PORT must be an integer from 0 through 65535.");
 const replayConfig = Object.freeze({
+  verticalRange: binaryFlag("HICKORY_RUST_VERTICAL_RANGE_ONLY"),
+  benchmark: binaryFlag("HICKORY_RUST_BENCHMARK_ONLY"),
   accessibility: binaryFlag("HICKORY_RUST_ACCESSIBILITY_ONLY"),
   keyUndo: binaryFlag("HICKORY_RUST_KEY_UNDO_ONLY"),
   roomHistory: binaryFlag("HICKORY_RUST_ROOM_HISTORY_ONLY"),
@@ -4596,8 +4678,10 @@ const nativeCompare = process.env.HICKORY_RUST_ROOM_NATIVE_COMPARE;
 const roomOnly = process.env.HICKORY_RUST_ROOM_ONLY === "1";
 
 try {
-  browser = await browserType.launch();
-  if (replayConfig.accessibility) await verifyAccessibility();
+  browser = replayConfig.benchmark ? undefined : await browserType.launch();
+  if (replayConfig.benchmark) await verifyBenchmarks();
+  else if (replayConfig.verticalRange) await verifyVerticalRange();
+  else if (replayConfig.accessibility) await verifyAccessibility();
   else if (process.env.HICKORY_RUST_NATIVE_REPLAY_ONLY === "1") await verifyNativeReplay();
   else if (roomHistoryOnly) await verifyKeyUndo();
   else if (replayConfig.keyUndo) await verifyKeyUndo();
@@ -5643,6 +5727,271 @@ async function verifyKeyUndo() {
 
 </webhost:copy>
 
+The focused benchmark uses three fresh browser processes per input and five
+native seek/type/wheel/resize samples per process. Start operation clocks at the
+captured native event and finish after two animation frames. These intervals
+include automation scheduling after event dispatch; they are not compositor or
+hardware presentation receipts. Keep Node file reads and browser source fetches
+separate from buffer construction, and retain each operation rather than only
+an average. Linux process-family RSS includes the owned browser and descendants,
+counts shared pages in each process, and excludes Node/Vite. Sample it before
+full-source hashing and screenshots. It is an observed working set, not a
+continuous peak or proportional-set-size measurement.
+
+The focused `HICKORY_RUST_VERTICAL_RANGE_ONLY=1` replay uses uniquely numbered
+million-row source to check proportional scrollbar navigation, four native rows
+per 72-pixel wheel delta, a retained reading inset across width changes, pointer
+insertion mapped back to CRLF source, exact Undo and backward global Copy across
+resize. Captures retain native text and geometry alongside the expected source
+hash. Copy uses the private ClipboardEvent payload, not the system clipboard.
+
+Each run verifies bounded native text, real wheel movement, caret context through
+resize and exact final UTF-8 source after local Undo. Failures retain the last
+per-process JSON; never replay a failed edit as a measurement retry. Plain
+unwrapped source measurements do not establish balanced/rich-mode performance.
+Use `HICKORY_RUST_BENCHMARK_ONLY=1`; the optional
+`HICKORY_RUST_BENCHMARK_INPUT` selects one named workload for investigation.
+
+<webhost:copy id="editor-browser-large-range-replays">
+async function verifyVerticalRange() {
+  const source = Array.from({ length: 1_000_000 }, (_, i) => `row ${String(i).padStart(7, "0")} café 😀\r\n`).join("") + "document tail";
+  const expected = createHash("sha256").update(source).digest("hex");
+  const page = await open("benchmark", source);
+  const records = [];
+  try {
+    const field = page.getByRole("textbox", { name: "Source editor" });
+    await field.evaluate(input => { window.retainedEditorNode = input; });
+    const settle = () => page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+    async function record(label) {
+      const state = await field.evaluate(input => {
+        const viewport = input.closest(".rust-editor");
+        const localY = viewport.getBoundingClientRect().top - input.getBoundingClientRect().top + input.scrollTop;
+        const row = Math.floor((localY + 0.01) / 18);
+        return { sameNode: input === window.retainedEditorNode, units: input.value.length, value: input.value,
+          firstVisible: input.value.split("\n")[row], inset: localY - row * 18,
+          physicalTop: viewport.scrollTop, physicalHeight: viewport.scrollHeight,
+          selection: [input.selectionStart, input.selectionEnd, input.selectionDirection] };
+      });
+      records.push({ label, ...state });
+      await writeFile(join(output, "vertical-range.json"), JSON.stringify({ engine, version: browser.version(), records }, null, 2));
+      await page.locator("#fixture").screenshot({ path: join(output, `range-${label}.png`), caret: "hide" });
+      assert.equal(state.sameNode, true);
+      assert.ok(state.units <= 32768 && state.physicalHeight <= 8_000_001);
+      return state;
+    }
+    const hash = copied => field.evaluate(async (input, copied) => {
+      let text;
+      if (copied) {
+        const clipboardData = new DataTransfer();
+        const event = new ClipboardEvent("copy", { bubbles: true, cancelable: true });
+        Object.defineProperty(event, "clipboardData", { value: clipboardData });
+        input.dispatchEvent(event);
+        text = clipboardData.getData("text/plain");
+      } else text = window.editorFixture.read(true);
+      const bytes = new TextEncoder().encode(text);
+      return Array.from(new Uint8Array(await crypto.subtle.digest("SHA-256", bytes)), byte => byte.toString(16).padStart(2, "0")).join("");
+    }, copied);
+    await field.focus();
+    const [modifier, home, end] = await wholeDocumentKeys(page);
+    await field.press(`${modifier}+${end}`);
+    await settle();
+    assert.ok((await record("end")).value.endsWith("document tail"));
+    await page.keyboard.insertText("x");
+    assert.equal(await hash(false), createHash("sha256").update(source + "x").digest("hex"));
+    await field.press(`${modifier}+z`);
+    assert.equal(await hash(false), expected);
+    await field.evaluate(input => { const v = input.closest(".rust-editor"); v.scrollTop = (v.scrollHeight - v.clientHeight) / 2; });
+    await settle();
+    const middle = await record("middle");
+    const row = Number(middle.firstVisible.match(/^row (\d+)/)?.[1]);
+    assert.ok(Math.abs(row - 500_000) < 10, "The physical scrollbar did not reach the middle source rows.");
+    await page.mouse.move(200, 100);
+    await page.mouse.wheel(0, 72);
+    await settle();
+    const wheel = await record("wheel");
+    assert.equal(Number(wheel.firstVisible.match(/^row (\d+)/)?.[1]), row + 4);
+    assert.ok(Math.abs(wheel.inset - middle.inset) < 0.1, "Wheel delta lost its native pixel size.");
+    await page.mouse.wheel(0, 5);
+    await settle();
+    const inset = await record("inset");
+    await page.setViewportSize({ width: 420, height: 216 });
+    await settle();
+    const resized = await record("resize");
+    assert.equal(resized.firstVisible, inset.firstVisible);
+    assert.ok(Math.abs(resized.inset - inset.inset) < 0.1);
+    await page.mouse.click(16, 45);
+    const local = await field.evaluate(input => ({ value: input.value, at: input.selectionStart, end: input.selectionEnd }));
+    assert.equal(local.at, local.end);
+    const first = source.indexOf(local.value.split("\n")[0] + "\r\n");
+    assert.ok(first >= 0);
+    const at = first + local.value.slice(0, local.at).replaceAll("\n", "\r\n").length;
+    await page.keyboard.insertText("x");
+    assert.equal(await hash(false), createHash("sha256").update(source.slice(0, at) + "x" + source.slice(at)).digest("hex"));
+    await field.press(`${modifier}+z`);
+    assert.equal(await hash(false), expected);
+    await field.press(`${modifier}+${end}`);
+    await field.press(`${modifier}+Shift+${home}`);
+    await settle();
+    assert.equal(await hash(true), expected, "Backward global Copy lost authored CRLF/Unicode source.");
+    await page.setViewportSize({ width: 560, height: 216 });
+    await settle();
+    assert.equal(await hash(true), expected, "Resize lost the parked source selection.");
+    assert.equal((await record("backward-selection")).selection[2], "backward");
+    await field.press(`${modifier}+${home}`);
+    await settle();
+    assert.ok((await record("home")).value.startsWith("row 0000000"));
+    assert.equal(await hash(false), expected);
+    console.log(`${engine}: virtual vertical range retained native wheel units, reading inset, mapped pointer edits, global Copy and exact Undo.`);
+  } finally { await page.close(); }
+}
+
+async function verifyBenchmarks() {
+  assert.equal(process.platform, "linux", "Process-family RSS observations currently require Linux /proc.");
+  const requested = process.env.HICKORY_RUST_BENCHMARK_INPUT;
+  const definitions = {
+    blazor: () => demo,
+    scaled: () => demo.repeat(128),
+    "many-lines": () => "row café 🐝\r\n".repeat(1_000_000),
+    unicode: () => "😀 café 🐝".repeat(1_000_000),
+  };
+  assert(!requested || Object.hasOwn(definitions, requested), "Select blazor, scaled, many-lines or unicode.");
+  const summary = { engine, version: undefined, runs: [] };
+  const digest = source => createHash("sha256").update(source).digest("hex");
+  async function memory(pid) {
+    const { stdout } = await promisify(execFile)("ps", ["-eo", "pid=,ppid="]);
+    const rows = stdout.trim().split("\n").map(row => row.trim().split(/\s+/).map(Number));
+    const family = new Set([pid]);
+    for (let changed = true; changed;) {
+      changed = false;
+      for (const [child, parent] of rows) if (family.has(parent) && !family.has(child)) { family.add(child); changed = true; }
+    }
+    const processes = (await Promise.all([...family].map(async pid => {
+      try {
+        const status = await readFile(`/proc/${pid}/status`, "utf8");
+        const read = name => Number(status.match(new RegExp(`^${name}:\\s+(\\d+)`, "m"))?.[1] ?? 0);
+        return { pid, rssKiB: read("VmRSS"), highWaterKiB: read("VmHWM") };
+      } catch (error) { if (error.code === "ENOENT" || error.code === "ESRCH") return; throw error; }
+    }))).filter(Boolean);
+    assert(processes.some(row => row.pid === pid), "The owned browser process vanished.");
+    return { rssKiB: processes.reduce((sum, row) => sum + row.rssKiB, 0), processes };
+  }
+  for (const [name, construct] of Object.entries(definitions)) {
+    if (requested && name !== requested) continue;
+    const input = join(output, name + ".txt");
+    await writeFile(input, construct());
+    for (let run = 0; run < 3; run++) {
+      const started = performance.now();
+      const source = await readFile(input, "utf8");
+      const fileReadMs = performance.now() - started;
+      const expected = digest(source);
+      const result = { name, run, bytes: Buffer.byteLength(source), units: source.length, sha256: expected, fileReadMs, operations: [], memory: [] };
+      const save = () => writeFile(join(output, `${name}-${run}.json`), JSON.stringify(result, null, 2));
+      const server = await browserType.launchServer();
+      try {
+        browser = await browserType.connect(server.wsEndpoint());
+        summary.version = browser.version();
+        result.memory.push({ at: "baseline", ...await memory(server.process().pid) });
+        const page = await open("benchmark", source);
+        const errors = [];
+        page.on("pageerror", error => errors.push(error.message));
+        result.open = await page.evaluate(() => window.editorFixture.benchmark);
+        result.memory.push({ at: "open", ...await memory(server.process().pid) });
+        const field = page.getByRole("textbox", { name: "Source editor" });
+        await field.focus();
+        const [modifier, home, end] = await wholeDocumentKeys(page);
+        const frame = () => page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+        async function measure(kind, event, action) {
+          await page.evaluate(event => {
+            window.benchmarkStart = undefined;
+            const target = event === "resize" ? window : document.querySelector(event === "wheel" ? ".rust-editor" : "textarea");
+            target.addEventListener(event, () => { window.benchmarkStart = performance.now(); }, { once: true, capture: true });
+          }, event);
+          await action();
+          const elapsedMs = await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(() => {
+            if (window.benchmarkStart === undefined) resolve(null);
+            else resolve(performance.now() - window.benchmarkStart);
+          }))));
+          assert.notEqual(elapsedMs, null, `No native ${event} arrived for ${kind}.`);
+          result.operations.push({ kind, elapsedMs });
+          result.memory.push({ at: kind, ...await memory(server.process().pid) });
+          assert.ok(await field.evaluate(input => input.value.length <= 32768), "Native window exceeded its bound.");
+          await save();
+        }
+        const position = () => field.evaluate(input => {
+          const viewport = input.closest(".rust-editor");
+          return { x: viewport.scrollLeft + input.scrollLeft, y: viewport.scrollTop + input.scrollTop,
+            width: viewport.clientWidth, selection: [input.selectionStart, input.selectionEnd, input.selectionDirection],
+            before: input.value.slice(Math.max(0, input.selectionStart - 32), input.selectionStart),
+            after: input.value.slice(input.selectionEnd, input.selectionEnd + 32) };
+        });
+        await save();
+        for (let sample = 0; sample < 5; sample++) {
+          await measure("seek", "keydown", () => field.press(`${modifier}+${sample % 2 ? home : end}`));
+          await field.press(`${modifier}+${end}`);
+          await frame();
+          const tail = source.slice(-64).replaceAll("\r\n", "\n");
+          assert.ok((await field.inputValue()).endsWith(tail), "Seek did not expose the source tail.");
+          await measure("type", "beforeinput", () => page.keyboard.insertText("x"));
+          assert.ok((await field.inputValue()).endsWith(tail + "x"));
+          await field.press(`${modifier}+z`);
+          await frame();
+          assert.ok((await field.inputValue()).endsWith(tail), "Undo did not restore the tail.");
+          const beforeScroll = await position();
+          await page.mouse.move(200, 100);
+          await measure("scroll", "wheel", () => page.mouse.wheel(name === "unicode" ? -72 : 0, name === "unicode" ? 0 : -72));
+          const afterScroll = await position();
+          assert.ok(beforeScroll.x !== afterScroll.x || beforeScroll.y !== afterScroll.y, "Wheel did not move the mounted viewport.");
+          await field.press(`${modifier}+${end}`);
+          await frame();
+          const beforeResize = await position();
+          await measure("resize", "resize", () => page.setViewportSize({ width: sample % 2 ? 560 : 420, height: 216 }));
+          const afterResize = await position();
+          assert.equal(afterResize.width, sample % 2 ? 560 : 420);
+          assert.deepEqual([afterResize.before, afterResize.after], [beforeResize.before, beforeResize.after], "Resize moved the source caret.");
+        }
+        // Hash after memory/timing capture so full-source verification allocations
+        // cannot inflate the reported browser working set.
+        const actual = await page.evaluate(async () => {
+          const bytes = new TextEncoder().encode(window.editorFixture.read(true));
+          return Array.from(new Uint8Array(await crypto.subtle.digest("SHA-256", bytes)), byte => byte.toString(16).padStart(2, "0")).join("");
+        });
+        assert.equal(actual, expected, "Final source bytes changed during the benchmark.");
+        assert.deepEqual(errors, []);
+        result.sourceExact = true;
+        result.maxObservedRssKiB = Math.max(...result.memory.map(row => row.rssKiB));
+        await page.locator("#fixture").screenshot({ path: join(output, `${name}-${run}.png`), caret: "hide" });
+        await save();
+        summary.runs.push({ ...result, memory: undefined });
+        await writeFile(join(output, "benchmark.json"), JSON.stringify(summary, null, 2));
+        console.log(`${engine}: ${name} process ${run + 1}/3 passed, ${result.bytes} bytes, max observed family RSS ${result.maxObservedRssKiB} KiB.`);
+      } catch (error) {
+        result.failure = String(error.stack ?? error);
+        const page = browser?.contexts().flatMap(context => context.pages()).at(-1);
+        if (page) {
+          result.failureState = await page.evaluate(() => {
+            const input = document.querySelector("textarea");
+            const viewport = input.closest(".rust-editor");
+            const source = window.editorFixture.read(true);
+            return { value: input.value, selection: [input.selectionStart, input.selectionEnd, input.selectionDirection],
+              inputTop: input.offsetTop, inputStyle: input.style.cssText, viewportTop: viewport.scrollTop,
+              viewportHeight: viewport.scrollHeight, spacerHeight: input.parentElement.style.height,
+              sourceLength: source.length, sourceTail: source.slice(-256), firstX: source.indexOf("x") };
+          });
+          await page.locator("#fixture").screenshot({ path: join(output, `${name}-${run}-failure.png`), caret: "hide" });
+        }
+        await save();
+        throw error;
+      } finally {
+        await browser?.close();
+        browser = undefined;
+        await server.close();
+      }
+    }
+  }
+}
+
+</webhost:copy>
+
 The remaining native replays compare pixels, keyboard and pointer state, then
 exercise source selection, clipboard and history across bounded windows. The
 live room replay introduces stalled sockets and checks convergence separately
@@ -6678,7 +7027,7 @@ async function receive(message: CodeWrapWorkerRequest) {
 <webhost:file path="apps/web/examples/rust-editor/editor.css"><webhost:paste select="#editor-browser-style"/></webhost:file>
 <webhost:file path="apps/web/examples/rust-editor/index.html"><webhost:paste select="#editor-browser-fixture-page"/></webhost:file>
 <webhost:file path="apps/web/examples/rust-editor/fixture.tsx"><webhost:paste select="#editor-browser-fixture-modes"/></webhost:file>
-<webhost:file path="apps/web/examples/rust-editor/verify.mjs"><webhost:paste select="#editor-browser-fixture-replay"/><webhost:paste select="#editor-browser-history-replay"/><webhost:paste select="#editor-browser-native-replays"/></webhost:file>
+<webhost:file path="apps/web/examples/rust-editor/verify.mjs"><webhost:paste select="#editor-browser-fixture-replay"/><webhost:paste select="#editor-browser-history-replay"/><webhost:paste select="#editor-browser-large-range-replays"/><webhost:paste select="#editor-browser-native-replays"/></webhost:file>
 
 Run from the repository root with the installed web dependencies and Chromium.
 

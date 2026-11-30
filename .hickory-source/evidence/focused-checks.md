@@ -203,6 +203,104 @@ characters mounted at the tail. Generation, `behavior.py check`, `behavior.py
 audit` and `git diff --check` passed. These are component and construction
 checks, not the broad post-commit regressions.
 
+### Browser large-file frames and bounded vertical coordinates
+
+The browser benchmark found a real Gecko failure on 1,000,000 CRLF rows.
+The requested 18-million-pixel spacer did not provide that native scroll range:
+a failure capture retained a scroll height of 2,988 pixels and a window near the
+start after seeking EOF. Typing failed to update source; the source guards kept
+its bytes unchanged. The retained first run and diagnostic are under
+`target/editor-browser/benchmark-firefox-first` and
+`benchmark-firefox-many-diagnostic`. Earlier passing Chromium measurements did
+not expose this engine limit.
+
+The [browser host](../mechanisms/crates/hick-editor/browser-host.md) now caps its
+physical spacer at eight million pixels. Source layout, wrapping, selections and
+reading anchors use logical pixels; only native textarea/peer-marker placement
+maps into physical coordinates. Scrollbar positions cover the full source,
+while wheel events retain native pixel/line/page distances. Overscan cannot
+enlarge the physical range. Small documents keep scale one. The first WebKit
+range check then exposed a rounding loss (69.75 logical pixels for a 72-pixel
+wheel event). Retaining the requested logical position across native one-pixel
+rounding fixed it without weakening the wheel/inset assertions. That failed
+capture remains in `vertical-range-webkit-final`.
+
+The focused `HICKORY_RUST_VERTICAL_RANGE_ONLY=1` replay passed against final
+source in Chromium, Firefox and WebKit. It uses 1,000,000 uniquely numbered CRLF
+rows with Unicode, checks EOF typing/Undo, midpoint native scroll-position
+navigation, a 72-pixel/four-row wheel event, a five-pixel inset adjustment,
+reading-position retention through width changes, pointer insertion mapped to
+exact source and Undo, and backward global Copy through resize. It retains one
+native node with at most 32,768 UTF-16 units. Private ClipboardEvent payloads,
+not the system clipboard, verify exact CRLF/Unicode Copy. The first Firefox
+Copy check omitted the established private-event property binding and failed;
+correcting that fixture setup passed without changing clipboard implementation.
+Captures and native state are under
+`target/editor-browser/vertical-range-current-{chromium,firefox,webkit}`.
+The Firefox resized reading capture and WebKit backward-selection capture were
+visually inspected.
+
+All 36 final benchmark processes passed: three fresh processes for each of four
+inputs in each engine. Each process performs five seek, type/Undo, wheel and
+width-resize samples, checks real viewport movement and retained caret context,
+and verifies the final UTF-8 SHA-256 after the timed and memory samples. Input
+sizes are 238,105 bytes (Blazor), 30,477,440 (×128), 16,000,000 (million CRLF rows)
+and 15,000,000 (one Unicode line). Timings below are observed p95 milliseconds;
+open has three samples, each operation has fifteen. Open starts at buffer
+construction and ends after mounting and two animation frames. Native operation
+clocks start at the captured input/resize event and include automation scheduling
+until two later animation frames. They do not prove hardware presentation times.
+
+| Engine | Input | Open + frames | Seek | Type | Wheel | Resize | Max observed family RSS MiB |
+|---|---|---:|---:|---:|---:|---:|---:|
+| chromium | blazor | 38.70 | 37.70 | 30.20 | 33.40 | 16.60 | 490.02 |
+| chromium | scaled | 93.00 | 35.70 | 29.60 | 33.40 | 16.50 | 645.80 |
+| chromium | many-lines | 96.30 | 38.90 | 29.70 | 33.40 | 16.50 | 561.80 |
+| chromium | unicode | 93.40 | 40.10 | 29.10 | 34.10 | 16.80 | 606.38 |
+| firefox | blazor | 16.00 | 42.00 | 29.00 | 34.00 | 34.00 | 793.01 |
+| firefox | scaled | 120.00 | 39.00 | 43.00 | 33.00 | 55.00 | 1081.86 |
+| firefox | many-lines | 83.00 | 43.00 | 46.00 | 33.00 | 54.00 | 993.54 |
+| firefox | unicode | 95.00 | 38.00 | 40.00 | 33.00 | 22.00 | 962.71 |
+| webkit | blazor | 46.00 | 36.00 | 29.00 | 32.00 | 27.00 | 566.90 |
+| webkit | scaled | 116.00 | 35.00 | 30.00 | 32.00 | 27.00 | 1090.54 |
+| webkit | many-lines | 97.00 | 33.00 | 30.00 | 32.00 | 28.00 | 846.42 |
+| webkit | unicode | 96.00 | 29.00 | 29.00 | 32.00 | 27.00 | 861.47 |
+
+Node file reads, browser fixture-source fetches, WASM fetch/instantiation and
+buffer construction have separate raw clocks. Fetch includes Playwright route
+fulfillment and is not a production network/file service benchmark. Full clocks
+are in `target/editor-browser/benchmark-browser-summary.csv` and per-process
+JSON in `benchmark-{chromium,firefox,webkit}-final`. Source/WASM hashes,
+environment, source files and final PNGs are retained there. The WebKit Unicode
+capture was inspected. Family RSS sums the owned Linux browser and current
+descendants, counts shared pages per process, excludes Node/Vite and is sampled
+before final full-source verification/captures. It is neither PSS nor a
+continuous peak. OS caches, GC and desktop load are uncontrolled; Chromium's
+initial Blazor observations overlapped the focused accessibility replay.
+These small-sample observations establish no performance budget or stock-control
+performance comparison.
+
+Run the focused matrix with:
+
+```sh
+HICKORY_RUST_BENCHMARK_ONLY=1 node apps/web/examples/rust-editor/verify.mjs target/editor-browser/wasm32-unknown-unknown/release/hick_editor.wasm NEW_DIRECTORY ENGINE
+```
+
+`HICKORY_RUST_BENCHMARK_INPUT` optionally selects `blazor`, `scaled`,
+`many-lines` or `unicode`. A failed operation is not retried; the last receipt and
+native/source failure state remain available. The matrix uses the plain ffi
+WASM and unwrapped component, not the workspace's incremental-opening funnel.
+Balanced/rich-mode latency, large-range live peer geometry, real OS IME,
+assistive-technology navigation and remaining platform acceptance stay open.
+The existing native comparison, prose edit/composition and wrapped-pointer
+replays passed in all three engines. The scaled-document `--wrap` witness
+(`HICKORY_RUST_WRAP_ONLY=1`) also passed in all three engines, including measured
+prose/code rows, oversized wrapped lines, anchored resize, exact Copy and Undo.
+Chromium's direct accessibility replay still passed, and web TypeScript checking
+passed. Firefox/WebKit composition uses dispatched events rather than a real
+IME service. Broad regression and post-commit monitoring remain with the
+maintainer through `just checks-status`.
+
 ### Chromium accessibility tree against the stock textarea
 
 The focused browser `HICKORY_RUST_ACCESSIBILITY_ONLY=1` replay passed on Linux

@@ -8,8 +8,11 @@ const root = document.querySelector<HTMLElement>("#fixture")!;
 const params = new URLSearchParams(location.search);
 const mode = params.get("mode");
 const usesPreview = mode === "room" && params.has("savedPreview");
+const sourceReadStarted = performance.now();
 const source = mode === "yjs" || mode === "room" && !usesPreview ? undefined
   : new Uint8Array(await (await fetch("/fixture-source")).arrayBuffer());
+const sourceReadMs = performance.now() - sourceReadStarted;
+let benchmark: unknown;
 let read: (full: boolean) => string | undefined;
 let clientID: number | undefined;
 let peerCaret: (() => number | undefined) | undefined;
@@ -92,12 +95,17 @@ if (mode === "native") {
     };
     if (!peerEdit(0, 0, new TextDecoder().decode(source!))) throw new Error("Could not seed the replica fixture.");
   }
-  const buffer = replica ?? (await loadEditor(await (await fetch("/fixture-editor.wasm")).arrayBuffer()))(source!);
+  const runtimeStarted = performance.now();
+  const opener = replica ? undefined : await loadEditor(await (await fetch("/fixture-editor.wasm")).arrayBuffer());
+  const runtimeMs = performance.now() - runtimeStarted;
+  const openStarted = performance.now();
+  const buffer = replica ?? opener!(source!);
+  const bufferOpenMs = performance.now() - openStarted;
   const app = createRoot(root);
   let closeRoom: (() => void) | undefined;
   const softWrap = mode === "wrap-prose" || mode === "wrap-paragraph" ? "prose"
     : mode === "wrap-code" || mode === "replica-wrap-code" ? "code" : undefined;
-  if (softWrap) root.style.width = "100vw";
+  if (softWrap || mode === "benchmark") root.style.width = "100vw";
   const paragraph = mode === "wrap-paragraph" && source
     ? new TextDecoder().decode(source).split("\r\n\r\n", 1)[0] : undefined;
   flushSync(() => app.render(<RustEditor buffer={buffer} readOnly={mode === "room" || params.has("readonly")} softWrap={softWrap}
@@ -124,6 +132,10 @@ if (mode === "native") {
     try { return view.wrap(...args); }
     finally { view.close(); }
   };
+  if (mode === "benchmark") {
+    await new Promise<void>(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve())));
+    benchmark = { sourceReadMs, runtimeMs, bufferOpenMs, openFrameMs: performance.now() - openStarted };
+  }
   addEventListener("pagehide", () => {
     closeRoom?.();
     app.unmount();
@@ -132,5 +144,5 @@ if (mode === "native") {
   }, { once: true });
 }
 
-Object.assign(window, { editorFixture: { read, clientID, peerCaret, peerEdit, peerSource, peerUpdateCount: () => peerUpdates, shape } });
+Object.assign(window, { editorFixture: { read, benchmark, clientID, peerCaret, peerEdit, peerSource, peerUpdateCount: () => peerUpdates, shape } });
 root.dataset.ready = "true";
