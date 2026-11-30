@@ -6495,6 +6495,10 @@ def until(predicate, process, message, seconds=15):
         time.sleep(0.04)
 
 
+def raw_key_count(args):
+    return (args.output / "xinput.log").read_text().count("RawKeyPress") if args.anthy else 0
+
+
 def outer(args):
     args.output.mkdir()
     with (args.output / "xvfb.log").open("wb") as log:
@@ -6516,7 +6520,8 @@ def outer(args):
             environment.pop("WAYLAND_DISPLAY", None)
             result = subprocess.run(["dbus-run-session", "--", sys.executable, str(Path(__file__).resolve()),
                 str(args.editor), str(args.ibus), str(args.xvfb), str(args.output), "--frontend", args.frontend,
-                *(["--room-host", str(args.room_host)] if args.room_host else []), "--inside"], env=environment)
+                *(["--room-host", str(args.room_host)] if args.room_host else []),
+                *(["--anthy", str(args.anthy)] if args.anthy else []), "--inside"], env=environment)
             return result.returncode
         finally:
             stop(display)
@@ -6533,6 +6538,14 @@ def inside(args):
     data = ET.parse("/usr/share/ibus/component/simple.xml")
     data.getroot().find("exec").text = shlex.quote(str(args.ibus / "usr/libexec/ibus-engine-simple"))
     data.write(component / "simple.xml", encoding="utf-8", xml_declaration=True)
+    anthy_command = None
+    if args.anthy:
+        path = Path(__file__).with_name("verify_ime_anthy.py")
+        spec = importlib.util.spec_from_file_location("hickory_ime_anthy", path)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        anthy_command = module.prepare(args)
+    engine_name = "anthy" if args.anthy else "xkb:us::eng"
     with tempfile.TemporaryDirectory(prefix="hickory-ime-") as runtime, (args.output / "ibus.log").open("wb") as log:
         address = "unix:path=" + runtime + "/bus"
         os.environ.update(IBUS_ADDRESS=address, IBUS_COMPONENT_PATH=str(component),
@@ -6549,6 +6562,8 @@ def inside(args):
             "--emoji-extension", shlex.quote(str(args.ibus / "usr/libexec/ibus-extension-gtk3")),
             "--config", shlex.quote(str(args.ibus / "usr/libexec/ibus-dconf")), "--address", address, "--cache", "none"],
             stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
+        anthy_process = None
+        raw_process, raw_stream = None, None
         try:
             # IBus.Bus is a singleton. Construct it only after the socket exists,
             # rather than leaving the first failed connection waiting for a GLib loop.
@@ -6556,8 +6571,11 @@ def inside(args):
             IBus.init()
             bus = IBus.Bus.new()
             assert bus.is_connected(), "IBus did not connect to its private address"
-            assert any(engine.get_name() == "xkb:us::eng" for engine in bus.list_engines())
-            assert bus.set_global_engine("xkb:us::eng"), "The stock Simple engine did not activate"
+            assert any(engine.get_name() == engine_name for engine in bus.list_engines())
+            if anthy_command:
+                anthy_process = subprocess.Popen(anthy_command, stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
+                until(lambda: bus.name_has_owner("org.freedesktop.IBus.Anthy"), anthy_process, "The packaged Anthy factory did not register")
+            assert bus.set_global_engine(engine_name), "The requested stock input engine did not activate"
             until(lambda: bus.name_has_owner("org.freedesktop.IBus.Panel"), daemon, "The stock IBus panel did not become ready")
             until(lambda: bus.name_has_owner("org.freedesktop.IBus.Config"), daemon, "The private IBus config service did not become ready")
             # Qt reads the address-file protocol, not the library's IBUS_ADDRESS
@@ -6565,6 +6583,14 @@ def inside(args):
             address_file = args.output / "ibus-address"
             address_file.write_text(f"IBUS_ADDRESS={address}\nIBUS_DAEMON_PID={daemon.pid}\n")
             os.environ["IBUS_ADDRESS_FILE"] = str(address_file)
+            if args.anthy:
+                raw_stream = (args.output / "xinput.log").open("wb")
+                raw_process = subprocess.Popen(["stdbuf", "-oL", str(args.anthy / "usr/bin/xinput"), "test-xi2", "--root"],
+                    stdout=raw_stream, stderr=subprocess.STDOUT, start_new_session=True)
+                until(lambda: "Virtual core XTEST keyboard" in (args.output / "xinput.log").read_text(), raw_process, "The owned raw-key observer did not initialize")
+                # Probe readiness before mounting any editor; no source receives it.
+                subprocess.run(["xdotool", "key", "Shift_L"], check=True)
+                until(lambda: raw_key_count(args) > 0, raw_process, "The owned raw-key observer did not see its server probe")
             records = []
             for profile in ["stock", "rust", "rust-prose", "rust-code"]:
                 for scenario in ["cancel", "commit"]:
@@ -6579,6 +6605,9 @@ def inside(args):
             (args.output / "ime.json").write_text(json.dumps(result, ensure_ascii=False, indent=2) + "\n")
             print(f"Real IBus/X11 composition, cancellation, commit and history passed for stock and three mounted {args.frontend} profiles.", flush=True)
         finally:
+            if raw_process is not None: stop(raw_process)
+            if raw_stream is not None: raw_stream.close()
+            if anthy_process is not None: stop(anthy_process)
             stop(daemon)
 
 
@@ -6645,7 +6674,7 @@ def replay(args, bus, profile, scenario):
             (directory / "input-plugin.txt").write_text("\n".join(line for line in maps.splitlines() if "inputcontext" in line or "libim-ibus" in line))
             context = until(lambda: bus.current_input_context() if bus.current_input_context() != before_context else None,
                 client, "The native client did not focus an IBus input context")
-            assert bus.get_global_engine().get_name() == "xkb:us::eng"
+            assert bus.get_global_engine().get_name() == ("anthy" if args.anthy else "xkb:us::eng")
             until(bus.is_global_engine_enabled, client, "The focused IBus engine did not enable")
             plugin = "libibusplatforminputcontextplugin.so" if args.frontend == "qt" else "libim-ibus.so"
             assert plugin in maps, "The native IBus module was not loaded"
@@ -6658,16 +6687,27 @@ def replay(args, bus, profile, scenario):
             if profile in ["rust-prose", "rust-code"]:
                 wrapped = initial["nativeText"].count("\n") > original.count("\n") if args.frontend == "qt" else initial["visualRows"] > initial["logicalRows"]
                 assert wrapped, "The IME profile did not actually wrap"
-            code = "20ac" if scenario == "cancel" else "1f41d"
-            key("ctrl+shift+u")
-            type_hex(code)
-            pending = wait(lambda state: state["events"] and state["events"][-1]["preedit"].lower().endswith(code), "service preedit")
+            raw_before = raw_key_count(args)
+            candidate = "日本" if args.anthy else "🐝"
+            if args.anthy:
+                type_hex("nihon")
+                phonetic = wait(lambda state: state["events"] and state["events"][-1]["preedit"] in ["にほん", "にほn"], "Japanese phonetic preedit")
+                if profile != "stock":
+                    assert phonetic["source"] == original and [phonetic["anchor"], phonetic["caret"]] == [4, 8], "Japanese phonetic preedit escaped into source or selection"
+                key("space")
+                pending = wait(lambda state: state["events"] and state["events"][-1]["preedit"] == candidate, "Japanese conversion preedit")
+            else:
+                code = "20ac" if scenario == "cancel" else "1f41d"
+                key("ctrl+shift+u")
+                type_hex(code)
+                pending = wait(lambda state: state["events"] and state["events"][-1]["preedit"].lower().endswith(code), "service preedit")
             assert pending["control"] == initial["control"]
             if profile != "stock":
                 assert pending["source"] == original, "Service preedit escaped into authored source"
                 assert [pending["anchor"], pending["caret"]] == [4, 8], "Service preedit lost the source selection"
             if scenario == "cancel":
                 key("Escape")
+                if args.anthy: key("Escape")
                 final = wait(lambda state: state["events"] and not state["events"][-1]["preedit"], "cancelled preedit")
                 if profile != "stock":
                     assert final["source"] == original and [final["anchor"], final["caret"]] == [4, 8], "Cancel lost source or selection"
@@ -6676,12 +6716,12 @@ def replay(args, bus, profile, scenario):
                 undos = 0
             else:
                 key("Return")
-                expected = original[:4] + "🐝" + original[8:]
+                expected = original[:4] + candidate + original[8:]
                 final = wait(lambda state: state["source"] == normalize(expected), "candidate commit")
                 if args.frontend == "qt":
-                    assert [event["commit"] for event in final["events"] if event["commit"]] == ["🐝"]
+                    assert [event["commit"] for event in final["events"] if event["commit"]] == [candidate]
                 else:
-                    assert "🐝" in final["insertions"], "The native GTK buffer did not receive the candidate"
+                    assert candidate in final["insertions"], "The native GTK buffer did not receive the candidate"
                 key("ctrl+z")
                 undone = command()
                 undos = 1
@@ -6693,9 +6733,14 @@ def replay(args, bus, profile, scenario):
                 for _ in range(undos): key("ctrl+shift+z")
                 final = wait(lambda state: state["source"] == normalize(expected), "candidate Redo")
             assert final["control"] == initial["control"]
-            assert any(event.get("spontaneous", event.get("serverEvent", False)) for event in final["keys"]), "No server key event arrived"
+            raw_keys = raw_key_count(args) - raw_before
+            if args.anthy:
+                assert raw_keys > 0, "No raw server key event reached the owned X11 display"
+            else:
+                assert any(event.get("spontaneous", event.get("serverEvent", False)) for event in final["keys"]), "No server key event arrived"
             result = {"profile": profile, "scenario": scenario, "source": final["source"], "anchor": final["anchor"],
-                "caret": final["caret"], "undoCommands": undos, "events": final["events"]}
+                "caret": final["caret"], "undoCommands": undos, "events": final["events"], "rawKeyPresses": raw_keys,
+                "widgetKeyPresses": len(final["keys"])}
             (directory / "result.json").write_text(json.dumps(result, ensure_ascii=False, indent=2) + "\n")
             command("quit")
             assert client.wait(timeout=5) == 0
@@ -6720,10 +6765,13 @@ def main():
         parser.add_argument(name, type=Path)
     parser.add_argument("--frontend", choices=["qt", "gtk"], default="qt")
     parser.add_argument("--room-host", type=Path, help="Also replay native composition with two processes on this workspace host")
+    parser.add_argument("--anthy", type=Path, help="Use an extracted Japanese Anthy SDK instead of Simple Unicode entry")
     parser.add_argument("--inside", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()
     for name in ["editor", "ibus", "xvfb", "output"]:
         setattr(args, name, getattr(args, name).resolve())
+    if args.anthy:
+        args.anthy = args.anthy.resolve()
     if args.room_host:
         args.room_host = args.room_host.resolve()
     if not args.inside and args.output.exists():
@@ -6742,6 +6790,104 @@ def main():
 if __name__ == "__main__":
     sys.exit(main())
 </qthost:copy>
+
+## Use the packaged Japanese engine in an owned namespace
+
+Unicode entry through Simple is not kana/kanji conversion. Add an optional Anthy
+SDK to the same private service driver. Extract distribution packages separately;
+register their installed engine metadata and run their unmodified Python engine.
+The launcher changes only installation paths and invokes Anthy's public config
+overrides for its dictionary prefix and file. Compile the installed GSettings
+schema in the receipt directory, select Hiragana through the normal preference
+API and relocate its supplemental dictionary paths. Keep preferences in memory.
+The engine's stock default is Latin mode; silently typing Latin is not a passing
+Japanese conversion test.
+
+Legacy Anthy uses a directory under the user's home. Do not change HOME or touch
+the desktop profile: bubblewrap mounts a private user directory for this owned
+engine alone, re-exposes project files read-only and leaves only its receipt
+folder writable there. The normal engine still performs input processing,
+dictionary lookup, preedit and candidate commit. Namespace creation, dictionary
+initialization or engine readiness failure must fail the focused replay.
+
+Anthy consumes ordinary keys before Qt's widget key trace sees them. Keep a
+passive XI2 observer on this owned Xvfb display and require its raw-key counter
+to advance in every Japanese case. Probe observer readiness before any editor
+mounts. The original widget-key assertion remains for Simple; absence of widget
+keys is recorded rather than mislabeled as missing server input. Retain both
+phonetic and converted preedit states before committing 日本 or cancelling it.
+The same engine now runs through online peer and suspend/resume cases.
+
+<qthost:copy id="editor-qt-anthy-process">
+"""Relocate packaged Anthy without changing its conversion code or desktop state."""
+import os
+from pathlib import Path
+import shlex
+import shutil
+import subprocess
+import xml.etree.ElementTree as ET
+
+
+def prepare(args):
+    sdk = args.anthy
+    data = sdk / "usr/share/ibus-anthy"
+    library = sdk / "usr/lib/x86_64-linux-gnu"
+    schemas = args.output / "anthy-schemas"
+    schemas.mkdir()
+    for source in (sdk / "usr/share/glib-2.0/schemas").glob("*.xml"):
+        shutil.copyfile(source, schemas / source.name)
+    subprocess.run(["glib-compile-schemas", str(schemas)], check=True)
+    private_user = args.output / "anthy-user"
+    private_user.mkdir()
+    project = Path(__file__).resolve().parents[4]
+    launcher = args.output / "anthy-launch.py"
+    launcher.write_text("\n".join([
+        "import ctypes, os, runpy, sys",
+        f"sys.path.insert(0, {str(data / 'engine')!r})",
+        "import _config",
+        f"_config.PKGDATADIR = {str(data)!r}",
+        f"_config.LIBEXECDIR = {str(sdk / 'usr/libexec')!r}",
+        f"os.environ['GSETTINGS_SCHEMA_DIR'] = {str(schemas)!r}",
+        "os.environ['GSETTINGS_BACKEND'] = 'memory'",
+        "from gi.repository import Gio, GLib",
+        "common = Gio.Settings.new('org.freedesktop.ibus.engine.anthy.common')",
+        "assert common.set_int('input-mode', 0)",
+        "dictionaries = Gio.Settings.new('org.freedesktop.ibus.engine.anthy.dict')",
+        f"prefix = {str(data)!r}",
+        "files = {name: GLib.Variant('as', [item.replace('/usr/share/ibus-anthy', prefix) for item in paths]) for name, paths in dictionaries.get_value('files').unpack().items()}",
+        "assert dictionaries.set_value('files', GLib.Variant('a{sv}', files))",
+        f"library = ctypes.CDLL({str(library / 'libanthy.so.1')!r}, mode=ctypes.RTLD_GLOBAL)",
+        "library.anthy_conf_override.argtypes = [ctypes.c_char_p, ctypes.c_char_p]",
+        "library.anthy_conf_override.restype = None",
+        f"library.anthy_conf_override(b'CONFFILE', {str(sdk / 'etc/anthy/anthy-conf').encode()!r})",
+        f"library.anthy_conf_override(b'prefix', {str(sdk / 'usr').encode()!r})",
+        f"library.anthy_conf_override(b'ANTHYDIR', {str(sdk / 'usr/share/anthy').encode()!r})",
+        f"library.anthy_conf_override(b'DIC_FILE', {str(sdk / 'usr/share/anthy/anthy.dic').encode()!r})",
+        f"runpy.run_path({str(data / 'engine/main.py')!r}, run_name='__main__')", ""]))
+    # Legacy Anthy uses ~/.anthy. Keep HOME unchanged and mount a private user
+    # directory only inside the owned engine's mount namespace. Re-expose source
+    # read-only and this receipt directory writable after that private mount.
+    command = ["bwrap", "--ro-bind", "/", "/", "--bind", str(private_user), str(Path.home()),
+        "--ro-bind", str(project), str(project), "--bind", str(args.output), str(args.output),
+        "--proc", "/proc", "--dev", "/dev", "--unshare-pid", "--die-with-parent",
+        "--chdir", "/", "/usr/bin/python3", str(launcher), "--ibus"]
+    executor = args.output / "anthy-exec.py"
+    executor.write_text("import subprocess, sys\n"
+        + f"with open({str(args.output / 'anthy-engine.log')!r}, 'ab') as log:\n"
+        + f"    sys.exit(subprocess.call({command!r}, stdout=log, stderr=subprocess.STDOUT))\n")
+    component = ET.parse(sdk / "usr/share/ibus/component/anthy.xml")
+    root = component.getroot()
+    root.find("exec").text = shlex.join(["/usr/bin/python3", str(executor)])
+    root.remove(root.find("engines"))
+    root.append(ET.parse(data / "engine/default.xml").getroot())
+    component.write(args.output / "components/anthy.xml", encoding="utf-8", xml_declaration=True)
+    os.environ["LD_LIBRARY_PATH"] = os.pathsep.join(filter(None, [str(library), os.environ.get("LD_LIBRARY_PATH", "")]))
+    os.environ["GI_TYPELIB_PATH"] = os.pathsep.join(filter(None, [str(library / "girepository-1.0"), os.environ.get("GI_TYPELIB_PATH", "")]))
+    return ["/usr/bin/python3", str(executor)]
+
+</qthost:copy>
+
+<qthost:file path="crates/hick-editor/examples/qt/verify_ime_anthy.py"><qthost:paste select="#editor-qt-anthy-process"/></qthost:file>
 
 <qthost:file path="crates/hick-editor/examples/qt/verify_ime.py"><qthost:paste select="#editor-qt-service-ime-processes"/><qthost:paste select="#editor-qt-service-ime-replay"/><qthost:paste select="#editor-qt-service-ime-main"/></qthost:file>
 

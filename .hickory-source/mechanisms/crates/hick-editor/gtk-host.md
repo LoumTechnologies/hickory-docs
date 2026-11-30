@@ -8119,12 +8119,23 @@ def replay_room(args, bus, until, stop, profile, scenario, disconnected):
                 first.wait(lambda state: state["visualRows"] > state["logicalRows"], "Collaborative IME profile did not actually wrap")
             context = bus.current_input_context()
             assert context and bus.is_global_engine_enabled()
-            key("ctrl+shift+u")
-            code = "20ac" if scenario == "cancel" else "1f41d"
-            subprocess.run(["xdotool", "type", "--clearmodifiers", "--delay", "60", code], check=True)
-            pending = first.wait(lambda state: any(event["preedit"] == "u" + code for event in state["events"]), "Real IBus preedit did not reach collaborative native control")
+            raw_before = (args.output / "xinput.log").read_text().count("RawKeyPress") if args.anthy else 0
+            candidate = "日本" if args.anthy else "🐝"
+            if args.anthy:
+                subprocess.run(["xdotool", "type", "--clearmodifiers", "--delay", "60", "nihon"], check=True)
+                phonetic = first.wait(lambda state: state["events"] and state["events"][-1]["preedit"] in ["にほn", "にほん"], "Collaborative Japanese phonetic preedit did not arrive")
+                assert phonetic["source"] == SOURCE and [phonetic["anchor"], phonetic["caret"]] == [4, 8]
+                key("space")
+                active_preedit = candidate
+            else:
+                key("ctrl+shift+u")
+                code = "20ac" if scenario == "cancel" else "1f41d"
+                subprocess.run(["xdotool", "type", "--clearmodifiers", "--delay", "60", code], check=True)
+                active_preedit = "u" + code
+            pending = first.wait(lambda state: state["events"] and state["events"][-1]["preedit"] == active_preedit, "Real IBus preedit did not reach collaborative native control")
             assert pending["source"] == SOURCE and [pending["anchor"], pending["caret"]] == [4, 8]
-            assert any(event.get("serverEvent", event.get("spontaneous", False)) for event in pending["keys"]), "No server key reached collaborative native control"
+            if not args.anthy:
+                assert any(event.get("serverEvent", event.get("spontaneous", False)) for event in pending["keys"]), "No server key reached collaborative native control"
             if disconnected:
                 second.command("offline")
                 second.wait(lambda state: state["roomState"] == 2, "Peer did not become offline")
@@ -8139,11 +8150,12 @@ def replay_room(args, bus, until, stop, profile, scenario, disconnected):
                 retained = first.command()
                 assert retained["source"] == SOURCE and [retained["anchor"], retained["caret"]] == [4, 8]
                 assert retained["control"] == pending["control"] and retained["focused"]
-                assert retained["events"][-1]["preedit"] == "u" + code and retained["nativeText"] == pending["nativeText"], "Peer activity ended or replaced native preedit"
+                assert retained["events"][-1]["preedit"] == active_preedit and retained["nativeText"] == pending["nativeText"], "Peer activity ended or replaced native preedit"
                 peer = second.command()
                 assert peer["source"] == remote and presence(peer, None if disconnected else [9, 13]), "Private preedit leaked to peer source/presence"
             key("Escape" if scenario == "cancel" else "Return")
-            local = SOURCE if scenario == "cancel" else SOURCE[:4] + "🐝" + SOURCE[8:]
+            if args.anthy and scenario == "cancel": key("Escape")
+            local = SOURCE if scenario == "cancel" else SOURCE[:4] + candidate + SOURCE[8:]
             if disconnected:
                 first.wait(lambda state: state["source"] == local, "Offline peer altered local composition outcome")
                 assert second.command()["source"] == remote, "Disconnected peer received a hidden local update"
@@ -8164,9 +8176,11 @@ def replay_room(args, bus, until, stop, profile, scenario, disconnected):
                 first.wait(lambda state: state["source"] == merged, "Local IME Redo did not restore candidate")
                 second.wait(lambda state: state["source"] == merged, "Peer did not receive IME Redo")
             until(lambda: document.read_bytes() == merged.encode(), host, "Workspace persistence did not match converged IME source")
+            raw_keys = (args.output / "xinput.log").read_text().count("RawKeyPress") - raw_before if args.anthy else 0
+            if args.anthy: assert raw_keys > 0, "Japanese room replay saw no raw server key event"
             result = {"profile": profile, "scenario": scenario, "disconnected": disconnected,
                 "pids": [client.process.pid for client in clients], "endpoint": endpoint, "context": context,
-                "source": merged, "sourceSelection": selected, "localUndoPreservedPeer": True}
+                "source": merged, "sourceSelection": selected, "localUndoPreservedPeer": True, "rawKeyPresses": raw_keys}
             (directory / "result.json").write_text(json.dumps(result, ensure_ascii=False, indent=2) + "\n")
             for client in clients:
                 client.command("quit")

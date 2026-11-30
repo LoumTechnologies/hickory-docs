@@ -69723,6 +69723,18 @@ The entry below owns this output. Its metadata is separate from semantic verific
         "editor-gtk-ime-room-replay"
       ],
       "narrative_owner": "mechanism:crates/hick-editor"
+    },
+    "crates/hick-editor/examples/qt/verify_ime_anthy.py": {
+      "source": ".hickory-source/mechanisms/crates/hick-editor/qt-host.md",
+      "owner": "shared",
+      "used_by": [],
+      "role": "test",
+      "sha256": "7510389999ca1fb4df86d672abc7f23a50236062d017dbc83cb2db55c58e3bd5",
+      "construction": "fragments",
+      "fragments": [
+        "editor-qt-anthy-process"
+      ],
+      "narrative_owner": "mechanism:crates/hick-editor"
     }
   },
   "evidence_records": [

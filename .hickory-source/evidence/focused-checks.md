@@ -95,7 +95,11 @@ The wrapped long-row replay measured 24,969 prose units in 40 ms and 26,889 code
 units in 275 ms, then edited and restored each tail. These timings do not measure
 typing latency, frame stalls, memory, or parsing interference.
 
-### Failures and remaining required evidence
+### Initial failures and required acceptance scope
+
+This is the initial audit snapshot. Later dated/scoped receipts below supersede
+individual failure statuses; the full acceptance scope in this table remains
+required. A follow-up pass proves only the host and behavior it actually ran.
 
 The offscreen Qt wrap replay failed with `The Qt reading-position fixture did
 not reach a continuation` after passing prose reflow. The mounted desktop run
@@ -788,6 +792,94 @@ composition, every wrap-boundary geometry case, a complete KDE application,
 or Apple/Windows and other platform acceptance. The full goal remains active.
 Broad regressions and post-commit status monitoring remain with the maintainer
 through `just checks-status`.
+
+### Japanese kana/kanji conversion through packaged Anthy
+
+The Linux service replay now accepts an extracted Anthy SDK. This exercises a
+language converter in addition to Simple Unicode entry: type `nihon`, observe
+phonetic `にほn`/`にほん`, press Space to obtain the first conversion candidate
+`日本`, then either Return to commit or Escape twice to revert conversion and
+cancel. Both phonetic and converted states must keep Hickory's original source
+and source selection private. Native state files and PNGs observe each stage;
+no fixture manufactures an input-method event or a candidate string.
+
+Executed focused checks with IBus-Anthy 1.5.18 and Anthy 0.4 from the distribution
+packages recorded in `target/editor-linux/ime/anthy-packages.json`:
+
+- Full Qt and GTK each passed eight stock/embedded cases plus twelve real-room
+  cases. Plain, balanced prose and code wrapping cover cancellation and commit;
+  room cases add online peer edits or offline editing and explicit reconnect in
+  two independent processes. Exact Unicode/CRLF source, native control identity,
+  peer presence and persisted bytes converge. One local candidate Undo keeps
+  both peer insertions and restores the rebased selected word; Redo restores only
+  the candidate. Cancellation adds no local source history.
+- Qt and GTK builds without Markdown, Yrs or rooms each passed their eight
+  standalone cases. That gives 56 final Japanese cases across the four builds.
+  Both SDK paths contain spaces in the final runs.
+- The original Simple engine also passed its eight standalone and twelve Qt
+  room cases using the modified shared driver. Its original widget-key delivery
+  assertion remains in force.
+- Phonetic, converted and committed prose captures were inspected in Qt, along
+  with GTK converted preedit and post-reconnect Undo captures. Source remains
+  café during both preedit stages even though the native control displays the
+  candidate. Both stock controls delete their selected word on cancellation and
+  need two Undo commands for commit on this runtime; Hickory intentionally keeps
+  the source selection on cancellation and groups its candidate into one Undo.
+
+Anthy consumes ordinary keys before Qt emits widget key events. The initial
+Japanese cancellation witness therefore failed its old widget-key assertion
+after successfully converting and cancelling. A passive `xinput test-xi2 --root`
+observer now records raw keys only on the owned Xvfb display. Readiness includes
+an observed Shift probe before any editor mounts. Every Japanese case requires
+its raw counter to advance, while retaining the separate widget trace. Final Qt
+cancellation cases record eight raw presses and zero widget presses; GTK records
+eight of each. This is a verified toolkit-routing difference, not missing input
+or a substitute synthesized composition event.
+
+The harness extracts `ibus-anthy`, Anthy libraries/data, GI metadata and `xinput`
+with `apt-get download`/`dpkg-deb -x`; it installs no system package or desktop
+configuration. The launcher runs the original packaged Python entry point as
+`__main__`, relocates installation paths, sets Hiragana through normal in-memory
+GSettings preferences, and redirects dictionary paths through public settings
+and Anthy's config API. Engine/conversion code and dictionaries are unmodified.
+Legacy Anthy's `~/.anthy` writes are confined by bubblewrap: HOME is unchanged,
+the engine sees a private user directory, source is read-only and its receipt
+folder is writable. Final checks found no matching editor, Anthy executor or
+raw observer processes, and the desktop `/home/ai/.anthy` remained absent.
+
+Early artifacts under `anthy-{first,logged,factory,main,dictionary,hiragana}`
+retain setup/witness failures: factory activation, the Python entry-point import
+cycle, missing default-prefix dictionaries, Latin default mode, and the invalid
+widget-key assertion. These are not counted as editor acceptance. Explicit
+factory readiness, the packaged entry-point mode, direct dictionary relocation,
+Hiragana preference and raw-input observation resolve those respective issues.
+The runtime still logs missing EN compose-resource warnings; these checks do
+not establish dead-key composition. No application code change was needed in
+this checkpoint.
+
+Reproduce with an extracted SDK (including `xinput`), existing IBus SDK, Xvfb,
+workspace host and bubblewrap:
+
+```sh
+/usr/bin/python3 crates/hick-editor/examples/qt/verify_ime.py target/editor-linux/qt-rooms/hick-editor-qt-verify 'target/editor-linux/ime/sdk space' /tmp/hickory-editor-gtk-sdk/sysroot/usr/bin/Xvfb NEW_DIRECTORY --frontend qt --anthy 'target/editor-linux/ime/anthy SDK space' --room-host target/debug/examples/simple_dev
+```
+
+Use `--frontend gtk` and its verifier for GTK; omit `--room-host` for plain
+builds. Final receipts live under `target/editor-linux/ime/anthy-qt-final`,
+`anthy-gtk-final`, `anthy-qt-plain` and `anthy-gtk-plain`. They retain package and
+source/binary hashes, raw input, engine logs, native/source states, PNGs, private
+profile data and exact persisted workspaces. The control run is in
+`anthy-simple-control`. Python compilation, reconstruction and editorial audit
+passed. The initial audit table above is explicitly historical; later receipts
+supersede individual initial failures without shrinking the acceptance scope.
+
+This proves the selected Japanese conversion/cancel/commit and peer flows on
+X11, not every candidate-list interaction, multi-segment/reconversion behavior,
+dead keys, Wayland, hardware input or remaining platform behavior. SwiftUI
+macOS/iOS and Windows runtime evidence is still missing on this host; remaining
+rich/performance/native acceptance across the required platforms stays open.
+The full goal remains active. Broad regressions and post-commit monitoring remain
+with the maintainer via `just checks-status`.
 
 ### Qt large-file measurements and Unicode shaping
 

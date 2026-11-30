@@ -143639,6 +143639,14 @@ The entry below owns this output. Its metadata is separate from semantic verific
       "symbol": "Keep selected native interiors and Copy through one disjoint peer packet",
       "basis": "explained-behavior",
       "original_range": null
+    },
+    {
+      "id": "editor-qt-anthy-process",
+      "output": "crates/hick-editor/examples/qt/verify_ime_anthy.py",
+      "page": ".hickory-source/mechanisms/crates/hick-editor/qt-host.md",
+      "symbol": "Run packaged Anthy with relocated dictionaries and isolated user state",
+      "basis": "explained-behavior",
+      "original_range": null
     }
   ],
   "explanation_gaps": {
