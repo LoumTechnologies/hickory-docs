@@ -11,6 +11,9 @@
 #include <QFontDatabase>
 #include <QFontInfo>
 #include <QImage>
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <QJsonObject>
 #include <QLabel>
 #include <QLineEdit>
 #include <QHBoxLayout>
@@ -242,6 +245,22 @@ std::vector<State> replay(QWidget& surface, QPlainTextEdit& input,
     QTest::mouseRelease(input.viewport(), Qt::LeftButton, Qt::NoModifier, to);
     require(input.textCursor().hasSelection(), "The ordinary Qt drag did not select text.");
     capture();
+    QJsonArray trace;
+    for (std::size_t i = 0; i < states.size(); ++i) {
+        const auto& [text, anchor, caret, shape] = states[i];
+        trace.append(QJsonObject{
+            {QStringLiteral("step"), int(i + 1)},
+            {QStringLiteral("text"), text},
+            {QStringLiteral("anchorUtf16"), anchor},
+            {QStringLiteral("caretUtf16"), caret},
+            {QStringLiteral("cursorShape"), int(shape)},
+            {QStringLiteral("screenshot"), name + QString::number(i + 1) + QStringLiteral(".png")},
+        });
+    }
+    QFile receipt(dir.filePath(name + QStringLiteral("states.json")));
+    require(receipt.open(QIODevice::WriteOnly | QIODevice::NewOnly), "Could not create the Qt state trace.");
+    const auto bytes = QJsonDocument(trace).toJson();
+    require(receipt.write(bytes) == bytes.size() && receipt.flush(), "Could not write the Qt state trace.");
     surface.hide();
     return states;
 }

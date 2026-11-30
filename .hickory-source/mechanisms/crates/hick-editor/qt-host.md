@@ -3880,7 +3880,11 @@ endif()
 
 Replay the same keys and pointer movement through the stock text control
 and the Rust-backed widget. Require the text, selection, I-beam cursor and
-six viewport images to match within the same Qt platform profile.
+seven viewport images to match within the same Qt platform profile. Save each
+control's text and directed selection beside its screenshots as JSON, so a
+reviewer can inspect the observable states without rerunning the desktop replay.
+The offsets count Qt UTF-16 units in this small, unprojected document; this
+trace does not establish source mapping for bounded or wrapped windows.
 The Find replay also replaces a literal across a scan boundary and near the
 end of the large .NET fixture. Each batch, Undo and Redo must deliver the
 same sparse ranges and revision sequence an embedding workspace receives.
@@ -3899,6 +3903,9 @@ same sparse ranges and revision sequence an embedding workspace receives.
 #include <QFontDatabase>
 #include <QFontInfo>
 #include <QImage>
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <QJsonObject>
 #include <QLabel>
 #include <QLineEdit>
 #include <QHBoxLayout>
@@ -4130,6 +4137,22 @@ std::vector<State> replay(QWidget& surface, QPlainTextEdit& input,
     QTest::mouseRelease(input.viewport(), Qt::LeftButton, Qt::NoModifier, to);
     require(input.textCursor().hasSelection(), "The ordinary Qt drag did not select text.");
     capture();
+    QJsonArray trace;
+    for (std::size_t i = 0; i < states.size(); ++i) {
+        const auto& [text, anchor, caret, shape] = states[i];
+        trace.append(QJsonObject{
+            {QStringLiteral("step"), int(i + 1)},
+            {QStringLiteral("text"), text},
+            {QStringLiteral("anchorUtf16"), anchor},
+            {QStringLiteral("caretUtf16"), caret},
+            {QStringLiteral("cursorShape"), int(shape)},
+            {QStringLiteral("screenshot"), name + QString::number(i + 1) + QStringLiteral(".png")},
+        });
+    }
+    QFile receipt(dir.filePath(name + QStringLiteral("states.json")));
+    require(receipt.open(QIODevice::WriteOnly | QIODevice::NewOnly), "Could not create the Qt state trace.");
+    const auto bytes = QJsonDocument(trace).toJson();
+    require(receipt.write(bytes) == bytes.size() && receipt.flush(), "Could not write the Qt state trace.");
     surface.hide();
     return states;
 }

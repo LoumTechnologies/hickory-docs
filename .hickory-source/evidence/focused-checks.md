@@ -1,6 +1,79 @@
 <book:doc xmlns:book="http://www.hickorydocs.com/1.0">
 # Inspect the checks that actually ran
 
+## Shared editor continuation — 2026-11-30
+
+For maintainers continuing the embeddable editor from `569b57d4`. That commit
+was fetched from `origin/master` and fast-forwarded before these checks. Both
+`just literate-bootstrap` and `just literate-sync` passed. This is an initial
+Linux runtime record, not acceptance of the full cross-platform editor.
+
+The Linux host runs Ubuntu 26.04, Qt 6.10.2 and GTK 4.22.4. The Rust release
+library was built with `ffi,markdown,collaboration`. The Qt fixture enabled
+Markdown and collaboration; the GTK fixture also enabled room transport.
+GTK development packages were extracted under `/tmp/hickory-editor-gtk-sdk`
+and linked against the installed native libraries because system package
+installation requires authentication. No application source was changed for
+that SDK setup.
+
+### Executed Qt witnesses
+
+Commands use `target/editor-linux/qt/hick-editor-qt-verify`, built from
+the [Qt host](../mechanisms/crates/hick-editor/qt-host.md). The default desktop
+backend reported Wayland. Local artifacts are disposable and are not uploaded
+or committed by this record.
+
+| Invocation | Observed result and limit |
+|---|---|
+| `--native-parity-only target/editor-linux/qt-native-captures` | Seven matching stock/Rust keyboard and pointer states, including screenshot pixels. The sequence covers insertion, Left, Shift-Right, Backspace, Return, drag selection and I-beam hover. |
+| `examples/projects/blazor-todos/README.md target/editor-linux/qt-evidence` | Passed native comparison, exact CRLF edits/history, 95,000-unit row navigation, horizontal wheel/drag selection and the repeated Blazor document. The new `native-states.json` and `rust-states.json` retain all seven text/selection states beside their PNGs; a separate comparison confirmed both JSON state pairs and PNG pairs agree. |
+| `--wrap-only examples/projects/blazor-todos/README.md` | Mounted desktop passed balanced prose, syntax-aware code, wrap affinity, resize/reading position, exact source restoration and two wrapped replicas with actor-local Undo. The repeated document contained 30,477,480 bytes: mount/render 24.53 ms; seek/render 2.96 ms. These are single observations, not latency percentiles or responsiveness budgets. |
+| `QT_QPA_PLATFORM=offscreen … --composition-only` | Passed private preedit, cancellation and exact commit with Undo/Redo in both wrap modes. Synthetic native IME events do not prove a real input-method service works. |
+| `QT_QPA_PLATFORM=offscreen … --key-undo-only` | Matched stock grouped typing/deletion/selection replacement/history; two mounted replicas preserved the peer insertion through local Undo. |
+| `QT_QPA_PLATFORM=offscreen … --replicas-only` | Two mounted widgets converged through concurrent edits, composition and actor-local history. This does not establish disconnect/reconnect through a live room. |
+| `--markdown-only` | Passed Rust table discovery, visible native grids, committed cell edits, Undo and reindexing. The process also printed `edit: editing failed`; investigate that diagnostic before treating every table interaction as accepted. |
+
+The unwrapped repeated Blazor replay measured 30,477,456 source bytes with a
+1,695-unit native window, mount/render 23.45 ms and seek/render 2.59 ms.
+The wrapped long-row replay measured 24,969 prose units in 40 ms and 26,889 code
+units in 275 ms, then edited and restored each tail. These timings do not measure
+typing latency, frame stalls, memory, or parsing interference.
+
+### Failures and remaining required evidence
+
+The offscreen Qt wrap replay failed with `The Qt reading-position fixture did
+not reach a continuation` after passing prose reflow. The mounted desktop run
+passed the corresponding code check. Determine the backend/timing cause; do not
+discard the failed result or claim the two profiles are equivalent.
+
+GTK's default Wayland native comparison failed with `Could not capture the
+mounted GTK editor`, including a Cairo-renderer retry. Running
+`GDK_BACKEND=x11 target/editor-linux/gtk/hick_editor_gtk_verify --native-parity-only`
+matched nine text-action states and pixels against the unchanged fixture.
+An experimental queue-draw/settle before capture did not fix Wayland and was
+removed. The fixture compares pixels in memory and still needs persistent
+screenshots and observable state. Composition failed on both backends with
+`GTK rebuilt the composing viewport or selection`. Fix and replay that behavior.
+
+| Required scope | Still required for completion |
+|---|---|
+| Qt/KDE and GTK native behavior | Resolve the failures above; broaden stock comparisons to clipboard, scrolling, real IME and accessibility; inspect screenshots and record intentional differences. Qt standalone-widget evidence does not prove the KDE application embedding. |
+| Large files on embedded hosts | Benchmark the actual and scaled Blazor document plus many-line and oversized Unicode inputs for open, seek, typing, scroll, resize and memory. Prove input remains responsive while rich features load; retain source bytes, selection and reading position through wrapping. |
+| Wrapping and rich editing | Verify paragraph balancing and syntax-aware wrapping in each required host, plus tables, inline content, equations, adjacent editing and source-selection mapping. A core implementation or one host's passing replay does not establish every host. |
+| Optional Yrs and collaboration | Check a build without Yrs; run two live editor instances through peer cursors/selections, local Undo and disconnect/reconnect convergence. In-process update exchange is partial evidence. |
+| React/browser | Build and drive the mounted React editor; retain stock-control comparisons and the same performance/rich/collaboration evidence. Not executed in this continuation yet. |
+| Jetpack Compose/Android | Discover an available emulator and execute the mounted fixture. No `adb` was found on PATH during this continuation; SDK/emulator availability remains to be inspected. |
+| SwiftUI macOS and iOS | Locate and validate prior runtime artifacts against their source revision, or run the focused fixtures on an appropriate host. Maintained fixture code alone is not runtime evidence. |
+| WinForms/Windows | Locate and validate prior Windows runtime artifacts, or run the focused fixture on Windows. Linux compilation cannot establish native behavior. |
+
+Keep the overall editor goal open until every required platform and behavior has
+evidence. Broad regression execution and all post-commit regression monitoring
+remain with the maintainer: `just checks-status` reports local asynchronous
+checks; `gh run list --limit 5` and `gh run view RUN_ID` inspect GitHub runs.
+After the Qt trace change, generation, source/output `check`, editorial `audit`
+and `git diff --check` passed. Those checks establish construction agreement,
+not native behavioral acceptance.
+
 - [Engineer-first dogfooding readiness](engineer-first-readiness.md).
 <book:include file="engineer-first-readiness.md" />
 
