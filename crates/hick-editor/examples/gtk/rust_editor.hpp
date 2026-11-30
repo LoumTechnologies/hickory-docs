@@ -47,6 +47,8 @@ void editor_open_find(GtkWidget *editor);
 void editor_set_native_wrap(GtkWidget *editor, GtkWrapMode mode);
 // Keep lexical runs together while GTK chooses visual rows.
 void editor_set_code_wrap(GtkWidget *editor, bool enabled);
+// Balance complete mounted prose lines using native glyph advances; source stays literal.
+void editor_set_prose_wrap(GtkWidget *editor, bool enabled);
 // False when this build has no Markdown support.
 bool editor_enable_table_preview(GtkWidget *editor, bool enabled);
 // Open the native preview beside the caret when its table index is ready.

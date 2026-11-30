@@ -478,6 +478,46 @@ The entry below owns this output. Its metadata is separate from semantic verific
       "original_range": null
     },
     {
+      "id": "editor-gtk-prose-measurements",
+      "output": "crates/hick-editor/examples/gtk/rust_editor.cpp",
+      "page": ".hickory-source/mechanisms/crates/hick-editor/gtk-host.md",
+      "symbol": "Measure logical native advances with complete coverage",
+      "basis": "explained-behavior",
+      "original_range": null
+    },
+    {
+      "id": "editor-gtk-prose-restrictions",
+      "output": "crates/hick-editor/examples/gtk/rust_editor.cpp",
+      "page": ".hickory-source/mechanisms/crates/hick-editor/gtk-host.md",
+      "symbol": "Apply balanced break restrictions without rewriting source",
+      "basis": "explained-behavior",
+      "original_range": null
+    },
+    {
+      "id": "editor-gtk-prose-replicas",
+      "output": "crates/hick-editor/examples/gtk/verify.cpp",
+      "page": ".hickory-source/mechanisms/crates/hick-editor/gtk-host.md",
+      "symbol": "Preserve wrapped peer edits, carets and native marks",
+      "basis": "explained-behavior",
+      "original_range": null
+    },
+    {
+      "id": "editor-gtk-balanced-prose",
+      "output": "crates/hick-editor/examples/gtk/rust_editor.cpp",
+      "page": ".hickory-source/mechanisms/crates/hick-editor/gtk-host.md",
+      "symbol": "Balance complete mounted prose lines with native Pango advances",
+      "basis": "explained-behavior",
+      "original_range": null
+    },
+    {
+      "id": "editor-gtk-wrap-reading",
+      "output": "crates/hick-editor/examples/gtk/rust_editor.cpp",
+      "page": ".hickory-source/mechanisms/crates/hick-editor/gtk-host.md",
+      "symbol": "Restore the native reading mark after wrapped reflow",
+      "basis": "explained-behavior",
+      "original_range": null
+    },
+    {
       "id": "editor-gtk-history",
       "output": "crates/hick-editor/examples/gtk/rust_editor.cpp",
       "page": ".hickory-source/mechanisms/crates/hick-editor/gtk-host.md",
@@ -594,6 +634,14 @@ The entry below owns this output. Its metadata is separate from semantic verific
       "output": "crates/hick-editor/examples/gtk/verify.cpp",
       "page": ".hickory-source/mechanisms/crates/hick-editor/gtk-host.md",
       "symbol": "Mount and edit the large .NET workload",
+      "basis": "explained-behavior",
+      "original_range": null
+    },
+    {
+      "id": "editor-gtk-prose-replay",
+      "output": "crates/hick-editor/examples/gtk/verify.cpp",
+      "page": ".hickory-source/mechanisms/crates/hick-editor/gtk-host.md",
+      "symbol": "Compare actual native prose rows and guarded editing",
       "basis": "explained-behavior",
       "original_range": null
     },

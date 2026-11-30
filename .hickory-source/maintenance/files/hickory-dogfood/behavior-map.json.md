@@ -36532,6 +36532,10 @@ The entry below owns this output. Its metadata is separate from semantic verific
         "editor-gtk-edits",
         "editor-gtk-scroll",
         "editor-gtk-native-wrap",
+        "editor-gtk-balanced-prose",
+        "editor-gtk-prose-measurements",
+        "editor-gtk-prose-restrictions",
+        "editor-gtk-wrap-reading",
         "editor-gtk-history",
         "editor-gtk-clipboard",
         "editor-gtk-tables",
@@ -36612,6 +36616,8 @@ The entry below owns this output. Its metadata is separate from semantic verific
       "construction": "fragments",
       "fragments": [
         "editor-gtk-replay",
+        "editor-gtk-prose-replay",
+        "editor-gtk-prose-replicas",
         "editor-gtk-accessibility",
         "editor-gtk-benchmark",
         "editor-gtk-verifier-main"

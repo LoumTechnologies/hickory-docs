@@ -6,6 +6,7 @@
 #include <deque>
 #include <memory>
 #include <map>
+#include <limits>
 #include <optional>
 #include <string>
 #include <utility>
@@ -252,7 +253,7 @@ public:
         ++selection_version;
         boundaries = std::move(next.boundaries);
         install_native_text(buffer, next.text);
-        code_wrap_dirty = code_wrap;
+        wrap_dirty = code_wrap || prose_wrap;
         GtkTextIter iter;
         gtk_text_buffer_get_iter_at_offset(buffer, &iter, static_cast<int>(display));
         gtk_text_buffer_move_mark(buffer, reveal_mark, &iter);
@@ -311,12 +312,13 @@ public:
     double previous_scroll = 0;
     std::optional<Viewport> queued_viewport;
     std::optional<size_t> deferred_source_row;
-    struct WrapMode { GtkWrapMode native; bool code; };
+    struct WrapMode { GtkWrapMode native; bool code, prose; };
     std::optional<WrapMode> deferred_wrap;
-    bool code_wrap = false, code_wrap_dirty = false, code_wrap_pending = false;
+    bool code_wrap = false, prose_wrap = false, wrap_dirty = false, code_wrap_pending = false;
     Snapshot code_source{nullptr, hick_editor_release};
     CodeIndex code_index{nullptr, hick_editor_code_wrap_index_close};
     GtkTextTag *code_tags[2]{nullptr, nullptr};
+    GtkTextTag *prose_tag = nullptr;
 
     void mount(GtkWidget *root);
     void open_find();
@@ -338,9 +340,10 @@ public:
     std::unique_ptr<GCancellable, decltype(&g_object_unref)> find_job{nullptr, g_object_unref};
     Snapshot find_source{nullptr, hick_editor_release};
     std::optional<HickEditorRange> find_match;
-    void set_native_wrap(GtkWrapMode mode, bool code = false);
+    void set_native_wrap(GtkWrapMode mode, bool code = false, bool prose = false);
     void prepare_code_wrap();
-    void refresh_code_wrap();
+    void refresh_wrap();
+    void refresh_prose_wrap();
     bool remember_reading_position();
     bool enable_tables(bool enabled);
     bool show_table_preview(std::optional<HickEditorRange> upgrade = std::nullopt);
@@ -543,9 +546,9 @@ void Editor::synchronize_scroll() {
         return;
     if (!grouping && !pending) {
         if (auto mode = std::exchange(deferred_wrap, std::nullopt))
-            set_native_wrap(mode->native, mode->code);
-        if (std::exchange(code_wrap_dirty, false))
-            refresh_code_wrap();
+            set_native_wrap(mode->native, mode->code, mode->prose);
+        if (std::exchange(wrap_dirty, false))
+            refresh_wrap();
         if (auto row = std::exchange(deferred_source_row, std::nullopt)) {
             scroll_to_source_row(*row);
             return;
@@ -653,23 +656,24 @@ void Editor::scroll_to_source_row(size_t row) {
     const auto count = hick_editor_line_count(snapshot.get());
     show(std::min(count - 1, row), std::nullopt, std::nullopt, whole_selection, viewport());
 }
-void Editor::set_native_wrap(GtkWrapMode mode, bool code) {
+void Editor::set_native_wrap(GtkWrapMode mode, bool code, bool prose) {
     if (preediting || grouping || pending) {
-        deferred_wrap = WrapMode{mode, code};
+        deferred_wrap = WrapMode{mode, code, prose};
         return;
     }
     deferred_wrap.reset();
-    if (mode == gtk_text_view_get_wrap_mode(view) && code_wrap == code)
+    if (mode == gtk_text_view_get_wrap_mode(view) && code_wrap == code && prose_wrap == prose)
         return;
     remember_reading_position();
     code_wrap = code;
+    prose_wrap = prose;
     if (!code) {
         code_source.reset();
         code_index.reset();
     }
-    code_wrap_dirty = false;
+    wrap_dirty = false;
     gtk_text_view_set_wrap_mode(view, mode);
-    refresh_code_wrap();
+    refresh_wrap();
     if (positioning) {
         gtk_text_view_scroll_to_mark(view, reveal_mark, 0, TRUE, 0, 0);
         schedule_scroll();
@@ -706,7 +710,7 @@ void Editor::prepare_code_wrap() {
                 editor->code_index = std::move(index);
             }
             if (editor->code_wrap) {
-                editor->code_wrap_dirty = true;
+                editor->wrap_dirty = true;
                 editor->schedule_scroll();
             }
         }
@@ -725,16 +729,23 @@ void Editor::prepare_code_wrap() {
     g_object_unref(task);
 }
 
-void Editor::refresh_code_wrap() {
-    if (!code_wrap && !code_tags[0])
+void Editor::refresh_wrap() {
+    if (!code_wrap && !prose_wrap && !code_tags[0] && !prose_tag)
         return;
     remember_reading_position();
     GtkTextIter first, last;
     gtk_text_buffer_get_bounds(buffer, &first, &last);
     if (code_tags[0]) {
-        for (auto *tag : code_tags)
+        for (auto *tag : code_tags) {
+            gtk_text_tag_changed(tag, TRUE);
             gtk_text_buffer_remove_tag(buffer, tag, &first, &last);
+        }
     }
+    if (prose_tag) {
+        gtk_text_tag_changed(prose_tag, TRUE);
+        gtk_text_buffer_remove_tag(buffer, prose_tag, &first, &last);
+    }
+    if (prose_wrap) { refresh_prose_wrap(); return; }
     if (!code_wrap || boundaries.empty())
         return;
     prepare_code_wrap();
@@ -770,6 +781,111 @@ void Editor::refresh_code_wrap() {
             gtk_text_buffer_apply_tag(editor.buffer, editor.code_tags[tagging.next++ % 2], &first, &last);
             return true;
         });
+    for (auto *tag : code_tags) gtk_text_tag_changed(tag, TRUE);
+}
+
+void Editor::refresh_prose_wrap() {
+    GdkRectangle visible;
+    gtk_text_view_get_visible_rect(view, &visible);
+    const auto room = visible.width - gtk_text_view_get_left_margin(view) - gtk_text_view_get_right_margin(view);
+    if (room <= 0 || uint64_t(room) * PANGO_SCALE > std::numeric_limits<uint32_t>::max()) return;
+    if (!prose_tag) prose_tag = gtk_text_buffer_create_tag(buffer, nullptr, "allow-breaks", FALSE, "insert-hyphens", FALSE, nullptr);
+    GtkTextIter first;
+    gtk_text_buffer_get_start_iter(buffer, &first);
+    while (!gtk_text_iter_is_end(&first)) {
+        auto end = first;
+        gtk_text_iter_forward_to_line_end(&end);
+        const auto begin_offset = gtk_text_iter_get_offset(&first), end_offset = gtk_text_iter_get_offset(&end);
+        const auto after_offset = end_offset + (!gtk_text_iter_is_end(&end) ? 1 : 0);
+        size_t line = 0;
+        HickEditorRange source_row{};
+        const bool complete = size_t(after_offset) < boundaries.size()
+            && hick_editor_line_at(snapshot.get(), boundaries[begin_offset], &line) == HICK_EDITOR_OK
+            && hick_editor_line_utf16(snapshot.get(), line, &source_row) == HICK_EDITOR_OK
+            && source_row.start == boundaries[begin_offset] && source_row.end == boundaries[after_offset];
+        if (complete && end_offset > begin_offset) {
+            const std::unique_ptr<char, decltype(&g_free)> text(gtk_text_iter_get_slice(&first, &end), g_free);
+            const std::string row(text.get());
+            const std::unique_ptr<PangoLayout, decltype(&g_object_unref)> layout(
+                gtk_widget_create_pango_layout(GTK_WIDGET(view), row.c_str()), g_object_unref);
+            pango_layout_set_single_paragraph_mode(layout.get(), TRUE);
+            pango_layout_set_auto_dir(layout.get(), TRUE);
+            auto *tabs = gtk_text_view_get_tabs(view);
+            pango_layout_set_tabs(layout.get(), tabs);
+            if (tabs) pango_tab_array_free(tabs);
+            std::vector<size_t> offsets{0};
+            for (const char *at = row.c_str(); *at;) {
+                at = g_utf8_next_char(at);
+                offsets.push_back(size_t(at - row.c_str()));
+            }
+            std::vector<int> widths(offsets.size() - 1);
+            std::vector<bool> measured(widths.size());
+            bool valid = true;
+            auto *native_line = pango_layout_get_line_readonly(layout.get(), 0);
+            if (!native_line) valid = false;
+            for (auto *run = native_line ? native_line->runs : nullptr; run; run = run->next) {
+                auto *item = static_cast<PangoGlyphItem *>(run->data);
+                const auto found = std::lower_bound(offsets.begin(), offsets.end(), size_t(item->item->offset));
+                const auto index = size_t(found - offsets.begin());
+                if (found == offsets.end() || *found != size_t(item->item->offset)
+                    || index + item->item->num_chars > widths.size()
+                    || offsets[index + item->item->num_chars] != size_t(item->item->offset + item->item->length)) { valid = false; break; }
+                for (size_t at = index; at < index + item->item->num_chars; ++at) {
+                    if (measured[at]) valid = false;
+                    measured[at] = true;
+                }
+                pango_glyph_item_get_logical_widths(item, row.c_str(), widths.data() + index);
+            }
+            valid = valid && std::all_of(measured.begin(), measured.end(), [](bool value) { return value; });
+            std::vector<uint32_t> advances{0};
+            uint64_t total = 0;
+            for (const auto width : widths) {
+                if (width < 0 || (total += uint64_t(width)) > std::numeric_limits<uint32_t>::max()) { valid = false; break; }
+                advances.push_back(uint32_t(total));
+            }
+            if (valid) {
+                struct Measure { const std::vector<size_t> &offsets; const std::vector<uint32_t> &advances; } measure{offsets, advances};
+                const std::unique_ptr<HickEditorWrap, decltype(&hick_editor_wrap_close)> wrapped(
+                    hick_editor_wrap_prose(bytes(row), row.size(), uint32_t(room) * PANGO_SCALE, TRUE, &measure,
+                        +[](void *context, size_t offset, uint32_t *width) -> bool {
+                            const auto &measure = *static_cast<Measure *>(context);
+                            const auto found = std::lower_bound(measure.offsets.begin(), measure.offsets.end(), offset);
+                            if (found == measure.offsets.end() || *found != offset) return false;
+                            *width = measure.advances[found - measure.offsets.begin()];
+                            return true;
+                        }), hick_editor_wrap_close);
+                int attr_count = 0;
+                const auto *attrs = pango_layout_get_log_attrs_readonly(layout.get(), &attr_count);
+                for (size_t index = 0; index < hick_editor_wrap_count(wrapped.get()); ++index) {
+                    HickEditorWrapRow visual{};
+                    if (!hick_editor_wrap_row(wrapped.get(), index, &visual)) break;
+                    const auto start = std::lower_bound(offsets.begin(), offsets.end(), visual.start);
+                    auto stop = std::lower_bound(offsets.begin(), offsets.end(), visual.end);
+                    if (start == offsets.end() || stop == offsets.end() || *start != visual.start || *stop != visual.end) continue;
+                    // Leave edge graphemes untagged, keeping chosen boundary
+                    // opportunities and preventing adjacent range merging.
+                    auto last = size_t(stop - offsets.begin());
+                    while (last > size_t(start - offsets.begin())) {
+                        --last;
+                        if (last < size_t(attr_count) && attrs[last].is_cursor_position) break;
+                    }
+                    auto first_grapheme_end = size_t(start - offsets.begin());
+                    while (first_grapheme_end < last) {
+                        ++first_grapheme_end;
+                        if (first_grapheme_end < size_t(attr_count) && attrs[first_grapheme_end].is_cursor_position) break;
+                    }
+                    if (last <= first_grapheme_end) continue;
+                    GtkTextIter tag_start, tag_end;
+                    gtk_text_buffer_get_iter_at_offset(buffer, &tag_start, begin_offset + int(first_grapheme_end));
+                    gtk_text_buffer_get_iter_at_offset(buffer, &tag_end, begin_offset + int(last));
+                    gtk_text_buffer_apply_tag(buffer, prose_tag, &tag_start, &tag_end);
+                }
+            }
+        }
+        first = end;
+        if (!gtk_text_iter_forward_char(&first)) break;
+    }
+    gtk_text_tag_changed(prose_tag, TRUE);
 }
 
 bool Editor::remember_reading_position() {
@@ -823,8 +939,8 @@ void Editor::update_history_actions() {
 void Editor::finish_action() {
     auto before = std::exchange(pending, std::nullopt);
     const auto failed = std::exchange(refused, false);
-    if (before && code_wrap) {
-        code_wrap_dirty = true;
+    if (before && (code_wrap || prose_wrap)) {
+        wrap_dirty = true;
         schedule_scroll();
     }
     if (before && is_collaborative()) {
@@ -871,11 +987,18 @@ void history_text_view_init(HistoryTextView *) {}
 void history_text_view_class_init(HistoryTextViewClass *klass) {
     GTK_WIDGET_CLASS(klass)->size_allocate = +[](GtkWidget *widget, int width, int height, int baseline) {
         auto *editor = static_cast<Editor *>(g_object_get_data(G_OBJECT(widget), owner_key));
-        const bool restore = editor && std::exchange(editor->allocated_width, width) != width &&
-            gtk_text_view_get_wrap_mode(GTK_TEXT_VIEW(widget)) != GTK_WRAP_NONE && editor->remember_reading_position();
+        const bool changed = editor && std::exchange(editor->allocated_width, width) != width;
+        const bool restore = changed && gtk_text_view_get_wrap_mode(GTK_TEXT_VIEW(widget)) != GTK_WRAP_NONE
+            && editor->remember_reading_position();
         GTK_WIDGET_CLASS(history_text_view_parent_class)->size_allocate(widget, width, height, baseline);
-        if (restore)
-            editor->schedule_scroll();
+        if (changed && editor->prose_wrap) editor->wrap_dirty = true;
+        if (restore || (changed && editor->prose_wrap)) editor->schedule_scroll();
+    };
+    GTK_WIDGET_CLASS(klass)->css_changed = +[](GtkWidget *widget, GtkCssStyleChange *change) {
+        auto *editor = static_cast<Editor *>(g_object_get_data(G_OBJECT(widget), owner_key));
+        if (editor && editor->prose_wrap) editor->remember_reading_position();
+        GTK_WIDGET_CLASS(history_text_view_parent_class)->css_changed(widget, change);
+        if (editor && editor->prose_wrap) { editor->wrap_dirty = true; editor->schedule_scroll(); }
     };
 #ifdef HICK_EDITOR_GTK_COLLABORATION
     klass->snapshot_layer = +[](GtkTextView *view, GtkTextViewLayer layer, GtkSnapshot *snapshot) {
@@ -2427,6 +2550,15 @@ void Editor::mount(GtkWidget *root) {
         static_cast<Editor *>(data)->update_history_actions();
     };
     g_signal_connect_after(buffer, "notify", G_CALLBACK(refresh_actions), this);
+    g_signal_connect_after(view, "notify", G_CALLBACK(+[](GObject *, GParamSpec *property, gpointer data) {
+        auto &editor = *static_cast<Editor *>(data);
+        if (editor.prose_wrap && (g_str_equal(property->name, "left-margin")
+            || g_str_equal(property->name, "right-margin") || g_str_equal(property->name, "tabs"))) {
+            editor.remember_reading_position();
+            editor.wrap_dirty = true;
+            editor.schedule_scroll();
+        }
+    }), this);
     g_signal_connect_after(view, "notify::editable", G_CALLBACK(+[](GObject *, GParamSpec *, gpointer data) {
         auto &editor = *static_cast<Editor *>(data);
         editor.update_history_actions();
@@ -2626,6 +2758,10 @@ void editor_set_native_wrap(GtkWidget *widget, GtkWrapMode mode) {
 
 void editor_set_code_wrap(GtkWidget *widget, bool enabled) {
     owner(widget)->set_native_wrap(enabled ? GTK_WRAP_WORD_CHAR : GTK_WRAP_NONE, enabled);
+}
+
+void editor_set_prose_wrap(GtkWidget *widget, bool enabled) {
+    owner(widget)->set_native_wrap(enabled ? GTK_WRAP_WORD_CHAR : GTK_WRAP_NONE, false, enabled);
 }
 
 bool editor_enable_table_preview(GtkWidget *widget, bool enabled) {

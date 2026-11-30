@@ -516,6 +516,76 @@ rich-feature interference or the other hosts' remaining room checks. The overall
 editor goal remains open; broad regression and post-commit monitoring remain with
 the maintainer through `just checks-status`.
 
+### GTK balanced source-line prose and native break-cache repair
+
+The [GTK host](../mechanisms/crates/hick-editor/gtk-host.md) now exposes
+`editor_set_prose_wrap(editor, true)`. It shapes complete mounted source lines
+with Pango, sums logical character advances (including ligatures and combining
+characters), and sends those advances to the shared Rust prose balancer. Native
+break-restriction tags constrain the chosen rows; no artificial characters,
+source-offset aliases or native newline edits are introduced. GTK retains its
+input, selection, accessibility and hit-testing model. Incomplete or overflowing
+measurements retain ordinary native wrapping rather than treating missing glyph
+advances as zero. Width, CSS/font, native margin and tab changes invalidate the
+measurements. Editing and composition defer capability work at native action
+boundaries; the reading mark retains the source position and pixel inset.
+
+A mounted replay compares actual native row starts and glyph extents against
+ordinary greedy wrapping. At a 150-pixel window width, both layouts contained
+25 visual rows, but balancing changed their starts and reduced the sum of squared
+unused widths before the final row from **22,976 to 21,952 pixel²**. The PNGs and
+row records in `target/editor-linux/gtk-prose-mark/{greedy,balanced}-150.*`
+were inspected. The test changes the native monospace setting, requires different
+rows, restores it and requires the original rows. The backwards selection
+survives the mode change. Copy returns mixed Arabic, Hebrew, CJK, emoji and
+combining text as exact authored CRLF; a later edit and Undo restore the source
+without adding native newlines.
+This is a native-layout quality observation, not a performance benchmark or a
+subjective typography acceptance claim.
+
+The same `--prose-only target/editor-linux/gtk-prose-mark` command also passed
+source reading-position/pixel-inset preservation across reflow and resize,
+synthetic composition cancellation/commit with deferred prose mode, and exact
+CRLF Undo/Redo. Two mounted, actually wrapped Yrs views exchanged concurrent
+prefix/tail edits, resolved and rendered a peer caret, retained an unchanged
+native reading mark through remote refresh and converged through each actor's
+local Undo. This collaboration witness exchanges packets in-process; it does
+not establish balanced-prose live-room recovery.
+
+The important native-cache failure remains recorded in `gtk-prose-live`,
+`gtk-prose-debug`, `gtk-prose-tags` and `gtk-prose-edges`: the tags were present,
+but an already wrapped GtkTextView retained greedy cached rows. Adjusting edge
+graphemes alone did not fix it. Explicit `gtk_text_tag_changed(tag, TRUE)` before
+removing old ranges and after applying new ranges produced the observed native
+reflow. The same invalidation now covers lexical code restrictions. The code
+replay starts from an already laid-out greedy view before enabling syntax-aware
+wrapping, then checks protected multiline runs and a distant opener edit.
+
+`gtk-prose-first` could not open the old Xvfb display; process/socket inspection
+confirmed that display had stopped. An isolated replacement Xvfb process selected
+`:1`. The first new prose-replica test in `gtk-prose-replicas` then failed because
+it reused an iterator after a local edit invalidated it. A fresh iterator creates
+the native mark before the remote mutation in the corrected replay. These
+fixture failures are not counted as successful evidence.
+
+All final focused cases exited zero with `DISPLAY=:1 GDK_BACKEND=x11` against
+the Release host: `--prose-only`, `--code-wrap-only`, `--native-parity-only`,
+`--composition-only`, `--wrap-only` and `--replicas-only`. Commands, statuses,
+logs, tested source/binary hashes, CMake configuration and nine persisted
+stock/Rust native PNG/state pairs are retained under
+`target/editor-linux/gtk-prose-final-checks/`. The prose command's own captures
+remain in `gtk-prose-mark/`. Explanation-only fragment reorganization preserved
+all tested header, implementation, verifier and binary bytes exactly, checked
+against those hashes. Broad regression tests were not run or monitored.
+
+This API balances **complete source lines in the mounted window**, using the
+default source font. Clipped oversized lines keep native wrapping. Markdown
+paragraphs spanning soft source endings, arbitrary per-span font advances,
+full rich/table/equation coupling, large-file balanced-mode latency/memory,
+real IME/accessibility and broader balancing quality acceptance remain open.
+These limits preserve readable source and do not close the full cross-host
+wrapping requirement. The overall editor goal remains active.
+
 ## Interpret the results within their scope
 
 These checks exercise core reconstruction and byte mapping; failed saves and discard ordering; serialized generated saves; selected-context coordinates and stale folds; debugger prerequisite setup and dismissal; and disabled actions during a run. They do not certify every clause, native window destruction, real adapter downloads, paid-provider behavior or released-package acceptance.

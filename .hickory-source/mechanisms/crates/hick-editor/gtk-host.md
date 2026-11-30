@@ -66,6 +66,8 @@ void editor_open_find(GtkWidget *editor);
 void editor_set_native_wrap(GtkWidget *editor, GtkWrapMode mode);
 // Keep lexical runs together while GTK chooses visual rows.
 void editor_set_code_wrap(GtkWidget *editor, bool enabled);
+// Balance complete mounted prose lines using native glyph advances; source stays literal.
+void editor_set_prose_wrap(GtkWidget *editor, bool enabled);
 // False when this build has no Markdown support.
 bool editor_enable_table_preview(GtkWidget *editor, bool enabled);
 // Open the native preview beside the caret when its table index is ready.
@@ -91,6 +93,7 @@ const HickEditorSnapshot *editor_snapshot(GtkWidget *editor);
 #include <deque>
 #include <memory>
 #include <map>
+#include <limits>
 #include <optional>
 #include <string>
 #include <utility>
@@ -358,7 +361,7 @@ public:
         ++selection_version;
         boundaries = std::move(next.boundaries);
         install_native_text(buffer, next.text);
-        code_wrap_dirty = code_wrap;
+        wrap_dirty = code_wrap || prose_wrap;
         GtkTextIter iter;
         gtk_text_buffer_get_iter_at_offset(buffer, &iter, static_cast<int>(display));
         gtk_text_buffer_move_mark(buffer, reveal_mark, &iter);
@@ -417,12 +420,13 @@ public:
     double previous_scroll = 0;
     std::optional<Viewport> queued_viewport;
     std::optional<size_t> deferred_source_row;
-    struct WrapMode { GtkWrapMode native; bool code; };
+    struct WrapMode { GtkWrapMode native; bool code, prose; };
     std::optional<WrapMode> deferred_wrap;
-    bool code_wrap = false, code_wrap_dirty = false, code_wrap_pending = false;
+    bool code_wrap = false, prose_wrap = false, wrap_dirty = false, code_wrap_pending = false;
     Snapshot code_source{nullptr, hick_editor_release};
     CodeIndex code_index{nullptr, hick_editor_code_wrap_index_close};
     GtkTextTag *code_tags[2]{nullptr, nullptr};
+    GtkTextTag *prose_tag = nullptr;
 
     void mount(GtkWidget *root);
     void open_find();
@@ -444,9 +448,10 @@ public:
     std::unique_ptr<GCancellable, decltype(&g_object_unref)> find_job{nullptr, g_object_unref};
     Snapshot find_source{nullptr, hick_editor_release};
     std::optional<HickEditorRange> find_match;
-    void set_native_wrap(GtkWrapMode mode, bool code = false);
+    void set_native_wrap(GtkWrapMode mode, bool code = false, bool prose = false);
     void prepare_code_wrap();
-    void refresh_code_wrap();
+    void refresh_wrap();
+    void refresh_prose_wrap();
     bool remember_reading_position();
     bool enable_tables(bool enabled);
     bool show_table_preview(std::optional<HickEditorRange> upgrade = std::nullopt);
@@ -692,9 +697,9 @@ void Editor::synchronize_scroll() {
         return;
     if (!grouping && !pending) {
         if (auto mode = std::exchange(deferred_wrap, std::nullopt))
-            set_native_wrap(mode->native, mode->code);
-        if (std::exchange(code_wrap_dirty, false))
-            refresh_code_wrap();
+            set_native_wrap(mode->native, mode->code, mode->prose);
+        if (std::exchange(wrap_dirty, false))
+            refresh_wrap();
         if (auto row = std::exchange(deferred_source_row, std::nullopt)) {
             scroll_to_source_row(*row);
             return;
@@ -821,27 +826,31 @@ Code mode uses the Rust index to identify spans with no legal internal
 break. Apply GTK break restrictions to those spans and let Pango choose
 the actual display rows. The text and its native marks stay in place.
 Prepare large indexes off the UI thread and apply their tags only to the
-matching revision. Keep native wrapping available while a scan runs or
-when the viewport contains only a partial source row.
+matching revision. Explicitly notify GTK that changed break restrictions affect
+size, both before removing old ranges and after applying new ranges. Without
+that notification a view already in the same native wrap mode can retain its
+greedy cached rows. Keep native wrapping available while a scan runs or when
+the viewport contains only a partial source row.
 
 <gtkhost:copy id="editor-gtk-native-wrap">
-void Editor::set_native_wrap(GtkWrapMode mode, bool code) {
+void Editor::set_native_wrap(GtkWrapMode mode, bool code, bool prose) {
     if (preediting || grouping || pending) {
-        deferred_wrap = WrapMode{mode, code};
+        deferred_wrap = WrapMode{mode, code, prose};
         return;
     }
     deferred_wrap.reset();
-    if (mode == gtk_text_view_get_wrap_mode(view) && code_wrap == code)
+    if (mode == gtk_text_view_get_wrap_mode(view) && code_wrap == code && prose_wrap == prose)
         return;
     remember_reading_position();
     code_wrap = code;
+    prose_wrap = prose;
     if (!code) {
         code_source.reset();
         code_index.reset();
     }
-    code_wrap_dirty = false;
+    wrap_dirty = false;
     gtk_text_view_set_wrap_mode(view, mode);
-    refresh_code_wrap();
+    refresh_wrap();
     if (positioning) {
         gtk_text_view_scroll_to_mark(view, reveal_mark, 0, TRUE, 0, 0);
         schedule_scroll();
@@ -878,7 +887,7 @@ void Editor::prepare_code_wrap() {
                 editor->code_index = std::move(index);
             }
             if (editor->code_wrap) {
-                editor->code_wrap_dirty = true;
+                editor->wrap_dirty = true;
                 editor->schedule_scroll();
             }
         }
@@ -897,16 +906,23 @@ void Editor::prepare_code_wrap() {
     g_object_unref(task);
 }
 
-void Editor::refresh_code_wrap() {
-    if (!code_wrap && !code_tags[0])
+void Editor::refresh_wrap() {
+    if (!code_wrap && !prose_wrap && !code_tags[0] && !prose_tag)
         return;
     remember_reading_position();
     GtkTextIter first, last;
     gtk_text_buffer_get_bounds(buffer, &first, &last);
     if (code_tags[0]) {
-        for (auto *tag : code_tags)
+        for (auto *tag : code_tags) {
+            gtk_text_tag_changed(tag, TRUE);
             gtk_text_buffer_remove_tag(buffer, tag, &first, &last);
+        }
     }
+    if (prose_tag) {
+        gtk_text_tag_changed(prose_tag, TRUE);
+        gtk_text_buffer_remove_tag(buffer, prose_tag, &first, &last);
+    }
+    if (prose_wrap) { refresh_prose_wrap(); return; }
     if (!code_wrap || boundaries.empty())
         return;
     prepare_code_wrap();
@@ -942,8 +958,162 @@ void Editor::refresh_code_wrap() {
             gtk_text_buffer_apply_tag(editor.buffer, editor.code_tags[tagging.next++ % 2], &first, &last);
             return true;
         });
+    for (auto *tag : code_tags) gtk_text_tag_changed(tag, TRUE);
 }
 
+</gtkhost:copy>
+
+## Balance native prose without rewriting its text
+
+Shape each complete mounted source line once with the view's Pango context.
+Reject incomplete, overlapping or overflowing measurements and keep native
+wrapping available rather than inventing zero-width text. Logical character
+advances sum in source order even when glyph runs are visually reordered; they also account for ligatures and zero-width combining characters.
+Pass those cumulative advances to the shared Rust paragraph balancer. For each
+chosen row, prohibit interior breaks with a native tag, leaving its first and
+last whole graphemes untagged so its boundary opportunities stay available and
+Pango cannot merge adjacent restrictions across a chosen break. GTK still owns selection, IME, hit testing and the underlying literal
+buffer. No artificial newlines or source-offset aliases are introduced.
+
+Only complete source lines in the bounded window receive balancing. Clipped
+lines retain native wrapping and readable content. Authored endings remain hard
+breaks; this API does not infer Markdown soft endings. Width, CSS, native margins or tab changes
+invalidate the measured restrictions, and the existing reading mark restores the
+source position after reflow. Native editing/IME boundaries defer that work.
+This first host implementation measures the default source font; arbitrary
+per-span font tags need separate advance handling and acceptance evidence.
+
+<gtkhost:copy id="editor-gtk-balanced-prose">
+void Editor::refresh_prose_wrap() {
+    GdkRectangle visible;
+    gtk_text_view_get_visible_rect(view, &visible);
+    const auto room = visible.width - gtk_text_view_get_left_margin(view) - gtk_text_view_get_right_margin(view);
+    if (room <= 0 || uint64_t(room) * PANGO_SCALE > std::numeric_limits<uint32_t>::max()) return;
+    if (!prose_tag) prose_tag = gtk_text_buffer_create_tag(buffer, nullptr, "allow-breaks", FALSE, "insert-hyphens", FALSE, nullptr);
+    GtkTextIter first;
+    gtk_text_buffer_get_start_iter(buffer, &first);
+    while (!gtk_text_iter_is_end(&first)) {
+        auto end = first;
+        gtk_text_iter_forward_to_line_end(&end);
+        const auto begin_offset = gtk_text_iter_get_offset(&first), end_offset = gtk_text_iter_get_offset(&end);
+        const auto after_offset = end_offset + (!gtk_text_iter_is_end(&end) ? 1 : 0);
+        size_t line = 0;
+        HickEditorRange source_row{};
+        const bool complete = size_t(after_offset) < boundaries.size()
+            && hick_editor_line_at(snapshot.get(), boundaries[begin_offset], &line) == HICK_EDITOR_OK
+            && hick_editor_line_utf16(snapshot.get(), line, &source_row) == HICK_EDITOR_OK
+            && source_row.start == boundaries[begin_offset] && source_row.end == boundaries[after_offset];
+        if (complete && end_offset > begin_offset) {
+            const std::unique_ptr<char, decltype(&g_free)> text(gtk_text_iter_get_slice(&first, &end), g_free);
+            const std::string row(text.get());
+            const std::unique_ptr<PangoLayout, decltype(&g_object_unref)> layout(
+                gtk_widget_create_pango_layout(GTK_WIDGET(view), row.c_str()), g_object_unref);
+            pango_layout_set_single_paragraph_mode(layout.get(), TRUE);
+            pango_layout_set_auto_dir(layout.get(), TRUE);
+            auto *tabs = gtk_text_view_get_tabs(view);
+            pango_layout_set_tabs(layout.get(), tabs);
+            if (tabs) pango_tab_array_free(tabs);
+</gtkhost:copy>
+
+Sum shaped advances in logical character order, not cursor x coordinates: a
+right-to-left run can move visually backwards. Pango splits a ligature's advance
+among its characters and gives combining characters their logical contribution.
+Every source character must be covered exactly once. Reject missing runs,
+negative advances and overflow before passing fixed Pango units to Rust; a
+failed measurement leaves ordinary native wrapping available.
+
+<gtkhost:copy id="editor-gtk-prose-measurements">
+            std::vector<size_t> offsets{0};
+            for (const char *at = row.c_str(); *at;) {
+                at = g_utf8_next_char(at);
+                offsets.push_back(size_t(at - row.c_str()));
+            }
+            std::vector<int> widths(offsets.size() - 1);
+            std::vector<bool> measured(widths.size());
+            bool valid = true;
+            auto *native_line = pango_layout_get_line_readonly(layout.get(), 0);
+            if (!native_line) valid = false;
+            for (auto *run = native_line ? native_line->runs : nullptr; run; run = run->next) {
+                auto *item = static_cast<PangoGlyphItem *>(run->data);
+                const auto found = std::lower_bound(offsets.begin(), offsets.end(), size_t(item->item->offset));
+                const auto index = size_t(found - offsets.begin());
+                if (found == offsets.end() || *found != size_t(item->item->offset)
+                    || index + item->item->num_chars > widths.size()
+                    || offsets[index + item->item->num_chars] != size_t(item->item->offset + item->item->length)) { valid = false; break; }
+                for (size_t at = index; at < index + item->item->num_chars; ++at) {
+                    if (measured[at]) valid = false;
+                    measured[at] = true;
+                }
+                pango_glyph_item_get_logical_widths(item, row.c_str(), widths.data() + index);
+            }
+            valid = valid && std::all_of(measured.begin(), measured.end(), [](bool value) { return value; });
+            std::vector<uint32_t> advances{0};
+            uint64_t total = 0;
+            for (const auto width : widths) {
+                if (width < 0 || (total += uint64_t(width)) > std::numeric_limits<uint32_t>::max()) { valid = false; break; }
+                advances.push_back(uint32_t(total));
+            }
+            if (valid) {
+                struct Measure { const std::vector<size_t> &offsets; const std::vector<uint32_t> &advances; } measure{offsets, advances};
+                const std::unique_ptr<HickEditorWrap, decltype(&hick_editor_wrap_close)> wrapped(
+                    hick_editor_wrap_prose(bytes(row), row.size(), uint32_t(room) * PANGO_SCALE, TRUE, &measure,
+                        +[](void *context, size_t offset, uint32_t *width) -> bool {
+                            const auto &measure = *static_cast<Measure *>(context);
+                            const auto found = std::lower_bound(measure.offsets.begin(), measure.offsets.end(), offset);
+                            if (found == measure.offsets.end() || *found != offset) return false;
+                            *width = measure.advances[found - measure.offsets.begin()];
+                            return true;
+                        }), hick_editor_wrap_close);
+</gtkhost:copy>
+
+Apply the chosen rows only as break restrictions. Leave both edge graphemes
+outside each restriction, using Pango's cursor boundaries to keep combining
+sequences together. Native positions still refer to the same literal characters.
+Notify GTK explicitly that the tags affect size, otherwise an already wrapped
+buffer can retain its cached greedy layout. The same notification accompanies
+removal, so disabling the capability restores ordinary native rows.
+
+<gtkhost:copy id="editor-gtk-prose-restrictions">
+                int attr_count = 0;
+                const auto *attrs = pango_layout_get_log_attrs_readonly(layout.get(), &attr_count);
+                for (size_t index = 0; index < hick_editor_wrap_count(wrapped.get()); ++index) {
+                    HickEditorWrapRow visual{};
+                    if (!hick_editor_wrap_row(wrapped.get(), index, &visual)) break;
+                    const auto start = std::lower_bound(offsets.begin(), offsets.end(), visual.start);
+                    auto stop = std::lower_bound(offsets.begin(), offsets.end(), visual.end);
+                    if (start == offsets.end() || stop == offsets.end() || *start != visual.start || *stop != visual.end) continue;
+                    // Leave edge graphemes untagged, keeping chosen boundary
+                    // opportunities and preventing adjacent range merging.
+                    auto last = size_t(stop - offsets.begin());
+                    while (last > size_t(start - offsets.begin())) {
+                        --last;
+                        if (last < size_t(attr_count) && attrs[last].is_cursor_position) break;
+                    }
+                    auto first_grapheme_end = size_t(start - offsets.begin());
+                    while (first_grapheme_end < last) {
+                        ++first_grapheme_end;
+                        if (first_grapheme_end < size_t(attr_count) && attrs[first_grapheme_end].is_cursor_position) break;
+                    }
+                    if (last <= first_grapheme_end) continue;
+                    GtkTextIter tag_start, tag_end;
+                    gtk_text_buffer_get_iter_at_offset(buffer, &tag_start, begin_offset + int(first_grapheme_end));
+                    gtk_text_buffer_get_iter_at_offset(buffer, &tag_end, begin_offset + int(last));
+                    gtk_text_buffer_apply_tag(buffer, prose_tag, &tag_start, &tag_end);
+                }
+            }
+        }
+        first = end;
+        if (!gtk_text_iter_forward_char(&first)) break;
+    }
+    gtk_text_tag_changed(prose_tag, TRUE);
+}
+
+</gtkhost:copy>
+
+Keep the reading mark in the unchanged GtkTextBuffer while its tags reflow.
+The mark's source boundary and pixel inset survive the new display rows.
+
+<gtkhost:copy id="editor-gtk-wrap-reading">
 bool Editor::remember_reading_position() {
     if (positioning || installing || preediting || grouping || pending || !gtk_widget_get_mapped(GTK_WIDGET(view)))
         return false;
@@ -1015,8 +1185,8 @@ void Editor::update_history_actions() {
 void Editor::finish_action() {
     auto before = std::exchange(pending, std::nullopt);
     const auto failed = std::exchange(refused, false);
-    if (before && code_wrap) {
-        code_wrap_dirty = true;
+    if (before && (code_wrap || prose_wrap)) {
+        wrap_dirty = true;
         schedule_scroll();
     }
     if (before && is_collaborative()) {
@@ -1063,11 +1233,18 @@ void history_text_view_init(HistoryTextView *) {}
 void history_text_view_class_init(HistoryTextViewClass *klass) {
     GTK_WIDGET_CLASS(klass)->size_allocate = +[](GtkWidget *widget, int width, int height, int baseline) {
         auto *editor = static_cast<Editor *>(g_object_get_data(G_OBJECT(widget), owner_key));
-        const bool restore = editor && std::exchange(editor->allocated_width, width) != width &&
-            gtk_text_view_get_wrap_mode(GTK_TEXT_VIEW(widget)) != GTK_WRAP_NONE && editor->remember_reading_position();
+        const bool changed = editor && std::exchange(editor->allocated_width, width) != width;
+        const bool restore = changed && gtk_text_view_get_wrap_mode(GTK_TEXT_VIEW(widget)) != GTK_WRAP_NONE
+            && editor->remember_reading_position();
         GTK_WIDGET_CLASS(history_text_view_parent_class)->size_allocate(widget, width, height, baseline);
-        if (restore)
-            editor->schedule_scroll();
+        if (changed && editor->prose_wrap) editor->wrap_dirty = true;
+        if (restore || (changed && editor->prose_wrap)) editor->schedule_scroll();
+    };
+    GTK_WIDGET_CLASS(klass)->css_changed = +[](GtkWidget *widget, GtkCssStyleChange *change) {
+        auto *editor = static_cast<Editor *>(g_object_get_data(G_OBJECT(widget), owner_key));
+        if (editor && editor->prose_wrap) editor->remember_reading_position();
+        GTK_WIDGET_CLASS(history_text_view_parent_class)->css_changed(widget, change);
+        if (editor && editor->prose_wrap) { editor->wrap_dirty = true; editor->schedule_scroll(); }
     };
 #ifdef HICK_EDITOR_GTK_COLLABORATION
     klass->snapshot_layer = +[](GtkTextView *view, GtkTextViewLayer layer, GtkSnapshot *snapshot) {
@@ -2833,6 +3010,15 @@ void Editor::mount(GtkWidget *root) {
         static_cast<Editor *>(data)->update_history_actions();
     };
     g_signal_connect_after(buffer, "notify", G_CALLBACK(refresh_actions), this);
+    g_signal_connect_after(view, "notify", G_CALLBACK(+[](GObject *, GParamSpec *property, gpointer data) {
+        auto &editor = *static_cast<Editor *>(data);
+        if (editor.prose_wrap && (g_str_equal(property->name, "left-margin")
+            || g_str_equal(property->name, "right-margin") || g_str_equal(property->name, "tabs"))) {
+            editor.remember_reading_position();
+            editor.wrap_dirty = true;
+            editor.schedule_scroll();
+        }
+    }), this);
     g_signal_connect_after(view, "notify::editable", G_CALLBACK(+[](GObject *, GParamSpec *, gpointer data) {
         auto &editor = *static_cast<Editor *>(data);
         editor.update_history_actions();
@@ -3032,6 +3218,10 @@ void editor_set_native_wrap(GtkWidget *widget, GtkWrapMode mode) {
 
 void editor_set_code_wrap(GtkWidget *widget, bool enabled) {
     owner(widget)->set_native_wrap(enabled ? GTK_WRAP_WORD_CHAR : GTK_WRAP_NONE, enabled);
+}
+
+void editor_set_prose_wrap(GtkWidget *widget, bool enabled) {
+    owner(widget)->set_native_wrap(enabled ? GTK_WRAP_WORD_CHAR : GTK_WRAP_NONE, false, enabled);
 }
 
 bool editor_enable_table_preview(GtkWidget *widget, bool enabled) {
@@ -4377,7 +4567,7 @@ void check_scrolling(GtkWindow *window, bool wrap) {
 
 // Exercise the GTK preedit signal and the buffer actions used to commit it.
 // The signal replay checks the host's edit and layout boundaries.
-void check_composition(GtkWindow *window) {
+void check_composition(GtkWindow *window, bool balanced = false) {
     auto *stock = GTK_TEXT_VIEW(gtk_text_view_new());
     auto *stock_buffer = gtk_text_view_get_buffer(stock);
     gtk_text_buffer_set_text(stock_buffer, "!😀head\n", -1);
@@ -4415,7 +4605,8 @@ void check_composition(GtkWindow *window) {
         require(gtk_text_buffer_get_has_selection(buffer), "GTK composition Cut cleared the selection");
         check_text(editor, before);
     }
-    editor_set_native_wrap(editor, GTK_WRAP_WORD_CHAR);
+    if (balanced) editor_set_prose_wrap(editor, true);
+    else editor_set_native_wrap(editor, GTK_WRAP_WORD_CHAR);
     editor_set_native_wrap(editor, GTK_WRAP_CHAR);
     gtk_adjustment_set_value(rows, 800);
     settle_viewport();
@@ -4432,7 +4623,8 @@ void check_composition(GtkWindow *window) {
     require(editor_reveal(editor, 0), "Could not return to the GTK composition selection");
     select_emoji();
     g_signal_emit_by_name(view, "preedit-changed", "候補");
-    editor_set_native_wrap(editor, GTK_WRAP_WORD);
+    if (balanced) editor_set_prose_wrap(editor, true);
+    else editor_set_native_wrap(editor, GTK_WRAP_WORD);
     // Replay the GtkTextBuffer user action emitted by a committed IM candidate.
     g_signal_emit_by_name(view, "preedit-changed", "");
     require(gtk_text_view_get_wrap_mode(view) == GTK_WRAP_CHAR,
@@ -4442,7 +4634,7 @@ void check_composition(GtkWindow *window) {
     gtk_text_buffer_insert_at_cursor(buffer, "仮", -1);
     gtk_text_buffer_end_user_action(buffer);
     settle_viewport();
-    require(gtk_text_view_get_wrap_mode(view) == GTK_WRAP_WORD,
+    require(gtk_text_view_get_wrap_mode(view) == (balanced ? GTK_WRAP_WORD_CHAR : GTK_WRAP_WORD),
             "GTK did not apply the deferred wrap mode after the commit");
     check_text(editor, "!仮head\r\n" + tail);
     require(gtk_widget_activate_action(GTK_WIDGET(view), "text.undo", nullptr), "GTK composition Undo was unavailable");
@@ -4603,7 +4795,7 @@ void check_wrapped_window_edges(GtkWindow *window) {
     std::cout << "GTK scrolled both ways across bounded slices of one wrapped line\n";
 }
 
-void check_wrap_reading_position(GtkWindow *window) {
+void check_wrap_reading_position(GtkWindow *window, bool balanced = false) {
     std::string source = "😀 ";
     for (int i = 0; i < 900; ++i)
         source += "word" + std::to_string(i) + " ";
@@ -4641,7 +4833,8 @@ void check_wrap_reading_position(GtkWindow *window) {
     const auto before_mode = top_row();
     require(before_mode.first > 1000 && before_mode.inset == 3,
             "The GTK fixture did not scroll three pixels into a continuation");
-    editor_set_native_wrap(editor, GTK_WRAP_CHAR);
+    if (balanced) editor_set_prose_wrap(editor, true);
+    else editor_set_native_wrap(editor, GTK_WRAP_CHAR);
     settle_viewport();
     const auto verify_top = [&](ReadingRow before, const char *message) {
         const auto after = top_row();
@@ -5605,8 +5798,10 @@ void check_code_wrap(GtkWindow *window) {
         }
         require(false, "GTK did not protect the multiline lexical run");
     };
-    editor_set_code_wrap(editor, true);
+    editor_set_native_wrap(editor, GTK_WRAP_WORD_CHAR);
     require(editor_reveal(editor, prefix.size() + 5), "Could not reveal the tail of the multiline comment");
+    settle_viewport();
+    editor_set_code_wrap(editor, true);
     await_layout(true);
     check_text(editor, source);
     require(editor_reveal(editor, 0), "Could not reveal the comment opener");
@@ -5623,6 +5818,221 @@ void check_code_wrap(GtkWindow *window) {
     check_text(editor, "ok" + source.substr(2));
     std::cout << "GTK kept multiline code runs intact with native wrapping and exact CRLF across a distant edit\n";
 }
+
+</gtkhost:copy>
+
+## Observe balanced prose in the native text view
+
+Compare actual display-row starts and glyph extents before and after balancing.
+The fixed paragraph contains unequal words; an improvement must change the
+native rows, retain their count and strictly reduce squared unused width before
+the final row. This checks the rendered choice rather than recomputing expected
+breaks with the same balancer. Retain both PNGs and row measurements, check a
+backwards selection, then edit and Undo without changing source line endings or
+adding native newlines. Copy mixed Arabic, Hebrew, CJK, emoji and combining
+text back to exact authored CRLF. Change the native monospace setting and require
+new measured rows, then restore it and require the original rows. Then reuse the reading-position and composition
+scenarios with balanced prose selected: a source mark and pixel inset must survive
+resize, and native preedit must defer layout changes through cancellation and
+commit. With Yrs enabled, run two mounted, actually wrapped prose views through
+concurrent prefix/tail edits, a resolved and rendered peer caret, native mark
+preservation and each actor's local Undo. Probe several narrow widths because
+the font comes from the host theme rather than a hard-coded character cell.
+
+<gtkhost:copy id="editor-gtk-prose-replay">
+void check_balanced_prose(GtkWindow *window, const std::filesystem::path &directory) {
+    const std::string words = "aaaaa bbbbb ccc ddd eeeee ggggggg hhhh iiiii ";
+    std::string source;
+    for (int i = 0; i < 8; ++i) source += words;
+    source += "\r\nUnicode café 🐝 e\u0301 אבג العربية 中文かな\r\n";
+    auto *editor = mount(window, source);
+    auto *view = editor_text_view(editor);
+    auto *buffer = native(editor);
+    struct Rows { std::vector<int> starts, widths; double cost = 0; };
+    const auto rows = [&] {
+        Rows result;
+        GdkRectangle visible;
+        gtk_text_view_get_visible_rect(view, &visible);
+        const auto room = visible.width - gtk_text_view_get_left_margin(view) - gtk_text_view_get_right_margin(view);
+        GtkTextIter start;
+        gtk_text_buffer_get_start_iter(buffer, &start);
+        while (gtk_text_iter_get_line(&start) == 0) {
+            auto end = start;
+            gtk_text_view_forward_display_line_end(view, &end);
+            auto last = end;
+            while (gtk_text_iter_compare(&last, &start) > 0) {
+                auto prior = last;
+                gtk_text_iter_backward_char(&prior);
+                if (!g_unichar_isspace(gtk_text_iter_get_char(&prior))) break;
+                last = prior;
+            }
+            auto glyph = last;
+            if (gtk_text_iter_compare(&glyph, &start) > 0) gtk_text_iter_backward_char(&glyph);
+            GdkRectangle left, right;
+            gtk_text_view_get_iter_location(view, &start, &left);
+            gtk_text_view_get_iter_location(view, &glyph, &right);
+            result.starts.push_back(gtk_text_iter_get_offset(&start));
+            result.widths.push_back(right.x + right.width - left.x);
+            auto next = start;
+            if (!gtk_text_view_forward_display_line(view, &next) || gtk_text_iter_equal(&next, &start) || gtk_text_iter_get_line(&next) != 0) break;
+            start = next;
+        }
+        for (size_t i = 0; i + 1 < result.widths.size(); ++i) {
+            const auto slack = double(room - result.widths[i]);
+            result.cost += slack * slack;
+        }
+        return result;
+    };
+    const auto save = [&](const char *kind, int width, Rows observed) {
+        const auto stem = std::string(kind) + "-" + std::to_string(width);
+        capture_text_view(window, view, directory / (stem + ".png"));
+        const std::unique_ptr<GKeyFile, decltype(&g_key_file_unref)> receipt(g_key_file_new(), g_key_file_unref);
+        g_key_file_set_double(receipt.get(), "rows", "squaredSlackExcludingLast", observed.cost);
+        g_key_file_set_integer_list(receipt.get(), "rows", "nativeStarts", observed.starts.data(), observed.starts.size());
+        g_key_file_set_integer_list(receipt.get(), "rows", "nativeWidths", observed.widths.data(), observed.widths.size());
+        require(g_key_file_save_to_file(receipt.get(), (directory / (stem + ".ini")).c_str(), nullptr), "Could not retain GTK prose rows");
+    };
+    bool improved = false;
+    for (int width : {130, 150, 170, 190, 210, 230, 250}) {
+        editor_set_native_wrap(editor, GTK_WRAP_WORD_CHAR);
+        gtk_window_set_default_size(window, width, 700);
+        settle_viewport();
+        const auto greedy = rows();
+        save("greedy", width, greedy);
+        GtkTextIter anchor, caret;
+        gtk_text_buffer_get_iter_at_offset(buffer, &anchor, 20);
+        gtk_text_buffer_get_iter_at_offset(buffer, &caret, 4);
+        gtk_text_buffer_select_range(buffer, &caret, &anchor);
+        editor_set_prose_wrap(editor, true);
+        settle_viewport();
+        check_text(editor, source);
+        require(gtk_text_buffer_get_line_count(buffer) == 3, "Balanced prose inserted native newlines");
+        gtk_text_buffer_get_iter_at_mark(buffer, &anchor, gtk_text_buffer_get_selection_bound(buffer));
+        gtk_text_buffer_get_iter_at_mark(buffer, &caret, gtk_text_buffer_get_insert(buffer));
+        require(gtk_text_iter_get_offset(&anchor) == 20 && gtk_text_iter_get_offset(&caret) == 4,
+                "Balanced prose changed the directed selection");
+        const auto balanced = rows();
+        save("balanced", width, balanced);
+        if (balanced.cost < greedy.cost && balanced.starts != greedy.starts && balanced.starts.size() == greedy.starts.size()) {
+            improved = true;
+            std::cout << "GTK prose at " << width << " pixels reduced native squared slack from " << greedy.cost
+                      << " to " << balanced.cost << " across " << balanced.starts.size() << " rows\n";
+            break;
+        }
+    }
+    require(improved, "GTK prose never improved actual native row raggedness over greedy wrapping");
+    const auto mono_rows = rows().starts;
+    gtk_text_view_set_monospace(view, FALSE);
+    settle_viewport();
+    require(rows().starts != mono_rows, "GTK prose kept stale rows after a native font change");
+    save("proportional-font", gtk_widget_get_width(GTK_WIDGET(view)), rows());
+    gtk_text_view_set_monospace(view, TRUE);
+    settle_viewport();
+    require(rows().starts == mono_rows, "GTK prose did not restore measured rows after restoring its native font");
+    check_text(editor, source);
+    GtkTextIter visual;
+    gtk_text_buffer_get_start_iter(buffer, &visual);
+    do {
+        require(g_unichar_combining_class(gtk_text_iter_get_char(&visual)) == 0,
+                "GTK prose started a visual row inside a combining grapheme");
+    } while (gtk_text_view_forward_display_line(view, &visual));
+    g_signal_emit_by_name(view, "select-all", TRUE);
+    g_signal_emit_by_name(view, "copy-clipboard");
+    require(clipboard_text(editor) == source, "Balanced prose Copy changed Unicode or CRLF source");
+    GtkTextIter point;
+    gtk_text_buffer_get_iter_at_offset(buffer, &point, 3);
+    gtk_text_buffer_place_cursor(buffer, &point);
+    g_signal_emit_by_name(view, "insert-at-cursor", "!");
+    settle_viewport();
+    auto changed = source; changed.insert(3, "!");
+    check_text(editor, changed);
+    require(gtk_widget_activate_action(GTK_WIDGET(view), "text.undo", nullptr), "Could not Undo a balanced prose edit");
+    settle_viewport();
+    check_text(editor, source);
+    editor_set_prose_wrap(editor, false);
+    settle_viewport();
+    check_text(editor, source);
+}
+
+</gtkhost:copy>
+
+Two mounted views must start from one shared replica history. Hold each actor's
+edit independently, then exchange updates and verify convergence and local Undo.
+The reading witness is a GtkTextMark created from a fresh iterator after the
+local edit: an iterator itself cannot survive a later text mutation. Balancing
+and remote refresh must preserve that unchanged native mark. Resolve the peer's
+relative caret and require real rendered peer-color pixels in the wrapped view.
+
+<gtkhost:copy id="editor-gtk-prose-replicas">
+#ifdef HICK_EDITOR_GTK_COLLABORATION
+void check_balanced_prose_replicas(GtkWindow *window) {
+    auto *other = GTK_WINDOW(gtk_window_new());
+    gtk_window_set_default_size(other, 360, 216);
+    auto *first = mount_widget(window, create_collaborative_editor(301));
+    auto *second = mount_widget(other, create_collaborative_editor(302));
+    std::string source;
+    for (int i = 0; i < 100; ++i) source += "aa bb cc dddd eeeeee ";
+    source += "\r\n";
+    const std::unique_ptr<HickEditorReplica, decltype(&hick_editor_replica_close)> seed(hick_editor_replica_open(303), hick_editor_replica_close);
+    const std::unique_ptr<HickEditorSnapshot, decltype(&hick_editor_release)> initial(hick_editor_replica_snapshot(seed.get()), hick_editor_release);
+    const std::unique_ptr<HickEditorBlob, decltype(&hick_editor_blob_close)> packet(
+        hick_editor_replica_replace(seed.get(), initial.get(), 0, 0,
+            reinterpret_cast<const uint8_t *>(source.data()), source.size()), hick_editor_blob_close);
+    require(bool(packet), "Could not seed the balanced prose replicas");
+    const std::span<const uint8_t> bytes(hick_editor_blob_data(packet.get()), hick_editor_blob_len(packet.get()));
+    require(editor_apply_update(first, bytes) == ReplicaUpdate::Applied && editor_apply_update(second, bytes) == ReplicaUpdate::Applied,
+            "Could not join the balanced prose source history");
+    editor_set_prose_wrap(first, true);
+    editor_set_prose_wrap(second, true);
+    settle_viewport();
+    GtkTextIter start, next;
+    gtk_text_buffer_get_start_iter(native(first), &start); next = start;
+    require(gtk_text_view_forward_display_line(editor_text_view(first), &next) && gtk_text_iter_get_line(&next) == 0,
+            "The prose replica did not render a real continuation");
+    const auto first_base = editor_state_vector(first).value(), second_base = editor_state_vector(second).value();
+    require(editor_reveal(first, 0) && editor_reveal(second, hick_editor_utf16_length(editor_snapshot(second))),
+            "Could not position the concurrent prose edits");
+    g_signal_emit_by_name(editor_text_view(first), "insert-at-cursor", "O");
+    g_signal_emit_by_name(editor_text_view(second), "insert-at-cursor", "N");
+    std::vector<uint8_t> caret;
+    require(editor_on_local_caret(second, [&](auto anchor) { caret = std::move(anchor); }) && editor_reveal(second, 20),
+            "Could not observe a wrapped prose peer caret");
+    settle_viewport();
+    require(editor_set_peer_caret(first, 302, caret, GdkRGBA{1, 0, 1, 1}) && editor_peer_caret(first, 302) == 21,
+            "The wrapped prose peer caret did not follow the concurrent prefix");
+    GtkTextIter reading_point;
+    gtk_text_buffer_get_iter_at_offset(native(first), &reading_point, 20);
+    auto *mark = gtk_text_buffer_create_mark(native(first), nullptr, &reading_point, TRUE);
+    require(mark != nullptr, "Could not place the native prose reading mark");
+    GtkTextIter before;
+    gtk_text_buffer_get_iter_at_mark(native(first), &before, mark);
+    const auto reading = gtk_text_iter_get_offset(&before);
+    require(editor_apply_update(first, editor_update_since(second, first_base).value()) == ReplicaUpdate::Applied &&
+            editor_apply_update(second, editor_update_since(first, second_base).value()) == ReplicaUpdate::Applied,
+            "Could not merge balanced prose edits");
+    settle_viewport();
+    check_text(first, "O" + source + "N"); check_text(second, "O" + source + "N");
+    GtkTextIter after;
+    gtk_text_buffer_get_iter_at_mark(native(first), &after, mark);
+    require(gtk_text_iter_get_offset(&after) == reading, "Prose refresh discarded an unchanged native reading mark");
+    gtk_text_buffer_delete_mark(native(first), mark);
+    gtk_window_present(window);
+    require(rendered_peer_color(window, editor_text_view(first)), "The balanced prose peer caret painted no native pixels");
+    require(gtk_widget_activate_action(GTK_WIDGET(editor_text_view(first)), "text.undo", nullptr), "Balanced prose local Undo failed");
+    check_text(first, source + "N");
+    require(editor_apply_update(second, editor_update_since(first, editor_state_vector(second).value()).value()) == ReplicaUpdate::Applied,
+            "Could not deliver actor-local prose Undo");
+    check_text(second, source + "N");
+    require(gtk_widget_activate_action(GTK_WIDGET(editor_text_view(second)), "text.undo", nullptr), "The other prose actor lost its local Undo");
+    check_text(second, source);
+    require(editor_apply_update(first, editor_update_since(second, editor_state_vector(first).value()).value()) == ReplicaUpdate::Applied,
+            "Could not converge the second prose Undo");
+    check_text(first, source);
+    editor_on_local_caret(second, {});
+    gtk_window_destroy(other);
+    std::cout << "Two balanced GTK prose views preserved a peer caret, native mark and actor-local Undo through concurrent edits\n";
+}
+#endif
 
 </gtkhost:copy>
 
@@ -5873,6 +6283,23 @@ run a workload measurement, and measurement does not claim native parity.
 <gtkhost:copy id="editor-gtk-verifier-main">
 int main(int argc, char **argv) {
     try {
+        if (argc == 3 && std::string_view(argv[1]) == "--prose-only") {
+            const auto directory = std::filesystem::path(argv[2]);
+            require(std::filesystem::create_directory(directory), "Supply a new GTK prose capture directory");
+            require(gtk_init_check(), "GTK could not open a display");
+            g_object_set(gtk_settings_get_default(), "gtk-enable-animations", FALSE, "gtk-cursor-blink", FALSE, nullptr);
+            auto *window = GTK_WINDOW(gtk_window_new());
+            gtk_window_set_default_size(window, 190, 700);
+            check_balanced_prose(window, directory);
+            gtk_window_set_default_size(window, 560, 216);
+            check_wrap_reading_position(window, true);
+            check_composition(window, true);
+#ifdef HICK_EDITOR_GTK_COLLABORATION
+            check_balanced_prose_replicas(window);
+#endif
+            gtk_window_destroy(window);
+            return 0;
+        }
         if (argc == 3 && std::string_view(argv[1]) == "--accessibility-only") {
             const auto directory = std::filesystem::path(argv[2]);
             require(std::filesystem::create_directory(directory), "Supply a new GTK accessibility directory");
@@ -6147,11 +6574,11 @@ int main(int argc, char **argv) {
 </gtkhost:copy>
 
 <gtkhost:file path="crates/hick-editor/examples/gtk/rust_editor.hpp"><gtkhost:paste select="#editor-gtk-interface"/></gtkhost:file>
-<gtkhost:file path="crates/hick-editor/examples/gtk/rust_editor.cpp"><gtkhost:paste select="#editor-gtk-window"/><gtkhost:paste select="#editor-gtk-native-text"/><gtkhost:paste select="#editor-gtk-editor"/><gtkhost:paste select="#editor-gtk-edits"/><gtkhost:paste select="#editor-gtk-scroll"/><gtkhost:paste select="#editor-gtk-native-wrap"/><gtkhost:paste select="#editor-gtk-history"/><gtkhost:paste select="#editor-gtk-clipboard"/><gtkhost:paste select="#editor-gtk-find"/><gtkhost:paste select="#editor-gtk-tables"/><gtkhost:paste select="#editor-gtk-equations"/><gtkhost:paste select="#editor-gtk-mathjax"/><gtkhost:paste select="#editor-gtk-collaboration"/><gtkhost:paste select="#editor-gtk-presence"/><gtkhost:paste select="#editor-gtk-mount"/></gtkhost:file>
+<gtkhost:file path="crates/hick-editor/examples/gtk/rust_editor.cpp"><gtkhost:paste select="#editor-gtk-window"/><gtkhost:paste select="#editor-gtk-native-text"/><gtkhost:paste select="#editor-gtk-editor"/><gtkhost:paste select="#editor-gtk-edits"/><gtkhost:paste select="#editor-gtk-scroll"/><gtkhost:paste select="#editor-gtk-native-wrap"/><gtkhost:paste select="#editor-gtk-balanced-prose"/><gtkhost:paste select="#editor-gtk-prose-measurements"/><gtkhost:paste select="#editor-gtk-prose-restrictions"/><gtkhost:paste select="#editor-gtk-wrap-reading"/><gtkhost:paste select="#editor-gtk-history"/><gtkhost:paste select="#editor-gtk-clipboard"/><gtkhost:paste select="#editor-gtk-find"/><gtkhost:paste select="#editor-gtk-tables"/><gtkhost:paste select="#editor-gtk-equations"/><gtkhost:paste select="#editor-gtk-mathjax"/><gtkhost:paste select="#editor-gtk-collaboration"/><gtkhost:paste select="#editor-gtk-presence"/><gtkhost:paste select="#editor-gtk-mount"/></gtkhost:file>
 <gtkhost:file path="crates/hick-editor/examples/gtk/mathjax_equation.cjs"><gtkhost:paste select="#editor-gtk-mathjax-helper"/></gtkhost:file>
 <gtkhost:file path="crates/hick-editor/examples/gtk/editor_room.hpp"><gtkhost:paste select="#editor-gtk-room-interface"/></gtkhost:file>
 <gtkhost:file path="crates/hick-editor/examples/gtk/editor_room.cpp"><gtkhost:paste select="#editor-gtk-room-transport"/></gtkhost:file>
 <gtkhost:file path="crates/hick-editor/examples/gtk/verify_room.py"><gtkhost:paste select="#editor-gtk-room-driver"/></gtkhost:file>
 <gtkhost:file path="crates/hick-editor/examples/gtk/CMakeLists.txt"><gtkhost:paste select="#editor-gtk-cmake"/></gtkhost:file>
-<gtkhost:file path="crates/hick-editor/examples/gtk/verify.cpp"><gtkhost:paste select="#editor-gtk-replay"/><gtkhost:paste select="#editor-gtk-accessibility"/><gtkhost:paste select="#editor-gtk-benchmark"/><gtkhost:paste select="#editor-gtk-verifier-main"/></gtkhost:file>
+<gtkhost:file path="crates/hick-editor/examples/gtk/verify.cpp"><gtkhost:paste select="#editor-gtk-replay"/><gtkhost:paste select="#editor-gtk-prose-replay"/><gtkhost:paste select="#editor-gtk-prose-replicas"/><gtkhost:paste select="#editor-gtk-accessibility"/><gtkhost:paste select="#editor-gtk-benchmark"/><gtkhost:paste select="#editor-gtk-verifier-main"/></gtkhost:file>
 </gtkhost:doc>
