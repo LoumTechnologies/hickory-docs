@@ -4275,7 +4275,10 @@ Add `--separate-processes --artifacts NEW_DIRECTORY` to give each mounted actor
 an independent GTK event loop and retain its output, process identities,
 merged/final PNGs and the synthetic workspace. Refuse an existing artifacts
 directory rather than overwriting evidence. The phase markers do not carry
-source or presence; only the room carries those updates.
+source or presence; only the room carries those updates. The same driver accepts
+`--frontend qt --separate-processes` for Qt's matching actor protocol; the native
+host owns its input and cursor assertions, while this driver owns faults and
+exact workspace persistence.
 
 <gtkhost:copy id="editor-gtk-room-driver">
 import argparse
@@ -4283,6 +4286,7 @@ import asyncio
 from contextlib import suppress
 import json
 import os
+import signal
 from pathlib import Path
 import tempfile
 import urllib.request
@@ -4371,7 +4375,7 @@ async def wait_for_room(port):
 async def wait_for_marker(path, processes):
     while not path.is_file():
         if any(process.returncode is not None for process in processes):
-            raise RuntimeError(f"A GTK replay process exited before {path.name}")
+            raise RuntimeError(f"An editor replay process exited before {path.name}")
         await asyncio.sleep(0.025)
 
 
@@ -4388,11 +4392,19 @@ async def stop(process):
 async def successful_exit(process):
     status = await process.wait()
     if status:
-        raise RuntimeError(f"GTK replay process {process.pid} exited with status {status}")
+        raise RuntimeError(f"Editor replay process {process.pid} exited with status {status}")
     return status
 
 
-async def replay(host_path, editor_path, fault, directory, separate_processes=False):
+async def replay(host_path, editor_path, fault, directory, separate_processes=False, frontend="gtk"):
+    # A terminated driver must still run the finally blocks that reap native
+    # actors and the disposable host; default SIGTERM skips Python cleanup.
+    if os.name == "posix":
+        asyncio.get_running_loop().add_signal_handler(signal.SIGTERM, asyncio.current_task().cancel)
+    (directory / "driver.json").write_text(json.dumps({
+        "pid": os.getpid(), "processGroup": os.getpgid(0) if os.name == "posix" else None,
+        "session": os.getsid(0) if os.name == "posix" else None,
+    }, indent=2) + "\n")
     workspace = directory / "workspace"
     workspace.mkdir()
     document = workspace / "room.md"
@@ -4437,7 +4449,7 @@ async def replay(host_path, editor_path, fault, directory, separate_processes=Fa
                 for log in logs:
                     log.close()
                 (directory / "processes.json").write_text(json.dumps({
-                    "separateProcesses": separate_processes, "fault": fault,
+                    "frontend": frontend, "separateProcesses": separate_processes, "fault": fault,
                     "commands": [[str(value) for value in command] for command in commands],
                     "processes": [{"pid": peer.pid, "status": peer.returncode} for peer in peers],
                 }, indent=2) + "\n")
@@ -4447,7 +4459,7 @@ async def replay(host_path, editor_path, fault, directory, separate_processes=Fa
         expected = "Offline one 😀\r\nsecond line\r\n".encode()
         for _ in range(120):
             if document.read_bytes() == expected:
-                print(f"Verified automatic recovery after {fault} and exact persisted Unicode and CRLF.")
+                print(f"Verified {frontend} automatic recovery after {fault} and exact persisted Unicode and CRLF.")
                 return
             await asyncio.sleep(0.1)
         raise RuntimeError("The workspace server did not persist the exact merged source")
@@ -4456,22 +4468,26 @@ async def replay(host_path, editor_path, fault, directory, separate_processes=Fa
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Replay automatic GTK room recovery against a local Hickory host.")
+    parser = argparse.ArgumentParser(description="Replay native editor room recovery against a local Hickory host.")
     parser.add_argument("host", type=Path)
     parser.add_argument("editor", type=Path)
     parser.add_argument("--fault", choices=("disconnect", "silent"), default="disconnect")
     parser.add_argument("--separate-processes", action="store_true",
                         help="Run one mounted editor per OS process and GTK event loop")
     parser.add_argument("--artifacts", type=Path, help="Retain synthetic workspace, peer logs and captures in a new directory")
+    parser.add_argument("--frontend", choices=("gtk", "qt"), default="gtk",
+                        help="Select native host for evidence; Qt requires separate processes")
     args = parser.parse_args()
+    if args.frontend == "qt" and not args.separate_processes:
+        parser.error("Qt replay requires --separate-processes")
     if args.artifacts:
         args.artifacts.mkdir()
         asyncio.run(replay(args.host.resolve(), args.editor.resolve(), args.fault,
-                           args.artifacts.resolve(), args.separate_processes))
+                           args.artifacts.resolve(), args.separate_processes, args.frontend))
     else:
         with tempfile.TemporaryDirectory(prefix="hickory-gtk-room-") as path:
             asyncio.run(replay(args.host.resolve(), args.editor.resolve(), args.fault,
-                               Path(path), args.separate_processes))
+                               Path(path), args.separate_processes, args.frontend))
 
 
 if __name__ == "__main__":

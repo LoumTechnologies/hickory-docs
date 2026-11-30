@@ -6494,6 +6494,138 @@ void benchmarkEditor(const QString &path, const QDir &output) {
 
 </qthost:copy>
 
+## Recover independent Qt processes through the real room
+
+Run the shared `gtk/verify_room.py` driver with `--frontend qt
+--separate-processes --artifacts NEW_DIRECTORY`. It starts a disposable workspace
+server and a fault proxy; each actor mounts its own native Qt control and event
+loop. Empty files order replay phases only. Source changes and caret anchors
+travel through the actual room, including the offline prefix and concurrent
+online suffix. The observer must see each local Undo/Redo before the next one.
+
+Keep the source's directed emoji selection across reconnect and test the peer
+caret's actual painted pixel at its native cursor geometry. Close only after
+the final delete has server confirmation, and require peer departure on the
+observer. Persist each viewport and let the common driver verify exact disk
+bytes and retain both process exits. This does not simulate the network in the
+widget or stand in for KDE application embedding and physical IME delivery.
+
+<qthost:copy id="editor-qt-room-process-replay">
+#ifdef HICK_EDITOR_QT_ROOMS
+void verifyRoomProcess(bool first, const QUrl& endpoint, const QDir& markers, const QFont& font) {
+    Editor editor(std::uint32_t(first ? 10001 : 10002));
+    const auto source = [&] {
+        QString text;
+        for (std::size_t line = 0; line < editor.lineCount(); ++line) text += editor.readLine(line).value();
+        return text;
+    };
+    auto* input = editor.textControl();
+    input->setFont(font);
+    editor.resize(800, 400);
+    editor.show();
+    input->setFocus();
+    hick_editor::EditorRoom room(editor, endpoint);
+    using State = hick_editor::EditorRoom::State;
+    const auto wait = [&](auto condition, const char* failure) {
+        QElapsedTimer elapsed;
+        elapsed.start();
+        while (!condition()) {
+            require(elapsed.elapsed() < 40'000 && room.state() != State::Failed, failure);
+            QTest::qWait(10);
+        }
+    };
+    const auto phase = [&](const char* name) { return markers.exists(QString::fromLatin1(name)); };
+    const auto mark = [&](const char* name) {
+        QFile file(markers.filePath(QString::fromLatin1(name)));
+        require(file.open(QIODevice::WriteOnly | QIODevice::NewOnly), "Could not publish Qt room phase");
+    };
+    const auto selectEmoji = [&](int offset) {
+        require(editor.reveal(std::size_t(offset)), "Could not reveal independent Qt emoji");
+        auto cursor = input->textCursor();
+        cursor.setPosition(offset + 2);
+        cursor.setPosition(offset, QTextCursor::KeepAnchor);
+        input->setTextCursor(cursor);
+    };
+    const auto capture = [&](const char* name) {
+        QTest::qWait(60);
+        require(input->viewport()->grab().save(markers.filePath(QString::fromLatin1(name))), "Could not capture independent Qt viewport");
+    };
+    const auto initial = QStringLiteral("one 😀\r\nsecond line\r\n");
+    const auto merged = QStringLiteral("Offline one 😀\r\nsecond line!\r\n");
+    const auto undone = QStringLiteral("one 😀\r\nsecond line!\r\n");
+    const auto finalSource = QStringLiteral("Offline one 😀\r\nsecond line\r\n");
+    require(input->isReadOnly(), "Independent Qt editor accepted input before admission");
+    room.resume();
+    wait([&] { return room.state() == State::Synced && source() == initial; }, "Independent Qt admission failed");
+    if (first) {
+        selectEmoji(4);
+        wait([&] { return phase("second-ready"); }, "Independent Qt peer did not observe initial caret");
+        mark("cut-socket");
+        wait([&] { return room.state() == State::Offline; }, "Independent Qt socket interruption was not detected");
+        require(!input->isReadOnly() && editor.reveal(0), "Disconnected Qt draft was not editable");
+        QTest::keyClicks(input, QStringLiteral("Offline "));
+        require(source() == QStringLiteral("Offline ") + initial, "Independent Qt lost offline prefix");
+        selectEmoji(12);
+        mark("offline-selected");
+        wait([&] { return phase("online-edited"); }, "Independent Qt peer did not publish its edit");
+        require(editor.sourceSelection().anchor == 14 && editor.sourceSelection().caret == 12,
+                "Independent online edit cleared the offline Qt selection");
+        mark("offline-edits");
+        wait([&] { return room.state() == State::Synced && source() == merged; }, "Independent Qt reconnect did not converge");
+        require(editor.sourceSelection().anchor == 14 && editor.sourceSelection().caret == 12,
+                "Independent Qt reconnect changed the directed source selection");
+        wait([&] { return phase("merge-observed"); }, "Independent Qt peer did not observe merged text");
+        capture("first-merged.png");
+        require(editor.undo() && source() == undone, "Independent Qt Undo removed peer source");
+        mark("undone");
+        wait([&] { return phase("undo-observed"); }, "Independent Qt peer did not observe local Undo");
+        require(editor.redo() && source() == merged, "Independent Qt Redo lost local source");
+        mark("redone");
+        wait([&] { return phase("redo-observed"); }, "Independent Qt peer did not observe local Redo");
+        require(editor.reveal(std::size_t(merged.size() - 2)), "Could not reveal independent Qt final deletion");
+        QTest::keyClick(input, Qt::Key_Backspace);
+        require(source() == finalSource, "Independent Qt final deletion missed its source");
+        room.close();
+        require(input->isReadOnly() && room.state() == State::Closing, "Independent Qt close skipped confirmation");
+        wait([&] { return room.state() == State::Closed; }, "Independent Qt final deletion was not confirmed");
+        mark("first-closed");
+    } else {
+        wait([&] { return editor.peerCaret(10001) == 4; }, "Independent Qt initial peer caret was absent");
+        mark("second-ready");
+        wait([&] { return phase("offline-selected"); }, "Independent Qt offline actor did not edit");
+        require(editor.reveal(std::size_t(initial.size() - 2)), "Could not reveal independent Qt online insertion");
+        QTest::keyClick(input, Qt::Key_Exclam);
+        require(source() == undone, "Independent Qt online suffix missed its source");
+        mark("online-edited");
+        wait([&] { return source() == merged && editor.peerCaret(10001) == 12; }, "Independent Qt peer caret did not follow reconnect");
+        capture("second-merged.png");
+        QTextCursor cursor(input->document());
+        cursor.setPosition(12);
+        const auto geometry = input->cursorRect(cursor);
+        const auto image = input->viewport()->grab();
+        const auto pixel = QPoint(qRound(geometry.left() * image.devicePixelRatio()),
+                                  qRound(geometry.center().y() * image.devicePixelRatio()));
+        require(image.toImage().pixelColor(pixel).rgb() == QColor::fromHsl((10001 * 137) % 360, 205, 115).rgb(),
+                "Independent Qt peer caret did not paint at native source geometry");
+        mark("merge-observed");
+        wait([&] { return phase("undone"); }, "Independent Qt author did not Undo");
+        wait([&] { return source() == undone && editor.peerCaret(10001) == 4; }, "Independent Qt local Undo did not reach peer");
+        mark("undo-observed");
+        wait([&] { return phase("redone"); }, "Independent Qt author did not Redo");
+        wait([&] { return source() == merged && editor.peerCaret(10001) == 12; }, "Independent Qt local Redo did not reach peer");
+        mark("redo-observed");
+        wait([&] { return phase("first-closed"); }, "Independent Qt author did not confirm close");
+        wait([&] { return source() == finalSource && !editor.peerCaret(10001); }, "Independent Qt final source or peer departure was lost");
+        capture("second-final.png");
+        room.close();
+        wait([&] { return room.state() == State::Closed; }, "Independent Qt observer did not confirm close");
+    }
+    std::puts("Independent Qt process verified real-room edits, painted presence, local history and confirmed source.");
+}
+#endif
+
+</qthost:copy>
+
 Select one focused replay or a benchmark explicitly. A benchmark refuses an
 existing output directory and keeps verification outside its measured samples.
 
@@ -6504,6 +6636,14 @@ int main(int argc, char** argv) {
     QApplication app(argc, argv);
     try {
         const auto args = app.arguments();
+#ifdef HICK_EDITOR_QT_ROOMS
+        if (args.size() == 5 && args.at(1) == QStringLiteral("--room-process")) {
+            require(args.at(2) == QStringLiteral("first") || args.at(2) == QStringLiteral("second"), "Supply first or second as room actor");
+            verifyRoomProcess(args.at(2) == QStringLiteral("first"), QUrl(args.at(3)), QDir(args.at(4)),
+                              QFontDatabase::systemFont(QFontDatabase::FixedFont));
+            return 0;
+        }
+#endif
         if (args == QStringList{args.first(), QStringLiteral("--unicode-window-only")}) {
             verifyUnicodeWindow();
             return 0;
@@ -6666,7 +6806,7 @@ int main(int argc, char** argv) {
 <qthost:file path="crates/hick-editor/examples/qt/rust_editor.hpp"><qthost:paste select="#editor-qt-widget-interface"/></qthost:file>
 <qthost:file path="crates/hick-editor/examples/qt/rust_editor.cpp"><qthost:paste select="#editor-qt-edit-span"/><qthost:paste select="#editor-qt-mount"/><qthost:paste select="#editor-qt-window"/><qthost:paste select="#editor-qt-scroll"/><qthost:paste select="#editor-qt-replica"/><qthost:paste select="#editor-qt-commit"/><qthost:paste select="#editor-qt-room"/></qthost:file>
 <qthost:file path="crates/hick-editor/examples/qt/CMakeLists.txt"><qthost:paste select="#editor-qt-cmake"/></qthost:file>
-<qthost:file path="crates/hick-editor/examples/qt/verify.cpp"><qthost:paste select="#editor-qt-replay"/><qthost:paste select="#editor-qt-large-workload"/><qthost:paste select="#editor-qt-benchmark"/><qthost:paste select="#editor-qt-verifier-main"/></qthost:file>
+<qthost:file path="crates/hick-editor/examples/qt/verify.cpp"><qthost:paste select="#editor-qt-replay"/><qthost:paste select="#editor-qt-large-workload"/><qthost:paste select="#editor-qt-benchmark"/><qthost:paste select="#editor-qt-room-process-replay"/><qthost:paste select="#editor-qt-verifier-main"/></qthost:file>
 
 From the repository root, build with a Qt 6.8 or newer SDK. Set the
 `CMAKE_PREFIX_PATH` environment variable to its installation prefix when Qt

@@ -758,6 +758,14 @@ The entry below owns this output. Its metadata is separate from semantic verific
       "original_range": null
     },
     {
+      "id": "editor-qt-room-process-replay",
+      "output": "crates/hick-editor/examples/qt/verify.cpp",
+      "page": ".hickory-source/mechanisms/crates/hick-editor/qt-host.md",
+      "symbol": "Verify independent Qt editor processes through real room faults",
+      "basis": "explained-behavior",
+      "original_range": null
+    },
+    {
       "id": "editor-qt-verifier-main",
       "output": "crates/hick-editor/examples/qt/verify.cpp",
       "page": ".hickory-source/mechanisms/crates/hick-editor/qt-host.md",

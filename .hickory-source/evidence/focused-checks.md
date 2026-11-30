@@ -848,6 +848,64 @@ runtime coverage on Apple, Windows, Android and React. Those requirements and
 the complete shared-editor goal remain open. Broad post-commit checks remain
 with the maintainer through `just checks-status`.
 
+### Qt real-room recovery across independent native processes
+
+The [Qt host reading](../mechanisms/crates/hick-editor/qt-host.md) now owns
+`--room-process first|second ENDPOINT MARKER_DIRECTORY`. Each process mounts
+one native Qt editor and a real `EditorRoom`. The existing fault driver under
+`gtk/verify_room.py` accepts `--frontend qt --separate-processes`, sharing only
+workspace/proxy orchestration and phase files; Qt owns its input, selection,
+caret-pixel and close assertions. There is no simulated transport in the editor.
+
+Qt WebSockets 6.10.2 was already installed at runtime. Its matching development
+package was extracted under `/tmp/hickory-editor-qt-sdk`, and an explicit
+`Qt6WebSockets_DIR` selected that component after the initial prefix-only
+configuration could not find it. The new `qt-rooms` Release configuration enables
+Markdown, collaboration and rooms, links the existing full Rust cdylib, and uses
+the installed WebSockets runtime through SDK symlinks. No installed package or
+production editor implementation was changed.
+
+Both real faults passed with two OS processes on `DISPLAY=:1` and xcb:
+
+```sh
+python3 crates/hick-editor/examples/gtk/verify_room.py target/debug/examples/simple_dev target/editor-linux/qt-rooms/hick-editor-qt-verify --frontend qt --separate-processes --fault disconnect --artifacts target/editor-linux/qt-process-final-disconnect
+python3 crates/hick-editor/examples/gtk/verify_room.py target/debug/examples/simple_dev target/editor-linux/qt-rooms/hick-editor-qt-verify --frontend qt --separate-processes --fault silent --artifacts target/editor-linux/qt-process-isolated-silent
+```
+
+The driver invocations were launched in their own process sessions. One actor
+retains a directed emoji selection (UTF-16 anchor 14, caret 12) while offline,
+and the other inserts a suffix from the disconnected base. Reconnect must merge
+both. The observer resolves actor 10001 at source offset 12 and requires the
+actual caret pixel to match its actor color at native cursor geometry; the
+merged viewport was inspected. Actor-local Undo and Redo remove/restore only
+the offline prefix, and the observer must see the corresponding source and
+caret before permitting the next command. A delete-only final edit requires
+`Closing`, read-only input and subsequent server-confirmed `Closed`. The other
+actor observes exact final source and peer departure, then also confirms close.
+The common driver checks exact persisted Unicode/CRLF bytes. Each run retains
+separate peer logs, captures, distinct PIDs and zero exit statuses.
+
+The first test build referenced a helper scoped to another test; a local source
+reader fixed that fixture error before execution. The initial silent driver in
+`qt-process-silent` exited 143 without a result and left both isolated actors
+running. Process inspection confirmed those actors, and they were explicitly
+terminated before a fresh isolated run. The signal's sender remains unknown;
+this is not counted as a successful fault replay or attributed to Qt. The
+common driver now handles SIGTERM by canceling its task so cleanup reaps the
+host and actors, and records its own PID/process group/session. A deliberate
+termination witness in `qt-process-termination` confirmed all three child PIDs
+were reaped. GTK's existing two-process disconnect replay also passed with the
+updated driver (`common-driver-gtk`).
+
+The final room-enabled Qt native-parity replay passed as well. Commands,
+source/binary hashes, CMake configuration, actual link dependencies and native
+capture/state pairs are retained in `target/editor-linux/qt-room-process-evidence/`.
+The tests use Qt's key-event path, not physical keyboard or actual IME delivery;
+Qt peer presence here is a caret, not proof of remote range highlighting.
+KDE application embedding, remaining rich/performance/accessibility coverage and
+other platform requirements remain open. Broad regressions and post-commit
+monitoring remain with the maintainer through `just checks-status`.
+
 ## Interpret the results within their scope
 
 These checks exercise core reconstruction and byte mapping; failed saves and discard ordering; serialized generated saves; selected-context coordinates and stale folds; debugger prerequisite setup and dismissal; and disabled actions during a run. They do not certify every clause, native window destruction, real adapter downloads, paid-provider behavior or released-package acceptance.

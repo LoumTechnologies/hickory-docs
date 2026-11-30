@@ -36647,6 +36647,7 @@
         "editor-qt-replay",
         "editor-qt-large-workload",
         "editor-qt-benchmark",
+        "editor-qt-room-process-replay",
         "editor-qt-verifier-main"
       ],
       "narrative_owner": "mechanism:crates/hick-editor"

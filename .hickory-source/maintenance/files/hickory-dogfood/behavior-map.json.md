@@ -36655,6 +36655,7 @@ The entry below owns this output. Its metadata is separate from semantic verific
         "editor-qt-replay",
         "editor-qt-large-workload",
         "editor-qt-benchmark",
+        "editor-qt-room-process-replay",
         "editor-qt-verifier-main"
       ],
       "narrative_owner": "mechanism:crates/hick-editor"
