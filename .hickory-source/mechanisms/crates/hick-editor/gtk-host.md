@@ -4565,7 +4565,7 @@ std::string clipboard_text(GtkWidget *editor) {
         g_cancellable_cancel(G_CANCELLABLE(data));
         return G_SOURCE_CONTINUE;
     }, cancel);
-    auto *clipboard = gtk_widget_get_clipboard(GTK_WIDGET(editor_text_view(editor)));
+    auto *clipboard = gtk_widget_get_clipboard(editor);
     gdk_clipboard_read_text_async(clipboard, cancel, +[](GObject *object, GAsyncResult *result, gpointer data) {
         auto &transfer = *static_cast<Transfer *>(data);
         transfer.text = gdk_clipboard_read_text_finish(GDK_CLIPBOARD(object), result, nullptr);
@@ -4614,6 +4614,13 @@ void settle_viewport() {
         while (g_main_context_iteration(nullptr, FALSE)) {}
         g_usleep(2000);
     }
+}
+
+// End a simulated gesture before issuing a new one: deliver the server's
+// selection-release notifications while the old selection is still current.
+void finish_native_gesture(GtkWidget *widget) {
+    gdk_display_sync(gtk_widget_get_display(widget));
+    while (g_main_context_iteration(nullptr, FALSE)) {}
 }
 
 std::vector<uint8_t> capture_text_view(GtkWindow *window, GtkTextView *view,
@@ -5744,6 +5751,7 @@ void check_live_room(const char *endpoint, const char *proxied = nullptr,
             gtk_text_view_get_editable(editor_text_view(first)), "An admitted replica could not edit offline");
     require(editor_reveal(first, 0), "Could not reveal the offline insertion");
     g_signal_emit_by_name(editor_text_view(first), "insert-at-cursor", "Offline ");
+    finish_native_gesture(first);
     select_emoji(first, 12);
     require(gtk_text_buffer_get_has_selection(native(first)), "The offline emoji selection was not installed");
     GtkTextIter tracked;
@@ -6080,6 +6088,96 @@ void check_code_wrap(GtkWindow *window) {
     await_layout(false);
     check_text(editor, "ok" + source.substr(2));
     std::cout << "GTK kept multiline code runs intact with native wrapping and exact CRLF across a distant edit\n";
+}
+
+</gtkhost:copy>
+
+## Separate native selection ownership from replica recovery
+
+The live-room replay collapses a selection, types a prefix and immediately
+selects another range through GTK actions. X11 PRIMARY release and reacquisition
+can share one millisecond timestamp. GTK rejects only older release events, so
+a pending equal-time release can detach the newer selection even in a stock
+control. End that simulated gesture with a display round-trip and event dispatch
+before creating the next selection. This belongs in the replay; changing native
+clipboard handling would change the embedded control's platform behavior.
+
+Run `--primary-only NEW_DIRECTORY` to compare stock and embedded controls.
+Thirty same-turn sequences per control record the observed race without
+requiring it to occur. Thirty sequences with the native event boundary must
+retain the exact directed emoji selection, source text and Copy value. Persist
+the final states and images. The boundary does not reselect after a failure or
+change the live-room selection assertions; it delivers the preceding gesture's
+pending notifications before the next gesture starts.
+
+<gtkhost:copy id="editor-gtk-primary-replay">
+void check_primary_gestures(GtkWindow *window, const std::filesystem::path &directory) {
+    const std::string source = "one 😀\r\nsecond line\r\n";
+    for (const bool embedded : {false, true}) {
+        for (const bool boundary : {false, true}) {
+            int lost = 0;
+            for (int trial = 0; trial < 30; ++trial) {
+                GtkWidget *editor = nullptr;
+                GtkTextView *view;
+                if (embedded) {
+                    editor = mount(window, source);
+                    view = editor_text_view(editor);
+                } else {
+                    view = GTK_TEXT_VIEW(gtk_text_view_new());
+                    gtk_text_buffer_set_text(gtk_text_view_get_buffer(view), "one 😀\nsecond line\n", -1);
+                    gtk_window_set_child(window, GTK_WIDGET(view));
+                    gtk_window_present(window);
+                }
+                settle_viewport();
+                auto *buffer = gtk_text_view_get_buffer(view);
+                const auto select = [&](int at) {
+                    GtkTextIter anchor, caret;
+                    gtk_text_buffer_get_iter_at_offset(buffer, &anchor, at + 1);
+                    gtk_text_buffer_get_iter_at_offset(buffer, &caret, at);
+                    gtk_text_buffer_select_range(buffer, &caret, &anchor);
+                };
+                select(4);
+                settle_viewport();
+                if (embedded) require(editor_reveal(editor, 0), "Could not reveal PRIMARY fixture head");
+                else {
+                    GtkTextIter head;
+                    gtk_text_buffer_get_start_iter(buffer, &head);
+                    gtk_text_buffer_place_cursor(buffer, &head);
+                }
+                g_signal_emit_by_name(view, "insert-at-cursor", "Offline ");
+                if (boundary) finish_native_gesture(GTK_WIDGET(view));
+                select(12);
+                settle_viewport();
+                if (!gtk_text_buffer_get_has_selection(buffer)) ++lost;
+                if (embedded) check_text(editor, "Offline " + source);
+                GtkTextIter head, tail;
+                gtk_text_buffer_get_bounds(buffer, &head, &tail);
+                const std::unique_ptr<char, decltype(&g_free)> displayed(
+                    gtk_text_buffer_get_text(buffer, &head, &tail, TRUE), g_free);
+                require(std::string_view(displayed.get()) == "Offline one 😀\nsecond line\n",
+                        "PRIMARY replay changed native text");
+                if (boundary) {
+                    GtkTextIter caret, anchor;
+                    gtk_text_buffer_get_iter_at_mark(buffer, &caret, gtk_text_buffer_get_insert(buffer));
+                    gtk_text_buffer_get_iter_at_mark(buffer, &anchor, gtk_text_buffer_get_selection_bound(buffer));
+                    require(gtk_text_iter_get_offset(&caret) == 12 && gtk_text_iter_get_offset(&anchor) == 13,
+                            "Native event boundary lost the directed emoji selection");
+                    g_signal_emit_by_name(view, "copy-clipboard");
+                    require(clipboard_text(GTK_WIDGET(view)) == "😀", "Native event boundary changed Copy");
+                }
+                if (trial == 29 && boundary)
+                    capture_text_view(window, view, directory / (embedded ? "embedded.png" : "stock.png"));
+            }
+            std::ofstream record(directory / (std::string(embedded ? "embedded" : "stock")
+                + (boundary ? "-boundary.txt" : "-same-turn.txt")));
+            require(bool(record), "Could not record PRIMARY gesture observations");
+            record << "trials=30\nlostSelections=" << lost << '\n';
+            if (boundary) record << "caret=12\nanchor=13\ncopy=😀\n";
+            std::cout << (embedded ? "Embedded" : "Stock") << " PRIMARY "
+                      << (boundary ? "with event boundary" : "same turn") << ": " << lost << "/30 lost\n";
+            require(!boundary || lost == 0, "Native PRIMARY selection did not survive the event boundary");
+        }
+    }
 }
 
 </gtkhost:copy>
@@ -6867,6 +6965,16 @@ run a workload measurement, and measurement does not claim native parity.
 <gtkhost:copy id="editor-gtk-verifier-main">
 int main(int argc, char **argv) {
     try {
+        if (argc == 3 && std::string_view(argv[1]) == "--primary-only") {
+            const auto directory = std::filesystem::path(argv[2]);
+            require(std::filesystem::create_directory(directory), "Supply a new GTK PRIMARY capture directory");
+            require(gtk_init_check(), "GTK could not open a display");
+            auto *window = GTK_WINDOW(gtk_window_new());
+            gtk_window_set_default_size(window, 500, 200);
+            check_primary_gestures(window, directory);
+            gtk_window_destroy(window);
+            return 0;
+        }
         if (argc == 3 && std::string_view(argv[1]) == "--paragraph-only") {
             const auto directory = std::filesystem::path(argv[2]);
             require(std::filesystem::create_directory(directory), "Supply a new GTK paragraph capture directory");
@@ -7183,5 +7291,5 @@ int main(int argc, char **argv) {
 <gtkhost:file path="crates/hick-editor/examples/gtk/editor_room.cpp"><gtkhost:paste select="#editor-gtk-room-transport"/></gtkhost:file>
 <gtkhost:file path="crates/hick-editor/examples/gtk/verify_room.py"><gtkhost:paste select="#editor-gtk-room-driver"/></gtkhost:file>
 <gtkhost:file path="crates/hick-editor/examples/gtk/CMakeLists.txt"><gtkhost:paste select="#editor-gtk-cmake"/></gtkhost:file>
-<gtkhost:file path="crates/hick-editor/examples/gtk/verify.cpp"><gtkhost:paste select="#editor-gtk-replay"/><gtkhost:paste select="#editor-gtk-prose-replay"/><gtkhost:paste select="#editor-gtk-prose-replicas"/><gtkhost:paste select="#editor-gtk-paragraph-replay"/><gtkhost:paste select="#editor-gtk-accessibility"/><gtkhost:paste select="#editor-gtk-benchmark"/><gtkhost:paste select="#editor-gtk-verifier-main"/></gtkhost:file>
+<gtkhost:file path="crates/hick-editor/examples/gtk/verify.cpp"><gtkhost:paste select="#editor-gtk-replay"/><gtkhost:paste select="#editor-gtk-primary-replay"/><gtkhost:paste select="#editor-gtk-prose-replay"/><gtkhost:paste select="#editor-gtk-prose-replicas"/><gtkhost:paste select="#editor-gtk-paragraph-replay"/><gtkhost:paste select="#editor-gtk-accessibility"/><gtkhost:paste select="#editor-gtk-benchmark"/><gtkhost:paste select="#editor-gtk-verifier-main"/></gtkhost:file>
 </gtkhost:doc>
