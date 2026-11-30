@@ -32,6 +32,8 @@ const fixture = nativeEditor
   : Buffer.from("first line\n");
 await writeFile(source, fixture);
 await writeFile(join(project, "sibling.txt"), "same workspace\n");
+const clipboardSource = "café 😀\r\nline β\r\n";
+if (nativeEditor) await writeFile(join(project, "clipboard.txt"), clipboardSource);
 await writeFile(join(project, "author.md"), [
   '<hick:doc xmlns:hick="http://www.hickorydocs.com/1.0">',
   '<hick:file path="generated.txt">Generated source',
@@ -161,9 +163,50 @@ async function verifyNativeEditor(page) {
   await expect(page.locator('[aria-label="Document status"] [title="Saved"]')).toBeVisible({ timeout: 25000 });
   await until(async () => (await stat(source)).size === expected.length, "the saved native Redo");
   assert.ok((await readFile(source)).equals(expected), "Redo and Save must restore the exact native edit.");
+  const openNative = async name => {
+    await page.locator('[aria-label="Files"]').locator(`[title=${JSON.stringify(name)}]`).click();
+    await expect(page.getByRole("tab", { name: new RegExp(name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")) })).toHaveAttribute("aria-selected", "true");
+    await expect(pane).toBeVisible({ timeout: 25000 });
+    const rectangle = await pane.boundingBox();
+    assert.ok(rectangle, "The selected tab needs a mounted native pane.");
+    await xdotool(["windowfocus", "--sync", window, "mousemove", "--window", window,
+      String(Math.round(rectangle.x + 20)), String(Math.round(rectangle.y + 10)), "click", "1"]);
+  };
+  const keys = (...sequence) => xdotool(["key", "--clearmodifiers", ...sequence]);
+  const saved = async (name, text) => {
+    await keys("ctrl+s");
+    await until(async () => await readFile(join(project, name), "utf8") === text, `exact saved ${name}`);
+    await expect(page.locator('[aria-label="Document status"] [title="Saved"]')).toBeVisible({ timeout: 25000 });
+  };
+  await openNative("clipboard.txt");
+  await keys("ctrl+a", "ctrl+c");
+  await openNative("sibling.txt");
+  await keys("ctrl+a", "ctrl+v");
+  await saved("sibling.txt", clipboardSource);
+  await capture("native-pasted");
+  await keys("ctrl+a", "ctrl+x");
+  assert.equal(await readFile(join(project, "sibling.txt"), "utf8"), clipboardSource, "Cut must remain an unsaved draft.");
+  await saved("sibling.txt", "");
+  await keys("ctrl+z");
+  await saved("sibling.txt", clipboardSource);
+  await keys("ctrl+a", "ctrl+c");
+  await openNative("generated.txt");
+  await expect(page.locator('[aria-label="Document status"] [title="Read-only"]')).toBeVisible();
+  await keys("ctrl+a", "ctrl+v", "ctrl+x", "x", "ctrl+s");
+  // Copy the guarded pane back through a writable pane: disk alone would miss
+  // a forbidden transient native edit that the save guard subsequently refused.
+  await keys("ctrl+a", "ctrl+c");
+  await capture("native-generated-guard");
+  await openNative("sibling.txt");
+  await keys("ctrl+a", "ctrl+v");
+  await saved("sibling.txt", "Generated source\r\n");
+  assert.equal(await readFile(join(project, "generated.txt"), "utf8"), "Generated source\n");
+  assert.equal(await readFile(join(project, "clipboard.txt"), "utf8"), clipboardSource);
+  assert.ok((await readFile(source)).equals(expected), "Switching native panes changed the large saved file.");
   if (artifacts) await writeFile(join(artifacts, "result.json"), JSON.stringify({
     binary, pid: app.pid, window, file, fixtureBytes: fixture.length, savedBytes: expected.length,
     nativeBounds: bounds, canceledOpen: admission, exactSave: true, nativeUndoRedo: true,
+    unicodeClipboard: true, cutUndo: true, generatedReadonlyClipboard: true,
   }, null, 2) + "\n");
   console.log(`KDE native source smoke saved an exact edit in ${fixture.length} bytes.`);
 }

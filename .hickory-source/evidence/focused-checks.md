@@ -938,6 +938,44 @@ content or remaining performance behavior. Apple/Windows runtime evidence and
 the full cross-platform goal remain open. Broad regressions and post-commit
 monitoring remain with the maintainer via `just checks-status`.
 
+### KDE native clipboard and generated-source guards
+
+Extended the actual KDE application's native smoke beyond navigation/history.
+Through the file tree, select `clipboard.txt`, use native Ctrl+A/Ctrl+C, select
+`sibling.txt`, then Ctrl+A/Ctrl+V and Save. The source contains accented text,
+a supplementary emoji, Greek and CRLF. The saved destination must exactly equal
+those UTF-8 bytes. Cut must leave disk unchanged until Save; saving the empty
+draft and then Undo/Save must restore the full original clipboard text.
+
+The generated-file branch waits for the visible Read-only status, then attempts
+Paste, Cut, typing and Save. It copies that pane back into the writable sibling
+and checks its saved content. This checks the actual native draft as well as
+unchanged generated-file disk bytes: a transient forbidden edit followed by a
+refused Save cannot pass merely because disk stayed intact. The clipboard
+fixture and large-file saved edit must also remain unchanged across tab changes.
+
+Executed the focused native branch against the same isolated KDE build from the
+previous checkpoint, with real X11 pointer/keyboard input and private D-Bus/XDG
+state. `smoke-clipboard-final` passed the full sequence; its receipt records
+`unicodeClipboard`, `cutUndo` and `generatedReadonlyClipboard`. The final
+`smoke-clipboard-guard` run also includes the explicit Read-only status wait.
+Native pasted-text and generated-selection screenshots were inspected: the
+Unicode source is readable and the guarded pane reports Read-only. No product
+change was needed for these interactions.
+
+The first `smoke-clipboard` run failed its final expected bytes after performing
+the guarded flow correctly. Its writable destination had become CRLF, so pasting
+the generated LF text adopted CRLF. The expectation now requires
+`Generated source\r\n` in the destination and the unchanged
+`Generated source\n` in the generated original. This is the existing
+source-editor paste convention, not source corruption or an ignored failure.
+The later successful run retains both exact file comparisons. This supplements
+earlier component clipboard checks; it is not a new stock-control comparison,
+PRIMARY-selection, external-process clipboard, rich clipboard or Wayland claim.
+KDE rooms, full accessibility and remaining platform acceptance remain open.
+Broad regressions and post-commit monitoring stay with the maintainer through
+`just checks-status`.
+
 ### Qt large-file measurements and Unicode shaping
 
 The Qt verifier now accepts `--benchmark UTF8_FILE NEW_DIRECTORY`. Each fresh
