@@ -1237,6 +1237,69 @@ unwrapped plain text and do not establish rich-feature interference, balanced
 prose, real input/IME/accessibility latency, collaboration memory or steady
 wheel scrolling. The remaining cross-host requirements above stay open.
 
+### GTK real X11 wheel input and painted-frame readiness
+
+Added `--benchmark-wheel UTF8_FILE NEW_DIRECTORY` to the GTK verifier. Unlike
+the endpoint adjustment benchmark, this sends actual X11 wheel-button input
+through `xdotool` to the mounted native window. A passive capture controller
+requires GTK to observe a GDK scroll event for every update. Each direction has
+128 samples. Movement must be monotonic away from a boundary, preserve the
+source selection (collapsed at source zero in this run), remain within 32,768
+native scalars and leave every source byte unchanged. Reversal must return to
+the reading origin. Source rows use exact equality; the native horizontal
+adjustment permits less than one millionth of a pixel of rounding residue.
+
+The initial Blazor run in `gtk-wheel-first` failed while capturing a native
+subtree. `gtk-wheel-diagnostic` localized that failure to forward wheel tick
+40 at a source-window boundary. A queued rebase can invalidate GTK's cached
+subtree after an after-paint notification. The benchmark now keeps timing the
+same operation through another painted frame until a current render node exists,
+under the existing five-second deadline. Other capture callers still require a
+scene immediately; a permanently absent benchmark scene fails. The following
+`gtk-wheel-framed` Blazor run passed all 256 real wheel events and returned to
+source row zero. This is a verifier synchronization change, not a product fix.
+
+Final focused runs used GTK 4.22.4, CMake Release and Xvfb/X11. Three files passed
+in `target/editor-linux/gtk-wheel-final`. The Unicode case there reached the
+final equality check with a residual fractional pixel value and failed exact
+comparison. Its corrected run in `gtk-wheel-unicode-return` passed with an
+observed residual of `3.4106051316484809e-13` pixels. The final receipt retains
+that returned value; this tolerance does not permit a visible shift. The
+original failed receipt/logs are retained, not counted as passing.
+
+| Input bytes | Forward p95 ms | Reverse p95 ms | Maximum ms | GTK parent peak RSS MiB |
+|---|---:|---:|---:|---:|
+| Blazor README, 238,105 | 36.53 | 60.82 | 68.01 | 247.92 |
+| Blazor ×128, 30,477,440 | 45.17 | 61.16 | 72.67 | 338.43 |
+| 1M CRLF rows, 16,000,000 | 37.83 | 59.88 | 75.36 | 271.67 |
+| Unicode row, 15,000,000 | 37.91 | 45.61 | 55.23 | 300.46 |
+
+Each run observed exactly 256 GDK scroll events. Vertical input reached source
+row 504, crossing multiple native windows, and returned to zero. The Unicode
+run reached horizontal pixel position 10901.6357 within its mounted slice and
+returned to its origin. Maximum native scalar counts were 9236, 9236, 2112 and
+22342 respectively. Blazor forward-scrolled and Unicode returned captures were
+inspected. All four checks also execute the existing focused open/seek/type/
+Undo/resize source-safety assertions before wheel replay.
+
+Times include the external `xdotool` dispatch process, GTK frame-clock waiting,
+any additional frame required after rebasing, and offscreen viewport capture.
+They are not comparable to Qt's toolkit-only wheel sample or proof of smooth
+60 Hz delivery. RSS is the GTK parent's whole-process peak and excludes the
+transient input child. Shared-host load and cache state are uncontrolled.
+`accepted-runs.json` maps the three passing original receipts and corrected
+Unicode receipt; build/source hashes distinguish the original and corrected
+verifiers. Commands, complete samples, counts, source hashes, logs and PNGs stay
+in those artifact directories.
+
+This adds real wheel delivery evidence on X11 for vertical native-window
+transitions and horizontal movement inside a slice. Full-source horizontal
+traversal of an oversized GTK line remains unverified and is not implemented
+by this native-slice adjustment. Directed-range wheel selection, wrapped/rich
+interference, Wayland and remaining platform/host acceptance stay open. The
+complete goal remains active. Broad regressions and post-commit monitoring stay
+with the maintainer through `just checks-status`.
+
 ### GTK native accessibility-interface witness
 
 The verifier now provides `--accessibility-only NEW_DIRECTORY` for GTK 4.22

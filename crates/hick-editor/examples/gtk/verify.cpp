@@ -106,7 +106,7 @@ void finish_native_gesture(GtkWidget *widget) {
 }
 
 std::vector<uint8_t> capture_widget(GtkWindow *window, GtkWidget *widget,
-                                    const std::filesystem::path &path = {}) {
+                                    const std::filesystem::path &path = {}, bool allow_pending = false) {
     const auto width = gtk_widget_get_width(widget), height = gtk_widget_get_height(widget);
     const std::unique_ptr<GdkPaintable, decltype(&g_object_unref)> paintable(
         gtk_widget_paintable_new(widget), g_object_unref);
@@ -114,6 +114,7 @@ std::vector<uint8_t> capture_widget(GtkWindow *window, GtkWidget *widget,
     gdk_paintable_snapshot(paintable.get(), GDK_SNAPSHOT(snapshot), width, height);
     const std::unique_ptr<GskRenderNode, decltype(&gsk_render_node_unref)> scene(
         gtk_snapshot_free_to_node(snapshot), gsk_render_node_unref);
+    if (!scene && allow_pending) return {};
     require(bool(scene), "Could not capture the mounted GTK editor");
     graphene_rect_t bounds;
     graphene_rect_init(&bounds, 0, 0, width, height);
@@ -2847,7 +2848,7 @@ void check_selection_island(GtkWindow* window) {
 }
 #endif
 
-void benchmark_gtk(const char *input, const char *output) {
+void benchmark_gtk(const char *input, const char *output, bool wheel_replay = false) {
     const auto directory = std::filesystem::path(output);
     require(std::filesystem::create_directory(directory), "Supply a new GTK benchmark directory");
     const auto now = [] { return g_get_monotonic_time(); };
@@ -2872,20 +2873,25 @@ void benchmark_gtk(const char *input, const char *output) {
     const auto frame = [&](GtkWidget *editor) {
         auto *clock = gtk_widget_get_frame_clock(editor);
         require(clock, "GTK benchmark has no frame clock");
-        bool painted = false;
-        const auto handler = g_signal_connect(clock, "after-paint", G_CALLBACK(+[](GdkFrameClock *, gpointer data) {
-            *static_cast<bool *>(data) = true;
-        }), &painted);
-        gtk_widget_queue_draw(editor);
-        gdk_frame_clock_request_phase(clock, GDK_FRAME_CLOCK_PHASE_AFTER_PAINT);
         const auto deadline = now() + 5 * G_TIME_SPAN_SECOND;
-        while (!painted && now() < deadline) {
-            while (g_main_context_iteration(nullptr, FALSE)) {}
-            if (!painted) g_usleep(1000);
-        }
-        g_signal_handler_disconnect(clock, handler);
-        require(painted, "GTK benchmark frame did not finish");
-        capture_text_view(window, editor_text_view(editor));
+        do {
+            bool painted = false;
+            const auto handler = g_signal_connect(clock, "after-paint", G_CALLBACK(+[](GdkFrameClock *, gpointer data) {
+                *static_cast<bool *>(data) = true;
+            }), &painted);
+            gtk_widget_queue_draw(editor);
+            gdk_frame_clock_request_phase(clock, GDK_FRAME_CLOCK_PHASE_AFTER_PAINT);
+            while (!painted && now() < deadline) {
+                while (g_main_context_iteration(nullptr, FALSE)) {}
+                if (!painted) g_usleep(1000);
+            }
+            g_signal_handler_disconnect(clock, handler);
+            require(painted, "GTK benchmark frame did not finish");
+            // A source-window rebase can invalidate the cached subtree after
+            // after-paint. Include the next valid frame in this same sample.
+            if (!capture_widget(window, GTK_WIDGET(editor_text_view(editor)), {}, true).empty()) return;
+        } while (now() < deadline);
+        require(false, "GTK benchmark never produced a current native viewport snapshot");
     };
     std::vector<double> open, seek, typing, scroll, resize;
     const auto measure = [&](std::vector<double> &samples, auto action, GtkWidget *editor) {
@@ -2939,6 +2945,73 @@ void benchmark_gtk(const char *input, const char *output) {
                 && gtk_widget_get_height(editor) == (sample % 2 ? 500 : 360), "GTK benchmark resize did not change allocation");
         require(gtk_text_buffer_get_char_count(native(editor)) <= 32768, "GTK benchmark exceeded its native text bound");
     }
+    std::vector<double> wheel_forward, wheel_reverse;
+    int wheel_events = 0, wheel_clamped = 0, wheel_max_native = 0;
+    double wheel_origin = 0, wheel_reached = 0, wheel_returned = 0;
+    if (wheel_replay) {
+#ifdef GDK_WINDOWING_X11
+        require(GDK_IS_X11_DISPLAY(gdk_display_get_default()), "Wheel replay requires an X11 display");
+        std::cerr << "benchmark wheel prepare\n";
+        require(editor_reveal(editor, 0), "Could not reveal the wheel source origin");
+        frame(editor);
+        auto *adjustment = lines > 1 ? editor_source_rows(editor) : gtk_scrollable_get_hadjustment(GTK_SCROLLABLE(view));
+        wheel_origin = gtk_adjustment_get_value(adjustment);
+        const auto selection = editor_source_selection(editor);
+        require(selection.has_value(), "Wheel replay has no source selection");
+        auto *observer = gtk_event_controller_legacy_new();
+        gtk_event_controller_set_propagation_phase(observer, GTK_PHASE_CAPTURE);
+        g_signal_connect(observer, "event", G_CALLBACK(+[](GtkEventControllerLegacy *, GdkEvent *event, gpointer data) -> gboolean {
+            if (gdk_event_get_event_type(event) == GDK_SCROLL) ++*static_cast<int *>(data);
+            return FALSE;
+        }), &wheel_events);
+        gtk_widget_add_controller(editor, observer);
+        const auto dispatch = [](std::vector<std::string> arguments) {
+            std::vector<char *> argv;
+            for (auto &argument : arguments) argv.push_back(argument.data());
+            argv.push_back(nullptr);
+            gint status = -1;
+            require(g_spawn_sync(nullptr, argv.data(), nullptr, G_SPAWN_SEARCH_PATH, nullptr, nullptr,
+                nullptr, nullptr, &status, nullptr) && g_spawn_check_wait_status(status, nullptr), "Native wheel input dispatch failed");
+        };
+        const auto xid = gdk_x11_surface_get_xid(gtk_native_get_surface(GTK_NATIVE(window)));
+        dispatch({"xdotool", "windowraise", std::to_string(xid), "windowfocus", std::to_string(xid),
+            "mousemove", "--sync", "--window", std::to_string(xid), "20", "20"});
+        for (const auto direction : {-1, 1}) {
+            for (int tick = 0; tick < 128; ++tick) {
+                const auto before = gtk_adjustment_get_value(adjustment);
+                const auto events_before = wheel_events;
+                const auto button = lines > 1 ? (direction < 0 ? "5" : "4") : (direction < 0 ? "7" : "6");
+                measure(direction < 0 ? wheel_forward : wheel_reverse, [&] {
+                    dispatch({"xdotool", "mousedown", button, "mouseup", button});
+                }, editor);
+                require(wheel_events > events_before, "GTK did not observe a real wheel event");
+                const auto after = gtk_adjustment_get_value(adjustment);
+                const bool clamped = direction > 0 && before == gtk_adjustment_get_lower(adjustment) && after == before;
+                if (clamped) ++wheel_clamped;
+                require(direction < 0 ? after > before : after < before || clamped, "Native wheel stalled or reversed away from its boundary");
+                const auto selected = editor_source_selection(editor);
+                require(selected && selected->anchor == selection->anchor && selected->caret == selection->caret,
+                    "Native wheel moved the source selection");
+                wheel_max_native = std::max(wheel_max_native, gtk_text_buffer_get_char_count(native(editor)));
+                require(wheel_max_native <= 32768, "Native wheel exceeded the bounded text slice");
+            }
+            if (direction < 0) {
+                wheel_reached = gtk_adjustment_get_value(adjustment);
+                capture_text_view(window, view, directory / "wheel-forward.png");
+            }
+            check_text(editor, source);
+        }
+        wheel_returned = gtk_adjustment_get_value(adjustment);
+        if (wheel_returned != wheel_origin)
+            g_printerr("Wheel origin %.17g returned %.17g difference %.17g\n", wheel_origin, wheel_returned, wheel_returned - wheel_origin);
+        capture_text_view(window, view, directory / "wheel-returned.png");
+        require(lines > 1 ? wheel_returned == wheel_origin : std::abs(wheel_returned - wheel_origin) < 0.000001,
+            "Wheel replay did not return to its reading origin");
+        gtk_widget_remove_controller(editor, observer);
+#else
+        require(false, "Wheel replay requires the GTK X11 backend");
+#endif
+    }
     capture_text_view(window, view, directory / "viewport.png");
     const std::unique_ptr<GKeyFile, decltype(&g_key_file_unref)> receipt(g_key_file_new(), g_key_file_unref);
     const auto integer = [&](const char *key, gint64 value) { g_key_file_set_int64(receipt.get(), "run", key, value); };
@@ -2961,6 +3034,15 @@ void benchmark_gtk(const char *input, const char *output) {
         g_key_file_set_double(receipt.get(), name, "maxMs", values.back());
     };
     record("open", open); record("seek", seek); record("typing", typing); record("scroll", scroll); record("resize", resize);
+    if (wheel_replay) {
+        record("wheelForward", wheel_forward); record("wheelReverse", wheel_reverse);
+        integer("wheelEvents", wheel_events); integer("wheelEventsPerDirection", 128);
+        integer("wheelClampedReverse", wheel_clamped); integer("wheelMaximumNativeScalars", wheel_max_native);
+        g_key_file_set_double(receipt.get(), "run", "wheelOrigin", wheel_origin);
+        g_key_file_set_double(receipt.get(), "run", "wheelForwardPosition", wheel_reached);
+        g_key_file_set_double(receipt.get(), "run", "wheelReturnedPosition", wheel_returned);
+        g_key_file_set_string(receipt.get(), "run", "wheelTiming", "xdotool dispatch through next GTK after-paint and offscreen capture");
+    }
     require(g_key_file_save_to_file(receipt.get(), (directory / "benchmark.ini").c_str(), nullptr), "Could not save GTK benchmark observations");
     gtk_window_destroy(window);
 }
@@ -3048,8 +3130,8 @@ int main(int argc, char **argv) {
             gtk_window_destroy(window);
             return 0;
         }
-        if (argc == 4 && std::string_view(argv[1]) == "--benchmark") {
-            benchmark_gtk(argv[2], argv[3]);
+        if (argc == 4 && (std::string_view(argv[1]) == "--benchmark" || std::string_view(argv[1]) == "--benchmark-wheel")) {
+            benchmark_gtk(argv[2], argv[3], std::string_view(argv[1]) == "--benchmark-wheel");
             return 0;
         }
 #ifdef HICK_EDITOR_GTK_COLLABORATION
