@@ -25,6 +25,7 @@ import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.inputmethod.BaseInputConnection
 import android.view.inputmethod.EditorInfo
+import android.view.inputmethod.InputMethodManager
 import android.view.inputmethod.InputConnection
 import android.view.inputmethod.InputConnectionWrapper
 import android.view.inputmethod.TextAttribute
@@ -1690,8 +1691,8 @@ class RustEditorView(context: Context, private val buffer: EditorBuffer) : EditT
         publishSourceChange(change)
     }
 
-    private fun canEditSource(): Boolean =
-        active && buffer.acceptsLocalEdits && composition == null && !installing && !inSourceCallback &&
+    private fun canEditSource(allowComposition: Boolean = false): Boolean =
+        active && buffer.acceptsLocalEdits && (allowComposition || composition == null) && !installing && !inSourceCallback &&
             !restoringRejectedEdit && isEnabled && keyListener != null
 
     private fun record(edit: SourceEdit) {
@@ -1748,13 +1749,26 @@ class RustEditorView(context: Context, private val buffer: EditorBuffer) : EditT
     fun redoSource(): Boolean = replay(undo = false)
 
     private fun canReplay(undo: Boolean): Boolean {
-        if (!canEditSource()) return false
+        // A correction-region marker has not changed the authored candidate.
+        if (!canEditSource(allowComposition = composition?.firstTarget == null)) return false
         if (!buffer.isReplica) return if (undo) historyPosition > 0 else historyPosition < history.size
         return canUseSnapshot(snapshot) && buffer.canReplayHistory(undo) &&
             withSourceCallback { admitReplicaHistoryReplay() }
     }
 
     private fun replay(undo: Boolean): Boolean {
+        val composing = composition != null || BaseInputConnection.getComposingSpanStart(editableText) >= 0
+        if (composing) {
+            if (!canEditSource(allowComposition = true)) return false
+            BaseInputConnection.removeComposingSpans(editableText)
+            finishNativeComposition()
+        }
+        return try { replayCommitted(undo) } finally {
+            if (composing) context.getSystemService(InputMethodManager::class.java).restartInput(this)
+        }
+    }
+
+    private fun replayCommitted(undo: Boolean): Boolean {
         if (!canReplay(undo)) return false
         if (buffer.isReplica) {
             if (!canUseSnapshot(snapshot) || !canEditSource() ||

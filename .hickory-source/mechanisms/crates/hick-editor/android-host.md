@@ -772,6 +772,7 @@ import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.inputmethod.BaseInputConnection
 import android.view.inputmethod.EditorInfo
+import android.view.inputmethod.InputMethodManager
 import android.view.inputmethod.InputConnection
 import android.view.inputmethod.InputConnectionWrapper
 import android.view.inputmethod.TextAttribute
@@ -1920,6 +1921,18 @@ When admission refuses an EditText change, wait for its native callback to
 finish before reinstalling the source. Block further writes during that short
 interval so the next native event cannot republish the rejected text.
 
+A real keyboard can reopen the preceding word as a composing region after
+Undo removes a space. Treat an explicit Undo/Redo as a request to finish that
+native composition first; otherwise every later history command would be
+rejected as composing. Require the ordinary active/enabled/write and callback
+boundaries before finishing, commit any actual candidate through the existing
+source guard, then replay only validated source history. Restart IME input after
+the action so its next connection observes the resulting source and selection.
+An unchanged correction-region marker must also leave history availability
+visible; a draft with native text edits still keeps the conservative query.
+The real LatinIME replay covers this correction-region case; this does not
+permit a peer refresh or background layout to force composition to commit.
+
 <androideditor:copy id="editor-android-native-input">
     override fun bringPointIntoView(offset: Int): Boolean =
         if (active && (parked != null || plainResize?.current() == true)) false else super.bringPointIntoView(offset)
@@ -2543,8 +2556,8 @@ interval so the next native event cannot republish the rejected text.
         publishSourceChange(change)
     }
 
-    private fun canEditSource(): Boolean =
-        active && buffer.acceptsLocalEdits && composition == null && !installing && !inSourceCallback &&
+    private fun canEditSource(allowComposition: Boolean = false): Boolean =
+        active && buffer.acceptsLocalEdits && (allowComposition || composition == null) && !installing && !inSourceCallback &&
             !restoringRejectedEdit && isEnabled && keyListener != null
 
     private fun record(edit: SourceEdit) {
@@ -2601,13 +2614,26 @@ interval so the next native event cannot republish the rejected text.
     fun redoSource(): Boolean = replay(undo = false)
 
     private fun canReplay(undo: Boolean): Boolean {
-        if (!canEditSource()) return false
+        // A correction-region marker has not changed the authored candidate.
+        if (!canEditSource(allowComposition = composition?.firstTarget == null)) return false
         if (!buffer.isReplica) return if (undo) historyPosition > 0 else historyPosition < history.size
         return canUseSnapshot(snapshot) && buffer.canReplayHistory(undo) &&
             withSourceCallback { admitReplicaHistoryReplay() }
     }
 
     private fun replay(undo: Boolean): Boolean {
+        val composing = composition != null || BaseInputConnection.getComposingSpanStart(editableText) >= 0
+        if (composing) {
+            if (!canEditSource(allowComposition = true)) return false
+            BaseInputConnection.removeComposingSpans(editableText)
+            finishNativeComposition()
+        }
+        return try { replayCommitted(undo) } finally {
+            if (composing) context.getSystemService(InputMethodManager::class.java).restartInput(this)
+        }
+    }
+
+    private fun replayCommitted(undo: Boolean): Boolean {
         if (!canReplay(undo)) return false
         if (buffer.isReplica) {
             if (!canUseSnapshot(snapshot) || !canEditSource() ||
@@ -3407,6 +3433,8 @@ import android.view.KeyEvent
 import android.view.PixelCopy
 import android.view.inputmethod.BaseInputConnection
 import android.view.inputmethod.EditorInfo
+import android.view.inputmethod.InputMethodManager
+import android.text.InputType
 import android.widget.EditText
 import android.widget.GridLayout
 import android.widget.TextView
@@ -3515,6 +3543,9 @@ class FixtureActivity : ComponentActivity() {
             }
             "wrap-capped" -> "run(alpha, beta, gamma, delta); ".repeat(1020) + "exactTail\r\nFollowing row."
             "wrap-viewport" -> "\$early\$ " + "aa bb cc dddd eeeeee ".repeat(65) + "\$late\$\r\nlast 😀"
+            "service-ime", "native-service-ime" -> "one café 🐝\r\nsecond line\r\n".let {
+                if (profile.startsWith("native")) it.replace("\r\n", "\n") else it
+            }
             "accessibility", "native-accessibility" -> "one 😀\r\nsecond café e\u0301\r\n".let {
                 if (profile.startsWith("native")) it.replace("\r\n", "\n") else it
             }
@@ -3796,6 +3827,14 @@ stale file. Activity destruction also releases both room owners.
 Continue the original one-editor profiles with their native readiness and
 initial-selection checks; they do not share the live pair's buffer ownership.
 
+The service-IME profiles select café in stock EditText and the Rust view, with
+the same prediction-capable native input type. This explicit fixture configuration
+allows LatinIME to supply a composing word; the normal source-control default
+still disables suggestions. A show command only requests the real system keyboard.
+State reads expose composing spans, native text and stable view identity without
+calling an input connection or authoring an edit. Source CRLF stays exact on the
+Rust side; the stock comparison uses native LF.
+
 <androideditor:copy id="editor-android-fixture-open">
     private fun mount(source: EditorBuffer, start: Long) {
         buffer = source
@@ -3823,6 +3862,10 @@ initial-selection checks; they do not share the live pair's buffer ownership.
         control = view
         view.showSoftInputOnFocus = false
         view.isCursorVisible = false
+        if (profile.endsWith("service-ime")) {
+            // Opt both fixtures into the same prediction-capable IME configuration.
+            view.setRawInputType(InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE)
+        }
         view.post {
             view.requestFocus()
             if (profile == "wrap-context") {
@@ -3833,6 +3876,9 @@ initial-selection checks; they do not share the live pair's buffer ownership.
                 editor.scrollToSourceLine(editor.sourceLineCount - 1, moveCaret = true)
             } else if (profile == "crlf") {
                 view.setSelection(1, 3)
+            } else if (profile.endsWith("service-ime")) {
+                if (view is RustEditorView) view.sourceSnapshot().use { view.selectSource(it, SourceSelection(4, 8)) }
+                else view.setSelection(4, 8)
             } else if (profile != "live-room") {
                 view.setSelection(3)
             }
@@ -4255,6 +4301,12 @@ rendering rather than counting a missing frame callback as success.
         if (profile == "live-pair") { recordLivePair(token, intent); return }
         val view = control ?: return
         val rust = view as? RustEditorView
+        if (intent.getBooleanExtra("showServiceIme", false)) {
+            check(profile.endsWith("service-ime"))
+            view.showSoftInputOnFocus = true
+            view.requestFocus()
+            getSystemService(InputMethodManager::class.java).showSoftInput(view, InputMethodManager.SHOW_FORCED)
+        }
         intent.getStringExtra("accessibilityAction")?.let { action ->
             val arguments = Bundle()
             val id = when (action) {
@@ -4458,6 +4510,15 @@ rendering rather than counting a missing frame callback as success.
             .put("immediatePasteUnits", immediatePasteUnits)
             .put("tailVisible", view.text.endsWith("Android workload end"))
             .put("initialRenderMs", initialRenderMs)
+        if (profile.endsWith("service-ime")) {
+            trace.put("nativeText", view.text.toString())
+                .put("composingStart", BaseInputConnection.getComposingSpanStart(view.editableText))
+                .put("composingEnd", BaseInputConnection.getComposingSpanEnd(view.editableText))
+                .put("control", System.identityHashCode(view))
+                .put("canUndo", rust?.canUndoSource())
+                .put("canRedo", rust?.canRedoSource())
+                .put("windowFocused", view.hasWindowFocus())
+        }
         if (profile.startsWith("wrap-")) {
             val rows = view.layout
             trace.put("nativeRows", rows?.lineCount ?: 0)
@@ -4609,6 +4670,7 @@ checks remain separately selectable.
 import argparse
 import asyncio
 import json
+import re
 import os
 from pathlib import Path
 import subprocess
@@ -4759,6 +4821,16 @@ selection must map across authored CRLF without changing source. Apply each
 action once; poll only the resulting state. This focused mode does not run the
 broader device suite or claim TalkBack and whole-source accessibility coverage.
 
+Run `--service-ime-only` on the dedicated Android 16 AOSP emulator with LatinIME
+and its en_US QWERTY layout. The driver discovers the actual keyboard touch
+region, taps observed relative key centers, and requires each native composing
+word before sending the next tap. It never calls `setComposingText` or
+`commitText`. Retain full keyboard screenshots, service state and source/native
+receipts. Temporarily allow the software keyboard beside the emulator's hardware
+keyboard, then restore that exact setting even on failure. This profile changes
+no input-method selection or dictionary preference. Its geometry is intentionally
+specific to this observed keyboard, and mismatched text fails the replay.
+
 <androideditor:copy id="editor-android-adb-main">
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
@@ -4771,6 +4843,7 @@ def main():
     parser.add_argument("--room-host", type=Path)
     parser.add_argument("--room-fault", choices=("disconnect", "silent"), default="disconnect")
     focus = parser.add_mutually_exclusive_group()
+    focus.add_argument("--service-ime-only", action="store_true")
     focus.add_argument("--rich-only", action="store_true")
     focus.add_argument("--benchmark-only", action="store_true")
     focus.add_argument("--accessibility-only", action="store_true")
@@ -4832,7 +4905,7 @@ def main():
                 image = adb("exec-out", "run-as", PACKAGE, "cat", f"files/{token}.png").stdout
                 assert image.startswith(b"\x89PNG\r\n\x1a\n"), f"Missing editor image for {name}"
                 (args.output / f"{name}.png").write_bytes(image)
-                if args.native_parity_only or args.accessibility_only or args.rich_only:
+                if args.native_parity_only or args.accessibility_only or args.rich_only or args.service_ime_only:
                     (args.output / f"{name}.json").write_text(json.dumps(state, ensure_ascii=False, indent=2) + "\n")
                 return state
             extras = ()
@@ -5362,6 +5435,102 @@ def main():
     shell("pm", "clear", PACKAGE)
     evidence = {"pageSize": page_size}
     try:
+        if args.service_ime_only:
+            original = "one café 🐝\r\nsecond line\r\n"
+            prior = shell("settings", "get", "secure", "show_ime_with_hard_keyboard").decode().strip()
+            method = shell("settings", "get", "secure", "default_input_method").decode().strip()
+            assert method == "com.android.inputmethod.latin/.LatinIME", method
+            evidence["inputMethod"] = method
+            evidence["showImeWithHardwareBefore"] = prior
+            try:
+                shell("settings", "put", "secure", "show_ime_with_hard_keyboard", "1")
+                for profile in ("native-service-ime", "service-ime"):
+                    native = profile.startswith("native")
+                    expected_original = original.replace("\r\n", "\n") if native else original
+                    initial = activate(profile)
+                    assert initial["source"] == expected_original and initial["selection"] == [4, 8]
+                    shown = record(profile + "-shown", "--ez", "showServiceIme", "true")
+                    limit = time.monotonic() + 10
+                    while True:
+                        method_state = shell("dumpsys", "input_method").decode()
+                        if "mIsInputViewShown=true" in method_state: break
+                        assert time.monotonic() < limit, "LatinIME input view did not show"
+                        time.sleep(.1)
+                    assert "mLocale = en_US" in method_state and "shouldShowSuggestions" in method_state
+                    (args.output / (profile + "-input-method.txt")).write_text(method_state)
+                    windows = shell("dumpsys", "window", "windows").decode()
+                    region = windows.split(" InputMethod}:", 1)[1].split("\n  Window #", 1)[0]
+                    bounds = re.search(r"touchable region=SkRegion\(\((\d+),(\d+),(\d+),(\d+)\)\)", region)
+                    assert bounds, region
+                    left, top, right, bottom = map(int, bounds.groups())
+                    width, height = right - left, bottom - top
+                    assert width > 0 and height > 0
+                    # Observed Android 16 AOSP en_US QWERTY geometry, relative to
+                    # the actual IME touch region including its candidate strip.
+                    locations = {"h": (.60, .46), "e": (.25, .25), "l": (.90, .46),
+                                 "o": (.85, .25), "space": (.50, .88)}
+                    states = []
+                    for index, letter in enumerate("hello", 1):
+                        x, y = locations[letter]
+                        shell("input", "tap", str(round(left + width * x)), str(round(top + height * y)))
+                        candidate = "hello"[:index]
+                        pending = record(f"{profile}-preedit-{index}", accept=lambda state:
+                            state["nativeText"] == original.replace("\r\n", "\n").replace("café", candidate)
+                            and state["composingStart"] == 4 and state["composingEnd"] == 4 + index)
+                        assert pending["control"] == shown["control"] and pending["windowFocused"]
+                        if not native:
+                            assert pending["source"] == original and pending["sourceSelection"] == [4, 8]
+                        states.append(pending)
+                    (args.output / (profile + "-preedit-screen.png")).write_bytes(adb("exec-out", "screencap", "-p").stdout)
+                    x, y = locations["space"]
+                    shell("input", "tap", str(round(left + width * x)), str(round(top + height * y)))
+                    expected = expected_original.replace("café", "hello ")
+                    committed = record(profile + "-committed", accept=lambda state:
+                        state["source"] == expected and state["composingStart"] == -1)
+                    assert committed["control"] == shown["control"]
+                    undos = 0
+                    undone = committed
+                    while undone["source"] != expected_original and undos < 3:
+                        undos += 1
+                        undone = record(f"{profile}-undo-{undos}", "--es", "history", "undo")
+                        if not native and undos == 1:
+                            correction = record(profile + "-correction-region", accept=lambda state:
+                                state["composingStart"] == 4 and state["composingEnd"] == 9)
+                            assert correction["source"] == original.replace("café", "hello")
+                            assert correction["canUndo"] is True
+                    assert undone["source"] == expected_original, undone
+                    if not native: assert undone["sourceSelection"] == [4, 8]
+                    for number in range(undos):
+                        redone = record(f"{profile}-redo-{number}", "--es", "history", "redo")
+                    assert redone["source"] == expected and redone["control"] == shown["control"]
+                    evidence[profile] = {"bounds": [left, top, right, bottom], "undoCommands": undos,
+                        "pending": states, "committed": committed, "redone": redone}
+                    key("keyevent", "KEYCODE_BACK")
+                activate("service-ime")
+                readonly = record("service-ime-readonly-shown", "--ez", "showServiceIme", "true")
+                limit = time.monotonic() + 10
+                while "mIsInputViewShown=true" not in shell("dumpsys", "input_method").decode():
+                    assert time.monotonic() < limit, "LatinIME did not reopen for the read-only guard"
+                    time.sleep(.1)
+                left, top, right, bottom = evidence["service-ime"]["bounds"]
+                shell("input", "tap", str(round(left + (right - left) * .60)), str(round(top + (bottom - top) * .46)))
+                record("service-ime-readonly-preedit", accept=lambda state:
+                    state["nativeText"] == original.replace("\r\n", "\n").replace("café", "h")
+                    and state["composingStart"] == 4)
+                denied = record("service-ime-readonly-undo", "--ez", "readOnly", "true", "--es", "history", "undo")
+                assert denied["source"] == original and denied["canUndo"] is False and denied["canRedo"] is False
+                assert denied["control"] == readonly["control"]
+                evidence["readOnlyHistory"] = denied
+                key("keyevent", "KEYCODE_BACK")
+            finally:
+                if prior == "null": shell("settings", "delete", "secure", "show_ime_with_hard_keyboard")
+                else: shell("settings", "put", "secure", "show_ime_with_hard_keyboard", prior)
+                restored = shell("settings", "get", "secure", "show_ime_with_hard_keyboard").decode().strip()
+                assert restored == prior
+                evidence["showImeWithHardwareRestored"] = restored
+                (args.output / "service-ime.json").write_text(json.dumps(evidence, ensure_ascii=False, indent=2) + "\n")
+            print("Compared actual LatinIME touch composition, commit and history against stock Android EditText.")
+            return
         if args.live_room_only:
             asyncio.run(replay_live_pair(args, adb, shell, read))
             return

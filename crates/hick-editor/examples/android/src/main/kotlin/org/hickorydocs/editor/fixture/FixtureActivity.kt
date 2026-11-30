@@ -19,6 +19,8 @@ import android.view.KeyEvent
 import android.view.PixelCopy
 import android.view.inputmethod.BaseInputConnection
 import android.view.inputmethod.EditorInfo
+import android.view.inputmethod.InputMethodManager
+import android.text.InputType
 import android.widget.EditText
 import android.widget.GridLayout
 import android.widget.TextView
@@ -127,6 +129,9 @@ class FixtureActivity : ComponentActivity() {
             }
             "wrap-capped" -> "run(alpha, beta, gamma, delta); ".repeat(1020) + "exactTail\r\nFollowing row."
             "wrap-viewport" -> "\$early\$ " + "aa bb cc dddd eeeeee ".repeat(65) + "\$late\$\r\nlast 😀"
+            "service-ime", "native-service-ime" -> "one café 🐝\r\nsecond line\r\n".let {
+                if (profile.startsWith("native")) it.replace("\r\n", "\n") else it
+            }
             "accessibility", "native-accessibility" -> "one 😀\r\nsecond café e\u0301\r\n".let {
                 if (profile.startsWith("native")) it.replace("\r\n", "\n") else it
             }
@@ -412,6 +417,10 @@ class FixtureActivity : ComponentActivity() {
         control = view
         view.showSoftInputOnFocus = false
         view.isCursorVisible = false
+        if (profile.endsWith("service-ime")) {
+            // Opt both fixtures into the same prediction-capable IME configuration.
+            view.setRawInputType(InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE)
+        }
         view.post {
             view.requestFocus()
             if (profile == "wrap-context") {
@@ -422,6 +431,9 @@ class FixtureActivity : ComponentActivity() {
                 editor.scrollToSourceLine(editor.sourceLineCount - 1, moveCaret = true)
             } else if (profile == "crlf") {
                 view.setSelection(1, 3)
+            } else if (profile.endsWith("service-ime")) {
+                if (view is RustEditorView) view.sourceSnapshot().use { view.selectSource(it, SourceSelection(4, 8)) }
+                else view.setSelection(4, 8)
             } else if (profile != "live-room") {
                 view.setSelection(3)
             }
@@ -777,6 +789,12 @@ class FixtureActivity : ComponentActivity() {
         if (profile == "live-pair") { recordLivePair(token, intent); return }
         val view = control ?: return
         val rust = view as? RustEditorView
+        if (intent.getBooleanExtra("showServiceIme", false)) {
+            check(profile.endsWith("service-ime"))
+            view.showSoftInputOnFocus = true
+            view.requestFocus()
+            getSystemService(InputMethodManager::class.java).showSoftInput(view, InputMethodManager.SHOW_FORCED)
+        }
         intent.getStringExtra("accessibilityAction")?.let { action ->
             val arguments = Bundle()
             val id = when (action) {
@@ -980,6 +998,15 @@ class FixtureActivity : ComponentActivity() {
             .put("immediatePasteUnits", immediatePasteUnits)
             .put("tailVisible", view.text.endsWith("Android workload end"))
             .put("initialRenderMs", initialRenderMs)
+        if (profile.endsWith("service-ime")) {
+            trace.put("nativeText", view.text.toString())
+                .put("composingStart", BaseInputConnection.getComposingSpanStart(view.editableText))
+                .put("composingEnd", BaseInputConnection.getComposingSpanEnd(view.editableText))
+                .put("control", System.identityHashCode(view))
+                .put("canUndo", rust?.canUndoSource())
+                .put("canRedo", rust?.canRedoSource())
+                .put("windowFocused", view.hasWindowFocus())
+        }
         if (profile.startsWith("wrap-")) {
             val rows = view.layout
             trace.put("nativeRows", rows?.lineCount ?: 0)

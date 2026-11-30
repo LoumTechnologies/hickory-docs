@@ -16,6 +16,68 @@ and linked against the installed native libraries because system package
 installation requires authentication. No application source was changed for
 that SDK setup.
 
+### Android real LatinIME composition and correction-region history
+
+The Android fixture now has `--service-ime-only`, exercised on the dedicated
+Android 16/API 36 x86_64 emulator with 4 KB pages and AOSP LatinIME/en_US QWERTY.
+It selects café at source UTF-16 range 4–8 after `one `, taps the actual keyboard
+for each prefix of hello, then taps Space. State reads do not synthesize input
+connection calls. Both stock EditText and the Compose-mounted RustEditorView
+use the same explicit prediction-capable input type for this profile; the
+normal source control's no-suggestions default remains unchanged.
+
+Every observed native prefix has a composing span starting at 4 and the exact
+candidate length. Rust keeps the original Unicode/CRLF source and selected
+range 4–8 private through all five prefixes, then commits `hello ` on Space
+while retaining the same view. Stock text uses native LF. The original space
+after café remains, so committed source deliberately contains two spaces.
+Full keyboard screenshots and input-method dumps retain the real service and
+its prediction configuration. The Rust preedit keyboard screenshot was inspected.
+
+This exposed a product defect. Undo first removed Space; LatinIME then marked
+hello as a correction region. Further Rust Undo commands were rejected as
+composing, leaving hello in authored source. Explicit history actions now
+finish native composition through the existing guarded commit before replay,
+and restart input afterwards so the next connection reads current source and
+selection. Active/enabled, write permission, callback and revision guards stay
+authoritative. A marker-only correction draft also leaves history availability
+visible; native text-changing drafts keep the conservative query.
+
+The final replay passed. Stock and Rust each needed two Undo commands to restore
+the original text and the same number of Redo commands to restore the candidate.
+The Rust fixture explicitly waits for LatinIME's correction region 4–9 after
+the first Undo and requires Undo to remain available. Full Undo restores Rust's
+original selected range 4–8; stock collapses at 8. A separate real h preedit then
+revokes editing and invokes Undo: source remains exact, the view stays mounted,
+and both history capabilities are unavailable. The emulator's software-keyboard
+visibility setting is saved and restored (observed 0 → 1 → 0), including failure
+cleanup; no input-method selection or dictionary setting is changed.
+
+Focused `--host-only` and `--wrap-only` safety replays also passed against the
+same final APK. They retain guarded host commands, revision identity, atomic
+history, synthetic composing/finishing through wrapping, and bounded editing in
+30,477,519 bytes of repeated Blazor source. The fresh Gradle debug build passed.
+An initial misplaced fixture import and duplicate assets in reused output were
+build failures, corrected by moving the imports to their owner and using a fresh
+ignored build directory. A first replay also compared native LF with authored
+CRLF incorrectly; that fixture comparison was corrected before the real history
+failure and its fix were accepted.
+
+Command: `python3 crates/hick-editor/examples/android/verify.py
+ target/editor-android/sdk/platform-tools/adb emulator-5554
+ target/editor-android/service-ime-app/outputs/apk/debug/HickEditorAndroid-debug.apk
+ examples/projects/blazor-todos/README.md NEW_DIRECTORY --expect-page-size 4096
+ --service-ime-only`. Final state, APK/JNI/source hashes and captures are under
+`target/editor-android/service-ime-guard-final`; focused safety artifacts are
+`service-ime-host-safety` and `service-ime-wrap-safety` alongside it. Earlier
+failed history evidence remains in `service-ime-normalized`.
+
+This is one real AOSP keyboard/layout on x86_64, not Japanese/mobile conversion,
+ARM/16 KB acceptance, hardware-input latency, TalkBack usability or complete
+cross-platform editor acceptance. Remaining platform and behavior checks keep
+the overall goal open. Broad and post-commit monitoring remain with the
+maintainer through `just checks-status`.
+
 ### Browser wrapped equation editing and pending-layout preview bounds
 
 The real workspace `--rust-inline-viewport-only` replay now extends lazy inline

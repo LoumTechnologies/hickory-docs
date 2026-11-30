@@ -2,6 +2,7 @@
 import argparse
 import asyncio
 import json
+import re
 import os
 from pathlib import Path
 import subprocess
@@ -127,6 +128,7 @@ def main():
     parser.add_argument("--room-host", type=Path)
     parser.add_argument("--room-fault", choices=("disconnect", "silent"), default="disconnect")
     focus = parser.add_mutually_exclusive_group()
+    focus.add_argument("--service-ime-only", action="store_true")
     focus.add_argument("--rich-only", action="store_true")
     focus.add_argument("--benchmark-only", action="store_true")
     focus.add_argument("--accessibility-only", action="store_true")
@@ -188,7 +190,7 @@ def main():
                 image = adb("exec-out", "run-as", PACKAGE, "cat", f"files/{token}.png").stdout
                 assert image.startswith(b"\x89PNG\r\n\x1a\n"), f"Missing editor image for {name}"
                 (args.output / f"{name}.png").write_bytes(image)
-                if args.native_parity_only or args.accessibility_only or args.rich_only:
+                if args.native_parity_only or args.accessibility_only or args.rich_only or args.service_ime_only:
                     (args.output / f"{name}.json").write_text(json.dumps(state, ensure_ascii=False, indent=2) + "\n")
                 return state
             extras = ()
@@ -718,6 +720,102 @@ def main():
     shell("pm", "clear", PACKAGE)
     evidence = {"pageSize": page_size}
     try:
+        if args.service_ime_only:
+            original = "one café 🐝\r\nsecond line\r\n"
+            prior = shell("settings", "get", "secure", "show_ime_with_hard_keyboard").decode().strip()
+            method = shell("settings", "get", "secure", "default_input_method").decode().strip()
+            assert method == "com.android.inputmethod.latin/.LatinIME", method
+            evidence["inputMethod"] = method
+            evidence["showImeWithHardwareBefore"] = prior
+            try:
+                shell("settings", "put", "secure", "show_ime_with_hard_keyboard", "1")
+                for profile in ("native-service-ime", "service-ime"):
+                    native = profile.startswith("native")
+                    expected_original = original.replace("\r\n", "\n") if native else original
+                    initial = activate(profile)
+                    assert initial["source"] == expected_original and initial["selection"] == [4, 8]
+                    shown = record(profile + "-shown", "--ez", "showServiceIme", "true")
+                    limit = time.monotonic() + 10
+                    while True:
+                        method_state = shell("dumpsys", "input_method").decode()
+                        if "mIsInputViewShown=true" in method_state: break
+                        assert time.monotonic() < limit, "LatinIME input view did not show"
+                        time.sleep(.1)
+                    assert "mLocale = en_US" in method_state and "shouldShowSuggestions" in method_state
+                    (args.output / (profile + "-input-method.txt")).write_text(method_state)
+                    windows = shell("dumpsys", "window", "windows").decode()
+                    region = windows.split(" InputMethod}:", 1)[1].split("\n  Window #", 1)[0]
+                    bounds = re.search(r"touchable region=SkRegion\(\((\d+),(\d+),(\d+),(\d+)\)\)", region)
+                    assert bounds, region
+                    left, top, right, bottom = map(int, bounds.groups())
+                    width, height = right - left, bottom - top
+                    assert width > 0 and height > 0
+                    # Observed Android 16 AOSP en_US QWERTY geometry, relative to
+                    # the actual IME touch region including its candidate strip.
+                    locations = {"h": (.60, .46), "e": (.25, .25), "l": (.90, .46),
+                                 "o": (.85, .25), "space": (.50, .88)}
+                    states = []
+                    for index, letter in enumerate("hello", 1):
+                        x, y = locations[letter]
+                        shell("input", "tap", str(round(left + width * x)), str(round(top + height * y)))
+                        candidate = "hello"[:index]
+                        pending = record(f"{profile}-preedit-{index}", accept=lambda state:
+                            state["nativeText"] == original.replace("\r\n", "\n").replace("café", candidate)
+                            and state["composingStart"] == 4 and state["composingEnd"] == 4 + index)
+                        assert pending["control"] == shown["control"] and pending["windowFocused"]
+                        if not native:
+                            assert pending["source"] == original and pending["sourceSelection"] == [4, 8]
+                        states.append(pending)
+                    (args.output / (profile + "-preedit-screen.png")).write_bytes(adb("exec-out", "screencap", "-p").stdout)
+                    x, y = locations["space"]
+                    shell("input", "tap", str(round(left + width * x)), str(round(top + height * y)))
+                    expected = expected_original.replace("café", "hello ")
+                    committed = record(profile + "-committed", accept=lambda state:
+                        state["source"] == expected and state["composingStart"] == -1)
+                    assert committed["control"] == shown["control"]
+                    undos = 0
+                    undone = committed
+                    while undone["source"] != expected_original and undos < 3:
+                        undos += 1
+                        undone = record(f"{profile}-undo-{undos}", "--es", "history", "undo")
+                        if not native and undos == 1:
+                            correction = record(profile + "-correction-region", accept=lambda state:
+                                state["composingStart"] == 4 and state["composingEnd"] == 9)
+                            assert correction["source"] == original.replace("café", "hello")
+                            assert correction["canUndo"] is True
+                    assert undone["source"] == expected_original, undone
+                    if not native: assert undone["sourceSelection"] == [4, 8]
+                    for number in range(undos):
+                        redone = record(f"{profile}-redo-{number}", "--es", "history", "redo")
+                    assert redone["source"] == expected and redone["control"] == shown["control"]
+                    evidence[profile] = {"bounds": [left, top, right, bottom], "undoCommands": undos,
+                        "pending": states, "committed": committed, "redone": redone}
+                    key("keyevent", "KEYCODE_BACK")
+                activate("service-ime")
+                readonly = record("service-ime-readonly-shown", "--ez", "showServiceIme", "true")
+                limit = time.monotonic() + 10
+                while "mIsInputViewShown=true" not in shell("dumpsys", "input_method").decode():
+                    assert time.monotonic() < limit, "LatinIME did not reopen for the read-only guard"
+                    time.sleep(.1)
+                left, top, right, bottom = evidence["service-ime"]["bounds"]
+                shell("input", "tap", str(round(left + (right - left) * .60)), str(round(top + (bottom - top) * .46)))
+                record("service-ime-readonly-preedit", accept=lambda state:
+                    state["nativeText"] == original.replace("\r\n", "\n").replace("café", "h")
+                    and state["composingStart"] == 4)
+                denied = record("service-ime-readonly-undo", "--ez", "readOnly", "true", "--es", "history", "undo")
+                assert denied["source"] == original and denied["canUndo"] is False and denied["canRedo"] is False
+                assert denied["control"] == readonly["control"]
+                evidence["readOnlyHistory"] = denied
+                key("keyevent", "KEYCODE_BACK")
+            finally:
+                if prior == "null": shell("settings", "delete", "secure", "show_ime_with_hard_keyboard")
+                else: shell("settings", "put", "secure", "show_ime_with_hard_keyboard", prior)
+                restored = shell("settings", "get", "secure", "show_ime_with_hard_keyboard").decode().strip()
+                assert restored == prior
+                evidence["showImeWithHardwareRestored"] = restored
+                (args.output / "service-ime.json").write_text(json.dumps(evidence, ensure_ascii=False, indent=2) + "\n")
+            print("Compared actual LatinIME touch composition, commit and history against stock Android EditText.")
+            return
         if args.live_room_only:
             asyncio.run(replay_live_pair(args, adb, shell, read))
             return
