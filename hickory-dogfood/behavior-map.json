@@ -36616,6 +36616,7 @@
         "editor-gtk-prose-replay",
         "editor-gtk-prose-replicas",
         "editor-gtk-paragraph-replay",
+        "editor-gtk-rich-prose-replay",
         "editor-gtk-accessibility",
         "editor-gtk-benchmark",
         "editor-gtk-verifier-main"

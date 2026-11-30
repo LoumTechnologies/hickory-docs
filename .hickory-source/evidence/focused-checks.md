@@ -746,6 +746,58 @@ behavior changed in this checkpoint. The full platform, rich-editing,
 performance, accessibility and IME requirements remain open; broad regressions
 and their monitoring remain with the maintainer through `just checks-status`.
 
+### GTK rich previews coupled to folded prose and pending MathJax
+
+The [GTK host reading](../mechanisms/crates/hick-editor/gtk-host.md) now owns a
+focused `--rich-prose-only NEW_DIRECTORY [NODE HELPER]` replay. It combines two
+model-classified soft CRLF endings with hard table rows, inline Markdown syntax
+and an equation on the folded continuation. The test uses source-to-native
+boundaries rather than assuming a projected character or logical row is a
+source position. It checks backwards selection and exact Copy of code syntax,
+opens the continuation equation from its authored position, edits a literal
+Unicode table cell, and undoes both that table edit and adjacent prose typing.
+A retained stale table entry cannot change the newer source after reflow.
+Resize preserves directed formula selection and exact Copy; read-only source
+exposes labels in the table. Final source and state are retained beside native
+viewport and popover captures.
+
+Both the label-renderer and actual local MathJax variants passed. In the latter,
+typing occurs while the first equation texture is pending. That input retires
+the old preview immediately; current paragraph metadata and the new formula
+then produce an actual texture. The obsolete retained picture remains empty.
+The MathJax request's alternative text is required to match `zqx^2`, and the
+published texture must be nontrivial and within the renderer's 640×240 bounds.
+The table, resized source and typeset popover PNGs were inspected. This proves
+source identity and capability ordering in this fixture; it is not a typing
+latency benchmark, automatic Markdown classification, arbitrary span-font
+balancing or styled inline-Markdown acceptance.
+
+The actual renderer command was:
+
+```sh
+DISPLAY=:1 GDK_BACKEND=x11 NODE_PATH="$PWD/target/editor-linux/gtk-mathjax/node_modules" target/editor-linux/gtk/hick_editor_gtk_verify --rich-prose-only target/editor-linux/gtk-rich-prose-mathjax /home/ai/.nvm/versions/node/v26.13.0/bin/node "$PWD/crates/hick-editor/examples/gtk/mathjax_equation.cjs"
+```
+
+`mathjax-full@3.2.2` was installed only in the ignored test-resource directory;
+no tracked dependency or production editor behavior changed. The shared test
+capture helper now accepts a generic GTK widget so the actual table/equation
+popover can be captured separately from its source view. The existing text-view
+wrapper retains the same rendering path.
+
+With that final verifier, `--native-parity-only`, `--rich-only`,
+`--opening-markdown-only examples/projects/blazor-todos/README.md` and the
+label-only `--rich-prose-only` all exited zero. Nine stock/embedded capture/state
+pairs, command/status records and source/binary hashes remain under
+`target/editor-linux/gtk-rich-prose-final/`; the MathJax captures and final exact
+source are in `gtk-rich-prose-mathjax/`. The 30,477,533-byte staged-rich replay
+opened a read-only table in 102 ms, reopened its edited heading in 99 ms and
+upgraded that same popover to exact editable ranges by 422 ms. It also checked
+unchanged caret/viewport during upgrade, table commit/Undo and a distant equation.
+Those are single observations on this host, not percentiles or responsiveness
+budgets. Full platform, large-file balanced/rich performance, accessibility,
+real IME and remaining rich-layout acceptance are still open. Broad regressions
+and post-commit monitoring remain with the maintainer via `just checks-status`.
+
 ## Interpret the results within their scope
 
 These checks exercise core reconstruction and byte mapping; failed saves and discard ordering; serialized generated saves; selected-context coordinates and stale folds; debugger prerequisite setup and dismissal; and disabled actions during a run. They do not certify every clause, native window destruction, real adapter downloads, paid-provider behavior or released-package acceptance.

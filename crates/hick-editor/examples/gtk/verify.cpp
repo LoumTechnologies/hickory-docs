@@ -102,9 +102,8 @@ void finish_native_gesture(GtkWidget *widget) {
     while (g_main_context_iteration(nullptr, FALSE)) {}
 }
 
-std::vector<uint8_t> capture_text_view(GtkWindow *window, GtkTextView *view,
-                                     const std::filesystem::path &path = {}) {
-    auto *widget = GTK_WIDGET(view);
+std::vector<uint8_t> capture_widget(GtkWindow *window, GtkWidget *widget,
+                                    const std::filesystem::path &path = {}) {
     const auto width = gtk_widget_get_width(widget), height = gtk_widget_get_height(widget);
     const std::unique_ptr<GdkPaintable, decltype(&g_object_unref)> paintable(
         gtk_widget_paintable_new(widget), g_object_unref);
@@ -125,6 +124,11 @@ std::vector<uint8_t> capture_text_view(GtkWindow *window, GtkTextView *view,
     std::vector<uint8_t> pixels(stride * gdk_texture_get_height(texture.get()));
     gdk_texture_download(texture.get(), pixels.data(), stride);
     return pixels;
+}
+
+std::vector<uint8_t> capture_text_view(GtkWindow *window, GtkTextView *view,
+                                     const std::filesystem::path &path = {}) {
+    return capture_widget(window, GTK_WIDGET(view), path);
 }
 
 void check_native_action_parity(GtkWindow *window, const std::filesystem::path &directory = {}) {
@@ -2244,6 +2248,172 @@ void check_paragraph_reading(GtkWindow *window, const std::filesystem::path &dir
     std::cout << "GTK folded a 128-line paragraph from its middle and retained source reading position, pixel inset and offscreen selection across resize/clear\n";
 }
 
+#ifdef HICK_EDITOR_GTK_MARKDOWN
+void check_rich_prose(GtkWindow *window, const std::filesystem::path &directory,
+                      const char *node = nullptr, const char *helper = nullptr) {
+    const std::string original = "😀 Lead **bold** `code` [link](https://example.test)\r\n"
+        "continues with $x^2$ and more prose words.\r\n\r\n"
+        "| Item | Value |\r\n| --- | --- |\r\n| **sample** | 😀 |\r\n\r\n"
+        "Tail $t^2$ beside code.\r\nsoft tail words.\r\n";
+    auto source = original;
+    auto *editor = mount(window, source);
+    auto *view = editor_text_view(editor);
+    auto *buffer = native(editor);
+    editor_set_prose_wrap(editor, true);
+    const auto attach = [&] {
+        auto retained = editor_capture_source(editor);
+        require(bool(retained), "Could not capture rich paragraph source");
+        const std::vector<size_t> starts{authored_offset(source, "continues") - 2,
+                                        authored_offset(source, "soft tail") - 2};
+        auto prepared = std::async(std::launch::async, [retained, starts] {
+            return prepare_prose_endings(retained, starts);
+        });
+        const auto limit = g_get_monotonic_time() + 5 * G_TIME_SPAN_SECOND;
+        while (prepared.wait_for(std::chrono::milliseconds(0)) != std::future_status::ready) {
+            require(g_get_monotonic_time() < limit, "Rich paragraph preparation did not finish");
+            if (!g_main_context_iteration(nullptr, FALSE)) g_usleep(1000);
+        }
+        require(editor_set_prose_endings(editor, prepared.get()), "Current rich paragraph metadata was refused");
+        settle_viewport();
+        require(gtk_text_buffer_get_line_count(buffer) == 8, "Rich paragraph folding changed structural table rows");
+        check_text(editor, source);
+    };
+    const auto native_at = [&](size_t offset) {
+        for (int at = 0; at <= gtk_text_buffer_get_char_count(buffer); ++at)
+            if (editor_source_offset(editor, at) == std::optional{offset}) return at;
+        throw std::runtime_error("Rich source position was not represented by a native boundary");
+    };
+    const auto select = [&](size_t anchor, size_t caret) {
+        GtkTextIter a, c;
+        gtk_text_buffer_get_iter_at_offset(buffer, &a, native_at(anchor));
+        gtk_text_buffer_get_iter_at_offset(buffer, &c, native_at(caret));
+        gtk_text_buffer_select_range(buffer, &c, &a);
+        const auto mapped = editor_source_selection(editor);
+        require(mapped && mapped->anchor == anchor && mapped->caret == caret, "Rich selection lost source coordinates");
+    };
+    const auto editable_table = [&] {
+        require(editor_reveal(editor, authored_offset(source, "Item")), "Could not reveal projected table");
+        expect_table(editor, "Item");
+        const auto limit = g_get_monotonic_time() + 5 * G_TIME_SPAN_SECOND;
+        while (g_get_monotonic_time() < limit) {
+            auto *grid = visible_table_grid(view);
+            if (grid && GTK_IS_ENTRY(gtk_grid_get_child_at(grid, 1, 1))) return grid;
+            if (!g_main_context_iteration(nullptr, FALSE)) g_usleep(1000);
+        }
+        throw std::runtime_error("Projected table never acquired exact editable source ranges");
+    };
+    attach();
+    const auto code = authored_offset(source, "`code`");
+    select(code + 6, code);
+    g_signal_emit_by_name(view, "copy-clipboard");
+    require(clipboard_text(editor) == "`code`", "Projected inline syntax Copy changed source");
+    std::string formula;
+    bool inlined = false;
+    require(editor_set_equation_renderer(editor, [&](std::string_view tex, bool inline_math) {
+        formula = tex; inlined = inline_math;
+        return gtk_label_new(formula.c_str());
+    }) && editor_enable_table_preview(editor, true), "Could not enable rich projected capabilities");
+    require(editor_reveal(editor, authored_offset(source, "x^2")), "Could not reveal folded-continuation equation");
+    expect_equation(editor);
+    require(formula == "x^2" && inlined, "Continuation equation used projected rather than source coordinates");
+    settle_viewport();
+    capture_widget(window, GTK_WIDGET(table_preview(view)), directory / "equation.png");
+    auto *grid = editable_table();
+    settle_viewport();
+    capture_widget(window, GTK_WIDGET(table_preview(view)), directory / "table.png");
+    auto *stale = GTK_EDITABLE(g_object_ref(gtk_grid_get_child_at(grid, 0, 0)));
+    require(editor_reveal(editor, authored_offset(source, "Lead")), "Could not reveal adjacent prose");
+    g_signal_emit_by_name(view, "insert-at-cursor", "X");
+    source.insert(source.find("Lead"), "X");
+    require(!table_preview(view), "Adjacent prose edit retained a stale rich preview");
+    gtk_editable_set_text(stale, "Stale");
+    g_signal_emit_by_name(stale, "activate");
+    g_object_unref(stale);
+    check_text(editor, source);
+    attach();
+    require(gtk_widget_activate_action(GTK_WIDGET(view), "text.undo", nullptr), "Adjacent prose Undo was unavailable");
+    source = original;
+    check_text(editor, source);
+    attach();
+    grid = editable_table();
+    auto *entry = GTK_EDITABLE(gtk_grid_get_child_at(grid, 1, 1));
+    gtk_editable_set_text(entry, "π 42");
+    g_signal_emit_by_name(entry, "activate");
+    source.replace(source.find("| 😀 |") + 2, std::string_view("😀").size(), "π 42");
+    check_text(editor, source);
+    attach();
+    require(gtk_widget_activate_action(GTK_WIDGET(view), "text.undo", nullptr), "Projected table Undo was unavailable");
+    source = original;
+    check_text(editor, source);
+    attach();
+    require(editor_reveal(editor, authored_offset(source, "x^2")), "Could not revisit projected equation");
+    expect_equation(editor);
+    g_signal_emit_by_name(view, "insert-at-cursor", "q");
+    source.insert(source.find("x^2"), "q");
+    require(!table_preview(view), "Equation preview survived an adjacent source edit");
+    check_text(editor, source);
+    attach();
+    expect_equation(editor);
+    require(formula == "qx^2" && inlined, "Equation renderer retained stale source after paragraph reflow");
+    const auto at = authored_offset(source, "qx^2");
+    select(at + 4, at);
+    gtk_window_set_default_size(window, 220, 280);
+    settle_viewport();
+    const auto mapped = editor_source_selection(editor);
+    require(mapped && mapped->anchor == at + 4 && mapped->caret == at, "Rich reflow moved the source selection");
+    g_signal_emit_by_name(view, "copy-clipboard");
+    require(clipboard_text(editor) == "qx^2", "Rich reflow Copy changed selected formula source");
+    capture_text_view(window, view, directory / "source-resized.png");
+    if (node && helper) {
+        require(editor_set_equation_renderer(editor, mathjax_renderer(node, helper)), "Could not attach real projected MathJax renderer");
+        require(editor_reveal(editor, authored_offset(source, "qx^2")), "Could not reveal projected MathJax source");
+        expect_equation(editor);
+        auto *contents = gtk_popover_get_child(table_preview(view));
+        auto *old_picture = GTK_PICTURE(g_object_ref(gtk_widget_get_first_child(contents)));
+        require(!gtk_picture_get_paintable(old_picture), "Async MathJax unexpectedly completed before dispatch");
+        g_signal_emit_by_name(view, "insert-at-cursor", "z");
+        source.insert(source.find("qx^2"), "z");
+        require(!table_preview(view), "Pending MathJax preview blocked or survived adjacent input");
+        check_text(editor, source);
+        attach();
+        expect_equation(editor);
+        contents = gtk_popover_get_child(table_preview(view));
+        auto *picture = GTK_PICTURE(gtk_widget_get_first_child(contents));
+        require(std::string_view(gtk_picture_get_alternative_text(picture)) == "zqx^2",
+                "Current MathJax request used stale source after input");
+        const auto limit = g_get_monotonic_time() + 6 * G_TIME_SPAN_SECOND;
+        while (!gtk_picture_get_paintable(picture) && g_get_monotonic_time() < limit) {
+            if (!g_main_context_iteration(nullptr, FALSE)) g_usleep(2000);
+        }
+        require(GDK_IS_TEXTURE(gtk_picture_get_paintable(picture)), "Projected MathJax did not publish a texture");
+        auto *texture = GDK_TEXTURE(gtk_picture_get_paintable(picture));
+        require(gdk_texture_get_width(texture) > 10 && gdk_texture_get_height(texture) > 10 &&
+                gdk_texture_get_width(texture) <= 640 && gdk_texture_get_height(texture) <= 240,
+                "Projected MathJax produced invalid texture bounds");
+        require(gdk_texture_save_to_png(texture, (directory / "mathjax-texture.png").c_str()),
+                "Could not retain projected MathJax texture");
+        require(!gtk_picture_get_paintable(old_picture), "Canceled MathJax populated an obsolete surface");
+        g_object_unref(old_picture);
+        settle_viewport();
+        capture_widget(window, GTK_WIDGET(table_preview(view)), directory / "mathjax-popover.png");
+        check_text(editor, source);
+    }
+    gtk_text_view_set_editable(view, FALSE);
+    require(editor_reveal(editor, authored_offset(source, "Item")), "Could not reveal read-only projected table");
+    grid = expect_table(editor, "Item");
+    require(GTK_IS_LABEL(gtk_grid_get_child_at(grid, 1, 1)), "Read-only projected source exposed an editable table cell");
+    check_text(editor, source);
+    std::ofstream retained_source(directory / "source.md", std::ios::binary);
+    retained_source.write(source.data(), source.size());
+    require(bool(retained_source), "Could not retain final rich paragraph source");
+    std::ofstream receipt(directory / "state.txt");
+    receipt << "softEndings=2\nnativeLogicalLines=8\nsourceExact=true\nreadOnly=true\nmathjax="
+            << (node && helper ? "rendered-after-adjacent-input" : "not-run") << '\n';
+    require(bool(receipt), "Could not retain rich paragraph state");
+    std::cout << "GTK rich previews retained source mappings through folded prose, adjacent edits, Undo and resize\n";
+}
+#endif
+
 void check_accessible_text(GtkWindow *window, const std::filesystem::path &directory) {
 #if GTK_CHECK_VERSION(4, 22, 0)
     require(gtk_check_version(4, 22, 0) == nullptr, "GTK accessible selection replay needs runtime 4.22 or newer");
@@ -2564,6 +2734,17 @@ int main(int argc, char **argv) {
             return 0;
         }
 #ifdef HICK_EDITOR_GTK_MARKDOWN
+        if ((argc == 3 || argc == 5) && std::string_view(argv[1]) == "--rich-prose-only") {
+            const auto directory = std::filesystem::path(argv[2]);
+            require(std::filesystem::create_directory(directory), "Supply a new GTK rich prose capture directory");
+            require(gtk_init_check(), "GTK could not open a display");
+            g_object_set(gtk_settings_get_default(), "gtk-enable-animations", FALSE, nullptr);
+            auto *window = GTK_WINDOW(gtk_window_new());
+            gtk_window_set_default_size(window, 300, 280);
+            check_rich_prose(window, directory, argc == 5 ? argv[3] : nullptr, argc == 5 ? argv[4] : nullptr);
+            gtk_window_destroy(window);
+            return 0;
+        }
         const bool opening_rich = argc == 3 && std::string_view(argv[1]) == "--opening-markdown-only";
         if (opening_rich || (argc == 2 && std::string_view(argv[1]) == "--rich-only")) {
             require(gtk_init_check(), "GTK could not open a display");
