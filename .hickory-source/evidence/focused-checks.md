@@ -421,6 +421,71 @@ as do the other required native hosts. The browser replay durations are not
 editor latency or memory measurements. All `target/` artifacts are local,
 disposable receipts, not a committed archive.
 
+### Qt native accessibility and direct-edit history
+
+The focused `--accessibility-only` replay passed on Qt 6.10.2/XCB in the mounted
+Xvfb display `:1`, with `QT_LINUX_ACCESSIBILITY_ALWAYS_ON=1`. It queries the actual
+[QAccessibleTextInterface](https://doc.qt.io/qt-6/qaccessibletextinterface.html)
+and editable-text interface on the component's QPlainTextEdit. Nine stock and
+embedded states match in exposed role/name/value, UTF-16 text/count/caret/ranges,
+word boundaries, one viewport-relative character rectangle, point-offset result
+and focus/editability/readonly flags. Nine viewport PNG pairs also match exactly.
+The Unicode source contains an emoji, combining accent and RTL text; accessible
+replacement, two Undo commands and two Redo commands preserve exact authored
+CRLF/Unicode source.
+
+The first fixture incorrectly expected one Undo to reverse accessible replace.
+Both stock and embedded Qt implement that API as separate deletion and insertion
+history entries. Capturing both steps then exposed an actual difference: after
+the deletion's Undo, stock collapses at the restored end, while Hickory reselected
+the range. The native-change fallback now records that collapsed caret when no
+keyboard/IME selection was captured. Explicit input selections retain their
+existing behavior. Failed comparisons remain in `qt-accessibility-first` and
+`qt-accessibility-history`.
+
+An editing-interface pointer captured before readonly cannot write source after
+the permission change: the attempted native draft is repaired, source stays
+exact, and checking after editability is restored confirms the Redo branch is
+preserved. The existing repair policy moves the caret to the attempted edit's
+start (26 to 0 here); this is a recorded Hickory safety difference, not a claim
+that denied native mutations preserve selection. The normal stock comparison
+ends at readonly and does not invoke that cached-pointer write on stock.
+
+Three transitions through a 5,000-row source retain one accessible identity and
+expose accurate bounded native values (560, 625 and 560 UTF-16 units). Each value
+matches stock seeded with that same window; exact full source is unchanged.
+These are local window offsets, not whole-file accessible coordinates.
+The restored Undo capture and the final source-tail viewport were inspected.
+
+There is an important native limit: the tested point-offset calls return `-1`
+in both controls. Qt 6.10.2's
+[plain-text document layout](https://github.com/qt/qtbase/blob/v6.10.2/src/widgets/widgets/qplaintextedit.cpp#L117)
+returns that sentinel from hitTest. Matching that result does not establish usable
+accessibility point mapping, arbitrary Unicode geometry or screen-reader use.
+This is in-process API evidence, not AT-SPI event delivery, service-driven
+navigation, KDE application embedding or full accessibility acceptance.
+
+```sh
+DISPLAY=:1 QT_QPA_PLATFORM=xcb QT_LINUX_ACCESSIBILITY_ALWAYS_ON=1 target/editor-linux/qt-rooms/hick-editor-qt-verify --accessibility-only target/editor-linux/qt-accessibility-authority
+```
+
+The full-feature Rust library and Qt fixture were rebuilt before the final replay.
+Native seven-state pixel/input parity, grouped keyboard Undo/Redo (including two
+replicas preserving a peer edit), composition in both wrap modes, and guarded
+workspace source delivery also passed against the final build. Composition uses
+Qt input-method events, not a real OS IME service. Final states, captures,
+source/binary hashes, environment and focused logs are retained in
+`target/editor-linux/qt-accessibility-authority`; native safety images are in
+`qt-accessibility-native-authority`.
+
+The same accessibility replay passed with the rebuilt `qt-plain` fixture and
+isolated plain ffi Rust library: Markdown, collaboration and rooms are OFF, and
+inspection found no replica exports. Its nine-state captures and build hashes
+are retained in `target/editor-linux/qt-accessibility-plain`. No new optional
+runtime dependency was added. Literate checks accompany this checkpoint; broad
+regression execution and post-commit monitoring remain with the maintainer via
+`just checks-status`. The full cross-platform goal stays open.
+
 ### Qt large-file measurements and Unicode shaping
 
 The Qt verifier now accepts `--benchmark UTF8_FILE NEW_DIRECTORY`. Each fresh

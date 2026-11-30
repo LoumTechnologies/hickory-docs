@@ -2446,7 +2446,7 @@ void Editor::commit(int offset, int removed, int added) {
     repairSelection_.reset();
     const auto caret = start + replacement.size();
     const auto after = window_.text == next ? selection() : Selection{caret, caret};
-    record({start, *original, replacement, priorSelection.value_or(Selection{start, end}), after}, joinPrevious);
+    record({start, *original, replacement, priorSelection.value_or(Selection{end, end}), after}, joinPrevious);
     if (window_.text != next) {
         // Reconcile after QTextControl finishes updating its native cursor.
         queueWindowRepair({caret, caret}, true);

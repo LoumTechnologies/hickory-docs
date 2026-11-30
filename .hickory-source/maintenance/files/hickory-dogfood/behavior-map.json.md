@@ -36655,6 +36655,7 @@ The entry below owns this output. Its metadata is separate from semantic verific
       "fragments": [
         "editor-qt-replay",
         "editor-qt-large-workload",
+        "editor-qt-accessibility",
         "editor-qt-benchmark",
         "editor-qt-room-process-replay",
         "editor-qt-verifier-main"

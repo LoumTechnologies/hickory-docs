@@ -766,6 +766,14 @@ The entry below owns this output. Its metadata is separate from semantic verific
       "original_range": null
     },
     {
+      "id": "editor-qt-accessibility",
+      "output": "crates/hick-editor/examples/qt/verify.cpp",
+      "page": ".hickory-source/mechanisms/crates/hick-editor/qt-host.md",
+      "symbol": "Compare native accessible text actions and bounded window identity",
+      "basis": "explained-behavior",
+      "original_range": null
+    },
+    {
       "id": "editor-qt-benchmark",
       "output": "crates/hick-editor/examples/qt/verify.cpp",
       "page": ".hickory-source/mechanisms/crates/hick-editor/qt-host.md",

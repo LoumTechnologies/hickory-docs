@@ -2772,6 +2772,12 @@ Replica editors pass the same boundary to Yrs while broadcasting each key as
 it arrives. A received source change ends the local key run. Undo uses the
 replica's actor-local history to preserve peer edits between those keys.
 
+Accessible and other direct QTextCursor changes bypass keyboard dispatch. Qt's
+accessible replacement emits separate delete and insert history entries. Without
+a captured input selection, native Undo of the deletion collapses at its restored
+end; it does not reselect the removed text. Use that collapsed fallback while
+keeping explicit keyboard/IME selections authoritative.
+
 <qthost:copy id="editor-qt-commit">
 void Editor::queueWindowRepair(Selection selected, bool followCaret) {
     repairSelection_ = selected;
@@ -2853,7 +2859,7 @@ void Editor::commit(int offset, int removed, int added) {
     repairSelection_.reset();
     const auto caret = start + replacement.size();
     const auto after = window_.text == next ? selection() : Selection{caret, caret};
-    record({start, *original, replacement, priorSelection.value_or(Selection{start, end}), after}, joinPrevious);
+    record({start, *original, replacement, priorSelection.value_or(Selection{end, end}), after}, joinPrevious);
     if (window_.text != next) {
         // Reconcile after QTextControl finishes updating its native cursor.
         queueWindowRepair({caret, caret}, true);
@@ -3920,6 +3926,7 @@ same sparse ranges and revision sequence an embedding workspace receives.
 #include "rust_editor.hpp"
 
 #include <QApplication>
+#include <QAccessible>
 #include <QAction>
 #include <QCheckBox>
 #include <QClipboard>
@@ -6366,6 +6373,185 @@ the font to hide expensive shaping. The benchmark then records operations on
 the same mounted component. Run `--unicode-window-only` for the focused safety
 check without collecting timings.
 
+## Compare Qt accessibility at the native text boundary
+
+Query the actual QAccessible interfaces on the mounted QPlainTextEdit, rather
+than reconstructing accessibility from our source model. Compare UTF-16 text,
+selection, caret, word boundaries, viewport-relative character geometry and hit
+testing against stock, and save each native state and viewport. Accessible
+replacement must participate in source Undo and retain authored CRLF bytes.
+A retained editing interface must not bypass a later readonly transition.
+
+Navigation across a large source keeps the same accessible node and exposes the
+current bounded native window. Compare that value with stock containing the same
+window; do not describe it as whole-source accessibility. This in-process replay
+is not an AT-SPI service, event-delivery or screen-reader acceptance result.
+
+<qthost:copy id="editor-qt-accessibility">
+void verifyAccessible(const QDir& directory, const QFont& font) {
+    const auto source = QStringLiteral("one café 🐝 e\u0301 אבג\r\nsecond\r\n");
+    const auto display = QString(source).replace(QStringLiteral("\r\n"), QStringLiteral("\n"));
+    const auto fullSource = [](Editor& editor) {
+        QString result;
+        for (std::size_t line = 0; line < editor.lineCount(); ++line) result += editor.readLine(line).value_or(QString{});
+        return result;
+    };
+    const auto replay = [&](QWidget& surface, QPlainTextEdit& input, Editor* editor, const QString& profile) {
+        surface.resize(560, 216);
+        surface.show();
+        surface.activateWindow();
+        input.setFocus();
+        input.setAccessibleName(QStringLiteral("Source editor"));
+        QApplication::processEvents();
+        auto* interface = QAccessible::queryAccessibleInterface(&input);
+        require(interface && interface->isValid(), "Qt has no accessible editor interface.");
+        auto* text = interface->textInterface();
+        auto* editable = interface->editableTextInterface();
+        require(text && editable, "Qt accessible text or editing interface is missing.");
+        const auto identity = QAccessible::uniqueId(interface);
+        QJsonArray states;
+        const auto capture = [&](const QString& label) {
+            QApplication::processEvents();
+            require(QAccessible::uniqueId(QAccessible::queryAccessibleInterface(&input)) == identity,
+                    "Qt replaced the native accessible editor.");
+            const auto flags = interface->state();
+            QJsonArray ranges;
+            for (int i = 0; i < text->selectionCount(); ++i) {
+                int start = -1, end = -1;
+                text->selection(i, &start, &end);
+                ranges.append(QJsonArray{start, end});
+            }
+            int start = -1, end = -1;
+            const auto word = text->textAtOffset(5, QAccessible::WordBoundary, &start, &end);
+            const auto rectangle = text->characterRect(4);
+            const auto origin = input.viewport()->mapToGlobal(QPoint{});
+            QJsonObject state{{"label", label}, {"role", int(interface->role())},
+                {"name", interface->text(QAccessible::Name)}, {"value", interface->text(QAccessible::Value)},
+                {"text", text->text(0, text->characterCount())}, {"countUtf16", text->characterCount()},
+                {"caretUtf16", text->cursorPosition()}, {"selections", ranges},
+                {"word", word}, {"wordRange", QJsonArray{start, end}},
+                {"characterRect", QJsonArray{rectangle.x() - origin.x(), rectangle.y() - origin.y(), rectangle.width(), rectangle.height()}},
+                {"pointOffsetUtf16", text->offsetAtPoint(rectangle.center())},
+                {"focused", bool(flags.focused)}, {"focusable", bool(flags.focusable)},
+                {"readonly", bool(flags.readOnly)}, {"editable", bool(flags.editable)},
+                {"multiline", bool(flags.multiLine)}, {"selectableText", bool(flags.selectableText)}};
+            QFile output(directory.filePath(profile + "-" + label + ".json"));
+            require(output.open(QIODevice::WriteOnly) && output.write(QJsonDocument(state).toJson()) > 0,
+                    "Could not save Qt accessible state.");
+            require(input.viewport()->grab().save(directory.filePath(profile + "-" + label + ".png")),
+                    "Could not capture Qt accessible viewport.");
+            states.append(state);
+            require(state.value("text").toString() == input.toPlainText()
+                    && text->characterCount() == input.toPlainText().size(), "Qt accessible text differs from its native window.");
+            require(interface->role() == QAccessible::EditableText && flags.focusable && flags.multiLine,
+                    "Qt did not expose a focusable multiline text editor.");
+        };
+        text->setCursorPosition(0);
+        capture(QStringLiteral("initial"));
+        require(text->text(0, text->characterCount()) == display, "Qt lost Unicode or normalized line endings incorrectly.");
+        text->addSelection(4, 11);
+        capture(QStringLiteral("selection"));
+        editable->replaceText(4, 11, QStringLiteral("X"));
+        capture(QStringLiteral("replace"));
+        if (editor) require(fullSource(*editor) == QString(source).replace(4, 7, QStringLiteral("X")),
+                            "Accessible replacement missed exact authored CRLF/Unicode source.");
+        QTest::keyClick(&input, Qt::Key_Z, Qt::ControlModifier);
+        capture(QStringLiteral("undo-insert"));
+        QTest::keyClick(&input, Qt::Key_Z, Qt::ControlModifier);
+        capture(QStringLiteral("undo-delete"));
+        if (editor) require(fullSource(*editor) == source, "Accessible replacement Undo lost source bytes.");
+        QTest::keyClick(&input, Qt::Key_Z, Qt::ControlModifier | Qt::ShiftModifier);
+        capture(QStringLiteral("redo-delete"));
+        QTest::keyClick(&input, Qt::Key_Z, Qt::ControlModifier | Qt::ShiftModifier);
+        capture(QStringLiteral("redo-insert"));
+        if (editor) require(fullSource(*editor) == QString(source).replace(4, 7, QStringLiteral("X")),
+                            "Accessible replacement Redo lost source bytes.");
+        QTest::keyClick(&input, Qt::Key_Z, Qt::ControlModifier);
+        QTest::keyClick(&input, Qt::Key_Z, Qt::ControlModifier);
+        text->setCursorPosition(text->characterCount());
+        capture(QStringLiteral("tail"));
+        const auto couldUndo = editor && editor->canUndo();
+        const auto couldRedo = editor && editor->canRedo();
+        input.setReadOnly(true);
+        capture(QStringLiteral("readonly"));
+        if (editor) {
+            // A caller may retain an editing interface obtained before readonly.
+            editable->insertText(0, QStringLiteral("blocked"));
+            require(QTest::qWaitFor([&] { return input.toPlainText() == display; }, 2000),
+                    "A cached accessible write left a readonly native draft changed.");
+            require(fullSource(*editor) == source, "A cached accessible write bypassed source readonly.");
+            // History commands are masked while readonly. Restore editability
+            // before checking that the refused call preserved the redo branch.
+            input.setReadOnly(false);
+            require(editor->canUndo() == couldUndo && editor->canRedo() == couldRedo,
+                    "A cached readonly accessible write changed source history.");
+            input.setReadOnly(true);
+            capture(QStringLiteral("refused"));
+            states.removeLast(); // The stock comparison ends at readonly.
+        }
+        surface.hide();
+        QApplication::processEvents();
+        return states;
+    };
+    QWidget stockSurface;
+    QHBoxLayout layout(&stockSurface);
+    layout.setContentsMargins(0, 0, 0, 0);
+    QPlainTextEdit stock(display);
+    stock.setFont(font);
+    stock.setLineWrapMode(QPlainTextEdit::NoWrap);
+    stock.setVerticalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+    layout.addWidget(&stock);
+    const auto native = replay(stockSurface, stock, nullptr, QStringLiteral("native"));
+    Editor editor(source.toUtf8());
+    editor.textControl()->setFont(font);
+    const auto embedded = replay(editor, *editor.textControl(), &editor, QStringLiteral("rust"));
+    require(native == embedded, "Qt accessible text, selection, geometry or state differs from stock.");
+    for (const auto& state : native) {
+        const auto label = state.toObject().value("label").toString();
+        require(QImage(directory.filePath("native-" + label + ".png")) == QImage(directory.filePath("rust-" + label + ".png")),
+                "Qt accessible viewport pixels differ from stock.");
+    }
+    QString large;
+    for (int i = 0; i < 5000; ++i) large += QStringLiteral("row %1 café 🐝\r\n").arg(i);
+    large += QStringLiteral("document tail");
+    Editor windowed(large.toUtf8());
+    windowed.textControl()->setFont(font);
+    windowed.resize(560, 216);
+    windowed.show();
+    windowed.activateWindow();
+    windowed.textControl()->setFocus();
+    QApplication::processEvents();
+    auto* interface = QAccessible::queryAccessibleInterface(windowed.textControl());
+    require(interface && interface->textInterface(), "Qt windowed accessibility is missing.");
+    const auto identity = QAccessible::uniqueId(interface);
+    QJsonArray windows;
+    for (const auto offset : {std::size_t(0), std::size_t(large.size()), std::size_t(0)}) {
+        require(windowed.reveal(offset), "Qt could not reveal the accessible source location.");
+        QApplication::processEvents();
+        require(QAccessible::uniqueId(QAccessible::queryAccessibleInterface(windowed.textControl())) == identity,
+                "Qt window rebasing replaced its accessible node.");
+        auto* text = interface->textInterface();
+        const auto value = text->text(0, text->characterCount());
+        require(value == windowed.textControl()->toPlainText() && value.size() <= 32768 && value.size() < large.size(),
+                "Qt accessible window was inaccurate or unbounded.");
+        require(offset ? value.endsWith("document tail") : value.startsWith("row 0"), "Qt accessible value did not follow the source window.");
+        QPlainTextEdit reference(value);
+        auto* stockInterface = QAccessible::queryAccessibleInterface(&reference);
+        require(stockInterface && stockInterface->textInterface()
+                && stockInterface->textInterface()->text(0, stockInterface->textInterface()->characterCount()) == value,
+                "The window differs from stock accessible text.");
+        require(windowed.textControl()->viewport()->grab().save(directory.filePath(QStringLiteral("window-%1.png").arg(windows.size()))),
+                "Could not retain the accessible window viewport.");
+        windows.append(QJsonObject{{"sourceOffsetUtf16", qint64(offset)}, {"text", value}, {"caretUtf16", text->cursorPosition()}});
+    }
+    require(fullSource(windowed) == large, "Accessible window navigation changed authored bytes.");
+    QFile output(directory.filePath("windows.json"));
+    require(output.open(QIODevice::WriteOnly) && output.write(QJsonDocument(windows).toJson()) > 0, "Could not retain accessible windows.");
+    std::puts("Matched nine Qt accessible text/selection/geometry states and pixels; refused cached readonly writes and retained three bounded windows.");
+}
+
+</qthost:copy>
+
 <qthost:copy id="editor-qt-benchmark">
 void verifyUnicodeWindow() {
     const auto source = QStringLiteral("café 🐝 e\u0301 ").repeated(20'000);
@@ -6648,6 +6834,13 @@ int main(int argc, char** argv) {
             verifyUnicodeWindow();
             return 0;
         }
+        if (args.size() == 3 && args.at(1) == QStringLiteral("--accessibility-only")) {
+            require(QApplication::platformName() != QStringLiteral("offscreen"), "Mount Qt accessibility on a desktop.");
+            require(QDir().mkdir(args.at(2)), "Use a fresh accessibility capture directory.");
+            app.setCursorFlashTime(0);
+            verifyAccessible(QDir(args.at(2)), QFontDatabase::systemFont(QFontDatabase::FixedFont));
+            return 0;
+        }
         if (args.size() == 4 && args.at(1) == QStringLiteral("--benchmark")) {
             require(QDir().mkdir(args.at(3)), "Use a fresh benchmark output directory.");
             benchmarkEditor(args.at(2), QDir(args.at(3)));
@@ -6806,7 +6999,7 @@ int main(int argc, char** argv) {
 <qthost:file path="crates/hick-editor/examples/qt/rust_editor.hpp"><qthost:paste select="#editor-qt-widget-interface"/></qthost:file>
 <qthost:file path="crates/hick-editor/examples/qt/rust_editor.cpp"><qthost:paste select="#editor-qt-edit-span"/><qthost:paste select="#editor-qt-mount"/><qthost:paste select="#editor-qt-window"/><qthost:paste select="#editor-qt-scroll"/><qthost:paste select="#editor-qt-replica"/><qthost:paste select="#editor-qt-commit"/><qthost:paste select="#editor-qt-room"/></qthost:file>
 <qthost:file path="crates/hick-editor/examples/qt/CMakeLists.txt"><qthost:paste select="#editor-qt-cmake"/></qthost:file>
-<qthost:file path="crates/hick-editor/examples/qt/verify.cpp"><qthost:paste select="#editor-qt-replay"/><qthost:paste select="#editor-qt-large-workload"/><qthost:paste select="#editor-qt-benchmark"/><qthost:paste select="#editor-qt-room-process-replay"/><qthost:paste select="#editor-qt-verifier-main"/></qthost:file>
+<qthost:file path="crates/hick-editor/examples/qt/verify.cpp"><qthost:paste select="#editor-qt-replay"/><qthost:paste select="#editor-qt-large-workload"/><qthost:paste select="#editor-qt-accessibility"/><qthost:paste select="#editor-qt-benchmark"/><qthost:paste select="#editor-qt-room-process-replay"/><qthost:paste select="#editor-qt-verifier-main"/></qthost:file>
 
 From the repository root, build with a Qt 6.8 or newer SDK. Set the
 `CMAKE_PREFIX_PATH` environment variable to its installation prefix when Qt

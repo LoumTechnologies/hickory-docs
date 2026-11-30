@@ -36647,6 +36647,7 @@
       "fragments": [
         "editor-qt-replay",
         "editor-qt-large-workload",
+        "editor-qt-accessibility",
         "editor-qt-benchmark",
         "editor-qt-room-process-replay",
         "editor-qt-verifier-main"
