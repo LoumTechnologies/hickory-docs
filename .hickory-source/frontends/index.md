@@ -41,6 +41,7 @@ Each client reads text before requesting optional capabilities. A save uses the 
 <ui:include file="apps/android-simple/build.gradle.kts.md" />
 <ui:include file="apps/android-simple/gradle.properties.md" />
 <ui:include file="apps/android-simple/app/build.gradle.kts.md" />
+<ui:include file="rust-source-android.md" />
 <ui:include file="apps/android-simple/app/src/main/AndroidManifest.xml.md" />
 <ui:include file="apps/android-simple/app/src/main/java/com/hickorydocs/simple/PaneLayout.kt.md" />
 <ui:include file="apps/android-simple/app/src/main/java/com/hickorydocs/simple/Engine.kt.md" />

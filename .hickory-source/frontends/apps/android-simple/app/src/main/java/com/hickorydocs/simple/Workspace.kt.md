@@ -71,6 +71,25 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.async
 import java.util.UUID
 
+internal interface RetainedSourceDraft : AutoCloseable {
+    val length: Int
+    val modified: Boolean
+    fun read(): String
+    suspend fun captureForSave(): String
+    fun markSaved()
+    fun matches(expected: String): Boolean
+    fun select(selection: TextRange): Boolean
+    val canUndo: Boolean
+    val canRedo: Boolean
+    fun undo(): Boolean
+    fun redo(): Boolean
+    fun apply(edits: List<NativeSourceEdit>, selection: TextRange?): Boolean
+}
+
+internal interface WorkspaceLiveSource : AutoCloseable {
+    suspend fun confirmSaved(engine: Engine)
+}
+
 class DocumentBuffer(file: FileNode, loaded: FileText, untitledDraft:Boolean=false,initialScroll:Int=0, startupObservation: Boolean = false) {
     // A literal filename never determines whether a source has an address.
     var isUntitledDraft by mutableStateOf(untitledDraft)
@@ -153,6 +172,49 @@ class DocumentBuffer(file: FileNode, loaded: FileText, untitledDraft:Boolean=fal
     internal var elementLines by mutableStateOf<Pair<Long, Set<Int>>?>(null)
     var showSnippetTools by mutableStateOf(false)
     var focusSource: (() -> Unit)? = null
+    internal var sourcePosition by mutableStateOf<((Int) -> Pair<Long, Long>?)?>(null)
+    internal var sourceEdited: ((String, List<NativeSourceEdit>, TextRange) -> Unit)? = null
+    internal var liveSource: WorkspaceLiveSource? = null
+    internal var liveSourceStatus by mutableStateOf<String?>(null)
+    internal var retainedDraft by mutableStateOf<RetainedSourceDraft?>(null)
+        private set
+    private var retainedLength by mutableStateOf(0)
+    private var retainedModified by mutableStateOf(false)
+    private var retainedSelection by mutableStateOf(TextRange.Zero)
+    internal val sourceLength get() = if (retainedDraft != null) retainedLength else state.text.length
+    internal val sourceSelection get() = if (retainedDraft != null) retainedSelection else state.selection
+
+    internal fun recordRetainedDraft(draft: RetainedSourceDraft, selection: TextRange) {
+        check(retainedDraft == null || retainedDraft === draft)
+        if (retainedDraft == null) {
+            language?.close()
+            language = null
+        }
+        retainedDraft = draft
+        retainedLength = draft.length
+        retainedModified = draft.modified
+        retainedSelection = selection
+        if (!applyingMulti) clearMulti()
+        clearFolds()
+        advanceSourceRevision()
+    }
+
+    internal fun recordRetainedSelection(selection: TextRange) {
+        if (retainedDraft == null || retainedSelection == selection) return
+        retainedSelection = selection
+        advanceSourceRevision()
+    }
+
+    internal fun closeRetainedDraft() {
+        closeLiveSource()
+        retainedDraft?.close()
+        retainedDraft = null
+    }
+    internal fun closeLiveSource() {
+        liveSource?.close()
+        liveSource = null
+        liveSourceStatus = null
+    }
     fun closeFind() { showFind = false; focusSource?.invoke() }
     var multiSource by mutableStateOf("")
     private var logicalSelections by mutableStateOf<List<NativeSourceEdit>>(emptyList())
@@ -211,7 +273,15 @@ class DocumentBuffer(file: FileNode, loaded: FileText, untitledDraft:Boolean=fal
     var findCase by mutableStateOf(false)
     var findRegex by mutableStateOf(false)
     fun selectSourceRange(from: Int, to: Int, source: String): Boolean {
-        if (text != source || state.composition != null || !validSourceEdits(listOf(NativeSourceEdit(from, to, "")), source.length)) return false
+        if (!matchesSource(source) || state.composition != null || !validSourceEdits(listOf(NativeSourceEdit(from, to, "")), source.length)) return false
+        retainedDraft?.let {
+            val selection = TextRange(from, to)
+            if (!it.select(selection)) return false
+            if (!applyingMulti) clearMulti()
+            clearFolds()
+            recordRetainedSelection(selection)
+            return true
+        }
         if (!applyingMulti) clearMulti()
         val previousSelection=state.selection
         clearFolds(); state.edit { selection = TextRange(from, to) }
@@ -221,17 +291,29 @@ class DocumentBuffer(file: FileNode, loaded: FileText, untitledDraft:Boolean=fal
         debugReveal = source.take(from).count { it == '\n' } to ((debugReveal?.second ?: 0) + 1)
         return true
     }
-    fun applySourceEdits(edits: List<NativeSourceEdit>, source: String,resultSelection:TextRange?=null): Boolean {
-        if (readOnly || saving || text != source || state.composition != null || !(edits.isEmpty()&&resultSelection!=null||validSourceEdits(edits, source.length))) return false
+    fun applySourceEdits(
+        edits: List<NativeSourceEdit>,
+        source: String,
+        resultSelection: TextRange? = null,
+        fromMountedEditor: Boolean = false,
+    ): Boolean {
+        if (readOnly || saving || !matchesSource(source) || state.composition != null || !(edits.isEmpty()&&resultSelection!=null||validSourceEdits(edits, source.length))) return false
+        retainedDraft?.let { return it.apply(edits.sortedBy { edit -> edit.from }, resultSelection) }
         val previousSelection=state.selection
         val snippetBefore=snippets.captureBefore(source,state.selection)
         val resultLength=source.length+edits.sumOf {it.text.length-(it.to-it.from)}
         if(resultSelection!=null&&(resultSelection.min<0||resultSelection.max>resultLength))return false
         if (!applyingMulti) clearMulti()
         clearFolds()
-        state.edit { edits.sortedByDescending { it.from }.forEach { replace(it.from, it.to, it.text) };if(resultSelection!=null)selection=resultSelection }
+        val ordered = edits.sortedBy { it.from }
+        state.edit {
+            // Inverse edits can insert multiple spans at the same offset.
+            for (edit in ordered.asReversed()) replace(edit.from, edit.to, edit.text)
+            if (resultSelection != null) selection = resultSelection
+        }
         if(text!=source||state.selection!=previousSelection)advanceSourceRevision()
         snippets.finishTextChange(snippetBefore,text,state.selection);if(snippetBefore!=null)snippets.publish()
+        if (!fromMountedEditor) sourceEdited?.invoke(source, ordered, state.selection)
         return true
     }
     var foldSource by mutableStateOf<String?>(null)
@@ -254,19 +336,61 @@ class DocumentBuffer(file: FileNode, loaded: FileText, untitledDraft:Boolean=fal
     var debugRevealCurrent:()->Boolean={true}
     var saving by mutableStateOf(false)
     var error by mutableStateOf("")
-    val text get() = state.text.toString()
-    val dirty by derivedStateOf { text != base }
+    val text: String get() {
+        val retained = retainedDraft ?: return state.text.toString()
+        sourceRevision
+        return retained.read()
+    }
+    internal fun matchesSource(expected: String): Boolean =
+        retainedDraft?.matches(expected) ?: (text == expected)
+    val dirty by derivedStateOf { if (retainedDraft != null) retainedModified else text != base }
     val readOnly get() = startupObservation || (resourceDeleted && !unmaterializedHistoryDraft) || file.generatedBy != null
     suspend fun save(engine: Engine) {
         if (resourceDeleted || !dirty || saving || readOnly) return
-        val submitted = text; val previous = base; val previousHash = hash
-        val guard=saveGuard ?: run{error=saveGuardReason ?: "This source has no physical save authority. Reopen or compare it before saving; the draft is retained.";return}
-        val attempt=saveHistoryAttempt?.takeIf{it.matches(engine,file.path,submitted,previous,previousHash,guard)} ?: SourceSaveAttempt(engine,file.path,submitted,previous,previousHash,guard).also{saveHistoryAttempt=it}
-        saving = true; error = ""
-        try { val result=engine.saveSourceWithHistory(file,attempt);check(file.path==attempt.path&&saveGuard==guard&&base==previous&&hash==previousHash){"Source address or saved baseline changed during Save. Inspect history before adoption."};hash=result.hash;base=submitted;saveGuard=result.guard;saveGuardReason=null;saveHistoryAttempt=null;error=result.notice }
-        catch (cancelled: CancellationException) { throw cancelled }
-        catch (failure: Exception) { error = "${failure.message} Your edits are retained. Copy them before closing; compare with disk before retrying." }
-        finally { saving = false }
+        liveSource?.let { it.confirmSaved(engine); return }
+        val originalFile = file
+        val previous = base
+        val previousHash = hash
+        val retained = retainedDraft
+        val guard = saveGuard ?: run {
+            error = saveGuardReason ?: "This source has no physical save authority. Reopen or compare it before saving; the draft is retained."
+            return
+        }
+        fun current() = file === originalFile && saveGuard == guard && base == previous &&
+            hash == previousHash && retainedDraft === retained && !readOnly && !resourceDeleted
+
+        saving = true
+        error = ""
+        try {
+            val prior = saveHistoryAttempt
+            val attempt = if (retained != null && prior != null &&
+                prior.matches(engine, originalFile.path, prior.source, previous, previousHash, guard) &&
+                retained.matches(prior.source)
+            ) prior else {
+                val submitted = retained?.captureForSave() ?: text
+                check(current()) { "The source address or saved baseline changed before Save." }
+                prior?.takeIf { it.matches(engine, originalFile.path, submitted, previous, previousHash, guard) }
+                    ?: SourceSaveAttempt(engine, originalFile.path, submitted, previous, previousHash, guard)
+            }
+            check(current()) { "The source address or saved baseline changed before Save." }
+            saveHistoryAttempt = attempt
+            val result = engine.saveSourceWithHistory(originalFile, attempt)
+            check(current()) { "The source address or saved baseline changed during Save. Inspect history before adoption." }
+            hash = result.hash
+            base = attempt.source
+            saveGuard = result.guard
+            saveGuardReason = null
+            saveHistoryAttempt = null
+            retained?.markSaved()
+            retainedModified = false
+            error = result.notice
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (failure: Exception) {
+            error = "${failure.message} Your edits are retained. Copy them before closing; compare with disk before retrying."
+        } finally {
+            saving = false
+        }
     }
 }
 class Workspace(private val backgroundScope: kotlinx.coroutines.CoroutineScope? = null) : ViewModel() {
@@ -749,6 +873,8 @@ cache after that selection is retired.
             startupPreview = preview
             launchFile = null
             directoryScope=""
+            val retiredEditors = (buffers.values + retainedResourceEditors.values + retainedResourceTabs.values).toSet()
+            retiredEditors.filter { it !== preview?.editor }.forEach { it.closeRetainedDraft() }
             resourceChanges.reset();gitResolution.reset();sourceHistory.close();behaviorReading.close();retainedResourceTabs.clear()
             conversations.values.forEach { it.debugger?.close(); it.resetHistory() }; conversations.clear()
             agent.resetHistory(); agent.totals = null; agent.activity.clear(); agent.stopPending = false; agent.error = ""; terminal.id = null; terminal.error = ""
@@ -952,7 +1078,10 @@ Open the destination before checking a cross-file provider name. If the current 
         buffer.receiptEngine = server
         debugger?.registerSource(buffer,confirmedAddressChange=existing!=null)
         if(languageConnection==null) languageConnection=NativeLanguageConnection(server,workspaceScope)
-        buffer.language = NativeLanguage(server,buffer,workspaceScope,languageConnection); buffer.language?.start()
+        if (buffer.retainedDraft == null) {
+            buffer.language = NativeLanguage(server,buffer,workspaceScope,languageConnection)
+            buffer.language?.start()
+        }
         return buffer
     }
     suspend fun openGitComparison(comparison: EditorGitComparison, current: () -> Boolean): Boolean {
@@ -1055,7 +1184,9 @@ Open the destination before checking a cross-file provider name. If the current 
         val source=buffer.text;buffer.debugRevealSource=source;buffer.debugRevealCurrent={valid()&&buffer.text==source}
         buffer.debugReveal=line to ((buffer.debugReveal?.second ?: 0)+1)
     }
-    override fun onCleared() { windowClaim?.close(); sourceTestIndex?.stop(); buffers.values.forEach { it.language?.close() }; languageConnection?.close(); debugger?.close(); allAgentSessions.forEach { it.debugger?.close() }; super.onCleared() }
+    override fun onCleared() {
+        (buffers.values + retainedResourceEditors.values + retainedResourceTabs.values).toSet().forEach { it.closeRetainedDraft() }
+        windowClaim?.close(); sourceTestIndex?.stop(); buffers.values.forEach { it.language?.close() }; languageConnection?.close(); debugger?.close(); allAgentSessions.forEach { it.debugger?.close() }; super.onCleared() }
     suspend fun openTerminal() {
         val server = engine ?: run { status = "Connect to a workspace server before opening Terminal."; return }
         show("terminal"); terminal.open(server)
@@ -1093,6 +1224,7 @@ Open the destination before checking a cross-file provider name. If the current 
         val buffer = bufferForTab(tab)
         if (buffer != null && (buffer.dirty || buffer.saving)) { status = "Unsaved edits retained. Save this document before closing its tab."; return }
         adoptTabLayout(layout.remove(tab))
+        buffer?.closeLiveSource()
         conversations.remove(tab)?.debugger?.close()
     }
     fun split(axis: String) {

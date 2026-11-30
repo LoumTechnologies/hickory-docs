@@ -3223,6 +3223,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "hick-editor"
+version = "0.1.0"
+dependencies = [
+ "hick-lang",
+ "pulldown-cmark",
+ "ropey",
+ "serde_json",
+ "unicode-linebreak",
+ "unicode-segmentation",
+ "yrs",
+]
+
+[[package]]
 name = "hick-exec"
 version = "0.1.0"
 dependencies = [
@@ -3903,6 +3916,8 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "dirs",
+ "hex",
+ "ring",
  "serde",
  "serde_json",
  "sha2 0.10.9",
@@ -7024,6 +7039,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "ropey"
+version = "1.6.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "93411e420bcd1a75ddd1dc3caf18c23155eda2c090631a85af21ba19e97093b5"
+dependencies = [
+ "smallvec",
+ "str_indices",
+]
+
+[[package]]
 name = "roxmltree"
 version = "0.20.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -7905,6 +7930,12 @@ name = "static_assertions"
 version = "1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a2eb9349b6444b326872e140eb1cf5e7c522154d69e7a0ffb0fb81c06b37543f"
+
+[[package]]
+name = "str_indices"
+version = "0.4.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d08889ec5408683408db66ad89e0e1f93dff55c73a4ccc71c427d5b277ee47e6"
 
 [[package]]
 name = "streaming-iterator"

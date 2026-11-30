@@ -1,15 +1,18 @@
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
 import { once } from "node:events";
-import { access, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { access, mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { createInterface } from "node:readline";
 import { setTimeout as delay } from "node:timers/promises";
+import { promisify } from "node:util";
 import { chromium, expect } from "../apps/web/node_modules/@playwright/test/index.mjs";
 
 const hostOnly = process.argv.includes("--host-only");
+const nativeEditor = !hostOnly && process.env.HICKORY_RUST_EDITOR === "1";
+const run = promisify(execFile);
 const binary = resolve(hostOnly
   ? "target/debug/examples/simple_dev"
   : "target/simple-linux/app/bin/hickory-simple");
@@ -19,7 +22,10 @@ const project = join(temporary, "workspace");
 await mkdir(project);
 const file = "note + #é.txt";
 const source = join(project, file);
-await writeFile(source, "first line\n");
+const fixture = nativeEditor
+  ? Buffer.from("first line\r\n" + (await readFile("examples/projects/blazor-todos/README.md", "utf8") + "\r\n").repeat(128))
+  : Buffer.from("first line\n");
+await writeFile(source, fixture);
 await writeFile(join(project, "sibling.txt"), "same workspace\n");
 await writeFile(join(project, "author.md"), [
   '<hick:doc xmlns:hick="http://www.hickorydocs.com/1.0">',
@@ -86,22 +92,42 @@ async function menu(page, group, action) {
   await page.getByRole("button", { name: action, exact: true }).click();
 }
 
-try {
-  let page;
-  if (hostOnly) {
-    await until(() => port, "the workspace host");
-    browser = await chromium.launch({ headless: true });
-    page = await browser.newPage({ viewport: { width: 1100, height: 750 } });
-    const url = new URL(`http://127.0.0.1:${port}/simple.html`);
-    url.searchParams.set("path", file);
-    await page.goto(url.href);
-  } else {
-    await until(() => fetch(`${debug}/json/version`, { signal: AbortSignal.timeout(1000) })
-      .then(response => response.ok).catch(() => false), "Qt WebEngine");
-    browser = await chromium.connectOverCDP(debug, { noDefaults: true });
-    page = await until(() => browser.contexts().flatMap(context => context.pages())
-      .find(candidate => new URL(candidate.url()).pathname === "/simple.html"), "the workspace window");
-  }
+async function verifyNativeEditor(page) {
+  const admission = await page.evaluate(async () => {
+    const bridge = await window.hickoryQtSource;
+    const id = crypto.randomUUID();
+    const first = new Promise(resolve => {
+      bridge.openPane(id, "source café 😀\r\n".repeat(1_200_000), 0, true, false, resolve);
+      bridge.closePane(id);
+    });
+    try {
+      const replacement = new Promise(resolve => bridge.openPane(id, "replacement 😀", 0, true, false, resolve));
+      return [await first, await replacement];
+    } finally { bridge.closePane(id); }
+  });
+  assert.deepEqual(admission, [false, true], "A canceled native open blocked reusing the pane.");
+  const xdotool = args => run("xdotool", args, { timeout: 3000 });
+  const pane = page.locator(".simple-rust-source-host").filter({ hasNot: page.locator("pre") });
+  await expect(pane).toBeVisible({ timeout: 25000 });
+  await expect(page.locator('[aria-label="Files"] [title="sibling.txt"]')).toBeVisible();
+  const bounds = await pane.boundingBox();
+  assert.ok(bounds, "The native pane needs a visible editor rectangle.");
+  const window = await until(async () => {
+    const result = await xdotool(["search", "--onlyvisible", "--all", "--pid", String(app.pid), "--name", "^Hickory Docs"]).catch(() => null);
+    return result?.stdout.trim().split("\n")[0];
+  }, "the native KDE window");
+  await xdotool(["windowfocus", "--sync", window, "mousemove", "--window", window,
+    String(Math.round(bounds.x + 20)), String(Math.round(bounds.y + 10)), "click", "1",
+    "key", "--clearmodifiers", "ctrl+End", "x"]);
+  assert.ok((await readFile(source)).equals(fixture), "Typing must only change the editor draft.");
+  await xdotool(["key", "--clearmodifiers", "ctrl+s"]);
+  const expected = Buffer.concat([fixture, Buffer.from("x")]);
+  await until(async () => (await stat(source)).size === expected.length, "the native guarded save");
+  assert.ok((await readFile(source)).equals(expected), "Save must preserve every byte outside the native edit.");
+  console.log(`KDE native source smoke saved an exact edit in ${fixture.length} bytes.`);
+}
+
+async function verifyBrowserEditor(page) {
   const editor = page.locator(".cm-content").and(page.locator(`[aria-label=${JSON.stringify(file)}]`));
   const tree = page.locator('[aria-label="Files"]');
   await expect(editor).toHaveText("first line");
@@ -176,6 +202,26 @@ try {
   }
   assert.equal(await readFile(join(project, "colors.md"), "utf8"), visualSource);
   console.log(hostOnly ? "Shared Linux host smoke passed." : "KDE workspace smoke passed.");
+}
+
+try {
+  let page;
+  if (hostOnly) {
+    await until(() => port, "the workspace host");
+    browser = await chromium.launch({ headless: true });
+    page = await browser.newPage({ viewport: { width: 1100, height: 750 } });
+    const url = new URL(`http://127.0.0.1:${port}/simple.html`);
+    url.searchParams.set("path", file);
+    await page.goto(url.href);
+  } else {
+    await until(() => fetch(`${debug}/json/version`, { signal: AbortSignal.timeout(1000) })
+      .then(response => response.ok).catch(() => false), "Qt WebEngine");
+    browser = await chromium.connectOverCDP(debug, { noDefaults: true });
+    page = await until(() => browser.contexts().flatMap(context => context.pages())
+      .find(candidate => new URL(candidate.url()).pathname === "/simple.html"), "the workspace window");
+  }
+  if (nativeEditor) await verifyNativeEditor(page);
+  else await verifyBrowserEditor(page);
 } finally {
   try {
     if (browser) await browser.close();

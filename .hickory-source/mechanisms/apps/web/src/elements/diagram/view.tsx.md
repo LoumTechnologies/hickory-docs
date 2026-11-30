@@ -16,7 +16,7 @@ Present and edit the shared engine state. Browser-side revisions, pending reques
 
 <storycode:copy id="f-9a9c534677d6-GraphEditorPanel">
 import { workspaceLinkTarget, openDiagramLocation } from "../../lib/revealLine";
-import { Suspense, lazy, useEffect, useState } from "react";
+import { Suspense, lazy, useEffect, useRef, useState } from "react";
 import { request } from "../../api/client";
 
 import { DiagramPanel } from "../../components/DiagramPanel";
@@ -36,10 +36,17 @@ const GraphEditorPanel = lazy(() => import("../../components/graph/GraphEditorPa
 
 Capture a linked graph node double-click before label editing receives it. Recheck the owning source, resolve the node from the current diagram body and open through workspace navigation; stale or invalid scenes cannot request a file.
 
+Both source surfaces use the same code-model panel. Capture the current editor
+revision before each poll and after clicking a graph node. If the editor changes
+while a read is outstanding, discard that response and let the next poll capture
+the current source again. Closing the panel ends its polling.
+
 <storycode:copy id="f-9a9c534677d6-diagramView">
-function CodeModelDiagram({ path, script, captureSource }: { path: string; script: string; captureSource: () => () => boolean }) {
+export function CodeModelDiagram({ path, script, captureSource }: { path: string; script: string; captureSource: () => () => boolean }) {
   const [attempt, refresh] = useState(0);
   const [result, setResult] = useState<{ source?: string; error?: string }>({});
+  const capture = useRef(captureSource);
+  capture.current = captureSource;
   useEffect(() => {
     let live = true;
     setResult({});
@@ -47,17 +54,20 @@ function CodeModelDiagram({ path, script, captureSource }: { path: string; scrip
     let timer: ReturnType<typeof setTimeout>;
     let revision: string | undefined;
     async function read() {
+      if (!live) return;
+      const current = capture.current();
       try {
+        if (!current()) return;
         const update = await request<{ revision: string; scene: object | null }>(
           "POST", "/api/diagram/model", { uri, script, revision }
         );
-        if (live && update.scene) {
+        if (live && current() && update.scene) {
           revision = update.revision;
           setResult({ source: JSON.stringify(update.scene) });
         }
       } catch (error) {
         revision = undefined;
-        if (live) setResult({ error: String(error) });
+        if (live && current()) setResult({ error: String(error) });
       } finally {
         if (live) timer = setTimeout(read, 2500);
       }

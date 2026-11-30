@@ -5,31 +5,109 @@ For maintainers changing workspace services independently of the editor renderer
 
 Swift linguistic equality treats composed and decomposed Unicode forms as equal, but their UTF-8 bytes and UTF-16 offsets can differ. Source identity must preserve those differences. The witnesses require normalization-only edits to remain dirty and observable, retire older test observations, preserve real normalization proposals, reject superseded proposals and publish new language-snapshot bytes. They instantiate this product's own models; no language provider is simulated or started.
 
-Use one explicit byte comparator at source admission, stale-response checks and source-derived cache keys. Shared contiguous storage can return immediately; other values compare their actual UTF-8 bytes rather than a normalized form. An exact-text value supplies byte-based Equatable semantics to Observation and SwiftUI change detection without replacing the String API used by editor renderers. Source maps compare UTF-8 path keys and exact values rather than linguistic dictionary equality. Nil equality alone grants no positional authority; callers still require a captured source.
+Use one explicit byte comparator at source admission, stale-response checks and source-derived cache keys. Shared contiguous storage can return immediately. For independent storage, compare contiguous bytes with the platform memory comparator. TextKit can supply an Objective-C-backed string during a viewport refresh. Make that local value contiguous once so comparison can read a buffer without calling back into TextKit for each byte. An exact-text value supplies byte-based Equatable semantics to Observation and SwiftUI change detection without replacing the String API used by editor renderers. Source maps compare UTF-8 path keys and exact values. Callers still require a captured source for positional authority.
+
+Large drafts from the Rust editor retain their immutable snapshot. Compare
+them to the saved baseline or another draft without assembling the rope.
+When a consumer needs the full String, cache it on that snapshot so a
+background parser and a later Save can share the read.
+Mount and synchronize the Rust view from that snapshot. Metadata consumers
+can inspect the editor identity, selection or attachment without asking
+the retained source to assemble a String.
 
 <ui:copy id="native-exact-source-identity">
 import Foundation
-/** Linguistic equivalence cannot establish a code or protocol-byte revision. */
-func exactUTF8(_ lhs:String?,_ rhs:String?)->Bool {
-    switch (lhs,rhs) {
-    case (.none,.none):return true
-    case (.some(let lhs),.some(let rhs)):
-        if let equal=lhs.utf8.withContiguousStorageIfAvailable({left in
-            rhs.utf8.withContiguousStorageIfAvailable {right in
-                guard left.count==right.count else {return false}
-                if left.baseAddress==right.baseAddress {return true}
-                return left.elementsEqual(right)
+#if (os(macOS) || HICKORY_IOS_RUST_EDITOR) && canImport(HickoryRustEditor)
+import HickoryRustEditor
+
+private final class RetainedSourceText: @unchecked Sendable {
+    let snapshot: RustEditorSnapshot
+    private let lock = NSLock()
+    private var cached: String?
+
+    init(_ snapshot: RustEditorSnapshot) { self.snapshot = snapshot }
+
+    var hasMaterialized: Bool { lock.withLock { cached != nil } }
+
+    func read() -> String {
+        lock.withLock {
+            if let cached { return cached }
+            guard let text = snapshot.string(in: 0..<snapshot.length) else {
+                preconditionFailure("A complete, retained editor snapshot must be readable.")
             }
-        }).flatMap({$0}) {return equal}
-        return lhs.utf8.elementsEqual(rhs.utf8)
-    default:return false
+            cached = text
+            return text
+        }
+    }
+}
+#endif
+/** Linguistic equivalence cannot establish a code or protocol-byte revision. */
+func exactUTF8(_ lhs: String?, _ rhs: String?) -> Bool {
+    guard var lhs, var rhs else { return lhs == nil && rhs == nil }
+    return lhs.withUTF8 { left in
+        rhs.withUTF8 { right in
+            guard left.count == right.count else { return false }
+            if left.isEmpty || left.baseAddress == right.baseAddress { return true }
+            guard let a = left.baseAddress, let b = right.baseAddress else { return false }
+            return memcmp(a, b, left.count) == 0
+        }
     }
 }
 /** Observation must publish byte-distinct text even when String equality says equal. */
 struct ExactSourceText:Equatable,Sendable {
-    let text:String
-    init(_ text:String){self.text=text}
-    static func ==(lhs:Self,rhs:Self)->Bool {exactUTF8(lhs.text,rhs.text)}
+    private let stored: String
+    #if (os(macOS) || HICKORY_IOS_RUST_EDITOR) && canImport(HickoryRustEditor)
+    private let retained: RetainedSourceText?
+
+    init(_ snapshot: RustEditorSnapshot) {
+        stored = ""
+        retained = RetainedSourceText(snapshot)
+    }
+    #endif
+
+    init(_ text: String) {
+        stored = text
+        #if (os(macOS) || HICKORY_IOS_RUST_EDITOR) && canImport(HickoryRustEditor)
+        retained = nil
+        #endif
+    }
+
+    var text: String {
+        #if (os(macOS) || HICKORY_IOS_RUST_EDITOR) && canImport(HickoryRustEditor)
+        if let retained { return retained.read() }
+        #endif
+        return stored
+    }
+
+    var isRetained: Bool {
+        #if (os(macOS) || HICKORY_IOS_RUST_EDITOR) && canImport(HickoryRustEditor)
+        return retained != nil
+        #else
+        return false
+        #endif
+    }
+
+    #if (os(macOS) || HICKORY_IOS_RUST_EDITOR) && canImport(HickoryRustEditor)
+    var hasMaterializedText: Bool { retained?.hasMaterialized ?? true }
+    var retainedSnapshot: RustEditorSnapshot? { retained?.snapshot }
+    #endif
+
+    func matches(_ text: String) -> Bool {
+        #if (os(macOS) || HICKORY_IOS_RUST_EDITOR) && canImport(HickoryRustEditor)
+        if let retained { return retained.snapshot.matchesText(text) }
+        #endif
+        return exactUTF8(stored, text)
+    }
+
+    static func ==(lhs: Self, rhs: Self) -> Bool {
+        #if (os(macOS) || HICKORY_IOS_RUST_EDITOR) && canImport(HickoryRustEditor)
+        if let left = lhs.retained, let right = rhs.retained {
+            return left.snapshot.hasSameText(as: right.snapshot)
+        }
+        if let right = rhs.retained { return right.snapshot.matchesText(lhs.stored) }
+        #endif
+        return lhs.matches(rhs.stored)
+    }
 }
 func exactSourceValues(_ values:[String:String])->[Data:ExactSourceText] {
     Dictionary(uniqueKeysWithValues:values.map {(Data($0.key.utf8),ExactSourceText($0.value))})
@@ -39,6 +117,9 @@ func exactSourceValues(_ values:[String:String])->[Data:ExactSourceText] {
 <ui:copy id="native-source-revision-witness">
 import XCTest
 import Observation
+#if os(macOS)
+import AppKit
+#endif
 @testable import HickorySimple
 @MainActor final class SourceRevisionTests:XCTestCase {
     let before="let value = \"\u{e9}\"\n"
@@ -58,6 +139,17 @@ import Observation
         XCTAssertEqual(a,b);XCTAssertEqual(a.utf8.count,b.utf8.count)
         XCTAssertFalse(exactUTF8(a,b));XCTAssertNotEqual(ExactSourceText(a),ExactSourceText(b))
     }
+    #if os(macOS)
+    func testTextKitSourceComparisonPreservesExactBytesNearEOF() {
+        let prefix = String(repeating: "let value = \"🦔\"\r\n", count: 8192)
+        let original = prefix + "a\u{315}\u{300}"
+        let reordered = prefix + "a\u{300}\u{315}"
+        let storage = NSTextStorage(string: original)
+        XCTAssertEqual(storage.string, reordered)
+        XCTAssertTrue(exactUTF8(storage.string, original))
+        XCTAssertFalse(exactUTF8(storage.string, reordered))
+    }
+    #endif
     func testTestObservationRejectsDifferentSourceBytes() {
         let a=TestSourceSnapshot(workspace:"root",request:TestSourceRequest(path:"source.txt",source:before,projectEntry:nil))
         let b=TestSourceSnapshot(workspace:"root",request:TestSourceRequest(path:"source.txt",source:after,projectEntry:nil))

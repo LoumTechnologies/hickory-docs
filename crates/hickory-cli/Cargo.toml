@@ -97,7 +97,7 @@ hick-merge = { path = "../hick-merge" }
 # tree, without weaving every document in the folder on every listing.
 regex = "1"
 hick-formula = { version = "0.1", path = "../hick-formula" }
-hickory-workspace = { version = "0.1", path = "../hickory-workspace" }
+hickory-workspace = { version = "0.1", path = "../hickory-workspace", features = ["accelerated-history"] }
 # Machine identity and the mutual key list: a machine is a keypair, a fleet is
 # a list of public keys, and there is no account and no server.
 hickory-fleet = { path = "../hickory-fleet" }

@@ -1,0 +1,23 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net10.0-windows</TargetFramework>
+    <OutputType>WinExe</OutputType>
+    <UseWindowsForms>true</UseWindowsForms>
+    <EnableWindowsTargeting>true</EnableWindowsTargeting>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+  </PropertyGroup>
+  <PropertyGroup Condition="'$(HickEditorWebView2)' == 'true'">
+    <DefineConstants>$(DefineConstants);HICK_EDITOR_WEBVIEW2</DefineConstants>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="../control/Hickory.Editor.WinForms.csproj"/>
+    <None Include="$(HickEditorNative)" Link="hick_editor.dll"
+          CopyToOutputDirectory="PreserveNewest" Condition="'$(HickEditorNative)' != ''"/>
+  </ItemGroup>
+  <Target Name="UseWinFormsWebView" BeforeTargets="ResolveAssemblyReferences" Condition="'$(HickEditorWebView2)' == 'true'">
+    <ItemGroup>
+      <Reference Remove="@(Reference)" Condition="'%(Reference.Filename)' == 'Microsoft.Web.WebView2.Wpf'" />
+    </ItemGroup>
+  </Target>
+</Project>

@@ -312,14 +312,19 @@ mixed snapshot. The response lists every construction entry used for protection.
 /// Reobserve an exact ordinary source path without acquiring compiler context.
 /// Publication callers still own generated, live-room and editor authority.
 pub(super) fn saved_target(root: &Path, path: &str) -> Result<(PathBuf, SavedSource), String> {
+    let full = exact_saved_path(root, path)?;
+    let saved = read_saved(&full)?;
+    Ok((full, saved))
+}
+
+/// Ordinary source history uses the same exact namespace with its own byte budget.
+pub(super) fn exact_saved_path(root: &Path, path: &str) -> Result<PathBuf, String> {
     let mut names = Names {
         entries: BTreeMap::new(),
         count: 0,
         bytes: 0,
     };
-    let full = confined(root, path, &mut names)?;
-    let saved = read_saved(&full)?;
-    Ok((full, saved))
+    confined(root, path, &mut names)
 }
 fn default_project_entry(root: &Path) -> Result<Option<String>, String> {
     #[cfg(unix)]{return super::workspace_entry_authority::configured_entry(root);}

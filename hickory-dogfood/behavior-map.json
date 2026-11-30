@@ -19658,7 +19658,7 @@
       "owner": "support",
       "used_by": [],
       "role": "build-and-assets",
-      "sha256": "2281cc1289f143fb9ff06f6d113031e28276c3d59102e298210b0fd1e6ac7e50"
+      "sha256": "fa164de1bfc0a0e514efb907be80455f1d977994202f246fab6c2b408e5ca78c"
     },
     "Cargo.toml": {
       "source": ".hickory-source/support/files/Cargo.toml.md",
@@ -36081,6 +36081,842 @@
       "anchor": "output-b360a6d46b8d",
       "narrative_owner": "mechanism:crates/hick-dap"
     },
+    "crates/hick-editor/Cargo.toml": {
+      "source": ".hickory-source/mechanisms/crates/hick-editor/text-buffer.md",
+      "owner": "shared",
+      "used_by": [],
+      "role": "build-and-assets",
+      "sha256": "bf06f4edf764d67a72cac926ff8eb0bc21f11db994d77846d7d7a6fa727a8174",
+      "construction": "fragments",
+      "fragments": [
+        "editor-buffer-manifest"
+      ],
+      "narrative_owner": "mechanism:crates/hick-editor"
+    },
+    "crates/hick-editor/Package.swift": {
+      "source": ".hickory-source/mechanisms/crates/hick-editor/macos-host.md",
+      "owner": "shared",
+      "used_by": [],
+      "role": "build-and-assets",
+      "sha256": "6c8d63589319ff6c0a053af5bfd5092c1a87d5414068ca16e279183fcf723136",
+      "construction": "fragments",
+      "fragments": [
+        "editor-swift-package"
+      ],
+      "narrative_owner": "mechanism:crates/hick-editor"
+    },
+    "crates/hick-editor/include/module.modulemap": {
+      "source": ".hickory-source/mechanisms/crates/hick-editor/macos-host.md",
+      "owner": "shared",
+      "used_by": [],
+      "role": "build-and-assets",
+      "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+      "construction": "fragments",
+      "fragments": [
+        "editor-swift-abi-module"
+      ],
+      "narrative_owner": "mechanism:crates/hick-editor"
+    },
+    "crates/hick-editor/apple/RustEditor.swift": {
+      "source": ".hickory-source/mechanisms/crates/hick-editor/macos-host.md",
+      "owner": "shared",
+      "used_by": [],
+      "role": "implementation",
+      "sha256": "8b6f2578c4c9c0d1e7ea2b60ab8c6bd2889e936a1c4b2488e780221b8cd15393",
+      "construction": "fragments",
+      "fragments": [
+        "editor-swiftui-buffer",
+        "editor-swiftui-presentation",
+        "editor-swiftui-geometry",
+        "editor-swiftui-draw",
+        "editor-swiftui-input",
+        "editor-swiftui-uikit",
+        "editor-swiftui-uikit-scroll",
+        "editor-swiftui-uikit-indicator",
+        "editor-swiftui-uikit-edits",
+        "editor-swiftui-uikit-replicas",
+        "editor-swiftui-uikit-presence",
+        "editor-swiftui-uikit-responder",
+        "editor-swiftui-uikit-indicator-view",
+        "editor-swiftui-uikit-peer-overlay",
+        "editor-swiftui-room"
+      ],
+      "narrative_owner": "mechanism:crates/hick-editor"
+    },
+    "crates/hick-editor/examples/ios/Witness.swift": {
+      "source": ".hickory-source/mechanisms/crates/hick-editor/macos-host.md",
+      "owner": "shared",
+      "used_by": [],
+      "role": "test",
+      "sha256": "f3c0eaa90fa5b4889b98c6ccad3b980adecf86b5b9bbb8deeeef79e4bdc942a5",
+      "construction": "fragments",
+      "fragments": [
+        "editor-swiftui-uikit-witness",
+        "editor-swiftui-uikit-replica-witness"
+      ],
+      "narrative_owner": "mechanism:crates/hick-editor"
+    },
+    "crates/hick-editor/examples/ios/Info.plist": {
+      "source": ".hickory-source/mechanisms/crates/hick-editor/macos-host.md",
+      "owner": "shared",
+      "used_by": [],
+      "role": "build-and-assets",
+      "sha256": "22ab6cebcd4a7675d2213a83d67a36c2acc261a17d9d08b89fb3531140057423",
+      "construction": "fragments",
+      "fragments": [
+        "editor-swiftui-uikit-witness-app"
+      ],
+      "narrative_owner": "mechanism:crates/hick-editor"
+    },
+    "crates/hick-editor/examples/macos-reference.swift": {
+      "source": ".hickory-source/mechanisms/crates/hick-editor/macos-host.md",
+      "owner": "shared",
+      "used_by": [],
+      "role": "test",
+      "sha256": "58d6c984df07ad92cfed6aadb5f1b061cf68418d6ae36869ef24aac6b49b39c4",
+      "construction": "fragments",
+      "fragments": [
+        "editor-appkit-surfaces",
+        "editor-appkit-capture-types",
+        "editor-appkit-capture-replay",
+        "editor-appkit-fixture",
+        "editor-appkit-workload",
+        "editor-appkit-capture-render",
+        "editor-appkit-edit-boundary",
+        "editor-appkit-collaboration-witness"
+      ],
+      "narrative_owner": "mechanism:crates/hick-editor"
+    },
+    "crates/hick-editor/examples/workloads.rs": {
+      "source": ".hickory-source/mechanisms/crates/hick-editor/text-buffer.md",
+      "owner": "shared",
+      "used_by": [],
+      "role": "implementation",
+      "sha256": "3f5d180fc42ab65a0a08bfa2b72c4a3190cad99d9cd0d98756325e336189bd6f",
+      "construction": "fragments",
+      "fragments": [
+        "editor-buffer-workloads"
+      ],
+      "narrative_owner": "mechanism:crates/hick-editor"
+    },
+    "crates/hick-editor/include/hick_editor.h": {
+      "source": ".hickory-source/mechanisms/crates/hick-editor/macos-host.md",
+      "owner": "shared",
+      "used_by": [],
+      "role": "implementation",
+      "sha256": "2dee3ef479715d9601b04de1c2c6ef529f472961fd62f34adb102305573ad010",
+      "construction": "fragments",
+      "fragments": [
+        "editor-c-header"
+      ],
+      "narrative_owner": "mechanism:crates/hick-editor"
+    },
+    "crates/hick-editor/src/ffi.rs": {
+      "source": ".hickory-source/mechanisms/crates/hick-editor/macos-host.md",
+      "owner": "shared",
+      "used_by": [],
+      "role": "implementation",
+      "sha256": "6ef1d9d150cad2c2b4096cb685013521997606f2bebe4ff72305c6c65ed123f4",
+      "construction": "fragments",
+      "fragments": [
+        "editor-c-ownership",
+        "editor-c-ranges",
+        "editor-c-edit",
+        "editor-c-ownership-test",
+        "editor-browser-wasm-collaboration"
+      ],
+      "narrative_owner": "mechanism:crates/hick-editor"
+    },
+    "crates/hick-editor/src/lib.rs": {
+      "source": ".hickory-source/mechanisms/crates/hick-editor/text-buffer.md",
+      "owner": "shared",
+      "used_by": [],
+      "role": "implementation",
+      "sha256": "fa06a397f11d31a91c441c99b71bd21f246793450e3d04fa4b74c00c879e8779",
+      "construction": "fragments",
+      "fragments": [
+        "editor-buffer-snapshots",
+        "editor-buffer-replacements",
+        "editor-markdown-table-index"
+      ],
+      "narrative_owner": "mechanism:crates/hick-editor"
+    },
+    "crates/hick-editor/tests/buffer.rs": {
+      "source": ".hickory-source/mechanisms/crates/hick-editor/text-buffer.md",
+      "owner": "shared",
+      "used_by": [],
+      "role": "test",
+      "sha256": "fc7b412168537815e62fd4e272203f0b100bebfe0756a59a35f1fca4a593825a",
+      "construction": "fragments",
+      "fragments": [
+        "editor-buffer-coordinate-tests"
+      ],
+      "narrative_owner": "mechanism:crates/hick-editor"
+    },
+    "crates/hick-editor/src/collaboration.rs": {
+      "source": ".hickory-source/mechanisms/crates/hick-editor/collaboration.md",
+      "owner": "shared",
+      "used_by": [],
+      "role": "implementation",
+      "sha256": "633d0e71f0a7be18ec080abc4f4a16b7c974fc24f26aa865f01527b8086c3400",
+      "construction": "fragments",
+      "fragments": [
+        "editor-collaboration-replica",
+        "editor-collaboration-local",
+        "editor-collaboration-merge",
+        "editor-collaboration-delta",
+        "editor-collaboration-anchor"
+      ],
+      "narrative_owner": "mechanism:crates/hick-editor"
+    },
+    "crates/hick-editor/tests/collaboration.rs": {
+      "source": ".hickory-source/mechanisms/crates/hick-editor/collaboration.md",
+      "owner": "shared",
+      "used_by": [],
+      "role": "test",
+      "sha256": "fc488f06bb26c5fe15e854573e9f7c81f3cb1ab6a0a5a8772415653fb66afd3e",
+      "construction": "fragments",
+      "fragments": [
+        "editor-collaboration-convergence-test",
+        "editor-collaboration-delivery-test",
+        "editor-collaboration-recovery-test",
+        "editor-collaboration-wire-test",
+        "editor-collaboration-anchor-test"
+      ],
+      "narrative_owner": "mechanism:crates/hick-editor"
+    },
+    "crates/hick-editor/src/wrapping.rs": {
+      "source": ".hickory-source/mechanisms/crates/hick-editor/wrapping.md",
+      "owner": "shared",
+      "used_by": [],
+      "role": "implementation",
+      "sha256": "670bb21068073d51546620da81c25fa60cb69a7cd412d8677e3244ac430858a4",
+      "construction": "fragments",
+      "fragments": [
+        "editor-wrap-candidates",
+        "editor-wrap-search",
+        "editor-wrap-ffi"
+      ],
+      "narrative_owner": "mechanism:crates/hick-editor"
+    },
+    "crates/hick-editor/tests/wrapping.rs": {
+      "source": ".hickory-source/mechanisms/crates/hick-editor/wrapping.md",
+      "owner": "shared",
+      "used_by": [],
+      "role": "test",
+      "sha256": "adbd9611811457fd103faf0844235afe13702e92936540fb70535f8257ac13a6",
+      "construction": "fragments",
+      "fragments": [
+        "editor-wrap-witness"
+      ],
+      "narrative_owner": "mechanism:crates/hick-editor"
+    },
+    "crates/hick-editor/src/layout.rs": {
+      "source": ".hickory-source/mechanisms/crates/hick-editor/projection.md",
+      "owner": "shared",
+      "used_by": [],
+      "role": "implementation",
+      "sha256": "b490b0a7c864458132ef0a2fa2b1b2a11e8e54c83dcc68adf2d5382a709ab6ac",
+      "construction": "fragments",
+      "fragments": [
+        "editor-layout-build",
+        "editor-layout-seek"
+      ],
+      "narrative_owner": "mechanism:crates/hick-editor"
+    },
+    "crates/hick-editor/src/layout_ffi.rs": {
+      "source": ".hickory-source/mechanisms/crates/hick-editor/projection.md",
+      "owner": "shared",
+      "used_by": [],
+      "role": "implementation",
+      "sha256": "71072bfe5f05ad991e020fcbc046d7607d275fefe98f47b66cacf3f2b4dfe635",
+      "construction": "fragments",
+      "fragments": [
+        "editor-layout-ffi-ownership",
+        "editor-layout-ffi-queries"
+      ],
+      "narrative_owner": "mechanism:crates/hick-editor"
+    },
+    "crates/hick-editor/tests/layout.rs": {
+      "source": ".hickory-source/mechanisms/crates/hick-editor/projection.md",
+      "owner": "shared",
+      "used_by": [],
+      "role": "test",
+      "sha256": "3ecb8fe9e4a3aad3a2fcb2cf6e2422010dcec8db32d2e024374f1daf83b00d03",
+      "construction": "fragments",
+      "fragments": [
+        "editor-layout-bidirectional-test",
+        "editor-layout-refusal-test",
+        "editor-layout-large-test"
+      ],
+      "narrative_owner": "mechanism:crates/hick-editor"
+    },
+    "crates/hick-editor/examples/macos-rich.swift": {
+      "source": ".hickory-source/mechanisms/crates/hick-editor/projection.md",
+      "owner": "shared",
+      "used_by": [],
+      "role": "test",
+      "sha256": "a42a6a530032c072b04e96e9073586a0cc6b9730e486d617a29b8361c25fbcb4",
+      "construction": "fragments",
+      "fragments": [
+        "editor-rich-mount",
+        "editor-rich-render"
+      ],
+      "narrative_owner": "mechanism:crates/hick-editor"
+    },
+    "crates/hick-editor/src/wasm.rs": {
+      "source": ".hickory-source/mechanisms/crates/hick-editor/browser-host.md",
+      "owner": "shared",
+      "used_by": [],
+      "role": "implementation",
+      "sha256": "fe4df562db238a538eb05f2fa9430e36a21716cef81af5723ec735b80d2e8e70",
+      "construction": "fragments",
+      "fragments": [
+        "editor-browser-wasm-allocation"
+      ],
+      "narrative_owner": "mechanism:crates/hick-editor"
+    },
+    "apps/web/examples/rust-editor/buffer.ts": {
+      "source": ".hickory-source/mechanisms/crates/hick-editor/browser-host.md",
+      "owner": "shared",
+      "used_by": [],
+      "role": "implementation",
+      "sha256": "8b978c1a05006bc7dd422c6c135065a34846dd9a05dc6def73fe358f85d6531e",
+      "construction": "fragments",
+      "fragments": [
+        "editor-browser-wasm-memory",
+        "editor-browser-snapshot",
+        "editor-browser-room-transport"
+      ],
+      "narrative_owner": "mechanism:crates/hick-editor"
+    },
+    "apps/web/examples/rust-editor/Editor.tsx": {
+      "source": ".hickory-source/mechanisms/crates/hick-editor/browser-host.md",
+      "owner": "shared",
+      "used_by": [],
+      "role": "implementation",
+      "sha256": "1e595b1a76ffebcbdb621a0b2160178d8427fd742dd0242d905b15913542c3be",
+      "construction": "fragments",
+      "fragments": [
+        "editor-browser-mount",
+        "editor-browser-coordinates",
+        "editor-browser-input"
+      ],
+      "narrative_owner": "mechanism:crates/hick-editor"
+    },
+    "apps/web/examples/rust-editor/code-wrap-worker.ts": {
+      "source": ".hickory-source/mechanisms/crates/hick-editor/browser-host.md",
+      "owner": "shared",
+      "used_by": [],
+      "role": "implementation",
+      "sha256": "7d2e30a4479f24c8f490b52f887b9a28c00d49b3408bc09da6acccdea931360b",
+      "construction": "fragments",
+      "fragments": [
+        "editor-browser-code-wrap-worker"
+      ],
+      "narrative_owner": "mechanism:crates/hick-editor"
+    },
+    "apps/web/examples/rust-editor/editor.css": {
+      "source": ".hickory-source/mechanisms/crates/hick-editor/browser-host.md",
+      "owner": "shared",
+      "used_by": [],
+      "role": "implementation",
+      "sha256": "f0eabb9223157faad99aba9c3990732b7957df7b4fca3f68187d6d98cf93937e",
+      "construction": "fragments",
+      "fragments": [
+        "editor-browser-style"
+      ],
+      "narrative_owner": "mechanism:crates/hick-editor"
+    },
+    "apps/web/examples/rust-editor/index.html": {
+      "source": ".hickory-source/mechanisms/crates/hick-editor/browser-host.md",
+      "owner": "shared",
+      "used_by": [],
+      "role": "implementation",
+      "sha256": "ad00d8bf284efdcf6f95bbc8c406784ee38b3a0ffadb2c0565b33bb4d7b6eee8",
+      "construction": "fragments",
+      "fragments": [
+        "editor-browser-fixture-page"
+      ],
+      "narrative_owner": "mechanism:crates/hick-editor"
+    },
+    "apps/web/examples/rust-editor/fixture.tsx": {
+      "source": ".hickory-source/mechanisms/crates/hick-editor/browser-host.md",
+      "owner": "shared",
+      "used_by": [],
+      "role": "implementation",
+      "sha256": "b2b6888a8e3b371bdab62b46ac873e94b1ea6087293b70abb6e6471c71a28030",
+      "construction": "fragments",
+      "fragments": [
+        "editor-browser-fixture-modes"
+      ],
+      "narrative_owner": "mechanism:crates/hick-editor"
+    },
+    "apps/web/examples/rust-editor/verify.mjs": {
+      "source": ".hickory-source/mechanisms/crates/hick-editor/browser-host.md",
+      "owner": "shared",
+      "used_by": [],
+      "role": "test",
+      "sha256": "3326d90c28d87844d262e2e47acd8a9b328f95a9d0e40d6e0bf59419b711c686",
+      "construction": "fragments",
+      "fragments": [
+        "editor-browser-fixture-replay"
+      ],
+      "narrative_owner": "mechanism:crates/hick-editor"
+    },
+    "crates/hick-editor/examples/qt/rust_editor.hpp": {
+      "source": ".hickory-source/mechanisms/crates/hick-editor/qt-host.md",
+      "owner": "shared",
+      "used_by": [],
+      "role": "implementation",
+      "sha256": "fcc503970a03ba56520f744a3d47ed9a2d52957b75ec7e90d2f58784ed9271c2",
+      "construction": "fragments",
+      "fragments": [
+        "editor-qt-widget-interface"
+      ],
+      "narrative_owner": "mechanism:crates/hick-editor"
+    },
+    "crates/hick-editor/examples/qt/rust_editor.cpp": {
+      "source": ".hickory-source/mechanisms/crates/hick-editor/qt-host.md",
+      "owner": "shared",
+      "used_by": [],
+      "role": "implementation",
+      "sha256": "055a43378b83f7a74c190811c6b05cadbf1e8957f1081286a40afe4af01c5036",
+      "construction": "fragments",
+      "fragments": [
+        "editor-qt-edit-span",
+        "editor-qt-mount",
+        "editor-qt-window",
+        "editor-qt-scroll",
+        "editor-qt-replica",
+        "editor-qt-commit",
+        "editor-qt-room"
+      ],
+      "narrative_owner": "mechanism:crates/hick-editor"
+    },
+    "crates/hick-editor/examples/gtk/rust_editor.hpp": {
+      "source": ".hickory-source/mechanisms/crates/hick-editor/gtk-host.md",
+      "owner": "shared",
+      "used_by": [],
+      "role": "implementation",
+      "sha256": "1b1b72737f796e0e782a26c6934fa5406ef4c6ed791de60a824871d14c22a911",
+      "construction": "fragments",
+      "fragments": [
+        "editor-gtk-interface"
+      ],
+      "narrative_owner": "mechanism:crates/hick-editor"
+    },
+    "crates/hick-editor/examples/gtk/rust_editor.cpp": {
+      "source": ".hickory-source/mechanisms/crates/hick-editor/gtk-host.md",
+      "owner": "shared",
+      "used_by": [],
+      "role": "implementation",
+      "sha256": "fa8857c96ee8e779e78667746a20b0c6431d4067c1bc11ac2bd8e8ee3efa1110",
+      "construction": "fragments",
+      "fragments": [
+        "editor-gtk-window",
+        "editor-gtk-edits",
+        "editor-gtk-scroll",
+        "editor-gtk-native-wrap",
+        "editor-gtk-history",
+        "editor-gtk-clipboard",
+        "editor-gtk-tables",
+        "editor-gtk-equations",
+        "editor-gtk-mathjax",
+        "editor-gtk-collaboration",
+        "editor-gtk-presence",
+        "editor-gtk-mount"
+      ],
+      "narrative_owner": "mechanism:crates/hick-editor"
+    },
+    "crates/hick-editor/examples/gtk/mathjax_equation.cjs": {
+      "source": ".hickory-source/mechanisms/crates/hick-editor/gtk-host.md",
+      "owner": "shared",
+      "used_by": [],
+      "role": "implementation",
+      "sha256": "9d118865fd9f57cc7ce38f753a57d8172500f11a911fe4a6d7baea4dde144b86",
+      "construction": "fragments",
+      "fragments": [
+        "editor-gtk-mathjax-helper"
+      ],
+      "narrative_owner": "mechanism:crates/hick-editor"
+    },
+    "crates/hick-editor/examples/gtk/editor_room.hpp": {
+      "source": ".hickory-source/mechanisms/crates/hick-editor/gtk-host.md",
+      "owner": "shared",
+      "used_by": [],
+      "role": "implementation",
+      "sha256": "c4a58b92c880e58ed6d0d7a328e8b1194808197cec5f5d8bf852325d570ee851",
+      "construction": "fragments",
+      "fragments": [
+        "editor-gtk-room-interface"
+      ],
+      "narrative_owner": "mechanism:crates/hick-editor"
+    },
+    "crates/hick-editor/examples/gtk/editor_room.cpp": {
+      "source": ".hickory-source/mechanisms/crates/hick-editor/gtk-host.md",
+      "owner": "shared",
+      "used_by": [],
+      "role": "implementation",
+      "sha256": "0afb20d2175034a67fddb87ac229c9651b52d06344a0ff98c933158e03af2681",
+      "construction": "fragments",
+      "fragments": [
+        "editor-gtk-room-transport"
+      ],
+      "narrative_owner": "mechanism:crates/hick-editor"
+    },
+    "crates/hick-editor/examples/gtk/CMakeLists.txt": {
+      "source": ".hickory-source/mechanisms/crates/hick-editor/gtk-host.md",
+      "owner": "shared",
+      "used_by": [],
+      "role": "implementation",
+      "sha256": "f33dc8263779286521e356c485a9dc779450425d37069361e5401132c45fd397",
+      "construction": "fragments",
+      "fragments": [
+        "editor-gtk-cmake"
+      ],
+      "narrative_owner": "mechanism:crates/hick-editor"
+    },
+    "crates/hick-editor/examples/gtk/verify_room.py": {
+      "source": ".hickory-source/mechanisms/crates/hick-editor/gtk-host.md",
+      "owner": "shared",
+      "used_by": [],
+      "role": "test",
+      "sha256": "7e398aa62a7280f6c950c5d77f153b24e55295dd5ac679846e94fab4dac82d8d",
+      "construction": "fragments",
+      "fragments": [
+        "editor-gtk-room-driver"
+      ],
+      "narrative_owner": "mechanism:crates/hick-editor"
+    },
+    "crates/hick-editor/examples/gtk/verify.cpp": {
+      "source": ".hickory-source/mechanisms/crates/hick-editor/gtk-host.md",
+      "owner": "shared",
+      "used_by": [],
+      "role": "test",
+      "sha256": "596cb096b3d4423b0f1d968f150fb8dda8b96f33492cac90e14d3c6d3f88eaa8",
+      "construction": "fragments",
+      "fragments": [
+        "editor-gtk-replay"
+      ],
+      "narrative_owner": "mechanism:crates/hick-editor"
+    },
+    "crates/hick-editor/examples/qt/CMakeLists.txt": {
+      "source": ".hickory-source/mechanisms/crates/hick-editor/qt-host.md",
+      "owner": "shared",
+      "used_by": [],
+      "role": "implementation",
+      "sha256": "b20ac0510318ea40fdc9a81d4372e886d77bae3bee18eacee47af5cd356cd538",
+      "construction": "fragments",
+      "fragments": [
+        "editor-qt-cmake"
+      ],
+      "narrative_owner": "mechanism:crates/hick-editor"
+    },
+    "crates/hick-editor/examples/qt/verify.cpp": {
+      "source": ".hickory-source/mechanisms/crates/hick-editor/qt-host.md",
+      "owner": "shared",
+      "used_by": [],
+      "role": "test",
+      "sha256": "978b6dc3f4103e6c897174e857ec8345905df1ff507ed3a5a854668c42a3a126",
+      "construction": "fragments",
+      "fragments": [
+        "editor-qt-replay",
+        "editor-qt-large-workload"
+      ],
+      "narrative_owner": "mechanism:crates/hick-editor"
+    },
+    "crates/hick-editor/examples/android/editor_jni.c": {
+      "source": ".hickory-source/mechanisms/crates/hick-editor/android-host.md",
+      "owner": "shared",
+      "used_by": [],
+      "role": "implementation",
+      "sha256": "307dadc1214fd3a3ebca48db6b5d89edbf385027ec1b14ca8545f238943c8d10",
+      "construction": "fragments",
+      "fragments": [
+        "editor-android-jni-lifetimes",
+        "editor-android-jni-slices"
+      ],
+      "narrative_owner": "mechanism:crates/hick-editor"
+    },
+    "crates/hick-editor/android/src/main/kotlin/org/hickorydocs/editor/NativeEditor.kt": {
+      "source": ".hickory-source/mechanisms/crates/hick-editor/android-host.md",
+      "owner": "shared",
+      "used_by": [],
+      "role": "implementation",
+      "sha256": "c9d6639d1ce7ed827a3069e8f459cecbb3fb5346567390bf1f390b822cbb3170",
+      "construction": "fragments",
+      "fragments": [
+        "editor-android-kotlin-ownership"
+      ],
+      "narrative_owner": "mechanism:crates/hick-editor"
+    },
+    "crates/hick-editor/android/src/main/kotlin/org/hickorydocs/editor/EditorRoom.kt": {
+      "source": ".hickory-source/mechanisms/crates/hick-editor/android-host.md",
+      "owner": "shared",
+      "used_by": [],
+      "role": "implementation",
+      "sha256": "6c3d4b54d75cbe3b9098fa83fe030fb3c596aba68de59508c7fa35cd9a6940c7",
+      "construction": "fragments",
+      "fragments": [
+        "editor-android-room"
+      ],
+      "narrative_owner": "mechanism:crates/hick-editor"
+    },
+    "crates/hick-editor/android/src/main/kotlin/org/hickorydocs/editor/RustEditor.kt": {
+      "source": ".hickory-source/mechanisms/crates/hick-editor/android-host.md",
+      "owner": "shared",
+      "used_by": [],
+      "role": "implementation",
+      "sha256": "628413be341ef28ed0ae1ca9e7a7f8e74951e7b074ec3e17281c730a09791661",
+      "construction": "fragments",
+      "fragments": [
+        "editor-android-compose-mount",
+        "editor-android-window",
+        "editor-android-view",
+        "editor-android-native-input"
+      ],
+      "narrative_owner": "mechanism:crates/hick-editor"
+    },
+    "crates/hick-editor/android/build.gradle.kts": {
+      "source": ".hickory-source/mechanisms/crates/hick-editor/android-host.md",
+      "owner": "shared",
+      "used_by": [],
+      "role": "implementation",
+      "sha256": "b52ff4ba0e94caa5af71ab0a20c0dd5775b0b0419ae4bc96b9db6f8c23968210",
+      "construction": "fragments",
+      "fragments": [
+        "editor-android-library-build"
+      ],
+      "narrative_owner": "mechanism:crates/hick-editor"
+    },
+    "crates/hick-editor/android/consumer-rules.pro": {
+      "source": ".hickory-source/mechanisms/crates/hick-editor/android-host.md",
+      "owner": "shared",
+      "used_by": [],
+      "role": "implementation",
+      "sha256": "882d410546dd06a84efeb39504b31c04541a85d4bb7cae97ed31ec2b5bc14d3d",
+      "construction": "fragments",
+      "fragments": [
+        "editor-android-consumer-rules"
+      ],
+      "narrative_owner": "mechanism:crates/hick-editor"
+    },
+    "crates/hick-editor/examples/android/build-jni.sh": {
+      "source": ".hickory-source/mechanisms/crates/hick-editor/android-host.md",
+      "owner": "shared",
+      "used_by": [],
+      "role": "implementation",
+      "sha256": "5fd7f917f3f14ebf24c72fd16638c85f85f92020096a64767cc4792aa5e0a704",
+      "construction": "fragments",
+      "fragments": [
+        "editor-android-link"
+      ],
+      "narrative_owner": "mechanism:crates/hick-editor"
+    },
+    "crates/hick-editor/examples/android/settings.gradle.kts": {
+      "source": ".hickory-source/mechanisms/crates/hick-editor/android-host.md",
+      "owner": "shared",
+      "used_by": [],
+      "role": "implementation",
+      "sha256": "26b672e91a63bdeb5cf9c57b68235526255e6bc67ebcb176e664640960edf3b5",
+      "construction": "fragments",
+      "fragments": [
+        "editor-android-gradle-repositories"
+      ],
+      "narrative_owner": "mechanism:crates/hick-editor"
+    },
+    "crates/hick-editor/examples/android/build.gradle.kts": {
+      "source": ".hickory-source/mechanisms/crates/hick-editor/android-host.md",
+      "owner": "shared",
+      "used_by": [],
+      "role": "implementation",
+      "sha256": "4b271652743e4c07fe5ef6465dfae2798913f63dede8a513e3e0121048c5a45a",
+      "construction": "fragments",
+      "fragments": [
+        "editor-android-gradle-build"
+      ],
+      "narrative_owner": "mechanism:crates/hick-editor"
+    },
+    "crates/hick-editor/examples/android/gradle.properties": {
+      "source": ".hickory-source/mechanisms/crates/hick-editor/android-host.md",
+      "owner": "shared",
+      "used_by": [],
+      "role": "implementation",
+      "sha256": "5c00ac5df23c7f00fc4e8b7df15f20b52bf6fd2b2d98339f8371ee885efc6f2f",
+      "construction": "fragments",
+      "fragments": [
+        "editor-android-gradle-properties"
+      ],
+      "narrative_owner": "mechanism:crates/hick-editor"
+    },
+    "crates/hick-editor/examples/android/src/main/AndroidManifest.xml": {
+      "source": ".hickory-source/mechanisms/crates/hick-editor/android-host.md",
+      "owner": "shared",
+      "used_by": [],
+      "role": "implementation",
+      "sha256": "255bad88496c6b4c258d5a0c4d93c803d015c2142e4ecfdfe99a77dbe59637d4",
+      "construction": "fragments",
+      "fragments": [
+        "editor-android-fixture-manifest"
+      ],
+      "narrative_owner": "mechanism:crates/hick-editor"
+    },
+    "crates/hick-editor/examples/android/src/main/kotlin/org/hickorydocs/editor/fixture/FixtureActivity.kt": {
+      "source": ".hickory-source/mechanisms/crates/hick-editor/android-host.md",
+      "owner": "shared",
+      "used_by": [],
+      "role": "test",
+      "sha256": "e574654357196f383de3ba9bec4cacd9338c63a8766a57578f0d3329524c4e23",
+      "construction": "fragments",
+      "fragments": [
+        "editor-android-fixture-mount",
+        "editor-android-fixture-record"
+      ],
+      "narrative_owner": "mechanism:crates/hick-editor"
+    },
+    "crates/hick-editor/examples/android/verify.py": {
+      "source": ".hickory-source/mechanisms/crates/hick-editor/android-host.md",
+      "owner": "shared",
+      "used_by": [],
+      "role": "test",
+      "sha256": "d78fc0ef965228dceb1a77ab9d57bc0708fcda01496d95bd3dd033fc661c3b93",
+      "construction": "fragments",
+      "fragments": [
+        "editor-android-adb-replay"
+      ],
+      "narrative_owner": "mechanism:crates/hick-editor"
+    },
+    "crates/hick-editor/examples/windows/control/NativeBuffer.cs": {
+      "source": ".hickory-source/mechanisms/crates/hick-editor/windows-host.md",
+      "owner": "shared",
+      "used_by": [],
+      "role": "implementation",
+      "sha256": "08564a3235163e770826110d0245504a407d694e50e91ec1c3796608f7df194e",
+      "construction": "fragments",
+      "fragments": [
+        "editor-windows-snapshot",
+        "editor-windows-ffi"
+      ],
+      "narrative_owner": "mechanism:crates/hick-editor"
+    },
+    "crates/hick-editor/examples/windows/control/TextWindow.cs": {
+      "source": ".hickory-source/mechanisms/crates/hick-editor/windows-host.md",
+      "owner": "shared",
+      "used_by": [],
+      "role": "implementation",
+      "sha256": "9e17ae5c8d0120f32433b2ecd4521a5cdee1bcbef4234975f0392f19520ea6a2",
+      "construction": "fragments",
+      "fragments": [
+        "editor-windows-source-window",
+        "editor-windows-edit-range"
+      ],
+      "narrative_owner": "mechanism:crates/hick-editor"
+    },
+    "crates/hick-editor/examples/windows/control/HickoryEditor.cs": {
+      "source": ".hickory-source/mechanisms/crates/hick-editor/windows-host.md",
+      "owner": "shared",
+      "used_by": [],
+      "role": "implementation",
+      "sha256": "040f87401fc8d7edfd600ff3779c222b92faf560c04029e9754f45ba64d2849b",
+      "construction": "fragments",
+      "fragments": [
+        "editor-windows-mount",
+        "editor-windows-room-entry",
+        "editor-windows-markdown",
+        "editor-windows-scroll",
+        "editor-windows-commit",
+        "editor-windows-native-input",
+        "editor-windows-katex-host"
+      ],
+      "narrative_owner": "mechanism:crates/hick-editor"
+    },
+    "crates/hick-editor/examples/windows/control/RoomConnection.cs": {
+      "source": ".hickory-source/mechanisms/crates/hick-editor/windows-host.md",
+      "owner": "shared",
+      "used_by": [],
+      "role": "implementation",
+      "sha256": "228eb2c04206642159f3150e6a4cf2556fc787f50e3c6cde0978fce532636f4c",
+      "construction": "fragments",
+      "fragments": [
+        "editor-windows-room-transport",
+        "editor-windows-room-presence"
+      ],
+      "narrative_owner": "mechanism:crates/hick-editor"
+    },
+    "crates/hick-editor/examples/windows/control/equation-preview.html": {
+      "source": ".hickory-source/mechanisms/crates/hick-editor/windows-host.md",
+      "owner": "shared",
+      "used_by": [],
+      "role": "implementation",
+      "sha256": "b88192e186fdfc25722ab1dc8f724d8a934662d24757a02310ab94048c05873b",
+      "construction": "fragments",
+      "fragments": [
+        "editor-windows-katex-page"
+      ],
+      "narrative_owner": "mechanism:crates/hick-editor"
+    },
+    "crates/hick-editor/examples/windows/control/Hickory.Editor.WinForms.csproj": {
+      "source": ".hickory-source/mechanisms/crates/hick-editor/windows-host.md",
+      "owner": "shared",
+      "used_by": [],
+      "role": "implementation",
+      "sha256": "59cb92997bd459a387da498a158f1122110350fe629ac715901d37cbc9990445",
+      "construction": "fragments",
+      "fragments": [
+        "editor-windows-library-project"
+      ],
+      "narrative_owner": "mechanism:crates/hick-editor"
+    },
+    "crates/hick-editor/examples/windows/verify/Verify.csproj": {
+      "source": ".hickory-source/mechanisms/crates/hick-editor/windows-host.md",
+      "owner": "shared",
+      "used_by": [],
+      "role": "implementation",
+      "sha256": "7046da87e451541dfc74fa6f36b1f1055b9c12035718d6b962f6adb278ef3ee1",
+      "construction": "fragments",
+      "fragments": [
+        "editor-windows-replay-project"
+      ],
+      "narrative_owner": "mechanism:crates/hick-editor"
+    },
+    "crates/hick-editor/examples/windows/verify/Program.cs": {
+      "source": ".hickory-source/mechanisms/crates/hick-editor/windows-host.md",
+      "owner": "shared",
+      "used_by": [],
+      "role": "test",
+      "sha256": "1c79b2030ef1035adc401d9b297fabfa767fbee9db9e43564cd66aeed6e84ca0",
+      "construction": "fragments",
+      "fragments": [
+        "editor-windows-replay",
+        "editor-windows-large-test"
+      ],
+      "narrative_owner": "mechanism:crates/hick-editor"
+    },
+    "crates/hick-editor/examples/windows/model/Model.csproj": {
+      "source": ".hickory-source/mechanisms/crates/hick-editor/windows-host.md",
+      "owner": "shared",
+      "used_by": [],
+      "role": "implementation",
+      "sha256": "c9a1c4462375aceb87659512401f5fca137fead8f8c55924a9df1d5a632d0a1a",
+      "construction": "fragments",
+      "fragments": [
+        "editor-windows-model-project"
+      ],
+      "narrative_owner": "mechanism:crates/hick-editor"
+    },
+    "crates/hick-editor/examples/windows/model/Program.cs": {
+      "source": ".hickory-source/mechanisms/crates/hick-editor/windows-host.md",
+      "owner": "shared",
+      "used_by": [],
+      "role": "test",
+      "sha256": "f39dd848642bc01d87c9a535b1ce673c020c2cf6f00dbeba436a6a256acfdec5",
+      "construction": "fragments",
+      "fragments": [
+        "editor-windows-model-tests"
+      ],
+      "narrative_owner": "mechanism:crates/hick-editor"
+    },
     "crates/hick-exec/Cargo.toml": {
       "source": ".hickory-source/support/files/crates/hick-exec/Cargo.toml.md",
       "owner": "support",
@@ -44953,7 +45789,7 @@
         "verification/predictions-precede-managed-observation.md"
       ],
       "role": "implementation",
-      "sha256": "0ebc3f2589dc310048c776649d76d6a339e98824712f66001b9a4d4db77816a1",
+      "sha256": "b4d6b37851fb190c5440980dcbcf72f7cd7587dc438de5a4ed87227e86a410bf",
       "construction": "fragments",
       "fragments": [
         "f-b24aba9d1334-Proxy",
@@ -47915,7 +48751,7 @@
         "verification/predictions-precede-managed-observation.md"
       ],
       "role": "implementation",
-      "sha256": "0c74939930ae371a0681d764a66c9c3301701b045923ff4c8e103b6afa1dd267",
+      "sha256": "4961f2e80c181147a8098146eff93c5c89ad35e3699d42ed78e0d05cae040c77",
       "construction": "fragments",
       "fragments": [
         "f-09ea558208cd-acp",
@@ -57049,7 +57885,7 @@
       "owner": "support",
       "used_by": [],
       "role": "build-and-assets",
-      "sha256": "76f522bc3dfc0fb8d4c100589fbee7670debe4e0c383cc9b7d33d7fd20a1d180"
+      "sha256": "e106f7830066354e1509fb0b10f6c7cfea43363eb0e985e023a50dceb40c5a74"
     },
     "personas/README.md": {
       "source": ".hickory-source/support/files/personas/README.md.md",
@@ -60817,7 +61653,7 @@
       "owner": "simple-frontends",
       "used_by": [],
       "role": "implementation",
-      "sha256": "d2c2b0a14a21b73aa723eeb01ee2e9f3a3be481ceccd4829a06a3f71e624efa8",
+      "sha256": "409c37a724cdb27a7aa131b9cfa6d73274f8468b943a217a91c281c73dd069c7",
       "construction": "fragments",
       "fragments": [
         "linux-simple-build"
@@ -60839,7 +61675,7 @@
       "owner": "simple-frontends",
       "used_by": [],
       "role": "implementation",
-      "sha256": "365d1c2d269e58fe12184f71b9ff04f4d903b46b3fc71888fc8dbdfcb64f14e6",
+      "sha256": "4b61e3751c57aab9074f8e1801bc3caac85147b9a848a53593bc59055cb47158",
       "construction": "fragments",
       "fragments": [
         "linux-simple-workspace-window",
@@ -61014,12 +61850,45 @@
       "owner": "simple-frontends",
       "used_by": [],
       "role": "implementation",
-      "sha256": "1a0344e939250d851312f095c1298047876a943ddca0e80c53cd47d0417a62c6",
+      "sha256": "e351ad0ef74f9e67e4a6b6f06628685dce72d22b078bc4e6944ec93c80fb5c39",
       "construction": "fragments",
       "fragments": [
         "simple-browser-semantic-locations",
         "simple-1a4a59fc95-0",
         "simple-document-minimap"
+      ]
+    },
+    "apps/web/src/simple/RustFindWorker.ts": {
+      "source": ".hickory-source/frontends/apps/web/src/simple/Document.tsx.md",
+      "owner": "simple-frontends",
+      "used_by": [],
+      "role": "implementation",
+      "sha256": null,
+      "construction": "fragments",
+      "fragments": [
+        "simple-browser-rust-regex-worker"
+      ]
+    },
+    "apps/web/src/simple/RustSourceOpenWorker.ts": {
+      "source": ".hickory-source/frontends/apps/web/src/simple/Document.tsx.md",
+      "owner": "simple-frontends",
+      "used_by": [],
+      "role": "implementation",
+      "sha256": null,
+      "construction": "fragments",
+      "fragments": [
+        "simple-browser-rust-source-open-worker"
+      ]
+    },
+    "apps/web/src/simple/RustRichWorker.ts": {
+      "source": ".hickory-source/frontends/apps/web/src/simple/Document.tsx.md",
+      "owner": "simple-frontends",
+      "used_by": [],
+      "role": "implementation",
+      "sha256": null,
+      "construction": "fragments",
+      "fragments": [
+        "simple-browser-rust-rich-worker"
       ]
     },
     "apps/web/src/simple/Agent.tsx": {
@@ -61082,12 +61951,23 @@
         "simple-fe680c5df3-0"
       ]
     },
+    "apps/apple-simple/project-rust-ios.yml": {
+      "source": ".hickory-source/frontends/apps/apple-simple/project.yml.md",
+      "owner": "simple-frontends",
+      "used_by": [],
+      "role": "implementation",
+      "sha256": "9400c868e04ad2bb5572baaa82a56704318d79fb6ec6b8f15f643b8ba1017714",
+      "construction": "fragments",
+      "fragments": [
+        "simple-ios-rust-project"
+      ]
+    },
     "apps/apple-simple/project.yml": {
       "source": ".hickory-source/frontends/apps/apple-simple/project.yml.md",
       "owner": "simple-frontends",
       "used_by": [],
       "role": "implementation",
-      "sha256": "188dfcc8aa7fb46cc53559b46e78a85e22730dc1a378345d6db55b9aef09f0cf",
+      "sha256": "ce1907dea806e87b9efe1dde921b868c9c0631c136d0e6a241f77cdc5895cdb3",
       "construction": "fragments",
       "fragments": [
         "simple-9203f6a7de-0"
@@ -61110,7 +61990,7 @@
       "owner": "simple-frontends",
       "used_by": [],
       "role": "implementation",
-      "sha256": "dad2e384dbd1dd5b51ceb0dde910b1aee8c2d5a0148f4277f0f641ba35533c46",
+      "sha256": "0886b070171c86a7505f38db80b149ef758fb308874a1d7968f9ef1f2d14e3fe",
       "construction": "fragments",
       "fragments": [
         "simple-ff9425b170-0",
@@ -61134,7 +62014,7 @@
       "owner": "simple-frontends",
       "used_by": [],
       "role": "implementation",
-      "sha256": "323a7608d4197731785430b8ec7e34389e13432c5835bea85d19bf00f23e26c1",
+      "sha256": "bcf98b927e1c76e2a15ded00cc283b22f6511c4e4d4cbc908a7c008a62cfdcd8",
       "construction": "fragments",
       "fragments": [
         "simple-230bbf9308-0",
@@ -61148,12 +62028,17 @@
       "owner": "simple-frontends",
       "used_by": [],
       "role": "implementation",
-      "sha256": "1d6d878ac615b1befddfee34c65ef1b90e65fb43d7274baf16d1729de8c9e86a",
+      "sha256": "487590ffb48a90b5d3481d4169edb96a1d5938732de19e7dde6a2207311daba3",
       "construction": "fragments",
       "fragments": [
         "simple-7fad175521-0",
         "simple-native-search-model",
+        "simple-apple-rust-room-address",
+        "simple-mac-rust-workspace-editor",
         "simple-apple-language-preview",
+        "simple-ios-rust-workspace-editor",
+        "simple-ios-rust-workspace-room",
+        "simple-ios-rust-workspace-view",
         "simple-apple-debug-rail"
       ]
     },
@@ -61228,10 +62113,12 @@
       "owner": "simple-frontends",
       "used_by": [],
       "role": "implementation",
-      "sha256": "b973d54187f958c2f48fbbc83d44e0f2abcc1647357cecfa20acf00c8d3c62e2",
+      "sha256": "67e6bf3bbb330c304232d13e70060f96a0a87db1931200a15ddc86c1b1e06b98",
       "construction": "fragments",
       "fragments": [
-        "simple-7d7b2a4b09-0"
+        "simple-7d7b2a4b09-0",
+        "apple-blazor-native-viewport-workload",
+        "apple-rust-workspace-witness"
       ]
     },
     "apps/apple-simple/Tests/SaveTests.swift": {
@@ -61277,6 +62164,31 @@
       "fragments": [
         "simple-be0b3784a0-0"
       ]
+    },
+    "apps/android-simple/app/src/standardEditor/kotlin/com/hickorydocs/simple/WorkspaceFileEditor.kt": {
+      "source": ".hickory-source/frontends/rust-source-android.md",
+      "owner": "shared",
+      "used_by": [],
+      "role": "implementation",
+      "sha256": "e0e564024224e4a877b3830cf9d19474a013c31c9064c3e38495aff4b9075fb8",
+      "construction": "fragments",
+      "fragments": [
+        "android-standard-source-mount"
+      ],
+      "narrative_owner": "frontend:android"
+    },
+    "apps/android-simple/app/src/rustEditor/kotlin/com/hickorydocs/simple/WorkspaceFileEditor.kt": {
+      "source": ".hickory-source/frontends/rust-source-android.md",
+      "owner": "shared",
+      "used_by": [],
+      "role": "implementation",
+      "sha256": "1e7384eee68f3845321c7638222543d12510f5899c49b24d6c5e6c8144594359",
+      "construction": "fragments",
+      "fragments": [
+        "android-rust-source-mount",
+        "android-rust-source-binding"
+      ],
+      "narrative_owner": "frontend:android"
     },
     "apps/android-simple/app/build.gradle.kts": {
       "source": ".hickory-source/frontends/apps/android-simple/app/build.gradle.kts.md",
@@ -61423,7 +62335,7 @@
       "owner": "simple-frontends",
       "used_by": [],
       "role": "implementation",
-      "sha256": "6e80428cf24ae7b3a17ddcf5ffd81d6859144680f45e39be05b2b60e6680da43",
+      "sha256": "7c8e790ff002ebd193799c9c42f00c23569a6e3b1ad36149f3b319293834b490",
       "construction": "fragments",
       "fragments": [
         "simple-72e004e1b0-0"
@@ -61512,7 +62424,7 @@
       "owner": "simple-frontends",
       "used_by": [],
       "role": "implementation",
-      "sha256": "b5d60567ff21b5e900a97c81334bb5ad849d209f8b270adca7994946858b3167",
+      "sha256": "e946ddfed0aae99576ec589d4d212152b4526eda5a35da89033c4499eb685d92",
       "construction": "fragments",
       "fragments": [
         "simple-3119f25e95-0",
@@ -61618,7 +62530,7 @@
       "owner": "simple-frontends",
       "used_by": [],
       "role": "implementation",
-      "sha256": "843ba53ec48eb8adf86932b2f599cdd756bb95db58aa96ab9c5931d87a66539b",
+      "sha256": "5dc1f37237863e51ddd41da95331742d0937a9f5f3981eb9227ceb42ad1191eb",
       "construction": "fragments",
       "fragments": [
         "simple-inline-model-0"
@@ -62127,7 +63039,7 @@
       "owner": "simple-frontends",
       "used_by": [],
       "role": "implementation",
-      "sha256": "4ed1ae858df3eaebdba7dea74e9c13f9dfc4152c2ca86932fac335886ddd3fe6",
+      "sha256": "193cf9d65614807eeb8b05dbed9851858c34ed95f44345cc4e3ed587422102a0",
       "construction": "fragments",
       "fragments": [
         "simple-apple-workspace-changes",
@@ -63011,7 +63923,7 @@
       "owner": "support",
       "used_by": [],
       "role": "implementation",
-      "sha256": "e4c4644bf1f17e5053c7ce8bd99437f8c0ac6b6628a3f8cf3f6a63ba1ae4bfa1",
+      "sha256": "d391c2769096caddf2889e363ba966100356ef8b787da7b283a03083b348d7b2",
       "construction": "fragments",
       "fragments": [
         "native-exact-source-identity"
@@ -63667,7 +64579,7 @@
       "owner": "mechanisms",
       "used_by": [],
       "role": "implementation",
-      "sha256": "76881d82c453d03beb5dd5167676d491a9a7057e7fc894ebb8f1fcd73e0efb71",
+      "sha256": "64c93ed14a3bd462197d023f1e8135cd0f514706a43e5ac4d0d20ef186788733",
       "construction": "fragments",
       "fragments": [
         "source-completion-apple-witness"
@@ -63932,7 +64844,7 @@
       "owner": "simple-frontends",
       "used_by": [],
       "role": "test",
-      "sha256": "d94cec3a6b818b74c8d2aaac6ec482d11cc0ba1114a51c43291746b3846a24c3",
+      "sha256": "a1f5fdd7d32701fd13db65f1f0e14f46878ac035051d73c9f94cf3a2efe0b9aa",
       "construction": "fragments",
       "fragments": [
         "source-snippets-apple-tests"
@@ -65009,7 +65921,7 @@
       "owner": "simple-frontends",
       "used_by": [],
       "role": "implementation",
-      "sha256": "8e0eb600f4dc2486912ba075869284dbfc0a776bbdb23bffd6555271315dcbba",
+      "sha256": "45ba0a98e8d8f11604f0e7e11debf765471af61a855b01a0f2a08d2479ace4ff",
       "construction": "fragments",
       "fragments": [
         "source-templates-apple-values",
@@ -67715,10 +68627,12 @@
       "owner": "shared",
       "used_by": [],
       "role": "implementation",
-      "sha256": "92f1c6eea5dcf2bbcdddf1c32efb302360ad54646c3087cd2bb1724650fc2294",
+      "sha256": "53f3d36993f82e0f04fb8d1622d1577fe3d89fabd3163eb81696ad9194a6b0f6",
       "construction": "fragments",
       "fragments": [
-        "ios-mounted-parity-test"
+        "ios-mounted-parity-test",
+        "ios-mounted-rust-workspace-editor",
+        "ios-mounted-rust-workspace-room"
       ]
     },
     "apps/apple-simple/IOSUIAcceptance/RecordedRunUITests.swift": {
@@ -67920,6 +68834,17 @@
       "construction": "fragments",
       "fragments": [
         "windows-editor-surface"
+      ]
+    },
+    "apps/windows-simple/NativeSourceBridge.cs": {
+      "source": ".hickory-source/frontends/windows.md",
+      "owner": "simple-frontends",
+      "used_by": [],
+      "role": "implementation",
+      "sha256": "8282d1e8f8901b93991819606d93ebbc548c9de820a59b5197723c22887ba45a",
+      "construction": "fragments",
+      "fragments": [
+        "windows-native-source-bridge"
       ]
     },
     "scripts/build-simple-windows.sh": {

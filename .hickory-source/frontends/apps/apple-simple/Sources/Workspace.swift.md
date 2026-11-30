@@ -20,6 +20,20 @@ File commands act on the connected workspace: path entry opens a file or directo
 
 Source revisions below use the [exact UTF-8 mechanism](../../../../mechanisms/native-source-revisions.md). Swift linguistic equality does not establish identical program bytes. The buffer and language snapshots retain their String-facing renderer API, while exact revision values drive observation and source-derived work.
 
+Keep a byte-verified Rust snapshot of the saved baseline when available. An
+inverse edit can then compare shared rope storage without flattening the draft.
+Every baseline assignment clears the cached snapshot. If the current retained
+draft matches the newly saved text, reuse it for future comparisons. A pending
+live room still keeps the buffer dirty until an authoritative receipt arrives.
+
+Inline formatting queues the latest debounced request per buffer. Cancellation
+retires a result immediately, but a Foundation operation may still be running.
+Wait for that worker to leave before flattening the next snapshot. Bind a
+completed reading to the source revision, path and formatting limit so a
+mounted editor can attach it without reading the whole source again.
+The last completed reading can supply row-local syntax tokens to the new
+worker. Their reuse depends on each current row's bytes and lexer.
+
 Confirmed resource adoption is a synchronous workspace operation. Capture the
 local buffers and their saved baselines before publication; a changed connection,
 draft, baseline or address refuses adoption without discarding local work. The
@@ -44,6 +58,16 @@ struct StartupSourceObservation {
 
 @MainActor @Observable final class DocumentBuffer: Identifiable {
     let id = UUID()
+    #if os(macOS) && canImport(HickoryRustEditor)
+    @ObservationIgnored var rustEditor: RustWorkspaceEditor?
+    // Keep the host chosen on first mount through edits, renames and tab switches.
+    @ObservationIgnored lazy var usesRustWorkspaceEditor =
+        RustWorkspaceEditor.shouldMount(path: file.path, byteCount: base.utf8.count)
+    #elseif os(iOS) && HICKORY_IOS_RUST_EDITOR && canImport(HickoryRustEditor)
+    @ObservationIgnored var mobileRustEditor: MobileRustWorkspaceEditor?
+    @ObservationIgnored lazy var usesMobileRustEditor = MobileRustWorkspaceEditor.shouldMount(self)
+
+    #endif
     var gitComparison: GitEditorComparison?
     var gitComparisonChanges: (comparison: UUID, revision: UUID, rows: [Int: GitEditorComparison.Line]?)?
     var gitChanges: [Int: GitEditorComparison.Line]? {
@@ -61,9 +85,26 @@ struct StartupSourceObservation {
     @ObservationIgnored var applyElementDraft: ((NativeSourceEdit, String, NSRange) -> Bool)?
     var showSnippetTools=false
     @ObservationIgnored lazy var snippets=SourceSnippetController(buffer:self)
-    var file: FileNode
+    var file: FileNode {
+        didSet {
+            if !exactUTF8(file.path, oldValue.path) { refreshInline() }
+            #if os(macOS) && HICKORY_EDITOR_COLLABORATION && canImport(HickoryRustEditor)
+            rustEditor?.checkRoomAddress()
+            #elseif os(iOS) && HICKORY_IOS_RUST_EDITOR && HICKORY_EDITOR_COLLABORATION && canImport(HickoryRustEditor)
+            mobileRustEditor?.checkRoomAddress()
+            #endif
+        }
+    }
     var startupObservation: StartupSourceObservation?
-    var resourceDeleted = false
+    var resourceDeleted = false {
+        didSet {
+            #if os(macOS) && HICKORY_EDITOR_COLLABORATION && canImport(HickoryRustEditor)
+            rustEditor?.checkRoomAddress()
+            #elseif os(iOS) && HICKORY_IOS_RUST_EDITOR && HICKORY_EDITOR_COLLABORATION && canImport(HickoryRustEditor)
+            mobileRustEditor?.checkRoomAddress()
+            #endif
+        }
+    }
     var unmaterializedHistoryDraft = false
     var recoveryViewport:EditorRecoveryViewport?
     var recoveryBaseline:EditorRecoveryBaseline?
@@ -78,12 +119,44 @@ struct StartupSourceObservation {
     var saveGuardReason:String?
     var savedHistoryNotice=""
     private var sourceValue:ExactSourceText {
-        didSet {let changed = !exactUTF8(text,base);if dirty != changed {dirty=changed};if sourceValue != oldValue {sourceEditIdentity=UUID();retireAgentContext();snippets.sourceChanged(text);language?.changed();refreshInline()}}
+        didSet {
+            refreshDirtyState()
+            guard sourceValue != oldValue else { return }
+            sourceEditIdentity = UUID()
+            retireAgentContext()
+            snippets.sourceChanged(sourceValue)
+            language?.changed()
+            refreshInline()
+        }
     }
     var text:String {get {sourceValue.text} set {sourceValue=ExactSourceText(newValue)}}
     var sourceRevision:ExactSourceText {sourceValue}
+    var searchSourceRevision: ExactSourceText {
+        // A clean window can search the saved snapshot already admitted by the editor.
+        if !sourceValue.isRetained, !dirty, let savedSourceSnapshot { return savedSourceSnapshot }
+        return sourceValue
+    }
+    func publishNativeSource(_ source: ExactSourceText) { sourceValue = source }
+    @ObservationIgnored private var savedSourceSnapshot: ExactSourceText?
     @ObservationIgnored var base: String {
-        didSet { let changed = !exactUTF8(text,base); if dirty != changed { dirty = changed } }
+        didSet {
+            savedSourceSnapshot = nil
+            refreshDirtyState()
+        }
+    }
+    func retainSavedSource(_ source: ExactSourceText) {
+        guard savedSourceSnapshot == nil, !dirty, source.isRetained, source.matches(base) else { return }
+        savedSourceSnapshot = source
+    }
+    private func matchesSavedSource() -> Bool {
+        if let savedSourceSnapshot { return sourceValue == savedSourceSnapshot }
+        guard sourceValue.matches(base) else { return false }
+        if sourceValue.isRetained { savedSourceSnapshot = sourceValue }
+        return true
+    }
+    private func refreshDirtyState() {
+        let changed = liveRoomPending || !matchesSavedSource()
+        if dirty != changed { dirty = changed }
     }
     @ObservationIgnored var navigate: ((Double) -> Void)?
     @ObservationIgnored var renderLanguage: (([NativeSemanticToken], String) -> Void)?
@@ -97,11 +170,23 @@ struct StartupSourceObservation {
     // Cursor round trips cannot revive a retired provider or template context.
     @ObservationIgnored var selectionIdentity=UUID()
     var selection = NSRange(location: 0, length: 0) {didSet{if selection != oldValue{selectionIdentity=UUID()}}}
-    @ObservationIgnored var receiptEngine: Engine?
+    @ObservationIgnored var receiptEngine: Engine? {
+        didSet {
+            #if os(macOS) && HICKORY_EDITOR_COLLABORATION && canImport(HickoryRustEditor)
+            rustEditor?.checkRoomAddress()
+            #elseif os(iOS) && HICKORY_IOS_RUST_EDITOR && HICKORY_EDITOR_COLLABORATION && canImport(HickoryRustEditor)
+            mobileRustEditor?.checkRoomAddress()
+            #endif
+        }
+    }
+    var liveRoomStatus: String?
+    var liveRoomPending = false { didSet { refreshDirtyState() } }
+    @ObservationIgnored var confirmLiveSave: ((Engine) async -> Void)?
     var receiptSource = "" { didSet { renderMarkup?() } }
     var terminalOutputRevision: UUID?
     var terminalOutput: [Int: String] = [:] { didSet { renderMarkup?() } }
-    var runOutputSource = ""
+    // Retain the exact source behind a placed transcript, even for a large draft.
+    var runOutputSource: ExactSourceText?
     var runOutputLinks: [String: Int] = [:]
     var runOutputs: [Int: String] = [:] { didSet { renderMarkup?() } }
     var receipts: [InlineReceipt] = []
@@ -123,7 +208,7 @@ struct StartupSourceObservation {
     // Recorded execution receipts already carry an exact source-hash check.
     // Their byte spans place the read-only transcript after the producing block.
     func recordedOutputPlacements() -> [Int: String] {
-        guard exactUTF8(receiptSource,text), !dirty else { return [:] }
+        guard !receipts.isEmpty, !dirty, sourceValue.matches(receiptSource) else { return [:] }
         let bytes = Array(text.utf8)
         var result: [Int: String] = [:]
         for receipt in receipts where receipt.span.count == 2 && receipt.span[0] >= 0 && receipt.span[1] > receipt.span[0] && receipt.span[1] <= bytes.count {
@@ -134,7 +219,7 @@ struct StartupSourceObservation {
         return result
     }
     func receipts(on line: Int) -> [InlineReceipt] {
-        guard exactUTF8(receiptSource,text), !dirty else { return [] }
+        guard !receipts.isEmpty, !dirty, sourceValue.matches(receiptSource) else { return [] }
         let bytes = Array(text.utf8)
         return receipts.filter { $0.span.count == 2 && $0.span[0] >= 0 && $0.span[1] >= $0.span[0] && $0.span[1] <= bytes.count && bytes.prefix($0.span[0]).filter { $0 == 10 }.count == line }
     }
@@ -145,24 +230,71 @@ struct StartupSourceObservation {
     var diagramSizes: [Int: CGSize] = [:]
     @ObservationIgnored var openDiagramFile: ((String) -> Void)?
     var tableSourceVisible = false { didSet { renderMarkup?() } }
-    var inlineMarkup = InlineSnapshot(source: "")
+    @ObservationIgnored private(set) var inlineMarkupIdentity = UUID()
+    var inlineMarkup = InlineSnapshot(source: "") {
+        didSet {
+            inlineMarkupIdentity = UUID()
+            inlineMarkupRequest = nil
+        }
+    }
+    private struct InlineMarkupRequest {
+        let revision: UUID
+        let path: String
+        let limit: Int
+    }
+    @ObservationIgnored private var inlineMarkupRequest: InlineMarkupRequest?
+    var currentInlineMarkup: InlineSnapshot? {
+        if let request = inlineMarkupRequest {
+            return acceptsInlineMarkup(request) ? inlineMarkup : nil
+        }
+        return sourceValue.matches(inlineMarkup.source) ? inlineMarkup : nil
+    }
     @ObservationIgnored var renderMarkup: (() -> Void)?
     @ObservationIgnored private var inlineTask: Task<Void, Never>?
+    @ObservationIgnored private var inlineWorker: (id: UUID, job: Task<InlineSnapshot?, Never>)?
     @ObservationIgnored private var formattingLimit = UserDefaults.standard.integer(forKey: inlineFormattingLimitKey)
+    func permitsInlineFormatting(length: Int) -> Bool { formattingLimit <= 0 || length <= formattingLimit }
     func setInlineFormattingLimit(_ limit: Int) {
         guard formattingLimit != limit else { return }
         formattingLimit = limit
         refreshInline()
     }
     func refreshInline() {
-        inlineTask?.cancel(); let source = text, path = file.path, limit = formattingLimit
-        inlineTask = Task { [weak self] in
+        let syntaxCache = inlineMarkup.syntaxCache
+        refreshInline { source, path, limit in
+            computeInlineMarkup(source, path: path, formattingLimit: limit, syntaxCache: syntaxCache)
+        }
+    }
+    private func acceptsInlineMarkup(_ request: InlineMarkupRequest) -> Bool {
+        request.revision == sourceEditIdentity && exactUTF8(request.path, file.path) && request.limit == formattingLimit
+    }
+    func refreshInline(using parse: @escaping @Sendable (String, String, Int) async -> InlineSnapshot) {
+        inlineTask?.cancel()
+        let source = sourceValue
+        let request = InlineMarkupRequest(revision: sourceEditIdentity, path: file.path, limit: formattingLimit)
+        inlineTask = Task(priority: .utility) { [weak self] in
             try? await Task.sleep(for: .milliseconds(100))
             guard !Task.isCancelled else { return }
-            let job = Task.detached { computeInlineMarkup(source, path: path, formattingLimit: limit) }
+            if let previous = self?.inlineWorker?.job {
+                _ = await previous.value
+            }
+            guard !Task.isCancelled, self?.acceptsInlineMarkup(request) == true else { return }
+            let workerID = UUID()
+            let job = Task.detached(priority: .utility) { () -> InlineSnapshot? in
+                guard !Task.isCancelled else { return nil }
+                let text = source.text
+                guard !Task.isCancelled else { return nil }
+                let result = await parse(text, request.path, request.limit)
+                return !Task.isCancelled && exactUTF8(text, result.source) ? result : nil
+            }
+            self?.inlineWorker = (workerID, job)
             let result = await withTaskCancellationHandler(operation: { await job.value }, onCancel: { job.cancel() })
-            guard !Task.isCancelled, let self, exactUTF8(self.text,source) else { return }
-            self.inlineMarkup = result; self.renderMarkup?()
+            guard let self else { return }
+            if self.inlineWorker?.id == workerID { self.inlineWorker = nil }
+            guard !Task.isCancelled, self.acceptsInlineMarkup(request), let result else { return }
+            self.inlineMarkup = result
+            self.inlineMarkupRequest = request
+            self.renderMarkup?()
         }
     }
     var visibleDebugLines: [DebugLine] = []
@@ -172,9 +304,13 @@ struct StartupSourceObservation {
     #endif
     func closeFind() { showFind = false; focusSource?() }
     var multiSource = ""
+    @ObservationIgnored var renderMultiSelection: (() -> Void)?
     var multiRanges: [NSRange] = [] {
         didSet {
-            if multiRanges != oldValue { selectionIdentity = UUID() }
+            if multiRanges != oldValue {
+                selectionIdentity = UUID()
+                renderMultiSelection?()
+            }
         }
     }
     var multiRects: [CGRect] = []
@@ -212,29 +348,39 @@ struct StartupSourceObservation {
         guard selectSourceRange?(sorted[0], source) == true else { return false }
         multiSource = source; multiRanges = sorted; return true
     }
-    func replaceMultiple(_ replacement: String, affected: NSRange? = nil) -> Bool {
-        guard !readOnly, exactUTF8(multiSource,text), multiRanges.count > 1 else { return false }
-        let source = text as NSString
+    func prepareMultipleReplacement(_ replacement: String, affected: NSRange?) -> (edits: [NativeSourceEdit], carets: [NSRange])? {
+        guard !readOnly, multiRanges.count > 1, sourceRevision.matches(multiSource) else { return nil }
+        let source = multiSource as NSString
         var ranges = multiRanges
         if let affected, let primary = ranges.first, affected != primary {
-            guard replacement.isEmpty, primary.length == 0 else { clearMulti(); return false }
+            guard replacement.isEmpty, primary.length == 0 else { clearMulti(); return nil }
             if NSMaxRange(affected) == primary.location {
                 ranges = ranges.map { $0.length == 0 && $0.location > 0 ? source.rangeOfComposedCharacterSequence(at: $0.location - 1) : $0 }
             } else if affected.location == primary.location {
                 ranges = ranges.map { $0.length == 0 && $0.location < source.length ? source.rangeOfComposedCharacterSequence(at: $0.location) : $0 }
-            } else { clearMulti(); return false }
+            } else { clearMulti(); return nil }
         }
-        let edits = ranges.map { NativeSourceEdit(range: $0, text: replacement) }
-        guard validSourceEdits(edits, length: source.length) else { return false }
-        applyingMulti = true; defer { applyingMulti = false }
-        guard applySourceEdits?(edits, text) == true else { return false }
+        // History and Rust consume edits in source order, while the caret list
+        // keeps the primary selection first even when a peer precedes it.
+        let ordered = ranges.enumerated().sorted { $0.element.location < $1.element.location }
+        let edits = ordered.map { NativeSourceEdit(range: $0.element, text: replacement) }
+        guard validSourceEdits(edits, length: source.length) else { return nil }
+        let insertionLength = replacement.utf16.count
+        var carets = ranges
         var delta = 0
-        let carets = ranges.map { range -> NSRange in
-            let caret = NSRange(location: range.location + delta + replacement.utf16.count, length: 0)
-            delta += replacement.utf16.count - range.length; return caret
+        for (index, range) in ordered {
+            carets[index] = NSRange(location: range.location + delta + insertionLength, length: 0)
+            delta += insertionLength - range.length
         }
-        multiSource = text; multiRanges = carets
-        _ = selectSourceRange?(carets[0], text); return true
+        return (edits, carets)
+    }
+
+    func replaceMultiple(_ replacement: String, affected: NSRange? = nil) -> Bool {
+        guard let prepared = prepareMultipleReplacement(replacement, affected: affected) else { return false }
+        applyingMulti = true; defer { applyingMulti = false }
+        guard applySourceEdits?(prepared.edits, text) == true else { return false }
+        multiSource = text; multiRanges = prepared.carets
+        _ = selectSourceRange?(prepared.carets[0], text); return true
     }
     var showFind = false
     var findQuery = ""
@@ -242,10 +388,12 @@ struct StartupSourceObservation {
     var findCase = false
     var findRegex = false
     @ObservationIgnored var selectSourceRange: ((NSRange, String) -> Bool)?
+    @ObservationIgnored var selectRetainedSearchRange: ((NSRange, ExactSourceText) -> Bool)?
     @ObservationIgnored var canReflectWorkspaceEdits: (([NativeSourceEdit], String) -> Bool)?
     @ObservationIgnored var adoptSourceDraft: ((String, String, SourceReplacement) -> Bool)?
     @ObservationIgnored var reflectWorkspaceEdits: (([NativeSourceEdit], String, String) -> Bool)?
     @ObservationIgnored var applySourceEdits: (([NativeSourceEdit], String) -> Bool)?
+    @ObservationIgnored var applyRetainedSearchEdits: (([NativeSourceEdit], ExactSourceText) -> Bool)?
     var foldedLines: Set<Int> = []
     @ObservationIgnored var toggleFold: ((Int) -> Void)?
     @ObservationIgnored var revealDebugLine: ((Int) -> Bool)?
@@ -271,6 +419,7 @@ struct StartupSourceObservation {
     func save(using engine: Engine) async {
         guard !resourceDeleted, dirty, !saving, !readOnly else { return }
         if let editor=sourceEditorState?(),editor.composing || (editor.attached && !exactUTF8(editor.source,text)){error="Finish source composition before saving. Your draft is retained.";return}
+        if let confirmLiveSave { await confirmLiveSave(engine); return }
         guard let guardToken=savedGuard else{error=saveGuardReason ?? "This source has no captured physical save guard. Its text remains editable; reopen or compare the exact file before saving.";return}
         let submitted = text, previous = base, previousHash = hash
         let attempt=saveHistoryAttempt.flatMap{$0.matches(source:submitted,base:previous,hash:previousHash,guardToken:guardToken,revision:sourceEditIdentity) ? $0:nil} ?? SourceSaveAttempt(source:submitted,base:previous,hash:previousHash,guardToken:guardToken,revision:sourceEditIdentity)
@@ -732,6 +881,11 @@ preserve the native editor and its view state.
         buffer.saveGuardReason = text.save_guard_reason
         buffer.startupObservation = nil
         _ = retainBuffer(file, text: text, engine: engine, existing: buffer)
+        #if os(macOS) && HICKORY_EDITOR_COLLABORATION && canImport(HickoryRustEditor)
+        buffer.rustEditor?.beginRoomWhenEligible()
+        #elseif os(iOS) && HICKORY_IOS_RUST_EDITOR && HICKORY_EDITOR_COLLABORATION && canImport(HickoryRustEditor)
+        buffer.mobileRustEditor?.beginRoomWhenEligible()
+        #endif
         // The first text frame may have mounted before these readers were attached.
         // Confirming the same bytes does not emit another source revision.
         buffer.readTestSources()
@@ -821,6 +975,7 @@ preserve the native editor and its view state.
         guard let engine, let root = sourceRootAddress, let workspace = sourceWorkspaceID,
               let buffer = currentBuffer, buffer.startupObservation == nil,
               !buffer.saving, !buffer.resourceDeleted, !buffer.isUntitledDraft, buffer.gitComparison == nil,
+              buffer.confirmLiveSave == nil,
               let file = treeEntry(buffer.file.path, in: rootFiles)?.file, !file.dir,
               file.doc_id == buffer.file.doc_id, file.generated_by == buffer.file.generated_by else { return }
         let request = UUID(), scope = generation, revision = buffer.sourceEditIdentity
@@ -1295,6 +1450,15 @@ exercise these decisions.
         }
         var next = layout
         next.remove(tab)
+        #if os(macOS) && HICKORY_EDITOR_COLLABORATION && canImport(HickoryRustEditor)
+        if !next.groups().contains(where: { $0.tabs.containsTab(tab) }) {
+            bufferForTab(tab)?.rustEditor?.suspendRoom()
+        }
+        #elseif os(iOS) && HICKORY_IOS_RUST_EDITOR && HICKORY_EDITOR_COLLABORATION && canImport(HickoryRustEditor)
+        if !next.groups().contains(where: { $0.tabs.containsTab(tab) }) {
+            bufferForTab(tab)?.mobileRustEditor?.suspendRoom()
+        }
+        #endif
         adoptTabLayout(next)
     }
     func split(_ axis: String) {

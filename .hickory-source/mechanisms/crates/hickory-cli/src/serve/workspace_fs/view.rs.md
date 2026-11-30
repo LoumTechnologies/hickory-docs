@@ -14,7 +14,7 @@ This page owns the output construction and the explained fragments below. Source
 <storycode:copy id="f-dcefa534f261-Entry">
 use super::super::LocalState;
 use anyhow::{Result, ensure};
-use sha2::{Digest, Sha256};
+use ring::digest::{SHA256, digest};
 use std::collections::BTreeMap;
 use std::path::{Component, Path, PathBuf};
 
@@ -51,9 +51,12 @@ pub struct View {
 <a id="f-dcefa534f261-hash"></a>
 ### `hash`
 
+Workspace fingerprints use SHA-256 in lowercase hex. Use the existing
+platform-accelerated implementation when hashing full editor snapshots.
+
 <storycode:copy id="f-dcefa534f261-hash">
 pub fn hash(bytes: &[u8]) -> String {
-    hex::encode(Sha256::digest(bytes))
+    hex::encode(digest(&SHA256, bytes).as_ref())
 }
 
 </storycode:copy>

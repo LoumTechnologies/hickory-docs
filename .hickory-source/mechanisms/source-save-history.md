@@ -7,6 +7,13 @@ For maintainers checking what an ordinary Save actually published. A prepared so
 
 A path and equal bytes cannot identify a recreated file. Record the physical identity at both ends of a confirmed publication. History selection remains readable after a namespace change; restoring requires a connected chain from the current physical source back to that save. Platforms without a persistent physical discriminator report unavailable restoration rather than borrowing pathname authority.
 
+For source beyond the inline history budget, keep the metadata in the same
+manifest and record each UTF-8 side once beside it. Each side has its own byte
+count and SHA-256 in the manifest. Prepare both files before calling the writer.
+Receipt verification and retries read the bytes through the bounded regular-file
+reader and reject any mismatch. The interactive history listing retains its
+smaller budget and does not expand these larger records.
+
 <ui:copy id="source-save-history-model">
 use super::{LocalState,api::{ApiError,ApiResult},resource_inputs::{RootIdentity,SavedSource},resource_journal::{Batch,Manifest,Receipt},resource_changes::{ResourcePlan,ResourcePatch,SourceState}};
 use axum::{Json,extract::{Query,State}};
@@ -32,11 +39,80 @@ pub(super) fn storage(root:&Path)->Result<std::path::PathBuf,String>{
 fn workspace(root:&Path)->Result<String,String>{RootIdentity::fingerprint(root)}
 #[derive(Clone,Serialize,Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Capture {kind:String,path:String,journal_path:String,workspace:String,before_identity:String,request_fingerprint:String,at:u64}
+struct Capture {
+ kind:String,path:String,journal_path:String,workspace:String,before_identity:String,request_fingerprint:String,at:u64,
+ #[serde(default,skip_serializing_if="Option::is_none")]
+ material: Option<SourceMaterial>,
+}
+#[derive(Clone,Serialize,Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SourceMaterial {
+    before: Option<SourceBlob>,
+    after: SourceBlob,
+}
+#[derive(Clone,Serialize,Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SourceBlob {
+    bytes: usize,
+    sha256: String,
+}
+impl SourceBlob {
+    #[cfg(test)]
+    fn capture(text: &str) -> Self {
+        Self { bytes: text.len(), sha256: super::workspace_fs::view::hash(text.as_bytes()) }
+    }
+
+    fn from_saved(saved: &SavedSource) -> Option<Self> {
+        match saved {
+            SavedSource::File { text, sha256, .. } => Some(Self {
+                bytes: text.len(),
+                sha256: sha256.clone(),
+            }),
+            SavedSource::Missing => None,
+        }
+    }
+
+    fn read(&self, path: &Path) -> Result<String, String> {
+        if self.bytes > MAX_EDITOR_SOURCE_BYTES as usize {
+            return Err("Retained ordinary source exceeds its byte budget.".into());
+        }
+        let bytes = super::resource_journal::read_regular(path, self.bytes)?;
+        if bytes.len() != self.bytes || super::workspace_fs::view::hash(&bytes) != self.sha256 {
+            return Err("Retained ordinary source does not match its manifest fingerprint.".into());
+        }
+        String::from_utf8(bytes).map_err(|_| "Retained ordinary source is not UTF-8.".into())
+    }
+}
+
+/// Keep the saved mode in the existing manifest while storing large text once.
+fn source_metadata(saved: &SavedSource) -> SavedSource {
+    match saved {
+        SavedSource::Missing => SavedSource::Missing,
+        SavedSource::File { readonly, executable, mode, .. } => SavedSource::File {
+            text: String::new(),
+            sha256: super::workspace_fs::view::hash(b""),
+            readonly: *readonly,
+            executable: *executable,
+            mode: *mode,
+        },
+    }
+}
+
+fn hydrate_source(material: Option<&SourceBlob>, directory: &Path, file: &str, saved: &mut SavedSource) -> Result<(), String> {
+    match (material, saved) {
+        (None, SavedSource::Missing) => Ok(()),
+        (Some(blob), SavedSource::File { text, sha256, .. }) if text.is_empty() => {
+            *text = blob.read(&directory.join(file))?;
+            *sha256 = blob.sha256.clone();
+            Ok(())
+        }
+        _ => Err("Retained ordinary source material and manifest disagree.".into()),
+    }
+}
 #[derive(Clone,Serialize,Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Evidence {version:u32,manifest_sha256:String,outcome:String,identity_proven:bool,after_identity:Option<String>,observed_mode:Option<FileMode>,error:Option<String>}
-#[derive(Clone,Serialize,Deserialize)]
+#[derive(Clone,PartialEq,Serialize,Deserialize)]
 #[serde(deny_unknown_fields)]
 struct FileMode{readonly:bool,executable:bool,mode:Option<u32>}
 fn file_mode(saved:&SavedSource)->Option<FileMode>{match saved{SavedSource::File{readonly,executable,mode,..}=>Some(FileMode{readonly:*readonly,executable:*executable,mode:*mode}),_=>None}}
@@ -49,20 +125,21 @@ fn stamp(path:&Path)->Result<String,String>{
 }
 fn source_address(root:&Path,path:&Path)->Result<String,String>{relative_name(root,path).or_else(|_|{if !path.is_absolute(){return Err("Opened source requires its exact absolute address.".into())}path.to_str().map(str::to_owned).ok_or("Opened source address is not UTF-8.".into())})}
 fn journal_name(address:&str)->String{if Path::new(address).is_absolute(){format!("opened/{}",super::workspace_fs::view::hash(address.as_bytes()))}else{address.into()}}
+pub(super) const MAX_OBSERVED_SOURCE_BYTES: usize = 8 * 1024 * 1024;
 fn observe(root:&Path,address:&str)->Result<SavedSource,String>{
- let full=if !Path::new(address).is_absolute(){let(full,saved)=super::resource_inputs::saved_target(root,address)?;if matches!(saved,SavedSource::Missing){return Ok(saved)}full}else{Path::new(address).to_path_buf()};
+ let full=if !Path::new(address).is_absolute(){super::resource_inputs::exact_saved_path(root,address)?}else{Path::new(address).to_path_buf()};
  use std::io::Read;let path=full.as_path();let metadata=match std::fs::symlink_metadata(path){Ok(meta)=>meta,Err(e)if e.kind()==std::io::ErrorKind::NotFound=>return Ok(SavedSource::Missing),Err(e)=>return Err(e.to_string())};
  if !metadata.is_file()||metadata.file_type().is_symlink(){return Err("Opened source is no longer its authorized ordinary file.".into())}
  let mut options=std::fs::OpenOptions::new();options.read(true);#[cfg(unix)]{use std::os::unix::fs::OpenOptionsExt;options.custom_flags(libc::O_NOFOLLOW|libc::O_NONBLOCK);}
- let file=options.open(path).map_err(|e|e.to_string())?;let metadata=file.metadata().map_err(|e|e.to_string())?;let identity=identity_for_metadata(&metadata)?;let mut bytes=Vec::new();file.take(8*1024*1024+1).read_to_end(&mut bytes).map_err(|e|e.to_string())?;
- if bytes.len()>8*1024*1024||stamp(path)?!=identity{return Err("Opened source changed or exceeds the bounded history limit.".into())}
+ let file=options.open(path).map_err(|e|e.to_string())?;let metadata=file.metadata().map_err(|e|e.to_string())?;let identity=identity_for_metadata(&metadata)?;let mut bytes=Vec::new();file.take(MAX_EDITOR_SOURCE_BYTES+1).read_to_end(&mut bytes).map_err(|e|e.to_string())?;
+ if bytes.len() as u64>MAX_EDITOR_SOURCE_BYTES||stamp(path)?!=identity{return Err("Opened source changed or exceeds the bounded history limit.".into())}
  let source=String::from_utf8(bytes).map_err(|_|"Opened source is not UTF-8 text.")?;
  #[cfg(unix)]let mode={use std::os::unix::fs::PermissionsExt;Some(metadata.permissions().mode()&0o7777)};
  #[cfg(not(unix))]let mode:Option<u32>=None;
  Ok(SavedSource::File{sha256:super::workspace_fs::view::hash(source.as_bytes()),text:source,readonly:metadata.permissions().readonly(),executable:mode.is_some_and(|mode|mode&0o111!=0),mode})
 }
 fn authorized_address(state:&LocalState,address:&str)->Result<std::path::PathBuf,String>{
- if !Path::new(address).is_absolute(){return super::resource_inputs::saved_target(state.index.root(),address).map(|(path,_)|path)}
+ if !Path::new(address).is_absolute(){return super::resource_inputs::exact_saved_path(state.index.root(),address)}
  let path=Path::new(address);let registered=state.index.entries().iter().any(|(id,_)|state.index.absolute(id).as_deref()==Some(path));
  let opened=registered||(path.canonicalize().map_err(|e|e.to_string())?==path&&state.opened_files.read().map_err(|_|"Opened-file authority is unavailable.")?.contains(path));
  if !opened{return Err("Open this exact file explicitly before reading its private local history.".into())}Ok(path.to_path_buf())
@@ -70,14 +147,20 @@ fn authorized_address(state:&LocalState,address:&str)->Result<std::path::PathBuf
 fn nonce()->Result<String,String>{let mut bytes=[0u8;16];getrandom::fill(&mut bytes).map_err(|e|e.to_string())?;Ok(hex::encode(bytes))}
 fn text(saved:&SavedSource)->Result<&str,String>{match saved{SavedSource::File{text,..}=>Ok(text),_=>Err("Ordinary save history requires an existing source.".into())}}
 fn draft(saved:&SavedSource,identity:&str)->Result<SourceState,String>{Ok(match saved{SavedSource::Missing=>SourceState::Missing{creatable:true},SavedSource::File{text,..}=>SourceState::File{identity:identity.into(),text:text.clone(),writable:true,removable:true,version:None}})}
-fn changed(saved:&SavedSource,source:&str)->Result<SavedSource,String>{let mut result=saved.clone();if let SavedSource::File{text,sha256,..}=&mut result{*text=source.into();*sha256=super::workspace_fs::view::hash(source.as_bytes());Ok(result)}else{Ok(SavedSource::File{text:source.into(),sha256:super::workspace_fs::view::hash(source.as_bytes()),readonly:false,executable:false,mode:None})}}
+fn changed(saved:&SavedSource,source:&str)->Result<SavedSource,String>{let mut result=source_metadata(saved);if let SavedSource::File{text,sha256,..}=&mut result{*text=source.into();*sha256=super::workspace_fs::view::hash(source.as_bytes());Ok(result)}else{Ok(SavedSource::File{text:source.into(),sha256:super::workspace_fs::view::hash(source.as_bytes()),readonly:false,executable:false,mode:None})}}
 </ui:copy>
 
 ## Bind a save to the same physical file read, not a later equal-text observation
 
 The read token is an opaque observation, not permission to bypass current ownership. Open a bounded ordinary file without following its final symlink, retain that handle while reading, and compare its identity before and after the bytes. The token includes the verified workspace, declared source address, physical revision and exact SHA256. A stale source, foreign root or current generated alias refuses before any writer. Missing tokens never fall back to a legacy write route.
 
+The startup observation and authoritative editor read share the full-source
+budget. They can return the same complete file before and after permission
+arrives. The smaller history capture budget still applies to publication.
+
 <ui:copy id="source-save-history-guards">
+pub(super) const MAX_EDITOR_SOURCE_BYTES: u64 = 40 * 1024 * 1024;
+
 #[derive(Serialize,Deserialize)]
 #[serde(deny_unknown_fields)]
 struct SaveGuard {version:u32,workspace:String,path:String,identity:String,source_hash:String}
@@ -94,15 +177,15 @@ pub(super) fn read_observed(root:&Path,path:&Path,declared:&str)->Result<SourceR
  #[cfg(unix)]{use std::os::unix::fs::OpenOptionsExt;options.custom_flags(libc::O_NOFOLLOW|libc::O_NONBLOCK);}
  let mut file=match options.open(path){Ok(file)=>file,Err(error)=>{
   if std::fs::symlink_metadata(path).is_ok_and(|meta|meta.file_type().is_symlink()){
-   let mut bytes=Vec::new();std::fs::File::open(path).map_err(|e|e.to_string())?.take(10*1024*1024+1).read_to_end(&mut bytes).map_err(|e|e.to_string())?;
-   if bytes.len()>10*1024*1024{return Err("Source exceeds the readable text limit.".into())}
+   let mut bytes=Vec::new();std::fs::File::open(path).map_err(|e|e.to_string())?.take(MAX_EDITOR_SOURCE_BYTES+1).read_to_end(&mut bytes).map_err(|e|e.to_string())?;
+   if bytes.len() as u64>MAX_EDITOR_SOURCE_BYTES{return Err("Source exceeds the 40 MiB readable text limit.".into())}
    return Ok(SourceRead{source:String::from_utf8(bytes).map_err(|_|"Source is not UTF-8 text.")?,save_guard:None,save_guard_reason:Some("File aliases remain readable but have no physical save authority. Open their exact authored target.".into())})
   }return Err(error.to_string())
  }};
  let before=file.metadata().map_err(|e|e.to_string())?;if !before.is_file(){return Err("Choose an ordinary source file.".into())}
  let initial=identity_for_metadata(&before);let root_before=workspace(root);
- let mut bytes=Vec::new();file.by_ref().take(10*1024*1024+1).read_to_end(&mut bytes).map_err(|e|e.to_string())?;
- if bytes.len()>10*1024*1024{return Err("Source exceeds the readable text limit.".into())}
+ let mut bytes=Vec::new();file.by_ref().take(MAX_EDITOR_SOURCE_BYTES+1).read_to_end(&mut bytes).map_err(|e|e.to_string())?;
+ if bytes.len() as u64>MAX_EDITOR_SOURCE_BYTES{return Err("Source exceeds the 40 MiB readable text limit.".into())}
  let source=String::from_utf8(bytes).map_err(|_|"Source is not UTF-8 text.")?;
  let token=(||->Result<String,String>{let identity=initial?;if identity_for_metadata(&file.metadata().map_err(|e|e.to_string())?)?!=identity||stamp(path)?!=identity||root_before?!=workspace(root)?{return Err("Source changed while reading. Its text is retained; reopen or compare before saving.".into())}guard_text(root,declared,&identity,&source)})();
  Ok(match token{Ok(save_guard)=>SourceRead{source,save_guard:Some(save_guard),save_guard_reason:None},Err(reason)=>SourceRead{source,save_guard:None,save_guard_reason:Some(reason)}})
@@ -113,7 +196,7 @@ pub(super) fn writable_source(state:&LocalState,path:&Path,declared:&str)->Resul
  let metadata=std::fs::symlink_metadata(path).map_err(|e|e.to_string())?;if !metadata.is_file()||metadata.file_type().is_symlink()||metadata.permissions().readonly(){return Err("Source is read-only or its physical file changed.".into())}
  let claims=super::api::generated_outputs(state.index.root(),&state.index);
  if super::api::generated_by(&claims,declared).is_some()||claims.keys().any(|name|same_file::is_same_file(path,state.index.root().join(name)).unwrap_or(false)){return Err("Generated source or its physical alias cannot receive an ordinary authored save.".into())}
- if !Path::new(declared).is_absolute(){let(full,_)=super::resource_inputs::saved_target(state.index.root(),declared)?;if !same_file::is_same_file(&full,path).map_err(|e|e.to_string())?{return Err("The declared source address no longer names the read file.".into())}}
+ if !Path::new(declared).is_absolute(){let full=super::resource_inputs::exact_saved_path(state.index.root(),declared)?;if !same_file::is_same_file(&full,path).map_err(|e|e.to_string())?{return Err("The declared source address no longer names the read file.".into())}}
  Ok(())
 }
 /// Trusted compiler cache only; untrusted write requests still use the complete
@@ -129,7 +212,8 @@ pub(super) fn validate_observed_guard(root:&Path,path:&Path,declared:&str,raw:&s
  let guard:SaveGuard=serde_json::from_str(raw).map_err(|_|"Physical save guard is invalid or unsupported.")?;
  if guard.version!=1||guard.workspace!=workspace(root)?||guard.path!=declared||guard.identity!=stamp(path)?{return Err("The source was replaced or its physical revision changed. Preserve the draft and compare with the exact current file.".into())}
  let observed=read_observed(root,path,declared)?;
- if observed.save_guard.as_deref()!=Some(raw)||super::workspace_fs::view::hash(observed.source.as_bytes())!=guard.source_hash{return Err("The source changed after its physical save snapshot. Current disk bytes were retained.".into())}
+ // The freshly issued guard already includes the digest of these exact bytes.
+ if observed.save_guard.as_deref()!=Some(raw){return Err("The source changed after its physical save snapshot. Current disk bytes were retained.".into())}
  Ok(())
 }
 pub(super) fn validate_guard(state:&LocalState,path:&Path,declared:&str,raw:&str)->Result<(),String>{writable_source(state,path,declared)?;validate_observed_guard(state.index.root(),path,declared,raw)}
@@ -176,6 +260,9 @@ fn write_inner(root:&Path,path:&Path,source:&str,request:Option<&str>,intent:Opt
  // Creation keeps its explicit caller authority. The prepared mode is unknown;
  // the immutable outcome supplies the exact observed permissions after writing.
  let missing=matches!(before,SavedSource::Missing);let before_identity=if missing{format!("missing:{}",nonce()?)}else{stamp(path)?};
+ if source.len() as u64 > MAX_EDITOR_SOURCE_BYTES {
+  return Err("Edited source exceeds the 40 MiB ordinary source limit.".into());
+ }
  let after=changed(&before,source)?;
  let request=request.map(str::to_owned).map(Ok).unwrap_or_else(nonce)?;
  if request.len()!=32||!request.bytes().all(|b|matches!(b,b'0'..=b'9'|b'a'..=b'f')){return Err("Save request must contain 32 lowercase hexadecimal characters.".into())}
@@ -185,10 +272,25 @@ fn write_inner(root:&Path,path:&Path,source:&str,request:Option<&str>,intent:Opt
   if retained.capture.request_fingerprint!=fingerprint||retained.capture.workspace!=workspace||retained.capture.path!=relative||retained.after!=after||retained.evidence.as_ref().is_none_or(|value|value.outcome!="published"||!value.identity_proven||value.after_identity.as_deref()!=Some(before_identity.as_str()))||retained.after!=before{return Err("This save request already belongs to another body or retired source identity. It was not replayed.".into())}
   return Ok(())
  }
- let capture=Capture{kind:KIND.into(),path:relative.clone(),journal_path:journal_name(&relative),workspace:workspace.clone(),before_identity:before_identity.clone(),request_fingerprint:intent.map(str::to_owned).unwrap_or_else(||super::workspace_fs::view::hash(&serde_json::to_vec(&(&relative,source)).unwrap())),at:std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis() as u64};
+ let before_text = text(&before).ok();
+ let uses_blobs = source.len() > MAX_OBSERVED_SOURCE_BYTES ||
+     before_text.is_some_and(|value| value.len() > MAX_OBSERVED_SOURCE_BYTES);
+ let material = uses_blobs.then(|| SourceMaterial {
+     before: SourceBlob::from_saved(&before),
+     after: SourceBlob::from_saved(&after).expect("changed source has file material"),
+ });
+ let capture=Capture{material,kind:KIND.into(),path:relative.clone(),journal_path:journal_name(&relative),workspace:workspace.clone(),before_identity:before_identity.clone(),request_fingerprint:intent.map(str::to_owned).unwrap_or_else(||super::workspace_fs::view::hash(&serde_json::to_vec(&(&relative,source)).unwrap())),at:std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis() as u64};
  let context=serde_json::to_string(&capture).map_err(|e|e.to_string())?;
- let manifest=Manifest{version:2,workspace,context:context.clone(),title:"Save source".into(),request_id:Some(request.clone()),restore_of:None,reviewed_plan:ResourcePlan{version:1,context,title:"Save source".into(),annotations:vec![],patches:vec![ResourcePatch{path:journal_name(&relative),before:draft(&before,&before_identity)?,after:draft(&after,&before_identity)?}]},before:BTreeMap::from([(journal_name(&relative),before.clone())]),after:BTreeMap::from([(journal_name(&relative),after.clone())])};
+ let journal_before = if uses_blobs { source_metadata(&before) } else { before.clone() };
+ let journal_after = if uses_blobs { source_metadata(&after) } else { after.clone() };
+ let manifest=Manifest{version:2,workspace,context:context.clone(),title:"Save source".into(),request_id:Some(request.clone()),restore_of:None,reviewed_plan:ResourcePlan{version:1,context,title:"Save source".into(),annotations:vec![],patches:vec![ResourcePatch{path:journal_name(&relative),before:draft(&journal_before,&before_identity)?,after:draft(&journal_after,&before_identity)?}]},before:BTreeMap::from([(journal_name(&relative),journal_before)]),after:BTreeMap::from([(journal_name(&relative),journal_after)])};
  let batch=Batch::begin(&storage(root)?,&manifest).map_err(|error|format!("{error} Save request {request} was not retried; inspect its retained history."))?;
+ if uses_blobs {
+  if let Some(original) = before_text {
+   batch.append_source_material(true, original.as_bytes())?;
+  }
+  batch.append_source_material(false, source.as_bytes())?;
+ }
  binding.check(root)?;
  if observe(root,&relative)?!=before||(!missing&&stamp(path)?!=before_identity){return Err(format!("Source changed before publication. Request {request} remains prepared; no save was authorized."))}
  publication.check()?;
@@ -447,19 +549,119 @@ it; host deleted-source recovery acceptance is still pending.
 
 <ui:copy id="source-save-history-reading">
 struct Retained {id:String,namespace_current:bool,capture:Capture,before:SavedSource,after:SavedSource,evidence:Option<Evidence>,prepared:bool,fingerprint:String}
+struct StoredEntry {
+    entry: Retained,
+    directory: std::path::PathBuf,
+    held: same_file::Handle,
+}
+
+impl StoredEntry {
+    fn check_directory(&self) -> Result<(), String> {
+        if same_file::Handle::from_path(&self.directory).map_err(|error| error.to_string())? != self.held {
+            return Err("Source history directory changed during reading.".into());
+        }
+        Ok(())
+    }
+}
+
 fn read_entry(root:&Path,id:&str)->Result<Retained,String>{
- let recovery=super::resource_journal::read_recovery(&storage(root)?,id)?;
- let capture:Capture=serde_json::from_str(&recovery.manifest.context).map_err(|_|"Not an ordinary-source save record.")?;
- if capture.kind!=KIND||capture.workspace!=recovery.manifest.workspace||recovery.manifest.request_id.as_deref()!=Some(id)||recovery.manifest.before.len()!=1||!recovery.manifest.before.contains_key(&capture.journal_path)||recovery.unrecognized_files.iter().any(|name|name!="source-save.json"){return Err("Source history scope or retained files are invalid.".into())}
- let evidence=if recovery.unrecognized_files.iter().any(|name|name=="source-save.json"){
-  let bytes=super::resource_journal::read_regular(&storage(root)?.join(".hick-cache/resource-changes").join(id).join("source-save.json"),64*1024)?;
-  let value:Evidence=serde_json::from_slice(&bytes).map_err(|_|"Source history outcome is corrupt.")?;
-  if value.outcome=="published"{let intended=&recovery.manifest.after[&capture.journal_path];let observed=observed_source(intended,&value);if value.observed_mode.is_none()||(!matches!(recovery.manifest.before[&capture.journal_path],SavedSource::Missing)&&&observed!=intended){return Err("Observed source publication permissions differ from its prepared source.".into())}}
-  let expected=match value.outcome.as_str(){"published"=>"applied","failed"=>"refused","unknown"=>"uncertain",_=>return Err("Unknown source history outcome.".into())};
-  if value.version!=1||value.manifest_sha256!=recovery.manifest_sha256||recovery.receipts.len()!=1||recovery.receipts[0].state!=expected||recovery.receipts[0].path!=capture.journal_path||(value.outcome=="published"&&value.after_identity.is_none()){return Err("Source history outcome does not confirm this exact manifest.".into())}Some(value)
- }else{None};
- let fingerprint=super::workspace_fs::view::hash(&serde_json::to_vec(&(recovery.manifest_sha256,&evidence)).map_err(|e|e.to_string())?);
- Ok(Retained{id:id.into(),namespace_current:false,before:recovery.manifest.before[&capture.journal_path].clone(),after:evidence.as_ref().filter(|e|e.outcome=="published").map(|e|observed_source(&recovery.manifest.after[&capture.journal_path],e)).unwrap_or_else(||recovery.manifest.after[&capture.journal_path].clone()),prepared:recovery.receipts.is_empty(),capture,evidence,fingerprint})
+    read_entry_material(root, id, None)
+}
+
+fn read_entry_material(root: &Path, id: &str, listing: Option<&str>) -> Result<Retained, String> {
+    let mut stored = read_stored_entry(root, id)?;
+    let entry = &mut stored.entry;
+    if let Some(material) = &entry.capture.material {
+        if let Some(path) = listing {
+            return Err(if entry.capture.path == path {
+                "Large source material is retained outside the bounded history listing."
+            } else {
+                "Not an ordinary-source save record."
+            }.into());
+        }
+        hydrate_source(material.before.as_ref(), &stored.directory, "source-before.utf8", &mut entry.before)?;
+        hydrate_source(Some(&material.after), &stored.directory, "source-after.utf8", &mut entry.after)?;
+    }
+    stored.check_directory()?;
+    Ok(stored.entry)
+}
+
+fn read_stored_entry(root: &Path, id: &str) -> Result<StoredEntry, String> {
+    let store = storage(root)?;
+    let mut recovery = super::resource_journal::read_recovery(&store, id)?;
+    let capture: Capture = serde_json::from_str(&recovery.manifest.context)
+        .map_err(|_| "Not an ordinary-source save record.")?;
+    if capture.kind != KIND || capture.workspace != recovery.manifest.workspace ||
+        recovery.manifest.request_id.as_deref() != Some(id) || recovery.manifest.before.len() != 1 ||
+        !recovery.manifest.before.contains_key(&capture.journal_path)
+    {
+        return Err("Source history scope or retained files are invalid.".into());
+    }
+    let directory = store.join(".hick-cache/resource-changes").join(id);
+    let held = same_file::Handle::from_path(&directory).map_err(|error| error.to_string())?;
+    let name_present = |name: &str| recovery.unrecognized_files.iter().any(|file| file == name);
+    let before_blob = capture.material.as_ref().and_then(|material| material.before.as_ref());
+    if name_present("source-before.utf8") != before_blob.is_some() ||
+        name_present("source-after.utf8") != capture.material.is_some() ||
+        recovery.unrecognized_files.iter().any(|name| !matches!(name.as_str(),
+            "source-save.json" | "source-before.utf8" | "source-after.utf8"))
+    {
+        return Err("Source history scope or retained files are invalid.".into());
+    }
+    let has_evidence = name_present("source-save.json");
+    let before = recovery.manifest.before.remove(&capture.journal_path).unwrap();
+    let mut after = recovery.manifest.after.remove(&capture.journal_path).unwrap();
+    if let Some(material) = &capture.material {
+        if !matches!((&before, before_blob), (SavedSource::Missing, None) | (SavedSource::File { .. }, Some(_))) ||
+            !matches!(&after, SavedSource::File { text, .. } if text.is_empty()) ||
+            matches!(&before, SavedSource::File { text, .. } if !text.is_empty()) ||
+            material.after.bytes > MAX_EDITOR_SOURCE_BYTES as usize ||
+            before_blob.is_some_and(|blob| blob.bytes > MAX_EDITOR_SOURCE_BYTES as usize)
+        {
+            return Err("Retained ordinary source material and manifest disagree.".into());
+        }
+    }
+    let evidence = if has_evidence {
+        let bytes = super::resource_journal::read_regular(&directory.join("source-save.json"), 64 * 1024)?;
+        let value: Evidence = serde_json::from_slice(&bytes).map_err(|_| "Source history outcome is corrupt.")?;
+        if value.outcome == "published" {
+            if value.observed_mode.is_none() || (!matches!(before, SavedSource::Missing) &&
+                file_mode(&after) != value.observed_mode)
+            {
+                return Err("Observed source publication permissions differ from its prepared source.".into());
+            }
+            if matches!(before, SavedSource::Missing) {
+                after = observed_source(&after, &value);
+            }
+        }
+        let expected = match value.outcome.as_str() {
+            "published" => "applied", "failed" => "refused", "unknown" => "uncertain",
+            _ => return Err("Unknown source history outcome.".into()),
+        };
+        if value.version != 1 || value.manifest_sha256 != recovery.manifest_sha256 ||
+            recovery.receipts.len() != 1 || recovery.receipts[0].state != expected ||
+            recovery.receipts[0].path != capture.journal_path ||
+            (value.outcome == "published" && value.after_identity.is_none())
+        {
+            return Err("Source history outcome does not confirm this exact manifest.".into());
+        }
+        Some(value)
+    } else {
+        None
+    };
+    let fingerprint = super::workspace_fs::view::hash(
+        &serde_json::to_vec(&(recovery.manifest_sha256, &evidence)).map_err(|error| error.to_string())?
+    );
+    let stored = StoredEntry {
+        entry: Retained {
+            id: id.into(), namespace_current: false, capture, before, after, evidence, fingerprint,
+            prepared: recovery.receipts.is_empty(),
+        },
+        directory,
+        held,
+    };
+    stored.check_directory()?;
+    Ok(stored)
 }
 #[derive(Serialize)]
 pub struct Entry {id:String,at:u64,outcome:String,fingerprint:String,before:SavedSource,after:SavedSource,diff:String,available:bool,retry_allowed:bool,reason:Option<String>}
@@ -468,14 +670,16 @@ pub struct Entry {id:String,at:u64,outcome:String,fingerprint:String,before:Save
 pub struct ReadRequest {pub path:String}
 #[derive(Serialize)]
 pub struct Reading {version:u32,history_protocol:u32,workspace:String,namespace:String,path:String,current:SavedSource,current_identity:String,restore_target:String,entries:Vec<Entry>,notices:Vec<String>}
-fn retained(root:&Path,_path:&str,workspace:&str)->Result<(Vec<Retained>,Vec<String>),String>{
+fn retained(root:&Path,path:&str,workspace:&str)->Result<(Vec<Retained>,Vec<String>),String>{
  let mut cursor=None;let mut entries=Vec::new();let mut notices=Vec::new();let mut bytes=0;
  for _ in 0..20 {
   let page=super::resource_journal::list_recoveries(&storage(root)?,cursor.as_deref())?;
   for id in page.ids {
-   match read_entry(root,&id){
+   match read_entry_material(root,&id,Some(path)){
     Ok(mut entry)=>{entry.namespace_current=entry.capture.workspace==workspace;bytes+=match &entry.before{SavedSource::File{text,..}=>text.len(),_=>0}+text(&entry.after)?.len();if bytes>32*1024*1024{return Err("Local history exceeds this bounded reading. Narrow retained records before reading it.".into())}entries.push(entry)},
-    Err(error) if error=="Not an ordinary-source save record."=>{},Err(error)=>notices.push(format!("Unreadable retained record {id}: {error}")),
+    Err(error) if error=="Not an ordinary-source save record."=>{},
+    Err(error) if error=="Large source material is retained outside the bounded history listing."=>notices.push(error),
+    Err(error)=>notices.push(format!("Unreadable retained record {id}: {error}")),
    }
   }
   cursor=page.next;if cursor.is_none(){break}
@@ -527,7 +731,10 @@ fn reading(state:&LocalState,path:&str)->Result<Reading,String>{
  // Read journal directories before absence: test stores and future store setup
  // must not invalidate our own parent-directory observation.
  let(entries,mut notices)=retained(root,&address,&workspace)?;let(edges,mut connection_notices)=resource_history_edges(root,&workspace)?;notices.append(&mut connection_notices);
- let(current,identity)=history_current(root,&full,path)?;let missing=matches!(current,SavedSource::Missing);let available=lineage(&entries,&current,&identity,&edges);
+ let(current,identity)=history_current(root,&full,path)?;
+ if text(&current).is_ok_and(|value| value.len()>MAX_OBSERVED_SOURCE_BYTES) {
+  return Err("This source has durable history material above the interactive history budget.".into());
+ }let missing=matches!(current,SavedSource::Missing);let available=lineage(&entries,&current,&identity,&edges);
  let unavailable=if missing{let claims=super::api::generated_outputs(root,&state.index);claims.keys().any(|name|name==path||root.join(name)==full).then(||"A current generated output owns this address. Retained text is readable; recover its authored construction instead.".to_owned())}else{writable_source(state,&full,path).err()};
  let listed=entries.into_iter().filter(|entry|entry.capture.path==address||available.contains(&entry.id)).rev().map(|entry|{
   let admitted=(available.contains(&entry.id)||missing&&entry.capture.path==address&&recoverable_missing_entry(&entry))&&unavailable.is_none();
@@ -570,6 +777,48 @@ The focused filesystem witnesses count writer invocations, keep failed and uncer
 mod tests {
  use super::*;
  fn save(root:&Path,id:&str,source:&str)->Result<(),String>{let path=root.join("a.txt");write_observed(root,&path,source,Some(id),Some(&super::super::workspace_fs::view::hash(source.as_bytes())),||super::super::store::write_atomic_observed(&path,source.as_bytes()).map_err(|e|e.to_string()))}
+ #[test]
+ fn material_preview_checks_bytes_outside_the_returned_window() {
+  let temp = tempfile::tempdir().unwrap();
+  let path = temp.path().join("source.utf8");
+  let prefix = "a".repeat(MATERIAL_WINDOW_BYTES - 1);
+  let source = format!("{prefix}🐝\r\nrest");
+  let blob = SourceBlob::capture(&source);
+  std::fs::write(&path, &source).unwrap();
+  assert_eq!(blob.preview(&path, 0).unwrap(), (prefix.clone(), Some(prefix.len())));
+  assert_eq!(blob.preview(&path, prefix.len()).unwrap(), ("🐝\r\nrest".into(), None));
+  assert!(blob.preview(&path, prefix.len() + 1).is_err());
+  let mut tampered = source.into_bytes();
+  *tampered.last_mut().unwrap() = b'X';
+  std::fs::write(&path, tampered).unwrap();
+  assert!(blob.preview(&path, 0).unwrap_err().contains("fingerprint"));
+ }
+ #[test]
+ fn large_source_material_preserves_exact_bytes_replay_and_detects_tampering() {
+  let temp=tempfile::tempdir().unwrap();
+  let root=temp.path();
+  let path=root.join("a.txt");
+  let before="a".repeat(MAX_OBSERVED_SOURCE_BYTES)+"🐝\r\n";
+  let after="new café\r\n".to_owned()+&before;
+  std::fs::write(&path,&before).unwrap();
+  let request="1".repeat(32);
+  let intent=super::super::workspace_fs::view::hash(after.as_bytes());
+  save(root,&request,&after).unwrap();
+  let directory=storage(root).unwrap().join(".hick-cache/resource-changes").join(&request);
+  assert!(std::fs::metadata(directory.join("manifest.json")).unwrap().len()<16384);
+  assert_eq!(std::fs::read(directory.join("source-before.utf8")).unwrap(),before.as_bytes());
+  assert_eq!(std::fs::read(directory.join("source-after.utf8")).unwrap(),after.as_bytes());
+  let record=read_entry(root,&request).unwrap();
+  assert_eq!(text(&record.before).unwrap(),before);
+  assert_eq!(text(&record.after).unwrap(),after);
+  assert!(replay(root,&path,&after,Some(&request),Some(&intent)).unwrap());
+  assert_eq!(read_entry_material(root,&request,Some("other.txt")).err().as_deref(),Some("Not an ordinary-source save record."));
+  let mut torn=after.into_bytes();
+  torn[0]=b'X';
+  std::fs::write(directory.join("source-after.utf8"),torn).unwrap();
+  assert!(read_entry(root,&request).err().unwrap().contains("fingerprint"));
+ }
+
 
  #[cfg(unix)]
  #[test]fn coordinated_source_write_refuses_before_history_or_writer_and_releases_for_retry(){
@@ -659,5 +908,168 @@ mod tests {
 }
 </ui:copy>
 
-<ui:file path="crates/hickory-cli/src/serve/source_history.rs"><ui:paste select="#source-save-history-model"/><ui:paste select="#source-save-history-guards"/><ui:paste select="#source-save-history-publication"/><ui:paste select="#source-save-history-create"/><ui:paste select="#source-save-history-lineage"/><ui:paste select="#source-save-history-reading"/><ui:paste select="#source-save-history-tests"/></ui:file>
+## Page through a large retained revision
+
+List the sidecar descriptors without loading the text of either side. A
+preview request pins the record fingerprint and reads one side in fixed-size
+chunks. Hash the entire side and keep only the requested UTF-8 window so bytes
+outside the window still matter to the integrity check. The next offset follows
+a complete scalar, even when an emoji straddles the window boundary.
+
+The response is an exact-address preview. The existing restore-draft route
+still requires a separate physical lineage proof.
+
+<ui:copy id="source-save-history-material-preview">
+const MATERIAL_WINDOW_BYTES: usize = 16 * 1024;
+
+impl SourceBlob {
+    fn preview(&self, path: &Path, offset: usize) -> Result<(String, Option<usize>), String> {
+        use ring::digest::{Context, SHA256};
+        use std::io::Read;
+
+        if offset > self.bytes || self.bytes > MAX_EDITOR_SOURCE_BYTES as usize {
+            return Err("Choose an offset in the retained source byte range.".into());
+        }
+        let end = self.bytes.min(offset + MATERIAL_WINDOW_BYTES);
+        let window = super::resource_journal::with_regular_read(path, self.bytes, |file| {
+            let mut hash = Context::new(&SHA256);
+            let mut window = Vec::with_capacity(end - offset);
+            let mut chunk = [0u8; 32 * 1024];
+            let mut position = 0;
+            loop {
+                let count = file.read(&mut chunk).map_err(|error| error.to_string())?;
+                if count == 0 {
+                    break;
+                }
+                hash.update(&chunk[..count]);
+                let from = offset.max(position);
+                let to = end.min(position + count);
+                if from < to {
+                    window.extend_from_slice(&chunk[from - position..to - position]);
+                }
+                position += count;
+            }
+            if position != self.bytes || hex::encode(hash.finish().as_ref()) != self.sha256 {
+                return Err("Retained ordinary source does not match its manifest fingerprint.".into());
+            }
+            Ok(window)
+        })?;
+        let complete = match std::str::from_utf8(&window) {
+            Ok(text) => text,
+            Err(error) if error.error_len().is_none() && end < self.bytes => {
+                std::str::from_utf8(&window[..error.valid_up_to()]).map_err(|error| error.to_string())?
+            }
+            Err(_) => return Err("This preview offset is not a UTF-8 scalar boundary.".into()),
+        };
+        let next = offset + complete.len();
+        Ok((complete.into(), (next < self.bytes).then_some(next)))
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MaterialsRequest {
+    path: String,
+    after: Option<String>,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum MaterialSide {
+    Before,
+    After,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MaterialRequest {
+    path: String,
+    id: String,
+    fingerprint: String,
+    side: MaterialSide,
+    offset: usize,
+}
+
+fn preview_scope(state: &LocalState, path: &str) -> Result<(String, String), String> {
+    let root = state.index.root();
+    state.resource_root.check(root)?;
+    let full = authorized_address(state, path)?;
+    Ok((workspace(root)?, source_address(root, &full)?))
+}
+
+fn preview_namespace(root: &Path) -> Result<String, String> {
+    root.canonicalize().map_err(|error| error.to_string())?
+        .to_str().map(str::to_owned).ok_or("Workspace address is not UTF-8.".into())
+}
+
+pub async fn list_materials(State(state): State<LocalState>, Query(request): Query<MaterialsRequest>) -> ApiResult<Json<Value>> {
+    tokio::task::spawn_blocking(move || -> Result<Value, String> {
+        let root = state.index.root();
+        let scope = preview_scope(&state, &request.path)?;
+        let store = storage(root)?;
+        let page = super::resource_journal::list_recoveries(&store, request.after.as_deref())?;
+        let mut entries = Vec::new();
+        let mut notices = Vec::new();
+        for id in page.ids {
+            let sidecar = store.join(".hick-cache/resource-changes").join(&id).join("source-after.utf8");
+            if let Err(error) = std::fs::symlink_metadata(sidecar) {
+                if error.kind() != std::io::ErrorKind::NotFound {
+                    notices.push(format!("Cannot inspect retained source material {id}."));
+                }
+                continue;
+            }
+            let entry = match read_stored_entry(root, &id) {
+                Ok(stored) => stored.entry,
+                Err(error) => {
+                    notices.push(format!("Unreadable retained source material {id}: {error}"));
+                    continue;
+                }
+            };
+            if entry.capture.workspace != scope.0 || entry.capture.path != scope.1 {
+                continue;
+            }
+            if let Some(material) = entry.capture.material {
+                let outcome = entry.evidence.as_ref().map(|evidence| evidence.outcome.as_str())
+                    .unwrap_or(if entry.prepared { "prepared" } else { "unknown" });
+                entries.push(json!({"id":id,"fingerprint":entry.fingerprint,"at":entry.capture.at,
+                    "outcome":outcome,"before":material.before,"after":material.after}));
+            }
+        }
+        if preview_scope(&state, &request.path)? != scope {
+            return Err("Source history address changed during reading.".into());
+        }
+        Ok(json!({"version":1,"workspace":scope.0,"namespace":preview_namespace(root)?,"path":request.path,
+            "entries":entries,"next":page.next,"notices":notices}))
+    }).await.map_err(|error| ApiError::internal(error.to_string()))?.map(Json).map_err(ApiError::conflict)
+}
+
+pub async fn read_material(State(state): State<LocalState>, Query(request): Query<MaterialRequest>) -> ApiResult<Json<Value>> {
+    tokio::task::spawn_blocking(move || -> Result<Value, String> {
+        let root = state.index.root();
+        let scope = preview_scope(&state, &request.path)?;
+        let stored = read_stored_entry(root, &request.id)?;
+        let entry = &stored.entry;
+        if entry.capture.workspace != scope.0 || entry.capture.path != scope.1 || entry.fingerprint != request.fingerprint {
+            return Err("Choose the exact retained source material for this address.".into());
+        }
+        let material = entry.capture.material.as_ref().ok_or("Choose a large retained source revision.")?;
+        let (blob, file) = match request.side {
+            MaterialSide::Before => (material.before.as_ref().ok_or("The source did not exist before this save.")?, "source-before.utf8"),
+            MaterialSide::After => (&material.after, "source-after.utf8"),
+        };
+        let (source, next) = blob.preview(&stored.directory.join(file), request.offset)?;
+        stored.check_directory()?;
+        if preview_scope(&state, &request.path)? != scope ||
+            read_stored_entry(root, &request.id)?.entry.fingerprint != request.fingerprint
+        {
+            return Err("Source history evidence changed during preview.".into());
+        }
+        Ok(json!({"version":1,"workspace":scope.0,"namespace":preview_namespace(root)?,"path":request.path,"id":request.id,
+            "fingerprint":request.fingerprint,"side":request.side,"offset":request.offset,
+            "source":source,"next":next}))
+    }).await.map_err(|error| ApiError::internal(error.to_string()))?.map(Json).map_err(ApiError::conflict)
+}
+</ui:copy>
+
+<ui:file path="crates/hickory-cli/src/serve/source_history.rs"><ui:paste select="#source-save-history-model"/><ui:paste select="#source-save-history-guards"/><ui:paste select="#source-save-history-publication"/><ui:paste select="#source-save-history-create"/><ui:paste select="#source-save-history-lineage"/><ui:paste select="#source-save-history-reading"/><ui:paste select="#source-save-history-material-preview"/><ui:paste select="#source-save-history-tests"/></ui:file>
 </ui:doc>

@@ -7,6 +7,11 @@ Generate the Xcode project into an ignored build directory, using paths relative
 
 The build generates its ignored Xcode project beside this spec and the Sources directory. The installed XcodeGen emits folder references relative to the spec root even when a project is relocated; keeping the project beside its sources makes both Swift and Resources resolve consistently. Derived build products still go under target/, and no user configuration is needed. Copy the source Resources folder beneath HickoryAssets: a top-level Resources folder makes Foundation misclassify the flat iOS app bundle and lose its bundle identifier during installation.
 
+The Mac scheme links the same local Swift editor package as the development
+launcher. `just build-desktop-app` builds its static Rust archive first and
+passes the archive directory to Xcode. Only the Mac target depends on that
+product, so the mobile schemes can build with the platform text view.
+
 The build-only `HickorySimpleMobile` scheme is explicit so XcodeGen still
 provides the scheme used by `just simple-build ios` alongside the test schemes.
 
@@ -23,6 +28,9 @@ when the build opts out.
 name: HickorySimple
 options:
   bundleIdPrefix: com.hickorydocs
+packages:
+  HickoryRustEditor:
+    path: ../../crates/hick-editor
 settings:
   base:
     SWIFT_VERSION: "5.0"
@@ -59,6 +67,9 @@ targets:
     type: application
     platform: macOS
     deploymentTarget: "14.0"
+    dependencies:
+      - package: HickoryRustEditor
+        product: HickoryRustEditor
     sources:
       - path: Sources
         excludes: [Resources]
@@ -117,6 +128,10 @@ targets:
         PRODUCT_BUNDLE_IDENTIFIER: com.hickorydocs.simple.mobile.recordedruntests
         TEST_TARGET_NAME: HickorySimpleMobile
 schemes:
+  HickorySimpleMac:
+    build:
+      targets:
+        HickorySimpleMac: all
   HickorySimpleMobile:
     build:
       targets:
@@ -144,5 +159,33 @@ schemes:
 Keep construction order explicit; the explanations above describe the decisions at each boundary.
 
 <ui:file path="apps/apple-simple/project.yml"><ui:paste select="#simple-9203f6a7de-0"/></ui:file>
+
+The iOS Rust editor uses an overlay to the ordinary Xcode project. The build
+command stages the SDK-specific Rust archive and gives the package, application
+and test targets the same library search path. Device builds opened in Xcode can
+also find the archive prepared in the default Cargo build directory.
+
+<ui:copy id="simple-ios-rust-project">
+include: [project.yml]
+settings:
+  base:
+    "LIBRARY_SEARCH_PATHS[sdk=iphoneos*]": "$(inherited) $(SRCROOT)/../../target/ios-editor-rust/aarch64-apple-ios/release"
+targets:
+  HickorySimpleMobile:
+    dependencies:
+      - package: HickoryRustEditor
+        product: HickoryRustEditor
+    settings:
+      base:
+        SWIFT_ACTIVE_COMPILATION_CONDITIONS: "$(inherited) HICKORY_IOS_RUST_EDITOR"
+  HickorySimpleMobileParityTests:
+    dependencies:
+      - package: HickoryRustEditor
+        product: HickoryRustEditor
+    settings:
+      base:
+        SWIFT_ACTIVE_COMPILATION_CONDITIONS: "$(inherited) HICKORY_IOS_RUST_EDITOR"
+</ui:copy>
+<ui:file path="apps/apple-simple/project-rust-ios.yml"><ui:paste select="#simple-ios-rust-project"/></ui:file>
 
 </ui:doc>

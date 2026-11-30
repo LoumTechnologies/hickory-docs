@@ -1,0 +1,58 @@
+.rust-editor {
+  block-size: 100%;
+  overflow: auto;
+  overflow-anchor: none;
+  background: Field;
+}
+
+.rust-editor-spacer {
+  position: relative;
+}
+
+.rust-editor-field {
+  box-sizing: border-box;
+  display: block;
+  width: 100%;
+  height: 100%;
+  padding: 0 2px;
+  margin: 0;
+  border: 0;
+  outline: 0;
+  resize: none;
+  background: Field;
+  color: FieldText;
+  font: var(--rust-editor-font-size, 14px)/18px monospace;
+  white-space: pre;
+}
+
+.rust-editor .rust-editor-field {
+  position: absolute;
+  inset-inline-start: 0;
+  overflow-y: hidden;
+}
+
+.rust-editor .rust-editor-field--horizontal {
+  overflow-x: hidden;
+}
+
+.rust-editor-presence {
+  position: absolute;
+  inset: 0;
+  overflow: hidden;
+  pointer-events: none;
+}
+
+.rust-editor-caret-measure {
+  position: absolute;
+  visibility: hidden;
+  font: var(--rust-editor-font-size, 14px)/18px monospace;
+  white-space: pre;
+}
+
+.rust-editor-peer-caret {
+  position: absolute;
+  inset-block-start: 0;
+  inset-inline-start: 0;
+  width: 2px;
+  height: 18px;
+}

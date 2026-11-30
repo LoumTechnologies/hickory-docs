@@ -24,6 +24,60 @@ import Darwin
         let window=NSWindow(contentRect:NSRect(x:0,y:0,width:640,height:420),styleMask:[.titled],backing:.buffered,defer:false);window.contentView=editor.scroll;editor.text.setSelectedRange(NSRange(location:5,length:0));buffer.selection=editor.text.selectedRange();return(space,buffer,editor,window)
     }
     func install(_ source:String)throws{ResponseProtocol.status=200;ResponseProtocol.beforeResponse=nil;ResponseProtocol.resetRequests();ResponseProtocol.responsesByPath=["/api/source-history":try JSONSerialization.data(withJSONObject:reading()),"/api/source-history/restore-draft":try JSONSerialization.data(withJSONObject:draft(source))]}
+    func testLargeRevisionPagesPinEvidenceAndKeepTheDraft() async throws {
+        let (space, buffer, editor, window) = native()
+        defer {
+            withExtendedLifetime(editor) {}
+            window.contentView = nil
+            ResponseProtocol.responsesByPath = [:]
+            ResponseProtocol.beforeResponse = nil
+        }
+        try install(buffer.text)
+        let model = space.sourceHistory
+        let id = String(repeating: "1", count: 32), fingerprint = String(repeating: "a", count: 64)
+        let scope: [String: Any] = ["version":1, "namespace":"/fixture", "workspace":"physical", "path":"a.txt"]
+        var list = scope
+        list["entries"] = [["id":id, "at":1, "outcome":"published", "fingerprint":fingerprint, "before":NSNull(),
+                            "after":["bytes":5, "sha256":nativeSourceHash("a🐝")]]]
+        list["next"] = NSNull()
+        list["notices"] = []
+        ResponseProtocol.responsesByPath["/api/source-history/materials"] = try JSONSerialization.data(withJSONObject: list)
+        await model.open(space)
+        await model.browseLarge()
+        let entry = try XCTUnwrap(model.materialListing?.entries.first, model.notice)
+        XCTAssertNil(entry.before)
+
+        func reply(offset: Int, text: String, next: Int?, fingerprint: String) throws {
+            var page = scope
+            page["id"] = id
+            page["fingerprint"] = fingerprint
+            page["side"] = "after"
+            page["offset"] = offset
+            page["source"] = text
+            page["next"] = next.map { $0 as Any } ?? NSNull()
+            ResponseProtocol.responsesByPath["/api/source-history/material"] = try JSONSerialization.data(withJSONObject: page)
+        }
+        try reply(offset: 0, text: "a", next: 1, fingerprint: fingerprint)
+        await model.chooseLarge(entry, side: .before)
+        XCTAssertNil(model.materialPreview)
+        await model.chooseLarge(entry, side: .after)
+        XCTAssertEqual(model.materialPreview?.page.source, "a")
+        try reply(offset: 1, text: "🐝", next: nil, fingerprint: String(repeating: "b", count: 64))
+        await model.moveLargePage(forward: true)
+        XCTAssertEqual(model.materialPreview?.page.source, "a")
+        XCTAssertTrue(model.notice.contains("changed"))
+        try reply(offset: 1, text: "🐝", next: nil, fingerprint: fingerprint)
+        await model.moveLargePage(forward: true)
+        XCTAssertEqual(model.materialPreview?.page.source, "🐝")
+        XCTAssertEqual(model.materialPreview?.offsets, [0, 1])
+        try reply(offset: 0, text: "a", next: 1, fingerprint: fingerprint)
+        await model.moveLargePage(forward: false)
+        XCTAssertEqual(model.materialPreview?.page.source, "a")
+        let restored = await model.restore()
+        XCTAssertFalse(restored)
+        XCTAssertEqual(buffer.text, "draft")
+        XCTAssertEqual(buffer.base, "saved")
+    }
     func testStrictCreationRetainsExactConsumedIntentAndDirectConfirmedBaseline()async throws {
         let(space,buffer,editor,window)=native();defer{window.contentView=nil;ResponseProtocol.beforeResponse=nil;ResponseProtocol.responsesByPath=[:]}
         space.sourceWorkspaceID="runtime-workspace";buffer.savedGuard="captured-before";ResponseProtocol.resetRequests();ResponseProtocol.responsesByPath=[:];ResponseProtocol.status=500;ResponseProtocol.response=Data(#"{"error":"reply lost"}"#.utf8)

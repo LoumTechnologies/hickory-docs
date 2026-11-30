@@ -7,6 +7,8 @@ The comparison runner is a host-side development tool. It uses the desktop engin
 
 On macOS, label each startup phase before it waits on a tool or the engine.
 The Rust build reports progress through Cargo before the launcher starts.
+The macOS launcher uses the same SwiftPM and Rust archive build as the other
+Apple Simple recipes, including the explicit AppKit comparison setting.
 
 <ui:copy id="simple-3119f25e95-0">
 use anyhow::{Context, Result, bail, ensure};
@@ -669,16 +671,10 @@ async fn apple(
         hickory_cli::serve::dev_checkout_stamp(root).unwrap_or_else(|| "unknown".to_owned())
     });
     let scratch = "target/apple-simple-spm";
-    let arguments = [
-        "build",
-        "--package-path",
-        "apps/apple-simple",
-        "--scratch-path",
-        scratch,
-    ];
-    eprintln!("[simple-dev apple] Building the macOS app with SwiftPM");
+    let arguments = ["_apple-simple-swift", "build"];
+    eprintln!("[simple-dev apple] Building the macOS app and editor");
     let started = Instant::now();
-    session.run(&mut cmd("swift", &arguments)).await?;
+    session.run(&mut cmd("just", &arguments)).await?;
     eprintln!(
         "[simple-dev apple] Swift build finished in {:.1}s. Assembling the app bundle",
         started.elapsed().as_secs_f64()
@@ -690,7 +686,7 @@ async fn apple(
         || !binary_dir.join("HickorySimple_HickorySimple.bundle").is_dir()
     {
         let reported = session
-            .output(cmd("swift", &arguments).arg("--show-bin-path"))
+            .output(cmd("just", &arguments).arg("--show-bin-path"))
             .await?;
         binary_dir = PathBuf::from(reported.trim());
     }
@@ -1090,6 +1086,9 @@ async fn ios(session: &mut Session, api: &str, file: Option<&str>) -> Result<()>
         "com.hickorydocs.simple.mobile",
     ]);
     app.env("SIMCTL_CHILD_HICKORY_API_ORIGIN", api);
+    if let Ok(room) = env::var("HICKORY_RUST_ROOM") {
+        app.env("SIMCTL_CHILD_HICKORY_RUST_ROOM", room);
+    }
     if let Some(file) = file {
         app.env("SIMCTL_CHILD_HICKORY_OPEN_FILE", file);
     }

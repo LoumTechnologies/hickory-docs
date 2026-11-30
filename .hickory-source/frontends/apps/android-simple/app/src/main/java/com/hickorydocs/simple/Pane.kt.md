@@ -122,6 +122,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.viewModelScope
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.ensureActive
 
 private const val TAB_MIME = "application/vnd.hickorydocs.tab"
 
@@ -282,17 +283,25 @@ Compute keyword ranges on a background dispatcher and tag them with their source
 
 The left line-number canvas reads the text field's actual layout and scroll state, so wrapped continuations do not receive a second number. Draw at the measured baseline with the same font size and top padding. A stale layout is ignored until the current text is measured; the editable text remains available. The gutter reserves three digits and grows for larger documents without mounting a second scrolling view.
 
-Native search runs against an immutable source/options request on Dispatchers.Default. A changed request cancels publication, while the floating panel leaves the editor mounted and stationary. Each result proposes source edits; DocumentBuffer validates source, permissions, composition and non-overlapping ranges and applies all replacements in one TextFieldState.edit undo transaction. Search navigation unfolds before selecting original UTF-16 offsets. Invalid patterns and more than 10,000 matches refuse replacement instead of using a partial list.
+Native search runs against an immutable source/options request on Dispatchers.Default. The Rust mount supplies its own snapshot and guarded actions to the same floating panel. A changed request cancels publication, while the floating panel leaves the editor mounted and stationary. Each result proposes source edits; DocumentBuffer validates source, permissions, composition and non-overlapping ranges and applies all replacements in one TextFieldState.edit undo transaction. Search navigation unfolds before selecting original UTF-16 offsets. Invalid patterns and more than 10,000 matches refuse replacement instead of using a partial list.
 
 Compose retains source in TextFieldState and applies outermost folds through OutputTransformation; the displayed ellipsis never enters saved bytes. Measured text uses displayed offsets, so convert those offsets back to source for line numbers and debugger menus. Nested folded headers keep their state while a parent hides them. Source-revision equality retires stale positions after programmatic edits. InputTransformation reveals folds on typing and refuses an edit that intersects hidden bytes before it can be committed. A fixed-width left gutter shows − to fold and + to unfold. Map measured display rows back to source headers before placing controls; wrapped continuation rows and hidden headers receive no duplicate icons. Debugger popovers stay on the right.
 
 ## Keep search computation separate from Compose state
 
-The scanner returns immutable proposed edits. UTF-16 offsets match TextFieldState, and capture replacements share the browser vocabulary without relying on Java's replacement-template rules. Invalid expressions or an over-limit result return an error with no edits. The [Kotlin search witnesses](../../../../../test/java/com/hickorydocs/simple/ParityTest.kt.md) check offsets, captures and one-transaction undo through the owning buffer.
+The scanner returns immutable proposed edits. Literal search owns the starts
+before each window boundary and carries any accepted match that crosses it.
+The extra lookahead lets either Rust or Java detect a match split across a
+window. Java retains its Unicode case rules for the default caseless option.
+Regex can contain arbitrary lookarounds and runs against the whole source on
+the worker. The panel holds a snapshot until the worker returns and accepts
+actions only against the same live editor and revision. UTF-16 offsets match TextFieldState, and capture replacements share the browser vocabulary without relying on Java's replacement-template rules. Invalid expressions or an over-limit result return an error with no edits. The [Kotlin search witnesses](../../../../../test/java/com/hickorydocs/simple/ParityTest.kt.md) check offsets, captures and one-transaction undo through the owning buffer.
 
 <ui:copy id="simple-android-search-model">
 data class NativeSourceEdit(val from: Int, val to: Int, val text: String)
 data class NativeSearchRequest(val source: String, val query: String, val replacement: String, val caseSensitive: Boolean, val regex: Boolean)
+internal const val NativeSearchMatchLimit = 10_000
+internal val tooManyNativeMatches = NativeSearchResult(error = "Too many matches. Narrow your search before replacing.")
 data class NativeSearchResult(val edits: List<NativeSourceEdit> = emptyList(), val error: String = "")
 fun nativeSearchReplacement(template: String, groups: List<String>): String = Regex("\\$([$&]|\\d+)").replace(template) { token ->
     val key = token.groupValues[1]
@@ -312,7 +321,7 @@ fun nativeSearch(request: NativeSearchRequest): NativeSearchResult {
         val edits = mutableListOf<NativeSourceEdit>()
         for (match in expression.findAll(request.source)) {
             if (match.value.isEmpty()) continue
-            if (edits.size >= 10_000) return NativeSearchResult(error = "Too many matches. Narrow your search before replacing.")
+            if (edits.size >= NativeSearchMatchLimit) return tooManyNativeMatches
             edits.add(NativeSourceEdit(match.range.first, match.range.last + 1, if (request.regex) nativeSearchReplacement(request.replacement, match.groupValues) else request.replacement))
         }
         NativeSearchResult(edits)
@@ -333,33 +342,131 @@ fun validSourceEdits(edits: List<NativeSourceEdit>, length: Int): Boolean {
 The floating panel below computes on a background dispatcher and checks its exact source/options snapshot before enabling navigation or replacement. The editable text field remains mounted throughout.
 
 <ui:copy id="simple-android-language-preview">
-@Composable private fun NativeFindPanel(buffer: DocumentBuffer, modifier: Modifier = Modifier) {
-    val request = NativeSearchRequest(buffer.text, buffer.findQuery, buffer.findReplacement, buffer.findCase, buffer.findRegex)
-    var measured by remember { mutableStateOf<NativeSearchRequest?>(null) }
+internal interface MountedFindSnapshot : AutoCloseable {
+    suspend fun search(request: NativeSearchRequest): NativeSearchResult
+    fun read(): String?
+    fun current(): Boolean
+    fun selection(): TextRange
+    fun select(match: NativeSourceEdit): Boolean
+    fun replace(matches: List<NativeSourceEdit>): Boolean
+}
+
+internal suspend fun searchLiteralWindows(
+    length: Int,
+    request: NativeSearchRequest,
+    boundary: (Int) -> Int,
+    read: (Int, Int) -> String?,
+    exact: (Int, Int, ByteArray, Int) -> IntArray?,
+): NativeSearchResult {
+    val query = request.query
+    if (query.isEmpty()) return NativeSearchResult()
+    val insensitive = if (request.caseSensitive) null else java.util.regex.Pattern.compile(
+        query, java.util.regex.Pattern.LITERAL or java.util.regex.Pattern.CASE_INSENSITIVE or
+            java.util.regex.Pattern.UNICODE_CASE,
+    )
+    val needle = if (insensitive == null) query.toByteArray(Charsets.UTF_8) else ByteArray(0)
+    val edits = mutableListOf<NativeSourceEdit>()
+    var start = 0
+    while (start < length) {
+        kotlinx.coroutines.currentCoroutineContext().ensureActive()
+        val cut = boundary((start.toLong() + 65_536).coerceAtMost(length.toLong()).toInt())
+        val end = boundary((cut.toLong() + query.length * 2L).coerceAtMost(length.toLong()).toInt())
+        val remaining = NativeSearchMatchLimit - edits.size
+        val matches = if (insensitive == null) {
+            exact(start, end, needle, remaining + 1)
+        } else {
+            read(start, end)?.let { window ->
+                val matcher = insensitive.matcher(window)
+                val pairs = ArrayList<Int>()
+                while (pairs.size / 2 <= remaining && matcher.find() && start + matcher.start() < cut) {
+                    pairs.add(start + matcher.start())
+                    pairs.add(start + matcher.end())
+                }
+                pairs.toIntArray()
+            }
+        } ?: return NativeSearchResult(error = "Could not read the current source.")
+        for (index in matches.indices step 2) {
+            if (matches[index] >= cut) break
+            if (edits.size >= NativeSearchMatchLimit) return tooManyNativeMatches
+            edits.add(NativeSourceEdit(matches[index], matches[index + 1], request.replacement))
+        }
+        start = maxOf(cut, edits.lastOrNull()?.to ?: 0)
+    }
+    return NativeSearchResult(edits)
+}
+
+@Composable internal fun NativeFindPanel(
+    buffer: DocumentBuffer,
+    modifier: Modifier = Modifier,
+    mountedRevision: Long = 0,
+    capture: (() -> MountedFindSnapshot?)? = null,
+) {
+    val request = NativeSearchRequest(if (capture == null) buffer.text else "", buffer.findQuery,
+        buffer.findReplacement, buffer.findCase, buffer.findRegex)
+    val run = remember(buffer, buffer.file.path, request, mountedRevision, capture) { Any() }
+    var measured by remember { mutableStateOf<Any?>(null) }
     var result by remember { mutableStateOf(NativeSearchResult()) }
+    var snapshot by remember { mutableStateOf<MountedFindSnapshot?>(null) }
     var notice by remember { mutableStateOf("") }
+    val scope = rememberCoroutineScope()
     val focus = remember { FocusRequester() }
     LaunchedEffect(Unit) { focus.requestFocus() }
-    LaunchedEffect(request) {
-        measured = null; notice = ""
+    LaunchedEffect(run) {
+        notice = ""
         kotlinx.coroutines.delay(100)
-        val found = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default) { nativeSearch(request) }
-        result = found; measured = request
+        val source = capture?.invoke()
+        try {
+            val found = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default) {
+                if (source != null) source.search(request)
+                else if (capture == null) nativeSearch(request)
+                else NativeSearchResult(error = "Search is waiting for the editor to synchronize.")
+            }
+            snapshot = source
+            result = found
+            measured = run
+            kotlinx.coroutines.awaitCancellation()
+        } finally {
+            if (measured === run) {
+                snapshot = null
+                measured = null
+            }
+            source?.close()
+        }
     }
-    val current = measured == request && result.error.isEmpty()
+    val current = measured === run && result.error.isEmpty()
+    fun selection() = snapshot?.selection() ?: buffer.state.selection
     fun move(backwards: Boolean = false) {
         if (!current || result.edits.isEmpty()) return
-        val selection = buffer.state.selection
+        val selection = selection()
         val match = if (backwards) result.edits.lastOrNull { it.to <= selection.min } ?: result.edits.last()
             else result.edits.firstOrNull { it.from >= selection.max } ?: result.edits.first()
-        if (!buffer.selectSourceRange(match.from, match.to, request.source)) notice = "Text changed or input is composing. Finish typing and search again."
+        val selected = snapshot?.select(match) ?: buffer.selectSourceRange(match.from, match.to, request.source)
+        if (!selected) notice = "Text changed or input is composing. Finish typing and search again."
     }
     fun replace(all: Boolean) {
         if (!current || buffer.readOnly) return
-        val selection = buffer.state.selection
+        val selection = selection()
         val edits = if (all) result.edits else result.edits.filter { it.from == selection.min && it.to == selection.max }
         if (edits.isEmpty()) { move(); return }
-        if (!buffer.applySourceEdits(edits, request.source)) notice = "Replacement refused. Finish typing and search the current text again."
+        if (!(snapshot?.replace(edits) ?: buffer.applySourceEdits(edits, request.source))) {
+            notice = "Replacement refused. Finish typing and search the current text again."
+        }
+    }
+    fun selectAll() {
+        val edits = result.edits
+        if (!current || edits.size !in 2..256) return
+        val original = snapshot
+        if (original == null) {
+            if (buffer.selectMultiple(edits, request.source)) buffer.closeFind()
+            return
+        }
+        if (!original.current()) return
+        val copy = capture?.invoke() ?: return
+        scope.launch(start = kotlinx.coroutines.CoroutineStart.UNDISPATCHED) {
+            val text = copy.use { kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default) { it.read() } }
+            if (text != null && measured === run && original.current() && buffer.selectMultiple(edits, text)) buffer.closeFind()
+            else if (measured === run) notice = "Text changed. Search the current text again."
+        }
     }
     Surface(modifier.widthIn(max = 360.dp).heightIn(max = 360.dp), tonalElevation = 4.dp, shadowElevation = 4.dp) {
         Column(Modifier.verticalScroll(rememberScrollState()).padding(8.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
@@ -381,10 +488,8 @@ The floating panel below computes on a background dispatcher and checks its exac
                 WithDisabledReason(if (!(current)) "Refresh the results against the current source." else if (!(result.edits.isNotEmpty())) "There are no matching replacements." else if (buffer.readOnly) "This source is read-only." else null) { available -> TextButton(enabled = available, onClick = { replace(false) }) { Text("Replace") } }
                 WithDisabledReason(if (!(current)) "Refresh the results against the current source." else if (!(result.edits.isNotEmpty())) "There are no matching replacements." else if (buffer.readOnly) "This source is read-only." else null) { available -> TextButton(enabled = available, onClick = { replace(true) }) { Text("Replace all") } }
             }
-            WithDisabledReason(if (!(current)) "Refresh the results against the current source." else if (result.edits.size <= 1) "There is only one replacement to review." else null) { available -> TextButton(enabled = available, onClick = {
-                if (buffer.selectMultiple(result.edits, request.source)) buffer.closeFind() else notice = "Select between 2 and 256 current matches."
-            }) { Text("Select all matches") } }
-            Text(if (notice.isNotEmpty()) notice else if (measured != request) "Searching…" else if (result.error.isNotEmpty()) result.error else "${result.edits.size} matches", fontSize = 12.sp, modifier = Modifier.semantics { contentDescription = "Search status" })
+            WithDisabledReason(if (!(current)) "Refresh the results against the current source." else if (result.edits.size !in 2..256) "Select between 2 and 256 current matches." else null) { available -> TextButton(enabled = available, onClick = { selectAll() }) { Text("Select all matches") } }
+            Text(if (notice.isNotEmpty()) notice else if (measured !== run) "Searching…" else if (result.error.isNotEmpty()) result.error else "${result.edits.size} matches", fontSize = 12.sp, modifier = Modifier.semantics { contentDescription = "Search status" })
             if (buffer.readOnly) Text("Read-only · searching is available", fontSize = 12.sp)
         }
     }
@@ -1570,13 +1675,18 @@ splits or the user focuses another editor. Long labels yield to retry controls.
 }
 
 internal fun editorPosition(buffer: DocumentBuffer): String {
-    val position = languagePosition(buffer.text, buffer.state.selection.end)
+    val caret = buffer.sourceSelection.end
+    buffer.sourcePosition?.invoke(caret)?.let { (line, column) ->
+        return "Ln ${line + 1}, Col ${column + 1}"
+    }
+    val position = languagePosition(buffer.text, caret)
     return "Ln ${position.getInt("line") + 1}, Col ${position.getInt("character") + 1}"
 }
 
 internal fun editorSaveState(buffer: DocumentBuffer): String = when {
     buffer.resourceDeleted -> "Deleted source"
     buffer.readOnly -> "Read-only"
+    buffer.liveSourceStatus != null -> checkNotNull(buffer.liveSourceStatus)
     buffer.saving -> "Saving…"
     buffer.dirty -> "Modified"
     else -> "Saved"
@@ -1621,14 +1731,19 @@ internal fun editorSaveState(buffer: DocumentBuffer): String = when {
         else -> workspace.bufferForTab(tab)?.let { buffer ->
             Column(Modifier.fillMaxSize()) {
                 val server = workspace.engine
-                LanguageEditor(buffer, workspace.debugger.takeUnless { buffer.startupObservation },
-                    Modifier.weight(1f).fillMaxWidth().onFocusChanged { if (it.isFocused) workspace.focused = group },
-                    showRunTerminal = { id ->
-                        if (server != null && workspace.engine === server) {
-                            workspace.terminal.id = id
-                            workspace.show("terminal")
-                        }
-                    })
+                val sourceModifier = Modifier.weight(1f).fillMaxWidth()
+                WorkspaceFileEditor(buffer, sourceModifier, server, current = { workspace.engine === server },
+                    focus = { workspace.focused = group },
+                    save = { workspace.viewModelScope.launch { workspace.save() } }) {
+                    LanguageEditor(buffer, workspace.debugger.takeUnless { buffer.startupObservation },
+                        sourceModifier.onFocusChanged { if (it.isFocused) workspace.focused = group },
+                        showRunTerminal = { id ->
+                            if (server != null && workspace.engine === server) {
+                                workspace.terminal.id = id
+                                workspace.show("terminal")
+                            }
+                        })
+                }
                 if (buffer.error.isNotEmpty()) Text(buffer.error, color = MaterialTheme.colorScheme.error, fontSize = 12.sp, modifier = Modifier.padding(6.dp))
                 PaneStatusBar {
                     PaneStatusText(editorPosition(buffer), Modifier.weight(1f))

@@ -1,8 +1,9 @@
-import { api,request } from "../api/client";
+import { api,request,requestGuardedDocument } from "../api/client";
 import {historySourceHash} from "./SourceHistory";
 import type { FileNode } from "../api/types";
 import type {GitComparison} from "./GitHistory";
 export class Buffer {
+  liveRoom?: { status: string; pending: boolean; confirm: () => Promise<void>; close: () => void };
   gitComparison?: GitComparison;
   setGitComparison(value: GitComparison | undefined) { this.gitComparison=value; this.publish(); }
   text: string;
@@ -37,7 +38,7 @@ export class Buffer {
   constructor(public file: FileNode, content: string, hash: string, private shellChanged: () => void, readonly transient = false,public namespace = "") {
     this.text = this.base = content; this.hash = hash;
   }
-  get dirty() { return this.text !== this.base; }
+  get dirty() { return this.text !== this.base || this.liveRoom?.pending === true; }
   get readonly() { return this.startupWorkspace !== undefined || !!this.file.generated_by; }
   get cleanSavedPlainSource() {
     return !this.readonly && !this.transient && !this.file.doc_id && !this.resourceDeleted
@@ -47,12 +48,14 @@ export class Buffer {
   subscribe = (listener: () => void) => { this.listeners.add(listener); return () => { this.listeners.delete(listener); }; };
   snapshot = () => this.version;
   publish() { this.version++; this.listeners.forEach(listener => listener()); }
+  editorHistoryChanged = () => this.shellChanged();
   edit(text: string) {
-    if (this.readonly) return;
+    if (this.readonly || this.liveRoom) return;
     const dirty = this.dirty;if(this.text!==text)this.sourceRevision++; this.text = text; this.publish();
     if (dirty !== this.dirty) this.shellChanged();
   }
   async save() {
+    if (this.liveRoom) return this.liveRoom.confirm();
     if (this.resourceDeleted || this.transient || this.readonly || this.saving || !this.dirty) return;
     const text = this.text, base = this.base, hash = this.hash,guard=this.saveGuard,file=this.file,namespace=this.namespace;
     this.saving = true; this.error = ""; this.shellChanged(); this.publish();
@@ -63,8 +66,12 @@ export class Buffer {
       const sourceHash=await historySourceHash(text);
       const current=()=>this.file===file&&this.namespace===namespace&&!this.resourceDeleted&&this.base===base&&this.hash===hash&&this.saveGuard===guard;
       if(!current())throw Error('Source address or saved baseline changed before save admission.');
-      const body={version:1,request_id:attempt.id,save_guard:guard,...(file.doc_id?{source:text,expected:{source:base,disk:base}}:{path:file.path,content:text,base_hash:hash})};
-      const value=await request<{version:number;history_protocol:number;request_id:string;path:string;source_hash:string;save_guard:string;hash?:string;history:{available:boolean;outcome:string;reason?:string}}>('PUT',file.doc_id?'/api/source-history/docs/'+encodeURIComponent(file.doc_id):'/api/source-history/file',body);
+      const body = { version: 1 as const, request_id: attempt.id, save_guard: guard };
+      type Receipt = {version:number;history_protocol:number;request_id:string;path:string;source_hash:string;save_guard:string;hash?:string;history:{available:boolean;outcome:string;reason?:string}};
+      const value = file.doc_id
+        ? await requestGuardedDocument<Receipt>('/api/source-history/docs/'+encodeURIComponent(file.doc_id),
+            {...body,source:text,expected:{source:base,disk:base}},current)
+        : await request<Receipt>('PUT','/api/source-history/file',{...body,path:file.path,content:text,base_hash:hash});
       if(!current()||value.version!==1||value.history_protocol!==1||value.request_id!==attempt.id||value.path!==file.path||value.source_hash!==sourceHash||typeof value.save_guard!=='string'||!value.save_guard||typeof value.history?.available!=='boolean'||value.history.outcome!=='published'||!file.doc_id&&typeof value.hash!=='string')throw Error('Save outcome or source identity was not confirmed. Inspect retained history before another save.');
       if(!file.doc_id)this.hash=value.hash!;
       this.saveGuard=value.save_guard;this.base=text;this.sourceRevision++;this.saveAttempt=undefined;
@@ -103,6 +110,7 @@ export class Buffers {
   }
   private sourceCheck = 0;
   async refreshSavedSource(buffer: Buffer, currentEditor: () => boolean): Promise<string | undefined> {
+    if (buffer.liveRoom) return;
     const file = buffer.file, path = file.path;
     if (!this.workspace || !this.workspaceId || buffer.transient || buffer.isUntitledDraft ||
         buffer.resourceDeleted || buffer.gitComparison || buffer.startupWorkspace !== undefined ||

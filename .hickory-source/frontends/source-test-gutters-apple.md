@@ -8,8 +8,8 @@ The editor supplies text immediately; a separate bounded source index reads test
 <ui:copy id="source-test-gutters-apple">
 import Foundation
 extension DocumentBuffer {
-    func readTestSources(){testIndex?.enqueue(file.path,source:text,current:{[weak self] in self?.text})}
-    func sourceTestRows()->[(line:Int,candidate:SourceTestCandidate)] {indexedTestRows(testIndex?.current(file.path,source:text))}
+    func readTestSources(){testIndex?.enqueue(file.path,source:sourceRevision,current:{[weak self] in self?.sourceRevision})}
+    func sourceTestRows()->[(line:Int,candidate:SourceTestCandidate)] {indexedTestRows(testIndex?.current(file.path,source:sourceRevision))}
 }
 extension Workspace {
     func inspectTestSource(_ buffer:DocumentBuffer,line:Int) async {

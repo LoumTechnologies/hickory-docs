@@ -13,6 +13,7 @@ final class ResponseProtocol: URLProtocol {
     static func requestCount(_ path: String) -> Int { requestLock.lock(); defer { requestLock.unlock() }; return requests.filter { $0.path == path }.count }
     static var status = 200
     static var response = Data()
+    static var responseHeaders = ["Content-Type": "application/json"]
     static var responsesByPath: [String: Data] = [:]
     static var captured: [String: Any] = [:]
     override class func canInit(with request: URLRequest) -> Bool { true }
@@ -33,7 +34,7 @@ final class ResponseProtocol: URLProtocol {
         }
         let parsed=(try? JSONSerialization.jsonObject(with:body)) as? [String:Any] ?? [:];Self.captured=parsed
         if let path=request.url?.path{Self.requestLock.lock();Self.bodies[path,default:[]].append(parsed);Self.requestLock.unlock()}
-        let response = HTTPURLResponse(url: request.url!, statusCode: Self.status, httpVersion: nil, headerFields: ["Content-Type": "application/json"])!
+        let response = HTTPURLResponse(url: request.url!, statusCode: Self.status, httpVersion: nil, headerFields: Self.responseHeaders)!
         client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
         client?.urlProtocol(self, didLoad: Self.responsesByPath[request.url!.path] ?? Self.response)
         client?.urlProtocolDidFinishLoading(self)
@@ -84,6 +85,21 @@ final class SaveTests: XCTestCase {
         let reopened=try await connection.request("fixture/fast",params:params(b),owner:ownerB)
         XCTAssertEqual((reopened as? [String:Any])?["text"] as? String,"new second")
         let final=try await metrics();XCTAssertEqual(final.connections,2);XCTAssertNil(final.documents[a]);XCTAssertEqual(final.documents[b],"new second");XCTAssertEqual(final.documents[c],"third");XCTAssertEqual(Set(final.ids).count,final.ids.count)
+        // An inexpensive request must stay behind both the large open and
+        // the following changed revision, even while document encoding yields.
+        let ordered = "hick:///sequenced.py"
+        let opening = String(repeating: "Read café 😀 \\t \"exact\"\r\n", count: 16_000)
+        let owner = connection.attach(uri: ordered, source: opening, version: 1,
+                                      receive: { _ in }, failed: { error in XCTFail(error.localizedDescription) })
+        let replacement = "Edited café 😀\r\n"
+        connection.change(owner: owner, source: replacement, version: 2)
+        let orderedReply = try await connection.request("fixture/fast", params: params(ordered), owner: owner)
+        XCTAssertTrue(exactUTF8((orderedReply as? [String: Any])?["text"] as? String, replacement))
+        connection.detach(owner)
+        _ = try await connection.request("fixture/fast", params: params(b), owner: ownerB)
+        let afterClose = try await metrics()
+        XCTAssertNil(afterClose.documents[ordered])
+
         let file=FileNode(name:"outline.py",path:"outline.py",dir:false,language:"python")
         let buffer=DocumentBuffer(file:file,text:FileText(path:file.path,content:"source",hash:"base"))
         let service=NativeLanguage(engine:engine,buffer:buffer,connection:connection);service.start();defer {service.close()}
@@ -586,6 +602,59 @@ final class SaveTests: XCTestCase {
         XCTAssertEqual(ResponseProtocol.requestedURL?.path, "/api/file")
         XCTAssertEqual(text.content, "Plain text"); XCTAssertEqual(text.hash, "plain-hash")
     }
+    @MainActor func testRawSourceOpeningBindsExactTextAndIdentity() async throws {
+        let (engine, plain) = try fixture()
+        let (_, managed) = try fixture(doc: "managed")
+        let mediaType = "application/vnd.hickory.source+utf8"
+        let source = "\u{feff}cafe\u{301} 🐝\r\n\u{0}"
+        let data = Data(source.utf8)
+        var metadata: [String: Any] = ["path": plain.file.path, "hash": "disk-hash", "save_guard": "physical"]
+        func reply(_ bytes: Data = data) throws {
+            let header = try JSONSerialization.data(withJSONObject: metadata).base64EncodedString()
+                .replacingOccurrences(of: "+", with: "-").replacingOccurrences(of: "/", with: "_")
+                .replacingOccurrences(of: "=", with: "")
+            ResponseProtocol.response = bytes
+            ResponseProtocol.responseHeaders = ["Content-Type": mediaType, "Content-Length": String(bytes.count),
+                                                "X-Hickory-Source-Metadata": header]
+        }
+        ResponseProtocol.status = 200
+        ResponseProtocol.responsesByPath = [:]
+        ResponseProtocol.beforeResponse = { request in
+            XCTAssertEqual(request.value(forHTTPHeaderField: "Accept"), mediaType)
+        }
+        defer {
+            ResponseProtocol.beforeResponse = nil
+            ResponseProtocol.responseHeaders = ["Content-Type": "application/json"]
+        }
+        try reply()
+        let opened = try await engine.file(plain.file)
+        XCTAssertEqual(Data(opened.content.utf8), data)
+        XCTAssertEqual(opened.hash, "disk-hash")
+        XCTAssertEqual(opened.save_guard, "physical")
+        metadata.removeValue(forKey: "hash")
+        try reply()
+        let document = try await engine.file(managed.file)
+        XCTAssertEqual(Data(document.content.utf8), data)
+        XCTAssertEqual(document.save_guard, "physical")
+        metadata["version"] = 1
+        metadata["root_path"] = "/fixture"
+        try reply()
+        let startup = try await engine.startupSource(plain.file.path)
+        XCTAssertEqual(Data(startup.content.utf8), data)
+        XCTAssertEqual(startup.root_path, "/fixture")
+        metadata["path"] = "other.txt"
+        try reply()
+        do {
+            _ = try await engine.file(managed.file)
+            XCTFail("Foreign source reply was admitted")
+        } catch {}
+        metadata["path"] = plain.file.path
+        try reply(Data([0xff]))
+        do {
+            _ = try await engine.file(managed.file)
+            XCTFail("Invalid UTF-8 was admitted")
+        } catch {}
+    }
     @MainActor func testConflictRetainsEditsAndOriginalBaseline() async throws {
         let (engine, buffer) = try fixture()
         ResponseProtocol.status = 409; ResponseProtocol.response = Data(#"{"error":"changed on disk"}"#.utf8)
@@ -594,10 +663,43 @@ final class SaveTests: XCTestCase {
         XCTAssertEqual(buffer.text, "mine"); XCTAssertEqual(buffer.base, "before"); XCTAssertTrue(buffer.dirty)
         XCTAssertTrue(buffer.error.contains("edits are retained"))
     }
+    func testGuardedUploadPreservesScalarBoundariesAndBothBaselines() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let file = directory.appendingPathComponent("upload")
+        XCTAssertTrue(FileManager.default.createFile(atPath: file.path, contents: nil))
+        let source = String(repeating: "x", count: 16 * 1024 - 1) + "🐝\r\n\\\"\u{0}/e\u{301}"
+        let baseline = "\u{feff}" + source
+        let upload = GuardedDocumentUpload(source: source, baseline: baseline, requestID: String(repeating: "a", count: 32), guardToken: "saved-guard")
+        let handle = try FileHandle(forWritingTo: file)
+        try upload.write(to: handle)
+        try handle.close()
+        struct Body: Decodable {
+            let version: Int
+            let request_id: String
+            let save_guard: String
+            let source: String
+            let expected: [String: String]
+        }
+        // JSONSerialization drops a leading BOM inside a decoded string.
+        let decoded = try JSONDecoder().decode(Body.self, from: Data(contentsOf: file))
+        XCTAssertEqual(decoded.version, 1)
+        XCTAssertEqual(decoded.request_id, upload.requestID)
+        XCTAssertEqual(decoded.save_guard, upload.guardToken)
+        XCTAssertTrue(exactUTF8(decoded.source, source))
+        XCTAssertTrue(exactUTF8(decoded.expected["source"], baseline))
+        XCTAssertTrue(exactUTF8(decoded.expected["disk"], baseline))
+    }
+
     @MainActor func testLiterateSaveUsesBothExpectations() async throws {
         let (engine,buffer)=try fixture(doc:"doc");buffer.text="next"
         let id=String(repeating:"1",count:32);buffer.saveHistoryAttempt=SourceSaveAttempt(id:id,source:"next",base:"before",hash:"hash-before",guardToken:"captured-before",revision:buffer.sourceEditIdentity)
         ResponseProtocol.status=200;ResponseProtocol.responsesByPath=[:];ResponseProtocol.beforeResponse=nil
+        ResponseProtocol.beforeResponse = { request in
+            XCTAssertEqual(request.value(forHTTPHeaderField: "Accept"), "application/vnd.hickory.source-save+json")
+        }
+        defer { ResponseProtocol.beforeResponse = nil }
         ResponseProtocol.response=try JSONSerialization.data(withJSONObject:["version":1,"history_protocol":1,"path":"notes.txt","request_id":id,"source_hash":nativeSourceHash("next"),"save_guard":"after","history":["available":true,"outcome":"published"]])
         await buffer.save(using:engine)
         let expected=ResponseProtocol.captured["expected"] as? [String:String]

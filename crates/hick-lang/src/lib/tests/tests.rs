@@ -115,6 +115,31 @@ fn fenced_code_is_opaque_unless_it_has_a_hick_attribute() {
 }
 
 #[test]
+fn fenced_runs_keep_exact_lines_and_discard_markup_inside_fences() {
+    let ordinary = "é above\r\n\r\n```xml\r\n<hick:file path=\"example.txt\"/>\r\n```\r\n";
+    let prefix = ordinary.repeat(1_024);
+    let opening = "  ```txt path=\"actual.txt\"\r\n";
+    let closing = "  ```\r\n";
+    let source = format!("{prefix}{opening}🐝\r\n{closing}<hick:file path=\"next.txt\"/>\r\n");
+    let doc = parse(&source).unwrap();
+    let tags = doc.find_tags("file");
+    assert_eq!(tags.len(), 2);
+    let first = tags[0];
+    let expected_line = 5 * 1_024 + 1;
+    assert_eq!(first.get_attribute("path"), Some("actual.txt"));
+    assert_eq!(first.source_line, expected_line);
+    assert_eq!(first.source_column, 2);
+    let open = first.source_span.unwrap();
+    assert_eq!(open.start, prefix.len());
+    assert_eq!(&source[open.start..open.end], opening);
+    let close = first.close_span.unwrap();
+    assert_eq!(&source[close.start..close.end], closing);
+    assert_eq!(first.text_content(), "🐝\r\n");
+    assert_eq!(tags[1].get_attribute("path"), Some("next.txt"));
+    assert_eq!(tags[1].source_line, expected_line + 3);
+}
+
+#[test]
 fn fenced_output_without_a_language_is_an_output_element() {
     let doc = parse("```output-for=\"#test1\" sha256=\"abc\" exit=\"0\"\nhello\n```\n").unwrap();
     let output = doc.find_tags("output").pop().unwrap();

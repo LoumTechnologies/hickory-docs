@@ -1,0 +1,34 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net10.0-windows</TargetFramework>
+    <UseWindowsForms>true</UseWindowsForms>
+    <EnableWindowsTargeting>true</EnableWindowsTargeting>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+  </PropertyGroup>
+  <PropertyGroup Condition="'$(HickEditorWebView2)' == 'true'">
+    <DefineConstants>$(DefineConstants);HICK_EDITOR_WEBVIEW2</DefineConstants>
+    <KatexPackage Condition="'$(KatexPackage)' == ''">$(MSBuildThisFileDirectory)../../../../../apps/web/node_modules/katex</KatexPackage>
+    <KatexAssets>$(KatexPackage)/dist</KatexAssets>
+  </PropertyGroup>
+  <ItemGroup Condition="'$(HickEditorWebView2)' == 'true'">
+    <PackageReference Include="Microsoft.Web.WebView2" Version="1.0.4370.26" />
+    <Content Include="equation-preview.html" TargetPath="HickoryEquation/equation-preview.html"
+             CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
+    <Content Include="$(KatexAssets)/katex.min.js;$(KatexAssets)/katex.min.css"
+             Link="HickoryEquation/%(Filename)%(Extension)"
+             CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
+    <Content Include="$(KatexPackage)/LICENSE" Link="HickoryEquation/LICENSE-KaTeX"
+             CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
+    <Content Include="$(KatexAssets)/fonts/**/*.woff2"
+             Link="HickoryEquation/fonts/%(RecursiveDir)%(Filename)%(Extension)"
+             CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
+  </ItemGroup>
+  <Target Name="UseWinFormsWebView" BeforeTargets="ResolveAssemblyReferences" Condition="'$(HickEditorWebView2)' == 'true'">
+    <Error Condition="!Exists('$(KatexAssets)/katex.min.js') Or !Exists('$(KatexAssets)/fonts/KaTeX_Main-Regular.woff2') Or !Exists('$(KatexPackage)/LICENSE')"
+           Text="Run npm --prefix apps/web ci to install the locked KaTeX package before building equation previews." />
+    <ItemGroup>
+      <Reference Remove="@(Reference)" Condition="'%(Reference.Filename)' == 'Microsoft.Web.WebView2.Wpf'" />
+    </ItemGroup>
+  </Target>
+</Project>

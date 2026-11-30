@@ -15,8 +15,16 @@ fi
 (cd apps/web && node node_modules/vite/bin/vite.js build --config vite.simple.config.ts \
   --outDir ../../target/simple-windows/web --emptyOutDir)
 cargo build --locked --target-dir target -p hickory-cli --example simple_dev
+editor_args=()
+if [ "${HICKORY_RUST_EDITOR:-0}" = 1 ]; then
+  cargo rustc --release --locked --target-dir target -p hick-editor --features ffi,markdown,collaboration --lib --crate-type cdylib
+  editor_args=(-p:HickoryRustEditor=true -p:HickEditorWebView2=true)
+fi
 dotnet publish apps/windows-simple/HickorySimple.csproj --configuration Release \
-  --runtime "$runtime" --self-contained --artifacts-path "$build/dotnet" --output "$build/app"
+  --runtime "$runtime" --self-contained --artifacts-path "$build/dotnet" --output "$build/app" "${editor_args[@]}"
+if [ "${HICKORY_RUST_EDITOR:-0}" = 1 ]; then
+  cp target/release/hick_editor.dll "$build/app/"
+fi
 cp target/debug/examples/simple_dev.exe "$build/app/hickory-simple-host.exe"
 rm -rf "$build/app/web"
 cp -R "$build/web" "$build/app/web"

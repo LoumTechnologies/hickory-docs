@@ -276,6 +276,60 @@ nav summary { list-style: none; cursor: pointer; padding: 3px; }
 .editor-cm-host .cm-search .cm-button:hover:not(:disabled) { background: color-mix(in srgb, CanvasText 12%, Canvas); }
 .editor-cm-host .cm-search .cm-button:disabled { color: GrayText; opacity: 1; }
 .editor-cm-host .cm-search input::placeholder { color: GrayText; }
+.simple-rust-source-host { flex: 1; min-height: 0; min-width: 0; }
+.simple-rust-source-host:has(> .simple-rust-opening-preview) { position: relative; }
+.simple-rust-opening-preview {
+  position: absolute; inset: 0; margin: 0; padding: 2px 8px; overflow: hidden;
+  font: 14px/18px monospace; color: FieldText; background: Field;
+}
+.simple-rust-equation-rail {
+  position: absolute; inset: 0; z-index: 10; pointer-events: none;
+}
+.simple-rust-mark {
+  position: absolute; overflow: hidden; pointer-events: none; white-space: pre;
+  color: FieldText; background: Field; font: 14px/18px monospace;
+}
+.simple-rust-mark[data-style="strong"] { font-weight: bold; }
+.simple-rust-mark[data-style="em"] { font-style: italic; }
+.simple-rust-mark[data-style="code"] { background: color-mix(in srgb, FieldText 10%, Field); }
+.simple-rust-inline-equation,
+.simple-rust-block-equation {
+  position: absolute; display: grid; place-items: center;
+  overflow: hidden; pointer-events: none;
+  background: Field; color: FieldText; font: 12px/1 monospace;
+}
+.simple-rust-inline-equation > span,
+.simple-rust-block-equation > span { width: max-content; height: max-content; }
+.simple-rust-block-equation .katex-display { margin: 0; }
+.simple-rust-equation-row {
+  position: absolute; inset-inline-end: 16px; pointer-events: auto;
+}
+.simple-rust-equation-row > button {
+  display: block; width: 22px; height: 18px; padding: 0;
+  font: 13px/16px system-ui; color: CanvasText; background: Canvas;
+  border: 1px solid color-mix(in srgb, CanvasText 28%, Canvas); border-radius: 3px;
+}
+.simple-rust-equation-popover {
+  position: absolute; inset-block-start: 0; inset-inline-end: 26px;
+  display: grid; gap: 8px; width: max-content; max-width: min(24rem, calc(100vw - 64px));
+  max-height: 45vh; overflow: auto; padding: 8px; color: CanvasText; background: Canvas;
+  border: 1px solid GrayText; box-shadow: 0 4px 12px #0003;
+}
+.simple-rust-equation-popover[data-above="true"] { inset-block: auto 0; }
+.simple-rust-equation-choices { display: grid; grid-template-columns: repeat(4, max-content); gap: 4px; }
+.simple-rust-table-popover {
+  width: min(38rem, calc(100vw - 64px)); max-width: none;
+}
+.simple-rust-table-popover > p { margin: 0; }
+.simple-rust-find {
+  position: absolute; inset-block-start: 0; inset-inline-end: 0; z-index: 20;
+  display: grid; gap: 4px; max-width: 100%; padding: 6px; box-sizing: border-box;
+  color: CanvasText; background: Canvas; border: 1px solid GrayText; box-shadow: 0 4px 12px #0003;
+}
+.simple-rust-find > div { display: flex; flex-wrap: wrap; align-items: center; gap: 4px; }
+.simple-rust-find input:not([type="checkbox"]) { width: min(10em, 100%); min-width: 0; }
+.simple-rust-find label { display: inline-flex; align-items: center; gap: 4px; }
+.simple-rust-find :is(input, button) { font: inherit; color-scheme: light dark; }
 /* Local grammar tokens remain visible before an LSP connects. */
 .tok-keyword, .tok-typeName, .tok-className { color: light-dark(#7942a8, #cb9ef5); }
 .tok-string, .tok-regexp { color: light-dark(#287447, #8bcf9b); }

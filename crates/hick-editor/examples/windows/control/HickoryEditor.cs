@@ -1,0 +1,1759 @@
+using System.Globalization;
+using System.Runtime.InteropServices;
+using System.Text.Json;
+#if HICK_EDITOR_WEBVIEW2
+using Microsoft.Web.WebView2.Core;
+using Microsoft.Web.WebView2.WinForms;
+#endif
+
+namespace Hickory.Editor;
+
+/// <summary>A native WinForms editor with a Rust-owned source document.</summary>
+public sealed class HickoryEditor : UserControl
+{
+    private const int Overscan = 24;
+    private readonly EditorBuffer buffer;
+    private readonly EditHistory history = new();
+    private EditorBuffer.Snapshot snapshot;
+    private readonly NativeText input;
+    private readonly VScrollBar scroll = new() { Dock = DockStyle.Right };
+    private TextWindow window;
+    private WindowSelection? parked;
+    private LocalSpan? previousSelection;
+    private int editDirection;
+    private bool installing;
+    private bool deferredViewport;
+    private WindowSelection? pendingProjectionSelection;
+    private SoftWrap wrapping;
+    private EditorBuffer.Snapshot? codeWrapRevision;
+    private CodeWrapHandle? codeWrapIndex;
+    private bool codeWrapPending;
+    private int generation;
+    private long workspaceEpoch;
+    private FindPanel? findPanel;
+
+    public HickoryEditor(byte[] utf8) : this(new EditorBuffer(utf8)) { }
+
+    /// <summary>Index source off the UI thread, then mount it on the owning WinForms thread.</summary>
+    public static PreparedSource PrepareSource(byte[] utf8, uint? replicaClient = null) =>
+        new(replicaClient is uint client ? new EditorBuffer(client, utf8) : new EditorBuffer(utf8));
+
+    public sealed class PreparedSource : IDisposable
+    {
+        private EditorBuffer? source;
+
+        internal PreparedSource(EditorBuffer source) => this.source = source;
+
+        /// <summary>Transfer the prepared document into a control on the UI thread.</summary>
+        public HickoryEditor Mount()
+        {
+            var owned = Interlocked.Exchange(ref source, null) ??
+                throw new ObjectDisposedException(nameof(PreparedSource));
+            try { return new HickoryEditor(owned); }
+            catch { owned.Dispose(); throw; }
+        }
+
+        public void Dispose() => Interlocked.Exchange(ref source, null)?.Dispose();
+    }
+
+    /// <summary>Open an empty replica owned by the WinForms UI thread.</summary>
+    public static HickoryEditor CreateReplica(uint clientId) => new(new EditorBuffer(clientId));
+
+    /// <summary>Show saved UTF-8 immediately and admit edits after an exact room sync.</summary>
+    public static HickoryEditor CreateReplica(uint clientId, byte[] savedUtf8) => new(new EditorBuffer(clientId, savedUtf8));
+
+    /// <summary>An owned Yjs update from a local edit or history replay.</summary>
+    public event Action<byte[]>? ReplicaUpdateProduced;
+    public event Action<IReadOnlyList<ReplicaSourceEdit>>? ReplicaSourceEdited;
+
+    public sealed record WorkspaceEdit(long BaseRevision, long Start, long End, string Text)
+    {
+        public IReadOnlyList<ReplicaSourceEdit>? Batch { get; init; }
+        public long Caret { get; init; }
+    }
+    public event Action<WorkspaceEdit>? WorkspaceSourceEdited;
+    public long WorkspaceRevision { get; private set; }
+
+    public byte[]? ReplicaStateVector() => IsDisposed ? null : buffer.StateVector();
+    public byte[]? ReplicaUpdateSince(byte[] vector) => IsDisposed ? null : buffer.UpdateSince(vector);
+
+    private HickoryEditor(EditorBuffer document)
+    {
+        buffer = document;
+        snapshot = buffer.Capture();
+        window = TextWindow.Load(snapshot, 0, Math.Min(snapshot.Lines - 1, Overscan * 2));
+        input = new NativeText(this) { Dock = DockStyle.Fill };
+        RefreshReadOnly();
+        Controls.Add(input);
+        Controls.Add(scroll);
+
+        input.ScrollObserved += ObserveScroll;
+        input.TextChanged += (_, _) => Commit();
+        input.SelectionChanged += (_, _) => RefreshMarkdownViews();
+        scroll.Scroll += (_, args) => Install(args.NewValue, Selection());
+        input.HandleCreated += (_, _) => { RefreshViewport(); ScheduleMarkdown(); };
+        input.SizeChanged += (_, _) => { RefreshViewport(); findPanel?.Place(); };
+        input.FontChanged += (_, _) => RefreshViewport();
+        input.DpiChangedAfterParent += (_, _) => RefreshViewport();
+        RefreshViewport();
+    }
+
+    public long SourceLineCount => snapshot.Lines;
+
+    /// <summary>Send Save after queued text or cell edits have reached the workspace.</summary>
+    public void QueueWorkspaceSave(Action save)
+    {
+        if (IsDisposed || input.Composing) return;
+        var grid = markdownViews.Values.OfType<DataGridView>().FirstOrDefault(view => view.IsCurrentCellInEditMode);
+        if (grid is null) BeginInvoke(save);
+        // CellEndEdit queues the source mutation, which then queues the edit notification.
+        else if (grid.EndEdit()) BeginInvoke(() => BeginInvoke(save));
+    }
+
+    /// <summary>Adopt the workspace's next draft only while its baseline is current.</summary>
+    public bool SynchronizeWorkspaceSource(long expectedRevision, string text, long caret)
+    {
+        if (IsDisposed || installing || input.Composing || buffer.IsReplica ||
+            expectedRevision != WorkspaceRevision || caret < 0 || caret > text.Length) return false;
+        var index = (int)caret;
+        if (index > 0 && index < text.Length &&
+            (text[index - 1] == '\r' && text[index] == '\n' ||
+             char.IsHighSurrogate(text[index - 1]) && char.IsLowSurrogate(text[index]))) return false;
+        if (!buffer.Replace(snapshot, new SourceSpan(0, snapshot.Length), text)) return false;
+
+        WorkspaceRevision++;
+        workspaceEpoch++;
+        generation++;
+        history.Clear();
+        pendingProjectionSelection = null;
+        previousSelection = null;
+        var current = buffer.Capture();
+        snapshot.Dispose();
+        snapshot = current;
+        InvalidateMarkdown();
+        UpdateScrollRange();
+        Install((int)Math.Min(snapshot.LineAt(caret) ?? 0, MaximumTop), new SourceSpan(caret, caret), reveal: true);
+        return true;
+    }
+
+    [System.ComponentModel.DefaultValue(false)]
+    public bool ReadOnly
+    {
+        get => input.ReadOnly;
+        set { hostReadOnly = value; RefreshReadOnly(); }
+    }
+    private bool hostReadOnly, roomAdmitted, roomWriteEnabled;
+    private Uri? roomAddress;
+    private CancellationTokenSource? roomLifetime;
+    private RoomPresence? roomPresence;
+
+    private void RefreshReadOnly()
+    {
+        input.ReadOnly = hostReadOnly || buffer.HasSavedPreview || (roomAddress is not null && !roomWriteEnabled);
+        findPanel?.RefreshAuthority();
+    }
+
+    /// <summary>Reflow the visible source window while retaining its source selection.</summary>
+    public bool SetSoftWrap(SoftWrap policy)
+    {
+        if (installing || input.Composing || !Enum.IsDefined(policy)) return false;
+        if (wrapping != policy)
+        {
+            wrapping = policy;
+            if (policy != SoftWrap.Code)
+            {
+                codeWrapRevision = null;
+                codeWrapIndex?.Dispose();
+                codeWrapIndex = null;
+            }
+            RefreshViewport();
+        }
+        return true;
+    }
+
+    public (long Start, long Length) SourceSelection
+    {
+        get
+        {
+            var span = Selection();
+            return (span.Start, span.End - span.Start);
+        }
+    }
+
+    public void SelectAllSource()
+    {
+        if (installing || input.Composing) return;
+        FlushPendingProjection();
+        var top = input.IsHandleCreated ? input.TopLine : 0;
+        installing = true;
+        try
+        {
+            previousSelection = null;
+            ProjectSelection(new SourceSpan(0, snapshot.Length));
+            if (input.IsHandleCreated) input.ShowLine(top);
+        }
+        finally { installing = false; }
+        RefreshMarkdownViews();
+    }
+
+    public string? ReadSourceLine(long line) =>
+        snapshot.Line(line) is { } span ? snapshot.Read(span) : null;
+
+    /// <summary>Reveal a UTF-16 source boundary, including an offset on an oversized line.</summary>
+    public bool RevealSourceOffset(long offset)
+    {
+        if (input.Composing || snapshot.LineAt(offset) is not long line ||
+            (offset > 0 && offset < snapshot.Length && snapshot.Read(new SourceSpan(offset - 1, offset + 1)) == "\r\n"))
+            return false;
+        var selected = new SourceSpan(offset, offset);
+        if (!input.IsHandleCreated) input.CreateControl();
+        Install((int)Math.Min(line, MaximumTop), selected, reveal: true);
+        return parked is null;
+    }
+
+    public void ScrollToSourceLine(long line, bool moveCaret = false)
+    {
+        var position = Math.Clamp(line, 0, snapshot.Lines - 1);
+        var selection = moveCaret && snapshot.Line(position) is { } span
+            ? new SourceSpan(span.Start, span.Start) : Selection();
+        if (!input.IsHandleCreated) input.CreateControl();
+        Install(checked((int)Math.Min(position, MaximumTop)), selection, reveal: moveCaret);
+    }
+
+    public void OpenFind()
+    {
+        if (IsDisposed || input.Composing) return;
+        if (findPanel is null)
+        {
+            findPanel = new FindPanel(this);
+            Controls.Add(findPanel);
+        }
+        findPanel.Open();
+    }
+
+    protected override bool ProcessCmdKey(ref Message message, Keys keyData)
+    {
+        if (!input.Composing && !installing)
+        {
+            if (keyData == (Keys.Control | Keys.F)) { OpenFind(); return true; }
+            if (keyData is Keys.F3 or (Keys.Shift | Keys.F3))
+            {
+                if (findPanel?.Visible != true) OpenFind();
+                findPanel?.Find(keyData != Keys.F3);
+                return true;
+            }
+        }
+        return base.ProcessCmdKey(ref message, keyData);
+    }
+
+    private sealed class FindPanel : TableLayoutPanel
+    {
+        private readonly HickoryEditor owner;
+        private readonly TextBox query = new() { Name = "source-find-query", AccessibleName = "Find", PlaceholderText = "Find", MaxLength = 1024, Width = 164 };
+        private readonly TextBox replacement = new() { Name = "source-find-replacement", AccessibleName = "Replace with", PlaceholderText = "Replace with", Width = 164 };
+        private readonly CheckBox matchCase = new() { Text = "Match case", AutoSize = true };
+        private readonly Label status = new() { Name = "source-find-status", AutoSize = true };
+        private readonly Button replace = new() { Text = "Replace", AutoSize = true };
+        private readonly Button replaceAll = new() { Text = "Replace all", AutoSize = true };
+        private CancellationTokenSource? pending;
+        private EditorBuffer.Snapshot? expected;
+        private SourceSpan? match;
+
+        internal FindPanel(HickoryEditor owner)
+        {
+            this.owner = owner;
+            Name = "source-find-panel";
+            AutoSize = true;
+            AutoSizeMode = AutoSizeMode.GrowAndShrink;
+            ColumnCount = 4;
+            RowCount = 3;
+            Padding = new Padding(4);
+            BackColor = SystemColors.Control;
+            BorderStyle = BorderStyle.FixedSingle;
+            var previous = new Button { Text = "Previous", AutoSize = true };
+            var next = new Button { Text = "Next", AutoSize = true };
+            var close = new Button { Text = "×", AccessibleName = "Close Find", AutoSize = true };
+            Controls.Add(query, 0, 0);
+            Controls.Add(previous, 1, 0);
+            Controls.Add(next, 2, 0);
+            Controls.Add(close, 3, 0);
+            Controls.Add(replacement, 0, 1);
+            Controls.Add(matchCase, 1, 1);
+            Controls.Add(replace, 2, 1);
+            Controls.Add(replaceAll, 3, 1);
+            Controls.Add(status, 0, 2);
+            SetColumnSpan(status, 4);
+            query.TextChanged += (_, _) => Retire();
+            replacement.TextChanged += (_, _) => { if (pending is not null) Retire(); };
+            matchCase.CheckedChanged += (_, _) => Retire();
+            previous.Click += (_, _) => Find(true);
+            next.Click += (_, _) => Find(false);
+            replace.Click += (_, _) => ReplaceCurrent();
+            replaceAll.Click += (_, _) => ReplaceAll();
+            close.Click += (_, _) => Dismiss();
+            VisibleChanged += (_, _) => { if (!Visible) Retire(); };
+            owner.input.SelectionChanged += (_, _) => RefreshAuthority();
+            owner.input.TextChanged += (_, _) => RefreshAuthority();
+            RefreshAuthority();
+        }
+
+        internal void Open()
+        {
+            Show();
+            Place();
+            BringToFront();
+            query.Focus();
+            query.SelectAll();
+        }
+
+        internal void Place()
+        {
+            Location = new Point(Math.Max(owner.input.Left, owner.input.Right - PreferredSize.Width - 6), owner.input.Top + 6);
+        }
+
+        protected override bool ProcessCmdKey(ref Message message, Keys keyData)
+        {
+            if (keyData == Keys.Escape) { Dismiss(); return true; }
+            if (query.Focused && (keyData is Keys.Enter or (Keys.Shift | Keys.Enter)))
+            {
+                Find(keyData != Keys.Enter);
+                return true;
+            }
+            return base.ProcessCmdKey(ref message, keyData);
+        }
+
+        internal async void Find(bool backward)
+        {
+            Retire();
+            if (query.Text.Length == 0 || owner.input.Composing) return;
+            using var cancellation = new CancellationTokenSource();
+            pending = cancellation;
+            using var source = owner.buffer.Capture();
+            var revision = owner.snapshot;
+            var selected = owner.Selection();
+            var literal = query.Text;
+            var caseSensitive = matchCase.Checked;
+            status.Text = "Finding…";
+            try
+            {
+                var found = await Task.Run(() => source.FindLiteral(literal, selected.Range, backward, caseSensitive, cancellation.Token));
+                if (IsDisposed || Disposing || !Visible || pending != cancellation) return;
+                if (owner.snapshot != revision || owner.Selection() != selected || owner.input.Composing)
+                {
+                    status.Text = "Source or selection changed. Find again.";
+                    return;
+                }
+                if (found is not { } span || owner.snapshot.LineAt(span.End) is not long line)
+                {
+                    status.Text = "No matches.";
+                    return;
+                }
+                owner.Install((int)Math.Min(line, owner.MaximumTop), span, reveal: true);
+                expected = revision;
+                match = span;
+                status.Text = "";
+                RefreshAuthority();
+            }
+            catch (OperationCanceledException) when (cancellation.IsCancellationRequested) { }
+            finally { if (pending == cancellation) { pending = null; RefreshAuthority(); } }
+        }
+
+        private bool Writable() => !owner.IsDisposed && !owner.installing && !owner.input.ReadOnly && !owner.input.Composing;
+
+        private bool CanReplace() => Writable() &&
+            expected == owner.snapshot && match is { } span && owner.Selection().Range == span;
+
+        internal void RefreshAuthority()
+        {
+            replace.Enabled = CanReplace();
+            replaceAll.Enabled = pending is null && query.Text.Length != 0 && Writable();
+        }
+
+        private void ReplaceCurrent()
+        {
+            if (CanReplace() && match is { } span && expected is { } revision && revision.Read(span) is { } original)
+            {
+                if (original != replacement.Text) owner.ReplaceSelection(revision, span, replacement.Text, original);
+                var accepted = owner.snapshot != revision || original == replacement.Text;
+                Retire();
+                status.Text = accepted ? "Replaced match." : "Source or selection changed. Find again.";
+            }
+        }
+
+        private async void ReplaceAll()
+        {
+            Retire();
+            if (!Writable() || query.Text.Length == 0) return;
+            using var cancellation = new CancellationTokenSource();
+            pending = cancellation;
+            using var source = owner.buffer.Capture();
+            var revision = owner.snapshot;
+            var literal = query.Text;
+            var text = replacement.Text;
+            var caseSensitive = matchCase.Checked;
+            status.Text = "Finding matches…";
+            RefreshAuthority();
+            try
+            {
+                var result = await Task.Run(() =>
+                {
+                    var ranges = source.FindAllLiterals(literal, caseSensitive, cancellation.Token);
+                    return (Count: ranges?.Length, Batch: ranges is null ? null :
+                        ReplacementBatch.Prepare(source, ranges, text, cancellation.Token));
+                });
+                if (IsDisposed || Disposing || !Visible || pending != cancellation) return;
+                if (owner.snapshot != revision || !Writable())
+                    status.Text = "Source changed or is unavailable. Find again.";
+                else if (result.Count is null)
+                    status.Text = "Too many matches. Narrow your search before replacing.";
+                else if (result.Count == 0)
+                    status.Text = "No matches.";
+                else if (result.Batch is { } batch && owner.ApplyReplacementBatch(revision, batch))
+                    status.Text = $"Replaced {result.Count} matches.";
+                else
+                    status.Text = "The replacement could not be applied.";
+            }
+            catch (OperationCanceledException) when (cancellation.IsCancellationRequested) { }
+            finally { if (pending == cancellation) { pending = null; RefreshAuthority(); } }
+        }
+
+        internal void Retire()
+        {
+            var previous = pending;
+            pending = null;
+            previous?.Cancel();
+            expected = null;
+            match = null;
+            status.Text = "";
+            RefreshAuthority();
+        }
+
+        private void Dismiss()
+        {
+            Hide();
+            owner.input.Focus();
+        }
+    }
+
+    protected override void Dispose(bool disposing)
+    {
+        if (disposing)
+        {
+            installing = true;
+            findPanel?.Retire();
+            roomLifetime?.Cancel();
+            markdownTimer?.Dispose();
+            ClearMarkdownViews();
+            codeWrapIndex?.Dispose();
+            codeWrapIndex = null;
+            snapshot.Dispose();
+            buffer.Dispose();
+        }
+        base.Dispose(disposing);
+    }
+
+    /// <summary>Join a room from a mounted control on the WinForms UI thread.</summary>
+    public async Task RunReplicaRoomAsync(Uri address, Action<ReplicaRoomState>? stateChanged = null,
+        CancellationToken cancellationToken = default, Func<CancellationToken, Task<bool>>? authorize = null)
+    {
+        RoomConnection.CheckAddress(address);
+        if (!buffer.IsReplica || IsDisposed || !IsHandleCreated || InvokeRequired ||
+            SynchronizationContext.Current is not WindowsFormsSynchronizationContext)
+            throw new InvalidOperationException("Mount a replica on the WinForms UI thread before joining a room.");
+        if (roomLifetime is not null ||
+            (roomAddress is null ? snapshot.Length != 0 && !buffer.HasSavedPreview : roomAddress != address))
+            throw new InvalidOperationException("Join one room per replica, starting empty or with a saved preview.");
+
+        using var lifetime = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        roomLifetime = lifetime;
+        roomAddress = address;
+        roomWriteEnabled = false;
+        RefreshReadOnly();
+        roomPresence ??= new RoomPresence(buffer.ClientId, LocalRoomCaret, SetPeerCarets);
+        var room = new RoomConnection(address, ReplicaStateVector, ReplicaUpdateSince, ApplyReplicaUpdate,
+            handler => ReplicaUpdateProduced += handler, handler => ReplicaUpdateProduced -= handler, roomPresence);
+        var adopted = false;
+        bool Admit()
+        {
+            if (!buffer.HasSavedPreview) return true;
+            if (!buffer.AdmitSavedPreview()) return false;
+            var retained = snapshot;
+            snapshot = buffer.Capture();
+            retained.Dispose();
+            adopted = true;
+            return true;
+        }
+        try
+        {
+            await room.RunAsync(roomAdmitted, state =>
+            {
+                if (IsDisposed || Disposing) return;
+                if (state == ReplicaRoomState.Synced)
+                {
+                    roomAdmitted = true;
+                    roomWriteEnabled = true;
+                }
+                else if (state is ReplicaRoomState.Closed or ReplicaRoomState.Failed or ReplicaRoomState.PreviewConflict)
+                    roomWriteEnabled = false;
+                RefreshReadOnly();
+                if (adopted)
+                {
+                    adopted = false;
+                    ClearMarkdownViews();
+                    RefreshMarkdownViews();
+                }
+                if (state == ReplicaRoomState.Synced) input.Invalidate();
+                stateChanged?.Invoke(state);
+            }, lifetime.Token, Admit, authorize);
+        }
+        finally
+        {
+            roomLifetime = null;
+            roomWriteEnabled = false;
+            if (!IsDisposed && !Disposing) RefreshReadOnly();
+        }
+    }
+
+    private IReadOnlyDictionary<uint, byte[]> peerCarets = new Dictionary<uint, byte[]>();
+
+    private byte[]? LocalRoomCaret()
+    {
+        if (!input.Focused || input.Composing || installing || buffer.HasSavedPreview) return null;
+        var selected = Selection();
+        return selected.Start == selected.End ? buffer.Anchor(snapshot, selected.End, right: true) : null;
+    }
+
+    private void SetPeerCarets(IReadOnlyDictionary<uint, byte[]> positions)
+    {
+        peerCarets = positions;
+        if (!IsDisposed && !Disposing) input.Invalidate();
+    }
+
+    /// <summary>Return a resolved source position, including offscreen peers.</summary>
+    public long? PeerCaretOffset(uint actor) => IsDisposed || buffer.HasSavedPreview ||
+        !peerCarets.TryGetValue(actor, out var anchor) ? null : buffer.Resolve(anchor);
+
+    private void PaintPeerCarets(Graphics graphics)
+    {
+        if (installing || input.Composing || pendingProjectionSelection.HasValue) return;
+        foreach (var actor in peerCarets.Keys)
+        {
+            if (PeerCaretOffset(actor) is not long offset || window.Local(offset) is not int local) continue;
+            var point = input.GetPositionFromCharIndex(local);
+            var caret = new Rectangle(point.X, point.Y, Math.Max(2, input.DeviceDpi / 48), input.Font.Height);
+            if (!input.ClientRectangle.IntersectsWith(caret)) continue;
+            var color = SystemInformation.HighContrast ? SystemColors.Highlight : (actor % 4) switch
+            {
+                0 => Color.RoyalBlue, 1 => Color.MediumVioletRed, 2 => Color.SeaGreen, _ => Color.DarkOrange
+            };
+            using var brush = new SolidBrush(color);
+            graphics.FillRectangle(brush, Rectangle.Intersect(input.ClientRectangle, caret));
+        }
+    }
+
+    private bool markdownEnabled, markdownUnavailable, markdownOpeningUnavailable;
+    private bool markdownOpeningRequested, markdownExactRequested, markdownOpeningPending, markdownExactPending;
+    private bool markdownOpening;
+    private int markdownConfiguration;
+    private Func<string, Control?>? equationRenderer, inlineEquationRenderer;
+    private System.Windows.Forms.Timer? markdownTimer;
+    private MarkdownPreviewIndex markdown = MarkdownPreviewIndex.Empty;
+    private readonly Dictionary<(long Line, long? InlineStart), Control> markdownViews = [];
+
+    /// <summary>Show standalone Markdown grids and optional equation views.</summary>
+    public void ConfigureMarkdownPreviews(bool enabled, Func<string, Control?>? renderEquation = null,
+                                          Func<string, Control?>? renderInlineEquation = null)
+    {
+        markdownEnabled = enabled;
+        equationRenderer = renderEquation;
+        inlineEquationRenderer = renderInlineEquation;
+        markdownConfiguration++;
+        InvalidateMarkdown();
+    }
+
+    private void ClearMarkdownViews()
+    {
+        var retired = markdownViews.Values.ToArray();
+        markdownViews.Clear();
+        foreach (var view in retired) view.Dispose();
+    }
+
+    private void InvalidateMarkdown()
+    {
+        markdown = MarkdownPreviewIndex.Empty;
+        ClearMarkdownViews();
+        ScheduleMarkdown();
+    }
+
+    private void ScheduleMarkdown()
+    {
+        if (!markdownEnabled || markdownUnavailable || !input.IsHandleCreated || IsDisposed || Disposing) return;
+        markdownOpeningRequested = !markdownOpeningUnavailable;
+        markdownExactRequested = true;
+        if (markdownTimer is null)
+        {
+            markdownTimer = new System.Windows.Forms.Timer { Interval = 100 };
+            markdownTimer.Tick += ScanMarkdown;
+        }
+        markdownTimer.Stop();
+        markdownTimer.Start();
+    }
+
+    private void ScanMarkdown(object? sender, EventArgs args)
+    {
+        markdownTimer!.Stop();
+        StartRequestedMarkdownReading();
+    }
+
+    private void StartRequestedMarkdownReading()
+    {
+        if (!markdownEnabled || markdownUnavailable || IsDisposed || Disposing || !input.IsHandleCreated || markdownOpeningPending) return;
+        if (markdownOpeningRequested && !markdownOpeningUnavailable)
+        {
+            markdownOpeningRequested = false;
+            ReadMarkdown(opening: true);
+        }
+        else if (markdownExactRequested && !markdownExactPending)
+        {
+            markdownExactRequested = false;
+            ReadMarkdown(opening: false);
+        }
+    }
+
+    private async void ReadMarkdown(bool opening)
+    {
+        var expected = snapshot;
+        var configuration = markdownConfiguration;
+        var includeEquations = equationRenderer is not null;
+        var includeInline = inlineEquationRenderer is not null;
+        using var captured = buffer.Capture();
+        if (opening) markdownOpeningPending = true;
+        else markdownExactPending = true;
+
+        bool Current() => !IsDisposed && !Disposing && markdownEnabled && input.IsHandleCreated &&
+            snapshot == expected && configuration == markdownConfiguration;
+        try
+        {
+            var reading = await Task.Run(() => new MarkdownPreviewIndex(opening
+                ? captured.ReadMarkdownOpening(includeEquations, includeInline)
+                : captured.ReadMarkdownBlocks(includeInline)));
+            if (!Current() || (opening && reading.IsEmpty)) return;
+            markdown = reading;
+            markdownOpening = opening;
+            ClearMarkdownViews();
+            if (Current()) RefreshMarkdownViews();
+        }
+
+        catch (EntryPointNotFoundException)
+        {
+            if (opening) markdownOpeningUnavailable = true;
+            else markdownUnavailable = true;
+        }
+        catch (JsonException) { }
+        finally
+        {
+            if (opening) markdownOpeningPending = false;
+            else markdownExactPending = false;
+            if (markdownTimer?.Enabled != true) StartRequestedMarkdownReading();
+        }
+    }
+
+    private void RefreshMarkdownViews()
+    {
+        if (installing || !input.IsHandleCreated || IsDisposed || markdown.IsEmpty) return;
+        var reading = markdown;
+        var expected = snapshot;
+        var active = new HashSet<(long Line, long? InlineStart)>();
+        var visibleStart = TopSourceLine();
+        var selection = Selection();
+        var candidates = reading.BlocksIn(visibleStart, visibleStart + VisibleRows);
+        if (reading.HasInline)
+        {
+            var visible = input.VisibleCharacterRange(window.Text.Length);
+            var offsets = new SourceSpan(window.Source(visible.Start), window.Source(visible.End));
+            candidates = candidates.Concat(reading.InlineIn(offsets));
+        }
+        foreach (var block in candidates)
+        {
+            if (MarkdownBounds(block, selection.Range) is not { } bounds) continue;
+            var inline = block.InlineSpan;
+            var key = (block.First, inline?.Start);
+            if (!markdownViews.TryGetValue(key, out var view))
+            {
+                view = MakeMarkdownView(block, inline?.Start ?? snapshot.Line(block.First)!.Value.Start, markdownOpening);
+                if (IsDisposed || Disposing || snapshot != expected || !ReferenceEquals(markdown, reading))
+                {
+                    view?.Dispose();
+                    return;
+                }
+                if (view is null) continue;
+                markdownViews.Add(key, view);
+                input.Controls.Add(view);
+                view.BringToFront();
+            }
+            active.Add(key);
+            view.Bounds = bounds;
+        }
+        foreach (var line in markdownViews.Keys.Where(line => !active.Contains(line)).ToArray())
+        {
+            markdownViews.Remove(line, out var view);
+            view?.Dispose();
+        }
+    }
+
+    private Rectangle? MarkdownBounds(MarkdownBlock block, SourceSpan selection)
+    {
+        if (block.Inline is not null)
+        {
+            if (block.InlineSpan is not { } span || (selection.Start < span.End && selection.End >= span.Start) ||
+                window.Local(span.Start) is not int start || window.Local(span.End) is not int end || end <= start ||
+                window.Source(start) != span.Start || window.Source(end) != span.End ||
+                window.IntersectsWrap(new LocalSpan(start, end))) return null;
+
+            var origin = input.GetPositionFromCharIndex(start);
+            var edge = input.GetPositionFromCharIndex(end);
+            var x = origin.X;
+            foreach (var offset in StringInfo.ParseCombiningCharacters(window.Text[start..end]))
+            {
+                var point = input.GetPositionFromCharIndex(start + offset);
+                if (point.Y != origin.Y || point.X < x || point.X > edge.X) return null;
+                x = point.X;
+            }
+            var bounds = Rectangle.FromLTRB(origin.X, origin.Y, edge.X, origin.Y + input.Font.Height);
+            return origin.Y == edge.Y && bounds.Width > 0 && input.ClientRectangle.Contains(bounds) ? bounds : null;
+        }
+
+        if (block.End > window.Last + 1 || block.End <= block.First ||
+            snapshot.Line(block.First) is not { } first || snapshot.Line(block.End - 1) is not { } last ||
+            (selection.Start < last.End && selection.End >= first.Start) || window.Local(first.Start) is not int lineStart ||
+            window.Local(last.Start) is not int lineEnd || window.Local(last.End) is null) return null;
+        var top = input.GetPositionFromCharIndex(lineStart).Y;
+        var bottom = input.GetPositionFromCharIndex(lineEnd).Y + input.Font.Height;
+        return top >= 0 && bottom <= input.ClientSize.Height && bottom > top
+            ? new Rectangle(0, top, input.ClientSize.Width, bottom - top) : null;
+    }
+
+    private Control? MakeMarkdownView(MarkdownBlock block, long start, bool opening)
+    {
+        var expected = snapshot;
+        Control? view;
+        if (block.Rows is { Length: > 0 } rows)
+        {
+            if (rows[0].Length is 0 or > 128) return null;
+            var grid = new DataGridView
+            {
+                AllowUserToAddRows = false, AllowUserToDeleteRows = false,
+                AllowUserToResizeRows = false, RowHeadersVisible = false,
+                AutoSizeColumnsMode = DataGridViewAutoSizeColumnsMode.Fill,
+                BackgroundColor = input.BackColor, BorderStyle = BorderStyle.None,
+                ColumnHeadersHeightSizeMode = DataGridViewColumnHeadersHeightSizeMode.DisableResizing,
+                ColumnHeadersHeight = Math.Max(4, input.Font.Height),
+            };
+            grid.RowTemplate.Height = Math.Max(4, input.Font.Height);
+            foreach (var cell in rows[0]) grid.Columns.Add(new DataGridViewTextBoxColumn
+                { HeaderText = cell.Text, SortMode = DataGridViewColumnSortMode.NotSortable });
+            foreach (var row in rows.Skip(1))
+            {
+                var index = grid.Rows.Add(row.Take(grid.Columns.Count).Select(cell => (object)cell.Text).ToArray());
+                for (var column = 0; column < grid.Columns.Count; column++)
+                    grid.Rows[index].Cells[column].ReadOnly = column >= row.Length || row[column].Span is null;
+            }
+            grid.CellBeginEdit += (_, args) => { if (input.ReadOnly) args.Cancel = true; };
+            grid.CellValidating += (_, args) =>
+            {
+                if (args.RowIndex < 0 || args.ColumnIndex < 0) return;
+                var cell = grid.Rows[args.RowIndex].Cells[args.ColumnIndex];
+                var text = args.FormattedValue as string ?? "";
+                if (text != (cell.Value as string) && !EditorBuffer.IsLiteralMarkdownCell(text))
+                {
+                    args.Cancel = true;
+                    cell.ErrorText = "Enter a plain value or choose Show source to edit Markdown.";
+                }
+                else cell.ErrorText = "";
+            };
+            grid.CellEndEdit += (_, args) =>
+            {
+                if (grid.Disposing || grid.IsDisposed || args.RowIndex < 0 || args.ColumnIndex < 0) return;
+                var native = grid.Rows[args.RowIndex].Cells[args.ColumnIndex];
+                native.ErrorText = "";
+                var row = rows[args.RowIndex + 1];
+                if (args.ColumnIndex >= row.Length) return;
+                var cell = row[args.ColumnIndex];
+                var replacement = native.Value as string ?? "";
+                if (cell.Span is null || replacement == cell.Text) return;
+                BeginInvoke(() =>
+                {
+                    if (!ApplyTableCellEdit(expected, cell, replacement) && !native.ReadOnly && !grid.IsDisposed)
+                        native.Value = cell.Text;
+                });
+            };
+            view = grid;
+            view.AccessibleName = "Markdown table";
+        }
+        else
+        {
+            var renderer = block.InlineSpan is not null ? inlineEquationRenderer : equationRenderer;
+            view = block.Equation is { } equation ? renderer?.Invoke(equation) : null;
+            if (view is null) return null;
+            view.AccessibleName ??= block.InlineSpan is null ? "Display equation" : "Inline equation";
+            if (block.InlineSpan is not null) view.Enabled = false;
+        }
+        var menu = new ContextMenuStrip();
+        menu.Items.Add("Show source", null, (_, _) => BeginInvoke(() =>
+        {
+            if (IsDisposed || snapshot != expected) return;
+            RevealSourceOffset(start);
+            input.Focus();
+        }));
+        view.ContextMenuStrip ??= menu;
+        view.Disposed += (_, _) => menu.Dispose();
+        var prefix = opening ? "markdown-opening" : "markdown";
+        view.Name = block.InlineSpan is { } span ? $"{prefix}-inline-{span.Start}" : $"{prefix}-{block.First}";
+        view.Dock = DockStyle.None;
+        return view;
+    }
+
+    private bool ApplyTableCellEdit(EditorBuffer.Snapshot expected, MarkdownCell cell, string replacement)
+    {
+        if (IsDisposed || installing || input.ReadOnly || input.Composing ||
+            snapshot != expected || cell.Span is not { } span) return false;
+        var before = Selection();
+        if (!buffer.ReplaceMarkdownCell(expected, cell, replacement, out var update)) return false;
+
+        long Shift(long offset) => offset <= span.Start ? offset
+            : offset >= span.End ? offset + replacement.Length - (span.End - span.Start)
+            : span.Start + replacement.Length;
+        var after = before with { Start = Shift(before.Start), End = Shift(before.End) };
+        if (!buffer.IsReplica) history.Record(span.Start, cell.Text, replacement, before, after);
+        snapshot = buffer.Capture();
+        expected.Dispose();
+        InvalidateMarkdown();
+        previousSelection = null;
+        UpdateScrollRange();
+        Install(scroll.Value, after);
+        input.Focus();
+        PublishWorkspaceEdit(span, replacement);
+        PublishReplicaUpdate(update);
+        return true;
+    }
+
+    private int VisibleRows => Math.Max(1, input.ClientSize.Height / Math.Max(1, input.Font.Height));
+    private int MaximumTop => Math.Max(0, scroll.Maximum - scroll.LargeChange + 1);
+
+    private void RefreshViewport()
+    {
+        if (installing) return;
+        if (input.Composing) { deferredViewport = true; return; }
+        deferredViewport = false;
+        var selected = Selection();
+        var topOffset = VisibleOrigin();
+        UpdateScrollRange();
+        Install(Math.Min(scroll.Value, MaximumTop), selected, topOffset: topOffset);
+    }
+
+    private void UpdateScrollRange()
+    {
+        var wasInstalling = installing;
+        installing = true;
+        try
+        {
+            scroll.Maximum = (int)Math.Min(int.MaxValue, snapshot.Lines - 1);
+            scroll.LargeChange = wrapping == SoftWrap.Off ? VisibleRows : 1;
+            scroll.Visible = snapshot.Lines > (wrapping == SoftWrap.Off ? VisibleRows : 1);
+            scroll.Value = Math.Min(scroll.Value, MaximumTop);
+        }
+        finally { installing = wasInstalling; }
+    }
+
+    private WindowSelection Selection() => input.CompositionSelection ?? pendingProjectionSelection ?? parked ??
+        window.Selection(new LocalSpan(input.SelectionStart, input.SelectionStart + input.SelectionLength));
+
+    private void ProjectSelection(WindowSelection selected)
+    {
+        var projected = window.Project(selected);
+        parked = window.Local(selected.Start).HasValue && window.Local(selected.End).HasValue ? null : selected;
+        input.Select(projected.Start, projected.End - projected.Start);
+    }
+
+    private long? VisibleOrigin()
+    {
+        if (!input.IsHandleCreated || !window.HasWraps) return null;
+        var local = input.GetFirstCharIndexFromLine(input.TopLine);
+        return local >= 0 && local <= window.Text.Length ? window.Source(local) : null;
+    }
+
+    private long TopSourceLine() => VisibleOrigin() is long origin && snapshot.LineAt(origin) is long line
+        ? line : window.First + input.TopLine;
+
+    private CodeWrapHandle? CurrentCodeWrap()
+    {
+        if (wrapping != SoftWrap.Code || !input.IsHandleCreated) return null;
+        if (codeWrapRevision == snapshot) return codeWrapIndex;
+        codeWrapIndex?.Dispose();
+        codeWrapIndex = null;
+        codeWrapRevision = null;
+        if (snapshot.Lines <= 1) return null;
+        if (snapshot.Length <= 262_144)
+        {
+            codeWrapRevision = snapshot;
+            return codeWrapIndex = snapshot.IndexCode();
+        }
+        if (!codeWrapPending && SynchronizationContext.Current is WindowsFormsSynchronizationContext)
+            _ = IndexLargeCode(snapshot, buffer.Capture());
+        return null;
+    }
+
+    private async Task IndexLargeCode(EditorBuffer.Snapshot revision, EditorBuffer.Snapshot source)
+    {
+        codeWrapPending = true;
+        var index = await Task.Run(() =>
+        {
+            using (source) return source.IndexCode();
+        });
+        codeWrapPending = false;
+        if (IsDisposed || Disposing || wrapping != SoftWrap.Code || snapshot != revision)
+        {
+            index?.Dispose();
+            if (!IsDisposed && !Disposing) CurrentCodeWrap();
+            return;
+        }
+        codeWrapRevision = revision;
+        codeWrapIndex = index;
+        if (index is not null) RefreshViewport();
+    }
+
+    private void Install(int top, WindowSelection selected, bool reveal = false, long? topOffset = null)
+    {
+        if (input.Composing) { deferredViewport = true; return; }
+        generation++;
+        installing = true;
+        try
+        {
+            var keepSlice = top == scroll.Value && snapshot.Line(window.First) is { } prior &&
+                window.Start > prior.Start;
+            var first = keepSlice ? window.First : Math.Max(0, top - Overscan);
+            var last = Math.Max(first, Math.Min(snapshot.Lines - 1, (long)top + VisibleRows + Overscan));
+            var startHint = keepSlice ? window.Start : (long?)null;
+            var next = TextWindow.Load(snapshot, first, last, startHint);
+            if (reveal && next.Local(selected.End) is null && snapshot.LineAt(selected.End) is long line)
+            {
+                next = TextWindow.AtOffset(snapshot, line, selected.End);
+                top = (int)Math.Min(int.MaxValue, line);
+            }
+            pendingProjectionSelection = null;
+            window = wrapping == SoftWrap.Off ? next : input.WrapWindow(next, wrapping, CurrentCodeWrap());
+            if (input.Text != window.Text) input.Text = window.Text;
+            ProjectSelection(selected);
+            scroll.Value = Math.Min(top, MaximumTop);
+            if (input.IsHandleCreated)
+            {
+                var local = topOffset is long origin ? window.Local(origin)
+                    : snapshot.Line(top) is { } visibleRow ? window.Local(visibleRow.Start) : null;
+                input.ShowLine(window.HasWraps && local is int offset
+                    ? input.GetLineFromCharIndex(offset) : (int)Math.Max(0, top - window.First));
+                if (reveal && parked is null) input.ScrollToCaret();
+            }
+        }
+        finally { installing = false; }
+        RefreshMarkdownViews();
+    }
+
+    private void ObserveScroll()
+    {
+        if (installing || !input.IsHandleCreated || input.Composing) return;
+        var top = (int)Math.Min(TopSourceLine(), MaximumTop);
+        scroll.Value = top;
+        RefreshMarkdownViews();
+        if ((window.First > 0 && top < window.First + 4) ||
+            (window.Last < snapshot.Lines - 1 && (long)top + VisibleRows > window.Last - 4))
+        {
+            var revision = generation;
+            var origin = VisibleOrigin();
+            BeginInvoke(() =>
+            {
+                if (!IsDisposed && generation == revision)
+                    Install(scroll.Value, Selection(), topOffset: origin);
+            });
+        }
+    }
+
+    private bool BeforeInput(bool pointer, int direction)
+    {
+        if (installing) return true;
+        FlushPendingProjection();
+        if (pointer)
+        {
+            parked = null;
+            previousSelection = null;
+            return true;
+        }
+        if (parked is { } saved && saved.End - saved.Start <= TextWindow.Limit &&
+            snapshot.LineAt(saved.End) is long line)
+            Install((int)Math.Min(line, MaximumTop), saved, reveal: true);
+        if (parked is not null) return false;
+        previousSelection = new LocalSpan(input.SelectionStart, input.SelectionStart + input.SelectionLength);
+        editDirection = direction;
+        return true;
+    }
+
+    private void FlushPendingProjection()
+    {
+        if (pendingProjectionSelection is { } saved && !input.Composing)
+            Install(scroll.Value, saved, reveal: true);
+    }
+
+    private void FinishComposition()
+    {
+        Commit(restoreSelectionOnFailure: true);
+        if (deferredViewport) RefreshViewport();
+    }
+
+    private void Commit(bool restoreSelectionOnFailure = false)
+    {
+        if (installing || input.Composing || pendingProjectionSelection.HasValue) return;
+        var before = previousSelection;
+        var originalSelection = before is { } selected ? window.Selection(selected) : (WindowSelection?)null;
+        previousSelection = null;
+        if (parked is { } saved)
+        {
+            Install(scroll.Value, saved);
+            return;
+        }
+
+        var after = input.Text;
+        if (window.Text == after) return;
+        var removed = window.Text.Length - after.Length;
+        if (before is { } caret && caret.Start == caret.End && removed > 0)
+        {
+            if (editDirection < 0) before = new LocalSpan(Math.Max(0, caret.Start - removed), caret.End);
+            if (editDirection > 0) before = new LocalSpan(caret.Start, caret.End + removed);
+        }
+
+        var edit = TextEdit.Find(window.Text, after, before);
+        var source = new SourceSpan(window.Source(edit.Before.Start), window.Source(edit.Before.End));
+        var replacement = window.SourceReplacement(edit.Text);
+        var ambiguousWrap = window.HasWraps && (
+            source.Start == source.End && replacement.Length == 0 ||
+            window.IntersectsWrap(edit.Before) && edit.Text.Contains('\n') && edit.Before != before);
+        var original = input.ReadOnly || ambiguousWrap ? null : snapshot.Read(source);
+        byte[]? update = null;
+        var committed = original is not null && buffer.Replace(snapshot, source, replacement, out update);
+        if (committed)
+        {
+            var current = buffer.Capture();
+            snapshot.Dispose();
+            snapshot = current;
+            InvalidateMarkdown();
+            var rows = replacement.Count(c => c == '\n') - original!.Count(c => c == '\n');
+            var last = Math.Clamp(window.Last + rows, window.First, snapshot.Lines - 1);
+            var next = TextWindow.Load(snapshot, window.First, last, window.Start);
+            window = wrapping == SoftWrap.Off ? next : input.WrapWindow(next, wrapping, CurrentCodeWrap());
+            UpdateScrollRange();
+            var fallback = source.Start + replacement.Length;
+            var finalSelection = window.Text == after ? Selection() : new SourceSpan(fallback, fallback);
+            if (!buffer.IsReplica)
+                history.Record(source.Start, original!, replacement, originalSelection ?? source, finalSelection);
+            if (window.Text == after)
+            {
+                PublishWorkspaceEdit(source, replacement);
+                PublishReplicaUpdate(update);
+                return;
+            }
+        }
+
+        var restart = source.Start + (committed ? replacement.Length : 0);
+        var restore = !committed && (restoreSelectionOnFailure || wrapping != SoftWrap.Off) &&
+            originalSelection is { } selectedBefore
+            ? selectedBefore : new SourceSpan(restart, restart);
+        if (wrapping != SoftWrap.Off || restoreSelectionOnFailure) pendingProjectionSelection = restore;
+        var revision = ++generation;
+        BeginInvoke(() =>
+        {
+            if (!IsDisposed && generation == revision)
+                Install(scroll.Value, restore, reveal: true);
+        });
+        if (committed) PublishWorkspaceEdit(source, replacement);
+        PublishReplicaUpdate(update);
+    }
+
+    private void PublishWorkspaceEdit(SourceSpan source, string replacement)
+    {
+        if (buffer.IsReplica)
+        {
+            if (ReplicaSourceEdited is not null) PublishReplicaEdits([new(source.Start, source.End, replacement)]);
+            return;
+        }
+        PublishWorkspaceEdit(new WorkspaceEdit(WorkspaceRevision++, source.Start, source.End, replacement));
+    }
+
+    private void PublishWorkspaceEdit(WorkspaceEdit edit)
+    {
+        if (WorkspaceSourceEdited is null) return;
+        var epoch = workspaceEpoch;
+        BeginInvoke(() =>
+        {
+            if (!IsDisposed && epoch == workspaceEpoch) WorkspaceSourceEdited?.Invoke(edit);
+        });
+    }
+
+    private void PublishReplicaEdits(IReadOnlyList<ReplicaSourceEdit>? edits)
+    {
+        if (edits is not { Count: > 0 }) return;
+        BeginInvoke(() => { if (!IsDisposed) ReplicaSourceEdited?.Invoke(edits); });
+    }
+
+    private void PublishReplicaUpdate(byte[]? update)
+    {
+        if (update is not { Length: > 0 }) return;
+        if (peerCarets.Count > 0) input.Invalidate();
+        ReplicaUpdateProduced?.Invoke(update);
+    }
+
+    /// <summary>Apply a peer update without publishing it as a local edit.</summary>
+    public ReplicaMergeResult ApplyReplicaUpdate(byte[] update)
+    {
+        if (IsDisposed || !buffer.IsReplica) return ReplicaMergeResult.Refused;
+        if (installing || input.Composing || pendingProjectionSelection.HasValue) return ReplicaMergeResult.Busy;
+        if (buffer.HasSavedPreview)
+            return buffer.Merge(update) < 0 ? ReplicaMergeResult.Refused : ReplicaMergeResult.Unchanged;
+        List<ReplicaSourceEdit>? edits = ReplicaSourceEdited is null ? null : [];
+        var result = ApplyReplicaChange(() => buffer.Merge(update, edits));
+        if (result == ReplicaMergeResult.Applied) PublishReplicaEdits(edits);
+        return result;
+    }
+
+    private ReplicaMergeResult ApplyReplicaChange(Func<int> change)
+    {
+        var selected = Selection();
+        var top = input.IsHandleCreated ? TopSourceLine() : scroll.Value;
+        var origin = VisibleOrigin() ?? snapshot.Line(top)?.Start;
+        var start = buffer.Anchor(snapshot, selected.Start, right: true);
+        var end = selected.Start == selected.End ? start : buffer.Anchor(snapshot, selected.End, right: false);
+        var viewport = origin is long offset ? buffer.Anchor(snapshot, offset, right: true) : null;
+
+        var result = change();
+        if (result < 0) return ReplicaMergeResult.Refused;
+        if (result == 0) return ReplicaMergeResult.Unchanged;
+
+        var current = buffer.Capture();
+        snapshot.Dispose();
+        snapshot = current;
+        InvalidateMarkdown();
+        previousSelection = null;
+        UpdateScrollRange();
+
+        long Translate(byte[]? anchor, long fallback, bool right)
+        {
+            var boundary = Math.Clamp(buffer.Resolve(anchor) ?? fallback, 0, snapshot.Length);
+            if (snapshot.LineAt(boundary) is null ||
+                (boundary > 0 && boundary < snapshot.Length && snapshot.Read(new SourceSpan(boundary - 1, boundary + 1)) == "\r\n"))
+                boundary += right ? 1 : -1;
+            return boundary;
+        }
+        var startOffset = Translate(start, selected.Start, right: true);
+        var endOffset = selected.Start == selected.End ? startOffset : Translate(end, selected.End, right: false);
+        var newOrigin = origin is long oldOrigin ? Translate(viewport, oldOrigin, right: true) : (long?)null;
+        var newTop = newOrigin is long first ? snapshot.LineAt(first) ?? top : top;
+        Install((int)Math.Clamp(newTop, 0, MaximumTop),
+            selected with { Start = Math.Min(startOffset, endOffset), End = Math.Max(startOffset, endOffset) },
+            topOffset: newOrigin);
+        if (peerCarets.Count > 0) input.Invalidate();
+        return ReplicaMergeResult.Applied;
+    }
+
+    private bool CanReplayHistory(bool undo) => !IsDisposed && !installing && !input.ReadOnly && !input.Composing &&
+        (buffer.IsReplica ? buffer.CanReplay(undo) : history.Available(undo));
+
+    private bool ApplyReplacementBatch(EditorBuffer.Snapshot captured, ReplacementBatch batch)
+    {
+        if (IsDisposed || installing || input.ReadOnly || input.Composing || snapshot != captured) return false;
+        if (batch.Forward.Length == 0) return true;
+        FlushPendingProjection();
+        var before = Selection();
+        if (!buffer.ReplaceMany(captured, batch.Forward, out var update)) return false;
+        AdoptSourceChange();
+        var after = batch.MapSelection(before);
+        after = after with {
+            Start = snapshot.SplitsCrlf(after.Start) ? after.Start + 1 : after.Start,
+            End = snapshot.SplitsCrlf(after.End) ? after.End + 1 : after.End,
+        };
+        if (!buffer.IsReplica) history.Record(batch, before, after);
+        RevealHistorySelection(after);
+        if (buffer.IsReplica)
+        {
+            // Room mirrors consume each range in the result of the preceding edit.
+            if (ReplicaSourceEdited is not null) PublishReplicaEdits(batch.Forward.Reverse().ToArray());
+            PublishReplicaUpdate(update);
+        }
+        else
+        {
+            PublishWorkspaceEdit(new WorkspaceEdit(WorkspaceRevision++, 0, 0, "")
+                { Batch = Array.AsReadOnly(batch.Forward), Caret = after.End });
+        }
+        return true;
+    }
+
+    private bool ReplayHistory(bool undo)
+    {
+        if (!CanReplayHistory(undo)) return false;
+        if (buffer.IsReplica)
+        {
+            FlushPendingProjection();
+            byte[]? update = null;
+            List<ReplicaSourceEdit>? edits = ReplicaSourceEdited is null ? null : [];
+            var result = ApplyReplicaChange(() =>
+            {
+                update = buffer.Replay(undo, edits);
+                return update is null ? -1 : update.Length == 0 ? 0 : 1;
+            });
+            if (result != ReplicaMergeResult.Applied) return false;
+            PublishReplicaEdits(edits);
+            PublishReplicaUpdate(update);
+            return true;
+        }
+        if (!history.Replay(buffer, snapshot, undo, out var selected, out var edit)) return false;
+        AdoptSourceChange();
+        RevealHistorySelection(selected);
+        if (edit.Batch is { } batch)
+            PublishWorkspaceEdit(new WorkspaceEdit(WorkspaceRevision++, 0, 0, "")
+                { Batch = Array.AsReadOnly(batch), Caret = selected.End });
+        else
+            PublishWorkspaceEdit(edit.Range, edit.Text);
+        return true;
+    }
+
+    private void AdoptSourceChange()
+    {
+        var current = buffer.Capture();
+        snapshot.Dispose();
+        snapshot = current;
+        InvalidateMarkdown();
+        previousSelection = null;
+        UpdateScrollRange();
+    }
+
+    private void RevealHistorySelection(WindowSelection selected)
+    {
+        var line = snapshot.LineAt(selected.End) ?? 0;
+        var top = scroll.Value;
+        if (line < top || line >= (long)top + VisibleRows) top = (int)Math.Min(line, MaximumTop);
+        Install(top, selected, reveal: true);
+    }
+
+    private enum SelectionCommand { Copy, Cut, Paste, Delete }
+
+    private bool HandleSelectionCommand(SelectionCommand command)
+    {
+        if (installing || input.Composing) return false;
+        FlushPendingProjection();
+        var selected = Selection();
+        var nativeWindow = parked is null && !window.HasWraps ? window : null;
+        if ((nativeWindow is not null && command != SelectionCommand.Paste) ||
+            (selected.Start == selected.End && command != SelectionCommand.Paste)) return false;
+        if (input.ReadOnly && command != SelectionCommand.Copy) return true;
+        var captured = snapshot;
+        var nativeSelectedUnits = input.SelectionLength;
+        string? original = null;
+        var replacement = "";
+        try
+        {
+            switch (command)
+            {
+                case SelectionCommand.Copy:
+                case SelectionCommand.Cut:
+                    original = captured.Read(selected.Range);
+                    if (original is null) return true;
+                    // CF_UNICODETEXT ends at NUL. A cut must not discard
+                    // source that the destination clipboard cannot hold.
+                    if (command == SelectionCommand.Cut && original.Contains('\0')) return true;
+                    Clipboard.SetText(original, TextDataFormat.UnicodeText);
+                    if (command == SelectionCommand.Copy) return true;
+                    break;
+                case SelectionCommand.Paste:
+                    replacement = Clipboard.GetText(TextDataFormat.UnicodeText);
+                    if (replacement.Length == 0) return nativeWindow is null;
+                    if (nativeWindow is not null)
+                    {
+                        if (IsDisposed || snapshot != captured || Selection() != selected) return true;
+                        var oversized = nativeWindow.OversizedNativePaste(replacement, nativeSelectedUnits);
+                        if (oversized is null) return false;
+                        replacement = oversized;
+                    }
+                    break;
+            }
+        }
+        catch (ExternalException) { return nativeWindow is null; }
+
+        return ReplaceSelection(captured, selected.Range, replacement, original, before: selected);
+    }
+
+    private bool ReplaceSelection(EditorBuffer.Snapshot captured, SourceSpan selected,
+                                  string replacement, string? original = null, WindowSelection? before = null)
+    {
+        var previous = before ?? selected;
+        if (IsDisposed || installing || input.ReadOnly || Selection() != previous || snapshot != captured) return true;
+        original ??= captured.Read(selected);
+        if (original is null || !buffer.Replace(captured, selected, replacement, out var update)) return true;
+        var current = buffer.Capture();
+        snapshot.Dispose();
+        snapshot = current;
+        InvalidateMarkdown();
+        previousSelection = null;
+        var caret = selected.Start + replacement.Length;
+        var after = new SourceSpan(caret, caret);
+        if (!buffer.IsReplica) history.Record(selected.Start, original, replacement, previous, after);
+        UpdateScrollRange();
+        Install((int)Math.Min(snapshot.LineAt(caret) ?? 0, MaximumTop), after, reveal: true);
+        PublishWorkspaceEdit(selected, replacement);
+        PublishReplicaUpdate(update);
+        return true;
+    }
+
+    private bool HandleWrapBoundary(Keys key)
+    {
+        if (installing || input.Composing || parked is not null || input.SelectionLength != 0 ||
+            window.WrapBoundary(input.SelectionStart) is not { } seam) return false;
+        var local = input.SelectionStart;
+        if (key is Keys.Left or Keys.Right)
+        {
+            var edge = key == Keys.Left ? seam.Start : seam.End;
+            if (local == edge) return false;
+            input.Select(edge, 0);
+            return true;
+        }
+        var backward = key == Keys.Back;
+        if (input.ReadOnly || (!backward && key != Keys.Delete) ||
+            (backward ? local <= seam.Start : local >= seam.End)) return false;
+        var at = window.Source(local);
+        if (snapshot.LineAt(at) is not long authored || snapshot.Line(authored) is not { } row ||
+            snapshot.Read(row) is not { } text) return false;
+        var stops = StringInfo.ParseCombiningCharacters(text);
+        var index = Array.BinarySearch(stops, (int)(at - row.Start));
+        if (index < 0) return false;
+        var neighbor = backward ? index - 1 : index + 1;
+        if (neighbor < 0 || neighbor > stops.Length) return false;
+        var edgeOffset = row.Start + (neighbor == stops.Length ? text.Length : stops[neighbor]);
+        return ReplaceSelection(snapshot, new SourceSpan(Math.Min(at, edgeOffset), Math.Max(at, edgeOffset)),
+            "", before: Selection());
+    }
+
+    private bool MoveAcrossWindow(Keys key)
+    {
+        LineMotion? motion = key switch
+        {
+            Keys.Home => LineMotion.Start,
+            Keys.End => LineMotion.End,
+            Keys.Left => LineMotion.Left,
+            Keys.Right => LineMotion.Right,
+            _ => null,
+        };
+        if (motion is null) return false;
+        var selection = Selection();
+        if (parked is not null && selection.Start < selection.End)
+        {
+            if (key == Keys.Left) return RevealSourceOffset(selection.Start);
+            if (key == Keys.Right) return RevealSourceOffset(selection.End);
+        }
+        return selection.Start == selection.End &&
+            window.BoundaryTarget(snapshot, selection.End, motion.Value) is long target &&
+            RevealSourceOffset(target);
+    }
+
+    private sealed class NativeText : RichTextBox
+    {
+        private const int GetFirstVisibleLine = 0x00ce;
+        private const int GetLineCount = 0x00ba;
+        private const int ScrollLines = 0x00b6;
+        private const int GetFormattingRectangle = 0x00b2;
+
+        private readonly HickoryEditor owner;
+        private (EditorBuffer.Snapshot Snapshot, WindowSelection Selection, char High)? pendingCharacter;
+        private (int Width, int Dpi, Font Font, SoftWrap Mode)? wrapGeometry;
+        private CodeWrapHandle? wrapContext;
+        private readonly Dictionary<(string Line, long? Origin), int[]> measuredBreaks = [];
+        private int measuredUnits;
+        internal WindowSelection? CompositionSelection { get; private set; }
+        internal bool Composing => CompositionSelection.HasValue;
+        internal event Action? ScrollObserved;
+
+        internal NativeText(HickoryEditor owner)
+        {
+            this.owner = owner;
+            AccessibleName = "Source editor";
+            Multiline = true;
+            WordWrap = false;
+            DetectUrls = false;
+            AcceptsTab = true;
+            HideSelection = false;
+            ScrollBars = RichTextBoxScrollBars.Horizontal;
+        }
+
+        internal int TopLine => (int)SendMessage(Handle, GetFirstVisibleLine, 0, 0);
+
+        internal LocalSpan VisibleCharacterRange(int length)
+        {
+            var line = TopLine;
+            var count = (int)SendMessage(Handle, GetLineCount, 0, 0);
+            if (line < 0 || line >= count) return new LocalSpan(0, length);
+            var first = GetFirstCharIndexFromLine(line);
+            if (first < 0 || first > length) return new LocalSpan(0, length);
+            var low = line + 1;
+            var high = count;
+            while (low < high)
+            {
+                var middle = low + (high - low) / 2;
+                var start = GetFirstCharIndexFromLine(middle);
+                if (start < first || start > length) return new LocalSpan(first, length);
+                if (GetPositionFromCharIndex(start).Y < ClientSize.Height) low = middle + 1;
+                else high = middle;
+            }
+            var end = low < count ? GetFirstCharIndexFromLine(low) : length;
+            return new LocalSpan(first, end >= first && end <= length ? end : length);
+        }
+
+        internal void ShowLine(int line)
+        {
+            var delta = line - TopLine;
+            if (delta != 0) SendMessage(Handle, ScrollLines, 0, delta);
+        }
+
+        internal TextWindow WrapWindow(TextWindow window, SoftWrap mode, CodeWrapHandle? context)
+        {
+            if (!IsHandleCreated || RightToLeft == RightToLeft.Yes) return window;
+            var rectangle = new NativeRect();
+            SendMessage(Handle, GetFormattingRectangle, 0, ref rectangle);
+            var width = rectangle.Right - rectangle.Left;
+            if (width < 24) return window;
+            var geometry = (width, DeviceDpi, Font, mode);
+            if (wrapGeometry != geometry || wrapContext != context)
+            {
+                wrapGeometry = geometry;
+                wrapContext = context;
+                measuredBreaks.Clear();
+                measuredUnits = 0;
+            }
+            using var graphics = CreateGraphics();
+            var font = Font.ToHfont();
+            try
+            {
+                var dc = graphics.GetHdc();
+                try
+                {
+                    var previous = SelectObject(dc, font);
+                    if (previous == 0 || previous == -1) return window;
+                    try
+                    {
+                        var spaces = mode == SoftWrap.Code ? 2 : 0;
+                        var indent = spaces == 0 ? 0u : MeasurePrefix(dc, "  ", 2);
+                        if (indent is not uint room || room >= width) return window;
+                        return window.Wrap((line, source) =>
+                        {
+                            var key = (line, context is null ? (long?)null : source.Start);
+                            if (measuredBreaks.TryGetValue(key, out var cached)) return cached;
+                            var breaks = MeasureLine(dc, line, (uint)width, room, mode, context, source);
+                            // Charge source UTF-16 and the two units occupied by
+                            // each cached 32-bit break offset.
+                            var charge = line.Length + 2 * breaks.Length;
+                            while (measuredBreaks.Count >= 512 || measuredUnits + charge > 192 * 1024)
+                            {
+                                var oldest = measuredBreaks.First();
+                                measuredUnits -= oldest.Key.Line.Length + 2 * oldest.Value.Length;
+                                measuredBreaks.Remove(oldest.Key);
+                            }
+                            measuredBreaks.Add(key, breaks);
+                            measuredUnits += charge;
+                            return breaks;
+                        }, spaces);
+                    }
+                    finally { SelectObject(dc, previous); }
+                }
+                finally { graphics.ReleaseHdc(dc); }
+            }
+            finally { DeleteObject(font); }
+        }
+
+        private static int[] MeasureLine(nint dc, string line, uint width, uint indent, SoftWrap mode,
+            CodeWrapHandle? context, SourceSpan source)
+        {
+            if (line.AsSpan().IndexOfAny('\t', '\u2028', '\u2029') >= 0) return [];
+            if (MeasurePrefix(dc, line, line.Length) is not uint total || total <= width) return [];
+            var bidi = new ushort[line.Length];
+            if (!GetStringType(2, line, line.Length, bidi) || Array.IndexOf(bidi, (ushort)2) >= 0) return [];
+            var pixels = new int[line.Length];
+            if (GetTextExtentExPoint(dc, line, line.Length, int.MaxValue, out var fit, pixels, out var size) &&
+                fit > 0 && fit <= pixels.Length && size.Width == total &&
+                MeasuredWrap.ScalarAdvances(line, pixels.AsSpan(0, fit), total) is { } advances)
+                return MeasuredWrap.Breaks(line, advances, width, indent, mode, context, source);
+
+            // Extents can be reported per UTF-16 unit or per Unicode scalar.
+            // If neither mapping is valid, bound the total text reshaped by
+            // the individual prefix queries, even on a densely broken line.
+            var remaining = 2048 * 2048;
+            return MeasuredWrap.Breaks(line, offset =>
+            {
+                remaining -= offset;
+                return remaining >= 0 ? MeasurePrefix(dc, line, offset) : null;
+            }, width, indent, mode, context, source);
+        }
+
+        private static uint? MeasurePrefix(nint dc, string line, int length) =>
+            length == 0 ? 0u : GetTextExtentPoint32(dc, line, length, out var size) && size.Width >= 0
+                ? (uint)size.Width : null;
+
+        protected override bool ProcessCmdKey(ref Message message, Keys keys)
+        {
+            if (Composing) return base.ProcessCmdKey(ref message, keys);
+            if (!owner.installing && (keys == (Keys.Control | Keys.Home) || keys == (Keys.Control | Keys.End)))
+            {
+                // RichEdit only knows the end of its bounded viewport text.
+                owner.RevealSourceOffset(keys == (Keys.Control | Keys.End) ? owner.snapshot.Length : 0);
+                return true;
+            }
+            if (TrySelectionShortcut(keys)) return true;
+            if (keys == (Keys.Control | Keys.Z) || keys == (Keys.Control | Keys.Y)
+                || keys == (Keys.Control | Keys.Shift | Keys.Z))
+            {
+                owner.ReplayHistory(keys == (Keys.Control | Keys.Z));
+                return true;
+            }
+            return base.ProcessCmdKey(ref message, keys);
+        }
+
+        private bool TrySelectionShortcut(Keys keys)
+        {
+            if (owner.installing || Composing) return false;
+            if (keys == (Keys.Control | Keys.A))
+            {
+                owner.SelectAllSource();
+                return true;
+            }
+            return keys switch
+            {
+                (Keys.Control | Keys.C) or (Keys.Control | Keys.Insert) =>
+                    owner.HandleSelectionCommand(SelectionCommand.Copy),
+                (Keys.Control | Keys.X) or (Keys.Shift | Keys.Delete) =>
+                    owner.HandleSelectionCommand(SelectionCommand.Cut),
+                (Keys.Control | Keys.V) or (Keys.Shift | Keys.Insert) =>
+                    owner.HandleSelectionCommand(SelectionCommand.Paste),
+                Keys.Delete or Keys.Back => owner.HandleSelectionCommand(SelectionCommand.Delete),
+                _ => false,
+            };
+        }
+
+        private bool ReplaceSelectionWithCharacter(char value, int repeat)
+        {
+            var prior = pendingCharacter;
+            pendingCharacter = null;
+            var source = owner.snapshot;
+            if (owner.installing || owner.parked is not { } selected || selected.Start == selected.End)
+                return prior.HasValue && char.IsLowSurrogate(value);
+            if (char.IsControl(value) && value is not ('\r' or '\n' or '\t')) return false;
+
+            var key = new KeyPressEventArgs(value);
+            OnKeyPress(key);
+            if (key.Handled || owner.snapshot != source || owner.parked != selected || ReadOnly) return true;
+            value = key.KeyChar;
+            if (char.IsHighSurrogate(value))
+            {
+                pendingCharacter = (source, selected, value);
+                return true;
+            }
+            var high = prior is { } pair && pair.Snapshot == source && pair.Selection == selected ? pair.High : (char?)null;
+            var replacement = TextEdit.CommittedCharacter(source, selected.Start, value, high);
+            if (replacement is null) return true;
+            return owner.ReplaceSelection(source, selected.Range,
+                repeat == 1 ? replacement : string.Concat(Enumerable.Repeat(replacement, repeat)), before: selected);
+        }
+
+        protected override void WndProc(ref Message message)
+        {
+            if (owner is null) { base.WndProc(ref message); return; }
+            const int mouseDown = 0x0201;
+            const int keyDown = 0x0100;
+            const int character = 0x0102;
+            const int imeStart = 0x010d;
+            const int imeEnd = 0x010e;
+            const int imeComposition = 0x010f;
+            const int cut = 0x0300;
+            const int copy = 0x0301;
+            const int paste = 0x0302;
+            const int clear = 0x0303;
+            const int wmUndo = 0x0304;
+            const int emUndo = 0x00c7;
+            const int emRedo = 0x0454;
+            const int emCanUndo = 0x00c6;
+            const int emCanRedo = 0x0455;
+            const int paint = 0x000f;
+            const int printClient = 0x0318;
+            if (message.Msg is mouseDown or imeStart or imeComposition or 0x0008) pendingCharacter = null;
+            if (!owner.installing && !Composing && !ReadOnly && message.Msg == imeStart)
+            {
+                if (!owner.BeforeInput(pointer: false, direction: 0)) return;
+                CompositionSelection = owner.Selection();
+            }
+            if (Composing)
+            {
+                if (message.Msg is wmUndo or emUndo or emRedo or emCanUndo or emCanRedo or cut or paste or clear)
+                {
+                    message.Result = 0;
+                    return;
+                }
+                base.WndProc(ref message);
+                if (Composing && (message.Msg is imeEnd or 0x0008))
+                {
+                    CompositionSelection = null;
+                    owner.FinishComposition();
+                }
+                return;
+            }
+            if (!owner.installing && (message.Msg is mouseDown or keyDown or character))
+                owner.FlushPendingProjection();
+            if (message.Msg == character && message.WParam == 8 && ModifierKeys == Keys.None &&
+                owner.HandleWrapBoundary(Keys.Back)) return;
+            if (message.Msg == character && ReplaceSelectionWithCharacter(
+                (char)(ushort)message.WParam, Math.Max(1, (int)(ushort)message.LParam))) return;
+            if (!owner.installing && message.Msg == keyDown)
+            {
+                var key = (Keys)(int)message.WParam;
+                if (TrySelectionShortcut(key | ModifierKeys) ||
+                    (ModifierKeys == Keys.None &&
+                    ((key != Keys.Back && owner.HandleWrapBoundary(key)) || owner.MoveAcrossWindow(key)))) return;
+            }
+            var selectionCommand = message.Msg switch
+            {
+                cut => SelectionCommand.Cut,
+                copy => SelectionCommand.Copy,
+                paste => SelectionCommand.Paste,
+                clear => SelectionCommand.Delete,
+                character when message.WParam == 8 => SelectionCommand.Delete,
+                _ => (SelectionCommand?)null,
+            };
+            if (selectionCommand is { } command && owner.HandleSelectionCommand(command)) return;
+            if (message.Msg is wmUndo or emUndo or emRedo)
+            {
+                message.Result = owner.ReplayHistory(message.Msg != emRedo) ? 1 : 0;
+                return;
+            }
+            if (message.Msg is emCanUndo or emCanRedo)
+            {
+                message.Result = owner.CanReplayHistory(message.Msg == emCanUndo) ? 1 : 0;
+                return;
+            }
+            if (message.Msg is mouseDown or keyDown or character or imeComposition or cut or paste or clear)
+            {
+                var direction = message.Msg == character && message.WParam == 8 ? -1
+                    : message.Msg == keyDown && message.WParam == (int)Keys.Delete ? 1 : 0;
+                if (!owner.BeforeInput(message.Msg == mouseDown, direction)) return;
+            }
+            base.WndProc(ref message);
+            if (message.Msg is 0x0114 or 0x0115 or 0x020a) ScrollObserved?.Invoke();
+            if (owner.peerCarets.Count > 0 && IsHandleCreated && (message.Msg is paint or printClient))
+            {
+                using var graphics = message.Msg == printClient && message.WParam != 0
+                    ? Graphics.FromHdc(message.WParam) : Graphics.FromHwnd(Handle);
+                owner.PaintPeerCarets(graphics);
+            }
+        }
+
+        [DllImport("user32.dll", EntryPoint = "SendMessageW", ExactSpelling = true)]
+        private static extern nint SendMessage(nint window, int message, nint wParam, nint lParam);
+        [DllImport("user32.dll", EntryPoint = "SendMessageW", ExactSpelling = true)]
+        private static extern nint SendMessage(nint window, int message, nint wParam, ref NativeRect rectangle);
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct NativeRect { internal int Left, Top, Right, Bottom; }
+        [StructLayout(LayoutKind.Sequential)]
+        private struct NativeSize { internal int Width, Height; }
+
+        [DllImport("gdi32.dll", ExactSpelling = true)]
+        private static extern nint SelectObject(nint dc, nint handle);
+        [DllImport("gdi32.dll", ExactSpelling = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static extern bool DeleteObject(nint handle);
+        [DllImport("gdi32.dll", EntryPoint = "GetTextExtentExPointW", CharSet = CharSet.Unicode, ExactSpelling = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static extern bool GetTextExtentExPoint(nint dc, string text, int length, int maximum,
+            out int fit, [Out] int[] advances, out NativeSize size);
+        [DllImport("gdi32.dll", EntryPoint = "GetTextExtentPoint32W", CharSet = CharSet.Unicode, ExactSpelling = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static extern bool GetTextExtentPoint32(nint dc, string text, int length, out NativeSize size);
+        [DllImport("kernel32.dll", EntryPoint = "GetStringTypeW", CharSet = CharSet.Unicode, ExactSpelling = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static extern bool GetStringType(uint type, string text, int length, [Out] ushort[] classes);
+    }
+}
+// Include this factory only in builds that package WebView2 and KaTeX.
+#if HICK_EDITOR_WEBVIEW2
+public static class KatexEquationPreview
+{
+    private const string PreviewHost = "hickory-equations.invalid";
+    private const string PreviewPage = "https://" + PreviewHost + "/equation-preview.html";
+
+    public static Func<string, Control?> CreateFactory(string? assetDirectory = null, bool inline = false)
+    {
+        var directory = Path.GetFullPath(assetDirectory ?? Path.Combine(AppContext.BaseDirectory, "HickoryEquation"));
+        var installed = File.Exists(Path.Combine(directory, "equation-preview.html")) &&
+            File.Exists(Path.Combine(directory, "katex.min.js")) && File.Exists(Path.Combine(directory, "katex.min.css"));
+        return formula => installed ? CreateView(directory, formula, inline) : null;
+    }
+
+    private static WebView2 CreateView(string directory, string formula, bool inline)
+    {
+        var view = new WebView2 { Visible = false, TabStop = false, AllowExternalDrop = false };
+        var mounted = false;
+        view.ParentChanged += async (_, _) =>
+        {
+            if (mounted || view.Parent is null || view.IsDisposed) return;
+            mounted = true;
+            try
+            {
+                // A hidden child is not automatically given a native window.
+                _ = view.Handle;
+                await view.EnsureCoreWebView2Async();
+                if (view.IsDisposed || view.Parent is null) return;
+                var core = view.CoreWebView2;
+                core.SetVirtualHostNameToFolderMapping(PreviewHost, directory, CoreWebView2HostResourceAccessKind.Deny);
+                core.Settings.AreHostObjectsAllowed = false;
+                core.Settings.IsWebMessageEnabled = false;
+                core.Settings.IsStatusBarEnabled = false;
+                core.Settings.AreDevToolsEnabled = false;
+                core.Settings.AreBrowserAcceleratorKeysEnabled = false;
+                var started = false;
+                core.NavigationStarting += (_, request) =>
+                {
+                    if (started || request.Uri != PreviewPage) request.Cancel = true;
+                    else started = true;
+                };
+                core.FrameNavigationStarting += (_, request) => request.Cancel = true;
+                core.NewWindowRequested += (_, request) => request.Handled = true;
+                core.PermissionRequested += (_, request) => request.State = CoreWebView2PermissionState.Deny;
+                core.DownloadStarting += (_, request) => { request.Cancel = true; request.Handled = true; };
+                core.ContextMenuRequested += (_, request) =>
+                {
+                    request.Handled = true;
+                    view.ContextMenuStrip?.Show(view, request.Location);
+                };
+                core.ProcessFailed += (_, _) => { if (!view.IsDisposed) view.Visible = false; };
+                core.NavigationCompleted += async (_, result) =>
+                {
+                    if (!result.IsSuccess || view.IsDisposed || core.Source != PreviewPage) return;
+                    try
+                    {
+                        var argument = JsonSerializer.Serialize(formula);
+                        var displayMode = inline ? "false" : "true";
+                        var rendered = await core.ExecuteScriptAsync($"globalThis.renderEquation({argument}, {displayMode})");
+                        if (!view.IsDisposed && rendered == "true") view.Visible = true;
+                    }
+                    catch (Exception error) when (Unavailable(error)) { }
+                };
+                core.Navigate(PreviewPage);
+            }
+            catch (Exception error) when (Unavailable(error)) { }
+        };
+        return view;
+    }
+
+    private static bool Unavailable(Exception error) =>
+        error is WebView2RuntimeNotFoundException or InvalidOperationException or COMException;
+}
+#endif

@@ -468,7 +468,9 @@ function scanProseFences(
   for (;;) {
     const nl = text.indexOf("\n", lineFrom);
     const lineTo = nl === -1 ? text.length : nl;
-    const m = /^ {0,3}(```|~~~)(.*)$/.exec(text.slice(lineFrom, lineTo));
+    // Match the fence content and preserve its offsets in the authored text.
+    const contentTo = nl !== -1 && text[lineTo - 1] === "\r" ? lineTo - 1 : lineTo;
+    const m = /^ {0,3}(`{3,}|~{3,})(.*)$/.exec(text.slice(lineFrom, contentTo));
     if (m) {
       if (openAt === -1) {
         // A fence that OPENS inside verbatim payload is not prose, and
@@ -479,13 +481,14 @@ function scanProseFences(
           info = m[2].trim();
           bodyFrom = Math.min(lineTo + 1, text.length);
         }
-      } else if (m[1] === marker && m[2].trim() === "") {
+      } else if (m[1].startsWith(marker) && m[2].trim() === "") {
+        const bodyTo = text[lineFrom - 2] === "\r" ? lineFrom - 2 : lineFrom - 1;
         fences.push({
           from: openAt,
-          to: lineTo,
+          to: contentTo,
           closed: true,
           info,
-          body: text.slice(bodyFrom, Math.max(bodyFrom, lineFrom - 1)),
+          body: text.slice(bodyFrom, Math.max(bodyFrom, bodyTo)),
         });
         openAt = -1;
       }

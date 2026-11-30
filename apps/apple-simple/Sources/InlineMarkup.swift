@@ -101,7 +101,9 @@ extension InlineSnapshot {
     }
 }
 
-struct InlineSnapshot: Sendable { var blockLines: [MarkdownBlockLine] = []; var diagrams: [InlineDiagram] = []; var source: String; var lineStarts: [Int] = [0]; var marks: [InlineMark] = []; var cells: [InlineCell] = []; var equations: [InlineEquation] = []; var debug = InlineDebugContext(); var gridOverrides: [InlineTable] = []; var links: [InlineLink] = [] }
+struct InlineSnapshot: Sendable { var blockLines: [MarkdownBlockLine] = []; var diagrams: [InlineDiagram] = []; var source: String; var lineStarts: [Int] = [0]; var marks: [InlineMark] = []; var codeLines = IndexSet(); var cells: [InlineCell] = []; var equations: [InlineEquation] = []; var debug = InlineDebugContext(); var gridOverrides: [InlineTable] = []; var links: [InlineLink] = []; var proseParagraphs: [Range<Int>] = []; var syntaxCache = InlineSyntaxCache() }
+
+let rustParagraphWrappingEnabled = ProcessInfo.processInfo.environment["HICKORY_RUST_WRAP"] == "paragraph"
 // Tables are presentation ranges over the original source, never replacement text.
 struct InlineTable: Identifiable, Sendable {
     var range: NSRange; var rows: [[InlineCell]]
@@ -402,28 +404,84 @@ func inlineLineAt(_ offset: Int, starts: [Int]) -> Int {
     return max(0, low - 1)
 }
 // Local lexical colors need only the language hint, never an invented file URI.
+struct InlineSyntaxCache: Sendable {
+    struct Key: Hashable, Sendable {
+        let row: String
+        let hashComments: Bool
+    }
+    private var entries: [Key: [InlineMark]] = [:]
+
+    func marks(for key: Key) -> [InlineMark]? {
+        guard let index = entries.index(forKey: key) else { return nil }
+        let entry = entries[index]
+        // Swift key equality also matches Unicode normalization equivalents.
+        return exactUTF8(entry.key.row, key.row) ? entry.value : nil
+    }
+
+    mutating func store(_ marks: ArraySlice<InlineMark>, for key: Key, offset: Int) {
+        guard entries.count < 4_096, marks.count <= 16, entries[key] == nil else { return }
+        // Keep these short bytes independently of the source String's storage.
+        let row = String(decoding: Array(key.row.utf8), as: UTF8.self)
+        entries[Key(row: row, hashComments: key.hashComments)] = marks.map {
+            var mark = $0
+            mark.range.location -= offset
+            return mark
+        }
+    }
+}
+
+func inlineSyntaxMarks(_ source: String, path: String, rows: [String]? = nil, onCodeLine: ((Int) -> Void)? = nil) -> [InlineMark] {
+    var cache = InlineSyntaxCache()
+    return inlineSyntaxMarks(source, path: path, rows: rows, cache: &cache, onCodeLine: onCodeLine)
+}
+
 // Container bodies are shell programs, just like exec bodies; their names do not imply file ownership.
-func inlineSyntaxMarks(_ source: String, path: String) -> [InlineMark] {
-    let markdown = ["md", "markdown"].contains((path as NSString).pathExtension.lowercased())
+private func inlineSyntaxMarks(_ source: String, path: String, rows: [String]? = nil, cache: inout InlineSyntaxCache,
+                               onCodeLine: ((Int) -> Void)? = nil) -> [InlineMark] {
+    guard !Task.isCancelled else { return [] }
+    let fileLanguage = (path as NSString).pathExtension.lowercased()
+    let markdown = ["md", "markdown"].contains(fileLanguage)
+    if markdown,
+       source.range(of: "```", options: .literal) == nil,
+       source.range(of: "~~~", options: .literal) == nil,
+       !source.utf8.contains(UInt8(ascii: "<")) { return [] }
     let known = Set(["python", "py", "javascript", "js", "typescript", "ts", "jsx", "tsx", "rust", "rs", "go", "c", "cpp", "java", "cs", "kotlin", "kt", "swift", "ruby", "rb", "sh", "bash", "json", "yaml", "yml", "toml", "sql", "css", "html", "xml", "php"])
+    guard markdown || known.contains(fileLanguage) else { return [] }
     let keywords = Set("and as assert async await break case catch class const continue def default del do elif else enum except export extends false False finally fn for from fun func function global if impl import in interface is lambda let match module mut new nil None not null or package pass private public raise return self static struct super switch this throw trait true True try type typeof use val var void when while with yield".split(separator: " ").map(String.init))
+    var keywordLengths: [UInt16: Set<Int>] = [:]
+    for word in keywords {
+        if let first = word.utf16.first { keywordLengths[first, default: []].insert(word.utf16.count) }
+    }
     let open = try! NSRegularExpression(pattern: #"^\s*<[\w.-]+:(file|copy|cut|exec|container|entry|patch|diagram|math|table)\b[^>]*>"#)
     let hint = try! NSRegularExpression(pattern: #"\b(language|path)\s*=\s*["']([^"']+)["']"#)
-    var result: [InlineMark] = [], fence = "", payload = "", language = markdown ? "" : (path as NSString).pathExtension.lowercased(), offset = 0
-    for row in source.components(separatedBy: "\n") {
-        let text = row as NSString, trimmed = row.trimmingCharacters(in: .whitespacesAndNewlines)
-        defer { offset += text.length + 1 }
+    let tokenPattern = #""(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|`(?:\\.|[^`\\])*`|\b[0-9]+(?:\.[0-9]+)?\b|\b[A-Za-z_][A-Za-z_0-9]*\b"#
+    let hashLexer = try! NSRegularExpression(pattern: #"#[^\n]*|"# + tokenPattern)
+    let slashLexer = try! NSRegularExpression(pattern: #"//[^\n]*|"# + tokenPattern)
+    var result: [InlineMark] = [], fence = "", payload = "", language = markdown ? "" : fileLanguage, offset = 0
+    for (line, row) in (rows ?? source.components(separatedBy: "\n")).enumerated() {
+        if Task.isCancelled { return [] }
+        let rowRange = NSRange(location: 0, length: row.utf16.count)
+        defer { offset += rowRange.length + 1 }
         if markdown {
             if !fence.isEmpty {
-                if trimmed.count >= fence.count, trimmed.allSatisfy({ $0 == fence.first! }) { fence = ""; language = ""; continue }
+                if let delimiter = fence.utf8.first, row.utf8.contains(delimiter) {
+                    let trimmed = row.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if trimmed.count >= fence.count, trimmed.allSatisfy({ $0 == fence.first! }) {
+                        fence = ""; language = ""; continue
+                    }
+                }
             } else if !payload.isEmpty {
-                if trimmed.contains("</"), trimmed.contains(":" + payload + ">") { payload = ""; language = ""; continue }
+                if row.contains("</"), row.contains(":" + payload + ">") { payload = ""; language = ""; continue }
             } else {
-                if let marker = row.range(of: #"^ {0,3}(`{3,}|~{3,})"#, options: .regularExpression) {
+                let first = row.utf8.prefix(4).first { $0 != UInt8(ascii: " ") }
+                if first == UInt8(ascii: "`") || first == UInt8(ascii: "~"),
+                   let marker = row.range(of: #"^ {0,3}(`{3,}|~{3,})"#, options: .regularExpression) {
                     fence = String(row[marker]).trimmingCharacters(in: .whitespaces)
                     language = String(row[marker.upperBound...]).split(whereSeparator: { $0.isWhitespace }).first.map(String.init)?.lowercased() ?? ""; continue
                 }
-                if let match = open.firstMatch(in: row, range: NSRange(location: 0, length: text.length)) {
+                if row.utf8.contains(UInt8(ascii: "<")),
+                   let match = open.firstMatch(in: row, range: rowRange) {
+                    let text = row as NSString
                     payload = text.substring(with: match.range(at: 1)); language = ["exec", "container"].contains(payload) ? "sh" : ""
                     let hints = hint.matches(in: row, range: match.range)
                     for item in hints {
@@ -431,40 +489,67 @@ func inlineSyntaxMarks(_ source: String, path: String) -> [InlineMark] {
                         if text.substring(with: item.range(at: 1)) == "language" { language = value; break }
                         language = (value as NSString).pathExtension
                     }
-                    if trimmed.hasSuffix("/>") || trimmed.contains("</") { payload = ""; language = "" }
+                    if row.trimmingCharacters(in: .whitespacesAndNewlines).hasSuffix("/>") || row.contains("</") { payload = ""; language = "" }
                     continue
                 }
                 continue
             }
         }
         guard known.contains(language) else { continue }
+        onCodeLine?(line)
         let hashComments = ["python", "py", "sh", "bash", "ruby", "rb", "yaml", "yml", "toml"].contains(language)
-        let pattern = (hashComments ? #"#[^\n]*|"# : #"//[^\n]*|"#) + #""(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|`(?:\\.|[^`\\])*`|\b[0-9]+(?:\.[0-9]+)?\b|\b[A-Za-z_][A-Za-z_0-9]*\b"#
-        let lexer = try! NSRegularExpression(pattern: pattern)
-        for match in lexer.matches(in: row, range: NSRange(location: 0, length: text.length)) {
-            let token = text.substring(with: match.range), kind: String
-            if token.hasPrefix("#") || token.hasPrefix("//") { kind = "comment" }
-            else if token.hasPrefix("\"") || token.hasPrefix("'") || token.hasPrefix("`") { kind = "string" }
-            else if token.first?.isNumber == true { kind = "number" }
-            else if keywords.contains(token) { kind = "keyword" }
-            else { continue }
-            result.append(InlineMark(kind: "syntax-" + kind, range: NSRange(location: offset + match.range.location, length: match.range.length)))
+        let key = rowRange.length <= 192 ? InlineSyntaxCache.Key(row: row, hashComments: hashComments) : nil
+        if let key, let cached = cache.marks(for: key) {
+            for var mark in cached {
+                mark.range.location += offset
+                result.append(mark)
+            }
+            continue
+        }
+        let firstMark = result.count
+        let text = row as NSString
+        let lexer = hashComments ? hashLexer : slashLexer
+        lexer.enumerateMatches(in: row, range: rowRange) { match, _, stop in
+            if Task.isCancelled { stop.pointee = true; return }
+            guard let range = match?.range else { return }
+            let first = text.character(at: range.location)
+            let kind: String
+            switch first {
+            case 35, 47: kind = "syntax-comment" // # or //
+            case 34, 39, 96: kind = "syntax-string" // Double quote, apostrophe or backtick
+            case 48...57: kind = "syntax-number"
+            default:
+                guard keywordLengths[first]?.contains(range.length) == true,
+                      keywords.contains(text.substring(with: range)) else { return }
+                kind = "syntax-keyword"
+            }
+            result.append(InlineMark(kind: kind, range: NSRange(location: offset + range.location, length: range.length)))
+        }
+        if let key, !Task.isCancelled {
+            cache.store(result[firstMark...], for: key, offset: offset)
         }
     }
-    return result
+    return Task.isCancelled ? [] : result
 }
-func inlineDiagrams(_ source: String) -> [InlineDiagram] {
+private func inlineDiagrams(_ source: String, document: NSString, rows: [String]) -> [InlineDiagram] {
+    guard !Task.isCancelled,
+          source.range(of: ":diagram", options: .literal) != nil
+            || source.range(of: ":expect", options: .literal) != nil else { return [] }
     let open = try! NSRegularExpression(pattern: #"^ {0,3}<[\w.-]+:(file|copy|cut|exec|container|entry|patch|diagram|math|table|expect)\b[^>]*>"#)
     let renderer = try! NSRegularExpression(pattern: #"\brenderer\s*=\s*["']([^"']+)["']"#)
     var result: [InlineDiagram] = [], offset = 0, fence = "", payload = "", bodyStart = 0, blockStart = 0, blockLine = 0, engine = "mermaid", inExec = false, renderable = false
-    for (line, row) in source.components(separatedBy: "\n").enumerated() {
+    for (line, row) in rows.enumerated() {
+        if Task.isCancelled { return [] }
         let text = row as NSString, trimmed = row.trimmingCharacters(in: .whitespacesAndNewlines)
         defer { offset += text.length + 1 }
         if !fence.isEmpty { if trimmed.count >= fence.count, trimmed.allSatisfy({ $0 == fence.first! }) { fence = "" }; continue }
         if payload.isEmpty {
             if inExec && trimmed.hasPrefix("</") && trimmed.contains(":exec>") { inExec = false; continue }
-            if !inExec, let marker = row.range(of: #"^ {0,3}(`{3,}|~{3,})"#, options: .regularExpression) { fence = String(row[marker]).trimmingCharacters(in: .whitespaces); continue }
-            guard let match = open.firstMatch(in: row, range: NSRange(location: 0, length: text.length)) else { continue }
+            let first = trimmed.utf8.first
+            if !inExec, first == UInt8(ascii: "`") || first == UInt8(ascii: "~"),
+               let marker = row.range(of: #"^ {0,3}(`{3,}|~{3,})"#, options: .regularExpression) { fence = String(row[marker]).trimmingCharacters(in: .whitespaces); continue }
+            guard first == UInt8(ascii: "<"),
+                  let match = open.firstMatch(in: row, range: NSRange(location: 0, length: text.length)) else { continue }
             payload = text.substring(with: match.range(at: 1))
             if payload == "exec" { inExec = !trimmed.hasSuffix("/>"); payload = ""; continue }
             renderable = payload == "expect" || payload == "diagram" && !inExec
@@ -479,7 +564,7 @@ func inlineDiagrams(_ source: String) -> [InlineDiagram] {
         if let close = row.range(of: "</"), row[close.lowerBound...].contains(":" + payload + ">") {
             let bodyEnd = offset + row[..<close.lowerBound].utf16.count
             if renderable, bodyEnd >= bodyStart {
-                var body = (source as NSString).substring(with: NSRange(location: bodyStart, length: bodyEnd - bodyStart))
+                var body = document.substring(with: NSRange(location: bodyStart, length: bodyEnd - bodyStart))
                 if payload == "expect" { body = body.replacingOccurrences(of: "^\\r?\\n", with: "", options: .regularExpression) }
                 result.append(InlineDiagram(line: blockLine, range: NSRange(location: blockStart, length: offset + text.length - blockStart), body: body, renderer: engine))
             }
@@ -490,23 +575,74 @@ func inlineDiagrams(_ source: String) -> [InlineDiagram] {
 }
 let inlineFormattingLimitKey = "editor.inlineFormattingLimit"
 
-func computeInlineMarkup(_ source: String, path: String, formattingLimit: Int = 0) -> InlineSnapshot {
-    var starts = [0]
-    for (index, unit) in source.utf16.enumerated() { if unit == 10 { starts.append(index + 1) } }
+// A row is commonly plain prose. Reject absent syntax delimiters in the
+// contiguous UTF-8 buffer before asking Foundation to match in UTF-16.
+// The byte filter only skips impossible matches. The parser still owns ranges.
+private extension String.UTF8View {
+    func containsMarkupByte(_ byte: UInt8) -> Bool {
+        withContiguousStorageIfAvailable { bytes in
+            guard let base = bytes.baseAddress else { return false }
+            return memchr(base, CInt(byte), bytes.count) != nil
+        } ?? contains(byte)
+    }
+}
+
+private func inlineSourceCoordinates(_ source: String) -> (length: Int, starts: [Int])? {
+    var source = source
+    return source.withUTF8 { bytes in
+        var starts = [0], length = 0
+        guard let base = bytes.baseAddress else { return (length, starts) }
+        let batch = 16_384
+        for start in stride(from: 0, to: bytes.count, by: batch) {
+            guard !Task.isCancelled else { return nil }
+            let end = start + min(batch, bytes.count - start)
+            // Walk the borrowed buffer without a per-byte slice iterator.
+            var cursor = base.advanced(by: start)
+            let limit = base.advanced(by: end)
+            while cursor < limit {
+                let byte = cursor.pointee
+                cursor = cursor.advanced(by: 1)
+                if byte < 0x80 {
+                    length += 1
+                    if byte == 10 { starts.append(length) }
+                } else if byte >= 0xc0 {
+                    length += byte < 0xf0 ? 1 : 2
+                }
+            }
+        }
+        return (length, starts)
+    }
+}
+
+func computeInlineMarkup(_ source: String, path: String, formattingLimit: Int = 0,
+                         syntaxCache: InlineSyntaxCache = InlineSyntaxCache()) -> InlineSnapshot {
+    guard !Task.isCancelled, let (length, starts) = inlineSourceCoordinates(source), !Task.isCancelled else {
+        return InlineSnapshot(source: source)
+    }
     var result = InlineSnapshot(source: source, lineStarts: starts, debug: inlineDebugContext(source, path: path))
-    guard formattingLimit <= 0 || source.utf16.count <= formattingLimit else { return result }
+    result.syntaxCache = syntaxCache
+    guard formattingLimit <= 0 || length <= formattingLimit else { return result }
     if (path as NSString).pathExtension.lowercased() == "csv" {
         result.cells = source.isEmpty ? [InlineCell(line: 0, column: 0, range: NSRange(location: 0, length: 0), value: "", format: "csv")] : inlineCSVCells(source, line: 0, offset: 0, delimiter: ","); return result
     }
     guard ["md", "markdown"].contains((path as NSString).pathExtension.lowercased()) else {
-        result.marks = inlineSyntaxMarks(source, path: path)
+        var cache = syntaxCache
+        let marks = inlineSyntaxMarks(source, path: path, cache: &cache) { result.codeLines.insert($0) }
+        result.syntaxCache = cache
+        result.marks = marks
         return result
     }
+    let document = source as NSString
     let rows = source.components(separatedBy: "\n")
     let separator = try! NSRegularExpression(pattern: #"^\s*\|?\s*:?-{3,}:?\s*(\|\s*:?-{3,}:?\s*)+\|?\s*$"#)
     let heading = try! NSRegularExpression(pattern: #"^(#{1,6})\s+"#)
     let links = try! NSRegularExpression(pattern: #"(?<![!\\])\[([^\]\n]+)\]\(([^\s()]+)\)"#)
-    let styles = [("code", #"`[^`\n]+`"#), ("strong", #"\*\*[^*\n]+\*\*"#), ("em", #"(?<!\*)\*[^*\n]+\*(?!\*)"#), ("math", #"(?<!\\)\$([^$\n]+)\$"#)].map { ($0.0, try! NSRegularExpression(pattern: $0.1)) }
+    let styles = [
+        ("code", UInt8(ascii: "`"), #"`[^`\n]+`"#),
+        ("strong", UInt8(ascii: "*"), #"\*\*[^*\n]+\*\*"#),
+        ("em", UInt8(ascii: "*"), #"(?<!\*)\*[^*\n]+\*(?!\*)"#),
+        ("math", UInt8(ascii: "$"), #"(?<!\\)\$([^$\n]+)\$"#),
+    ].map { ($0.0, $0.1, try! NSRegularExpression(pattern: $0.2)) }
     let opening = try! NSRegularExpression(pattern: #"^\s*<[A-Za-z_][\w.-]*:(file|copy|cut|exec|container|diagram|math|table|entry|patch|expect)\b[^>]*>"#)
     var offset = 0, fence = "", payload = "", table = false, diffFence = false
     var equationStart: Int?, equationLine = 0, equationOpen = 0
@@ -520,33 +656,50 @@ func computeInlineMarkup(_ source: String, path: String, formattingLimit: Int = 
     let quoteFenceMarker = try! NSRegularExpression(pattern: #"^ {0,3}(`{3,}|~{3,})(.*)$"#)
     var quoteFence = ""
     var quoteRow = -2, quoteStart: Int?, listIndent: Int?, listRow = -2
+    var proseStart = 0, ordinaryProse = true
+    func finishProse(_ line: Int) {
+        if ordinaryProse, (2...64).contains(line - proseStart) {
+            result.proseParagraphs.append(proseStart..<line)
+        }
+        proseStart = line + 1
+        ordinaryProse = true
+    }
     for (line, rawRow) in rows.enumerated() {
         defer { offset += rawRow.utf16.count + 1 }
         let row = rawRow.hasSuffix("\r") ? String(rawRow.dropLast()) : rawRow
         if Task.isCancelled { return InlineSnapshot(source: source) }
-        let trimmed = row.trimmingCharacters(in: .whitespaces), ns = row as NSString, all = NSRange(location: 0, length: row.utf16.count)
+        let trimmed = row.trimmingCharacters(in: .whitespaces)
+        let bytes = row.utf8
+        var proseLine = false
+        defer {
+            if rustParagraphWrappingEnabled {
+                if trimmed.isEmpty { finishProse(line) }
+                else { ordinaryProse = ordinaryProse && proseLine }
+            }
+        }
         if !fence.isEmpty {
             if trimmed.hasPrefix(fence) { fence = ""; diffFence = false }
             else if diffFence { result.marks.append(InlineMark(kind: row.hasPrefix("+") ? "diff-add" : row.hasPrefix("-") ? "diff-remove" : "code", range: NSRange(location: offset, length: row.utf16.count))) }
             continue
         }
         if trimmed.hasPrefix("```") || trimmed.hasPrefix("~~~") { fence = String(trimmed.prefix(3)); diffFence = ["diff", "patch"].contains(String(trimmed.drop(while: { $0 == trimmed.first! })).trimmingCharacters(in: .whitespaces).components(separatedBy: " ")[0]); table = false; continue }
+        let ns = row as NSString, all = NSRange(location: 0, length: row.utf16.count)
         if !payload.isEmpty {
             if trimmed.contains(":" + payload + ">"), let close = row.range(of: "</") {
                 if payload == "math", let start = equationStart {
                     let end = offset + row[..<close.lowerBound].utf16.count
                     let closeEnd = row[close.lowerBound...].firstIndex(of: ">").map { row[..<row.index(after: $0)].utf16.count } ?? ns.length
-                    if end >= start { let range = NSRange(location: start, length: end - start); result.equations.append(InlineEquation(line: equationLine, range: range, body: (source as NSString).substring(with: range), presentationRange: NSRange(location: equationOpen, length: offset + closeEnd - equationOpen), displayBlock: true)) }
+                    if end >= start { let range = NSRange(location: start, length: end - start); result.equations.append(InlineEquation(line: equationLine, range: range, body: document.substring(with: range), presentationRange: NSRange(location: equationOpen, length: offset + closeEnd - equationOpen), displayBlock: true)) }
                 }
                 if payload == "table", let start = tableStart {
                     let end = offset + row[..<close.lowerBound].utf16.count
-                    if end >= start { result.cells += inlineCSVCells((source as NSString).substring(with: NSRange(location: start, length: end - start)), line: tableLine, offset: start, delimiter: delimiter) }
+                    if end >= start { result.cells += inlineCSVCells(document.substring(with: NSRange(location: start, length: end - start)), line: tableLine, offset: start, delimiter: delimiter) }
                 }
                 payload = ""; equationStart = nil; tableStart = nil
             }
             continue
         }
-        if let match = opening.firstMatch(in: row, range: all) {
+        if bytes.containsMarkupByte(UInt8(ascii: "<")), let match = opening.firstMatch(in: row, range: all) {
             payload = ns.substring(with: match.range(at: 1))
             if payload == "math" { equationStart = offset + NSMaxRange(match.range); equationLine = line; equationOpen = offset + match.range.location }
             if payload == "table" {
@@ -556,20 +709,20 @@ func computeInlineMarkup(_ source: String, path: String, formattingLimit: Int = 
                 if let attr = pattern.firstMatch(in: declaration, range: NSRange(location: 0, length: declaration.utf16.count)) { delimiter = (declaration as NSString).substring(with: attr.range(at: 1)).replacingOccurrences(of: "\\t", with: "\t") }
                 if let close = row.range(of: "</"), offset + row[..<close.lowerBound].utf16.count >= tableStart! {
                     let end = offset + row[..<close.lowerBound].utf16.count
-                    result.cells += inlineCSVCells((source as NSString).substring(with: NSRange(location: tableStart!, length: end - tableStart!)), line: tableLine, offset: tableStart!, delimiter: delimiter)
+                    result.cells += inlineCSVCells(document.substring(with: NSRange(location: tableStart!, length: end - tableStart!)), line: tableLine, offset: tableStart!, delimiter: delimiter)
                 }
             }
             if let close = row.range(of: "</"), payload == "math", let start = equationStart {
                 let end = offset + row[..<close.lowerBound].utf16.count
                 let closeEnd = row[close.lowerBound...].firstIndex(of: ">").map { row[..<row.index(after: $0)].utf16.count } ?? ns.length
-                if end >= start { let range = NSRange(location: start, length: end - start); result.equations.append(InlineEquation(line: line, range: range, body: (source as NSString).substring(with: range), presentationRange: NSRange(location: equationOpen, length: offset + closeEnd - equationOpen), displayBlock: true)) }
+                if end >= start { let range = NSRange(location: start, length: end - start); result.equations.append(InlineEquation(line: line, range: range, body: document.substring(with: range), presentationRange: NSRange(location: equationOpen, length: offset + closeEnd - equationOpen), displayBlock: true)) }
             }
             if trimmed.contains("</") || trimmed.hasSuffix("/>") { payload = ""; equationStart = nil }
             table = false; continue
         }
         if frontMatterEnd.map({ line > $0 }) ?? true {
             var content = row, base = offset, prefix: NSRange?, markers: [MarkdownMarker] = []
-            if let match = quoteMarker.firstMatch(in: row, range: all) {
+            if bytes.containsMarkupByte(UInt8(ascii: ">")), let match = quoteMarker.firstMatch(in: row, range: all) {
                 let raw = ns.substring(with: match.range)
                 let depth = raw.filter { $0 == ">" }.count
                 prefix = NSRange(location: offset, length: match.range.length)
@@ -579,18 +732,23 @@ func computeInlineMarkup(_ source: String, path: String, formattingLimit: Int = 
                 content = ns.substring(from: match.range.length)
                 base += match.range.length
             }
-            let contentNS = content as NSString, contentRange = NSRange(location: 0, length: contentNS.length)
+            let contentRange = prefix == nil ? all : NSRange(location: 0, length: content.utf16.count)
             let inQuoteFence = prefix != nil && !quoteFence.isEmpty
             let quotedFence = prefix == nil ? nil : quoteFenceMarker.firstMatch(in: content, range: contentRange)
             if let quotedFence {
+                let contentNS = content as NSString
                 let delimiter = contentNS.substring(with: quotedFence.range(at: 1))
                 let tail = contentNS.substring(with: quotedFence.range(at: 2))
                 if !inQuoteFence { quoteFence = delimiter }
                 else if delimiter.hasPrefix(quoteFence), tail.trimmingCharacters(in: .whitespaces).isEmpty { quoteFence = "" }
             }
-            if !inQuoteFence, quotedFence == nil, let match = listMarker.firstMatch(in: content, range: contentRange),
+            let listLead = content.utf8.first { $0 != UInt8(ascii: " ") }
+            if !inQuoteFence, quotedFence == nil, let listLead,
+               listLead == UInt8(ascii: "-") || listLead == UInt8(ascii: "*") || listLead == UInt8(ascii: "+") || (48...57).contains(listLead),
+               let match = listMarker.firstMatch(in: content, range: contentRange),
                match.range(at: 1).length <= (listRow == line - 1 ? (listIndent ?? -1) + 4 : 3),
                ruleMarker.firstMatch(in: content, range: contentRange) == nil {
+                let contentNS = content as NSString
                 listIndent = match.range(at: 1).length; listRow = line
                 let marker = match.range(at: 2), ordered = marker.length > 1
                 let boxOffset = match.range.length
@@ -609,9 +767,9 @@ func computeInlineMarkup(_ source: String, path: String, formattingLimit: Int = 
                     quoteStart: prefix == nil ? nil : quoteStart, quotePrefix: prefix, markers: markers))
             }
         }
-        if let match = heading.firstMatch(in: row, range: all) { result.marks.append(InlineMark(kind: "heading", range: NSRange(location: offset, length: row.utf16.count), level: match.range(at: 1).length)) }
+        if bytes.first == UInt8(ascii: "#"), let match = heading.firstMatch(in: row, range: all) { result.marks.append(InlineMark(kind: "heading", range: NSRange(location: offset, length: row.utf16.count), level: match.range(at: 1).length)) }
         var codeRanges: [NSRange] = []
-        for (kind, expression) in styles {
+        for (kind, delimiter, expression) in styles where bytes.containsMarkupByte(delimiter) {
             for match in expression.matches(in: row, range: all) {
                 if kind != "code" && codeRanges.contains(where: { NSIntersectionRange($0, match.range).length > 0 }) { continue }
                 if kind == "code" { codeRanges.append(match.range) }
@@ -623,7 +781,8 @@ func computeInlineMarkup(_ source: String, path: String, formattingLimit: Int = 
                 if kind == "math" { let body = match.range(at: 1); result.equations.append(InlineEquation(line: line, range: NSRange(location: offset + body.location, length: body.length), body: ns.substring(with: body), presentationRange: NSRange(location: offset + match.range.location, length: match.range.length))) }
             }
         }
-        for match in links.matches(in: row, range: all) where !codeRanges.contains(where: { NSIntersectionRange($0, match.range).length > 0 }) {
+        let linkMatches = bytes.containsMarkupByte(UInt8(ascii: "[")) ? links.matches(in: row, range: all) : []
+        for match in linkMatches where !codeRanges.contains(where: { NSIntersectionRange($0, match.range).length > 0 }) {
             let label = match.range(at: 1), href = ns.substring(with: match.range(at: 2))
             guard workspaceLinkTarget(href, relativeTo: path) != nil else { continue }
             let range = NSRange(location: offset + label.location, length: label.length)
@@ -631,20 +790,35 @@ func computeInlineMarkup(_ source: String, path: String, formattingLimit: Int = 
             result.links.append(InlineLink(range: range, sourceRange: syntax, href: href))
             result.marks.append(InlineMark(kind: "link", range: range))
         }
-        let isSeparator = separator.firstMatch(in: row, range: all) != nil
-        let nextSeparator = line + 1 < rows.count && separator.firstMatch(in: rows[line + 1], range: NSRange(location: 0, length: rows[line + 1].utf16.count)) != nil
+        let isSeparator = bytes.containsMarkupByte(UInt8(ascii: "|")) && separator.firstMatch(in: row, range: all) != nil
+        let nextSeparator = line + 1 < rows.count && rows[line + 1].utf8.containsMarkupByte(UInt8(ascii: "|"))
+            && separator.firstMatch(in: rows[line + 1], range: NSRange(location: 0, length: rows[line + 1].utf16.count)) != nil
         if nextSeparator || (table && row.contains("|")) {
             table = true
             if !isSeparator { result.cells += inlineCells(row, line: line, offset: offset) }
         } else if !isSeparator { table = false }
+        // Admit whole blank-delimited, top-level prose runs. A heading,
+        // container, list, hard break or other structural row leaves its
+        // entire run on authored-line layout. Fences and payloads exit above.
+        if rustParagraphWrappingEnabled {
+            proseLine = (frontMatterEnd.map { line > $0 } ?? true) && row.first?.isLetter == true
+                && !row.hasSuffix("  ") && !row.hasSuffix("\\")
+                && !row.contains("|") && !row.contains("<") && !isSeparator && !nextSeparator && !table
+        }
     }
-    result.marks += inlineSyntaxMarks(source, path: path)
+    if rustParagraphWrappingEnabled { finishProse(rows.count) }
+    guard !Task.isCancelled else { return InlineSnapshot(source: source) }
+    var cache = syntaxCache
+    let syntax = inlineSyntaxMarks(source, path: path, rows: rows, cache: &cache) { result.codeLines.insert($0) }
+    result.syntaxCache = cache
+    guard !Task.isCancelled else { return InlineSnapshot(source: source) }
+    result.marks += syntax
     for (line, target) in result.debug.code where rows.indices.contains(line) && rows[line].hasPrefix("+") {
         let start = result.lineStarts[line] + 1
         result.marks += inlineSyntaxMarks(String(rows[line].dropFirst()), path: target).map { var mark = $0; mark.range.location += start; return mark }
     }
-    result.diagrams = inlineDiagrams(source)
-    return result
+    result.diagrams = inlineDiagrams(source, document: document, rows: rows)
+    return Task.isCancelled ? InlineSnapshot(source: source) : result
 }
 
 // Only a declaration directly before this body supplies table attributes.

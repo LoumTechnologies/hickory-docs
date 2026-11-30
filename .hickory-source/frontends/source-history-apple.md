@@ -9,6 +9,12 @@ For maintainers following macOS and iOS Local history from the shared menu into 
 
 Save retries retain their original request only while the exact submitted source and baseline remain the same. The engine decides whether its old confirmed outcome still belongs to the current physical source; a renderer cannot infer success from equal text. A failed request leaves the current draft intact.
 
+Large document saves encode the draft and two baselines in bounded pieces
+into a private temporary upload file. Each piece ends at a UTF-8 scalar
+boundary and uses Foundation's JSON string escaping. The upload file lives
+through the request and is removed when the operation returns. Both upload
+paths request the compact publication receipt.
+
 <ui:copy id="source-history-apple-values">
 import Foundation
 import Observation
@@ -20,15 +26,100 @@ struct SourceGuardedSave:Decodable {
     struct Status:Decodable{var available:Bool;var outcome:String;var reason:String?;var id:String?}
     var version:Int;var history_protocol:Int;var path:String;var request_id:String;var source_hash:String;var save_guard:String;var hash:String?;var history:Status
 }
+
+struct GuardedDocumentUpload: Sendable {
+    let source: String
+    let baseline: String
+    let requestID: String
+    let guardToken: String
+
+    private struct Identity: Encodable {
+        let version = 1
+        let request_id: String
+        let save_guard: String
+    }
+
+    func write(to output: FileHandle) throws {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = .withoutEscapingSlashes
+        let identity = try encoder.encode(Identity(request_id: requestID, save_guard: guardToken))
+        var size = 0
+        func emit(_ data: Data) throws {
+            guard data.count <= 128 * 1024 * 1024 - size else {
+                throw EngineError(message: "The guarded save body exceeds 128 MiB. Your draft is retained.")
+            }
+            try output.write(contentsOf: data)
+            size += data.count
+        }
+        func emitString(_ text: String) throws {
+            try emit(Data([34]))
+            var contiguous = text
+            try contiguous.withUTF8 { bytes in
+                var offset = 0
+                while offset < bytes.count {
+                    try Task.checkCancellation()
+                    var end = min(offset + 16 * 1024, bytes.count)
+                    while end < bytes.count, bytes[end] & 0xc0 == 0x80 { end -= 1 }
+                    let piece = String(decoding: bytes[offset..<end], as: UTF8.self)
+                    let quoted = try encoder.encode(piece)
+                    try emit(quoted.dropFirst().dropLast())
+                    offset = end
+                }
+            }
+            try emit(Data([34]))
+        }
+        try emit(identity.dropLast())
+        try emit(Data(",\"source\":".utf8))
+        try emitString(source)
+        try emit(Data(",\"expected\":{\"source\":".utf8))
+        try emitString(baseline)
+        try emit(Data(",\"disk\":".utf8))
+        try emitString(baseline)
+        try emit(Data("}}".utf8))
+    }
+}
+
 extension Engine {
+    private func submitGuardedDocument(_ route: String, upload: GuardedDocumentUpload) async throws -> SourceGuardedSave {
+        let receipt = "application/vnd.hickory.source-save+json"
+        if max(upload.source.utf8.count, upload.baseline.utf8.count) <= 1024 * 1024 {
+            return try await request("PUT", route, body: [
+                "version": 1, "request_id": upload.requestID, "save_guard": upload.guardToken,
+                "source": upload.source, "expected": ["source": upload.baseline, "disk": upload.baseline],
+            ], accept: receipt)
+        }
+        let files = FileManager.default
+        let directory = files.temporaryDirectory.appendingPathComponent("hickory-upload-\(UUID())", isDirectory: true)
+        try files.createDirectory(at: directory, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+        defer { try? files.removeItem(at: directory) }
+        let file = directory.appendingPathComponent("body")
+        guard files.createFile(atPath: file.path, contents: nil, attributes: [.posixPermissions: 0o600]) else {
+            throw EngineError(message: "Could not prepare the guarded source upload. Your draft is retained.")
+        }
+        let handle = try FileHandle(forWritingTo: file)
+        do {
+            try upload.write(to: handle)
+            try handle.close()
+        } catch {
+            try? handle.close()
+            throw error
+        }
+        return try await request("PUT", route, accept: receipt, uploadFile: file)
+    }
+
     @MainActor func saveSourceWithHistory(_ buffer:DocumentBuffer,text:String,base:String,hash:String,requestID:String,guardToken:String) async throws->String {
         let path=buffer.file.path
-        var body:[String:Any]=["version":1,"request_id":requestID,"save_guard":guardToken]
-        let route:String
-        if let id=buffer.file.doc_id{route="/api/source-history/docs/"+id;body["source"]=text;body["expected"]=["source":base,"disk":base]}
-        else{route="/api/source-history/file";body["path"]=path;body["content"]=text;body["base_hash"]=hash}
-        let value:SourceGuardedSave=try await request("PUT",route,body:body)
-        guard value.version==1,value.history_protocol==1,exactUTF8(value.path,path),exactUTF8(value.request_id,requestID),exactUTF8(value.source_hash,nativeSourceHash(text)),!value.save_guard.isEmpty,value.history.outcome=="published",exactUTF8(buffer.file.path,path),buffer.savedGuard.map({exactUTF8($0,guardToken)})==true else{throw EngineError(message:"Save response does not confirm this exact source, request and physical baseline. Preserve the draft and inspect Local history.")}
+        let value: SourceGuardedSave
+        if let id=buffer.file.doc_id {
+            value = try await submitGuardedDocument("/api/source-history/docs/" + id, upload:
+                GuardedDocumentUpload(source: text, baseline: base, requestID: requestID, guardToken: guardToken))
+        } else {
+            value = try await request("PUT", "/api/source-history/file", body: [
+                "version":1, "request_id":requestID, "save_guard":guardToken, "path":path, "content":text, "base_hash":hash,
+            ])
+        }
+        let digest = await Task.detached(priority: .userInitiated) { nativeSourceHash(text) }.value
+        guard value.version==1,value.history_protocol==1,exactUTF8(value.path,path),exactUTF8(value.request_id,requestID),exactUTF8(value.source_hash,digest),!value.save_guard.isEmpty,value.history.outcome=="published",exactUTF8(buffer.file.path,path),buffer.savedGuard.map({exactUTF8($0,guardToken)})==true else{throw EngineError(message:"Save response does not confirm this exact source, request and physical baseline. Preserve the draft and inspect Local history.")}
         buffer.savedGuard=value.save_guard;buffer.saveGuardReason=nil;buffer.savedHistoryNotice=value.history.available ? "":value.history.reason ?? "Saved bytes were confirmed; local history is unavailable for this provider."
         return value.hash ?? hash
     }
@@ -48,10 +139,94 @@ func validSourceHistory(_ value:SourceHistoryReading,path:String)->Bool {
 
 Bind source text, edit identity, selection, native editor UUID, workspace namespace and transport. Equal text after an edit/undo cannot revive the review. Closing the reading retires pending network replies. A restore rechecks saved identity and ownership on the engine, then checks this lease again before one local native undo action. Saving, deletion, composition or a new editor lifetime refuses while retaining all readable history.
 
+Large previews pin the workspace, source address, revision fingerprint and
+selected side. They read one 16 KiB UTF-8 page from the journal. The preview
+lease needs the attached editor address, so a retained Rust draft can stay
+in its snapshot. Restoration continues to require the ordinary draft lease.
+
 <ui:copy id="source-history-apple-controller">
+enum SourceMaterialSide: String, Decodable { case before, after }
+
+struct SourceMaterialEntry: Decodable, Identifiable, Equatable {
+    struct Blob: Decodable, Equatable {
+        let bytes: Int
+        let sha256: String
+        var valid: Bool { (0...40 * 1024 * 1024).contains(bytes) && sourceHistoryHex(sha256, 64) }
+    }
+    let id: String
+    let at: UInt64
+    let outcome: String
+    let fingerprint: String
+    let before: Blob?
+    let after: Blob
+    var valid: Bool {
+        sourceHistoryHex(id, 32) && sourceHistoryHex(fingerprint, 64)
+            && ["published", "prepared", "failed", "unknown"].contains(outcome)
+            && before?.valid != false && after.valid
+    }
+}
+
+struct SourceMaterialListing: Decodable {
+    let version: Int
+    let namespace: String
+    let workspace: String
+    let path: String
+    var entries: [SourceMaterialEntry]
+    let next: String?
+    let notices: [String]
+}
+
+struct SourceMaterialPage: Decodable {
+    let version: Int
+    let namespace: String
+    let workspace: String
+    let path: String
+    let id: String
+    let fingerprint: String
+    let side: SourceMaterialSide
+    let offset: Int
+    let source: String
+    let next: Int?
+
+    func validRange(_ start: Int, total: Int) -> Bool {
+        let count = source.utf8.count
+        guard total >= 0, offset == start, (0...total).contains(start), count <= min(16 * 1024, total - start) else { return false }
+        let end = start + count
+        if let next { return count > 0 && next == end && next < total }
+        return end == total
+    }
+}
+
 @MainActor @Observable final class SourceHistoryModel {
     var showing=false;private(set) var busy=false;private(set) var notice="";private(set) var reading:SourceHistoryReading?;private(set) var selected:SourceHistoryEntry?;private(set) var side="before"
     private var ticket=UUID()
+    private(set) var materialListing: SourceMaterialListing?
+    private(set) var materialListingCursor: String?
+    private(set) var materialPreview: MaterialPreview?
+
+    struct MaterialPreview {
+        let entry: SourceMaterialEntry
+        let page: SourceMaterialPage
+        let offsets: [Int]
+    }
+
+    private struct MaterialScope {
+        weak var workspace: Workspace?
+        weak var buffer: DocumentBuffer?
+        let engine: Engine
+        let epoch: UUID
+        let namespace: String
+        let path: String
+
+        @MainActor func current() -> Bool {
+            guard let workspace, let buffer else { return false }
+            return !workspace.connecting && workspace.currentBuffer === buffer
+                && workspace.sourceNavigationEpoch == epoch && workspace.engine?.session === engine.session
+                && workspace.engine?.origin == engine.origin && exactUTF8(workspace.sourceRootAddress, namespace)
+                && exactUTF8(buffer.file.path, path) && !buffer.resourceDeleted && !buffer.saving
+        }
+    }
+    private var materialScope: MaterialScope?
     private struct Context {
         weak var workspace:Workspace?;weak var buffer:DocumentBuffer?;weak var model:SourceHistoryModel?;var engine:Engine;var namespace:UUID;var address:String;var sourceID:UUID;var editorID:UUID;var bufferID:UUID;var path:String;var source:String;var selection:NSRange;var snippetIntent:Int
         @MainActor func current()->Bool {
@@ -61,19 +236,128 @@ Bind source text, edit identity, selection, native editor UUID, workspace namesp
     }
     private var context:Context?
     func current()->Bool{context?.current()==true}
-    func close(){ticket=UUID();showing=false;busy=false;context=nil;selected=nil}
-    func sourceClosed(_ buffer:DocumentBuffer){if context?.bufferID==buffer.id{close()}}
+    func close(){
+        ticket=UUID();showing=false;busy=false;context=nil;selected=nil
+        materialScope=nil;materialListing=nil;materialListingCursor=nil;materialPreview=nil
+    }
+    func sourceClosed(_ buffer:DocumentBuffer){if context?.bufferID==buffer.id || materialScope?.buffer === buffer {close()}}
     func open(_ workspace:Workspace) async {
         close();showing=true;reading=nil;notice="Reading local history…"
-        guard !workspace.connecting,let buffer=workspace.currentBuffer,let engine=workspace.engine,let address=workspace.sourceRootAddress,!buffer.resourceDeleted,!buffer.saving,let editor=buffer.sourceEditorState?(),editor.attached,exactUTF8(editor.source,buffer.text),editor.selection==buffer.selection else{notice="Open an attached source editor before reading local history.";return}
+        guard !workspace.connecting,let buffer=workspace.currentBuffer,let engine=workspace.engine,let address=workspace.sourceRootAddress,!buffer.resourceDeleted,!buffer.saving else{notice="Open an attached source editor before reading local history.";return}
+        let scope = MaterialScope(workspace: workspace, buffer: buffer, engine: engine, epoch: workspace.sourceNavigationEpoch, namespace: address, path: buffer.file.path)
+        if buffer.sourceRevision.isRetained || buffer.base.utf8.count > 8 * 1024 * 1024 {
+            let attached: Bool
+            #if os(macOS) && canImport(HickoryRustEditor)
+            if let rustEditor = buffer.rustEditor { attached = rustEditor.isAttached }
+            else { attached = buffer.sourceEditorState?()?.attached == true }
+            #else
+            attached = buffer.sourceEditorState?()?.attached == true
+            #endif
+            guard attached else { notice = "Open an attached source editor before reading local history."; return }
+            materialScope = scope
+            await browseLarge()
+            return
+        }
+        guard let editor=buffer.sourceEditorState?(),editor.attached,exactUTF8(editor.source,buffer.text),editor.selection==buffer.selection else{notice="Open an attached source editor before reading local history.";return}
+        materialScope = scope
         let held=Context(workspace:workspace,buffer:buffer,model:self,engine:engine,namespace:workspace.sourceNavigationEpoch,address:address,sourceID:buffer.sourceEditIdentity,editorID:editor.identity,bufferID:buffer.id,path:buffer.file.path,source:buffer.text,selection:editor.selection,snippetIntent:buffer.snippets.intent);context=held
         let id=UUID();ticket=id;busy=true;defer{if ticket==id{busy=false}}
         do {let value:SourceHistoryReading=try await engine.request("GET","/api/source-history",query:[URLQueryItem(name:"path",value:held.path)])
             guard ticket==id,showing else{return};guard workspace.currentBuffer === buffer,buffer.id==held.bufferID,buffer.sourceEditIdentity==held.sourceID,exactUTF8(buffer.file.path,held.path),workspace.sourceNavigationEpoch==held.namespace,workspace.engine?.session === engine.session,workspace.engine?.origin==engine.origin,exactUTF8(value.namespace,held.address),validSourceHistory(value,path:held.path) else{throw EngineError(message:"Local history belongs to a changed source or unsupported protocol. Read it again.")}
             reading=value;notice="Local history is retained on this machine. Choose a save to compare; restoration changes only the current draft."
-        }catch{if ticket==id{notice=error.localizedDescription}}
+        }catch{
+            guard ticket==id,showing else{return}
+            if error.localizedDescription.contains("above the interactive history budget") {
+                busy = false
+                context = nil
+                await browseLarge()
+            } else { notice=error.localizedDescription }
+        }
     }
-    func choose(_ entry:SourceHistoryEntry,side:String){guard !busy,let reading,reading.entries.contains(where:{exactUTF8($0.id,entry.id)&&exactUTF8($0.fingerprint,entry.fingerprint)}),["before","after"].contains(side) else{return};selected=entry;self.side=side;notice=entry.reason ?? "Preview only · current unsaved text is retained until explicit Restore to draft."}
+
+    func browseLarge(after cursor: String? = nil) async {
+        guard !busy, showing, let scope = materialScope, scope.current() else { return }
+        let id = UUID(); ticket = id; busy = true
+        defer { if ticket == id { busy = false } }
+        do {
+            var query = [URLQueryItem(name: "path", value: scope.path)]
+            if let cursor { query.append(URLQueryItem(name: "after", value: cursor)) }
+            var value: SourceMaterialListing = try await scope.engine.request("GET", "/api/source-history/materials", query: query)
+            guard ticket == id, showing else { return }
+            let validNext = value.next.map { next in sourceHistoryHex(next, 32) && (cursor.map { $0 < next } ?? true) } ?? true
+            guard scope.current(), value.version == 1, exactUTF8(value.namespace, scope.namespace),
+                  exactUTF8(value.path, scope.path), !value.workspace.isEmpty,
+                  materialListing.map({ exactUTF8($0.workspace, value.workspace) }) != false,
+                  value.entries.count <= 100, value.entries.allSatisfy(\.valid),
+                  Set(value.entries.map(\.id)).count == value.entries.count,
+                  validNext else {
+                throw EngineError(message: "Large history belongs to a different workspace or contains invalid records.")
+            }
+            value.entries.sort { $0.at > $1.at }
+            materialListing = value
+            materialListingCursor = cursor
+            materialPreview = nil
+            selected = nil
+            notice = "Choose a retained revision to read."
+        } catch {
+            if ticket == id { notice = error.localizedDescription }
+        }
+    }
+
+    func chooseLarge(_ entry: SourceMaterialEntry, side: SourceMaterialSide) async {
+        await readMaterial(entry, side: side, offsets: [0])
+    }
+
+    func returnToOrdinary() {
+        guard !busy, reading != nil else { return }
+        materialListing = nil
+        materialListingCursor = nil
+        materialPreview = nil
+        notice = "Choose a save to compare."
+    }
+
+    func moveLargePage(forward: Bool) async {
+        guard let preview = materialPreview else { return }
+        var offsets = preview.offsets
+        if forward {
+            guard let next = preview.page.next else { return }
+            offsets.append(next)
+        } else {
+            guard offsets.count > 1 else { return }
+            offsets.removeLast()
+        }
+        await readMaterial(preview.entry, side: preview.page.side, offsets: offsets)
+    }
+
+    private func readMaterial(_ entry: SourceMaterialEntry, side: SourceMaterialSide, offsets: [Int]) async {
+        guard !busy, showing, let scope = materialScope, scope.current(),
+              let listing = materialListing, listing.entries.contains(entry),
+              let blob = side == .before ? entry.before : entry.after,
+              let offset = offsets.last else { return }
+        let id = UUID(); ticket = id; busy = true
+        defer { if ticket == id { busy = false } }
+        let query = [
+            URLQueryItem(name: "path", value: scope.path), URLQueryItem(name: "id", value: entry.id),
+            URLQueryItem(name: "fingerprint", value: entry.fingerprint), URLQueryItem(name: "side", value: side.rawValue),
+            URLQueryItem(name: "offset", value: String(offset)),
+        ]
+        do {
+            let page: SourceMaterialPage = try await scope.engine.request("GET", "/api/source-history/material", query: query)
+            guard ticket == id, showing else { return }
+            guard scope.current(), page.version == 1, exactUTF8(page.workspace, listing.workspace),
+                  exactUTF8(page.namespace, scope.namespace), exactUTF8(page.path, scope.path),
+                  exactUTF8(page.id, entry.id), exactUTF8(page.fingerprint, entry.fingerprint),
+                  page.side == side, page.validRange(offset, total: blob.bytes) else {
+                throw EngineError(message: "Retained revision evidence or preview range changed.")
+            }
+            selected = nil
+            materialPreview = MaterialPreview(entry: entry, page: page, offsets: offsets)
+            notice = "Viewing a retained revision."
+        } catch {
+            if ticket == id { notice = error.localizedDescription }
+        }
+    }
+    func choose(_ entry:SourceHistoryEntry,side:String){guard !busy,let reading,reading.entries.contains(where:{exactUTF8($0.id,entry.id)&&exactUTF8($0.fingerprint,entry.fingerprint)}),["before","after"].contains(side) else{return};materialPreview=nil;selected=entry;self.side=side;notice=entry.reason ?? "Preview only · current unsaved text is retained until explicit Restore to draft."}
     @discardableResult func allowNewSaveAttempt()->Bool {
         guard let context,context.current(),let selected,selected.outcome=="failed",selected.retry_allowed==true,let buffer=context.buffer,let pending=buffer.saveHistoryAttempt,exactUTF8(pending.id,selected.id),pending.matches(source:buffer.text,base:buffer.base,hash:buffer.hash,guardToken:buffer.savedGuard ?? "",revision:buffer.sourceEditIdentity) else{notice="No matching definitive failed save is available for a new attempt.";return false}
         buffer.saveHistoryAttempt=nil;notice="A new explicit Save may now be prepared. No text or saved file changed.";return true
@@ -157,7 +441,9 @@ struct SourceHistoryView:View {
         VStack(alignment:.leading,spacing:8){
             HStack{Text("Local history").font(.headline);Spacer();Button("Close"){model.close();workspace.currentBuffer?.focusSource?()}}
             Text(model.notice).font(.caption).textSelection(.enabled)
-            if let reading=model.reading {
+            if let listing = model.materialListing {
+                largeHistory(listing, model: model)
+            } else if let reading=model.reading {
                 ForEach(reading.notices,id:\.self){Text($0).font(.caption)}
                 ScrollView{VStack(alignment:.leading,spacing:6){ForEach(reading.entries){entry in
                     HStack{Text(entry.outcome.capitalized).font(.caption);Text(Date(timeIntervalSince1970:Double(entry.at)/1000),style:.time).font(.caption);Spacer();Button("Before"){model.choose(entry,side:"before")}.accessibilityLabel("Preview source before save \(entry.id)");Button("Saved after"){model.choose(entry,side:"after")}.accessibilityLabel("Preview intended saved source \(entry.id)")}
@@ -169,8 +455,57 @@ struct SourceHistoryView:View {
                 }}
                 if model.selected?.retry_allowed==true{Button("Allow a new Save attempt"){_ = model.allowNewSaveAttempt()}.disabled(reason: model.busy ? "An operation is already in progress." : !model.current() ? "Refresh the reading against the current source." : nil)}
                 Button("Restore selected text to draft"){Task{_ = await model.restore()}}.disabled(reason: model.busy ? "An operation is already in progress." : model.selected?.available != true ? "This save record has no retained source text." : model.preview==nil ? "Wait for the retained source text to load." : !model.current() ? "Refresh the reading against the current source." : nil).help("Replace this draft through native undo. Saved files and generated outputs are unchanged.")
+                if reading.notices.contains(where: { $0.hasPrefix("Large source material is retained") }) {
+                    Button("Browse large revisions") { Task { await model.browseLarge() } }.disabled(model.busy)
+                }
             }
         }.padding(12).frame(minWidth:340,idealWidth:560,maxWidth:720,minHeight:180,idealHeight:440,maxHeight:640)
+    }
+
+    private func largeHistory(_ listing: SourceMaterialListing, model: SourceHistoryModel) -> some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 6) {
+                ForEach(listing.notices, id: \.self) { Text($0).font(.caption) }
+                if listing.entries.isEmpty { Text("No large revisions on this page.").font(.caption) }
+                ForEach(listing.entries) { entry in
+                    HStack {
+                        Text(entry.outcome.capitalized).font(.caption)
+                        Text(Date(timeIntervalSince1970: Double(entry.at) / 1000), style: .time).font(.caption)
+                        Spacer()
+                        if entry.before != nil {
+                            Button("Before") { Task { await model.chooseLarge(entry, side: .before) } }
+                                .accessibilityLabel("Preview large source before save \(entry.id)")
+                        }
+                        Button("Saved after") { Task { await model.chooseLarge(entry, side: .after) } }
+                            .accessibilityLabel("Preview large source after save \(entry.id)")
+                    }.disabled(model.busy)
+                }
+                HStack {
+                    if model.reading != nil {
+                        Button("Ordinary revisions") { model.returnToOrdinary() }
+                    }
+                    if model.materialListingCursor != nil {
+                        Button("First page") { Task { await model.browseLarge() } }
+                    }
+                    if let next = listing.next {
+                        Button("More revisions") { Task { await model.browseLarge(after: next) } }
+                    }
+                }.disabled(model.busy)
+                if let preview = model.materialPreview {
+                    Divider()
+                    HStack {
+                        Text(preview.page.side == .before ? "Before save" : "Intended saved after").font(.caption)
+                        Spacer()
+                        Button("Previous text") { Task { await model.moveLargePage(forward: false) } }
+                            .disabled(preview.offsets.count <= 1 || model.busy)
+                        Button("Next text") { Task { await model.moveLargePage(forward: true) } }
+                            .disabled(preview.page.next == nil || model.busy)
+                    }
+                    Text(verbatim: preview.page.source).font(.system(.caption, design: .monospaced))
+                        .textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading)
+                }
+            }
+        }
     }
 }
 </ui:copy>
@@ -210,6 +545,60 @@ import Darwin
         let window=NSWindow(contentRect:NSRect(x:0,y:0,width:640,height:420),styleMask:[.titled],backing:.buffered,defer:false);window.contentView=editor.scroll;editor.text.setSelectedRange(NSRange(location:5,length:0));buffer.selection=editor.text.selectedRange();return(space,buffer,editor,window)
     }
     func install(_ source:String)throws{ResponseProtocol.status=200;ResponseProtocol.beforeResponse=nil;ResponseProtocol.resetRequests();ResponseProtocol.responsesByPath=["/api/source-history":try JSONSerialization.data(withJSONObject:reading()),"/api/source-history/restore-draft":try JSONSerialization.data(withJSONObject:draft(source))]}
+    func testLargeRevisionPagesPinEvidenceAndKeepTheDraft() async throws {
+        let (space, buffer, editor, window) = native()
+        defer {
+            withExtendedLifetime(editor) {}
+            window.contentView = nil
+            ResponseProtocol.responsesByPath = [:]
+            ResponseProtocol.beforeResponse = nil
+        }
+        try install(buffer.text)
+        let model = space.sourceHistory
+        let id = String(repeating: "1", count: 32), fingerprint = String(repeating: "a", count: 64)
+        let scope: [String: Any] = ["version":1, "namespace":"/fixture", "workspace":"physical", "path":"a.txt"]
+        var list = scope
+        list["entries"] = [["id":id, "at":1, "outcome":"published", "fingerprint":fingerprint, "before":NSNull(),
+                            "after":["bytes":5, "sha256":nativeSourceHash("a🐝")]]]
+        list["next"] = NSNull()
+        list["notices"] = []
+        ResponseProtocol.responsesByPath["/api/source-history/materials"] = try JSONSerialization.data(withJSONObject: list)
+        await model.open(space)
+        await model.browseLarge()
+        let entry = try XCTUnwrap(model.materialListing?.entries.first, model.notice)
+        XCTAssertNil(entry.before)
+
+        func reply(offset: Int, text: String, next: Int?, fingerprint: String) throws {
+            var page = scope
+            page["id"] = id
+            page["fingerprint"] = fingerprint
+            page["side"] = "after"
+            page["offset"] = offset
+            page["source"] = text
+            page["next"] = next.map { $0 as Any } ?? NSNull()
+            ResponseProtocol.responsesByPath["/api/source-history/material"] = try JSONSerialization.data(withJSONObject: page)
+        }
+        try reply(offset: 0, text: "a", next: 1, fingerprint: fingerprint)
+        await model.chooseLarge(entry, side: .before)
+        XCTAssertNil(model.materialPreview)
+        await model.chooseLarge(entry, side: .after)
+        XCTAssertEqual(model.materialPreview?.page.source, "a")
+        try reply(offset: 1, text: "🐝", next: nil, fingerprint: String(repeating: "b", count: 64))
+        await model.moveLargePage(forward: true)
+        XCTAssertEqual(model.materialPreview?.page.source, "a")
+        XCTAssertTrue(model.notice.contains("changed"))
+        try reply(offset: 1, text: "🐝", next: nil, fingerprint: fingerprint)
+        await model.moveLargePage(forward: true)
+        XCTAssertEqual(model.materialPreview?.page.source, "🐝")
+        XCTAssertEqual(model.materialPreview?.offsets, [0, 1])
+        try reply(offset: 0, text: "a", next: 1, fingerprint: fingerprint)
+        await model.moveLargePage(forward: false)
+        XCTAssertEqual(model.materialPreview?.page.source, "a")
+        let restored = await model.restore()
+        XCTAssertFalse(restored)
+        XCTAssertEqual(buffer.text, "draft")
+        XCTAssertEqual(buffer.base, "saved")
+    }
     func testStrictCreationRetainsExactConsumedIntentAndDirectConfirmedBaseline()async throws {
         let(space,buffer,editor,window)=native();defer{window.contentView=nil;ResponseProtocol.beforeResponse=nil;ResponseProtocol.responsesByPath=[:]}
         space.sourceWorkspaceID="runtime-workspace";buffer.savedGuard="captured-before";ResponseProtocol.resetRequests();ResponseProtocol.responsesByPath=[:];ResponseProtocol.status=500;ResponseProtocol.response=Data(#"{"error":"reply lost"}"#.utf8)

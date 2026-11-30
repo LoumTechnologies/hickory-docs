@@ -5,18 +5,21 @@ import WebKit
 // Cell commits go through the editor's snapshot/permission guard and native undo.
 struct NativeTableGrid: View {
     var table: InlineTable; var source: String; var buffer: DocumentBuffer
+    var previewOnly = false
     @State private var caretTarget: Int?
     @State private var caretRequest = GridCaretRequest()
     @State private var preferredX: CGFloat?
     @State private var sharedReady = false
     @State private var legacyFocused = false
-    private var showShared: Bool { sharedReady && !legacyFocused }
+    private var showShared: Bool { !previewOnly && sharedReady && !legacyFocused }
     var body: some View {
         ZStack {
             legacyBody.opacity(showShared ? 0 : 1).allowsHitTesting(!showShared).accessibilityHidden(showShared)
-            VStack(spacing: 0) {
-                NativeSpreadsheet(table: table, source: source, buffer: buffer, onReady: { sharedReady = true }, onUnavailable: { sharedReady = false })
-            }.opacity(showShared ? 1 : 0).allowsHitTesting(showShared).accessibilityHidden(!showShared)
+            if !previewOnly {
+                VStack(spacing: 0) {
+                    NativeSpreadsheet(table: table, source: source, buffer: buffer, onReady: { sharedReady = true }, onUnavailable: { sharedReady = false })
+                }.opacity(showShared ? 1 : 0).allowsHitTesting(showShared).accessibilityHidden(!showShared)
+            }
         }
     }
     private var legacyBody: some View {
@@ -33,7 +36,7 @@ struct NativeTableGrid: View {
                         HStack(spacing: 0) {
                             Text(String(row + 1)).font(.caption).frame(width: 32, height: 28)
                             ForEach(table.rows[row].indices, id: \.self) { column in
-                                NativeGridCell(cell: table.rows[row][column], row: row, source: source, buffer: buffer, request: caretTarget == row * 10000 + column ? caretRequest : nil, onFocus: { if caretTarget != row * 10000 + column { caretTarget = nil; preferredX = nil } }, move: { dr, dc, x in
+                                NativeGridCell(cell: table.rows[row][column], row: row, source: source, buffer: buffer, previewOnly: previewOnly, request: caretTarget == row * 10000 + column ? caretRequest : nil, onFocus: { if caretTarget != row * 10000 + column { caretTarget = nil; preferredX = nil } }, move: { dr, dc, x in
                                     let nextRow = min(max(0, row + dr), table.rows.count - 1)
                                     let nextColumn = min(max(0, column + dc), table.rows[nextRow].count - 1)
                                     guard nextRow != row || nextColumn != column else { return }
@@ -101,6 +104,7 @@ func gridCaretOffset(_ text: String, request: GridCaretRequest, measure: (String
 }
 private struct NativeGridCell: View {
     var cell: InlineCell; var row: Int; var source: String; var buffer: DocumentBuffer
+    var previewOnly: Bool
     @State private var draft = ""
     @State private var notice = ""
     var request: GridCaretRequest?; var onFocus: () -> Void; var move: (Int, Int, CGFloat) -> Void
@@ -108,12 +112,12 @@ private struct NativeGridCell: View {
     var onEditing: (Bool) -> Void = { _ in }
     @State private var committing = false
     private func commit() {
-        guard !committing, !exactUTF8(draft,cell.value) else { return }
+        guard !previewOnly, !committing, !exactUTF8(draft,cell.value) else { return }
         committing = true; defer { committing = false }
         if !exactUTF8(buffer.inlineMarkup.source,source) || buffer.applyTableEdit?(NativeSourceEdit(range: cell.range, text: inlineCellText(draft, format: cell.format, delimiter: cell.delimiter)), source) != true { notice = "Table changed. Reopen the cell and try again." }
     }
     var body: some View {
-        GridCellField(text: $draft, request: request, readOnly: buffer.readOnly, onFocus: { onEditing(true); onFocus() }, onCommit: { commit(); onEditing(false) },
+        GridCellField(text: $draft, request: request, readOnly: previewOnly || buffer.readOnly, onFocus: { onEditing(true); onFocus() }, onCommit: { commit(); onEditing(false) },
             onArrow: { dr, dc, x in commit(); move(dr, dc, x) }, onCaretActivity: onCaretActivity)
             .padding(.horizontal, 5)
             .accessibilityLabel("Row \(row + 1), column \(tableColumnName(cell.column))")
@@ -287,6 +291,10 @@ struct GridCellField: UIViewRepresentable {
     private var acceptedRange: NSRange?
     private var writable: Bool { !buffer.readOnly && (exactUTF8(buffer.inlineMarkup.source,source) || exactUTF8(acceptedSource,source)) }
     func update(table: InlineTable, source: String) {
+        // A SwiftUI render can arrive with the old model before parsing has
+        // caught up with a write this grid already acknowledged.
+        if let acceptedSource, !exactUTF8(acceptedSource, source),
+           buffer.sourceRevision.matches(acceptedSource) { return }
         self.table = table; self.source = source
         if exactUTF8(acceptedSource,source), let range = acceptedRange { self.table.range = range }
         display()
@@ -350,7 +358,7 @@ struct GridCellField: UIViewRepresentable {
             }
             return
         }
-        guard event["revision"] as? String == revision, exactUTF8(buffer.text,source) else { display(force: kind == "change"); return }
+        guard event["revision"] as? String == revision, buffer.sourceRevision.matches(source) else { display(force: kind == "change"); return }
         if kind == "link", table.rows.first?.first?.format == "markdown", let href = event["href"] as? String {
             buffer.openDiagramFile?(href)
             return
@@ -1039,6 +1047,7 @@ private struct EquationLayout: Equatable {
     private weak var wheelOwner: NSScrollView?
     private var wheelPointer: NSPoint?
     private var observer: NSObjectProtocol?
+    private var viewportMeasureScheduled = false
     init(_ buffer: DocumentBuffer) {
         self.buffer = buffer
         super.init()
@@ -1147,7 +1156,9 @@ private struct EquationLayout: Equatable {
             self.unfoldAll(); self.text.scrollRangeToVisible(NSRange(location: offset, length: 0));return true
         }
         scroll.contentView.postsBoundsChangedNotifications = true
-        observer = NotificationCenter.default.addObserver(forName: NSView.boundsDidChangeNotification, object: scroll.contentView, queue: .main) { [weak self] _ in Task { @MainActor in self?.measureDebugLines() } }
+        observer = NotificationCenter.default.addObserver(forName: NSView.boundsDidChangeNotification, object: scroll.contentView, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated { self?.scheduleViewportMeasurement() }
+        }
         text.layoutManager?.delegate = folding
         buffer.toggleFold = { [weak self] line in self?.toggleFold(line) }
         buffer.focusSource = { [weak self] in guard let self else { return }; self.text.window?.makeFirstResponder(self.text) }
@@ -1353,27 +1364,57 @@ private struct EquationLayout: Equatable {
         guard NSStringFromSelector(commandSelector) == "complete:" else { return false }
         Task { await buffer.language?.complete() }; return true
     }
-    func measureDebugLines() {
-        presentTables()
+    private func scheduleViewportMeasurement() {
+        guard !viewportMeasureScheduled else { return }
+        viewportMeasureScheduled = true
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            self.viewportMeasureScheduled = false
+            // Inline views already sit inside the text view and scroll with it.
+            // A clip change only needs current gutter and selection geometry.
+            self.measureDebugLines(refreshInlineGeometry: false)
+        }
+    }
+
+    func measureDebugLines(refreshInlineGeometry: Bool = true) {
+        if refreshInlineGeometry { presentTables() }
         guard let manager = text.layoutManager, let container = text.textContainer else { return }
         let source = text.string as NSString, origin = text.textContainerOrigin
         let visible = text.visibleRect.offsetBy(dx: -origin.x, dy: -origin.y)
-        manager.ensureLayout(forBoundingRect: visible, in: container)
         let glyphs = manager.glyphRange(forBoundingRect: visible, in: container)
         let visibleCharacters = manager.characterRange(forGlyphRange: glyphs, actualGlyphRange: nil)
-        let starts = exactUTF8(buffer.inlineMarkup.source,source as String) ? buffer.inlineMarkup.lineStarts : nil
+        let starts = exactUTF8(buffer.inlineMarkup.source, source as String) ? buffer.inlineMarkup.lineStarts : nil
+        // Until the parse provides its line index, read the prefix once in
+        // UTF-16 order for all visible rows. CRLF still contains one LF unit.
+        var scanned = 0
+        var fallbackLine = 0
+        var units = [unichar]()
+        func lineNumber(at offset: Int) -> Int {
+            if let starts { return inlineLineAt(offset, starts: starts) }
+            if offset < scanned { scanned = 0; fallbackLine = 0 }
+            if offset > scanned, units.isEmpty { units = [unichar](repeating: 0, count: 2048) }
+            while scanned < offset {
+                let count = min(units.count, offset - scanned)
+                units.withUnsafeMutableBufferPointer {
+                    source.getCharacters($0.baseAddress!, range: NSRange(location: scanned, length: count))
+                }
+                for index in 0..<count where units[index] == 10 { fallbackLine += 1 }
+                scanned += count
+            }
+            return fallbackLine
+        }
         var rows: [DebugLine] = []
         manager.enumerateLineFragments(forGlyphRange: glyphs) { rect, _, _, range, _ in
             let offset = manager.characterIndexForGlyph(at: range.location)
             guard !self.folding.contains(offset), offset == 0 || source.character(at: offset - 1) == 10 else { return }
-            let line = starts.map { inlineLineAt(offset, starts: $0) } ?? source.substring(to: offset).filter { $0 == "\n" }.count
+            let line = lineNumber(at: offset)
             rows.append(DebugLine(line: line, y: rect.minY + origin.y - self.scroll.contentView.bounds.minY, height: rect.height))
         }
         // TextKit exposes a separate fragment for an empty document or trailing newline.
         if source.length == 0 || source.character(at: source.length - 1) == 10 {
             let rect = manager.extraLineFragmentRect
-            if rect.height > 0 {
-                rows.append(DebugLine(line: starts.map { inlineLineAt(source.length, starts: $0) } ?? source.substring(to: source.length).filter { $0 == "\n" }.count,
+            if rect.height > 0 && rect.intersects(visible) {
+                rows.append(DebugLine(line: lineNumber(at: source.length),
                     y: rect.minY + origin.y - scroll.contentView.bounds.minY, height: rect.height))
             }
         }
@@ -1476,7 +1517,8 @@ private struct EquationLayout: Equatable {
         var grouped: [Int: [InlineEquation]] = [:]
         let outputs = buffer.recordedOutputPlacements()
             .merging(buffer.terminalOutputRevision == buffer.sourceEditIdentity ? buffer.terminalOutput : [:]) { _, live in live }
-            .merging(exactUTF8(buffer.runOutputSource,source) ? buffer.runOutputs : [:]) { _, live in live }
+            .merging(buffer.runOutputSource?.matches(source) == true ? buffer.runOutputs : [:]) { _, live in live }
+        guard !outputs.isEmpty || !equationViews.isEmpty else { return }
         var starts = [0]
         for (index, unit) in source.utf16.enumerated() where unit == 10 { starts.append(index + 1) }
         for (line, output) in outputs where starts.indices.contains(line) && starts[line] < storage.length {
@@ -1502,7 +1544,7 @@ private struct EquationLayout: Equatable {
             let preview: AnyView
             if let output = outputs[line] {
                 preview = AnyView(NativeInlineTerminal(text: output, sourceLinks: buffer.runOutputs[line] == output ? buffer.runOutputLinks : [:], onSource: { [weak buffer = self.buffer] offset in
-                    guard let buffer, exactUTF8(buffer.text, source), exactUTF8(buffer.runOutputSource, source),
+                    guard let buffer, buffer.sourceRevision.matches(source), buffer.runOutputSource?.matches(source) == true,
                           buffer.runOutputs[line] == output, starts.indices.contains(offset) else { return }
                     if buffer.selectSourceRange?(NSRange(location: starts[offset], length: 0), source) == true { buffer.focusSource?() }
                 }))
@@ -1561,16 +1603,25 @@ private struct EquationLayout: Equatable {
         }
     }
     private func preserveViewport() -> () -> Void {
-        guard let manager = text.layoutManager, let container = text.textContainer, manager.numberOfGlyphs > 0 else { return {} }
-        let viewport = scroll.contentView.bounds.origin, origin = text.textContainerOrigin
-        let glyph = manager.glyphIndex(for: NSPoint(x: viewport.x, y: viewport.y - origin.y), in: container)
-        let character = manager.characterIndexForGlyph(at: min(glyph, manager.numberOfGlyphs - 1))
-        let before = manager.lineFragmentRect(forGlyphAt: min(glyph, manager.numberOfGlyphs - 1), effectiveRange: nil).minY
+        guard let manager = text.layoutManager, let container = text.textContainer,
+              (manager.textStorage?.length ?? 0) > 0 else { return {} }
+        let viewport = scroll.contentView.bounds.origin
+        let origin = text.textContainerOrigin
+        let visible = text.visibleRect.offsetBy(dx: -origin.x, dy: -origin.y)
+        // A viewport with no laid-out text has no anchor to preserve.
+        // Querying the total glyph count here would shape the unseen tail.
+        let glyphs = manager.glyphRange(forBoundingRectWithoutAdditionalLayout: visible, in: container)
+        guard glyphs.length > 0 else { return {} }
+        let character = manager.characterIndexForGlyph(at: glyphs.location)
+        let before = manager.lineFragmentRect(forGlyphAt: glyphs.location, effectiveRange: nil, withoutAdditionalLayout: true).minY + origin.y
         return { [self] in
-            guard character < (text.string as NSString).length else { return }
+            guard character < (manager.textStorage?.length ?? 0) else { return }
             manager.ensureLayout(forCharacterRange: NSRange(location: character, length: 1))
-            let after = manager.lineFragmentRect(forGlyphAt: manager.glyphIndexForCharacter(at: character), effectiveRange: nil).minY
-            scroll.contentView.scroll(to: NSPoint(x: viewport.x, y: max(0, viewport.y + after - before)))
+            let glyph = manager.glyphIndexForCharacter(at: character)
+            let after = manager.lineFragmentRect(forGlyphAt: glyph, effectiveRange: nil).minY + text.textContainerOrigin.y
+            let position = NSPoint(x: viewport.x, y: max(0, viewport.y + after - before))
+            guard scroll.contentView.bounds.origin != position else { return }
+            scroll.contentView.scroll(to: position)
             scroll.reflectScrolledClipView(scroll.contentView)
         }
     }
@@ -1580,7 +1631,9 @@ private struct EquationLayout: Equatable {
         let storage = text.textStorage!
         let parseCurrent = exactUTF8(buffer.inlineMarkup.source,source)
         if parseCurrent { tableSnapshot = buffer.inlineMarkup }
-        else { tableSnapshot = tablePresentation(tableSnapshot, source: source) }
+        else if tableSnapshot.cells.isEmpty && tableSnapshot.gridOverrides.isEmpty && tableSnapshot.diagrams.isEmpty {
+            tableSnapshot = InlineSnapshot(source: source)
+        } else { tableSnapshot = tablePresentation(tableSnapshot, source: source) }
         let tables: [InlineTable] = !buffer.tableSourceVisible ? inlineTables(tableSnapshot).filter { $0.id != buffer.sourceTable }.map { value in var value = value; value.preferredHeight = buffer.tableHeights[value.id]; return value } : []
         let geometryChanged = folding.tables.map { [$0.range.location, $0.range.length, Int($0.height)] } != tables.map { [$0.range.location, $0.range.length, Int($0.height)] }
         if !exactUTF8(tableSource,source) || tableSourceVisible != buffer.tableSourceVisible || sourceTable != buffer.sourceTable || geometryChanged || tableParseCurrent != parseCurrent {
@@ -1652,16 +1705,7 @@ private struct EquationLayout: Equatable {
             }
         }
         for token in tokens where NSMaxRange(token.range) <= storage.length {
-            let color: NSColor
-            switch token.kind {
-            case "keyword", "type", "class", "struct": color = .systemPurple
-            case "function", "method": color = .systemBlue
-            case "string": color = .systemGreen
-            case "number": color = .systemOrange
-            case "comment": color = .secondaryLabelColor
-            default: color = .systemTeal
-            }
-            storage.addAttribute(.foregroundColor, value: color, range: token.range)
+            storage.addAttribute(.foregroundColor, value: NativeSemanticColor(token.kind).color, range: token.range)
         }
         if currentMarkup, hasInlineMarks || hadInlineFonts,
            !exactUTF8(paintedInlineSource, source) || hasInlineMarks != hadInlineFonts {
@@ -1692,18 +1736,35 @@ private struct EquationLayout: Equatable {
 // SwiftUI owns a fresh host at each tree location. The cached editor moves
 // between hosts, so teardown of an old representable cannot detach the new one.
 private final class MacEditorHost: NSView {
-    let content: NSView
-    let measure: () -> Void
-    init(_ content: NSView, measure: @escaping () -> Void) { self.content = content; self.measure = measure; super.init(frame: .zero) }
+    private(set) var content: NSView?
+    private var measure: () -> Void
+    init(_ content: NSView? = nil, measure: @escaping () -> Void = {}) {
+        self.content = content
+        self.measure = measure
+        super.init(frame: .zero)
+    }
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+    func present(_ content: NSView, measure: @escaping () -> Void = {}) {
+        if self.content?.superview === self { self.content?.removeFromSuperview() }
+        self.content = content
+        self.measure = measure
+        attach()
+    }
+
     func attach() {
-        guard window != nil else { return }
+        guard let content, window != nil else { return }
         window?.acceptsMouseMovedEvents = true
-        if content.superview !== self { content.removeFromSuperview(); addSubview(content) }
-        content.frame = bounds
+        let moved = content.superview !== self
+        if moved { content.removeFromSuperview(); addSubview(content) }
+        let resized = content.frame != bounds
+        if resized { content.frame = bounds }
+        // Gutter observations can update the representable after every scroll.
+        // Recompute rich geometry here only when mounting or changing its bounds.
+        if moved || resized { Task { @MainActor [measure] in measure() } }
     }
     override func viewDidMoveToWindow() { super.viewDidMoveToWindow(); attach() }
-    override func layout() { super.layout(); attach(); Task { @MainActor in measure() } }
+    override func layout() { super.layout(); attach() }
 }
 struct NativeEditor: NSViewRepresentable {
     @AppStorage(inlineFormattingLimitKey) private var formattingLimit = 0
@@ -1734,6 +1795,7 @@ struct NativeEditor: NSViewRepresentable {
                 editor.scroll.contentView.scroll(to: viewport)
                 editor.scroll.reflectScrolledClipView(editor.scroll.contentView)
                 editor.text.undoManager?.removeAllActions()
+                Task { @MainActor [weak editor] in editor?.measureDebugLines() }
             }
             let editable = !(readOnly ?? buffer.readOnly)
             if editor.text.isEditable != editable {
@@ -1746,12 +1808,11 @@ struct NativeEditor: NSViewRepresentable {
                 }
             }
         }
-        (view as? MacEditorHost)?.attach(); view.needsLayout = true
+        (view as? MacEditorHost)?.attach()
         if let pending=buffer.recoveryViewport,let editor=EditorCache.views[buffer.id]{let revision=buffer.sourceEditIdentity,selection=editor.text.selectedRange();Task { @MainActor in
             guard buffer.recoveryViewport != nil,buffer.sourceEditIdentity==revision,editor.text.selectedRange()==selection,editor.text.window != nil else{return}
             buffer.recoveryViewport=nil;let range=NSRange(location:min(pending.selection.anchor,pending.selection.head),length:abs(pending.selection.head-pending.selection.anchor));editor.text.setSelectedRange(range);buffer.selection=range;editor.scroll.layoutSubtreeIfNeeded();editor.scroll.contentView.scroll(to:CGPoint(x:pending.scroll_x,y:pending.scroll_y));editor.scroll.reflectScrolledClipView(editor.scroll.contentView)
         }}
-        Task { @MainActor in EditorCache.views[buffer.id]?.measureDebugLines() }
     }
 }
 #else
@@ -2326,7 +2387,7 @@ import UIKit
         var grouped: [Int: [InlineEquation]] = [:]
         let outputs = buffer.recordedOutputPlacements()
             .merging(buffer.terminalOutputRevision == buffer.sourceEditIdentity ? buffer.terminalOutput : [:]) { _, live in live }
-            .merging(exactUTF8(buffer.runOutputSource,source) ? buffer.runOutputs : [:]) { _, live in live }
+            .merging(buffer.runOutputSource?.matches(source) == true ? buffer.runOutputs : [:]) { _, live in live }
         var starts = [0]
         for (index, unit) in source.utf16.enumerated() where unit == 10 { starts.append(index + 1) }
         for (line, output) in outputs where starts.indices.contains(line) && starts[line] < storage.length {
@@ -2352,7 +2413,7 @@ import UIKit
             let preview: AnyView
             if let output = outputs[line] {
                 preview = AnyView(NativeInlineTerminal(text: output, sourceLinks: buffer.runOutputs[line] == output ? buffer.runOutputLinks : [:], onSource: { [weak buffer = self.buffer] offset in
-                    guard let buffer, exactUTF8(buffer.text, source), exactUTF8(buffer.runOutputSource, source),
+                    guard let buffer, buffer.sourceRevision.matches(source), buffer.runOutputSource?.matches(source) == true,
                           buffer.runOutputs[line] == output, starts.indices.contains(offset) else { return }
                     if buffer.selectSourceRange?(NSRange(location: starts[offset], length: 0), source) == true { buffer.focusSource?() }
                 }))
@@ -2541,12 +2602,24 @@ import UIKit
 }
 @MainActor private enum EditorCache { static var views: [UUID: MobileEditor] = [:] }
 private final class MobileEditorHost: UIView {
-    let content: UIView
-    let measure: () -> Void
-    init(_ content: UIView, measure: @escaping () -> Void) { self.content = content; self.measure = measure; super.init(frame: .zero) }
+    private(set) var content: UIView?
+    private var measure: () -> Void
+    init(_ content: UIView? = nil, measure: @escaping () -> Void = {}) {
+        self.content = content
+        self.measure = measure
+        super.init(frame: .zero)
+    }
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+    func present(_ content: UIView, measure: @escaping () -> Void = {}) {
+        if self.content?.superview === self { self.content?.removeFromSuperview() }
+        self.content = content
+        self.measure = measure
+        attach()
+    }
+
     func attach() {
-        guard window != nil else { return }
+        guard let content, window != nil else { return }
         if content.superview !== self { content.removeFromSuperview(); addSubview(content) }
         content.frame = bounds
     }
@@ -2605,31 +2678,117 @@ struct NativeEditor: UIViewRepresentable {
 
 struct NativeSourceEdit: Equatable, Sendable { var range: NSRange; var text: String }
 struct NativeSearchRequest: Equatable, Sendable {
-    var source: String; var query: String; var replacement: String; var caseSensitive: Bool; var regex: Bool
+    var source: ExactSourceText; var query: String; var replacement: String; var caseSensitive: Bool; var regex: Bool
+    var revision: UUID? = nil
+
+    init(source: ExactSourceText, query: String, replacement: String, caseSensitive: Bool, regex: Bool, revision: UUID? = nil) {
+        self.source = source; self.query = query; self.replacement = replacement
+        self.caseSensitive = caseSensitive; self.regex = regex; self.revision = revision
+    }
+
+    init(source: String, query: String, replacement: String, caseSensitive: Bool, regex: Bool) {
+        self.init(source: ExactSourceText(source), query: query, replacement: replacement, caseSensitive: caseSensitive, regex: regex)
+    }
+
+    static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.revision == rhs.revision && lhs.caseSensitive == rhs.caseSensitive && lhs.regex == rhs.regex &&
+            exactUTF8(lhs.query, rhs.query) && exactUTF8(lhs.replacement, rhs.replacement) &&
+            (lhs.revision != nil || lhs.source == rhs.source)
+    }
 }
 struct NativeSearchResult: Sendable {
     var edits: [NativeSourceEdit] = []; var error = ""
+
+    mutating func append(_ match: NativeSourceEdit) -> Bool {
+        guard edits.count < 10_000 else {
+            self = NativeSearchResult(error: "Too many matches. Narrow your search before replacing.")
+            return false
+        }
+        edits.append(match)
+        return true
+    }
 }
 func nativeSearch(_ request: NativeSearchRequest) -> NativeSearchResult {
     guard !request.query.isEmpty else { return NativeSearchResult() }
+    #if (os(macOS) || HICKORY_IOS_RUST_EDITOR) && canImport(HickoryRustEditor)
+    if !request.regex, request.caseSensitive, let snapshot = request.source.retainedSnapshot {
+        return nativeLiteralSearch(request, snapshot: snapshot)
+    }
+    #endif
     do {
         let pattern = request.regex ? request.query : NSRegularExpression.escapedPattern(for: request.query)
         let expression = try NSRegularExpression(pattern: pattern, options: request.caseSensitive ? [.anchorsMatchLines] : [.anchorsMatchLines, .caseInsensitive])
-        let source = request.source as NSString
+        #if (os(macOS) || HICKORY_IOS_RUST_EDITOR) && canImport(HickoryRustEditor)
+        if !request.regex, let snapshot = request.source.retainedSnapshot {
+            return nativeLiteralSearch(request, snapshot: snapshot, caseless: expression)
+        }
+        #endif
+        let text = request.source.text
+        let source = text as NSString
         var result = NativeSearchResult()
-        expression.enumerateMatches(in: request.source, options: .reportProgress, range: NSRange(location: 0, length: source.length)) { match, _, stop in
+        expression.enumerateMatches(in: text, options: .reportProgress, range: NSRange(location: 0, length: source.length)) { match, _, stop in
             if Task.isCancelled { stop.pointee = true; return }
             guard let match, match.range.length > 0 else { return }
-            guard result.edits.count < 10_000 else { result = NativeSearchResult(error: "Too many matches. Narrow your search before replacing."); stop.pointee = true; return }
-            let groups = (0..<match.numberOfRanges).map { index -> String in
-                let range = match.range(at: index); return range.location == NSNotFound ? "" : source.substring(with: range)
+            var replacement = request.replacement
+            if request.regex {
+                let groups = (0..<match.numberOfRanges).map { index -> String in
+                    let range = match.range(at: index); return range.location == NSNotFound ? "" : source.substring(with: range)
+                }
+                replacement = nativeSearchReplacement(replacement, groups)
             }
-            let replacement = request.regex ? nativeSearchReplacement(request.replacement, groups) : request.replacement
-            result.edits.append(NativeSourceEdit(range: match.range, text: replacement))
+            if !result.append(NativeSourceEdit(range: match.range, text: replacement)) { stop.pointee = true }
         }
         return result
     } catch { return NativeSearchResult(error: "Invalid regular expression. Check the pattern and try again.") }
 }
+
+#if (os(macOS) || HICKORY_IOS_RUST_EDITOR) && canImport(HickoryRustEditor)
+private func nativeLiteralSearch(_ request: NativeSearchRequest, snapshot: RustEditorSnapshot,
+                                 caseless: NSRegularExpression? = nil) -> NativeSearchResult {
+    let length = snapshot.length
+    let width = request.query.utf16.count
+    if caseless == nil, width > length { return NativeSearchResult() }
+    let window = max(65_536, width)
+    // A full case fold emits 1 to 3 scalars per scalar (Unicode CaseFolding).
+    // Each input scalar occupies at most two UTF-16 units. Allow both expansion
+    // directions before assigning starts to a window.
+    let maximumMatchWidth = caseless == nil ? width : min(width, Int.max / 6) * 6
+    let lookahead = maximumMatchWidth - 1
+    func scalarEdge(_ offset: Int) -> Int { snapshot.line(at: offset) == nil ? offset + 1 : offset }
+    var result = NativeSearchResult()
+    var start = 0
+    while start < length, !Task.isCancelled, result.error.isEmpty {
+        let boundary = scalarEdge(start + min(window, length - start))
+        let end = scalarEdge(boundary + min(lookahead, length - boundary))
+        var consumed = boundary
+        func accept(_ match: Range<Int>) -> Bool {
+            guard !Task.isCancelled, match.lowerBound < boundary else { return false }
+            consumed = max(consumed, match.upperBound)
+            return result.append(NativeSourceEdit(range: NSRange(location: match.lowerBound, length: match.count),
+                                                  text: request.replacement))
+        }
+        if let caseless {
+            guard let text = snapshot.string(in: start..<end) else {
+                return NativeSearchResult(error: "The current source could not be searched.")
+            }
+            // Ordinary windows already provide frequent cancellation points.
+            // Keep progress callbacks when a very long literal widens one.
+            let options: NSRegularExpression.MatchingOptions = end - start > 1_048_576 ? .reportProgress : []
+            caseless.enumerateMatches(in: text, options: options,
+                                      range: NSRange(location: 0, length: end - start)) { match, _, stop in
+                if Task.isCancelled { stop.pointee = true; return }
+                guard let match, match.range.length > 0 else { return }
+                let lower = start + match.range.location
+                if !accept(lower..<(lower + match.range.length)) { stop.pointee = true }
+            }
+        } else if !snapshot.visitLiteralMatches(request.query, in: start..<end, accept) {
+            return NativeSearchResult(error: "The current source could not be searched.")
+        }
+        start = consumed
+    }
+    return result
+}
+#endif
 // Use the editor's $1 / $& / $$ replacement vocabulary rather than ICU templates.
 func nativeSearchReplacement(_ template: String, _ groups: [String]) -> String {
     let expression = try! NSRegularExpression(pattern: #"\$([$&]|\d+)"#)
@@ -2659,25 +2818,2000 @@ func validSourceEdits(_ edits: [NativeSourceEdit], length: Int) -> Bool {
     }
     return !edits.isEmpty
 }
+#if HICKORY_EDITOR_COLLABORATION
+@MainActor private struct WorkspaceRustRoomAddress {
+    let file: FileNode
+    let engine: Engine
+    let endpoint: URL
+
+    static func invitation(_ buffer: DocumentBuffer) -> WorkspaceRustRoomAddress? {
+        guard ProcessInfo.processInfo.environment["HICKORY_RUST_ROOM"] == "1",
+              !buffer.dirty, !buffer.readOnly, !buffer.resourceDeleted, !buffer.isUntitledDraft,
+              buffer.savedGuard?.isEmpty == false, buffer.base.utf8.count <= 4 * 1024 * 1024,
+              let engine = buffer.receiptEngine, let id = buffer.file.doc_id,
+              var address = URLComponents(url: engine.origin, resolvingAgainstBaseURL: false) else { return nil }
+        address.scheme = address.scheme == "https" ? "wss" : "ws"
+        address.path = "/api/ws"
+        address.queryItems = [URLQueryItem(name: "doc", value: "doc:" + id)]
+        guard let endpoint = address.url else { return nil }
+        return Self(file: buffer.file, engine: engine, endpoint: endpoint)
+    }
+
+    func matches(_ buffer: DocumentBuffer) -> Bool {
+        !buffer.readOnly && !buffer.resourceDeleted && exactUTF8(buffer.file.path, file.path)
+            && buffer.file.doc_id == file.doc_id && buffer.receiptEngine?.origin == engine.origin
+            && buffer.receiptEngine?.session === engine.session
+    }
+
+    func readPublished(_ source: ExactSourceText, current: () -> Bool) async -> FileText? {
+        for attempt in 0..<8 {
+            guard current() else { return nil }
+            if let observed = try? await engine.file(file), current(), source.matches(observed.content),
+               observed.save_guard?.isEmpty == false { return observed }
+            if attempt < 7 {
+                do { try await Task.sleep(for: .milliseconds(400)) } catch { return nil }
+            }
+        }
+        return nil
+    }
+
+    static func publish(_ receipt: FileText, to buffer: DocumentBuffer) {
+        buffer.base = receipt.content
+        buffer.hash = receipt.hash
+        buffer.savedGuard = receipt.save_guard
+        buffer.saveGuardReason = nil
+        buffer.liveRoomPending = false
+        buffer.liveRoomStatus = "Live room · saved"
+    }
+}
+#endif
+#if os(macOS) || HICKORY_IOS_RUST_EDITOR
+private func usesBoundedRustEditor(path: String, byteCount: Int) -> Bool {
+    if byteCount >= 8 * 1024 * 1024 { return true }
+    guard byteCount >= 200_000 else { return false }
+    return ["md", "markdown"].contains((path as NSString).pathExtension.lowercased())
+}
+#endif
+
+#if canImport(HickoryRustEditor) && (os(macOS) || (os(iOS) && HICKORY_IOS_RUST_EDITOR))
+import HickoryRustEditor
+
+private let openingMarkupLimit = 32_768
+
+private func openingRustMarkup(source: RustEditorSnapshot, path: String) -> InlineSnapshot? {
+    let boundary = source.line(at: openingMarkupLimit) ?? source.line(at: openingMarkupLimit - 1)
+    guard let boundary, let end = source.line(min(boundary, 128))?.lowerBound,
+          end > 0, let leading = source.string(in: 0..<end) else { return nil }
+    let rows = leading.components(separatedBy: "\n").dropLast()
+    // Front matter may close beyond the budget and change the meaning of its head.
+    guard rows.first?.trimmingCharacters(in: CharacterSet(charactersIn: "\u{feff}\r")) != "---",
+          let last = rows.lastIndex(where: { $0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty })
+    else { return nil }
+    return computeInlineMarkup(rows[...last].joined(separator: "\n") + "\n", path: path)
+}
+#endif
+
+#if os(macOS)
+private enum NativeSemanticColor: Int, CaseIterable {
+    case keyword, function, string, number, comment, other
+
+    init(_ kind: String) {
+        switch kind {
+        case "keyword", "type", "class", "struct": self = .keyword
+        case "function", "method": self = .function
+        case "string": self = .string
+        case "number": self = .number
+        case "comment": self = .comment
+        default: self = .other
+        }
+    }
+
+    @MainActor var color: NSColor {
+        switch self {
+        case .keyword: return .systemPurple
+        case .function: return .systemBlue
+        case .string: return .systemGreen
+        case .number: return .systemOrange
+        case .comment: return .secondaryLabelColor
+        case .other: return .systemTeal
+        }
+    }
+}
+#endif
+
+#if os(macOS) && canImport(HickoryRustEditor)
+import HickoryRustEditor
+
+private struct RustEquationBlock: View {
+    let equation: InlineEquation
+    let raw: String
+    var onSize: ((CGSize) -> Void)? = nil
+    let reveal: () -> Void
+    @State private var ready = false
+
+    var body: some View {
+        ZStack {
+            NativeMathView(source: equation.body, inline: !equation.displayBlock, onSize: { size in
+                ready = true
+                onSize?(size)
+            })
+                .opacity(ready ? 1 : 0).allowsHitTesting(false).accessibilityHidden(!ready)
+            if !ready { Text(verbatim: raw).font(.system(size: 13, design: .monospaced)) }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .contentShape(Rectangle())
+        .onTapGesture(count: 2, perform: reveal)
+        .accessibilityLabel("Equation")
+        .accessibilityAction(named: Text("Show equation source"), reveal)
+    }
+}
+
+private enum RustMarkupStyle: Int, CaseIterable {
+    case strong, italic, link, string, comment
+
+    init?(_ kind: String) {
+        switch kind {
+        case "heading", "strong": self = .strong
+        case "em", "math": self = .italic
+        case "link", "syntax-keyword": self = .link
+        case "code", "syntax-string": self = .string
+        case "syntax-comment": self = .comment
+        default: return nil
+        }
+    }
+
+    @MainActor var attributes: [NSAttributedString.Key: Any] {
+        switch self {
+        case .strong: return [.font: NSFont.monospacedSystemFont(ofSize: 13, weight: .semibold)]
+        case .italic: return [.font: NSFontManager.shared.convert(.monospacedSystemFont(ofSize: 13, weight: .regular), toHaveTrait: .italicFontMask)]
+        case .link: return [.foregroundColor: NSColor.linkColor]
+        case .string: return [.foregroundColor: NSColor.systemGreen]
+        case .comment: return [.foregroundColor: NSColor.secondaryLabelColor]
+        }
+    }
+}
+
+private struct RustMarkupProjection: Sendable {
+    struct Block: Sendable {
+        enum Content: Sendable {
+            case table(InlineTable)
+            case equation(InlineEquation, Range<Int>)
+            case diagram(InlineDiagram)
+        }
+        let lines: Range<Int>
+        let content: Content
+    }
+
+    struct Inline: Sendable {
+        let line: Int
+        let range: Range<Int>
+        let equation: InlineEquation
+    }
+
+    let layoutIdentity = UUID()
+    let source: RustEditorSnapshot
+    let styles: EditorStyleIndex
+    let parsedSource: String
+    let blocks: [Block]
+    let blockLines: IndexSet
+    let inline: [Inline]
+    let codeLines: IndexSet
+    let proseIndex: EditorProseIndex
+
+    static func opening(source: RustEditorSnapshot, path: String) -> Self? {
+        guard let markup = openingRustMarkup(source: source, path: path), !Task.isCancelled else { return nil }
+        return Self(markup: markup, source: source)
+    }
+
+    init?(markup: InlineSnapshot, source: RustEditorSnapshot) {
+        let length = source.length
+        func checkedRange(_ range: NSRange) -> Range<Int>? {
+            guard range.location >= 0, range.location <= length,
+                  range.length > 0, range.length <= length - range.location else { return nil }
+            return range.location..<NSMaxRange(range)
+        }
+        func rows(for range: Range<Int>) -> Range<Int> {
+            let start = inlineLineAt(range.lowerBound, starts: markup.lineStarts)
+            let end = inlineLineAt(range.upperBound - 1, starts: markup.lineStarts)
+            return start..<(end + 1)
+        }
+        func standaloneRows(for range: Range<Int>) -> Range<Int>? {
+            let lines = rows(for: range)
+            guard let first = source.line(lines.lowerBound), let last = source.line(lines.upperBound - 1),
+                  first.lowerBound <= range.lowerBound, last.upperBound >= range.upperBound,
+                  source.string(in: first.lowerBound..<range.lowerBound)?.allSatisfy(\.isWhitespace) == true,
+                  source.string(in: range.upperBound..<last.upperBound)?.allSatisfy(\.isWhitespace) == true else { return nil }
+            return lines
+        }
+
+        let spans = markup.marks.compactMap { mark -> EditorStyleIndex.Span? in
+            guard let style = RustMarkupStyle(mark.kind), let range = checkedRange(mark.range) else { return nil }
+            return EditorStyleIndex.Span(range: range, paletteIndex: style.rawValue)
+        }.sorted {
+            if $0.range.lowerBound == $1.range.lowerBound { return $0.range.count > $1.range.count }
+            return $0.range.lowerBound < $1.range.lowerBound
+        }
+        guard !Task.isCancelled, let styles = EditorStyleIndex(source: source, spans: spans),
+              let proseIndex = EditorProseIndex(source: source, paragraphs: markup.proseParagraphs) else { return nil }
+
+        var blocks: [Block] = inlineTables(markup).compactMap { table in
+            checkedRange(table.range).map { Block(lines: rows(for: $0), content: .table(table)) }
+        }
+        var inline: [Inline] = []
+        for equation in markup.equations {
+            guard !Task.isCancelled else { return nil }
+            guard let range = checkedRange(equation.renderedRange) else { continue }
+            if equation.displayBlock {
+                guard let lines = standaloneRows(for: range) else { continue }
+                blocks.append(Block(lines: lines, content: .equation(equation, range)))
+            } else if let line = source.line(at: range.lowerBound), let sourceLine = source.line(line),
+                      range.upperBound <= sourceLine.upperBound {
+                inline.append(Inline(line: line, range: range, equation: equation))
+            }
+        }
+        for diagram in markup.diagrams {
+            guard !Task.isCancelled else { return nil }
+            if let range = checkedRange(diagram.range), let lines = standaloneRows(for: range) {
+                blocks.append(Block(lines: lines, content: .diagram(diagram)))
+            }
+        }
+        self.source = source
+        self.styles = styles
+        self.parsedSource = markup.source
+        self.blocks = blocks.sorted { $0.lines.lowerBound < $1.lines.lowerBound }
+        self.blockLines = blocks.reduce(into: IndexSet()) { $0.insert(integersIn: $1.lines) }
+        self.inline = inline.sorted { $0.range.lowerBound < $1.range.lowerBound }
+        self.codeLines = markup.codeLines
+        self.proseIndex = proseIndex
+    }
+}
+@MainActor final class RustWorkspaceEditor {
+    private struct MarkupLayoutInputs: Equatable {
+        let projection: UUID
+        let revision: UUID
+        let selectedBlockRows: Range<Int>?
+        let opening: Bool
+        let sourceTable: Int?
+        let tableSourceVisible: Bool
+        let tableHeights: [Int: CGFloat]
+        let diagramSizes: [Int: CGSize]
+        let blockWidth: CGFloat
+    }
+
+    private static let mode = ProcessInfo.processInfo.environment["HICKORY_RUST_EDITOR"]
+    static let isEnabled = mode != "0"
+
+    static func shouldMount(path: String, byteCount: Int) -> Bool {
+        guard isEnabled else { return false }
+        return mode == "1" || usesBoundedRustEditor(path: path, byteCount: byteCount)
+    }
+
+    static let retainedDraftThreshold = 8 * 1024 * 1024
+    private static let markupPalette = RustMarkupStyle.allCases.map(\.attributes)
+    private static let semanticPalette = NativeSemanticColor.allCases.map(\.color)
+    private weak var buffer: DocumentBuffer?
+    private let identity = UUID()
+    private let sourceDraftHistory = SourceDraftHistory()
+    private var revision: UUID
+    private var multiSelectionRevision: UUID?
+    private var reflectingWorkspaceDraft = false
+    private var source: ExactSourceText
+    private var observer: NSObjectProtocol?
+    private var viewportSizeObserver: NSObjectProtocol?
+    private var diagramLayout: (width: CGFloat, widest: CGFloat)?
+    private var measurementPending = false
+    private var snapshotPending = false
+    private var pendingMarkup: (identity: UUID, snapshot: RustEditorSnapshot, task: Task<Void, Never>)?
+    private var preparedMarkup: (identity: UUID, projection: RustMarkupProjection)?
+    private var appliedMarkupLayout: (inputs: MarkupLayoutInputs, generation: UInt64)?
+    private var markupLayoutPending = false
+    private var openingTask: Task<Void, Never>?
+    private var semanticTask: Task<Void, Never>?
+    private var openingProjection: RustMarkupProjection?
+    let surface: RustEditorSurface
+    var showSnapshot: ((UUID, RustEditorSnapshot) -> Void)?
+    #if HICKORY_EDITOR_COLLABORATION
+    private var room: RustEditorRoom?
+    private var roomAddress: WorkspaceRustRoomAddress?
+    private var roomAdmitted = false
+    private var roomRetired = false
+    private var roomConfirmation: Task<Void, Never>?
+    private var roomRead = UUID()
+    #endif
+
+    init?(_ buffer: DocumentBuffer, prepared: RustEditorSnapshot? = nil) {
+        let font = NSFont.monospacedSystemFont(ofSize: 13, weight: .regular)
+        let current = buffer.sourceRevision
+        let mounted: RustEditorSurface?
+        if let snapshot = prepared ?? current.retainedSnapshot {
+            mounted = RustEditorSurface(snapshot: snapshot, font: font)
+        } else {
+            mounted = RustEditorSurface(text: current.text, font: font)
+        }
+        guard let surface = mounted else { return nil }
+        self.buffer = buffer
+        self.surface = surface
+        revision = buffer.sourceEditIdentity
+        source = current
+        let editor = surface.editor
+        let opened = editor.document.snapshot()
+        if opened.length > Self.retainedDraftThreshold || current.isRetained {
+            buffer.retainSavedSource(ExactSourceText(opened))
+        }
+        editor.wrapsSourceLines = rustParagraphWrappingEnabled || ProcessInfo.processInfo.environment["HICKORY_RUST_WRAP"] == "1"
+        editor.documentUndoManager = UndoManager()
+        _ = editor.setSelection(buffer.selection, reveal: false)
+        editor.permitsEdit = { [weak self] in self?.canEdit == true }
+        editor.didEdit = { [weak self] snapshot, selection in
+            self?.captureEditorChange(snapshot, selection)
+        }
+        editor.didSelect = { [weak self] selection in
+            guard let self, let buffer = self.buffer, self.revision == buffer.sourceEditIdentity else { return }
+            buffer.snippets.selectionChanged(selection)
+            if !buffer.applyingMulti, let primary = buffer.multiRanges.first, primary != selection {
+                buffer.clearMulti()
+            }
+            buffer.selection = selection
+            if self.preparedMarkup != nil || self.openingProjection != nil {
+                self.scheduleMarkupLayout()
+            }
+        }
+        editor.didRevealProjectedSource = { [weak self] in self?.refreshMarkup() }
+        buffer.sourceEditorState = { [weak self] in
+            guard let self else { return nil }
+            return NativeSourceEditorState(identity: self.identity, sourceRevision: self.source, selection: self.surface.editor.sourceSelection,
+                composing: self.surface.editor.isComposingText, editable: self.canEdit,
+                attached: self.surface.editor.window != nil,
+                selections: self.buffer.map { buffer in
+                    self.multiSelectionRevision == buffer.sourceEditIdentity ? max(1, buffer.multiRanges.count) : 1
+                } ?? 1)
+        }
+        buffer.focusSource = { [weak editor] in
+            guard let editor else { return }
+            editor.window?.makeFirstResponder(editor)
+        }
+        buffer.selectSourceRange = { [weak self] range, source in
+            guard let self, self.revision == self.buffer?.sourceEditIdentity, self.source.matches(source) else { return false }
+            guard !self.surface.editor.isComposingText else { return false }
+            return self.surface.editor.setSelection(range)
+        }
+        buffer.applySourceEdits = { [weak self] edits, source in
+            self?.applySourceEdits(edits, from: source) == true
+        }
+        buffer.selectRetainedSearchRange = { [weak self] range, expected in
+            guard let self, self.revision == self.buffer?.sourceEditIdentity, let expected = expected.retainedSnapshot,
+                  !self.surface.editor.isComposingText,
+                  expected.hasSameText(as: self.surface.editor.document.snapshot()) else { return false }
+            return self.surface.editor.setSelection(range)
+        }
+        buffer.applyRetainedSearchEdits = { [weak self] edits, expected in
+            guard let self, let expected = expected.retainedSnapshot else { return false }
+            return self.applySourceEdits(edits, in: expected)
+        }
+        buffer.applyElementDraft = { [weak self] edit, source, selection in
+            self?.applySourceEdits([edit], from: source, selection: selection) == true
+        }
+        buffer.applyLanguageCompletion = { [weak self] range, insert, source, selection in
+            guard let self, self.surface.editor.sourceSelection == selection else { return false }
+            return self.apply(NativeSourceEdit(range: range, text: insert), from: source, table: false)
+        }
+        buffer.applyCompletionDraft = { [weak self] draft, selection in
+            self?.applyCompletion(draft, from: selection) == true
+        }
+        buffer.canReflectWorkspaceEdits = { [weak self] edits, source in
+            guard let self, let buffer = self.buffer, self.revision == buffer.sourceEditIdentity else { return false }
+            return self.workspaceDraftBatch(edits, before: source) != nil
+        }
+        buffer.reflectWorkspaceEdits = { [weak self] edits, before, after in
+            self?.applyWorkspaceDraft(edits, before: before, after: after, modelCommitted: true) == true
+        }
+        buffer.adoptSourceDraft = { [weak self] before, after, change in
+            guard let self, let buffer = self.buffer else { return false }
+            let patch = SourcePatch(path: buffer.file.path, before: before, after: after, edits: [change])
+            guard let edits = try? checkedWorkspaceEdits(patch) else { return false }
+            return self.applyWorkspaceDraft(edits, before: before, after: after, modelCommitted: false)
+        }
+        editor.handleSourceInput = { [weak self] range, text, caret in
+            self?.handleSourceInput(range, text: text, caret: caret) == true
+        }
+        editor.handleInputCommand = { [weak self] command in
+            guard let self, let buffer = self.buffer, self.canEdit, buffer.snippets.isActive else { return false }
+            switch command {
+            case #selector(NSResponder.insertTab(_:)): return buffer.snippets.move(1)
+            case #selector(NSResponder.insertBacktab(_:)): return buffer.snippets.move(-1)
+            case #selector(NSResponder.cancelOperation(_:)): return buffer.snippets.finish()
+            default: return false
+            }
+        }
+        buffer.snippets.commit = { [weak self] input, before in
+            guard let self, let buffer = self.buffer,
+                  let plan = snippetChangePlan(path: buffer.file.path, before: before.source, input: input) else { return false }
+            let selection = NSRange(location: input.selection.from, length: input.selection.to - input.selection.from)
+            return self.commitSourceDraft(plan, before: before.source, selection: selection, context: self.historyContext(input.session))
+        }
+        buffer.snippets.commitParallel = { [weak self] change, before in
+            guard let self, let buffer = self.buffer else { return false }
+            let next = change.state
+            let plan = self.selectionPlan(path: buffer.file.path, before: before, after: next.source, edits: change.edits,
+                                          title: "Edit template fields")
+            let context = SourceSnippetHistoryContext(fields: [], active: 0, current: 0, parallel: next)
+            return self.commitSourceDraft(plan, before: before, selection: next.selections[next.primaryIndex], context: context)
+        }
+        buffer.renderMultiSelection = { [weak self] in
+            guard let self, let buffer = self.buffer else { return }
+            self.multiSelectionRevision = buffer.multiRanges.count > 1 && self.source.matches(buffer.multiSource)
+                ? buffer.sourceEditIdentity : nil
+            self.scheduleMeasurement()
+        }
+        buffer.applyTableEdit = { [weak self] edit, source in self?.apply(edit, from: source, table: true) == true }
+        buffer.renderMarkup = { [weak self] in self?.refreshMarkup() }
+        buffer.renderLanguage = { [weak self] tokens, source in self?.renderLanguage(tokens, for: source) }
+        refreshCachedLanguage()
+        buffer.canUndoSource = { [weak self] in self?.history(redo: false, perform: false) == true }
+        buffer.canRedoSource = { [weak self] in self?.history(redo: true, perform: false) == true }
+        buffer.undoSource = { [weak self] in self?.history(redo: false, perform: true) == true }
+        buffer.redoSource = { [weak self] in self?.history(redo: true, perform: true) == true }
+        buffer.captureRecoveryViewport = { [weak surface] in surface?.scroll.contentView.bounds.origin ?? .zero }
+        buffer.navigate = { [weak self] fraction in
+            guard let self, let buffer = self.buffer,
+                  self.revision == buffer.sourceEditIdentity,
+                  self.surface.editor.window != nil else { return }
+            let editor = self.surface.editor
+            let count = editor.document.snapshot().lineCount
+            if editor.scroll(toLine: Int(Double(count - 1) * min(1, max(0, fraction)))) {
+                // Minimap navigation has final viewport geometry on return.
+                // Publish its bounded rows with the jump to avoid a stale gutter.
+                self.publishVisibleRows(in: buffer)
+            }
+        }
+        buffer.revealDebugLine = { [weak editor] in editor?.scroll(toLine: $0) == true }
+        let clip = surface.scroll.contentView
+        clip.postsBoundsChangedNotifications = true
+        observer = NotificationCenter.default.addObserver(forName: NSView.boundsDidChangeNotification, object: clip, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated { self?.scheduleMeasurement() }
+        }
+        viewportSizeObserver = NotificationCenter.default.addObserver(forName: NSView.frameDidChangeNotification, object: clip, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated { self?.scheduleMeasurement() }
+        }
+        #if HICKORY_EDITOR_COLLABORATION
+        beginRoomWhenEligible()
+        #endif
+    }
+
+    private func captureEditorChange(_ snapshot: RustEditorSnapshot, _ selection: NSRange) {
+        guard let buffer else { return }
+        let draft: ExactSourceText
+        if snapshot.length > Self.retainedDraftThreshold || source.isRetained {
+            draft = ExactSourceText(snapshot)
+        } else {
+            guard let text = snapshot.string(in: 0..<snapshot.length) else { return }
+            draft = ExactSourceText(text)
+        }
+        semanticTask?.cancel()
+        source = draft
+        #if HICKORY_EDITOR_COLLABORATION
+        if room != nil { buffer.liveRoomPending = true }
+        #endif
+        buffer.publishNativeSource(draft)
+        revision = buffer.sourceEditIdentity
+        retireFullMarkup()
+        retireOpeningMarkup()
+        buffer.clearMulti()
+        buffer.selection = selection
+        scheduleMeasurement(sourceChanged: true)
+        startOpeningMarkup()
+        #if HICKORY_EDITOR_COLLABORATION
+        if room != nil { queueRoomConfirmation() }
+        #endif
+    }
+
+    #if HICKORY_EDITOR_COLLABORATION
+    func beginRoomWhenEligible() {
+        guard room == nil, let buffer, let address = WorkspaceRustRoomAddress.invitation(buffer) else { return }
+        // The startup observation can have received a newer, authorized
+        // version while the native view was already reading the first one.
+        synchronize()
+        let editor = surface.editor
+        let expected = editor.document.snapshot()
+        guard revision == buffer.sourceEditIdentity, expected.matchesText(buffer.base),
+              let room = RustEditorRoom(surface: surface, endpoint: address.endpoint, session: address.engine.session,
+                                        adoptingSavedSource: expected) else { return }
+        self.room = room
+        roomAddress = address
+        buffer.liveRoomStatus = "Live room · connecting"
+        buffer.confirmLiveSave = { [weak self] engine in
+            await self?.confirmRoomSave(using: engine, explicit: true)
+        }
+        editor.didApplyRemote = { [weak self] snapshot, selection in
+            guard let self, self.roomAddressIsCurrent else { return }
+            self.captureEditorChange(snapshot, selection)
+        }
+        room.didChangeState = { [weak self] state in self?.roomChanged(state) }
+    }
+
+    private var roomAddressIsCurrent: Bool {
+        guard !roomRetired, let buffer else { return false }
+        return roomAddress?.matches(buffer) == true
+    }
+
+    func checkRoomAddress() {
+        if room != nil && !roomAddressIsCurrent { retireRoom() }
+    }
+
+    func suspendRoom() { room?.suspend() }
+    func resumeRoom() {
+        if roomAddressIsCurrent { room?.resume() }
+    }
+
+    private func retireRoom() {
+        guard let room, !roomRetired else { return }
+        roomRetired = true
+        roomConfirmation?.cancel()
+        buffer?.liveRoomStatus = "Live room · reopen source"
+        // Freeze edits and retire the socket before an obsolete reply can
+        // affect a resource that was renamed or replaced by the workspace.
+        room.suspend()
+        surface.editor.refreshEditingAppearance()
+        Task { await room.close() }
+    }
+
+    private func roomChanged(_ state: RustEditorRoom.State) {
+        guard roomAddressIsCurrent, let buffer else { return }
+        switch state {
+        case .connecting: buffer.liveRoomStatus = "Live room · connecting"
+        case .synced:
+            if !roomAdmitted {
+                roomAdmitted = true
+                // The bytes still match. Rebind revision-scoped projections
+                // to the admitted replica while leaving selection and scroll in place.
+                scheduleMeasurement(sourceChanged: true)
+                refreshCachedLanguage()
+                refreshMarkup()
+            }
+            queueRoomConfirmation()
+        case .offline: buffer.liveRoomStatus = buffer.dirty ? "Live room · offline draft" : "Live room · offline"
+        case .failed, .closed:
+            buffer.liveRoomStatus = "Live room · reopen source"
+            roomConfirmation?.cancel()
+        }
+        surface.editor.refreshEditingAppearance()
+    }
+
+    private func queueRoomConfirmation() {
+        guard roomAddressIsCurrent, let buffer, let engine = roomAddress?.engine else { return }
+        roomConfirmation?.cancel()
+        if room?.state != .synced {
+            if roomAdmitted { buffer.liveRoomStatus = "Live room · offline draft" }
+            return
+        }
+        guard buffer.dirty else { buffer.liveRoomStatus = "Live room · saved"; return }
+        buffer.liveRoomStatus = "Live room · saving…"
+        roomConfirmation = Task { [weak self] in
+            do { try await Task.sleep(for: .milliseconds(900)) } catch { return }
+            await self?.confirmRoomSave(using: engine, explicit: false)
+        }
+    }
+
+    private func confirmRoomSave(using engine: Engine, explicit: Bool) async {
+        guard let buffer else { return }
+        if explicit { roomConfirmation?.cancel() }
+        guard roomAddressIsCurrent, room?.state == .synced, let address = roomAddress,
+              address.engine.origin == engine.origin, address.engine.session === engine.session else {
+            if explicit { buffer.error = "The live room is unavailable. The draft remains in this editor." }
+            return
+        }
+        let stamp = UUID()
+        roomRead = stamp
+        let snapshot = source
+        let identity = revision
+        func current() -> Bool {
+            !Task.isCancelled && roomRead == stamp && roomAddressIsCurrent && room?.state == .synced
+                && buffer.sourceEditIdentity == identity && revision == identity
+        }
+        buffer.error = ""
+        if let receipt = await address.readPublished(snapshot, current: current), current() {
+            WorkspaceRustRoomAddress.publish(receipt, to: buffer)
+            return
+        }
+        guard current() else { return }
+        buffer.liveRoomStatus = "Live room · save unconfirmed"
+        if explicit { buffer.error = "The engine has not confirmed these live edits on disk. The draft remains in this editor." }
+    }
+    #endif
+
+    deinit {
+        openingTask?.cancel()
+        pendingMarkup?.task.cancel()
+        semanticTask?.cancel()
+        #if HICKORY_EDITOR_COLLABORATION
+        roomConfirmation?.cancel()
+        #endif
+        if let observer { NotificationCenter.default.removeObserver(observer) }
+        if let viewportSizeObserver { NotificationCenter.default.removeObserver(viewportSizeObserver) }
+    }
+
+    private var canEdit: Bool {
+        guard let buffer else { return false }
+        #if HICKORY_EDITOR_COLLABORATION
+        if let room, !roomAddressIsCurrent || !roomAdmitted || room.state == .failed || room.state == .closed { return false }
+        #endif
+        return (surface.editor.window != nil || reflectingWorkspaceDraft) && !buffer.saving && !buffer.readOnly
+            && !buffer.resourceDeleted && revision == buffer.sourceEditIdentity
+    }
+
+    var isAttached: Bool { surface.editor.window != nil }
+
+    /// The Rust line index uses LF and the editor exposes UTF-16 positions.
+    /// Only the mounted revision can answer for the workspace selection.
+    func indexedPosition(at offset: Int) -> [String: Int]? {
+        guard let buffer, revision == buffer.sourceEditIdentity else { return nil }
+        let snapshot = surface.editor.document.snapshot()
+        guard let line = snapshot.line(at: offset), let range = snapshot.line(line) else { return nil }
+        return ["line": line, "character": offset - range.lowerBound]
+    }
+
+    private func history(redo: Bool, perform: Bool) -> Bool {
+        let editor = surface.editor
+        guard canEdit else { return false }
+        return perform ? editor.replayUndo(redo: redo) : editor.canReplayUndo(redo: redo)
+    }
+
+    func synchronize() {
+        guard let buffer, revision != buffer.sourceEditIdentity else { return }
+        #if HICKORY_EDITOR_COLLABORATION
+        if room != nil { retireRoom(); return }
+        #endif
+        retireOpeningMarkup()
+        retireFullMarkup()
+        source = buffer.sourceRevision
+        revision = buffer.sourceEditIdentity
+        if let snapshot = source.retainedSnapshot {
+            surface.editor.synchronize(source: snapshot, selection: buffer.selection)
+        } else {
+            surface.editor.synchronize(source: source.text, selection: buffer.selection)
+        }
+        scheduleMeasurement(sourceChanged: true)
+        refreshCachedLanguage()
+        refreshMarkup()
+        startOpeningMarkup()
+    }
+
+    private func refreshCachedLanguage() {
+        semanticTask?.cancel()
+        if let language = buffer?.language { renderLanguage(language.tokens, for: language.tokenSource) }
+    }
+
+    private func renderLanguage(_ tokens: [NativeSemanticToken], for text: String) {
+        guard let buffer, buffer.sourceRevision.matches(text) else { return }
+        semanticTask?.cancel()
+        let expected = buffer.sourceEditIdentity
+        let provider = buffer.language
+        let snapshot = surface.editor.document.snapshot()
+        semanticTask = Task { [weak self] in
+            let job = Task.detached(priority: .userInitiated) { () -> EditorStyleIndex? in
+                var spans: [EditorStyleIndex.Span] = []
+                let length = snapshot.length
+                for token in tokens {
+                    guard !Task.isCancelled else { return nil }
+                    let range = token.range
+                    guard range.location >= 0, range.location < length, range.length > 0,
+                          range.length <= length - range.location,
+                          snapshot.line(at: range.location) != nil,
+                          snapshot.line(at: NSMaxRange(range)) != nil else { continue }
+                    spans.append(EditorStyleIndex.Span(range: range.location..<NSMaxRange(range),
+                                                       paletteIndex: NativeSemanticColor(token.kind).rawValue))
+                }
+                spans.sort { $0.range.lowerBound < $1.range.lowerBound }
+                return EditorStyleIndex(source: snapshot, spans: spans)
+            }
+            let prepared = await withTaskCancellationHandler(operation: { await job.value }, onCancel: { job.cancel() })
+            guard !Task.isCancelled, let prepared, let self, let buffer = self.buffer,
+                  self.revision == expected, buffer.sourceEditIdentity == expected,
+                  buffer.language === provider else { return }
+            self.surface.editor.presentForeground(prepared, palette: Self.semanticPalette)
+        }
+    }
+
+    private func workspaceDraftBatch(_ edits: [NativeSourceEdit], before: String) -> [EditorReplacement]? {
+        guard let buffer, !buffer.readOnly, !buffer.saving, !buffer.resourceDeleted else { return nil }
+        #if HICKORY_EDITOR_COLLABORATION
+        guard room == nil else { return nil }
+        #endif
+        let editor = surface.editor
+        let snapshot = editor.document.snapshot()
+        guard editor.isEditable, !editor.isComposingText, source.matches(before),
+              validSourceEdits(edits, length: snapshot.length) else { return nil }
+        let sorted = edits.sorted { $0.range.location < $1.range.location }
+        guard sorted.allSatisfy({
+            snapshot.line(at: $0.range.location) != nil && snapshot.line(at: NSMaxRange($0.range)) != nil
+        }) else { return nil }
+        return sorted.map { EditorReplacement(range: $0.range.location..<NSMaxRange($0.range), text: $0.text) }
+    }
+
+    private func applyWorkspaceDraft(_ edits: [NativeSourceEdit], before: String, after: String, modelCommitted: Bool) -> Bool {
+        guard let buffer, !reflectingWorkspaceDraft, buffer.sourceRevision.matches(modelCommitted ? after : before),
+              modelCommitted || revision == buffer.sourceEditIdentity,
+              let batch = workspaceDraftBatch(edits, before: before) else { return false }
+        let editor = surface.editor
+        var selection = editor.sourceSelection
+        for edit in edits.sorted(by: { $0.range.location > $1.range.location }) {
+            let replacement = SourceReplacement(from: edit.range.location, to: NSMaxRange(edit.range), text: edit.text)
+            selection = replacement.reviewedSelection(selection)
+        }
+        let previous = revision
+        reflectingWorkspaceDraft = true
+        revision = buffer.sourceEditIdentity
+        defer { reflectingWorkspaceDraft = false }
+        guard editor.replaceBatch(batch, in: editor.document.snapshot(), selection: selection, preserveViewport: true) else {
+            revision = previous
+            return false
+        }
+        return source.matches(after)
+    }
+
+    private func applySourceEdits(_ edits: [NativeSourceEdit], from source: String, selection: NSRange? = nil) -> Bool {
+        guard canEdit, !surface.editor.isComposingText, self.source.matches(source) else { return false }
+        return applySourceEdits(edits, in: surface.editor.document.snapshot(), selection: selection)
+    }
+
+    private func applySourceEdits(_ edits: [NativeSourceEdit], in expected: RustEditorSnapshot, selection: NSRange? = nil) -> Bool {
+        let editor = surface.editor
+        guard canEdit, !editor.isComposingText else { return false }
+        let snapshot = editor.document.snapshot()
+        guard expected.hasSameText(as: snapshot) else { return false }
+        guard validSourceEdits(edits, length: snapshot.length) else { return false }
+        let batch = edits.sorted { $0.range.location < $1.range.location }.map {
+            EditorReplacement(range: $0.range.location..<NSMaxRange($0.range), text: $0.text)
+        }
+        return editor.replaceBatch(batch, in: snapshot, selection: selection)
+    }
+
+    private func apply(_ edit: NativeSourceEdit, from source: String, table: Bool) -> Bool {
+        let editor = surface.editor
+        guard canEdit, !editor.isComposingText, self.source.matches(source) else { return false }
+        let snapshot = editor.document.snapshot()
+        guard validSourceEdits([edit], length: snapshot.length) else { return false }
+        let selection = table ? selectionAfterSourceEdit(editor.sourceSelection, edit: edit) : nil
+        return editor.replace(edit.range.location..<NSMaxRange(edit.range), in: snapshot, with: edit.text,
+                              selection: selection, preserveViewport: table)
+    }
+
+    private func applyCompletion(_ draft: CompletionDraft, from selection: NSRange) -> Bool {
+        let editor = surface.editor
+        guard let buffer, canEdit, !editor.isComposingText, editor.sourceSelection == selection,
+              source.matches(draft.before), exactUTF8(draft.path, buffer.file.path),
+              draft.selection.from >= 0, draft.selection.to >= draft.selection.from else { return false }
+        let selected = NSRange(location: draft.selection.from, length: draft.selection.to - draft.selection.from)
+        if let batch = draft.caretBatch {
+            guard source.matches(buffer.multiSource), buffer.multiRanges == batch.before,
+                  batch.before.first == selection, batch.after.first == selected, !buffer.snippets.isActive else { return false }
+            let context = SourceSnippetHistoryContext(fields: [], active: 0, current: 0, parallel: batch.parallel, ranges: batch.after)
+            return commitSourceDraft(draft.plan, before: draft.before, selection: selected, context: context)
+        }
+        guard buffer.multiRanges.isEmpty, buffer.snippets.parallel == nil else { return false }
+        let snippet = draft.continuing ?? beginSnippet(draft.plan.patches.first?.after ?? draft.before, fields: draft.fields)
+        if snippet == nil && draft.fields.contains(where: { $0.index > 0 }) { return false }
+        return commitSourceDraft(draft.plan, before: draft.before, selection: selected, context: snippet.map(historyContext))
+    }
+
+    private func historyContext(_ snippet: SnippetSession) -> SourceSnippetHistoryContext {
+        SourceSnippetHistoryContext(fields: snippet.fields, active: snippet.active, current: snippet.current, scopes: snippet.scopes)
+    }
+
+    private func handleSourceInput(_ range: Range<Int>, text: String, caret: Int?) -> Bool {
+        guard let buffer, canEdit else { return false }
+        let selected = NSRange(location: range.lowerBound, length: range.count)
+        if buffer.multiRanges.count > 1, source.matches(buffer.multiSource) {
+            let before = buffer.multiSource
+            if buffer.snippets.parallel != nil {
+                if buffer.snippets.inputParallel(source: before, primaryRange: selected, text: text) { return true }
+                _ = buffer.snippets.finish()
+            }
+            guard let batch = buffer.prepareMultipleReplacement(text, affected: selected) else {
+                return !buffer.multiRanges.isEmpty
+            }
+            let changed = NSMutableString(string: before)
+            for edit in batch.edits.reversed() { changed.replaceCharacters(in: edit.range, with: edit.text) }
+            let plan = selectionPlan(path: buffer.file.path, before: before, after: changed as String, edits: batch.edits,
+                                     title: "Edit selections")
+            let context = SourceSnippetHistoryContext(fields: [], active: 0, current: 0, ranges: batch.carets)
+            if !commitSourceDraft(plan, before: before, selection: batch.carets[0], context: context) {
+                buffer.snippets.reportFailure("The selected ranges changed. Reselect them and try again.")
+            }
+            return true
+        }
+        guard let snippet = buffer.snippets.active else { return false }
+        return buffer.snippets.input(source: snippet.source, range: selected, text: text, caret: caret) != nil
+    }
+
+    private func selectionPlan(path: String, before: String, after: String, edits: [NativeSourceEdit], title: String) -> ChangePlan {
+        let replacements = edits.map { SourceReplacement(from: $0.range.location, to: NSMaxRange($0.range), text: $0.text) }
+        let patches = exactUTF8(before, after) ? [] : [SourcePatch(path: path, before: before, after: after, edits: replacements)]
+        return ChangePlan(title: title, patches: patches)
+    }
+
+    private func commitSourceDraft(_ plan: ChangePlan, before: String, selection: NSRange, context: SourceSnippetHistoryContext?) -> Bool {
+        guard let buffer, canEdit, !surface.editor.isComposingText, source.matches(before) else { return false }
+        let editor = surface.editor
+        return sourceDraftHistory.commit(plan, path: buffer.file.path, before: before, selectionBefore: editor.sourceSelection,
+            selectionAfter: selection, contextBefore: buffer.snippets.historyContext, contextAfter: context,
+            manager: editor.usesReplicaUndo ? nil : editor.undoManager,
+            read: { [weak buffer] in buffer?.text ?? "" },
+            apply: { [weak self] edits, before, selection in
+                guard let self, self.canEdit, self.source.matches(before),
+                      !self.surface.editor.isComposingText else { return false }
+                let editor = self.surface.editor
+                if edits.isEmpty { return editor.setSelection(selection) }
+                let snapshot = editor.document.snapshot()
+                guard validSourceEdits(edits, length: snapshot.length) else { return false }
+                let batch = edits.map { EditorReplacement(range: $0.range.location..<NSMaxRange($0.range), text: $0.text) }
+                return editor.applyReviewedReplacements(batch, in: snapshot, selection: selection)
+            },
+            notice: { [weak buffer] message in buffer?.snippets.reportFailure(message) },
+            restoreContext: { [weak buffer] context in buffer?.snippets.restoreHistory(context) },
+            contextCost: snippetHistoryCost, discardContext: { [weak buffer] in _ = buffer?.snippets.finish() })
+    }
+
+    func startOpeningMarkup() {
+        // Rebuild the readable head after each revision. The full projection
+        // cancels this work when it has an exact parse to prepare.
+        guard let buffer, revision == buffer.sourceEditIdentity, openingTask == nil, openingProjection == nil,
+              pendingMarkup == nil, preparedMarkup == nil,
+              ["md", "markdown"].contains((buffer.file.path as NSString).pathExtension.lowercased()) else { return }
+        let snapshot = surface.editor.document.snapshot()
+        guard snapshot.length > openingMarkupLimit, buffer.permitsInlineFormatting(length: snapshot.length) else { return }
+        let expected = revision, path = buffer.file.path
+        openingTask = Task { [weak self] in
+            guard !Task.isCancelled else { return }
+            let job = Task.detached(priority: .userInitiated) {
+                RustMarkupProjection.opening(source: snapshot, path: path)
+            }
+            let prepared = await withTaskCancellationHandler(operation: { await job.value }, onCancel: { job.cancel() })
+            guard !Task.isCancelled, let self, let buffer = self.buffer,
+                  self.revision == expected, buffer.sourceEditIdentity == expected, buffer.file.path == path,
+                  buffer.permitsInlineFormatting(length: snapshot.length),
+                  snapshot.matches(self.surface.editor.document.snapshot()), let prepared else { return }
+            self.openingProjection = prepared
+            self.installMarkup(prepared, opening: true)
+        }
+    }
+
+    private func retireOpeningMarkup() {
+        openingTask?.cancel()
+        openingTask = nil
+        openingProjection = nil
+    }
+
+    private func retireFullMarkup() {
+        pendingMarkup?.task.cancel()
+        pendingMarkup = nil
+        preparedMarkup = nil
+        diagramLayout = nil
+    }
+
+    func refreshMarkup() {
+        guard let buffer, revision == buffer.sourceEditIdentity else { retireFullMarkup(); return }
+        let identity = buffer.inlineMarkupIdentity
+        let snapshot = surface.editor.document.snapshot()
+        if let preparedMarkup, preparedMarkup.identity == identity, preparedMarkup.projection.source.matches(snapshot) {
+            scheduleMarkupLayout()
+            return
+        }
+        if let pendingMarkup, pendingMarkup.identity == identity, pendingMarkup.snapshot.matches(snapshot) { return }
+        retireFullMarkup()
+        guard let markup = buffer.currentInlineMarkup else {
+            if let openingProjection, openingProjection.source.matches(snapshot) {
+                installMarkup(openingProjection, opening: true)
+            }
+            return
+        }
+        retireOpeningMarkup()
+        let expected = revision
+        let task = Task { [weak self] in
+            let job = Task.detached(priority: .userInitiated) {
+                RustMarkupProjection(markup: markup, source: snapshot)
+            }
+            let prepared = await withTaskCancellationHandler(operation: { await job.value }, onCancel: { job.cancel() })
+            guard !Task.isCancelled, let self else { return }
+            self.pendingMarkup = nil
+            guard let prepared, self.revision == expected, self.buffer?.sourceEditIdentity == expected,
+                  self.buffer?.inlineMarkupIdentity == identity,
+                  self.buffer?.currentInlineMarkup != nil,
+                  snapshot.matches(self.surface.editor.document.snapshot()) else { return }
+            self.preparedMarkup = (identity, prepared)
+            self.installMarkup(prepared)
+        }
+        pendingMarkup = (identity, snapshot, task)
+    }
+
+    private func scheduleMarkupLayout() {
+        guard !markupLayoutPending else { return }
+        markupLayoutPending = true
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            self.markupLayoutPending = false
+            guard let buffer = self.buffer, self.revision == buffer.sourceEditIdentity else { return }
+            let snapshot = self.surface.editor.document.snapshot()
+            if let prepared = self.preparedMarkup, prepared.identity == buffer.inlineMarkupIdentity,
+               prepared.projection.source.matches(snapshot) {
+                self.installMarkup(prepared.projection)
+            } else if let opening = self.openingProjection, opening.source.matches(snapshot) {
+                self.installMarkup(opening, opening: true)
+            }
+        }
+    }
+
+    private func installMarkup(_ projection: RustMarkupProjection, opening: Bool = false) {
+        guard let buffer else { return }
+        let editor = surface.editor
+        let snapshot = projection.source
+        let selected = editor.sourceSelection
+        guard let first = snapshot.line(at: selected.location), let last = snapshot.line(at: NSMaxRange(selected)) else { return }
+        let selectionLines = first..<(last + 1)
+        let blockWidth = max(1, editor.blockViewportWidth)
+        let inputs = MarkupLayoutInputs(
+            projection: projection.layoutIdentity, revision: revision,
+            selectedBlockRows: projection.blockLines.intersects(integersIn: selectionLines) ? selectionLines : nil,
+            opening: opening, sourceTable: buffer.sourceTable, tableSourceVisible: buffer.tableSourceVisible,
+            tableHeights: buffer.tableHeights, diagramSizes: buffer.diagramSizes, blockWidth: blockWidth
+        )
+        if let appliedMarkupLayout, appliedMarkupLayout.inputs == inputs,
+           appliedMarkupLayout.generation == editor.presentationGeneration {
+            scheduleMeasurement()
+            return
+        }
+        let parsedSource = projection.parsedSource
+        let openingTables = Dictionary(uniqueKeysWithValues: editor.subviews.compactMap { view -> (String, NSHostingView<RustTableProjection>)? in
+            guard !opening, let host = view as? NSHostingView<RustTableProjection>,
+                  host.rootView.previewOnly, let id = host.identifier else { return nil }
+            return (id.rawValue, host)
+        })
+        var tableUpgrades: [(NSHostingView<RustTableProjection>, RustTableProjection)] = []
+        let expected = inputs.revision
+        var widestDiagram: CGFloat = 0
+        var blocks: [EditorBlock] = []
+        var end = 0
+        for candidate in projection.blocks {
+            let rows = candidate.lines
+            guard rows.lowerBound >= end, !rows.overlaps(selectionLines) else { continue }
+            let block: EditorBlock
+            switch candidate.content {
+            case .table(var table):
+                guard !inputs.tableSourceVisible, table.id != inputs.sourceTable else { continue }
+                table.preferredHeight = inputs.tableHeights[table.id]
+                let viewID = "rust-table:\(table.id)"
+                let reveal: () -> Void = { [weak self] in self?.reveal(table.range, id: table.id, revision: expected) }
+                if let mounted = openingTables[viewID] {
+                    tableUpgrades.append((mounted, RustTableProjection(table: table, source: parsedSource, buffer: buffer,
+                                                                      previewOnly: false, reveal: reveal)))
+                }
+                block = EditorBlock(lines: rows, height: table.height, viewID: viewID, makeView: { [weak buffer] in
+                    guard let buffer else { return NSView() }
+                    let host = NSHostingView(rootView: RustTableProjection(table: table, source: parsedSource, buffer: buffer,
+                                                                          previewOnly: opening, reveal: reveal))
+                    host.identifier = NSUserInterfaceItemIdentifier(viewID)
+                    host.sizingOptions = []
+                    return host
+                })
+            case .equation(let equation, let range):
+                guard equation.id != inputs.sourceTable else { continue }
+                let viewID = "rust-equation:\(equation.id)"
+                block = EditorBlock(lines: rows, height: 84, viewID: viewID, makeView: { [weak self] in
+                    let host = NSHostingView(rootView: RustEquationBlock(equation: equation, raw: snapshot.string(in: range) ?? equation.body) {
+                        self?.reveal(NSRange(location: equation.range.location, length: 0), id: equation.id, revision: expected)
+                    })
+                    host.identifier = NSUserInterfaceItemIdentifier(viewID)
+                    host.sizingOptions = []
+                    return host
+                })
+            case .diagram(let diagram):
+                guard !opening, !inputs.tableSourceVisible, diagram.id != inputs.sourceTable else { continue }
+                let size = inputs.diagramSizes[diagram.id] ?? CGSize(width: 200, height: 80)
+                if diagram.renderer != "terminal" { widestDiagram = max(widestDiagram, size.width) }
+                let height: CGFloat = diagram.renderer == "terminal" ? 180 : max(24, ceil(size.height * min(1, blockWidth / max(1, size.width))))
+                let viewID = "rust-diagram:\(diagram.id)"
+                block = EditorBlock(lines: rows, height: height, viewID: viewID, makeView: { [weak self, weak buffer] in
+                    guard let buffer else { return NSView() }
+                    let reveal: () -> Void = { [weak self] in self?.reveal(diagram.range, id: diagram.id, revision: expected) }
+                    let host = NSHostingView(rootView: NativeDiagramPreview(diagram: diagram, buffer: buffer, editSource: reveal)
+                        .contextMenu { Button("Show source", action: reveal) })
+                    host.identifier = NSUserInterfaceItemIdentifier(viewID)
+                    host.sizingOptions = []
+                    return host
+                })
+            }
+            blocks.append(block)
+            end = rows.upperBound
+        }
+        let inline = projection.inline.compactMap { item -> EditorInlineView? in
+            let equation = item.equation
+            guard equation.id != inputs.sourceTable else { return nil }
+            let id = "rust-inline-equation:\(equation.id)"
+            return EditorInlineView(line: item.line, range: item.range, id: id) { [weak self] measure in
+                let view = NSHostingView(rootView: RustEquationBlock(equation: equation, raw: "", onSize: measure) {
+                    self?.reveal(NSRange(location: equation.range.location, length: 0), id: equation.id, revision: expected)
+                })
+                view.identifier = NSUserInterfaceItemIdentifier(id)
+                view.sizingOptions = []
+                return view
+            }
+        }
+        if editor.present(blocks: blocks, styles: projection.styles, palette: Self.markupPalette,
+                          inlineViews: inline, codeLines: projection.codeLines,
+                          proseIndex: projection.proseIndex) {
+            appliedMarkupLayout = (inputs, editor.presentationGeneration)
+            for (mounted, root) in tableUpgrades where mounted.superview === editor {
+                mounted.rootView = root
+            }
+            diagramLayout = widestDiagram > 0 ? (blockWidth, widestDiagram) : nil
+            scheduleMeasurement()
+        }
+    }
+
+    private func reveal(_ range: NSRange, id: Int, revision expected: UUID) {
+        guard let buffer, revision == expected, buffer.sourceEditIdentity == expected else { return }
+        buffer.sourceTable = id
+        _ = surface.editor.setSelection(NSRange(location: range.location, length: 0))
+        buffer.focusSource?()
+    }
+
+    func scheduleMeasurement(sourceChanged: Bool = false) {
+        snapshotPending = snapshotPending || sourceChanged
+        guard !measurementPending else { return }
+        measurementPending = true
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            self.measurementPending = false
+            guard let buffer = self.buffer, self.revision == buffer.sourceEditIdentity,
+                  self.surface.editor.window != nil else { return }
+            if let layout = self.diagramLayout {
+                let width = max(1, self.surface.editor.blockViewportWidth)
+                if width != layout.width && min(width, layout.width) < layout.widest {
+                    self.refreshMarkup()
+                }
+            }
+            self.publishVisibleRows(in: buffer)
+            if self.snapshotPending {
+                self.snapshotPending = false
+                self.showSnapshot?(self.revision, self.surface.editor.document.snapshot())
+            }
+        }
+    }
+
+    private func publishVisibleRows(in buffer: DocumentBuffer) {
+        let editor = surface.editor
+        let rows = editor.visibleSourceRows().map { DebugLine(line: $0.line, y: $0.y, height: $0.height) }
+        if rows != buffer.visibleDebugLines { buffer.visibleDebugLines = rows }
+        var selections: [CGRect] = []
+        if buffer.multiRanges.count > 1, !editor.isComposingText, multiSelectionRevision == revision, let window = editor.window {
+            let visible = editor.accessibilityVisibleCharacterRange()
+            let clip = surface.scroll.contentView
+            for range in buffer.multiRanges.dropFirst() where range.location <= NSMaxRange(visible) && NSMaxRange(range) >= visible.location {
+                let screen = editor.firstRect(forCharacterRange: range, actualRange: nil)
+                guard !screen.isEmpty else { continue }
+                let rect = clip.convert(window.convertFromScreen(screen), from: nil)
+                guard rect.intersects(clip.bounds) else { continue }
+                selections.append(CGRect(x: rect.minX - clip.bounds.minX, y: rect.minY - clip.bounds.minY,
+                                         width: max(2, rect.width), height: rect.height))
+            }
+        }
+        if selections != buffer.multiRects { buffer.multiRects = selections }
+    }
+}
+
+private struct RustTableProjection: View {
+    let table: InlineTable
+    let source: String
+    let buffer: DocumentBuffer
+    let previewOnly: Bool
+    let reveal: () -> Void
+
+    var body: some View {
+        NativeTableGrid(table: table, source: source, buffer: buffer, previewOnly: previewOnly)
+            .contextMenu { Button("Show table source", action: reveal) }
+    }
+}
+
+private struct RustWorkspaceSource: NSViewRepresentable {
+    let buffer: DocumentBuffer
+    let revision: UUID
+    let showSnapshot: (UUID, RustEditorSnapshot) -> Void
+
+    func makeCoordinator() -> Coordinator { Coordinator() }
+
+    func makeNSView(context: Context) -> MacEditorHost {
+        let host = MacEditorHost()
+        updateNSView(host, context: context)
+        return host
+    }
+
+    func updateNSView(_ host: MacEditorHost, context: Context) {
+        context.coordinator.update(buffer: buffer, revision: revision, host: host, showSnapshot: showSnapshot)
+    }
+
+    static func dismantleNSView(_ host: MacEditorHost, coordinator: Coordinator) {
+        coordinator.cancelOpening()
+    }
+
+    @MainActor final class Coordinator {
+        private var openingRevision: UUID?
+        private var opening: Task<Void, Never>?
+        private var showSnapshot: ((UUID, RustEditorSnapshot) -> Void)?
+
+        func update(buffer: DocumentBuffer, revision: UUID, host: MacEditorHost,
+                    showSnapshot: @escaping (UUID, RustEditorSnapshot) -> Void) {
+            self.showSnapshot = showSnapshot
+            if let editor = buffer.rustEditor {
+                mount(editor, buffer: buffer, in: host)
+                return
+            }
+            guard openingRevision != revision else { return }
+            cancelOpening()
+            openingRevision = revision
+            let draft = buffer.sourceRevision
+            if draft.isRetained || draft.text.utf8.count < 1_000_000 {
+                finish(buffer: buffer, prepared: nil, in: host)
+                return
+            }
+
+            let source = draft.text
+            let job = Task.detached(priority: .userInitiated) { () -> RustEditorSnapshot? in
+                guard !Task.isCancelled else { return nil }
+                return RustEditorSnapshot.prepare(text: source)
+            }
+            opening = Task(priority: .userInitiated) { [weak self, weak buffer, weak host] in
+                let prepared = await withTaskCancellationHandler(operation: { await job.value }, onCancel: { job.cancel() })
+                guard !Task.isCancelled, let self, let buffer, let host,
+                      buffer.sourceEditIdentity == revision, self.openingRevision == revision else { return }
+                self.opening = nil
+                self.finish(buffer: buffer, prepared: prepared, in: host, requiresPrepared: true)
+            }
+
+            let preview = NSTextView()
+            preview.isEditable = false
+            preview.drawsBackground = false
+            preview.font = .monospacedSystemFont(ofSize: 13, weight: .regular)
+            preview.textContainer?.widthTracksTextView = false
+            preview.textContainer?.containerSize.width = .greatestFiniteMagnitude
+            preview.string = String(source.unicodeScalars.prefix(4_096))
+            preview.setAccessibilityIdentifier("rust-source-opening-preview")
+            host.present(preview)
+        }
+
+        func cancelOpening() {
+            opening?.cancel()
+            opening = nil
+            openingRevision = nil
+        }
+
+        private func finish(buffer: DocumentBuffer, prepared: RustEditorSnapshot?, in host: MacEditorHost,
+                            requiresPrepared: Bool = false) {
+            if let editor = buffer.rustEditor ?? ((prepared != nil || !requiresPrepared)
+                ? RustWorkspaceEditor(buffer, prepared: prepared) : nil) {
+                mount(editor, buffer: buffer, in: host)
+            } else {
+                host.present(NSHostingView(rootView: NativeEditor(buffer: buffer)))
+            }
+        }
+
+        private func mount(_ editor: RustWorkspaceEditor, buffer: DocumentBuffer, in host: MacEditorHost) {
+            cancelOpening()
+            editor.showSnapshot = showSnapshot
+            if host.content !== editor.surface.scroll {
+                buffer.rustEditor = editor
+                #if HICKORY_EDITOR_COLLABORATION
+                editor.resumeRoom()
+                #endif
+                editor.refreshMarkup()
+                editor.startOpeningMarkup()
+                host.present(editor.surface.scroll) { [weak editor] in editor?.scheduleMeasurement(sourceChanged: true) }
+            } else {
+                editor.synchronize()
+                host.attach()
+            }
+        }
+    }
+}
+#endif
+#if os(iOS) && HICKORY_IOS_RUST_EDITOR && canImport(HickoryRustEditor)
+import HickoryRustEditor
+
+private enum MobileRustInlineStyle: Int, CaseIterable {
+    case heading1, heading2, heading3, heading4, heading5, heading6
+    case strong, emphasis, link, code, diffAdd, diffRemove, keyword, string, number, comment
+
+    init?(_ mark: InlineMark) {
+        switch mark.kind {
+        case "heading": self = Self(rawValue: min(6, max(1, mark.level)) - 1)!
+        case "strong": self = .strong
+        case "em", "math": self = .emphasis
+        case "link": self = .link
+        case "code": self = .code
+        case "diff-add": self = .diffAdd
+        case "diff-remove": self = .diffRemove
+        case "syntax-keyword": self = .keyword
+        case "syntax-string": self = .string
+        case "syntax-number": self = .number
+        case "syntax-comment": self = .comment
+        default: return nil
+        }
+    }
+
+    var attributes: [NSAttributedString.Key: Any] {
+        switch self {
+        case .heading1, .heading2, .heading3, .heading4, .heading5, .heading6:
+            return [.font: UIFont.systemFont(ofSize: CGFloat(max(14, 23 - rawValue * 2)), weight: .semibold)]
+        case .strong: return [.font: UIFont.boldSystemFont(ofSize: 13)]
+        case .emphasis: return [.font: UIFont.italicSystemFont(ofSize: 13)]
+        case .link: return [.foregroundColor: UIColor.systemBlue]
+        case .code: return [.backgroundColor: UIColor.secondarySystemBackground]
+        case .diffAdd: return [.backgroundColor: UIColor.systemGreen.withAlphaComponent(0.15)]
+        case .diffRemove: return [.backgroundColor: UIColor.systemRed.withAlphaComponent(0.15)]
+        case .keyword: return [.foregroundColor: UIColor.systemPurple]
+        case .string: return [.foregroundColor: UIColor.systemGreen]
+        case .number: return [.foregroundColor: UIColor.systemOrange]
+        case .comment: return [.foregroundColor: UIColor.secondaryLabel]
+        }
+    }
+}
+
+@MainActor final class MobileRustWorkspaceEditor {
+    private static let inlinePalette = MobileRustInlineStyle.allCases.map(\.attributes)
+    let surface: RustEditorSurface
+    private weak var buffer: DocumentBuffer?
+    private let identity = UUID()
+    private var revision: UUID
+    private var measuredRevision: UUID?
+    private var measurementPending = false
+    private var requestedMarkup: UUID?
+    private var markupTask: Task<Void, Never>?
+    enum RichBlock: Sendable {
+        case equation(InlineEquation)
+        case table(InlineTable)
+
+        var range: NSRange {
+            switch self {
+            case .equation(let equation): equation.renderedRange
+            case .table(let table): table.range
+            }
+        }
+
+        var key: String {
+            switch self {
+            case .equation(let equation): equation.displayBlock ? "rust-display-equation:\(equation.id)" : "rust-inline-equation:\(equation.id)"
+            case .table(let table): "rust-table:\(table.id)"
+            }
+        }
+
+        var isInline: Bool {
+            if case .equation(let equation) = self { return !equation.displayBlock }
+            return false
+        }
+    }
+    struct RichBlockIndex: Sendable {
+        private let standalone: [RichBlock]
+        private let inline: [RichBlock]
+
+        init(_ blocks: [RichBlock]) {
+            let sorted = blocks.sorted { $0.range.location < $1.range.location }
+            standalone = sorted.filter { !$0.isInline }
+            inline = sorted.filter(\.isInline)
+        }
+
+        private func lowerBound(_ location: Int, in blocks: [RichBlock], within bounds: Range<Int>) -> Int {
+            var lower = bounds.lowerBound, upper = bounds.upperBound
+            while lower < upper {
+                let middle = lower + (upper - lower) / 2
+                if blocks[middle].range.location < location { lower = middle + 1 }
+                else { upper = middle }
+            }
+            return lower
+        }
+
+        func matching(_ block: RichBlock) -> RichBlock? {
+            let blocks = block.isInline ? inline : standalone
+            let location = block.range.location
+            let first = lowerBound(location, in: blocks, within: blocks.indices)
+            return blocks.dropFirst(first).prefix { $0.range.location == location }
+                .first { $0.range == block.range && $0.key == block.key }
+        }
+
+        func hasInline(in window: Range<Int>) -> Bool {
+            let first = lowerBound(window.lowerBound, in: inline, within: inline.indices)
+            return first < inline.endIndex && inline[first].range.location < window.upperBound
+        }
+
+        func nearest(in window: Range<Int>, inlineWindow: Range<Int>?, to location: Int, limit: Int,
+                     accepting: (RichBlock) -> Bool) -> [RichBlock] {
+            let blocks = nearest(standalone, in: window, to: location, limit: limit, accepting: accepting)
+            guard let inlineWindow else { return blocks }
+            let formulas = nearest(inline, in: inlineWindow, to: location, limit: limit, accepting: accepting)
+            return Array((blocks + formulas).sorted {
+                let a = $0.range.location, b = $1.range.location
+                let left = abs(a - location), right = abs(b - location)
+                return left == right ? a < b : left < right
+            }.prefix(limit))
+        }
+
+        private func nearest(_ blocks: [RichBlock], in window: Range<Int>, to location: Int, limit: Int,
+                             accepting: (RichBlock) -> Bool) -> [RichBlock] {
+            let first = lowerBound(window.lowerBound, in: blocks, within: blocks.indices)
+            let end = lowerBound(window.upperBound, in: blocks, within: first..<blocks.endIndex)
+            var right = lowerBound(location, in: blocks, within: first..<end)
+            var leftBoundary = right, left = right, leftGroupEnd = right
+            var visible: [RichBlock] = []
+            while visible.count < limit {
+                if left == leftGroupEnd, leftBoundary > first {
+                    leftGroupEnd = leftBoundary
+                    leftBoundary -= 1
+                    let groupLocation = blocks[leftBoundary].range.location
+                    // Visit equal offsets in their authored order even to the left.
+                    while leftBoundary > first, blocks[leftBoundary - 1].range.location == groupLocation {
+                        leftBoundary -= 1
+                    }
+                    left = leftBoundary
+                }
+                guard left < leftGroupEnd || right < end else { break }
+                let block: RichBlock
+                if left < leftGroupEnd,
+                   right == end || location - blocks[left].range.location <= blocks[right].range.location - location {
+                    block = blocks[left]
+                    left += 1
+                } else {
+                    block = blocks[right]
+                    right += 1
+                }
+                if accepting(block) { visible.append(block) }
+            }
+            return visible
+        }
+    }
+    private var richMarkup: (snapshot: RustEditorSnapshot, identity: UUID?, source: String, blocks: RichBlockIndex)?
+    private struct MountedPreview {
+        let host: EquationHost
+        var block: RichBlock
+        let request: UUID
+        var height: CGFloat?
+        var inlineSize: CGSize?
+    }
+    private var previews: [String: MountedPreview] = [:]
+    private var submittingTable: (key: String, table: InlineTable)?
+    private var awaitingTableParse: (key: String, snapshot: RustEditorSnapshot)?
+    var showSnapshot: ((UUID, RustEditorSnapshot) -> Void)?
+    #if HICKORY_EDITOR_COLLABORATION
+    private var room: RustEditorRoom?
+    private var roomAddress: WorkspaceRustRoomAddress?
+    private var roomAdmitted = false
+    private var roomRetired = false
+    private var roomConfirmation: Task<Void, Never>?
+    private var roomRead = UUID()
+    #endif
+
+    static func shouldMount(_ buffer: DocumentBuffer) -> Bool {
+        usesBoundedRustEditor(path: buffer.file.path, byteCount: buffer.base.utf8.count)
+    }
+
+    init?(_ buffer: DocumentBuffer, prepared: RustEditorSnapshot? = nil) {
+        let font = UIFont.monospacedSystemFont(ofSize: 13, weight: .regular)
+        let source = buffer.sourceRevision
+        let mounted = (prepared ?? source.retainedSnapshot).map { RustEditorSurface(snapshot: $0, font: font) }
+            ?? RustEditorSurface(text: source.text, font: font)
+        guard let mounted else { return nil }
+        self.surface = mounted
+        self.buffer = buffer
+        revision = buffer.sourceEditIdentity
+        buffer.retainSavedSource(ExactSourceText(surface.snapshot))
+        _ = surface.showSelection(buffer.selection)
+        surface.permitsEdit = { [weak self] in self?.canEdit == true }
+        surface.didEdit = { [weak self] in self?.captureEdit($0, selection: $1) }
+        surface.didSelect = { [weak self] selection in
+            guard let self, let buffer = self.buffer, self.revision == buffer.sourceEditIdentity else { return }
+            buffer.selection = selection
+        }
+        surface.didLayoutViewport = { [weak self] in self?.measure() }
+        buffer.renderMarkup = { [weak self] in self?.refreshInlineStyles(); self?.measure() }
+        buffer.applyTableEdit = { [weak self] edit, source in self?.applyTableEdit(edit, source: source) == true }
+        buffer.navigate = { [weak self] in _ = self?.surface.scroll(toDocumentFraction: $0) }
+        buffer.focusSource = { [weak self] in _ = self?.surface.editor.becomeFirstResponder() }
+        buffer.releaseSourceFocus = { [weak self] in _ = self?.surface.editor.resignFirstResponder() }
+        buffer.revealDebugLine = { [weak self] line in self?.surface.scroll(toLine: line) == true }
+        buffer.selectSourceRange = { [weak self] range, expected in
+            guard let self, let buffer = self.buffer, self.revision == buffer.sourceEditIdentity,
+                  buffer.sourceRevision.matches(expected) else { return false }
+            return self.surface.showSelection(range)
+        }
+        buffer.selectRetainedSearchRange = { [weak self] range, expected in
+            guard let self, self.revision == self.buffer?.sourceEditIdentity, let expected = expected.retainedSnapshot,
+                  !self.surface.isComposingText, expected.hasSameText(as: self.surface.snapshot) else { return false }
+            return self.surface.showSelection(range)
+        }
+        buffer.applySourceEdits = { [weak self] edits, expected in
+            guard let self, let buffer = self.buffer, buffer.sourceRevision.matches(expected) else { return false }
+            return self.applyFindEdits(edits, in: self.surface.snapshot)
+        }
+        buffer.applyRetainedSearchEdits = { [weak self] edits, expected in
+            guard let self, let expected = expected.retainedSnapshot else { return false }
+            return self.applyFindEdits(edits, in: expected)
+        }
+        buffer.sourceEditorState = { [weak self] in
+            guard let self else { return nil }
+            return NativeSourceEditorState(identity: self.identity, sourceRevision: ExactSourceText(self.surface.snapshot),
+                selection: self.surface.sourceSelection, composing: self.surface.isComposingText,
+                editable: self.canEdit, attached: self.surface.editor.window != nil, selections: 1)
+        }
+        buffer.canUndoSource = { [weak self] in self?.surface.editor.undoManager?.canUndo == true }
+        buffer.canRedoSource = { [weak self] in self?.surface.editor.undoManager?.canRedo == true }
+        buffer.undoSource = { [weak self] in
+            guard let undo = self?.surface.editor.undoManager, undo.canUndo else { return false }
+            undo.undo()
+            return true
+        }
+        buffer.redoSource = { [weak self] in
+            guard let undo = self?.surface.editor.undoManager, undo.canRedo else { return false }
+            undo.redo()
+            return true
+        }
+    }
+
+    private func applyFindEdits(_ edits: [NativeSourceEdit], in expected: RustEditorSnapshot) -> Bool {
+        let current = surface.snapshot
+        guard canEdit, surface.editor.window != nil, !surface.isComposingText,
+              expected.hasSameText(as: current), validSourceEdits(edits, length: current.length) else { return false }
+        let replacements = edits.sorted { $0.range.location < $1.range.location }.map {
+            EditorReplacement(range: $0.range.location..<NSMaxRange($0.range), text: $0.text)
+        }
+        return surface.replaceBatch(replacements, in: current)
+    }
+
+    private func captureEdit(_ snapshot: RustEditorSnapshot, selection: NSRange) {
+        guard let buffer, revision == buffer.sourceEditIdentity else { return }
+        #if HICKORY_EDITOR_COLLABORATION
+        if room != nil { buffer.liveRoomPending = true }
+        #endif
+        buffer.publishNativeSource(ExactSourceText(snapshot))
+        retireInlineStyles(keeping: submittingTable?.key)
+        if let submission = submittingTable, previews[submission.key] != nil {
+            previews[submission.key]?.block = .table(submission.table)
+            awaitingTableParse = (submission.key, snapshot)
+        }
+        revision = buffer.sourceEditIdentity
+        buffer.selection = selection
+        refreshInlineStyles()
+        measure()
+        #if HICKORY_EDITOR_COLLABORATION
+        if room != nil { queueRoomConfirmation() }
+        #endif
+    }
+
+    private func retireInlineStyles(keeping key: String? = nil) {
+        markupTask?.cancel()
+        requestedMarkup = nil
+        richMarkup = nil
+        awaitingTableParse = nil
+        detachPreviews(keeping: key)
+    }
+
+    func detachPreviews(keeping key: String? = nil) {
+        for retired in previews.keys.filter({ $0 != key }) {
+            previews.removeValue(forKey: retired)?.host.view.removeFromSuperview()
+        }
+        if key == nil { awaitingTableParse = nil }
+        surface.presentRichPreviews(blockHeights: [:], inlineSizes: [:], in: surface.snapshot)
+    }
+
+    private func applyTableEdit(_ edit: NativeSourceEdit, source: String) -> Bool {
+        let current = surface.snapshot
+        guard let buffer, canEdit, !buffer.tableSourceVisible, buffer.sourceRevision.matches(source),
+              !surface.isComposingText, validSourceEdits([edit], length: current.length) else { return false }
+        let restrictedKey: String?
+        if let pending = awaitingTableParse, pending.snapshot.matches(current) {
+            restrictedKey = pending.key
+        } else if let markup = richMarkup, markup.identity == buffer.inlineMarkupIdentity,
+                  markup.snapshot.matches(current) {
+            restrictedKey = nil
+        } else { return false }
+        guard let (key, preview) = previews.first(where: { entry in
+            guard restrictedKey == nil || restrictedKey == entry.key,
+                  case .table(let table) = entry.value.block,
+                  table.id != buffer.sourceTable, entry.value.host.view.window != nil else { return false }
+            return edit.range.location >= table.range.location && NSMaxRange(edit.range) <= NSMaxRange(table.range)
+        }), case .table(var table) = preview.block else { return false }
+        table.range.length += edit.text.utf16.count - edit.range.length
+        submittingTable = (key, table)
+        defer { submittingTable = nil }
+        let selection = selectionAfterSourceEdit(surface.sourceSelection, edit: edit)
+        return surface.replaceFromWidget(edit.range.location..<NSMaxRange(edit.range), in: current,
+                                         with: edit.text, selection: selection)
+    }
+
+    deinit { markupTask?.cancel() }
+
+    private func refreshInlineStyles() {
+        guard let buffer, revision == buffer.sourceEditIdentity, requestedMarkup != buffer.inlineMarkupIdentity else { return }
+        markupTask?.cancel()
+        let identity = buffer.inlineMarkupIdentity, expected = revision
+        requestedMarkup = identity
+        let snapshot = surface.snapshot, exact = buffer.currentInlineMarkup, path = buffer.file.path
+        let canPreview = awaitingTableParse == nil && snapshot.length > openingMarkupLimit
+            && buffer.permitsInlineFormatting(length: snapshot.length)
+            && ["md", "markdown"].contains((path as NSString).pathExtension.lowercased())
+        markupTask = Task { [weak self] in
+            guard !Task.isCancelled else { return }
+            let worker = Task.detached(priority: .utility) { () -> (EditorStyleIndex, IndexSet, RichBlockIndex, String, Bool)? in
+                let previewOnly = exact == nil
+                let markup: InlineSnapshot
+                if let exact {
+                    markup = exact
+                } else {
+                    guard canPreview, !Task.isCancelled, let opening = openingRustMarkup(source: snapshot, path: path) else { return nil }
+                    markup = opening
+                }
+                let spans = markup.marks.compactMap { mark -> EditorStyleIndex.Span? in
+                    guard !Task.isCancelled, let style = MobileRustInlineStyle(mark) else { return nil }
+                    return EditorStyleIndex.Span(range: mark.range.location..<NSMaxRange(mark.range), paletteIndex: style.rawValue)
+                }.sorted { $0.range.lowerBound < $1.range.lowerBound }
+                guard let styles = EditorStyleIndex(source: snapshot, spans: spans) else { return nil }
+                let blocks = RichBlockIndex(markup.equations.map(RichBlock.equation) +
+                    inlineTables(markup).map(RichBlock.table))
+                return (styles, markup.codeLines, blocks, markup.source, previewOnly)
+            }
+            let result = await withTaskCancellationHandler(operation: { await worker.value }, onCancel: { worker.cancel() })
+            guard !Task.isCancelled, let self, let buffer = self.buffer,
+                  let (styles, codeLines, blocks, source, previewOnly) = result, self.revision == expected,
+                  buffer.sourceEditIdentity == expected, buffer.inlineMarkupIdentity == identity,
+                  exactUTF8(buffer.file.path, path),
+                  previewOnly ? buffer.permitsInlineFormatting(length: snapshot.length) : buffer.currentInlineMarkup != nil else { return }
+            guard self.surface.presentStyles(styles, palette: Self.inlinePalette) else { return }
+            self.surface.presentCodeLines(codeLines, in: snapshot)
+            if !previewOnly { self.reconcilePreviews(blocks, source: source, snapshot: snapshot) }
+            self.richMarkup = (snapshot, previewOnly ? nil : identity, source, blocks)
+            self.measure()
+        }
+    }
+
+    private func reconcilePreviews(_ blocks: RichBlockIndex, source: String, snapshot: RustEditorSnapshot) {
+        if let markup = richMarkup, markup.identity == nil, markup.snapshot.matches(snapshot), let buffer {
+            for key in Array(previews.keys) {
+                guard let preview = previews[key],
+                      let exact = blocks.matching(preview.block) else {
+                    previews.removeValue(forKey: key)?.host.view.removeFromSuperview()
+                    continue
+                }
+                previews[key]?.block = exact
+                if case .table(let table) = exact {
+                    preview.host.rootView = AnyView(NativeTableGrid(table: table, source: source, buffer: buffer))
+                    preview.host.view.setNeedsLayout()
+                }
+            }
+            return
+        }
+        guard let pending = awaitingTableParse, pending.snapshot.matches(snapshot),
+              let buffer, let preview = previews[pending.key],
+              let block = blocks.matching(preview.block),
+              case .table(let table) = block else { detachPreviews(); return }
+        awaitingTableParse = nil
+        previews[pending.key]?.block = block
+        preview.host.rootView = AnyView(NativeTableGrid(table: table, source: source, buffer: buffer))
+    }
+
+    private func layoutMountedPreviews() {
+        guard let buffer, !surface.isComposingText else { return }
+        let editor = surface.editor
+        let snapshot = surface.snapshot
+        let window = surface.mountedSourceRange
+        let viewportStart = surface.topVisibleSourceOffset ?? window.lowerBound
+        var visible: [RichBlock] = []
+        if let markup = richMarkup, markup.snapshot.matches(snapshot) {
+            let inlineWindow = markup.blocks.hasInline(in: window) ? surface.visibleInlineSourceRange() : nil
+            visible = markup.blocks.nearest(in: window, inlineWindow: inlineWindow, to: viewportStart, limit: 8) { block in
+                if case .table(let table) = block, buffer.tableSourceVisible || table.id == buffer.sourceTable { return false }
+                if case .equation(let equation) = block, equation.id == buffer.sourceTable { return false }
+                if block.isInline { return NSMaxRange(block.range) <= window.upperBound }
+                return surface.blockPreviewFrame(after: block.range, height: 1) != nil
+            }
+        } else if let pending = awaitingTableParse, pending.snapshot.matches(snapshot),
+                  let preview = previews[pending.key], case .table(let table) = preview.block,
+                  !buffer.tableSourceVisible, table.id != buffer.sourceTable,
+                  surface.blockPreviewFrame(after: table.range, height: 1) != nil {
+            visible = [preview.block]
+        }
+        let keys = Set(visible.map(\.key))
+        for key in previews.keys.filter({ !keys.contains($0) }) {
+            previews.removeValue(forKey: key)?.host.view.removeFromSuperview()
+        }
+        var heights: [NSRange: CGFloat] = [:]
+        var inlineSizes: [NSRange: CGSize] = [:]
+        let inset = editor.textContainerInset
+        let width = max(1, editor.bounds.width - inset.left - inset.right - editor.textContainer.lineFragmentPadding * 2)
+        for block in visible {
+            let key = block.key
+            if previews[key] == nil, let markup = richMarkup {
+                previews[key] = makePreview(block, source: markup.source, snapshot: snapshot,
+                                            buffer: buffer, previewOnly: markup.identity == nil)
+            }
+            if case .table(let table) = block {
+                previews[key]?.height = buffer.tableHeights[table.id] ?? table.height
+            }
+            if block.isInline, let size = previews[key]?.inlineSize {
+                let scale = min(1, width / size.width, 120 / size.height)
+                inlineSizes[block.range] = CGSize(width: ceil(size.width * scale), height: ceil(size.height * scale))
+            } else if !block.isInline {
+                heights[block.range] = previews[key]?.height
+            }
+        }
+        surface.presentRichPreviews(blockHeights: heights, inlineSizes: inlineSizes, in: snapshot)
+        for block in visible {
+            guard let preview = previews[block.key] else { continue }
+            let frame = block.isInline ? surface.inlinePreviewFrame(for: block.range)
+                : preview.height.flatMap { surface.blockPreviewFrame(after: block.range, height: $0) }
+            guard let frame else { preview.host.view.alpha = 0; continue }
+            if preview.host.view.frame != frame { preview.host.view.frame = frame }
+            preview.host.view.alpha = 1
+        }
+    }
+
+    private func makePreview(_ block: RichBlock, source: String, snapshot: RustEditorSnapshot,
+                             buffer: DocumentBuffer, previewOnly: Bool) -> MountedPreview {
+        let key = block.key, request = UUID()
+        let content: AnyView
+        switch block {
+        case .equation(let equation):
+            content = AnyView(NativeMathView(source: equation.body, inline: block.isInline, onSize: { [weak self] size in
+                guard let self, self.previews[key]?.request == request,
+                      self.surface.snapshot.matches(snapshot) else { return }
+                if block.isInline {
+                    guard self.previews[key]?.inlineSize != size else { return }
+                    self.previews[key]?.inlineSize = size
+                } else {
+                    let height = min(240, ceil(size.height))
+                    guard self.previews[key]?.height != height else { return }
+                    self.previews[key]?.height = height
+                }
+                self.measure()
+            }).overlay {
+                if block.isInline {
+                    Rectangle().fill(.clear).contentShape(Rectangle())
+                        .onTapGesture(count: 2, coordinateSpace: .local) { [weak self] point in
+                            guard let self, let view = self.previews[key]?.host.view else { return }
+                            self.revealInlineEquation(equation, fraction: point.x / max(1, view.bounds.width),
+                                                      request: request, key: key, snapshot: snapshot)
+                        }
+                        .accessibilityLabel("Equation")
+                        .accessibilityAddTraits(.isButton)
+                        .accessibilityAction { [weak self] in
+                            self?.revealInlineEquation(equation, fraction: 0, request: request, key: key, snapshot: snapshot)
+                        }
+                }
+            })
+        case .table(let table):
+            content = AnyView(NativeTableGrid(table: table, source: source, buffer: buffer, previewOnly: previewOnly))
+        }
+        let host = EquationHost(rootView: content)
+        host.view.accessibilityIdentifier = key
+        host.view.backgroundColor = .clear
+        if case .equation = block, !block.isInline { host.view.isUserInteractionEnabled = false }
+        host.view.frame = CGRect(x: -1000, y: -1000, width: 240, height: 80)
+        host.view.alpha = 0
+        surface.editor.addSubview(host.view)
+        return MountedPreview(host: host, block: block, request: request)
+    }
+
+    private func revealInlineEquation(_ equation: InlineEquation, fraction: CGFloat, request: UUID,
+                                      key: String, snapshot: RustEditorSnapshot) {
+        guard previews[key]?.request == request, surface.snapshot.matches(snapshot) else { return }
+        let offset = equationSourceCaret(equation, fraction: fraction)
+        guard surface.showSelection(NSRange(location: offset, length: 0)) else { return }
+        _ = surface.editor.becomeFirstResponder()
+        measure()
+    }
+
+    private var canEdit: Bool {
+        guard let buffer else { return false }
+        #if HICKORY_EDITOR_COLLABORATION
+        if let room, !roomAddressIsCurrent || !roomAdmitted || room.state == .failed || room.state == .closed { return false }
+        #endif
+        return revision == buffer.sourceEditIdentity && !buffer.readOnly && !buffer.saving && !buffer.resourceDeleted
+    }
+
+    func update() {
+        guard let buffer else { return }
+        #if HICKORY_EDITOR_COLLABORATION
+        checkRoomAddress()
+        if room != nil && revision != buffer.sourceEditIdentity {
+            retireRoom()
+            return
+        }
+        #endif
+        if revision != buffer.sourceEditIdentity {
+            let source = buffer.sourceRevision
+            let adopted: Bool
+            if let snapshot = source.retainedSnapshot {
+                adopted = surface.synchronize(source: snapshot, selection: buffer.selection)
+            } else {
+                adopted = surface.synchronize(source: source.text, selection: buffer.selection)
+            }
+            if adopted {
+                retireInlineStyles()
+                revision = buffer.sourceEditIdentity
+            }
+        }
+        surface.editor.isEditable = canEdit
+        surface.editor.accessibilityLabel = buffer.file.path
+        refreshInlineStyles()
+        measure()
+    }
+
+    func attach() {
+        measuredRevision = nil
+        #if HICKORY_EDITOR_COLLABORATION
+        if roomAddressIsCurrent { room?.resume() }
+        #endif
+    }
+
+    func measure() {
+        guard !measurementPending else { return }
+        measurementPending = true
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            self.measurementPending = false
+            guard let buffer = self.buffer, self.revision == buffer.sourceEditIdentity,
+                  self.surface.editor.window != nil else { return }
+            #if HICKORY_EDITOR_COLLABORATION
+            self.beginRoomWhenEligible()
+            #endif
+            self.layoutMountedPreviews()
+            let rows = self.surface.visibleSourceRows().map { DebugLine(line: $0.line, y: $0.y, height: $0.height) }
+            if buffer.visibleDebugLines != rows { buffer.visibleDebugLines = rows }
+            if self.measuredRevision != self.revision {
+                self.measuredRevision = self.revision
+                self.showSnapshot?(self.revision, self.surface.snapshot)
+            }
+        }
+    }
+}
+#if HICKORY_EDITOR_COLLABORATION
+extension MobileRustWorkspaceEditor {
+    func beginRoomWhenEligible() {
+        guard room == nil, let buffer, revision == buffer.sourceEditIdentity,
+              let address = WorkspaceRustRoomAddress.invitation(buffer),
+              surface.editor.window != nil, surface.snapshot.matchesText(buffer.base),
+              let room = RustEditorRoom(surface: surface, endpoint: address.endpoint, session: address.engine.session,
+                                        adoptingSavedSource: surface.snapshot) else { return }
+        self.room = room
+        roomAddress = address
+        buffer.confirmLiveSave = { [weak self] engine in
+            await self?.confirmRoomSave(engine, explicit: true)
+        }
+        surface.didApplyRemote = { [weak self] snapshot, selection in
+            guard let self, self.roomAddressIsCurrent else { return }
+            self.captureEdit(snapshot, selection: selection)
+        }
+        room.didChangeState = { [weak self] in self?.roomChanged($0) }
+        roomChanged(room.state)
+    }
+
+    private var roomAddressIsCurrent: Bool {
+        guard !roomRetired, let buffer else { return false }
+        return roomAddress?.matches(buffer) == true
+    }
+
+    func checkRoomAddress() {
+        if room != nil && !roomAddressIsCurrent { retireRoom() }
+    }
+
+    func suspendRoom() { room?.suspend() }
+
+    private func retireRoom() {
+        guard let room, !roomRetired else { return }
+        roomRetired = true
+        roomConfirmation?.cancel()
+        buffer?.liveRoomStatus = "Live room · reopen source"
+        surface.editor.isEditable = false
+        room.suspend()
+        Task { await room.close() }
+    }
+
+    private func roomChanged(_ state: RustEditorRoom.State) {
+        guard roomAddressIsCurrent, let buffer else { return }
+        switch state {
+        case .connecting: buffer.liveRoomStatus = "Live room · connecting"
+        case .synced:
+            if !roomAdmitted {
+                retireInlineStyles()
+                refreshInlineStyles()
+            }
+            roomAdmitted = true
+            measuredRevision = nil
+            measure()
+            queueRoomConfirmation()
+        case .offline:
+            roomConfirmation?.cancel()
+            buffer.liveRoomStatus = buffer.dirty ? "Live room · offline draft" : "Live room · offline"
+        case .failed, .closed:
+            roomConfirmation?.cancel()
+            buffer.liveRoomStatus = "Live room · reopen source"
+        }
+        surface.editor.isEditable = canEdit
+    }
+
+    private func queueRoomConfirmation() {
+        guard roomAddressIsCurrent, let buffer, let address = roomAddress else { return }
+        roomConfirmation?.cancel()
+        guard room?.state == .synced else {
+            if roomAdmitted { buffer.liveRoomStatus = "Live room · offline draft" }
+            return
+        }
+        guard buffer.dirty else { buffer.liveRoomStatus = "Live room · saved"; return }
+        buffer.liveRoomStatus = "Live room · saving…"
+        roomConfirmation = Task { [weak self] in
+            do { try await Task.sleep(for: .milliseconds(900)) } catch { return }
+            await self?.confirmRoomSave(address.engine, explicit: false)
+        }
+    }
+
+    private func confirmRoomSave(_ engine: Engine, explicit: Bool) async {
+        guard let buffer else { return }
+        if explicit { roomConfirmation?.cancel() }
+        guard roomAddressIsCurrent, room?.state == .synced, let address = roomAddress,
+              address.engine.origin == engine.origin, address.engine.session === engine.session else {
+            if explicit { buffer.error = "The live room is unavailable. The draft remains in this editor." }
+            return
+        }
+        let stamp = UUID()
+        roomRead = stamp
+        let source = buffer.sourceRevision
+        let identity = revision
+        func current() -> Bool {
+            !Task.isCancelled && roomRead == stamp && roomAddressIsCurrent && room?.state == .synced
+                && buffer.sourceEditIdentity == identity && revision == identity
+        }
+        buffer.error = ""
+        if let receipt = await address.readPublished(source, current: current), current() {
+            WorkspaceRustRoomAddress.publish(receipt, to: buffer)
+        } else if current() {
+            buffer.liveRoomStatus = "Live room · save unconfirmed"
+            if explicit { buffer.error = "The engine has not confirmed these live edits on disk. The draft remains in this editor." }
+        }
+    }
+}
+#endif
+private struct MobileRustWorkspaceSource: UIViewRepresentable {
+    let buffer: DocumentBuffer
+    let revision: UUID
+    let showSnapshot: (UUID, RustEditorSnapshot) -> Void
+
+    func makeCoordinator() -> Coordinator { Coordinator() }
+
+    func makeUIView(context: Context) -> MobileEditorHost {
+        let host = MobileEditorHost()
+        updateUIView(host, context: context)
+        return host
+    }
+
+    func updateUIView(_ host: MobileEditorHost, context: Context) {
+        context.coordinator.update(buffer: buffer, revision: revision, host: host, showSnapshot: showSnapshot)
+    }
+
+    static func dismantleUIView(_ host: MobileEditorHost, coordinator: Coordinator) {
+        coordinator.dismantle(host)
+    }
+
+    func sizeThatFits(_ proposal: ProposedViewSize, uiView: MobileEditorHost, context: Context) -> CGSize? {
+        CGSize(width: proposal.width ?? 600, height: proposal.height ?? 400)
+    }
+
+    @MainActor final class Coordinator {
+        private weak var mounted: MobileRustWorkspaceEditor?
+        private var openingRevision: UUID?
+        private var opening: Task<Void, Never>?
+        private var showSnapshot: ((UUID, RustEditorSnapshot) -> Void)?
+
+        func update(buffer: DocumentBuffer, revision: UUID, host: MobileEditorHost,
+                    showSnapshot: @escaping (UUID, RustEditorSnapshot) -> Void) {
+            self.showSnapshot = showSnapshot
+            if let editor = buffer.mobileRustEditor {
+                mount(editor, buffer: buffer, in: host)
+                return
+            }
+            guard openingRevision != revision else { return }
+            cancelOpening()
+            openingRevision = revision
+            let draft = buffer.sourceRevision
+            if draft.isRetained || draft.text.utf8.count < 1_000_000 {
+                finish(MobileRustWorkspaceEditor(buffer), buffer: buffer, in: host)
+                return
+            }
+
+            let source = draft.text
+            let job = Task.detached(priority: .userInitiated) { () -> RustEditorSnapshot? in
+                guard !Task.isCancelled else { return nil }
+                return RustEditorSnapshot.prepare(text: source)
+            }
+            opening = Task(priority: .userInitiated) { [weak self, weak buffer, weak host] in
+                let prepared = await withTaskCancellationHandler(operation: { await job.value }, onCancel: { job.cancel() })
+                guard !Task.isCancelled, let self, let buffer, let host,
+                      buffer.sourceEditIdentity == revision, self.openingRevision == revision else { return }
+                self.opening = nil
+                let editor = buffer.mobileRustEditor ?? prepared.flatMap { MobileRustWorkspaceEditor(buffer, prepared: $0) }
+                self.finish(editor, buffer: buffer, in: host)
+            }
+
+            let preview = UITextView()
+            preview.isEditable = false
+            preview.isSelectable = false
+            preview.isScrollEnabled = false
+            preview.backgroundColor = .clear
+            preview.font = .monospacedSystemFont(ofSize: 13, weight: .regular)
+            preview.textColor = .label
+            preview.text = String(source.unicodeScalars.prefix(4_096))
+            preview.accessibilityIdentifier = "rust-source-opening-preview"
+            host.present(preview)
+        }
+
+        private func cancelOpening() {
+            opening?.cancel()
+            opening = nil
+            openingRevision = nil
+        }
+
+        func dismantle(_ host: MobileEditorHost) {
+            cancelOpening()
+            if let mounted, mounted.surface.view.superview === host { mounted.detachPreviews() }
+        }
+
+        private func finish(_ editor: MobileRustWorkspaceEditor?, buffer: DocumentBuffer, in host: MobileEditorHost) {
+            if let editor {
+                mount(editor, buffer: buffer, in: host)
+            } else {
+                let fallback = UIHostingConfiguration { NativeEditor(buffer: buffer) }.margins(.all, 0)
+                host.present(fallback.makeContentView())
+            }
+        }
+
+        private func mount(_ editor: MobileRustWorkspaceEditor, buffer: DocumentBuffer, in host: MobileEditorHost) {
+            cancelOpening()
+            editor.showSnapshot = showSnapshot
+            if host.content !== editor.surface.view {
+                mounted = editor
+                buffer.mobileRustEditor = editor
+                editor.attach()
+                host.present(editor.surface.view) { [weak editor] in editor?.measure() }
+            }
+            editor.update()
+        }
+    }
+}
+#endif
 struct NativeFindPanel: View {
     @Bindable var buffer: DocumentBuffer
     @State private var result = NativeSearchResult()
     @State private var measured: NativeSearchRequest?
     @State private var notice = ""
     @FocusState private var queryFocused: Bool
-    private var request: NativeSearchRequest { NativeSearchRequest(source: buffer.text, query: buffer.findQuery, replacement: buffer.findReplacement, caseSensitive: buffer.findCase, regex: buffer.findRegex) }
+    private var request: NativeSearchRequest {
+        NativeSearchRequest(source: buffer.searchSourceRevision, query: buffer.findQuery, replacement: buffer.findReplacement,
+                            caseSensitive: buffer.findCase, regex: buffer.findRegex, revision: buffer.sourceEditIdentity)
+    }
     private var current: Bool { measured == request && result.error.isEmpty }
     private func move(_ backwards: Bool = false) {
         guard current, !result.edits.isEmpty else { return }
         let selection = buffer.selection
         let match = backwards ? (result.edits.last { NSMaxRange($0.range) <= selection.location } ?? result.edits.last!) : (result.edits.first { $0.range.location >= NSMaxRange(selection) } ?? result.edits.first!)
-        if buffer.selectSourceRange?(match.range, request.source) != true { notice = "Text changed or input is composing. Finish typing and search again." }
+        guard let source = measured?.source else { return }
+        let accepted: Bool
+        if source.isRetained, let select = buffer.selectRetainedSearchRange { accepted = select(match.range, source) }
+        else { accepted = buffer.selectSourceRange?(match.range, source.text) == true }
+        if !accepted { notice = "Text changed or input is composing. Finish typing and search again." }
     }
     private func replace(_ all: Bool) {
         guard current, !buffer.readOnly else { return }
         let edits = all ? result.edits : result.edits.filter { $0.range == buffer.selection }
         guard !edits.isEmpty else { move(); return }
-        if buffer.applySourceEdits?(edits, request.source) != true { notice = "Replacement refused. Finish typing and search the current text again." }
+        guard let source = measured?.source else { return }
+        let accepted: Bool
+        if source.isRetained, let apply = buffer.applyRetainedSearchEdits { accepted = apply(edits, source) }
+        else { accepted = buffer.applySourceEdits?(edits, source.text) == true }
+        if !accepted { notice = "Replacement refused. Finish typing and search the current text again." }
     }
     var body: some View {
         VStack(alignment: .leading, spacing: 5) {
@@ -2691,7 +4825,7 @@ struct NativeFindPanel: View {
             }
             HStack {
                 Button("Select all matches") {
-                    if buffer.selectMultiple(result.edits.map(\.range), source: request.source) { buffer.closeFind() }
+                    if current, let source = measured?.source, buffer.selectMultiple(result.edits.map(\.range), source: source.text) { buffer.closeFind() }
                     else { notice = "Select between 2 and 256 current matches." }
                 }.disabled(reason: !current ? "Refresh the results against the current source." : result.edits.count < 2 ? "There is only one replacement to review." : nil)
                 if buffer.multiRanges.count > 1 { Button("Clear selections") { buffer.clearMulti() } }
@@ -2798,9 +4932,58 @@ struct LanguageEditor: View {
     var recordedPatchReview: ((Int) -> Void)? = nil
     var presentRecordedInspection: ((NativeDebugInspector) -> Void)? = nil
     var submitMessage: (() -> Void)? = nil
+    #if (os(macOS) || HICKORY_IOS_RUST_EDITOR) && canImport(HickoryRustEditor)
+    @State private var displayedRustSource: (file: UUID, revision: UUID, snapshot: RustEditorSnapshot)?
+    private var rustSnapshot: RustEditorSnapshot? {
+        guard let displayedRustSource, displayedRustSource.file == buffer.id,
+              displayedRustSource.revision == buffer.sourceEditIdentity else { return nil }
+        return displayedRustSource.snapshot
+    }
+    #endif
+    private var usesRustEditor: Bool {
+        #if os(macOS) && canImport(HickoryRustEditor)
+        recordedDebug == nil && submitMessage == nil && buffer.usesRustWorkspaceEditor
+        #elseif os(iOS) && HICKORY_IOS_RUST_EDITOR && canImport(HickoryRustEditor)
+        recordedDebug == nil && submitMessage == nil && buffer.usesMobileRustEditor
+        #else
+        false
+        #endif
+    }
+
+    @ViewBuilder private var sourceEditor: some View {
+        #if os(macOS) && canImport(HickoryRustEditor)
+        if usesRustEditor {
+            RustWorkspaceSource(buffer: buffer, revision: buffer.sourceEditIdentity) { revision, snapshot in
+                displayedRustSource = (buffer.id, revision, snapshot)
+            }.id(buffer.id)
+                .onChange(of: buffer.readOnly || buffer.saving) { _, _ in
+                    buffer.rustEditor?.surface.editor.refreshEditingAppearance()
+                }
+        } else {
+            NativeEditor(buffer: buffer, readOnly: buffer.readOnly, submitMessage: submitMessage)
+        }
+        #elseif os(iOS) && HICKORY_IOS_RUST_EDITOR && canImport(HickoryRustEditor)
+        if usesRustEditor {
+            MobileRustWorkspaceSource(buffer: buffer, revision: buffer.sourceEditIdentity) { revision, snapshot in
+                displayedRustSource = (buffer.id, revision, snapshot)
+            }.id(buffer.id)
+        } else {
+            NativeEditor(buffer: buffer, readOnly: buffer.readOnly, submitMessage: submitMessage)
+        }
+        #else
+        NativeEditor(buffer: buffer, readOnly: buffer.readOnly, submitMessage: submitMessage)
+        #endif
+    }
+
+    private var gutterLineCount: Int {
+        #if (os(macOS) || HICKORY_IOS_RUST_EDITOR) && canImport(HickoryRustEditor)
+        if usesRustEditor { return rustSnapshot?.lineCount ?? 1 }
+        #endif
+        return buffer.text.filter { $0 == "\n" }.count + 1
+    }
     private var breakpointMarkup: InlineDebugContext? {
         guard debugger != nil, recordedDebug?.current() != false,
-              exactUTF8(buffer.inlineMarkup.source, buffer.text) else { return nil }
+              buffer.sourceRevision.matches(buffer.inlineMarkup.source) else { return nil }
         return buffer.inlineMarkup.debug
     }
     private func canToggleBreakpoint(on line: Int, in markup: InlineDebugContext?) -> Bool {
@@ -2852,14 +5035,14 @@ struct LanguageEditor: View {
                 }
             }.clipped()
         }
-        .frame(width: CGFloat(max(3, String(buffer.text.filter { $0 == "\n" }.count + 1).count)) * 8 + 12)
+        .frame(width: CGFloat(max(3, String(gutterLineCount).count)) * 8 + 12)
         .accessibilityElement(children: .contain)
         .accessibilityLabel("Line numbers; click code to toggle breakpoint")
     }
     var body: some View {
         HStack(spacing: 0) {
             GeometryReader { geometry in
-                let headers = Set(simpleFoldRanges(buffer.text, markdown: ["md", "markdown"].contains((buffer.file.path as NSString).pathExtension.lowercased())).map(\.line))
+                let headers = usesRustEditor ? [] : Set(simpleFoldRanges(buffer.text, markdown: ["md", "markdown"].contains((buffer.file.path as NSString).pathExtension.lowercased())).map(\.line))
                 ZStack(alignment: .topLeading) {
                     ForEach(buffer.visibleDebugLines.filter { headers.contains($0.line) && $0.y >= 0 && $0.y < geometry.size.height }, id: \.line) { row in
                         Button(buffer.foldedLines.contains(row.line) ? "+" : "−") { buffer.toggleFold?(row.line) }
@@ -2870,7 +5053,7 @@ struct LanguageEditor: View {
                 }.clipped()
             }.frame(width: 24)
             lineNumbers
-            NativeEditor(buffer: buffer, readOnly: buffer.readOnly, submitMessage: submitMessage).overlay {
+            sourceEditor.overlay {
                 // Paint stopped execution independently of selection and text styling.
                 // The source guard retires positional facts as soon as displayed bytes change.
                 Canvas { context, size in
@@ -2895,6 +5078,18 @@ struct LanguageEditor: View {
             }
             GeometryReader { geometry in
                 Canvas { context, size in
+                    #if (os(macOS) || HICKORY_IOS_RUST_EDITOR) && canImport(HickoryRustEditor)
+                    if usesRustEditor {
+                        guard let rustSnapshot else { return }
+                        let count = rustSnapshot.lineCount
+                        let rows = min(count, max(1, Int(size.height / 2)))
+                        for row in 0..<rows {
+                            guard let line = rustSnapshot.line(row * count / rows) else { continue }
+                            context.fill(Path(CGRect(x: 2, y: Double(row) * size.height / Double(rows), width: min(34, Double(line.count) * 0.65), height: 1)), with: .color(.secondary.opacity(0.5)))
+                        }
+                        return
+                    }
+                    #endif
                     let lines = buffer.text.components(separatedBy: "\n")
                     let rows = min(lines.count, max(1, Int(size.height / 2)))
                     for row in 0..<rows {
@@ -2920,10 +5115,13 @@ struct LanguageEditor: View {
         }.overlay {
             if recordedDebug == nil && buffer.canAuthorElements { NativeElementForm(buffer: buffer).id(buffer.id) }
         }.onChange(of:buffer.sourceRevision,initial:true){_,_ in debugger?.sourceChanged(buffer);buffer.readTestSources();buffer.readCoverageSource()}
-        .onChange(of: debugger?.output ?? [], initial: true) { _, _ in
-            buffer.runOutputSource = buffer.text
-            buffer.runOutputLinks = debugger?.outputLinks(buffer) ?? [:]
-            buffer.runOutputs = debugger?.outputPlacements(buffer) ?? [:]
+        .onChange(of: debugger?.output ?? [], initial: true) { _, output in
+            // Opening a file with an empty transcript needs no source read.
+            let placements = output.isEmpty ? [:] : debugger?.outputPlacements(buffer) ?? [:]
+            if placements.isEmpty, buffer.runOutputSource == nil { return }
+            buffer.runOutputSource = placements.isEmpty ? nil : buffer.sourceRevision
+            buffer.runOutputLinks = placements.isEmpty ? [:] : debugger?.outputLinks(buffer) ?? [:]
+            buffer.runOutputs = placements
         }.overlay(alignment: .topTrailing) {
             if recordedDebug == nil || buffer.language != nil {
             Button("⌁") {
@@ -2985,7 +5183,7 @@ struct LanguageEditor: View {
         }
         #if os(macOS)
         .overlay(alignment: .topLeading) {
-            if exactUTF8(buffer.multiSource,buffer.text) && buffer.multiRanges.count > 1 {
+            if buffer.multiRanges.count > 1 && buffer.sourceRevision.matches(buffer.multiSource) {
                 HStack {
                     Button("\(buffer.multiRanges.count) selections") { buffer.showMulti = true }
                     Button("×") { buffer.clearMulti() }.accessibilityLabel("Clear selections")
@@ -3029,7 +5227,7 @@ struct InlineCellControl: View {
 }
 
 @MainActor private func recordedDebugFences(_ buffer: DocumentBuffer, source: NativeRecordedMessageSource?) -> [Int: RecordedDebugFence] {
-    guard source?.current() == true, exactUTF8(buffer.inlineMarkup.source, buffer.text) else { return [:] }
+    guard source?.current() == true, buffer.sourceRevision.matches(buffer.inlineMarkup.source) else { return [:] }
     return buffer.inlineMarkup.debug.recorded
 }
 
@@ -3077,15 +5275,15 @@ struct NativeDebugRail: View {
         }
     }
     private func canReviewRecordedPatch(_ line: Int) -> Bool {
-        recordedPatchReview != nil && recordedDebug?.current() == true && exactUTF8(buffer.inlineMarkup.source, buffer.text)
+        recordedPatchReview != nil && recordedDebug?.current() == true && buffer.sourceRevision.matches(buffer.inlineMarkup.source)
             && buffer.inlineMarkup.debug.recordedPatches.contains(line)
     }
     private func canInspectRecordedConstruction(_ line: Int) -> Bool {
         recordedRunEngine != nil && recordedDebug?.workspaceID?.isEmpty == false && recordedDebug?.current() == true
-            && exactUTF8(buffer.inlineMarkup.source, buffer.text) && buffer.inlineMarkup.debug.recordedConstructions.contains(line)
+            && buffer.sourceRevision.matches(buffer.inlineMarkup.source) && buffer.inlineMarkup.debug.recordedConstructions.contains(line)
     }
-    private func embeddedAnchors(_ line: Int) -> [Int] {
-        guard exactUTF8(buffer.inlineMarkup.source,buffer.text) else { return [] }
+    private func embeddedAnchors(_ line: Int, inlineCurrent: Bool) -> [Int] {
+        guard inlineCurrent else { return [] }
         return buffer.inlineMarkup.diagrams.filter { $0.line == line }.map(\.id)
             + buffer.inlineMarkup.equations.filter { $0.line == line }.map(\.id)
             + inlineTables(buffer.inlineMarkup).filter { table in buffer.inlineMarkup.lineStarts.lastIndex(where: { $0 <= table.range.location }) == line }.map(\.id)
@@ -3093,7 +5291,7 @@ struct NativeDebugRail: View {
     private func canCommentOnPatch(_ line: Int) -> Bool {
         recordedRunEngine != nil && recordedDebug?.side == .assistant && recordedDebug?.current() == true
             && buffer.inlineMarkup.debug.recordedPatchLines[line] != nil
-            && exactUTF8(buffer.inlineMarkup.source, buffer.text)
+            && buffer.sourceRevision.matches(buffer.inlineMarkup.source)
     }
 
     private func patchComment(_ line: Int) -> NativePatchCommentAnchor? {
@@ -3108,7 +5306,7 @@ struct NativeDebugRail: View {
         }
     }
 
-    private func actions(_ line: Int,testLines:Set<Int>,coverageLines:[Int:CoverageProjectedLine]) -> [String] {
+    private func actions(_ line: Int,testLines:Set<Int>,coverageLines:[Int:CoverageProjectedLine],inlineCurrent:Bool) -> [String] {
         var result: [String] = []
         if recordedDebug == nil, buffer.canAuthorElements, let reading = buffer.elementLines,
            reading.revision == buffer.sourceEditIdentity, reading.lines.contains(line) { result.append("edit-element") }
@@ -3116,8 +5314,8 @@ struct NativeDebugRail: View {
         if testLines.contains(line){result.append("tests")}
         if let comparison = buffer.gitComparison, exactUTF8(comparison.path, buffer.file.path),
            line == 0 || buffer.gitChanges?[line] != nil { result.append("git-change") }
-        result += embeddedAnchors(line).map { "source:\($0)" }
-        let fileLaunch = recordedDebug == nil && exactUTF8(buffer.inlineMarkup.source, buffer.text) && buffer.inlineMarkup.debug.launch[line] != nil
+        result += embeddedAnchors(line, inlineCurrent: inlineCurrent).map { "source:\($0)" }
+        let fileLaunch = recordedDebug == nil && inlineCurrent && buffer.inlineMarkup.debug.launch[line] != nil
         if (showsSession && line == 0) || fileLaunch { result.append("debug") }
         if recordedFences[line] != nil {
             if recordedRunEngine != nil, recordedDebug?.workspace?.isEmpty == false { result.append("recorded-run") }
@@ -3126,7 +5324,7 @@ struct NativeDebugRail: View {
         if canReviewRecordedPatch(line) { result.append("recorded-review") }
         if canCommentOnPatch(line) { result.append("patch-comment") }
         if canInspectRecordedConstruction(line) { result.append("recorded-construction") }
-        if exactUTF8(buffer.inlineMarkup.source,buffer.text) && buffer.inlineMarkup.equations.contains(where: { $0.line == line }) { result.append("equation") }
+        if inlineCurrent && buffer.inlineMarkup.equations.contains(where: { $0.line == line }) { result.append("equation") }
         if !buffer.receipts(on: line).isEmpty { result.append("output") }
         if paused == line { result += ["continue", "over", "in", "out", "stop", "inspect"] }
         return result
@@ -3290,11 +5488,12 @@ struct NativeDebugRail: View {
         GeometryReader { geometry in
             let coverageLines=Dictionary(uniqueKeysWithValues:buffer.coverageRows().map {($0.line,$0)})
             let testLines=Set(buffer.sourceTestRows().map(\.line))
-            let rows = buffer.visibleDebugLines.filter { $0.y >= 0 && $0.y < geometry.size.height && !actions($0.line,testLines:testLines,coverageLines:coverageLines).isEmpty }
+            let inlineCurrent = buffer.sourceRevision.matches(buffer.inlineMarkup.source)
+            let rows = buffer.visibleDebugLines.filter { $0.y >= 0 && $0.y < geometry.size.height && !actions($0.line,testLines:testLines,coverageLines:coverageLines,inlineCurrent:inlineCurrent).isEmpty }
             let columns = 1
             ZStack(alignment: .topLeading) {
                 ForEach(Array(rows.enumerated()), id: \.element.line) { index, row in
-                    let items = actions(row.line,testLines:testLines,coverageLines:coverageLines)
+                    let items = actions(row.line,testLines:testLines,coverageLines:coverageLines,inlineCurrent:inlineCurrent)
                     let room = (index + 1 < rows.count ? rows[index + 1].y : geometry.size.height) - row.y
                     let capacity = max(1, Int(room / 20)) * columns
                     let visible = items.count <= capacity ? items.count : max(0, capacity - 1)
@@ -3417,7 +5616,7 @@ struct NativeDebugInspector: View, Identifiable {
             Text("Source line \(line + 1) · \(debug.status)").font(.caption)
             if showsSession {Text("Runtime session: \(debug.owner)").font(.caption).textSelection(.enabled)}
             if showsSession, debug.status=="paused",paused != line {Text("The selected runtime frame has no current stop marker on this source line. Thread and frame controls still refer to the paused runtime.").font(.caption)}
-            if exactUTF8(buffer.inlineMarkup.source,buffer.text) {
+            if buffer.sourceRevision.matches(buffer.inlineMarkup.source) {
                 ForEach(Array(buffer.inlineMarkup.equations.filter { $0.line == line }.prefix(4))) { equation in
                     InlineEquationControl(equation: equation, source: buffer.text, buffer: buffer).id("math:\(equation.id):\(buffer.text)")
                 }

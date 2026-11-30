@@ -18,7 +18,7 @@
 //!   runs (see docs/guarantees/authoring/a-generated-file-refuses-an-edit.md),
 //!   and the save reports that instead of forcing it.
 
-use std::path::{Path as FsPath, PathBuf};
+use std::{io::Read, path::{Path as FsPath, PathBuf}};
 
 use axum::Json;
 use axum::extract::{Query, State};
@@ -27,10 +27,7 @@ use serde_json::{Value, json};
 
 use super::LocalState;
 use super::api::{ApiError, ApiResult};
-
-/// Whole-file editing stops here. CodeMirror holds a few megabytes happily;
-/// past this, the file is more likely a dataset than something to type in.
-const MAX_PLAIN_FILE_BYTES: u64 = 10 * 1024 * 1024;
+use super::source_history::MAX_EDITOR_SOURCE_BYTES;
 
 #[derive(Deserialize)]
 pub struct PlainFileQuery {
@@ -51,12 +48,10 @@ pub async fn open_file(
         .canonicalize()
         .map_err(|e| ApiError::not_found(format!("could not open {}: {e}", q.path)))?;
     let meta = std::fs::metadata(&path).map_err(|e| ApiError::internal(e.to_string()))?;
-    if !meta.is_file() || meta.len() > MAX_PLAIN_FILE_BYTES {
-        return Err(ApiError::unprocessable(
-            "choose a text file smaller than 10 MB",
-        ));
+    if !meta.is_file() {
+        return Err(ApiError::unprocessable("Choose an ordinary text file."));
     }
-    let bytes = std::fs::read(&path).map_err(|e| ApiError::internal(e.to_string()))?;
+    let bytes = read_bounded_editor_bytes(&path)?;
     String::from_utf8(bytes).map_err(|_| ApiError::unprocessable("this file is not UTF-8 text"))?;
     let target = path
         .strip_prefix(state.index.root())
@@ -121,7 +116,8 @@ fn editing_root(state: &LocalState, target: &str) -> ApiResult<(PathBuf, String)
 pub async fn startup_source(
     State(state): State<LocalState>,
     Query(q): Query<PlainFileQuery>,
-) -> ApiResult<Json<Value>> {
+    headers: axum::http::HeaderMap,
+) -> ApiResult<axum::response::Response> {
     if !state.folder_open {
         return Err(ApiError::not_found("Open a workspace before requesting a source file."));
     }
@@ -140,12 +136,11 @@ pub async fn startup_source(
         if let Some(doc_id) = doc_id {
             response["doc_id"] = json!(doc_id);
         }
-        Ok(Json(response))
+        super::api::source_read_response(&headers, response, "content")
     }).await.map_err(|error| ApiError::internal(format!("Startup source read failed: {error}. Reopen the workspace.")))?
 }
 
 fn observe_startup_source(root: &FsPath, relative: &str) -> ApiResult<String> {
-    use std::io::Read;
     super::resource_changes::validate_path(relative).map_err(ApiError::bad_request)?;
     let path = super::workspace_fs::view::confined(root, relative)
         .map_err(|error| ApiError::forbidden(format!("Cannot open {relative:?}: {error}. Choose the exact workspace file.")))?;
@@ -158,9 +153,9 @@ fn observe_startup_source(root: &FsPath, relative: &str) -> ApiResult<String> {
         return Err(ApiError::unprocessable("Choose an ordinary text file in the workspace."));
     }
     let mut bytes = Vec::new();
-    identity.as_file().take(MAX_PLAIN_FILE_BYTES + 1).read_to_end(&mut bytes).map_err(unavailable)?;
-    if bytes.len() as u64 > MAX_PLAIN_FILE_BYTES {
-        return Err(ApiError::unprocessable("Choose a text file smaller than 10 MiB."));
+    identity.as_file().take(MAX_EDITOR_SOURCE_BYTES + 1).read_to_end(&mut bytes).map_err(unavailable)?;
+    if bytes.len() as u64 > MAX_EDITOR_SOURCE_BYTES {
+        return Err(ApiError::unprocessable("Choose a text file of at most 40 MiB."));
     }
     if !path.canonicalize().map_err(unavailable)?.starts_with(root)
         || same_file::Handle::from_path(&path).map_err(unavailable)? != identity {
@@ -202,19 +197,20 @@ fn open_startup_file(root: &FsPath, _relative: &str, path: &FsPath) -> std::io::
 pub async fn get_file(
     State(state): State<LocalState>,
     Query(q): Query<PlainFileQuery>,
-) -> ApiResult<Json<Value>> {
+    headers: axum::http::HeaderMap,
+) -> ApiResult<axum::response::Response> {
     let (root, target) = editing_root(&state, &q.path)?;
     let path=resolve_existing(&root,&target)?;
     if path.extension().is_some_and(|ext|ext=="md"){return Err(ApiError::unprocessable("Open Markdown through its document surface."))}
     let observed=super::source_history::read_for_api(&state,&path,&q.path).map_err(ApiError::internal)?;let content=observed.source;let hash=content_hash(content.as_bytes());
-    Ok(Json(json!({
+    super::api::source_read_response(&headers, json!({
         "path": q.path,
         "language": super::api::language_of(&q.path),
         "content": content,
         "hash": hash,
         "save_guard":observed.save_guard,
         "save_guard_reason":observed.save_guard_reason,
-    })))
+    }), "content")
 }
 
 /// Parse recipe metadata without evaluating assignments, backticks or recipe bodies.
@@ -393,18 +389,7 @@ fn resolve_existing(root: &FsPath, rel: &str) -> Result<PathBuf, ApiError> {
 /// Read `rel` as text: `(content, hash)`.
 fn read_plain(root: &FsPath, rel: &str) -> Result<(String, String), ApiError> {
     let path = resolve_existing(root, rel)?;
-    let meta = std::fs::metadata(&path)
-        .map_err(|e| ApiError::internal(format!("cannot stat {rel}: {e}")))?;
-    if meta.len() > MAX_PLAIN_FILE_BYTES {
-        return Err(ApiError::unprocessable(format!(
-            "{rel} is {} bytes — larger than the {} MB this editor opens. \
-             Open it in a tool meant for large files.",
-            meta.len(),
-            MAX_PLAIN_FILE_BYTES / (1024 * 1024),
-        )));
-    }
-    let bytes = std::fs::read(&path)
-        .map_err(|e| ApiError::internal(format!("could not read {rel}: {e}")))?;
+    let bytes = read_bounded_editor_bytes(&path)?;
     let hash = content_hash(&bytes);
     let content = String::from_utf8(bytes).map_err(|_| {
         ApiError::unprocessable(format!(
@@ -414,6 +399,19 @@ fn read_plain(root: &FsPath, rel: &str) -> Result<(String, String), ApiError> {
         ))
     })?;
     Ok((content, hash))
+}
+
+fn read_bounded_editor_bytes(path: &FsPath) -> ApiResult<Vec<u8>> {
+    let file = std::fs::File::open(path)
+        .map_err(|error| ApiError::internal(format!("Cannot read {}: {error}", path.display())))?;
+    let mut bytes = Vec::new();
+    file.take(MAX_EDITOR_SOURCE_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|error| ApiError::internal(format!("Cannot read {}: {error}", path.display())))?;
+    if bytes.len() as u64 > MAX_EDITOR_SOURCE_BYTES {
+        return Err(ApiError::unprocessable("Choose a text file of at most 40 MiB."));
+    }
+    Ok(bytes)
 }
 
 /// Write `rel` whole; answers the new content hash.
@@ -517,6 +515,21 @@ mod tests {
             assert!(observe_startup_source(&root, "alias/private.md").is_err());
             assert!(observe_startup_source(&root, "alias.md").is_err());
         }
+    }
+
+    #[test]
+    fn startup_source_large_text_matches_the_guarded_observation() {
+        let row = "A literal café 😀\r\n";
+        let source = row.repeat(12 * 1024 * 1024 / row.len());
+        let fixture = root_with(&[("large.md", source.as_bytes())]);
+        let root = fixture.path().canonicalize().unwrap();
+        assert!(observe_startup_source(&root, "large.md").unwrap() == source);
+        let observed = super::super::source_history::read_observed(
+            &root, &root.join("large.md"), "large.md",
+        ).unwrap();
+        assert!(observed.source == source);
+        #[cfg(unix)]
+        assert!(observed.save_guard.is_some(), "{:?}", observed.save_guard_reason);
     }
 
     fn root_with(files: &[(&str, &[u8])]) -> tempfile::TempDir {

@@ -34,7 +34,35 @@ Native launches use the backend on the host: iOS simulator loopback and Android 
 
 The macOS recipe builds a locally signed `Hickory Simple.app` under `target/simple-apple-launch/`, then executes its bundled binary as an owned process so commit restarts and Ctrl-C can reliably stop the native app. It opens a workspace window without waiting for a backend request. The app watches the development launcher’s lifetime, so Ctrl-C still stops this test app.
 
-The Apple build requires full Xcode. `simple-dev` honors `DEVELOPER_DIR` and otherwise finds Xcode under `/Applications` if command-line tools are selected. For standalone build/test recipes, set `DEVELOPER_DIR` to your installed Xcode's `Contents/Developer` directory when needed. `xcodegen` is needed for the iOS project. Run `just simple-build ios`, then open `apps/apple-simple/HickorySimple.xcodeproj` for device or simulator work. Device signing is not configured by this comparison scaffold.
+`just simple-dev apple` and `just simple-build apple` build and link the Rust
+editor by default. The development launch selects it for text files of at least
+8 MiB and Markdown files of at least 200,000 bytes. It keeps that choice for the
+open buffer. Set
+`HICKORY_RUST_EDITOR=1` to exercise Rust across workspace files or use
+`HICKORY_RUST_EDITOR=0` for the AppKit comparison. Live rooms additionally
+require `HICKORY_EDITOR_COLLABORATION=1` at build time and `HICKORY_RUST_ROOM=1`
+at launch. The macOS bundle built by `just build-desktop-app` also includes
+the Rust editor and uses the same file-size selection.
+
+For the iOS source editor preview, install the Rust simulator target for your
+Mac (`aarch64-apple-ios-sim` on Apple silicon or `x86_64-apple-ios` on Intel)
+and run `HICKORY_RUST_EDITOR=1 just simple-dev ios`. Text files of at least
+8 MiB and Markdown files of at least 200,000 bytes open in the bounded Rust editor. Gutter, minimap,
+selection, Undo and the workspace draft use authored source positions.
+Markdown headings and inline styles attach to the visible source window
+after parsing. Inline equations render in the text flow and reveal their
+literal source when selected or double-tapped. Display-equation previews
+and editable grids for tables that fit the window sit below their authored
+source. The standard iOS editor supplies contextual source transformations.
+
+Add `HICKORY_EDITOR_COLLABORATION=1 HICKORY_RUST_ROOM=1` to that command to
+join live rooms for eligible saved Markdown documents. The workspace keeps
+its saved preview until admission and confirms disk bytes before clearing a
+live draft.
+
+The Apple build requires full Xcode. `simple-dev` honors `DEVELOPER_DIR` and otherwise finds Xcode under `/Applications` if command-line tools are selected. For standalone build/test recipes, set `DEVELOPER_DIR` to your installed Xcode's `Contents/Developer` directory when needed. `xcodegen` generates the iOS project. Run `just simple-build ios` for the simulator build.
+
+For an ARM64 iPhone or iPad build, run `rustup target add aarch64-apple-ios` and then `just simple-build ios-device`. This builds the bounded Rust editor into the unsigned app at `target/apple-simple-derived/Build/Products/Debug-iphoneos/HickorySimpleMobile.app`. Set `HICKORY_EDITOR_COLLABORATION=1` when building to include Yrs. With the default Cargo target directory, the generated `apps/apple-simple/HickorySimple.xcodeproj` can find the device archive when you configure signing in Xcode. To run on a physical device, configure your development team and connect the app to a workspace server the device can reach.
 
 On macOS, `just local-install` builds and installs **Hickory Simple.app**.
 Choose **Open Directory…** on the welcome screen, or run
@@ -306,6 +334,7 @@ Use [the TypeScript playground](../../examples/simple-lsp/README.md) for local s
 - `just simple-test android`: Gradle unit tests, followed by debug APK compilation.
 - `just native-debug-smoke apple` or `android`: exactly four actual engine/debugpy/native-controller flows, including threads/nested values, literal paths and paused-source move/Undo. Prepares the locked engine and pinned target-local debugpy/Gradle dependencies automatically; requires installed Rust/C compiler, Python 3.10+, and full Xcode or Android SDK/JDK. It preserves `simple-test` scope and does not certify device input or accessibility. See [preparation and evidence](../../.hickory-source/frontends/scripts/test-native-debug.py.md).
 - `just simple-build ios`: unsigned simulator build of the shared Apple source.
+- `just simple-build ios-device`: unsigned ARM64 iOS build with the Rust editor.
 - `python3 scripts/test-simple-browser.py`: real browser flows against an isolated real backend. Requires the built `engine_client` example, Node dependencies and an installed Playwright Chromium.
 
 The JSON pane scenarios in `apps/simple-contract/layout-cases.json` are executed by all three languages. They establish command-model parity, not device gesture equivalence. Native IME, accessibility, drag/drop and editor-state preservation still need platform UI acceptance. The Android SDK/Gradle build and iOS simulator build must pass before claiming those targets run successfully.

@@ -1,0 +1,1703 @@
+<editor:doc xmlns:editor="http://www.hickorydocs.com/1.0">
+# Read and edit a large document from a host editor
+
+For maintainers connecting a platform text surface to the Rust editor. A host
+opens readable text, keeps an immutable snapshot for layout and background work,
+and asks for the ranges it needs. Hosts choose fonts, shaping, wrapping, input
+and rendering. Hickory can build table, equation and inline-content projections
+against the same source coordinates as the text.
+
+## Keep the text addressable by bytes and UTF-16
+
+A rope indexes bytes, Unicode scalars, UTF-16 code units and source lines
+without creating a contiguous copy for each operation. Cheap shared snapshots
+let a worker read an old revision while the editor continues to accept input.
+LF and CRLF delimit source lines. A host can apply its own rules for visual
+line breaks. UTF-16 conversions require an exact scalar boundary because
+rounding an offset inside an emoji would move the requested edit. Scalar
+validation leaves grapheme navigation to host input behavior.
+
+On each edit, remember where the first replacement began. A same-size
+draft can often establish that it differs from a saved baseline by checking
+the rope chunk near that byte, even for an edit late in a large file. If that
+check finds equal bytes, fall back to the full exact comparison. This also
+handles undo and comparison with an independently constructed snapshot.
+
+Exact Find scans a borrowed chunk directly when one chunk is enough. Larger
+ranges reuse one scratch window and keep the trailing bytes where a match
+could continue in the next window. A visitor that accepts the first match can
+stop before the rest of the document is copied. Translate nearby hits from
+the preceding UTF-16 offset and use the rope index for distant ones.
+
+<editor:copy id="editor-buffer-manifest">
+[package]
+name = "hick-editor"
+version = "0.1.0"
+edition.workspace = true
+publish.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Snapshot-based text engine for embeddable editors"
+
+[features]
+ffi = []
+collaboration = ["dep:yrs"]
+markdown = ["dep:hick-lang", "dep:pulldown-cmark", "dep:serde_json"]
+
+[dependencies]
+unicode-linebreak = "0.1.5"
+unicode-segmentation = "1.13.3"
+ropey = { version = "1.6.1", default-features = false, features = ["simd"] }
+yrs = { version = "0.21", features = ["sync"], optional = true }
+pulldown-cmark = { version = "0.12", default-features = false, optional = true }
+serde_json = { version = "1", optional = true }
+hick-lang = { path = "../hick-lang", optional = true }
+</editor:copy>
+
+Cloning or restoring a snapshot can reuse the same rope root while the edit
+revision changes. Compare the root for byte equality only. When two revisions
+share individual chunks, skip the shared bytes and compare the remaining ones
+in equal-sized slices. The slices can cross different chunk boundaries after
+an edit. A matching probe or chunk never stands in for the rest of the text.
+For literal Find, borrow a window inside one rope chunk or join only the
+requested window when it spans chunks. Search the UTF-8 bytes and translate
+only the matches back to UTF-16. Stop when the host has enough matches.
+
+<editor:copy id="editor-buffer-snapshots">
+#[cfg(feature = "collaboration")]
+pub mod collaboration;
+
+#[cfg(feature = "ffi")]
+mod ffi;
+#[cfg(feature = "ffi")]
+mod layout_ffi;
+#[cfg(all(feature = "ffi", target_arch = "wasm32"))]
+mod wasm;
+
+pub mod layout;
+pub mod wrapping;
+
+use ropey::Rope;
+use std::{io, ops::Range, sync::Arc};
+
+/// An immutable text revision. Cloning a snapshot shares all its text.
+#[derive(Clone)]
+pub struct Snapshot {
+    rope: Arc<Rope>,
+    recent_edit: Option<usize>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum EditError {
+    StaleSnapshot,
+    InvalidRange,
+}
+
+/// The affected ranges in the previous and current snapshots, in UTF-8 bytes.
+#[derive(Debug, Eq, PartialEq)]
+pub struct Change {
+    pub before: Range<usize>,
+    pub after: Range<usize>,
+}
+
+impl Snapshot {
+    /// Compare immutable revision identity without reading any source bytes.
+    pub fn same_revision(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.rope, &other.rope)
+    }
+
+    /// Equal bytes can belong to different revisions, for example after Undo.
+    pub fn same_text(&self, other: &Self) -> bool {
+        if self.rope.is_instance(&other.rope) {
+            return true;
+        }
+        if self.len_bytes() != other.len_bytes() {
+            return false;
+        }
+        if let Some(probe) = self.edit_probe(self.recent_edit.or(other.recent_edit)) {
+            let (left, at, _, _) = self.rope.chunk_at_byte(probe);
+            let left = left.as_bytes();
+            let (right, other_at, _, _) = other.rope.chunk_at_byte(probe);
+            let start = at.max(other_at);
+            let end = (at + left.len()).min(other_at + right.len());
+            if left[start - at..end - at] != right.as_bytes()[start - other_at..end - other_at] {
+                return false;
+            }
+        }
+        let mut other_chunks = other.rope.chunks();
+        let mut right: &[u8] = &[];
+        for chunk in self.rope.chunks() {
+            let mut left = chunk.as_bytes();
+            while !left.is_empty() {
+                if right.is_empty() {
+                    let Some(chunk) = other_chunks.next() else {
+                        return false;
+                    };
+                    right = chunk.as_bytes();
+                }
+                let overlap = left.len().min(right.len());
+                let (left_bytes, left_rest) = left.split_at(overlap);
+                let (right_bytes, right_rest) = right.split_at(overlap);
+                if !std::ptr::eq(left_bytes, right_bytes) && left_bytes != right_bytes {
+                    return false;
+                }
+                left = left_rest;
+                right = right_rest;
+            }
+        }
+        true
+    }
+
+    /// Compare a saved baseline with the draft without joining the rope.
+    pub fn matches_bytes(&self, bytes: &[u8]) -> bool {
+        if bytes.len() != self.len_bytes() {
+            return false;
+        }
+        if let Some(probe) = self.edit_probe(self.recent_edit) {
+            let (chunk, at, _, _) = self.rope.chunk_at_byte(probe);
+            if &bytes[at..at + chunk.len()] != chunk.as_bytes() {
+                return false;
+            }
+        }
+        let mut remaining = bytes;
+        for chunk in self.rope.chunks() {
+            let (prefix, suffix) = remaining.split_at(chunk.len());
+            if prefix != chunk.as_bytes() {
+                return false;
+            }
+            remaining = suffix;
+        }
+        true
+    }
+
+    fn edit_probe(&self, offset: Option<usize>) -> Option<usize> {
+        Some(offset?.min(self.len_bytes().checked_sub(1)?))
+    }
+
+    pub fn len_bytes(&self) -> usize {
+        self.rope.len_bytes()
+    }
+
+    pub fn len_utf16(&self) -> usize {
+        self.rope.len_utf16_cu()
+    }
+
+    /// Includes the empty line after a terminal newline.
+    pub fn line_count(&self) -> usize {
+        self.rope.len_lines()
+    }
+
+    /// Includes the line terminators within the requested logical lines.
+    pub fn line_bytes(&self, lines: Range<usize>) -> Option<Range<usize>> {
+        if lines.start > lines.end || lines.end > self.line_count() {
+            return None;
+        }
+        Some(self.rope.line_to_byte(lines.start)..self.rope.line_to_byte(lines.end))
+    }
+
+    pub fn byte_to_utf16(&self, byte: usize) -> Option<usize> {
+        let scalar = self.byte_to_scalar(byte)?;
+        Some(self.rope.char_to_utf16_cu(scalar))
+    }
+
+    pub fn utf16_to_byte(&self, offset: usize) -> Option<usize> {
+        if offset > self.len_utf16() {
+            return None;
+        }
+        let scalar = self.rope.utf16_cu_to_char(offset);
+        (self.rope.char_to_utf16_cu(scalar) == offset).then(|| self.rope.char_to_byte(scalar))
+    }
+
+    /// Reads a source range without allocating or joining the underlying chunks.
+    pub fn chunks(&self, bytes: Range<usize>) -> Option<impl Iterator<Item = &str>> {
+        Some(self.rope.get_byte_slice(bytes)?.chunks())
+    }
+
+    /// Visit nonoverlapping exact matches in a UTF-16 range.
+    /// Scratch space is bounded by a fixed window plus the query length.
+    pub fn visit_literal_matches_utf16(
+        &self,
+        range: Range<usize>,
+        needle: &str,
+        mut visit: impl FnMut(Range<usize>) -> bool,
+    ) -> Option<()> {
+        if needle.is_empty() || range.start > range.end {
+            return None;
+        }
+        let start = self.utf16_to_byte(range.start)?;
+        let end = self.utf16_to_byte(range.end)?;
+        if needle.len() > end - start {
+            return Some(());
+        }
+        let width = needle.encode_utf16().count();
+        let mut scan = |text: &str, byte_base: usize, eligible: usize| {
+            let mut previous: Option<(usize, usize)> = None;
+            for (offset, _) in text.match_indices(needle) {
+                if offset >= eligible {
+                    break;
+                }
+                let utf16 = match previous {
+                    Some((byte_end, utf16_end)) if offset - byte_end <= 128 => {
+                        utf16_end + text[byte_end..offset].encode_utf16().count()
+                    }
+                    _ => {
+                        // A string match always starts on a scalar boundary.
+                        let scalar = self.rope.byte_to_char(byte_base + offset);
+                        self.rope.char_to_utf16_cu(scalar)
+                    }
+                };
+                if !visit(utf16..utf16 + width) {
+                    return None;
+                }
+                previous = Some((offset + needle.len(), utf16 + width));
+            }
+            Some(previous.map_or(eligible, |(byte_end, _)| eligible.max(byte_end)))
+        };
+
+        let mut chunks = self.chunks(start..end)?;
+        let first = chunks.next().unwrap_or_default();
+        let Some(second) = chunks.next() else {
+            scan(first, start, first.len());
+            return Some(());
+        };
+
+        // Keep at least one candidate-sized region after every drain, even
+        // when the query is larger than the usual search window.
+        let window_size = (128 * 1024).max(needle.len().saturating_mul(2));
+        let mut window = String::with_capacity((end - start).min(window_size));
+        window.push_str(first);
+        let mut byte_base = start;
+        for chunk in std::iter::once(second).chain(chunks) {
+            window.push_str(chunk);
+            if window.len() < window_size {
+                continue;
+            }
+            let eligible = window.floor_char_boundary(window.len() - (needle.len() - 1));
+            let Some(retired) = scan(&window, byte_base, eligible) else {
+                return Some(());
+            };
+            // A match starting before the cutoff can consume the lookahead.
+            // Resume after its end to preserve nonoverlapping Find All.
+            window.drain(..retired);
+            byte_base += retired;
+        }
+        scan(&window, byte_base, window.len());
+        Some(())
+    }
+
+    fn byte_to_scalar(&self, byte: usize) -> Option<usize> {
+        if byte > self.len_bytes() {
+            return None;
+        }
+        let scalar = self.rope.byte_to_char(byte);
+        (self.rope.char_to_byte(scalar) == byte).then_some(scalar)
+    }
+
+    fn replacing(&self, bytes: Range<usize>, replacement: &str) -> Option<Self> {
+        let start = self.byte_to_scalar(bytes.start)?;
+        let end = self.byte_to_scalar(bytes.end)?;
+        if start > end {
+            return None;
+        }
+        if start == end && replacement.is_empty() {
+            return Some(self.clone());
+        }
+        let mut text = (*self.rope).clone();
+        text.remove(start..end);
+        text.insert(start, replacement);
+        Some(Self {
+            rope: Arc::new(text),
+            recent_edit: Some(bytes.start),
+        })
+    }
+}
+</editor:copy>
+
+## Apply a range edit only to the source it describes
+
+A layout hit test, a table-cell commit and an analysis result can all outlive
+the frame that requested them. AppKit also uses a derived snapshot to display
+composition without publishing it as source. The buffer checks snapshot identity before
+accepting an edit. Identity also distinguishes two documents with the same text.
+Validate both endpoints before changing the tree, then share the untouched rope
+nodes with the previous revision. Return both affected ranges so a host can
+invalidate intersecting layout and map its view state across the edit.
+For a grouped edit, validate every endpoint against the same snapshot before
+cloning the rope. Applying the ranges in reverse keeps their original offsets
+valid and publishes one revision for the entire group.
+Restoring saved text for undo also requires the current revision. Publish
+fresh identity while sharing the saved rope's tree so an older layout or
+write cannot become current again when undo restores identical bytes.
+
+<editor:copy id="editor-buffer-replacements">
+/// Owns the current revision. Hosts retain independent snapshots for readers.
+pub struct Buffer {
+    current: Snapshot,
+}
+
+impl Buffer {
+    pub fn new(text: &str) -> Self {
+        Self::with_rope(Rope::from_str(text))
+    }
+
+    pub fn from_reader(reader: impl io::Read) -> io::Result<Self> {
+        Rope::from_reader(reader).map(Self::with_rope)
+    }
+
+    fn with_rope(text: Rope) -> Self {
+        Self {
+            current: Snapshot {
+                rope: Arc::new(text),
+                recent_edit: None,
+            },
+        }
+    }
+
+    pub fn snapshot(&self) -> Snapshot {
+        self.current.clone()
+    }
+
+    pub fn is_current(&self, base: &Snapshot) -> bool {
+        self.current.same_revision(base)
+    }
+
+    /// Publish a fresh revision sharing the saved text's rope nodes.
+    pub fn restore(&mut self, base: &Snapshot, saved: &Snapshot) -> Result<(), EditError> {
+        if !self.is_current(base) {
+            return Err(EditError::StaleSnapshot);
+        }
+        self.current = Snapshot {
+            rope: Arc::new((*saved.rope).clone()),
+            recent_edit: saved.recent_edit,
+        };
+        Ok(())
+    }
+
+    pub fn replace(
+        &mut self,
+        base: &Snapshot,
+        bytes: Range<usize>,
+        replacement: &str,
+    ) -> Result<Change, EditError> {
+        if !self.is_current(base) {
+            return Err(EditError::StaleSnapshot);
+        }
+        self.current = base
+            .replacing(bytes.clone(), replacement)
+            .ok_or(EditError::InvalidRange)?;
+        Ok(Change {
+            after: bytes.start..bytes.start + replacement.len(),
+            before: bytes,
+        })
+    }
+
+    /// Apply sorted UTF-8 replacements together against the same snapshot.
+    pub fn replace_many(
+        &mut self,
+        base: &Snapshot,
+        edits: impl IntoIterator<Item = (Range<usize>, impl AsRef<str>)>,
+    ) -> Result<(), EditError> {
+        if !self.is_current(base) {
+            return Err(EditError::StaleSnapshot);
+        }
+        let mut changes = Vec::new();
+        let mut through = 0;
+        for (bytes, text) in edits {
+            let start = base
+                .byte_to_scalar(bytes.start)
+                .ok_or(EditError::InvalidRange)?;
+            let end = base
+                .byte_to_scalar(bytes.end)
+                .ok_or(EditError::InvalidRange)?;
+            if start < through || end < start {
+                return Err(EditError::InvalidRange);
+            }
+            through = end;
+            if start != end || !text.as_ref().is_empty() {
+                changes.push((start..end, text));
+            }
+        }
+        if let Some((first, _)) = changes.first() {
+            let recent_edit = Some(base.rope.char_to_byte(first.start));
+            let mut text = (*base.rope).clone();
+            // Later replacements cannot move the earlier source coordinates.
+            for (range, replacement) in changes.into_iter().rev() {
+                let start = range.start;
+                text.remove(range);
+                text.insert(start, replacement.as_ref());
+            }
+            self.current = Snapshot {
+                rope: Arc::new(text),
+                recent_edit,
+            };
+        }
+        Ok(())
+    }
+}
+</editor:copy>
+
+## Exercise the host-facing boundaries
+
+A fixture with an emoji, combining mark and CRLF catches offset mismatches.
+Retaining an old snapshot proves that edits leave a background reader's text
+intact. Reading near the tail of a long logical line exercises the same bounded
+byte path a host can use before it knows where that line wraps. An undo to
+the original bytes must still refuse writes from both old revisions.
+
+<editor:copy id="editor-buffer-coordinate-tests">
+use hick_editor::{Buffer, Change, EditError, Snapshot};
+
+fn read(snapshot: &Snapshot, bytes: std::ops::Range<usize>) -> String {
+    snapshot.chunks(bytes).unwrap().collect()
+}
+
+#[test]
+fn restored_text_does_not_reactivate_old_revisions() {
+    let mut buffer = Buffer::new("😀\r\n");
+    let original = buffer.snapshot();
+    buffer.replace(&original, 0..4, "abc").unwrap();
+    let edited = buffer.snapshot();
+    assert_eq!(
+        buffer.restore(&original, &original),
+        Err(EditError::StaleSnapshot)
+    );
+    buffer.restore(&edited, &original).unwrap();
+    let restored = buffer.snapshot();
+    assert!(restored.same_text(&original));
+    assert!(!restored.same_revision(&original));
+    assert_eq!(
+        buffer.replace(&original, 0..4, "stale"),
+        Err(EditError::StaleSnapshot)
+    );
+    assert_eq!(buffer.restore(&edited, &edited), Err(EditError::StaleSnapshot));
+    buffer.restore(&restored, &edited).unwrap();
+    assert!(buffer.snapshot().same_text(&edited));
+}
+
+#[test]
+fn source_and_host_offsets_agree_on_unicode_boundaries() {
+    let buffer = Buffer::new("a😀e\u{301}\r\nsecond\n");
+    let source = buffer.snapshot();
+
+    assert_eq!(source.byte_to_utf16(5), Some(3));
+    assert_eq!(source.utf16_to_byte(3), Some(5));
+    assert_eq!(source.utf16_to_byte(2), None);
+    assert_eq!(source.byte_to_utf16(3), None);
+    assert_eq!(
+        source.utf16_to_byte(source.len_utf16()),
+        Some(source.len_bytes())
+    );
+    assert!(source.chunks(2..5).is_none());
+    assert_eq!(source.line_count(), 3);
+    assert_eq!(
+        read(&source, source.line_bytes(0..1).unwrap()),
+        "a😀e\u{301}\r\n"
+    );
+    assert_eq!(read(&source, source.line_bytes(1..3).unwrap()), "second\n");
+    assert_eq!(
+        source.line_bytes(3..3),
+        Some(source.len_bytes()..source.len_bytes())
+    );
+    assert_eq!(source.line_bytes(3..4), None);
+}
+
+#[test]
+fn edits_are_atomic_and_scoped_to_their_snapshot() {
+    let mut buffer = Buffer::new("a😀z");
+    let original = buffer.snapshot();
+    let same_text_elsewhere = Buffer::new("a😀z").snapshot();
+
+    assert_eq!(
+        buffer.replace(&original, 1..3, ""),
+        Err(EditError::InvalidRange)
+    );
+    assert!(buffer.is_current(&original));
+    assert_eq!(
+        buffer.replace(&same_text_elsewhere, 1..5, ""),
+        Err(EditError::StaleSnapshot),
+    );
+    assert_eq!(
+        buffer.replace(&original, 1..5, "é"),
+        Ok(Change {
+            before: 1..5,
+            after: 1..3
+        }),
+    );
+    let edited = buffer.snapshot();
+    assert_eq!(read(&original, 0..original.len_bytes()), "a😀z");
+    assert_eq!(read(&edited, 0..edited.len_bytes()), "aéz");
+    assert_eq!(
+        buffer.replace(&original, 1..5, ""),
+        Err(EditError::StaleSnapshot)
+    );
+    assert!(buffer.is_current(&edited));
+}
+
+#[test]
+fn exact_literal_search_reports_scalar_ranges_and_can_stop() {
+    let prefix = "x".repeat(6_000);
+    let source = Buffer::new(&format!("{prefix}🐝a\r\n🐝a\r\naaaaa")).snapshot();
+    let from = prefix.len();
+    let mut ranges = Vec::new();
+    assert_eq!(source.visit_literal_matches_utf16(1..source.len_utf16(), "🐝a\r\n", |range| {
+        ranges.push(range);
+        true
+    }), Some(()));
+    assert_eq!(ranges, [from..from + 5, from + 5..from + 10]);
+    assert_eq!(source.visit_literal_matches_utf16(from + 1..source.len_utf16(), "a", |_| true), None);
+    assert_eq!(source.visit_literal_matches_utf16(0..source.len_utf16(), "", |_| true), None);
+    let mut overlapping = Vec::new();
+    assert_eq!(source.visit_literal_matches_utf16(from + 10..source.len_utf16(), "aa", |range| {
+        overlapping.push(range);
+        overlapping.len() < 2
+    }), Some(()));
+    assert_eq!(overlapping, [from + 10..from + 12, from + 12..from + 14]);
+    let mut visited = 0;
+    source.visit_literal_matches_utf16(from + 10..source.len_utf16(), "a", |_| {
+        visited += 1;
+        false
+    }).unwrap();
+    assert_eq!(visited, 1);
+}
+
+#[test]
+fn exact_literal_search_stitches_large_unicode_ranges() {
+    let source = Buffer::new(&"é🐝\r\n".repeat(48_001)).snapshot();
+    let mut matches = 0;
+    source
+        .visit_literal_matches_utf16(5..source.len_utf16(), "é🐝\r\né🐝", |range| {
+            let start = 5 + matches * 10;
+            assert_eq!(range, start..start + 8);
+            matches += 1;
+            true
+        })
+        .unwrap();
+    assert_eq!(matches, 24_000);
+}
+
+#[test]
+fn exact_literal_search_accepts_queries_larger_than_a_window() {
+    let query = "🐝".repeat(40_000) + "é";
+    let text = "α".repeat(90_001) + &query + "\r\n" + &query;
+    let source = Buffer::new(&text).snapshot();
+    let width = query.encode_utf16().count();
+    let mut matches = Vec::new();
+    source
+        .visit_literal_matches_utf16(1..source.len_utf16(), &query, |range| {
+            matches.push(range);
+            true
+        })
+        .unwrap();
+    let start = 90_001;
+    assert_eq!(
+        matches,
+        [start..start + width, start + width + 2..start + 2 * width + 2]
+    );
+}
+
+#[test]
+fn equality_remains_exact_after_editing_a_distant_chunk() {
+    let body = "row 🐝\r\n".repeat(1000);
+    let original = format!("A{body}é");
+    let mut buffer = Buffer::new(&original);
+    let base = buffer.snapshot();
+    let tail = original.len() - "é".len()..original.len();
+    buffer.replace_many(&base, [(tail.clone(), "ab")]).unwrap();
+    let edited = buffer.snapshot();
+
+    assert!(!edited.matches_bytes(original.as_bytes()));
+    assert!(!edited.same_text(&base));
+    assert!(!base.same_text(&edited));
+
+    let independently_changed = format!("B{body}ab");
+    assert!(!edited.matches_bytes(independently_changed.as_bytes()));
+    assert!(!edited.same_text(&Buffer::new(&independently_changed).snapshot()));
+
+    buffer.replace(&edited, tail, "é").unwrap();
+    let restored = buffer.snapshot();
+    assert!(restored.matches_bytes(original.as_bytes()));
+    assert!(restored.same_text(&base));
+    assert!(!restored.same_revision(&base));
+
+    let split = original.find('🐝').unwrap();
+    let mut rejoined = Buffer::new("");
+    for part in [&original[..split], &original[split..]] {
+        let current = rejoined.snapshot();
+        let end = current.len_bytes();
+        rejoined.replace(&current, end..end, part).unwrap();
+    }
+    let rejoined = rejoined.snapshot();
+    assert!(base.same_text(&rejoined));
+    assert!(rejoined.same_text(&base));
+    assert!(!rejoined.same_revision(&base));
+
+    buffer.replace(&restored, 0..original.len(), "").unwrap();
+    let cleared = buffer.snapshot();
+    assert!(cleared.matches_bytes(b""));
+    assert!(cleared.same_text(&Buffer::new("").snapshot()));
+}
+
+#[test]
+fn grouped_replacements_publish_once_and_leave_invalid_batches_unapplied() {
+    let original = "A🐝\r\nkeep\r\n🐾B";
+    let mut buffer = Buffer::new(original);
+    let base = buffer.snapshot();
+    let first = original.find('🐝').unwrap();
+    let last = original.find('🐾').unwrap();
+    assert_eq!(
+        buffer.replace_many(&base, [(first..first + 4, "!"), (last + 1..last + 4, "?")]),
+        Err(EditError::InvalidRange)
+    );
+    assert_eq!(
+        buffer.replace_many(&base, [(first..last, "!"), (first..first + 4, "?")]),
+        Err(EditError::InvalidRange)
+    );
+    assert!(buffer.is_current(&base));
+    buffer
+        .replace_many(&base, [(first..first + 4, "é"), (last..last + 4, "")])
+        .unwrap();
+    let changed = buffer.snapshot();
+    assert_eq!(read(&changed, 0..changed.len_bytes()), "Aé\r\nkeep\r\nB");
+    assert_eq!(read(&base, 0..base.len_bytes()), original);
+    assert_eq!(
+        buffer.replace_many(&base, [(first..first + 4, "!")]),
+        Err(EditError::StaleSnapshot)
+    );
+    assert!(buffer.is_current(&changed));
+
+    let mut adjacent = Buffer::new("ab");
+    let base = adjacent.snapshot();
+    adjacent
+        .replace_many(&base, [(0..1, ""), (1..2, "")])
+        .unwrap();
+    let empty = adjacent.snapshot();
+    adjacent
+        .replace_many(&empty, [(0..0, "a"), (0..0, "b")])
+        .unwrap();
+    assert_eq!(read(&adjacent.snapshot(), 0..2), "ab");
+}
+
+#[test]
+fn a_small_window_can_be_read_and_edited_inside_a_long_line() {
+    let mut text = "x".repeat(4 * 1024 * 1024);
+    text.push_str("😀tail");
+    let mut buffer = Buffer::from_reader(text.as_bytes()).unwrap();
+    let original = buffer.snapshot();
+    let tail = original.len_bytes() - 8;
+
+    assert_eq!(original.line_count(), 1);
+    assert_eq!(read(&original, tail..original.len_bytes()), "😀tail");
+    buffer.replace(&original, tail..tail + 4, "✔").unwrap();
+    let edited = buffer.snapshot();
+    assert_eq!(read(&edited, tail..edited.len_bytes()), "✔tail");
+    assert_eq!(original.line_bytes(0..1), Some(0..text.len()));
+}
+</editor:copy>
+
+## Measure core work on representative file shapes
+
+Run the release workload from the repository root with
+`cargo run --release --locked -p hick-editor --example workloads`. It reads the
+Blazor demo README directly and repeats that same mix to stress the index.
+The unwrapped-line workload exercises local edits near the end of a large line.
+A separate sample compares a same-size change at the end of the repeated demo
+with its saved bytes and previous snapshot. Then time a byte-identical inverse
+edit against both forms of the saved text. The inverse path checks equality
+without assuming that the edit returned the original revision handle.
+Each sample locates a UTF-16 caret, inserts a character, reads up to 4 KiB around
+the edit and removes the insertion. The reported open and edit timings isolate
+the text engine. Native first paint, wrapping, scrolling, input latency and
+literate projections need measurements in a mounted host.
+
+Pass `-- --search-only` to time exact search without mounting a native control.
+Compare an immediate match with a distant match on a single 100 MB line,
+a distant match after a million short lines, and a search that returns
+10,000 UTF-16 ranges. The fixture is already in the rope when timing starts.
+
+<editor:copy id="editor-buffer-workloads">
+use hick_editor::{Buffer, Snapshot};
+use std::{hint::black_box, time::Instant};
+
+const DEMO: &str = include_str!("../../../examples/projects/blazor-todos/README.md");
+const SAMPLE_COUNT: usize = 2_000;
+
+fn main() {
+    if std::env::args().nth(1).as_deref() == Some("--search-only") {
+        search_workloads();
+        return;
+    }
+    run("blazor", DEMO);
+    let repeated = DEMO.repeat(128);
+    run("blazor × 128", &repeated);
+    compare_tail_edit(&repeated);
+    run("single 32 MiB line", &"x".repeat(32 * 1024 * 1024));
+}
+
+fn search_workloads() {
+    {
+        let mut text = "opening-marker ".to_string();
+        text.push_str(&"café 🐝".repeat(10_000_000));
+        text.push_str(" terminal-marker");
+        let source = Buffer::new(&text).snapshot();
+        drop(text);
+        measure_search("single 100 MB line, first match", &source, "opening-marker", 25, 1, Some(0));
+        let tail = source.len_utf16() - "terminal-marker".len();
+        measure_search("single 100 MB line, tail match", &source, "terminal-marker", 15, 1, Some(tail));
+    }
+    {
+        let mut text = "row café 🐝\r\n".repeat(1_000_000);
+        text.push_str("terminal-marker");
+        let source = Buffer::new(&text).snapshot();
+        drop(text);
+        assert_eq!(source.line_count(), 1_000_001);
+        let tail = source.len_utf16() - "terminal-marker".len();
+        measure_search("million CRLF lines, tail match", &source, "terminal-marker", 25, 1, Some(tail));
+    }
+    let source = Buffer::new(&"🐝é identifier,".repeat(10_000)).snapshot();
+    measure_search("dense Unicode matches", &source, "identifier", 100, 10_000, None);
+}
+
+fn measure_search(
+    name: &str,
+    source: &Snapshot,
+    query: &str,
+    samples: usize,
+    expected_count: usize,
+    stop_at: Option<usize>,
+) {
+    let mut times = Vec::with_capacity(samples);
+    for _ in 0..samples {
+        let mut count = 0;
+        let begin = Instant::now();
+        source
+            .visit_literal_matches_utf16(0..source.len_utf16(), black_box(query), |range| {
+                count += 1;
+                if let Some(offset) = stop_at {
+                    assert_eq!(range, offset..offset + query.len());
+                    return false;
+                }
+                black_box(range);
+                true
+            })
+            .unwrap();
+        times.push(begin.elapsed());
+        assert_eq!(count, expected_count);
+    }
+    times.sort_unstable();
+    println!(
+        "{name}: {} bytes, {} matches, p50 {:.3} ms, p95 {:.3} ms",
+        source.len_bytes(),
+        expected_count,
+        times[samples / 2].as_secs_f64() * 1000.0,
+        times[samples * 95 / 100].as_secs_f64() * 1000.0,
+    );
+}
+
+fn compare_tail_edit(text: &str) {
+    let mut buffer = Buffer::new(text);
+    let baseline = buffer.snapshot();
+    let offset = text.bytes().rposition(|byte| byte.is_ascii()).unwrap();
+    let replacement = if text.as_bytes()[offset] == b'X' {
+        "Y"
+    } else {
+        "X"
+    };
+    buffer
+        .replace(&baseline, offset..offset + 1, replacement)
+        .unwrap();
+    let edited = buffer.snapshot();
+    let samples = 200;
+    let start = Instant::now();
+    for _ in 0..samples {
+        assert!(!black_box(&edited).matches_bytes(black_box(text.as_bytes())));
+        assert!(!black_box(&edited).same_text(black_box(&baseline)));
+    }
+    println!(
+        "blazor × 128: tail edit against saved bytes and previous snapshot {:.2} µs per pair",
+        start.elapsed().as_secs_f64() * 1_000_000.0 / f64::from(samples)
+    );
+
+    buffer
+        .replace(&edited, offset..offset + 1, &text[offset..offset + 1])
+        .unwrap();
+    let undone = buffer.snapshot();
+    assert!(!undone.same_revision(&baseline));
+    let start = Instant::now();
+    for _ in 0..samples {
+        assert!(black_box(&undone).matches_bytes(black_box(text.as_bytes())));
+    }
+    let contiguous = start.elapsed();
+    let start = Instant::now();
+    for _ in 0..samples {
+        assert!(black_box(&undone).same_text(black_box(&baseline)));
+    }
+    println!(
+        "blazor × 128: undo equality against contiguous bytes {:.2} µs, retained snapshot {:.2} µs",
+        contiguous.as_secs_f64() * 1_000_000.0 / f64::from(samples),
+        start.elapsed().as_secs_f64() * 1_000_000.0 / f64::from(samples),
+    );
+}
+
+fn run(name: &str, text: &str) {
+    let start = Instant::now();
+    let mut buffer = Buffer::new(black_box(text));
+    let open = start.elapsed();
+    let source = buffer.snapshot();
+    let mut samples = Vec::with_capacity(SAMPLE_COUNT);
+    for index in 0..SAMPLE_COUNT {
+        let start = Instant::now();
+        let current = buffer.snapshot();
+        let mut offset = current.len_utf16() * (index + 1) / SAMPLE_COUNT;
+        let caret = loop {
+            if let Some(byte) = current.utf16_to_byte(offset) {
+                break byte;
+            }
+            offset -= 1;
+        };
+        let edit = buffer.replace(&current, caret..caret, "é").unwrap();
+        let edited = buffer.snapshot();
+        let mut end = (caret + 4096).min(edited.len_bytes());
+        while edited.byte_to_utf16(end).is_none() {
+            end -= 1;
+        }
+        for chunk in edited.chunks(caret..end).unwrap() {
+            black_box(chunk);
+        }
+        buffer.replace(&edited, edit.after, "").unwrap();
+        samples.push(start.elapsed().as_nanos());
+    }
+    samples.sort_unstable();
+    println!(
+        "{name}: {} bytes, {} lines, open {:.2} ms, edit/read/undo p50 {:.2} µs, p95 {:.2} µs",
+        source.len_bytes(),
+        source.line_count(),
+        open.as_secs_f64() * 1000.0,
+        samples[SAMPLE_COUNT / 2] as f64 / 1000.0,
+        samples[SAMPLE_COUNT * 95 / 100] as f64 / 1000.0,
+    );
+}
+</editor:copy>
+
+## Find Markdown tables in a retained revision
+
+Parse Markdown on the worker using the same Markdown library used by Hickory's
+renderer. Interpret table and cell offsets against the original bytes and emit
+UTF-16 positions for native editors. The Hickory structure parser excludes
+verbatim element payloads. Tables lacking an independent source row stay in the
+text editor. A literal cell can be replaced in place, while cells with markup
+or inferred padding remain readable and editable through source.
+The same worker can identify standalone display equations. Markdown math
+inside a table, a fence, or surrounding prose stays with its source.
+Hosts that can measure inline geometry can request inline formulas as well.
+Record their exact UTF-16 range including delimiters, and let several
+formulas on one authored row retain their independent ranges.
+
+Look for table and math markers directly in the retained chunks before
+building the parser's contiguous input. Carry the short suffix needed for
+a delimiter that straddles two chunks. A file without these markers needs
+neither a full text copy nor a Markdown parse. A one-chunk file with markup
+can lend its text directly to the parser.
+
+Markdown previews consult Hickory element ranges to avoid drawing tables or
+equations inside verbatim content. Resolve the document's real prefix first.
+Without a matching opening marker or a fence, the editor can skip the second
+parse even when Markdown contains colons, HTML or C# generic types. For a
+document with markup the element scan still leaves prose and code in their
+original source slices.
+
+Before the full parse, read only complete rows at the start and stop at a
+blank row. Preserve source coordinates by parsing a literal prefix of the
+same snapshot. Front matter may change the meaning of the prefix when it
+closes, so defer its preview. Provisional tables have their cell write ranges
+removed. Controls can display their text while the exact parse establishes
+the editable cells.
+
+<editor:copy id="editor-markdown-table-index">
+
+#[cfg(all(feature = "markdown", any(feature = "ffi", test)))]
+mod markdown {
+    use super::Snapshot;
+    use pulldown_cmark::{Event, Options, Parser, Tag, TagEnd};
+    use serde_json::{Value, json};
+    use std::borrow::Cow;
+    use std::ops::Range;
+
+    #[derive(Default)]
+    struct Table {
+        span: Range<usize>,
+        rows: Vec<Vec<Value>>,
+    }
+
+    fn literal_cell(text: &str) -> bool {
+        !text.is_empty()
+            && !text.chars().any(|ch| {
+                (ch.is_control() && ch != '\t')
+                    || matches!(
+                        ch,
+                        '|' | '\\'
+                            | '<'
+                            | '>'
+                            | '`'
+                            | '*'
+                            | '_'
+                            | '$'
+                            | '['
+                            | ']'
+                            | '&'
+                            | '~'
+                            | '\r'
+                            | '\n'
+                    )
+            })
+    }
+
+    fn block_lines(
+        snapshot: &Snapshot,
+        source: &str,
+        span: Range<usize>,
+    ) -> Option<(usize, usize)> {
+        let parser_end = span.start + source[span.clone()].trim_end().len();
+        if parser_end <= span.start {
+            return None;
+        }
+        let first = snapshot.rope.byte_to_line(span.start);
+        let end = snapshot.rope.byte_to_line(parser_end - 1) + 1;
+        let first_byte = snapshot.rope.line_to_byte(first);
+        let end_byte = snapshot.rope.line_to_byte(end);
+        (source[first_byte..span.start].trim().is_empty()
+            && source[parser_end..end_byte].trim().is_empty())
+        .then_some((first, end))
+    }
+
+    fn display_equation(
+        snapshot: &Snapshot,
+        source: &str,
+        span: Range<usize>,
+        body: &str,
+    ) -> Option<Value> {
+        let body = body.trim();
+        if body.is_empty() || body.encode_utf16().count() > 4000 {
+            return None;
+        }
+        let (first, end) = block_lines(snapshot, source, span)?;
+        Some(json!({ "first": first, "end": end, "equation": body }))
+    }
+
+    fn has_rich_marker<'a>(
+        chunks: impl IntoIterator<Item = &'a str>,
+        equations: bool,
+        inline_math: bool,
+    ) -> bool {
+        const CARRY: usize = b":math".len() - 1;
+        let mut tail = [0; CARRY];
+        for chunk in chunks {
+            if chunk.contains('|') || inline_math && chunk.contains('$') {
+                return true;
+            }
+            if !equations || chunk.is_empty() {
+                continue;
+            }
+            if chunk.contains(":math")
+                || !inline_math
+                    && (chunk.contains("$$") || tail[CARRY - 1] == b'$' && chunk.starts_with('$'))
+            {
+                return true;
+            }
+            let bytes = chunk.as_bytes();
+            let prefix = bytes.len().min(CARRY);
+            if tail.contains(&b':') {
+                let mut seam = [0; 2 * CARRY];
+                seam[..CARRY].copy_from_slice(&tail);
+                seam[CARRY..CARRY + prefix].copy_from_slice(&bytes[..prefix]);
+                let seam = &seam[..CARRY + prefix];
+                if seam.windows(5).any(|part| part == b":math") {
+                    return true;
+                }
+            }
+            if bytes.len() >= CARRY {
+                tail.copy_from_slice(&bytes[bytes.len() - CARRY..]);
+            } else {
+                tail.copy_within(prefix.., 0);
+                tail[CARRY - prefix..].copy_from_slice(bytes);
+            }
+        }
+        false
+    }
+
+    fn block_index(snapshot: &Snapshot, equations: bool, inline_math: bool) -> Vec<Value> {
+        if !has_rich_marker(snapshot.rope.chunks(), equations, inline_math) {
+            return Vec::new();
+        }
+        let mut chunks = snapshot.rope.chunks();
+        let first = chunks.next().unwrap_or("");
+        let source = if first.len() == snapshot.len_bytes() {
+            Cow::Borrowed(first)
+        } else {
+            let mut source = String::with_capacity(snapshot.len_bytes());
+            source.push_str(first);
+            source.extend(chunks);
+            Cow::Owned(source)
+        };
+        let mut items = Vec::new();
+        let mut inline = Vec::new();
+        let mut excluded = Vec::<Range<usize>>::new();
+        if source.contains(':') && source.contains('<') {
+            for element in hick_lang::structure::element_blocks(&source) {
+                if matches!(
+                    element.name.as_str(),
+                    "doc" | "when" | "session" | "user" | "assistant" | "observation"
+                ) || element.from >= element.to
+                    || excluded
+                        .last()
+                        .is_some_and(|range| element.from < range.end)
+                {
+                    continue;
+                }
+                if equations && element.name == "math" && element.closed {
+                    items.extend(display_equation(
+                        snapshot,
+                        &source,
+                        element.from..element.to,
+                        &source[element.content_from..element.content_to],
+                    ));
+                }
+                excluded.push(element.from..element.to);
+            }
+        }
+        let mut excluded = excluded.into_iter().peekable();
+        let mut current: Option<Table> = None;
+        let intersects_verbatim = |span: &Range<usize>, excluded: &mut std::iter::Peekable<_>| {
+            while excluded
+                .peek()
+                .is_some_and(|range: &Range<usize>| range.end <= span.start)
+            {
+                excluded.next();
+            }
+            excluded
+                .peek()
+                .is_some_and(|range: &Range<usize>| range.start < span.end)
+        };
+        let mut options = Options::ENABLE_TABLES;
+        if equations || inline_math {
+            options.insert(Options::ENABLE_MATH);
+        }
+        for (event, span) in Parser::new_ext(&source, options).into_offset_iter() {
+            match event {
+                Event::Start(Tag::Table(_)) => {
+                    if !intersects_verbatim(&span, &mut excluded) {
+                        current = Some(Table {
+                            span,
+                            rows: Vec::new(),
+                        });
+                    }
+                }
+                Event::Start(Tag::TableHead | Tag::TableRow) => {
+                    if let Some(table) = current.as_mut() {
+                        table.rows.push(Vec::new());
+                    }
+                }
+                Event::Start(Tag::TableCell) => {
+                    let Some(row) = current.as_mut().and_then(|table| table.rows.last_mut()) else {
+                        continue;
+                    };
+                    let raw = &source[span.clone()];
+                    let text = raw.trim_matches([' ', '\t']);
+                    let start =
+                        span.start + (raw.len() - raw.trim_start_matches([' ', '\t']).len());
+                    let range = literal_cell(text).then(|| {
+                        [
+                            snapshot.byte_to_utf16(start),
+                            snapshot.byte_to_utf16(start + text.len()),
+                        ]
+                    });
+                    row.push(json!({ "text": text, "range": range }));
+                }
+                Event::End(TagEnd::Table) => {
+                    let Some(table) = current.take() else {
+                        continue;
+                    };
+                    if let Some((first, end)) = block_lines(snapshot, &source, table.span)
+                        && !table.rows.is_empty()
+                    {
+                        items.push(json!({ "first": first, "end": end, "rows": table.rows }));
+                    }
+                }
+                Event::DisplayMath(body)
+                    if equations && current.is_none() && !intersects_verbatim(&span, &mut excluded) =>
+                {
+                    items.extend(display_equation(snapshot, &source, span, &body));
+                }
+                Event::InlineMath(body)
+                    if inline_math && current.is_none() && !intersects_verbatim(&span, &mut excluded) =>
+                {
+                    let line = snapshot.rope.byte_to_line(span.start);
+                    if snapshot.rope.byte_to_line(span.end - 1) == line
+                        && !body.trim().is_empty()
+                        && body.encode_utf16().count() <= 4000
+                    {
+                        inline.push(json!({"first": line, "end": line + 1, "equation": body.trim(),
+                            "inline": [snapshot.byte_to_utf16(span.start), snapshot.byte_to_utf16(span.end)]}));
+                    }
+                }
+                _ => {}
+            }
+        }
+        items.sort_by_key(|value| value["first"].as_u64());
+        let mut through = 0;
+        items.retain(|value| {
+            let first = value["first"].as_u64().unwrap();
+            if first < through {
+                return false;
+            }
+            through = value["end"].as_u64().unwrap();
+            true
+        });
+        if !inline.is_empty() {
+            inline.retain(|item| {
+                let line = item["first"].as_u64();
+                let next = items.partition_point(|block| block["end"].as_u64() <= line);
+                items.get(next).is_none_or(|block| block["first"].as_u64() > line)
+            });
+            items.extend(inline);
+            items.sort_by_key(|value| value["first"].as_u64());
+        }
+        items
+    }
+
+    fn opening_index(snapshot: &Snapshot, equations: bool, inline_math: bool) -> Vec<Value> {
+        const UNITS: usize = 32_768;
+        const LINES: usize = 128;
+        if snapshot.len_utf16() <= UNITS {
+            return Vec::new();
+        }
+        let Some(byte) = snapshot.utf16_to_byte(UNITS)
+            .or_else(|| snapshot.utf16_to_byte(UNITS - 1))
+        else {
+            return Vec::new();
+        };
+        let line = snapshot.rope.byte_to_line(byte).min(LINES);
+        let end = snapshot.rope.line_to_byte(line);
+        let mut leading: String = snapshot.chunks(0..end).into_iter().flatten().collect();
+        if leading.lines().next().is_some_and(|line| line.trim_start_matches('\u{feff}') == "---") {
+            return Vec::new();
+        }
+        let mut through = 0;
+        let mut complete = 0;
+        for line in leading.split_inclusive('\n') {
+            through += line.len();
+            if line.trim().is_empty() {
+                complete = through;
+            }
+        }
+        if complete == 0 {
+            return Vec::new();
+        }
+        leading.truncate(complete);
+        let prefix = crate::Buffer::new(&leading).snapshot();
+        let mut blocks = block_index(&prefix, equations, inline_math);
+        for block in &mut blocks {
+            if let Some(rows) = block.get_mut("rows").and_then(Value::as_array_mut) {
+                for row in rows.iter_mut().filter_map(Value::as_array_mut) {
+                    for cell in row.iter_mut().filter_map(Value::as_object_mut) {
+                        cell.remove("range");
+                    }
+                }
+            }
+        }
+        blocks
+    }
+
+    #[cfg(feature = "ffi")]
+    #[unsafe(no_mangle)]
+    unsafe extern "C" fn hick_editor_markdown_opening(
+        source: *const Snapshot, equations: bool, inline_math: bool,
+    ) -> *mut Vec<u8> {
+        // SAFETY: the caller retains the immutable snapshot for the call.
+        let Some(source) = (unsafe { source.as_ref() }) else {
+            return std::ptr::null_mut();
+        };
+        Box::into_raw(Box::new(
+            serde_json::to_vec(&opening_index(source, equations, inline_math)).unwrap(),
+        ))
+    }
+
+    #[cfg(feature = "ffi")]
+    #[unsafe(no_mangle)]
+    unsafe extern "C" fn hick_editor_markdown_tables(source: *const Snapshot) -> *mut Vec<u8> {
+        // SAFETY: the caller retains the immutable snapshot for the call.
+        let Some(source) = (unsafe { source.as_ref() }) else {
+            return std::ptr::null_mut();
+        };
+        Box::into_raw(Box::new(
+            serde_json::to_vec(&block_index(source, false, false)).unwrap(),
+        ))
+    }
+
+    #[cfg(feature = "ffi")]
+    #[unsafe(no_mangle)]
+    unsafe extern "C" fn hick_editor_markdown_blocks(source: *const Snapshot) -> *mut Vec<u8> {
+        // SAFETY: the caller retains the immutable snapshot for the call.
+        let Some(source) = (unsafe { source.as_ref() }) else {
+            return std::ptr::null_mut();
+        };
+        Box::into_raw(Box::new(
+            serde_json::to_vec(&block_index(source, true, false)).unwrap(),
+        ))
+    }
+
+    #[cfg(feature = "ffi")]
+    #[unsafe(no_mangle)]
+    unsafe extern "C" fn hick_editor_markdown_rich(source: *const Snapshot) -> *mut Vec<u8> {
+        // SAFETY: the caller retains the immutable snapshot for the call.
+        let Some(source) = (unsafe { source.as_ref() }) else {
+            return std::ptr::null_mut();
+        };
+        Box::into_raw(Box::new(
+            serde_json::to_vec(&block_index(source, true, true)).unwrap(),
+        ))
+    }
+
+    // Native widgets can read table geometry and cell text directly from the
+    // same parser result used by the JSON entry points.
+    #[cfg(feature = "ffi")]
+    #[repr(C)]
+    struct TableInfo {
+        first_line: usize,
+        end_line: usize,
+        rows: usize,
+        columns: usize,
+    }
+
+    #[cfg(feature = "ffi")]
+    struct TableIndex {
+        tables: Vec<Value>,
+        // Inline previews use source offsets because many may share a wrapped
+        // authored line. Display previews cover a range of authored rows.
+        inline_equations: Vec<InlineEquation>,
+        display_equations: Vec<DisplayEquation>,
+    }
+
+    #[cfg(feature = "ffi")]
+    struct InlineEquation {
+        line: usize,
+        units: Range<usize>,
+        tex: String,
+    }
+
+    #[cfg(feature = "ffi")]
+    struct DisplayEquation {
+        lines: Range<usize>,
+        tex: String,
+    }
+
+    #[cfg(feature = "ffi")]
+    #[unsafe(no_mangle)]
+    unsafe extern "C" fn hick_editor_table_index(source: *const Snapshot) -> *mut TableIndex {
+        // SAFETY: the caller retains the immutable snapshot for this call.
+        let Some(source) = (unsafe { source.as_ref() }) else {
+            return std::ptr::null_mut();
+        };
+        Box::into_raw(Box::new(TableIndex {
+            tables: block_index(source, false, false),
+            inline_equations: Vec::new(),
+            display_equations: Vec::new(),
+        }))
+    }
+
+    #[cfg(feature = "ffi")]
+    fn typed_index(items: Vec<Value>) -> *mut TableIndex {
+        let mut index = TableIndex {
+            tables: Vec::new(),
+            inline_equations: Vec::new(),
+            display_equations: Vec::new(),
+        };
+        // The parser emits disjoint source ranges in authored order, including
+        // all the inline matches within any one line.
+        for mut item in items {
+            if item["rows"].is_array() {
+                index.tables.push(item);
+                continue;
+            }
+            let Value::String(tex) = item["equation"].take() else {
+                unreachable!("A rich block is a table or an equation")
+            };
+            let first = item["first"].as_u64().unwrap() as usize;
+            if let Some(range) = item["inline"].as_array() {
+                index.inline_equations.push(InlineEquation {
+                    line: first,
+                    units: range[0].as_u64().unwrap() as usize..range[1].as_u64().unwrap() as usize,
+                    tex,
+                });
+            } else {
+                index.display_equations.push(DisplayEquation {
+                    lines: first..item["end"].as_u64().unwrap() as usize,
+                    tex,
+                });
+            }
+        }
+        Box::into_raw(Box::new(index))
+    }
+
+    #[cfg(feature = "ffi")]
+    #[unsafe(no_mangle)]
+    unsafe extern "C" fn hick_editor_table_index_opening(
+        source: *const Snapshot, math: bool,
+    ) -> *mut TableIndex {
+        // SAFETY: the caller retains the immutable snapshot for this call.
+        let Some(source) = (unsafe { source.as_ref() }) else {
+            return std::ptr::null_mut();
+        };
+        let items = opening_index(source, math, math);
+        if items.is_empty() { std::ptr::null_mut() } else { typed_index(items) }
+    }
+
+    #[cfg(feature = "ffi")]
+    #[unsafe(no_mangle)]
+    unsafe extern "C" fn hick_editor_table_index_with_math(source: *const Snapshot) -> *mut TableIndex {
+        // SAFETY: the caller retains the immutable snapshot for this call.
+        let Some(source) = (unsafe { source.as_ref() }) else {
+            return std::ptr::null_mut();
+        };
+        typed_index(block_index(source, true, true))
+    }
+
+    #[cfg(feature = "ffi")]
+    #[unsafe(no_mangle)]
+    unsafe extern "C" fn hick_editor_table_index_count(index: *const TableIndex) -> usize {
+        // SAFETY: the caller retains the index for this call.
+        unsafe { index.as_ref() }.map_or(0, |index| index.tables.len())
+    }
+
+    #[cfg(feature = "ffi")]
+    #[unsafe(no_mangle)]
+    unsafe extern "C" fn hick_editor_table_index_info(
+        index: *const TableIndex,
+        item: usize,
+        out: *mut TableInfo,
+    ) -> bool {
+        // SAFETY: the caller retains the index and supplies writable output.
+        let (Some(table), Some(out)) = (
+            unsafe { index.as_ref() }.and_then(|index| index.tables.get(item)),
+            unsafe { out.as_mut() },
+        ) else {
+            return false;
+        };
+        let rows = table["rows"].as_array().unwrap();
+        *out = TableInfo {
+            first_line: table["first"].as_u64().unwrap() as usize,
+            end_line: table["end"].as_u64().unwrap() as usize,
+            rows: rows.len(),
+            columns: rows.first().and_then(Value::as_array).map_or(0, Vec::len),
+        };
+        true
+    }
+
+    #[cfg(feature = "ffi")]
+    #[unsafe(no_mangle)]
+    unsafe extern "C" fn hick_editor_table_index_cell(
+        index: *const TableIndex,
+        item: usize,
+        row: usize,
+        column: usize,
+        len: *mut usize,
+    ) -> *const u8 {
+        // SAFETY: the caller retains the index and supplies writable length.
+        let (Some(table), Some(len)) = (
+            unsafe { index.as_ref() }.and_then(|index| index.tables.get(item)),
+            unsafe { len.as_mut() },
+        ) else {
+            return std::ptr::null();
+        };
+        let Some(text) = table["rows"][row][column]["text"].as_str() else {
+            return std::ptr::null();
+        };
+        *len = text.len();
+        text.as_ptr()
+    }
+
+    #[cfg(feature = "ffi")]
+    #[unsafe(no_mangle)]
+    unsafe extern "C" fn hick_editor_table_index_cell_range(
+        index: *const TableIndex,
+        item: usize,
+        row: usize,
+        column: usize,
+        out: *mut crate::ffi::HickEditorRange,
+    ) -> bool {
+        // SAFETY: the caller retains the index and supplies writable output.
+        let (Some(table), Some(out)) = (
+            unsafe { index.as_ref() }.and_then(|index| index.tables.get(item)),
+            unsafe { out.as_mut() },
+        ) else {
+            return false;
+        };
+        let range = &table["rows"][row][column]["range"];
+        let (Some(start), Some(end)) = (range[0].as_u64(), range[1].as_u64()) else {
+            return false;
+        };
+        *out = crate::ffi::HickEditorRange {
+            start: start as usize,
+            end: end as usize,
+        };
+        true
+    }
+
+    #[cfg(feature = "ffi")]
+    #[unsafe(no_mangle)]
+    unsafe extern "C" fn hick_editor_table_index_close(index: *mut TableIndex) {
+        if !index.is_null() {
+            // SAFETY: the caller owns the index and releases it only once.
+            drop(unsafe { Box::from_raw(index) });
+        }
+    }
+
+    #[cfg(feature = "ffi")]
+    #[unsafe(no_mangle)]
+    unsafe extern "C" fn hick_editor_equation_at(
+        index: *const TableIndex,
+        row: usize,
+        caret_utf16: usize,
+        len: *mut usize,
+        inline_math: *mut bool,
+    ) -> *const u8 {
+        // SAFETY: the caller retains the index and supplies distinct writable outputs.
+        let (Some(index), Some(len), Some(inline_math)) = (
+            unsafe { index.as_ref() },
+            unsafe { len.as_mut() },
+            unsafe { inline_math.as_mut() },
+        ) else {
+            return std::ptr::null();
+        };
+        let display = index.display_equations.partition_point(|item| item.lines.end <= row);
+        if let Some(item) = index.display_equations.get(display).filter(|item| item.lines.contains(&row)) {
+            *len = item.tex.len();
+            *inline_math = false;
+            return item.tex.as_ptr();
+        }
+        let inline = index.inline_equations.partition_point(|item| item.units.end <= caret_utf16);
+        if let Some(item) = index.inline_equations.get(inline)
+            .filter(|item| item.line == row && item.units.contains(&caret_utf16))
+        {
+            *len = item.tex.len();
+            *inline_math = true;
+            return item.tex.as_ptr();
+        }
+        std::ptr::null()
+    }
+
+    #[cfg(feature = "ffi")]
+    #[unsafe(no_mangle)]
+    unsafe extern "C" fn hick_editor_markdown_cell_is_literal(data: *const u8, length: usize) -> bool {
+        if data.is_null() || length == 0 || length > isize::MAX as usize {
+            return false;
+        }
+        // SAFETY: the caller supplies length readable bytes for this call.
+        let bytes = unsafe { std::slice::from_raw_parts(data, length) };
+        std::str::from_utf8(bytes).is_ok_and(|text| text.trim() == text && literal_cell(text))
+    }
+
+    #[cfg(feature = "ffi")]
+    #[unsafe(no_mangle)]
+    unsafe extern "C" fn hick_editor_markdown_tables_data(
+        data: *const Vec<u8>,
+        size: *mut usize,
+    ) -> *const u8 {
+        // SAFETY: data is owned by the caller and size is its writable output.
+        let (Some(data), Some(size)) = (unsafe { data.as_ref() }, unsafe { size.as_mut() }) else {
+            return std::ptr::null();
+        };
+        *size = data.len();
+        data.as_ptr()
+    }
+
+    #[cfg(feature = "ffi")]
+    #[unsafe(no_mangle)]
+    unsafe extern "C" fn hick_editor_markdown_tables_close(data: *mut Vec<u8>) {
+        if !data.is_null() {
+            // SAFETY: only the owner releases the handle.
+            drop(unsafe { Box::from_raw(data) });
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use crate::Buffer;
+
+        #[test]
+        fn opening_preview_is_bounded_and_withholds_cell_write_ranges() {
+            let table = "| a | b |\r\n| --- | --- |\r\n| 1 | 2 |\r\n\r\n";
+            let head = format!("😀 $x^2$\r\n\r\n{table}");
+            let tail = format!("{}\r\n\r\n{table}", "filler\r\n".repeat(5000));
+            let source = format!("{head}{tail}");
+            let snapshot = Buffer::new(&source).snapshot();
+            let opening = opening_index(&snapshot, true, true);
+            let full = block_index(&snapshot, true, true);
+            assert_eq!(opening.len(), 2);
+            assert_eq!(full.len(), 3);
+            assert_eq!(opening[0], full[0]);
+            assert_eq!(opening[1]["first"], full[1]["first"]);
+            assert_eq!(opening[1]["rows"][1][1], json!({"text": "2"}));
+            assert!(full[1]["rows"][1][1]["range"].is_array());
+            let front = Buffer::new(&format!("\u{feff}---\r\n{source}")).snapshot();
+            assert!(opening_index(&front, true, true).is_empty());
+
+            let verbatim = format!("\x3ch:doc xmlns:h=\"http://www.hickorydocs.com/1.0\">\n\n\x3ch:copy id=\"literal\">\n\n{table}{tail}\n\x3c/h:copy>\n\x3c/h:doc>\n");
+            assert!(opening_index(&Buffer::new(&verbatim).snapshot(), true, true).is_empty());
+        }
+
+        #[test]
+        fn rich_marker_scan_carries_partial_delimiters_between_chunks() {
+            assert!(has_rich_marker(["😀$", "$x^2"], true, false));
+            assert!(has_rich_marker(
+                ["😀:", "m", "a", "", "t", "h>"],
+                true,
+                false
+            ));
+            assert!(has_rich_marker(["note", "|"], false, false));
+            assert!(has_rich_marker(["price", "$5"], false, true));
+            assert!(!has_rich_marker(
+                ["12:", "34 price", " $5", " :mat"],
+                true,
+                false
+            ));
+            assert!(!has_rich_marker(["😀:", "math>", "$", "$"], false, false));
+        }
+
+        #[test]
+        fn table_cells_keep_utf16_source_ranges_and_skip_code() {
+            let source = "😀 intro\r\n\r\n| City | Count |\r\n| --- | ---: |\r\n| Oslo | 3 |\r\n| **Rome** | 7 |\r\n\r\n```md\r\n| a | b |\r\n| --- | --- |\r\n```\r\n";
+            let tables = block_index(&Buffer::new(source).snapshot(), false, false);
+            assert_eq!(tables.len(), 1);
+            assert_eq!(tables[0]["first"], 2);
+            assert_eq!(tables[0]["end"], 6);
+            let start = source[..source.find("3 |").unwrap()].encode_utf16().count();
+            assert_eq!(
+                tables[0]["rows"][1][1],
+                json!({ "text": "3", "range": [start, start + 1] })
+            );
+            assert!(tables[0]["rows"][2][0]["range"].is_null());
+        }
+
+        #[test]
+        fn hickory_verbatim_payload_does_not_create_a_table() {
+            let source = "\x3ch:doc xmlns:h=\"http://www.hickorydocs.com/1.0\">\n\n\x3ch:copy id=\"example\">\n\n| a | b |\n| - | - |\n| 1 | 2 |\n\n\x3c/h:copy>\n\n| a | b |\n| - | - |\n| 3 | 4 |\n\n\x3c/h:doc>\n";
+            let tables = block_index(&Buffer::new(source).snapshot(), false, false);
+            assert_eq!(tables.len(), 1);
+            assert_eq!(tables[0]["rows"][1][0]["text"], "3");
+        }
+
+        #[test]
+        fn independent_display_equations_have_authored_rows() {
+            let text = "😀 prose $$no$$\r\n\r\n$$\r\nx^2 + y^2\r\n$$\r\n\r\n```text\r\n$$ignored$$\r\n```\r\n";
+            let buffer = Buffer::new(text);
+            assert!(block_index(&buffer.snapshot(), false, false).is_empty());
+            assert_eq!(
+                block_index(&buffer.snapshot(), true, false),
+                vec![json!({
+                    "first": 2, "end": 5, "equation": "x^2 + y^2"
+                })]
+            );
+        }
+
+        #[test]
+        fn inline_equations_keep_each_exact_range_on_the_same_row() {
+            let source = "😀 $x^2$ plus $y^2$, then `$literal$`.\r\n\r\n```txt\r\n$skip$\r\n```\r\n";
+            let snapshot = Buffer::new(source).snapshot();
+            assert!(block_index(&snapshot, true, false).is_empty());
+            let index = block_index(&snapshot, true, true);
+            assert_eq!(index.len(), 2);
+            for (item, formula) in index.iter().zip(["x^2", "y^2"]) {
+                let start = source[..source.find(&format!("${formula}$")).unwrap()].encode_utf16().count();
+                assert_eq!(*item, json!({"first": 0, "end": 1, "inline": [start, start + 5], "equation": formula}));
+            }
+        }
+
+        #[cfg(feature = "ffi")]
+        #[test]
+        fn native_equation_lookup_addresses_dense_rows_and_display_ranges() {
+            let head = format!("😀 {} near $last^2$ after.", "$x$ word ".repeat(12_000));
+            let source = format!("{head}\r\n\r\n$$\r\ny^2\r\n$$\r\n");
+            let snapshot = Buffer::new(&source).snapshot();
+            let index = unsafe { Box::from_raw(hick_editor_table_index_with_math(&snapshot)) };
+            assert_eq!(index.inline_equations.len(), 12_001);
+            let last = head[..head.find("$last^2$").unwrap()].encode_utf16().count();
+            let at = |row, offset| {
+                let mut length = 0;
+                let mut inline = false;
+                let text = unsafe { hick_editor_equation_at(&*index, row, offset, &mut length, &mut inline) };
+                if text.is_null() {
+                    None
+                } else {
+                    let bytes = unsafe { std::slice::from_raw_parts(text, length) };
+                    Some((std::str::from_utf8(bytes).unwrap(), inline))
+                }
+            };
+            assert_eq!(at(0, 3), Some(("x", true)));
+            assert_eq!(at(0, last), Some(("last^2", true)));
+            assert_eq!(at(0, last + 7), Some(("last^2", true)));
+            assert_eq!(at(0, last + 8), None);
+            assert_eq!(at(0, last - 1), None);
+            assert_eq!(at(1, last), None);
+            assert_eq!(at(2, 0), Some(("y^2", false)));
+            assert_eq!(at(3, 0), Some(("y^2", false)));
+            assert_eq!(at(4, 0), Some(("y^2", false)));
+            assert_eq!(at(5, 0), None);
+        }
+
+        #[test]
+        fn closed_hickory_math_keeps_its_full_source_range() {
+            let text = "\x3ch:doc xmlns:h=\"http://www.hickorydocs.com/1.0\">\n\n\x3ch:math>\nx^2\n\x3c/h:math>\n\n\x3ch:copy id=\"example\">\n\n$$ignored$$\n\n\x3c/h:copy>\n\n\x3c/h:doc>\n";
+            let buffer = Buffer::new(text);
+            assert_eq!(
+                block_index(&buffer.snapshot(), true, false),
+                vec![json!({
+                    "first": 2, "end": 5, "equation": "x^2"
+                })]
+            );
+        }
+    }
+}
+</editor:copy>
+
+<editor:file path="crates/hick-editor/Cargo.toml"><editor:paste select="#editor-buffer-manifest"/></editor:file>
+<editor:file path="crates/hick-editor/src/lib.rs"><editor:paste select="#editor-buffer-snapshots"/><editor:paste select="#editor-buffer-replacements"/><editor:paste select="#editor-markdown-table-index"/></editor:file>
+<editor:file path="crates/hick-editor/tests/buffer.rs"><editor:paste select="#editor-buffer-coordinate-tests"/></editor:file>
+<editor:file path="crates/hick-editor/examples/workloads.rs"><editor:paste select="#editor-buffer-workloads"/></editor:file>
+
+Continue with the [SwiftUI host and native comparison](macos-host.md).
+
+<editor:include file="macos-host.md" />
+
+Read [how collaborative edits reach the buffer](collaboration.md).
+
+<editor:include file="collaboration.md" />
+
+Follow [how measured blocks enter the viewport](projection.md).
+
+<editor:include file="projection.md" />
+
+Choose [soft breaks for prose and code](wrapping.md).
+
+<editor:include file="wrapping.md" />
+
+Mount the buffer in [a browser textarea window](browser-host.md).
+
+<editor:include file="browser-host.md" />
+
+Embed a native widget with the [Qt Widgets host](qt-host.md).
+
+<editor:include file="qt-host.md" />
+
+Mount a native editor on Android in the [Jetpack Compose host](android-host.md).
+
+<editor:include file="android-host.md" />
+
+Mount the buffer in the [Windows Forms host](windows-host.md).
+
+<editor:include file="windows-host.md" />
+
+Embed the editor in [GTK 4](gtk-host.md).
+
+<editor:include file="gtk-host.md" />
+</editor:doc>

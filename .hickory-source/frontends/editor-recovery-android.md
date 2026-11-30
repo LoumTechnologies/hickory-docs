@@ -5,6 +5,11 @@ For maintainers connecting private checkpoints to the existing compact recovery 
 
 ## Admit typed snapshots independently of providers
 
+On each checkpoint, capture immutable text and viewport values from the workspace.
+Compare them with the last acknowledged capture before encoding. Validate and
+encode new material on a worker. A retry uses its original request and leaves newer
+editor state for the next checkpoint.
+
 Source text remains available while private storage is slow or unavailable. Checkpoints retain original baselines only as comparison material, explicit named/unnamed/generated identities and source views. Literal names do not determine source kind. Hash exact retained material before decoding it, then validate every source and scalar boundary. Recovery never grants a physical save guard.
 
 <ui:copy id="editor-recovery-android-codec">
@@ -44,7 +49,7 @@ fun editorRecoverySnapshot(raw:JSONObject):EditorRecoverySnapshot {
  val host=recoveryString(raw,"host");check(host in listOf("browser","macos","ios","android")){"Unsupported private snapshot host."};val rows=raw.getJSONArray("buffers");check(rows.length()<=256){"Private recovery exceeds256buffers."};val ids=mutableSetOf<String>();var bytes=0L
  val buffers=(0 until rows.length()).map{index->val b=rows.getJSONObject(index);val id=recoveryString(b,"id");check(recoveryHex(id,32)&&ids.add(id)){"Private buffer identities are ambiguous."};val a=b.getJSONObject("address");val kind=recoveryString(a,"kind");check(kind in listOf("source","unnamed","generated","detached")){"Unsupported private source kind."};val label=recoveryString(a,if(kind in listOf("source","generated"))"path" else "name");check(label.isNotEmpty()&&'\u0000' !in label){"Malformed private source address."};nativeReviewTextBytes(label,16384,"Private source address")
   val address=EditorRecoveryAddress(kind,label,if(kind=="generated")recoveryString(a,"owner") else null,if(kind=="detached"&&!a.isNull("original_path"))recoveryString(a,"original_path") else null)
-  nativeReviewTextBytes(address.json().toString(),32768,"Private source metadata");val text=recoveryString(b,"text");bytes+=nativeReviewTextBytes(text,32L*1024*1024,"Private source");val baseline=if(b.isNull("baseline"))null else b.getJSONObject("baseline").let{base->val saved=recoveryString(base,"text");bytes+=nativeReviewTextBytes(saved,32L*1024*1024,"Private baseline");val guard=if(base.isNull("save_guard"))null else recoveryString(base,"save_guard");if(guard!=null)nativeReviewTextBytes(guard,16384,"Private baseline guard");EditorRecoveryBaseline(saved,guard)};check(bytes<=32L*1024*1024){"Private text and baselines exceed32MiB."}
+  nativeReviewTextBytes(address.json().toString(),32768,"Private source metadata");val text=recoveryString(b,"text");bytes+=nativeReviewTextBytes(text,privateTextBudget,"Private source");val baseline=if(b.isNull("baseline"))null else b.getJSONObject("baseline").let{base->val saved=recoveryString(base,"text");bytes+=nativeReviewTextBytes(saved,privateTextBudget,"Private baseline");val guard=if(base.isNull("save_guard"))null else recoveryString(base,"save_guard");if(guard!=null)nativeReviewTextBytes(guard,16384,"Private baseline guard");EditorRecoveryBaseline(saved,guard)};check(bytes<=privateTextBudget){"Private text and baselines exceed32MiB."}
   val v=b.getJSONObject("view");val selected=v.getJSONObject("selection");val anchor=recoveryUInt(selected,"anchor");val head=recoveryUInt(selected,"head");fun scalar(n:Long)=n<=text.length&&!(n>0&&n<text.length&&text[n.toInt()-1].isHighSurrogate()&&text[n.toInt()].isLowSurrogate())
   check(scalar(anchor)&&scalar(head)){"Private selection splits a Unicode scalar."};check(v.get("scroll_x") is Number&&v.get("scroll_y") is Number){"Malformed private viewport coordinates."};val x=v.getDouble("scroll_x");val y=v.getDouble("scroll_y");check(listOf(x,y).all{it.isFinite()&&it in 0.0..1e9}){"Invalid private recovery viewport."};EditorRecoveryBuffer(id,address,text,baseline,EditorRecoveryViewport(anchor.toInt(),head.toInt(),x,y))
  }
@@ -71,14 +76,33 @@ private fun editorRecoveryCatalogue(raw:JSONObject,runtime:String,namespace:Stri
 Keep codec admission separate from host state. Prepare every recovered draft and pane before changing the workspace, and retain the original editor lease as the authority for import. Private catalogue removal never passes through this adapter.
 
 <ui:copy id="editor-recovery-android-adapter">
+private const val privateTextBudget = 32L * 1024 * 1024
+
 private fun editorRecoveryRoster(w:Workspace)=(w.buffers.values+w.retainedResourceEditors.values+w.retainedResourceTabs.values).distinct().sortedBy{it.debugIdentity}
-fun captureEditorRecovery(w:Workspace):EditorRecoverySnapshot {
+private fun captureEditorRecoveryState(w:Workspace):EditorRecoverySnapshot {
  val rows=editorRecoveryRoster(w);check(rows.size<=256){"Private recovery exceeds256buffers; readable text is unaffected."}
- val buffers=rows.map{b->check(b.state.composition==null&&!b.saving){"Finish input or saving before the next private checkpoint."};val named=w.buffers[b.file.path]===b&&!b.resourceDeleted&&!b.isUntitledDraft;val address=when{b.file.generatedBy!=null->EditorRecoveryAddress("generated",b.file.path,b.file.generatedBy);named->EditorRecoveryAddress("source",b.file.path);b.isUntitledDraft->EditorRecoveryAddress("unnamed",b.file.name);else->EditorRecoveryAddress("detached",b.file.name,original=b.file.path)};val baseline=if(b.isUntitledDraft||b.resourceDeleted||b.readOnly)b.recoveryBaseline ?: EditorRecoveryBaseline(b.base,b.saveGuard) else EditorRecoveryBaseline(b.base,b.saveGuard);EditorRecoveryBuffer(b.debugIdentity.replace("-",""),address,b.text,baseline,EditorRecoveryViewport(b.state.selection.start,b.state.selection.end,0.0,b.sourceScroll.value.toDouble()))}
+ val minimum = rows.sumOf { buffer ->
+     val baseline = if (buffer.isUntitledDraft || buffer.resourceDeleted || buffer.readOnly)
+         buffer.recoveryBaseline?.text ?: buffer.base else buffer.base
+     buffer.sourceLength.toLong() + baseline.length
+ }
+ check(minimum <= privateTextBudget) { "Private text and baselines exceed 32 MiB." }
+ val buffers=rows.map{b->check(b.state.composition==null&&!b.saving){"Finish input or saving before the next private checkpoint."};val named=w.buffers[b.file.path]===b&&!b.resourceDeleted&&!b.isUntitledDraft;val address=when{b.file.generatedBy!=null->EditorRecoveryAddress("generated",b.file.path,b.file.generatedBy);named->EditorRecoveryAddress("source",b.file.path);b.isUntitledDraft->EditorRecoveryAddress("unnamed",b.file.name);else->EditorRecoveryAddress("detached",b.file.name,original=b.file.path)};val baseline=if(b.isUntitledDraft||b.resourceDeleted||b.readOnly)b.recoveryBaseline ?: EditorRecoveryBaseline(b.base,b.saveGuard) else EditorRecoveryBaseline(b.base,b.saveGuard);EditorRecoveryBuffer(b.debugIdentity.replace("-",""),address,b.text,baseline,EditorRecoveryViewport(b.sourceSelection.start,b.sourceSelection.end,0.0,b.sourceScroll.value.toDouble()))}
  val nodes=JSONArray(w.layout.nodes.values.sortedBy{it.id}.map{n->JSONObject().put("id",n.id).put("tabs",JSONArray(n.tabs)).put("active",n.active ?: JSONObject.NULL).put("axis",n.axis ?: JSONObject.NULL).put("first",n.first ?: JSONObject.NULL).put("second",n.second ?: JSONObject.NULL).put("ratio",n.ratio)})
  val tabs=JSONArray(w.layout.groups().flatMap{g->g.tabs.mapNotNull{address->w.bufferForTab(address)?.let{JSONObject().put("address",address).put("id",it.debugIdentity.replace("-",""))}}});val layout=JSONObject().put("root",w.layout.rootID).put("focused",w.focused).put("nodes",nodes).put("tabs",tabs)
- return editorRecoverySnapshot(EditorRecoverySnapshot("android",buffers,layout.toString()).json())
+ return EditorRecoverySnapshot("android",buffers,layout.toString())
 }
+
+private fun validateLocalCheckpoint(snapshot: EditorRecoverySnapshot): EditorRecoverySnapshot {
+    // Every valid UTF-16 unit consumes at least one UTF-8 byte. Reject this
+    // lower bound before constructing JSON or scanning large text.
+    val minimum = snapshot.buffers.sumOf { it.text.length.toLong() + (it.baseline?.text?.length ?: 0) }
+    check(minimum <= privateTextBudget) { "Private text and baselines exceed 32 MiB." }
+    return editorRecoverySnapshot(snapshot.json())
+}
+
+fun captureEditorRecovery(w: Workspace): EditorRecoverySnapshot =
+    validateLocalCheckpoint(captureEditorRecoveryState(w))
 fun editorRecoveryLease(w:Workspace):()->Boolean {
  val namespace=w.captureRetainedSourceNamespace();val server=w.engine;val runtime=server?.sourceWorkspaceID;val root=server?.sourceRootAddress;val layout=w.layout;val focus=w.focused;val rows=editorRecoveryRoster(w).map{Triple(it,it.state.selection,it.sourceScroll.value)}
  return {w.engine===server&&server?.sourceWorkspaceID==runtime&&server?.sourceRootAddress==root&&namespace()&&w.layout===layout&&w.focused==focus&&rows.all{(b,selection,scroll)->b.state.selection==selection&&b.sourceScroll.value==scroll&&b.state.composition==null}}
@@ -117,8 +141,8 @@ class EditorRecoveryModel(private val transport:(suspend(Engine,String,String,JS
  var catalogue by mutableStateOf<EditorRecoveryCatalogue?>(null);private set
  var snapshot by mutableStateOf<EditorRecoverySnapshot?>(null);private set
  var revision by mutableLongStateOf(0);private set
- private var client=recoveryToken();private var bound:Engine?=null;private var runtime="";private var namespace="";private var last:String?=null;private var writing=false;private var ticket=0L;private var current:()->Boolean={false}
- private data class Pending(val body:String,val physical:String,val namespace:String,val slot:String,val request:String,val base:Long,val snapshot:String)
+ private var client=recoveryToken();private var bound:Engine?=null;private var runtime="";private var namespace="";private var last:EditorRecoverySnapshot?=null;private var writing=false;private var ticket=0L;private var current:()->Boolean={false}
+ private data class Pending(val body:String,val physical:String,val namespace:String,val slot:String,val request:String,val base:Long,val snapshot:EditorRecoverySnapshot)
  private var pending:Pending?=null
  private data class PendingForget(val body:String,val target:EditorRecoveryRemoval,val physical:String,val namespace:String,val runtime:String)
  private var pendingForget:PendingForget?=null
@@ -126,11 +150,72 @@ class EditorRecoveryModel(private val transport:(suspend(Engine,String,String,JS
  private suspend fun call(e:Engine,method:String,path:String,body:JSONObject?=null)=transport?.invoke(e,method,path,body) ?: e.request(method,path,body)
  private suspend fun list(w:Workspace,slot:String?=null,after:String?=null):EditorRecoveryCatalogue {val e=w.engine ?: error("Connect before private session recovery.");val runtime=e.sourceWorkspaceID ?: error("Refresh Files before private recovery.");val root=e.sourceRootAddress ?: error("Refresh Files before private recovery.");val raw=call(e,"GET","/api/workspace/recovery"+listOfNotNull(slot?.let{"window_slot=$it"},after?.let{"after=$it"}).let{if(it.isEmpty())"" else "?"+it.joinToString("&")});check(w.engine===e&&e.sourceWorkspaceID==runtime&&e.sourceRootAddress==root){"Private recovery connection changed."};return withContext(Dispatchers.Default){editorRecoveryCatalogue(raw,runtime,root,after)}}
  suspend fun captureLoop(w:Workspace){while(currentCoroutineContext().isActive){checkpoint(w);delay(1500)}}
- suspend fun checkpoint(w:Workspace){val e=w.engine ?: return;val runtime=e.sourceWorkspaceID ?: return;val root=e.sourceRootAddress ?: return;if(writing||busy)return;writing=true
-  try{if(bound!==e||this.runtime!=runtime||namespace!=root){bound=e;this.runtime=runtime;namespace=root;client=recoveryToken();revision=0;last=null;pending=null;if(pendingForget?.let{it.runtime!=runtime||it.namespace!=root}==true)pendingForget=null};if(pendingForget!=null)return;val captured=captureEditorRecovery(w).json().toString();if(pending==null&&captured==last)return
-   if(pending==null){val meta=list(w);check(w.engine===e&&e.sourceWorkspaceID==runtime&&e.sourceRootAddress==root){"Private checkpoint connection changed."};val request=recoveryToken();val body=JSONObject().put("version",1).put("workspace",runtime).put("window_slot",meta.currentSlot).put("client_id",client).put("request_id",request).put("base_revision",revision).put("snapshot",JSONObject(captured));pending=Pending(body.toString(),meta.workspace,root,meta.currentSlot,request,revision,captured)}
-   val held=pending!!;check(w.engine===e&&e.sourceWorkspaceID==runtime&&e.sourceRootAddress==root){"Private checkpoint connection changed."};val raw=call(e,"POST","/api/workspace/recovery/checkpoint",JSONObject(held.body));check(raw.get("version")==1&&raw.get("recovery_protocol")==1&&recoveryString(raw,"client_id")==client&&recoveryString(raw,"window_slot")==held.slot&&recoveryString(raw,"workspace_id")==held.physical&&recoveryString(raw,"namespace")==held.namespace&&recoveryString(raw,"request_id")==held.request&&held.base<4294967295L&&recoveryUInt(raw,"revision")==held.base+1&&recoveryHex(recoveryString(raw,"snapshot_hash"),64)&&!recoveryBool(raw,"source_effects")&&!recoveryBool(raw,"source_saved")){"Private checkpoint acknowledgment changed. Exact request retained."};revision=held.base+1;last=held.snapshot;pending=null;notice="Private editor checkpoint retained · source files unchanged."
-  }catch(e:CancellationException){throw e}catch(e:Exception){notice=e.message.orEmpty()+" Readable drafts remain available; no source save was claimed."}finally{writing=false}
+ suspend fun checkpoint(w: Workspace) {
+    val engine = w.engine ?: return
+    val runtime = engine.sourceWorkspaceID ?: return
+    val root = engine.sourceRootAddress ?: return
+    if (writing || busy) return
+    writing = true
+    fun currentConnection() = w.engine === engine && engine.sourceWorkspaceID == runtime &&
+        engine.sourceRootAddress == root
+    try {
+        if (bound !== engine || this.runtime != runtime || namespace != root) {
+            bound = engine
+            this.runtime = runtime
+            namespace = root
+            client = recoveryToken()
+            revision = 0
+            last = null
+            pending = null
+            if (pendingForget?.let { it.runtime != runtime || it.namespace != root } == true) pendingForget = null
+        }
+        if (pendingForget != null) return
+        if (pending == null) {
+            val captured = captureEditorRecoveryState(w)
+            val acknowledged = last
+            val validated = withContext(Dispatchers.Default) {
+                if (captured == acknowledged) null else validateLocalCheckpoint(captured)
+            } ?: return
+            check(currentConnection()) { "Private checkpoint connection changed." }
+            val meta = list(w)
+            check(currentConnection()) { "Private checkpoint connection changed." }
+            val request = recoveryToken()
+            val checkpointClient = client
+            val baseRevision = revision
+            val body = withContext(Dispatchers.Default) {
+                JSONObject().put("version", 1).put("workspace", runtime)
+                    .put("window_slot", meta.currentSlot).put("client_id", checkpointClient)
+                    .put("request_id", request).put("base_revision", baseRevision)
+                    .put("snapshot", validated.json()).toString()
+            }
+            check(currentConnection() && client == checkpointClient && revision == baseRevision) {
+                "Private checkpoint connection changed."
+            }
+            pending = Pending(body, meta.workspace, root, meta.currentSlot, request, baseRevision, captured)
+        }
+        val held = checkNotNull(pending)
+        val payload = withContext(Dispatchers.Default) { JSONObject(held.body) }
+        check(currentConnection() && pending === held) { "Private checkpoint connection changed." }
+        val raw = call(engine, "POST", "/api/workspace/recovery/checkpoint", payload)
+        check(currentConnection() && pending === held && raw.get("version") == 1 &&
+            raw.get("recovery_protocol") == 1 && recoveryString(raw, "client_id") == client &&
+            recoveryString(raw, "window_slot") == held.slot && recoveryString(raw, "workspace_id") == held.physical &&
+            recoveryString(raw, "namespace") == held.namespace && recoveryString(raw, "request_id") == held.request &&
+            held.base < 4294967295L && recoveryUInt(raw, "revision") == held.base + 1 &&
+            recoveryHex(recoveryString(raw, "snapshot_hash"), 64) && !recoveryBool(raw, "source_effects") &&
+            !recoveryBool(raw, "source_saved")
+        ) { "Private checkpoint acknowledgment changed. Exact request retained." }
+        revision = held.base + 1
+        last = held.snapshot
+        pending = null
+        notice = "Private editor checkpoint retained · source files unchanged."
+    } catch (cancelled: CancellationException) {
+        throw cancelled
+    } catch (failure: Exception) {
+        notice = failure.message.orEmpty() + " Readable drafts remain available; no source save was claimed."
+    } finally {
+        writing = false
+    }
  }
  fun close(){ticket++;showing=false;busy=false;snapshot=null;readingRevision=null;current={false}}
  suspend fun open(w:Workspace,slot:String?=null){showing=true;val id=++ticket;busy=true;snapshot=null;readingRevision=null;current={false};try{val value=list(w,slot);if(id==ticket){catalogue=value;notice="Preview a private session. Recovery adds draft copies without replacing open editors or saving source."}}catch(e:CancellationException){throw e}catch(e:Exception){if(id==ticket)notice=e.message.orEmpty()}finally{if(id==ticket)busy=false}}
@@ -217,6 +302,23 @@ class EditorRecoveryTest {
  @Test fun uncertainCheckpointRetainsExactOriginalRequestBeforeNewerCapture()=runBlocking {host{w,b->
   val requests=mutableListOf<String>();var lose=true;val model=EditorRecoveryModel{_,method,_,body->if(method=="GET")meta() else {val value=body!!;requests.add(value.toString());if(lose){lose=false;error("Lost response")};JSONObject().put("version",1).put("recovery_protocol",1).put("client_id",value.getString("client_id")).put("window_slot","0").put("workspace_id","a".repeat(64)).put("namespace","/owned").put("request_id",value.getString("request_id")).put("revision",value.getLong("base_revision")+1).put("snapshot_hash","f".repeat(64)).put("source_effects",false).put("source_saved",false)}}
   model.checkpoint(w);b.applySourceEdits(listOf(NativeSourceEdit(0,b.text.length,"newer draft")),b.text);model.checkpoint(w);assertEquals(requests[0],requests[1]);assertEquals(1L,model.revision);model.checkpoint(w);assertEquals(2L,model.revision);assertNotEquals(requests[1],requests[2])
+  model.checkpoint(w)
+  assertEquals(3,requests.size)
+  b.state.edit { selection = TextRange(1, 3) }
+  model.checkpoint(w)
+  assertEquals(4,requests.size)
+  assertEquals(3L,model.revision)
+ }}
+ @Test fun overBudgetBaselineLeavesTheOpenDraftAndSkipsTransport()=runBlocking { host { w,b ->
+  val source = b.text
+  b.base = "x".repeat(32 * 1024 * 1024)
+  var requests = 0
+  val model = EditorRecoveryModel { _,_,_,_ -> requests++; error("Unexpected checkpoint request") }
+  model.checkpoint(w)
+  assertEquals(0,requests)
+  assertEquals(source,b.text)
+  assertEquals(0L,model.revision)
+  assertTrue(model.notice,model.notice.contains("exceed 32 MiB"))
  }}
  @Test fun sealedReadRefusesChangedBytesAndSourceWriteClaims()=runBlocking {for(mode in listOf("valid","material","permission","source_saved"))host{w,b->
   val value=captureEditorRecovery(w);val material=value.json().toString();val hash=debugHash(material);val row=EditorRecoverySession("c".repeat(32),"0","a".repeat(64),"/owned",1,"d".repeat(32),hash,"android",1)

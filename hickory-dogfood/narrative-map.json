@@ -6,6 +6,1398 @@
   "relocated_annotated_tests": 184,
   "fragments": [
     {
+      "id": "editor-windows-snapshot",
+      "output": "crates/hick-editor/examples/windows/control/NativeBuffer.cs",
+      "page": ".hickory-source/mechanisms/crates/hick-editor/windows-host.md",
+      "symbol": "Read source and submit exact guarded replacements",
+      "basis": "explained-behavior",
+      "original_range": null
+    },
+    {
+      "id": "editor-windows-ffi",
+      "output": "crates/hick-editor/examples/windows/control/NativeBuffer.cs",
+      "page": ".hickory-source/mechanisms/crates/hick-editor/windows-host.md",
+      "symbol": "Bind platform-sized fields and owned Rust handles",
+      "basis": "explained-behavior",
+      "original_range": null
+    },
+    {
+      "id": "editor-windows-source-window",
+      "output": "crates/hick-editor/examples/windows/control/TextWindow.cs",
+      "page": ".hickory-source/mechanisms/crates/hick-editor/windows-host.md",
+      "symbol": "Map bounded display offsets to source offsets",
+      "basis": "explained-behavior",
+      "original_range": null
+    },
+    {
+      "id": "editor-windows-edit-range",
+      "output": "crates/hick-editor/examples/windows/control/TextWindow.cs",
+      "page": ".hickory-source/mechanisms/crates/hick-editor/windows-host.md",
+      "symbol": "Keep native replacement spans on scalar boundaries",
+      "basis": "explained-behavior",
+      "original_range": null
+    },
+    {
+      "id": "editor-windows-mount",
+      "output": "crates/hick-editor/examples/windows/control/HickoryEditor.cs",
+      "page": ".hickory-source/mechanisms/crates/hick-editor/windows-host.md",
+      "symbol": "Embed a native field and document scrollbar",
+      "basis": "explained-behavior",
+      "original_range": null
+    },
+    {
+      "id": "editor-windows-room-entry",
+      "output": "crates/hick-editor/examples/windows/control/HickoryEditor.cs",
+      "page": ".hickory-source/mechanisms/crates/hick-editor/windows-host.md",
+      "symbol": "Hold writes until room admission on the Windows UI thread",
+      "basis": "explained-behavior",
+      "original_range": null
+    },
+    {
+      "id": "editor-windows-room-transport",
+      "output": "crates/hick-editor/examples/windows/control/RoomConnection.cs",
+      "page": ".hickory-source/mechanisms/crates/hick-editor/windows-host.md",
+      "symbol": "Bound and recover the WebSocket sync stream for a live replica",
+      "basis": "explained-behavior",
+      "original_range": null
+    },
+    {
+      "id": "editor-windows-room-presence",
+      "output": "crates/hick-editor/examples/windows/control/RoomConnection.cs",
+      "page": ".hickory-source/mechanisms/crates/hick-editor/windows-host.md",
+      "symbol": "Publish relative carets and retire stale awareness",
+      "basis": "explained-behavior",
+      "original_range": null
+    },
+    {
+      "id": "editor-windows-markdown",
+      "output": "crates/hick-editor/examples/windows/control/HickoryEditor.cs",
+      "page": ".hickory-source/mechanisms/crates/hick-editor/windows-host.md",
+      "symbol": "Mount revision-bound Markdown previews over visible source rows",
+      "basis": "explained-behavior",
+      "original_range": null
+    },
+    {
+      "id": "editor-windows-scroll",
+      "output": "crates/hick-editor/examples/windows/control/HickoryEditor.cs",
+      "page": ".hickory-source/mechanisms/crates/hick-editor/windows-host.md",
+      "symbol": "Keep source offsets as the native window changes",
+      "basis": "explained-behavior",
+      "original_range": null
+    },
+    {
+      "id": "editor-windows-commit",
+      "output": "crates/hick-editor/examples/windows/control/HickoryEditor.cs",
+      "page": ".hickory-source/mechanisms/crates/hick-editor/windows-host.md",
+      "symbol": "Resolve parked selection before native edits",
+      "basis": "explained-behavior",
+      "original_range": null
+    },
+    {
+      "id": "editor-windows-history",
+      "output": "crates/hick-editor/examples/windows/control/NativeBuffer.cs",
+      "page": ".hickory-source/mechanisms/crates/hick-editor/windows-host.md",
+      "symbol": "Replay exact document history across WinForms windows",
+      "basis": "explained-behavior",
+      "original_range": null
+    },
+    {
+      "id": "editor-windows-native-input",
+      "output": "crates/hick-editor/examples/windows/control/HickoryEditor.cs",
+      "page": ".hickory-source/mechanisms/crates/hick-editor/windows-host.md",
+      "symbol": "Delegate physical events to the WinForms control",
+      "basis": "explained-behavior",
+      "original_range": null
+    },
+    {
+      "id": "editor-windows-katex-host",
+      "output": "crates/hick-editor/examples/windows/control/HickoryEditor.cs",
+      "page": ".hickory-source/mechanisms/crates/hick-editor/windows-host.md",
+      "symbol": "Load the packaged equation renderer in a confined WebView2 control",
+      "basis": "explained-behavior",
+      "original_range": null
+    },
+    {
+      "id": "editor-windows-katex-page",
+      "output": "crates/hick-editor/examples/windows/control/equation-preview.html",
+      "page": ".hickory-source/mechanisms/crates/hick-editor/windows-host.md",
+      "symbol": "Typeset literal TeX using local KaTeX resources",
+      "basis": "explained-behavior",
+      "original_range": null
+    },
+    {
+      "id": "editor-windows-library-project",
+      "output": "crates/hick-editor/examples/windows/control/Hickory.Editor.WinForms.csproj",
+      "page": ".hickory-source/mechanisms/crates/hick-editor/windows-host.md",
+      "symbol": "Package the embeddable WinForms UserControl",
+      "basis": "explained-behavior",
+      "original_range": null
+    },
+    {
+      "id": "editor-windows-replay-project",
+      "output": "crates/hick-editor/examples/windows/verify/Verify.csproj",
+      "page": ".hickory-source/mechanisms/crates/hick-editor/windows-host.md",
+      "symbol": "Build the native-window comparison application",
+      "basis": "explained-behavior",
+      "original_range": null
+    },
+    {
+      "id": "editor-windows-replay",
+      "output": "crates/hick-editor/examples/windows/verify/Program.cs",
+      "page": ".hickory-source/mechanisms/crates/hick-editor/windows-host.md",
+      "symbol": "Compare keyboard behavior and viewport pixels on Windows",
+      "basis": "explained-behavior",
+      "original_range": null
+    },
+    {
+      "id": "editor-windows-large-test",
+      "output": "crates/hick-editor/examples/windows/verify/Program.cs",
+      "page": ".hickory-source/mechanisms/crates/hick-editor/windows-host.md",
+      "symbol": "Verify a Windows tail edit and scrolling away from the caret",
+      "basis": "explained-behavior",
+      "original_range": null
+    },
+    {
+      "id": "editor-windows-model-project",
+      "output": "crates/hick-editor/examples/windows/model/Model.csproj",
+      "page": ".hickory-source/mechanisms/crates/hick-editor/windows-host.md",
+      "symbol": "Compile the exact bridge with a platform-neutral test target",
+      "basis": "explained-behavior",
+      "original_range": null
+    },
+    {
+      "id": "editor-windows-model-tests",
+      "output": "crates/hick-editor/examples/windows/model/Program.cs",
+      "page": ".hickory-source/mechanisms/crates/hick-editor/windows-host.md",
+      "symbol": "Check UTF-16, stale snapshots and bounded large-file changes",
+      "basis": "explained-behavior",
+      "original_range": null
+    },
+    {
+      "id": "editor-android-jni-lifetimes",
+      "output": "crates/hick-editor/examples/android/editor_jni.c",
+      "page": ".hickory-source/mechanisms/crates/hick-editor/android-host.md",
+      "symbol": "Open Rust documents and retain exact source snapshots",
+      "basis": "explained-behavior",
+      "original_range": null
+    },
+    {
+      "id": "editor-android-jni-slices",
+      "output": "crates/hick-editor/examples/android/editor_jni.c",
+      "page": ".hickory-source/mechanisms/crates/hick-editor/android-host.md",
+      "symbol": "Copy bounded UTF-8 ranges using platform UTF-16 offsets",
+      "basis": "explained-behavior",
+      "original_range": null
+    },
+    {
+      "id": "editor-android-kotlin-ownership",
+      "output": "crates/hick-editor/android/src/main/kotlin/org/hickorydocs/editor/NativeEditor.kt",
+      "page": ".hickory-source/mechanisms/crates/hick-editor/android-host.md",
+      "symbol": "Keep source and native handles alive for the view",
+      "basis": "explained-behavior",
+      "original_range": null
+    },
+    {
+      "id": "editor-android-compose-mount",
+      "output": "crates/hick-editor/android/src/main/kotlin/org/hickorydocs/editor/RustEditor.kt",
+      "page": ".hickory-source/mechanisms/crates/hick-editor/android-host.md",
+      "symbol": "Mount a platform text surface in Compose",
+      "basis": "explained-behavior",
+      "original_range": null
+    },
+    {
+      "id": "editor-android-window",
+      "output": "crates/hick-editor/android/src/main/kotlin/org/hickorydocs/editor/RustEditor.kt",
+      "page": ".hickory-source/mechanisms/crates/hick-editor/android-host.md",
+      "symbol": "Translate text control changes at scalar boundaries",
+      "basis": "explained-behavior",
+      "original_range": null
+    },
+    {
+      "id": "editor-android-view",
+      "output": "crates/hick-editor/android/src/main/kotlin/org/hickorydocs/editor/RustEditor.kt",
+      "page": ".hickory-source/mechanisms/crates/hick-editor/android-host.md",
+      "symbol": "Install a bounded source window and retain selection",
+      "basis": "explained-behavior",
+      "original_range": null
+    },
+    {
+      "id": "editor-android-native-input",
+      "output": "crates/hick-editor/android/src/main/kotlin/org/hickorydocs/editor/RustEditor.kt",
+      "page": ".hickory-source/mechanisms/crates/hick-editor/android-host.md",
+      "symbol": "Route navigation and input back to the correct source",
+      "basis": "explained-behavior",
+      "original_range": null
+    },
+    {
+      "id": "editor-android-room",
+      "output": "crates/hick-editor/android/src/main/kotlin/org/hickorydocs/editor/EditorRoom.kt",
+      "page": ".hickory-source/mechanisms/crates/hick-editor/android-host.md",
+      "symbol": "Admit a synchronized replica, recover offline edits and guard native composition",
+      "basis": "explained-behavior",
+      "original_range": null
+    },
+    {
+      "id": "editor-android-library-build",
+      "output": "crates/hick-editor/android/build.gradle.kts",
+      "page": ".hickory-source/mechanisms/crates/hick-editor/android-host.md",
+      "symbol": "Package an embeddable Kotlin and Rust JNI Android library",
+      "basis": "explained-behavior",
+      "original_range": null
+    },
+    {
+      "id": "editor-android-consumer-rules",
+      "output": "crates/hick-editor/android/consumer-rules.pro",
+      "page": ".hickory-source/mechanisms/crates/hick-editor/android-host.md",
+      "symbol": "Preserve JNI symbol names in a shrinking Android host",
+      "basis": "explained-behavior",
+      "original_range": null
+    },
+    {
+      "id": "editor-android-link",
+      "output": "crates/hick-editor/examples/android/build-jni.sh",
+      "page": ".hickory-source/mechanisms/crates/hick-editor/android-host.md",
+      "symbol": "Compile the Rust archive and link JNI with the Android NDK",
+      "basis": "explained-behavior",
+      "original_range": null
+    },
+    {
+      "id": "editor-android-gradle-repositories",
+      "output": "crates/hick-editor/examples/android/settings.gradle.kts",
+      "page": ".hickory-source/mechanisms/crates/hick-editor/android-host.md",
+      "symbol": "Reuse the Android toolchain repositories",
+      "basis": "explained-behavior",
+      "original_range": null
+    },
+    {
+      "id": "editor-android-gradle-build",
+      "output": "crates/hick-editor/examples/android/build.gradle.kts",
+      "page": ".hickory-source/mechanisms/crates/hick-editor/android-host.md",
+      "symbol": "Build the fixture against the Android editor library",
+      "basis": "explained-behavior",
+      "original_range": null
+    },
+    {
+      "id": "editor-android-gradle-properties",
+      "output": "crates/hick-editor/examples/android/gradle.properties",
+      "page": ".hickory-source/mechanisms/crates/hick-editor/android-host.md",
+      "symbol": "Use AndroidX and a bounded Gradle heap",
+      "basis": "explained-behavior",
+      "original_range": null
+    },
+    {
+      "id": "editor-android-fixture-manifest",
+      "output": "crates/hick-editor/examples/android/src/main/AndroidManifest.xml",
+      "page": ".hickory-source/mechanisms/crates/hick-editor/android-host.md",
+      "symbol": "Launch the self-contained editor fixture",
+      "basis": "explained-behavior",
+      "original_range": null
+    },
+    {
+      "id": "editor-android-fixture-mount",
+      "output": "crates/hick-editor/examples/android/src/main/kotlin/org/hickorydocs/editor/fixture/FixtureActivity.kt",
+      "page": ".hickory-source/mechanisms/crates/hick-editor/android-host.md",
+      "symbol": "Mount the same source in native and Rust-backed controls",
+      "basis": "explained-behavior",
+      "original_range": null
+    },
+    {
+      "id": "editor-android-fixture-record",
+      "output": "crates/hick-editor/examples/android/src/main/kotlin/org/hickorydocs/editor/fixture/FixtureActivity.kt",
+      "page": ".hickory-source/mechanisms/crates/hick-editor/android-host.md",
+      "symbol": "Capture exact editor state and pixels",
+      "basis": "explained-behavior",
+      "original_range": null
+    },
+    {
+      "id": "editor-android-adb-replay",
+      "output": "crates/hick-editor/examples/android/verify.py",
+      "page": ".hickory-source/mechanisms/crates/hick-editor/android-host.md",
+      "symbol": "Exercise real Android input and inspect the result",
+      "basis": "explained-behavior",
+      "original_range": null
+    },
+    {
+      "id": "editor-qt-widget-interface",
+      "output": "crates/hick-editor/examples/qt/rust_editor.hpp",
+      "page": ".hickory-source/mechanisms/crates/hick-editor/qt-host.md",
+      "symbol": "Give the Qt host explicit ownership and source windows",
+      "basis": "explained-behavior",
+      "original_range": null
+    },
+    {
+      "id": "editor-qt-edit-span",
+      "output": "crates/hick-editor/examples/qt/rust_editor.cpp",
+      "page": ".hickory-source/mechanisms/crates/hick-editor/qt-host.md",
+      "symbol": "Recover an exact native edit span",
+      "basis": "explained-behavior",
+      "original_range": null
+    },
+    {
+      "id": "editor-qt-mount",
+      "output": "crates/hick-editor/examples/qt/rust_editor.cpp",
+      "page": ".hickory-source/mechanisms/crates/hick-editor/qt-host.md",
+      "symbol": "Keep the full document outside the Qt control",
+      "basis": "explained-behavior",
+      "original_range": null
+    },
+    {
+      "id": "editor-qt-window",
+      "output": "crates/hick-editor/examples/qt/rust_editor.cpp",
+      "page": ".hickory-source/mechanisms/crates/hick-editor/qt-host.md",
+      "symbol": "Map normalized Qt lines back to source units",
+      "basis": "explained-behavior",
+      "original_range": null
+    },
+    {
+      "id": "editor-qt-scroll",
+      "output": "crates/hick-editor/examples/qt/rust_editor.cpp",
+      "page": ".hickory-source/mechanisms/crates/hick-editor/qt-host.md",
+      "symbol": "Retain source selection across native scroll windows",
+      "basis": "explained-behavior",
+      "original_range": null
+    },
+    {
+      "id": "editor-qt-replica",
+      "output": "crates/hick-editor/examples/qt/rust_editor.cpp",
+      "page": ".hickory-source/mechanisms/crates/hick-editor/qt-host.md",
+      "symbol": "Merge a Qt replica while keeping source-relative viewport and selection",
+      "basis": "explained-behavior",
+      "original_range": null
+    },
+    {
+      "id": "editor-qt-commit",
+      "output": "crates/hick-editor/examples/qt/rust_editor.cpp",
+      "page": ".hickory-source/mechanisms/crates/hick-editor/qt-host.md",
+      "symbol": "Commit native input to the exact Rust revision",
+      "basis": "explained-behavior",
+      "original_range": null
+    },
+    {
+      "id": "editor-qt-room",
+      "output": "crates/hick-editor/examples/qt/rust_editor.cpp",
+      "page": ".hickory-source/mechanisms/crates/hick-editor/qt-host.md",
+      "symbol": "Admit a Qt room and recover offline edits through a fresh socket",
+      "basis": "explained-behavior",
+      "original_range": null
+    },
+    {
+      "id": "editor-gtk-interface",
+      "output": "crates/hick-editor/examples/gtk/rust_editor.hpp",
+      "page": ".hickory-source/mechanisms/crates/hick-editor/gtk-host.md",
+      "symbol": "Mount GTK and expose source navigation",
+      "basis": "explained-behavior",
+      "original_range": null
+    },
+    {
+      "id": "editor-gtk-window",
+      "output": "crates/hick-editor/examples/gtk/rust_editor.cpp",
+      "page": ".hickory-source/mechanisms/crates/hick-editor/gtk-host.md",
+      "symbol": "Project Unicode source into the GTK window",
+      "basis": "explained-behavior",
+      "original_range": null
+    },
+    {
+      "id": "editor-gtk-edits",
+      "output": "crates/hick-editor/examples/gtk/rust_editor.cpp",
+      "page": ".hickory-source/mechanisms/crates/hick-editor/gtk-host.md",
+      "symbol": "Apply precise native GTK edits",
+      "basis": "explained-behavior",
+      "original_range": null
+    },
+    {
+      "id": "editor-gtk-scroll",
+      "output": "crates/hick-editor/examples/gtk/rust_editor.cpp",
+      "page": ".hickory-source/mechanisms/crates/hick-editor/gtk-host.md",
+      "symbol": "Follow GTK's native vertical adjustment across source windows",
+      "basis": "explained-behavior",
+      "original_range": null
+    },
+    {
+      "id": "editor-gtk-native-wrap",
+      "output": "crates/hick-editor/examples/gtk/rust_editor.cpp",
+      "page": ".hickory-source/mechanisms/crates/hick-editor/gtk-host.md",
+      "symbol": "Wrap with GTK native display lines",
+      "basis": "explained-behavior",
+      "original_range": null
+    },
+    {
+      "id": "editor-gtk-history",
+      "output": "crates/hick-editor/examples/gtk/rust_editor.cpp",
+      "page": ".hickory-source/mechanisms/crates/hick-editor/gtk-host.md",
+      "symbol": "Restore source checkpoints through GTK history actions",
+      "basis": "explained-behavior",
+      "original_range": null
+    },
+    {
+      "id": "editor-gtk-clipboard",
+      "output": "crates/hick-editor/examples/gtk/rust_editor.cpp",
+      "page": ".hickory-source/mechanisms/crates/hick-editor/gtk-host.md",
+      "symbol": "Select the source and copy its authored text",
+      "basis": "explained-behavior",
+      "original_range": null
+    },
+    {
+      "id": "editor-gtk-find",
+      "output": "crates/hick-editor/examples/gtk/rust_editor.cpp",
+      "page": ".hickory-source/mechanisms/crates/hick-editor/gtk-host.md",
+      "symbol": "Find and replace text on a retained GTK source revision",
+      "basis": "explained-behavior",
+      "original_range": null
+    },
+    {
+      "id": "editor-gtk-tables",
+      "output": "crates/hick-editor/examples/gtk/rust_editor.cpp",
+      "page": ".hickory-source/mechanisms/crates/hick-editor/gtk-host.md",
+      "symbol": "Open a native preview for the table under the caret",
+      "basis": "explained-behavior",
+      "original_range": null
+    },
+    {
+      "id": "editor-gtk-equations",
+      "output": "crates/hick-editor/examples/gtk/rust_editor.cpp",
+      "page": ".hickory-source/mechanisms/crates/hick-editor/gtk-host.md",
+      "symbol": "Mount an embedder equation beside the GTK caret",
+      "basis": "explained-behavior",
+      "original_range": null
+    },
+    {
+      "id": "editor-gtk-mathjax",
+      "output": "crates/hick-editor/examples/gtk/rust_editor.cpp",
+      "page": ".hickory-source/mechanisms/crates/hick-editor/gtk-host.md",
+      "symbol": "Run and display the local MathJax worker",
+      "basis": "explained-behavior",
+      "original_range": null
+    },
+    {
+      "id": "editor-gtk-mathjax-helper",
+      "output": "crates/hick-editor/examples/gtk/mathjax_equation.cjs",
+      "page": ".hickory-source/mechanisms/crates/hick-editor/gtk-host.md",
+      "symbol": "Typeset TeX to bounded SVG with MathJax",
+      "basis": "explained-behavior",
+      "original_range": null
+    },
+    {
+      "id": "editor-gtk-collaboration",
+      "output": "crates/hick-editor/examples/gtk/rust_editor.cpp",
+      "page": ".hickory-source/mechanisms/crates/hick-editor/gtk-host.md",
+      "symbol": "Share GTK source and preserve selections through Yrs",
+      "basis": "explained-behavior",
+      "original_range": null
+    },
+    {
+      "id": "editor-gtk-presence",
+      "output": "crates/hick-editor/examples/gtk/rust_editor.cpp",
+      "page": ".hickory-source/mechanisms/crates/hick-editor/gtk-host.md",
+      "symbol": "Draw native GTK peer carets from Yrs positions",
+      "basis": "explained-behavior",
+      "original_range": null
+    },
+    {
+      "id": "editor-gtk-mount",
+      "output": "crates/hick-editor/examples/gtk/rust_editor.cpp",
+      "page": ".hickory-source/mechanisms/crates/hick-editor/gtk-host.md",
+      "symbol": "Bind GTK user action boundaries and native edit signals",
+      "basis": "explained-behavior",
+      "original_range": null
+    },
+    {
+      "id": "editor-gtk-room-interface",
+      "output": "crates/hick-editor/examples/gtk/editor_room.hpp",
+      "page": ".hickory-source/mechanisms/crates/hick-editor/gtk-host.md",
+      "symbol": "Expose GTK room state and connection control",
+      "basis": "explained-behavior",
+      "original_range": null
+    },
+    {
+      "id": "editor-gtk-room-transport",
+      "output": "crates/hick-editor/examples/gtk/editor_room.cpp",
+      "page": ".hickory-source/mechanisms/crates/hick-editor/gtk-host.md",
+      "symbol": "Join and recover a Hickory WebSocket room",
+      "basis": "explained-behavior",
+      "original_range": null
+    },
+    {
+      "id": "editor-gtk-cmake",
+      "output": "crates/hick-editor/examples/gtk/CMakeLists.txt",
+      "page": ".hickory-source/mechanisms/crates/hick-editor/gtk-host.md",
+      "symbol": "Link the GTK host and focused replay",
+      "basis": "explained-behavior",
+      "original_range": null
+    },
+    {
+      "id": "editor-gtk-room-driver",
+      "output": "crates/hick-editor/examples/gtk/verify_room.py",
+      "page": ".hickory-source/mechanisms/crates/hick-editor/gtk-host.md",
+      "symbol": "Replay automatic room recovery and verify persistence",
+      "basis": "explained-behavior",
+      "original_range": null
+    },
+    {
+      "id": "editor-gtk-replay",
+      "output": "crates/hick-editor/examples/gtk/verify.cpp",
+      "page": ".hickory-source/mechanisms/crates/hick-editor/gtk-host.md",
+      "symbol": "Mount and edit the large .NET workload",
+      "basis": "explained-behavior",
+      "original_range": null
+    },
+    {
+      "id": "editor-qt-cmake",
+      "output": "crates/hick-editor/examples/qt/CMakeLists.txt",
+      "page": ".hickory-source/mechanisms/crates/hick-editor/qt-host.md",
+      "symbol": "Link the widget and focused Qt Test runner",
+      "basis": "explained-behavior",
+      "original_range": null
+    },
+    {
+      "id": "editor-qt-replay",
+      "output": "crates/hick-editor/examples/qt/verify.cpp",
+      "page": ".hickory-source/mechanisms/crates/hick-editor/qt-host.md",
+      "symbol": "Compare the mounted widget to QPlainTextEdit",
+      "basis": "explained-behavior",
+      "original_range": null
+    },
+    {
+      "id": "editor-qt-large-workload",
+      "output": "crates/hick-editor/examples/qt/verify.cpp",
+      "page": ".hickory-source/mechanisms/crates/hick-editor/qt-host.md",
+      "symbol": "Edit CRLF source and the end of a mounted large file",
+      "basis": "explained-behavior",
+      "original_range": null
+    },
+    {
+      "id": "editor-browser-wasm-collaboration",
+      "output": "crates/hick-editor/src/ffi.rs",
+      "page": ".hickory-source/mechanisms/crates/hick-editor/macos-host.md",
+      "symbol": "Use one replica ABI across native and browser hosts",
+      "basis": "explained-behavior",
+      "original_range": null
+    },
+    {
+      "id": "editor-browser-room-transport",
+      "output": "apps/web/examples/rust-editor/buffer.ts",
+      "page": ".hickory-source/mechanisms/crates/hick-editor/browser-host.md",
+      "symbol": "Synchronize Yrs with the existing Hickory room",
+      "basis": "explained-behavior",
+      "original_range": null
+    },
+    {
+      "id": "editor-wrap-candidates",
+      "output": "crates/hick-editor/src/wrapping.rs",
+      "page": ".hickory-source/mechanisms/crates/hick-editor/wrapping.md",
+      "symbol": "Measure the legal opportunities",
+      "basis": "explained-behavior",
+      "original_range": null
+    },
+    {
+      "id": "editor-wrap-ffi",
+      "output": "crates/hick-editor/src/wrapping.rs",
+      "page": ".hickory-source/mechanisms/crates/hick-editor/wrapping.md",
+      "symbol": "Return measured wrap rows through the host ABI",
+      "basis": "explained-behavior",
+      "original_range": null
+    },
+    {
+      "id": "editor-wrap-paragraph",
+      "output": "crates/hick-editor/src/wrapping.rs",
+      "page": ".hickory-source/mechanisms/crates/hick-editor/wrapping.md",
+      "symbol": "Lay out prose across authored lines",
+      "basis": "explained-behavior",
+      "original_range": null
+    },
+    {
+      "id": "editor-wrap-paragraph-witness",
+      "output": "crates/hick-editor/tests/wrapping.rs",
+      "page": ".hickory-source/mechanisms/crates/hick-editor/wrapping.md",
+      "symbol": "Verify a visual row across an authored break",
+      "basis": "explained-behavior",
+      "original_range": null
+    },
+    {
+      "id": "editor-wrap-search",
+      "output": "crates/hick-editor/src/wrapping.rs",
+      "page": ".hickory-source/mechanisms/crates/hick-editor/wrapping.md",
+      "symbol": "Select breaks without scanning the document prefix",
+      "basis": "explained-behavior",
+      "original_range": null
+    },
+    {
+      "id": "editor-wrap-witness",
+      "output": "crates/hick-editor/tests/wrapping.rs",
+      "page": ".hickory-source/mechanisms/crates/hick-editor/wrapping.md",
+      "symbol": "Verify source identity and the two policies",
+      "basis": "explained-behavior",
+      "original_range": null
+    },
+    {
+      "id": "editor-browser-wasm-allocation",
+      "output": "crates/hick-editor/src/wasm.rs",
+      "page": ".hickory-source/mechanisms/crates/hick-editor/browser-host.md",
+      "symbol": "Transfer aligned bytes across WebAssembly",
+      "basis": "explained-behavior",
+      "original_range": null
+    },
+    {
+      "id": "editor-browser-wrap-abi",
+      "output": "crates/hick-editor/src/wasm.rs",
+      "page": ".hickory-source/mechanisms/crates/hick-editor/browser-host.md",
+      "symbol": "Return measured visual rows to a browser host",
+      "basis": "explained-behavior",
+      "original_range": null
+    },
+    {
+      "id": "editor-browser-wasm-memory",
+      "output": "apps/web/examples/rust-editor/buffer.ts",
+      "page": ".hickory-source/mechanisms/crates/hick-editor/browser-host.md",
+      "symbol": "Review WebAssembly memory after every call",
+      "basis": "explained-behavior",
+      "original_range": null
+    },
+    {
+      "id": "editor-browser-snapshot",
+      "output": "apps/web/examples/rust-editor/buffer.ts",
+      "page": ".hickory-source/mechanisms/crates/hick-editor/browser-host.md",
+      "symbol": "Keep authoritative UTF-16 snapshots in Rust",
+      "basis": "explained-behavior",
+      "original_range": null
+    },
+    {
+      "id": "editor-browser-mount",
+      "output": "apps/web/examples/rust-editor/Editor.tsx",
+      "page": ".hickory-source/mechanisms/crates/hick-editor/browser-host.md",
+      "symbol": "Mount the browser control and scroll surface in React",
+      "basis": "explained-behavior",
+      "original_range": null
+    },
+    {
+      "id": "editor-browser-coordinates",
+      "output": "apps/web/examples/rust-editor/Editor.tsx",
+      "page": ".hickory-source/mechanisms/crates/hick-editor/browser-host.md",
+      "symbol": "Map browser input offsets to the source window",
+      "basis": "explained-behavior",
+      "original_range": null
+    },
+    {
+      "id": "editor-browser-input",
+      "output": "apps/web/examples/rust-editor/Editor.tsx",
+      "page": ".hickory-source/mechanisms/crates/hick-editor/browser-host.md",
+      "symbol": "Commit bounded native edits through the Rust guard",
+      "basis": "explained-behavior",
+      "original_range": null
+    },
+    {
+      "id": "editor-browser-code-wrap-worker",
+      "output": "apps/web/examples/rust-editor/code-wrap-worker.ts",
+      "page": ".hickory-source/mechanisms/crates/hick-editor/browser-host.md",
+      "symbol": "Index large code documents away from the viewport",
+      "basis": "explained-behavior",
+      "original_range": null
+    },
+    {
+      "id": "editor-browser-style",
+      "output": "apps/web/examples/rust-editor/editor.css",
+      "page": ".hickory-source/mechanisms/crates/hick-editor/browser-host.md",
+      "symbol": "Use one fixed line profile for the native fixture",
+      "basis": "explained-behavior",
+      "original_range": null
+    },
+    {
+      "id": "editor-browser-fixture-page",
+      "output": "apps/web/examples/rust-editor/index.html",
+      "page": ".hickory-source/mechanisms/crates/hick-editor/browser-host.md",
+      "symbol": "Provide a local fixture mount",
+      "basis": "explained-behavior",
+      "original_range": null
+    },
+    {
+      "id": "editor-browser-fixture-modes",
+      "output": "apps/web/examples/rust-editor/fixture.tsx",
+      "page": ".hickory-source/mechanisms/crates/hick-editor/browser-host.md",
+      "symbol": "Choose either the browser control or the Rust-backed component",
+      "basis": "explained-behavior",
+      "original_range": null
+    },
+    {
+      "id": "editor-browser-fixture-replay",
+      "output": "apps/web/examples/rust-editor/verify.mjs",
+      "page": ".hickory-source/mechanisms/crates/hick-editor/browser-host.md",
+      "symbol": "Drive physical browser input and inspect the authoritative source",
+      "basis": "explained-behavior",
+      "original_range": null
+    },
+    {
+      "id": "editor-layout-build",
+      "output": "crates/hick-editor/src/layout.rs",
+      "page": ".hickory-source/mechanisms/crates/hick-editor/projection.md",
+      "symbol": "Index measured blocks against one revision",
+      "basis": "explained-behavior",
+      "original_range": null
+    },
+    {
+      "id": "editor-layout-seek",
+      "output": "crates/hick-editor/src/layout.rs",
+      "page": ".hickory-source/mechanisms/crates/hick-editor/projection.md",
+      "symbol": "Resolve a viewport or a source line by binary search",
+      "basis": "explained-behavior",
+      "original_range": null
+    },
+    {
+      "id": "editor-layout-ffi-ownership",
+      "output": "crates/hick-editor/src/layout_ffi.rs",
+      "page": ".hickory-source/mechanisms/crates/hick-editor/projection.md",
+      "symbol": "Share projected geometry with native hosts",
+      "basis": "explained-behavior",
+      "original_range": null
+    },
+    {
+      "id": "editor-layout-ffi-queries",
+      "output": "crates/hick-editor/src/layout_ffi.rs",
+      "page": ".hickory-source/mechanisms/crates/hick-editor/projection.md",
+      "symbol": "Return the painted row or replacement block",
+      "basis": "explained-behavior",
+      "original_range": null
+    },
+    {
+      "id": "editor-layout-bidirectional-test",
+      "output": "crates/hick-editor/tests/layout.rs",
+      "page": ".hickory-source/mechanisms/crates/hick-editor/projection.md",
+      "symbol": "Check measured blocks and adjacent ordinary rows",
+      "basis": "explained-behavior",
+      "original_range": null
+    },
+    {
+      "id": "editor-layout-refusal-test",
+      "output": "crates/hick-editor/tests/layout.rs",
+      "page": ".hickory-source/mechanisms/crates/hick-editor/projection.md",
+      "symbol": "Reject an invalid projection without losing readable text",
+      "basis": "explained-behavior",
+      "original_range": null
+    },
+    {
+      "id": "editor-layout-incremental",
+      "output": "crates/hick-editor/src/layout.rs",
+      "page": ".hickory-source/mechanisms/crates/hick-editor/projection.md",
+      "symbol": "Add measurements without rebuilding earlier geometry",
+      "basis": "explained-behavior",
+      "original_range": null
+    },
+    {
+      "id": "editor-layout-incremental-ffi",
+      "output": "crates/hick-editor/src/layout_ffi.rs",
+      "page": ".hickory-source/mechanisms/crates/hick-editor/projection.md",
+      "symbol": "Publish one measured block through the host ABI",
+      "basis": "explained-behavior",
+      "original_range": null
+    },
+    {
+      "id": "editor-layout-incremental-witness",
+      "output": "crates/hick-editor/tests/layout.rs",
+      "page": ".hickory-source/mechanisms/crates/hick-editor/projection.md",
+      "symbol": "Compare incremental coordinates with a fresh projection",
+      "basis": "explained-behavior",
+      "original_range": null
+    },
+    {
+      "id": "editor-layout-large-test",
+      "output": "crates/hick-editor/tests/layout.rs",
+      "page": ".hickory-source/mechanisms/crates/hick-editor/projection.md",
+      "symbol": "Seek near the end of a sparse million-line document",
+      "basis": "explained-behavior",
+      "original_range": null
+    },
+    {
+      "id": "editor-rich-mount",
+      "output": "crates/hick-editor/examples/macos-rich.swift",
+      "page": ".hickory-source/mechanisms/crates/hick-editor/projection.md",
+      "symbol": "Mount style, equation and table projections in SwiftUI",
+      "basis": "explained-behavior",
+      "original_range": null
+    },
+    {
+      "id": "editor-rich-render",
+      "output": "crates/hick-editor/examples/macos-rich.swift",
+      "page": ".hickory-source/mechanisms/crates/hick-editor/projection.md",
+      "symbol": "Draw host-owned blocks and capture the viewport",
+      "basis": "explained-behavior",
+      "original_range": null
+    },
+    {
+      "id": "editor-swift-abi-module",
+      "output": "crates/hick-editor/include/module.modulemap",
+      "page": ".hickory-source/mechanisms/crates/hick-editor/macos-host.md",
+      "symbol": "Link the same editor into each SwiftUI application",
+      "basis": "explained-behavior",
+      "original_range": null
+    },
+    {
+      "id": "editor-appkit-collaboration-witness",
+      "output": "crates/hick-editor/examples/macos-reference.swift",
+      "page": ".hickory-source/mechanisms/crates/hick-editor/macos-host.md",
+      "symbol": "Mount two SwiftUI editors over separate replicas",
+      "basis": "explained-behavior",
+      "original_range": null
+    },
+    {
+      "id": "editor-appkit-browser-peer",
+      "output": "crates/hick-editor/examples/macos-reference.swift",
+      "page": ".hickory-source/mechanisms/crates/hick-editor/macos-host.md",
+      "symbol": "Exchange edits and relative carets with a browser peer",
+      "basis": "explained-behavior",
+      "original_range": null
+    },
+    {
+      "id": "editor-appkit-in-process-peers",
+      "output": "crates/hick-editor/examples/macos-reference.swift",
+      "page": ".hickory-source/mechanisms/crates/hick-editor/macos-host.md",
+      "symbol": "Deliver concurrent replica updates to mounted editors",
+      "basis": "explained-behavior",
+      "original_range": null
+    },
+    {
+      "id": "editor-appkit-edit-boundary",
+      "output": "crates/hick-editor/examples/macos-reference.swift",
+      "page": ".hickory-source/mechanisms/crates/hick-editor/macos-host.md",
+      "symbol": "Verify refused edits, native undo and workspace synchronization",
+      "basis": "explained-behavior",
+      "original_range": null
+    },
+    {
+      "id": "editor-appkit-edit-actions-witness",
+      "output": "crates/hick-editor/examples/macos-reference.swift",
+      "page": ".hickory-source/mechanisms/crates/hick-editor/macos-host.md",
+      "symbol": "Replay native deletion and verify clipboard authority and exact bytes",
+      "basis": "explained-behavior",
+      "original_range": null
+    },
+    {
+      "id": "editor-appkit-style-index-witness",
+      "output": "crates/hick-editor/examples/macos-reference.swift",
+      "page": ".hickory-source/mechanisms/crates/hick-editor/macos-host.md",
+      "symbol": "Compare indexed style pixels, attachment time, and revision checks",
+      "basis": "explained-behavior",
+      "original_range": null
+    },
+    {
+      "id": "editor-appkit-long-line-witness",
+      "output": "crates/hick-editor/examples/macos-reference.swift",
+      "page": ".hickory-source/mechanisms/crates/hick-editor/macos-host.md",
+      "symbol": "Replay line-edge shortcuts and edit a visible oversized line tail",
+      "basis": "explained-behavior",
+      "original_range": null
+    },
+    {
+      "id": "editor-appkit-caret-witness",
+      "output": "crates/hick-editor/examples/macos-reference.swift",
+      "page": ".hickory-source/mechanisms/crates/hick-editor/macos-host.md",
+      "symbol": "Verify focused insertion through selection, wrapping and oversized lines",
+      "basis": "explained-behavior",
+      "original_range": null
+    },
+    {
+      "id": "editor-appkit-composition-reference",
+      "output": "crates/hick-editor/examples/macos-reference.swift",
+      "page": ".hickory-source/mechanisms/crates/hick-editor/macos-host.md",
+      "symbol": "Capture native marked text ranges, commit, unmark and undo",
+      "basis": "explained-behavior",
+      "original_range": null
+    },
+    {
+      "id": "editor-appkit-wrapped-composition-witness",
+      "output": "crates/hick-editor/examples/macos-reference.swift",
+      "page": ".hickory-source/mechanisms/crates/hick-editor/macos-host.md",
+      "symbol": "Verify candidate geometry and rich views during wrapped composition",
+      "basis": "explained-behavior",
+      "original_range": null
+    },
+    {
+      "id": "editor-swiftui-composition",
+      "output": "crates/hick-editor/apple/RustEditor.swift",
+      "page": ".hickory-source/mechanisms/crates/hick-editor/macos-host.md",
+      "symbol": "Display private input revisions and commit one guarded source change",
+      "basis": "explained-behavior",
+      "original_range": null
+    },
+    {
+      "id": "editor-swiftui-horizontal-metrics",
+      "output": "crates/hick-editor/apple/RustEditor.swift",
+      "page": ".hickory-source/mechanisms/crates/hick-editor/macos-host.md",
+      "symbol": "Attach revision-bound horizontal glyph checkpoints without blocking the viewport",
+      "basis": "explained-behavior",
+      "original_range": null
+    },
+    {
+      "id": "editor-swiftui-accessibility",
+      "output": "crates/hick-editor/apple/RustEditor.swift",
+      "page": ".hickory-source/mechanisms/crates/hick-editor/macos-host.md",
+      "symbol": "Expose the mounted source editor and its viewport through AppKit accessibility",
+      "basis": "explained-behavior",
+      "original_range": null
+    },
+    {
+      "id": "simple-browser-rust-regex-worker",
+      "output": "apps/web/src/simple/RustFindWorker.ts",
+      "page": ".hickory-source/frontends/apps/web/src/simple/Document.tsx.md",
+      "symbol": "Run regular expressions away from the editor",
+      "basis": "explained-behavior",
+      "original_range": null
+    },
+    {
+      "id": "simple-browser-rust-source-open-worker",
+      "output": "apps/web/src/simple/RustSourceOpenWorker.ts",
+      "page": ".hickory-source/frontends/apps/web/src/simple/Document.tsx.md",
+      "symbol": "Validate and encode large source files away from the editor",
+      "basis": "explained-behavior",
+      "original_range": null
+    },
+    {
+      "id": "simple-browser-rust-rich-worker",
+      "output": "apps/web/src/simple/RustRichWorker.ts",
+      "page": ".hickory-source/frontends/apps/web/src/simple/Document.tsx.md",
+      "symbol": "Index rich content on a worker",
+      "basis": "explained-behavior",
+      "original_range": null
+    },
+    {
+      "id": "simple-browser-rust-find",
+      "output": "apps/web/src/simple/Document.tsx",
+      "page": ".hickory-source/frontends/apps/web/src/simple/Document.tsx.md",
+      "symbol": "Find text outside the native input window",
+      "basis": "explained-behavior",
+      "original_range": null
+    },
+    {
+      "id": "simple-browser-rust-source",
+      "output": "apps/web/src/simple/Document.tsx",
+      "page": ".hickory-source/frontends/apps/web/src/simple/Document.tsx.md",
+      "symbol": "Attach the optional Rust view to the guarded workspace source buffer",
+      "basis": "explained-behavior",
+      "original_range": null
+    },
+    {
+      "id": "editor-appkit-accessibility-witness",
+      "output": "crates/hick-editor/examples/macos-reference.swift",
+      "page": ".hickory-source/mechanisms/crates/hick-editor/macos-host.md",
+      "symbol": "Compare AppKit text-area selectors and exercise guarded accessibility edits",
+      "basis": "explained-behavior",
+      "original_range": null
+    },
+    {
+      "id": "editor-swift-package",
+      "output": "crates/hick-editor/Package.swift",
+      "page": ".hickory-source/mechanisms/crates/hick-editor/macos-host.md",
+      "symbol": "Link the same editor into each SwiftUI application",
+      "basis": "explained-behavior",
+      "original_range": null
+    },
+    {
+      "id": "editor-swiftui-presentation",
+      "output": "crates/hick-editor/apple/RustEditor.swift",
+      "page": ".hickory-source/mechanisms/crates/hick-editor/macos-host.md",
+      "symbol": "Attach measured blocks and inline styles from a revision",
+      "basis": "explained-behavior",
+      "original_range": null
+    },
+    {
+      "id": "editor-collaboration-anchor",
+      "output": "crates/hick-editor/src/collaboration.rs",
+      "page": ".hickory-source/mechanisms/crates/hick-editor/collaboration.md",
+      "symbol": "Keep presence positions relative to CRDT history",
+      "basis": "explained-behavior",
+      "original_range": null
+    },
+    {
+      "id": "editor-collaboration-wire-test",
+      "output": "crates/hick-editor/tests/collaboration.rs",
+      "page": ".hickory-source/mechanisms/crates/hick-editor/collaboration.md",
+      "symbol": "Read updates captured from JavaScript Yjs",
+      "basis": "explained-behavior",
+      "original_range": null
+    },
+    {
+      "id": "editor-collaboration-anchor-test",
+      "output": "crates/hick-editor/tests/collaboration.rs",
+      "page": ".hickory-source/mechanisms/crates/hick-editor/collaboration.md",
+      "symbol": "Verify presence affinities and pending history",
+      "basis": "explained-behavior",
+      "original_range": null
+    },
+    {
+      "id": "editor-collaboration-replica",
+      "output": "crates/hick-editor/src/collaboration.rs",
+      "page": ".hickory-source/mechanisms/crates/hick-editor/collaboration.md",
+      "symbol": "Keep causal history alongside readable snapshots",
+      "basis": "explained-behavior",
+      "original_range": null
+    },
+    {
+      "id": "editor-collaboration-local",
+      "output": "crates/hick-editor/src/collaboration.rs",
+      "page": ".hickory-source/mechanisms/crates/hick-editor/collaboration.md",
+      "symbol": "Validate and encode the local replacement",
+      "basis": "explained-behavior",
+      "original_range": null
+    },
+    {
+      "id": "editor-collaboration-merge",
+      "output": "crates/hick-editor/src/collaboration.rs",
+      "page": ".hickory-source/mechanisms/crates/hick-editor/collaboration.md",
+      "symbol": "Publish remote work as one snapshot",
+      "basis": "explained-behavior",
+      "original_range": null
+    },
+    {
+      "id": "editor-collaboration-delta",
+      "output": "crates/hick-editor/src/collaboration.rs",
+      "page": ".hickory-source/mechanisms/crates/hick-editor/collaboration.md",
+      "symbol": "Translate Yrs operations at exact scalar boundaries",
+      "basis": "explained-behavior",
+      "original_range": null
+    },
+    {
+      "id": "editor-collaboration-convergence-test",
+      "output": "crates/hick-editor/tests/collaboration.rs",
+      "page": ".hickory-source/mechanisms/crates/hick-editor/collaboration.md",
+      "symbol": "Verify concurrent edits and synchronization with plain Y.Text",
+      "basis": "explained-behavior",
+      "original_range": null
+    },
+    {
+      "id": "editor-collaboration-delivery-test",
+      "output": "crates/hick-editor/tests/collaboration.rs",
+      "page": ".hickory-source/mechanisms/crates/hick-editor/collaboration.md",
+      "symbol": "Exercise duplicate and reordered delivery",
+      "basis": "explained-behavior",
+      "original_range": null
+    },
+    {
+      "id": "editor-collaboration-recovery-test",
+      "output": "crates/hick-editor/tests/collaboration.rs",
+      "page": ".hickory-source/mechanisms/crates/hick-editor/collaboration.md",
+      "symbol": "Preserve readable source after an incompatible update",
+      "basis": "explained-behavior",
+      "original_range": null
+    },
+    {
+      "id": "editor-c-ownership",
+      "output": "crates/hick-editor/src/ffi.rs",
+      "page": ".hickory-source/mechanisms/crates/hick-editor/macos-host.md",
+      "symbol": "Own the buffer and snapshots independently",
+      "basis": "explained-behavior",
+      "original_range": null
+    },
+    {
+      "id": "editor-c-ranges",
+      "output": "crates/hick-editor/src/ffi.rs",
+      "page": ".hickory-source/mechanisms/crates/hick-editor/macos-host.md",
+      "symbol": "Read ranges with caller-owned storage",
+      "basis": "explained-behavior",
+      "original_range": null
+    },
+    {
+      "id": "editor-c-edit",
+      "output": "crates/hick-editor/src/ffi.rs",
+      "page": ".hickory-source/mechanisms/crates/hick-editor/macos-host.md",
+      "symbol": "Reject edits against a different snapshot",
+      "basis": "explained-behavior",
+      "original_range": null
+    },
+    {
+      "id": "editor-c-ownership-test",
+      "output": "crates/hick-editor/src/ffi.rs",
+      "page": ".hickory-source/mechanisms/crates/hick-editor/macos-host.md",
+      "symbol": "Exercise the safety checks at the C boundary",
+      "basis": "explained-behavior",
+      "original_range": null
+    },
+    {
+      "id": "editor-c-header",
+      "output": "crates/hick-editor/include/hick_editor.h",
+      "page": ".hickory-source/mechanisms/crates/hick-editor/macos-host.md",
+      "symbol": "Declare the portable ABI and lifetimes",
+      "basis": "explained-behavior",
+      "original_range": null
+    },
+    {
+      "id": "editor-swiftui-buffer",
+      "output": "crates/hick-editor/apple/RustEditor.swift",
+      "page": ".hickory-source/mechanisms/crates/hick-editor/macos-host.md",
+      "symbol": "Keep native and Rust ownership aligned",
+      "basis": "explained-behavior",
+      "original_range": null
+    },
+    {
+      "id": "editor-swiftui-geometry",
+      "output": "crates/hick-editor/apple/RustEditor.swift",
+      "page": ".hickory-source/mechanisms/crates/hick-editor/macos-host.md",
+      "symbol": "Size the document for native scrolling",
+      "basis": "explained-behavior",
+      "original_range": null
+    },
+    {
+      "id": "editor-swiftui-insertion-indicator",
+      "output": "crates/hick-editor/apple/RustEditor.swift",
+      "page": ".hickory-source/mechanisms/crates/hick-editor/macos-host.md",
+      "symbol": "Place and animate the native insertion indicator",
+      "basis": "explained-behavior",
+      "original_range": null
+    },
+    {
+      "id": "editor-swiftui-draw",
+      "output": "crates/hick-editor/apple/RustEditor.swift",
+      "page": ".hickory-source/mechanisms/crates/hick-editor/macos-host.md",
+      "symbol": "Shape and draw only the visible logical rows",
+      "basis": "explained-behavior",
+      "original_range": null
+    },
+    {
+      "id": "editor-swiftui-uikit",
+      "output": "crates/hick-editor/apple/RustEditor.swift",
+      "page": ".hickory-source/mechanisms/crates/hick-editor/macos-host.md",
+      "symbol": "Expose a bounded UIKit text window in SwiftUI",
+      "basis": "explained-behavior",
+      "original_range": null
+    },
+    {
+      "id": "editor-swiftui-uikit-scroll",
+      "output": "crates/hick-editor/apple/RustEditor.swift",
+      "page": ".hickory-source/mechanisms/crates/hick-editor/macos-host.md",
+      "symbol": "Shift overlapping UIKit windows at a visible source anchor",
+      "basis": "explained-behavior",
+      "original_range": null
+    },
+    {
+      "id": "editor-swiftui-uikit-indicator",
+      "output": "crates/hick-editor/apple/RustEditor.swift",
+      "page": ".hickory-source/mechanisms/crates/hick-editor/macos-host.md",
+      "symbol": "Map a whole-document scroll position to a bounded source window",
+      "basis": "explained-behavior",
+      "original_range": null
+    },
+    {
+      "id": "editor-swiftui-uikit-indicator-view",
+      "output": "crates/hick-editor/apple/RustEditor.swift",
+      "page": ".hickory-source/mechanisms/crates/hick-editor/macos-host.md",
+      "symbol": "Draw and move the adjustable iOS scroll thumb",
+      "basis": "explained-behavior",
+      "original_range": null
+    },
+    {
+      "id": "editor-swiftui-uikit-replicas",
+      "output": "crates/hick-editor/apple/RustEditor.swift",
+      "page": ".hickory-source/mechanisms/crates/hick-editor/macos-host.md",
+      "symbol": "Merge Yrs changes and resolve the native viewport and selection",
+      "basis": "explained-behavior",
+      "original_range": null
+    },
+    {
+      "id": "editor-swiftui-uikit-responder",
+      "output": "crates/hick-editor/apple/RustEditor.swift",
+      "page": ".hickory-source/mechanisms/crates/hick-editor/macos-host.md",
+      "symbol": "Route UIKit input through source history and composition guards",
+      "basis": "explained-behavior",
+      "original_range": null
+    },
+    {
+      "id": "editor-swiftui-uikit-replica-witness",
+      "output": "crates/hick-editor/examples/ios/Witness.swift",
+      "page": ".hickory-source/mechanisms/crates/hick-editor/macos-host.md",
+      "symbol": "Drive mounted iOS replicas through in-process and live room updates",
+      "basis": "explained-behavior",
+      "original_range": null
+    },
+    {
+      "id": "editor-swiftui-uikit-presence",
+      "output": "crates/hick-editor/apple/RustEditor.swift",
+      "page": ".hickory-source/mechanisms/crates/hick-editor/macos-host.md",
+      "symbol": "Resolve UIKit peer carets against the current mounted window",
+      "basis": "explained-behavior",
+      "original_range": null
+    },
+    {
+      "id": "editor-swiftui-uikit-peer-overlay",
+      "output": "crates/hick-editor/apple/RustEditor.swift",
+      "page": ".hickory-source/mechanisms/crates/hick-editor/macos-host.md",
+      "symbol": "Paint visible UIKit peer carets without intercepting input",
+      "basis": "explained-behavior",
+      "original_range": null
+    },
+    {
+      "id": "editor-swiftui-uikit-edits",
+      "output": "crates/hick-editor/apple/RustEditor.swift",
+      "page": ".hickory-source/mechanisms/crates/hick-editor/macos-host.md",
+      "symbol": "Commit native UIKit edits against their source revision",
+      "basis": "explained-behavior",
+      "original_range": null
+    },
+    {
+      "id": "editor-swiftui-uikit-witness",
+      "output": "crates/hick-editor/examples/ios/Witness.swift",
+      "page": ".hickory-source/mechanisms/crates/hick-editor/macos-host.md",
+      "symbol": "Replay native iOS editing in a bounded source window",
+      "basis": "explained-behavior",
+      "original_range": null
+    },
+    {
+      "id": "editor-swiftui-uikit-witness-app",
+      "output": "crates/hick-editor/examples/ios/Info.plist",
+      "page": ".hickory-source/mechanisms/crates/hick-editor/macos-host.md",
+      "symbol": "Install the simulator witness as a separate app",
+      "basis": "explained-behavior",
+      "original_range": null
+    },
+    {
+      "id": "editor-swiftui-room",
+      "output": "crates/hick-editor/apple/RustEditor.swift",
+      "page": ".hickory-source/mechanisms/crates/hick-editor/macos-host.md",
+      "symbol": "Connect AppKit and UIKit replicas to the shared Hickory room transport",
+      "basis": "explained-behavior",
+      "original_range": null
+    },
+    {
+      "id": "editor-swiftui-input",
+      "output": "crates/hick-editor/apple/RustEditor.swift",
+      "page": ".hickory-source/mechanisms/crates/hick-editor/macos-host.md",
+      "symbol": "Interpret native bindings and apply Rust edits",
+      "basis": "explained-behavior",
+      "original_range": null
+    },
+    {
+      "id": "editor-swiftui-word-movement",
+      "output": "crates/hick-editor/apple/RustEditor.swift",
+      "page": ".hickory-source/mechanisms/crates/hick-editor/macos-host.md",
+      "symbol": "Move and extend a selection with native word boundaries",
+      "basis": "explained-behavior",
+      "original_range": null
+    },
+    {
+      "id": "editor-swiftui-vertical-movement",
+      "output": "crates/hick-editor/apple/RustEditor.swift",
+      "page": ".hickory-source/mechanisms/crates/hick-editor/macos-host.md",
+      "symbol": "Retain the horizontal caret position across visual rows",
+      "basis": "explained-behavior",
+      "original_range": null
+    },
+    {
+      "id": "editor-swiftui-edit-actions",
+      "output": "crates/hick-editor/apple/RustEditor.swift",
+      "page": ".hickory-source/mechanisms/crates/hick-editor/macos-host.md",
+      "symbol": "Route native edit actions through the guarded source editor",
+      "basis": "explained-behavior",
+      "original_range": null
+    },
+    {
+      "id": "editor-swiftui-mutations",
+      "output": "crates/hick-editor/apple/RustEditor.swift",
+      "page": ".hickory-source/mechanisms/crates/hick-editor/macos-host.md",
+      "symbol": "Publish revision-checked keyboard edits and undo",
+      "basis": "explained-behavior",
+      "original_range": null
+    },
+    {
+      "id": "editor-appkit-surfaces",
+      "output": "crates/hick-editor/examples/macos-reference.swift",
+      "page": ".hickory-source/mechanisms/crates/hick-editor/macos-host.md",
+      "symbol": "Mount the two editors through the same fixture",
+      "basis": "explained-behavior",
+      "original_range": null
+    },
+    {
+      "id": "editor-appkit-capture-types",
+      "output": "crates/hick-editor/examples/macos-reference.swift",
+      "page": ".hickory-source/mechanisms/crates/hick-editor/macos-host.md",
+      "symbol": "Describe the native observations",
+      "basis": "explained-behavior",
+      "original_range": null
+    },
+    {
+      "id": "editor-appkit-capture-replay",
+      "output": "crates/hick-editor/examples/macos-reference.swift",
+      "page": ".hickory-source/mechanisms/crates/hick-editor/macos-host.md",
+      "symbol": "Dispatch keys through a real window",
+      "basis": "explained-behavior",
+      "original_range": null
+    },
+    {
+      "id": "editor-appkit-fixture",
+      "output": "crates/hick-editor/examples/macos-reference.swift",
+      "page": ".hickory-source/mechanisms/crates/hick-editor/macos-host.md",
+      "symbol": "Exercise observable editing transitions",
+      "basis": "explained-behavior",
+      "original_range": null
+    },
+    {
+      "id": "editor-appkit-word-witness",
+      "output": "crates/hick-editor/examples/macos-reference.swift",
+      "page": ".hickory-source/mechanisms/crates/hick-editor/macos-host.md",
+      "symbol": "Replay keyboard navigation against a mounted NSTextView",
+      "basis": "explained-behavior",
+      "original_range": null
+    },
+    {
+      "id": "editor-appkit-workload",
+      "output": "crates/hick-editor/examples/macos-reference.swift",
+      "page": ".hickory-source/mechanisms/crates/hick-editor/macos-host.md",
+      "symbol": "Measure mounting, jumping, editing and resizing a rendered viewport",
+      "basis": "explained-behavior",
+      "original_range": null
+    },
+    {
+      "id": "editor-appkit-capture-render",
+      "output": "crates/hick-editor/examples/macos-reference.swift",
+      "page": ".hickory-source/mechanisms/crates/hick-editor/macos-host.md",
+      "symbol": "Record the text view after each event",
+      "basis": "explained-behavior",
+      "original_range": null
+    },
+    {
+      "id": "editor-buffer-manifest",
+      "output": "crates/hick-editor/Cargo.toml",
+      "page": ".hickory-source/mechanisms/crates/hick-editor/text-buffer.md",
+      "symbol": "Use a rope for indexed source text",
+      "basis": "explained-behavior",
+      "original_range": null
+    },
+    {
+      "id": "editor-buffer-snapshots",
+      "output": "crates/hick-editor/src/lib.rs",
+      "page": ".hickory-source/mechanisms/crates/hick-editor/text-buffer.md",
+      "symbol": "Keep the text addressable by bytes and UTF-16",
+      "basis": "explained-behavior",
+      "original_range": null
+    },
+    {
+      "id": "editor-buffer-replacements",
+      "output": "crates/hick-editor/src/lib.rs",
+      "page": ".hickory-source/mechanisms/crates/hick-editor/text-buffer.md",
+      "symbol": "Apply a range edit only to the source it describes",
+      "basis": "explained-behavior",
+      "original_range": null
+    },
+    {
+      "id": "editor-markdown-table-index",
+      "output": "crates/hick-editor/src/lib.rs",
+      "page": ".hickory-source/mechanisms/crates/hick-editor/text-buffer.md",
+      "symbol": "Find Markdown tables in a retained revision",
+      "basis": "explained-behavior",
+      "original_range": null
+    },
+    {
+      "id": "editor-buffer-coordinate-tests",
+      "output": "crates/hick-editor/tests/buffer.rs",
+      "page": ".hickory-source/mechanisms/crates/hick-editor/text-buffer.md",
+      "symbol": "Exercise the host-facing boundaries",
+      "basis": "explained-behavior",
+      "original_range": null
+    },
+    {
+      "id": "editor-buffer-workloads",
+      "output": "crates/hick-editor/examples/workloads.rs",
+      "page": ".hickory-source/mechanisms/crates/hick-editor/text-buffer.md",
+      "symbol": "Measure core work on representative file shapes",
+      "basis": "explained-behavior",
+      "original_range": null
+    },
+    {
       "id": "element-authoring-native-protocol",
       "output": "apps/web/src/components/ElementAuthoring.tsx",
       "page": ".hickory-source/frontends/element-authoring.md",
@@ -218,6 +1610,14 @@
       "output": "apps/windows-simple/WorkspaceWindow.cs",
       "page": ".hickory-source/frontends/windows.md",
       "symbol": "windows-editor-surface",
+      "basis": "explained-behavior",
+      "original_range": null
+    },
+    {
+      "id": "windows-native-source-bridge",
+      "output": "apps/windows-simple/NativeSourceBridge.cs",
+      "page": ".hickory-source/frontends/windows.md",
+      "symbol": "Mount native WinForms source and relay guarded workspace intent",
       "basis": "explained-behavior",
       "original_range": null
     },
@@ -133802,6 +135202,62 @@
       "basis": "explained-behavior"
     },
     {
+      "id": "simple-ios-rust-workspace-editor",
+      "output": "apps/apple-simple/Sources/NativeEditor.swift",
+      "page": ".hickory-source/frontends/apps/apple-simple/Sources/NativeEditor.swift.md",
+      "symbol": "Mount the bounded UIKit Rust editor for a workspace buffer",
+      "basis": "explained-behavior",
+      "original_range": null
+    },
+    {
+      "id": "ios-mounted-rust-workspace-editor",
+      "output": "apps/apple-simple/IOSAcceptance/UIKitParityAcceptanceTests.swift",
+      "page": ".hickory-source/mechanisms/ios-mounted-parity-acceptance.md",
+      "symbol": "Verify retained drafts and source adoption in the mounted iOS editor",
+      "basis": "explained-behavior",
+      "original_range": null
+    },
+    {
+      "id": "simple-ios-rust-project",
+      "output": "apps/apple-simple/project-rust-ios.yml",
+      "page": ".hickory-source/frontends/apps/apple-simple/project.yml.md",
+      "symbol": "Opt in to the iOS Rust editor package in Xcode",
+      "basis": "explained-behavior",
+      "original_range": null
+    },
+    {
+      "id": "simple-apple-rust-room-address",
+      "output": "apps/apple-simple/Sources/NativeEditor.swift",
+      "page": ".hickory-source/frontends/apps/apple-simple/Sources/NativeEditor.swift.md",
+      "symbol": "Validate the workspace room address and confirm exact saved source",
+      "basis": "explained-behavior",
+      "original_range": null
+    },
+    {
+      "id": "simple-ios-rust-workspace-room",
+      "output": "apps/apple-simple/Sources/NativeEditor.swift",
+      "page": ".hickory-source/frontends/apps/apple-simple/Sources/NativeEditor.swift.md",
+      "symbol": "Bind the UIKit workspace editor to live room admission and saved receipts",
+      "basis": "explained-behavior",
+      "original_range": null
+    },
+    {
+      "id": "simple-ios-rust-workspace-view",
+      "output": "apps/apple-simple/Sources/NativeEditor.swift",
+      "page": ".hickory-source/frontends/apps/apple-simple/Sources/NativeEditor.swift.md",
+      "symbol": "Retain the UIKit workspace editor through SwiftUI updates",
+      "basis": "explained-behavior",
+      "original_range": null
+    },
+    {
+      "id": "ios-mounted-rust-workspace-room",
+      "output": "apps/apple-simple/IOSAcceptance/UIKitParityAcceptanceTests.swift",
+      "page": ".hickory-source/mechanisms/ios-mounted-parity-acceptance.md",
+      "symbol": "Verify mounted iOS workspace room admission, exact persistence and retirement",
+      "basis": "explained-behavior",
+      "original_range": null
+    },
+    {
       "id": "simple-9203f6a7de-0",
       "output": "apps/apple-simple/project.yml",
       "page": ".hickory-source/frontends/apps/apple-simple/project.yml.md",
@@ -133947,6 +135403,30 @@
       "page": ".hickory-source/frontends/apps/android-simple/gradle.properties.md",
       "symbol": "simple-be0b3784a0-0",
       "basis": "explained-behavior"
+    },
+    {
+      "id": "android-standard-source-mount",
+      "output": "apps/android-simple/app/src/standardEditor/kotlin/com/hickorydocs/simple/WorkspaceFileEditor.kt",
+      "page": ".hickory-source/frontends/rust-source-android.md",
+      "symbol": "Mount the standard Compose editor",
+      "basis": "explained-behavior",
+      "original_range": null
+    },
+    {
+      "id": "android-rust-source-mount",
+      "output": "apps/android-simple/app/src/rustEditor/kotlin/com/hickorydocs/simple/WorkspaceFileEditor.kt",
+      "page": ".hickory-source/frontends/rust-source-android.md",
+      "symbol": "Mount a prepared source buffer in the real workspace",
+      "basis": "explained-behavior",
+      "original_range": null
+    },
+    {
+      "id": "android-rust-source-binding",
+      "output": "apps/android-simple/app/src/rustEditor/kotlin/com/hickorydocs/simple/WorkspaceFileEditor.kt",
+      "page": ".hickory-source/frontends/rust-source-android.md",
+      "symbol": "Guard and mirror source edits across the workspace and Rust",
+      "basis": "explained-behavior",
+      "original_range": null
     },
     {
       "id": "simple-f064d703ee-0",
@@ -134185,6 +135665,38 @@
       "page": ".hickory-source/frontends/apps/web/src/simple/Document.tsx.md",
       "symbol": "simple-document-minimap",
       "basis": "explained-behavior"
+    },
+    {
+      "id": "apple-rust-workspace-witness",
+      "output": "apps/apple-simple/Tests/ParityTests.swift",
+      "page": ".hickory-source/frontends/apps/apple-simple/Tests/ParityTests.swift.md",
+      "symbol": "Exercise a workspace tab through the mounted Rust editor",
+      "basis": "explained-behavior",
+      "original_range": null
+    },
+    {
+      "id": "simple-mac-rust-workspace-editor",
+      "output": "apps/apple-simple/Sources/NativeEditor.swift",
+      "page": ".hickory-source/frontends/apps/apple-simple/Sources/NativeEditor.swift.md",
+      "symbol": "Mount the Rust surface for a workspace document on macOS",
+      "basis": "explained-behavior",
+      "original_range": null
+    },
+    {
+      "id": "simple-mac-rust-markup-projection",
+      "output": "apps/apple-simple/Sources/NativeEditor.swift",
+      "page": ".hickory-source/frontends/apps/apple-simple/Sources/NativeEditor.swift.md",
+      "symbol": "Prepare source-checked rich markup before creating UI views",
+      "basis": "explained-behavior",
+      "original_range": null
+    },
+    {
+      "id": "simple-mac-rust-workspace-coordinator",
+      "output": "apps/apple-simple/Sources/NativeEditor.swift",
+      "page": ".hickory-source/frontends/apps/apple-simple/Sources/NativeEditor.swift.md",
+      "symbol": "Mount current workspace projections and route guarded edits",
+      "basis": "explained-behavior",
+      "original_range": null
     },
     {
       "id": "simple-apple-language-preview",
@@ -141751,6 +143263,14 @@
       "page": "examples/projects/blazor-todos/README.md",
       "symbol": "demo-todo-render",
       "basis": "explained-behavior"
+    },
+    {
+      "id": "apple-blazor-native-viewport-workload",
+      "output": "apps/apple-simple/Tests/ParityTests.swift",
+      "page": ".hickory-source/frontends/apps/apple-simple/Tests/ParityTests.swift.md",
+      "symbol": "Measure the mounted Apple editor on Blazor",
+      "basis": "explained-behavior",
+      "original_range": null
     }
   ],
   "explanation_gaps": {

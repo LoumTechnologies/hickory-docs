@@ -20,8 +20,9 @@ an external prefix and keeps the viewport. If the editor already holds a
 draft, refresh keeps its bytes and save guard.
 
 When Files comes first, the guarded request can fail before the independent
-text returns. A second branch serves the bytes immediately without a save
-guard. Both paths must show a read-only editor whose exact state, selection
+UTF-8 response arrives. A second branch serves the bytes immediately without a
+save guard. The same source and its guard arrive separately in both native
+responses. Both paths must show a read-only editor whose exact state, selection
 and scroll survive Refresh. Native text history checks the first permitted
 draft, and the fixture records any attempted publication.
 
@@ -226,10 +227,21 @@ class ParityTest {
                 exchange.sendResponseHeaders(status, bytes.size.toLong())
                 exchange.responseBody.use { it.write(bytes) }
             }
+            fun respondSource(exchange: com.sun.net.httpserver.HttpExchange, fields: JSONObject) {
+                val mediaType = "application/vnd.hickory.source+utf8"
+                assertEquals(mediaType, exchange.requestHeaders.getFirst("Accept"))
+                val metadata = java.util.Base64.getUrlEncoder().withoutPadding()
+                    .encodeToString(fields.toString().toByteArray(Charsets.UTF_8))
+                val bytes = raw.toByteArray(Charsets.UTF_8)
+                exchange.responseHeaders.set("Content-Type", mediaType)
+                exchange.responseHeaders.set("X-Hickory-Source-Metadata", metadata)
+                exchange.sendResponseHeaders(200, bytes.size.toLong())
+                exchange.responseBody.use { it.write(bytes) }
+            }
             listener.createContext("/api/startup-source") { exchange ->
                 rawRequested.countDown()
                 releaseRaw.await(8, java.util.concurrent.TimeUnit.SECONDS)
-                respond(exchange, JSONObject().put("version", 1).put("path", path).put("content", raw)
+                respondSource(exchange, JSONObject().put("version", 1).put("path", path)
                     .put("root_path", "/owned").put("workspace_id", identity))
             }
             listener.createContext("/api/files") { exchange ->
@@ -243,9 +255,9 @@ class ParityTest {
             }
             listener.createContext("/api/docs/wanted") { exchange ->
                 when {
-                    guardedReads.incrementAndGet() != 1 -> respond(exchange, JSONObject().put("source", raw).put("save_guard", "owned guard"))
+                    guardedReads.incrementAndGet() != 1 -> respondSource(exchange, JSONObject().put("path", path).put("save_guard", "owned guard"))
                     firstReadFails -> respond(exchange, JSONObject().put("error", "Guarded source temporarily unavailable"), 503)
-                    else -> respond(exchange, JSONObject().put("source", raw).put("save_guard_reason", "Permission is pending"))
+                    else -> respondSource(exchange, JSONObject().put("path", path).put("save_guard_reason", "Permission is pending"))
                 }
             }
             listener.createContext("/") { exchange -> respond(exchange, JSONObject().put("error", "Fixture route unavailable"), 404) }
@@ -1577,9 +1589,18 @@ class ParityTest {
         val file = FileNode("search.txt", "search.txt", false, emptyList(), null, null)
         val buffer = DocumentBuffer(file, FileText(source, "base"))
         val edits = nativeSearch(NativeSearchRequest(source, "name=(\\d+)", "$1", true, true)).edits
+        val published = mutableListOf<List<NativeSourceEdit>>()
+        buffer.sourceEdited = { expected, replacements, _ ->
+            assertEquals(source, expected)
+            published.add(replacements)
+        }
         assertTrue(buffer.applySourceEdits(edits, source)); assertEquals("12\n34\n", buffer.text)
         assertFalse(buffer.applySourceEdits(edits, source))
         buffer.state.undoState.undo(); assertEquals(source, buffer.text)
+        val restore = listOf(NativeSourceEdit(0, 0, "a"), NativeSourceEdit(0, 0, "🐝"))
+        assertTrue(buffer.applySourceEdits(restore, source, fromMountedEditor = true))
+        assertEquals("a🐝$source", buffer.text)
+        assertEquals(listOf(edits), published)
         val generated = DocumentBuffer(file.copy(generatedBy = "owner"), FileText(source, "base"))
         assertFalse(generated.applySourceEdits(edits, source)); assertEquals(source, generated.text)
         assertTrue(generated.selectSourceRange(8, 12, source)); assertEquals(8, generated.state.selection.min)
@@ -1653,6 +1674,22 @@ class ParityTest {
         assertEquals(listOf(3, 7), buffer.multiRanges.map { it.from })
         buffer.state.undoState.undo(); assertEquals(source, buffer.text)
         assertFalse(buffer.selectMultiple(listOf(NativeSourceEdit(0, 3, ""), NativeSourceEdit(1, 4, "")), source))
+    }
+    @Test fun mountedSearchLiteralWindowsPreserveUnicodeAndRejectPartialDenseResults() = kotlinx.coroutines.runBlocking {
+        val query = "𐐨needle"
+        val source = "a".repeat(65_533) + "𐐀NEEDLE" + "a".repeat(65_535) + query
+        val windows = mutableListOf<IntRange>()
+        suspend fun find(text: String, needle: String) = searchLiteralWindows(
+            text.length, NativeSearchRequest("", needle, "change", false, false),
+            { cut -> if (cut < text.length && text[cut].isLowSurrogate()) cut - 1 else cut },
+            { start, end -> windows.add(start until end); text.substring(start, end) },
+            { _, _, _, _ -> error("Caseless matching belongs to the platform.") },
+        )
+        val found = find(source, query)
+        assertEquals(nativeSearch(NativeSearchRequest(source, query, "change", false, false)), found)
+        assertEquals(listOf(65_533, source.length - query.length), found.edits.map { it.from })
+        assertTrue(windows.size >= 2 && windows.all { it.count() < source.length })
+        assertEquals(tooManyNativeMatches, find("a".repeat(10_001), "A"))
     }
     @Test fun nativeSearchUnicodeCapturesAndRefusals() {
         val request = NativeSearchRequest("😀 NAME=12\nname=34\n", "name=(\\d+)", "$1 $$ $&", false, true)

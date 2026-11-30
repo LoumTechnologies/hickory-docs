@@ -1,0 +1,813 @@
+use crate::{Buffer, EditError, Snapshot};
+use std::{ffi::c_void, ops::Range, ptr, slice, str};
+
+const OK: i32 = 0;
+const INVALID: i32 = 1;
+const STALE: i32 = 2;
+
+#[repr(C)]
+pub struct HickEditorRange {
+    pub(crate) start: usize,
+    pub(crate) end: usize,
+}
+
+// Non-null pointers come from the matching constructors and remain live for
+// the entire call. The public header specifies buffer and snapshot ownership.
+pub(crate) unsafe fn utf8<'a>(bytes: *const u8, len: usize) -> Option<&'a str> {
+    if len == 0 {
+        return Some("");
+    }
+    if bytes.is_null() || len > isize::MAX as usize {
+        return None;
+    }
+    // SAFETY: the caller provides a readable input of exactly len bytes.
+    str::from_utf8(unsafe { slice::from_raw_parts(bytes, len) }).ok()
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn hick_editor_open(bytes: *const u8, len: usize) -> *mut Buffer {
+    // SAFETY: the input belongs to the caller and lives through this call.
+    match unsafe { utf8(bytes, len) } {
+        Some(text) => Box::into_raw(Box::new(Buffer::new(text))),
+        None => ptr::null_mut(),
+    }
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn hick_editor_close(buffer: *mut Buffer) {
+    if !buffer.is_null() {
+        // SAFETY: only the owner closes the pointer allocated by hick_editor_open.
+        drop(unsafe { Box::from_raw(buffer) });
+    }
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn hick_editor_snapshot(buffer: *const Buffer) -> *mut Snapshot {
+    // SAFETY: the caller keeps the document handle live and excludes writers.
+    let Some(buffer) = (unsafe { buffer.as_ref() }) else {
+        return ptr::null_mut();
+    };
+    Box::into_raw(Box::new(buffer.snapshot()))
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn hick_editor_release(snapshot: *mut Snapshot) {
+    if !snapshot.is_null() {
+        // SAFETY: only the owner releases the pointer allocated by hick_editor_snapshot.
+        drop(unsafe { Box::from_raw(snapshot) });
+    }
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn hick_editor_snapshot_matches(a: *const Snapshot, b: *const Snapshot) -> bool {
+    // SAFETY: each non-null pointer belongs to an independently retained snapshot.
+    let (Some(a), Some(b)) = (unsafe { a.as_ref() }, unsafe { b.as_ref() }) else { return false };
+    a.same_revision(b)
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn hick_editor_snapshot_equal(a: *const Snapshot, b: *const Snapshot) -> bool {
+    // SAFETY: the caller retains both immutable handles for this comparison.
+    let (Some(a), Some(b)) = (unsafe { a.as_ref() }, unsafe { b.as_ref() }) else { return false };
+    a.same_text(b)
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn hick_editor_snapshot_equal_bytes(
+    snapshot: *const Snapshot,
+    bytes: *const u8,
+    len: usize,
+) -> bool {
+    // SAFETY: the snapshot is held for this call and the input is borrowed.
+    let Some(snapshot) = (unsafe { snapshot.as_ref() }) else { return false };
+    if len == 0 {
+        return snapshot.len_bytes() == 0;
+    }
+    if bytes.is_null() || len > isize::MAX as usize {
+        return false;
+    }
+    snapshot.matches_bytes(unsafe { slice::from_raw_parts(bytes, len) })
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn hick_editor_utf16_length(snapshot: *const Snapshot) -> usize {
+    // SAFETY: the caller keeps the immutable snapshot handle live.
+    unsafe { snapshot.as_ref() }.map_or(0, Snapshot::len_utf16)
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn hick_editor_line_count(snapshot: *const Snapshot) -> usize {
+    // SAFETY: the caller keeps the immutable snapshot handle live.
+    unsafe { snapshot.as_ref() }.map_or(0, Snapshot::line_count)
+}
+
+fn range_out(range: Option<Range<usize>>, out: &mut HickEditorRange) -> i32 {
+    let Some(range) = range else { return INVALID };
+    *out = HickEditorRange {
+        start: range.start,
+        end: range.end,
+    };
+    OK
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn hick_editor_line_utf16(
+    snapshot: *const Snapshot,
+    line: usize,
+    out: *mut HickEditorRange,
+) -> i32 {
+    // SAFETY: the snapshot is live and out is either null or exclusively writable.
+    let (Some(snapshot), Some(out)) = (unsafe { snapshot.as_ref() }, unsafe { out.as_mut() })
+    else {
+        return INVALID;
+    };
+    let range = line.checked_add(1).and_then(|end| {
+        let bytes = snapshot.line_bytes(line..end)?;
+        Some(snapshot.byte_to_utf16(bytes.start)?..snapshot.byte_to_utf16(bytes.end)?)
+    });
+    range_out(range, out)
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn hick_editor_line_at(
+    snapshot: *const Snapshot,
+    utf16: usize,
+    out: *mut usize,
+) -> i32 {
+    // SAFETY: the snapshot is live and out is either null or exclusively writable.
+    let (Some(snapshot), Some(out)) = (unsafe { snapshot.as_ref() }, unsafe { out.as_mut() })
+    else {
+        return INVALID;
+    };
+    let Some(byte) = snapshot.utf16_to_byte(utf16) else {
+        return INVALID;
+    };
+    *out = snapshot.rope.byte_to_line(byte);
+    OK
+}
+
+fn byte_range(snapshot: &Snapshot, start: usize, end: usize) -> Option<Range<usize>> {
+    if start > end {
+        return None;
+    }
+    Some(snapshot.utf16_to_byte(start)?..snapshot.utf16_to_byte(end)?)
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn hick_editor_utf8_range(
+    snapshot: *const Snapshot,
+    start: usize,
+    end: usize,
+    out: *mut HickEditorRange,
+) -> i32 {
+    // SAFETY: the snapshot is live and out is either null or exclusively writable.
+    let (Some(snapshot), Some(out)) = (unsafe { snapshot.as_ref() }, unsafe { out.as_mut() })
+    else {
+        return INVALID;
+    };
+    range_out(byte_range(snapshot, start, end), out)
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn hick_editor_read_utf8(
+    snapshot: *const Snapshot,
+    start: usize,
+    end: usize,
+    output: *mut u8,
+    capacity: usize,
+) -> i32 {
+    // SAFETY: the caller keeps the immutable snapshot handle live.
+    let Some(snapshot) = (unsafe { snapshot.as_ref() }) else {
+        return INVALID;
+    };
+    let Some(len) = end.checked_sub(start) else {
+        return INVALID;
+    };
+    if capacity < len || (len != 0 && output.is_null()) {
+        return INVALID;
+    }
+    let Some(chunks) = snapshot.chunks(start..end) else {
+        return INVALID;
+    };
+    let mut written = 0;
+    for chunk in chunks.filter(|chunk| !chunk.is_empty()) {
+        // SAFETY: chunks partition the validated range, the caller's output
+        // has space for that whole range, and the output never aliases a chunk.
+        unsafe {
+            ptr::copy_nonoverlapping(chunk.as_ptr(), output.add(written), chunk.len());
+        }
+        written += chunk.len();
+    }
+    OK
+}
+
+type MatchObserver = unsafe extern "C" fn(*mut c_void, HickEditorRange) -> bool;
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn hick_editor_visit_literal_utf16(
+    snapshot: *const Snapshot,
+    start: usize,
+    end: usize,
+    needle: *const u8,
+    len: usize,
+    context: *mut c_void,
+    visit: Option<MatchObserver>,
+) -> i32 {
+    // SAFETY: the immutable snapshot remains live for this synchronous call.
+    let (Some(snapshot), Some(visit)) = (unsafe { snapshot.as_ref() }, visit) else {
+        return INVALID;
+    };
+    // SAFETY: the caller's needle is readable for the supplied length.
+    let Some(needle) = (unsafe { utf8(needle, len) }) else {
+        return INVALID;
+    };
+    let searched = snapshot.visit_literal_matches_utf16(start..end, needle, |range| {
+        // SAFETY: the caller keeps its visitor and context live until return.
+        unsafe { visit(context, HickEditorRange { start: range.start, end: range.end }) }
+    });
+    if searched.is_some() { OK } else { INVALID }
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn hick_editor_read_utf16(
+    snapshot: *const Snapshot,
+    start: usize,
+    end: usize,
+    output: *mut u16,
+    capacity: usize,
+) -> i32 {
+    // SAFETY: a non-null snapshot is live for the duration of the read.
+    let Some(snapshot) = (unsafe { snapshot.as_ref() }) else {
+        return INVALID;
+    };
+    let Some(range) = byte_range(snapshot, start, end) else {
+        return INVALID;
+    };
+    let len = end - start;
+    if len > capacity || len > isize::MAX as usize / 2 || (len != 0 && output.is_null()) {
+        return INVALID;
+    }
+    let Some(chunks) = snapshot.chunks(range) else {
+        return INVALID;
+    };
+    for (index, unit) in chunks.flat_map(str::encode_utf16).enumerate() {
+        // SAFETY: scalar boundaries were validated and their UTF-16 range
+        // contains exactly len units. The caller supplied len writable units.
+        unsafe { output.add(index).write(unit) };
+    }
+    OK
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn hick_editor_preview_replace(
+    base: *const Snapshot,
+    start: usize,
+    end: usize,
+    input: *const u8,
+    len: usize,
+) -> *mut Snapshot {
+    // SAFETY: the caller retains the snapshot and provides readable UTF-8 for this call.
+    let (Some(base), Some(text)) = (unsafe { base.as_ref() }, unsafe { utf8(input, len) }) else {
+        return ptr::null_mut();
+    };
+    byte_range(base, start, end)
+        .and_then(|bytes| base.replacing(bytes, text))
+        .map_or(ptr::null_mut(), |next| Box::into_raw(Box::new(next)))
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn hick_editor_replace(
+    buffer: *mut Buffer,
+    base: *const Snapshot,
+    start: usize,
+    end: usize,
+    input: *const u8,
+    len: usize,
+) -> i32 {
+    // SAFETY: the document is exclusively borrowed, the snapshot stays live
+    // independently, and the input is readable for the duration of the call.
+    let (Some(buffer), Some(base), Some(text)) = (
+        unsafe { buffer.as_mut() },
+        unsafe { base.as_ref() },
+        unsafe { utf8(input, len) },
+    ) else {
+        return INVALID;
+    };
+    if !buffer.is_current(base) {
+        return STALE;
+    }
+    let Some(bytes) = byte_range(base, start, end) else {
+        return INVALID;
+    };
+    match buffer.replace(base, bytes, text) {
+        Ok(_) => OK,
+        Err(EditError::InvalidRange) => INVALID,
+        Err(EditError::StaleSnapshot) => STALE,
+    }
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn hick_editor_restore(
+    buffer: *mut Buffer,
+    base: *const Snapshot,
+    saved: *const Snapshot,
+) -> i32 {
+    // SAFETY: the caller exclusively borrows the buffer and retains both snapshots.
+    let (Some(buffer), Some(base), Some(saved)) = (
+        unsafe { buffer.as_mut() },
+        unsafe { base.as_ref() },
+        unsafe { saved.as_ref() },
+    ) else {
+        return INVALID;
+    };
+    match buffer.restore(base, saved) {
+        Ok(()) => OK,
+        Err(EditError::StaleSnapshot) => STALE,
+        Err(EditError::InvalidRange) => INVALID,
+    }
+}
+
+
+// The packed table is followed by the UTF-8 texts. Records contain two
+// UTF-16 source offsets and the offset and length within the text payload.
+unsafe fn packed_replacements<'a>(
+    base: &Snapshot,
+    input: *const u8,
+    len: usize,
+    count: usize,
+) -> Option<Vec<(Range<usize>, &'a str)>> {
+    let table_len = count.checked_mul(16)?;
+    if input.is_null() || len > isize::MAX as usize || table_len > len {
+        return None;
+    }
+    // SAFETY: the caller holds an input allocation with exactly len readable bytes.
+    let (table, payload) = unsafe { slice::from_raw_parts(input, len) }.split_at(table_len);
+    let mut edits = Vec::with_capacity(count);
+    for record in table.chunks_exact(16) {
+        let read = |field| u32::from_le_bytes(record[field..field + 4].try_into().unwrap()) as usize;
+        let (start, end, offset, length) = (read(0), read(4), read(8), read(12));
+        let replacement = str::from_utf8(payload.get(offset..offset.checked_add(length)?)?).ok()?;
+        edits.push((base.utf16_to_byte(start)?..base.utf16_to_byte(end)?, replacement));
+    }
+    Some(edits)
+}
+
+#[unsafe(no_mangle)]
+pub(crate) unsafe extern "C" fn hick_editor_replace_utf16_many(
+    buffer: *mut Buffer,
+    base: *const Snapshot,
+    input: *const u8,
+    len: usize,
+    count: usize,
+) -> i32 {
+    let (Some(buffer), Some(base)) = (unsafe { buffer.as_mut() }, unsafe { base.as_ref() }) else {
+        return INVALID;
+    };
+    if !buffer.is_current(base) {
+        return STALE;
+    }
+    let Some(edits) = (unsafe { packed_replacements(base, input, len, count) }) else {
+        return INVALID;
+    };
+    match buffer.replace_many(base, edits) {
+        Ok(()) => OK,
+        Err(EditError::InvalidRange) => INVALID,
+        Err(EditError::StaleSnapshot) => STALE,
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn packed_utf16_batch_commits_once_and_rejects_invalid_or_stale_ranges() {
+        fn input(second_start: u32) -> Vec<u8> {
+            let mut table = Vec::new();
+            for field in [0_u32, 1, 0, 1, second_start, 3, 1, 4] {
+                table.extend(field.to_le_bytes());
+            }
+            table.extend("z🐝".as_bytes());
+            table
+        }
+
+        let mut buffer = Buffer::new("a😀\r\n");
+        let base = buffer.snapshot();
+        let invalid = input(2);
+        let overlapping = input(0);
+        let valid = input(1);
+        // SAFETY: the retained snapshot and input allocations outlive the
+        // calls and the buffer is exclusively held for each transaction.
+        unsafe {
+            for bytes in [&invalid, &overlapping] {
+                assert_eq!(
+                    hick_editor_replace_utf16_many(&mut buffer, &base, bytes.as_ptr(), bytes.len(), 2),
+                    INVALID,
+                );
+                assert!(buffer.is_current(&base));
+            }
+            assert_eq!(
+                hick_editor_replace_utf16_many(&mut buffer, &base, valid.as_ptr(), 31, 2),
+                INVALID,
+            );
+            assert!(buffer.is_current(&base));
+            assert_eq!(
+                hick_editor_replace_utf16_many(&mut buffer, &base, valid.as_ptr(), valid.len(), 2),
+                OK,
+            );
+            assert_eq!(
+                hick_editor_replace_utf16_many(&mut buffer, &base, valid.as_ptr(), valid.len(), 2),
+                STALE,
+            );
+        }
+        let next = buffer.snapshot();
+        assert_eq!(next.chunks(0..next.len_bytes()).unwrap().collect::<String>(), "z🐝\r\n");
+        assert_eq!(base.chunks(0..base.len_bytes()).unwrap().collect::<String>(), "a😀\r\n");
+    }
+
+    #[test]
+    fn handles_keep_old_text_readable_and_refuse_invalid_or_stale_edits() {
+        let text = "😀\0\r\n";
+        // SAFETY: these owned handles stay live until released below; all
+        // passed byte slices and writable outputs span their declared lengths.
+        unsafe {
+            let buffer = hick_editor_open(text.as_ptr(), text.len());
+            assert!(!buffer.is_null());
+            let version = hick_editor_snapshot(buffer);
+            let same = hick_editor_snapshot(buffer);
+            assert!(hick_editor_snapshot_matches(version, same));
+            hick_editor_release(same);
+            assert_eq!(hick_editor_utf16_length(version), 5);
+            assert_eq!(hick_editor_line_count(version), 2);
+            assert_eq!(
+                hick_editor_replace(buffer, version, 0, 1, ptr::null(), 0),
+                INVALID
+            );
+            assert_eq!(
+                hick_editor_replace(buffer, version, 0, 2, ptr::null(), 0),
+                OK
+            );
+            assert_eq!(
+                hick_editor_replace(buffer, version, 0, 2, ptr::null(), 0),
+                STALE
+            );
+            let next = hick_editor_snapshot(buffer);
+            assert!(!hick_editor_snapshot_matches(version, next));
+            hick_editor_release(next);
+            hick_editor_close(buffer);
+
+            let mut bytes = [0; 7];
+            assert_eq!(
+                hick_editor_read_utf8(version, 0, 7, bytes.as_mut_ptr(), 6),
+                INVALID
+            );
+            assert_eq!(bytes, [0; 7]);
+            assert_eq!(
+                hick_editor_read_utf8(version, 0, 7, bytes.as_mut_ptr(), 7),
+                OK
+            );
+            assert_eq!(bytes, text.as_bytes());
+            let mut units = [0; 5];
+            assert_eq!(hick_editor_read_utf16(version, 1, 5, units.as_mut_ptr(), 5), INVALID);
+            assert_eq!(hick_editor_read_utf16(version, 0, 5, units.as_mut_ptr(), 4), INVALID);
+            assert_eq!(units, [0; 5]);
+            assert_eq!(hick_editor_read_utf16(version, 0, 5, units.as_mut_ptr(), 5), OK);
+            assert_eq!(String::from_utf16(&units).unwrap(), text);
+            assert_eq!(hick_editor_read_utf16(version, 5, 5, ptr::null_mut(), 0), OK);
+            hick_editor_release(version);
+        }
+    }
+}
+#[cfg(feature = "collaboration")]
+mod replica {
+    use super::HickEditorRange;
+    use crate::{
+        Snapshot,
+        collaboration::{Affinity, Collaboration},
+    };
+    use std::{ffi::c_void, ops::Range, ptr, slice, str};
+
+    type ReplicaObserver = unsafe extern "C" fn(*mut c_void, HickEditorRange, *const u8, usize);
+
+    fn report_changes(changes: Vec<(Range<usize>, String)>, context: *mut c_void, observe: ReplicaObserver) {
+        for (range, text) in changes {
+            let range = HickEditorRange { start: range.start, end: range.end };
+            // SAFETY: the caller bounds the context's lifetime and does not reenter the replica.
+            unsafe { observe(context, range, text.as_ptr(), text.len()) };
+        }
+    }
+
+    // SAFETY: ABI callers provide readable memory for the duration of the call.
+    unsafe fn input<'a>(data: *const u8, len: usize) -> Option<&'a [u8]> {
+        if len == 0 {
+            return Some(&[]);
+        }
+        if data.is_null() || len > isize::MAX as usize {
+            return None;
+        }
+        Some(unsafe { slice::from_raw_parts(data, len) })
+    }
+
+    fn blob(bytes: Option<Vec<u8>>) -> *mut Vec<u8> {
+        bytes.map_or(ptr::null_mut(), |bytes| Box::into_raw(Box::new(bytes)))
+    }
+
+    #[unsafe(no_mangle)]
+    extern "C" fn hick_editor_replica_open(client_id: u32) -> *mut Collaboration {
+        Box::into_raw(Box::new(Collaboration::with_client_id(client_id)))
+    }
+
+    #[unsafe(no_mangle)]
+    extern "C" fn hick_editor_replica_open_with_history(client_id: u32) -> *mut Collaboration {
+        let mut replica = Collaboration::with_client_id(client_id);
+        replica.enable_local_history();
+        Box::into_raw(Box::new(replica))
+    }
+
+    #[unsafe(no_mangle)]
+    unsafe extern "C" fn hick_editor_replica_can_replay_history(
+        replica: *const Collaboration,
+        backward: bool,
+    ) -> bool {
+        // SAFETY: the caller retains the replica for this query.
+        unsafe { replica.as_ref() }.is_some_and(|replica| replica.can_replay_history(backward))
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[unsafe(no_mangle)]
+    unsafe extern "C" fn hick_editor_replica_replay_history(
+        replica: *mut Collaboration,
+        backward: bool,
+    ) -> *mut Vec<u8> {
+        // SAFETY: the caller owns the replica exclusively during replay.
+        let Some(replica) = (unsafe { replica.as_mut() }) else {
+            return ptr::null_mut();
+        };
+        blob(replica.replay_history(backward).ok())
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[unsafe(no_mangle)]
+    unsafe extern "C" fn hick_editor_replica_replay_history_observed(
+        replica: *mut Collaboration,
+        backward: bool,
+        context: *mut c_void,
+        observe: Option<ReplicaObserver>,
+    ) -> *mut Vec<u8> {
+        let (Some(replica), Some(observe)) = (unsafe { replica.as_mut() }, observe) else {
+            return ptr::null_mut();
+        };
+        let Ok((packet, changes)) = replica.replay_history_mapped(backward, |_, range, text| (range, text.to_owned())) else {
+            return ptr::null_mut();
+        };
+        report_changes(changes, context, observe);
+        blob(Some(packet))
+    }
+
+    #[unsafe(no_mangle)]
+    unsafe extern "C" fn hick_editor_replica_close(replica: *mut Collaboration) {
+        if !replica.is_null() {
+            drop(unsafe { Box::from_raw(replica) });
+        }
+    }
+
+    #[unsafe(no_mangle)]
+    unsafe extern "C" fn hick_editor_replica_snapshot(
+        replica: *const Collaboration,
+    ) -> *mut Snapshot {
+        unsafe { replica.as_ref() }.map_or(ptr::null_mut(), |replica| {
+            Box::into_raw(Box::new(replica.snapshot()))
+        })
+    }
+
+    #[unsafe(no_mangle)]
+    unsafe extern "C" fn hick_editor_replica_replace(
+        replica: *mut Collaboration,
+        base: *const Snapshot,
+        start: usize,
+        end: usize,
+        data: *const u8,
+        len: usize,
+    ) -> *mut Vec<u8> {
+        unsafe { replace_replica(replica, base, start, end, data, len, false) }
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[unsafe(no_mangle)]
+    unsafe extern "C" fn hick_editor_replica_replace_joining_history(
+        replica: *mut Collaboration,
+        base: *const Snapshot,
+        start: usize,
+        end: usize,
+        data: *const u8,
+        len: usize,
+    ) -> *mut Vec<u8> {
+        unsafe { replace_replica(replica, base, start, end, data, len, true) }
+    }
+
+    unsafe fn replace_replica(
+        replica: *mut Collaboration,
+        base: *const Snapshot,
+        start: usize,
+        end: usize,
+        data: *const u8,
+        len: usize,
+        join_previous: bool,
+    ) -> *mut Vec<u8> {
+        let result = (|| {
+            let replica = unsafe { replica.as_mut() }?;
+            let base = unsafe { base.as_ref() }?;
+            let text = str::from_utf8(unsafe { input(data, len) }?).ok()?;
+            let range = base.utf16_to_byte(start)?..base.utf16_to_byte(end)?;
+            Some(
+                replica
+                    .replace_in_history_group(base, range, text, join_previous)
+                    .ok()?
+                    .update,
+            )
+        })();
+        blob(result)
+    }
+
+    #[unsafe(no_mangle)]
+    unsafe extern "C" fn hick_editor_replica_replace_utf16_many(
+        replica: *mut Collaboration,
+        base: *const Snapshot,
+        data: *const u8,
+        len: usize,
+        count: usize,
+    ) -> *mut Vec<u8> {
+        let result = (|| {
+            let replica = unsafe { replica.as_mut() }?;
+            let base = unsafe { base.as_ref() }?;
+            let edits = unsafe { super::packed_replacements(base, data, len, count) }?;
+            replica.replace_many(base, &edits).ok()
+        })();
+        blob(result)
+    }
+
+    #[unsafe(no_mangle)]
+    unsafe extern "C" fn hick_editor_replica_apply(
+        replica: *mut Collaboration,
+        data: *const u8,
+        len: usize,
+    ) -> i32 {
+        let (Some(replica), Some(bytes)) =
+            (unsafe { replica.as_mut() }, unsafe { input(data, len) })
+        else {
+            return -1;
+        };
+        match replica.apply(bytes) {
+            Ok(changes) => i32::from(!changes.is_empty()),
+            Err(_) => -1,
+        }
+    }
+
+    #[unsafe(no_mangle)]
+    unsafe extern "C" fn hick_editor_replica_apply_observed(
+        replica: *mut Collaboration,
+        data: *const u8,
+        len: usize,
+        context: *mut c_void,
+        observe: Option<ReplicaObserver>,
+    ) -> i32 {
+        let (Some(replica), Some(bytes), Some(observe)) =
+            (unsafe { replica.as_mut() }, unsafe { input(data, len) }, observe)
+        else {
+            return -1;
+        };
+        let Ok(changes) = replica.apply_mapped(bytes, |_, range, text| (range, text.to_owned())) else {
+            return -1;
+        };
+        let changed = !changes.is_empty();
+        report_changes(changes, context, observe);
+        i32::from(changed)
+    }
+
+    #[cfg(all(test, not(target_family = "wasm")))]
+    #[test]
+    fn observed_replica_changes_rebuild_unicode_source_through_undo() {
+        unsafe extern "C" fn append(context: *mut c_void, range: HickEditorRange, bytes: *const u8, len: usize) {
+            let source = unsafe { &mut *context.cast::<Vec<u16>>() };
+            let replacement = str::from_utf8(unsafe { slice::from_raw_parts(bytes, len) }).unwrap();
+            source.splice(range.start..range.end, replacement.encode_utf16());
+        }
+        let seed = "a😀\r\nlast";
+        let mut author = Collaboration::with_client_id(41);
+        let mut reader = Collaboration::with_client_id(42);
+        author.enable_local_history();
+        let init = author.replace(&author.snapshot(), 0..0, seed).unwrap();
+        reader.apply(&init.update).unwrap();
+        let packet = author.replace_many(&author.snapshot(), &[(0..1, "A"), (7..11, "β")]).unwrap();
+        let mut reader_text: Vec<u16> = seed.encode_utf16().collect();
+        let context = (&mut reader_text as *mut Vec<u16>).cast();
+        assert_eq!(unsafe {
+            hick_editor_replica_apply_observed(&mut reader, packet.as_ptr(), packet.len(), context, Some(append))
+        }, 1);
+        assert_eq!(String::from_utf16(&reader_text).unwrap(), "A😀\r\nβ");
+        assert_eq!(unsafe {
+            hick_editor_replica_apply_observed(&mut reader, packet.as_ptr(), packet.len(), context, Some(append))
+        }, 0);
+
+        let mut author_text = reader_text.clone();
+        let undo = unsafe {
+            hick_editor_replica_replay_history_observed(&mut author, true,
+                (&mut author_text as *mut Vec<u16>).cast(), Some(append))
+        };
+        assert!(!undo.is_null());
+        let undo = unsafe { Box::from_raw(undo) };
+        assert_eq!(String::from_utf16(&author_text).unwrap(), seed);
+        assert_eq!(unsafe {
+            hick_editor_replica_apply_observed(&mut reader, undo.as_ptr(), undo.len(), context, Some(append))
+        }, 1);
+        assert_eq!(reader_text, author_text);
+    }
+
+    #[unsafe(no_mangle)]
+    unsafe extern "C" fn hick_editor_replica_vector(replica: *const Collaboration) -> *mut Vec<u8> {
+        blob(unsafe { replica.as_ref() }.and_then(|replica| replica.state_vector().ok()))
+    }
+
+    #[unsafe(no_mangle)]
+    unsafe extern "C" fn hick_editor_replica_diff(
+        replica: *const Collaboration,
+        vector: *const u8,
+        len: usize,
+    ) -> *mut Vec<u8> {
+        blob(
+            unsafe { replica.as_ref() }
+                .and_then(|replica| replica.update_since(unsafe { input(vector, len) }?).ok()),
+        )
+    }
+
+    #[unsafe(no_mangle)]
+    unsafe extern "C" fn hick_editor_replica_history_confirmed(
+        replica: *const Collaboration,
+        data: *const u8,
+        len: usize,
+    ) -> bool {
+        // SAFETY: both inputs are borrowed for the duration of the call.
+        match (unsafe { replica.as_ref() }, unsafe { input(data, len) }) {
+            (Some(replica), Some(update)) => replica.history_confirmed_by(update).unwrap_or(false),
+            _ => false,
+        }
+    }
+
+    #[unsafe(no_mangle)]
+    unsafe extern "C" fn hick_editor_replica_anchor(
+        replica: *const Collaboration,
+        base: *const Snapshot,
+        offset: usize,
+        right: bool,
+    ) -> *mut Vec<u8> {
+        blob((|| {
+            let replica = unsafe { replica.as_ref() }?;
+            let base = unsafe { base.as_ref() }?;
+            replica
+                .anchor(
+                    base,
+                    base.utf16_to_byte(offset)?,
+                    if right {
+                        Affinity::Right
+                    } else {
+                        Affinity::Left
+                    },
+                )
+                .ok()
+        })())
+    }
+
+    #[unsafe(no_mangle)]
+    unsafe extern "C" fn hick_editor_replica_resolve(
+        replica: *const Collaboration,
+        data: *const u8,
+        len: usize,
+        offset: *mut usize,
+    ) -> i32 {
+        let result = (|| {
+            let replica = unsafe { replica.as_ref() }?;
+            let byte = replica
+                .resolve_anchor(unsafe { input(data, len) }?)
+                .ok()??;
+            *unsafe { offset.as_mut() }? = replica.snapshot().byte_to_utf16(byte)?;
+            Some(())
+        })();
+        i32::from(result.is_none())
+    }
+
+    #[unsafe(no_mangle)]
+    unsafe extern "C" fn hick_editor_blob_data(result: *const Vec<u8>) -> *const u8 {
+        unsafe { result.as_ref() }.map_or(ptr::null(), |bytes| bytes.as_ptr())
+    }
+
+    #[unsafe(no_mangle)]
+    unsafe extern "C" fn hick_editor_blob_len(result: *const Vec<u8>) -> usize {
+        unsafe { result.as_ref() }.map_or(0, Vec::len)
+    }
+
+    #[unsafe(no_mangle)]
+    unsafe extern "C" fn hick_editor_blob_close(result: *mut Vec<u8>) {
+        if !result.is_null() {
+            drop(unsafe { Box::from_raw(result) });
+        }
+    }
+}

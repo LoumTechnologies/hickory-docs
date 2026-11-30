@@ -1,6 +1,9 @@
 import XCTest
 #if os(macOS)
 import AppKit
+#if canImport(HickoryRustEditor)
+import HickoryRustEditor
+#endif
 #endif
 @testable import HickorySimple
 @MainActor final class CompletionAcceptanceTests:XCTestCase {
@@ -57,6 +60,55 @@ import AppKit
         XCTAssertEqual(buffer.text,"external");XCTAssertEqual(editor.text.string,"external");XCTAssertTrue(service.completionNotice.contains("history retired"));XCTAssertFalse(editor.text.undoManager?.canUndo ?? false)
         #endif
     }
+    #if os(macOS) && canImport(HickoryRustEditor)
+    func testRustEditorAcceptsImportAndCompletionAsOneUndo() async throws {
+        guard RustWorkspaceEditor.isEnabled else { throw XCTSkip("Enable the Rust workspace host.") }
+        _ = NSApplication.shared
+        let source = "😀 header\r\nva\r\n"
+        let file = FileNode(name: "a.py", path: "a.py", dir: false)
+        let buffer = DocumentBuffer(file: file, text: FileText(path: file.path, content: source, hash: "base"))
+        let service = NativeLanguage(engine: try Engine(address: "http://fixture.invalid"), buffer: buffer)
+        buffer.language = service
+        let host = try XCTUnwrap(RustWorkspaceEditor(buffer))
+        let editor = host.surface.editor
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 500, height: 300),
+                              styleMask: [.titled], backing: .buffered, defer: false)
+        window.contentView = host.surface.scroll
+        defer { service.close(); window.contentView = nil }
+        let range = (source as NSString).range(of: "va")
+        let selection = NSRange(location: NSMaxRange(range), length: 0)
+        XCTAssertTrue(editor.setSelection(selection))
+        let base = editor.document.snapshot()
+        let item = NativeCompletion(id: 1, label: "value", detail: "", range: range, insert: "value",
+                                    source: source, selection: selection, original: ["label": "value"])
+        let accepted = await service.accept(item, resolution: { _ in
+            ["label": "value", "textEdit": self.edit(1, 0, 2, "value"),
+             "additionalTextEdits": [self.edit(0, 0, 0, "import helper\r\n")]]
+        })
+        let after = "import helper\r\n😀 header\r\nvalue\r\n"
+        let finalSelection = NSRange(location: NSMaxRange((after as NSString).range(of: "value")), length: 0)
+        XCTAssertTrue(accepted, service.completionNotice)
+        XCTAssertTrue(exactUTF8(buffer.text, after))
+        XCTAssertEqual(editor.sourceSelection, finalSelection)
+        XCTAssertEqual(buffer.base, source)
+        XCTAssertEqual(buffer.hash, "base")
+
+        let stale = [EditorReplacement(range: range.location..<NSMaxRange(range), text: "!")]
+        XCTAssertFalse(editor.applyReviewedReplacements(stale, in: base, selection: finalSelection))
+        let split = (after as NSString).range(of: "😀").location + 1
+        let malformed = [EditorReplacement(range: 0..<0, text: "!"), EditorReplacement(range: split..<split, text: "?")]
+        XCTAssertFalse(editor.applyReviewedReplacements(malformed, in: editor.document.snapshot(), selection: finalSelection))
+        XCTAssertTrue(exactUTF8(buffer.text, after))
+        XCTAssertEqual(editor.sourceSelection, finalSelection)
+        XCTAssertTrue(buffer.undoSource?() == true)
+        XCTAssertTrue(exactUTF8(buffer.text, source))
+        XCTAssertEqual(editor.sourceSelection, selection)
+        XCTAssertTrue(buffer.redoSource?() == true)
+        XCTAssertTrue(exactUTF8(buffer.text, after))
+        XCTAssertEqual(editor.sourceSelection, finalSelection)
+    }
+    #endif
+
     private func caretOffer(_ source:String,token:String)->[String:Any] {
         ["label":"value","kind":6,"detail":"./dep",
          "data":["hickory_completion":token,"hickory_context":[
@@ -73,6 +125,81 @@ import AppKit
         resolved["data"]=data
         return resolved
     }
+
+    #if os(macOS) && canImport(HickoryRustEditor)
+    func testRustMultiCaretCompletionAndParallelFieldsRestoreSelections() async throws {
+        guard RustWorkspaceEditor.isEnabled else { throw XCTSkip("Enable the Rust workspace host.") }
+        _ = NSApplication.shared
+        let source = "😀\nva\nva\n"
+        let file = FileNode(name: "a.py", path: "a.py", dir: false)
+        let buffer = DocumentBuffer(file: file, text: FileText(path: file.path, content: source, hash: "base"))
+        let service = NativeLanguage(engine: try Engine(address: "http://fixture.invalid"), buffer: buffer)
+        buffer.language = service
+        let host = try XCTUnwrap(RustWorkspaceEditor(buffer))
+        let editor = host.surface.editor
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 500, height: 300),
+                              styleMask: [.titled], backing: .buffered, defer: false)
+        window.contentView = host.surface.scroll
+        window.orderFront(nil)
+        defer { service.close(); window.orderOut(nil); window.contentView = nil }
+        let before = [5, 8].map { NSRange(location: $0, length: 0) }
+        XCTAssertTrue(buffer.selectMultiple(before, source: source))
+        XCTAssertEqual(buffer.sourceEditorState?()?.selections, 2)
+        await settle { buffer.multiRects.count == 1 }
+        XCTAssertEqual(buffer.multiRects.count, 1)
+
+        await service.complete(fetch: { _ in [self.caretOffer(source, token: "primary")] })
+        let choice = try XCTUnwrap(service.suggestions.first)
+        var peerLines: [Int] = []
+        let accepted = await service.accept(choice, fetch: { params in
+            let position = try XCTUnwrap(params["position"] as? [String: Int])
+            peerLines.append(try XCTUnwrap(position["line"]))
+            return [self.caretOffer(source, token: "peer")]
+        }, resolution: { offer in
+            var result = try self.resolvedCaretProof(offer)
+            result["additionalTextEdits"] = [self.edit(0, 0, 0, "import x\n")]
+            return result
+        })
+        guard accepted else { XCTFail(service.completionNotice); return }
+        let completed = "import x\n😀\nvalue\nvalue\n"
+        let carets = [17, 23].map { NSRange(location: $0, length: 0) }
+        XCTAssertEqual(peerLines, [2])
+        XCTAssertEqual(buffer.text, completed)
+        XCTAssertEqual(buffer.multiRanges, carets)
+        XCTAssertEqual(editor.sourceSelection, carets[0])
+        XCTAssertTrue(buffer.undoSource?() == true)
+        XCTAssertEqual(buffer.text, source)
+        XCTAssertEqual(buffer.multiRanges, before)
+        XCTAssertTrue(buffer.redoSource?() == true)
+        XCTAssertEqual(buffer.text, completed)
+        XCTAssertEqual(buffer.multiRanges, carets)
+
+        editor.insertText("!")
+        let typed = "import x\n😀\nvalue!\nvalue!\n"
+        let typedCarets = [18, 25].map { NSRange(location: $0, length: 0) }
+        XCTAssertEqual(buffer.text, typed)
+        XCTAssertEqual(buffer.multiRanges, typedCarets)
+
+        let fields = [
+            SnippetField(index: 1, from: 0, to: 1, choices: [], id: 0),
+            SnippetField(index: 1, from: 2, to: 3, choices: [], id: 1),
+            SnippetField(index: 0, from: 3, to: 3, choices: [], id: 2),
+        ]
+        let expansions = typedCarets.map {
+            ParallelSnippetExpansion(edit: NativeSourceEdit(range: $0, text: "a+a"), fields: fields)
+        }
+        XCTAssertTrue(buffer.snippets.applyParallel(source: typed, expansions: expansions, primary: 0,
+                                                     expectedIntent: buffer.snippets.intent, admitted: { true }))
+        let fieldsBefore = buffer.multiRanges
+        editor.insertText("z")
+        XCTAssertEqual(buffer.text, "import x\n😀\nvalue!z+z\nvalue!z+z\n")
+        XCTAssertTrue(buffer.undoSource?() == true)
+        XCTAssertEqual(buffer.text, "import x\n😀\nvalue!a+a\nvalue!a+a\n")
+        XCTAssertEqual(buffer.multiRanges, fieldsBefore)
+        XCTAssertNotNil(buffer.snippets.parallel)
+        XCTAssertEqual(buffer.base, source)
+    }
+    #endif
 
     func testActualMacMultiCaretCompletionSharesImportAndRestoresEveryCaret() async throws {
         #if os(macOS)

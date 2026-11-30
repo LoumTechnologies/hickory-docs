@@ -1,0 +1,576 @@
+package org.hickorydocs.editor.fixture
+
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Intent
+import android.graphics.Bitmap
+import android.graphics.Canvas
+import android.graphics.Color
+import android.graphics.Rect
+import android.os.Bundle
+import android.os.Handler
+import android.os.SystemClock
+import android.util.TypedValue
+import android.view.KeyEvent
+import android.view.PixelCopy
+import android.view.inputmethod.BaseInputConnection
+import android.view.inputmethod.EditorInfo
+import android.widget.EditText
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.setContent
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.Column
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.viewinterop.AndroidView
+import org.hickorydocs.editor.EditorBuffer
+import org.hickorydocs.editor.EditorRoom
+import org.hickorydocs.editor.EditorSnapshot
+import org.hickorydocs.editor.ReplicaUpdate
+import org.hickorydocs.editor.RustEditor
+import org.hickorydocs.editor.RustEditorView
+import org.hickorydocs.editor.SoftWrap
+import org.hickorydocs.editor.SourceChange
+import org.hickorydocs.editor.SourceReplacement
+import org.hickorydocs.editor.SourceSelection
+import org.hickorydocs.editor.configureSourceEdit
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.File
+
+class FixtureActivity : ComponentActivity() {
+    private var buffer: EditorBuffer? = null
+    private var otherReplica: EditorBuffer? = null
+    private var liveRoom: EditorRoom? = null
+    private var control: EditText? = null
+    private var profile = "rust"
+    private var initialRenderMs = 0.0
+    private var retainedSource: EditorSnapshot? = null
+    private var wrappingImeHeld = false
+    private val widthFraction = mutableFloatStateOf(1f)
+    private var sourceCommandResult = false
+    private var denyEdits = false
+    private var denyOffset = -1L
+    private val sourceChanges = mutableListOf<SourceChange>()
+    private val sourceTransactions = mutableListOf<List<SourceChange>>()
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        profile = intent.getStringExtra("profile") ?: "rust"
+        if (profile == "replicas") { mountReplicas(); return }
+        if (profile == "live-room") {
+            val staged = intent.getBooleanExtra("stageRoom", false)
+            val preview = if (staged) File(filesDir, "saved-preview.md").readBytes() else null
+            val room = EditorRoom(checkNotNull(intent.getStringExtra("endpoint")), preview)
+            liveRoom = room
+            buffer = room.buffer
+            val start = SystemClock.elapsedRealtimeNanos()
+            setContent {
+                RustEditor(room.buffer, Modifier.fillMaxSize()) { view ->
+                    if (!staged) room.attach(view)
+                    check(view.sourceSnapshot().use { !view.replaceSource(it, 0, 0, "refused") })
+                    check(room.buffer.snapshot().use { !room.buffer.replaceMany(it, listOf(SourceReplacement(0, 0, "refused"))) })
+                    ready(view, start)
+                }
+            }
+            return
+        }
+        val sample = when (profile) {
+            "native-wrap-touch" -> File(filesDir, "native-wrap-touch.txt").readText()
+            "wrap-prose" -> "aa bb cc dddd eeeeee ".repeat(10).trimEnd() + "\r\nlast 😀"
+            "wrap-bidi" -> "مرحبا بالعالم אבגדה note123 🐝 example ".repeat(6) + "\r\n" +
+                "Hello אבגדה مرحبا بالعالم notes 🐝 example ".repeat(5) + "\r\nFollowing row."
+            "wrap-complete" -> "send(first, \"keep, 😀 intact\", /* protected */ next); ".repeat(470) + "exactTail\r\nFollowing row."
+            "wrap-context" -> ("alpha,beta,".repeat(16) + "🐝tail").let { marker ->
+                "/*\r\n" + "quoted, text.\r\n".repeat(36_000) + marker + "\r\n*/\r\n" + marker
+            }
+            "wrap-capped" -> "run(alpha, beta, gamma, delta); ".repeat(1020) + "exactTail\r\nFollowing row."
+            "wrap-viewport" -> "\$early\$ " + "aa bb cc dddd eeeeee ".repeat(65) + "\$late\$\r\nlast 😀"
+            "crlf" -> "a😀\r\nb\r\n"
+            "host" -> "a😀\r\nsecond café\r\n"
+            "selection", "native-selection", "native-selection-lf" ->
+                ("First 😀 row\r\n" + "Middle café row\r\n".repeat(4_000) + "Last 🐝 row\r\n").let {
+                    if (profile == "native-selection-lf") it.replace("\r\n", "\n") else it
+                }
+            "long-line", "native-long-line" ->
+                ("Android long head:" + "x".repeat(40_000) + "😀middle" + "y".repeat(55_000) +
+                    "Android long tail\r\nFirst short row\r\n" + "Following row\r\n".repeat(80)).let {
+                    if (profile == "native-long-line") it.replace("\r\n", "\n") else it
+                }
+            else -> "one café 😀\nsecond line\n"
+        }
+        if (profile.startsWith("native")) {
+            val start = SystemClock.elapsedRealtimeNanos()
+            setContent {
+                AndroidView(
+                    modifier = Modifier.fillMaxSize(),
+                    factory = { context ->
+                        EditText(context).also {
+                            configureSourceEdit(it)
+                            it.setText(sample)
+                            ready(it, start)
+                        }
+                    },
+                )
+            }
+        } else if (profile == "large" || profile == "wrap-large") {
+            Thread {
+                val utf8 = File(filesDir, "demo.md").readBytes()
+                val started = SystemClock.elapsedRealtimeNanos()
+                val source = EditorBuffer(utf8)
+                runOnUiThread {
+                    if (isDestroyed) source.close() else mount(source, started)
+                }
+            }.start()
+        } else {
+            val start = SystemClock.elapsedRealtimeNanos()
+            mount(EditorBuffer(sample.toByteArray(Charsets.UTF_8)), start)
+        }
+    }
+
+    private fun mountReplicas() {
+        val wrap = intent.getBooleanExtra("wrapReplicas", false)
+        val sentA = mutableListOf<ByteArray>()
+        val sentB = mutableListOf<ByteArray>()
+        var replaysB = 0
+        val left = EditorBuffer.collaborative(1u) { sentA.add(it) }
+        val right = EditorBuffer.collaborative(2u) { sentB.add(it) }
+        buffer = left
+        otherReplica = right
+        var first: RustEditorView? = null
+        var second: RustEditorView? = null
+        val prose = if (wrap) " keeps the same source offsets through a native continuation".repeat(2) else ""
+        val seed = "header 😀\r\n" + (0..160).joinToString("") {
+            "row %03d café%s\r\n".format(java.util.Locale.ROOT, it, prose)
+        }
+        fun source(editor: RustEditorView): String = editor.sourceSnapshot().use { it.read(0, it.length)!! }
+        fun record(result: () -> JSONObject) {
+            val receipt = runCatching(result).getOrElse { JSONObject().put("error", it.stackTraceToString()) }
+            val temporary = File(filesDir, "replicas.tmp")
+            temporary.writeText(receipt.toString())
+            check(temporary.renameTo(File(filesDir, "replicas.json")))
+        }
+        fun ready() {
+            val a = first ?: return
+            val b = second ?: return
+            fun afterViewport(action: () -> Unit) {
+                b.post { b.postOnAnimation { action() } }
+            }
+            afterViewport setup@{
+                val setup = runCatching {
+                    check(a.sourceSnapshot().use { a.replaceSource(it, 0, 0, seed) })
+                    check(sentA.size == 1)
+                    check(b.applyReplicaUpdate(left.updateSince(right.stateVector()!!)!!) == ReplicaUpdate.APPLIED)
+                    check(source(a) == seed && source(b) == seed && !b.canUndoSource())
+                    b.onReplicaHistoryReplay = { replaysB += 1 }
+                    sentA.clear()
+                    val word = seed.indexOf("café", seed.indexOf("row 005")).toLong()
+                    check(a.sourceSnapshot().use {
+                        a.replaceSourceMany(it, listOf(SourceReplacement(0, 6, "title"), SourceReplacement(word, word + 4, "🐝")))
+                    })
+                    val end = seed.length.toLong()
+                    check(b.sourceSnapshot().use { b.replaceSource(it, end, end, "tail\r\n") })
+                    val start = seed.indexOf("row 090").toLong()
+                    val selected = SourceSelection(start + 7, start)
+                    b.scrollToSourceLine(87)
+                    selected
+                }
+                if (setup.isFailure) { record { throw setup.exceptionOrNull()!! }; return@setup }
+                val selected = setup.getOrThrow()
+                // Measure the viewport after the queued native scroll restore.
+                afterViewport select@{
+                    if (!b.sourceSnapshot().use { b.selectSource(it, selected) }) {
+                        record { error("The fixture could not set a directed source selection.") }
+                        return@select
+                    }
+                    afterViewport {
+                        val before = b.firstVisibleSourceLine
+                        val merged = seed.replaceFirst("header", "title").replace("row 005 café", "row 005 🐝") + "tail\r\n"
+                        val result = runCatching {
+                            check(a.isAttachedToWindow && b.isAttachedToWindow)
+                            // Android can scroll farther to expose the selected
+                            // continuation. Compare replay with that settled row.
+                            check(before in 87L..91L) { "Replica fixture did not reach the selected region (line $before)" }
+                            check(sentA.size == 1 && sentB.size == 1)
+                            check(b.sourceSelection() == selected) {
+                                "Replica fixture expected selection $selected, found ${b.sourceSelection()}"
+                            }
+                            check(b.applyReplicaUpdate(byteArrayOf(-1)) == ReplicaUpdate.REFUSED)
+                            check(b.canUndoSource())
+                            check(b.applyReplicaUpdate(sentA.single()) == ReplicaUpdate.APPLIED)
+                            check(b.canUndoSource())
+                            check(b.applyReplicaUpdate(sentA.single()) == ReplicaUpdate.UNCHANGED)
+                            check(a.applyReplicaUpdate(sentB.single()) == ReplicaUpdate.APPLIED)
+                            check(sentA.size == 1 && sentB.size == 1)
+                            check(source(a) == merged && source(b) == merged)
+                            check(b.sourceSelection() == SourceSelection(selected.anchor - 3, selected.caret - 3))
+                            b.admitReplicaHistoryReplay = { false }
+                            check(!b.canUndoSource() && !b.undoSource() && sentB.size == 1)
+                            b.admitReplicaHistoryReplay = { true }
+                            fun historyKey(modifiers: Int) = KeyEvent(0, 0, KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_Z, 0, modifiers)
+                            check(b.dispatchKeyEvent(historyKey(KeyEvent.META_CTRL_ON)))
+                            check(replaysB == 1 && sentB.size == 2 && !b.canUndoSource() && b.canRedoSource())
+                            check(a.applyReplicaUpdate(sentB.last()) == ReplicaUpdate.APPLIED)
+                            check(source(a) == merged.removeSuffix("tail\r\n") && source(a) == source(b))
+                            check(b.dispatchKeyEvent(historyKey(KeyEvent.META_CTRL_ON or KeyEvent.META_SHIFT_ON)))
+                            check(replaysB == 2 && sentB.size == 3 && b.canUndoSource() && !b.canRedoSource())
+                            check(a.applyReplicaUpdate(sentB.last()) == ReplicaUpdate.APPLIED)
+                            check(source(a) == merged && source(b) == merged)
+                            check(b.sourceSelection() == SourceSelection(selected.anchor - 3, selected.caret - 3))
+                        }
+                        afterViewport {
+                            record {
+                                result.getOrThrow()
+                                check(a.isAttachedToWindow && b.isAttachedToWindow)
+                                check(b.firstVisibleSourceLine == before) {
+                                    "Replica replay moved the viewport from line $before to ${b.firstVisibleSourceLine}"
+                                }
+                                if (wrap) check((b.layout?.lineCount ?: 0) > 70)
+                                JSONObject().put("source", merged).put("top", before)
+                                    .put("wrapped", wrap)
+                                    .put("selection", JSONArray(listOf(b.sourceSelection().anchor, b.sourceSelection().caret)))
+                                    .put("outgoing", JSONArray(listOf(sentA.size, sentB.size)))
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        setContent {
+            Column(Modifier.fillMaxSize()) {
+                val policy = if (wrap) SoftWrap.PROSE else SoftWrap.OFF
+                RustEditor(left, Modifier.weight(1f), softWrap = policy) { first = it; ready() }
+                RustEditor(right, Modifier.weight(1f), softWrap = policy) { second = it; ready() }
+            }
+        }
+    }
+
+    private fun mount(source: EditorBuffer, start: Long) {
+        buffer = source
+        val wrap = when (profile) {
+            "wrap-prose", "wrap-bidi", "wrap-viewport" -> SoftWrap.PROSE
+            "wrap-large", "wrap-complete", "wrap-capped", "wrap-context" -> SoftWrap.CODE
+            else -> SoftWrap.OFF
+        }
+        setContent {
+            val surface = when (profile) {
+                "wrap-viewport" -> Modifier.width(300.dp).height(140.dp)
+                "wrap-complete", "wrap-prose" -> Modifier.fillMaxWidth(widthFraction.floatValue).fillMaxHeight()
+                else -> Modifier.fillMaxSize()
+            }
+            RustEditor(source, surface, allowSourceChange = { !denyEdits && it.start != denyOffset },
+                onSourceChange = { if (profile == "host") sourceChanges += it }, softWrap = wrap) { view ->
+                if (profile == "host") view.onSourceTransaction = { sourceTransactions += it }
+                ready(view, start)
+            }
+        }
+    }
+
+    private fun ready(view: EditText, startup: Long) {
+        check(control == null)
+        control = view
+        view.showSoftInputOnFocus = false
+        view.isCursorVisible = false
+        view.post {
+            view.requestFocus()
+            if (profile == "wrap-context") {
+                val editor = view as RustEditorView
+                editor.revealSourceOffset(4L + 36_000L * "quoted, text.\r\n".length + 5)
+            } else if (profile == "large" || profile == "wrap-large") {
+                val editor = view as RustEditorView
+                editor.scrollToSourceLine(editor.sourceLineCount - 1, moveCaret = true)
+            } else if (profile == "crlf") {
+                view.setSelection(1, 3)
+            } else if (profile != "live-room") {
+                view.setSelection(3)
+            }
+            view.postOnAnimation {
+                initialRenderMs = (SystemClock.elapsedRealtimeNanos() - startup) / 1_000_000.0
+                record("ready")
+            }
+        }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        val token = intent.getStringExtra("record") ?: return
+        if (!token.matches(Regex("[a-z0-9-]+"))) return
+        val view = control ?: return
+        val rust = view as? RustEditorView
+        liveRoom?.let { room ->
+            when (intent.getStringExtra("roomAction")) {
+                "join" -> room.attach(checkNotNull(rust))
+                "select" -> checkNotNull(rust).sourceSnapshot().use { base ->
+                    sourceCommandResult = rust.selectSource(base,
+                        SourceSelection(intent.getLongExtra("from", -1), intent.getLongExtra("to", -1)))
+                }
+                "suspend" -> room.suspend()
+                "resume" -> room.resume()
+                "append" -> checkNotNull(rust).sourceSnapshot().use { base ->
+                    sourceCommandResult = rust.replaceSource(base, base.length, base.length,
+                        checkNotNull(intent.getStringExtra("roomText")) + "\r\n")
+                }
+            }
+        }
+        if (intent.getBooleanExtra("away", false)) {
+            rust?.scrollToSourceLine(0)
+        }
+        if (intent.hasExtra("reveal")) {
+            val offset = intent.getLongExtra("reveal", -1)
+            if (rust != null) rust.revealSourceOffset(offset)
+            else if (offset in 0L..view.length().toLong()) {
+                view.setSelection(offset.toInt())
+                view.bringPointIntoView(offset.toInt())
+            }
+        }
+        if (intent.hasExtra("top")) rust?.scrollToSourceLine(intent.getLongExtra("top", 0))
+        if (profile == "wrap-complete" && intent.hasExtra("wrapScrollRow")) {
+            val rows = checkNotNull(view.layout)
+            view.scrollTo(view.scrollX, rows.getLineTop(intent.getIntExtra("wrapScrollRow", 0)) + view.totalPaddingTop + 3)
+        }
+        if (profile.startsWith("wrap-") && intent.hasExtra("wrapFontPx")) {
+            view.setTextSize(TypedValue.COMPLEX_UNIT_PX, intent.getFloatExtra("wrapFontPx", view.textSize))
+        }
+        if (profile in listOf("wrap-complete", "wrap-prose") && intent.hasExtra("wrapWidthFraction")) {
+            widthFraction.floatValue = intent.getFloatExtra("wrapWidthFraction", 1f)
+        }
+        val wrapCommit = intent.getStringExtra("wrapCommit")
+        if (wrapCommit != null && profile in listOf("wrap-complete", "wrap-capped", "wrap-bidi")) {
+            view.post {
+                check(checkNotNull(view.onCreateInputConnection(EditorInfo())).commitText(wrapCommit, 1))
+                view.postOnAnimation { record(token) }
+            }
+            return
+        }
+        if (profile == "wrap-prose" && intent.getBooleanExtra("wrapIme", false)) {
+            view.postDelayed({
+                val connection = checkNotNull(view.onCreateInputConnection(EditorInfo()))
+                val mounted = checkNotNull(rust)
+                mounted.sourceSnapshot().use { base ->
+                    check(connection.setComposingText("xy", 1))
+                    check(mounted.sourceSnapshot().use { it.matches(base) })
+                    check(if (android.os.Build.VERSION.SDK_INT >= 33) connection.setComposingText("界", 1, null)
+                          else connection.setComposingText("界", 1))
+                    check(mounted.sourceSnapshot().use { it.matches(base) })
+                }
+                view.postOnAnimation {
+                    wrappingImeHeld = BaseInputConnection.getComposingSpanStart(view.editableText) >= 0
+                    check(if (intent.getBooleanExtra("wrapImeFinish", false)) connection.finishComposingText()
+                          else connection.commitText("界", 1))
+                    view.postOnAnimation { record(token) }
+                }
+            }, 160)
+            return
+        }
+        if (intent.getBooleanExtra("readOnly", false)) view.keyListener = null
+        if (profile == "host" && rust != null) {
+            if (intent.hasExtra("denyEdits")) denyEdits = intent.getBooleanExtra("denyEdits", false)
+            if (intent.hasExtra("denyOffset")) denyOffset = intent.getLongExtra("denyOffset", -1)
+            val from = intent.getLongExtra("from", -1)
+            val to = intent.getLongExtra("to", -1)
+            when (intent.getStringExtra("sourceCommand")) {
+                "retain" -> { retainedSource?.close(); retainedSource = rust.sourceSnapshot() }
+                "select" -> sourceCommandResult = retainedSource?.let {
+                    rust.selectSource(it, SourceSelection(from, to))
+                } == true
+                "replace" -> sourceCommandResult = retainedSource?.let {
+                    rust.replaceSource(it, from, to, "third🐝")
+                } == true
+                "atomic-model-edits" -> sourceCommandResult = verifyModelEdits()
+                "batch" -> sourceCommandResult = retainedSource?.let {
+                    rust.replaceSourceMany(it, listOf(
+                        SourceReplacement(0, 1, "zero"), SourceReplacement(5, 11, "🐝"),
+                    ))
+                } == true
+                "change-permission-during-rollback" -> {
+                    denyEdits = true
+                    view.text.insert(0, "x")
+                    denyEdits = false
+                    view.text.insert(0, "y")
+                }
+            }
+        }
+        val largePaste = profile == "selection" && intent.getBooleanExtra("largeFixturePaste", false)
+        if (profile == "selection" && (largePaste || intent.getBooleanExtra("fixturePaste", false))) {
+            val value = if (largePaste) "paste 🐾\n".repeat(5_000) else "replacement 🐾\nnext"
+            getSystemService(ClipboardManager::class.java)
+                .setPrimaryClip(ClipData.newPlainText("Fixture", value))
+        }
+        when (intent.getStringExtra("clipboardAction")) {
+            "all" -> view.onTextContextMenuItem(android.R.id.selectAll)
+            "copy" -> view.onTextContextMenuItem(android.R.id.copy)
+            "cut" -> view.onTextContextMenuItem(android.R.id.cut)
+            "paste" -> view.onTextContextMenuItem(android.R.id.paste)
+        }
+        when (intent.getStringExtra("history")) {
+            "undo" -> view.onTextContextMenuItem(android.R.id.undo)
+            "redo" -> view.onTextContextMenuItem(android.R.id.redo)
+        }
+        val composedPixels = intent.getBooleanExtra("composedPixels", false)
+        val immediatePasteUnits = if (largePaste) view.length() else null
+        view.postOnAnimation { view.postOnAnimation { record(token, composedPixels, immediatePasteUnits) } }
+    }
+
+    private fun verifyModelEdits(): Boolean {
+        val initial = "a😀\r\nsecond café\r\n"
+        EditorBuffer(initial.toByteArray()).use { document ->
+            document.snapshot().use { base ->
+                val first = SourceReplacement(0, 1, "z")
+                val invalid = listOf(first, SourceReplacement(2, 3, "split"))
+                if (document.replaceMany(base, invalid) ||
+                    !document.snapshot().use { it.matches(base) && it.read(0, it.length) == initial }
+                ) return false
+                val overlapping = listOf(SourceReplacement(0, 3, "first"), SourceReplacement(1, 3, "overlap"))
+                if (document.replaceMany(base, overlapping) ||
+                    !document.snapshot().use { it.matches(base) }
+                ) return false
+                val valid = listOf(first, SourceReplacement(5, 11, "🐝"))
+                if (!document.replaceMany(base, valid) || document.replaceMany(base, valid)) return false
+                return document.snapshot().use { it.read(0, it.length) == "z😀\r\n🐝 café\r\n" }
+            }
+        }
+    }
+
+    private fun record(token: String, composedPixels: Boolean = false, immediatePasteUnits: Int? = null) {
+        val view = control ?: return
+        val rust = view as? RustEditorView
+        val source = when {
+            rust == null -> view.text.toString()
+            profile == "wrap-context" -> rust.readSourceLine(36_001)
+            profile == "large" || profile == "wrap-large" -> rust.readSourceLine(rust.sourceLineCount - 1)
+            profile == "long-line" -> rust.readSourceLine(0)
+            else -> checkNotNull(buffer).snapshot().use { it.read(0, it.length) }
+        }
+        if (view.width == 0 || view.height == 0) return
+        val coordinates = IntArray(2)
+        view.getLocationOnScreen(coordinates)
+        val hit = view.layout?.let { layout ->
+            val selected = rust?.sourceSelection()
+            // Android may sort the clipped local selection for rendering.
+            // Measure the endpoint that holds the editor's directed caret.
+            val offset = when {
+                selected == null -> view.selectionEnd
+                selected.anchor > selected.caret -> minOf(view.selectionStart, view.selectionEnd)
+                else -> maxOf(view.selectionStart, view.selectionEnd)
+            }
+            val position = offset.coerceIn(0, view.length())
+            val row = layout.getLineForOffset(position)
+            JSONArray(listOf(
+                coordinates[0] + view.totalPaddingLeft + layout.getPrimaryHorizontal(position).toInt() - view.scrollX + 1,
+                coordinates[1] + view.totalPaddingTop + (layout.getLineTop(row) + layout.getLineBottom(row)) / 2 - view.scrollY,
+            ))
+        }
+        val trace = JSONObject()
+            .put("source", source)
+            .put("caretHit", hit)
+            .put("focused", view.isFocused)
+            .put("selection", JSONArray(listOf(view.selectionStart, view.selectionEnd)))
+            .put("sourceSelection", rust?.sourceSelection()?.let { JSONArray(listOf(it.anchor, it.caret)) })
+            .put("sourcePosition", rust?.let { editor ->
+                editor.sourcePosition(editor.sourceSelection().caret)?.let { JSONArray(listOf(it.first, it.second)) }
+            })
+            .put("sourceTopLine", rust?.firstVisibleSourceLine)
+            .put("windowPrefix", view.text.take(24).toString())
+            .put("windowUnits", view.length())
+            .put("immediatePasteUnits", immediatePasteUnits)
+            .put("tailVisible", view.text.endsWith("Android workload end"))
+            .put("initialRenderMs", initialRenderMs)
+        if (profile.startsWith("wrap-")) {
+            val rows = view.layout
+            trace.put("nativeRows", rows?.lineCount ?: 0)
+            trace.put("contentWidth", view.width - view.totalPaddingLeft - view.totalPaddingRight)
+            trace.put("fontPx", view.textSize)
+            trace.put("wrappedText", if (profile == "wrap-large") view.text.takeLast(350).toString() else view.text.toString())
+            trace.put("secondRowStart", if (rows != null && rows.lineCount > 1) rows.getLineStart(1) else -1)
+            trace.put("composing", BaseInputConnection.getComposingSpanStart(view.editableText) >= 0)
+            trace.put("imeHeld", wrappingImeHeld)
+            if (profile == "wrap-bidi" && rows != null) {
+                trace.put("directions", JSONArray((0 until rows.lineCount).map(rows::getParagraphDirection)))
+                trace.put("windowFocused", view.hasWindowFocus())
+            }
+            if (profile == "wrap-complete" && rust != null && rows != null) {
+                rust.sourceSnapshot().use { base ->
+                    val row = rows.getLineForVertical((view.scrollY - view.totalPaddingTop).coerceAtLeast(0))
+                    trace.put("readingOffset", rust.visibleSourceViewport(base)?.offsets?.first)
+                    trace.put("readingRowUnits", rows.getLineEnd(row) - rows.getLineStart(row))
+                    trace.put("readingInset", view.scrollY - view.totalPaddingTop - rows.getLineTop(row))
+                }
+            }
+        }
+        if (profile == "wrap-viewport" && rust != null && source != null) {
+            rust.sourceSnapshot().use { base ->
+                val viewport = rust.visibleSourceViewport(base)
+                if (viewport != null) trace.put("viewport", JSONArray(listOf(
+                    viewport.lines.first, viewport.lines.last, viewport.offsets.first, viewport.offsets.last + 1,
+                )))
+                trace.put("onscreenEquations", JSONArray(listOf("\$early\$", "\$late\$").filter { equation ->
+                    val start = source.indexOf(equation).toLong()
+                    start >= 0 && rust.visibleInlineSourceRect(base, start until start + equation.length) != null
+                }))
+            }
+        }
+        if (profile == "selection" || profile == "wrap-prose" || profile == "wrap-bidi") {
+            val clip = getSystemService(ClipboardManager::class.java).primaryClip
+            trace.put("clipboard", clip?.getItemAt(0)?.text?.toString() ?: JSONObject.NULL)
+        }
+        if (profile == "host") {
+            trace.put("sourceCommandResult", sourceCommandResult)
+            trace.put("sourceChanges", JSONArray(sourceChanges.map {
+                JSONArray(listOf(it.start, it.removed, it.inserted))
+            }))
+            trace.put("sourceTransactions", JSONArray(sourceTransactions.map { changes ->
+                JSONArray(changes.map { JSONArray(listOf(it.start, it.removed, it.inserted)) })
+            }))
+        }
+        liveRoom?.let { room ->
+            trace.put("roomState", room.state.name)
+            trace.put("roomEdit", sourceCommandResult)
+            trace.put("view", System.identityHashCode(view))
+            trace.put("peerCarets", JSONObject(room.peerCaretOffsets.mapKeys { it.key.toString() }))
+        }
+        val pixels = Bitmap.createBitmap(view.width, view.height, Bitmap.Config.ARGB_8888)
+        fun writeTrace() {
+            val temp = File(filesDir, "$token.tmp")
+            temp.writeText(trace.toString())
+            check(temp.renameTo(File(filesDir, "$token.json")))
+        }
+        fun publish() {
+            File(filesDir, "$token.png").outputStream().use { pixels.compress(Bitmap.CompressFormat.PNG, 100, it) }
+            pixels.recycle()
+            writeTrace()
+        }
+        if (composedPixels) {
+            // Draw the editor from the rendered window. A software Canvas
+            // can drop native EditText glyphs at very large scroll offsets.
+            val origin = IntArray(2)
+            view.getLocationInWindow(origin)
+            val bounds = Rect(origin[0], origin[1], origin[0] + view.width, origin[1] + view.height)
+            PixelCopy.request(window, bounds, pixels, { result ->
+                if (result == PixelCopy.SUCCESS) publish()
+                else {
+                    pixels.recycle()
+                    trace.put("captureError", result)
+                    writeTrace()
+                }
+            }, Handler(mainLooper))
+        } else {
+            pixels.eraseColor(Color.WHITE)
+            view.draw(Canvas(pixels))
+            publish()
+        }
+    }
+
+    override fun onDestroy() {
+        super.onDestroy()
+        val room = liveRoom
+        if (room != null) room.close() else buffer?.close()
+        otherReplica?.close()
+        retainedSource?.close()
+        buffer = null
+    }
+}

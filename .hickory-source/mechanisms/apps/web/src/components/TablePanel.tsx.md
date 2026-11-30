@@ -109,6 +109,11 @@ export interface TableLayout {
 }
 
 </storycode:copy>
+Only a supplied edit callback exposes spreadsheet mutation controls. A live
+source guard checks writes again after asynchronous work. An embedding panel
+can explain its own read-only state while sharing the same grid.
+
+
 <a id="f-38d5395d7736-TablePanelProps"></a>
 ### `TablePanelProps`
 
@@ -123,6 +128,8 @@ export interface TablePanelProps {
   /** The new CSV text after an edit. Absent means read-only — a generated
    * table has a document behind it, and editing the output is not the way. */
   onChange?: (csv: string, formats?: string, actor?: UiActor) => void;
+  /** Embedder message for a read-only grid, or null when the containing panel explains it. */
+  readOnlyMessage?: string | null;
   /** Live owning-editor guard; a view refresh alone cannot authorize a stale source write. */
   sourceCurrent?: () => boolean;
   sourceIdentity?: string;
@@ -320,6 +327,7 @@ export function TablePanel({
   header = true,
   delimiter,
   onChange,
+  readOnlyMessage = "Written by a document — edit it there.",
   sourceCurrent,
   sourceIdentity,
   formats,
@@ -1750,14 +1758,7 @@ export function TablePanel({
             {height} × {width}
           </button>
         </div>
-      ) : (
-        // A generated table's source is a document, and editing the output is
-        // not the way to change it. Saying so beats a grid that silently
-        // discards what you type.
-        <p className="table-panel__readonly muted">
-          Written by a document — edit it there.
-        </p>
-      )}
+      ) : readOnlyMessage && <p className="table-panel__readonly muted">{readOnlyMessage}</p>}
 
       {sizing && editable && (
         <TableSizeDialog

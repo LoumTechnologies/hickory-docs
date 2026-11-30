@@ -334,6 +334,12 @@ impl Batch {
     pub(super) fn append_source_evidence(&self,bytes:&[u8])->Result<(),String>{
         self.append_evidence("source-save.json",bytes)
     }
+    /// Source history retains large exact bytes beside its bounded manifest.
+    pub(super) fn append_source_material(&self, before: bool, bytes: &[u8]) -> Result<(), String> {
+        let name = if before { "source-before.utf8" } else { "source-after.utf8" };
+        self.append_evidence_bounded(name, bytes, super::source_history::MAX_EDITOR_SOURCE_BYTES as usize)
+    }
+
     /// A rollback report is separate immutable evidence; an applied receipt is
     /// never rewritten to claim the inverse was also confirmed.
     pub(super) fn record_rollback(&self,value:&impl Serialize)->Result<(),String>{
@@ -821,6 +827,21 @@ pub struct Recovery {
 }
 pub(super) fn read_regular(path: &Path, limit: usize) -> Result<Vec<u8>, String> {
     use std::io::Read;
+    with_regular_read(path, limit, |file| {
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes).map_err(|error| error.to_string())?;
+        Ok(bytes)
+    })
+}
+
+/// Read through EOF with the same file-kind, identity and size checks as the
+/// in-memory reader. The caller can hash large records without buffering them.
+pub(super) fn with_regular_read<T>(
+    path: &Path,
+    limit: usize,
+    read: impl FnOnce(&mut std::io::Take<std::fs::File>) -> Result<T, String>,
+) -> Result<T, String> {
+    use std::io::Read;
     let metadata = std::fs::symlink_metadata(path)
         .map_err(|error| format!("Recovery record is unavailable: {error}"))?;
     if !metadata.is_file() || metadata.file_type().is_symlink() || metadata.len() > limit as u64 {
@@ -845,21 +866,20 @@ pub(super) fn read_regular(path: &Path, limit: usize) -> Result<Vec<u8>, String>
     }
     let held = same_file::Handle::from_file(file.try_clone().map_err(|error| error.to_string())?)
         .map_err(|error| error.to_string())?;
-    let mut bytes = Vec::new();
-    file.take(limit as u64 + 1)
-        .read_to_end(&mut bytes)
-        .map_err(|error| error.to_string())?;
+    let mut reader = file.take(limit as u64 + 1);
+    let result = read(&mut reader)?;
     let current = std::fs::symlink_metadata(path).map_err(|error| error.to_string())?;
-    if bytes.len() > limit
+    if reader.limit() == 0
         || !current.is_file()
         || current.file_type().is_symlink()
+        || current.len() > limit as u64
         || same_file::Handle::from_path(path).map_err(|error| error.to_string())? != held
     {
         return Err(
             "Recovery record changed while reading. Inspect it again before restoring.".into(),
         );
     }
-    Ok(bytes)
+    Ok(result)
 }
 /// Read evidence only. The caller must check its held workspace identity around this read.
 pub fn read_recovery(root: &Path, id: &str) -> Result<Recovery, String> {

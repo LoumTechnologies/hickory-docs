@@ -461,7 +461,7 @@ func snippetHistoryCost(_ value:SourceSnippetHistoryContext?)->Int {
     @ObservationIgnored var commitParallel:((ParallelSnippetChange,String)->Bool)?
     init(buffer:DocumentBuffer){self.buffer=buffer}
     var parallel: ParallelSnippet? {
-        guard let buffer, let group, exactUTF8(buffer.text, group.source) else { return nil }
+        guard let buffer, let group, buffer.sourceRevision.matches(group.source) else { return nil }
         return group
     }
 
@@ -537,7 +537,7 @@ func snippetHistoryCost(_ value:SourceSnippetHistoryContext?)->Int {
         reportInputRefusal()
         return true
     }
-    var active:SnippetSession? {guard let buffer,let session,exactUTF8(buffer.text,session.source) else{return nil};return session}
+    var active:SnippetSession? {guard let buffer,let session,buffer.sourceRevision.matches(session.source) else{return nil};return session}
     var choices:[String] {
         if let parallel {
             let fields=parallel.peers.compactMap{peer in peer.session.flatMap{live in live.fields.first{$0.id==live.current&&$0.index>0}}}
@@ -567,8 +567,8 @@ func snippetHistoryCost(_ value:SourceSnippetHistoryContext?)->Int {
         restore(SnippetSession(source:buffer.text,fields:context.fields,active:context.active,current:context.current,scopes:context.scopes))
     }
     func restore(_ value:SnippetSession?) {session=value;group=nil;intent+=1;report()}
-    func sourceChanged(_ source:String) {
-        if let expected=group?.source ?? session?.source,!exactUTF8(source,expected){finish()}
+    func sourceChanged(_ source:ExactSourceText) {
+        if let expected=group?.source ?? session?.source,!source.matches(expected){finish()}
     }
     func selectionChanged(_ selected:NSRange) {
         if let buffer,!buffer.applyingMulti,let parallel,orderedRanges(parallel).first != selected {_ = finish()}
@@ -981,8 +981,8 @@ class SourceSnippetController(private val buffer:DocumentBuffer) {
  }
 
  val recordSerial get()=contexts.serial
- val canUndo get()=buffer.state.undoState.canUndo
- val canRedo get()=buffer.state.undoState.canRedo&&(refusedMarkedRedo?.let{it.earlierSteps>0||it.source!=buffer.text}!=false)
+ val canUndo get()=buffer.retainedDraft?.let { buffer.sourceRevision; it.canUndo } ?: buffer.state.undoState.canUndo
+ val canRedo get()=buffer.retainedDraft?.let { buffer.sourceRevision; it.canRedo } ?: (buffer.state.undoState.canRedo&&(refusedMarkedRedo?.let{it.earlierSteps>0||it.source!=buffer.text}!=false))
  internal fun captureBefore(source:CharSequence,selection:TextRange,force:Boolean=false):SourceUndoSnapshot<AndroidSnippetHistory?>? {
   val text=value?.source ?: group?.source ?: source.toString()
   val context=historyContext(text)
@@ -1064,6 +1064,7 @@ class SourceSnippetController(private val buffer:DocumentBuffer) {
   return true
  }
  fun undoSource():Boolean {
+  buffer.retainedDraft?.let { return !buffer.readOnly && !buffer.saving && it.undo() }
   if(buffer.readOnly||buffer.state.composition!=null||inMarkedInput||!canUndo)return false
   replayMarked(true)?.let { if(it)moveBeforeRefusedRedo(true);return it }
   val before=buffer.text;val oldSelection=buffer.state.selection;buffer.state.undoState.undo();val selected=buffer.state.selection
@@ -1073,6 +1074,7 @@ class SourceSnippetController(private val buffer:DocumentBuffer) {
   if(target?.context==null){notice="Text edit undone · draft";buffer.language?.completionNotice=notice};return true
  }
  fun redoSource():Boolean {
+  buffer.retainedDraft?.let { return !buffer.readOnly && !buffer.saving && it.redo() }
   if(buffer.readOnly||buffer.state.composition!=null||inMarkedInput||!canRedo)return false
   replayMarked(false)?.let { if(it)moveBeforeRefusedRedo(false);return it }
   val before=buffer.text;val oldSelection=buffer.state.selection;buffer.state.undoState.redo();val selected=buffer.state.selection
@@ -1530,6 +1532,8 @@ it('continues both outer caret scopes through nested template typing, exits and 
 ## Drive actual AppKit field input and history
 
 Mount the native editor and type through its delegate. Check complete mirrored text, field context on undo/redo, source-local choices without a language connection and ordinary input during saving. These are AppKit API witnesses, not physical-key, device or IME acceptance.
+The Rust witness also sends marked text through NSTextInputClient and checks
+that both mirrors change only when the candidate commits.
 
 <ui:copy id="source-snippets-apple-tests">
 import XCTest
@@ -1809,6 +1813,66 @@ import AppKit
         editor.text.undoManager?.undo();XCTAssertEqual(buffer.text,source);XCTAssertEqual(buffer.snippets.active?.source,source)
         #endif
     }
+    #if os(macOS) && canImport(HickoryRustEditor)
+    func testRustEditorMirrorsCommittedSnippetInputAndRestoresFields() async throws {
+        guard RustWorkspaceEditor.isEnabled else { throw XCTSkip("Enable the Rust workspace host.") }
+        _ = NSApplication.shared
+        let file = FileNode(name: "a.py", path: "a.py", dir: false)
+        let buffer = DocumentBuffer(file: file, text: FileText(path: file.path, content: "va", hash: "base"))
+        let language = NativeLanguage(engine: try Engine(address: "http://fixture.invalid"), buffer: buffer)
+        buffer.language = language
+        let host = try XCTUnwrap(RustWorkspaceEditor(buffer))
+        let editor = host.surface.editor
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 500, height: 300),
+                              styleMask: [.titled], backing: .buffered, defer: false)
+        window.contentView = host.surface.scroll
+        defer { language.close(); window.contentView = nil }
+
+        let selection = NSRange(location: 2, length: 0)
+        XCTAssertTrue(editor.setSelection(selection))
+        let item = NativeCompletion(id: 1, label: "pair", detail: "", range: NSRange(location: 0, length: 2),
+                                    insert: "pair", source: "va", selection: selection, original: ["label": "pair"])
+        let syntax = "${1:a} + $1$0"
+        let accepted = await language.accept(item, resolution: { _ in
+            ["label": "pair", "insertTextFormat": 2, "insertText": syntax, "data": ["hickory_snippet": [
+                "version": 1, "syntax": syntax, "text": "a + a", "fields": [
+                    ["id": 0, "parent": NSNull(), "index": 1, "from": 0, "to": 1, "choices": []],
+                    ["id": 1, "parent": NSNull(), "index": 1, "from": 4, "to": 5, "choices": []],
+                    ["id": 2, "parent": NSNull(), "index": 0, "from": 5, "to": 5, "choices": []],
+                ],
+            ]]]
+        })
+        guard accepted else { XCTFail(language.completionNotice); return }
+        let field = NSRange(location: 0, length: 1)
+        XCTAssertEqual(editor.sourceSelection, field)
+        XCTAssertEqual(try XCTUnwrap(buffer.snippets.active).source, "a + a")
+        editor.doCommand(by: #selector(NSResponder.insertBacktab(_:)))
+        XCTAssertEqual(editor.sourceSelection, field)
+
+        let implicitlySelected = NSRange(location: NSNotFound, length: 0)
+        editor.setMarkedText("候", selectedRange: NSRange(location: 1, length: 0), replacementRange: implicitlySelected)
+        XCTAssertTrue(editor.isComposingText)
+        XCTAssertEqual(buffer.text, "a + a")
+        editor.insertText("変数", replacementRange: implicitlySelected)
+        XCTAssertFalse(editor.isComposingText)
+        XCTAssertEqual(buffer.text, "変数 + 変数")
+        XCTAssertEqual(editor.sourceSelection, NSRange(location: 2, length: 0))
+        XCTAssertTrue(buffer.undoSource?() == true)
+        XCTAssertEqual(buffer.text, "a + a")
+        XCTAssertEqual(buffer.snippets.active?.source, "a + a")
+        XCTAssertEqual(editor.sourceSelection, field)
+        XCTAssertTrue(buffer.redoSource?() == true)
+        XCTAssertEqual(buffer.text, "変数 + 変数")
+
+        editor.deleteBackward(nil)
+        XCTAssertEqual(buffer.text, "変 + 変")
+        editor.doCommand(by: #selector(NSResponder.insertTab(_:)))
+        XCTAssertEqual(editor.sourceSelection.location, buffer.text.utf16.count)
+        XCTAssertNil(buffer.snippets.active)
+        XCTAssertEqual(buffer.base, "va")
+    }
+    #endif
+
     func testActualMacAcceptsSourceEqualCompletion()async throws {
         #if os(macOS)
         let buffer=DocumentBuffer(file:FileNode(name:"a.py",path:"a.py",dir:false),text:FileText(path:"a.py",content:"va",hash:"base")),service:NativeLanguage

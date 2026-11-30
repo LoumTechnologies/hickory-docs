@@ -1,6 +1,6 @@
 use super::super::LocalState;
 use anyhow::{Result, ensure};
-use sha2::{Digest, Sha256};
+use ring::digest::{SHA256, digest};
 use std::collections::BTreeMap;
 use std::path::{Component, Path, PathBuf};
 
@@ -24,7 +24,7 @@ pub struct View {
     pub outputs: BTreeMap<String, Output>,
 }
 pub fn hash(bytes: &[u8]) -> String {
-    hex::encode(Sha256::digest(bytes))
+    hex::encode(digest(&SHA256, bytes).as_ref())
 }
 
 /// Lexical confinement precedes canonical confinement. Symlinks are refused:

@@ -1,6 +1,8 @@
 package com.hickorydocs.simple
 
 import android.annotation.SuppressLint
+import android.view.MotionEvent
+import android.view.View
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import android.webkit.WebResourceRequest
@@ -14,8 +16,13 @@ import org.json.JSONObject
 
 private data class MathPreview(val revision: Int, val script: String)
 
-private fun mathPreviewScript(source: String, renderer: String?, revision: Int): String {
+private fun mathPreviewScript(source: String, renderer: String?, revision: Int, inlineBackground: Int?): String {
     val escaped = JSONObject.quote(source)
+    if (inlineBackground != null) {
+        val color = (inlineBackground and 0xffffff).toString(16).padStart(6, '0')
+        return "document.documentElement.style.backgroundColor='#$color';" +
+            "document.body.style.backgroundColor='#$color';globalThis.renderMath($escaped,true,$revision)"
+    }
     return when (renderer) {
         "notebook" -> "globalThis.renderNotebookOutput($escaped)"
         "terminal" -> "globalThis.renderTerminal($escaped)"
@@ -26,15 +33,45 @@ private fun mathPreviewScript(source: String, renderer: String?, revision: Int):
 }
 
 @SuppressLint("SetJavaScriptEnabled")
-@Composable fun NativeMathView(source: String, modifier: Modifier = Modifier, diagramRenderer: String? = null, onReady: (() -> Unit)? = null, onLink: ((String) -> Unit)? = null) {
+@Composable fun NativeMathView(source: String, modifier: Modifier = Modifier, diagramRenderer: String? = null,
+    onReady: (() -> Unit)? = null, onLink: ((String) -> Unit)? = null, inlineBackground: Int? = null,
+    inlineEditor: View? = null, onUnavailable: (() -> Unit)? = null,
+) {
     val ready = rememberUpdatedState(onReady)
     val activateLink = rememberUpdatedState(onLink)
+    val unavailable = rememberUpdatedState(onUnavailable)
     val dark = rememberUpdatedState(isSystemInDarkTheme())
+    val readiness = if (inlineBackground == null) "!!document.querySelector('.katex')" else
+        "!!document.querySelector('.katex') && new DOMMatrix(getComputedStyle(document.getElementById('formula')).transform).a >= .75"
     AndroidView(modifier = modifier, factory = { context ->
-        WebView(context).apply {
+        val browser = if (inlineBackground == null) WebView(context) else object : WebView(context) {
+            private fun forward(event: MotionEvent, dispatch: (View, MotionEvent) -> Boolean): Boolean {
+                val editor = inlineEditor ?: return false
+                val from = IntArray(2)
+                val to = IntArray(2)
+                getLocationOnScreen(from)
+                editor.getLocationOnScreen(to)
+                val translated = MotionEvent.obtain(event)
+                return try {
+                    translated.offsetLocation((from[0] - to[0]).toFloat(), (from[1] - to[1]).toFloat())
+                    dispatch(editor, translated)
+                } finally { translated.recycle() }
+            }
+
+            override fun onTouchEvent(event: MotionEvent): Boolean = forward(event, View::dispatchTouchEvent)
+            override fun onGenericMotionEvent(event: MotionEvent): Boolean = forward(event, View::dispatchGenericMotionEvent)
+        }.apply {
+            isFocusable = false
+            importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
+        }
+        browser.apply {
             settings.javaScriptEnabled = true; settings.allowFileAccess = false; settings.allowContentAccess = false; settings.blockNetworkLoads = true
             webViewClient = object : WebViewClient() {
-                override fun onRenderProcessGone(view: WebView, detail: RenderProcessGoneDetail): Boolean { view.destroy(); return true }
+                override fun onRenderProcessGone(view: WebView, detail: RenderProcessGoneDetail): Boolean {
+                    unavailable.value?.invoke()
+                    view.destroy()
+                    return true
+                }
                 override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean {
                     val url = request.url
                     val preview = view.tag as? MathPreview
@@ -47,23 +84,23 @@ private fun mathPreviewScript(source: String, renderer: String?, revision: Int):
                 override fun onPageFinished(view: WebView, url: String) {
                     if (url == "file:///android_asset/math.html") {
                         val preview = view.tag as? MathPreview ?: return
-                        view.evaluateJavascript("globalThis.hickoryAndroidDiagram=true;globalThis.setPreviewAppearance(${dark.value});" + preview.script + ";!!document.querySelector('.katex')") {
+                        view.evaluateJavascript("globalThis.hickoryAndroidDiagram=true;globalThis.setPreviewAppearance(${dark.value});" + preview.script + ";" + readiness) {
                             if (it == "true" && view.tag === preview) ready.value?.invoke()
                         }
                     }
                 }
             }
-            tag = MathPreview(1, mathPreviewScript(source, diagramRenderer, 1))
+            tag = MathPreview(1, mathPreviewScript(source, diagramRenderer, 1, inlineBackground))
             loadUrl("file:///android_asset/math.html")
         }
     }, update = { view ->
         view.evaluateJavascript("globalThis.setPreviewAppearance?.(${dark.value})", null)
         val current = view.tag as? MathPreview ?: return@AndroidView
-        if (current.script != mathPreviewScript(source, diagramRenderer, current.revision)) {
+        if (current.script != mathPreviewScript(source, diagramRenderer, current.revision, inlineBackground)) {
             val revision = current.revision + 1
-            val preview = MathPreview(revision, mathPreviewScript(source, diagramRenderer, revision))
+            val preview = MathPreview(revision, mathPreviewScript(source, diagramRenderer, revision, inlineBackground))
             view.tag = preview
-            view.evaluateJavascript("if(globalThis.renderDiagram){" + preview.script + "};!!document.querySelector('.katex')") {
+            view.evaluateJavascript("if(globalThis.renderDiagram){" + preview.script + "};" + readiness) {
                 if (it == "true" && view.tag === preview) ready.value?.invoke()
             }
         }

@@ -5,11 +5,11 @@ struct SourceReplacement: Equatable { var from: Int; var to: Int; var text: Stri
     static func ==(lhs:Self,rhs:Self)->Bool {lhs.from==rhs.from&&lhs.to==rhs.to&&exactUTF8(lhs.text,rhs.text)}
 }
 func reviewedSourceReplacement(_ before: String, _ after: String) -> SourceReplacement? {
+    guard !exactUTF8(before, after) else { return nil }
     let old = Array(before.utf16), new = Array(after.utf16)
     let sharedLength = min(old.count, new.count)
     var from = 0
     while from < sharedLength && old[from] == new[from] { from += 1 }
-    if from == old.count && from == new.count { return nil }
     func split(_ units: [UInt16], _ at: Int) -> Bool {
         guard at > 0 && at < units.count else { return false }
         let left = units[at - 1], right = units[at]

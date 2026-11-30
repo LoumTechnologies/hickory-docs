@@ -12,12 +12,26 @@ export function markdownTableBlocks(structure: HickDocStructure, text: string): 
   for (const [from, to] of excluded) {
     for (let i = from; i < to; i++) if (chars[i] !== "\n" && chars[i] !== "\r") chars[i] = " ";
   }
+  const removed: number[] = [];
+  const parserText = chars.join("").replace(/\r\n/g, (_, offset: number) => {
+    removed.push(offset - removed.length);
+    return "\n";
+  });
+  const authored = (offset: number) => {
+    let low = 0, high = removed.length;
+    while (low < high) {
+      const mid = Math.floor((low + high) / 2);
+      if (removed[mid] < offset) low = mid + 1;
+      else high = mid;
+    }
+    return offset + low;
+  };
   const result: HickBlock[] = [];
-  markdownLanguage.parser.parse(chars.join("")).iterate({
+  markdownLanguage.parser.parse(parserText).iterate({
     enter(node) {
       if (node.name !== "Table" || node.node.parent?.name !== "Document") return;
-      let { from } = node;
-      const { to } = node;
+      let from = authored(node.from);
+      const to = authored(node.to);
       // Include only an immediately adjacent format comment in the table edit.
       const before = text.slice(0, from);
       const metadata = /(?:^|\n)(<!-- hickory-table-formats: [^\r\n]* -->\r?\n)$/.exec(before);

@@ -9,7 +9,7 @@ func nativeLanguageJSONObject(_ data:Data)throws->[String:Any]{
 private struct NativeLanguageJSONFrame:@unchecked Sendable {let object:[String:Any]}
 @MainActor final class NativeLanguageConnection {
     private struct Subscriber { var uri: String; var receive: ([String:Any])->Void; var failed: (Error)->Void }
-    private struct Document { var text: String; var version: Int }
+    private struct Document: Sendable { var text: String; var version: Int }
     private struct Pending { var owner: UUID; var reply: CheckedContinuation<Any,Error> }
     private let engine: Engine
     private var subscribers: [UUID:Subscriber] = [:]
@@ -96,19 +96,45 @@ private struct NativeLanguageJSONFrame:@unchecked Sendable {let object:[String:A
         return true
     }
     private func sendDocument(_ uri: String, change: Bool) {
-        guard let document=documents[uri] else {return}
-        if change {send(["jsonrpc":"2.0","method":"textDocument/didChange","params":["textDocument":["uri":uri,"version":document.version],"contentChanges":[["text":document.text]]]])}
-        else {send(["jsonrpc":"2.0","method":"textDocument/didOpen","params":["textDocument":["uri":uri,"languageId":"hick","version":document.version,"text":document.text]]])}
-    }
-    private func send(_ object: [String:Any]) {
-        guard let socket,let bytes=try? JSONSerialization.data(withJSONObject:object) else {return}
-        let previous=sendTask,current=epoch
-        sendTask=Task { [weak self] in
-            await previous?.value;guard !Task.isCancelled else {return}
-            do {try await socket.send(.data(Data([2])+bytes))}
-            catch {if let self,self.epoch==current {self.fail(error)}}
+        guard let document = documents[uri] else { return }
+        enqueue {
+            let job = Task.detached(priority: .utility) { () -> Data? in
+                guard !Task.isCancelled else { return nil }
+                let params: [String: Any]
+                if change {
+                    params = ["textDocument": ["uri": uri, "version": document.version],
+                              "contentChanges": [["text": document.text]]]
+                } else {
+                    params = ["textDocument": ["uri": uri, "languageId": "hick",
+                                               "version": document.version, "text": document.text]]
+                }
+                let method = change ? "textDocument/didChange" : "textDocument/didOpen"
+                let packet = ["jsonrpc": "2.0", "method": method, "params": params] as [String: Any]
+                return (try? JSONSerialization.data(withJSONObject: packet)).map { Data([2]) + $0 }
+            }
+            return await withTaskCancellationHandler(operation: { await job.value }, onCancel: { job.cancel() })
         }
     }
+
+    private func send(_ object: [String:Any]) {
+        guard active, let bytes = try? JSONSerialization.data(withJSONObject: object) else { return }
+        let frame = Data([2]) + bytes
+        enqueue { frame }
+    }
+
+    private func enqueue(_ makeFrame: @escaping @Sendable () async -> Data?) {
+        guard let socket else { return }
+        let previous = sendTask, current = epoch
+        sendTask = Task { [weak self] in
+            await previous?.value
+            guard !Task.isCancelled, self?.epoch == current,
+                  let frame = await makeFrame(),
+                  !Task.isCancelled, self?.epoch == current else { return }
+            do { try await socket.send(.data(frame)) }
+            catch { if let self, self.epoch == current { self.fail(error) } }
+        }
+    }
+
     private func receive(_ object: [String:Any]) {
         if let id=sourceChangeInteger(object["id"]),object["method"]==nil,let request=pending.removeValue(forKey:id) {
             if let error=object["error"] as? [String:Any] {request.reply.resume(throwing:EngineError(message:error["message"] as? String ?? "Language request refused"))}

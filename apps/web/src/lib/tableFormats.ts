@@ -1,5 +1,11 @@
 import { cellLabel, parseCellLabel } from "./cellRef";
 
+export function tableOpeningWithFormats(opening: string, formats: string): string {
+  const stripped = opening.replace(/\s+formats=(?:"[^"]*"|'[^']*')/, "");
+  const end = stripped.lastIndexOf(">");
+  return formats ? `${stripped.slice(0, end)} formats="${formats}"${stripped.slice(end)}` : stripped;
+}
+
 export const NUMBER_FORMATS = {
   general: "General", number: "Number (1,234.50)", percent: "Percent",
   USD: "Money ($)", EUR: "Money (€)", GBP: "Money (£)", JPY: "Money (¥)",

@@ -35,6 +35,11 @@ Xcode build tools. SwiftUI's macro plugins come from full Xcode. When the
 Command Line Tools are selected globally, look for a full installation under
 `/Applications` and set `DEVELOPER_DIR` only for the recipe. An explicit
 `DEVELOPER_DIR` keeps the caller in control of which installation is used.
+The macOS SwiftPM launcher and the Xcode app bundle share the Rust archive
+build. The SwiftPM test recipe can use it when explicitly requested.
+Include the archive digest in the link search path so a Rust change relinks
+the app even when the Swift sources and archive's Cargo filename match.
+An explicit `HICKORY_RUST_EDITOR=0` selects the AppKit comparison build.
 
 <maint:entry path="justfile">
 # Hickory Docs task runner — the only entry point for project tasks.
@@ -460,9 +465,13 @@ build-desktop-app configuration="Debug":
     fi
     just simple-build browser
     cargo build --locked --target-dir "$PWD/target" --profile "$cargo_profile" -p hickory-cli --example simple_dev
+    link_dir="$(CARGO_TARGET_DIR="$PWD/target" just _apple-editor-link-dir)"
     xcodegen generate --spec apps/apple-simple/project.yml
     build="$PWD/target/simple-app"
-    xcodebuild -quiet -jobs 2 -project apps/apple-simple/HickorySimple.xcodeproj       -target HickorySimpleMac -configuration "$configuration" ARCHS="$(uname -m)"       SYMROOT="$build" OBJROOT="$build/obj" CODE_SIGNING_ALLOWED=NO build
+    xcodebuild -quiet -jobs 2 -project apps/apple-simple/HickorySimple.xcodeproj \
+      -scheme HickorySimpleMac -configuration "$configuration" ARCHS="$(uname -m)" \
+      SYMROOT="$build" OBJROOT="$build/obj" CODE_SIGNING_ALLOWED=NO \
+      "LIBRARY_SEARCH_PATHS=\$(inherited) \"$link_dir\"" build
     app="$build/$configuration/Hickory Simple.app"
     ditto "$build/$configuration/HickorySimpleMac.app" "$app"
     install -m 0755 "target/$cargo_directory/examples/simple_dev" "$app/Contents/MacOS/hickory-simple-host"
@@ -755,7 +764,7 @@ literate-check:
     python3 hickory-dogfood/tools/behavior.py check
     python3 hickory-dogfood/tools/behavior.py audit
 
-# Platform-specific builds for the Simple frontends.
+# Platform-specific builds for the Simple frontends, including unsigned ios-device.
 simple-build platform="browser":
     #!/usr/bin/env bash
     set -euo pipefail
@@ -774,24 +783,101 @@ simple-build platform="browser":
       # Build the same entry point with compiled assets beside the native host.
       (cd apps/web && node node_modules/vite/bin/vite.js build --config vite.simple.config.ts --outDir "$build/web" --emptyOutDir)
       cargo build --locked --target-dir "$PWD/target" -p hickory-cli --example simple_dev
+      editor_library=
+      if [ "${HICKORY_RUST_EDITOR:-0}" = 1 ]; then
+        cargo rustc --release --locked --target-dir "$PWD/target" -p hick-editor --features ffi,markdown,collaboration --lib \
+          --crate-type cdylib -- -C link-arg=-Wl,-soname,libhick_editor.so
+        editor_library="$PWD/target/release/libhick_editor.so"
+      fi
       cmake -S apps/linux-simple -B "$build/cmake" -DCMAKE_BUILD_TYPE=Release \
         -DCMAKE_INSTALL_BINDIR=bin -DHICKORY_SIMPLE_HOST="$PWD/target/debug/examples/simple_dev" \
-        -DHICKORY_SIMPLE_WEB="$build/web"
+        -DHICKORY_SIMPLE_WEB="$build/web" -DHICK_EDITOR_LIBRARY="$editor_library" \
+        -DHICKORY_SIMPLE_KATEX="$PWD/apps/web/node_modules/katex/dist"
       cmake --build "$build/cmake"
       cmake --install "$build/cmake" --prefix "$build/app"
       exit
     fi
     case {{quote(platform)}} in
-      apple|ios) DEVELOPER_DIR="$(just _xcode-developer-dir)"; export DEVELOPER_DIR ;;
+      apple|ios|ios-device) DEVELOPER_DIR="$(just _xcode-developer-dir)"; export DEVELOPER_DIR ;;
     esac
     python3 scripts/prepare-simple-resources.py
     case {{quote(platform)}} in
       browser) cd apps/web; npx vite build --config vite.simple.config.ts ;;
-      apple) swift build --package-path apps/apple-simple --scratch-path target/apple-simple-spm ;;
-      ios) xcodegen generate --spec apps/apple-simple/project.yml; xcodebuild -project apps/apple-simple/HickorySimple.xcodeproj -scheme HickorySimpleMobile -sdk iphonesimulator -destination 'generic/platform=iOS Simulator' -derivedDataPath target/apple-simple-derived CODE_SIGNING_ALLOWED=NO build ;;
+      apple) just _apple-simple-swift build ;;
+      ios|ios-device)
+        sdk=iphonesimulator
+        destination='generic/platform=iOS Simulator'
+        arch="$(uname -m)"
+        rust_editor="${HICKORY_RUST_EDITOR:-0}"
+        if [[ {{quote(platform)}} == ios-device ]]; then
+          sdk=iphoneos
+          destination='generic/platform=iOS'
+          arch=arm64
+          rust_editor=1
+        fi
+        spec=apps/apple-simple/project.yml
+        settings=()
+        if [[ "$rust_editor" == 1 ]]; then
+          spec=apps/apple-simple/project-rust-ios.yml
+          link_dir="$(just _apple-editor-link-dir {{quote(platform)}})"
+          settings+=(ONLY_ACTIVE_ARCH=YES "ARCHS=$arch" 'LIBRARY_SEARCH_PATHS=$(inherited) '"$link_dir")
+          if [[ "${HICKORY_EDITOR_COLLABORATION:-0}" == 1 ]]; then
+            settings+=('SWIFT_ACTIVE_COMPILATION_CONDITIONS=$(inherited) HICKORY_IOS_RUST_EDITOR HICKORY_EDITOR_COLLABORATION')
+          fi
+        fi
+        xcodegen generate --spec "$spec"
+        xcodebuild -project apps/apple-simple/HickorySimple.xcodeproj -scheme HickorySimpleMobile -sdk "$sdk" -destination "$destination" -derivedDataPath target/apple-simple-derived CODE_SIGNING_ALLOWED=NO "${settings[@]}" build ;;
       android) mkdir -p target; rustc --edition=2021 scripts/simple-android-gradle.rs -o target/simple-android-gradle; target/simple-android-gradle :app:assembleDebug ;;
-      *) echo 'Choose browser, apple, ios, android, linux or windows.' >&2; exit 2 ;;
+      *) echo 'Choose browser, apple, ios, ios-device, android, linux or windows.' >&2; exit 2 ;;
     esac
+
+[private]
+[positional-arguments]
+_apple-simple-swift operation *arguments:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    operation="$1"
+    shift
+    export DEVELOPER_DIR="${DEVELOPER_DIR:-$(just _xcode-developer-dir)}"
+    options=(--package-path apps/apple-simple --scratch-path target/apple-simple-spm)
+    if [[ "${HICKORY_RUST_EDITOR:-}" != 0 ]]; then
+      export HICKORY_RUST_EDITOR=1
+      link_dir="$(just _apple-editor-link-dir)"
+      options+=(-Xlinker "-L$link_dir")
+    fi
+    exec swift "$operation" "${options[@]}" "$@"
+
+[private]
+_apple-editor-link-dir platform="mac":
+    #!/usr/bin/env bash
+    set -euo pipefail
+    if [[ {{quote(platform)}} == ios || {{quote(platform)}} == ios-device ]]; then
+      if [[ {{quote(platform)}} == ios-device ]]; then
+        triple=aarch64-apple-ios
+      else
+        case "$(uname -m)" in
+          arm64) triple=aarch64-apple-ios-sim ;;
+          x86_64) triple=x86_64-apple-ios ;;
+          *) echo 'Unsupported iOS simulator architecture.' >&2; exit 2 ;;
+        esac
+      fi
+      rust_target="${CARGO_TARGET_DIR:-"$PWD/target/ios-editor-rust"}"
+      features=ffi
+      if [[ "${HICKORY_EDITOR_COLLABORATION:-0}" == 1 ]]; then features+=,collaboration; fi
+      cargo rustc --locked --release --target-dir "$rust_target" --target "$triple" -p hick-editor --features "$features" --lib --crate-type staticlib
+      archive="$(cd "$rust_target/$triple/release" && pwd)/libhick_editor.a"
+    else
+      rust_target="${CARGO_TARGET_DIR:-"$PWD/target"}"
+      cargo rustc --locked --release --target-dir "$rust_target" -p hick-editor --features ffi,markdown,collaboration --lib --crate-type staticlib
+      archive="$(cd "$rust_target/release" && pwd)/libhick_editor.a"
+    fi
+    digest="$(shasum -a 256 "$archive")"
+    link_dir="$PWD/target/apple-editor-link/${digest%% *}"
+    mkdir -p "$link_dir"
+    if [[ ! "$archive" -ef "$link_dir/libhick_editor.a" ]]; then
+      ln -sfn "$archive" "$link_dir/libhick_editor.a"
+    fi
+    printf '%s\n' "$link_dir"
 
 # Focused parity/safety witnesses only, with platform toolchain prerequisites.
 simple-test platform="browser":
@@ -815,7 +901,7 @@ simple-test platform="browser":
     python3 scripts/prepare-simple-resources.py
     case {{quote(platform)}} in
       browser) cd apps/web; npx tsc -b --noEmit; npx vitest run src/simple/parity.test.ts; npx vite build --config vite.simple.config.ts ;;
-      apple) swift test --package-path apps/apple-simple --scratch-path target/apple-simple-spm; swiftc scripts/simple-window-layout.swift -o target/simple-window-layout; target/simple-window-layout --self-test ;;
+      apple) HICKORY_RUST_EDITOR="${HICKORY_RUST_EDITOR:-0}" just _apple-simple-swift test; swiftc scripts/simple-window-layout.swift -o target/simple-window-layout; target/simple-window-layout --self-test ;;
       android) mkdir -p target; rustc --edition=2021 scripts/simple-android-gradle.rs -o target/simple-android-gradle; target/simple-android-gradle :app:testDebugUnitTest :app:assembleDebug ;;
       *) echo 'Choose browser, apple, android, linux or windows.' >&2; exit 2 ;;
     esac

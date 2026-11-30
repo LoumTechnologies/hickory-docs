@@ -1,0 +1,751 @@
+using System.Buffers.Binary;
+using System.Runtime.InteropServices;
+using System.Text;
+using System.Text.Json;
+using System.Text.Json.Serialization;
+using Microsoft.Win32.SafeHandles;
+
+namespace Hickory.Editor;
+
+public sealed record ReplicaSourceEdit(long Start, long End, string Text);
+
+internal readonly record struct SourceSpan(long Start, long End);
+
+internal sealed class EditorBuffer : IDisposable
+{
+    private static readonly UTF8Encoding Utf8 = new(false, true);
+    private readonly BufferHandle? handle;
+    private readonly ReplicaHandle? replica;
+    private BufferHandle? savedPreview;
+    internal uint ClientId { get; }
+    internal bool IsReplica => replica is not null;
+    internal bool HasSavedPreview => savedPreview is not null;
+
+    internal EditorBuffer(byte[] utf8)
+    {
+        handle = OpenSource(utf8);
+    }
+
+    private static BufferHandle OpenSource(byte[] utf8)
+    {
+        var opened = Native.hick_editor_open(utf8, (nuint)utf8.Length);
+        if (!opened.IsInvalid) return opened;
+        opened.Dispose();
+        throw new ArgumentException("The editor requires valid UTF-8 source.", nameof(utf8));
+    }
+
+    internal EditorBuffer(uint clientId, byte[]? savedUtf8 = null)
+    {
+        ClientId = clientId;
+        try { replica = Native.hick_editor_replica_open_with_history(clientId); }
+        catch (EntryPointNotFoundException error)
+        {
+            throw new NotSupportedException("Build the Rust editor with the collaboration feature.", error);
+        }
+        try
+        {
+            if (replica.IsInvalid) throw new InvalidOperationException("The editor could not open a replica.");
+            if (savedUtf8 is not null) savedPreview = OpenSource(savedUtf8);
+        }
+        catch
+        {
+            replica.Dispose();
+            throw;
+        }
+    }
+
+    internal Snapshot Capture()
+    {
+        var captured = savedPreview is { } preview ? Native.hick_editor_snapshot(preview)
+            : replica is null ? Native.hick_editor_snapshot(handle!) : Native.hick_editor_replica_snapshot(replica);
+        if (!captured.IsInvalid) return new Snapshot(this, captured);
+        captured.Dispose();
+        throw new InvalidOperationException("The editor could not retain a source snapshot.");
+    }
+
+    internal bool AdmitSavedPreview()
+    {
+        if (savedPreview is not { } preview) return true;
+        using var shown = Native.hick_editor_snapshot(preview);
+        using var live = Native.hick_editor_replica_snapshot(replica!);
+        if (shown.IsInvalid || live.IsInvalid || !Native.hick_editor_snapshot_equal(shown, live)) return false;
+        savedPreview = null;
+        preview.Dispose();
+        return true;
+    }
+
+    internal bool Replace(Snapshot source, SourceSpan before, string text) => Replace(source, before, text, out _);
+
+    internal bool Replace(Snapshot source, SourceSpan before, string text, out byte[]? update)
+    {
+        update = null;
+        if (HasSavedPreview || !source.BelongsTo(this) || before.Start < 0 || before.End < before.Start) return false;
+        byte[] bytes;
+        try { bytes = Utf8.GetBytes(text); }
+        catch (EncoderFallbackException) { return false; }
+
+        if (replica is not null)
+        {
+            update = CopyBlob(Native.hick_editor_replica_replace(replica, source.Handle, (nuint)before.Start,
+                (nuint)before.End, bytes, (nuint)bytes.Length));
+            return update is not null;
+        }
+        return Native.hick_editor_replace(handle!, source.Handle, (nuint)before.Start,
+            (nuint)before.End, bytes, (nuint)bytes.Length) == 0;
+    }
+
+    internal bool ReplaceMany(Snapshot source, IReadOnlyList<ReplicaSourceEdit> edits, out byte[]? update)
+    {
+        update = null;
+        if (HasSavedPreview || !source.BelongsTo(this) || edits.Count == 0 || edits.Count > Snapshot.MatchLimit)
+            return false;
+        using var packed = new MemoryStream();
+        var tableLength = edits.Count * 16;
+        packed.SetLength(tableLength);
+        packed.Position = tableLength;
+        var payloads = new Dictionary<string, (uint At, uint Length)>(StringComparer.Ordinal);
+        try
+        {
+            for (var index = 0; index < edits.Count; index++)
+            {
+                var edit = edits[index];
+                if (edit.Start < 0 || edit.End < edit.Start || edit.End > uint.MaxValue) return false;
+                if (!payloads.TryGetValue(edit.Text, out var payload))
+                {
+                    var bytes = Utf8.GetBytes(edit.Text);
+                    if (packed.Length + bytes.Length > Array.MaxLength) return false;
+                    payload = ((uint)(packed.Position - tableLength), (uint)bytes.Length);
+                    packed.Write(bytes);
+                    payloads.Add(edit.Text, payload);
+                }
+                var record = packed.GetBuffer().AsSpan(index * 16, 16);
+                BinaryPrimitives.WriteUInt32LittleEndian(record, (uint)edit.Start);
+                BinaryPrimitives.WriteUInt32LittleEndian(record[4..], (uint)edit.End);
+                BinaryPrimitives.WriteUInt32LittleEndian(record[8..], payload.At);
+                BinaryPrimitives.WriteUInt32LittleEndian(record[12..], payload.Length);
+            }
+        }
+        catch (EncoderFallbackException) { return false; }
+
+        var input = packed.GetBuffer();
+        var length = (nuint)packed.Length;
+        var count = (nuint)edits.Count;
+        if (replica is null)
+            return Native.hick_editor_replace_utf16_many(handle!, source.Handle, input, length, count) == 0;
+        update = CopyBlob(Native.hick_editor_replica_replace_utf16_many(replica, source.Handle, input, length, count));
+        return update is not null;
+    }
+
+    internal static bool IsLiteralMarkdownCell(string text)
+    {
+        try
+        {
+            var bytes = Utf8.GetBytes(text);
+            return Native.hick_editor_markdown_cell_is_literal(bytes, (nuint)bytes.Length);
+        }
+        catch (EncoderFallbackException) { return false; }
+        catch (EntryPointNotFoundException) { return false; }
+    }
+
+    internal bool ReplaceMarkdownCell(Snapshot source, MarkdownCell cell, string replacement) =>
+        ReplaceMarkdownCell(source, cell, replacement, out _);
+
+    internal bool ReplaceMarkdownCell(Snapshot source, MarkdownCell cell, string replacement, out byte[]? update)
+    {
+        update = null;
+        return source.BelongsTo(this) && cell.Span is { } span && source.Read(span) == cell.Text &&
+            IsLiteralMarkdownCell(replacement) && Replace(source, span, replacement, out update);
+    }
+
+    internal byte[]? StateVector() => replica is null ? null : CopyBlob(Native.hick_editor_replica_vector(replica));
+    internal byte[]? UpdateSince(byte[] vector) => replica is null ? null :
+        CopyBlob(Native.hick_editor_replica_diff(replica, vector, (nuint)vector.Length));
+
+    internal int Merge(byte[] update, List<ReplicaSourceEdit>? edits = null) => replica is null ? -1 : edits is null
+        ? Native.hick_editor_replica_apply(replica, update, (nuint)update.Length)
+        : Native.hick_editor_replica_apply_observed(replica, update, (nuint)update.Length, 0, Observe(edits));
+
+    internal bool CanReplay(bool undo) => !HasSavedPreview && replica is not null &&
+        Native.hick_editor_replica_can_replay_history(replica, undo);
+    internal byte[]? Replay(bool undo, List<ReplicaSourceEdit>? edits = null) => HasSavedPreview || replica is null ? null :
+        CopyBlob(edits is null ? Native.hick_editor_replica_replay_history(replica, undo)
+            : Native.hick_editor_replica_replay_history_observed(replica, undo, 0, Observe(edits)));
+
+    private static Native.ReplicaObserver Observe(List<ReplicaSourceEdit> edits) => (_, range, text, length) =>
+        edits.Add(new ReplicaSourceEdit(checked((long)range.Start), checked((long)range.End),
+            Marshal.PtrToStringUTF8(text, checked((int)length)) ?? ""));
+
+    internal byte[]? Anchor(Snapshot source, long offset, bool right) =>
+        replica is null || !source.BelongsTo(this) || offset < 0 ? null :
+        CopyBlob(Native.hick_editor_replica_anchor(replica, source.Handle, (nuint)offset, right));
+
+    internal long? Resolve(byte[]? anchor) => replica is not null && anchor is not null &&
+        Native.hick_editor_replica_resolve(replica, anchor, (nuint)anchor.Length, out var offset) == 0
+        ? checked((long)offset) : null;
+
+    private static byte[]? CopyBlob(BlobHandle blob)
+    {
+        using (blob)
+        {
+            if (blob.IsInvalid) return null;
+            var length = checked((int)Native.hick_editor_blob_len(blob));
+            if (length == 0) return [];
+            var bytes = new byte[length];
+            Marshal.Copy(Native.hick_editor_blob_data(blob), bytes, 0, length);
+            return bytes;
+        }
+    }
+
+    public void Dispose()
+    {
+        savedPreview?.Dispose();
+        handle?.Dispose();
+        replica?.Dispose();
+    }
+
+    internal sealed class Snapshot(EditorBuffer owner, SnapshotHandle handle) : IDisposable
+    {
+        internal const int MatchLimit = 10_000;
+        internal SnapshotHandle Handle { get; } = handle;
+        internal long Length => checked((long)Native.hick_editor_utf16_length(Handle));
+        internal long Lines => checked((long)Native.hick_editor_line_count(Handle));
+        internal bool BelongsTo(EditorBuffer document) => owner == document && !Handle.IsClosed;
+
+        internal CodeWrapHandle? IndexCode()
+        {
+            try
+            {
+                var index = Native.hick_editor_code_wrap_index_snapshot(Handle, 0, (nuint)Length);
+                if (!index.IsInvalid) return index;
+                index.Dispose();
+            }
+            catch (EntryPointNotFoundException) { }
+            return null;
+        }
+
+        internal MarkdownBlock[] ReadMarkdownBlocks(bool includeInline = false)
+        {
+            using var index = includeInline ? Native.hick_editor_markdown_rich(Handle) : Native.hick_editor_markdown_blocks(Handle);
+            return DecodeMarkdown(index);
+        }
+
+        internal MarkdownBlock[] ReadMarkdownOpening(bool includeEquations, bool includeInline)
+        {
+            using var index = Native.hick_editor_markdown_opening(Handle, includeEquations, includeInline);
+            return DecodeMarkdown(index);
+        }
+
+        private static MarkdownBlock[] DecodeMarkdown(MarkdownIndexHandle index)
+        {
+            if (index.IsInvalid) return [];
+            var data = Native.hick_editor_markdown_tables_data(index, out var length);
+            if (data == 0 || length == 0) return [];
+            var bytes = new byte[checked((int)length)];
+            Marshal.Copy(data, bytes, 0, bytes.Length);
+            return JsonSerializer.Deserialize<MarkdownBlock[]>(bytes) ?? [];
+        }
+
+        internal SourceSpan? Line(long index)
+        {
+            if (index < 0 || Native.hick_editor_line_utf16(Handle, (nuint)index, out var range) != 0)
+                return null;
+            return new SourceSpan(checked((long)range.Start), checked((long)range.End));
+        }
+
+        internal long? LineAt(long offset)
+        {
+            if (offset < 0 || Native.hick_editor_line_at(Handle, (nuint)offset, out var line) != 0)
+                return null;
+            return checked((long)line);
+        }
+
+        internal string? Read(SourceSpan span)
+        {
+            if (span.Start < 0 || span.End < span.Start ||
+                Native.hick_editor_utf8_range(Handle, (nuint)span.Start, (nuint)span.End, out var bytes) != 0)
+                return null;
+
+            var output = new byte[checked((int)(bytes.End - bytes.Start))];
+            if (Native.hick_editor_read_utf8(Handle, bytes.Start, bytes.End, output, (nuint)output.Length) != 0)
+                return null;
+            return Utf8.GetString(output);
+        }
+
+        internal SourceSpan? FindLiteral(string query, SourceSpan selection, bool backward, bool matchCase,
+                                         CancellationToken cancellation)
+        {
+            cancellation.ThrowIfCancellationRequested();
+            var length = Length;
+            if (query.Length == 0 || query.Length > length || selection.Start < 0 ||
+                selection.End < selection.Start || selection.End > length) return null;
+            byte[] needle;
+            try { needle = Utf8.GetBytes(query); }
+            catch (EncoderFallbackException) { return null; }
+            var width = query.Length;
+            var step = Math.Max(65_536L, width);
+            var comparison = matchCase ? StringComparison.Ordinal : StringComparison.OrdinalIgnoreCase;
+            SourceSpan? nativeMatch = null;
+            Native.MatchVisitor visit = (_, range) =>
+            {
+                nativeMatch = new SourceSpan((long)range.Start, (long)range.End);
+                return false;
+            };
+            long ScalarFloor(long point) => LineAt(point).HasValue ? point : point - 1;
+
+            SourceSpan? Scan(long from, long to, long ceiling)
+            {
+                var edge = backward ? to : from;
+                while (backward ? edge > from : edge < to)
+                {
+                    cancellation.ThrowIfCancellationRequested();
+                    var first = backward ? ScalarFloor(Math.Max(from, edge - step)) : edge;
+                    var last = backward ? edge : ScalarFloor(Math.Min(to, edge + step));
+                    // A match starting at last cannot fit in this window. The remainder
+                    // of a match that started before last can still cross the boundary.
+                    var end = ScalarFloor(Math.Min(ceiling, last + width - 1));
+                    if (!backward && matchCase)
+                    {
+                        nativeMatch = null;
+                        if (Native.hick_editor_visit_literal_utf16(Handle, (nuint)first, (nuint)end,
+                            needle, (nuint)needle.Length, 0, visit) == 0 && nativeMatch is { } found)
+                            return found;
+                    }
+                    else if (Read(new SourceSpan(first, end)) is { } text)
+                    {
+                        var offset = backward ? text.LastIndexOf(query, comparison) : text.IndexOf(query, comparison);
+                        if (offset >= 0) return new SourceSpan(first + offset, first + offset + width);
+                    }
+                    edge = backward ? first : last;
+                }
+                return null;
+            }
+
+            var origin = ScalarFloor(backward ? selection.Start : selection.End);
+            return backward ? Scan(0, origin, origin) ?? Scan(0, length, length)
+                : Scan(origin, length, length) ?? Scan(0, origin, length);
+        }
+
+        internal bool SplitsCrlf(long offset) => offset > 0 && offset < Length &&
+            Read(new SourceSpan(offset - 1, offset + 1)) == "\r\n";
+
+        internal SourceSpan[]? FindAllLiterals(string query, bool matchCase, CancellationToken cancellation)
+        {
+            cancellation.ThrowIfCancellationRequested();
+            if (query.Length == 0) return [];
+            byte[] needle;
+            try { needle = Utf8.GetBytes(query); }
+            catch (EncoderFallbackException) { return []; }
+
+            var results = new List<SourceSpan>();
+            var length = Length;
+            var cut = 0L;
+            bool Add(long start, long end)
+            {
+                if (start >= cut || cancellation.IsCancellationRequested) return false;
+                results.Add(new SourceSpan(start, end));
+                return results.Count <= MatchLimit;
+            }
+            Native.MatchVisitor visit = (_, range) => Add((long)range.Start, (long)range.End);
+            long ScalarFloor(long point) => LineAt(point).HasValue ? point : point - 1;
+            for (var start = 0L; start < length;)
+            {
+                cancellation.ThrowIfCancellationRequested();
+                cut = ScalarFloor(Math.Min(length, start + 65_536));
+                var end = ScalarFloor(Math.Min(length, cut + query.Length - 1));
+                if (matchCase)
+                {
+                    if (Native.hick_editor_visit_literal_utf16(Handle, (nuint)start, (nuint)end, needle,
+                        (nuint)needle.Length, 0, visit) != 0) return [];
+                }
+                else if (Read(new SourceSpan(start, end)) is { } text)
+                {
+                    for (var offset = 0; offset <= text.Length - query.Length;)
+                    {
+                        var found = text.IndexOf(query, offset, StringComparison.OrdinalIgnoreCase);
+                        if (found < 0 || !Add(start + found, start + found + query.Length)) break;
+                        offset = found + query.Length;
+                    }
+                }
+                cancellation.ThrowIfCancellationRequested();
+                if (results.Count > MatchLimit) return null;
+                start = results.Count == 0 ? cut : Math.Max(cut, results[^1].End);
+            }
+            return results.ToArray();
+        }
+
+        public void Dispose() => Handle.Dispose();
+    }
+}
+
+internal sealed record MarkdownBlock(
+    [property: JsonPropertyName("first")] long First,
+    [property: JsonPropertyName("end")] long End,
+    [property: JsonPropertyName("rows")] MarkdownCell[][]? Rows,
+    [property: JsonPropertyName("equation")] string? Equation,
+    [property: JsonPropertyName("inline")] long[]? Inline)
+{
+    internal SourceSpan? InlineSpan => Inline is [var start, var end] && start >= 0 && end > start
+        ? new SourceSpan(start, end) : null;
+}
+
+internal sealed record MarkdownCell(
+    [property: JsonPropertyName("text")] string Text,
+    [property: JsonPropertyName("range")] long[]? Range)
+{
+    internal SourceSpan? Span => Range is [var start, var end] && start >= 0 && end > start
+        ? new SourceSpan(start, end) : null;
+}
+
+internal sealed class MarkdownPreviewIndex
+{
+    private readonly record struct Entry(long Start, long End, MarkdownBlock Block);
+    private readonly Entry[] blocks;
+    private readonly Entry[] formulas;
+
+    internal static MarkdownPreviewIndex Empty { get; } = new([]);
+    internal bool IsEmpty => blocks.Length == 0 && formulas.Length == 0;
+    internal bool HasInline => formulas.Length != 0;
+
+    internal MarkdownPreviewIndex(IEnumerable<MarkdownBlock> source)
+    {
+        var rails = new List<Entry>();
+        var inline = new List<Entry>();
+        foreach (var block in source)
+        {
+            if (block.Inline is null) rails.Add(new Entry(block.First, block.First + 1, block));
+            else if (block.InlineSpan is { } span) inline.Add(new Entry(span.Start, span.End, block));
+        }
+        blocks = rails.OrderBy(entry => entry.Start).ToArray();
+        formulas = inline.OrderBy(entry => entry.Start).ToArray();
+    }
+
+    internal IEnumerable<MarkdownBlock> BlocksIn(long first, long end) => InRange(blocks, first, end);
+    internal IEnumerable<MarkdownBlock> InlineIn(SourceSpan offsets) => InRange(formulas, offsets.Start, offsets.End);
+
+    private static IEnumerable<MarkdownBlock> InRange(Entry[] entries, long first, long end)
+    {
+        var low = 0;
+        var high = entries.Length;
+        while (low < high)
+        {
+            var middle = low + (high - low) / 2;
+            if (entries[middle].Start < first) low = middle + 1;
+            else high = middle;
+        }
+        for (var i = low; i < entries.Length && entries[i].Start < end; i++)
+        {
+            if (entries[i].End <= end) yield return entries[i].Block;
+        }
+    }
+}
+
+[StructLayout(LayoutKind.Sequential)]
+internal struct NativeRange
+{
+    internal nuint Start;
+    internal nuint End;
+}
+
+internal sealed class BufferHandle() : SafeHandleZeroOrMinusOneIsInvalid(true)
+{
+    protected override bool ReleaseHandle()
+    {
+        Native.hick_editor_close(handle);
+        return true;
+    }
+}
+
+internal sealed class SnapshotHandle() : SafeHandleZeroOrMinusOneIsInvalid(true)
+{
+    protected override bool ReleaseHandle()
+    {
+        Native.hick_editor_release(handle);
+        return true;
+    }
+}
+
+internal sealed class ReplicaHandle() : SafeHandleZeroOrMinusOneIsInvalid(true)
+{
+    protected override bool ReleaseHandle()
+    {
+        Native.hick_editor_replica_close(handle);
+        return true;
+    }
+}
+
+internal sealed class BlobHandle() : SafeHandleZeroOrMinusOneIsInvalid(true)
+{
+    protected override bool ReleaseHandle()
+    {
+        Native.hick_editor_blob_close(handle);
+        return true;
+    }
+}
+
+internal sealed class MarkdownIndexHandle() : SafeHandleZeroOrMinusOneIsInvalid(true)
+{
+    protected override bool ReleaseHandle()
+    {
+        Native.hick_editor_markdown_tables_close(handle);
+        return true;
+    }
+}
+
+internal sealed class CodeWrapHandle() : SafeHandleZeroOrMinusOneIsInvalid(true)
+{
+    protected override bool ReleaseHandle()
+    {
+        Native.hick_editor_code_wrap_index_close(handle);
+        return true;
+    }
+}
+
+internal sealed class WrapHandle() : SafeHandleZeroOrMinusOneIsInvalid(true)
+{
+    protected override bool ReleaseHandle()
+    {
+        Native.hick_editor_wrap_close(handle);
+        return true;
+    }
+}
+
+[StructLayout(LayoutKind.Sequential)]
+internal struct NativeWrapRow
+{
+    internal nuint Start, End, Next;
+    internal uint Indent;
+}
+
+internal static class Native
+{
+    private const string Library = "hick_editor";
+
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+    [return: MarshalAs(UnmanagedType.I1)]
+    internal delegate bool MatchVisitor(nint context, NativeRange range);
+    [DllImport(Library, CallingConvention = CallingConvention.Cdecl)]
+    internal static extern int hick_editor_visit_literal_utf16(SnapshotHandle snapshot, nuint start, nuint end,
+        byte[] needle, nuint length, nint context, MatchVisitor visit);
+
+    [DllImport(Library, CallingConvention = CallingConvention.Cdecl)]
+    internal static extern ReplicaHandle hick_editor_replica_open_with_history(uint clientId);
+    [DllImport(Library, CallingConvention = CallingConvention.Cdecl)]
+    internal static extern void hick_editor_replica_close(nint replica);
+    [DllImport(Library, CallingConvention = CallingConvention.Cdecl)]
+    internal static extern SnapshotHandle hick_editor_replica_snapshot(ReplicaHandle replica);
+    [DllImport(Library, CallingConvention = CallingConvention.Cdecl)]
+    internal static extern BlobHandle hick_editor_replica_replace(ReplicaHandle replica, SnapshotHandle snapshot,
+        nuint start, nuint end, byte[] bytes, nuint length);
+    [DllImport(Library, CallingConvention = CallingConvention.Cdecl)]
+    internal static extern BlobHandle hick_editor_replica_replace_utf16_many(ReplicaHandle replica,
+        SnapshotHandle snapshot, byte[] packed, nuint length, nuint count);
+    [DllImport(Library, CallingConvention = CallingConvention.Cdecl)]
+    internal static extern BlobHandle hick_editor_replica_vector(ReplicaHandle replica);
+    [DllImport(Library, CallingConvention = CallingConvention.Cdecl)]
+    internal static extern BlobHandle hick_editor_replica_diff(ReplicaHandle replica, byte[] vector, nuint length);
+    [DllImport(Library, CallingConvention = CallingConvention.Cdecl)]
+    internal static extern int hick_editor_replica_apply(ReplicaHandle replica, byte[] update, nuint length);
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+    internal delegate void ReplicaObserver(nint context, NativeRange range, nint text, nuint length);
+    [DllImport(Library, CallingConvention = CallingConvention.Cdecl)]
+    internal static extern int hick_editor_replica_apply_observed(ReplicaHandle replica, byte[] update, nuint length,
+        nint context, ReplicaObserver observe);
+    [DllImport(Library, CallingConvention = CallingConvention.Cdecl)]
+    [return: MarshalAs(UnmanagedType.I1)]
+    internal static extern bool hick_editor_replica_can_replay_history(ReplicaHandle replica, [MarshalAs(UnmanagedType.I1)] bool undo);
+    [DllImport(Library, CallingConvention = CallingConvention.Cdecl)]
+    internal static extern BlobHandle hick_editor_replica_replay_history(ReplicaHandle replica, [MarshalAs(UnmanagedType.I1)] bool undo);
+    [DllImport(Library, CallingConvention = CallingConvention.Cdecl)]
+    internal static extern BlobHandle hick_editor_replica_replay_history_observed(ReplicaHandle replica,
+        [MarshalAs(UnmanagedType.I1)] bool undo, nint context, ReplicaObserver observe);
+    [DllImport(Library, CallingConvention = CallingConvention.Cdecl)]
+    internal static extern BlobHandle hick_editor_replica_anchor(ReplicaHandle replica, SnapshotHandle snapshot,
+        nuint offset, [MarshalAs(UnmanagedType.I1)] bool right);
+    [DllImport(Library, CallingConvention = CallingConvention.Cdecl)]
+    internal static extern int hick_editor_replica_resolve(ReplicaHandle replica, byte[] anchor, nuint length, out nuint offset);
+    [DllImport(Library, CallingConvention = CallingConvention.Cdecl)]
+    internal static extern nint hick_editor_blob_data(BlobHandle blob);
+    [DllImport(Library, CallingConvention = CallingConvention.Cdecl)]
+    internal static extern nuint hick_editor_blob_len(BlobHandle blob);
+    [DllImport(Library, CallingConvention = CallingConvention.Cdecl)]
+    internal static extern void hick_editor_blob_close(nint blob);
+
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+    [return: MarshalAs(UnmanagedType.I1)]
+    internal delegate bool WrapMeasure(nint context, nuint byteOffset, out uint width);
+
+    [DllImport(Library, CallingConvention = CallingConvention.Cdecl)]
+    internal static extern WrapHandle hick_editor_wrap_prose(byte[] source, nuint length, uint width,
+        [MarshalAs(UnmanagedType.I1)] bool balanced, nint context, WrapMeasure measure);
+    [DllImport(Library, CallingConvention = CallingConvention.Cdecl)]
+    internal static extern WrapHandle hick_editor_wrap_code(byte[] source, nuint length, uint width,
+        uint indent, nint context, WrapMeasure measure);
+    [DllImport(Library, CallingConvention = CallingConvention.Cdecl)]
+    internal static extern CodeWrapHandle hick_editor_code_wrap_index_snapshot(SnapshotHandle snapshot, nuint start, nuint end);
+    [DllImport(Library, CallingConvention = CallingConvention.Cdecl)]
+    internal static extern void hick_editor_code_wrap_index_close(nint index);
+    [DllImport(Library, CallingConvention = CallingConvention.Cdecl)]
+    internal static extern WrapHandle hick_editor_code_wrap_window(CodeWrapHandle index, nuint start, nuint end,
+        uint width, uint indent, nint context, WrapMeasure measure);
+    [DllImport(Library, CallingConvention = CallingConvention.Cdecl)]
+    internal static extern nuint hick_editor_wrap_count(WrapHandle rows);
+    [DllImport(Library, CallingConvention = CallingConvention.Cdecl)]
+    [return: MarshalAs(UnmanagedType.I1)]
+    internal static extern bool hick_editor_wrap_row(WrapHandle rows, nuint index, out NativeWrapRow row);
+    [DllImport(Library, CallingConvention = CallingConvention.Cdecl)]
+    internal static extern void hick_editor_wrap_close(nint rows);
+
+    [DllImport(Library, CallingConvention = CallingConvention.Cdecl)]
+    internal static extern BufferHandle hick_editor_open(byte[] input, nuint length);
+    [DllImport(Library, CallingConvention = CallingConvention.Cdecl)]
+    internal static extern void hick_editor_close(nint buffer);
+    [DllImport(Library, CallingConvention = CallingConvention.Cdecl)]
+    internal static extern SnapshotHandle hick_editor_snapshot(BufferHandle buffer);
+    [DllImport(Library, CallingConvention = CallingConvention.Cdecl)]
+    [return: MarshalAs(UnmanagedType.I1)]
+    internal static extern bool hick_editor_snapshot_equal(SnapshotHandle first, SnapshotHandle second);
+    [DllImport(Library, CallingConvention = CallingConvention.Cdecl)]
+    internal static extern MarkdownIndexHandle hick_editor_markdown_blocks(SnapshotHandle snapshot);
+
+    [DllImport(Library, CallingConvention = CallingConvention.Cdecl)]
+    internal static extern MarkdownIndexHandle hick_editor_markdown_rich(SnapshotHandle snapshot);
+
+    [DllImport(Library, CallingConvention = CallingConvention.Cdecl)]
+    internal static extern MarkdownIndexHandle hick_editor_markdown_opening(SnapshotHandle snapshot,
+        [MarshalAs(UnmanagedType.I1)] bool equations, [MarshalAs(UnmanagedType.I1)] bool inlineMath);
+    [DllImport(Library, CallingConvention = CallingConvention.Cdecl)]
+    [return: MarshalAs(UnmanagedType.I1)]
+    internal static extern bool hick_editor_markdown_cell_is_literal(byte[] data, nuint length);
+    [DllImport(Library, CallingConvention = CallingConvention.Cdecl)]
+    internal static extern nint hick_editor_markdown_tables_data(MarkdownIndexHandle index, out nuint length);
+    [DllImport(Library, CallingConvention = CallingConvention.Cdecl)]
+    internal static extern void hick_editor_markdown_tables_close(nint index);
+    [DllImport(Library, CallingConvention = CallingConvention.Cdecl)]
+    internal static extern void hick_editor_release(nint snapshot);
+    [DllImport(Library, CallingConvention = CallingConvention.Cdecl)]
+    internal static extern nuint hick_editor_utf16_length(SnapshotHandle snapshot);
+    [DllImport(Library, CallingConvention = CallingConvention.Cdecl)]
+    internal static extern nuint hick_editor_line_count(SnapshotHandle snapshot);
+    [DllImport(Library, CallingConvention = CallingConvention.Cdecl)]
+    internal static extern int hick_editor_line_utf16(SnapshotHandle snapshot, nuint line, out NativeRange span);
+    [DllImport(Library, CallingConvention = CallingConvention.Cdecl)]
+    internal static extern int hick_editor_line_at(SnapshotHandle snapshot, nuint offset, out nuint line);
+    [DllImport(Library, CallingConvention = CallingConvention.Cdecl)]
+    internal static extern int hick_editor_utf8_range(SnapshotHandle snapshot, nuint start, nuint end, out NativeRange bytes);
+    [DllImport(Library, CallingConvention = CallingConvention.Cdecl)]
+    internal static extern int hick_editor_read_utf8(SnapshotHandle snapshot, nuint start,
+        nuint end, [Out] byte[] output, nuint capacity);
+    [DllImport(Library, CallingConvention = CallingConvention.Cdecl)]
+    internal static extern int hick_editor_replace(BufferHandle buffer, SnapshotHandle snapshot,
+        nuint start, nuint end, byte[] input, nuint length);
+    [DllImport(Library, CallingConvention = CallingConvention.Cdecl)]
+    internal static extern int hick_editor_replace_utf16_many(BufferHandle buffer,
+        SnapshotHandle snapshot, byte[] packed, nuint length, nuint count);
+}
+internal sealed record ReplacementBatch(ReplicaSourceEdit[] Forward, ReplicaSourceEdit[] Inverse)
+{
+    internal static ReplacementBatch? Prepare(EditorBuffer.Snapshot source, SourceSpan[] ranges, string text,
+        CancellationToken cancellation)
+    {
+        var forward = new List<ReplicaSourceEdit>(ranges.Length);
+        var inverse = new List<ReplicaSourceEdit>(ranges.Length);
+        var delta = 0L;
+        foreach (var range in ranges)
+        {
+            cancellation.ThrowIfCancellationRequested();
+            if (source.SplitsCrlf(range.Start) || source.SplitsCrlf(range.End) || source.Read(range) is not { } original)
+                return null;
+            if (original == text) continue;
+            var start = range.Start + delta;
+            var end = start + text.Length;
+            forward.Add(new(range.Start, range.End, text));
+            inverse.Add(new(start, end, original));
+            delta = end - range.End;
+        }
+        return new(forward.ToArray(), inverse.ToArray());
+    }
+
+    internal WindowSelection MapSelection(WindowSelection before)
+    {
+        long Map(long offset)
+        {
+            var delta = 0L;
+            for (var index = 0; index < Forward.Length; index++)
+            {
+                var edit = Forward[index];
+                if (offset <= edit.Start) break;
+                if (offset < edit.End) return Inverse[index].End;
+                delta = Inverse[index].End - edit.End;
+            }
+            return offset + delta;
+        }
+        return before with { Start = Map(before.Start), End = Map(before.End) };
+    }
+}
+
+internal sealed class EditHistory
+{
+    private const int Capacity = 256;
+    private sealed record Entry(long At, string Removed, string Inserted, WindowSelection Before, WindowSelection After,
+        ReplacementBatch? Batch = null);
+    private readonly List<Entry> entries = [];
+    private int position;
+
+    internal bool Available(bool undo) => undo ? position > 0 : position < entries.Count;
+
+    internal void Clear()
+    {
+        entries.Clear();
+        position = 0;
+    }
+
+    internal void Record(long at, string removed, string inserted, WindowSelection before, WindowSelection after) =>
+        Record(new Entry(at, removed, inserted, before, after));
+
+    internal void Record(ReplacementBatch batch, WindowSelection before, WindowSelection after) =>
+        Record(new Entry(0, "", "", before, after, batch));
+
+    private void Record(Entry entry)
+    {
+        entries.RemoveRange(position, entries.Count - position);
+        entries.Add(entry);
+        if (entries.Count > Capacity) entries.RemoveAt(0);
+        position = entries.Count;
+    }
+
+    internal bool Replay(EditorBuffer buffer, EditorBuffer.Snapshot source, bool undo, out WindowSelection selected) =>
+        Replay(buffer, source, undo, out selected, out _);
+
+    internal bool Replay(EditorBuffer buffer, EditorBuffer.Snapshot source, bool undo,
+                         out WindowSelection selected, out (SourceSpan Range, string Text, ReplicaSourceEdit[]? Batch) edit)
+    {
+        selected = default;
+        edit = default;
+        if (!Available(undo)) return false;
+        var entry = entries[undo ? position - 1 : position];
+        if (entry.Batch is { } batch)
+        {
+            var writes = undo ? batch.Inverse : batch.Forward;
+            var originals = undo ? batch.Forward : batch.Inverse;
+            for (var index = 0; index < writes.Length; index++)
+            {
+                var span = new SourceSpan(writes[index].Start, writes[index].End);
+                if (source.Read(span) != originals[index].Text) return false;
+            }
+            if (!buffer.ReplaceMany(source, writes, out _)) return false;
+            position += undo ? -1 : 1;
+            selected = undo ? entry.Before : entry.After;
+            edit = (default, "", writes);
+            return true;
+        }
+        var expected = undo ? entry.Inserted : entry.Removed;
+        var range = new SourceSpan(entry.At, entry.At + expected.Length);
+        var replacement = undo ? entry.Removed : entry.Inserted;
+        if (!string.Equals(source.Read(range), expected, StringComparison.Ordinal) || !buffer.Replace(source, range, replacement))
+            return false;
+        position += undo ? -1 : 1;
+        selected = undo ? entry.Before : entry.After;
+        edit = (range, replacement, null);
+        return true;
+    }
+}

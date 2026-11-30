@@ -1,0 +1,1724 @@
+#include "rust_editor.hpp"
+
+#ifdef HICK_EDITOR_GTK_ROOMS
+#include "editor_room.hpp"
+#endif
+
+#include <algorithm>
+#include <filesystem>
+#include <fstream>
+#include <iostream>
+#include <iterator>
+#include <memory>
+#include <source_location>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+using namespace hick_editor::gtk4;
+
+void require(bool passed, const char *message) {
+    if (!passed)
+        throw std::runtime_error(message);
+}
+
+void check_text(GtkWidget *widget, const std::string &expected,
+                std::source_location at = std::source_location::current()) {
+    if (!hick_editor_snapshot_equal_bytes(editor_snapshot(widget),
+            reinterpret_cast<const uint8_t *>(expected.data()), expected.size()))
+        throw std::runtime_error("Unexpected source text at replay line " + std::to_string(at.line()));
+}
+
+GtkTextBuffer *native(GtkWidget *widget) {
+    return gtk_text_view_get_buffer(editor_text_view(widget));
+}
+
+std::string clipboard_text(GtkWidget *editor) {
+    struct Transfer {
+        GMainLoop *loop;
+        gchar *text = nullptr;
+    } transfer{g_main_loop_new(nullptr, FALSE)};
+    auto *cancel = g_cancellable_new();
+    const auto timeout = g_timeout_add(5000, +[](gpointer data) -> gboolean {
+        g_cancellable_cancel(G_CANCELLABLE(data));
+        return G_SOURCE_CONTINUE;
+    }, cancel);
+    auto *clipboard = gtk_widget_get_clipboard(GTK_WIDGET(editor_text_view(editor)));
+    gdk_clipboard_read_text_async(clipboard, cancel, +[](GObject *object, GAsyncResult *result, gpointer data) {
+        auto &transfer = *static_cast<Transfer *>(data);
+        transfer.text = gdk_clipboard_read_text_finish(GDK_CLIPBOARD(object), result, nullptr);
+        g_main_loop_quit(transfer.loop);
+    }, &transfer);
+    g_main_loop_run(transfer.loop);
+    g_source_remove(timeout);
+    g_main_loop_unref(transfer.loop);
+    g_object_unref(cancel);
+    require(transfer.text, "Could not read the GTK clipboard");
+    std::string value(transfer.text);
+    g_free(transfer.text);
+    return value;
+}
+
+void await_text(GtkWidget *widget, const std::string &expected) {
+    const auto until = g_get_monotonic_time() + 5 * G_TIME_SPAN_SECOND;
+    while (g_get_monotonic_time() < until) {
+        if (hick_editor_snapshot_equal_bytes(editor_snapshot(widget),
+                reinterpret_cast<const uint8_t *>(expected.data()), expected.size()))
+            return;
+        if (!g_main_context_iteration(nullptr, FALSE))
+            g_usleep(1000);
+    }
+    check_text(widget, expected);
+}
+
+GtkWidget *mount_widget(GtkWindow *window, GtkWidget *editor) {
+    require(editor, "Could not open the Rust buffer");
+    gtk_window_set_child(window, editor);
+    gtk_window_present(window);
+    for (int frame = 0; frame < 200 && gtk_widget_get_width(editor) == 0; ++frame) {
+        while (g_main_context_iteration(nullptr, FALSE)) {}
+        g_usleep(2000);
+    }
+    require(gtk_widget_get_width(editor) > 0, "GTK did not allocate the mounted editor");
+    return editor;
+}
+
+GtkWidget *mount(GtkWindow *window, const std::string &source) {
+    return mount_widget(window, create_editor(source));
+}
+
+void settle_viewport() {
+    for (int turn = 0; turn < 16; ++turn) {
+        while (g_main_context_iteration(nullptr, FALSE)) {}
+        g_usleep(2000);
+    }
+}
+
+std::vector<uint8_t> capture_text_view(GtkWindow *window, GtkTextView *view) {
+    auto *widget = GTK_WIDGET(view);
+    const auto width = gtk_widget_get_width(widget), height = gtk_widget_get_height(widget);
+    const std::unique_ptr<GdkPaintable, decltype(&g_object_unref)> paintable(
+        gtk_widget_paintable_new(widget), g_object_unref);
+    auto *snapshot = gtk_snapshot_new();
+    gdk_paintable_snapshot(paintable.get(), GDK_SNAPSHOT(snapshot), width, height);
+    const std::unique_ptr<GskRenderNode, decltype(&gsk_render_node_unref)> scene(
+        gtk_snapshot_free_to_node(snapshot), gsk_render_node_unref);
+    require(bool(scene), "Could not capture the mounted GTK editor");
+    graphene_rect_t bounds;
+    graphene_rect_init(&bounds, 0, 0, width, height);
+    const std::unique_ptr<GdkTexture, decltype(&g_object_unref)> texture(
+        gsk_renderer_render_texture(gtk_native_get_renderer(GTK_NATIVE(window)), scene.get(), &bounds),
+        g_object_unref);
+    require(bool(texture), "Could not render the GTK editor snapshot");
+    const auto stride = static_cast<size_t>(gdk_texture_get_width(texture.get())) * 4;
+    std::vector<uint8_t> pixels(stride * gdk_texture_get_height(texture.get()));
+    gdk_texture_download(texture.get(), pixels.data(), stride);
+    return pixels;
+}
+
+void check_native_action_parity(GtkWindow *window) {
+    std::string source = "one café 😀 e\u0301 abc אבג ";
+    for (int word = 0; word < 90; ++word)
+        source += "wrap ";
+    source += "\nsecond line\n";
+    struct State {
+        std::string text;
+        int anchor, caret, x, y, height, viewport_width, viewport_height;
+        std::vector<uint8_t> pixels;
+    };
+    const auto replay = [&](GtkTextView *view, GtkWidget *editor) {
+        auto *buffer = gtk_text_view_get_buffer(view);
+        GtkTextIter start;
+        gtk_text_buffer_get_start_iter(buffer, &start);
+        gtk_text_buffer_place_cursor(buffer, &start);
+        require(gtk_widget_grab_focus(GTK_WIDGET(view)), "Could not focus the GTK comparison view");
+        std::vector<State> states;
+        const auto capture = [&] {
+            settle_viewport();
+            GtkTextIter first, last, anchor, caret;
+            gtk_text_buffer_get_bounds(buffer, &first, &last);
+            gtk_text_buffer_get_iter_at_mark(buffer, &anchor, gtk_text_buffer_get_selection_bound(buffer));
+            gtk_text_buffer_get_iter_at_mark(buffer, &caret, gtk_text_buffer_get_insert(buffer));
+            const std::unique_ptr<char, decltype(&g_free)> text(gtk_text_iter_get_text(&first, &last), g_free);
+            GdkRectangle location, viewport;
+            gtk_text_view_get_iter_location(view, &caret, &location);
+            gtk_text_view_get_visible_rect(view, &viewport);
+            states.push_back({text.get(), gtk_text_iter_get_offset(&anchor), gtk_text_iter_get_offset(&caret),
+                location.x - viewport.x, location.y - viewport.y, location.height, viewport.width,
+                viewport.height, capture_text_view(window, view)});
+            if (editor)
+                check_text(editor, states.back().text);
+        };
+        const auto move = [&](GtkMovementStep step, int count, bool extend) {
+            g_signal_emit_by_name(view, "move-cursor", step, count, extend ? TRUE : FALSE);
+            capture();
+        };
+        capture();
+        move(GTK_MOVEMENT_VISUAL_POSITIONS, 9, false);
+        move(GTK_MOVEMENT_VISUAL_POSITIONS, 1, true);
+        g_signal_emit_by_name(view, "backspace");
+        capture();
+        g_signal_emit_by_name(view, "insert-at-cursor", "🦀");
+        capture();
+        move(GTK_MOVEMENT_DISPLAY_LINES, 1, false);
+        move(GTK_MOVEMENT_DISPLAY_LINE_ENDS, 1, true);
+        move(GTK_MOVEMENT_WORDS, -1, true);
+        g_signal_emit_by_name(view, "insert-at-cursor", " new ");
+        capture();
+        return states;
+    };
+
+    auto *stock = GTK_TEXT_VIEW(gtk_text_view_new());
+    gtk_text_view_set_monospace(stock, TRUE);
+    gtk_text_view_set_wrap_mode(stock, GTK_WRAP_WORD_CHAR);
+    gtk_text_buffer_set_text(gtk_text_view_get_buffer(stock), source.c_str(), -1);
+    auto *box = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 0);
+    auto *scroll = gtk_scrolled_window_new();
+    gtk_widget_set_hexpand(scroll, TRUE);
+    gtk_widget_set_vexpand(scroll, TRUE);
+    gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(scroll), GTK_POLICY_AUTOMATIC, GTK_POLICY_EXTERNAL);
+    gtk_scrolled_window_set_child(GTK_SCROLLED_WINDOW(scroll), GTK_WIDGET(stock));
+    gtk_box_append(GTK_BOX(box), scroll);
+    gtk_box_append(GTK_BOX(box), gtk_scrollbar_new(GTK_ORIENTATION_VERTICAL, nullptr));
+    mount_widget(window, box);
+    const auto expected = replay(stock, nullptr);
+    auto *editor = mount(window, source);
+    editor_set_native_wrap(editor, GTK_WRAP_WORD_CHAR);
+    const auto actual = replay(editor_text_view(editor), editor);
+    for (size_t step = 0; step < expected.size(); ++step) {
+        const auto &a = expected[step], &b = actual[step];
+        const auto suffix = " at GTK action step " + std::to_string(step);
+        if (a.text != b.text || a.anchor != b.anchor || a.caret != b.caret)
+            throw std::runtime_error("Native text or directed selection differed" + suffix);
+        if (a.x != b.x || a.y != b.y || a.height != b.height ||
+            a.viewport_width != b.viewport_width || a.viewport_height != b.viewport_height)
+            throw std::runtime_error("Native caret position or viewport size differed" + suffix);
+        if (a.pixels != b.pixels)
+            throw std::runtime_error("Native viewport pixels differed" + suffix);
+    }
+    std::cout << "Matched stock GTK text, selection, caret geometry and pixels for "
+              << actual.size() << " action states\n";
+}
+
+struct VisibleSpot {
+    std::string line;
+    int inset;
+    bool operator==(const VisibleSpot &) const = default;
+};
+
+VisibleSpot visible_spot(GtkTextView *view) {
+    GdkRectangle viewport;
+    gtk_text_view_get_visible_rect(view, &viewport);
+    GtkTextIter first;
+    int top;
+    gtk_text_view_get_line_at_y(view, &first, viewport.y, &top);
+    auto last = first;
+    gtk_text_iter_forward_to_line_end(&last);
+    auto *line = gtk_text_buffer_get_text(gtk_text_view_get_buffer(view), &first, &last, TRUE);
+    VisibleSpot spot{line, viewport.y - top};
+    g_free(line);
+    return spot;
+}
+
+void check_scrolling(GtkWindow *window, bool wrap) {
+    std::string source;
+    const std::string continuation = wrap ? " " + std::string(110, 'x') : std::string{};
+    for (int row = 0; row < 1200; ++row)
+        source += "source row " + std::to_string(row) + continuation + '\n';
+    auto *editor = mount(window, source);
+    if (wrap)
+        editor_set_native_wrap(editor, GTK_WRAP_WORD_CHAR);
+    auto *view = editor_text_view(editor);
+    auto *pixels = gtk_scrollable_get_vadjustment(GTK_SCROLLABLE(view));
+    auto *rows = editor_source_rows(editor);
+    auto *buffer = native(editor);
+    GtkTextIter anchor, caret;
+    gtk_text_buffer_get_iter_at_offset(buffer, &anchor, 9);
+    gtk_text_buffer_get_iter_at_offset(buffer, &caret, 3);
+    gtk_text_buffer_select_range(buffer, &caret, &anchor);
+    settle_viewport();
+    g_signal_emit_by_name(view, "move-viewport", GTK_SCROLL_PAGES, 1);
+    settle_viewport();
+    require(gtk_adjustment_get_value(rows) > 0, "GTK viewport movement did not update the source scrollbar");
+
+    for (int window = 0; window < 4; ++window) {
+        const auto previous = gtk_adjustment_get_value(rows);
+        gtk_adjustment_set_value(pixels,
+            gtk_adjustment_get_upper(pixels) - gtk_adjustment_get_page_size(pixels) - 3);
+        const auto before = visible_spot(view);
+        settle_viewport();
+        require(gtk_adjustment_get_value(rows) > previous, "GTK scrolling stopped at a mounted window edge");
+        require(visible_spot(view) == before, "Remount moved the top visible line or its pixel inset");
+        require(gtk_text_buffer_get_line_count(buffer) <= 193, "Scrolling overfilled the native buffer");
+    }
+    const auto far = gtk_adjustment_get_value(rows);
+    require(far > 300, "The native viewport stayed within the first source window");
+    if (wrap) {
+        const auto line = visible_spot(view).line;
+        editor_set_native_wrap(editor, GTK_WRAP_NONE);
+        settle_viewport();
+        require(visible_spot(view).line == line, "Unwrapping moved to another logical source row");
+        editor_set_native_wrap(editor, GTK_WRAP_WORD_CHAR);
+        settle_viewport();
+        require(visible_spot(view).line == line, "Wrapping moved to another logical source row");
+    }
+    g_signal_emit_by_name(view, "insert-at-cursor", "wrong");
+    check_text(editor, source);
+    for (int window = 0; window < 2; ++window) {
+        const auto previous = gtk_adjustment_get_value(rows);
+        gtk_adjustment_set_value(pixels, 0);
+        settle_viewport();
+        require(gtk_adjustment_get_value(rows) < previous, "GTK scrolling could not move to the preceding window");
+    }
+    gtk_adjustment_set_value(rows, 0);
+    settle_viewport();
+    gtk_text_buffer_get_iter_at_mark(buffer, &caret, gtk_text_buffer_get_insert(buffer));
+    gtk_text_buffer_get_iter_at_mark(buffer, &anchor, gtk_text_buffer_get_selection_bound(buffer));
+    require(gtk_text_iter_get_offset(&caret) == 3 && gtk_text_iter_get_offset(&anchor) == 9,
+            "Scrolling changed the directed source selection");
+
+    gtk_adjustment_set_value(rows, 800);
+    settle_viewport();
+    require(!gtk_text_buffer_get_has_selection(buffer), "Expected selection to lie outside the mounted window");
+    g_signal_emit_by_name(view, "cut-clipboard");
+    require(clipboard_text(editor) == source.substr(3, 6), "Cut ignored the offscreen source selection");
+    check_text(editor, source.substr(0, 3) + source.substr(9));
+    gtk_widget_activate_action(GTK_WIDGET(view), "text.undo", nullptr);
+    check_text(editor, source);
+}
+
+// Exercise the GTK preedit signal and the buffer actions used to commit it.
+// The signal replay checks the host's edit and layout boundaries.
+void check_composition(GtkWindow *window) {
+    const std::string source = "😀head\r\n";
+    std::string tail;
+    for (int n = 0; n < 900; ++n) tail += "row " + std::to_string(n) + "\r\n";
+    auto *editor = mount(window, source + tail);
+    auto *view = editor_text_view(editor);
+    auto *buffer = native(editor);
+    auto *rows = editor_source_rows(editor);
+    g_signal_emit_by_name(view, "insert-at-cursor", "!");
+    const auto before = "!" + source + tail;
+    const auto select_emoji = [&] {
+        GtkTextIter first, last;
+        gtk_text_buffer_get_iter_at_offset(buffer, &first, 1);
+        gtk_text_buffer_get_iter_at_offset(buffer, &last, 2);
+        gtk_text_buffer_select_range(buffer, &last, &first);
+    };
+    select_emoji();
+    for (const char *candidate : {"候補", "確認"}) {
+        g_signal_emit_by_name(view, "preedit-changed", candidate);
+        gtk_widget_activate_action(GTK_WIDGET(view), "text.undo", nullptr);
+        g_signal_emit_by_name(view, "cut-clipboard");
+        check_text(editor, before);
+    }
+    editor_set_native_wrap(editor, GTK_WRAP_WORD_CHAR);
+    editor_set_native_wrap(editor, GTK_WRAP_CHAR);
+    gtk_adjustment_set_value(rows, 800);
+    settle_viewport();
+    require(!editor_reveal(editor, 0), "GTK revealed source during native preedit");
+    require(gtk_text_view_get_wrap_mode(view) == GTK_WRAP_NONE && gtk_text_buffer_get_has_selection(buffer),
+            "GTK rebuilt the composing viewport or selection");
+    g_signal_emit_by_name(view, "preedit-changed", "");
+    settle_viewport();
+    require(gtk_text_view_get_wrap_mode(view) == GTK_WRAP_CHAR && gtk_adjustment_get_value(rows) >= 790,
+            "GTK did not apply the latest layout requests after cancel");
+    check_text(editor, before);
+
+    require(editor_reveal(editor, 0), "Could not return to the GTK composition selection");
+    select_emoji();
+    g_signal_emit_by_name(view, "preedit-changed", "候補");
+    editor_set_native_wrap(editor, GTK_WRAP_WORD);
+    // Replay the GtkTextBuffer user action emitted by a committed IM candidate.
+    g_signal_emit_by_name(view, "preedit-changed", "");
+    require(gtk_text_view_get_wrap_mode(view) == GTK_WRAP_CHAR,
+            "GTK changed the wrap mode inside the native input event");
+    gtk_text_buffer_begin_user_action(buffer);
+    gtk_text_buffer_delete_selection(buffer, TRUE, TRUE);
+    gtk_text_buffer_insert_at_cursor(buffer, "仮", -1);
+    gtk_text_buffer_end_user_action(buffer);
+    settle_viewport();
+    require(gtk_text_view_get_wrap_mode(view) == GTK_WRAP_WORD,
+            "GTK did not apply the deferred wrap mode after the commit");
+    check_text(editor, "!仮head\r\n" + tail);
+    require(gtk_widget_activate_action(GTK_WIDGET(view), "text.undo", nullptr), "GTK composition Undo was unavailable");
+    check_text(editor, before);
+    GtkTextIter first, last;
+    require(gtk_text_buffer_get_selection_bounds(buffer, &first, &last), "GTK Undo lost its original selection");
+    const std::unique_ptr<char, decltype(&g_free)> selected(gtk_text_iter_get_text(&first, &last), g_free);
+    require(std::string_view(selected.get()) == "😀", "GTK Undo restored a different source selection");
+    require(gtk_widget_activate_action(GTK_WIDGET(view), "text.redo", nullptr), "GTK composition Redo was unavailable");
+    check_text(editor, "!仮head\r\n" + tail);
+    std::cout << "Verified GTK composition signal replay, deferred layout, and exact CRLF commit, Undo and Redo\n";
+}
+
+void check_large_input(GtkWindow *window) {
+    std::string prefix, payload, authored;
+    for (int n = 0; n < 3'000; ++n) {
+        prefix += "Authored café 🐝\r\n";
+        payload += "large input 😀\n";
+        authored += "large input 😀\r\n";
+    }
+    const auto source = prefix + "TAILsuffix\r\n";
+    auto *editor = mount(window, source);
+    auto *buffer = native(editor);
+    HickEditorRange line{};
+    require(hick_editor_line_utf16(editor_snapshot(editor), 3'000, &line) == HICK_EDITOR_OK &&
+            editor_reveal(editor, line.start), "Could not reveal the distant GTK input target");
+    GtkTextIter anchor;
+    gtk_text_buffer_get_iter_at_mark(buffer, &anchor, gtk_text_buffer_get_insert(buffer));
+    auto caret = anchor;
+    require(gtk_text_iter_forward_chars(&caret, 4), "Could not select the target tail");
+    gtk_text_buffer_select_range(buffer, &caret, &anchor);
+    glong largest = 0;
+    const auto observer = g_signal_connect(buffer, "insert-text", G_CALLBACK(+[](GtkTextBuffer *, GtkTextIter *,
+                                                                                const char *text, int length, gpointer data) {
+        auto &largest = *static_cast<glong *>(data);
+        largest = std::max(largest, g_utf8_strlen(text, length));
+    }), &largest);
+    auto *view = editor_text_view(editor);
+    g_signal_emit_by_name(view, "insert-at-cursor", payload.c_str());
+    g_signal_handler_disconnect(buffer, observer);
+    check_text(editor, prefix + "TAIL" + authored + "suffix\r\n");
+    require(largest <= 32'768 && gtk_text_buffer_get_char_count(buffer) <= 32'768,
+            "The oversized insertion entered the GTK text buffer");
+    gtk_text_buffer_get_iter_at_mark(buffer, &caret, gtk_text_buffer_get_insert(buffer));
+    auto end = caret;
+    gtk_text_iter_forward_to_line_end(&end);
+    const std::unique_ptr<char, decltype(&g_free)> suffix(gtk_text_iter_get_text(&caret, &end), g_free);
+    require(std::string_view(suffix.get()) == "suffix", "The GTK caret missed the inserted text's end");
+    require(gtk_widget_activate_action(GTK_WIDGET(view), "text.undo", nullptr), "GTK Undo was unavailable");
+    check_text(editor, source);
+    require(gtk_text_buffer_get_selection_bounds(buffer, &anchor, &caret), "Undo did not restore the selection");
+    const std::unique_ptr<char, decltype(&g_free)> selected(gtk_text_iter_get_text(&anchor, &caret), g_free);
+    require(std::string_view(selected.get()) == "TAIL" && editor_text_view(editor) == view,
+            "Undo changed the selection or replaced the widget");
+    std::cout << "Verified oversized GTK insertion, bounded native text, exact source, and Undo\n";
+}
+
+void check_native_wrap(GtkWindow *window) {
+    std::string source = "😀 ";
+    for (int word = 0; word < 90; ++word)
+        source += "wrap ";
+    source += "\r\nnext line\r\n";
+    auto *editor = mount(window, source);
+    auto *view = editor_text_view(editor);
+    auto *buffer = native(editor);
+    settle_viewport();
+    GtkTextIter first, next;
+    gtk_text_buffer_get_start_iter(buffer, &first);
+    next = first;
+    require(gtk_text_view_forward_display_line(view, &next) && gtk_text_iter_get_line(&next) == 1,
+            "The default GTK view should advance by a logical line");
+    gtk_text_buffer_get_iter_at_offset(buffer, &next, 3);
+    gtk_text_buffer_select_range(buffer, &first, &next);
+    editor_set_native_wrap(editor, GTK_WRAP_WORD_CHAR);
+    settle_viewport();
+    gtk_text_buffer_get_iter_at_mark(buffer, &next, gtk_text_buffer_get_selection_bound(buffer));
+    require(gtk_text_iter_get_offset(&next) == 3, "Changing wrap mode lost the selection");
+    next = first;
+    require(gtk_text_view_forward_display_line(view, &next) && gtk_text_iter_get_line(&next) == 0,
+            "GTK did not create a wrapped display line within the source line");
+    gtk_text_buffer_place_cursor(buffer, &first);
+    g_signal_emit_by_name(view, "move-cursor", GTK_MOVEMENT_DISPLAY_LINES, 1, FALSE);
+    gtk_text_buffer_get_iter_at_mark(buffer, &next, gtk_text_buffer_get_insert(buffer));
+    require(gtk_text_iter_get_line(&next) == 0 && gtk_text_iter_get_offset(&next) > 0,
+            "Native cursor movement did not follow the wrapped display line");
+    check_text(editor, source);
+    require(gtk_text_buffer_get_line_count(buffer) == 3, "Soft wrapping inserted native newlines");
+    const auto byte = gtk_text_iter_get_line_index(&next);
+    g_signal_emit_by_name(view, "insert-at-cursor", "!");
+    auto edited = source;
+    edited.insert(byte, "!");
+    check_text(editor, edited);
+    gtk_text_buffer_get_iter_at_mark(buffer, &next, gtk_text_buffer_get_insert(buffer));
+    const auto caret = gtk_text_iter_get_offset(&next);
+    editor_set_native_wrap(editor, GTK_WRAP_NONE);
+    settle_viewport();
+    gtk_text_buffer_get_iter_at_mark(buffer, &next, gtk_text_buffer_get_insert(buffer));
+    require(gtk_text_iter_get_offset(&next) == caret, "Toggling wrap lost the caret");
+    check_text(editor, edited);
+    gtk_widget_activate_action(GTK_WIDGET(view), "text.undo", nullptr);
+    check_text(editor, source);
+}
+
+void check_wrapped_window_edges(GtkWindow *window) {
+    std::string source;
+    for (int index = 0; index < 6'000; ++index) {
+        source += "word" + std::to_string(100'000 + index) + " ";
+        if (index % 128 == 0)
+            source += "café 🐝 ";
+    }
+    source += "tail marker\r\nFollowing row.\r\n";
+    auto *editor = mount(window, source);
+    auto *view = editor_text_view(editor);
+    auto *buffer = native(editor);
+    auto *vertical = gtk_scrollable_get_vadjustment(GTK_SCROLLABLE(view));
+    editor_set_native_wrap(editor, GTK_WRAP_WORD_CHAR);
+    settle_viewport();
+    GtkTextIter anchor, caret;
+    gtk_text_buffer_get_iter_at_offset(buffer, &caret, 3);
+    gtk_text_buffer_get_iter_at_offset(buffer, &anchor, 9);
+    gtk_text_buffer_select_range(buffer, &caret, &anchor);
+
+    const auto mounted = [&] {
+        GtkTextIter first, last;
+        gtk_text_buffer_get_bounds(buffer, &first, &last);
+        const std::unique_ptr<char, decltype(&g_free)> text(gtk_text_iter_get_text(&first, &last), g_free);
+        glong length = 0;
+        const std::unique_ptr<gunichar2, decltype(&g_free)> units(
+            g_utf8_to_utf16(text.get(), -1, nullptr, &length, nullptr), g_free);
+        require(units && length <= 32'768, "A wrapped slice exceeded the GTK UTF-16 buffer limit");
+        return std::string(text.get());
+    };
+    for (int step = 0; step < 12 && !mounted().ends_with("Following row.\n"); ++step) {
+        const auto before = mounted();
+        gtk_adjustment_set_value(vertical, gtk_adjustment_get_upper(vertical) - gtk_adjustment_get_page_size(vertical));
+        settle_viewport();
+        const auto after = mounted();
+        require(after != before, "GTK scrolling stopped at a clipped wrapped line's bottom edge");
+        require(after.find(before.substr(before.size() - 128)) != std::string::npos,
+                "A forward wrapped scroll left a gap between native slices");
+    }
+    require(mounted().ends_with("tail marker\nFollowing row.\n"), "GTK scrolling did not reach the authored tail");
+    for (int step = 0; step < 12 && !mounted().starts_with("word100000"); ++step) {
+        const auto before = mounted();
+        gtk_adjustment_set_value(vertical, 0);
+        settle_viewport();
+        const auto after = mounted();
+        require(after != before, "GTK scrolling stopped at a clipped wrapped line's top edge");
+        require(after.find(before.substr(0, 128)) != std::string::npos,
+                "A backward wrapped scroll left a gap between native slices");
+    }
+    require(mounted().starts_with("word100000"), "GTK scrolling did not reach the authored head");
+    gtk_text_buffer_get_iter_at_mark(buffer, &caret, gtk_text_buffer_get_insert(buffer));
+    gtk_text_buffer_get_iter_at_mark(buffer, &anchor, gtk_text_buffer_get_selection_bound(buffer));
+    require(gtk_text_iter_get_offset(&caret) == 3 && gtk_text_iter_get_offset(&anchor) == 9,
+            "GTK wrapped scrolling lost the parked directed selection");
+    check_text(editor, source);
+    std::cout << "GTK scrolled both ways across bounded slices of one wrapped line\n";
+}
+
+void check_wrap_reading_position(GtkWindow *window) {
+    std::string source = "😀 ";
+    for (int i = 0; i < 900; ++i)
+        source += "word" + std::to_string(i) + " ";
+    source += "\r\nFollowing row.\r\n";
+    auto *editor = mount(window, source);
+    auto *view = editor_text_view(editor);
+    auto *buffer = native(editor);
+    editor_set_native_wrap(editor, GTK_WRAP_WORD);
+    settle_viewport();
+
+    GtkTextIter caret, bound, seek;
+    gtk_text_buffer_get_iter_at_offset(buffer, &caret, 3);
+    gtk_text_buffer_get_iter_at_offset(buffer, &bound, 9);
+    gtk_text_buffer_select_range(buffer, &caret, &bound);
+    gtk_text_buffer_get_iter_at_offset(buffer, &seek, 3200);
+    GdkRectangle rect;
+    gtk_text_view_get_iter_location(view, &seek, &rect);
+    auto *vertical = gtk_scrollable_get_vadjustment(GTK_SCROLLABLE(view));
+    gtk_adjustment_set_value(vertical, rect.y + 3);
+    settle_viewport();
+
+    struct ReadingRow { int first, end, inset; };
+    const auto top_row = [&] {
+        GdkRectangle visible, glyph;
+        GtkTextIter start;
+        gtk_text_view_get_visible_rect(view, &visible);
+        gtk_text_view_get_iter_at_location(view, &start, 0, visible.y);
+        if (!gtk_text_view_starts_display_line(view, &start))
+            gtk_text_view_backward_display_line_start(view, &start);
+        gtk_text_view_get_iter_location(view, &start, &glyph);
+        auto end = start;
+        gtk_text_view_forward_display_line(view, &end);
+        return ReadingRow{gtk_text_iter_get_offset(&start), gtk_text_iter_get_offset(&end), visible.y - glyph.y};
+    };
+    const auto before_mode = top_row();
+    require(before_mode.first > 1000 && before_mode.inset == 3,
+            "The GTK fixture did not scroll three pixels into a continuation");
+    editor_set_native_wrap(editor, GTK_WRAP_CHAR);
+    settle_viewport();
+    const auto verify_top = [&](ReadingRow before, const char *message) {
+        const auto after = top_row();
+        if (before.first < after.first || before.first >= after.end)
+            std::cerr << "GTK reading position " << before.first << " moved outside [" << after.first
+                      << ", " << after.end << ")\n";
+        require(before.first >= after.first && before.first < after.end, message);
+        require(after.inset == before.inset, "GTK reflow lost the pixel inset within the first row");
+    };
+    verify_top(before_mode, "GTK wrap mode lost the top source position");
+    const auto before_resize = top_row();
+    const auto old_width = gtk_widget_get_width(GTK_WIDGET(view));
+    gtk_window_set_default_size(window, 360, 216);
+    settle_viewport();
+    require(gtk_widget_get_width(GTK_WIDGET(view)) < old_width, "The GTK fixture did not resize");
+    verify_top(before_resize, "GTK resize lost the top source position");
+    gtk_text_buffer_get_iter_at_mark(buffer, &caret, gtk_text_buffer_get_insert(buffer));
+    gtk_text_buffer_get_iter_at_mark(buffer, &bound, gtk_text_buffer_get_selection_bound(buffer));
+    require(gtk_text_iter_get_offset(&caret) == 3 && gtk_text_iter_get_offset(&bound) == 9,
+            "GTK wrap mode changed the offscreen selection");
+    check_text(editor, source);
+    std::cout << "Verified GTK wrap mode and width preserve the visual reading position and directed selection\n";
+}
+
+#ifdef HICK_EDITOR_GTK_MARKDOWN
+GtkPopover *table_preview(GtkTextView *view) {
+    for (auto *child = gtk_widget_get_first_child(GTK_WIDGET(view)); child;
+         child = gtk_widget_get_next_sibling(child)) {
+        if (GTK_IS_POPOVER(child))
+            return GTK_POPOVER(child);
+    }
+    return nullptr;
+}
+
+std::string_view table_cell_text(GtkWidget *cell) {
+    require(cell, "The mounted GTK grid is missing a cell");
+    if (GTK_IS_EDITABLE(cell))
+        return gtk_editable_get_text(GTK_EDITABLE(cell));
+    return gtk_label_get_text(GTK_LABEL(cell));
+}
+
+GtkGrid *visible_table_grid(GtkTextView *view) {
+    auto *popover = table_preview(view);
+    if (!popover || !gtk_widget_get_mapped(GTK_WIDGET(popover)))
+        return nullptr;
+    auto *scroll = gtk_popover_get_child(popover);
+    if (!GTK_IS_SCROLLED_WINDOW(scroll))
+        return nullptr;
+    auto *child = gtk_scrolled_window_get_child(GTK_SCROLLED_WINDOW(scroll));
+    if (GTK_IS_VIEWPORT(child))
+        child = gtk_viewport_get_child(GTK_VIEWPORT(child));
+    return GTK_IS_GRID(child) ? GTK_GRID(child) : nullptr;
+}
+
+GtkGrid *expect_table(GtkWidget *editor, const char *heading, const char *value = "😀") {
+    const auto limit = g_get_monotonic_time() + 5 * G_TIME_SPAN_SECOND;
+    bool opened = false;
+    do {
+        while (g_main_context_iteration(nullptr, FALSE)) {}
+        opened = editor_show_table_preview(editor);
+        if (!opened)
+            g_usleep(4000);
+    } while (!opened && g_get_monotonic_time() < limit);
+    require(opened, "GTK table index did not publish a preview");
+    auto *grid = visible_table_grid(editor_text_view(editor));
+    require(grid, "GTK grid was not mounted in a visible popover");
+    require(table_cell_text(gtk_grid_get_child_at(grid, 0, 0)) == heading &&
+            table_cell_text(gtk_grid_get_child_at(grid, 1, 1)) == value,
+            "Mounted table lost header or Unicode cell text");
+    return grid;
+}
+
+void check_tables(GtkWindow *window) {
+    const std::string source = "| Item | 🧪 Value |\r\n| --- | --- |\r\n| **sample** | 😀 |\r\n";
+    auto *editor = mount(window, source);
+    auto *view = editor_text_view(editor);
+    require(!editor_show_table_preview(editor), "A preview opened before Markdown was enabled");
+    require(editor_enable_table_preview(editor, true), "Could not enable Markdown table previews");
+    auto *grid = expect_table(editor, "Item");
+    auto *open_table = table_preview(view);
+    require(editor_set_equation_renderer(editor, [](std::string_view, bool) { return gtk_label_new("math"); }) &&
+            table_preview(view) == open_table, "Enabling equations closed the open table");
+    require(editor_set_equation_renderer(editor, {}) && table_preview(view) == open_table,
+            "Disabling equations closed the open table");
+    require(GTK_IS_LABEL(gtk_grid_get_child_at(grid, 0, 1)), "Markup-bearing cell was editable");
+    auto *entry = gtk_grid_get_child_at(grid, 1, 1);
+    require(GTK_IS_ENTRY(entry), "Literal cell did not mount a GTK entry");
+    gtk_editable_set_text(GTK_EDITABLE(entry), "one|two");
+    g_signal_emit_by_name(entry, "activate");
+    check_text(editor, source);
+    require(table_preview(view), "Refusing table syntax closed the entry");
+    gtk_editable_set_text(GTK_EDITABLE(entry), "π 42");
+    g_signal_emit_by_name(entry, "activate");
+    auto changed = source;
+    changed.replace(changed.find("😀"), std::string_view("😀").size(), "π 42");
+    check_text(editor, changed);
+    require(!table_preview(view), "The committed grid stayed open on a stale revision");
+    expect_table(editor, "Item", "π 42");
+    gtk_widget_activate_action(GTK_WIDGET(view), "text.undo", nullptr);
+    grid = expect_table(editor, "Item");
+    check_text(editor, source);
+
+    auto *old_popover = table_preview(view);
+    auto *old_entry = gtk_grid_get_child_at(grid, 0, 0);
+    g_object_ref(old_popover);
+    g_object_ref(old_entry);
+    GtkTextIter header;
+    gtk_text_buffer_get_iter_at_offset(native(editor), &header, 2);
+    gtk_text_buffer_insert(native(editor), &header, "New ", 4);
+    require(!table_preview(view) && !editor_show_table_preview(editor), "A stale table survived a source edit");
+    gtk_editable_set_text(GTK_EDITABLE(old_entry), "Stale");
+    g_signal_emit_by_name(old_entry, "activate");
+    auto newer = source;
+    newer.insert(2, "New ");
+    check_text(editor, newer);
+    g_object_unref(old_entry);
+    g_object_unref(old_popover);
+    expect_table(editor, "New Item");
+    gtk_widget_activate_action(GTK_WIDGET(view), "text.undo", nullptr);
+    expect_table(editor, "Item");
+    check_text(editor, source);
+    gtk_text_view_set_editable(view, FALSE);
+    grid = expect_table(editor, "Item");
+    require(GTK_IS_LABEL(gtk_grid_get_child_at(grid, 1, 1)), "Read-only source mounted an editable grid cell");
+    require(editor_enable_table_preview(editor, false) && !table_preview(view),
+            "Disabling Markdown kept the preview mounted");
+}
+
+void expect_equation(GtkWidget *editor) {
+    const auto limit = g_get_monotonic_time() + 5 * G_TIME_SPAN_SECOND;
+    do {
+        while (g_main_context_iteration(nullptr, FALSE)) {}
+        if (editor_show_equation_preview(editor))
+            return;
+        g_usleep(4000);
+    } while (g_get_monotonic_time() < limit);
+    throw std::runtime_error("GTK math index did not publish the equation at the caret");
+}
+
+size_t authored_offset(const std::string &source, std::string_view target) {
+    const auto byte = source.find(target);
+    require(byte != std::string::npos, "The equation fixture is missing its lookup text");
+    size_t offset = 0;
+    for (const char *at = source.data(); at < source.data() + byte; at = g_utf8_next_char(at))
+        offset += g_utf8_get_char(at) > 0xffff ? 2 : 1;
+    return offset;
+}
+
+void check_opening_rich(GtkWindow *window, const char *fixture) {
+    std::ifstream input(fixture, std::ios::binary);
+    require(bool(input), "The Blazor Markdown fixture is required");
+    const std::string demo((std::istreambuf_iterator<char>(input)), std::istreambuf_iterator<char>());
+    std::string source = "😀 Lead $a^2$.\r\n\r\n| Item | Value |\r\n| --- | --- |\r\n| sample | 23 |\r\n\r\n";
+    for (int copy = 0; copy < 128; ++copy)
+        source += demo;
+    source += "\r\n\r\nTail $t^2$.\r\n";
+    auto *editor = mount(window, source);
+    auto *view = editor_text_view(editor);
+    require(editor_reveal(editor, authored_offset(source, "Item")), "Could not reach the opening table");
+    require(editor_set_equation_renderer(editor, [](std::string_view formula, bool) {
+        return gtk_label_new(std::string(formula).c_str());
+    }), "Could not enable equations");
+    const auto start = g_get_monotonic_time();
+    require(editor_enable_table_preview(editor, true), "Could not enable tables");
+    auto *opening = expect_table(editor, "Item", "23");
+    require(GTK_IS_LABEL(gtk_grid_get_child_at(opening, 1, 1)),
+            "The opening table did not mount before editable ranges");
+    const auto first_ms = (g_get_monotonic_time() - start) / 1000;
+
+    require(editor_reveal(editor, authored_offset(source, "Item")), "Could not reach the heading to edit it");
+    GtkTextIter heading;
+    gtk_text_buffer_get_iter_at_mark(native(editor), &heading, gtk_text_buffer_get_insert(native(editor)));
+    gtk_text_buffer_insert(native(editor), &heading, "New ", 4);
+    source.insert(source.find("Item"), "New ");
+    const auto edited_at = g_get_monotonic_time();
+    check_text(editor, source);
+    require(!table_preview(view) && !editor_show_table_preview(editor),
+            "A table from an obsolete snapshot survived typing");
+    require(editor_reveal(editor, authored_offset(source, "New Item")), "Could not reach the current table");
+    opening = expect_table(editor, "New Item", "23");
+    const auto reopened_ms = (g_get_monotonic_time() - edited_at) / 1000;
+    require(GTK_IS_LABEL(gtk_grid_get_child_at(opening, 1, 1)), "A stale result upgraded the current table");
+    auto *popover = table_preview(view);
+    g_object_ref(popover);
+    GtkTextIter caret;
+    gtk_text_buffer_get_iter_at_mark(native(editor), &caret, gtk_text_buffer_get_insert(native(editor)));
+    const auto position = gtk_text_iter_get_offset(&caret);
+    const auto top = gtk_adjustment_get_value(editor_source_rows(editor));
+    GtkWidget *entry = nullptr;
+    const auto limit = g_get_monotonic_time() + 10 * G_TIME_SPAN_SECOND;
+    while (g_get_monotonic_time() < limit) {
+        if (auto *grid = visible_table_grid(view); grid && GTK_IS_ENTRY(gtk_grid_get_child_at(grid, 1, 1))) {
+            entry = gtk_grid_get_child_at(grid, 1, 1);
+            break;
+        }
+        if (!g_main_context_iteration(nullptr, FALSE))
+            g_usleep(1000);
+    }
+    const auto exact_ms = (g_get_monotonic_time() - start) / 1000;
+    require(entry && table_preview(view) == popover, "The exact reading did not upgrade the same popover");
+    g_object_unref(popover);
+    gtk_text_buffer_get_iter_at_mark(native(editor), &caret, gtk_text_buffer_get_insert(native(editor)));
+    require(gtk_text_iter_get_offset(&caret) == position &&
+            gtk_adjustment_get_value(editor_source_rows(editor)) == top,
+            "Staged previews moved the native caret or viewport");
+    gtk_editable_set_text(GTK_EDITABLE(entry), "29");
+    g_signal_emit_by_name(entry, "activate");
+    auto changed = source;
+    changed.replace(changed.find("23 |"), 2, "29");
+    check_text(editor, changed);
+    gtk_widget_activate_action(GTK_WIDGET(view), "text.undo", nullptr);
+    check_text(editor, source);
+    require(editor_reveal(editor, authored_offset(source, "Tail $t^2$.") + 7), "Could not reach the final equation");
+    expect_equation(editor);
+    require(std::string_view(gtk_label_get_text(GTK_LABEL(gtk_popover_get_child(table_preview(view))))) == "t^2",
+            "The full reading lost the distant equation");
+    std::cout << source.size() << " bytes: opened a read-only table at " << first_ms
+              << " ms, reopened the edited heading in " << reopened_ms
+              << " ms, then upgraded the same popover at " << exact_ms << " ms\n";
+}
+
+void check_equations(GtkWindow *window) {
+    const std::string source = "😀 $x^2$ and $y^3$.\r\n\r\n$$\r\nz^4\r\n$$\r\n"
+                               "\r\n```txt\r\n$skip$\r\n```\r\n"
+                               "\r\n| Item | Value |\r\n| --- | --- |\r\n| sample | 😀 |\r\n";
+    auto *editor = mount(window, source);
+    auto *view = editor_text_view(editor);
+    require(!editor_show_equation_preview(editor), "Opened equation preview without a renderer");
+    bool last_inline = false;
+    std::string last_tex;
+    require(editor_set_equation_renderer(editor, [&](std::string_view tex, bool inline_math) {
+        last_inline = inline_math;
+        last_tex = tex;
+        auto *label = GTK_LABEL(gtk_label_new(nullptr));
+        const char *markup = tex == "x^2" ? "x<sup>2</sup>" :
+                             tex == "y^3" ? "y<sup>3</sup>" : "z<sup>4</sup>";
+        gtk_label_set_markup(label, markup);
+        return GTK_WIDGET(label);
+    }), "Could not install the GTK equation renderer");
+    require(editor_reveal(editor, authored_offset(source, "x^2")), "Could not reveal the first formula");
+    expect_equation(editor);
+    auto *popover = table_preview(view);
+    require(popover && std::string_view(gtk_label_get_label(GTK_LABEL(gtk_popover_get_child(popover)))) ==
+                         "x<sup>2</sup>" && last_tex == "x^2" && last_inline,
+            "GTK did not mount the renderer for the first inline formula");
+    require(editor_reveal(editor, authored_offset(source, "y^3")), "Could not reveal the second formula");
+    settle_viewport();
+    gtk_widget_activate_action(GTK_WIDGET(view), "rich.preview-equation", nullptr);
+    require(last_tex == "y^3" && last_inline && table_preview(view), "GTK selected the wrong inline formula");
+    require(editor_reveal(editor, authored_offset(source, "z^4")), "Could not reveal the display formula");
+    settle_viewport();
+    require(editor_show_equation_preview(editor) && last_tex == "z^4" && !last_inline,
+            "GTK did not recognize a display formula");
+    require(editor_reveal(editor, authored_offset(source, "$skip$")), "Could not reveal the fence");
+    settle_viewport();
+    require(!editor_show_equation_preview(editor) && !table_preview(view),
+            "GTK treated fenced text as an equation");
+    require(editor_enable_table_preview(editor, true), "Could not enable tables alongside equations");
+    require(editor_reveal(editor, authored_offset(source, "Item")), "Could not reveal the table");
+    expect_table(editor, "Item");
+    require(editor_reveal(editor, authored_offset(source, "x^2")), "Could not revisit the first formula");
+    require(editor_set_equation_renderer(editor, [editor](std::string_view, bool) {
+        editor_reveal(editor, 0);
+        return gtk_label_new("old render");
+    }), "Could not change the GTK equation renderer");
+    require(!editor_show_equation_preview(editor) && !table_preview(view),
+            "GTK mounted an equation after the renderer moved the caret");
+    check_text(editor, source);
+    require(editor_set_equation_renderer(editor, {}), "Could not clear the equation renderer");
+}
+
+void check_dense_wrapped_equations(GtkWindow *window) {
+    std::string source = "😀 First $early^2$ ";
+    for (size_t i = 0; i < 800; ++i)
+        source += "$x$ word ";
+    source += "then $late^3$ after.\r\n";
+    auto *editor = mount(window, source);
+    auto *view = editor_text_view(editor);
+    editor_set_native_wrap(editor, GTK_WRAP_WORD_CHAR);
+    size_t requests = 0;
+    std::string last_tex;
+    require(editor_set_equation_renderer(editor, [&](std::string_view tex, bool inlined) {
+        require(inlined, "A wrapped inline equation looked like a display block");
+        ++requests;
+        last_tex = tex;
+        return gtk_label_new(last_tex.c_str());
+    }), "Could not register the wrapped equation renderer");
+    const auto early = authored_offset(source, "early^2");
+    const auto late = authored_offset(source, "late^3");
+    require(editor_reveal(editor, early), "Could not reveal the first wrapped formula");
+    expect_equation(editor);
+    require(last_tex == "early^2" && requests == 1, "GTK chose the wrong first wrapped formula");
+    require(editor_reveal(editor, late), "Could not reveal the final wrapped formula");
+    settle_viewport();
+    require(editor_show_equation_preview(editor) && last_tex == "late^3" && requests == 2,
+            "GTK did not open just the formula at the caret on the distant continuation");
+    require(editor_reveal(editor, late + std::string_view("late^3$").size()), "Could not leave the formula");
+    settle_viewport();
+    require(!editor_show_equation_preview(editor) && requests == 2,
+            "The first source unit after the formula still opened its preview");
+    check_text(editor, source);
+    require(editor_set_equation_renderer(editor, {}), "Could not clear the wrapped equation renderer");
+}
+
+void check_mathjax(GtkWindow *window, const char *node, const char *helper) {
+    const std::string source = "Math $\\frac{a}{b}+\\sqrt{c}$.\n\n$$\n\\unknowncommand\n$$\n";
+    auto *editor = mount(window, source);
+    auto *view = editor_text_view(editor);
+    require(editor_set_equation_renderer(editor, mathjax_renderer(node, helper)), "Could not install MathJax");
+    require(editor_reveal(editor, authored_offset(source, "\\frac")), "Could not reveal the fraction");
+    expect_equation(editor);
+    auto *popover = table_preview(view);
+    require(popover, "MathJax did not open a GTK popover");
+    auto *contents = gtk_popover_get_child(popover);
+    auto *picture = GTK_PICTURE(gtk_widget_get_first_child(contents));
+    const auto limit = g_get_monotonic_time() + 6 * G_TIME_SPAN_SECOND;
+    while (!gtk_picture_get_paintable(picture) && g_get_monotonic_time() < limit) {
+        if (!g_main_context_iteration(nullptr, FALSE))
+            g_usleep(2000);
+    }
+    require(GDK_IS_TEXTURE(gtk_picture_get_paintable(picture)), "MathJax did not produce a GTK texture");
+    auto *texture = GDK_TEXTURE(gtk_picture_get_paintable(picture));
+    const auto width = gdk_texture_get_width(texture);
+    const auto height = gdk_texture_get_height(texture);
+    require(width > 10 && height > 10 && width <= 640 && height <= 240, "Invalid rendered formula size");
+    std::vector<uint8_t> pixels(width * height * 4);
+    gdk_texture_download(texture, pixels.data(), width * 4);
+    require(std::find_if(pixels.begin(), pixels.end(), [](uint8_t value) { return value < 100; }) != pixels.end(),
+            "MathJax texture contained no dark glyph pixels");
+
+    require(editor_reveal(editor, authored_offset(source, "\\unknowncommand")), "Could not reveal invalid TeX");
+    expect_equation(editor);
+    contents = gtk_popover_get_child(table_preview(view));
+    auto *message = GTK_LABEL(gtk_widget_get_last_child(contents));
+    const auto error_limit = g_get_monotonic_time() + 6 * G_TIME_SPAN_SECOND;
+    while (std::string_view(gtk_label_get_text(message)) == "Rendering equation…" &&
+           g_get_monotonic_time() < error_limit) {
+        if (!g_main_context_iteration(nullptr, FALSE))
+            g_usleep(2000);
+    }
+    require(std::string_view(gtk_label_get_text(message)) == "Equation preview unavailable",
+            "Invalid TeX did not produce a recoverable preview failure");
+    check_text(editor, source);
+}
+#endif
+
+#ifdef HICK_EDITOR_GTK_COLLABORATION
+bool peer_highlight_at(GtkTextView *view, int at) {
+    GtkTextIter iter;
+    gtk_text_buffer_get_iter_at_offset(gtk_text_view_get_buffer(view), &iter, at);
+    auto *tags = gtk_text_iter_get_tags(&iter);
+    bool styled = false;
+    for (auto *item = tags; item; item = item->next) {
+        GdkRGBA *color = nullptr;
+        g_object_get(item->data, "background-rgba", &color, nullptr);
+        styled = styled || (color && color->red == 1 && color->green == 0 &&
+                            color->blue == 1 && color->alpha == 0.25);
+        if (color)
+            gdk_rgba_free(color);
+    }
+    g_slist_free(tags);
+    return styled;
+}
+
+bool rendered_peer_color(GtkWindow *window, GtkTextView *view, bool highlight = false) {
+    settle_viewport();
+    const auto pixels = capture_text_view(window, view);
+    for (size_t index = 0; index + 3 < pixels.size(); index += 4) {
+        const auto green = pixels[index + 1];
+        const bool caret = green < 12 && pixels[index] > 240 && pixels[index + 2] > 240;
+        const bool tint = green >= 20 && pixels[index] > green + 30 && pixels[index + 2] > green + 30;
+        if (pixels[index + 3] > 240 && (highlight ? tint : caret))
+            return true;
+    }
+    return false;
+}
+
+void check_collaboration(GtkWindow *first_window) {
+    auto *second_window = GTK_WINDOW(gtk_window_new());
+    gtk_window_set_default_size(second_window, 800, 500);
+    auto *first = mount_widget(first_window, create_collaborative_editor(31));
+    auto *second = mount_widget(second_window, create_collaborative_editor(32));
+    const std::string source = "a😀b\r\nsecond\r\n";
+    const std::unique_ptr<HickEditorReplica, decltype(&hick_editor_replica_close)> seed(
+        hick_editor_replica_open(30), hick_editor_replica_close);
+    const std::unique_ptr<HickEditorSnapshot, decltype(&hick_editor_release)> empty(
+        hick_editor_replica_snapshot(seed.get()), hick_editor_release);
+    const std::unique_ptr<HickEditorBlob, decltype(&hick_editor_blob_close)> seeded(
+        hick_editor_replica_replace(seed.get(), empty.get(), 0, 0,
+            reinterpret_cast<const uint8_t *>(source.data()), source.size()), hick_editor_blob_close);
+    require(bool(seeded), "The collaborative seed was refused");
+    const std::span<const uint8_t> packet(hick_editor_blob_data(seeded.get()), hick_editor_blob_len(seeded.get()));
+    require(editor_apply_update(first, packet) == ReplicaUpdate::Applied &&
+            editor_apply_update(second, packet) == ReplicaUpdate::Applied, "GTK could not apply the room seed");
+    const auto first_base = editor_state_vector(first).value();
+    const auto second_base = editor_state_vector(second).value();
+    check_text(first, source);
+    check_text(second, source);
+    std::vector<std::vector<uint8_t>> first_packets, second_packets, first_carets, second_carets;
+    std::vector<RelativeSelection> second_selections;
+    require(editor_on_local_update(first, [&](auto packet) { first_packets.push_back(std::move(packet)); }) &&
+            editor_on_local_update(second, [&](auto packet) { second_packets.push_back(std::move(packet)); }),
+            "Could not subscribe to GTK replica updates");
+    require(editor_on_local_caret(first, [&](auto anchor) { first_carets.push_back(std::move(anchor)); }) &&
+            editor_on_local_caret(second, [&](auto anchor) { second_carets.push_back(std::move(anchor)); }),
+            "Could not subscribe to GTK caret updates");
+    require(editor_on_local_selection(second, [&](auto range) { second_selections.push_back(std::move(range)); }),
+            "Could not subscribe to GTK selection updates");
+
+    require(editor_reveal(first, 0), "Could not reveal the first replica's insertion");
+    g_signal_emit_by_name(editor_text_view(first), "insert-at-cursor", "X");
+    require(editor_reveal(first, 0), "Could not anchor the caret on the new character");
+    require(editor_reveal(second, 12), "Could not reveal the second replica's insertion");
+    g_signal_emit_by_name(editor_text_view(second), "insert-at-cursor", "Y");
+    require(editor_reveal(second, 1), "Could not reveal the second replica's emoji");
+    auto *buffer = native(second);
+    GtkTextIter anchor, caret;
+    gtk_text_buffer_get_iter_at_offset(buffer, &anchor, 2);
+    gtk_text_buffer_get_iter_at_offset(buffer, &caret, 1);
+    gtk_text_buffer_select_range(buffer, &caret, &anchor);
+    require(first_packets.empty() && second_packets.empty(), "A replica callback re-entered the native edit");
+    settle_viewport();
+    require(first_packets.size() == 1 && second_packets.size() == 1,
+            "Each native edit must emit one local packet");
+    require(first_carets.size() == 1 && second_carets.size() == 1,
+            "Native movement did not coalesce into the latest caret update");
+    require(second_selections.size() == 1, "Native marks did not coalesce into one directed selection");
+    const GdkRGBA magenta{1, 0, 1, 1};
+    require(editor_set_peer_caret(second, 31, first_carets.front(), magenta) &&
+            !editor_peer_caret(second, 31), "A caret became visible before its source history arrived");
+    require(!rendered_peer_color(second_window, editor_text_view(second)), "GTK painted an unresolved caret");
+    require(editor_set_peer_caret(first, 32, second_carets.front(), magenta) &&
+            editor_peer_caret(first, 32) == 2, "A peer caret did not follow the prepended character");
+    require(editor_set_peer_selection(first, 32, second_selections.front(), magenta),
+            "GTK refused the peer selection");
+    const auto selected = editor_peer_selection(first, 32);
+    auto *first_view = editor_text_view(first);
+    require(selected && selected->anchor == 4 && selected->caret == 2 &&
+            peer_highlight_at(first_view, 2) && !peer_highlight_at(first_view, 1) && !peer_highlight_at(first_view, 3),
+            "GTK did not highlight just the reversed Unicode selection");
+    const auto &from_first = first_packets.front();
+    const auto &from_second = second_packets.front();
+    require(editor_update_since(first, second_base).has_value() && editor_update_since(second, first_base).has_value(),
+            "A reconnect diff was unavailable");
+    gtk_text_buffer_begin_user_action(buffer);
+    require(editor_apply_update(second, from_first) == ReplicaUpdate::Busy, "GTK applied a packet inside a user action");
+    gtk_text_buffer_end_user_action(buffer);
+    require(editor_apply_update(second, from_first) == ReplicaUpdate::Applied &&
+            editor_apply_update(first, from_second) == ReplicaUpdate::Applied, "GTK replicas did not exchange edits");
+    const std::string converged = "Xa😀b\r\nsecondY\r\n";
+    check_text(first, converged);
+    check_text(second, converged);
+    require(editor_peer_caret(second, 31) == 0 && rendered_peer_color(second_window, editor_text_view(second)),
+            "GTK did not draw the peer caret when its source history arrived");
+    require(editor_set_peer_caret(second, 31, {}, magenta) && !editor_peer_caret(second, 31) &&
+            !rendered_peer_color(second_window, editor_text_view(second)), "A departed actor's caret stayed visible");
+    gtk_text_buffer_get_iter_at_mark(buffer, &caret, gtk_text_buffer_get_insert(buffer));
+    gtk_text_buffer_get_iter_at_mark(buffer, &anchor, gtk_text_buffer_get_selection_bound(buffer));
+    require(gtk_text_iter_get_offset(&caret) == 2 && gtk_text_iter_get_offset(&anchor) == 3,
+            "A remote insertion moved the reversed selection off its original emoji");
+
+    const auto before_refused = editor_update_since(second, {}).value();
+    gtk_text_buffer_begin_user_action(buffer);
+    gtk_text_buffer_delete_selection(buffer, TRUE, TRUE);
+    const std::string oversized(32769, 'x');
+    gtk_text_buffer_insert_at_cursor(buffer, oversized.data(), oversized.size());
+    gtk_text_buffer_end_user_action(buffer);
+    check_text(second, converged);
+    require(editor_update_since(second, {}).value() == before_refused,
+            "A refused native action published a partial CRDT transaction");
+
+    const auto before_undo = editor_state_vector(second).value();
+    gtk_widget_activate_action(GTK_WIDGET(editor_text_view(first)), "text.undo", nullptr);
+    require(editor_apply_update(second, editor_update_since(first, before_undo).value()) == ReplicaUpdate::Applied,
+            "The peer did not receive collaborative undo");
+    check_text(first, "a😀b\r\nsecondY\r\n");
+    check_text(second, "a😀b\r\nsecondY\r\n");
+    require(editor_peer_caret(first, 32) == 1, "Undo did not keep a remote caret on the original text");
+    require(peer_highlight_at(first_view, 1) && !peer_highlight_at(first_view, 2),
+            "Undo did not keep the remote highlight on the original text");
+    gtk_text_buffer_get_iter_at_offset(buffer, &anchor, 2);
+    gtk_text_buffer_get_iter_at_offset(buffer, &caret, 1);
+    gtk_text_buffer_select_range(buffer, &caret, &anchor);
+    gtk_text_buffer_begin_user_action(buffer);
+    gtk_text_buffer_delete_selection(buffer, TRUE, TRUE);
+    check_text(second, "a😀b\r\nsecondY\r\n");
+    gtk_text_buffer_insert_at_cursor(buffer, "ψ", -1);
+    gtk_text_buffer_end_user_action(buffer);
+    check_text(second, "aψb\r\nsecondY\r\n");
+    settle_viewport();
+    require(second_packets.size() == 2 && editor_apply_update(first, second_packets.back()) == ReplicaUpdate::Applied,
+            "A grouped selection replacement did not emit one packet");
+    check_text(first, "aψb\r\nsecondY\r\n");
+    gtk_widget_activate_action(GTK_WIDGET(editor_text_view(second)), "text.undo", nullptr);
+    settle_viewport();
+    require(second_packets.size() == 3 && editor_apply_update(first, second_packets.back()) == ReplicaUpdate::Applied,
+            "Grouped collaborative undo was not delivered");
+    check_text(first, "a😀b\r\nsecondY\r\n");
+    check_text(second, "a😀b\r\nsecondY\r\n");
+    require(editor_reveal(second, 1), "Could not return the peer caret to the first line");
+    settle_viewport();
+    require(editor_set_peer_caret(first, 32, second_carets.back(), magenta) &&
+            editor_peer_caret(first, 32) == 1, "The updated remote caret did not resolve");
+    std::string tail;
+    for (int row = 0; row < 1100; ++row)
+        tail += "tail\n";
+    require(editor_reveal(first, hick_editor_utf16_length(editor_snapshot(first))), "Could not reveal the room tail");
+    g_signal_emit_by_name(editor_text_view(first), "insert-at-cursor", tail.c_str());
+    check_text(first, "a😀b\r\nsecondY\r\n" + tail);
+    gtk_window_present(first_window);
+    gtk_adjustment_set_value(editor_source_rows(first), 1000);
+    require(editor_peer_caret(first, 32) == 1 && !rendered_peer_color(first_window, editor_text_view(first)),
+            "An offscreen peer caret leaked into the current source window");
+    gtk_adjustment_set_value(editor_source_rows(first), 0);
+    require(rendered_peer_color(first_window, editor_text_view(first)),
+            "The peer caret did not reappear when its source window returned");
+    const auto tail_update = editor_update_since(first, editor_state_vector(second).value()).value();
+    require(editor_apply_update(second, tail_update) == ReplicaUpdate::Applied, "Could not share the expanded room");
+    g_signal_emit_by_name(editor_text_view(second), "select-all", TRUE);
+    settle_viewport();
+    require(editor_set_peer_selection(first, 32, second_selections.back(), magenta),
+            "GTK refused a cross-window selection");
+    gtk_adjustment_set_value(editor_source_rows(first), 1000);
+    settle_viewport();
+    require(peer_highlight_at(first_view, 1), "The portion of the remote selection in the tail was not highlighted");
+    require(rendered_peer_color(first_window, first_view, true), "GTK painted no pixels for the peer selection");
+    require(editor_set_peer_caret(first, 32, {}, magenta) && !peer_highlight_at(first_view, 1),
+            "A departing peer's selection highlight stayed in the buffer");
+    require(!rendered_peer_color(first_window, first_view, true), "A departed actor's tint remained visible");
+    check_text(first, "a😀b\r\nsecondY\r\n" + tail);
+    editor_on_local_update(first, {});
+    editor_on_local_update(second, {});
+    editor_on_local_caret(first, {});
+    editor_on_local_caret(second, {});
+    editor_on_local_selection(second, {});
+    gtk_window_destroy(second_window);
+}
+#endif
+
+#ifdef HICK_EDITOR_GTK_ROOMS
+void await_peer_selection(GtkWidget *editor, uint32_t actor, std::optional<SourceSelection> expected) {
+    const auto limit = g_get_monotonic_time() + 5 * G_TIME_SPAN_SECOND;
+    while (g_get_monotonic_time() < limit) {
+        const auto actual = editor_peer_selection(editor, actor);
+        if (expected ? actual && actual->anchor == expected->anchor && actual->caret == expected->caret
+                     : !editor_peer_caret(editor, actor))
+            return;
+        if (!g_main_context_iteration(nullptr, FALSE))
+            g_usleep(2000);
+    }
+    throw std::runtime_error("The remote room selection did not reach its expected position");
+}
+
+void select_emoji(GtkWidget *editor, int at) {
+    auto *buffer = native(editor);
+    GtkTextIter anchor, caret;
+    gtk_text_buffer_get_iter_at_offset(buffer, &anchor, at + 1);
+    gtk_text_buffer_get_iter_at_offset(buffer, &caret, at);
+    gtk_text_buffer_select_range(buffer, &caret, &anchor);
+}
+
+void await_room(GtkWidget *first, GtkWidget *second) {
+    const auto limit = g_get_monotonic_time() + 12 * G_TIME_SPAN_SECOND;
+    while (g_get_monotonic_time() < limit) {
+        const auto a = editor_room_state(first), b = editor_room_state(second);
+        if (a == RoomState::Synced && b == RoomState::Synced)
+            return;
+        require(a != RoomState::Failed && b != RoomState::Failed, "The WebSocket room rejected a replica");
+        if (!g_main_context_iteration(nullptr, FALSE))
+            g_usleep(2000);
+    }
+    throw std::runtime_error("GTK room did not synchronize before the deadline");
+}
+
+void room_marker(const std::filesystem::path &directory, const char *name) {
+    std::ofstream marker(directory / name);
+    require(bool(marker), "Could not signal the room replay driver");
+}
+
+void await_offline(GtkWidget *editor) {
+    const auto limit = g_get_monotonic_time() + 30 * G_TIME_SPAN_SECOND;
+    while (g_get_monotonic_time() < limit) {
+        const auto state = editor_room_state(editor);
+        if (state == RoomState::Offline)
+            return;
+        require(state != RoomState::Failed, "Unexpected terminal failure during WebSocket recovery");
+        if (!g_main_context_iteration(nullptr, FALSE))
+            g_usleep(2000);
+    }
+    throw std::runtime_error("GTK did not detect the interrupted WebSocket");
+}
+
+void check_live_room(const char *endpoint, const char *proxied = nullptr,
+                     const std::filesystem::path &markers = {}) {
+    auto *a_window = GTK_WINDOW(gtk_window_new());
+    auto *b_window = GTK_WINDOW(gtk_window_new());
+    gtk_window_set_default_size(a_window, 800, 500);
+    gtk_window_set_default_size(b_window, 800, 500);
+    auto *first = mount_widget(a_window, create_collaborative_editor(10001));
+    auto *second = mount_widget(b_window, create_collaborative_editor(10002));
+    require(editor_join_room(first, proxied ? proxied : endpoint) && editor_join_room(second, endpoint),
+            "Could not join the GTK WebSocket room");
+    require(!gtk_text_view_get_editable(editor_text_view(first)), "GTK permitted an edit before room admission");
+    await_room(first, second);
+    const std::string source = "one 😀\r\nsecond line\r\n";
+    check_text(first, source);
+    check_text(second, source);
+    select_emoji(first, 4);
+    await_peer_selection(second, 10001, SourceSelection{6, 4});
+    if (proxied) {
+        room_marker(markers, "cut-socket");
+        await_offline(first);
+    } else {
+        editor_suspend_room(first);
+        await_peer_selection(second, 10001, std::nullopt);
+    }
+    require(editor_room_state(first) == RoomState::Offline &&
+            gtk_text_view_get_editable(editor_text_view(first)), "An admitted replica could not edit offline");
+    require(editor_reveal(first, 0), "Could not reveal the offline insertion");
+    g_signal_emit_by_name(editor_text_view(first), "insert-at-cursor", "Offline ");
+    select_emoji(first, 12);
+    gtk_text_buffer_begin_user_action(native(first));
+    require(!editor_request_room_close(first), "Room close interrupted a native edit group");
+    gtk_text_buffer_end_user_action(native(first));
+    if (!proxied) {
+        require(editor_request_room_close(first) && editor_room_state(first) == RoomState::CloseUnconfirmed &&
+                gtk_text_view_get_editable(editor_text_view(first)), "An offline close lost its editable draft");
+    }
+    const auto end = hick_editor_utf16_length(editor_snapshot(second)) - 2;
+    require(editor_reveal(second, end), "Could not reveal the online insertion");
+    g_signal_emit_by_name(editor_text_view(second), "insert-at-cursor", "!");
+    check_text(first, "Offline " + source);
+    check_text(second, "one 😀\r\nsecond line!\r\n");
+    settle_viewport();
+    if (proxied)
+        room_marker(markers, "offline-edits");
+    else
+        editor_resume_room(first);
+    await_room(first, second);
+    const std::string merged = "Offline one 😀\r\nsecond line!\r\n";
+    await_text(first, merged);
+    await_text(second, merged);
+    await_peer_selection(second, 10001, SourceSelection{14, 12});
+    gtk_widget_activate_action(GTK_WIDGET(editor_text_view(first)), "text.undo", nullptr);
+    await_text(first, "one 😀\r\nsecond line!\r\n");
+    await_text(second, "one 😀\r\nsecond line!\r\n");
+    await_peer_selection(second, 10001, SourceSelection{6, 4});
+    gtk_widget_activate_action(GTK_WIDGET(editor_text_view(first)), "text.redo", nullptr);
+    await_text(first, merged);
+    await_text(second, merged);
+    await_peer_selection(second, 10001, SourceSelection{14, 12});
+
+    const auto history_before_delete = editor_update_since(second, {}).value();
+    const auto final_end = hick_editor_utf16_length(editor_snapshot(first)) - 2;
+    require(editor_reveal(first, final_end), "Could not reveal the final deletion");
+    auto *buffer = native(first);
+    GtkTextIter bang, after;
+    gtk_text_buffer_get_iter_at_mark(buffer, &after, gtk_text_buffer_get_insert(buffer));
+    bang = after;
+    require(gtk_text_iter_backward_char(&bang) && gtk_text_iter_get_char(&bang) == '!',
+            "The final edit was not a delete-only edit");
+    gtk_text_buffer_delete(buffer, &bang, &after);
+    const std::string final_source = "Offline one 😀\r\nsecond line\r\n";
+    check_text(first, final_source);
+    require(!editor_history_confirmed(first, history_before_delete),
+            "A full response without the final delete set confirmed the room");
+    bool closed = false, unconfirmed = false;
+    require(editor_on_room_state(first, [&](RoomState state) {
+        if (state == RoomState::Closed) {
+            closed = true;
+            gtk_window_destroy(a_window);
+        }
+        unconfirmed |= state == RoomState::CloseUnconfirmed;
+    }), "Could not watch the room close");
+    g_signal_connect(a_window, "close-request", G_CALLBACK(+[](GtkWindow *, gpointer data) -> gboolean {
+        editor_request_room_close(GTK_WIDGET(data));
+        return TRUE;
+    }), first);
+    gtk_window_close(a_window);
+    require(!closed && editor_room_state(first) == RoomState::Closing &&
+            !gtk_text_view_get_editable(editor_text_view(first)), "GTK did not await server confirmation before closing");
+    GtkTextIter start;
+    gtk_text_buffer_get_start_iter(buffer, &start);
+    gtk_text_buffer_insert(buffer, &start, "too late", -1);
+    check_text(first, final_source);
+    const auto close_limit = g_get_monotonic_time() + 9 * G_TIME_SPAN_SECOND;
+    while (!closed && !unconfirmed && g_get_monotonic_time() < close_limit) {
+        if (!g_main_context_iteration(nullptr, FALSE))
+            g_usleep(2000);
+    }
+    require(closed && !unconfirmed, "The server did not confirm the final delete-only edit");
+    await_text(second, final_source);
+    await_peer_selection(second, 10001, std::nullopt);
+    gtk_window_destroy(b_window);
+    std::cout << "GTK replicas merged offline edits, synchronized presence and confirmed the final deletion\n";
+}
+#endif
+
+GtkWidget *find_widget(GtkWidget *parent, std::string_view name) {
+    if (gtk_widget_get_name(parent) == name)
+        return parent;
+    for (auto *child = gtk_widget_get_first_child(parent); child; child = gtk_widget_get_next_sibling(child)) {
+        if (auto *match = find_widget(child, name))
+            return match;
+    }
+    return nullptr;
+}
+
+GtkWidget *find_button(GtkWidget *panel, std::string_view label) {
+    for (auto *child = gtk_widget_get_first_child(gtk_frame_get_child(GTK_FRAME(panel)));
+         child; child = gtk_widget_get_next_sibling(child)) {
+        if (GTK_IS_BUTTON(child) && gtk_button_get_label(GTK_BUTTON(child)) == label)
+            return child;
+    }
+    throw std::runtime_error("GTK Find button is missing");
+}
+
+template <typename Condition>
+void await_find(Condition ready, const char *failure) {
+    const auto deadline = g_get_monotonic_time() + 5 * G_TIME_SPAN_SECOND;
+    while (!ready() && g_get_monotonic_time() < deadline) {
+        if (!g_main_context_iteration(nullptr, FALSE))
+            g_usleep(1000);
+    }
+    require(ready(), failure);
+}
+
+void check_find(GtkWindow *window, const char *fixture) {
+    std::ifstream input(fixture, std::ios::binary);
+    require(bool(input), "Could not open the .NET search fixture");
+    const std::string blazor(std::istreambuf_iterator<char>{input}, {});
+    const std::string prefix(65'534, 'x');
+    const std::string marker = "🐝𐐀Marker", folded = "🐝𐐨marker", replacement = "\uFEFFé replaced";
+    std::string middle = "\r\n";
+    for (int index = 0; index < 128; ++index)
+        middle += blazor;
+    const auto source = prefix + marker + middle + folded + "\r\naaa\r\n";
+    const auto changed = prefix + replacement + middle + replacement + "\r\naaa\r\n";
+    auto *editor = mount_widget(window, create_editor(source));
+    auto *view = GTK_WIDGET(editor_text_view(editor));
+    const auto width = gtk_widget_get_width(view), height = gtk_widget_get_height(view);
+    require(gtk_widget_activate_action(view, "search.find", nullptr), "GTK Find action is missing");
+    auto *panel = find_widget(editor, "source-find-panel");
+    require(panel && gtk_widget_get_visible(panel), "GTK Find did not open its overlay");
+    while (g_main_context_iteration(nullptr, FALSE)) {}
+    require(gtk_widget_get_width(view) == width && gtk_widget_get_height(view) == height,
+        "Opening Find moved or resized the GTK editor");
+    auto *query = GTK_EDITABLE(find_widget(panel, "source-find-query"));
+    auto *text = GTK_EDITABLE(find_widget(panel, "source-find-replacement"));
+    auto *exact = GTK_CHECK_BUTTON(find_widget(panel, "source-find-case"));
+    auto *status = GTK_LABEL(find_widget(panel, "source-find-status"));
+    auto *replace = find_button(panel, "Replace");
+    auto *replace_all = find_button(panel, "Replace all");
+    auto *previous = find_button(panel, "Previous");
+    const auto status_is = [status](std::string_view label) { return gtk_label_get_text(status) == label; };
+    const auto selected = [&]() {
+        GtkTextIter start, end;
+        if (!gtk_text_buffer_get_selection_bounds(native(editor), &start, &end))
+            return std::string();
+        const std::unique_ptr<gchar, decltype(&g_free)> value(
+            gtk_text_buffer_get_text(native(editor), &start, &end, TRUE), g_free);
+        return std::string(value.get());
+    };
+    gtk_editable_set_text(query, marker.c_str());
+    gtk_check_button_set_active(exact, TRUE);
+    g_signal_emit_by_name(query, "activate");
+    await_find([&] { return selected() == marker; }, "Exact GTK Find missed the scan boundary");
+    require(gtk_text_buffer_get_char_count(native(editor)) <= 32'768, "Find expanded the native window");
+    gtk_check_button_set_active(exact, FALSE);
+    g_signal_emit_by_name(query, "activate");
+    await_find([&] { return selected() == folded; }, "Case-insensitive GTK Find missed the distant supplementary match");
+    g_signal_emit_by_name(previous, "clicked");
+    await_find([&] { return selected() == marker; }, "Previous did not return to the first match");
+    g_signal_emit_by_name(previous, "clicked");
+    await_find([&] { return selected() == folded; }, "Previous did not wrap");
+
+    gtk_editable_set_text(text, replacement.c_str());
+    gtk_text_view_set_editable(editor_text_view(editor), FALSE);
+    require(!gtk_widget_get_sensitive(replace) && !gtk_widget_get_sensitive(replace_all),
+        "GTK enabled replacement on read-only source");
+    gtk_text_view_set_editable(editor_text_view(editor), TRUE);
+    g_signal_emit_by_name(replace, "clicked");
+    require(status_is("Replaced match."), "GTK could not replace one match");
+    require(gtk_widget_activate_action(view, "text.undo", nullptr), "GTK could not undo a single replacement");
+    check_text(editor, source);
+    require(selected() == folded, "Undo did not restore the original matched selection");
+
+    g_signal_emit_by_name(replace_all, "clicked");
+    await_find([&] { return status_is("Replaced 2 matches."); }, "GTK did not replace both matches");
+    check_text(editor, changed);
+    require(gtk_widget_activate_action(view, "text.undo", nullptr), "GTK could not undo Replace All");
+    check_text(editor, source);
+    require(selected() == folded, "Undo of Replace All did not restore selection");
+    require(gtk_widget_activate_action(view, "text.redo", nullptr), "GTK could not redo Replace All");
+    check_text(editor, changed);
+
+    gtk_editable_set_text(query, replacement.c_str());
+    g_signal_emit_by_name(replace_all, "clicked");
+    require(gtk_widget_activate_action(view, "text.undo", nullptr), "Could not change source during a GTK search");
+    await_find([&] { return status_is("Source or selection changed. Find again."); }, "GTK accepted a stale batch");
+    check_text(editor, source);
+
+    gtk_editable_set_text(query, "aa");
+    gtk_editable_set_text(text, "!");
+    require(editor_reveal(editor, hick_editor_utf16_length(editor_snapshot(editor))), "Could not reach the overlapping tail");
+    g_signal_emit_by_name(previous, "clicked");
+    await_find([&] { return selected() == "aa"; }, "Previous missed the overlapping tail");
+    g_signal_emit_by_name(replace, "clicked");
+    check_text(editor, source.substr(0, source.size() - 4) + "!\r\n");
+    g_signal_emit_by_name(find_button(panel, "×"), "clicked");
+    await_find([&] { return !gtk_widget_get_visible(panel) && gtk_root_get_focus(GTK_ROOT(window)) == view; },
+        "Closing Find did not return focus to the native editor");
+
+    const std::string dense(10'001, 'a');
+    auto *dense_editor = mount_widget(window, create_editor(dense));
+    editor_open_find(dense_editor);
+    panel = find_widget(dense_editor, "source-find-panel");
+    gtk_editable_set_text(GTK_EDITABLE(find_widget(panel, "source-find-query")), "a");
+    status = GTK_LABEL(find_widget(panel, "source-find-status"));
+    g_signal_emit_by_name(find_button(panel, "Replace all"), "clicked");
+    await_find([&] { return std::string_view(gtk_label_get_text(status)).starts_with("Too many"); },
+        "GTK did not refuse a batch above the match limit");
+    check_text(dense_editor, dense);
+    std::cout << "GTK searched " << source.size()
+        << " bytes, restored exact source and selection with one Undo, and rejected stale and excessive batches\n";
+}
+
+#ifdef HICK_EDITOR_GTK_COLLABORATION
+void check_replica_find(GtkWindow *window) {
+    auto *other = GTK_WINDOW(gtk_window_new());
+    gtk_window_set_default_size(other, 680, 400);
+    auto *local = mount_widget(window, create_collaborative_editor(81));
+    auto *peer = mount_widget(other, create_collaborative_editor(82));
+    const std::string seed_text = "mark mid mark";
+    const std::unique_ptr<HickEditorReplica, decltype(&hick_editor_replica_close)> seed(
+        hick_editor_replica_open(83), hick_editor_replica_close);
+    const std::unique_ptr<HickEditorSnapshot, decltype(&hick_editor_release)> empty(
+        hick_editor_replica_snapshot(seed.get()), hick_editor_release);
+    const std::unique_ptr<HickEditorBlob, decltype(&hick_editor_blob_close)> seeded(
+        hick_editor_replica_replace(seed.get(), empty.get(), 0, 0,
+            reinterpret_cast<const uint8_t *>(seed_text.data()), seed_text.size()), hick_editor_blob_close);
+    require(bool(seeded), "Could not create the seed for GTK Replace All");
+    const std::span<const uint8_t> seed_packet(hick_editor_blob_data(seeded.get()), hick_editor_blob_len(seeded.get()));
+    require(editor_apply_update(local, seed_packet) == ReplicaUpdate::Applied &&
+        editor_apply_update(peer, seed_packet) == ReplicaUpdate::Applied, "Could not seed both GTK replicas");
+    std::vector<std::vector<uint8_t>> local_packets, peer_packets;
+    require(editor_on_local_update(local, [&](auto packet) { local_packets.push_back(std::move(packet)); }) &&
+        editor_on_local_update(peer, [&](auto packet) { peer_packets.push_back(std::move(packet)); }),
+        "Could not watch GTK search transactions");
+    editor_open_find(local);
+    auto *panel = find_widget(local, "source-find-panel");
+    gtk_editable_set_text(GTK_EDITABLE(find_widget(panel, "source-find-query")), "mark");
+    gtk_editable_set_text(GTK_EDITABLE(find_widget(panel, "source-find-replacement")), "\uFEFFé");
+    g_signal_emit_by_name(find_button(panel, "Replace all"), "clicked");
+    await_find([&] { return local_packets.size() == 1; }, "GTK Replace All did not emit one packet");
+    require(editor_apply_update(peer, local_packets[0]) == ReplicaUpdate::Applied, "Peer rejected GTK Replace All");
+    check_text(peer, "\uFEFFé mid \uFEFFé");
+    require(editor_reveal(peer, 4), "Could not place the peer edit between matches");
+    g_signal_emit_by_name(editor_text_view(peer), "insert-at-cursor", "!");
+    await_find([&] { return peer_packets.size() == 1; }, "GTK peer did not emit its edit");
+    require(editor_apply_update(local, peer_packets[0]) == ReplicaUpdate::Applied, "GTK search pane refused the peer edit");
+    const auto replay = [&](const char *action, size_t packets, const char *expected) {
+        require(gtk_widget_activate_action(GTK_WIDGET(editor_text_view(local)), action, nullptr),
+            "GTK could not replay the batch in its native view");
+        await_find([&] { return local_packets.size() == packets; }, "GTK history did not emit one packet");
+        require(editor_apply_update(peer, local_packets.back()) == ReplicaUpdate::Applied,
+            "Peer refused a GTK history packet");
+        check_text(peer, expected);
+        check_text(local, expected);
+    };
+    replay("text.undo", 2, "mark m!id mark");
+    replay("text.redo", 3, "\uFEFFé m!id \uFEFFé");
+    require(editor_on_local_update(local, {}) && editor_on_local_update(peer, {}),
+        "Could not close the GTK test subscriptions");
+    gtk_window_destroy(other);
+    std::cout << "Two GTK replicas preserved a peer edit across one-step Replace All, Undo and Redo\n";
+}
+#endif
+
+void check_code_wrap(GtkWindow *window) {
+    std::string prefix = "/*\r\n";
+    for (int row = 0; row < 36'000; ++row)
+        prefix += "quoted, text.\r\n";
+    std::string marker;
+    for (int piece = 0; piece < 18; ++piece)
+        marker += "alpha, beta ";
+    marker += "🐝tail";
+    const auto source = prefix + marker + "\r\n*/\r\n" + marker;
+    auto *editor = mount(window, source);
+    auto *view = editor_text_view(editor);
+    auto *buffer = gtk_text_view_get_buffer(view);
+    const auto wrapped = [&](bool protected_row) {
+        GtkTextIter start, inside_first, inside_end, outside_first, outside_end;
+        gtk_text_buffer_get_start_iter(buffer, &start);
+        if (!gtk_text_iter_forward_search(&start, marker.c_str(), GTK_TEXT_SEARCH_TEXT_ONLY,
+                                          &inside_first, &inside_end, nullptr) ||
+            !gtk_text_iter_forward_search(&inside_end, marker.c_str(), GTK_TEXT_SEARCH_TEXT_ONLY,
+                                          &outside_first, &outside_end, nullptr))
+            return false;
+        const auto split = [&](GtkTextIter a, GtkTextIter b) {
+            gtk_text_iter_backward_char(&b);
+            GdkRectangle first, last;
+            gtk_text_view_get_iter_location(view, &a, &first);
+            gtk_text_view_get_iter_location(view, &b, &last);
+            return first.y != last.y;
+        };
+        auto *tags = gtk_text_iter_get_tags(&inside_first);
+        const bool indexed = tags != nullptr;
+        g_slist_free(tags);
+        return indexed && split(outside_first, outside_end) && (split(inside_first, inside_end) != protected_row);
+    };
+    const auto await_layout = [&](bool protected_row) {
+        const auto deadline = g_get_monotonic_time() + 5 * G_TIME_SPAN_SECOND;
+        while (g_get_monotonic_time() < deadline) {
+            if (wrapped(protected_row))
+                return;
+            if (!g_main_context_iteration(nullptr, FALSE))
+                g_usleep(1000);
+        }
+        require(false, "GTK did not protect the multiline lexical run");
+    };
+    editor_set_code_wrap(editor, true);
+    require(editor_reveal(editor, prefix.size() + 5), "Could not reveal the tail of the multiline comment");
+    await_layout(true);
+    check_text(editor, source);
+    require(editor_reveal(editor, 0), "Could not reveal the comment opener");
+    GtkTextIter first, end;
+    gtk_text_buffer_get_iter_at_offset(buffer, &first, 0);
+    gtk_text_buffer_get_iter_at_offset(buffer, &end, 2);
+    gtk_text_buffer_select_range(buffer, &end, &first);
+    gtk_text_buffer_begin_user_action(buffer);
+    require(gtk_text_buffer_delete_selection(buffer, TRUE, TRUE), "Could not delete the original opener");
+    g_signal_emit_by_name(view, "insert-at-cursor", "ok");
+    gtk_text_buffer_end_user_action(buffer);
+    require(editor_reveal(editor, prefix.size() + 5), "Could not return to the edited code");
+    await_layout(false);
+    check_text(editor, "ok" + source.substr(2));
+    std::cout << "GTK kept multiline code runs intact with native wrapping and exact CRLF across a distant edit\n";
+}
+
+int main(int argc, char **argv) {
+    try {
+        if (argc == 2 && std::string_view(argv[1]) == "--code-wrap-only") {
+            require(gtk_init_check(), "GTK could not open a display");
+            auto *window = GTK_WINDOW(gtk_window_new());
+            gtk_window_set_default_size(window, 360, 216);
+            check_code_wrap(window);
+            gtk_window_destroy(window);
+            return 0;
+        }
+        if (argc == 2 && std::string_view(argv[1]) == "--wrap-only") {
+            require(gtk_init_check(), "GTK could not open a display");
+            g_object_set(gtk_settings_get_default(), "gtk-enable-animations", FALSE, nullptr);
+            auto *window = GTK_WINDOW(gtk_window_new());
+            gtk_window_set_default_size(window, 560, 216);
+            check_native_wrap(window);
+            check_wrapped_window_edges(window);
+            check_wrap_reading_position(window);
+            gtk_window_destroy(window);
+            return 0;
+        }
+        if (argc == 2 && std::string_view(argv[1]) == "--native-parity-only") {
+            require(gtk_init_check(), "GTK could not open a display");
+            g_object_set(gtk_settings_get_default(), "gtk-enable-animations", FALSE, "gtk-cursor-blink", FALSE, nullptr);
+            auto *window = GTK_WINDOW(gtk_window_new());
+            gtk_window_set_default_size(window, 560, 216);
+            check_native_action_parity(window);
+            gtk_window_destroy(window);
+            return 0;
+        }
+        if (argc == 3 && std::string_view(argv[1]) == "--find-only") {
+            require(gtk_init_check(), "GTK could not open a display");
+            g_object_set(gtk_settings_get_default(), "gtk-enable-animations", FALSE, nullptr);
+            auto *window = GTK_WINDOW(gtk_window_new());
+            gtk_window_set_default_size(window, 800, 500);
+            check_find(window, argv[2]);
+#ifdef HICK_EDITOR_GTK_COLLABORATION
+            check_replica_find(window);
+#endif
+            gtk_window_destroy(window);
+            return 0;
+        }
+#ifdef HICK_EDITOR_GTK_MARKDOWN
+        const bool opening_rich = argc == 3 && std::string_view(argv[1]) == "--opening-markdown-only";
+        if (opening_rich || (argc == 2 && std::string_view(argv[1]) == "--rich-only")) {
+            require(gtk_init_check(), "GTK could not open a display");
+            g_object_set(gtk_settings_get_default(), "gtk-enable-animations", FALSE, nullptr);
+            auto *window = GTK_WINDOW(gtk_window_new());
+            gtk_window_set_default_size(window, 800, 500);
+            if (opening_rich)
+                check_opening_rich(window, argv[2]);
+            else {
+                check_tables(window);
+                check_equations(window);
+                check_dense_wrapped_equations(window);
+            }
+            gtk_window_destroy(window);
+            return 0;
+        }
+#endif
+        if (argc == 2 && std::string_view(argv[1]) == "--composition-only") {
+            require(gtk_init_check(), "GTK could not open a display");
+            auto *window = GTK_WINDOW(gtk_window_new());
+            gtk_window_set_default_size(window, 640, 360);
+            check_composition(window);
+            gtk_window_destroy(window);
+            return 0;
+        }
+        if (argc == 2 && std::string_view(argv[1]) == "--large-input-only") {
+            require(gtk_init_check(), "GTK could not open a display");
+            auto *window = GTK_WINDOW(gtk_window_new());
+            gtk_window_set_default_size(window, 800, 500);
+            check_large_input(window);
+            gtk_window_destroy(window);
+            return 0;
+        }
+#ifdef HICK_EDITOR_GTK_ROOMS
+        const bool direct_room = argc == 3 && std::string_view(argv[1]) == "--room-only";
+        const bool dropped_room = argc == 5 && std::string_view(argv[1]) == "--room-drop-only";
+        if (direct_room || dropped_room) {
+            require(gtk_init_check(), "GTK could not open a display");
+            g_object_set(gtk_settings_get_default(), "gtk-enable-animations", FALSE, nullptr);
+            if (dropped_room)
+                check_live_room(argv[2], argv[3], argv[4]);
+            else
+                check_live_room(argv[2]);
+            return 0;
+        }
+#endif
+        require(argc == 2 || argc == 4, "Supply the .NET demo README, optionally followed by Node and MathJax helper paths");
+        require(gtk_init_check(), "GTK could not open a display");
+        g_object_set(gtk_settings_get_default(), "gtk-enable-animations", FALSE, nullptr);
+        auto *window = GTK_WINDOW(gtk_window_new());
+        gtk_window_set_default_size(window, 800, 500);
+
+        check_scrolling(window, false);
+        check_scrolling(window, true);
+        check_native_wrap(window);
+#ifdef HICK_EDITOR_GTK_COLLABORATION
+        check_collaboration(window);
+#endif
+#ifdef HICK_EDITOR_GTK_MARKDOWN
+        check_tables(window);
+        check_equations(window);
+        check_dense_wrapped_equations(window);
+        if (argc == 4)
+            check_mathjax(window, argv[2], argv[3]);
+#endif
+        auto *small = mount(window, "😀a\r\nbbbb\r\n");
+        require(!editor_reveal(small, 1), "Accepted the middle of a surrogate pair");
+        require(!editor_reveal(small, 4), "Accepted the middle of CRLF");
+        require(editor_reveal(small, 6), "Could not reveal a repeated character");
+        g_signal_emit_by_name(editor_text_view(small), "insert-at-cursor", "X\n");
+        check_text(small, "😀a\r\nbX\r\nbbb\r\n");
+        GtkTextIter first, end;
+        gtk_text_buffer_get_iter_at_offset(native(small), &first, 2);
+        gtk_text_buffer_get_iter_at_offset(native(small), &end, 3);
+        gtk_text_buffer_delete(native(small), &first, &end);
+        check_text(small, "😀abX\r\nbbb\r\n");
+        auto *view = GTK_WIDGET(editor_text_view(small));
+        require(gtk_widget_activate_action(view, "text.undo", nullptr), "Native undo was unavailable");
+        check_text(small, "😀a\r\nbX\r\nbbb\r\n");
+        require(gtk_widget_activate_action(view, "text.redo", nullptr), "Native redo was unavailable");
+        check_text(small, "😀abX\r\nbbb\r\n");
+
+        gtk_text_buffer_get_iter_at_offset(native(small), &first, 3);
+        gtk_text_buffer_get_iter_at_offset(native(small), &end, 2);
+        gtk_text_buffer_select_range(native(small), &end, &first);
+        gtk_text_buffer_begin_user_action(native(small));
+        gtk_text_buffer_delete_selection(native(small), TRUE, TRUE);
+        gtk_text_buffer_insert_at_cursor(native(small), "qr", 2);
+        gtk_text_buffer_end_user_action(native(small));
+        check_text(small, "😀aqrX\r\nbbb\r\n");
+        gtk_widget_activate_action(view, "text.undo", nullptr);
+        check_text(small, "😀abX\r\nbbb\r\n");
+        gtk_text_buffer_get_iter_at_mark(native(small), &first, gtk_text_buffer_get_insert(native(small)));
+        gtk_text_buffer_get_iter_at_mark(native(small), &end, gtk_text_buffer_get_selection_bound(native(small)));
+        require(gtk_text_iter_get_offset(&first) == 2 && gtk_text_iter_get_offset(&end) == 3,
+                "Undo did not restore the directed selection");
+        gtk_text_buffer_begin_user_action(native(small));
+        gtk_text_buffer_delete_selection(native(small), TRUE, TRUE);
+        const std::string oversized(32769, 'x');
+        gtk_text_buffer_insert_at_cursor(native(small), oversized.data(), oversized.size());
+        gtk_text_buffer_end_user_action(native(small));
+        check_text(small, "😀abX\r\nbbb\r\n");
+        gtk_widget_activate_action(view, "text.redo", nullptr);
+        check_text(small, "😀aqrX\r\nbbb\r\n");
+        gtk_text_view_set_editable(editor_text_view(small), FALSE);
+        gtk_widget_activate_action(view, "text.undo", nullptr);
+        check_text(small, "😀aqrX\r\nbbb\r\n");
+        gtk_text_view_set_editable(editor_text_view(small), TRUE);
+        gtk_widget_activate_action(view, "text.undo", nullptr);
+        check_text(small, "😀abX\r\nbbb\r\n");
+        g_signal_emit_by_name(editor_text_view(small), "select-all", TRUE);
+        g_signal_emit_by_name(editor_text_view(small), "copy-clipboard");
+        require(clipboard_text(small) == "😀abX\r\nbbb\r\n", "Clipboard lost authored CRLF");
+        g_signal_emit_by_name(editor_text_view(small), "select-all", FALSE);
+        g_signal_emit_by_name(editor_text_view(small), "paste-clipboard");
+        gtk_text_buffer_get_iter_at_offset(native(small), &first, 1);
+        gtk_text_buffer_place_cursor(native(small), &first);
+        require(clipboard_text(small) == "😀abX\r\nbbb\r\n", "Could not drain the clipboard read");
+        check_text(small, "😀abX\r\nbbb\r\n");
+        g_signal_emit_by_name(editor_text_view(small), "paste-clipboard");
+
+        const std::string with_nul("a\0b\n", 4);
+        auto *nul = mount(window, with_nul);
+        g_signal_emit_by_name(editor_text_view(nul), "select-all", TRUE);
+        g_signal_emit_by_name(editor_text_view(nul), "cut-clipboard");
+        check_text(nul, with_nul);
+        require(clipboard_text(nul) == "😀abX\r\nbbb\r\n", "Refused cut replaced the clipboard");
+
+        const std::string long_line(70000, 'a');
+        auto *long_editor = mount(window, long_line);
+        require(editor_reveal(long_editor, long_line.size()), "Could not reveal the end of a long logical line");
+        require(gtk_text_buffer_get_char_count(native(long_editor)) > 0 &&
+                gtk_text_buffer_get_char_count(native(long_editor)) <= 32768,
+                "Long-line navigation did not keep bounded context around the caret");
+        g_signal_emit_by_name(editor_text_view(long_editor), "select-all", TRUE);
+        g_signal_emit_by_name(editor_text_view(long_editor), "backspace");
+        check_text(long_editor, "");
+
+        std::ifstream fixture(argv[1], std::ios::binary);
+        std::string document((std::istreambuf_iterator<char>(fixture)), {});
+        require(!document.empty(), "The .NET fixture was empty");
+        std::string large;
+        for (int index = 0; index < 128; ++index) {
+            large += document;
+            large += '\n';
+        }
+        large += "GTK workload end";
+        auto *editor = mount(window, large);
+        auto *buffer = native(editor);
+        require(gtk_text_buffer_get_char_count(buffer) <= 32768, "Initial window exceeded its budget");
+        const auto length = hick_editor_utf16_length(editor_snapshot(editor));
+        gtk_adjustment_set_value(editor_source_rows(editor),
+                                 hick_editor_line_count(editor_snapshot(editor)) - 1);
+        require(gtk_text_buffer_get_char_count(buffer) <= 32768, "Tail window exceeded its budget");
+        require(editor_reveal(editor, length), "Could not navigate to the end of the large source");
+        g_signal_emit_by_name(editor_text_view(editor), "insert-at-cursor", "!");
+        check_text(editor, large + "!");
+        auto *large_view = GTK_WIDGET(editor_text_view(editor));
+        require(editor_reveal(editor, 0), "Could not return to the head of the large source");
+        gtk_widget_activate_action(large_view, "text.undo", nullptr);
+        check_text(editor, large);
+        require(gtk_adjustment_get_value(editor_source_rows(editor)) ==
+                    hick_editor_line_count(editor_snapshot(editor)) - 1,
+                "Undo did not remount the source row where the edit happened");
+        gtk_widget_activate_action(large_view, "text.redo", nullptr);
+        check_text(editor, large + "!");
+        gtk_widget_activate_action(large_view, "text.undo", nullptr);
+        g_signal_emit_by_name(editor_text_view(editor), "insert-at-cursor", "?");
+        gtk_widget_activate_action(large_view, "text.redo", nullptr);
+        check_text(editor, large + "?");
+        require(editor_reveal(editor, 0), "Could not return to the head for Select All");
+        gtk_widget_activate_action(large_view, "selection.select-all", nullptr);
+        gtk_adjustment_set_value(editor_source_rows(editor),
+                                 hick_editor_line_count(editor_snapshot(editor)) - 1);
+        const auto selected_row = gtk_adjustment_get_value(editor_source_rows(editor));
+        require(gtk_text_buffer_get_char_count(buffer) <= 32768, "Select All mounted too much source");
+        g_signal_emit_by_name(editor_text_view(editor), "cut-clipboard");
+        check_text(editor, "");
+        require(clipboard_text(editor) == large + "?", "Cut copied only the mounted source window");
+        g_signal_emit_by_name(editor_text_view(editor), "paste-clipboard");
+        await_text(editor, large + "?");
+        require(gtk_text_buffer_get_char_count(buffer) <= 32768, "Paste mounted too much source");
+        gtk_widget_activate_action(large_view, "text.undo", nullptr);
+        check_text(editor, "");
+        gtk_widget_activate_action(large_view, "text.undo", nullptr);
+        check_text(editor, large + "?");
+        require(gtk_adjustment_get_value(editor_source_rows(editor)) == selected_row,
+                "Undo moved away from the selected source row");
+        g_signal_emit_by_name(editor_text_view(editor), "backspace");
+        check_text(editor, "");
+        gtk_widget_activate_action(large_view, "text.undo", nullptr);
+        check_text(editor, large + "?");
+        std::cout << "Edited and replayed history on " << large.size() << " source bytes with "
+                  << gtk_text_buffer_get_char_count(buffer) << " GTK characters mounted at the tail\n";
+        gtk_window_destroy(window);
+        return 0;
+    } catch (const std::exception &error) {
+        std::cerr << error.what() << '\n';
+        return 1;
+    }
+}

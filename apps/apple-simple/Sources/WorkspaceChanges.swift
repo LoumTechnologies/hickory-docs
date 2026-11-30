@@ -303,11 +303,41 @@ private enum WorkspaceHistoryStep {case drafts(WorkspaceDraftHistory);case resou
         } catch { notice = error.localizedDescription }
     }
 }
+// Compare the reviewed output without constructing another copy of it.
+func checkedWorkspaceEdits(_ patch: SourcePatch) throws -> [NativeSourceEdit] {
+    let source = patch.before.utf16
+    var start = source.startIndex
+    var through = 0
+    var output = patch.after.utf16.makeIterator()
+    var edits: [NativeSourceEdit] = []
+    func refused() -> EngineError { EngineError(message: "Invalid reviewed source edits: " + patch.path) }
+    for edit in patch.edits {
+        guard edit.from >= through, edit.from <= edit.to,
+              let lower = source.index(start, offsetBy: edit.from - through, limitedBy: source.endIndex),
+              let upper = source.index(lower, offsetBy: edit.to - edit.from, limitedBy: source.endIndex),
+              lower.samePosition(in: patch.before.unicodeScalars) != nil,
+              upper.samePosition(in: patch.before.unicodeScalars) != nil else { throw refused() }
+        for unit in source[start..<lower] where output.next() != unit { throw refused() }
+        for unit in edit.text.utf16 where output.next() != unit { throw refused() }
+        edits.append(NativeSourceEdit(range: NSRange(location: edit.from, length: edit.to - edit.from), text: edit.text))
+        start = upper
+        through = edit.to
+    }
+    for unit in source[start...] where output.next() != unit { throw refused() }
+    guard output.next() == nil else { throw refused() }
+    return edits
+}
+
 @MainActor extension Workspace {
     func sourceSnapshots() -> NativeSourceMap<SourceSnapshot> { buffers.mapValues { SourceSnapshot(text:$0.text,writable:!$0.readOnly && !$0.saving) } }
     func applyWorkspacePlan(_ plan: ChangePlan) throws -> String {
         if let refusal = validateChangePlan(plan,sources:sourceSnapshots()) { throw EngineError(message:refusal) }
-        let targets = plan.patches.map { patch in (buffer:buffers[patch.path]!,patch:patch,edits:patch.edits.map { NativeSourceEdit(range:NSRange(location:$0.from,length:$0.to-$0.from),text:$0.text) }) }
+        guard Set(plan.patches.map { NativeSourceKey($0.path) }).count == plan.patches.count else {
+            throw EngineError(message: "Workspace change contains duplicate source paths. Prepare it again.")
+        }
+        let targets = try plan.patches.map { patch in
+            (buffer: buffers[patch.path]!, patch: patch, edits: try checkedWorkspaceEdits(patch))
+        }
         for target in targets {
             if target.buffer.applySourceEdits != nil && target.buffer.canReflectWorkspaceEdits?(target.edits,target.patch.before) != true { throw EngineError(message:"Finish composition or restore current source before applying: \(target.patch.path)") }
         }

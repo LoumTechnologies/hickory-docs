@@ -86,7 +86,7 @@ has loaded, so a failed listing cannot hide the user's source.
 import { canAuthorElements, insertDocumentElement } from './ElementAuthoring';
 import { useHickLangStatus } from "../editor/hickLang";
 import {isAgentTab} from './layout';
-import {authoredSource,authoredOffset,editorOffset} from './SourceText';
+import {authoredSource,editorOffset} from './SourceText';
 import { SourceTestGutterProvider, SOURCE_TEST_INSPECTION, type SourceTestInspection } from "./SourceTestGutters";
 import {SourceCoverageProvider,SOURCE_COVERAGE_INSPECTION} from "./SourceCoverage";
 import {SimpleCoverageView} from "./SimpleCoverageView";
@@ -97,7 +97,7 @@ import type { TestSourcePoint } from "../api/testSources";
 import { workspaceCommands, type CommandContext } from "./WorkspaceCommands";
 import { SearchEverywhereView } from "./SearchEverywhereView";
 import { WorkspaceAnalysis as WorkspaceAnalysisModel } from "./WorkspaceAnalysis";
-import { runEditorCommand,sourceSnippetContext } from "./Document";
+import { focusSourceEditor, runEditorCommand, sourceEditorActivity, sourceEditorPosition, sourceSnippetContext } from "./Document";
 import { WorkspaceChanges, requestWorkspaceChange } from "./WorkspaceChanges";
 import { WorkspaceAnalysisView, requestWorkspaceAnalysis } from "./WorkspaceAnalysisView";
 import { WorkspaceSearch } from "./WorkspaceSearch";
@@ -614,9 +614,8 @@ export function WorkspaceApp({ connected = true }: { connected?: boolean }) {
     }
   }
   function currentLocation(): SemanticLocation | null {
-    const view = buffer && editorForBuffer(buffer)?.view; if (!buffer || !view) return null;
-    const start = utf16ToPosition(buffer.text, authoredOffset(view.state,view.state.selection.main.head));
-    return { uri: documentUri(buffer.file.path), range: { start, end: start } };
+    const start = buffer && sourceEditorPosition(buffer);
+    return buffer && start ? { uri: documentUri(buffer.file.path), range: { start, end: start } } : null;
   }
   function recordVisit(departed: SemanticLocation | null, path: string, start: {line: number; character: number}) {
     trail.record(departed, {uri: documentUri(path), range: {start, end: start}});
@@ -650,8 +649,12 @@ export function WorkspaceApp({ connected = true }: { connected?: boolean }) {
         };
         return;
       }
-      const departed = currentLocation(),workspace=workspaceIdentity.current,origin=buffer&&editorForBuffer(buffer),originInteraction=origin?.interaction??0;
-      const current=()=>workspaceIdentity.current===workspace&&(!location.capture||location.capture.current()&&(!origin||origin.interaction===originInteraction));
+      const departed = currentLocation();
+      const workspace = workspaceIdentity.current;
+      const origin = buffer && sourceEditorActivity(buffer);
+      const originInteraction = origin?.interaction ?? 0;
+      const current = () => workspaceIdentity.current === workspace && (!location.capture || location.capture.current()
+        && (!origin || !!buffer && sourceEditorActivity(buffer) === origin && origin.interaction === originInteraction));
       if (!current() || location.originCurrent && !location.originCurrent()) return;
       const find = (nodes: FileNode[]): FileNode | undefined => {
         for (const node of nodes) { if (node.path === location.path) return node; const child = find(node.children ?? []); if (child) return child; }
@@ -671,11 +674,14 @@ export function WorkspaceApp({ connected = true }: { connected?: boolean }) {
         const target = opened.buffer;
         if(location.capture){
           if(!location.capture.hash){setNotice(location.capture.sourceReference&&location.capture.sourceReference>0?"Adapter-owned source bytes have not been read; opened workspace text without a precise position.":location.capture.positionKnown===false?"Frame position is unavailable; opened readable source text only.":"Opened source text only; the debugger has no captured mapping identity for this frame.");return;}
-          const source=target.text,interaction=editorForBuffer(target)?.interaction??0;
+          const source=target.text,destination=sourceEditorActivity(target),interaction=destination?.interaction??0;
           for(const character of source)if(character.length===1&&character.charCodeAt(0)>=0xD800&&character.charCodeAt(0)<=0xDFFF){setNotice("Source text has an incomplete Unicode scalar; opened without a debugger position.");return;}
           const digest=await crypto.subtle.digest("SHA-256",new TextEncoder().encode(source)),hash=[...new Uint8Array(digest)].map(byte=>byte.toString(16).padStart(2,"0")).join("");
           if (!opened.current()) return;
-          const exact=()=>opened.current()&&target.text===source&&(editorForBuffer(target)?.interaction??0)===interaction;
+          const exact=()=>{
+            const active=sourceEditorActivity(target);
+            return opened.current()&&target.text===source&&(!destination||active===destination)&&(active?.interaction??0)===interaction;
+          };
           if(!exact()){setNotice("Debugger position or editor interaction changed while checking source. Select the frame again.");return;}
           if(hash!==location.capture.hash){setNotice("Source differs from the captured debugger mapping; opened without a precise position.");return;}
           if(!Number.isInteger(location.line)||location.line<1||location.line>source.split("\n").length){setNotice("Captured debugger line does not fit this source; opened text only.");return;}
@@ -709,8 +715,7 @@ export function WorkspaceApp({ connected = true }: { connected?: boolean }) {
   async function openFileVisit(file: FileNode, options?: OpenFileOptions) {
     const departed = currentLocation(), opened = await open(file, options);
     if (!opened?.current()) return false;
-    const target = opened.buffer, view = editorForBuffer(target)?.view;
-    const start = view ? utf16ToPosition(target.text, authoredOffset(view.state,view.state.selection.main.head)) : { line: 0, character: 0 };
+    const start = sourceEditorPosition(opened.buffer) ?? { line: 0, character: 0 };
     recordVisit(departed, file.path, start);
     return true;
   }
@@ -723,6 +728,7 @@ export function WorkspaceApp({ connected = true }: { connected?: boolean }) {
     const candidate = bufferForTab(tab);
     if(candidate?.resourceDeleted&&hasActivePlainDebugSession(candidate)){setNotice("Stop the debugger before closing its retained deleted source. Its existing controls remain available here.");return;}
     if (candidate?.saving || candidate?.dirty&&!retainedTabs.copied(candidate)) { setNotice("Unsaved edits retained. Save this document before closing its tab."); return; }
+    candidate?.liveRoom?.close();
     if (candidate?.startupWorkspace !== undefined && buffers.values.get(candidate.file.path) === candidate) buffers.values.delete(candidate.file.path);
     if(candidate?.resourceDeleted&&retainedTabs.copied(candidate)&&!hasActivePlainDebugSession(candidate)){retireCopiedBuffer(buffers,candidate,candidate.text);retirePlainDebugIdentity(candidate);retainedTabs.retire(candidate);}
     if (candidate) buffers.closeSavedPlainSource(candidate);
@@ -855,7 +861,7 @@ its cursor position or save state.
   for(const command of ["tools","undo","redo","rectangle","cursorBelow","cursorAbove","snippetNext","snippetPrevious","snippetChoices","snippetFinish"] as const)handlers[`editor.${command}`]=()=>{if(buffer&&!runEditorCommand(buffer,command))setNotice("Editor command unavailable. Wait for the editor or language service, then retry.");};
   const handlersRef=useRef(handlers);handlersRef.current=handlers;
   const commands=workspaceCommands(()=>contextRef.current,Object.fromEntries(Object.keys(handlers).map(id=>[id,()=>handlersRef.current[id]?.()])));
-  const focusCurrent = () => { if (buffer) editorForBuffer(buffer)?.view.focus(); };
+  const focusCurrent = () => { if (buffer) focusSourceEditor(buffer); };
   const commandMenu = (group: string) => commands.filter(command => command.group === group && command.id in handlers).map(command => {
     if (command.id === "workspace.analysis") {
       return <WorkspaceAnalysisView key={command.id} buffers={buffers} files={workspaceFiles} model={analysis} focusCurrent={focusCurrent} />;
@@ -1172,9 +1178,10 @@ type DevBuildReading = { backend: string; checkout: string; verdict: string };
 
 function EditorStatus({ buffer, notice }: { buffer: Buffer; notice?: string }) {
   useSyncExternalStore(buffer.subscribe, buffer.snapshot);
-  const { line, character } = utf16ToPosition(buffer.text, Math.min(buffer.caretOffset, buffer.text.length));
+  const { line, character } = sourceEditorPosition(buffer)
+    ?? utf16ToPosition(buffer.text, Math.min(buffer.caretOffset, buffer.text.length));
   const state = buffer.resourceDeleted ? "Deleted source · retained snapshot"
-    : buffer.readonly ? "Read-only" : buffer.saving ? "Saving…" : buffer.dirty ? "Modified" : "Saved";
+    : buffer.liveRoom?.status ?? (buffer.readonly ? "Read-only" : buffer.saving ? "Saving…" : buffer.dirty ? "Modified" : "Saved");
   if (notice === undefined) return <>
     <span className="pane-status-label" aria-label="Editor position">Ln {line + 1}, Col {character + 1}</span>
     <span title={state}>{state}</span>

@@ -275,6 +275,66 @@ import AppKit
         editor.text.undoManager?.undo();XCTAssertEqual(buffer.text,source);XCTAssertEqual(buffer.snippets.active?.source,source)
         #endif
     }
+    #if os(macOS) && canImport(HickoryRustEditor)
+    func testRustEditorMirrorsCommittedSnippetInputAndRestoresFields() async throws {
+        guard RustWorkspaceEditor.isEnabled else { throw XCTSkip("Enable the Rust workspace host.") }
+        _ = NSApplication.shared
+        let file = FileNode(name: "a.py", path: "a.py", dir: false)
+        let buffer = DocumentBuffer(file: file, text: FileText(path: file.path, content: "va", hash: "base"))
+        let language = NativeLanguage(engine: try Engine(address: "http://fixture.invalid"), buffer: buffer)
+        buffer.language = language
+        let host = try XCTUnwrap(RustWorkspaceEditor(buffer))
+        let editor = host.surface.editor
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 500, height: 300),
+                              styleMask: [.titled], backing: .buffered, defer: false)
+        window.contentView = host.surface.scroll
+        defer { language.close(); window.contentView = nil }
+
+        let selection = NSRange(location: 2, length: 0)
+        XCTAssertTrue(editor.setSelection(selection))
+        let item = NativeCompletion(id: 1, label: "pair", detail: "", range: NSRange(location: 0, length: 2),
+                                    insert: "pair", source: "va", selection: selection, original: ["label": "pair"])
+        let syntax = "${1:a} + $1$0"
+        let accepted = await language.accept(item, resolution: { _ in
+            ["label": "pair", "insertTextFormat": 2, "insertText": syntax, "data": ["hickory_snippet": [
+                "version": 1, "syntax": syntax, "text": "a + a", "fields": [
+                    ["id": 0, "parent": NSNull(), "index": 1, "from": 0, "to": 1, "choices": []],
+                    ["id": 1, "parent": NSNull(), "index": 1, "from": 4, "to": 5, "choices": []],
+                    ["id": 2, "parent": NSNull(), "index": 0, "from": 5, "to": 5, "choices": []],
+                ],
+            ]]]
+        })
+        guard accepted else { XCTFail(language.completionNotice); return }
+        let field = NSRange(location: 0, length: 1)
+        XCTAssertEqual(editor.sourceSelection, field)
+        XCTAssertEqual(try XCTUnwrap(buffer.snippets.active).source, "a + a")
+        editor.doCommand(by: #selector(NSResponder.insertBacktab(_:)))
+        XCTAssertEqual(editor.sourceSelection, field)
+
+        let implicitlySelected = NSRange(location: NSNotFound, length: 0)
+        editor.setMarkedText("候", selectedRange: NSRange(location: 1, length: 0), replacementRange: implicitlySelected)
+        XCTAssertTrue(editor.isComposingText)
+        XCTAssertEqual(buffer.text, "a + a")
+        editor.insertText("変数", replacementRange: implicitlySelected)
+        XCTAssertFalse(editor.isComposingText)
+        XCTAssertEqual(buffer.text, "変数 + 変数")
+        XCTAssertEqual(editor.sourceSelection, NSRange(location: 2, length: 0))
+        XCTAssertTrue(buffer.undoSource?() == true)
+        XCTAssertEqual(buffer.text, "a + a")
+        XCTAssertEqual(buffer.snippets.active?.source, "a + a")
+        XCTAssertEqual(editor.sourceSelection, field)
+        XCTAssertTrue(buffer.redoSource?() == true)
+        XCTAssertEqual(buffer.text, "変数 + 変数")
+
+        editor.deleteBackward(nil)
+        XCTAssertEqual(buffer.text, "変 + 変")
+        editor.doCommand(by: #selector(NSResponder.insertTab(_:)))
+        XCTAssertEqual(editor.sourceSelection.location, buffer.text.utf16.count)
+        XCTAssertNil(buffer.snippets.active)
+        XCTAssertEqual(buffer.base, "va")
+    }
+    #endif
+
     func testActualMacAcceptsSourceEqualCompletion()async throws {
         #if os(macOS)
         let buffer=DocumentBuffer(file:FileNode(name:"a.py",path:"a.py",dir:false),text:FileText(path:"a.py",content:"va",hash:"base")),service:NativeLanguage

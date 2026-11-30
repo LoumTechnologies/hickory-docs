@@ -773,6 +773,11 @@ pub struct History {
 <a id="f-9d4b4757fdb7-impl-History"></a>
 ### `impl-History`
 
+The engine hashes both sides of a save before it writes them to Local History.
+Use its accelerated SHA-256 implementation for this work. Blob names and the
+comparison before a revert use the same lowercase digest, so existing history
+records continue to point to the same bytes.
+
 <storycode:copy id="f-9d4b4757fdb7-impl-History">
 impl History {
     /// Open (and create) the store beside the rest of this project's
@@ -800,10 +805,21 @@ impl History {
         self.dir.join("blobs").join(&hash[..2]).join(&hash[2..])
     }
 
+    fn blob_hash(bytes: &[u8]) -> String {
+        #[cfg(feature = "accelerated-history")]
+        {
+            hex::encode(ring::digest::digest(&ring::digest::SHA256, bytes).as_ref())
+        }
+        #[cfg(not(feature = "accelerated-history"))]
+        {
+            format!("{:x}", Sha256::digest(bytes))
+        }
+    }
+
     /// Store bytes, returning their hash. Written once; a second call with
     /// the same bytes writes nothing.
     pub fn put(&self, bytes: &[u8]) -> Result<String> {
-        let hash = format!("{:x}", Sha256::digest(bytes));
+        let hash = Self::blob_hash(bytes);
         let path = self.blob_path(&hash);
         if path.exists() {
             return Ok(hash);
@@ -955,9 +971,7 @@ impl History {
                     continue;
                 }
             };
-            let current_hash = current
-                .as_deref()
-                .map(|b| format!("{:x}", Sha256::digest(b)));
+            let current_hash = current.as_deref().map(Self::blob_hash);
             if current_hash != change.after {
                 out.moved_on.push(change.path.clone());
                 continue;
@@ -1246,6 +1260,20 @@ mod tests {
         fs::create_dir_all(&root).unwrap();
         let workspace = crate::WorkspaceStore::under(&base, &root).unwrap();
         History::open(&workspace).unwrap()
+    }
+
+    #[test]
+    fn large_blob_names_match_existing_history() {
+        let dir = tempfile::tempdir().unwrap();
+        let history = store(dir.path());
+        let bytes = "authored text λ\r\n".repeat(650_000).into_bytes();
+        let legacy = format!("{:x}", Sha256::digest(&bytes));
+        let existing = history.blob_path(&legacy);
+        fs::create_dir_all(existing.parent().unwrap()).unwrap();
+        fs::write(&existing, &bytes).unwrap();
+        let hash = history.put(&bytes).unwrap();
+        assert_eq!(hash, legacy);
+        assert_eq!(history.get(&hash).unwrap(), bytes);
     }
 
     fn change(

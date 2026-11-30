@@ -1,5 +1,8 @@
 import XCTest
 import Observation
+#if os(macOS)
+import AppKit
+#endif
 @testable import HickorySimple
 @MainActor final class SourceRevisionTests:XCTestCase {
     let before="let value = \"\u{e9}\"\n"
@@ -19,6 +22,17 @@ import Observation
         XCTAssertEqual(a,b);XCTAssertEqual(a.utf8.count,b.utf8.count)
         XCTAssertFalse(exactUTF8(a,b));XCTAssertNotEqual(ExactSourceText(a),ExactSourceText(b))
     }
+    #if os(macOS)
+    func testTextKitSourceComparisonPreservesExactBytesNearEOF() {
+        let prefix = String(repeating: "let value = \"🦔\"\r\n", count: 8192)
+        let original = prefix + "a\u{315}\u{300}"
+        let reordered = prefix + "a\u{300}\u{315}"
+        let storage = NSTextStorage(string: original)
+        XCTAssertEqual(storage.string, reordered)
+        XCTAssertTrue(exactUTF8(storage.string, original))
+        XCTAssertFalse(exactUTF8(storage.string, reordered))
+    }
+    #endif
     func testTestObservationRejectsDifferentSourceBytes() {
         let a=TestSourceSnapshot(workspace:"root",request:TestSourceRequest(path:"source.txt",source:before,projectEntry:nil))
         let b=TestSourceSnapshot(workspace:"root",request:TestSourceRequest(path:"source.txt",source:after,projectEntry:nil))

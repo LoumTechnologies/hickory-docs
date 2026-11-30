@@ -1,6 +1,9 @@
 name: HickorySimple
 options:
   bundleIdPrefix: com.hickorydocs
+packages:
+  HickoryRustEditor:
+    path: ../../crates/hick-editor
 settings:
   base:
     SWIFT_VERSION: "5.0"
@@ -37,6 +40,9 @@ targets:
     type: application
     platform: macOS
     deploymentTarget: "14.0"
+    dependencies:
+      - package: HickoryRustEditor
+        product: HickoryRustEditor
     sources:
       - path: Sources
         excludes: [Resources]
@@ -95,6 +101,10 @@ targets:
         PRODUCT_BUNDLE_IDENTIFIER: com.hickorydocs.simple.mobile.recordedruntests
         TEST_TARGET_NAME: HickorySimpleMobile
 schemes:
+  HickorySimpleMac:
+    build:
+      targets:
+        HickorySimpleMac: all
   HickorySimpleMobile:
     build:
       targets:

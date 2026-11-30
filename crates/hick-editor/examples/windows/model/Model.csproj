@@ -1,0 +1,13 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <OutputType>Exe</OutputType>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="../control/NativeBuffer.cs" Link="NativeBuffer.cs"/>
+    <Compile Include="../control/TextWindow.cs" Link="TextWindow.cs"/>
+    <Compile Include="../control/RoomConnection.cs" Link="RoomConnection.cs"/>
+  </ItemGroup>
+</Project>

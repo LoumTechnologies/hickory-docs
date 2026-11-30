@@ -1,0 +1,22 @@
+[package]
+name = "hick-editor"
+version = "0.1.0"
+edition.workspace = true
+publish.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Snapshot-based text engine for embeddable editors"
+
+[features]
+ffi = []
+collaboration = ["dep:yrs"]
+markdown = ["dep:hick-lang", "dep:pulldown-cmark", "dep:serde_json"]
+
+[dependencies]
+unicode-linebreak = "0.1.5"
+unicode-segmentation = "1.13.3"
+ropey = { version = "1.6.1", default-features = false, features = ["simd"] }
+yrs = { version = "0.21", features = ["sync"], optional = true }
+pulldown-cmark = { version = "0.12", default-features = false, optional = true }
+serde_json = { version = "1", optional = true }
+hick-lang = { path = "../hick-lang", optional = true }

@@ -30,6 +30,19 @@
 #include <QWebEngineScriptCollection>
 #include <QWebEngineView>
 
+#ifdef HICKORY_QT_SOURCE_EDITOR
+#include "rust_editor.hpp"
+#include <QFile>
+#include <QFuture>
+#include <QHash>
+#include <QKeyEvent>
+#include <QPromise>
+#include <QRandomGenerator>
+#include <QThreadPool>
+#include <QVariant>
+#include <QWebChannel>
+#endif
+
 #include <memory>
 
 namespace {
@@ -59,6 +72,303 @@ QString pickDirectory(QWidget *owner)
 {
     return QFileDialog::getExistingDirectory(owner, QObject::tr("Open Directory"));
 }
+
+#ifdef HICKORY_QT_SOURCE_EDITOR
+class SourceBridge final : public QObject {
+    Q_OBJECT
+    Q_PROPERTY(bool collaboration READ collaboration CONSTANT)
+public:
+    explicit SourceBridge(QWebEngineView *view) : QObject(view), view(view)
+    {
+        qApp->installEventFilter(this);
+        connect(view, &QWebEngineView::loadStarted, this, [this] {
+            for (const auto &id : pending.keys()) closePane(id);
+            for (const auto &id : panes.keys()) closePane(id);
+        });
+    }
+
+    bool collaboration() const
+    {
+#ifdef HICK_EDITOR_QT_ROOMS
+        return qEnvironmentVariable("HICKORY_RUST_ROOM") == QStringLiteral("1");
+#else
+        return false;
+#endif
+    }
+
+public slots:
+    QFuture<bool> openPane(const QString &id, const QString &source, int caret, bool readOnly, bool markdown)
+    {
+        return prepare(id, source, 0, [this, id, caret, readOnly, markdown](auto prepared) {
+            mountPane(id, std::move(prepared), caret, readOnly, markdown);
+        });
+    }
+
+private:
+    void mountPane(const QString &id, hick_editor::Editor::PreparedSource source, int caret, bool readOnly, bool markdown)
+    {
+        auto owned = std::make_unique<hick_editor::Editor>(std::move(source), view);
+        auto *editor = owned.get();
+        editor->textControl()->setReadOnly(readOnly);
+        prepareEditor(editor, caret, markdown);
+        panes.insert(id, {editor, 0, std::shared_ptr<HickEditorSnapshot>(editor->captureSource())});
+        owned.release();
+        editor->onWorkspaceEdit([this, id, editor](hick_editor::Editor::WorkspaceEdit edit) {
+            auto pane = panes.find(id);
+            if (pane == panes.end() || pane->editor != editor) return;
+            pane->delivered = std::shared_ptr<HickEditorSnapshot>(std::move(edit.result));
+            const auto base = pane->revision++;
+            if (edit.batch.empty()) {
+                emit sourceEdited(id, base, double(edit.replaced.start), double(edit.replaced.end), edit.inserted);
+                return;
+            }
+            QVariantList batch;
+            for (const auto& part : edit.batch) batch.push_back(QVariantMap{
+                {QStringLiteral("start"), double(part.range.start)}, {QStringLiteral("end"), double(part.range.end)},
+                {QStringLiteral("text"), part.text}});
+            emit sourceBatchEdited(id, base, batch, double(edit.caret));
+        });
+    }
+
+#ifdef HICK_EDITOR_QT_ROOMS
+public slots:
+    QFuture<bool> openRoomPane(const QString &id, const QString &document, const QString &source, int caret)
+    {
+        if (!collaboration() || document.isEmpty() || document.size() > 256)
+            return QtFuture::makeReadyValueFuture(false);
+        return prepare(id, source, 4 * 1024 * 1024, [this, id, document, caret](auto prepared) {
+            mountRoom(id, document, std::move(prepared), caret);
+        });
+    }
+
+private:
+    void mountRoom(const QString &id, const QString &document, hick_editor::Editor::PreparedSource source, int caret)
+    {
+        auto endpoint = view->url();
+        endpoint.setScheme(endpoint.scheme() == QStringLiteral("https") ? QStringLiteral("wss") : QStringLiteral("ws"));
+        endpoint.setPath(QStringLiteral("/api/ws"));
+        endpoint.setFragment({});
+        QUrlQuery query;
+        query.addQueryItem(QStringLiteral("doc"), QStringLiteral("doc:") + document);
+        endpoint.setQuery(query);
+        auto owned = std::make_unique<hick_editor::Editor>(QRandomGenerator::global()->bounded(1u, 0xffffffffu),
+            std::move(source), view);
+        auto *editor = owned.get();
+        prepareEditor(editor, caret, true);
+        auto *room = new hick_editor::EditorRoom(*editor, endpoint, editor);
+        auto pane = panes.insert(id, {editor, 0, {}});
+        owned.release();
+        pane->room = room;
+        editor->onReplicaSourceEdits([this, id, editor](const auto &edits) {
+            auto current = panes.find(id);
+            if (current == panes.end() || current->editor != editor) return;
+            QVariantList batch;
+            for (const auto &edit : edits) batch.push_back(QVariantMap{
+                {QStringLiteral("start"), double(edit.range.start)}, {QStringLiteral("end"), double(edit.range.end)},
+                {QStringLiteral("text"), edit.text}});
+            emit roomEdited(id, current->revision++, batch);
+        });
+        room->onAdmissionRequested([this, id](int ticket) { emit roomAdmission(id, ticket); });
+        room->onStateChanged([this, id](auto state) {
+            using State = hick_editor::EditorRoom::State;
+            if (state == State::Synced) emit roomState(id, QStringLiteral("synced"));
+            else if (state == State::Offline) emit roomState(id, QStringLiteral("offline"));
+            else if (state == State::Connecting) emit roomState(id, QStringLiteral("connecting"));
+            else if (state == State::Failed) emit roomState(id, QStringLiteral("failed"));
+        });
+        room->resume();
+    }
+
+public slots:
+    void decideRoomAdmission(const QString &id, int ticket, bool allow)
+    {
+        const auto pane = panes.constFind(id);
+        if (pane != panes.cend() && pane->room) pane->room->decideAdmission(ticket, allow);
+    }
+#endif
+
+public slots:
+    bool replacePane(const QString &id, int base, const QString &source, int caret)
+    {
+        auto pane = panes.find(id);
+        if (pane == panes.end() || pane->revision != base || caret < 0 || !source.isValidUtf16()) return false;
+        const auto offset = std::size_t(caret);
+        if (!pane->editor->synchronizeWorkspaceSource(pane->delivered.get(), source.toUtf8(), {offset, offset})) return false;
+        pane->delivered = std::shared_ptr<HickEditorSnapshot>(pane->editor->captureSource());
+        ++pane->revision;
+        return true;
+    }
+
+    void placePane(const QString &id, int x, int y, int width, int height)
+    {
+        const auto pane = panes.constFind(id);
+        if (pane == panes.cend()) return;
+        const QRect bounds = QRect(x, y, width, height).intersected(view->rect());
+        if (bounds.isEmpty()) { pane->editor->hide(); return; }
+        pane->editor->setGeometry(bounds);
+        pane->editor->raise();
+        pane->editor->show();
+    }
+
+    void setReadOnly(const QString &id, bool readOnly)
+    {
+        const auto pane = panes.constFind(id);
+        if (pane != panes.cend()) pane->editor->textControl()->setReadOnly(readOnly);
+    }
+
+    void openFind(const QString &id)
+    {
+        const auto pane = panes.constFind(id);
+        if (pane != panes.cend() && pane->editor->isVisible()) pane->editor->openFind();
+    }
+
+    void closePane(const QString &id)
+    {
+        if (const auto request = pending.take(id)) {
+            request->addResult(false);
+            request->finish();
+        }
+        const auto pane = panes.take(id);
+        if (!pane.editor) return;
+#ifdef HICK_EDITOR_QT_ROOMS
+        if (pane.room) {
+            pane.editor->onReplicaSourceEdits({});
+            pane.room->onStateChanged({});
+            pane.room->close();
+        }
+#endif
+        pane.editor->onWorkspaceEdit({});
+        pane.editor->hide();
+        pane.editor->deleteLater();
+    }
+
+protected:
+    bool eventFilter(QObject *target, QEvent *event) override
+    {
+        if (event->type() != QEvent::ShortcutOverride && event->type() != QEvent::KeyPress) return false;
+        auto *key = static_cast<QKeyEvent *>(event);
+        if (!key->matches(QKeySequence::Save)) return false;
+        auto *widget = qobject_cast<QWidget *>(target);
+        if (!widget) return false;
+        for (auto pane = panes.cbegin(); pane != panes.cend(); ++pane) {
+            auto *editor = pane->editor;
+            if (!editor->isAncestorOf(widget)) continue;
+            if (event->type() == QEvent::KeyPress) {
+                const auto id = pane.key();
+                if (qobject_cast<QLineEdit *>(widget)) editor->textControl()->setFocus(Qt::ShortcutFocusReason);
+                QMetaObject::invokeMethod(this, [this, id, editor] {
+                    const auto current = panes.constFind(id);
+                    if (current != panes.cend() && current->editor == editor) emit saveRequested(id);
+                }, Qt::QueuedConnection);
+            }
+            key->accept();
+            return true;
+        }
+        return false;
+    }
+
+signals:
+    void sourceEdited(const QString &id, int base, double start, double end, const QString &text);
+    void sourceBatchEdited(const QString &id, int base, const QVariantList &edits, double caret);
+    void saveRequested(const QString &id);
+#ifdef HICK_EDITOR_QT_ROOMS
+    void roomEdited(const QString &id, int base, const QVariantList &edits);
+    void roomAdmission(const QString &id, int ticket);
+    void roomState(const QString &id, const QString &state);
+#endif
+
+private:
+    QFuture<bool> prepare(const QString &id, QString source, qsizetype maxBytes,
+                          std::function<void(hick_editor::Editor::PreparedSource)> mount)
+    {
+        if (id.isEmpty() || panes.contains(id) || pending.contains(id))
+            return QtFuture::makeReadyValueFuture(false);
+        auto request = std::make_shared<QPromise<bool>>();
+        request->start();
+        pending.insert(id, request);
+        auto prepared = std::make_shared<QPromise<hick_editor::Editor::PreparedSource>>();
+        prepared->start();
+        prepared->future().then(this, [this, id, request, mount = std::move(mount)](hick_editor::Editor::PreparedSource source) {
+            if (pending.value(id) != request) return;
+            pending.remove(id);
+            auto accepted = bool(source);
+            if (accepted) {
+                try { mount(std::move(source)); }
+                catch (const std::exception &) { closePane(id); accepted = false; }
+            }
+            request->addResult(accepted);
+            request->finish();
+        });
+        QThreadPool::globalInstance()->start([source = std::move(source), maxBytes, prepared] {
+            hick_editor::Editor::PreparedSource document(nullptr, hick_editor_close);
+            if (source.isValidUtf16()) {
+                const auto utf8 = source.toUtf8();
+                if (!maxBytes || utf8.size() <= maxBytes)
+                    document = hick_editor::Editor::prepareSource(utf8);
+            }
+            prepared->addResult(std::move(document));
+            prepared->finish();
+        });
+        return request->future();
+    }
+
+    void prepareEditor(hick_editor::Editor *editor, int caret, bool markdown)
+    {
+        editor->hide();
+        const auto wrap = qEnvironmentVariable("HICKORY_RUST_WRAP");
+        if (wrap == QStringLiteral("prose")) editor->setSoftWrap(hick_editor::Editor::SoftWrap::Prose);
+        if (wrap == QStringLiteral("code")) editor->setSoftWrap(hick_editor::Editor::SoftWrap::Code);
+        if (caret >= 0) editor->reveal(std::size_t(caret));
+#ifdef HICK_EDITOR_QT_MARKDOWN
+        if (markdown) {
+#ifdef HICK_EDITOR_QT_KATEX
+            const QDir bin(QCoreApplication::applicationDirPath());
+            const QDir assets(bin.absoluteFilePath(QStringLiteral(HICKORY_WEB_PATH)));
+            const auto katex = assets.filePath(QStringLiteral("katex"));
+            editor->setMarkdownEquationRenderer(hick_editor::Editor::katexRenderer(katex),
+                hick_editor::Editor::katexRenderer(katex, true));
+#endif
+            editor->setMarkdownTablesEnabled(true);
+        }
+#endif
+    }
+
+    struct Pane {
+        hick_editor::Editor *editor = nullptr;
+        int revision = 0;
+        std::shared_ptr<HickEditorSnapshot> delivered;
+#ifdef HICK_EDITOR_QT_ROOMS
+        hick_editor::EditorRoom *room = nullptr;
+#endif
+    };
+    QWebEngineView *view;
+    QHash<QString, Pane> panes;
+    QHash<QString, std::shared_ptr<QPromise<bool>>> pending;
+};
+
+void installSourceBridge(QWebEnginePage *page, QWebEngineView *view)
+{
+    QFile library(QStringLiteral(":/qtwebchannel/qwebchannel.js"));
+    if (!library.open(QIODevice::ReadOnly)) return;
+    auto *channel = new QWebChannel(page);
+    channel->registerObject(QStringLiteral("source"), new SourceBridge(view));
+    page->setWebChannel(channel);
+    QWebEngineScript script;
+    script.setInjectionPoint(QWebEngineScript::DocumentCreation);
+    script.setWorldId(QWebEngineScript::MainWorld);
+    script.setSourceCode(QString::fromUtf8(library.readAll()) + QStringLiteral(R"js(
+window.hickoryQtSource = new Promise(resolve => {
+    const connect = () => {
+        if (!window.qt?.webChannelTransport) { resolve(null); return; }
+        new QWebChannel(window.qt.webChannelTransport, channel => resolve(channel.objects.source));
+    };
+    if (window.qt?.webChannelTransport) connect();
+    else document.addEventListener("DOMContentLoaded", connect, { once: true });
+});
+)js"));
+    page->scripts().insert(script);
+}
+#endif
 
 class WorkspacePage final : public QWebEnginePage {
 public:
@@ -100,6 +410,9 @@ public:
         view = new QWebEngineView(this);
         auto *page = new WorkspacePage(profile, workspace, view);
         view->setPage(page);
+#ifdef HICKORY_QT_SOURCE_EDITOR
+        installSourceBridge(page, view);
+#endif
         setCentralWidget(view);
         connect(page, &QWebEnginePage::windowCloseRequested, this, [this] {
             closeApproved = true;
@@ -428,3 +741,6 @@ int main(int argc, char **argv)
     }
     return status;
 }
+#ifdef HICKORY_QT_SOURCE_EDITOR
+#include "main.moc"
+#endif

@@ -2,6 +2,10 @@ plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.plugin.compose")
 }
+val editorJniDir = providers.gradleProperty("editorJniDir").orNull?.let(rootProject::file)
+val editorLiveRooms = editorJniDir != null && providers.gradleProperty("editorLiveRooms").orNull == "true"
+val editorSoftWrap = providers.gradleProperty("editorSoftWrap").orNull?.takeIf { it in setOf("prose", "code") } ?: "off"
+providers.gradleProperty("editorBuildDir").orNull?.let { layout.buildDirectory.set(rootProject.file(it)) }
 val devBuild = providers.environmentVariable("HICKORY_DEV_BUILD").orNull == "1" &&
     providers.environmentVariable("HICKORY_VERSION").orNull.isNullOrEmpty()
 val devStamp = if (devBuild) {
@@ -22,7 +26,16 @@ val devStamp = if (devBuild) {
 android {
     namespace = "com.hickorydocs.simple"
     compileSdk { version = release(37) { minorApiLevel = 0 } }
-    defaultConfig { applicationId = "com.hickorydocs.simple"; minSdk = 26; targetSdk = 36; versionCode = 1; versionName = "0.1.0" }
+    defaultConfig {
+        applicationId = "com.hickorydocs.simple"; minSdk = 26; targetSdk = 36; versionCode = 1; versionName = "0.1.0"
+        buildConfigField("boolean", "EDITOR_LIVE_ROOMS", editorLiveRooms.toString())
+        buildConfigField("String", "EDITOR_SOFT_WRAP", "\"$editorSoftWrap\"")
+        if (editorJniDir != null) {
+            ndk.abiFilters.addAll(listOf("arm64-v8a", "x86_64").filter {
+                editorJniDir.resolve("$it/libhick_editor_jni.so").isFile
+            })
+        }
+    }
     buildTypes {
         debug { buildConfigField("String", "DEV_BUILD_STAMP", "\"$devStamp\"") }
         release { buildConfigField("String", "DEV_BUILD_STAMP", "\"\"") }
@@ -30,10 +43,12 @@ android {
     buildFeatures { compose = true; buildConfig = true }
     compileOptions { sourceCompatibility = JavaVersion.VERSION_17; targetCompatibility = JavaVersion.VERSION_17 }
     sourceSets["main"].assets.srcDir("../../apple-simple/Sources/Resources")
+    sourceSets["main"].kotlin.srcDir(if (editorJniDir != null) "src/rustEditor/kotlin" else "src/standardEditor/kotlin")
     sourceSets["test"].resources.srcDir("../../simple-contract")
 }
 kotlin { compilerOptions { jvmTarget.set(org.jetbrains.kotlin.gradle.dsl.JvmTarget.JVM_17) } }
 dependencies {
+    if (editorJniDir != null) implementation(project(":rustEditor"))
     implementation(platform("androidx.compose:compose-bom:2025.10.01"))
     implementation("androidx.activity:activity-compose:1.11.0")
     implementation("androidx.compose.foundation:foundation")

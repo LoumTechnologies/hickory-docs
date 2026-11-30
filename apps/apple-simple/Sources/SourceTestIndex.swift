@@ -3,7 +3,7 @@ import Observation
 struct IndexedSourceTests {var path:String;var source:String;var facts:SourceTestScan?;var notice:String;var rows:[(line:Int,candidate:SourceTestCandidate)]?=nil}
 @MainActor @Observable final class SourceTestIndex {
     private(set) var records:[String:IndexedSourceTests]=[:]
-    private struct Job {var path:String;var source:String;var due:Date;var current:()->String?}
+    private struct Job {var path:String;var source:ExactSourceText;var due:Date;var current:()->ExactSourceText?}
     @ObservationIgnored private var pending:[String:Job]=[:]
     @ObservationIgnored private var active:[String:Job]=[:]
     @ObservationIgnored private var timer:Task<Void,Never>?
@@ -12,11 +12,15 @@ struct IndexedSourceTests {var path:String;var source:String;var facts:SourceTes
     private let read:(String,String) async throws->SourceTestScan
     init(debounce:Double=0.25,read:@escaping (String,String) async throws->SourceTestScan){self.debounce=debounce;self.read=read}
     var inFlight:Int {active.count};var queued:Int {pending.count}
-    func current(_ path:String,source:String)->IndexedSourceTests? {guard let item=records[path],exactUTF8(item.source,source),item.facts != nil else {return nil};return item}
+    func current(_ path:String,source:String)->IndexedSourceTests? {current(path,source:ExactSourceText(source))}
+    func current(_ path:String,source:ExactSourceText)->IndexedSourceTests? {guard let item=records[path],item.facts != nil,source.matches(item.source) else {return nil};return item}
     func enqueue(_ path:String,source:String,current:@escaping ()->String?){
+        enqueue(path,source:ExactSourceText(source),current:{current().map(ExactSourceText.init)})
+    }
+    func enqueue(_ path:String,source:ExactSourceText,current:@escaping ()->ExactSourceText?){
         guard !closed else {return}
-        if self.current(path,source:source) != nil || exactUTF8(active[path]?.source,source) {pending[path]=nil;pump();return}
-        if exactUTF8(pending[path]?.source,source) {return}
+        if self.current(path,source:source) != nil || active[path]?.source == source {pending[path]=nil;pump();return}
+        if pending[path]?.source == source {return}
         pending[path]=Job(path:path,source:source,due:Date().addingTimeInterval(debounce),current:current);pump()
     }
     func stop(){closed=true;timer?.cancel();timer=nil;pending=[:]}
@@ -38,10 +42,17 @@ struct IndexedSourceTests {var path:String;var source:String;var facts:SourceTes
     }
     private func perform(_ job:Job) async {
         var facts:SourceTestScan?;var notice=""
-        do {let value=try await read(job.path,job.source)
+        let captured = job.source
+        let source = if captured.isRetained {
+            await Task.detached(priority: .utility) { captured.text }.value
+        } else { captured.text }
+        guard !closed, job.current() == job.source else {
+            active[job.path]=nil;pump();return
+        }
+        do {let value=try await read(job.path,source)
             guard value.version==1,exactUTF8(value.input_path,job.path) else {throw EngineError(message:"Unsupported source test observation. Refresh the app and engine together.")};facts=value
         }catch{notice=error.localizedDescription}
-        if !closed,exactUTF8(job.current(),job.source),pending[job.path]==nil {var record=IndexedSourceTests(path:job.path,source:job.source,facts:facts,notice:notice);record.rows=indexedTestRows(record);records[job.path]=record}
+        if !closed,job.current() == job.source,pending[job.path]==nil {var record=IndexedSourceTests(path:job.path,source:source,facts:facts,notice:notice);record.rows=indexedTestRows(record);records[job.path]=record}
         active[job.path]=nil;pump()
     }
 }

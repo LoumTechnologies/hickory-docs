@@ -33,6 +33,23 @@ class EditorRecoveryTest {
  @Test fun uncertainCheckpointRetainsExactOriginalRequestBeforeNewerCapture()=runBlocking {host{w,b->
   val requests=mutableListOf<String>();var lose=true;val model=EditorRecoveryModel{_,method,_,body->if(method=="GET")meta() else {val value=body!!;requests.add(value.toString());if(lose){lose=false;error("Lost response")};JSONObject().put("version",1).put("recovery_protocol",1).put("client_id",value.getString("client_id")).put("window_slot","0").put("workspace_id","a".repeat(64)).put("namespace","/owned").put("request_id",value.getString("request_id")).put("revision",value.getLong("base_revision")+1).put("snapshot_hash","f".repeat(64)).put("source_effects",false).put("source_saved",false)}}
   model.checkpoint(w);b.applySourceEdits(listOf(NativeSourceEdit(0,b.text.length,"newer draft")),b.text);model.checkpoint(w);assertEquals(requests[0],requests[1]);assertEquals(1L,model.revision);model.checkpoint(w);assertEquals(2L,model.revision);assertNotEquals(requests[1],requests[2])
+  model.checkpoint(w)
+  assertEquals(3,requests.size)
+  b.state.edit { selection = TextRange(1, 3) }
+  model.checkpoint(w)
+  assertEquals(4,requests.size)
+  assertEquals(3L,model.revision)
+ }}
+ @Test fun overBudgetBaselineLeavesTheOpenDraftAndSkipsTransport()=runBlocking { host { w,b ->
+  val source = b.text
+  b.base = "x".repeat(32 * 1024 * 1024)
+  var requests = 0
+  val model = EditorRecoveryModel { _,_,_,_ -> requests++; error("Unexpected checkpoint request") }
+  model.checkpoint(w)
+  assertEquals(0,requests)
+  assertEquals(source,b.text)
+  assertEquals(0L,model.revision)
+  assertTrue(model.notice,model.notice.contains("exceed 32 MiB"))
  }}
  @Test fun sealedReadRefusesChangedBytesAndSourceWriteClaims()=runBlocking {for(mode in listOf("valid","material","permission","source_saved"))host{w,b->
   val value=captureEditorRecovery(w);val material=value.json().toString();val hash=debugHash(material);val row=EditorRecoverySession("c".repeat(32),"0","a".repeat(64),"/owned",1,"d".repeat(32),hash,"android",1)

@@ -74,6 +74,58 @@ class BrowserDriver:
 def welcome_acceptance(driver):
     driver.act("workspace-welcome", url=driver.url)
 
+ROOM_SOURCE = ('<h:doc xmlns:h="http://www.hickorydocs.com/1.0">\r\n# Room 😀\r\n'
+               + "".join(f"Shared row {line:03d} 😀 stable text\r\n" for line in range(5))
+               + "Compare $x^2$ and $y^2$ with code `$literal$`, **bold** and _quiet_.\r\n"
+               + "````text\r\n```\r\n$fenced$\r\n````\r\n"
+               + "\r\n| Name | Count |\r\n| --- | ---: |\r\n| café | 7 |\r\n\r\n"
+               + '<h:table path="scores.csv">\r\nKey,Value\r\nscore,8\r\n</h:table>\r\n'
+               + "<h:math>\r\nz^2\r\n</h:math>\r\n"
+               + "\r\n$$\r\nw^2\r\n$$\r\n"
+               + "Neighbors stay visible beside $$v^2$$ and its delimiters.\r\n"
+               + "".join(f"Shared row {line:03d} 😀 stable text\r\n" for line in range(5, 140))
+               + ("Background prose keeps this document above the former preview cutoff.\r\n" * 3_000)
+               + "\r\nTail equation $t^2$ stays attached to its source row.\r\n"
+               + "</h:doc>\r\n")
+OVERSIZED_ROOM_SOURCE = ('<h:doc xmlns:h="http://www.hickorydocs.com/1.0">\r\n# Oversized room 😀\r\n'
+                         + "\r\nLeading formula $a^2$.\r\n"
+                         + "\r\n| Item | Count |\r\n| --- | ---: |\r\n| standalone | 23 |\r\n\r\n"
+                         + ("é" * 8192 + "\r\n") * 256
+                         + "Short source rows near the tail.\r\n" * 64
+                         + "\r\n$$\r\nb^2\r\n$$\r\n</h:doc>\r\n")
+
+def rust_workspace_room_acceptance(driver, folder):
+    path = "rust-room.md"
+    oversized = "rust-oversized-room.md"
+    driver.act("rust-workspace-room", url=driver.url, path=path, source=ROOM_SOURCE, oversized=oversized)
+    expected = (ROOM_SOURCE.replace("Room 😀", "Live Peer Room 😀")
+                .replace("| café | 7 |", "| équipe | 11 |").replace("score,8", "score,10")
+                .replace("Shared row 002", "Remote row 😀\r\nShared row 002").replace("003 😀", "003 🐝β")
+                .replace("Shared row 095 😀", "[Shared row 095 😀]"))
+    eventually((folder / path).read_bytes, expected.encode())
+    expected_oversized = (OVERSIZED_ROOM_SOURCE.replace("Oversized room", "Saved oversized room")
+                          .replace("| standalone | 23 |", "| standalone | 29 |"))
+    eventually((folder / oversized).read_bytes, expected_oversized.encode())
+    assert (folder / "notes.txt").read_bytes() == b"before"
+
+RUST_STANDALONE_MARKDOWN = ("Standalone equation $x^2$.\r\n\r\n"
+                            "| Name | Count |\r\n| --- | ---: |\r\n| café | 7 |\r\n\r\n"
+                            '<hick:diagram renderer="mermaid">\r\nflowchart LR\r\nA[Compile] --> B[Run]\r\n</hick:diagram>\r\n\r\n'
+                            '<hick:diagram renderer="graph">\r\n'
+                            '{"topology":{"nodes":[{"id":"main","label":"Graph node"}],"edges":[]}}\r\n'
+                            '</hick:diagram>\r\n')
+
+def rust_workspace_source_acceptance(driver, folder, built=False):
+    path = "rust-notes.txt"
+    driver.act("rust-startup-source", url=driver.url, path="rust-startup.md")
+    driver.act("rust-workspace-source", url=driver.url, path=path, built=built)
+    assert (folder / path).read_bytes() == b"a" * 900_000 + "🐝tail!\r\n".encode()
+    assert (folder / "notes.txt").read_bytes() == b"before"
+    assert (folder / "rust-standalone.md").read_bytes() == ("?!" + RUST_STANDALONE_MARKDOWN).encode()
+    assert (folder / "rust-find.txt").read_bytes() == b"a" * 65_530 + "é".encode() + b"b" * 834_470 + "é\r\n".encode()
+    assert (folder / "rust-regex.txt").read_bytes() == "value=12\r\nvalue=34\n😀 keep\r\n".encode()
+    assert (folder / "rust-dense-find.txt").read_bytes() == ("dense fixture 🐝\r\n" + "é" * 350_000 + "\r\nending 🧪\r\n").encode()
+
 def exclusive_new_window_acceptance(driver, folder):
     path = "notes.txt"
     driver.act("open", path=path)
@@ -1372,6 +1424,50 @@ if __name__ == "__main__":
         table_source = table_source.replace('order = table("Order")', f'from pathlib import Path\nPath({str(folder / "table-producer-ran")!r}).write_text("ran")\norder = table("Order")')
         (folder / "tables.md").write_text(table_source)
         (folder / "notes.txt").write_text("before")
+        rust_built = "--rust-source-built-only" in sys.argv
+        rust_source = rust_built or "--rust-source-only" in sys.argv
+        rust_opening = "--rust-opening-markdown-only" in sys.argv
+        rust_inline_viewport = "--rust-inline-viewport-only" in sys.argv
+        inline_path = "rust-inline-viewport.md"
+        if rust_inline_viewport:
+            inline_source = ("Start $e^2$ " + "aa bb cc $m^2$ dddd " * 89 + " end $z^2$ here.\r\n\r\nLast 😀\r\n").encode()
+            (folder / inline_path).write_bytes(inline_source)
+        opening_path = "rust-opening.md"
+        if rust_opening:
+            demo = (ROOT / "examples/projects/blazor-todos/README.md").read_bytes()
+            (folder / opening_path).write_bytes((
+                "# Opening 😀\r\n\r\nLeading formula $a^2$.\r\n\r\n"
+                "| Item | Count |\r\n| --- | --- |\r\n| standalone | 23 |\r\n\r\n"
+            ).encode() + demo * 16 + b"\r\n\r\n" + b"Dense row $z_{dense}$ and $q_{dense}$.\r\n" * 20_000
+                + b"Spacer row.\r\n" * 120 + b"\r\nTail equation $t^2$.\r\n")
+        rust_code_model = "--rust-code-model-only" in sys.argv
+        rust_room = "--rust-room-only" in sys.argv
+        if rust_code_model:
+            (folder / "model-target.ts").write_text("export const model = 42;\n")
+            (folder / "rust-model.md").write_text('''Code model workspace source
+
+<hick:diagram renderer="code-model">
+function codeModelQuery() {
+  return {language: "typescript", query: "{ sourceIndex { files { path } } }"};
+}
+function buildDiagram({sourceIndex}) {
+  const files = sourceIndex.files.filter(file => file.path === "model-target.ts");
+  return {topology: {nodes: files.map(file => ({id: "model", label: "TypeScript module", href: file.path + "#L1"})), edges: []}};
+}
+</hick:diagram>
+''')
+        if rust_room:
+            (folder / "rust-room.md").write_bytes(ROOM_SOURCE.encode())
+            (folder / "rust-oversized-room.md").write_bytes(OVERSIZED_ROOM_SOURCE.encode())
+        if rust_source:
+            (folder / "rust-startup.md").write_bytes("".join(f"Startup row {line:03d} café 😀\r\n" for line in range(300)).encode())
+            (folder / "rust-standalone.md").write_bytes(RUST_STANDALONE_MARKDOWN.encode())
+            (folder / "rust-notes.txt").write_bytes(b"a" * 900_000 + "🐝tail\r\n".encode())
+            (folder / "rust-find.txt").write_bytes(b"a" * 65_530 + "🐝Marker".encode() + b"b" * 834_470 + "🐝marker\r\n".encode())
+            (folder / "rust-regex.txt").write_bytes("name=12\r\nname=34\n😀 keep\r\n".encode())
+            (folder / "rust-dense-find.txt").write_bytes(("dense fixture 🐝\r\n" + "x🐝" * 350_000 + "\r\nending 🧪\r\n").encode())
+            for name in ("rust-peer-a.txt", "rust-peer-b.txt", "rust-peer-c.txt"):
+                (folder / name).write_bytes("Peer source\r\nA🐝B tail\r\n".encode())
         (folder / "element-authoring.md").write_bytes(b"# Before\r\n\r\nPlain prose.\r\n")
         if "--workspace-welcome-only" in sys.argv:
             nested = folder / "src" / "nested"
@@ -1508,6 +1604,8 @@ if __name__ == "__main__":
 </hick:session>
 """)
         environment = {**os.environ, "HICKORY_STATE_DIR": str(Path(temporary) / "state")}
+        if rust_code_model:
+            environment["PATH"] = str(ROOT / "code-models/typescript") + os.pathsep + environment["PATH"]
         if {"--workbook-only", "--workbook-apple-only"}.intersection(sys.argv):
             environment["PATH"] = str(venv / "bin") + os.pathsep + environment["PATH"]
         if "--recorded-fence-debug-only" in sys.argv:
@@ -1550,9 +1648,41 @@ raise RuntimeError('wrong assistant fence')
                     "target/apple-simple-spm", "--filter", "ParityTests/testLiveWorkbookContextAndFenceDebug"],
                     cwd=ROOT, env={**environment, "HICKORY_WORKBOOK_TEST_ORIGIN": backend, "HICKORY_WORKBOOK_TEST_ROOT": str(folder)}, check=True)
                 sys.exit(0)
-            vite = start(["node", "node_modules/vite/bin/vite.js", "--config", "vite.simple.config.ts", "--host", "127.0.0.1", "--port", str(ui_port), "--strictPort"], cwd=ROOT / "apps/web", env={**environment, "HICKORY_API_ORIGIN": backend}); processes.append(vite)
-            driver = BrowserDriver(origin(vite) + "/simple.html", navigate=not any(flag in sys.argv for flag in ["--delayed-capabilities-only", "--early-source-only", "--workspace-welcome-only"]))
-            if "--workspace-welcome-only" in sys.argv:
+            vite_cli = ["node", "node_modules/vite/bin/vite.js"]
+            vite_config = ["--config", "vite.simple.config.ts"]
+            vite_env = {**environment, "HICKORY_API_ORIGIN": backend}
+            serve = []
+            if rust_room:
+                vite_env["HICKORY_SIMPLE_RUST_ROOM"] = "1"
+            if rust_built or rust_room:
+                web = Path(temporary) / "web"
+                output = ["--outDir", str(web)]
+                built = subprocess.run(vite_cli + ["build"] + vite_config + output, cwd=ROOT / "apps/web",
+                                       env=vite_env, capture_output=True, text=True)
+                if built.returncode:
+                    raise RuntimeError(built.stdout + built.stderr)
+                serve = ["preview"] + output
+            vite = start(vite_cli + serve + vite_config + ["--host", "127.0.0.1", "--port", str(ui_port), "--strictPort"],
+                         cwd=ROOT / "apps/web", env=vite_env); processes.append(vite)
+            driver = BrowserDriver(origin(vite) + "/simple.html", navigate=not rust_source and not rust_room and not rust_code_model and not rust_opening and not rust_inline_viewport and not any(
+                flag in sys.argv for flag in ["--delayed-capabilities-only", "--early-source-only", "--workspace-welcome-only"]))
+            if rust_room:
+                rust_workspace_room_acceptance(driver, folder)
+                print("Browser: verified Rust equation and table previews, room collaboration, oversized editing, and guarded save limits")
+            elif rust_opening:
+                driver.act("rust-opening-markdown", url=driver.url, path=opening_path)
+                print("Browser: opening table and equation appeared early, stale results were refused, and the current table upgraded in place")
+            elif rust_inline_viewport:
+                driver.act("rust-inline-viewport", url=driver.url, path=inline_path)
+                assert (folder / inline_path).read_bytes() == inline_source
+                print("Browser: decoded inline previews only on visible continuations of one authored line")
+            elif rust_code_model:
+                driver.act("rust-code-model-preview", url=driver.url, path="rust-model.md")
+                print("Browser: verified Rust code-model diagram loading, obsolete result rejection, source reveal and workspace links")
+            elif rust_source:
+                rust_workspace_source_acceptance(driver, folder, built=rust_built)
+                print("Browser: verified bounded Find, three source replacements for 350,000 touching matches, guarded saves, and cancellable regex search")
+            elif "--workspace-welcome-only" in sys.argv:
                 welcome_acceptance(driver)
                 print("Browser: direct workspace opening, explicit server address, directory browsing and cancellation passed")
             elif "--new-window-only" in sys.argv:

@@ -540,6 +540,8 @@ impl LocalState {
 /// No `/me`, `/billing/plans`, or `/analytics/capture` either. Those existed
 /// because the React client was shared with a hosted product and asked for
 /// them on load. It is not shared any more.
+pub(crate) const GUARDED_SOURCE_SAVE_BODY_LIMIT: usize = 128 * 1024 * 1024;
+
 pub(crate) fn router(state: LocalState) -> Router {
     let api = Router::new()
         // Checks are an optional observer, independent of Git history.
@@ -932,9 +934,18 @@ pub(crate) fn router(state: LocalState) -> Router {
         .route("/agent-proposals/prepare", post(agent_proposals::prepare).layer(axum::extract::DefaultBodyLimit::max(40 * 1024 * 1024)))
         .route("/agent-proposals/validate", post(agent_proposals::validate).layer(axum::extract::DefaultBodyLimit::max(40 * 1024 * 1024)))
         .route("/source-history/create", post(source_history::create).layer(axum::extract::DefaultBodyLimit::max(40 * 1024 * 1024)))
-        .route("/source-history/file", put(plain_file::put_file_guarded))
-        .route("/source-history/docs/{id}", put(api::put_doc_guarded))
+        .route(
+            "/source-history/file",
+            put(plain_file::put_file_guarded)
+                .layer(axum::extract::DefaultBodyLimit::max(GUARDED_SOURCE_SAVE_BODY_LIMIT)),
+        )
+        // The guarded document request carries the new source and two saved
+        // baselines. Allow that envelope to carry the bounded history inputs.
+        // Guarded document JSON carries both reviewed baselines as well as source.
+        .route("/source-history/docs/{id}", put(api::put_doc_guarded).layer(axum::extract::DefaultBodyLimit::max(GUARDED_SOURCE_SAVE_BODY_LIMIT)))
         .route("/source-history", get(source_history::list))
+        .route("/source-history/materials", get(source_history::list_materials))
+        .route("/source-history/material", get(source_history::read_material))
         .route(
             "/source-history/restore-draft",
             post(source_history::restore_draft),

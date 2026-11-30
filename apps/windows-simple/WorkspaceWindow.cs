@@ -12,9 +12,16 @@ internal sealed class WorkspaceWindow : Form
     private bool editorLoaded;
     private bool closing;
     private bool closeApproved;
+#if HICKORY_RUST_EDITOR
+    private readonly bool localWorkspace;
+    private NativeSourceBridge? sourceBridge;
+#endif
 
-    public WorkspaceWindow()
+    public WorkspaceWindow(bool localWorkspace)
     {
+#if HICKORY_RUST_EDITOR
+        this.localWorkspace = localWorkspace;
+#endif
         Text = "Hickory Docs";
         ClientSize = new Size(1120, 760);
         Controls.Add(status);
@@ -36,6 +43,14 @@ internal sealed class WorkspaceWindow : Form
         await core.AddScriptToExecuteOnDocumentCreatedAsync(
             "Object.defineProperty(window, 'hickoryDesktopFolderPicker', { value: true });");
         if (IsDisposed) return;
+#if HICKORY_RUST_EDITOR
+        if (localWorkspace)
+        {
+            sourceBridge = new NativeSourceBridge(this, Editor, uri => IsWorkspacePage(uri, workspace));
+            await core.AddScriptToExecuteOnDocumentCreatedAsync(sourceBridge.PageScript);
+            if (IsDisposed) return;
+        }
+#endif
         core.NavigationStarting += (_, request) =>
         {
             if (IsWorkspacePage(request.Uri, workspace)) return;
@@ -151,10 +166,18 @@ internal sealed class WorkspaceWindow : Form
 
     public void Fail(string message)
     {
+#if HICKORY_RUST_EDITOR
+        sourceBridge?.Clear();
+#endif
         Editor.Visible = false;
         status.Text = message;
         status.Visible = true;
     }
+
+#if HICKORY_RUST_EDITOR
+    protected override bool ProcessCmdKey(ref Message message, Keys keys) =>
+        sourceBridge?.SaveFocusedPane(keys) == true || base.ProcessCmdKey(ref message, keys);
+#endif
 
     protected override void OnFormClosing(FormClosingEventArgs args)
     {

@@ -21,7 +21,34 @@ import Foundation
 import Observation
 import SwiftUI
 struct NativeSourceEditorState {
-    var identity:UUID;var source:String;var selection:NSRange;var composing:Bool;var editable:Bool;var attached:Bool;var selections:Int
+    var identity: UUID
+    var sourceRevision: ExactSourceText
+    var selection: NSRange
+    var composing: Bool
+    var editable: Bool
+    var attached: Bool
+    var selections: Int
+
+    var source: String {
+        get { sourceRevision.text }
+        set { sourceRevision = ExactSourceText(newValue) }
+    }
+
+    init(identity: UUID, source: String, selection: NSRange, composing: Bool,
+         editable: Bool, attached: Bool, selections: Int) {
+        self.init(identity: identity, sourceRevision: ExactSourceText(source), selection: selection,
+                  composing: composing, editable: editable, attached: attached, selections: selections)
+    }
+    init(identity: UUID, sourceRevision: ExactSourceText, selection: NSRange, composing: Bool,
+         editable: Bool, attached: Bool, selections: Int) {
+        self.identity = identity
+        self.sourceRevision = sourceRevision
+        self.selection = selection
+        self.composing = composing
+        self.editable = editable
+        self.attached = attached
+        self.selections = selections
+    }
 }
 struct SourceTemplateRange:Codable,Equatable {var from:Int;var to:Int
     init(_ selection:NSRange){from=selection.location;to=NSMaxRange(selection)}

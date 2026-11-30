@@ -1,5 +1,5 @@
 import { workspaceLinkTarget, openDiagramLocation } from "../../lib/revealLine";
-import { Suspense, lazy, useEffect, useState } from "react";
+import { Suspense, lazy, useEffect, useRef, useState } from "react";
 import { request } from "../../api/client";
 
 import { DiagramPanel } from "../../components/DiagramPanel";
@@ -11,9 +11,11 @@ import type { ElementView } from "../types";
 // the marketing site's bundle, which builds from this tree.
 const GraphEditorPanel = lazy(() => import("../../components/graph/GraphEditorPanel"));
 
-function CodeModelDiagram({ path, script, captureSource }: { path: string; script: string; captureSource: () => () => boolean }) {
+export function CodeModelDiagram({ path, script, captureSource }: { path: string; script: string; captureSource: () => () => boolean }) {
   const [attempt, refresh] = useState(0);
   const [result, setResult] = useState<{ source?: string; error?: string }>({});
+  const capture = useRef(captureSource);
+  capture.current = captureSource;
   useEffect(() => {
     let live = true;
     setResult({});
@@ -21,17 +23,20 @@ function CodeModelDiagram({ path, script, captureSource }: { path: string; scrip
     let timer: ReturnType<typeof setTimeout>;
     let revision: string | undefined;
     async function read() {
+      if (!live) return;
+      const current = capture.current();
       try {
+        if (!current()) return;
         const update = await request<{ revision: string; scene: object | null }>(
           "POST", "/api/diagram/model", { uri, script, revision }
         );
-        if (live && update.scene) {
+        if (live && current() && update.scene) {
           revision = update.revision;
           setResult({ source: JSON.stringify(update.scene) });
         }
       } catch (error) {
         revision = undefined;
-        if (live) setResult({ error: String(error) });
+        if (live && current()) setResult({ error: String(error) });
       } finally {
         if (live) timer = setTimeout(read, 2500);
       }

@@ -50,7 +50,7 @@ internal sealed class WorkspaceApplication : ApplicationContext
 
     private WorkspaceWindow AddWindow()
     {
-        var window = new WorkspaceWindow();
+        var window = new WorkspaceWindow(launch.Server is null);
         windows.Add(window);
         window.FormClosed += (_, _) =>
         {

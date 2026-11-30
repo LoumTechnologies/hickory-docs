@@ -12,6 +12,15 @@ Keep the browser build and the workspace host alongside the executable. Paths ar
 relative to the installed executable, so a staged prefix and a system install use
 the same lookup. The installed application needs the Qt and KDE runtime libraries.
 
+Set `HICKORY_RUST_EDITOR=1` when building the Linux frontend to embed the
+native Qt source pane. A window-scoped WebChannel carries drafts and tagged
+UTF-16 edits between the pane and the browser workspace. Qt keeps the text
+control and its bounded viewport. The workspace retains the guarded save
+path, including saves initiated by the native keyboard shortcut.
+Build the editor library with Markdown support. Package the local KaTeX code
+and fonts beside the workspace assets so inline and display equations can
+render without a network request.
+
 <ui:copy id="linux-simple-build">
 cmake_minimum_required(VERSION 3.22)
 project(HickorySimpleLinux VERSION 0.1.0 LANGUAGES CXX)
@@ -23,6 +32,7 @@ find_package(KF6XmlGui REQUIRED)
 
 set(HICKORY_SIMPLE_HOST "" CACHE FILEPATH "Built Hickory simple workspace host")
 set(HICKORY_SIMPLE_WEB "" CACHE PATH "Compiled Simple Browser assets")
+set(HICKORY_SIMPLE_KATEX "" CACHE PATH "Local KaTeX distribution for the native editor")
 if(NOT EXISTS "${HICKORY_SIMPLE_HOST}" OR NOT EXISTS "${HICKORY_SIMPLE_WEB}/simple.html")
     message(FATAL_ERROR "Workspace host or editor assets missing. Run just simple-build linux.")
 endif()
@@ -40,6 +50,25 @@ target_compile_definitions(hickory-simple PRIVATE
     HICKORY_VERSION="${PROJECT_VERSION}")
 target_link_libraries(hickory-simple PRIVATE
     Qt6::Widgets Qt6::WebEngineWidgets KF6::CoreAddons KF6::XmlGui)
+if(HICK_EDITOR_LIBRARY)
+    find_package(Qt6 6.8 REQUIRED COMPONENTS WebChannel)
+    set(HICK_EDITOR_QT_MARKDOWN ON)
+    set(HICK_EDITOR_QT_ROOMS ON)
+    if(HICKORY_SIMPLE_KATEX)
+        set(HICK_EDITOR_QT_KATEX ON)
+        install(FILES "${HICKORY_SIMPLE_KATEX}/katex.min.js" "${HICKORY_SIMPLE_KATEX}/katex.min.css"
+            DESTINATION "${CMAKE_INSTALL_DATADIR}/hickory-simple/katex")
+        install(DIRECTORY "${HICKORY_SIMPLE_KATEX}/fonts"
+            DESTINATION "${CMAKE_INSTALL_DATADIR}/hickory-simple/katex")
+    endif()
+    add_subdirectory("../../crates/hick-editor/examples/qt" "${CMAKE_CURRENT_BINARY_DIR}/rust-editor")
+    set_target_properties(hickory-simple PROPERTIES AUTOMOC ON)
+    target_compile_definitions(hickory-simple PRIVATE HICKORY_QT_SOURCE_EDITOR)
+    target_link_libraries(hickory-simple PRIVATE hick-editor-qt Qt6::WebChannel)
+    file(RELATIVE_PATH rust_path "${CMAKE_INSTALL_FULL_BINDIR}" "${CMAKE_INSTALL_FULL_LIBDIR}")
+    set_target_properties(hickory-simple PROPERTIES INSTALL_RPATH "$ORIGIN/${rust_path}")
+    install(FILES "${HICK_EDITOR_LIBRARY}" DESTINATION "${CMAKE_INSTALL_LIBDIR}")
+endif()
 install(TARGETS hickory-simple RUNTIME DESTINATION "${CMAKE_INSTALL_BINDIR}")
 install(PROGRAMS "${HICKORY_SIMPLE_HOST}" DESTINATION "${CMAKE_INSTALL_LIBEXECDIR}"
     RENAME hickory-simple-host)
@@ -76,6 +105,28 @@ The shared editor advertises the directory command through a user-initiated popu
 to a single same-origin action. Keep the picker with Qt and pass the chosen
 folder directly to a new local process, preserving the originating workspace.
 
+The editor starts with its ordinary view. To preview optimized wrapping, launch
+with `HICKORY_RUST_WRAP=prose` for paragraph layout or `HICKORY_RUST_WRAP=code`
+for syntax-aware continuation rows. Apply the setting before capturing the
+pane's first source revision. The bridge still exchanges authored text and
+source offsets, so wrapping adds no line endings to a saved file.
+Prepare the Rust source handle on a worker while the browser displays
+opening text. Qt WebChannel replies when the future finishes. Closing a
+pane or navigating rejects its pending open. The worker's result keeps
+ownership until the current request mounts it on the Qt UI thread.
+When the workspace identifies a Markdown or literate document, enable native
+table and equation previews on that pane. The editor installs those previews
+after opening the text and discards results for an obsolete source revision.
+The native Save shortcut also applies inside a table. Move focus back to the
+source control when a cell editor is active so its delegate commits the cell
+before the bridge queues the guarded save.
+
+Launch with `HICKORY_RUST_ROOM=1` to join a live room for clean, writable
+documents up to 4 MiB. The workspace checks the saved source and its guard
+before admitting writes. Keep the room mounted when switching tabs, mirror
+its ordered edits into the draft, and use the engine's saved source to
+confirm persistence. Plain files and larger documents use standalone editing.
+
 <ui:copy id="linux-simple-workspace-window">
 #include <KAboutData>
 #include <KMainWindow>
@@ -109,6 +160,19 @@ folder directly to a new local process, preserving the originating workspace.
 #include <QWebEngineScriptCollection>
 #include <QWebEngineView>
 
+#ifdef HICKORY_QT_SOURCE_EDITOR
+#include "rust_editor.hpp"
+#include <QFile>
+#include <QFuture>
+#include <QHash>
+#include <QKeyEvent>
+#include <QPromise>
+#include <QRandomGenerator>
+#include <QThreadPool>
+#include <QVariant>
+#include <QWebChannel>
+#endif
+
 #include <memory>
 
 namespace {
@@ -138,6 +202,303 @@ QString pickDirectory(QWidget *owner)
 {
     return QFileDialog::getExistingDirectory(owner, QObject::tr("Open Directory"));
 }
+
+#ifdef HICKORY_QT_SOURCE_EDITOR
+class SourceBridge final : public QObject {
+    Q_OBJECT
+    Q_PROPERTY(bool collaboration READ collaboration CONSTANT)
+public:
+    explicit SourceBridge(QWebEngineView *view) : QObject(view), view(view)
+    {
+        qApp->installEventFilter(this);
+        connect(view, &QWebEngineView::loadStarted, this, [this] {
+            for (const auto &id : pending.keys()) closePane(id);
+            for (const auto &id : panes.keys()) closePane(id);
+        });
+    }
+
+    bool collaboration() const
+    {
+#ifdef HICK_EDITOR_QT_ROOMS
+        return qEnvironmentVariable("HICKORY_RUST_ROOM") == QStringLiteral("1");
+#else
+        return false;
+#endif
+    }
+
+public slots:
+    QFuture<bool> openPane(const QString &id, const QString &source, int caret, bool readOnly, bool markdown)
+    {
+        return prepare(id, source, 0, [this, id, caret, readOnly, markdown](auto prepared) {
+            mountPane(id, std::move(prepared), caret, readOnly, markdown);
+        });
+    }
+
+private:
+    void mountPane(const QString &id, hick_editor::Editor::PreparedSource source, int caret, bool readOnly, bool markdown)
+    {
+        auto owned = std::make_unique<hick_editor::Editor>(std::move(source), view);
+        auto *editor = owned.get();
+        editor->textControl()->setReadOnly(readOnly);
+        prepareEditor(editor, caret, markdown);
+        panes.insert(id, {editor, 0, std::shared_ptr<HickEditorSnapshot>(editor->captureSource())});
+        owned.release();
+        editor->onWorkspaceEdit([this, id, editor](hick_editor::Editor::WorkspaceEdit edit) {
+            auto pane = panes.find(id);
+            if (pane == panes.end() || pane->editor != editor) return;
+            pane->delivered = std::shared_ptr<HickEditorSnapshot>(std::move(edit.result));
+            const auto base = pane->revision++;
+            if (edit.batch.empty()) {
+                emit sourceEdited(id, base, double(edit.replaced.start), double(edit.replaced.end), edit.inserted);
+                return;
+            }
+            QVariantList batch;
+            for (const auto& part : edit.batch) batch.push_back(QVariantMap{
+                {QStringLiteral("start"), double(part.range.start)}, {QStringLiteral("end"), double(part.range.end)},
+                {QStringLiteral("text"), part.text}});
+            emit sourceBatchEdited(id, base, batch, double(edit.caret));
+        });
+    }
+
+#ifdef HICK_EDITOR_QT_ROOMS
+public slots:
+    QFuture<bool> openRoomPane(const QString &id, const QString &document, const QString &source, int caret)
+    {
+        if (!collaboration() || document.isEmpty() || document.size() > 256)
+            return QtFuture::makeReadyValueFuture(false);
+        return prepare(id, source, 4 * 1024 * 1024, [this, id, document, caret](auto prepared) {
+            mountRoom(id, document, std::move(prepared), caret);
+        });
+    }
+
+private:
+    void mountRoom(const QString &id, const QString &document, hick_editor::Editor::PreparedSource source, int caret)
+    {
+        auto endpoint = view->url();
+        endpoint.setScheme(endpoint.scheme() == QStringLiteral("https") ? QStringLiteral("wss") : QStringLiteral("ws"));
+        endpoint.setPath(QStringLiteral("/api/ws"));
+        endpoint.setFragment({});
+        QUrlQuery query;
+        query.addQueryItem(QStringLiteral("doc"), QStringLiteral("doc:") + document);
+        endpoint.setQuery(query);
+        auto owned = std::make_unique<hick_editor::Editor>(QRandomGenerator::global()->bounded(1u, 0xffffffffu),
+            std::move(source), view);
+        auto *editor = owned.get();
+        prepareEditor(editor, caret, true);
+        auto *room = new hick_editor::EditorRoom(*editor, endpoint, editor);
+        auto pane = panes.insert(id, {editor, 0, {}});
+        owned.release();
+        pane->room = room;
+        editor->onReplicaSourceEdits([this, id, editor](const auto &edits) {
+            auto current = panes.find(id);
+            if (current == panes.end() || current->editor != editor) return;
+            QVariantList batch;
+            for (const auto &edit : edits) batch.push_back(QVariantMap{
+                {QStringLiteral("start"), double(edit.range.start)}, {QStringLiteral("end"), double(edit.range.end)},
+                {QStringLiteral("text"), edit.text}});
+            emit roomEdited(id, current->revision++, batch);
+        });
+        room->onAdmissionRequested([this, id](int ticket) { emit roomAdmission(id, ticket); });
+        room->onStateChanged([this, id](auto state) {
+            using State = hick_editor::EditorRoom::State;
+            if (state == State::Synced) emit roomState(id, QStringLiteral("synced"));
+            else if (state == State::Offline) emit roomState(id, QStringLiteral("offline"));
+            else if (state == State::Connecting) emit roomState(id, QStringLiteral("connecting"));
+            else if (state == State::Failed) emit roomState(id, QStringLiteral("failed"));
+        });
+        room->resume();
+    }
+
+public slots:
+    void decideRoomAdmission(const QString &id, int ticket, bool allow)
+    {
+        const auto pane = panes.constFind(id);
+        if (pane != panes.cend() && pane->room) pane->room->decideAdmission(ticket, allow);
+    }
+#endif
+
+public slots:
+    bool replacePane(const QString &id, int base, const QString &source, int caret)
+    {
+        auto pane = panes.find(id);
+        if (pane == panes.end() || pane->revision != base || caret < 0 || !source.isValidUtf16()) return false;
+        const auto offset = std::size_t(caret);
+        if (!pane->editor->synchronizeWorkspaceSource(pane->delivered.get(), source.toUtf8(), {offset, offset})) return false;
+        pane->delivered = std::shared_ptr<HickEditorSnapshot>(pane->editor->captureSource());
+        ++pane->revision;
+        return true;
+    }
+
+    void placePane(const QString &id, int x, int y, int width, int height)
+    {
+        const auto pane = panes.constFind(id);
+        if (pane == panes.cend()) return;
+        const QRect bounds = QRect(x, y, width, height).intersected(view->rect());
+        if (bounds.isEmpty()) { pane->editor->hide(); return; }
+        pane->editor->setGeometry(bounds);
+        pane->editor->raise();
+        pane->editor->show();
+    }
+
+    void setReadOnly(const QString &id, bool readOnly)
+    {
+        const auto pane = panes.constFind(id);
+        if (pane != panes.cend()) pane->editor->textControl()->setReadOnly(readOnly);
+    }
+
+    void openFind(const QString &id)
+    {
+        const auto pane = panes.constFind(id);
+        if (pane != panes.cend() && pane->editor->isVisible()) pane->editor->openFind();
+    }
+
+    void closePane(const QString &id)
+    {
+        if (const auto request = pending.take(id)) {
+            request->addResult(false);
+            request->finish();
+        }
+        const auto pane = panes.take(id);
+        if (!pane.editor) return;
+#ifdef HICK_EDITOR_QT_ROOMS
+        if (pane.room) {
+            pane.editor->onReplicaSourceEdits({});
+            pane.room->onStateChanged({});
+            pane.room->close();
+        }
+#endif
+        pane.editor->onWorkspaceEdit({});
+        pane.editor->hide();
+        pane.editor->deleteLater();
+    }
+
+protected:
+    bool eventFilter(QObject *target, QEvent *event) override
+    {
+        if (event->type() != QEvent::ShortcutOverride && event->type() != QEvent::KeyPress) return false;
+        auto *key = static_cast<QKeyEvent *>(event);
+        if (!key->matches(QKeySequence::Save)) return false;
+        auto *widget = qobject_cast<QWidget *>(target);
+        if (!widget) return false;
+        for (auto pane = panes.cbegin(); pane != panes.cend(); ++pane) {
+            auto *editor = pane->editor;
+            if (!editor->isAncestorOf(widget)) continue;
+            if (event->type() == QEvent::KeyPress) {
+                const auto id = pane.key();
+                if (qobject_cast<QLineEdit *>(widget)) editor->textControl()->setFocus(Qt::ShortcutFocusReason);
+                QMetaObject::invokeMethod(this, [this, id, editor] {
+                    const auto current = panes.constFind(id);
+                    if (current != panes.cend() && current->editor == editor) emit saveRequested(id);
+                }, Qt::QueuedConnection);
+            }
+            key->accept();
+            return true;
+        }
+        return false;
+    }
+
+signals:
+    void sourceEdited(const QString &id, int base, double start, double end, const QString &text);
+    void sourceBatchEdited(const QString &id, int base, const QVariantList &edits, double caret);
+    void saveRequested(const QString &id);
+#ifdef HICK_EDITOR_QT_ROOMS
+    void roomEdited(const QString &id, int base, const QVariantList &edits);
+    void roomAdmission(const QString &id, int ticket);
+    void roomState(const QString &id, const QString &state);
+#endif
+
+private:
+    QFuture<bool> prepare(const QString &id, QString source, qsizetype maxBytes,
+                          std::function<void(hick_editor::Editor::PreparedSource)> mount)
+    {
+        if (id.isEmpty() || panes.contains(id) || pending.contains(id))
+            return QtFuture::makeReadyValueFuture(false);
+        auto request = std::make_shared<QPromise<bool>>();
+        request->start();
+        pending.insert(id, request);
+        auto prepared = std::make_shared<QPromise<hick_editor::Editor::PreparedSource>>();
+        prepared->start();
+        prepared->future().then(this, [this, id, request, mount = std::move(mount)](hick_editor::Editor::PreparedSource source) {
+            if (pending.value(id) != request) return;
+            pending.remove(id);
+            auto accepted = bool(source);
+            if (accepted) {
+                try { mount(std::move(source)); }
+                catch (const std::exception &) { closePane(id); accepted = false; }
+            }
+            request->addResult(accepted);
+            request->finish();
+        });
+        QThreadPool::globalInstance()->start([source = std::move(source), maxBytes, prepared] {
+            hick_editor::Editor::PreparedSource document(nullptr, hick_editor_close);
+            if (source.isValidUtf16()) {
+                const auto utf8 = source.toUtf8();
+                if (!maxBytes || utf8.size() <= maxBytes)
+                    document = hick_editor::Editor::prepareSource(utf8);
+            }
+            prepared->addResult(std::move(document));
+            prepared->finish();
+        });
+        return request->future();
+    }
+
+    void prepareEditor(hick_editor::Editor *editor, int caret, bool markdown)
+    {
+        editor->hide();
+        const auto wrap = qEnvironmentVariable("HICKORY_RUST_WRAP");
+        if (wrap == QStringLiteral("prose")) editor->setSoftWrap(hick_editor::Editor::SoftWrap::Prose);
+        if (wrap == QStringLiteral("code")) editor->setSoftWrap(hick_editor::Editor::SoftWrap::Code);
+        if (caret >= 0) editor->reveal(std::size_t(caret));
+#ifdef HICK_EDITOR_QT_MARKDOWN
+        if (markdown) {
+#ifdef HICK_EDITOR_QT_KATEX
+            const QDir bin(QCoreApplication::applicationDirPath());
+            const QDir assets(bin.absoluteFilePath(QStringLiteral(HICKORY_WEB_PATH)));
+            const auto katex = assets.filePath(QStringLiteral("katex"));
+            editor->setMarkdownEquationRenderer(hick_editor::Editor::katexRenderer(katex),
+                hick_editor::Editor::katexRenderer(katex, true));
+#endif
+            editor->setMarkdownTablesEnabled(true);
+        }
+#endif
+    }
+
+    struct Pane {
+        hick_editor::Editor *editor = nullptr;
+        int revision = 0;
+        std::shared_ptr<HickEditorSnapshot> delivered;
+#ifdef HICK_EDITOR_QT_ROOMS
+        hick_editor::EditorRoom *room = nullptr;
+#endif
+    };
+    QWebEngineView *view;
+    QHash<QString, Pane> panes;
+    QHash<QString, std::shared_ptr<QPromise<bool>>> pending;
+};
+
+void installSourceBridge(QWebEnginePage *page, QWebEngineView *view)
+{
+    QFile library(QStringLiteral(":/qtwebchannel/qwebchannel.js"));
+    if (!library.open(QIODevice::ReadOnly)) return;
+    auto *channel = new QWebChannel(page);
+    channel->registerObject(QStringLiteral("source"), new SourceBridge(view));
+    page->setWebChannel(channel);
+    QWebEngineScript script;
+    script.setInjectionPoint(QWebEngineScript::DocumentCreation);
+    script.setWorldId(QWebEngineScript::MainWorld);
+    script.setSourceCode(QString::fromUtf8(library.readAll()) + QStringLiteral(R"js(
+window.hickoryQtSource = new Promise(resolve => {
+    const connect = () => {
+        if (!window.qt?.webChannelTransport) { resolve(null); return; }
+        new QWebChannel(window.qt.webChannelTransport, channel => resolve(channel.objects.source));
+    };
+    if (window.qt?.webChannelTransport) connect();
+    else document.addEventListener("DOMContentLoaded", connect, { once: true });
+});
+)js"));
+    page->scripts().insert(script);
+}
+#endif
 
 class WorkspacePage final : public QWebEnginePage {
 public:
@@ -179,6 +540,9 @@ public:
         view = new QWebEngineView(this);
         auto *page = new WorkspacePage(profile, workspace, view);
         view->setPage(page);
+#ifdef HICKORY_QT_SOURCE_EDITOR
+        installSourceBridge(page, view);
+#endif
         setCentralWidget(view);
         connect(page, &QWebEnginePage::windowCloseRequested, this, [this] {
             closeApproved = true;
@@ -525,6 +889,9 @@ int main(int argc, char **argv)
     }
     return status;
 }
+#ifdef HICKORY_QT_SOURCE_EDITOR
+#include "main.moc"
+#endif
 </ui:copy>
 
 <ui:file path="apps/linux-simple/CMakeLists.txt"><ui:paste select="#linux-simple-build"/></ui:file>
@@ -709,6 +1076,10 @@ read-only, and exercises a real PTY round trip. A
 loopback-only DevTools port is enabled for
 this test process so Playwright can drive the mounted editor. Host-only mode
 uses the same compiled assets and engine with Chromium on another host OS.
+Native-editor mode uses DevTools to locate the mounted source pane, then sends
+X11 mouse and keyboard input to the installed Qt window. Open the Blazor demo
+text at large-file scale, jump to the true document end, and require the guarded
+Save shortcut to publish just the intended edit while preserving line endings.
 
 The same rendered witness checks the shadow-root boundary in both system color
 schemes. Table furniture must inherit the surrounding scheme and retain readable
@@ -717,17 +1088,20 @@ The graph and equation exercise the other shared renderers beside that table.
 
 <ui:copy id="linux-simple-smoke">
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
 import { once } from "node:events";
-import { access, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { access, mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { createInterface } from "node:readline";
 import { setTimeout as delay } from "node:timers/promises";
+import { promisify } from "node:util";
 import { chromium, expect } from "../apps/web/node_modules/@playwright/test/index.mjs";
 
 const hostOnly = process.argv.includes("--host-only");
+const nativeEditor = !hostOnly && process.env.HICKORY_RUST_EDITOR === "1";
+const run = promisify(execFile);
 const binary = resolve(hostOnly
   ? "target/debug/examples/simple_dev"
   : "target/simple-linux/app/bin/hickory-simple");
@@ -737,7 +1111,10 @@ const project = join(temporary, "workspace");
 await mkdir(project);
 const file = "note + #é.txt";
 const source = join(project, file);
-await writeFile(source, "first line\n");
+const fixture = nativeEditor
+  ? Buffer.from("first line\r\n" + (await readFile("examples/projects/blazor-todos/README.md", "utf8") + "\r\n").repeat(128))
+  : Buffer.from("first line\n");
+await writeFile(source, fixture);
 await writeFile(join(project, "sibling.txt"), "same workspace\n");
 await writeFile(join(project, "author.md"), [
   '<hick:doc xmlns:hick="http://www.hickorydocs.com/1.0">',
@@ -804,22 +1181,42 @@ async function menu(page, group, action) {
   await page.getByRole("button", { name: action, exact: true }).click();
 }
 
-try {
-  let page;
-  if (hostOnly) {
-    await until(() => port, "the workspace host");
-    browser = await chromium.launch({ headless: true });
-    page = await browser.newPage({ viewport: { width: 1100, height: 750 } });
-    const url = new URL(`http://127.0.0.1:${port}/simple.html`);
-    url.searchParams.set("path", file);
-    await page.goto(url.href);
-  } else {
-    await until(() => fetch(`${debug}/json/version`, { signal: AbortSignal.timeout(1000) })
-      .then(response => response.ok).catch(() => false), "Qt WebEngine");
-    browser = await chromium.connectOverCDP(debug, { noDefaults: true });
-    page = await until(() => browser.contexts().flatMap(context => context.pages())
-      .find(candidate => new URL(candidate.url()).pathname === "/simple.html"), "the workspace window");
-  }
+async function verifyNativeEditor(page) {
+  const admission = await page.evaluate(async () => {
+    const bridge = await window.hickoryQtSource;
+    const id = crypto.randomUUID();
+    const first = new Promise(resolve => {
+      bridge.openPane(id, "source café 😀\r\n".repeat(1_200_000), 0, true, false, resolve);
+      bridge.closePane(id);
+    });
+    try {
+      const replacement = new Promise(resolve => bridge.openPane(id, "replacement 😀", 0, true, false, resolve));
+      return [await first, await replacement];
+    } finally { bridge.closePane(id); }
+  });
+  assert.deepEqual(admission, [false, true], "A canceled native open blocked reusing the pane.");
+  const xdotool = args => run("xdotool", args, { timeout: 3000 });
+  const pane = page.locator(".simple-rust-source-host").filter({ hasNot: page.locator("pre") });
+  await expect(pane).toBeVisible({ timeout: 25000 });
+  await expect(page.locator('[aria-label="Files"] [title="sibling.txt"]')).toBeVisible();
+  const bounds = await pane.boundingBox();
+  assert.ok(bounds, "The native pane needs a visible editor rectangle.");
+  const window = await until(async () => {
+    const result = await xdotool(["search", "--onlyvisible", "--all", "--pid", String(app.pid), "--name", "^Hickory Docs"]).catch(() => null);
+    return result?.stdout.trim().split("\n")[0];
+  }, "the native KDE window");
+  await xdotool(["windowfocus", "--sync", window, "mousemove", "--window", window,
+    String(Math.round(bounds.x + 20)), String(Math.round(bounds.y + 10)), "click", "1",
+    "key", "--clearmodifiers", "ctrl+End", "x"]);
+  assert.ok((await readFile(source)).equals(fixture), "Typing must only change the editor draft.");
+  await xdotool(["key", "--clearmodifiers", "ctrl+s"]);
+  const expected = Buffer.concat([fixture, Buffer.from("x")]);
+  await until(async () => (await stat(source)).size === expected.length, "the native guarded save");
+  assert.ok((await readFile(source)).equals(expected), "Save must preserve every byte outside the native edit.");
+  console.log(`KDE native source smoke saved an exact edit in ${fixture.length} bytes.`);
+}
+
+async function verifyBrowserEditor(page) {
   const editor = page.locator(".cm-content").and(page.locator(`[aria-label=${JSON.stringify(file)}]`));
   const tree = page.locator('[aria-label="Files"]');
   await expect(editor).toHaveText("first line");
@@ -894,6 +1291,26 @@ try {
   }
   assert.equal(await readFile(join(project, "colors.md"), "utf8"), visualSource);
   console.log(hostOnly ? "Shared Linux host smoke passed." : "KDE workspace smoke passed.");
+}
+
+try {
+  let page;
+  if (hostOnly) {
+    await until(() => port, "the workspace host");
+    browser = await chromium.launch({ headless: true });
+    page = await browser.newPage({ viewport: { width: 1100, height: 750 } });
+    const url = new URL(`http://127.0.0.1:${port}/simple.html`);
+    url.searchParams.set("path", file);
+    await page.goto(url.href);
+  } else {
+    await until(() => fetch(`${debug}/json/version`, { signal: AbortSignal.timeout(1000) })
+      .then(response => response.ok).catch(() => false), "Qt WebEngine");
+    browser = await chromium.connectOverCDP(debug, { noDefaults: true });
+    page = await until(() => browser.contexts().flatMap(context => context.pages())
+      .find(candidate => new URL(candidate.url()).pathname === "/simple.html"), "the workspace window");
+  }
+  if (nativeEditor) await verifyNativeEditor(page);
+  else await verifyBrowserEditor(page);
 } finally {
   try {
     if (browser) await browser.close();

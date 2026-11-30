@@ -1,0 +1,19 @@
+include: [project.yml]
+settings:
+  base:
+    "LIBRARY_SEARCH_PATHS[sdk=iphoneos*]": "$(inherited) $(SRCROOT)/../../target/ios-editor-rust/aarch64-apple-ios/release"
+targets:
+  HickorySimpleMobile:
+    dependencies:
+      - package: HickoryRustEditor
+        product: HickoryRustEditor
+    settings:
+      base:
+        SWIFT_ACTIVE_COMPILATION_CONDITIONS: "$(inherited) HICKORY_IOS_RUST_EDITOR"
+  HickorySimpleMobileParityTests:
+    dependencies:
+      - package: HickoryRustEditor
+        product: HickoryRustEditor
+    settings:
+      base:
+        SWIFT_ACTIVE_COMPILATION_CONDITIONS: "$(inherited) HICKORY_IOS_RUST_EDITOR"

@@ -79,6 +79,9 @@ The pipeline delegates process execution through the executor boundary. Local ex
 
 Byte lineage supports reverse editing. Language servers and structural navigation answer different questions; observation, coverage and profiling retain their own evidence limits.
 
+- [Read and edit a large document from a host editor](crates/hick-editor/text-buffer.md)
+<storycode:include file="crates/hick-editor/text-buffer.md" />
+
 - [crates/hickory-lineage](crates/hickory-lineage/index.md)
 <storycode:include file="crates/hickory-lineage/index.md" />
 

@@ -1,9 +1,17 @@
 <ui:doc xmlns:ui="http://www.hickorydocs.com/1.0">
 # Check the Simple frontends in CI
 
-For maintainers iterating on the Apple, Android, Windows and browser editor frontends.
+For maintainers iterating on the Apple, Android, Windows, KDE and browser editor frontends.
 
 Each platform job runs the same focused recipe available locally. Pull requests use the shared path selector. Every master push runs the jobs below. Windows builds the actual app folder and opens it in WebView2.
+The native Windows run uses the same installed shell, locates the Rust-backed
+field via Windows accessibility, and drives the large-file jump and Save keys.
+
+The KDE build enables the Rust editor on both Linux architectures. Run the
+installed executable far enough to load its Qt and Rust libraries, then
+check that the KaTeX code, stylesheet and a font reached that same prefix.
+Use a virtual Linux display to send a native edit and Save shortcut to the
+installed window, then compare the saved large file with the expected bytes.
 
 <ui:copy id="simple-9492fd1ec5-0">
 name: Simple frontends
@@ -94,6 +102,12 @@ jobs:
       - name: Build and open the WinForms workspace
         shell: bash
         run: just simple-test windows
+      - name: Verify large-file saves and live rooms in the native WinForms workspace
+        env:
+          HICKORY_RUST_EDITOR: '1'
+          HICKORY_RUST_ROOM: '1'
+        shell: bash
+        run: just simple-test windows
   linux:
     needs: [changes]
     if: always() && (github.event_name == 'push' || needs.changes.outputs.linux == 'true')
@@ -111,8 +125,8 @@ jobs:
         run: |
           apt-get update
           apt-get install -y --no-install-recommends ca-certificates git curl xz-utils \
-            build-essential cmake pkg-config qt6-base-dev qt6-webengine-dev \
-            libkf6coreaddons-dev libkf6xmlgui-dev
+            build-essential cmake pkg-config qt6-base-dev qt6-webengine-dev qt6-websockets-dev \
+            libkf6coreaddons-dev libkf6xmlgui-dev xauth xdotool xvfb
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
@@ -123,7 +137,23 @@ jobs:
           cache-dependency-path: apps/web/package-lock.json
       - uses: dtolnay/rust-toolchain@1.96.1
       - uses: extractions/setup-just@v4
-      - run: just simple-build linux
+      - name: Build and install the native KDE editor
+        env:
+          HICKORY_RUST_EDITOR: '1'
+        run: just simple-build linux
+      - name: Check the installed program and local equation assets
+        run: |
+          QT_QPA_PLATFORM=offscreen target/simple-linux/app/bin/hickory-simple --version
+          katex=target/simple-linux/app/share/hickory-simple/katex
+          test -s "$katex/katex.min.js"
+          test -s "$katex/katex.min.css"
+          test -s "$katex/fonts/KaTeX_Main-Regular.woff2"
+      - name: Save a large source through the native KDE window
+        env:
+          HICKORY_RUST_EDITOR: '1'
+          QT_QPA_PLATFORM: xcb
+          QTWEBENGINE_DISABLE_SANDBOX: '1'
+        run: xvfb-run -a -s '-screen 0 1280x900x24' node scripts/test-simple-linux.mjs
 </ui:copy>
 
 ## Assemble the maintained output

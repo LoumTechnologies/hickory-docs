@@ -141,15 +141,18 @@ struct NativeInlineTerminal: View {
 struct NativeDiagramPreview: View {
     var diagram: InlineDiagram
     var buffer: DocumentBuffer
+    var editSource: (() -> Void)? = nil
     @State private var architecture: String?
     @State private var architectureNotice = "Reading the code model…"
     @State private var architectureRefresh = 0
     private var current: Bool {
-        exactUTF8(buffer.text, buffer.inlineMarkup.source) &&
+        buffer.sourceRevision.matches(buffer.inlineMarkup.source) &&
             buffer.inlineMarkup.diagrams.contains { $0.id == diagram.id && $0.body == diagram.body && $0.renderer == diagram.renderer }
     }
     var body: some View {
-        if diagram.renderer == "terminal" { NativeInlineTerminal(text: diagram.body, editSource: { buffer.sourceTable = diagram.id }) }
+        if diagram.renderer == "terminal" {
+            NativeInlineTerminal(text: diagram.body, editSource: editSource ?? { buffer.sourceTable = diagram.id })
+        }
         else if diagram.renderer == "code-model" {
             ZStack(alignment: .topTrailing) {
                 if let architecture { preview(architecture, renderer: "graph") }

@@ -20,7 +20,7 @@ Only native shell actions live here; no documents or watchers are created.
 //! Each desktop serves its UI and proxies engine requests on one origin.
 //! Only native shell actions live here; no documents or watchers are created.
 use super::Connection;
-use crate::serve::{OpenWhere, Shell, WindowOperation, WindowStatus};
+use crate::serve::{GUARDED_SOURCE_SAVE_BODY_LIMIT, OpenWhere, Shell, WindowOperation, WindowStatus};
 use anyhow::{Result, bail};
 use axum::{
     Json, Router,
@@ -36,7 +36,7 @@ use futures::{SinkExt, StreamExt};
 use serde_json::{Value, json};
 use std::{
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{Arc, atomic::{AtomicBool, Ordering}},
 };
 
 #[derive(Clone)]
@@ -126,6 +126,12 @@ async fn callback(State(proxy): State<Proxy>, req: Request) -> Response {
 </storycode:copy>
 <a id="f-b24aba9d1334-forward"></a>
 ### `forward`
+
+Guarded document saves carry the edited source and two captured baselines.
+The workspace proxy streams that route under the same size limit as the
+engine instead of buffering another copy of the envelope. A disconnected or
+oversized upload leaves engine-side authorization and exact retry checks in
+charge of any later attempt.
 
 <storycode:copy id="f-b24aba9d1334-forward">
 async fn forward(State(proxy): State<Proxy>, req: Request) -> Response {
@@ -232,10 +238,36 @@ async fn forward(State(proxy): State<Proxy>, req: Request) -> Response {
             }
         };
     }
+    let request_path = req.uri().path();
+    let guarded_source = req.method() == axum::http::Method::PUT
+        && (request_path == "/api/source-history/file"
+            || request_path.strip_prefix("/api/source-history/docs/")
+                .is_some_and(|id| !id.is_empty() && !id.contains('/')));
     let (parts, body) = req.into_parts();
-    let body = match to_bytes(body, 64 * 1024 * 1024).await {
-        Ok(body) => body,
-        Err(_) => return StatusCode::PAYLOAD_TOO_LARGE.into_response(),
+    let oversized = Arc::new(AtomicBool::new(false));
+    let body = if guarded_source {
+        if parts.headers.get("content-length").and_then(|value| value.to_str().ok())
+            .and_then(|value| value.parse::<u64>().ok())
+            .is_some_and(|length| length > GUARDED_SOURCE_SAVE_BODY_LIMIT as u64)
+        {
+            return StatusCode::PAYLOAD_TOO_LARGE.into_response();
+        }
+        let mut remaining = GUARDED_SOURCE_SAVE_BODY_LIMIT;
+        let overflow = oversized.clone();
+        reqwest::Body::wrap_stream(body.into_data_stream().map(move |chunk| {
+            let chunk = chunk?;
+            let Some(next) = remaining.checked_sub(chunk.len()) else {
+                overflow.store(true, Ordering::Relaxed);
+                return Err(axum::Error::new(std::io::Error::other("Guarded source save exceeds its upload limit.")));
+            };
+            remaining = next;
+            Ok(chunk)
+        }))
+    } else {
+        match to_bytes(body, 64 * 1024 * 1024).await {
+            Ok(body) => reqwest::Body::from(body),
+            Err(_) => return StatusCode::PAYLOAD_TOO_LARGE.into_response(),
+        }
     };
     let (url, token) = proxy.connection.api_url(&path).await;
     let mut headers = parts.headers;
@@ -261,6 +293,7 @@ async fn forward(State(proxy): State<Proxy>, req: Request) -> Response {
             result.headers_mut().remove("transfer-encoding");
             result
         }
+        Err(_) if oversized.load(Ordering::Relaxed) => StatusCode::PAYLOAD_TOO_LARGE.into_response(),
         Err(_) => {
             // Never replay a mutation after a lost response: it might already
             // have committed. The heartbeat restores subsequent requests.

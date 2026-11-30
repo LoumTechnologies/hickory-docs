@@ -15,6 +15,8 @@ pub(crate) struct Parser<'a> {
     close_marker: String,
     /// Recover from malformed input instead of failing. See [`parse_lenient`].
     lenient: bool,
+    /// Keep source strings for readers that need the complete document tree.
+    retain_text: bool,
     /// The first error a lenient parse recovered from, or `None`.
     pub(crate) recovered: Option<ParseError>,
 }
@@ -59,6 +61,7 @@ impl<'a> Parser<'a> {
             open_marker,
             close_marker,
             lenient: false,
+            retain_text: true,
             recovered: None,
         }
     }
@@ -67,6 +70,34 @@ impl<'a> Parser<'a> {
         Self {
             lenient: true,
             ..Self::new(input)
+        }
+    }
+
+    pub(crate) fn for_element_spans(input: &'a str) -> Self {
+        Self {
+            retain_text: false,
+            ..Self::new_lenient(input)
+        }
+    }
+
+    pub(crate) fn may_have_elements(&self) -> bool {
+        self.input.contains(&self.open_marker) || fence_at_or_after(self.input).is_some()
+    }
+
+    fn document_source(&self) -> String {
+        if self.retain_text {
+            self.input.to_string()
+        } else {
+            String::new()
+        }
+    }
+
+    fn push_text(&self, nodes: &mut Vec<HickNode>, span: SourceSpan) {
+        if self.retain_text && span.start < span.end {
+            nodes.push(HickNode::Text(
+                self.input[span.start..span.end].to_string(),
+                Some(span),
+            ));
         }
     }
 
@@ -176,7 +207,7 @@ impl<'a> Parser<'a> {
 
         Ok(HickDocument {
             nodes,
-            source: self.input.to_string(),
+            source: self.document_source(),
             prefix: self.prefix.clone(),
             weave_path,
             volatile,
@@ -210,7 +241,7 @@ impl<'a> Parser<'a> {
 
         Ok(HickDocument {
             nodes,
-            source: self.input.to_string(),
+            source: self.document_source(),
             prefix: self.prefix.clone(),
             weave_path,
             volatile,
@@ -269,16 +300,25 @@ impl<'a> Parser<'a> {
         let mut text_start = self.pos;
         let mut text_start_line = self.line;
         let mut text_start_col = self.col;
+        let mut markup_at = self.pos;
 
         loop {
             let rem = self.remaining();
-            let next_markup = rem.match_indices('<').find_map(|(offset, _)| {
-                let tail = &rem[offset..];
-                (tail.starts_with(self.open_marker.as_str())
-                    || tail.starts_with(self.close_marker.as_str())
-                    || tail.starts_with("<!--"))
-                .then_some(offset)
-            });
+            // A run of Markdown fences can all precede the same Hickory tag.
+            // Keep its absolute position (or EOF) until the cursor reaches it.
+            if markup_at <= self.pos {
+                markup_at = rem
+                    .match_indices('<')
+                    .find_map(|(offset, _)| {
+                        let tail = &rem[offset..];
+                        (tail.starts_with(self.open_marker.as_str())
+                            || tail.starts_with(self.close_marker.as_str())
+                            || tail.starts_with("<!--"))
+                        .then_some(self.pos + offset)
+                    })
+                    .unwrap_or(self.input.len());
+            }
+            let next_markup = (markup_at < self.input.len()).then_some(markup_at - self.pos);
             let next_fence = fence_at_or_after(&rem[..next_markup.unwrap_or(rem.len())]);
             let nearest = next_fence.or(next_markup);
 
@@ -297,13 +337,10 @@ impl<'a> Parser<'a> {
                     self.recover(error);
                 }
                 let end = self.input.len();
-                if end > text_start {
-                    let span = SourceSpan::new(text_start, end, text_start_line, text_start_col);
-                    nodes.push(HickNode::Text(
-                        self.input[text_start..end].to_string(),
-                        Some(span),
-                    ));
-                }
+                self.push_text(
+                    &mut nodes,
+                    SourceSpan::new(text_start, end, text_start_line, text_start_col),
+                );
                 self.advance(end - self.pos);
                 return Ok((nodes, None));
             };
@@ -317,35 +354,26 @@ impl<'a> Parser<'a> {
             // ownership attributes in its info string; that small subset is
             // normalised into the same tag shape as the explicit spelling.
             if next_fence == Some(offset) {
-                let Some(fence) = parse_fence(&self.input[abs..], self.line_at(abs)) else {
+                // Count lines in the intervening prose while advancing the
+                // cursor, so each fence starts at the current line.
+                self.advance(offset);
+                let Some(fence) = parse_fence(self.remaining(), self.line) else {
                     // Markdown treats an unclosed fence as code through EOF.
                     // Do likewise rather than letting a hick-looking string in
                     // that code escape its fence and become an element.
                     let end = self.input.len();
                     self.advance(end - self.pos);
-                    nodes.push(HickNode::Text(
-                        self.input[text_start..end].to_string(),
-                        Some(SourceSpan::new(
-                            text_start,
-                            end,
-                            text_start_line,
-                            text_start_col,
-                        )),
-                    ));
+                    self.push_text(
+                        &mut nodes,
+                        SourceSpan::new(text_start, end, text_start_line, text_start_col),
+                    );
                     return Ok((nodes, None));
                 };
-                if abs > text_start {
-                    let span = SourceSpan::new(text_start, abs, text_start_line, text_start_col);
-                    nodes.push(HickNode::Text(
-                        self.input[text_start..abs].to_string(),
-                        Some(span),
-                    ));
-                }
-                // `fence.end` is relative to the fence opening while the
-                // parser cursor is still before the prose leading up to it.
-                // Advance over both ranges so a following explicit element is
-                // parsed normally rather than becoming part of the fence.
-                self.advance(offset + fence.end);
+                self.push_text(
+                    &mut nodes,
+                    SourceSpan::new(text_start, abs, text_start_line, text_start_col),
+                );
+                self.advance(fence.end);
                 match fence.tag {
                     Some(mut tag) => {
                         tag.source_column = fence.column;
@@ -361,26 +389,24 @@ impl<'a> Parser<'a> {
                             fence.close_line,
                             fence.close_column,
                         ));
-                        tag.children.push(HickNode::Text(
-                            self.input[abs + fence.open_end..abs + fence.close_start].to_string(),
-                            Some(SourceSpan::new(
-                                abs + fence.open_end,
-                                abs + fence.close_start,
-                                fence.line + 1,
-                                0,
-                            )),
-                        ));
+                        if self.retain_text {
+                            tag.children.push(HickNode::Text(
+                                self.input[abs + fence.open_end..abs + fence.close_start]
+                                    .to_string(),
+                                Some(SourceSpan::new(
+                                    abs + fence.open_end,
+                                    abs + fence.close_start,
+                                    fence.line + 1,
+                                    0,
+                                )),
+                            ));
+                        }
                         nodes.push(HickNode::Tag(tag));
                     }
-                    None => nodes.push(HickNode::Text(
-                        self.input[abs..abs + fence.end].to_string(),
-                        Some(SourceSpan::new(
-                            abs,
-                            abs + fence.end,
-                            fence.line,
-                            fence.column,
-                        )),
-                    )),
+                    None => self.push_text(
+                        &mut nodes,
+                        SourceSpan::new(abs, abs + fence.end, fence.line, fence.column),
+                    ),
                 }
                 text_start = self.pos;
                 text_start_line = self.line;
@@ -403,13 +429,10 @@ impl<'a> Parser<'a> {
                     Err(error) => return Err(error),
                 }
                 // Flush text before the comment
-                if abs > text_start {
-                    let span = SourceSpan::new(text_start, abs, text_start_line, text_start_col);
-                    nodes.push(HickNode::Text(
-                        self.input[text_start..abs].to_string(),
-                        Some(span),
-                    ));
-                }
+                self.push_text(
+                    &mut nodes,
+                    SourceSpan::new(text_start, abs, text_start_line, text_start_col),
+                );
                 text_start = self.pos;
                 text_start_line = self.line;
                 text_start_col = self.col;
@@ -425,14 +448,10 @@ impl<'a> Parser<'a> {
                 // could have opened it.
                 if close_name == Some(name.as_str()) {
                     // Flush text before this closing tag
-                    if abs > text_start {
-                        let span =
-                            SourceSpan::new(text_start, abs, text_start_line, text_start_col);
-                        nodes.push(HickNode::Text(
-                            self.input[text_start..abs].to_string(),
-                            Some(span),
-                        ));
-                    }
+                    self.push_text(
+                        &mut nodes,
+                        SourceSpan::new(text_start, abs, text_start_line, text_start_col),
+                    );
                     return Ok((nodes, Some(span)));
                 }
                 let error = ParseError::UnexpectedClose {
@@ -464,13 +483,10 @@ impl<'a> Parser<'a> {
             };
 
             // Flush text before this tag
-            if abs > text_start {
-                let span = SourceSpan::new(text_start, abs, text_start_line, text_start_col);
-                nodes.push(HickNode::Text(
-                    self.input[text_start..abs].to_string(),
-                    Some(span),
-                ));
-            }
+            self.push_text(
+                &mut nodes,
+                SourceSpan::new(text_start, abs, text_start_line, text_start_col),
+            );
 
             if tag.self_closing {
                 nodes.push(HickNode::Tag(tag));
@@ -502,18 +518,15 @@ impl<'a> Parser<'a> {
                         (rem.len(), None)
                     }
                 };
-                let raw = rem[..end].to_string();
-                let span = SourceSpan::new(self.pos, self.pos + raw.len(), self.line, self.col);
+                let span = SourceSpan::new(self.pos, self.pos + end, self.line, self.col);
+                let mut children = Vec::new();
+                self.push_text(&mut children, span);
                 self.advance(end);
                 let close_span = close_span.map(|(start, close_end)| {
                     let span = SourceSpan::new(start, close_end, self.line, self.col);
                     self.advance(close.len());
                     span
                 });
-                let mut children = Vec::new();
-                if !raw.is_empty() {
-                    children.push(HickNode::Text(raw, Some(span)));
-                }
                 nodes.push(HickNode::Tag(HickTag {
                     children,
                     close_span,
@@ -535,14 +548,6 @@ impl<'a> Parser<'a> {
             text_start_line = self.line;
             text_start_col = self.col;
         }
-    }
-
-    fn line_at(&self, offset: usize) -> usize {
-        self.input[..offset]
-            .bytes()
-            .filter(|byte| *byte == b'\n')
-            .count()
-            + 1
     }
 
     /// Parse an opening tag. Cursor must be at the opening marker.

@@ -14,8 +14,15 @@ Build a Windows executable with the .NET 10 SDK. Use the WinForms component of t
     <ImplicitUsings>enable</ImplicitUsings>
     <Nullable>enable</Nullable>
   </PropertyGroup>
+  <PropertyGroup Condition="'$(HickoryRustEditor)' == 'true'">
+    <DefineConstants>$(DefineConstants);HICKORY_RUST_EDITOR</DefineConstants>
+  </PropertyGroup>
   <ItemGroup>
     <PackageReference Include="Microsoft.Web.WebView2" Version="1.0.4370.26" />
+  </ItemGroup>
+  <ItemGroup Condition="'$(HickoryRustEditor)' == 'true'">
+    <ProjectReference Include="../../crates/hick-editor/examples/windows/control/Hickory.Editor.WinForms.csproj"
+                      AdditionalProperties="HickEditorWebView2=true" />
   </ItemGroup>
   <Target Name="UseWinFormsWebView" BeforeTargets="ResolveAssemblyReferences">
     <ItemGroup>
@@ -390,7 +397,7 @@ internal sealed class WorkspaceApplication : ApplicationContext
 
     private WorkspaceWindow AddWindow()
     {
-        var window = new WorkspaceWindow();
+        var window = new WorkspaceWindow(launch.Server is null);
         windows.Add(window);
         window.FormClosed += (_, _) =>
         {
@@ -457,9 +464,16 @@ internal sealed class WorkspaceWindow : Form
     private bool editorLoaded;
     private bool closing;
     private bool closeApproved;
+#if HICKORY_RUST_EDITOR
+    private readonly bool localWorkspace;
+    private NativeSourceBridge? sourceBridge;
+#endif
 
-    public WorkspaceWindow()
+    public WorkspaceWindow(bool localWorkspace)
     {
+#if HICKORY_RUST_EDITOR
+        this.localWorkspace = localWorkspace;
+#endif
         Text = "Hickory Docs";
         ClientSize = new Size(1120, 760);
         Controls.Add(status);
@@ -481,6 +495,14 @@ internal sealed class WorkspaceWindow : Form
         await core.AddScriptToExecuteOnDocumentCreatedAsync(
             "Object.defineProperty(window, 'hickoryDesktopFolderPicker', { value: true });");
         if (IsDisposed) return;
+#if HICKORY_RUST_EDITOR
+        if (localWorkspace)
+        {
+            sourceBridge = new NativeSourceBridge(this, Editor, uri => IsWorkspacePage(uri, workspace));
+            await core.AddScriptToExecuteOnDocumentCreatedAsync(sourceBridge.PageScript);
+            if (IsDisposed) return;
+        }
+#endif
         core.NavigationStarting += (_, request) =>
         {
             if (IsWorkspacePage(request.Uri, workspace)) return;
@@ -596,10 +618,18 @@ internal sealed class WorkspaceWindow : Form
 
     public void Fail(string message)
     {
+#if HICKORY_RUST_EDITOR
+        sourceBridge?.Clear();
+#endif
         Editor.Visible = false;
         status.Text = message;
         status.Visible = true;
     }
+
+#if HICKORY_RUST_EDITOR
+    protected override bool ProcessCmdKey(ref Message message, Keys keys) =>
+        sourceBridge?.SaveFocusedPane(keys) == true || base.ProcessCmdKey(ref message, keys);
+#endif
 
     protected override void OnFormClosing(FormClosingEventArgs args)
     {
@@ -638,6 +668,347 @@ internal sealed class WorkspaceWindow : Form
 
 <ui:file path="apps/windows-simple/WorkspaceWindow.cs"><ui:paste select="#windows-editor-surface"/></ui:file>
 
+## Connect the native source pane on Windows
+
+Build with `HICKORY_RUST_EDITOR=1` to embed the WinForms source control in a
+local workspace window. WebView2 still owns the file tree and workspace actions.
+Restrict native pane messages to the top-level local workspace page. Position
+each native pane over its browser placeholder in device pixels and release it
+when its page navigates. Post only revision-tagged edits and Save requests back
+to the workspace. The existing workspace source guard owns disk writes.
+Encode and index a source document on a worker while the browser shows its
+opening text. A closed or replaced page retires the pending open. Only the
+current request can mount the resulting WinForms control on the UI thread.
+Replace All and its history steps post the complete range list against one
+revision so the browser can update the draft once.
+Set `HICKORY_RUST_ROOM=1` to use the same guarded room admission and draft
+confirmation as KDE. The native replica opens on saved text while admission
+is pending. Plain files and documents above the room limit keep standalone editing.
+
+<ui:copy id="windows-native-source-bridge">
+#if HICKORY_RUST_EDITOR
+using System.Text;
+using System.Text.Json;
+using System.Net.WebSockets;
+using System.Security.Cryptography;
+using Hickory.Editor;
+using Microsoft.Web.WebView2.Core;
+using Microsoft.Web.WebView2.WinForms;
+
+namespace HickorySimple;
+
+internal sealed class NativeSourceBridge
+{
+    private const string Channel = "hickory-source";
+    private static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web);
+    private static readonly UTF8Encoding Utf8 = new(false, true);
+    private readonly Form owner;
+    private readonly WebView2 view;
+    private readonly CoreWebView2 core;
+    private readonly Func<string, bool> isWorkspacePage;
+    private readonly Dictionary<Guid, Pane> panes = [];
+    private readonly Dictionary<Guid, Request> pendingOpens = [];
+    private readonly bool collaboration = Environment.GetEnvironmentVariable("HICKORY_RUST_ROOM") == "1";
+
+    private sealed class Pane(Guid page, HickoryEditor editor)
+    {
+        public Guid Page { get; } = page;
+        public HickoryEditor Editor { get; } = editor;
+        public CancellationTokenSource? Room { get; set; }
+        public TaskCompletionSource<bool>? PendingAdmission { get; set; }
+        public int AdmissionTicket { get; set; }
+        public int Revision { get; set; }
+    }
+
+    private sealed record Request(string Channel, string Operation, Guid Page, Guid Id, int Ticket,
+        string? Text, long Revision, long Caret, bool ReadOnly, bool Markdown,
+        int X, int Y, int Width, int Height, double Scale, string? Document, int Admission, bool Allow);
+
+    public string PageScript => Script.Replace("__HICKORY_ROOM__", collaboration ? "true" : "false", StringComparison.Ordinal);
+
+    public NativeSourceBridge(Form owner, WebView2 view, Func<string, bool> isWorkspacePage)
+    {
+        this.owner = owner;
+        this.view = view;
+        this.isWorkspacePage = isWorkspacePage;
+        core = view.CoreWebView2;
+        core.Settings.IsWebMessageEnabled = true;
+        core.WebMessageReceived += Receive;
+        core.ContentLoading += (_, _) => Clear();
+    }
+
+    private void Receive(object? sender, CoreWebView2WebMessageReceivedEventArgs args)
+    {
+        if (owner.IsDisposed || !isWorkspacePage(args.Source) || !isWorkspacePage(core.Source)) return;
+        Request? message;
+        try { message = JsonSerializer.Deserialize<Request>(args.WebMessageAsJson, Json); }
+        catch (JsonException) { return; }
+        if (message is not { Channel: Channel } || message.Id == Guid.Empty || message.Page == Guid.Empty) return;
+
+        if (message.Operation is "open" or "openRoom")
+        {
+            _ = OpenAsync(message, args.Source);
+            return;
+        }
+        if (!panes.TryGetValue(message.Id, out var pane) || pane.Page != message.Page)
+        {
+            if (message.Operation == "replace") Reply(message, false);
+            if (message.Operation == "close" && pendingOpens.TryGetValue(message.Id, out var pending) && pending.Page == message.Page)
+            {
+                pendingOpens.Remove(message.Id);
+                Reply(pending, false);
+            }
+            return;
+        }
+        switch (message.Operation)
+        {
+            case "replace":
+                Reply(message, message.Text is { } source &&
+                    pane.Editor.SynchronizeWorkspaceSource(message.Revision, source, message.Caret));
+                break;
+            case "place":
+                Place(pane.Editor, message);
+                break;
+            case "readOnly":
+                if (pane.Room is null) pane.Editor.ReadOnly = message.ReadOnly;
+                break;
+            case "find":
+                if (pane.Editor.Visible) pane.Editor.OpenFind();
+                break;
+            case "admitRoom":
+                if (pane.AdmissionTicket == message.Admission) pane.PendingAdmission?.TrySetResult(message.Allow);
+                break;
+            case "close":
+                panes.Remove(message.Id);
+                Close(pane);
+                break;
+        }
+    }
+
+    private async Task OpenAsync(Request message, string origin)
+    {
+        var live = message.Operation == "openRoom";
+        if (message.Text is not { } source || panes.ContainsKey(message.Id) || pendingOpens.ContainsKey(message.Id)
+            || live && (!collaboration || message.Document is not { Length: > 0 and <= 256 }))
+        {
+            Reply(message, false);
+            return;
+        }
+        pendingOpens.Add(message.Id, message);
+        bool Current() => !owner.IsDisposed && !owner.Disposing && !view.IsDisposed &&
+            pendingOpens.TryGetValue(message.Id, out var pending) && ReferenceEquals(pending, message) &&
+            isWorkspacePage(origin) && isWorkspacePage(core.Source);
+
+        try
+        {
+            using var prepared = await Task.Run(() =>
+            {
+                if (live && Utf8.GetByteCount(source) > 4 * 1024 * 1024) return null;
+                return HickoryEditor.PrepareSource(Utf8.GetBytes(source),
+                    live ? (uint)RandomNumberGenerator.GetInt32(1, int.MaxValue) : null);
+            });
+            if (!Current()) return;
+            if (prepared is null) { Reply(message, false); return; }
+            var editor = prepared.Mount();
+            var mounted = false;
+            try { mounted = Mount(message, live, editor); }
+            finally
+            {
+                if (!mounted)
+                {
+                    if (panes.Remove(message.Id, out var pane)) Close(pane);
+                    else editor.Dispose();
+                }
+            }
+            Reply(message, mounted);
+        }
+        catch (Exception error) when (error is ArgumentException or InvalidOperationException or DllNotFoundException or EntryPointNotFoundException or NotSupportedException)
+        {
+            if (Current()) Reply(message, false);
+        }
+        finally
+        {
+            if (pendingOpens.TryGetValue(message.Id, out var pending) && ReferenceEquals(pending, message))
+                pendingOpens.Remove(message.Id);
+        }
+    }
+
+    private bool Mount(Request message, bool live, HickoryEditor editor)
+    {
+        editor.Visible = false;
+        if (!live) editor.ReadOnly = true;
+        owner.Controls.Add(editor);
+        if (!editor.RevealSourceOffset(message.Caret)) return false;
+        var pane = new Pane(message.Page, editor);
+        panes.Add(message.Id, pane);
+        if (!live)
+            editor.WorkspaceSourceEdited += edit =>
+            {
+                if (edit.Batch is { } edits)
+                    Post(new { channel = Channel, kind = "batchEdit", message.Page, message.Id, edit.BaseRevision, edits, edit.Caret });
+                else
+                    Post(new { channel = Channel, kind = "edit", message.Page, message.Id,
+                        edit.BaseRevision, edit.Start, edit.End, edit.Text });
+            };
+        var wrapping = Environment.GetEnvironmentVariable("HICKORY_RUST_WRAP");
+        if (wrapping == "code") editor.SetSoftWrap(SoftWrap.Code);
+        if (wrapping == "prose") editor.SetSoftWrap(SoftWrap.Prose);
+        if (message.Markdown) editor.ConfigureMarkdownPreviews(true, KatexEquationPreview.CreateFactory(),
+            KatexEquationPreview.CreateFactory(inline: true));
+        if (live)
+        {
+            _ = editor.Handle;
+            pane.Room = new CancellationTokenSource();
+            editor.ReplicaSourceEdited += edits => Post(new { channel = Channel, kind = "roomEdit", message.Page, message.Id,
+                revision = pane.Revision++, edits });
+            _ = RunRoom(message, pane);
+        }
+        return true;
+    }
+
+    private async Task RunRoom(Request message, Pane pane)
+    {
+        using var lifetime = pane.Room!;
+        var endpoint = new UriBuilder(core.Source);
+        endpoint.Scheme = endpoint.Scheme == "https" ? "wss" : "ws";
+        endpoint.Path = "/api/ws";
+        endpoint.Fragment = "";
+        endpoint.Query = "doc=" + Uri.EscapeDataString("doc:" + message.Document);
+        void State(string state)
+        {
+            if (!lifetime.IsCancellationRequested) Post(new { channel = Channel, kind = "roomState", message.Page, message.Id, state });
+        }
+        async Task<bool> Authorize(CancellationToken token)
+        {
+            var reply = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            pane.PendingAdmission = reply;
+            Post(new { channel = Channel, kind = "roomAdmission", message.Page, message.Id, admission = ++pane.AdmissionTicket });
+            try { return await reply.Task.WaitAsync(token); }
+            finally { pane.PendingAdmission = null; }
+        }
+        try
+        {
+            await pane.Editor.RunReplicaRoomAsync(endpoint.Uri, status => State(status switch
+            {
+                ReplicaRoomState.Synced => "synced", ReplicaRoomState.Connecting => "connecting",
+                ReplicaRoomState.Offline => "offline", _ => "failed",
+            }), lifetime.Token, Authorize);
+        }
+        catch (Exception error) when (error is InvalidDataException or InvalidOperationException or WebSocketException or EntryPointNotFoundException)
+        { State("failed"); }
+        finally { pane.Room = null; }
+    }
+
+    private static void Close(Pane pane)
+    {
+        pane.Room?.Cancel();
+        pane.Editor.Dispose();
+    }
+
+    private void Place(HickoryEditor editor, Request message)
+    {
+        if (!double.IsFinite(message.Scale) || message.Scale is < 0.25 or > 8) return;
+        int Pixel(double value, int limit) => (int)Math.Clamp(Math.Round(value * message.Scale), 0, limit);
+        var size = view.ClientSize;
+        var left = Pixel(message.X, size.Width);
+        var top = Pixel(message.Y, size.Height);
+        var right = Pixel((double)message.X + message.Width, size.Width);
+        var bottom = Pixel((double)message.Y + message.Height, size.Height);
+        editor.Visible = right > left && bottom > top;
+        if (!editor.Visible) return;
+        editor.Bounds = new Rectangle(view.Left + left, view.Top + top, right - left, bottom - top);
+        editor.BringToFront();
+    }
+
+    public bool SaveFocusedPane(Keys keys)
+    {
+        if (keys != (Keys.Control | Keys.S)) return false;
+        foreach (var (id, pane) in panes)
+        {
+            if (!pane.Editor.ContainsFocus) continue;
+            pane.Editor.QueueWorkspaceSave(() =>
+            {
+                if (panes.TryGetValue(id, out var current) && current == pane)
+                    Post(new { channel = Channel, kind = "save", pane.Page, id });
+            });
+            return true;
+        }
+        return false;
+    }
+
+    public void Clear()
+    {
+        pendingOpens.Clear();
+        foreach (var pane in panes.Values) Close(pane);
+        panes.Clear();
+    }
+
+    private void Reply(Request request, bool accepted) =>
+        Post(new { channel = Channel, kind = "reply", request.Page, request.Ticket, accepted });
+
+    private void Post(object message)
+    {
+        if (!owner.IsDisposed && !view.IsDisposed && isWorkspacePage(core.Source))
+            core.PostWebMessageAsJson(JsonSerializer.Serialize(message, Json));
+    }
+
+    public const string Script = """
+        (() => {
+          if (window.top !== window || location.pathname !== '/simple.html' || !window.chrome?.webview) return;
+          const transport = window.chrome.webview;
+          const channel = 'hickory-source';
+          const page = crypto.randomUUID();
+          let ticket = 0;
+          const replies = new Map();
+          function signal() {
+            const listeners = new Set();
+            return { connect: listener => listeners.add(listener), disconnect: listener => listeners.delete(listener),
+              emit: (...args) => listeners.forEach(listener => listener(...args)) };
+          }
+          const sourceEdited = signal(), sourceBatchEdited = signal(), saveRequested = signal(),
+            roomEdited = signal(), roomAdmission = signal(), roomState = signal();
+          transport.addEventListener('message', ({data}) => {
+            if (data?.channel !== channel || data.page !== page) return;
+            if (data.kind === 'edit') sourceEdited.emit(data.id, data.baseRevision, data.start, data.end, data.text);
+            if (data.kind === 'batchEdit') sourceBatchEdited.emit(data.id, data.baseRevision, data.edits, data.caret);
+            if (data.kind === 'save') saveRequested.emit(data.id);
+            if (data.kind === 'roomEdit') roomEdited.emit(data.id, data.revision, data.edits);
+            if (data.kind === 'roomAdmission') roomAdmission.emit(data.id, data.admission);
+            if (data.kind === 'roomState') roomState.emit(data.id, data.state);
+            if (data.kind === 'reply') {
+              const callback = replies.get(data.ticket);
+              replies.delete(data.ticket);
+              callback?.(data.accepted === true);
+            }
+          });
+          function send(operation, id, fields = {}, done) {
+            const next = ++ticket;
+            if (done) replies.set(next, done);
+            try { transport.postMessage({ channel, page, operation, id, ticket: next, ...fields }); }
+            catch {
+              replies.delete(next);
+              done?.(false);
+            }
+          }
+          window.hickoryWinFormsSource = Promise.resolve({ sourceEdited, sourceBatchEdited, saveRequested, roomEdited, roomAdmission, roomState,
+            collaboration: __HICKORY_ROOM__,
+            openPane: (id, text, caret, readOnly, markdown, done) => send('open', id, {text, caret, readOnly, markdown}, done),
+            openRoomPane: (id, document, text, caret, done) => send('openRoom', id, {document, text, caret, markdown: true}, done),
+            decideRoomAdmission: (id, admission, allow) => send('admitRoom', id, {admission, allow}),
+            replacePane: (id, revision, text, caret, done) => send('replace', id, {revision, text, caret}, done),
+            placePane: (id, x, y, width, height) => send('place', id, {x, y, width, height, scale: devicePixelRatio}),
+            setReadOnly: (id, readOnly) => send('readOnly', id, {readOnly}),
+            openFind: id => send('find', id),
+            closePane: id => send('close', id)
+          });
+        })();
+        """;
+}
+#endif
+</ui:copy>
+
+<ui:file path="apps/windows-simple/NativeSourceBridge.cs"><ui:paste select="#windows-native-source-bridge"/></ui:file>
+
 Build the Simple Browser entry, the Rust workspace host, and the WinForms app together. The app folder includes the .NET runtime and resolves its workspace host and browser assets relative to its executable. Windows supplies the Evergreen WebView2 Runtime.
 
 <ui:copy id="windows-bundle-layout">
@@ -658,8 +1029,16 @@ fi
 (cd apps/web && node node_modules/vite/bin/vite.js build --config vite.simple.config.ts \
   --outDir ../../target/simple-windows/web --emptyOutDir)
 cargo build --locked --target-dir target -p hickory-cli --example simple_dev
+editor_args=()
+if [ "${HICKORY_RUST_EDITOR:-0}" = 1 ]; then
+  cargo rustc --release --locked --target-dir target -p hick-editor --features ffi,markdown,collaboration --lib --crate-type cdylib
+  editor_args=(-p:HickoryRustEditor=true -p:HickEditorWebView2=true)
+fi
 dotnet publish apps/windows-simple/HickorySimple.csproj --configuration Release \
-  --runtime "$runtime" --self-contained --artifacts-path "$build/dotnet" --output "$build/app"
+  --runtime "$runtime" --self-contained --artifacts-path "$build/dotnet" --output "$build/app" "${editor_args[@]}"
+if [ "${HICKORY_RUST_EDITOR:-0}" = 1 ]; then
+  cp target/release/hick_editor.dll "$build/app/"
+fi
 cp target/debug/examples/simple_dev.exe "$build/app/hickory-simple-host.exe"
 rm -rf "$build/app/web"
 cp -R "$build/web" "$build/app/web"
@@ -669,11 +1048,25 @@ cp -R "$build/web" "$build/app/web"
 
 The Windows smoke test opens an exact filename containing spaces, punctuation and Unicode in a real WinForms window. It checks that Files and source appear together, a cross-origin API request is refused, Save writes the guarded edit, generated source stays read-only, and closing the editor window detaches the host.
 
+In native mode, locate the RichEdit field by its accessibility name and send
+the ordinary WinForms shortcuts to that field. Ctrl+End must reach the full
+Blazor-derived document. The exact saved bytes distinguish a source edit from
+an edit confined to the visible RichEdit window.
+Cancel a large pending open before its worker finishes. The rejected open
+must leave its pane ID available for a new source and must not overwrite
+that source when the old worker returns.
+
+With rooms enabled, open a small Markdown file in the same real window. A Yjs
+peer reads the first native edit and then inserts before an emoji. Native
+Undo must remove only the local edit. Check each result against the room and
+compare the final disk bytes, including the peer's text and the original CRLF.
+
 <ui:copy id="windows-window-smoke">
 import assert from "node:assert/strict";
 import { spawn, execFileSync } from "node:child_process";
 import { once } from "node:events";
-import { mkdtemp, mkdir, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, mkdir, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { createRequire } from "node:module";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -695,7 +1088,16 @@ const workspace = join(temp, "workspace");
 await mkdir(workspace);
 const name = "note + #é.txt";
 const source = join(workspace, name);
-await writeFile(source, "first line\n");
+const nativeEditor = process.env.HICKORY_RUST_EDITOR === "1";
+const nativeRoom = nativeEditor && process.env.HICKORY_RUST_ROOM === "1";
+const roomName = "room.md";
+const roomSource = join(workspace, roomName);
+const roomBaseline = "one 😀\r\nsecond café";
+const fixture = nativeEditor
+  ? Buffer.from("first line\r\n" + (await readFile("examples/projects/blazor-todos/README.md", "utf8") + "\r\n").repeat(128))
+  : Buffer.from("first line\n");
+await writeFile(source, fixture);
+if (nativeRoom) await writeFile(roomSource, roomBaseline);
 await writeFile(join(workspace, "sibling.txt"), "same workspace\n");
 await writeFile(join(workspace, "author.md"), [
   '<hick:doc xmlns:hick="http://www.hickorydocs.com/1.0">',
@@ -722,6 +1124,151 @@ const stopped = once(app, "exit");
 stopped.catch(() => {});
 let browser;
 
+function sendNativeKeys(keys) {
+  execFileSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-STA", "-Command", `
+    $ErrorActionPreference = 'Stop'
+    Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes, System.Windows.Forms
+    $window = Get-Process -Id ${app.pid}
+    $shell = New-Object -ComObject WScript.Shell
+    if (!$shell.AppActivate($window.Id)) { throw 'The WinForms workspace did not take focus.' }
+    $root = [System.Windows.Automation.AutomationElement]::FromHandle($window.MainWindowHandle)
+    $name = [System.Windows.Automation.PropertyCondition]::new(
+      [System.Windows.Automation.AutomationElement]::NameProperty, 'Source editor')
+    $editor = $root.FindFirst([System.Windows.Automation.TreeScope]::Descendants, $name)
+    if ($null -eq $editor -or $editor.Current.ProcessId -ne $window.Id) { throw 'The native source field was not found.' }
+    $editor.SetFocus()
+    [System.Windows.Forms.SendKeys]::SendWait('${keys}')
+  `], { timeout: 20000 });
+}
+
+async function verifyCanceledOpen(page) {
+  const receipt = await page.evaluate(async () => {
+    const bridge = await window.hickoryWinFormsSource;
+    const id = crypto.randomUUID();
+    const canceled = new Promise(resolve => {
+      bridge.openPane(id, "source café 😀\r\n".repeat(1_200_000), 0, true, false, resolve);
+      bridge.closePane(id);
+    });
+    try {
+      const replacement = new Promise(resolve => bridge.openPane(id, "replacement 😀", 0, true, false, resolve));
+      return [await canceled, await replacement];
+    } finally { bridge.closePane(id); }
+  });
+  assert.deepEqual(receipt, [false, true], "A canceled open blocked reusing its pane.");
+}
+
+async function verifyNativeEditor(page, tree) {
+  await verifyCanceledOpen(page);
+  const mounted = page.locator(".simple-rust-source-host").filter({ hasNot: page.locator("pre") });
+  await expect(mounted).toBeVisible({ timeout: 25000 });
+  await expect(tree.locator('[title="sibling.txt"]')).toBeVisible();
+  sendNativeKeys("^{END}x");
+  await expect(page.getByTitle("Modified", { exact: true })).toBeVisible();
+  assert.ok((await readFile(source)).equals(fixture), "Native typing must only change the draft.");
+  sendNativeKeys("^s");
+  const expected = Buffer.concat([fixture, Buffer.from("x")]);
+  await eventually(async () => (await stat(source)).size === expected.length, "the native guarded save");
+  assert.ok((await readFile(source)).equals(expected), "Native Save must append exactly one byte at the real end.");
+  await expect(page.getByTitle("Saved", { exact: true })).toBeVisible();
+}
+
+function openRoomPeer(address) {
+  const require = createRequire(new URL("../apps/web/package.json", import.meta.url));
+  const Y = require("yjs");
+  const encoding = require("lib0/encoding");
+  const decoding = require("lib0/decoding");
+  const sync = require("y-protocols/sync");
+  const document = new Y.Doc();
+  const text = document.getText("source");
+  const socket = new WebSocket(address);
+  socket.binaryType = "arraybuffer";
+  let synced = false, failure;
+  const frame = () => {
+    const encoder = encoding.createEncoder();
+    encoding.writeVarUint(encoder, 0); // Hickory's Yjs channel
+    encoding.writeVarUint(encoder, 0); // Yjs sync message
+    return encoder;
+  };
+  const send = encoder => socket.send(encoding.toUint8Array(encoder));
+  socket.addEventListener("open", () => {
+    const encoder = frame();
+    sync.writeSyncStep1(encoder, document);
+    send(encoder);
+  });
+  socket.addEventListener("error", () => { failure = new Error("The Yjs peer connection failed."); });
+  socket.addEventListener("message", ({ data }) => {
+    try {
+      const decoder = decoding.createDecoder(new Uint8Array(data));
+      if (decoding.readVarUint(decoder) !== 0) return;
+      while (decoding.hasContent(decoder)) {
+        if (decoding.readVarUint(decoder) !== 0) return;
+        const response = frame();
+        const kind = sync.readSyncMessage(decoder, response, document, socket);
+        if (kind === sync.messageYjsSyncStep2) synced = true;
+        if (encoding.length(response) > 2) send(response);
+      }
+    } catch (error) {
+      failure = error;
+    }
+  });
+  document.on("update", (update, origin) => {
+    if (origin === socket) return;
+    const encoder = frame();
+    sync.writeUpdate(encoder, update);
+    send(encoder);
+  });
+  return {
+    text,
+    waitFor(expected) {
+      return eventually(() => {
+        if (failure) throw failure;
+        return synced && text.toString() === expected;
+      }, "the Yjs peer to read " + JSON.stringify(expected));
+    },
+    close() {
+      socket.close();
+      document.destroy();
+    },
+  };
+}
+
+async function verifyNativeRoom(page, tree, endpoint) {
+  const room = (await (await fetch(endpoint)).json()).tree.find(file => file.path === roomName);
+  assert.ok(room?.doc_id, "The room fixture must have an engine document ID.");
+  const address = new URL("/api/ws", endpoint);
+  address.protocol = "ws:";
+  address.searchParams.set("doc", "doc:" + room.doc_id);
+  const peer = openRoomPeer(address);
+  try {
+    await tree.locator('[title="room.md"]').click();
+    const saved = page.getByTitle("Live room · saved", { exact: true });
+    await expect(saved).toBeVisible({ timeout: 25000 });
+    await peer.waitFor(roomBaseline);
+    sendNativeKeys("^{END}x");
+    await peer.waitFor(roomBaseline + "x");
+    await expect(saved).toBeVisible();
+
+    const merged = roomBaseline.replace("😀", "é😀");
+    await page.evaluate(async () => {
+      const bridge = await window.hickoryWinFormsSource;
+      bridge.roomEdited.connect((_id, _revision, edits) => {
+        if (edits.some(edit => edit.start === 4 && edit.end === 4 && edit.text === "é"))
+          document.documentElement.dataset.nativePeerEdit = "applied";
+      });
+    });
+    peer.text.insert(4, "é");
+    await expect(page.locator("html")).toHaveAttribute("data-native-peer-edit", "applied");
+    await expect(saved).toBeVisible();
+
+    sendNativeKeys("^z");
+    await peer.waitFor(merged);
+    await eventually(async () => (await readFile(roomSource)).equals(Buffer.from(merged)), "the merged room bytes");
+    await expect(saved).toBeVisible();
+  } finally {
+    peer.close();
+  }
+}
+
 try {
   const debuggerOrigin = `http://127.0.0.1:${debug}`;
   await eventually(() => fetch(`${debuggerOrigin}/json/version`, { signal: AbortSignal.timeout(1000) })
@@ -729,26 +1276,30 @@ try {
   browser = await chromium.connectOverCDP(debuggerOrigin, { noDefaults: true });
   const page = await eventually(() => browser.contexts().flatMap(context => context.pages())
     .find(tab => new URL(tab.url()).pathname === "/simple.html"), "the WinForms workspace");
-  const editor = page.locator(".cm-content").and(page.locator(`[aria-label=${JSON.stringify(name)}]`));
   const tree = page.locator('[aria-label="Files"]');
-  await expect(editor).toHaveText("first line");
-  await expect(editor).toHaveAttribute("contenteditable", "true");
-  await expect(tree.locator('[title="sibling.txt"]')).toBeVisible();
-
   const endpoint = new URL("/api/files", page.url());
   const refused = await fetch(endpoint, { headers: { Origin: "https://other.example" } });
   assert.equal(refused.status, 403);
 
-  await editor.press("End");
-  await page.keyboard.insertText(" from WinForms");
-  assert.equal(await readFile(source, "utf8"), "first line\n");
-  await page.locator("nav").getByText("File", { exact: true }).click();
-  await page.getByRole("button", { name: "Save", exact: true }).click();
-  await eventually(async () => await readFile(source, "utf8") === "first line from WinForms\n", "the guarded save");
+  if (nativeEditor) {
+    await verifyNativeEditor(page, tree);
+    if (nativeRoom) await verifyNativeRoom(page, tree, endpoint);
+  } else {
+    const editor = page.locator(".cm-content").and(page.locator(`[aria-label=${JSON.stringify(name)}]`));
+    await expect(editor).toHaveText("first line");
+    await expect(editor).toHaveAttribute("contenteditable", "true");
+    await expect(tree.locator('[title="sibling.txt"]')).toBeVisible();
+    await editor.press("End");
+    await page.keyboard.insertText(" from WinForms");
+    assert.equal(await readFile(source, "utf8"), "first line\n");
+    await page.locator("nav").getByText("File", { exact: true }).click();
+    await page.getByRole("button", { name: "Save", exact: true }).click();
+    await eventually(async () => await readFile(source, "utf8") === "first line from WinForms\n", "the guarded save");
 
-  await tree.locator('[title="generated.txt"]').click();
-  await expect(page.locator('.cm-content[aria-label="generated.txt"]')).toHaveAttribute("contenteditable", "false");
-  assert.equal(await readFile(join(workspace, "generated.txt"), "utf8"), "Generated source\n");
+    await tree.locator('[title="generated.txt"]').click();
+    await expect(page.locator('.cm-content[aria-label="generated.txt"]')).toHaveAttribute("contenteditable", "false");
+    assert.equal(await readFile(join(workspace, "generated.txt"), "utf8"), "Generated source\n");
+  }
 
   execFileSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command",
     `if (-not (Get-Process -Id ${app.pid}).CloseMainWindow()) { exit 1 }`]);
@@ -756,7 +1307,8 @@ try {
   assert.equal(exit?.[0], 0, "Closing the last window should stop the app.");
   await eventually(() => fetch(endpoint, { signal: AbortSignal.timeout(1000) })
     .then(() => false).catch(() => true), "the workspace host to detach", 10000);
-  console.log("WinForms workspace smoke passed.");
+  console.log(nativeEditor ? `Native WinForms saved an exact edit in ${fixture.length} bytes.` : "WinForms workspace smoke passed.");
+  if (nativeRoom) console.log("Native WinForms and Yjs converged, and native Undo preserved the peer edit.");
 } finally {
   try {
     if (browser) await browser.close();

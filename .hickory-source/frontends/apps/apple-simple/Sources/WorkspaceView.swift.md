@@ -51,13 +51,19 @@ extension Workspace {
 }
 
 @MainActor private func editorPosition(_ buffer: DocumentBuffer) -> String {
+    #if os(macOS) && canImport(HickoryRustEditor)
+    let position = buffer.rustEditor?.indexedPosition(at: buffer.selection.location)
+        ?? languagePosition(buffer.text, buffer.selection.location)
+    #else
     let position = languagePosition(buffer.text, buffer.selection.location)
+    #endif
     return "Ln \(position["line", default: 0] + 1), Col \(position["character", default: 0] + 1)"
 }
 
 @MainActor private func editorSaveState(_ buffer: DocumentBuffer) -> String {
     if buffer.resourceDeleted { return "Deleted source" }
     if buffer.readOnly { return "Read-only" }
+    if let room = buffer.liveRoomStatus { return room }
     if buffer.saving { return "Saving…" }
     return buffer.dirty ? "Modified" : "Saved"
 }

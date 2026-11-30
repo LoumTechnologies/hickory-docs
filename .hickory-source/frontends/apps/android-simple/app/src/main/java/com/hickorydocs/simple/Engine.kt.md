@@ -11,6 +11,15 @@ The startup observation route can supply readable UTF-8 before Files discovers
 whether the same path is managed, generated or plain. It carries exact root
 and path identities. Only the ordinary guarded read can authorize editing.
 
+For a server that offers a direct UTF-8 response, read exactly the declared
+source length and decode it once. Source requests wait for their responses
+independently. Decode direct bodies one at a time per workspace connection
+so the preview and its confirmation cannot both hold in-flight source byte
+arrays. The preview and the guarded read often return identical bytes.
+Reuse the decoded string while it is still held by an editor, keyed by the
+digest of the received bytes. An older server supplies the same fields in
+its JSON response.
+
 The Launch profiles control requests the catalog only when invoked. Command
 profiles use the same source and catalog revision as Debug, then hand the
 new session to the workspace terminal. Opening and typing in a source buffer
@@ -23,6 +32,8 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import org.json.JSONArray
 import org.json.JSONObject
 import androidx.compose.runtime.getValue
@@ -41,6 +52,12 @@ import okhttp3.WebSocketListener
 import okio.ByteString
 import okio.ByteString.Companion.toByteString
 import java.util.UUID
+import java.util.Base64
+import java.io.InputStream
+import java.io.OutputStreamWriter
+import java.io.Writer
+import java.lang.ref.WeakReference
+import java.security.MessageDigest
 import java.net.HttpURLConnection
 import java.net.URI
 import java.net.URLEncoder
@@ -104,23 +121,98 @@ class Engine(address: String) {
         }
     }
     val debugURL get() = origin.resolve("/api/ws?doc=workspace").toString().replaceFirst("http", "ws")
-    suspend fun request(method: String, path: String, body: JSONObject? = null): JSONObject = withContext(Dispatchers.IO) {
+    suspend fun request(method: String, path: String, body: JSONObject? = null): JSONObject =
+        exchange(method, path, body) { _, stream ->
+            val text = stream.bufferedReader(Charsets.UTF_8).use { it.readText() }
+            if (path.startsWith("/api/workspace/recovery")) {
+                nativeReviewProtocolJSON(text, 128 * 1024 * 1024, "Private recovery", setOf("version", "recovery_protocol"))
+            } else JSONObject(text)
+        }
+
+    internal suspend fun requestGuardedSave(
+        path: String,
+        write: (Writer) -> Unit,
+    ): JSONObject = exchange(
+        "PUT",
+        path,
+        accept = "application/vnd.hickory.source-save+json",
+        writeBody = write,
+    ) { _, stream -> JSONObject(stream.bufferedReader(Charsets.UTF_8).readText()) }
+
+    private suspend fun <T> exchange(
+        method: String,
+        path: String,
+        body: JSONObject? = null,
+        accept: String? = null,
+        writeBody: ((Writer) -> Unit)? = null,
+        decode: suspend (HttpURLConnection, InputStream) -> T,
+    ): T = withContext(Dispatchers.IO) {
         val connection = origin.resolve(path).toURL().openConnection() as HttpURLConnection
         try {
             connection.requestMethod = method; connection.connectTimeout = 30000; connection.readTimeout = 30000
-            if (body != null) {
+            if (accept != null) {
+                connection.setRequestProperty("Accept", accept)
+                connection.setRequestProperty("Accept-Encoding", "identity")
+            }
+            if (writeBody != null) {
+                connection.doOutput = true
+                connection.setRequestProperty("Content-Type", "application/json")
+                connection.setChunkedStreamingMode(8192)
+                OutputStreamWriter(connection.outputStream, Charsets.UTF_8.newEncoder()).buffered().use(writeBody)
+            } else if (body != null) {
                 connection.doOutput = true; connection.setRequestProperty("Content-Type", "application/json")
                 connection.outputStream.use { it.write(body.toString().toByteArray(Charsets.UTF_8)) }
             }
             val status = connection.responseCode
-            val stream = if (status in 200..299) connection.inputStream else connection.errorStream
-            val text = stream?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }.orEmpty()
             if (status !in 200..299) {
+                val text = connection.errorStream?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }.orEmpty()
                 val detail = runCatching { JSONObject(text).optString("error") }.getOrDefault("").ifEmpty { text.take(600) }
                 error("$detail (HTTP $status). Check the server and review its current state before retrying.")
             }
-            if(path.startsWith("/api/workspace/recovery"))nativeReviewProtocolJSON(text,128*1024*1024,"Private recovery",setOf("version","recovery_protocol")) else JSONObject(text)
+            connection.inputStream.use { decode(connection, it) }
         } finally { connection.disconnect() }
+    }
+
+    private val sourceRead = Mutex()
+    private var lastSourceDigest: ByteArray? = null
+    private var lastSourceText: WeakReference<String>? = null
+    private data class SourceReply(val metadata: JSONObject, val text: String)
+
+    private suspend fun sourceRequest(path: String, textKey: String): SourceReply {
+        val mediaType = "application/vnd.hickory.source+utf8"
+        return exchange("GET", path, accept = mediaType) { connection, stream ->
+            if (connection.contentType == mediaType) sourceRead.withLock {
+                val length = connection.contentLengthLong
+                check(length in 0L..(40L * 1024 * 1024)) { "The source response has an invalid length." }
+                val encoded = connection.getHeaderField("X-Hickory-Source-Metadata")
+                    ?: error("The source response is missing its identity.")
+                val fields = JSONObject(String(Base64.getUrlDecoder().decode(encoded), Charsets.UTF_8))
+                val bytes = ByteArray(length.toInt())
+                var read = 0
+                while (read < bytes.size) {
+                    val count = stream.read(bytes, read, bytes.size - read)
+                    check(count > 0) { "The source response ended early. Reopen the file." }
+                    read += count
+                }
+                check(stream.read() == -1) { "The source response exceeded its declared length." }
+                val digest = MessageDigest.getInstance("SHA-256").digest(bytes)
+                val previous = lastSourceText?.get()
+                val source = if (previous != null && lastSourceDigest?.contentEquals(digest) == true) {
+                    previous
+                } else {
+                    String(bytes, Charsets.UTF_8).also {
+                        lastSourceDigest = digest
+                        lastSourceText = WeakReference(it)
+                    }
+                }
+                SourceReply(fields, source)
+            } else {
+                val fields = JSONObject(stream.bufferedReader(Charsets.UTF_8).use { it.readText() })
+                val text = fields.getString(textKey)
+                fields.remove(textKey)
+                SourceReply(fields, text)
+            }
+        }
     }
     suspend fun find(query: String, regex: Boolean, matchCase: Boolean, wholeWord: Boolean): WorkspaceSearchResult {
         val result = request("GET", "/api/find?q=" + URLEncoder.encode(query, "UTF-8") + "&regex=$regex&case=$matchCase&whole_word=$wholeWord")
@@ -139,22 +231,22 @@ class Engine(address: String) {
         return response.getString("root") to decode(response.getJSONArray("tree"))
     }
     suspend fun startupSource(path: String): StartupSource {
-        val reply = request("GET", "/api/startup-source?path=" + URLEncoder.encode(path, "UTF-8"))
+        val (reply, text) = sourceRequest("/api/startup-source?path=" + URLEncoder.encode(path, "UTF-8"), "content")
         val root = reply.getString("root_path")
         val identity = reply.optional("workspace_id")
         check(reply.opt("version") == 1 && reply.getString("path") == path && root.isNotEmpty() &&
             (identity == null || identity.matches(Regex("[a-f0-9]{32}")))) { "The startup source address could not be confirmed." }
-        return StartupSource(path, reply.getString("content"), root, identity)
+        return StartupSource(path, text, root, identity)
     }
     suspend fun file(file: FileNode): FileText {
         if (file.docID != null) {
-            val document = request("GET", "/api/docs/${file.docID}")
+            val (document, text) = sourceRequest("/api/docs/${file.docID}", "source")
             check(!document.has("path") || document.getString("path") == file.path) { "File reply names a different source." }
-            return FileText(document.getString("source"), "",document.optional("save_guard"),document.optional("save_guard_reason"))
+            return FileText(text, "", document.optional("save_guard"), document.optional("save_guard_reason"))
         }
-        val response = request("GET", "/api/file?path=" + URLEncoder.encode(file.path, "UTF-8"))
+        val (response, text) = sourceRequest("/api/file?path=" + URLEncoder.encode(file.path, "UTF-8"), "content")
         check(!response.has("path") || response.getString("path") == file.path) { "File reply names a different source." }
-        return FileText(response.getString("content"), response.getString("hash"),response.optional("save_guard"),response.optional("save_guard_reason"))
+        return FileText(text, response.getString("hash"), response.optional("save_guard"), response.optional("save_guard_reason"))
     }
 </ui:copy>
 

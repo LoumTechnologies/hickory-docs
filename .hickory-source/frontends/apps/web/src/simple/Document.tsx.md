@@ -9,6 +9,10 @@ The minimap reserves forty units beside the text rather than overlaying readable
 
 The parser is an independent background capability. Until it loads, literate debugger controls and rich parsing remain detached from the existing editor; a rejected load leaves readable source available. Each rich owner also awaits parser readiness, so a fast file open cannot invoke synchronous parsing before WebAssembly initialization.
 
+The standalone source pane and the live room use the same source-wrap setting.
+The live room can start wrapping from its saved preview. Promotion or a peer
+edit retires the preview's lexical scan and preserves the mounted source selection.
+
 Text from the initial read remains selectable while ownership is pending.
 When the same buffer acquires authoritative edit access, reconfigure the
 mounted editor's permission facet in place. If disk changed between reads,
@@ -77,7 +81,7 @@ import {sourceText,authoredSource,authoredOffset,editorOffset,editorOffsetIn,aut
 import {sourceSnippets,moveSourceSnippet,finishSourceSnippet,openSourceSnippetChoices,sourceSnippetMenuState,readSourceEditorIntent,dispatchSourceSnippetTransactions} from './SourceSnippets';
 import {useCoverageLineActions} from "./SourceCoverage";
 import {useSourceTestLineActions} from "./SourceTestGutters";
-import { useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } from "react";
+import { lazy, Suspense, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { semanticPath, semanticLocations, querySemanticLocations, type SemanticQuery, type SemanticLocation } from "./Intelligence";
 export { semanticQueries, semanticPath, semanticLocations, querySemanticLocations } from "./Intelligence";
 export type { SemanticQuery, SemanticLocation } from "./Intelligence";
@@ -92,6 +96,7 @@ The mounted editor keeps normalized display lines beside the exact authored sour
 <ui:copy id="simple-1a4a59fc95-0">
 import { createPortal } from "react-dom";
 import type { TablePanelProps } from "../components/TablePanel";
+import { tableOpeningWithFormats } from "../lib/tableFormats";
 import { smartEnter, enterMode } from "./SmartEnter";
 import { gutterIconLayout, layoutEditorGutters } from "../editor/gutterIconLayout";
 import { Compartment, EditorState, StateEffect, EditorSelection, Transaction } from "@codemirror/state";
@@ -125,12 +130,17 @@ import { DebugStrip } from "../debug/DebugStrip";
 import { observationSourceChanged } from "../debug/observations";
 import { api, request } from "../api/client";
 import { launchWithProfiles } from "../debug/launchProfiles";
-import { claimRevealPosition, onRevealLine, openProviderLocation, openCapturedLocation } from "../lib/revealLine";
+import { claimRevealPosition, onRevealLine, openProviderLocation, openCapturedLocation, openDiagramLocation, workspaceLinkTarget } from "../lib/revealLine";
 async function loadCsvGrid() {
   const [{ TablePanel }, css] = await Promise.all([import("../components/TablePanel"), import("../styles.css?inline")]);
   return { TablePanel, css: css.default.replaceAll(":root", ":host") };
 }
 type CsvGridModules = Awaited<ReturnType<typeof loadCsvGrid>>;
+async function loadRustTableGrid(markdown: boolean): Promise<CsvGridModules> {
+  if (!markdown) return loadCsvGrid();
+  const [{ MarkdownTable }, css] = await Promise.all([import("../components/MarkdownTable"), import("../styles.css?inline")]);
+  return { TablePanel: MarkdownTable, css: css.default.replaceAll(":root", ":host") };
+}
 function CsvGrid({ modules: { TablePanel, css }, ...props }: TablePanelProps & { modules: CsvGridModules }) {
   const host = useRef<HTMLDivElement>(null);
   const [root, setRoot] = useState<ShadowRoot | null>(null);
@@ -269,9 +279,52 @@ const debugPositions=new WeakMap<Buffer,string>();
 const editors = new WeakMap<Buffer, RetainedEditorMount&{ language: Compartment; prose: Compartment; completion:Compartment; address:Compartment; permission:Compartment; richAttached?: boolean; toggleBreakpoint?: (line: number) => void }>();
 export const SIMPLE_EDITOR_ATTACHED = "hickory:simple-editor-attached";
 export function editorForBuffer(buffer: Buffer) { return editors.get(buffer); }
-export function openFind(buffer: Buffer) { const view = editors.get(buffer)?.view; if (view) openSearchPanel(view); }
-export function sourceSnippetContext(buffer:Buffer|undefined){const view=buffer?editors.get(buffer)?.view:undefined,menu=view?sourceSnippetMenuState(view):null;return {sourceUndo:!!view&&!view.composing&&undoDepth(view.state)>0,sourceRedo:!!view&&!view.composing&&redoDepth(view.state)>0,snippet:!!menu?.active,snippetChoices:!!menu?.choices}}
+export function openFind(buffer: Buffer) {
+  if (openDesktopFind.get(buffer)?.()) return;
+  const rust = currentRustSource(buffer);
+  if (rust) openRustFind.get(buffer)?.();
+  else {
+    const view = editors.get(buffer)?.view;
+    if (view) openSearchPanel(view);
+  }
+}
+export function focusSourceEditor(buffer: Buffer) {
+  const rust = currentRustSource(buffer);
+  if (rust) rust.surface.input.focus({ preventScroll: true });
+  else editors.get(buffer)?.view.focus();
+}
+export function sourceEditorPosition(buffer: Buffer) {
+  const rust = currentRustSource(buffer);
+  if (rust) return rust.surface.position();
+  const suspended = suspendedRustSources.get(buffer);
+  if (suspended && rustSourceMatches(buffer, suspended)) return suspended.pane.surface.position();
+  const view = editors.get(buffer)?.view;
+  if (view) return utf16ToPosition(buffer.text, authoredOffset(view.state, view.state.selection.main.head));
+}
+export function sourceEditorActivity(buffer: Buffer): { readonly interaction: number } | undefined {
+  const active = currentRustSource(buffer);
+  if (active) return active.surface;
+  const suspended = suspendedRustSources.get(buffer);
+  return suspended && rustSourceMatches(buffer, suspended) ? suspended.pane.surface : editors.get(buffer);
+}
+export function sourceSnippetContext(buffer: Buffer | undefined) {
+  const rust = buffer && currentRustSource(buffer);
+  if (rust) return { ...rust.surface.history(), snippet: false, snippetChoices: false };
+  const view = buffer && editors.get(buffer)?.view;
+  const menu = view && sourceSnippetMenuState(view);
+  return {
+    sourceUndo: !!view && !view.composing && undoDepth(view.state) > 0,
+    sourceRedo: !!view && !view.composing && redoDepth(view.state) > 0,
+    snippet: !!menu?.active,
+    snippetChoices: !!menu?.choices,
+  };
+}
 export function runEditorCommand(buffer: Buffer,command: "tools"|"rectangle"|"cursorBelow"|"cursorAbove"|"snippetNext"|"snippetPrevious"|"snippetChoices"|"snippetFinish"|"undo"|"redo") {
+  const rust = currentRustSource(buffer);
+  if (rust) {
+    return (command === "undo" || command === "redo") && !buffer.readonly && !buffer.resourceDeleted
+      && !(buffer.liveRoom && buffer.saving) && rust.surface.replay(command === "undo");
+  }
   const view=editors.get(buffer)?.view;if(!view)return false;view.focus();
   if(command==="undo")return !buffer.readonly&&undo(view);
   if(command==="redo")return !buffer.readonly&&redo(view);
@@ -293,7 +346,7 @@ function usesLiteratePresentation(buffer: Buffer): boolean {
   return Boolean(buffer.file.doc_id) || /\.(md|markdown)$/i.test(buffer.file.path);
 }
 
-export function Document({ buffer, current, renderTools }: {
+function WorkspaceDocument({ buffer, current, renderTools }: {
   buffer: Buffer; current?: () => boolean; renderTools?: (view: EditorView) => React.ReactNode;
 }) {
   const host = useRef<HTMLDivElement>(null);
@@ -681,10 +734,2172 @@ The same server session publishes diagnostics independently of semantic tokens. 
 
 The browser simple editor now borrows the workspace debugger for supported plain-file languages and Hickory file blocks. Its host lives above the tab, while a compartment attaches breakpoints, paused lines, values and expression evaluation after the readable editor mounts. Callbacks dereference the latest session; moving the DOM preserves undo and selection. Dirty text suppresses positional observations and refuses launch until saved, because the workspace adapter executes saved files. The right rail is a fixed column and its menus float over content. Hickory blocks use the existing source-line mapping and choose their generated path as the launch target. The native frontends use the same engine debug protocol through workspace-owned controllers and fixed native rails.
 
+## Admit an experimental Rust surface when a plain source pane opens
+
+An explicit `source-editor=rust` query can preload the optional WebAssembly
+asset beside `simple.html`. Choose the surface when the workspace buffer first
+mounts. The same buffer keeps that choice across tab switches. A late or
+failed load leaves the pane that already owns the selection and undo log in
+place. Markdown, registered literate sources and CSV keep their specialized
+workspace editors.
+
+For an explicitly live tab, build with `HICKORY_SIMPLE_RUST_ROOM=1` and open
+`simple.html?source-editor=rust-room`. A clean, registered document can use
+the Rust room surface if the module is ready when its tab opens. Once the
+first sync arrives, a fresh document read must match the preview bytes and
+save guard before the surface enables edits.
+
+The local room contract limits persisted live documents to 4 MiB. Check the
+saved UTF-8 size before making a room connection. Open larger registered
+sources with the bounded Rust editor and the ordinary guarded Save action.
+The optional WebAssembly instance also provides the standalone buffer.
+
+The live engine persists room edits. Keep the tab dirty until a guarded read
+confirms the current exact text on disk. Save in live mode repeats that read.
+Keep the session and detach its input when another tab takes focus. Remote
+edits translate the inactive tab's selection and top visible source line.
+Restore that view when the reader returns. Closing a clean tab releases the
+input and the room.
+Apply room replacements to the workspace's source mirror in the order Rust
+committed them. Transferring inserted text and offsets keeps a small remote
+edit from decoding the entire source in JavaScript.
+
+The equation rail reads the same immutable source as the textarea. After the
+parser loads, collect prose equations and explicit math blocks, skipping
+literal code. Attach the reading only to the revision that produced it.
+Use the existing browser rich-rendering size budget, and mount controls only
+for visible rows. Multiple equations on one line share a single overflow
+button. Its preview floats over the editor and can select the exact source.
+For inline equations, measure the native source span on its row. Typeset
+within that rectangle and leave the rest of the row at its existing
+coordinates. Selecting the span, composing text, or receiving a peer
+caret there reveals the native text. The gutter provides a full preview
+for equations that need more space.
+Tables share the rail and use the existing grid. Bind every grid write to
+the source revision and the exact captured table range. A successful grid
+edit advances its own capture, so the grid can stay open for another edit.
+A peer edit invalidates the capture while leaving the grid available to read.
+
+The workspace buffer owns saved identity and drafts. Forward each accepted Rust
+transaction as one UTF-16 replacement of the current buffer. Use the same Save
+route as other source panes. When an external workspace action changes the
+buffer, refresh the Rust snapshot and translate the selection. During IME
+composition defer that refresh, while rejecting any commit against the old
+source.
+
+When switching tabs, keep the native input window, undo stack and Rust
+buffer together. Suspend the DOM updates and leave its last selection and
+scroll position attached to the suspended editor. A different source
+revision or a closed saved tab retires the editor. Bound the inactive
+cache and release native allocations on eviction. Keep the selection, scroll
+coordinates and undo transactions for an evicted tab, bound to the exact
+workspace buffer and source text. A retained saved tab close or an
+authoritative edit invalidates both kinds of saved state.
+
+The Edit menu uses the same undo transactions as keyboard input. Update its
+availability when history or edit permission changes. Source navigation
+claims the workspace's guarded reveal once, then checks the line and UTF-16
+column against the exact Rust snapshot. A reveal never has to read preceding
+lines or split a Unicode scalar.
+
+For display math, reserve the existing authored rows only when the whole
+block is visible and occupies those rows by itself. The centered preview
+renders over the native field after typesetting. A local selection, a remote
+caret, or an active composition reveals the source. The gutter retains a
+preview for clipped blocks or blocks that share a row with prose.
+
+The standalone surface uses the same revision-scoped rich rail as the live
+room. An oversized document keeps its bounded local input and normal guarded
+Save while a worker locates previews. A grid edit goes through the mounted
+surface and participates in source undo.
+
+On a fresh large-file open, show a bounded source preview while a worker
+validates and encodes the draft. Build the Rust rope in short main-thread
+slices so the browser can keep displaying the draft and handling input.
+If the source changes during either stage, discard the old result and
+prepare the current draft. A retained editor can reattach immediately.
+
+With the Rust browser editor selected, `source-wrap=prose` or
+`source-wrap=code` opts the mounted editor into balanced wrapping. The
+wrapped textarea still uses the same source guards and undo history.
+
+The desktop workspace mirrors Qt's Replace All as one source revision.
+Check every range against the original draft before changing the buffer,
+then compose the new draft once from the ranges and untouched segments.
+
+<ui:copy id="simple-browser-rust-source">
+import type { EditorBuffer, EditorDocument, EditorSnapshot, SourceReplacement, Span } from "../../examples/rust-editor/buffer";
+
+type RustSourceHost = typeof import("../../examples/rust-editor/Editor");
+type OpenRustSource = Awaited<ReturnType<typeof import("../../examples/rust-editor/buffer").loadEditor>>;
+type RustSourceModules = { host: RustSourceHost; open: OpenRustSource };
+type ObserveSource = Parameters<NonNullable<EditorDocument["observeRemote"]>>[0];
+type NativeRoomHost = typeof import("../../examples/rust-editor/buffer");
+type RustRoomModules = { host: RustSourceHost; native: NativeRoomHost } & Awaited<ReturnType<NativeRoomHost["loadPackagedEditorRoom"]>>;
+
+let readyRustRoom: RustRoomModules | undefined;
+const rustRoomLoading = typeof window !== "undefined" && new URLSearchParams(window.location.search).get("source-editor") === "rust-room"
+  ? Promise.all([import("../../examples/rust-editor/Editor"), import("../../examples/rust-editor/buffer")]).then(async ([host, native]) => {
+    readyRustRoom = { host, native, ...await native.loadPackagedEditorRoom(window.location.href) };
+  }).catch(() => { /* Keep the ordinary source editor if the optional room assets are unavailable. */ })
+  : undefined;
+
+let readyRustSource: RustSourceModules | undefined;
+let rustSourceLoading: Promise<void> | undefined;
+
+function preloadRustWorkspaceSource(): Promise<void> | undefined {
+  if (typeof window === "undefined" || new URLSearchParams(window.location.search).get("source-editor") !== "rust") return;
+  const asset = import.meta.env.VITE_HICKORY_RUST_EDITOR_ASSET as string | undefined;
+  if (asset === "") return;
+  return rustSourceLoading ??= Promise.all([
+    import("../../examples/rust-editor/Editor"),
+    import("../../examples/rust-editor/buffer"),
+    fetch(new URL(asset ?? "hick_editor.wasm", window.location.href)),
+  ]).then(async ([host, native, response]) => {
+    if (!response.ok) return;
+    readyRustSource = { host, open: await native.loadEditor(await response.arrayBuffer()) };
+  }).catch(() => { /* The standard source surface remains available. */ });
+}
+
+void preloadRustWorkspaceSource();
+
+function connectRustWorkspaceSource(modules: RustSourceModules, buffer: Buffer, current: () => boolean, prepared?: EditorBuffer) {
+  let source = buffer.text;
+  if (!prepared && /[\uD800-\uDFFF]/u.test(source)) throw new Error("The Rust editor requires valid Unicode source.");
+  const native = prepared ?? modules.open(new TextEncoder().encode(source));
+  let subscriber: ObserveSource | undefined;
+  let composing = false, closed = false;
+  let queued = false;
+
+  function synchronizeSource() {
+    queued = false;
+    const next = buffer.text;
+    if (closed || composing || next === source) return;
+    const { old, text } = modules.host.changedSpan(source, next);
+    const delta = text.length - (old.end - old.start);
+    const finish = subscriber?.((offset, right = true) => () => {
+      if (offset < old.start || offset === old.start && !right) return offset;
+      if (offset >= old.end) return offset + delta;
+      return old.start + (right ? text.length : 0);
+    });
+    const base = native.snapshot();
+    try {
+      if (!native.replace(base, old, text)) return;
+      source = next;
+      finish?.();
+    } finally { base.close(); }
+  }
+
+  function writable() {
+    // Saving captures a separate publication snapshot. The editor keeps
+    // accepting draft changes while the server confirms that snapshot.
+    return !closed && current() && !buffer.readonly && !buffer.resourceDeleted && buffer.text === source;
+  }
+
+  const unsubscribe = buffer.subscribe(() => {
+    if (source === buffer.text || queued || composing) return;
+    queued = true;
+    queueMicrotask(synchronizeSource);
+  });
+  return {
+    document: {
+      snapshot: () => native.snapshot(),
+      initialCaret: () => buffer.caretOffset,
+      replace(base: EditorSnapshot, range: Span, text: string) {
+        if (!writable()) return false;
+        if (!native.replace(base, range, text)) return false;
+        source = source.slice(0, range.start) + text + source.slice(range.end);
+        buffer.caretOffset = range.start + text.length;
+        buffer.edit(source);
+        return true;
+      },
+      replaceMany(base: EditorSnapshot, edits: readonly SourceReplacement[]) {
+        if (!writable()) return false;
+        const next = sourceAfterBatch(source, edits);
+        if (next === undefined || !native.replaceMany(base, edits)) return false;
+        source = next;
+        buffer.edit(next);
+        return true;
+      },
+      observeRemote(listener: ObserveSource) {
+        subscriber = listener;
+        return () => { if (subscriber === listener) subscriber = undefined; };
+      },
+      deferRemote(deferred: boolean) {
+        composing = deferred;
+        if (!composing) synchronizeSource();
+      },
+      publishCaret(_snapshot: EditorSnapshot, offset: number | undefined) {
+        if (closed || offset === undefined || buffer.text !== source || buffer.caretOffset === offset) return;
+        buffer.caretOffset = offset;
+        buffer.publish();
+      },
+    } satisfies EditorDocument,
+    currentText: () => source,
+    close() { closed = true; unsubscribe(); native.close(); },
+  };
+}
+
+type WorkspaceDocumentProps = Parameters<typeof WorkspaceDocument>[0];
+
+type DesktopSignal<A extends unknown[]> = {
+  connect(listener: (...args: A) => void): void;
+  disconnect(listener: (...args: A) => void): void;
+};
+type DesktopSourceBridge = {
+  openPane(id: string, source: string, caret: number, readOnly: boolean, markdown: boolean, done: (accepted: boolean) => void): void;
+  replacePane(id: string, revision: number, source: string, caret: number, done: (accepted: boolean) => void): void;
+  placePane(id: string, x: number, y: number, width: number, height: number): void;
+  setReadOnly(id: string, value: boolean): void;
+  openFind?(id: string): void;
+  closePane(id: string): void;
+  sourceEdited: DesktopSignal<[string, number, number, number, string]>;
+  sourceBatchEdited?: DesktopSignal<[string, number, SourceReplacement[], number]>;
+  saveRequested: DesktopSignal<[string]>;
+};
+type DesktopRoomBridge = DesktopSourceBridge & {
+  collaboration: true;
+  openRoomPane(id: string, document: string, source: string, caret: number, done: (accepted: boolean) => void): void;
+  decideRoomAdmission(id: string, ticket: number, allow: boolean): void;
+  roomAdmission: DesktopSignal<[string, number]>;
+  roomEdited: DesktopSignal<[string, number, SourceReplacement[]]>;
+  roomState: DesktopSignal<[string, string]>;
+};
+const desktopRooms = new WeakMap<Buffer, ReturnType<typeof openDesktopRoom>>();
+const openDesktopFind = new WeakMap<Buffer, () => boolean>();
+
+function openDesktopRoom(bridge: DesktopRoomBridge, buffer: Buffer, current: () => boolean, caret: number) {
+  const { file, namespace, saveGuard, base } = buffer;
+  const document = file.doc_id!;
+  const id = crypto.randomUUID();
+  let source = base, revision = 0, closed = false, synced = false;
+  let ticket = 0, retries = 0;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let detach = () => {};
+  let detachedFallback = () => {};
+  const owns = () => !closed && current() && buffer.liveRoom === room && buffer.file === file &&
+    buffer.namespace === namespace && !buffer.resourceDeleted && !buffer.readonly && buffer.text === source;
+  const status = (value: string) => {
+    if (room.status !== value) { room.status = value; buffer.publish(); }
+  };
+  const queueConfirmation = () => {
+    ticket++;
+    clearTimeout(timer);
+    retries = 0;
+    if (synced && buffer.dirty) timer = setTimeout(() => void confirmDisk(), 500);
+  };
+  async function confirmDisk() {
+    clearTimeout(timer);
+    if (!owns() || !synced || !buffer.dirty) return;
+    const generation = ++ticket;
+    const snapshot = source;
+    const observed = await api.doc(document).catch(() => undefined);
+    if (!owns() || ticket !== generation || source !== snapshot || !synced) return;
+    if (observed?.id === document && observed.path === file.path && observed.source === snapshot && observed.save_guard) {
+      buffer.base = snapshot;
+      buffer.saveGuard = observed.save_guard;
+      room.pending = false;
+      status("Live room · saved");
+      buffer.publish();
+      buffer.editorHistoryChanged();
+    } else if (++retries < 8) timer = setTimeout(() => void confirmDisk(), 400);
+    else status("Live room · save unconfirmed");
+  }
+  const admit = (pane: string, attempt: number) => {
+    if (pane !== id) return;
+    void api.doc(document).then(value => bridge.decideRoomAdmission(id, attempt, owns() &&
+      value.id === document && value.path === file.path && value.source === base &&
+      value.save_guard === saveGuard && buffer.saveGuard === saveGuard),
+    () => bridge.decideRoomAdmission(id, attempt, false));
+  };
+  const edited = (pane: string, from: number, edits: SourceReplacement[]) => {
+    if (pane !== id || closed) return;
+    if (!owns() || from !== revision || !Array.isArray(edits)) { room.close(); return; }
+    let next = source;
+    for (const edit of edits) {
+      if (!Number.isSafeInteger(edit.start) || !Number.isSafeInteger(edit.end) || typeof edit.text !== "string" ||
+          edit.start < 0 || edit.end < edit.start || edit.end > next.length) { room.close(); return; }
+      next = next.slice(0, edit.start) + edit.text + next.slice(edit.end);
+    }
+    revision++;
+    if (next === source) return;
+    buffer.text = source = next;
+    buffer.sourceRevision++;
+    room.pending = true;
+    status(synced ? "Live room · writing" : "Live room · offline draft");
+    buffer.publish();
+    buffer.editorHistoryChanged();
+    queueConfirmation();
+  };
+  const state = (pane: string, value: string) => {
+    if (pane !== id || closed) return;
+    if (value === "failed" && !buffer.dirty) { room.close(); return; }
+    synced = value === "synced";
+    ticket++;
+    status(synced ? buffer.dirty ? "Live room · writing" : "Live room · saved"
+      : value === "failed" ? "Live room · unavailable" : value === "connecting" ? "Live room · connecting"
+      : buffer.dirty ? "Live room · offline draft" : "Live room · offline");
+    queueConfirmation();
+  };
+  const save = (pane: string) => { if (pane === id) void room.confirm(); };
+  const room = {
+    status: "Live room · connecting", pending: false,
+    async confirm() { retries = 0; await confirmDisk(); },
+    close() {
+      if (closed) return;
+      closed = true;
+      clearTimeout(timer);
+      const showRetainedDraft = detachedFallback;
+      detach();
+      unsubscribe();
+      bridge.roomAdmission.disconnect(admit);
+      bridge.roomEdited.disconnect(edited);
+      bridge.roomState.disconnect(state);
+      bridge.saveRequested.disconnect(save);
+      bridge.closePane(id);
+      desktopRooms.delete(buffer);
+      if (!buffer.dirty && buffer.liveRoom === room) { buffer.liveRoom = undefined; buffer.publish(); }
+      else status("Live room · draft retained");
+      showRetainedDraft();
+    },
+  };
+  buffer.liveRoom = room;
+  const unsubscribe = buffer.subscribe(() => { if (!owns()) room.close(); });
+  bridge.roomAdmission.connect(admit);
+  bridge.roomEdited.connect(edited);
+  bridge.roomState.connect(state);
+  bridge.saveRequested.connect(save);
+  const ready = new Promise<boolean>(resolve => bridge.openRoomPane(id, document, base, caret, accepted => {
+    if (!accepted) room.close();
+    if (closed && accepted) bridge.closePane(id);
+    resolve(accepted && !closed);
+  }));
+  return { ready, openFind: () => {
+    if (closed || !bridge.openFind) return false;
+    bridge.openFind(id);
+    return true;
+  }, attach(element: HTMLElement, fallback: () => void) {
+    detach();
+    detachedFallback = fallback;
+    const place = () => {
+      const rect = element.getBoundingClientRect();
+      bridge.placePane(id, Math.round(rect.left), Math.round(rect.top), Math.round(rect.width), Math.round(rect.height));
+    };
+    const observer = new ResizeObserver(place);
+    observer.observe(element);
+    window.addEventListener("scroll", place, true);
+    place();
+    const cleanup = () => {
+      observer.disconnect();
+      window.removeEventListener("scroll", place, true);
+      if (detach === cleanup) {
+        bridge.placePane(id, 0, 0, 0, 0);
+        detach = () => {};
+        detachedFallback = () => {};
+      }
+    };
+    return detach = cleanup;
+  } };
+}
+const desktopSource = typeof window === "undefined" ? undefined : (() => {
+  const host = window as Window & {
+    hickoryQtSource?: Promise<DesktopSourceBridge | null>;
+    hickoryWinFormsSource?: Promise<DesktopSourceBridge | null>;
+  };
+  return host.hickoryQtSource ?? host.hickoryWinFormsSource;
+})();
+
+function DesktopSourcePane(props: WorkspaceDocumentProps) {
+  const { buffer, current } = props;
+  const lease = useRef(current);
+  lease.current = current;
+  const placeholder = useRef<HTMLDivElement>(null);
+  const refresh = useRef<(() => void) | undefined>(undefined);
+  const [state, setState] = useState<"opening" | "ready" | "fallback" | "conflict">("opening");
+  useLayoutEffect(() => {
+    let disposed = false;
+    let disconnect = () => {};
+    const id = crypto.randomUUID();
+    const timer = window.setTimeout(() => setState("fallback"), 3000);
+    void desktopSource?.then(async bridge => {
+      if (disposed) return;
+      const roomBridge = bridge as Partial<DesktopRoomBridge> | null;
+      if (roomBridge?.collaboration && buffer.startupWorkspace !== undefined) {
+        // Startup can show file text before the engine confirms its document identity.
+        await new Promise<void>(resolve => {
+          const stop = buffer.subscribe(() => {
+            if (buffer.startupWorkspace === undefined) { stop(); resolve(); }
+          });
+          disconnect = () => { stop(); resolve(); };
+        });
+        if (disposed) return;
+      }
+      if (!bridge || !placeholder.current) {
+        window.clearTimeout(timer); setState("fallback"); return;
+      }
+      const element = placeholder.current;
+      const attachFind = (show: () => boolean) => {
+        const find = () => !disposed && element.isConnected && show();
+        openDesktopFind.set(buffer, find);
+        const cleanup = disconnect;
+        disconnect = () => {
+          if (openDesktopFind.get(buffer) === find) openDesktopFind.delete(buffer);
+          cleanup();
+        };
+      };
+      let text = buffer.text;
+      let revision = 0;
+      let pending = false;
+      let conflict = false;
+      let opened = false;
+      const allowed = () => !buffer.readonly && !buffer.resourceDeleted && !buffer.liveRoom
+        && lease.current?.() !== false;
+      const stop = () => {
+        conflict = true;
+        bridge.setReadOnly(id, true);
+        setState("conflict");
+      };
+      const caret = (source: string) => {
+        let value = Math.min(Math.max(buffer.caretOffset, 0), source.length);
+        const left = source.charCodeAt(value - 1), right = source.charCodeAt(value);
+        if ((left === 13 && right === 10) || (left >= 0xd800 && left <= 0xdbff && right >= 0xdc00 && right <= 0xdfff)) value--;
+        return value;
+      };
+      const existing = desktopRooms.get(buffer);
+      if (existing || (roomBridge?.collaboration && typeof roomBridge.openRoomPane === "function" && buffer.file.doc_id &&
+          !buffer.liveRoom && !buffer.readonly && !buffer.resourceDeleted && !buffer.dirty && !buffer.saving &&
+          buffer.saveGuard && lease.current?.() !== false && !exceedsRoomSize(buffer.base))) {
+        const session = existing ?? openDesktopRoom(bridge as DesktopRoomBridge, buffer, () => lease.current?.() !== false, caret(text));
+        desktopRooms.set(buffer, session);
+        void session.ready.then(accepted => {
+          if (disposed) return;
+          window.clearTimeout(timer);
+          if (!accepted || !element.isConnected) { setState("fallback"); return; }
+          disconnect = session.attach(element, () => setState("fallback"));
+          attachFind(session.openFind);
+          setState("ready");
+        });
+        return;
+      }
+      const synchronize = () => {
+        if (!opened || disposed || conflict || pending) return;
+        const next = buffer.text;
+        if (next === text) { bridge.setReadOnly(id, !allowed()); return; }
+        pending = true;
+        bridge.setReadOnly(id, true);
+        bridge.replacePane(id, revision, next, caret(next), accepted => {
+          if (disposed || conflict) return;
+          pending = false;
+          if (!accepted) { stop(); return; }
+          revision++;
+          text = next;
+          synchronize();
+        });
+      };
+      const edited = (pane: string, base: number, start: number, end: number, inserted: string) => {
+        if (disposed || conflict || pane !== id) return;
+        if (!allowed() || pending || base !== revision || buffer.text !== text
+          || !Number.isSafeInteger(start) || !Number.isSafeInteger(end) || start < 0 || end < start || end > text.length) {
+          stop(); return;
+        }
+        revision++;
+        text = text.slice(0, start) + inserted + text.slice(end);
+        buffer.caretOffset = start + inserted.length;
+        buffer.edit(text);
+      };
+      const batchEdited = (pane: string, base: number, edits: SourceReplacement[], selection: number) => {
+        if (disposed || conflict || pane !== id) return;
+        if (!allowed() || pending || base !== revision || buffer.text !== text || !Array.isArray(edits) || !edits.length) {
+          stop(); return;
+        }
+        const parts: string[] = [];
+        let through = 0;
+        for (const edit of edits) {
+          if (!edit || !Number.isSafeInteger(edit.start) || !Number.isSafeInteger(edit.end)
+            || edit.start < through || edit.end < edit.start || edit.end > text.length || typeof edit.text !== "string") {
+            stop(); return;
+          }
+          parts.push(text.slice(through, edit.start), edit.text);
+          through = edit.end;
+        }
+        parts.push(text.slice(through));
+        const next = parts.join("");
+        if (!Number.isSafeInteger(selection) || selection < 0 || selection > next.length) { stop(); return; }
+        revision++;
+        text = next;
+        buffer.caretOffset = selection;
+        buffer.edit(text);
+      };
+      const save = (pane: string) => {
+        if (pane === id && opened && !disposed && !conflict && !pending && allowed() && buffer.text === text) void buffer.save();
+      };
+      const place = () => {
+        const rect = element.getBoundingClientRect();
+        bridge.placePane(id, Math.round(rect.left), Math.round(rect.top), Math.round(rect.width), Math.round(rect.height));
+      };
+      bridge.sourceEdited.connect(edited);
+      bridge.sourceBatchEdited?.connect(batchEdited);
+      bridge.saveRequested.connect(save);
+      const unsubscribe = buffer.subscribe(synchronize);
+      refresh.current = synchronize;
+      const observer = new ResizeObserver(place);
+      disconnect = () => {
+        observer.disconnect();
+        window.removeEventListener("scroll", place, true);
+        unsubscribe();
+        if (refresh.current === synchronize) refresh.current = undefined;
+        bridge.sourceEdited.disconnect(edited);
+        bridge.sourceBatchEdited?.disconnect(batchEdited);
+        bridge.saveRequested.disconnect(save);
+        bridge.closePane(id);
+      };
+      bridge.openPane(id, text, caret(text), true, usesLiteratePresentation(buffer), accepted => {
+        if (disposed) { if (accepted) bridge.closePane(id); return; }
+        window.clearTimeout(timer);
+        if (!accepted || !element.isConnected) { disconnect(); setState("fallback"); return; }
+        opened = true;
+        observer.observe(element);
+        window.addEventListener("scroll", place, true);
+        place();
+        synchronize();
+        if (bridge.openFind) attachFind(() => { bridge.openFind?.(id); return true; });
+        setState("ready");
+      });
+    }).catch(() => { if (!disposed) setState("fallback"); });
+    return () => { disposed = true; window.clearTimeout(timer); disconnect(); };
+  }, [buffer]);
+  useLayoutEffect(() => { refresh.current?.(); });
+  if (state === "fallback") return <WorkspaceDocument {...props} />;
+  return <div className="document-body">
+    <div className="simple-rust-source-host" ref={placeholder}>
+      {state === "opening" && <pre style={{ margin: 0, overflow: "hidden" }}>{buffer.text.slice(0, 32_768)}</pre>}
+    </div>
+    {state === "conflict" && <div role="status">The workspace source changed. Copy any unsaved text from this editor before reopening the file.</div>}
+  </div>;
+}
+
+export function Document(props: WorkspaceDocumentProps) {
+  if (desktopSource && !rustRoomLoading && !rustSourceLoading && !props.renderTools
+    && !props.buffer.transient && !/\.csv$/i.test(props.buffer.file.path)) {
+    return <DesktopSourcePane key={props.buffer.sourceId} {...props} />;
+  }
+  if (rustRoomLoading) return <RoomSourceChoice key={props.buffer.sourceId} {...props} />;
+  if (!rustSourceLoading) return <WorkspaceDocument {...props} />;
+  return <SourcePane key={props.buffer.sourceId} {...props} />;
+}
+
+const LOCAL_ROOM_MAX_BYTES = 4 * 1024 * 1024;
+type RoomSource = { mode: "live"; modules: RustRoomModules } | { mode: "standalone"; modules: RustSourceModules };
+const roomSourceChoice = new WeakMap<Buffer, RoomSource | null>();
+
+function exceedsRoomSize(source: string): boolean {
+  return source.length > LOCAL_ROOM_MAX_BYTES
+    || source.length * 3 > LOCAL_ROOM_MAX_BYTES && new Blob([source]).size > LOCAL_ROOM_MAX_BYTES;
+}
+
+function RoomSourceChoice(props: WorkspaceDocumentProps) {
+  const { buffer, renderTools } = props;
+  const [choice] = useState<RoomSource | null>(() => {
+    const prior = roomSourceChoice.get(buffer);
+    if (prior !== undefined) return prior;
+    if (!readyRustRoom || renderTools || !buffer.file.doc_id || buffer.transient || buffer.readonly
+      || buffer.dirty || buffer.saving || !buffer.saveGuard) return null;
+    return exceedsRoomSize(buffer.base)
+      ? { mode: "standalone", modules: { host: readyRustRoom.host, open: readyRustRoom.openBuffer } }
+      : { mode: "live", modules: readyRustRoom };
+  });
+  useLayoutEffect(() => { if (!roomSourceChoice.has(buffer)) roomSourceChoice.set(buffer, choice); }, [buffer, choice]);
+  if (!choice) return <WorkspaceDocument {...props} />;
+  if (choice.mode === "standalone") return <RustSourcePane {...props} modules={choice.modules} />;
+  return <RustRoomPane {...props} modules={choice.modules} />;
+}
+
+// Prepare the workspace draft before mutating the native model. All ranges
+// refer to the same source, including when the room sends one Yrs transaction.
+function sourceAfterBatch(source: string, edits: readonly SourceReplacement[]): string | undefined {
+  const parts: string[] = [];
+  let end = 0;
+  for (const edit of edits) {
+    if (!Number.isSafeInteger(edit.start) || !Number.isSafeInteger(edit.end) ||
+        edit.start < end || edit.end < edit.start || edit.end > source.length) return;
+    parts.push(source.slice(end, edit.start), edit.text);
+    end = edit.end;
+  }
+  parts.push(source.slice(end));
+  try { return parts.join(""); }
+  catch (error) {
+    if (error instanceof RangeError) return;
+    throw error;
+  }
+}
+
+function openRustRoom(buffer: Buffer, modules: RustRoomModules, current: () => boolean) {
+  const { file, namespace, base, saveGuard } = buffer;
+  const { doc_id: documentId, path } = file;
+  if (!documentId || !saveGuard || buffer.text !== base || /[\uD800-\uDFFF]/u.test(base)) throw new Error("The saved document is unavailable.");
+  const id = documentId;
+  const replica = modules.openReplica(new TextEncoder().encode(base));
+  const endpoint = new URL("/api/ws", location.href);
+  endpoint.protocol = endpoint.protocol === "https:" ? "wss:" : "ws:";
+  endpoint.searchParams.set("doc", `doc:${id}`);
+  let source = base;
+  let admitted = false, synced = false, retired = false;
+  let socketEpoch = 0;
+  let confirmationEpoch = 0;
+  let attempt = 0;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let disconnect = () => {};
+  const owns = () => !retired && current() && buffer.file === file && file.path === path && file.doc_id === id && buffer.namespace === namespace
+    && !buffer.resourceDeleted && !buffer.readonly && buffer.text === source;
+  const writable = () => owns() && admitted && !buffer.saving;
+  const setStatus = (status: string) => {
+    if (status !== room.status) { room.status = status; buffer.publish(); }
+  };
+  async function observeDisk() {
+    if (!owns() || !admitted || !buffer.dirty) return;
+    const ticket = ++confirmationEpoch;
+    const snapshot = source;
+    const revision = buffer.sourceRevision;
+    const observed = await api.doc(id).catch(() => undefined);
+    if (!owns() || ticket !== confirmationEpoch || snapshot !== source || revision !== buffer.sourceRevision) return;
+    if (observed && observed.id === id && observed.path === path && observed.source === snapshot && observed.save_guard) {
+      buffer.base = snapshot;
+      buffer.saveGuard = observed.save_guard;
+      room.pending = false;
+      setStatus(synced ? "Live room · saved" : "Live room · offline");
+      buffer.publish();
+      buffer.editorHistoryChanged();
+    } else if (++attempt < 8 && synced) {
+      timer = setTimeout(() => void observeDisk(), 400);
+    } else setStatus("Live room · save unconfirmed");
+  }
+  function queueConfirmation() {
+    confirmationEpoch++;
+    clearTimeout(timer);
+    attempt = 0;
+    if (synced && buffer.dirty) timer = setTimeout(() => void observeDisk(), 900);
+  }
+  function acceptSource(next: string) {
+    if (next === source || !owns()) return;
+    const wasDirty = buffer.dirty;
+    source = buffer.text = next;
+    room.pending = true;
+    buffer.sourceRevision++;
+    setStatus(synced ? "Live room · writing" : "Live room · offline draft");
+    buffer.publish();
+    if (wasDirty !== buffer.dirty) buffer.editorHistoryChanged();
+    queueConfirmation();
+  }
+  function acceptEdits(edits: readonly SourceReplacement[]) {
+    let next = source;
+    for (const { start, end, text } of edits) next = next.slice(0, start) + text + next.slice(end);
+    acceptSource(next);
+  }
+  const unsubscribeRemote = replica.observeRemoteEdits(edits => {
+    if (admitted && owns()) acceptEdits(edits);
+  });
+  const room = {
+    status: "Live room · connecting",
+    pending: false,
+    surface: undefined as RustSurface | undefined,
+    async confirm() {
+      clearTimeout(timer);
+      attempt = 0;
+      await observeDisk();
+    },
+    close() {
+      if (retired) return;
+      retired = true;
+      clearTimeout(timer);
+      unsubscribe();
+      unsubscribeRemote();
+      disconnect();
+      room.surface?.dispose();
+      room.surface = undefined;
+      replica.close();
+      if (!buffer.dirty && buffer.liveRoom === room) buffer.liveRoom = undefined;
+      else setStatus("Live room · draft retained");
+    },
+    writable,
+    connection: {
+      document: {
+        snapshot: () => replica.snapshot(),
+        initialCaret: () => buffer.caretOffset,
+        replace(snapshot, range, text) {
+          if (!writable() || !replica.replace(snapshot, range, text)) return false;
+          buffer.caretOffset = range.start + text.length;
+          acceptSource(source.slice(0, range.start) + text + source.slice(range.end));
+          return true;
+        },
+        replaceMany(snapshot, edits) {
+          if (!writable()) return false;
+          const next = sourceAfterBatch(source, edits);
+          if (next === undefined || !replica.replaceMany(snapshot, edits)) return false;
+          acceptSource(next);
+          return true;
+        },
+        localHistory: replica.localHistory && {
+          canReplay: backward => writable() && replica.localHistory?.canReplay(backward) === true,
+          replay(backward) {
+            if (!writable()) return;
+            const edits = replica.localHistory?.replay(backward);
+            if (edits) acceptEdits(edits);
+            return edits;
+          },
+        },
+        observeRemote: listener => replica.observeRemote(listener),
+        deferRemote: deferred => replica.deferRemote(deferred),
+        publishCaret(snapshot, offset) {
+          if (offset !== undefined && owns() && buffer.caretOffset !== offset) {
+            buffer.caretOffset = offset;
+            buffer.publish();
+          }
+          if (owns()) replica.publishCaret(snapshot, offset);
+        },
+        observeCarets: listener => replica.observeCarets(listener),
+        remoteCarets: () => replica.remoteCarets(),
+      } satisfies EditorDocument,
+      currentText: () => source,
+      close: () => room.close(),
+    },
+  };
+  buffer.liveRoom = room;
+  const unsubscribe = buffer.subscribe(() => {
+    if (!owns()) room.close();
+  });
+  disconnect = modules.native.connectEditorRoom(replica, endpoint, state => {
+    const ticket = ++socketEpoch;
+    synced = state === "synced";
+    if (!synced) {
+      clearTimeout(timer);
+      setStatus(state === "error" ? "Live room · unavailable"
+        : state === "connecting" ? "Live room · connecting"
+        : buffer.dirty ? "Live room · offline draft" : "Live room · offline");
+      if (state === "error") admitted = false;
+      return;
+    }
+    if (admitted) {
+      setStatus(buffer.dirty ? "Live room · writing" : "Live room · saved");
+      queueConfirmation();
+      return;
+    }
+    void api.doc(id).then(observed => {
+      if (!owns() || ticket !== socketEpoch) return;
+      admitted = observed.id === id && observed.path === path && observed.source === base
+        && observed.save_guard === saveGuard && buffer.saveGuard === saveGuard && replica.promoteSavedPreview();
+      setStatus(admitted ? "Live room · saved" : "Live room · saved source changed");
+    }, () => { if (owns() && ticket === socketEpoch) setStatus("Live room · authority unavailable"); });
+  }, owns);
+  return room;
+}
+
+const activeRooms = new WeakMap<Buffer, ReturnType<typeof openRustRoom>>();
+
+import type { RustDiagram, RustEquation, RustTable, RustMark, RustRichItem, RustRichEntries, RustRichIndex, RustRichReply } from "./RustRichWorker";
+
+const RustMermaidPanel = lazy(() => import("../components/DiagramPanel").then(module => ({ default: module.DiagramPanel })));
+const RustGraphPanel = lazy(() => import("../components/graph/GraphEditorPanel"));
+const RustCodeModelPanel = lazy(() => import("../elements/diagram/view").then(module => ({ default: module.CodeModelDiagram })));
+
+function RenderedRustDiagram({ span, buffer, surface, path, revision, source, opening }: {
+  span: RustDiagram; buffer: Buffer; surface: RustSurface; path: string; revision: number; source: string; opening: boolean;
+}) {
+  const domId = `rust-diagram-${useId().replace(/[^a-zA-Z0-9-]/g, "-")}`;
+  const sourceIdentity = useMemo(() => ({}), [revision]);
+  const body = source.slice(span.contentFrom, span.contentTo);
+  const current = () => surface.input.isConnected && buffer.file.path === path && buffer.sourceRevision === revision;
+  const writable = () => current() && !opening && !surface.input.readOnly;
+  const follow = (href: string) => { if (current()) openDiagramLocation(href, path, current); };
+  const commit = (next: string) => writable() && surface.replaceMatches([{
+    at: span.contentFrom, removed: body, inserted: body.includes("\r\n") ? next.replace(/\n/g, "\r\n") : next,
+  }]);
+  return <Suspense fallback={<p role="status">Loading diagram…</p>}>
+    {span.renderer === "code-model"
+      ? <RustCodeModelPanel path={path} script={body} captureSource={() => current} />
+      : span.renderer === "graph"
+      ? <RustGraphPanel source={body} sourceCurrent={current} sourceWritable={writable}
+          sourceOwner={surface} sourceRevision={() => current() ? sourceIdentity : null}
+          linkFor={href => workspaceLinkTarget(href, path) ? () => follow(href) : undefined}
+          onCommit={commit} />
+      : <RustMermaidPanel source={body} renderer={span.renderer} path={path} domId={domId} openLink={follow} systemAppearance />}
+  </Suspense>;
+}
+
+type OpenRustTable = { item: RustTable; revision: number; line: number; y: number; text: string; source: string; path: string; opening: boolean };
+type RustTableMode = "opening" | "exact" | "changed";
+function renderRustEquation(node: HTMLElement, span: RustEquation) {
+  return import("../editor/mathRender").then(({ renderMathInto }) => renderMathInto(node, span.source, span.display))
+    .catch(() => { /* Leave the authored formula readable on a failed load. */ });
+}
+
+function RenderedRustEquation({ span }: { span: RustEquation }) {
+  const target = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (target.current) void renderRustEquation(target.current, span);
+  }, [span]);
+  return <div ref={target} role="math" aria-label={span.source}>{span.source}</div>;
+}
+
+type EquationRect = ReturnType<RustSurface["inlineRect"]>;
+
+function ProjectedRustEquation({ span, rect }: { span: RustEquation; rect: EquationRect }) {
+  const target = useRef<HTMLSpanElement>(null);
+  const [size, setSize] = useState<{ width: number; height: number }>();
+  useEffect(() => {
+    const node = target.current;
+    if (!node) return;
+    let live = true;
+    const measure = () => {
+      if (live && node.querySelector(".katex")) setSize({ width: node.offsetWidth, height: node.offsetHeight });
+    };
+    const observer = new ResizeObserver(measure);
+    observer.observe(node);
+    void renderRustEquation(node, span).then(measure);
+    return () => { live = false; observer.disconnect(); };
+  }, [span]);
+  const scale = rect && size && size.width > 0 && size.height > 0
+    ? Math.min(1, rect.width / size.width, (rect.height - 1) / size.height) : 0;
+  return <span className={span.display ? "simple-rust-block-equation" : "simple-rust-inline-equation"} aria-hidden="true" data-equation={span.source}
+    style={{ left: rect?.x, top: rect?.y, width: rect?.width, height: rect?.height,
+      visibility: scale >= 0.85 ? "visible" : "hidden" }}>
+    <span ref={target} style={{ transform: scale ? `scale(${scale})` : undefined }}>{span.source}</span>
+  </span>;
+}
+
+function RustTablePopover({ buffer, surface, table, mode, update, close }: {
+  buffer: Buffer; surface: RustSurface; table: OpenRustTable; mode: RustTableMode;
+  update: (table: OpenRustTable) => void; close: () => void;
+}) {
+  const { item } = table;
+  const document = buffer.file.doc_id;
+  const formulaApi = useMemo(() => {
+    if (mode !== "exact" || !item.attrs.id) return;
+    const scope = { source: table.source, table: item.attrs.id, document };
+    return {
+      formulaLanguages: api.formulaLanguages,
+      evaluateFormulas: (language: string, rows: string[][]) => api.evaluateFormulas(language, rows, scope),
+      traceFormulas: (language: string, rows: string[][]) => api.traceFormulas(language, rows, scope),
+    };
+  }, [mode, item.attrs.id, table.source, document]);
+  const [modules, setModules] = useState<CsvGridModules>();
+  const [notice, setNotice] = useState("");
+  useEffect(() => {
+    let current = true;
+    void loadRustTableGrid(item.markdown).then(result => { if (current) setModules(result); },
+      () => { if (current) setNotice("The table preview could not load."); });
+    return () => { current = false; };
+  }, [item.markdown]);
+  const current = () => buffer.file.path === table.path && buffer.sourceRevision === table.revision
+    && buffer.text === table.source && surface.input.isConnected && buffer.text.slice(item.from, item.to) === table.text;
+  const sourceCurrent = () => current() && mode === "exact" && !surface.input.readOnly;
+  const opening = table.text.slice(0, item.contentFrom - item.from);
+  const body = table.text.slice(opening.length);
+  const prefix = item.markdown ? "" : body.match(/^\r?\n/)?.[0] ?? "";
+  return <div className="simple-rust-equation-popover simple-rust-table-popover" role="dialog" aria-label="Table preview"
+    data-above={table.y > surface.viewport.clientHeight / 2}>
+    {(!current() || mode === "changed") && <p role="status">Table source changed. Reopen the current table to edit.</p>}
+    {current() && mode === "opening" && <p role="status">Read-only preview while the full document is scanned.</p>}
+    {notice && <p role="status">{notice}</p>}
+    {modules && <CsvGrid modules={modules} source={body.slice(prefix.length)} sourceCurrent={sourceCurrent}
+      sourceIdentity={`${buffer.file.path}#table:${item.from}`}
+      header={item.attrs.header !== "false"} delimiter={item.attrs.delimiter === "tab" ? "\t" : item.attrs.delimiter}
+      language={mode === "exact" ? item.attrs.language : undefined} formulaApi={formulaApi}
+      readOnlyMessage={mode === "exact" && current() ? undefined : null}
+      formats={item.markdown ? undefined : item.attrs.formats ?? ""}
+      onChange={!sourceCurrent() ? undefined : (next, formats = "") => {
+        const head = formats === (item.attrs.formats ?? "") ? opening : tableOpeningWithFormats(opening, formats);
+        const replacement = head + prefix + next;
+        if (!sourceCurrent() || !surface.replaceMatch({ start: item.from, end: item.to }, table.text, replacement, false)) {
+          setNotice("The table edit could not be applied to this revision.");
+          return;
+        }
+        setNotice("");
+        update({ ...table, text: replacement, revision: buffer.sourceRevision, source: buffer.text, opening: false,
+          item: { ...item, to: item.from + replacement.length, contentFrom: item.from + head.length,
+            attrs: { ...item.attrs, formats } } });
+      }} />}
+    <button type="button" disabled={!current() || mode === "changed"} onClick={() => {
+      if (current() && mode !== "changed" && surface.selectRange({ start: item.from, end: item.to })) close();
+    }}>Show table source</button>
+    <button type="button" onClick={close}>Close table preview</button>
+  </div>;
+}
+
+type RustVisibleRow = ReturnType<RustSurface["visibleRows"]>[number];
+const richDecoder = new TextDecoder();
+
+function firstRustEntry(starts: Uint32Array, from: number) {
+  let at = 0, upper = starts.length;
+  while (at < upper) {
+    const mid = Math.floor((at + upper) / 2);
+    if (starts[mid] < from) at = mid + 1;
+    else upper = mid;
+  }
+  return at;
+}
+
+function decodeRustEntry<T>(entries: RustRichEntries, at: number): T {
+  return JSON.parse(richDecoder.decode(entries.bytes.subarray(entries.offsets[at], entries.offsets[at + 1]))) as T;
+}
+
+function visibleRustItems<T>(rows: RustVisibleRow[], entries: RustRichEntries | undefined, clip?: Span) {
+  if (!rows.length || !entries?.starts.length) return [];
+  let at = firstRustEntry(entries.starts, Math.max(rows[0].start, clip?.start ?? 0));
+  return rows.flatMap(row => {
+    const start = Math.max(row.start, clip?.start ?? row.start);
+    const end = Math.min(row.end, clip?.end ?? row.end);
+    if (start >= end) return [];
+    if (entries.starts[at] < start) at = firstRustEntry(entries.starts, start);
+    const items: T[] = [];
+    while (at < entries.starts.length && entries.starts[at] < end) {
+      items.push(decodeRustEntry<T>(entries, at++));
+    }
+    return items.length === 0 ? [] : [{ ...row, items }];
+  });
+}
+
+function hasExactRustTable(entries: RustRichEntries, expected: RustTable) {
+  for (let at = firstRustEntry(entries.starts, expected.from); entries.starts[at] === expected.from; at++) {
+    const item = decodeRustEntry<RustRichItem>(entries, at);
+    if (item.kind === "table" && item.to === expected.to && item.contentFrom === expected.contentFrom &&
+        item.markdown === expected.markdown) return true;
+  }
+  return false;
+}
+
+function RustRichRail({ buffer, surface }: { buffer: Buffer; surface: RustSurface }) {
+  const { text, sourceRevision } = buffer;
+  const { path } = buffer.file;
+  const [reading, setReading] = useState<RustRichIndex & { revision: number; path: string; opening: boolean; paragraphs?: Span[] }>();
+  const [viewportRows, setViewportRows] = useState<{ revision: number; path: string; opening: boolean; rows: RustVisibleRow[];
+    visible: ReturnType<typeof visibleRustItems<RustRichItem>>;
+    equations: { span: RustEquation; rect: EquationRect }[];
+    marks: { span: RustMark; rect: NonNullable<EquationRect> }[] }>();
+  const [panel, setPanel] = useState<{ anchor: number; selected?: number; revision: number }>();
+  const [table, setTable] = useState<OpenRustTable>();
+  useEffect(() => {
+    if (!/\.(md|markdown)$/i.test(path)) return;
+    let retired = false;
+    let worker: Worker | undefined;
+    const timer = setTimeout(() => {
+      try { worker = new Worker(new URL("./RustRichWorker.ts", import.meta.url), { type: "module" }); }
+      catch { return; }
+      const prose = surface.softWrap === "prose";
+      const finish = () => { worker?.terminate(); worker = undefined; };
+      worker.onerror = finish;
+      worker.onmessage = ({ data }: MessageEvent<RustRichReply>) => {
+        if (retired || buffer.file.path !== path || buffer.sourceRevision !== sourceRevision || buffer.text !== text) {
+          finish();
+          return;
+        }
+        if (data.kind === "opening" || data.kind === "index") {
+          setReading({ ...data.index, revision: sourceRevision, path, opening: data.kind === "opening" });
+          if (data.kind === "index" && !prose) finish();
+        } else {
+          finish();
+          if (!data.paragraphs) return;
+          surface.setProseParagraphs(data.paragraphs);
+          // The same previews need new geometry after the native field reflows.
+          setReading(current => current?.revision === sourceRevision && current.path === path
+            ? { ...current, paragraphs: data.paragraphs } : current);
+        }
+      };
+      worker.postMessage({ source: text, prose });
+    }, 70);
+    return () => { retired = true; clearTimeout(timer); worker?.terminate(); };
+  }, [buffer, path, text, sourceRevision]);
+  useLayoutEffect(() => {
+    const current = reading?.revision === sourceRevision && reading.path === path ? reading : undefined;
+    if (!table && !current?.items.starts.length && !current?.inlines.starts.length && !current?.marks.starts.length) return;
+    const viewport = surface.viewport;
+    let pending = 0;
+    const measure = () => {
+      pending = 0;
+      const rows = surface.visibleRows();
+      const authored = visibleRustItems<RustRichItem>(rows, current?.items);
+      const offsets = surface.visiblePreviewOffsets();
+      if (offsets) authored.push(...visibleRustItems<RustEquation>(rows, current?.inlines, offsets));
+      const byVisualRow = new Map<number, typeof authored[number]>();
+      for (const { items, ...row } of authored) {
+        for (const item of items) {
+          const y = surface.sourceY(item.from);
+          if (y === undefined || y >= viewport.clientHeight) continue;
+          const shared = byVisualRow.get(y);
+          if (shared) shared.items.push(item);
+          else byVisualRow.set(y, { ...row, y, items: [item] });
+        }
+      }
+      const visible = [...byVisualRow.values()].sort((a, b) => a.y - b.y);
+      for (const row of visible) row.items.sort((a, b) => a.from - b.from);
+      const equations = authored.flatMap(({ items }) => items.flatMap(span => {
+        if (span.kind !== "equation") return [];
+        const range = { start: span.from, end: span.to };
+        const rect = span.display ? surface.blockRect(range) : surface.inlineRect(range);
+        return rect ? [{ span, rect }] : [];
+      }));
+      const marks = (offsets ? visibleRustItems<RustMark>(rows, current?.marks, offsets) : []).flatMap(({ items }) => items.flatMap(span => {
+        const rect = surface.inlineRect({ start: span.from, end: span.to });
+        return rect ? [{ span, rect }] : [];
+      }));
+      setViewportRows({ revision: sourceRevision, path, opening: current?.opening === true, rows, visible, equations, marks });
+    };
+    const onViewport = () => { if (!pending) pending = requestAnimationFrame(measure); };
+    const observer = new ResizeObserver(onViewport);
+    observer.observe(viewport);
+    viewport.addEventListener("scroll", onViewport, { passive: true });
+    const events = ["select", "selectionchange", "keyup", "pointerup", "focus", "blur", "scroll", "compositionstart", "compositionend"];
+    for (const event of events) surface.input.addEventListener(event, onViewport);
+    const forgetPresence = surface.observePresence(onViewport);
+    onViewport();
+    return () => {
+      cancelAnimationFrame(pending);
+      observer.disconnect();
+      viewport.removeEventListener("scroll", onViewport);
+      for (const event of events) surface.input.removeEventListener(event, onViewport);
+      forgetPresence?.();
+    };
+  }, [reading, path, sourceRevision, surface, table?.item.from]);
+  const layout = viewportRows?.revision === sourceRevision && viewportRows.path === path ? viewportRows : undefined;
+  const rows = layout?.rows ?? [];
+  const exactIndex = reading?.revision === table?.revision && reading?.path === table?.path && !reading?.opening
+    ? reading : undefined;
+  const tableMode: RustTableMode = !table?.opening ? "exact" : !exactIndex ? "opening"
+    : hasExactRustTable(exactIndex.items, table.item) ? "exact" : "changed";
+  if (!layout?.visible.length && !layout?.marks.length && !table) return null;
+  const close = () => { setPanel(undefined); setTable(undefined); surface.input.focus({ preventScroll: true }); };
+  const openTable = (item: RustTable, row: { line: number; y: number }) => {
+    setPanel(undefined);
+    setTable({ item, line: row.line, y: row.y, text: text.slice(item.from, item.to), revision: sourceRevision,
+      source: text, path, opening: layout?.opening === true });
+  };
+  return <div className="simple-rust-equation-rail" onKeyDown={event => {
+    if (event.key === "Escape" && (panel || table)) { event.stopPropagation(); close(); }
+  }}>
+    {layout?.marks.map(({ span, rect }) =>
+      <span key={span.from} aria-hidden="true" className="simple-rust-mark" data-style={span.style}
+        style={{ left: rect.x, top: rect.y, width: rect.width, height: rect.height }}>{text.slice(span.contentFrom, span.contentTo)}</span>)}
+    {layout?.equations.map(({ span, rect }) =>
+      <ProjectedRustEquation key={`${sourceRevision}:${span.from}`} span={span} rect={rect} />)}
+    {layout?.visible.map(row => {
+      const first = row.items[0];
+      const open = panel?.anchor === first.from && panel.revision === sourceRevision ? panel : undefined;
+      const span = row.items.find(item => item.from === open?.selected);
+      const multiple = row.items.length > 1;
+      const label = multiple ? row.items.every(item => item.kind === "equation") ? "Equations" : "Document previews"
+        : `Preview ${first.kind}`;
+      return <div className="simple-rust-equation-row" key={row.items[0].from} style={{ top: row.y }}>
+        <button type="button" aria-expanded={!!open || table?.line === row.line} aria-label={`${label} on line ${row.line + 1}`}
+          onClick={() => {
+            if (open || table?.line === row.line) { close(); return; }
+            setTable(undefined);
+            if (!multiple && first.kind === "table") openTable(first, row);
+            else setPanel({ anchor: first.from, selected: multiple ? undefined : first.from, revision: sourceRevision });
+          }}>
+          {multiple ? "⋯" : first.kind === "table" ? "▦" : first.kind === "diagram" ? "◈" : "∑"}
+        </button>
+        {open && <div className={span?.kind === "diagram" ? "simple-rust-equation-popover simple-rust-table-popover" : "simple-rust-equation-popover"}
+          role="dialog" aria-label={multiple ? label : first.kind === "diagram" ? "Diagram preview" : "Equations"}
+          data-above={row.y > surface.viewport.clientHeight / 2}>
+          {multiple && <div className="simple-rust-equation-choices">{row.items.map((item, index) =>
+            <button type="button" key={item.from} aria-label={`Preview ${item.kind} ${index + 1}`} aria-pressed={item.from === open.selected}
+              onClick={() => item.kind === "table" ? openTable(item, row) : setPanel({ ...open, selected: item.from })}>
+              {item.kind === "table" ? "▦" : item.kind === "diagram" ? "◈" : "∑"}</button>)}</div>}
+          {span?.kind === "diagram" && <>
+            <RenderedRustDiagram key={`${sourceRevision}:${span.from}`} span={span} buffer={buffer} surface={surface}
+              path={path} revision={sourceRevision} source={text} opening={layout?.opening === true} />
+            <button type="button" onClick={() => {
+              if (buffer.file.path !== path || buffer.sourceRevision !== sourceRevision ||
+                !surface.selectRange({ start: span.from, end: span.to })) return;
+              close();
+            }}>Show diagram source</button>
+          </>}
+          {span?.kind === "equation" && <>
+            <RenderedRustEquation key={span.from} span={span} />
+            <button type="button" onClick={() => {
+              if (buffer.sourceRevision !== sourceRevision || !surface.selectRange({ start: span.from, end: span.to })) return;
+              close();
+            }}>Show equation source</button>
+          </>}
+        </div>}
+      </div>;
+    })}
+    {table && <div className="simple-rust-equation-row" style={{ top: rows.find(row => row.line === table.line)?.y ?? table.y }}>
+      <RustTablePopover buffer={buffer} surface={surface} table={table} mode={tableMode} update={setTable} close={close} />
+    </div>}
+  </div>;
+}
+
+function configureRustSourceWrap(surface: RustSurface) {
+  const wrap = new URLSearchParams(surface.input.ownerDocument.defaultView?.location.search).get("source-wrap");
+  if (wrap === "prose" || wrap === "code") surface.setSoftWrap(wrap);
+}
+
+function RustRoomPane({ buffer, current, modules, ...props }: WorkspaceDocumentProps & { modules: RustRoomModules }) {
+  useSyncExternalStore(buffer.subscribe, buffer.snapshot);
+  const owner = useRef(current);
+  owner.current = current;
+  const host = useRef<HTMLDivElement>(null);
+  const mounted = useRef<{ room: ReturnType<typeof openRustRoom>; pane: RustPane } | undefined>(undefined);
+  const [failed, setFailed] = useState(false);
+  const [active, setActive] = useState<RustPane>();
+  useLayoutEffect(() => {
+    if (!host.current) return;
+    const lease = () => owner.current?.() !== false;
+    let room = activeRooms.get(buffer);
+    try {
+      if (!room || buffer.liveRoom !== room) {
+        room = openRustRoom(buffer, modules, lease);
+        activeRooms.set(buffer, room);
+      }
+      const session = room;
+      const surface = session.surface;
+      const editor = surface ?? modules.host.createRustEditorSurface(host.current, session.connection.document,
+        buffer.file.path, !session.writable(), undefined, buffer.editorHistoryChanged);
+      if (surface) {
+        surface.update(buffer.file.path, !session.writable());
+        surface.attach(host.current);
+      } else {
+        configureRustSourceWrap(editor);
+        session.surface = editor;
+      }
+      const pane = { surface: editor, connection: session.connection, current: lease, setLease() {} };
+      mounted.current = { room: session, pane };
+      activeRustSources.set(buffer, pane);
+      setActive(pane);
+      return () => {
+        mounted.current = undefined;
+        if (activeRustSources.get(buffer) === pane) activeRustSources.delete(buffer);
+        if (session.surface !== editor || editor.detach()) return;
+        editor.dispose();
+        session.surface = undefined;
+      };
+    } catch {
+      room?.close();
+      setFailed(true);
+    }
+  }, [buffer, modules]);
+  useLayoutEffect(() => {
+    const held = mounted.current;
+    held?.pane.surface.update(buffer.file.path, !held.room.writable());
+  });
+  return failed ? <WorkspaceDocument buffer={buffer} current={current} {...props} />
+    : <RustDocumentBody buffer={buffer} host={host} active={active} />;
+}
+
+// Choose as soon as readable source arrives, even before the file tree can
+// confirm ownership. Buffer.readonly keeps that observation read-only.
+// Keep the first surface selected for this buffer if WASM arrives late.
+const rustSourceChoice = new WeakMap<Buffer, RustSourceModules | null>();
+
+function SourcePane(props: WorkspaceDocumentProps) {
+  const { buffer, renderTools } = props;
+  const [modules] = useState(() => {
+    const prior = rustSourceChoice.get(buffer);
+    if (prior !== undefined) return prior;
+    if (renderTools || buffer.transient || /\.csv$/i.test(buffer.file.path)) return null;
+    return readyRustSource ?? null;
+  });
+  useLayoutEffect(() => {
+    if (!rustSourceChoice.has(buffer)) rustSourceChoice.set(buffer, modules);
+  }, [buffer, modules]);
+  return modules ? <RustSourcePane {...props} modules={modules} /> : <WorkspaceDocument {...props} />;
+}
+
+type RustSurface = ReturnType<RustSourceHost["createRustEditorSurface"]>;
+type RustConnection = { document: EditorDocument; currentText: () => string; close: () => void };
+type RustPane = {
+  surface: RustSurface;
+  connection: RustConnection;
+  current: () => boolean;
+  setLease: (lease: () => boolean) => void;
+};
+const activeRustSources = new WeakMap<Buffer, RustPane>();
+
+function currentRustSource(buffer: Buffer): RustPane | undefined {
+  const pane = activeRustSources.get(buffer);
+  if (pane?.current() && pane.surface.input.isConnected && pane.connection.currentText() === buffer.text) return pane;
+}
+type SourceIdentity = { text: string; path: string; namespace: string };
+type SuspendedSource = SourceIdentity & { pane: RustPane; stop: () => void };
+type SavedRustView = SourceIdentity & { state: NonNullable<ReturnType<RustSurface["session"]>>; stop: () => void };
+const suspendedRustSources = new Map<Buffer, SuspendedSource>();
+const evictedRustViews = new WeakMap<Buffer, SavedRustView>();
+
+function rememberRustView(buffer: Buffer, identity: SourceIdentity, state: SavedRustView["state"]) {
+  const entry: SavedRustView = { text: identity.text, path: identity.path, namespace: identity.namespace, state,
+    stop: buffer.subscribe(() => {
+      if (rustSourceMatches(buffer, entry)) return;
+      if (evictedRustViews.get(buffer) === entry) evictedRustViews.delete(buffer);
+      entry.stop();
+    }),
+  };
+  evictedRustViews.get(buffer)?.stop();
+  evictedRustViews.set(buffer, entry);
+}
+
+function discardSuspendedSource(buffer: Buffer, entry: SuspendedSource, remember = false) {
+  if (suspendedRustSources.get(buffer) !== entry) return;
+  suspendedRustSources.delete(buffer);
+  entry.stop();
+  if (remember && rustSourceMatches(buffer, entry)) {
+    const state = entry.pane.surface.session();
+    if (state) rememberRustView(buffer, entry, state);
+  }
+  entry.pane.surface.dispose();
+  entry.pane.connection.close();
+}
+
+function rustSourceMatches(buffer: Buffer, entry: SourceIdentity) {
+  return !buffer.closedSavedPlainSource && !buffer.resourceDeleted && buffer.text === entry.text
+    && buffer.file.path === entry.path && buffer.namespace === entry.namespace;
+}
+
+function suspendRustSource(buffer: Buffer, pane: RustPane): boolean {
+  if (buffer.closedSavedPlainSource || buffer.resourceDeleted || pane.connection.currentText() !== buffer.text
+    || !pane.surface.detach()) return false;
+  const previous = suspendedRustSources.get(buffer);
+  if (previous) discardSuspendedSource(buffer, previous);
+  const entry: SuspendedSource = { pane, text: buffer.text, path: buffer.file.path, namespace: buffer.namespace,
+    stop: buffer.subscribe(() => { if (!rustSourceMatches(buffer, entry)) discardSuspendedSource(buffer, entry); }) };
+  suspendedRustSources.set(buffer, entry);
+
+  // Keep at most two inactive panes. A single recently viewed oversized
+  // file can be retained without keeping other oversized copies beside it.
+  let length = [...suspendedRustSources.values()].reduce((units, source) => units + source.text.length, 0);
+  while (suspendedRustSources.size > 2 || (suspendedRustSources.size > 1 && length > 8_000_000)) {
+    const oldest = suspendedRustSources.entries().next().value;
+    if (!oldest) break;
+    length -= oldest[1].text.length;
+    discardSuspendedSource(...oldest, true);
+  }
+  return true;
+}
+
+function takeSuspendedRustSource(buffer: Buffer): RustPane | undefined {
+  const entry = suspendedRustSources.get(buffer);
+  if (!entry) return;
+  if (!rustSourceMatches(buffer, entry)) { discardSuspendedSource(buffer, entry); return; }
+  suspendedRustSources.delete(buffer);
+  entry.stop();
+  return entry.pane;
+}
+
+function mountRustSource(buffer: Buffer, modules: RustSourceModules, parent: HTMLElement, current: () => boolean,
+  prepared?: EditorBuffer): RustPane {
+  const readOnly = buffer.readonly || buffer.resourceDeleted || !current();
+  const existing = takeSuspendedRustSource(buffer);
+  if (existing) {
+    prepared?.close();
+    existing.setLease(current);
+    existing.surface.update(buffer.file.path, readOnly);
+    existing.surface.attach(parent);
+    return existing;
+  }
+  let lease = current;
+  const connection = connectRustWorkspaceSource(modules, buffer, () => lease(), prepared);
+  try {
+    const view = evictedRustViews.get(buffer);
+    if (view) { evictedRustViews.delete(buffer); view.stop(); }
+    const session = view && rustSourceMatches(buffer, view) ? view.state : undefined;
+    const surface = modules.host.createRustEditorSurface(parent, connection.document, buffer.file.path, readOnly,
+      session, buffer.editorHistoryChanged);
+    configureRustSourceWrap(surface);
+    return { surface, connection, current: () => lease(), setLease(next) { lease = next; } };
+  } catch (error) {
+    connection.close();
+    throw error;
+  }
+}
+
+const RUST_SOURCE_WORKER_MIN_UNITS = 1_000_000;
+
+function RustSourcePane(props: WorkspaceDocumentProps & { modules: RustSourceModules }) {
+  const { buffer, current, modules } = props;
+  useSyncExternalStore(buffer.subscribe, buffer.snapshot);
+  const currentLease = useRef(current);
+  currentLease.current = current;
+  const host = useRef<HTMLDivElement>(null);
+  const [active, setActive] = useState<RustPane>();
+  const [failed, setFailed] = useState(false);
+  useLayoutEffect(() => {
+    const element = host.current;
+    if (!element) return;
+    const isCurrent = () => currentLease.current?.() ?? true;
+    let disposePane: (() => void) | undefined;
+    function fallback() {
+      rustSourceChoice.set(buffer, null);
+      setFailed(true);
+    }
+    function mount(parent: HTMLElement, prepared?: EditorBuffer) {
+      try {
+        disposePane = attach(parent, prepared);
+      } catch {
+        fallback();
+      }
+    }
+    function attach(parent: HTMLElement, prepared?: EditorBuffer) {
+      const pane = mountRustSource(buffer, modules, parent, isCurrent, prepared);
+      setActive(pane);
+      activeRustSources.set(buffer, pane);
+      const reveal = (path: string) => {
+        if (path !== buffer.file.path || currentRustSource(buffer) !== pane) return;
+        const position = claimRevealPosition(path, buffer.text, pane.surface.input);
+        if (position && pane.surface.reveal(position.line - 1, position.character)) position.onRevealed?.();
+      };
+      const stopReveal = onRevealLine(reveal);
+      reveal(buffer.file.path);
+      buffer.editorHistoryChanged();
+      return () => {
+        stopReveal();
+        if (activeRustSources.get(buffer) === pane) activeRustSources.delete(buffer);
+        pane.setLease(() => false);
+        if (isCurrent() && suspendRustSource(buffer, pane)) return;
+        pane.surface.dispose();
+        pane.connection.close();
+      };
+    }
+    let worker: Worker | undefined;
+    function stopWorker() {
+      worker?.terminate();
+      worker = undefined;
+    }
+    const suspended = suspendedRustSources.get(buffer);
+    if (buffer.text.length < RUST_SOURCE_WORKER_MIN_UNITS || suspended && rustSourceMatches(buffer, suspended)) {
+      mount(element);
+    } else {
+      let requested = buffer.text;
+      try {
+        const pending = new Worker(new URL("./RustSourceOpenWorker.ts", import.meta.url), { type: "module" });
+        worker = pending;
+        pending.onmessage = async (event: MessageEvent<Uint8Array | null>) => {
+          if (worker !== pending) return;
+          const snapshot = requested;
+          const cancelled = () => worker !== pending || buffer.text !== snapshot;
+          let prepared: EditorBuffer | undefined;
+          try {
+            if (event.data) prepared = await modules.open.incremental(event.data, cancelled);
+          } catch {
+            // Failure is handled below after checking the opening still owns this draft.
+          }
+          if (cancelled()) {
+            prepared?.close();
+            if (worker === pending) {
+              requested = buffer.text;
+              pending.postMessage(requested);
+            }
+            return;
+          }
+          stopWorker();
+          if (prepared) mount(element, prepared);
+          else fallback();
+        };
+        pending.onerror = event => {
+          event.preventDefault();
+          if (worker !== pending) return;
+          stopWorker();
+          mount(element);
+        };
+        pending.postMessage(requested);
+      } catch {
+        stopWorker();
+        mount(element);
+      }
+    }
+    return () => {
+      stopWorker();
+      disposePane?.();
+    };
+  }, [modules, buffer]);
+  useLayoutEffect(() => {
+    active?.surface.update(buffer.file.path, buffer.readonly || buffer.resourceDeleted || current?.() === false);
+  });
+  return failed ? <WorkspaceDocument {...props} /> : <RustDocumentBody buffer={buffer} host={host} active={active}
+    openingText={active ? undefined : buffer.text.slice(0, 32_768)} />;
+}
+
+// Both Rust hosts run Find through the active pane, including its edit lease
+// and composition guard. The panel shares the mounted textarea's lifetime.
+function RustDocumentBody({ buffer, host, active, openingText }: {
+  buffer: Buffer; host: React.Ref<HTMLDivElement>; active?: RustPane; openingText?: string;
+}) {
+  const [findRequest, setFindRequest] = useState(0);
+  useLayoutEffect(() => {
+    if (!active) return;
+    const show = () => setFindRequest(value => value + 1);
+    openRustFind.set(buffer, show);
+    return () => { if (openRustFind.get(buffer) === show) openRustFind.delete(buffer); };
+  }, [active, buffer]);
+  return <div className="document-body" onKeyDownCapture={event => {
+    if (!(event.metaKey || event.ctrlKey) || event.altKey || event.shiftKey || event.key.toLowerCase() !== "f") return;
+    if (event.nativeEvent.isComposing) return;
+    event.preventDefault();
+    event.stopPropagation();
+    openFind(buffer);
+  }}>
+    <div className="simple-rust-source-host" ref={host}>
+      {openingText !== undefined && <pre className="simple-rust-opening-preview">{openingText}</pre>}
+    </div>
+    {active && <RustRichRail buffer={buffer} surface={active.surface} />}
+    {!!findRequest && active && <RustFind buffer={buffer} pane={active} focusRequest={findRequest} close={() => {
+      setFindRequest(0);
+      focusSourceEditor(buffer);
+    }} />}
+  </div>;
+}
+</ui:copy>
+
+## Find text outside the native input window
+
+Find scans the exact workspace source already held by the buffer. Keep the
+textarea bounded and select the match through its Rust snapshot. A match
+may cross a search chunk, so extend each chunk far enough to check the
+pattern and give ownership to the chunk containing the start. Yield after
+a short scan and test the source, pane and command ticket before revealing
+the result. Replace all scans non-overlapping matches from one source revision.
+Submit them as one guarded draft edit and undo transaction. Keep the unchanged
+gaps in the rope and out of the transfer and undo payloads. Group touching
+literal matches into one source replacement per run. Split a run after a
+match containing a selection endpoint so the existing caret translation
+still lands after that match. Count changed matches independently of runs.
+Mount the controls above the editor so opening Find cannot shift
+the document or scroll position.
+
+<ui:copy id="simple-browser-rust-find">
+import type { RustRegexRequest, RustRegexResult } from "./RustFindWorker";
+
+const RUST_FIND_INPUT_LIMIT = 1024;
+const openRustFind = new WeakMap<Buffer, () => void>();
+
+function beforeSplitScalar(source: string, offset: number) {
+  const previous = source.charCodeAt(offset - 1);
+  const next = source.charCodeAt(offset);
+  return previous >= 0xd800 && previous <= 0xdbff && next >= 0xdc00 && next <= 0xdfff ? offset - 1 : offset;
+}
+
+function rustLiteralPattern(query: string, matchCase: boolean) {
+  if (!query || query.length > RUST_FIND_INPUT_LIMIT || /[\uD800-\uDFFF]/u.test(query)) return;
+  return new RegExp(query.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), matchCase ? "gu" : "giu");
+}
+
+type FindRange = readonly [from: number, to: number, ceiling: number];
+
+async function* rustFindChunks(source: string, query: string, ranges: readonly FindRange[],
+                               backward: boolean, isCurrent: () => boolean) {
+  const overlap = 2 * query.length;
+  const step = Math.min(65_536, Math.floor(1_048_576 / query.length));
+  let time = performance.now();
+  for (const [from, to, ceiling] of ranges) {
+    let edge = backward ? to : from;
+    while (backward ? edge > from : edge < to) {
+      if (!isCurrent()) return;
+      const first = backward ? beforeSplitScalar(source, Math.max(from, edge - step)) : edge;
+      const last = backward ? edge : beforeSplitScalar(source, Math.min(to, edge + step));
+      const tail = Math.min(ceiling, last + overlap);
+      yield { first, last, chunk: source.slice(first, beforeSplitScalar(source, tail)) };
+      edge = backward ? first : last;
+      if (performance.now() - time >= 7) {
+        await new Promise<void>(resolve => setTimeout(resolve, 0));
+        time = performance.now();
+      }
+    }
+  }
+}
+
+async function findRustLiteral(source: string, query: string, selection: Span, backward: boolean, matchCase: boolean,
+                               isCurrent: () => boolean): Promise<Span | undefined> {
+  const pattern = rustLiteralPattern(query, matchCase);
+  if (!pattern) return;
+  const origin = backward ? selection.start : selection.end;
+  const ranges: FindRange[] = backward
+    ? [[0, origin, origin], [beforeSplitScalar(source, Math.max(0, origin - 2 * query.length)), source.length, source.length]]
+    : [[origin, source.length, source.length], [0, origin, source.length]];
+  for await (const { first, last, chunk } of rustFindChunks(source, query, ranges, backward, isCurrent)) {
+    let found: Span | undefined;
+    pattern.lastIndex = 0;
+    for (let match = pattern.exec(chunk); match && first + match.index < last; match = pattern.exec(chunk)) {
+      const start = first + match.index;
+      found = { start, end: start + match[0].length };
+      if (!backward) return found;
+      // A previous match may overlap an earlier occurrence.
+      pattern.lastIndex = match.index + ((chunk.codePointAt(match.index) ?? 0) > 0xffff ? 2 : 1);
+    }
+    if (found) return found;
+  }
+}
+
+async function planRustReplacements(source: string, query: string, replacement: string, matchCase: boolean,
+                                    selection: Span, isCurrent: () => boolean) {
+  const changes: { at: number; removed: string; inserted: string }[] = [];
+  const pattern = rustLiteralPattern(query, matchCase);
+  let matches = 0, replaced = 0, through = 0;
+  if (!pattern) return { matches, changes, replaced };
+  let run: { start: number; end: number; count: number } | undefined;
+  function flush() {
+    if (!run) return;
+    changes.push({ at: run.start, removed: source.slice(run.start, run.end), inserted: replacement.repeat(run.count) });
+    run = undefined;
+  }
+  for await (const { first, last, chunk } of rustFindChunks(source, query, [[0, source.length, source.length]], false, isCurrent)) {
+    // A match that crossed the preceding chunk boundary is already owned.
+    pattern.lastIndex = Math.max(0, through - first);
+    for (let match = pattern.exec(chunk); match && first + match.index < last; match = pattern.exec(chunk)) {
+      const at = first + match.index;
+      const removed = match[0];
+      matches++;
+      through = at + removed.length;
+      if (removed === replacement) continue;
+      replaced++;
+      if (run && run.end !== at) flush();
+      run ??= { start: at, end: at, count: 0 };
+      run.end = through;
+      run.count++;
+      if ((at < selection.start && selection.start <= through) || (at < selection.end && selection.end <= through)) flush();
+    }
+  }
+  if (isCurrent()) flush();
+  return { matches, changes, replaced };
+}
+
+function runRustRegex(request: RustRegexRequest, signal: AbortSignal): Promise<RustRegexResult> {
+  return new Promise(resolve => {
+    if (signal.aborted) { resolve({ kind: "cancelled" }); return; }
+    let worker: Worker;
+    try { worker = new Worker(new URL("./RustFindWorker.ts", import.meta.url), { type: "module" }); }
+    catch { resolve({ kind: "error", message: "Regular-expression search is unavailable." }); return; }
+    const finish = (result: RustRegexResult) => {
+      clearTimeout(timeout);
+      signal.removeEventListener("abort", cancel);
+      worker.terminate();
+      resolve(result);
+    };
+    const cancel = () => finish({ kind: "cancelled" });
+    const timeout = setTimeout(() => finish({ kind: "error", message: "The expression took too long. Try a simpler pattern." }), 3_000);
+    signal.addEventListener("abort", cancel, { once: true });
+    worker.onmessage = (event: MessageEvent<RustRegexResult>) => finish(event.data);
+    worker.onerror = () => finish({ kind: "error", message: "Regular-expression search is unavailable." });
+    try { worker.postMessage(request); }
+    catch { finish({ kind: "error", message: "The source could not be sent to the search worker." }); }
+  });
+}
+
+function RustFind({ buffer, pane, focusRequest, close }: { buffer: Buffer; pane: RustPane; focusRequest: number; close: () => void }) {
+  const field = useRef<HTMLInputElement>(null);
+  const ticket = useRef(0);
+  const jobAbort = useRef<AbortController | undefined>(undefined);
+  const [query, setQuery] = useState(() => {
+    const {start, end} = pane.surface.selection();
+    return end - start <= RUST_FIND_INPUT_LIMIT ? buffer.text.slice(start, end).replace(/[\r\n]/g, "") : "";
+  });
+  const [matchCase, setMatchCase] = useState(false);
+  const [regex, setRegex] = useState(false);
+  const [replacement, setReplacement] = useState("");
+  const [status, setStatus] = useState("");
+  const [match, setMatch] = useState<{ range: Span; source: string; revision: number }>();
+  useLayoutEffect(() => {
+    field.current?.focus({ preventScroll: true });
+    field.current?.select();
+  }, [focusRequest]);
+  useLayoutEffect(() => () => { ticket.current++; jobAbort.current?.abort(); }, []);
+  useLayoutEffect(() => () => jobAbort.current?.abort(), [buffer.sourceRevision]);
+  const readonly = buffer.readonly || buffer.resourceDeleted || pane.surface.input.readOnly;
+  const replaceable = !readonly && match?.revision === buffer.sourceRevision && match.source === buffer.text ? match : undefined;
+
+  function stopSearch() {
+    ticket.current++;
+    jobAbort.current?.abort();
+  }
+
+  function invalidate() {
+    stopSearch();
+    setMatch(undefined);
+    setStatus("");
+  }
+
+  function beginSearch() {
+    stopSearch();
+    const job = ticket.current;
+    const source = buffer.text, revision = buffer.sourceRevision, activity = pane.surface.interaction;
+    const abort = new AbortController();
+    jobAbort.current = abort;
+    const current = () => ticket.current === job && currentRustSource(buffer) === pane && source === buffer.text
+      && revision === buffer.sourceRevision && activity === pane.surface.interaction && !abort.signal.aborted;
+    return {
+      source, revision, signal: abort.signal, current,
+      mayApply() {
+        if (ticket.current !== job) return false;
+        if (current()) return true;
+        setStatus("Source or selection changed. Find again.");
+        return false;
+      },
+    };
+  }
+
+  async function find(backward: boolean) {
+    if (!query || currentRustSource(buffer) !== pane) return;
+    const selection = pane.surface.selection();
+    const job = beginSearch();
+    const skipEmpty = match?.source === job.source && match.revision === job.revision
+      && match.range.start === selection.start && match.range.end === selection.end && selection.start === selection.end;
+    setMatch(undefined);
+    setStatus("Finding…");
+    let range: Span | undefined;
+    if (regex) {
+      const result = await runRustRegex({ kind: "find", source: job.source, pattern: query,
+        matchCase, selection, backward, skipEmpty }, job.signal);
+      if (!job.mayApply()) return;
+      if (result.kind === "error") { setStatus(result.message); return; }
+      if (result.kind !== "match") return;
+      range = result.range;
+    } else {
+      range = await findRustLiteral(job.source, query, selection, backward, matchCase, job.current);
+      if (!job.mayApply()) return;
+    }
+    if (!range) { setStatus("No matches."); return; }
+    if (!pane.surface.selectRange(range)) { setStatus("Finish the current edit, then find again."); return; }
+    setMatch({ range, source: job.source, revision: job.revision });
+    const location = pane.surface.position();
+    setStatus(location ? `Match ending at line ${location.line + 1}, column ${location.character + 1}.` : "Match selected.");
+  }
+
+  async function replaceAll() {
+    if (!query || readonly || currentRustSource(buffer) !== pane) return;
+    const job = beginSearch();
+    const selection = pane.surface.selection();
+    setMatch(undefined);
+    setStatus("Finding matches…");
+    let result: RustRegexResult | ({ kind: "replacements" } & Awaited<ReturnType<typeof planRustReplacements>>);
+    try {
+      result = regex
+        ? await runRustRegex({ kind: "replaceAll", source: job.source, pattern: query, matchCase, replacement }, job.signal)
+        : { kind: "replacements" as const, ...await planRustReplacements(job.source, query, replacement, matchCase, selection, job.current) };
+    } catch (error) {
+      if (!(error instanceof RangeError)) throw error;
+      if (job.mayApply()) setStatus("The replacement is too large for this editor.");
+      return;
+    }
+    if (!job.mayApply() || buffer.readonly || buffer.resourceDeleted) return;
+    if (result.kind === "error") { setStatus(result.message); return; }
+    if (result.kind !== "replacements") return;
+    if (!result.matches) { setStatus("No matches."); return; }
+    const { changes } = result;
+    if (!changes.length) { setStatus("Matches already use the replacement text."); return; }
+    if (!pane.surface.replaceMatches(changes)) { setStatus("The replacement could not be applied. Find again."); return; }
+    const replaced = "replaced" in result ? result.replaced : changes.length;
+    setStatus(replaced === 1 ? "Replaced 1 match." : `Replaced ${replaced} matches.`);
+  }
+
+  async function replace() {
+    if (!replaceable || currentRustSource(buffer) !== pane) return;
+    const {range, source} = replaceable;
+    const selection = pane.surface.selection();
+    if (selection.start !== range.start || selection.end !== range.end) {
+      invalidate();
+      setStatus("Selection changed. Find the match again.");
+      return;
+    }
+    let text = replacement;
+    if (regex) {
+      const job = beginSearch();
+      setStatus("Preparing replacement…");
+      const result = await runRustRegex({ kind: "replace", source, pattern: query, matchCase,
+        replacement, selection: range }, job.signal);
+      if (!job.mayApply() || buffer.readonly || buffer.resourceDeleted) return;
+      if (result.kind === "error") { setStatus(result.message); return; }
+      if (result.kind !== "replacements" || !result.matches) { setStatus("Find the match again."); return; }
+      if (!result.changes.length) { setStatus("The match already uses the replacement text."); return; }
+      text = result.changes[0].inserted;
+    }
+    if (pane.surface.replaceMatch(range, source.slice(range.start, range.end), text)) {
+      invalidate();
+      setStatus("Replaced match.");
+    }
+  }
+
+  return <div className="simple-rust-find" role="dialog" aria-label="Find in document"
+    onKeyDown={event => { if (event.key === "Escape") { event.preventDefault(); event.stopPropagation(); close(); } }}>
+    <div>
+      <input aria-label="Find" placeholder="Find" ref={field} maxLength={RUST_FIND_INPUT_LIMIT} value={query}
+        onChange={event => { invalidate(); setQuery(event.target.value); }}
+        onKeyDown={event => { if (event.key === "Enter" && !event.nativeEvent.isComposing) { event.preventDefault(); void find(event.shiftKey); } }} />
+      <button type="button" disabled={!query} onClick={() => void find(true)}>Previous match</button>
+      <button type="button" disabled={!query} onClick={() => void find(false)}>Next match</button>
+      <button type="button" aria-label="Close document find" onClick={close}>×</button>
+    </div>
+    <div>
+      <label><input type="checkbox" checked={matchCase} onChange={event => { invalidate(); setMatchCase(event.target.checked); }} />Match case</label>
+      <label><input type="checkbox" checked={regex} onChange={event => { invalidate(); setRegex(event.target.checked); }} />Regular expression</label>
+      {!readonly && <>
+        <input aria-label="Replace" placeholder="Replace" value={replacement} onChange={event => { stopSearch(); setReplacement(event.target.value); setStatus(""); }} />
+        <button type="button" disabled={!replaceable} onClick={() => void replace()}>Replace match</button>
+        <button type="button" disabled={!query} onClick={() => void replaceAll()}>Replace all</button>
+      </>}
+    </div>
+    {status && <span role="status">{status}</span>}
+  </div>;
+}
+</ui:copy>
+
+## Index rich content on a worker
+
+The Rust browser surface mounts the readable source before it requests rich
+content. Scan a complete revision in a disposable worker so the document
+namespace, fences and verbatim blocks stay meaningful even when their opening
+markers are far outside the viewport. A new revision or a closed pane terminates
+the old scan. The pane checks the returned revision before it uses the sorted
+source spans and projects only matching visible rows.
+Keep standalone actions indexed by authored rows. Inline formulas and
+marks use source offsets from the visible display lines. A single author
+line can wrap across several screens without decoding or mounting the
+inline records on the other continuations.
+Transfer offsets and encoded records as buffers. The UI searches the
+offsets and decodes the visible records on demand. A table that is already
+open looks up its exact replacement by offset before enabling cell edits.
+Encode groups of records together on the worker. A literal newline marks
+each record boundary because JSON escapes newlines inside the record. This
+keeps UTF-8 offsets exact without invoking the encoder for every preview.
+
+Record diagram offsets without copying bodies back to the UI. The gutter
+loads the chosen renderer when the reader opens a diagram and gives it the
+body from that exact revision. Graph edits and workspace links use the
+mounted source surface's guards.
+Code-model diagrams use the existing read-only graph and workspace provider.
+Run `python3 scripts/test-simple-browser.py --rust-code-model-only` with the
+TypeScript provider's locked dependencies installed. The witness holds a real
+provider response while revealing source and then reopens the diagram and
+follows its linked source node.
+
+Collect emphasis and inline code from the same parsed source. The worker
+excludes marks that overlap a richer item so two renderers cannot mask the
+same bytes. The pane projects only measured visible marks. Local selection,
+peer presence and composition reveal their exact delimiters in the native
+field. Tables and prose styling can attach as soon as the index arrives.
+An equation loads its renderer independently when its preview mounts.
+Publish the rich spans before classifying paragraphs. Tables and equations
+can open while the wrapping pass traverses the whole document. Its second reply
+preserves hard breaks, fenced code and contextual block rows. Both replies
+must match the editor's current source revision. When wrapping changes the
+display, remeasure the same previews at their new screen positions.
+
+For large files, publish complete opening rows through the same rich reader
+before the full scan builds exact source ranges. Stop at a blank row and
+defer opening front matter. The rail remembers whether a result came from
+the opening scan. A table popover can stay open when the exact report
+confirms the same range, but cell, formatting and diagram writes stay guarded
+until that report arrives. Paragraph wrapping still comes independently.
+
+<ui:copy id="simple-browser-rust-rich-worker">
+import { parseHickDoc, proseCodeFences, verbatimRanges, type InlineMark } from "../editor/hickDoc";
+import type { Span } from "../../examples/rust-editor/buffer";
+import { loadHickLang } from "../editor/hickLang";
+import { markdownTableBlocks } from "../editor/markdownTables";
+import { mathSpans, type MathSpan } from "../lib/math";
+
+export type RustEquation = MathSpan & { kind: "equation" };
+export type RustTable = { kind: "table"; from: number; to: number; contentFrom: number; markdown: boolean; attrs: Record<string, string> };
+export type RustDiagram = { kind: "diagram"; from: number; to: number; contentFrom: number; contentTo: number; renderer: string };
+export type RustRichItem = RustEquation | RustTable | RustDiagram;
+export type RustMark = { from: number; to: number; contentFrom: number; contentTo: number; style: InlineMark["kind"] };
+type RustRichItems = { items: RustRichItem[]; marks: RustMark[] };
+export type RustRichEntries = {
+  starts: Uint32Array<ArrayBuffer>;
+  offsets: Uint32Array<ArrayBuffer>;
+  bytes: Uint8Array<ArrayBuffer>;
+};
+export type RustRichIndex = { items: RustRichEntries; inlines: RustRichEntries; marks: RustRichEntries };
+export type RustRichReply = { kind: "opening"; index: RustRichIndex }
+  | { kind: "index"; index: RustRichIndex }
+  | { kind: "paragraphs"; paragraphs?: Span[] };
+
+async function proseParagraphs(source: string, excluded: [number, number][]): Promise<Span[]> {
+  if (!source.includes("\n")) return [];
+  const { markdownLanguage } = await import("@codemirror/lang-markdown");
+  const yaml = /^(?:\uFEFF)?---[ \t]*\r?\n/.exec(source);
+  if (yaml) {
+    const rest = source.slice(yaml[0].length);
+    const close = /^(?:---|\.\.\.)[ \t]*(?:\r?\n|$)/m.exec(rest);
+    excluded.push([0, close ? yaml[0].length + close.index + close[0].length : source.length]);
+  }
+  excluded.sort(([a], [b]) => a - b);
+  let until = 0;
+  const parts: string[] = [];
+  for (const [start, end] of excluded) {
+    if (end <= until) continue;
+    if (start > until) parts.push(source.slice(until, start));
+    parts.push(source.slice(Math.max(start, until), end).replace(/[^\r\n]/g, " "));
+    until = end;
+  }
+  const reading = until ? parts.join("") + source.slice(until) : source;
+  const paragraphs: Span[] = [];
+  let exclusion = 0;
+  markdownLanguage.parser.parse(reading).iterate({ enter(node) {
+    if (node.name !== "Paragraph" || node.node.parent?.name !== "Document") return;
+    if (source.lastIndexOf("\n", node.from - 1) + 1 !== node.from) return false;
+    while (excluded[exclusion]?.[1] <= node.from) exclusion++;
+    if (excluded[exclusion]?.[0] < node.to) return false;
+    const tail = source.indexOf("\n", node.to);
+    const physicalEnd = tail === -1 ? source.length : tail - Number(source[tail - 1] === "\r");
+    if (/[^ \t]/.test(source.slice(node.to, physicalEnd))) return false;
+    const paragraph = source.slice(node.from, physicalEnd);
+    if (!paragraph.includes("\n")) return false;
+    // A multiline code span or link carries authored structure across its newline.
+    let sensitive = false;
+    node.node.toTree().iterate({ enter(child) {
+      if (["InlineCode", "Link", "Image", "HTMLTag"].includes(child.name)
+        && paragraph.slice(child.from, child.to).includes("\n")) sensitive = true;
+    } });
+    if (sensitive) return false;
+    let first = node.from, lines = 0, last = node.from;
+    for (const match of paragraph.matchAll(/([^\r\n]*)(\r?\n|$)/g)) {
+      if (!match[1] && !match[2]) break;
+      const start = node.from + match.index;
+      const end = start + match[1].length;
+      if (lines === 16 || end - first > 2048) {
+        if (lines > 1) paragraphs.push({ start: first, end: last });
+        first = start;
+        lines = 0;
+      }
+      last = end;
+      lines++;
+      const hardBreak = / {2,}$/.test(match[1]) || (/\\+$/.exec(match[1])?.[0].length ?? 0) % 2 === 1;
+      if (hardBreak) {
+        if (lines > 1) paragraphs.push({ start: first, end: last });
+        first = end + match[2].length;
+        lines = 0;
+      }
+    }
+    if (lines > 1) paragraphs.push({ start: first, end: last });
+    return false;
+  } });
+  return paragraphs;
+}
+
+async function read(source: string, prose: boolean): Promise<{ index: RustRichItems; excluded: [number, number][] }> {
+  if (!/[|$`*_]|:(?:math|table|diagram)\b/.test(source) && !(prose && source.includes("<") && source.includes(":"))) {
+    return { index: { items: [], marks: [] }, excluded: [] };
+  }
+  await loadHickLang();
+  const structure = parseHickDoc(source);
+  const skip: [number, number][] = [
+    ...verbatimRanges(structure.blocks),
+    ...proseCodeFences(structure, source).map(fence => [fence.from, fence.to] as [number, number]),
+    ...structure.inline.filter(mark => mark.kind === "code").map(mark => [mark.openFrom, mark.closeTo] as [number, number]),
+  ];
+  const spans: RustRichItem[] = [];
+  let offset = 0;
+  function readProse(end: number) {
+    if (end <= offset) return;
+    for (const span of mathSpans(source.slice(offset, end))) {
+      spans.push({ ...span, kind: "equation", from: offset + span.from, to: offset + span.to });
+    }
+  }
+  for (const [start, end] of skip.sort(([a], [b]) => a - b)) {
+    readProse(start);
+    offset = Math.max(offset, end);
+  }
+  readProse(source.length);
+  for (const block of structure.blocks) {
+    if (block.name === "math" && block.close) {
+      spans.push({ kind: "equation", from: block.from, to: block.to, display: true, source: source.slice(block.contentFrom, block.contentTo) });
+    } else if (block.name === "table" && block.close) {
+      spans.push({ kind: "table", from: block.from, to: block.contentTo, contentFrom: block.contentFrom, markdown: false, attrs: block.attrs });
+    } else if (block.name === "diagram" && block.close) {
+      spans.push({ kind: "diagram", from: block.from, to: block.to, contentFrom: block.contentFrom, contentTo: block.contentTo,
+        renderer: block.attrs.renderer ?? "mermaid" });
+    }
+  }
+  const markdownTables = source.includes("|") ? markdownTableBlocks(structure, source) : [];
+  for (const block of markdownTables) {
+    spans.push({ kind: "table", from: block.from, to: block.to, contentFrom: block.from, markdown: true, attrs: block.attrs });
+  }
+  const items = spans.sort((a, b) => a.from - b.from);
+  const marks: RustMark[] = [];
+  let item = 0;
+  let coveredUntil = 0;
+  for (const mark of structure.inline) {
+    while (item < items.length && items[item].from < mark.closeTo) {
+      coveredUntil = Math.max(coveredUntil, items[item++].to);
+    }
+    if (coveredUntil <= mark.openFrom) {
+      marks.push({ from: mark.openFrom, to: mark.closeTo, contentFrom: mark.from, contentTo: mark.to, style: mark.kind });
+    }
+  }
+  const excluded: [number, number][] = prose ? [
+    ...verbatimRanges(structure.blocks), ...structure.tags.map(tag => [tag.from, tag.to] as [number, number]),
+    ...items.filter(item => item.kind !== "equation" || item.display).map(item => [item.from, item.to] as [number, number]),
+  ] : [];
+  return { index: { items, marks }, excluded };
+}
+
+function completeOpening(source: string): string {
+  const limit = 32_768;
+  if (source.length <= limit) return "";
+  const head = source.slice(0, limit);
+  if (/^(?:\uFEFF)?---[ \t]*\r?\n/.test(head)) return "";
+  let complete = 0;
+  let start = 0;
+  for (let row = 0; row < 128; row++) {
+    const newline = head.indexOf("\n", start);
+    if (newline < 0) break;
+    if (!head.slice(start, newline).trim()) complete = newline + 1;
+    start = newline + 1;
+  }
+  return head.slice(0, complete);
+}
+
+const worker = self as unknown as {
+  addEventListener(type: "message", listener: (event: MessageEvent<{ source: string; prose: boolean }>) => void): void;
+  postMessage(reply: RustRichReply, transfer?: ArrayBuffer[]): void;
+};
+
+const richEncoder = new TextEncoder();
+
+function encodeRustEntries(entries: readonly { from: number }[]): RustRichEntries {
+  const starts = new Uint32Array(entries.length);
+  const offsets = new Uint32Array(entries.length + 1);
+  let bytes = new Uint8Array(Math.min(entries.length * 96, 1024 * 1024));
+  let used = 0;
+  for (let at = 0; at < entries.length;) {
+    const first = at;
+    const records: string[] = [];
+    let units = 0;
+    while (at < entries.length && units < 128 * 1024) {
+      const entry = entries[at];
+      const record = JSON.stringify(entry);
+      starts[at++] = entry.from;
+      records.push(record);
+      units += record.length + 1;
+    }
+    const encoded = richEncoder.encode(records.join("\n") + "\n");
+    const end = used + encoded.length;
+    if (end > bytes.length) {
+      const grown = new Uint8Array(Math.max(end, bytes.length * 2));
+      grown.set(bytes);
+      bytes = grown;
+    }
+    bytes.set(encoded, used);
+    let next = 0;
+    for (let row = first; row < at; row++) {
+      next = encoded.indexOf(0x0a, next) + 1;
+      offsets[row + 1] = used + next;
+    }
+    used = end;
+  }
+  return { starts, offsets, bytes: bytes.subarray(0, used) };
+}
+
+function publishRustIndex(kind: "opening" | "index", reading: RustRichItems) {
+  const blocks: RustRichItem[] = [], inlineEquations: RustEquation[] = [];
+  for (const item of reading.items) {
+    if (item.kind === "equation" && !item.display) inlineEquations.push(item);
+    else blocks.push(item);
+  }
+  const items = encodeRustEntries(blocks);
+  const inlines = encodeRustEntries(inlineEquations);
+  const marks = encodeRustEntries(reading.marks);
+  worker.postMessage({ kind, index: { items, inlines, marks } }, [
+    items.starts.buffer, items.offsets.buffer, items.bytes.buffer,
+    inlines.starts.buffer, inlines.offsets.buffer, inlines.bytes.buffer,
+    marks.starts.buffer, marks.offsets.buffer, marks.bytes.buffer,
+  ]);
+}
+
+worker.addEventListener("message", async ({ data }) => {
+  const prefix = completeOpening(data.source);
+  if (prefix) {
+    const opening = await read(prefix, false).catch(() => undefined);
+    if (opening && (opening.index.items.length || opening.index.marks.length)) {
+      publishRustIndex("opening", opening.index);
+    }
+  }
+  const result = await read(data.source, data.prose).catch(() => undefined);
+  publishRustIndex("index", result?.index ?? { items: [], marks: [] });
+  if (data.prose) {
+    const paragraphs = result && await proseParagraphs(data.source, result.excluded).catch(() => undefined);
+    worker.postMessage({ kind: "paragraphs", paragraphs });
+  }
+});
+</ui:copy>
+
+<ui:file path="apps/web/src/simple/RustRichWorker.ts"><ui:paste select="#simple-browser-rust-rich-worker"/></ui:file>
+
+## Run regular expressions away from the editor
+
+Regular expressions can cross any search chunk and may take an unpredictable
+amount of time. Run the full snapshot in a disposable worker. The editor can
+cancel on a new request and can stop a worker that exceeds its time limit.
+Even a completed result must carry the current editor and source lease before
+it can select or edit anything.
+
+The expression sees one newline for CRLF, like the standard browser source
+pane. Keep a sparse list of removed carriage returns so every match and
+capture can be mapped to the original UTF-16 indices. Replacement captures
+copy their exact authored bytes, including mixed line endings.
+
+<ui:copy id="simple-browser-rust-regex-worker">
+import type { Span } from "../../examples/rust-editor/buffer";
+
+type Common = { source: string; pattern: string; matchCase: boolean };
+export type RustRegexRequest = Common & (
+  | { kind: "find"; selection: Span; backward: boolean; skipEmpty: boolean }
+  | { kind: "replace"; replacement: string; selection: Span }
+  | { kind: "replaceAll"; replacement: string }
+);
+
+export type RegexChange = { at: number; removed: string; inserted: string };
+export type RustRegexResult =
+  | { kind: "match"; range?: Span }
+  | { kind: "replacements"; matches: number; changes: RegexChange[] }
+  | { kind: "error"; message: string }
+  | { kind: "cancelled" };
+
+function preceding(sorted: readonly number[], boundary: number) {
+  let low = 0, high = sorted.length;
+  while (low < high) {
+    const middle = (low + high) >>> 1;
+    if (sorted[middle] < boundary) low = middle + 1;
+    else high = middle;
+  }
+  return low;
+}
+
+function logicalText(source: string) {
+  const physicalCR: number[] = [], logicalBreaks: number[] = [];
+  const text = source.replace(/\r\n/g, (_, offset: number) => {
+    logicalBreaks.push(offset - physicalCR.length);
+    physicalCR.push(offset);
+    return "\n";
+  });
+  return {
+    text,
+    toSource: (offset: number) => offset + preceding(logicalBreaks, offset),
+    toLogical: (offset: number) => offset - preceding(physicalCR, offset),
+  };
+}
+
+type LogicalText = ReturnType<typeof logicalText>;
+
+function next(pattern: RegExp, text: string) {
+  const match = pattern.exec(text);
+  if (match && !match[0]) {
+    pattern.lastIndex += (text.codePointAt(pattern.lastIndex) ?? 0) > 0xffff ? 2 : 1;
+  }
+  return match;
+}
+
+function sourceRange(logical: LogicalText, match: RegExpExecArray): Span {
+  return { start: logical.toSource(match.index), end: logical.toSource(match.index + match[0].length) };
+}
+
+function find(pattern: RegExp, logical: LogicalText, request: Extract<RustRegexRequest, {kind: "find"}>): Span | undefined {
+  const { selection, backward, skipEmpty } = request;
+  const origin = backward ? selection.start : selection.end;
+  const excluded = (range: Span) => skipEmpty && range.start === origin && range.end === origin;
+  if (!backward) {
+    pattern.lastIndex = logical.toLogical(origin);
+    for (let match = next(pattern, logical.text); match; match = next(pattern, logical.text)) {
+      const range = sourceRange(logical, match);
+      if (range.start >= origin && !excluded(range)) return range;
+    }
+  }
+  pattern.lastIndex = 0;
+  let last: Span | undefined;
+  let previous: Span | undefined;
+  for (let match = next(pattern, logical.text); match; match = next(pattern, logical.text)) {
+    const range = sourceRange(logical, match);
+    if (excluded(range)) continue;
+    if (!backward) return range;
+    if (range.end <= origin) previous = range;
+    else if (previous) return previous;
+    last = range;
+  }
+  return previous ?? last;
+}
+
+function expandReplacement(template: string, source: string, logical: LogicalText,
+                           match: RegExpExecArray, newline: string): string {
+  const capture = (indices: [number, number] | undefined) =>
+    indices === undefined ? "" : source.slice(logical.toSource(indices[0]), logical.toSource(indices[1]));
+  return template.replace(/\\([nrt\\])|\$([$&]|\d+|<[^>]+>)/g, (token, escape: string | undefined, group: string | undefined) => {
+    if (escape) return escape === "n" ? newline : escape === "r" ? "\r" : escape === "t" ? "\t" : "\\";
+    if (group === "$") return "$";
+    if (group === "&") return capture(match.indices?.[0]);
+    if (group?.startsWith("<")) {
+      const name = group.slice(1, -1);
+      return match.indices?.groups && Object.hasOwn(match.indices.groups, name) ? capture(match.indices.groups[name]) : token;
+    }
+    if (group) for (let length = group.length; length > 0; length--) {
+      const number = Number(group.slice(0, length));
+      if (number > 0 && number < match.length) return capture(match.indices?.[number]) + group.slice(length);
+    }
+    return token;
+  });
+}
+
+function run(request: RustRegexRequest): RustRegexResult {
+  let pattern: RegExp;
+  try { pattern = new RegExp(request.pattern, request.matchCase ? "dgmu" : "dgimu"); }
+  catch (error) { return { kind: "error", message: error instanceof Error ? error.message : "Invalid regular expression." }; }
+
+  const { source } = request;
+  const logical = logicalText(source);
+  if (request.kind === "find") return { kind: "match", range: find(pattern, logical, request) };
+
+  const newline = source.charCodeAt(source.indexOf("\n") - 1) === 13 ? "\r\n" : "\n";
+  const changes: RegexChange[] = [];
+  let matches = 0;
+  if (request.kind === "replace") pattern.lastIndex = logical.toLogical(request.selection.start);
+  for (let match = next(pattern, logical.text); match; match = next(pattern, logical.text)) {
+    const range = sourceRange(logical, match);
+    if (request.kind === "replace" && (range.start !== request.selection.start || range.end !== request.selection.end)) break;
+    matches++;
+    const removed = source.slice(range.start, range.end);
+    const inserted = expandReplacement(request.replacement, source, logical, match, newline);
+    if (removed !== inserted) changes.push({ at: range.start, removed, inserted });
+    if (request.kind === "replace") break;
+  }
+  return { kind: "replacements", matches, changes };
+}
+
+const worker = self as unknown as {
+  addEventListener(type: "message", listener: (event: MessageEvent<RustRegexRequest>) => void): void;
+  postMessage(result: RustRegexResult): void;
+};
+worker.addEventListener("message", event => {
+  try { worker.postMessage(run(event.data)); }
+  catch { worker.postMessage({ kind: "error", message: "The expression could not be evaluated." }); }
+});
+</ui:copy>
+
+<ui:file path="apps/web/src/simple/RustFindWorker.ts"><ui:paste select="#simple-browser-rust-regex-worker"/></ui:file>
+
+## Prepare large source openings off the main thread
+
+Validate before encoding so an isolated UTF-16 surrogate cannot be
+silently replaced. Transfer the bytes to the editor without copying them
+between threads.
+
+<ui:copy id="simple-browser-rust-source-open-worker">
+const worker = self as unknown as {
+  onmessage: ((event: MessageEvent<string>) => void) | null;
+  postMessage(bytes: Uint8Array | null, transfer?: Transferable[]): void;
+};
+worker.onmessage = ({ data }) => {
+  if (/[\uD800-\uDFFF]/u.test(data)) {
+    worker.postMessage(null);
+    return;
+  }
+  const bytes = new TextEncoder().encode(data);
+  worker.postMessage(bytes, [bytes.buffer]);
+};
+export {};
+</ui:copy>
+
+<ui:file path="apps/web/src/simple/RustSourceOpenWorker.ts"><ui:paste select="#simple-browser-rust-source-open-worker"/></ui:file>
+
 ## Assemble the maintained output
 
 Keep construction order explicit; the explanations above describe the decisions at each boundary.
 
-<ui:file path="apps/web/src/simple/Document.tsx"><ui:paste select="#simple-browser-semantic-locations"/><ui:paste select="#simple-1a4a59fc95-0"/><ui:paste select="#simple-document-minimap"/></ui:file>
+<ui:file path="apps/web/src/simple/Document.tsx"><ui:paste select="#simple-browser-semantic-locations"/><ui:paste select="#simple-browser-rust-source"/><ui:paste select="#simple-browser-rust-find"/><ui:paste select="#simple-1a4a59fc95-0"/><ui:paste select="#simple-document-minimap"/></ui:file>
 
 </ui:doc>

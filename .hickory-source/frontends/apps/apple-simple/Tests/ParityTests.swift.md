@@ -724,7 +724,7 @@ final class ParityTests: XCTestCase {
     }
     func testFencedCodeHasLocalSyntaxWithoutInventedFileContext() {
         // Contract: .hickory-source/frontends/contract.md
-        let source = "def is prose here\n```python\ndef coupon():\n    return \"café 😀\" # note\n```\n```unknown\ndef literal(): pass\n```"
+        let source = "def is prose here 😀\r\n   ```python\r\ndef coupon():\r\n    return \"café 😀\" # note\r\n```\r\n```unknown\r\ndef literal(): pass\r\n```"
         let snapshot = computeInlineMarkup(source, path: "workbook.md")
         let text = source as NSString
         let syntax = snapshot.marks.filter { $0.kind.hasPrefix("syntax-") }
@@ -946,6 +946,70 @@ final class ParityTests: XCTestCase {
         #endif
     }
 
+    @MainActor func testInlineFormattingCoalescesWhileAWorkerFinishes() async throws {
+        actor Parser {
+            private(set) var starts: [String] = []
+            private var first: CheckedContinuation<Void, Never>?
+
+            func parse(_ source: String) async -> InlineSnapshot {
+                starts.append(source)
+                if source == "first" {
+                    // Model a Foundation call that cannot stop on cancellation.
+                    await withCheckedContinuation { first = $0 }
+                }
+                return InlineSnapshot(source: source)
+            }
+
+            func finishFirst() {
+                first?.resume()
+                first = nil
+            }
+        }
+
+        let parser = Parser()
+        let parse: @Sendable (String, String, Int) async -> InlineSnapshot = { source, _, _ in
+            await parser.parse(source)
+        }
+        let file = FileNode(name: "README.md", path: "README.md", dir: false)
+        let buffer = DocumentBuffer(file: file, text: FileText(path: file.path, content: "first", hash: "saved"))
+        var published: [String] = []
+        buffer.renderMarkup = { [weak buffer] in
+            if let source = buffer?.currentInlineMarkup?.source { published.append(source) }
+        }
+        buffer.refreshInline(using: parse)
+        defer { Task { await parser.finishFirst() } }
+        for _ in 0..<100 {
+            if await parser.starts == ["first"] { break }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        let firstStarted = await parser.starts
+        XCTAssertEqual(firstStarted, ["first"])
+
+        buffer.text = "intermediate"
+        buffer.refreshInline(using: parse)
+        buffer.text = "latest"
+        buffer.refreshInline(using: parse)
+        try await Task.sleep(for: .milliseconds(250))
+        let beforeRelease = await parser.starts
+        XCTAssertEqual(beforeRelease, ["first"])
+        XCTAssertTrue(published.isEmpty)
+        await parser.finishFirst()
+
+        for _ in 0..<100 {
+            if published == ["latest"] { break }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        let allStarts = await parser.starts
+        XCTAssertEqual(allStarts, ["first", "latest"])
+        XCTAssertEqual(published, ["latest"])
+        XCTAssertEqual(buffer.currentInlineMarkup?.source, buffer.text)
+
+        buffer.file = FileNode(name: "README.txt", path: "README.txt", dir: false)
+        XCTAssertNil(buffer.currentInlineMarkup, "A path change must retire source-identical formatting.")
+        buffer.inlineMarkup = InlineSnapshot(source: "obsolete")
+        XCTAssertNil(buffer.currentInlineMarkup, "An unbound reading still needs an exact byte match.")
+    }
+
     @MainActor func testLargeDocumentFormattingCanBeLimitedAndRestored() async throws {
         let source = "# Heading\n\n```cs\nreturn 1;\n```\n\n"
             + String(repeating: String(repeating: "😀", count: 50) + "\n", count: 2_000)
@@ -986,6 +1050,12 @@ final class ParityTests: XCTestCase {
     }
 
     func testInlineMarkupKeepsSourceCoordinatesAndLiteralPayloads() {
+        // The first byte batch ends inside an emoji. The following rows mix CRLF and LF.
+        let head = String(repeating: "a", count: 16_383) + "😀\r\ne\u{0301}\u{2028}x\n"
+        let boundaries = head + String(repeating: "b", count: 32_767 - head.utf16.count) + "\n\n"
+        let index = computeInlineMarkup(boundaries, path: "source.md", formattingLimit: 1)
+        XCTAssertEqual(index.lineStarts, [0, 16_387, 16_392, 32_768, 32_769])
+
         let source = "# Heading\r\n**bold** and `**literal**`\r\n| Name | Value |\r\n| --- | --- |\r\n| 😀 | a\\|b |\r\n```md\r\n# raw\r\n```\r\n<h:math>\r\nx^2\r\n</h:math>\r\n"
         let result = computeInlineMarkup(source, path: "source.md")
         XCTAssertEqual(result.source, source)
@@ -1013,6 +1083,48 @@ final class ParityTests: XCTestCase {
         XCTAssertTrue(inlineCSVCells("\"unterminated", line: 0, offset: 0, delimiter: ",").isEmpty)
 
     }
+    func testInlineSyntaxPreservesWholeTokensAndExactRanges() {
+        let source = #"let letter = "🐝 class // 99" + 41.25 // return 11"#
+            + "\r\nclassification packageName True true _if"
+        let result = computeInlineMarkup(source, path: "test.swift")
+        let original = source as NSString
+        XCTAssertEqual(result.codeLines, IndexSet(integersIn: 0..<2))
+        XCTAssertEqual(result.marks.map(\.kind),
+                       ["syntax-keyword", "syntax-string", "syntax-number", "syntax-comment", "syntax-keyword", "syntax-keyword"])
+        // The lexer includes the authored CR in a line comment's span.
+        XCTAssertEqual(result.marks.map { original.substring(with: $0.range) },
+                       ["let", #""🐝 class // 99""#, "41.25", "// return 11\r", "True", "true"])
+
+        let python = #"passed = '# comment' # return 8"#
+        let pythonText = python as NSString
+        let marks = computeInlineMarkup(python, path: "test.py").marks
+        XCTAssertEqual(marks.map(\.kind), ["syntax-string", "syntax-comment"])
+        XCTAssertEqual(marks.map { pythonText.substring(with: $0.range) }, ["'# comment'", "# return 8"])
+    }
+
+    func testInlineSyntaxReuseChecksBytesAndLexerAndRebasesRanges() {
+        let original = "let sample = \"é\" // return 5\r"
+        let decomposed = "let sample = \"e\u{301}\" // return 5\r"
+        let old = computeInlineMarkup("```swift\n" + original + "\n```\n", path: "sample.md")
+        let saved = old.syntaxCache
+        XCTAssertNotNil(saved.marks(for: .init(row: original, hashComments: false)))
+        XCTAssertNil(saved.marks(for: .init(row: decomposed, hashComments: false)),
+                     "Canonical equality would shift every later token on this row.")
+        XCTAssertNil(saved.marks(for: .init(row: original, hashComments: true)))
+
+        let updated = "Opening 🐝\r\n\r\n```swift\n" + original + "\n" + decomposed + "\n```\n"
+            + "```sh\n" + original + "\n```\n"
+        let reused = computeInlineMarkup(updated, path: "sample.md", syntaxCache: saved)
+        let fresh = computeInlineMarkup(updated, path: "sample.md")
+        XCTAssertEqual(reused.marks.map(\.kind), fresh.marks.map(\.kind))
+        XCTAssertEqual(reused.marks.map(\.range), fresh.marks.map(\.range))
+        XCTAssertEqual(reused.codeLines, IndexSet([3, 4, 7]))
+        let text = updated as NSString
+        XCTAssertEqual(reused.marks.filter { $0.kind == "syntax-comment" }.map { text.substring(with: $0.range) },
+                       ["// return 5\r", "// return 5\r"])
+        XCTAssertTrue(reused.marks.contains { $0.kind == "syntax-number" && text.substring(with: $0.range) == "5" })
+    }
+
     func testGridCaretEntryUsesVisualColumnAndWholeGraphemes() {
         // Contract: .hickory-source/frontends/contract.md
         let measure: (String) -> CGFloat = { CGFloat($0.utf16.count * 5) }
@@ -1406,7 +1518,7 @@ final class ParityTests: XCTestCase {
         var invalid = request; invalid.query = "["; XCTAssertFalse(nativeSearch(invalid).error.isEmpty)
         var zero = request; zero.query = "^"; XCTAssertTrue(nativeSearch(zero).edits.isEmpty)
         var literal = request; literal.regex = false; literal.query = #"\n"#; XCTAssertTrue(nativeSearch(literal).edits.isEmpty)
-        var many = request; many.regex = false; many.query = "a"; many.source = String(repeating: "a", count: 10_001)
+        var many = request; many.regex = false; many.query = "a"; many.source = ExactSourceText(String(repeating: "a", count: 10_001))
         XCTAssertFalse(nativeSearch(many).error.isEmpty); XCTAssertTrue(nativeSearch(many).edits.isEmpty)
         XCTAssertFalse(validSourceEdits([NativeSourceEdit(range: NSRange(location: 4, length: 20), text: "")], length: 5))
     }
@@ -1901,10 +2013,1861 @@ final class ParityTests: XCTestCase {
 }
 </ui:copy>
 
+## Measure the mounted Apple editor on the Blazor README
+
+Open the real fixture in the native editor, attach its parsed markup, and
+measure viewport refreshes while preserving the text and selection. Request
+one or more fixture copy counts with `HICKORY_EDITOR_BENCH_REPETITIONS`.
+
+<ui:copy id="apple-blazor-native-viewport-workload">
+
+#if os(macOS)
+extension ParityTests {
+    @MainActor func testNativeViewportCountsCRLFRowsBeforeMarkupArrives() {
+        let source = "first\r\nsecond\r\nthird\r\n"
+        let file = FileNode(name: "notes.md", path: "notes.md", dir: false)
+        let buffer = DocumentBuffer(file: file, text: FileText(path: file.path, content: source, hash: "fixture"))
+        let editor = MacEditor(buffer)
+        XCTAssertFalse(exactUTF8(buffer.inlineMarkup.source, source))
+        editor.measureDebugLines(refreshInlineGeometry: false)
+        XCTAssertEqual(buffer.visibleDebugLines.map(\.line), [0, 1, 2, 3])
+        XCTAssertEqual(editor.text.string, source)
+    }
+
+    @MainActor func testBlazorNativeEditorViewportWorkload() throws {
+        // Contract: .hickory-source/frontends/contract.md
+        guard let requested = ProcessInfo.processInfo.environment["HICKORY_EDITOR_BENCH_REPETITIONS"] else {
+            throw XCTSkip("Set HICKORY_EDITOR_BENCH_REPETITIONS to exercise the large editor workload.")
+        }
+        let root = (0..<4).reduce(URL(fileURLWithPath: #filePath)) { url, _ in url.deletingLastPathComponent() }
+        let demo = try String(contentsOf: root.appendingPathComponent("examples/projects/blazor-todos/README.md"), encoding: .utf8)
+        let clock = ContinuousClock()
+        func ms(_ duration: Duration) -> Double {
+            let parts = duration.components
+            return Double(parts.seconds) * 1000 + Double(parts.attoseconds) / 1e15
+        }
+        _ = NSApplication.shared
+        for copies in requested.split(separator: ",").compactMap({ Int($0) }).filter({ $0 > 0 }) {
+            let source = String(repeating: demo, count: copies)
+            let file = FileNode(name: "README.md", path: "README.md", dir: false)
+            let buffer = DocumentBuffer(file: file, text: FileText(path: file.path, content: source, hash: "fixture"))
+            let parseStart = clock.now
+            let markup = computeInlineMarkup(source, path: file.path)
+            let parse = parseStart.duration(to: clock.now)
+            let openStart = clock.now
+            let editor = MacEditor(buffer)
+            let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 650, height: 400), styleMask: [.titled], backing: .buffered, defer: false)
+            window.contentView = editor.scroll
+            window.orderFront(nil)
+            defer { window.orderOut(nil); window.contentView = nil }
+            editor.scroll.displayIfNeeded()
+            let opened = openStart.duration(to: clock.now)
+
+            let attachStart = clock.now
+            buffer.inlineMarkup = markup
+            buffer.renderMarkup?()
+            let attached = attachStart.duration(to: clock.now)
+            let sourceText = source as NSString
+            let selection = NSRange(location: min(3, sourceText.length), length: 0)
+            editor.text.setSelectedRange(selection)
+            var refreshes: [Double] = [], viewportMeasures: [Double] = []
+            for scrollY in [120.0, 240.0, 360.0, 480.0, 600.0, 720.0, 840.0, 960.0] {
+                editor.scroll.contentView.scroll(to: NSPoint(x: 0, y: scrollY))
+                let before = editor.scroll.contentView.bounds.origin.y
+                let start = clock.now
+                editor.measureDebugLines()
+                refreshes.append(ms(start.duration(to: clock.now)))
+                let viewportStart = clock.now
+                editor.measureDebugLines(refreshInlineGeometry: false)
+                viewportMeasures.append(ms(viewportStart.duration(to: clock.now)))
+                XCTAssertEqual(editor.scroll.contentView.bounds.origin.y, before, accuracy: 1)
+                XCTAssertEqual(editor.text.selectedRange(), selection)
+                XCTAssertFalse(buffer.visibleDebugLines.isEmpty)
+            }
+            XCTAssertEqual(editor.text.string, source)
+            print("Editor viewport \(source.utf8.count) bytes: open \(ms(opened)) ms, parse \(ms(parse)) ms, attach \(ms(attached)) ms, refresh max \(refreshes.max() ?? 0) ms, viewport only max \(viewportMeasures.max() ?? 0) ms")
+        }
+    }
+}
+#endif
+</ui:copy>
+
+## Exercise a workspace tab through the mounted Rust editor
+
+Start with a visibly mounted read-only preview, then grant normal workspace
+authority. The test sends AppKit input, uses the source Undo and Redo commands,
+and verifies the exact text and physical guard submitted by the ordinary Save
+action. A model revision arriving before SwiftUI refreshes must refuse old
+edits. The mounted surface then adopts that revision in place.
+
+The math witness places two formulas after a surrogate pair and clicks the
+punctuation after both. Check the authored offset after Core Text compacts the
+display, then move the caret into one formula and retain the other preview.
+An isolated prose line also needs to wrap around its equation. Resize it
+between a single visual row and several, then edit on a continuation and
+compare the exact CRLF source.
+
+When typing at the start of an authored continuation, check its geometry
+before the workspace's background parse can complete. An ordinary letter keeps
+the continuation joined. A possible heading marker restores its own row while
+the new parse is pending.
+
+The opt-in workload opens both the Blazor demo and a document with repeated
+CRLF sections containing rich content. Time readable rows independently of
+the first mounted table. For the largest fixture, the first table must appear
+while the full scan is still pending. Jump to the last table to check that the earlier
+grid leaves the viewport and the new grid attaches without changing the
+source selection. The wall-clock results include SwiftUI, AppKit and the
+workspace buffer on the machine running the benchmark.
+Time the native input callback and the following paint separately for the
+first marked text and for an updated candidate. Read each candidate through
+AppKit and verify that the shared Rust revision stays unchanged.
+For a marked workspace fixture, report save time after the buffer adopts the
+new guard and both disk and an independent session confirm the edited bytes.
+
+The automatic routing witness opens an extensionless source larger than 8 MiB
+without setting a runtime override. It crosses the same selection boundary as
+a large log or code file. Check that a distant edit stays in the Rust draft
+and Undo returns to the exact saved bytes in the same mounted view.
+Then replace the saved baseline at the same length. Its previous retained
+snapshot must stop deciding whether the buffer is dirty.
+
+The post-edit witness shifts an opening table with two consecutive edits.
+The bounded preview must return at the latest UTF-16 offset while full
+indexing is still in flight. Check the same editor, caret and viewport.
+After exact indexing, prose caret moves should reuse the installed
+presentation even with thousands of offscreen equations. Moving into a table
+must still expose source, and returning to prose must restore the grid.
+
+The Find witness puts a marker across a search window boundary and repeats it
+at the end of the expanded Blazor fixture. Reopen the retained draft, select
+and replace the matches, and check that neither revision gained a full Swift
+string. Reusing the original match after replacement must fail.
+
+<ui:copy id="apple-rust-workspace-witness">
+#if os(macOS) && canImport(HickoryRustEditor)
+import HickoryRustEditor
+
+private final class RustWorkspaceSaveProtocol: URLProtocol {
+    static var requests = 0
+    static var expected = ""
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+    override func startLoading() {
+        Self.requests += 1
+        do {
+            var data = request.httpBody ?? Data()
+            if let stream = request.httpBodyStream, data.isEmpty {
+                stream.open(); defer { stream.close() }
+                var bytes = [UInt8](repeating: 0, count: 4096)
+                while stream.hasBytesAvailable {
+                    let size = stream.read(&bytes, maxLength: bytes.count)
+                    guard size > 0 else { break }
+                    data.append(contentsOf: bytes.prefix(size))
+                }
+            }
+            guard let url = request.url, request.httpMethod == "PUT", url.path == "/api/source-history/file",
+                  let body = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  body["path"] as? String == "README.md", body["save_guard"] as? String == "original-guard",
+                  body["base_hash"] as? String == "original-hash", let requestID = body["request_id"] as? String,
+                  let source = body["content"] as? String, exactUTF8(source, Self.expected) else {
+                throw URLError(.badServerResponse)
+            }
+            let receipt = try JSONSerialization.data(withJSONObject: [
+                "version": 1, "history_protocol": 1, "path": "README.md", "request_id": requestID,
+                "source_hash": nativeSourceHash(source), "save_guard": "saved-guard", "hash": "saved-hash",
+                "history": ["available": true, "outcome": "published"],
+            ])
+            let response = HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: ["Content-Type": "application/json"])!
+            client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+            client?.urlProtocol(self, didLoad: receipt)
+            client?.urlProtocolDidFinishLoading(self)
+        } catch { client?.urlProtocol(self, didFailWithError: error) }
+    }
+    override func stopLoading() {}
+}
+
+extension ParityTests {
+    @MainActor func testMountedRustWorkspaceWrapsFencedCodeAtAnIndentedSeparator() async throws {
+        guard RustWorkspaceEditor.isEnabled else { throw XCTSkip("Enable the macOS Rust workspace path.") }
+        _ = NSApplication.shared
+        let code = "    call(firstArgumentName, secondArgumentName, thirdArgumentName, fourthArgumentName)"
+        let source = "~~~rust\n" + code + "\n~~~\n"
+        let file = FileNode(name: "README.md", path: "README.md", dir: false)
+        let buffer = DocumentBuffer(file: file, text: FileText(path: file.path, content: source, hash: "fixture"))
+        let host = NSHostingView(rootView: LanguageEditor(buffer: buffer, debugger: nil))
+        let window = NSWindow(contentRect: NSRect(x: 30, y: 30, width: 430, height: 270),
+                              styleMask: [.titled], backing: .buffered, defer: false)
+        window.contentView = host
+        window.orderFront(nil)
+        defer { window.orderOut(nil); window.contentView = nil }
+        host.layoutSubtreeIfNeeded()
+        let editor = try XCTUnwrap(buffer.rustEditor?.surface.editor)
+        editor.wrapsSourceLines = true
+        let markup = computeInlineMarkup(source, path: file.path)
+        XCTAssertEqual(Array(markup.codeLines), [1])
+        buffer.inlineMarkup = markup
+        buffer.renderMarkup?()
+        let rowHeight = try XCTUnwrap(editor.visibleSourceRows().first?.height)
+        let codeStart = (source as NSString).range(of: code).location
+        func click(_ x: CGFloat, y: CGFloat) throws -> Int {
+            let event = try XCTUnwrap(NSEvent.mouseEvent(with: .leftMouseDown,
+                location: editor.convert(CGPoint(x: x, y: y), to: nil), modifierFlags: [], timestamp: 0,
+                windowNumber: window.windowNumber, context: nil, eventNumber: 0, clickCount: 1, pressure: 1))
+            editor.mouseDown(with: event)
+            return editor.sourceSelection.location
+        }
+        var continuation: Int?
+        for _ in 0..<40 {
+            if let row = editor.visibleSourceRows().first(where: { $0.line == 1 }), row.height >= rowHeight * 2 {
+                let y = row.y + rowHeight * 1.5
+                let edge = try click(5, y: y)
+                let indent = try click(16, y: y)
+                if indent == edge, edge > codeStart, edge < codeStart + code.utf16.count {
+                    continuation = edge
+                    break
+                }
+            }
+            try await Task.sleep(for: .milliseconds(25))
+        }
+        let offset = try XCTUnwrap(continuation)
+        XCTAssertTrue((source as NSString).substring(to: offset).hasSuffix(", "))
+        editor.insertText("X")
+        let edited = (source as NSString).replacingCharacters(in: NSRange(location: offset, length: 0), with: "X")
+        XCTAssertTrue(exactUTF8(buffer.text, edited))
+
+        // A deep continuation in the same authored line must still have the
+        // fenced language's break positions and the first row's indentation.
+        let statement = "render(entry.withTitle(\"quoted, .value\"), next); "
+        let lead = "~~~rust\n    "
+        let repeated = String(repeating: statement, count: 4_096)
+        let long = lead + repeated + "next();\n~~~\n"
+        buffer.text = long
+        let deadline = ContinuousClock.now + .seconds(8)
+        while (!editor.document.snapshot().matchesText(long) || !exactUTF8(buffer.inlineMarkup.source, long)),
+              ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(25))
+        }
+        XCTAssertEqual(Array(buffer.inlineMarkup.codeLines), [1])
+        let deep = lead.utf16.count + repeated.utf16.count - 2 * statement.utf16.count
+        let caret = NSRange(location: deep, length: 0)
+        XCTAssertTrue(editor.setSelection(caret))
+        func placement() -> NSRect {
+            let screen = editor.firstRect(forCharacterRange: caret, actualRange: nil)
+            return screen.isEmpty ? .zero : editor.convert(window.convertFromScreen(screen), from: nil)
+        }
+        let reflowDeadline = ContinuousClock.now + .seconds(8)
+        var local = placement()
+        while (editor.visibleRect.minY <= 1_000 || local.isEmpty || !editor.visibleRect.contains(local)),
+              ContinuousClock.now < reflowDeadline {
+            try await Task.sleep(for: .milliseconds(25))
+            local = placement()
+        }
+        XCTAssertGreaterThan(editor.visibleRect.minY, 1_000)
+        XCTAssertTrue(editor.visibleRect.contains(local), "Deep code caret \(local) falls outside \(editor.visibleRect)")
+        let edge = try click(5, y: local.midY)
+        let indent = try click(16, y: local.midY)
+        XCTAssertEqual(edge, indent)
+        XCTAssertGreaterThan(edge, 131_072)
+        let preceding = (long as NSString).substring(to: edge)
+        XCTAssertTrue(preceding.hasSuffix(", ") || preceding.hasSuffix("; ") || (long as NSString).substring(from: edge).hasPrefix("."))
+        XCTAssertTrue(exactUTF8(buffer.text, long))
+    }
+
+    @MainActor func testMountedRustWorkspaceWrapsAcrossAuthoredProseLines() async throws {
+        guard RustWorkspaceEditor.isEnabled, rustParagraphWrappingEnabled else {
+            throw XCTSkip("Enable the macOS Rust paragraph wrapper.")
+        }
+        _ = NSApplication.shared
+        let source = "Amber blue\r\nGreen orange violet\r\n\r\nHard break  \r\nStill separate\r\n\r\n```swift\r\nlet x = 1\r\nlet y = 2\r\n```\r\n"
+        let file = FileNode(name: "README.md", path: "README.md", dir: false)
+        let buffer = DocumentBuffer(file: file, text: FileText(path: file.path, content: source, hash: "fixture"))
+        let host = NSHostingView(rootView: LanguageEditor(buffer: buffer, debugger: nil))
+        let window = NSWindow(contentRect: NSRect(x: 30, y: 30, width: 480, height: 420),
+                              styleMask: [.titled], backing: .buffered, defer: false)
+        window.contentView = host
+        window.orderFront(nil)
+        defer { window.orderOut(nil); window.contentView = nil }
+        host.layoutSubtreeIfNeeded()
+        let editor = try XCTUnwrap(buffer.rustEditor?.surface.editor)
+        let deadline = ContinuousClock.now + .seconds(5)
+        while editor.visibleSourceRows().contains(where: { $0.line == 1 }), ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(25))
+        }
+        let lines = editor.visibleSourceRows().map(\.line)
+        XCTAssertEqual(Array(lines.prefix(5)), [0, 2, 3, 4, 5])
+        XCTAssertTrue(lines.contains(7) && lines.contains(8))
+        let green = (source as NSString).range(of: "Green").location
+        let first = editor.firstRect(forCharacterRange: NSRange(location: 0, length: 0), actualRange: nil)
+        let second = editor.firstRect(forCharacterRange: NSRange(location: green, length: 0), actualRange: nil)
+        XCTAssertEqual(first.minY, second.minY, accuracy: 0.5)
+        XCTAssertGreaterThan(second.minX, first.minX + 30)
+        let click = try XCTUnwrap(NSEvent.mouseEvent(with: .leftMouseDown,
+            location: window.convertPoint(fromScreen: CGPoint(x: second.minX + 1, y: second.midY)),
+            modifierFlags: [], timestamp: 0, windowNumber: window.windowNumber, context: nil, eventNumber: 0,
+            clickCount: 1, pressure: 1))
+        editor.mouseDown(with: click)
+        XCTAssertEqual(editor.sourceSelection, NSRange(location: green, length: 0))
+        editor.moveToBeginningOfLine(nil)
+        XCTAssertEqual(editor.sourceSelection.location, 0)
+        editor.mouseDown(with: click)
+        editor.insertText("X")
+        let edited = (source as NSString).replacingCharacters(in: NSRange(location: green, length: 0), with: "X")
+        XCTAssertTrue(exactUTF8(buffer.text, edited))
+        let continued = editor.firstRect(forCharacterRange: NSRange(location: green, length: 0), actualRange: nil)
+        XCTAssertFalse(continued.isEmpty)
+        XCTAssertEqual(continued.minY, first.minY, accuracy: 0.5)
+        XCTAssertGreaterThan(continued.minX, first.minX + 30)
+        XCTAssertFalse(editor.visibleSourceRows().contains { $0.line == 1 })
+        XCTAssertTrue(editor.setSelection(NSRange(location: green, length: 0)))
+        editor.insertText("# ")
+        let heading = (edited as NSString).replacingCharacters(in: NSRange(location: green, length: 0), with: "# ")
+        XCTAssertTrue(exactUTF8(buffer.text, heading))
+        XCTAssertTrue(editor.visibleSourceRows().contains { $0.line == 1 })
+        let headingDeadline = ContinuousClock.now + .seconds(5)
+        while !exactUTF8(buffer.inlineMarkup.source, heading), ContinuousClock.now < headingDeadline {
+            try await Task.sleep(for: .milliseconds(25))
+        }
+        XCTAssertTrue(exactUTF8(buffer.inlineMarkup.source, heading))
+        XCTAssertFalse(buffer.inlineMarkup.proseParagraphs.contains { $0.contains(1) })
+    }
+
+    @MainActor func testMountedRustWorkspaceWrapsAndEditsContinuation() async throws {
+        guard RustWorkspaceEditor.isEnabled else { throw XCTSkip("Enable the macOS Rust workspace path.") }
+        _ = NSApplication.shared
+        let prose = String(repeating: "amber blue green orange violet ", count: 9).trimmingCharacters(in: .whitespaces)
+        let source = prose + "\r\n" + String(repeating: "short row\r\n", count: 180)
+        let file = FileNode(name: "README.md", path: "README.md", dir: false)
+        let buffer = DocumentBuffer(file: file, text: FileText(path: file.path, content: source, hash: "fixture"))
+        let host = NSHostingView(rootView: LanguageEditor(buffer: buffer, debugger: nil))
+        let window = NSWindow(contentRect: NSRect(x: 30, y: 30, width: 430, height: 270),
+                              styleMask: [.titled], backing: .buffered, defer: false)
+        window.contentView = host
+        window.orderFront(nil)
+        defer { window.orderOut(nil); window.contentView = nil }
+        host.layoutSubtreeIfNeeded()
+        let editor = try XCTUnwrap(buffer.rustEditor?.surface.editor)
+        editor.wrapsSourceLines = false
+        let ordinary = try XCTUnwrap(editor.visibleSourceRows().first)
+        editor.wrapsSourceLines = true
+        let wrapped = try XCTUnwrap(editor.visibleSourceRows().first)
+        XCTAssertEqual(wrapped.line, 0)
+        XCTAssertGreaterThan(wrapped.height, ordinary.height * 2)
+        XCTAssertEqual(editor.visibleSourceRows().filter { $0.line == 0 }.count, 1)
+        XCTAssertTrue(exactUTF8(buffer.text, source))
+
+        let click = try XCTUnwrap(NSEvent.mouseEvent(with: .leftMouseDown,
+            location: editor.convert(CGPoint(x: 5, y: ordinary.height * 1.5), to: nil), modifierFlags: [], timestamp: 0,
+            windowNumber: window.windowNumber, context: nil, eventNumber: 0, clickCount: 1, pressure: 1))
+        editor.mouseDown(with: click)
+        let position = editor.sourceSelection.location
+        XCTAssertGreaterThan(position, 0)
+        XCTAssertLessThan(position, prose.utf16.count)
+        editor.setCaret(0)
+        editor.moveDownAndModifySelection(nil)
+        XCTAssertEqual(editor.sourceSelection, NSRange(location: 0, length: position))
+        editor.moveUpAndModifySelection(nil)
+        XCTAssertEqual(editor.sourceSelection, NSRange(location: 0, length: 0))
+        editor.moveDown(nil)
+        XCTAssertEqual(editor.sourceSelection, NSRange(location: position, length: 0))
+        editor.insertText("!")
+        let edited = (source as NSString).replacingCharacters(in: NSRange(location: position, length: 0), with: "!")
+        XCTAssertTrue(exactUTF8(buffer.text, edited))
+        XCTAssertEqual(buffer.selection.location, position + 1)
+
+        XCTAssertTrue(editor.scroll(toLine: 100))
+        let firstVisible = try XCTUnwrap(editor.visibleSourceRows().first?.line)
+        XCTAssertGreaterThan(firstVisible, 70)
+        window.setContentSize(NSSize(width: 380, height: 270))
+        host.layoutSubtreeIfNeeded()
+        try await Task.sleep(for: .milliseconds(30))
+        XCTAssertEqual(editor.visibleSourceRows().first?.line, firstVisible)
+        XCTAssertTrue(editor.scroll(toLine: 0))
+        XCTAssertGreaterThan(try XCTUnwrap(editor.visibleSourceRows().first).height, ordinary.height * 2)
+    }
+
+    @MainActor func testMountedRustWorkspaceWrapsParagraphAroundInlineMath() async throws {
+        guard RustWorkspaceEditor.isEnabled, rustParagraphWrappingEnabled,
+              ProcessInfo.processInfo.environment["HICKORY_NATIVE_WEBVIEW_TEST"] == "1" else {
+            throw XCTSkip("Enable the macOS Rust paragraph wrapper and WebKit witnesses.")
+        }
+        _ = NSApplication.shared
+        let source = "First row\r\nSecond $\\frac{1234567890123456789012345678901234567890}{2}$ then tail\r\n\r\nOutside."
+            + String(repeating: "\r\nSeparate row", count: 100)
+        let file = FileNode(name: "README.md", path: "README.md", dir: false)
+        let buffer = DocumentBuffer(file: file, text: FileText(path: file.path, content: source, hash: "fixture"))
+        let host = NSHostingView(rootView: LanguageEditor(buffer: buffer, debugger: nil))
+        let window = NSWindow(contentRect: NSRect(x: 30, y: 30, width: 520, height: 340),
+                              styleMask: [.titled], backing: .buffered, defer: false)
+        window.contentView = host
+        window.orderFront(nil)
+        defer { window.orderOut(nil); window.contentView = nil }
+        host.layoutSubtreeIfNeeded()
+        let editor = try XCTUnwrap(buffer.rustEditor?.surface.editor)
+        let equation = try XCTUnwrap(computeInlineMarkup(source, path: file.path).equations.first)
+        func widget() -> NSView? {
+            editor.subviews.first { $0.identifier?.rawValue == "rust-inline-equation:\(equation.id)" && $0.alphaValue == 1 }
+        }
+        for _ in 0..<160 {
+            if widget() != nil { break }
+            try await Task.sleep(for: .milliseconds(25))
+        }
+        let measured = try XCTUnwrap(widget()).frame
+        let originalWidth = CGFloat(equation.renderedRange.length) * ("M" as NSString).size(withAttributes: [.font: NSFont.monospacedSystemFont(ofSize: 13, weight: .regular)]).width
+        XCTAssertLessThan(measured.width, originalWidth)
+        XCTAssertEqual(Array(editor.visibleSourceRows().prefix(3).map(\.line)), [0, 2, 3])
+
+        XCTAssertTrue(editor.scroll(toLine: 70))
+        XCTAssertNil(widget())
+        XCTAssertTrue(editor.scroll(toLine: 0))
+        XCTAssertEqual(widget()?.frame, measured)
+        let after = NSMaxRange(equation.renderedRange)
+        let text = editor.firstRect(forCharacterRange: NSRange(location: after, length: 0), actualRange: nil)
+        let first = editor.firstRect(forCharacterRange: NSRange(location: 0, length: 0), actualRange: nil)
+        XCTAssertEqual(text.minY, first.minY, accuracy: 0.5)
+        let click = try XCTUnwrap(NSEvent.mouseEvent(with: .leftMouseDown,
+            location: window.convertPoint(fromScreen: CGPoint(x: text.minX + 1, y: text.midY)),
+            modifierFlags: [], timestamp: 0, windowNumber: window.windowNumber, context: nil,
+            eventNumber: 0, clickCount: 1, pressure: 1))
+        editor.mouseDown(with: click)
+        XCTAssertEqual(editor.sourceSelection.location, after)
+        editor.setCaret(equation.renderedRange.location + 1)
+        XCTAssertNil(widget())
+        XCTAssertTrue(exactUTF8(buffer.text, source))
+        editor.insertText("X")
+        let edited = (source as NSString).replacingCharacters(in: NSRange(location: equation.renderedRange.location + 1, length: 0), with: "X")
+        XCTAssertTrue(exactUTF8(buffer.text, edited))
+    }
+
+    @MainActor func testMountedRustWorkspaceWrapsIsolatedInlineMathLine() async throws {
+        guard RustWorkspaceEditor.isEnabled,
+              ProcessInfo.processInfo.environment["HICKORY_RUST_WRAP"] == "1",
+              ProcessInfo.processInfo.environment["HICKORY_NATIVE_WEBVIEW_TEST"] == "1" else {
+            throw XCTSkip("Enable the macOS Rust authored-line wrapper and WebKit witnesses.")
+        }
+        _ = NSApplication.shared
+        let source = "Amber blue $\\frac{123456789}{2}$ green orange violet then exact tail.\r\n\r\nOutside.\r\n"
+        let file = FileNode(name: "README.md", path: "README.md", dir: false)
+        let buffer = DocumentBuffer(file: file, text: FileText(path: file.path, content: source, hash: "fixture"))
+        let host = NSHostingView(rootView: LanguageEditor(buffer: buffer, debugger: nil))
+        let window = NSWindow(contentRect: NSRect(x: 30, y: 30, width: 720, height: 340),
+                              styleMask: [.titled], backing: .buffered, defer: false)
+        window.contentView = host
+        window.orderFront(nil)
+        defer { window.orderOut(nil); window.contentView = nil }
+        host.layoutSubtreeIfNeeded()
+
+        let editor = try XCTUnwrap(buffer.rustEditor?.surface.editor)
+        let equation = try XCTUnwrap(computeInlineMarkup(source, path: file.path).equations.first)
+        func widget(_ id: Int) -> NSView? {
+            editor.subviews.first { $0.identifier?.rawValue == "rust-inline-equation:\(id)" && $0.alphaValue == 1 }
+        }
+        let deadline = ContinuousClock.now + .seconds(5)
+        while widget(equation.id) == nil, ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(25)) }
+        _ = try XCTUnwrap(widget(equation.id))
+        let ordinary = try XCTUnwrap(editor.visibleSourceRows().first)
+        let tail = (source as NSString).range(of: "tail").location
+        func caretRect(_ offset: Int) -> NSRect {
+            editor.firstRect(forCharacterRange: NSRange(location: offset, length: 0), actualRange: nil)
+        }
+        XCTAssertEqual(caretRect(0).minY, caretRect(tail).minY, accuracy: 0.5)
+
+        window.setContentSize(NSSize(width: 400, height: 340))
+        host.layoutSubtreeIfNeeded()
+        try await Task.sleep(for: .milliseconds(30))
+        let wrapped = try XCTUnwrap(editor.visibleSourceRows().first)
+        XCTAssertGreaterThan(wrapped.height, ordinary.height)
+        XCTAssertEqual(editor.visibleSourceRows().filter { $0.line == 0 }.count, 1)
+        XCTAssertNotNil(widget(equation.id))
+        let hit = caretRect(tail)
+        XCTAssertGreaterThan(abs(hit.minY - caretRect(0).minY), 1)
+        let click = try XCTUnwrap(NSEvent.mouseEvent(with: .leftMouseDown,
+            location: window.convertPoint(fromScreen: CGPoint(x: hit.minX + 1, y: hit.midY)),
+            modifierFlags: [], timestamp: 0, windowNumber: window.windowNumber, context: nil,
+            eventNumber: 0, clickCount: 1, pressure: 1))
+        editor.mouseDown(with: click)
+        XCTAssertEqual(editor.sourceSelection.location, tail)
+
+        editor.insertText("X")
+        let edited = (source as NSString).replacingCharacters(in: NSRange(location: tail, length: 0), with: "X")
+        XCTAssertTrue(exactUTF8(buffer.text, edited))
+
+        window.setContentSize(NSSize(width: 720, height: 340))
+        host.layoutSubtreeIfNeeded()
+        try await Task.sleep(for: .milliseconds(30))
+        XCTAssertEqual(try XCTUnwrap(editor.visibleSourceRows().first).height, ordinary.height)
+        XCTAssertEqual(editor.sourceSelection.location, tail + 1)
+
+        // Start reading deep in a long line while the app is still preparing
+        // Markdown. Attaching the typeset equation must keep that caret visible.
+        let prefix = String(repeating: "Amber green violet and blue. ", count: 9_600)
+        let long = prefix + source
+        buffer.text = long
+        let mountDeadline = ContinuousClock.now + .seconds(5)
+        while !editor.document.snapshot().matchesText(long), ContinuousClock.now < mountDeadline {
+            try await Task.sleep(for: .milliseconds(25))
+        }
+        let longTail = prefix.utf16.count + tail
+        XCTAssertTrue(editor.setSelection(NSRange(location: longTail, length: 0)))
+        let longEquation = try XCTUnwrap(computeInlineMarkup(long, path: file.path).equations.first)
+        let equationDeadline = ContinuousClock.now + .seconds(8)
+        while (widget(longEquation.id) == nil || editor.visibleRect.minY <= 1_000),
+              ContinuousClock.now < equationDeadline {
+            try await Task.sleep(for: .milliseconds(25))
+        }
+        _ = try XCTUnwrap(widget(longEquation.id))
+        let viewport = window.convertToScreen(editor.convert(editor.visibleRect, to: nil))
+        XCTAssertGreaterThan(editor.visibleRect.minY, 1_000)
+        XCTAssertTrue(viewport.contains(caretRect(longTail)))
+        XCTAssertEqual(editor.sourceSelection.location, longTail)
+        editor.setCaret(longEquation.renderedRange.location + 1)
+        XCTAssertNil(widget(longEquation.id))
+        XCTAssertTrue(exactUTF8(buffer.text, long))
+    }
+
+    @MainActor func testMountedRustWorkspaceFlowsInlineMathThroughProse() async throws {
+        guard RustWorkspaceEditor.isEnabled, ProcessInfo.processInfo.environment["HICKORY_NATIVE_WEBVIEW_TEST"] == "1" else {
+            throw XCTSkip("Enable the macOS Rust workspace path and WebKit witnesses.")
+        }
+        _ = NSApplication.shared
+        let source = "🐝 pre $\\frac{123456789}{2}$, then $q^2$; tail\nNext row.\n"
+        let file = FileNode(name: "README.md", path: "README.md", dir: false)
+        let buffer = DocumentBuffer(file: file, text: FileText(path: file.path, content: source, hash: "fixture"))
+        let host = NSHostingView(rootView: LanguageEditor(buffer: buffer, debugger: nil))
+        let window = NSWindow(contentRect: NSRect(x: 30, y: 30, width: 650, height: 400), styleMask: [.titled], backing: .buffered, defer: false)
+        window.contentView = host
+        window.orderFront(nil)
+        defer { window.orderOut(nil); window.contentView = nil }
+        host.layoutSubtreeIfNeeded()
+        let editor = try XCTUnwrap(buffer.rustEditor?.surface.editor)
+        let equations = computeInlineMarkup(source, path: file.path).equations
+        XCTAssertEqual(equations.count, 2)
+        let first = try XCTUnwrap(equations.first), second = try XCTUnwrap(equations.last)
+        func widget(_ equation: InlineEquation) -> NSView? {
+            editor.subviews.first { $0.identifier?.rawValue == "rust-inline-equation:\(equation.id)" && $0.alphaValue == 1 }
+        }
+        func webView(_ view: NSView) -> WKWebView? {
+            if let web = view as? WKWebView { return web }
+            return view.subviews.lazy.compactMap { webView($0) }.first
+        }
+        for _ in 0..<160 {
+            if widget(first) != nil && widget(second) != nil { break }
+            try await Task.sleep(for: .milliseconds(25))
+        }
+        let a = try XCTUnwrap(widget(first)), b = try XCTUnwrap(widget(second))
+        let rendered = try await XCTUnwrap(webView(a)).evaluateJavaScript("Boolean(document.body.classList.contains('inline-math') && document.querySelector('.katex'))")
+        XCTAssertEqual(rendered as? Bool, true)
+        XCTAssertEqual(a.frame.minY, b.frame.minY, accuracy: 1)
+        XCTAssertGreaterThan(b.frame.minX, a.frame.maxX)
+        let sourceWidth = CGFloat(first.renderedRange.length) * ("M" as NSString).size(withAttributes: [.font: NSFont.monospacedSystemFont(ofSize: 13, weight: .regular)]).width
+        XCTAssertLessThan(a.frame.width, sourceWidth, "Following prose should use measured math width")
+        let framesBeforeMark = [a.frame, b.frame]
+        editor.setCaret(first.renderedRange.location)
+        editor.setMarkedText("仮", selectedRange: NSRange(location: 1, length: 0),
+                             replacementRange: NSRange(location: NSNotFound, length: 0))
+        XCTAssertTrue(widget(first) === a && widget(second) === b)
+        XCTAssertGreaterThan(a.frame.minX, framesBeforeMark[0].minX)
+        XCTAssertGreaterThan(b.frame.minX, framesBeforeMark[1].minX)
+        XCTAssertTrue(exactUTF8(buffer.text, source))
+        editor.cancelOperation(nil)
+        XCTAssertTrue(widget(first) === a && widget(second) === b)
+        XCTAssertEqual([a.frame, b.frame], framesBeforeMark)
+        let click = try XCTUnwrap(NSEvent.mouseEvent(with: .leftMouseDown,
+            location: editor.convert(CGPoint(x: b.frame.maxX + 2, y: b.frame.midY), to: nil), modifierFlags: [], timestamp: 0,
+            windowNumber: window.windowNumber, context: nil, eventNumber: 0, clickCount: 1, pressure: 1))
+        editor.mouseDown(with: click)
+        XCTAssertEqual(editor.sourceSelection.location, NSMaxRange(second.renderedRange), "Clicking after compacted math still uses source offsets")
+        editor.setCaret(first.renderedRange.location)
+        editor.moveRight(nil)
+        XCTAssertNil(widget(first), "Entering the rendered range should expose source")
+        XCTAssertNotNil(widget(second), "Exposing one equation should retain adjacent previews")
+        XCTAssertEqual(buffer.selection.location, first.renderedRange.location + 1)
+        XCTAssertTrue(exactUTF8(buffer.text, source))
+    }
+
+    @MainActor func testMountedRustWorkspaceProjectsVisibleDiagramsAndTerminalOutput() async throws {
+        guard RustWorkspaceEditor.isEnabled, ProcessInfo.processInfo.environment["HICKORY_NATIVE_WEBVIEW_TEST"] == "1" else {
+            throw XCTSkip("Enable the macOS Rust workspace path and WebKit witnesses.")
+        }
+        _ = NSApplication.shared
+        let graph = """
+        <h:diagram renderer="graph">
+        {"layout":{"a":{"x":10,"y":10,"w":555,"h":102}},"topology":{"nodes":[{"id":"a","label":"Source","href":"src/main.swift"}],"edges":[]}}
+        </h:diagram>
+        """
+        let terminal = "<h:expect>\r\nHello\r\n</h:expect>"
+        let source = "Start 🦔\r\n\r\n" + graph + "\n\n" + String(repeating: "separating line\n", count: 160) + terminal + "\nAfter"
+        let file = FileNode(name: "README.md", path: "README.md", dir: false)
+        let buffer = DocumentBuffer(file: file, text: FileText(path: file.path, content: source, hash: "fixture"))
+        var opened: String?
+        buffer.openDiagramFile = { opened = $0 }
+        let host = NSHostingView(rootView: LanguageEditor(buffer: buffer, debugger: nil)
+            .frame(maxWidth: .infinity, maxHeight: .infinity))
+        host.sizingOptions = []
+        let window = NSWindow(contentRect: NSRect(x: 30, y: 30, width: 760, height: 400), styleMask: [.titled], backing: .buffered, defer: false)
+        let container = NSView(frame: NSRect(x: 0, y: 0, width: 760, height: 400))
+        window.contentView = container
+        host.frame = container.bounds
+        host.autoresizingMask = [.width, .height]
+        container.addSubview(host)
+        window.orderFront(nil)
+        defer { window.orderOut(nil); window.contentView = nil }
+        host.layoutSubtreeIfNeeded()
+        let surface = try XCTUnwrap(buffer.rustEditor?.surface)
+        let editor = surface.editor
+        let diagrams = computeInlineMarkup(source, path: file.path).diagrams
+        XCTAssertEqual(diagrams.map(\.renderer), ["graph", "terminal"])
+        let first = try XCTUnwrap(diagrams.first), last = try XCTUnwrap(diagrams.last)
+        func projected(_ diagram: InlineDiagram) -> NSView? {
+            editor.subviews.first { $0.identifier?.rawValue == "rust-diagram:\(diagram.id)" }
+        }
+        func webView(_ view: NSView) -> WKWebView? {
+            if let web = view as? WKWebView { return web }
+            return view.subviews.lazy.compactMap { webView($0) }.first
+        }
+        for _ in 0..<160 {
+            if buffer.diagramSizes[first.id] != nil { break }
+            try await Task.sleep(for: .milliseconds(25))
+        }
+        let measured = try XCTUnwrap(buffer.diagramSizes[first.id])
+        let near = try XCTUnwrap(projected(first))
+        let web = try XCTUnwrap(webView(near))
+        for _ in 0..<160 {
+            if abs(near.frame.height - ceil(measured.height)) < 1 { break }
+            try await Task.sleep(for: .milliseconds(25))
+        }
+        XCTAssertEqual(near.frame.height, ceil(measured.height), accuracy: 1)
+        XCTAssertNil(projected(last), "A distant terminal must not mount")
+        XCTAssertGreaterThan(near.frame.width, measured.width)
+        XCTAssertTrue(editor.setSelection(NSRange(location: 2, length: 0)))
+        let clip = surface.scroll.contentView
+        clip.scroll(to: NSPoint(x: 0, y: 6))
+        surface.scroll.reflectScrolledClipView(clip)
+        let origin = clip.bounds.minY
+        XCTAssertGreaterThan(origin, 0)
+        let top = editor.visibleSourceRows().first?.line
+        let selection = editor.sourceSelection
+        window.setContentSize(NSSize(width: 390, height: 400))
+        host.layoutSubtreeIfNeeded()
+        for _ in 0..<160 {
+            if near.frame.height < ceil(measured.height) { break }
+            try await Task.sleep(for: .milliseconds(25))
+        }
+        XCTAssertLessThan(near.frame.width, measured.width)
+        XCTAssertEqual(near.frame.height, ceil(measured.height * near.frame.width / measured.width), accuracy: 1)
+        XCTAssertTrue(projected(first) === near)
+        XCTAssertTrue(projected(first).flatMap(webView) === web)
+        XCTAssertEqual(editor.visibleSourceRows().first?.line, top)
+        XCTAssertEqual(clip.bounds.minY, origin, accuracy: 1)
+        XCTAssertEqual(editor.sourceSelection, selection)
+        window.setContentSize(NSSize(width: 760, height: 400))
+        host.layoutSubtreeIfNeeded()
+        for _ in 0..<160 {
+            if near.frame.height == ceil(measured.height) { break }
+            try await Task.sleep(for: .milliseconds(25))
+        }
+        XCTAssertEqual(near.frame.height, ceil(measured.height))
+        XCTAssertTrue(projected(first) === near)
+        _ = try await web.evaluateJavaScript("document.querySelector('svg g[role=link]').dispatchEvent(new MouseEvent('click',{bubbles:true}))")
+        for _ in 0..<40 {
+            if opened != nil { break }
+            try await Task.sleep(for: .milliseconds(25))
+        }
+        XCTAssertEqual(opened, "src/main.swift")
+        XCTAssertTrue(editor.scroll(toLine: last.line))
+        XCTAssertNil(projected(first))
+        XCTAssertEqual(try XCTUnwrap(projected(last)).frame.height, 180)
+        XCTAssertTrue(editor.setSelection(NSRange(location: last.range.location, length: 0)))
+        XCTAssertNil(projected(last), "Moving into a preview must expose editable source")
+        XCTAssertTrue(exactUTF8(buffer.text, source))
+        XCTAssertEqual(editor.sourceSelection.location, last.range.location)
+    }
+
+    @MainActor func testMountedRustWorkspaceRestoresOpeningTableBeforeFullReindex() async throws {
+        guard RustWorkspaceEditor.isEnabled else { throw XCTSkip("Enable the macOS Rust workspace path.") }
+        _ = NSApplication.shared
+        let header = "| Name | Result |"
+        let source = "Opening text\r\n\r\n" + header + "\r\n| --- | --- |\r\n| café | one |\r\n\r\n"
+            + String(repeating: "A **measured** result with Unicode Δ and an exact source position.\r\n", count: 40_000)
+        let file = FileNode(name: "notes.md", path: "notes.md", dir: false)
+        let buffer = DocumentBuffer(file: file, text: FileText(path: file.path, content: source, hash: "fixture"))
+        let host = NSHostingView(rootView: LanguageEditor(buffer: buffer, debugger: nil))
+        let window = NSWindow(contentRect: NSRect(x: 30, y: 30, width: 650, height: 400), styleMask: [.titled], backing: .buffered, defer: false)
+        window.contentView = host
+        window.orderFront(nil)
+        defer { window.orderOut(nil); window.contentView = nil }
+        host.layoutSubtreeIfNeeded()
+        for _ in 0..<500 where buffer.rustEditor?.isAttached != true {
+            try await Task.sleep(for: .milliseconds(2))
+        }
+        let surface = try XCTUnwrap(buffer.rustEditor?.surface)
+        let editor = surface.editor
+        let original = (source as NSString).range(of: header).location
+        func grid(at offset: Int) -> NSView? {
+            editor.subviews.first { $0.identifier?.rawValue == "rust-table:\(offset)" }
+        }
+        func waitForGrid(at offset: Int) async throws -> NSView {
+            for _ in 0..<500 {
+                if let grid = grid(at: offset) { return grid }
+                try await Task.sleep(for: .milliseconds(10))
+            }
+            return try XCTUnwrap(grid(at: offset))
+        }
+        _ = try await waitForGrid(at: original)
+        XCTAssertTrue(editor.setSelection(NSRange(location: 0, length: 0)))
+        editor.insertText("😀")
+        editor.insertText("!")
+        let latest = "😀!" + source
+        let selection = editor.sourceSelection
+        let viewport = surface.scroll.contentView.bounds.origin
+        let updated = try await waitForGrid(at: original + 3)
+        XCTAssertTrue(updated.superview === editor)
+        XCTAssertNil(grid(at: original))
+        XCTAssertNil(grid(at: original + 2))
+        XCTAssertFalse(exactUTF8(buffer.inlineMarkup.source, latest), "The bounded table should arrive before the full reindex")
+        XCTAssertTrue(editor.document.snapshot().matchesText(latest))
+        XCTAssertTrue(buffer.rustEditor?.surface === surface && editor.window === window)
+        XCTAssertEqual(selection, NSRange(location: 3, length: 0))
+        XCTAssertEqual(editor.sourceSelection, selection)
+        XCTAssertEqual(surface.scroll.contentView.bounds.origin, viewport)
+    }
+
+    @MainActor func testMountedRustWorkspaceReusesMarkupAcrossProseCaretMoves() async throws {
+        guard RustWorkspaceEditor.isEnabled else { throw XCTSkip("Enable the macOS Rust workspace path.") }
+        _ = NSApplication.shared
+        let header = "| Name | Value |"
+        let source = "First prose line\n\nSecond prose line\n\n" + header + "\n| --- | --- |\n| alpha | two |\n\n"
+            + String(repeating: "separating line\n", count: 150) + "\n"
+            + String(repeating: "A formula $x^2$ in prose.\n\n", count: 4_000)
+        let file = FileNode(name: "notes.md", path: "notes.md", dir: false)
+        let buffer = DocumentBuffer(file: file, text: FileText(path: file.path, content: source, hash: "fixture"))
+        let host = NSHostingView(rootView: LanguageEditor(buffer: buffer, debugger: nil))
+        let window = NSWindow(contentRect: NSRect(x: 30, y: 30, width: 650, height: 400), styleMask: [.titled], backing: .buffered, defer: false)
+        window.contentView = host
+        window.orderFront(nil)
+        defer { window.orderOut(nil); window.contentView = nil }
+        host.layoutSubtreeIfNeeded()
+        let coordinator = try XCTUnwrap(buffer.rustEditor)
+        let editor = coordinator.surface.editor
+        let tableStart = (source as NSString).range(of: header).location
+        func grid() -> NSView? {
+            editor.subviews.first { $0.identifier?.rawValue == "rust-table:\(tableStart)" }
+        }
+        func waitFor(_ ready: () -> Bool) async throws {
+            for _ in 0..<200 {
+                if ready() { return }
+                try await Task.sleep(for: .milliseconds(15))
+            }
+            XCTAssertTrue(ready())
+        }
+        try await waitFor { buffer.inlineMarkup.equations.count == 4_000 && grid() != nil }
+        // Allow the exact projection and the mounted grid's size report to arrive.
+        try await Task.sleep(for: .milliseconds(100))
+        let mounted = try XCTUnwrap(grid())
+        let generation = editor.presentationGeneration
+        let secondLine = (source as NSString).range(of: "Second").location
+        for offset in [3, secondLine + 1, secondLine + 5, 1] {
+            XCTAssertTrue(editor.setSelection(NSRange(location: offset, length: 0)))
+            try await Task.sleep(for: .milliseconds(15))
+            XCTAssertEqual(editor.presentationGeneration, generation)
+            XCTAssertTrue(grid() === mounted)
+            XCTAssertEqual(editor.sourceSelection.location, offset)
+        }
+
+        XCTAssertTrue(editor.setSelection(NSRange(location: tableStart + 2, length: 0)))
+        try await waitFor { editor.presentationGeneration != generation && grid() == nil }
+        XCTAssertEqual(editor.sourceSelection.location, tableStart + 2)
+
+        XCTAssertTrue(editor.setSelection(NSRange(location: secondLine, length: 0)))
+        try await waitFor { grid() != nil }
+        XCTAssertTrue(editor.document.snapshot().matchesText(source))
+        XCTAssertEqual(editor.sourceSelection.location, secondLine)
+    }
+
+    @MainActor func testMountedRustWorkspaceProjectsVisibleTablesAndEquations() async throws {
+        guard RustWorkspaceEditor.isEnabled, ProcessInfo.processInfo.environment["HICKORY_NATIVE_WEBVIEW_TEST"] == "1" else {
+            throw XCTSkip("Enable the macOS Rust workspace path and WebKit witnesses.")
+        }
+        _ = NSApplication.shared
+        let source = "Start **bold** and *emphasis*.\n\n| Name | Value |\n| --- | --- |\n| alpha | two |\n\n<h:math>\nx^2 + y^2\n</h:math>\n\n<h:math>\nq^2\n</h:math> keep this text\n\n"
+            + String(repeating: "separating line\n", count: 150) + "\n<h:math>\nz^2\n</h:math>\n"
+        let file = FileNode(name: "README.md", path: "README.md", dir: false)
+        let buffer = DocumentBuffer(file: file, text: FileText(path: file.path, content: source, hash: "fixture"))
+        let host = NSHostingView(rootView: LanguageEditor(buffer: buffer, debugger: nil))
+        let window = NSWindow(contentRect: NSRect(x: 30, y: 30, width: 650, height: 400), styleMask: [.titled], backing: .buffered, defer: false)
+        window.contentView = host
+        window.orderFront(nil)
+        defer { window.orderOut(nil); window.contentView = nil }
+        host.layoutSubtreeIfNeeded()
+        let coordinator = try XCTUnwrap(buffer.rustEditor)
+        let editor = coordinator.surface.editor
+        XCTAssertTrue(editor.window === window)
+        XCTAssertTrue(editor.setSelection(NSRange(location: 3, length: 0)))
+        func firstRowPixels() throws -> Data {
+            let row = try XCTUnwrap(editor.visibleSourceRows().first)
+            let rect = NSRect(x: 0, y: 0, width: min(350, editor.bounds.width), height: row.height)
+            let bitmap = try XCTUnwrap(editor.bitmapImageRepForCachingDisplay(in: rect))
+            editor.cacheDisplay(in: rect, to: bitmap)
+            return try XCTUnwrap(bitmap.representation(using: .png, properties: [:]))
+        }
+        let unstyled = try firstRowPixels()
+
+        func waitFor(_ ready: () -> Bool) async throws {
+            for _ in 0..<160 {
+                if ready() { return }
+                try await Task.sleep(for: .milliseconds(25))
+            }
+        }
+        func projected(_ key: String) -> NSView? { editor.subviews.first { $0.identifier?.rawValue == key } }
+        func webView(_ view: NSView) -> WKWebView? {
+            if let web = view as? WKWebView { return web }
+            return view.subviews.lazy.compactMap { webView($0) }.first
+        }
+        let parsed = computeInlineMarkup(source, path: file.path)
+        let table = try XCTUnwrap(inlineTables(parsed).first)
+        XCTAssertEqual(parsed.equations.count, 3)
+        let near = try XCTUnwrap(parsed.equations.first)
+        let adjacentProse = try XCTUnwrap(parsed.equations.dropFirst().first)
+        let far = try XCTUnwrap(parsed.equations.last)
+        let gridKey = "rust-table:\(table.id)", nearKey = "rust-equation:\(near.id)", farKey = "rust-equation:\(far.id)"
+        try await waitFor { projected(gridKey) != nil && projected(nearKey).flatMap(webView) != nil }
+        let grid = try XCTUnwrap(projected(gridKey))
+        let formula = try XCTUnwrap(projected(nearKey))
+        XCTAssertGreaterThan(formula.frame.minY, grid.frame.minY)
+        let snapshot = editor.document.snapshot()
+        let beforeTable = try XCTUnwrap(snapshot.line(1)).lowerBound
+        let afterTable = try XCTUnwrap(snapshot.line(5)).lowerBound
+        editor.setCaret(beforeTable)
+        editor.moveDown(nil)
+        XCTAssertEqual(editor.sourceSelection.location, afterTable)
+        editor.moveUp(nil)
+        XCTAssertEqual(editor.sourceSelection.location, beforeTable)
+        XCTAssertTrue(projected(gridKey) === grid, "Navigation should keep the table projected")
+        editor.setCaret(3)
+        XCTAssertNil(projected(farKey), "Offscreen equations must not create WebKit views")
+        XCTAssertEqual(editor.sourceSelection, NSRange(location: 3, length: 0))
+        XCTAssertNotEqual(try firstRowPixels(), unstyled, "Delayed inline marks should repaint the source row")
+        let web = try XCTUnwrap(webView(formula))
+        var typeset = false
+        for _ in 0..<160 {
+            if (try? await web.evaluateJavaScript("Boolean(document.querySelector('.katex'))")) as? Bool == true {
+                typeset = true
+                break
+            }
+            try await Task.sleep(for: .milliseconds(25))
+        }
+        XCTAssertTrue(typeset, "The mounted equation should contain KaTeX output")
+        XCTAssertTrue(editor.scroll(toLine: adjacentProse.line))
+        XCTAssertTrue(editor.visibleSourceRows().contains { $0.line == adjacentProse.line + 2 })
+        XCTAssertNil(projected("rust-equation:\(adjacentProse.id)"), "An equation must leave neighboring text visible")
+        XCTAssertTrue(editor.scroll(toLine: far.line))
+        try await waitFor { projected(farKey) != nil }
+        XCTAssertNotNil(projected(farKey))
+        XCTAssertNil(projected(nearKey))
+        XCTAssertNil(projected(gridKey))
+        let firstVisibleLine = editor.visibleSourceRows().first?.line
+        let mountedFar = projected(farKey)
+        let farTop = try XCTUnwrap(mountedFar).frame.minY
+        let heightIncrease: CGFloat = 60
+        buffer.tableHeights[table.id] = (buffer.tableHeights[table.id] ?? table.height) + heightIncrease
+        buffer.renderMarkup?()
+        // A WebKit height report can arrive before the table projection is installed.
+        try await waitFor { if let formula = projected(farKey) { return formula.frame.minY > farTop + heightIncrease / 2 }; return false }
+        XCTAssertTrue(projected(farKey) === mountedFar, "A geometry update must retain the visible WebKit view")
+        XCTAssertGreaterThan(try XCTUnwrap(projected(farKey)).frame.minY, farTop + heightIncrease / 2)
+        XCTAssertEqual(editor.visibleSourceRows().first?.line, firstVisibleLine)
+        XCTAssertEqual(editor.sourceSelection, NSRange(location: 3, length: 0))
+        XCTAssertTrue(editor.scroll(toLine: 0))
+        try await waitFor { projected(gridKey) != nil }
+
+        // A new formatting index can invalidate the projection even when its text is identical.
+        buffer.inlineMarkup = InlineSnapshot(source: source)
+        buffer.renderMarkup?()
+        try await waitFor { projected(gridKey) == nil }
+        XCTAssertNil(projected(gridKey))
+        XCTAssertEqual(editor.sourceSelection, NSRange(location: 3, length: 0))
+        buffer.inlineMarkup = parsed
+        buffer.renderMarkup?()
+        try await waitFor { projected(gridKey) != nil }
+        XCTAssertNotNil(projected(gridKey))
+
+        let cell = try XCTUnwrap(table.rows.last?.first)
+        let manager = try XCTUnwrap(editor.undoManager)
+        manager.groupsByEvent = false
+        manager.beginUndoGrouping()
+        XCTAssertTrue(buffer.applyTableEdit?(NativeSourceEdit(range: cell.range, text: "saved"), source) == true)
+        manager.endUndoGrouping()
+        XCTAssertTrue(exactUTF8(buffer.text, source.replacingOccurrences(of: "alpha", with: "saved")))
+        XCTAssertEqual(buffer.selection, NSRange(location: 3, length: 0))
+        XCTAssertNil(projected(gridKey), "A widget from an obsolete source revision must be removed")
+        XCTAssertFalse(buffer.applyTableEdit?(NativeSourceEdit(range: cell.range, text: "obsolete"), source) == true)
+        XCTAssertTrue(buffer.undoSource?() == true)
+        XCTAssertTrue(exactUTF8(buffer.text, source))
+        try await waitFor { projected(nearKey) != nil }
+        XCTAssertTrue(editor.setSelection(NSRange(location: near.range.location, length: 0)))
+        XCTAssertNil(projected(nearKey), "Moving into the equation must expose editable source")
+        XCTAssertEqual(buffer.selection.location, near.range.location)
+    }
+
+    #if HICKORY_EDITOR_COLLABORATION
+    @MainActor func testMountedRustWorkspaceStartupJoinsRoomInPlace() async throws {
+        let environment = ProcessInfo.processInfo.environment
+        guard environment["HICKORY_RUST_ROOM"] == "1", let origin = environment["HICKORY_TEST_NATIVE_ROOM_ORIGIN"] else {
+            throw XCTSkip("Use the opt-in macOS room editor and a disposable Hickory workspace.")
+        }
+        _ = NSApplication.shared
+        let engine = try Engine(address: origin)
+        let path = "startup-room.md"
+        let early = try await engine.startupSource(path)
+        let reading = StartupSourceObservation(origin: engine.origin, root: early.root_path, workspace: early.workspace_id)
+        let provisional = FileNode(name: path, path: path, dir: false)
+        let buffer = DocumentBuffer(file: provisional, text: FileText(path: path, content: early.content, hash: ""),
+                                    startupObservation: reading)
+        let workspace = Workspace()
+        workspace.engine = engine
+        workspace.buffers[path] = buffer
+        workspace.showSource(path)
+        let host = NSHostingView(rootView: LanguageEditor(buffer: buffer, debugger: nil))
+        let window = NSWindow(contentRect: NSRect(x: 30, y: 30, width: 650, height: 400),
+                              styleMask: [.titled], backing: .buffered, defer: false)
+        window.contentView = host
+        window.orderFront(nil)
+        defer { window.orderOut(nil); window.contentView = nil }
+        host.layoutSubtreeIfNeeded()
+        let surface = try XCTUnwrap(buffer.rustEditor?.surface)
+        let editor = surface.editor
+        let earlySnapshot = editor.document.snapshot()
+        XCTAssertTrue(earlySnapshot.matchesText(early.content))
+        XCTAssertTrue(editor.scroll(toLine: 70))
+        let line = try XCTUnwrap(earlySnapshot.line(70))
+        let selection = NSRange(location: line.lowerBound + 1, length: 3)
+        XCTAssertTrue(editor.setSelection(selection, reveal: false))
+        let viewport = surface.scroll.contentView.bounds.origin
+        XCTAssertGreaterThan(viewport.y, 0)
+        editor.insertText("refused")
+        XCTAssertTrue(editor.document.snapshot().matchesText(early.content))
+        XCTAssertNil(buffer.confirmLiveSave)
+
+        await workspace.refresh()
+        XCTAssertNil(buffer.startupObservation)
+        let deadline = ContinuousClock.now.advanced(by: .seconds(10))
+        while buffer.liveRoomStatus != "Live room · saved" && ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(25))
+        }
+        XCTAssertEqual(buffer.liveRoomStatus, "Live room · saved")
+        XCTAssertTrue(buffer.rustEditor?.surface === surface)
+        XCTAssertTrue(editor.window === window)
+        XCTAssertEqual(editor.sourceSelection, selection)
+        XCTAssertEqual(surface.scroll.contentView.bounds.origin, viewport)
+        XCTAssertTrue(editor.document.snapshot().matchesText(early.content))
+
+        XCTAssertTrue(editor.setSelection(NSRange(location: 0, length: 0)))
+        editor.insertText("?")
+        await workspace.save()
+        XCTAssertFalse(buffer.liveRoomPending)
+        XCTAssertFalse(buffer.dirty)
+        let observed = try await engine.file(buffer.file)
+        XCTAssertTrue(exactUTF8(observed.content, "?" + early.content))
+    }
+
+    @MainActor func testMountedRustWorkspaceRoomConfirmsExactDiskBytes() async throws {
+        let environment = ProcessInfo.processInfo.environment
+        guard environment["HICKORY_RUST_ROOM"] == "1", let origin = environment["HICKORY_TEST_NATIVE_ROOM_ORIGIN"] else {
+            throw XCTSkip("Use the opt-in macOS room editor and a disposable Hickory workspace.")
+        }
+        _ = NSApplication.shared
+        let engine = try Engine(address: origin)
+        let tree = try await engine.files()
+        let file = try XCTUnwrap(tree.tree.first { $0.path == "room.md" })
+        let baseline = try await engine.file(file)
+        let workspace = Workspace()
+        workspace.engine = engine
+        await workspace.open(file)
+        let buffer = try XCTUnwrap(workspace.currentBuffer)
+        let host = NSHostingView(rootView: LanguageEditor(buffer: buffer, debugger: nil))
+        let window = NSWindow(contentRect: NSRect(x: 30, y: 30, width: 650, height: 400),
+                              styleMask: [.titled], backing: .buffered, defer: false)
+        window.contentView = host
+        window.orderFront(nil)
+        defer { window.orderOut(nil); window.contentView = nil }
+        host.layoutSubtreeIfNeeded()
+        let editor = try XCTUnwrap(buffer.rustEditor?.surface.editor)
+        XCTAssertTrue(editor.document.snapshot().matchesText(baseline.content))
+        XCTAssertNotNil(buffer.confirmLiveSave)
+        func waitForSaved() async throws {
+            let deadline = ContinuousClock.now.advanced(by: .seconds(10))
+            while buffer.liveRoomStatus != "Live room · saved" {
+                guard ContinuousClock.now < deadline else {
+                    throw EngineError(message: "Room save status is \(buffer.liveRoomStatus ?? "missing"), \(buffer.error)")
+                }
+                try await Task.sleep(for: .milliseconds(25))
+            }
+        }
+        try await waitForSaved()
+        XCTAssertTrue(editor.window === window)
+        XCTAssertFalse(buffer.canUndoSource?() ?? true, "Room admission is outside local undo history")
+        XCTAssertTrue(editor.setSelection(NSRange(location: 0, length: 0)))
+        editor.insertText("!")
+        let expected = "!" + baseline.content
+        XCTAssertTrue(buffer.sourceRevision.matches(expected))
+        XCTAssertTrue(buffer.liveRoomPending)
+        XCTAssertTrue(buffer.dirty)
+        await workspace.save()
+        try await waitForSaved()
+        XCTAssertFalse(buffer.liveRoomPending)
+        XCTAssertFalse(buffer.dirty)
+        XCTAssertTrue(exactUTF8(buffer.base, expected))
+        let confirmed = try await engine.file(file)
+        XCTAssertTrue(exactUTF8(confirmed.content, expected))
+
+        var address = try XCTUnwrap(URLComponents(url: engine.origin, resolvingAgainstBaseURL: false))
+        address.scheme = "ws"
+        address.path = "/api/ws"
+        let id = try XCTUnwrap(file.doc_id)
+        address.queryItems = [URLQueryItem(name: "doc", value: "doc:" + id)]
+        let peer = try XCTUnwrap(RustEditorSurface(replica: RustEditorReplica(), savedPreview: expected,
+                                                 font: .monospacedSystemFont(ofSize: 13, weight: .regular)))
+        let endpoint = try XCTUnwrap(address.url)
+        let peerRoom = try XCTUnwrap(RustEditorRoom(surface: peer, endpoint: endpoint))
+        let deadline = ContinuousClock.now.advanced(by: .seconds(8))
+        while peerRoom.state != .synced && ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(25)) }
+        XCTAssertEqual(peerRoom.state, .synced)
+        peer.editor.insertText("?")
+        let merged = "?" + expected
+        while !buffer.sourceRevision.matches(merged) && ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(25))
+        }
+        XCTAssertTrue(buffer.sourceRevision.matches(merged))
+        await workspace.save()
+        try await waitForSaved()
+        XCTAssertTrue(exactUTF8(buffer.base, merged))
+
+        func waitForPeer(_ expected: String) async throws {
+            let deadline = ContinuousClock.now.advanced(by: .seconds(8))
+            while !peer.editor.document.snapshot().matchesText(expected) && ContinuousClock.now < deadline {
+                try await Task.sleep(for: .milliseconds(25))
+            }
+            XCTAssertTrue(peer.editor.document.snapshot().matchesText(expected))
+        }
+        XCTAssertTrue(buffer.canUndoSource?() == true)
+        XCTAssertTrue(buffer.undoSource?() == true)
+        let undone = "?" + baseline.content
+        XCTAssertTrue(buffer.sourceRevision.matches(undone))
+        XCTAssertTrue(buffer.liveRoomPending)
+        await workspace.save()
+        try await waitForSaved()
+        try await waitForPeer(undone)
+        let undoReceipt = try await engine.file(file)
+        XCTAssertTrue(exactUTF8(undoReceipt.content, undone))
+        XCTAssertFalse(buffer.canUndoSource?() ?? true)
+        XCTAssertTrue(buffer.canRedoSource?() == true)
+        XCTAssertTrue(buffer.redoSource?() == true)
+        XCTAssertTrue(buffer.sourceRevision.matches(merged))
+        await workspace.save()
+        try await waitForSaved()
+        try await waitForPeer(merged)
+        XCTAssertFalse(buffer.canRedoSource?() ?? true)
+        await peerRoom.close()
+
+        buffer.file.path = "retired.md"
+        editor.insertText("refused")
+        XCTAssertEqual(buffer.liveRoomStatus, "Live room · reopen source")
+        XCTAssertTrue(editor.document.snapshot().matchesText(merged))
+        let unchanged = try await engine.file(file)
+        XCTAssertTrue(exactUTF8(unchanged.content, merged))
+    }
+    #endif
+
+    @MainActor func testMountedRustFindStreamsLiteralAcrossWindowEdge() throws {
+        guard RustWorkspaceEditor.isEnabled else { throw XCTSkip("Enable the Rust workspace path.") }
+        _ = NSApplication.shared
+        let root = (0..<4).reduce(URL(fileURLWithPath: #filePath)) { url, _ in url.deletingLastPathComponent() }
+        let demo = try String(contentsOf: root.appendingPathComponent("examples/projects/blazor-todos/README.md"), encoding: .utf8)
+        let prefix = String(repeating: "x", count: 65_535)
+        let needle = "🐝 find-window marker\r\n"
+        let source = prefix + needle + String(repeating: demo, count: 128) + needle
+        let file = FileNode(name: "large-search.md", path: "large-search.md", dir: false)
+        let buffer = DocumentBuffer(file: file, text: FileText(path: file.path, content: source, hash: "fixture"))
+        let host = try XCTUnwrap(RustWorkspaceEditor(buffer))
+        let openingEditor = host.surface.editor
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 600, height: 350),
+                              styleMask: [.titled], backing: .buffered, defer: false)
+        window.contentView = host.surface.scroll
+        defer { window.contentView = nil }
+        let opened = openingEditor.document.snapshot()
+        let clean = buffer.searchSourceRevision
+        XCTAssertTrue(clean.isRetained)
+        XCTAssertFalse(clean.hasMaterializedText)
+        let caseless = NativeSearchRequest(source: clean, query: needle.uppercased(), replacement: "changed",
+                                           caseSensitive: false, regex: false)
+        XCTAssertEqual(nativeSearch(caseless).edits.map(\.range), [
+            NSRange(location: prefix.utf16.count, length: needle.utf16.count),
+            NSRange(location: source.utf16.count - needle.utf16.count, length: needle.utf16.count),
+        ])
+        XCTAssertFalse(clean.hasMaterializedText)
+        let firstMatch = NSRange(location: prefix.utf16.count, length: needle.utf16.count)
+        XCTAssertTrue(buffer.selectRetainedSearchRange?(firstMatch, clean) == true)
+        XCTAssertTrue(openingEditor.replace(0..<1, in: opened, with: "y"))
+        let exact = buffer.searchSourceRevision
+        let reopened = try XCTUnwrap(RustWorkspaceEditor(buffer))
+        window.contentView = reopened.surface.scroll
+        let editor = reopened.surface.editor
+        let request = NativeSearchRequest(source: exact, query: needle, replacement: "replacement\r\n",
+                                          caseSensitive: true, regex: false, revision: buffer.sourceEditIdentity)
+        let result = nativeSearch(request)
+        XCTAssertEqual(result.error, "")
+        XCTAssertEqual(result.edits.map(\.range), [
+            firstMatch,
+            NSRange(location: source.utf16.count - needle.utf16.count, length: needle.utf16.count),
+        ])
+        XCTAssertFalse(exact.hasMaterializedText)
+        let first = try XCTUnwrap(result.edits.first)
+        XCTAssertTrue(buffer.selectRetainedSearchRange?(first.range, exact) == true)
+        XCTAssertEqual(editor.sourceSelection, first.range)
+        XCTAssertTrue(buffer.applyRetainedSearchEdits?(result.edits, exact) == true)
+        XCTAssertFalse(buffer.selectRetainedSearchRange?(first.range, exact) ?? true)
+        XCTAssertFalse(buffer.applyRetainedSearchEdits?(result.edits, exact) ?? true)
+        XCTAssertFalse(exact.hasMaterializedText)
+        XCTAssertFalse(buffer.sourceRevision.hasMaterializedText)
+        let expected = "y" + source.dropFirst()
+        XCTAssertTrue(editor.document.snapshot().matchesText(expected.replacingOccurrences(of: needle, with: request.replacement)))
+    }
+
+    @MainActor func testMountedRustFindMatchesFoundationUnicodeCaseFolding() throws {
+        guard RustWorkspaceEditor.isEnabled else { throw XCTSkip("Enable the Rust workspace path.") }
+        _ = NSApplication.shared
+        let source = String(repeating: "x", count: 65_535) + "FFIﬃ Straße STRASSE 🐝𐐀 𐐨🐝 [Find] [FIND]"
+        let file = FileNode(name: "fold-search.md", path: "fold-search.md", dir: false)
+        let buffer = DocumentBuffer(file: file, text: FileText(path: file.path, content: source, hash: "fixture"))
+        let host = try XCTUnwrap(RustWorkspaceEditor(buffer))
+        let exact = ExactSourceText(host.surface.editor.document.snapshot())
+        for (query, lengths) in [("ﬃ", [3, 1]), ("STRASSE", [6, 7]), ("𐐨", [2, 2]), ("[find]", [6, 6])] {
+            let reference = NativeSearchRequest(source: source, query: query, replacement: "changed",
+                                                caseSensitive: false, regex: false)
+            let baseline = nativeSearch(reference)
+            XCTAssertEqual(baseline.edits.map(\.range.length), lengths)
+            var retained = reference
+            retained.source = exact
+            let found = nativeSearch(retained)
+            XCTAssertEqual(found.error, baseline.error)
+            XCTAssertEqual(found.edits, baseline.edits)
+        }
+        let dense = nativeSearch(NativeSearchRequest(source: exact, query: "X", replacement: "changed",
+                                                    caseSensitive: false, regex: false))
+        XCTAssertFalse(dense.error.isEmpty)
+        XCTAssertTrue(dense.edits.isEmpty)
+        XCTAssertFalse(exact.hasMaterializedText)
+    }
+
+    @MainActor func testMountedRustFindBatchAndElementDraftShareNativeUndo() throws {
+        guard RustWorkspaceEditor.isEnabled else { throw XCTSkip("Enable the Rust workspace path.") }
+        _ = NSApplication.shared
+        let source = "😀😀name=12\r\nname=34\r\n"
+        let file = FileNode(name: "search.md", path: "search.md", dir: false)
+        let buffer = DocumentBuffer(file: file, text: FileText(path: file.path, content: source, hash: "fixture"))
+        let host = try XCTUnwrap(RustWorkspaceEditor(buffer))
+        let editor = host.surface.editor
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 600, height: 350),
+                              styleMask: [.titled], backing: .buffered, defer: false)
+        window.contentView = host.surface.scroll
+        defer { window.contentView = nil }
+        try XCTUnwrap(editor.undoManager).groupsByEvent = false
+        let originalSelection = NSRange(location: source.utf16.count, length: 0)
+        XCTAssertTrue(editor.setSelection(originalSelection))
+
+        let request = NativeSearchRequest(source: source, query: #"(😀)|name=(\d+)"#,
+                                          replacement: "$2", caseSensitive: true, regex: true)
+        let edits = nativeSearch(request).edits
+        XCTAssertEqual(edits.count, 4)
+        let splitEmoji = NativeSourceEdit(range: NSRange(location: 3, length: 1), text: "bad")
+        XCTAssertFalse(buffer.applySourceEdits?([try XCTUnwrap(edits.first), splitEmoji], source) ?? true)
+        XCTAssertTrue(exactUTF8(buffer.text, source))
+        XCTAssertTrue(buffer.applySourceEdits?(edits, source) == true)
+        let replaced = "12\r\n34\r\n"
+        XCTAssertTrue(exactUTF8(buffer.text, replaced))
+        XCTAssertFalse(buffer.applySourceEdits?(edits, source) ?? true)
+        XCTAssertTrue(buffer.undoSource?() == true)
+        XCTAssertTrue(exactUTF8(buffer.text, source))
+        XCTAssertEqual(editor.sourceSelection, originalSelection)
+        XCTAssertFalse(buffer.canUndoSource?() ?? true)
+        XCTAssertTrue(buffer.redoSource?() == true)
+        XCTAssertTrue(exactUTF8(buffer.text, replaced))
+
+        editor.setMarkedText("候", selectedRange: NSRange(location: 1, length: 0),
+                             replacementRange: NSRange(location: 0, length: 0))
+        let insertion = NativeSourceEdit(range: NSRange(location: 0, length: 0), text: "## ")
+        let selected = NSRange(location: 3, length: 0)
+        XCTAssertFalse(buffer.applyElementDraft?(insertion, replaced, selected) ?? true)
+        XCTAssertTrue(editor.isComposingText)
+        editor.cancelOperation(nil)
+        XCTAssertTrue(buffer.applyElementDraft?(insertion, replaced, selected) == true)
+        XCTAssertEqual(buffer.text, "## " + replaced)
+        XCTAssertEqual(editor.sourceSelection, selected)
+        XCTAssertTrue(buffer.undoSource?() == true)
+        XCTAssertTrue(exactUTF8(buffer.text, replaced))
+        XCTAssertEqual(buffer.base, source)
+    }
+
+    @MainActor func testMountedRustReviewedWorkspaceDraftsPreserveViewAndUndo() throws {
+        guard RustWorkspaceEditor.isEnabled else { throw XCTSkip("Enable the Rust workspace path.") }
+        _ = NSApplication.shared
+        let workspace = Workspace()
+        let original = (0..<100).map { "line \($0)\r\n" }.joined()
+        let other = "😀name\r\n"
+        func mount(_ path: String, _ text: String) throws -> (DocumentBuffer, RustWorkspaceEditor, NSWindow) {
+            let file = FileNode(name: path, path: path, dir: false)
+            let buffer = DocumentBuffer(file: file, text: FileText(path: path, content: text, hash: "fixture"))
+            let host = try XCTUnwrap(RustWorkspaceEditor(buffer))
+            let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 600, height: 350),
+                                  styleMask: [.titled], backing: .buffered, defer: false)
+            window.contentView = host.surface.scroll
+            try XCTUnwrap(host.surface.editor.undoManager).groupsByEvent = false
+            workspace.buffers[path] = buffer
+            return (buffer, host, window)
+        }
+        let (first, firstHost, firstWindow) = try mount("a.md", original)
+        let (second, secondHost, secondWindow) = try mount("b.md", other)
+        defer { firstWindow.contentView = nil; secondWindow.contentView = nil }
+        let editor = firstHost.surface.editor
+        let otherEditor = secondHost.surface.editor
+        let selection = (original as NSString).range(of: "line 65")
+        XCTAssertTrue(editor.setSelection(selection, reveal: false))
+        XCTAssertTrue(editor.scroll(toLine: 20))
+        let top = try XCTUnwrap(editor.visibleSourceRows().first?.line)
+
+        let inserted = "inserted\r\n"
+        let insertion = SourceReplacement(from: 0, to: 0, text: inserted)
+        let patch = SourcePatch(path: "b.md", before: other, after: "😀renamed\r\n",
+                                edits: [SourceReplacement(from: 2, to: 6, text: "renamed")])
+        let plan = ChangePlan(title: "Reviewed drafts", patches: [
+            SourcePatch(path: "a.md", before: original, after: inserted + original, edits: [insertion]),
+            patch,
+        ])
+
+        otherEditor.setMarkedText("候", selectedRange: NSRange(location: 1, length: 0),
+                                  replacementRange: NSRange(location: 2, length: 0))
+        XCTAssertTrue(otherEditor.isComposingText)
+        XCTAssertThrowsError(try workspace.applyWorkspacePlan(plan))
+        XCTAssertEqual(first.text, original)
+        XCTAssertTrue(editor.document.snapshot().matchesText(original))
+        XCTAssertEqual(second.text, other)
+        otherEditor.cancelOperation(nil)
+
+        var forged = plan
+        forged.patches[1].after = "unreviewed"
+        XCTAssertThrowsError(try workspace.applyWorkspacePlan(forged))
+        forged.patches[1] = patch
+        forged.patches[1].edits = [SourceReplacement(from: 1, to: 6, text: "renamed")]
+        XCTAssertThrowsError(try workspace.applyWorkspacePlan(forged))
+        XCTAssertEqual(first.text, original)
+        XCTAssertEqual(second.text, other)
+
+        XCTAssertEqual(try workspace.applyWorkspacePlan(plan), "")
+        XCTAssertTrue(firstWindow.contentView === firstHost.surface.scroll)
+        XCTAssertTrue(editor.document.snapshot().matchesText(inserted + original))
+        XCTAssertTrue(otherEditor.document.snapshot().matchesText(patch.after))
+        XCTAssertEqual(first.text, inserted + original)
+        XCTAssertEqual(second.text, patch.after)
+        XCTAssertEqual(editor.sourceSelection, NSRange(location: selection.location + inserted.utf16.count,
+                                                       length: selection.length))
+        XCTAssertEqual(editor.visibleSourceRows().first?.line, top + 1)
+
+        XCTAssertTrue(first.undoSource?() == true)
+        XCTAssertEqual(first.text, original)
+        XCTAssertEqual(editor.sourceSelection, selection)
+        XCTAssertEqual(editor.visibleSourceRows().first?.line, top)
+        XCTAssertThrowsError(try workspace.applyWorkspacePlan(invertChangePlan(plan)))
+        XCTAssertEqual(second.text, patch.after)
+        XCTAssertTrue(first.redoSource?() == true)
+        XCTAssertEqual(try workspace.applyWorkspacePlan(invertChangePlan(plan)), "")
+        XCTAssertEqual(first.text, original)
+        XCTAssertEqual(second.text, other)
+
+        XCTAssertTrue(first.adoptSourceDraft?(original, inserted + original, insertion) == true)
+        XCTAssertEqual(first.text, inserted + original)
+        XCTAssertEqual(editor.visibleSourceRows().first?.line, top + 1)
+        XCTAssertTrue(first.undoSource?() == true)
+        XCTAssertEqual(first.text, original)
+        XCTAssertEqual(first.base, original)
+        XCTAssertEqual(second.base, other)
+    }
+
+    @MainActor func testMountedRustSemanticColorsAreRevisionScoped() async throws {
+        guard RustWorkspaceEditor.isEnabled else { throw XCTSkip("Enable the Rust workspace path.") }
+        _ = NSApplication.shared
+        let text = "😀 let value = 4\n" + String(repeating: "next line\n", count: 60)
+        let file = FileNode(name: "code.swift", path: "code.swift", dir: false)
+        let buffer = DocumentBuffer(file: file, text: FileText(path: file.path, content: text, hash: "fixture"))
+        let host = try XCTUnwrap(RustWorkspaceEditor(buffer))
+        let editor = host.surface.editor
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 600, height: 350),
+                              styleMask: [.titled], backing: .buffered, defer: false)
+        window.contentView = host.surface.scroll
+        window.orderFront(nil)
+        defer { window.orderOut(nil); window.contentView = nil }
+        let token = (text as NSString).range(of: "value")
+        let caret = NSRange(location: NSMaxRange(token), length: 0)
+        XCTAssertTrue(editor.setSelection(caret))
+        let origin = host.surface.scroll.contentView.bounds.origin
+        func color(at offset: Int) -> NSColor? {
+            editor.accessibilityAttributedString(for: NSRange(location: offset, length: 1))?
+                .attribute(.foregroundColor, at: 0, effectiveRange: nil) as? NSColor
+        }
+        func waitForColor(_ expected: NSColor, at offset: Int) async throws {
+            for _ in 0..<100 where color(at: offset) != expected {
+                try await Task.sleep(for: .milliseconds(10))
+            }
+            XCTAssertEqual(color(at: offset), expected)
+        }
+
+        let invalid = NativeSemanticToken(range: NSRange(location: 1, length: 1), kind: "keyword")
+        buffer.renderLanguage?([invalid, NativeSemanticToken(range: token, kind: "function")], text)
+        try await waitForColor(.systemBlue, at: token.location)
+        XCTAssertEqual(editor.sourceSelection, caret)
+        XCTAssertEqual(host.surface.scroll.contentView.bounds.origin, origin)
+        XCTAssertFalse(buffer.canUndoSource?() ?? true)
+
+        // A marked insertion shifts existing tokens without publishing new source.
+        editor.setMarkedText("候", selectedRange: NSRange(location: 1, length: 0), replacementRange: NSRange(location: 0, length: 0))
+        XCTAssertEqual(buffer.text, text)
+        XCTAssertEqual(color(at: token.location + 1), .systemBlue)
+        editor.cancelOperation(nil)
+
+        editor.insertText("!")
+        XCTAssertEqual(color(at: token.location), .textColor)
+        let current = buffer.text
+        buffer.renderLanguage?([NativeSemanticToken(range: token, kind: "type")], current)
+        buffer.renderLanguage?([NativeSemanticToken(range: token, kind: "string")], text)
+        try await waitForColor(.systemPurple, at: token.location)
+        buffer.renderLanguage?([], current)
+        try await waitForColor(.textColor, at: token.location)
+    }
+
+    @MainActor func testMountedRustWorkspaceEditsAndGuardedSave() async throws {
+        guard ProcessInfo.processInfo.environment["HICKORY_RUST_EDITOR"] == "1" else { throw XCTSkip("Enable the macOS Rust workspace path.") }
+        _ = NSApplication.shared
+        let original = "🐝\r\nalpha\n" + String(repeating: "a source row\n", count: 400)
+        let edited = "🐝\r\nXalpha\n" + String(repeating: "a source row\n", count: 400)
+        let file = FileNode(name: "README.md", path: "README.md", dir: false)
+        let reading = StartupSourceObservation(origin: URL(string: "http://rust-workspace.invalid")!, root: "/fixture")
+        let buffer = DocumentBuffer(file: file, text: FileText(path: file.path, content: original, hash: "original-hash"), startupObservation: reading)
+        let host = NSHostingView(rootView: LanguageEditor(buffer: buffer, debugger: nil))
+        let window = NSWindow(contentRect: NSRect(x: 30, y: 30, width: 650, height: 400), styleMask: [.titled], backing: .buffered, defer: false)
+        window.contentView = host
+        window.orderFront(nil)
+        defer { window.orderOut(nil); window.contentView = nil }
+        host.layoutSubtreeIfNeeded()
+        for _ in 0..<40 where buffer.visibleDebugLines.isEmpty { try await Task.sleep(for: .milliseconds(25)) }
+        let coordinator = try XCTUnwrap(buffer.rustEditor)
+        let editor = coordinator.surface.editor
+        XCTAssertTrue(editor.window === window)
+        XCTAssertEqual(buffer.visibleDebugLines.first?.line, 0)
+        let initial = editor.document.snapshot()
+        XCTAssertEqual(initial.string(in: 0..<0), "")
+        XCTAssertNil(initial.string(in: 0..<1))
+        XCTAssertEqual(initial.string(in: 0..<4).map { Array($0.utf8) }, Array("🐝\r\n".utf8))
+        for offset in [0, 2, 3, 4, initial.length] {
+            XCTAssertEqual(coordinator.indexedPosition(at: offset), languagePosition(original, offset))
+        }
+        XCTAssertTrue(window.makeFirstResponder(editor))
+        editor.setCaret(5)
+        let click = try XCTUnwrap(NSEvent.mouseEvent(with: .leftMouseDown,
+            location: editor.convert(CGPoint(x: 5, y: 4), to: nil), modifierFlags: [], timestamp: 0,
+            windowNumber: window.windowNumber, context: nil, eventNumber: 0, clickCount: 1, pressure: 1))
+        editor.mouseDown(with: click)
+        XCTAssertEqual(buffer.selection, NSRange(location: 0, length: 0))
+        XCTAssertTrue(editor.setSelection(NSRange(location: 4, length: 0)))
+        editor.insertText("refused")
+        XCTAssertEqual(buffer.text, original)
+        XCTAssertFalse(buffer.dirty)
+        buffer.startupObservation = nil
+        let history = try XCTUnwrap(editor.undoManager)
+        history.groupsByEvent = false
+        history.beginUndoGrouping()
+        let unspecified = NSRange(location: NSNotFound, length: 0)
+        editor.setMarkedText("仮", selectedRange: NSRange(location: 1, length: 0), replacementRange: unspecified)
+        XCTAssertEqual(buffer.sourceEditorState?()?.composing, true)
+        XCTAssertEqual(buffer.text, original)
+        XCTAssertFalse(buffer.dirty)
+        let reviewed = NativeSourceEdit(range: NSRange(location: 4, length: 0), text: "reviewed")
+        XCTAssertFalse(buffer.applySourceEdits?([reviewed], original) == true)
+        editor.insertText("X", replacementRange: unspecified)
+        history.endUndoGrouping()
+        XCTAssertEqual(buffer.sourceEditorState?()?.composing, false)
+        XCTAssertTrue(exactUTF8(buffer.text, edited))
+        XCTAssertTrue(buffer.dirty)
+        XCTAssertEqual(buffer.selection, NSRange(location: 5, length: 0))
+        XCTAssertTrue(buffer.undoSource?() == true)
+        XCTAssertEqual(buffer.text, original)
+        XCTAssertFalse(buffer.dirty)
+        XCTAssertTrue(buffer.redoSource?() == true)
+        XCTAssertTrue(exactUTF8(buffer.text, edited))
+
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [RustWorkspaceSaveProtocol.self]
+        let engine = try Engine(address: reading.origin.absoluteString, session: URLSession(configuration: configuration))
+        RustWorkspaceSaveProtocol.requests = 0
+        RustWorkspaceSaveProtocol.expected = edited
+        await buffer.save(using: engine)
+        XCTAssertEqual(RustWorkspaceSaveProtocol.requests, 0)
+        XCTAssertTrue(buffer.dirty)
+        buffer.savedGuard = "original-guard"
+        await buffer.save(using: engine)
+        XCTAssertEqual(RustWorkspaceSaveProtocol.requests, 1)
+        XCTAssertEqual(buffer.savedGuard, "saved-guard", buffer.error)
+        XCTAssertFalse(buffer.dirty, buffer.error)
+
+        let beforeUpdate = editor.document.snapshot()
+        buffer.text = "new authority\n"
+        XCTAssertNil(coordinator.indexedPosition(at: 0))
+        XCTAssertFalse(editor.replace(0..<0, in: beforeUpdate, with: "stale"))
+        for _ in 0..<40 where buffer.sourceEditorState?()?.source != buffer.text {
+            host.layoutSubtreeIfNeeded()
+            try await Task.sleep(for: .milliseconds(25))
+        }
+        XCTAssertTrue(editor === buffer.rustEditor?.surface.editor && editor.window === window)
+        XCTAssertEqual(buffer.sourceEditorState?()?.source, "new authority\n")
+        XCTAssertFalse(editor.replace(0..<0, in: beforeUpdate, with: "stale"))
+        XCTAssertFalse(history.canUndo)
+    }
+
+    @MainActor func testMountedRustWorkspaceAdoptsRetainedDraftWithoutFlattening() throws {
+        guard RustWorkspaceEditor.isEnabled else { throw XCTSkip("Enable the macOS Rust workspace path.") }
+        _ = NSApplication.shared
+        let root = (0..<4).reduce(URL(fileURLWithPath: #filePath)) { url, _ in url.deletingLastPathComponent() }
+        let demo = try String(contentsOf: root.appendingPathComponent("examples/projects/blazor-todos/README.md"), encoding: .utf8)
+        let fixture = String(repeating: demo, count: 128) + "\r\nRetained tail 🐝\r\n"
+        let font = NSFont.monospacedSystemFont(ofSize: 13, weight: .regular)
+        let seed = try XCTUnwrap(RustEditorSurface(text: fixture, font: font))
+        let original = seed.editor.document.snapshot()
+        XCTAssertGreaterThan(original.length, RustWorkspaceEditor.retainedDraftThreshold)
+        let retained = ExactSourceText(original)
+        let file = FileNode(name: "README.md", path: "README.md", dir: false)
+        let buffer = DocumentBuffer(file: file, text: FileText(path: file.path, content: fixture, hash: "fixture"))
+        buffer.publishNativeSource(retained)
+        XCTAssertFalse(retained.hasMaterializedText)
+
+        let host = NSHostingView(rootView: LanguageEditor(buffer: buffer))
+        let window = NSWindow(contentRect: NSRect(x: 30, y: 30, width: 650, height: 400),
+                              styleMask: [.titled], backing: .buffered, defer: false)
+        window.contentView = host
+        window.orderFront(nil)
+        defer { window.orderOut(nil); window.contentView = nil }
+        host.layoutSubtreeIfNeeded()
+        host.displayIfNeeded()
+        let coordinator = try XCTUnwrap(buffer.rustEditor)
+        let editor = coordinator.surface.editor
+        XCTAssertTrue(editor.window === window)
+        let mounted = editor.document.snapshot()
+        XCTAssertFalse(editor.replace(0..<0, in: original, with: "foreign"),
+                       "The mounted view must own a distinct edit revision")
+        XCTAssertTrue(mounted.hasSameText(as: original))
+        XCTAssertTrue(editor.scroll(toLine: mounted.lineCount - 2))
+        let state = try XCTUnwrap(buffer.sourceEditorState?())
+        XCTAssertTrue(state.attached)
+        XCTAssertEqual(state.sourceRevision, retained)
+        XCTAssertFalse(retained.hasMaterializedText, "Mount, seek and metadata must keep the draft in the rope")
+
+        let replacement = try XCTUnwrap(RustEditorSurface(snapshot: original, font: font))
+        XCTAssertTrue(replacement.editor.replace(original.length..<original.length,
+                                                  in: replacement.editor.document.snapshot(), with: "later"))
+        let next = ExactSourceText(replacement.editor.document.snapshot())
+        buffer.publishNativeSource(next)
+        buffer.selection = NSRange(location: original.length, length: 0)
+        coordinator.synchronize()
+        XCTAssertTrue(coordinator.surface.editor === editor && editor.window === window)
+        XCTAssertEqual(editor.sourceSelection, buffer.selection)
+        XCTAssertEqual(editor.document.snapshot().string(in: original.length..<(original.length + 5)), "later")
+        XCTAssertFalse(editor.replace(0..<0, in: mounted, with: "obsolete"))
+        XCTAssertFalse(next.hasMaterializedText, "Adopting a retained revision must keep the rope intact")
+        XCTAssertEqual(original.string(in: (original.length - 2)..<original.length), "\r\n")
+    }
+
+    @MainActor func testMountedRustWorkspaceAutomaticallyOpensLargePlainFile() async throws {
+        guard ProcessInfo.processInfo.environment["HICKORY_RUST_EDITOR"] == nil else {
+            throw XCTSkip("Unset the runtime editor override to exercise automatic routing.")
+        }
+        let threshold = 8 * 1024 * 1024
+        XCTAssertFalse(RustWorkspaceEditor.shouldMount(path: "build.log", byteCount: threshold - 1))
+        XCTAssertTrue(RustWorkspaceEditor.shouldMount(path: "build.log", byteCount: threshold))
+        XCTAssertTrue(RustWorkspaceEditor.shouldMount(path: "example.cs", byteCount: threshold))
+        XCTAssertFalse(RustWorkspaceEditor.shouldMount(path: "README.MD", byteCount: 199_999))
+        XCTAssertTrue(RustWorkspaceEditor.shouldMount(path: "README.MD", byteCount: 200_000))
+
+        _ = NSApplication.shared
+        let row = "2026-11-29 INFO Rendering the workspace source viewport at a distant line.\r\n"
+        let source = String(repeating: row, count: threshold / row.utf8.count + 1) + "last row 🐝\r\n"
+        let file = FileNode(name: "build-output", path: "build-output", dir: false)
+        let buffer = DocumentBuffer(file: file, text: FileText(path: file.path, content: "Old opening revision\r\n" + source, hash: "fixture"))
+        let host = NSHostingView(rootView: LanguageEditor(buffer: buffer, debugger: nil))
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 650, height: 400),
+                              styleMask: [.titled], backing: .buffered, defer: false)
+        window.contentView = host
+        window.orderFront(nil)
+        defer { window.orderOut(nil); window.contentView = nil }
+        host.layoutSubtreeIfNeeded()
+        host.displayIfNeeded()
+        XCTAssertNil(buffer.rustEditor, "Drawing the first frame must not synchronously index the file")
+        func preview(in view: NSView) -> NSTextView? {
+            if let text = view as? NSTextView, text.accessibilityIdentifier() == "rust-source-opening-preview" {
+                return text
+            }
+            return view.subviews.lazy.compactMap { preview(in: $0) }.first
+        }
+        let openingView = try XCTUnwrap(preview(in: host))
+        let editorHost = try XCTUnwrap(openingView.superview)
+        XCTAssertTrue(openingView.string.hasPrefix("Old opening revision"))
+        XCTAssertFalse(openingView.isEditable)
+        buffer.base = source
+        buffer.text = source
+        for _ in 0..<500 where buffer.visibleDebugLines.isEmpty { try await Task.sleep(for: .milliseconds(2)) }
+        let editor = try XCTUnwrap(buffer.rustEditor?.surface.editor)
+        XCTAssertTrue(editor.window === window)
+        XCTAssertTrue(buffer.rustEditor?.surface.scroll.superview === editorHost)
+        XCTAssertNil(openingView.superview)
+        XCTAssertEqual(buffer.visibleDebugLines.first?.line, 0)
+        let saved = editor.document.snapshot()
+        XCTAssertTrue(saved.matchesText(source), "The mounted editor must adopt the current opening revision")
+        let line = saved.lineCount - 2
+        let tail = try XCTUnwrap(saved.line(line)).lowerBound
+        XCTAssertTrue(buffer.revealDebugLine?(line) == true)
+        XCTAssertTrue(editor.visibleSourceRows().contains { $0.line == line })
+        XCTAssertTrue(window.makeFirstResponder(editor))
+        let history = try XCTUnwrap(editor.undoManager)
+        history.groupsByEvent = false
+        editor.setCaret(tail)
+        history.beginUndoGrouping()
+        editor.insertText("!")
+        history.endUndoGrouping()
+        XCTAssertTrue(buffer.dirty)
+        XCTAssertTrue(buffer.sourceRevision.isRetained)
+        XCTAssertFalse(buffer.sourceRevision.hasMaterializedText)
+        XCTAssertEqual(editor.document.snapshot().string(in: tail..<(tail + 1)), "!")
+        XCTAssertTrue(buffer.undoSource?() == true)
+        XCTAssertTrue(editor.document.snapshot().matchesText(source))
+        XCTAssertFalse(buffer.dirty)
+        XCTAssertTrue(buffer.rustEditor?.surface.editor === editor && editor.window === window)
+        XCTAssertFalse(buffer.sourceRevision.hasMaterializedText)
+        buffer.base = "!" + source.dropFirst()
+        XCTAssertTrue(buffer.dirty)
+        buffer.base = source
+        XCTAssertFalse(buffer.dirty)
+        XCTAssertFalse(buffer.sourceRevision.hasMaterializedText)
+    }
+
+    @MainActor func testMountedRustWorkspaceBlazorWorkload() async throws {
+        let environment = ProcessInfo.processInfo.environment
+        let requested = environment["HICKORY_EDITOR_BENCH_REPETITIONS"]
+        let origin = environment["HICKORY_EDITOR_BENCH_ORIGIN"]
+        guard RustWorkspaceEditor.isEnabled, requested != nil || origin != nil else {
+            throw XCTSkip("Enable the Rust workspace path and choose Blazor fixture copy counts or a fixture server.")
+        }
+        let root = (0..<4).reduce(URL(fileURLWithPath: #filePath)) { url, _ in url.deletingLastPathComponent() }
+        let demo = try String(contentsOf: root.appendingPathComponent("examples/projects/blazor-todos/README.md"), encoding: .utf8)
+        let clock = ContinuousClock()
+        func ms(_ duration: Duration) -> Double {
+            let parts = duration.components
+            return Double(parts.seconds) * 1000 + Double(parts.attoseconds) / 1e15
+        }
+        let sizes = (requested ?? "").split(separator: ",").compactMap { Int($0) }.filter { $0 > 0 }
+        if requested != nil { XCTAssertFalse(sizes.isEmpty, "Choose at least one positive workload size") }
+        let tableHeader = "| Sample | Result |"
+        let richSection = """
+        ## Results 🧪
+
+        The model has **a fitted coefficient** and a useful estimate of $x^2$.
+
+        | Sample | Result |
+        | --- | ---: |
+        | café | 1.5 |
+
+        $$
+        x^2 + y^2
+        $$
+
+        """.replacingOccurrences(of: "\n", with: "\r\n")
+            + String(repeating: "\r\n**Measured** prose repeats with Unicode Δ and ends at a known UTF-16 boundary.\r\n", count: 256)
+        _ = NSApplication.shared
+
+        func measure(_ name: String, source: String, rich: Bool = false,
+                     workspaceFile: FileNode? = nil, engine: Engine? = nil,
+                     reading: FileText? = nil, publishTo fixture: URL? = nil) async throws {
+            let file = workspaceFile ?? FileNode(name: "README.md", path: "README.md", dir: false)
+            let start = clock.now
+            let buffer = DocumentBuffer(file: file, text: reading ?? FileText(path: file.path, content: source, hash: "fixture"))
+            let debugger = engine.map { NativeDebugger(engine: $0) }
+            let host = NSHostingView(rootView: LanguageEditor(buffer: buffer, debugger: debugger))
+            let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 650, height: 400), styleMask: [.titled], backing: .buffered, defer: false)
+            window.contentView = host
+            window.orderFront(nil)
+            defer { window.orderOut(nil); window.contentView = nil }
+            host.layoutSubtreeIfNeeded()
+            host.displayIfNeeded()
+            let firstPaint = start.duration(to: clock.now)
+            if source.utf8.count >= 1_000_000 {
+                XCTAssertNil(buffer.rustEditor, "The source preview paints before the full opening index")
+            }
+            for _ in 0..<500 where buffer.visibleDebugLines.isEmpty { try await Task.sleep(for: .milliseconds(2)) }
+            let mounted = start.duration(to: clock.now)
+            let editor = try XCTUnwrap(buffer.rustEditor?.surface.editor)
+            XCTAssertEqual(buffer.visibleDebugLines.first?.line, 0)
+            let snapshot = editor.document.snapshot()
+            XCTAssertTrue(editor.window === window)
+            let firstLine = try XCTUnwrap(snapshot.line(0))
+            XCTAssertEqual(snapshot.string(in: firstLine), (source as NSString).substring(to: firstLine.upperBound))
+            var richTimings = ""
+            if rich {
+                let text = source as NSString
+                let first = text.range(of: tableHeader).location
+                let last = text.range(of: tableHeader, options: .backwards).location
+                func grid(at offset: Int) -> NSView? {
+                    editor.subviews.first { $0.identifier?.rawValue == "rust-table:\(offset)" }
+                }
+                func hostsSpreadsheet(_ view: NSView) -> Bool {
+                    view is WKWebView || view.subviews.contains { hostsSpreadsheet($0) }
+                }
+                func waitForGrid(at offset: Int) async throws -> NSView {
+                    for _ in 0..<1_000 {
+                        if let grid = grid(at: offset) { return grid }
+                        try await Task.sleep(for: .milliseconds(10))
+                    }
+                    return try XCTUnwrap(grid(at: offset), "\(name): no mounted grid at UTF-16 offset \(offset)")
+                }
+                let originalSelection = editor.sourceSelection
+                let firstGrid = try await waitForGrid(at: first)
+                let firstAttachment = start.duration(to: clock.now)
+                if source.utf8.count > 1_000_000 {
+                    XCTAssertFalse(exactUTF8(buffer.inlineMarkup.source, source), "The opening grid should precede the full index")
+                    firstGrid.layoutSubtreeIfNeeded()
+                    XCTAssertFalse(hostsSpreadsheet(firstGrid), "Opening cells use only the bounded prefix")
+                }
+                for _ in 0..<1_000 {
+                    if exactUTF8(buffer.inlineMarkup.source, source) { break }
+                    try await Task.sleep(for: .milliseconds(10))
+                }
+                XCTAssertTrue(exactUTF8(buffer.inlineMarkup.source, source))
+                XCTAssertTrue(grid(at: first) === firstGrid)
+                for _ in 0..<100 where !hostsSpreadsheet(firstGrid) {
+                    firstGrid.layoutSubtreeIfNeeded()
+                    try await Task.sleep(for: .milliseconds(10))
+                }
+                XCTAssertTrue(hostsSpreadsheet(firstGrid), "Exact indexing upgrades the existing grid in place")
+                let fullScan = start.duration(to: clock.now)
+                let lastLine = try XCTUnwrap(snapshot.line(at: last))
+                let deepStart = clock.now
+                XCTAssertTrue(editor.scroll(toLine: lastLine))
+                host.displayIfNeeded()
+                let lastGrid = try await waitForGrid(at: last)
+                let deepAttachment = deepStart.duration(to: clock.now)
+                if first != last {
+                    XCTAssertNil(firstGrid.superview)
+                    XCTAssertFalse(firstGrid === lastGrid)
+                }
+                XCTAssertEqual(editor.sourceSelection, originalSelection)
+                XCTAssertTrue(exactUTF8(buffer.text, source))
+                richTimings = ", first grid \(ms(firstAttachment)) ms, full scan \(ms(fullScan)) ms, deep grid \(ms(deepAttachment)) ms"
+            }
+            var jumps: [Double] = []
+            for fraction in [0.25, 0.5, 0.75, 0.99] {
+                let line = Int(Double(snapshot.lineCount - 1) * fraction)
+                func reachedLine() -> Bool {
+                    if buffer.visibleDebugLines.contains(where: { $0.line == line }) { return true }
+                    // A merged prose paragraph has one gutter row. Verify
+                    // its gutter and the requested source position separately.
+                    guard rustParagraphWrappingEnabled,
+                          exactUTF8(buffer.inlineMarkup.source, source),
+                          let paragraph = buffer.inlineMarkup.proseParagraphs.first(where: { $0.contains(line) }),
+                          buffer.visibleDebugLines.contains(where: { $0.line == paragraph.lowerBound }),
+                          let target = snapshot.line(line) else { return false }
+                    let rect = editor.firstRect(forCharacterRange: NSRange(location: target.lowerBound, length: 0), actualRange: nil)
+                    let viewport = window.convertToScreen(editor.convert(editor.visibleRect, to: nil))
+                    return !rect.isEmpty && viewport.intersects(rect)
+                }
+                let before = clock.now
+                buffer.navigate?(fraction)
+                let navigated = clock.now
+                XCTAssertTrue(reachedLine(), "\(name): gutter must follow jump to line \(line + 1) before returning")
+                host.displayIfNeeded()
+                let painted = clock.now
+                jumps.append(ms(before.duration(to: painted)))
+                print("Rust workspace jump \(fraction): scroll and gutter \(ms(before.duration(to: navigated))) ms, display flush \(ms(navigated.duration(to: painted))) ms")
+            }
+            let markedStart = try XCTUnwrap(snapshot.line(snapshot.lineCount - 3)).lowerBound
+            XCTAssertTrue(editor.setSelection(NSRange(location: markedStart, length: snapshot.length - markedStart)))
+            let authoredHeight = editor.frame.height
+            func displayMark(_ text: String) -> (update: Duration, paint: Duration) {
+                let start = clock.now
+                let length = text.utf16.count
+                editor.setMarkedText(text, selectedRange: NSRange(location: length, length: 0),
+                                     replacementRange: NSRange(location: NSNotFound, length: 0))
+                let updated = clock.now
+                host.displayIfNeeded()
+                let painted = clock.now
+                XCTAssertTrue(editor.isComposingText)
+                let mark = NSRange(location: markedStart, length: length)
+                XCTAssertEqual(editor.markedRange(), mark)
+                XCTAssertEqual(editor.attributedSubstring(forProposedRange: mark, actualRange: nil)?.string, text)
+                XCTAssertFalse(editor.firstRect(forCharacterRange: editor.selectedRange(), actualRange: nil).isEmpty)
+                XCTAssertTrue(editor.document.snapshot().matches(snapshot))
+                XCTAssertFalse(buffer.dirty)
+                return (start.duration(to: updated), updated.duration(to: painted))
+            }
+            let initialMark = displayMark("候補\n組版")
+            let nextCandidate = displayMark("組版\n候補候補")
+            if !editor.wrapsSourceLines, snapshot.length > RustWorkspaceEditor.retainedDraftThreshold {
+                XCTAssertEqual(editor.frame.height, authoredHeight,
+                               "A one-row candidate shrink must keep the tall AppKit frame during composition")
+            }
+            editor.cancelOperation(nil)
+            XCTAssertEqual(editor.frame.height, authoredHeight)
+            XCTAssertTrue(exactUTF8(buffer.text, source))
+            let history = try XCTUnwrap(editor.undoManager)
+            history.groupsByEvent = false
+            editor.setCaret(snapshot.length)
+            history.beginUndoGrouping()
+            let editStart = clock.now
+            editor.insertText("!")
+            let edited = editStart.duration(to: clock.now)
+            history.endUndoGrouping()
+            if snapshot.length > RustWorkspaceEditor.retainedDraftThreshold {
+                XCTAssertFalse(buffer.sourceRevision.hasMaterializedText, "Typing should retain the Rust draft")
+            }
+            XCTAssertTrue(exactUTF8(buffer.text, source + "!"))
+            XCTAssertTrue(buffer.dirty)
+            XCTAssertTrue(buffer.undoSource?() == true)
+            XCTAssertFalse(buffer.dirty)
+
+            let authored = source as NSString
+            let tail = max(0, authored.length - 256)..<authored.length
+            let changed = try XCTUnwrap(tail.last(where: { (32...126).contains(authored.character(at: $0)) }))
+            let replacement = authored.character(at: changed) == 33 ? "?" : "!"
+            let expected = authored.replacingCharacters(in: NSRange(location: changed, length: 1), with: replacement)
+            history.beginUndoGrouping()
+            let replacementStart = clock.now
+            XCTAssertTrue(editor.replace(changed..<(changed + 1), in: editor.document.snapshot(), with: replacement))
+            let replaced = replacementStart.duration(to: clock.now)
+            history.endUndoGrouping()
+            if snapshot.length > RustWorkspaceEditor.retainedDraftThreshold {
+                XCTAssertFalse(buffer.sourceRevision.hasMaterializedText, "A same-length edit should retain the Rust draft")
+            }
+            XCTAssertTrue(buffer.dirty)
+            XCTAssertTrue(exactUTF8(buffer.text, expected))
+            let undoStart = clock.now
+            XCTAssertTrue(buffer.undoSource?() == true)
+            let restored = undoStart.duration(to: clock.now)
+            XCTAssertFalse(buffer.dirty)
+            if snapshot.length > RustWorkspaceEditor.retainedDraftThreshold {
+                XCTAssertFalse(buffer.sourceRevision.hasMaterializedText, "Undo should verify the baseline without flattening the draft")
+            }
+            XCTAssertTrue(exactUTF8(buffer.text, source))
+            XCTAssertTrue(buffer.redoSource?() == true)
+            XCTAssertTrue(exactUTF8(buffer.text, expected))
+            print("Rust workspace \(name) \(source.utf8.count) bytes: first paint \(ms(firstPaint)) ms, mount and gutter \(ms(mounted)) ms, jump and gutter max \(jumps.max() ?? 0) ms, append \(ms(edited)) ms, same-length edit \(ms(replaced)) ms, undo \(ms(restored)) ms\(richTimings)")
+            print("Rust workspace \(name) marked text: initial update \(ms(initialMark.update)) ms, paint \(ms(initialMark.paint)) ms, next candidate update \(ms(nextCandidate.update)) ms, paint \(ms(nextCandidate.paint)) ms")
+            if let fixture, let engine {
+                let priorGuard = try XCTUnwrap(buffer.savedGuard)
+                let saveStart = clock.now
+                await buffer.save(using: engine)
+                let published = ms(saveStart.duration(to: clock.now))
+                guard !buffer.dirty, buffer.error.isEmpty, let publishedGuard = buffer.savedGuard,
+                      publishedGuard != priorGuard, exactUTF8(buffer.base, expected) else {
+                    XCTFail("Guarded save did not publish the edited source: \(buffer.error)")
+                    return
+                }
+                guard try Data(contentsOf: fixture, options: .mappedIfSafe) == Data(expected.utf8) else {
+                    XCTFail("Guarded save left different bytes on disk")
+                    return
+                }
+                // Confirm that an independent workspace session reads the same
+                // bytes and physical guard after the publishing session returns.
+                let reader = URLSession(configuration: .ephemeral)
+                defer { reader.finishTasksAndInvalidate() }
+                let readback = try await Engine(address: engine.origin.absoluteString, session: reader).file(file)
+                guard exactUTF8(readback.content, expected), readback.save_guard == publishedGuard else {
+                    XCTFail("Independent read did not confirm the published source and guard")
+                    return
+                }
+                print("Rust workspace guarded save \(expected.utf8.count) bytes: \(published) ms, exact disk and server bytes")
+                let workspace = Workspace()
+                workspace.engine = try Engine(address: engine.origin.absoluteString, session: reader)
+                workspace.sourceRootAddress = fixture.deletingLastPathComponent().resolvingSymlinksInPath().path
+                workspace.buffers[file.path] = buffer
+                workspace.layout.activate(file.path, in: "document-group")
+                let model = workspace.sourceHistory
+                await model.open(workspace)
+                let entry = try XCTUnwrap(model.materialListing?.entries.first { $0.outcome == "published" }, model.notice)
+                XCTAssertEqual(entry.before?.sha256, nativeSourceHash(source))
+                XCTAssertEqual(entry.after.sha256, nativeSourceHash(expected))
+                let retained = NSHostingView(rootView: SourceHistoryView(workspace: workspace))
+                let popup = NSWindow(contentRect: NSRect(x: 100, y: 100, width: 560, height: 440),
+                                     styleMask: [.titled], backing: .buffered, defer: false)
+                popup.contentView = retained
+                popup.orderFront(nil)
+                defer { model.close(); popup.orderOut(nil); popup.contentView = nil }
+                for side: SourceMaterialSide in [.before, .after] {
+                    await model.chooseLarge(entry, side: side)
+                    let first = try XCTUnwrap(model.materialPreview?.page, model.notice)
+                    let next = try XCTUnwrap(first.next)
+                    XCTAssertEqual(first.side, side)
+                    XCTAssertEqual(first.offset, 0)
+                    XCTAssertLessThanOrEqual(first.source.utf8.count, 16 * 1024)
+                    await model.moveLargePage(forward: true)
+                    let second = try XCTUnwrap(model.materialPreview?.page, model.notice)
+                    XCTAssertEqual(second.offset, next)
+                    let material = side == .before ? source : expected
+                    XCTAssertEqual(Data((first.source + second.source).utf8), Data(material.utf8.prefix(second.next ?? material.utf8.count)))
+                    retained.layoutSubtreeIfNeeded()
+                    retained.displayIfNeeded()
+                }
+                XCTAssertTrue(exactUTF8(buffer.text, expected))
+                XCTAssertFalse(buffer.dirty)
+                print("Rust workspace Local History previewed both sides in verified UTF-8 pages")
+            }
+        }
+        for copies in sizes {
+            try await measure("Blazor × \(copies)", source: String(repeating: demo, count: copies))
+            try await measure("rich CRLF × \(copies)", source: String(repeating: richSection, count: copies), rich: true)
+        }
+        if let origin {
+            let fixture = try XCTUnwrap(environment["HICKORY_EDITOR_BENCH_FILE"])
+            let url = URL(fileURLWithPath: fixture)
+            let path = url.lastPathComponent
+            let engine = try Engine(address: origin)
+            let expected = try Data(contentsOf: url, options: .mappedIfSafe)
+            let initialRead = clock.now
+            let startup = try await engine.startupSource(path)
+            let startupTime = ms(initialRead.duration(to: clock.now))
+            XCTAssertEqual(Data(startup.content.utf8), expected)
+            let tree = try await engine.files()
+            let file = try XCTUnwrap(tree.tree.first { exactUTF8($0.path, path) })
+            XCTAssertNotNil(file.doc_id)
+            let guardedRead = clock.now
+            let opened = try await engine.file(file)
+            let guardedTime = ms(guardedRead.duration(to: clock.now))
+            XCTAssertEqual(Data(opened.content.utf8), expected)
+            XCTAssertNotNil(opened.save_guard)
+            print("Rust workspace source fetch \(expected.count) bytes: startup \(startupTime) ms, guarded \(guardedTime) ms")
+            let save = environment["HICKORY_EDITOR_BENCH_SAVE"] == "1"
+            if save {
+                let root = url.deletingLastPathComponent().resolvingSymlinksInPath()
+                let marker = root.appendingPathComponent(".hickory-editor-bench-fixture")
+                guard exactUTF8(root.path, startup.root_path),
+                      try String(contentsOf: marker, encoding: .utf8) == "isolated save benchmark\n" else {
+                    throw XCTSkip("Guarded Save timing requires an isolated, marked workspace copy.")
+                }
+            }
+            try await measure("Blazor workspace source", source: opened.content, workspaceFile: file, engine: engine,
+                              reading: opened, publishTo: save ? url : nil)
+        }
+    }
+}
+#endif
+</ui:copy>
+
 ## Assemble the maintained output
 
 Keep construction order explicit; the explanations above describe the decisions at each boundary.
 
-<ui:file path="apps/apple-simple/Tests/ParityTests.swift"><ui:paste select="#simple-7d7b2a4b09-0"/></ui:file>
+<ui:file path="apps/apple-simple/Tests/ParityTests.swift"><ui:paste select="#simple-7d7b2a4b09-0"/><ui:paste select="#apple-blazor-native-viewport-workload"/><ui:paste select="#apple-rust-workspace-witness"/></ui:file>
 
 </ui:doc>

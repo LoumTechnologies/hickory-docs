@@ -56,6 +56,12 @@ Related contracts: [The Editor Reads A Document With The Parser The Server Uses]
 
 This literal construction preserves embedded document syntax and exact file bytes. Its internal reasoning boundaries still need editorial review.
 
+The Markdown preview worker only needs element ranges. It resolves the
+same prefix as the full parser and can return early when neither a tag nor
+a fence can open. When there is markup, the parser keeps element spans
+without storing whole-source and text-node copies. The full structure
+reader still reports errors in documents without elements.
+
 <storycode:entry path="crates/hick-lang/src/structure.rs">
 //! A document's structure as a reader draws it: every tag and every block,
 //! with byte spans, from a parse that never fails.
@@ -72,7 +78,7 @@ This literal construction preserves embedded document syntax and exact file byte
 //! byte-order mark if there is one, so they index the same bytes every other
 //! span in this crate does.
 
-use crate::{HickNode, HickTag, SourceSpan, parse_lenient};
+use crate::{HickNode, HickTag, SourceSpan, parse_lenient, parser::Parser};
 
 /// One tag as written: an opening tag, a self-closing tag, or a closing tag.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -135,6 +141,23 @@ pub struct Structure {
 /// The structure of `source`, from a parse that never fails.
 pub fn structure(source: &str) -> Structure {
     let (doc, error) = parse_lenient(source);
+    project(source, doc, error)
+}
+
+/// Read element blocks for a caller that only needs their source ranges.
+/// Prefix resolution is shared with the parser, including front matter.
+pub fn element_blocks(source: &str) -> Vec<StructureBlock> {
+    let mut parser = Parser::for_element_spans(source);
+    if !parser.may_have_elements() {
+        return Vec::new();
+    }
+    let doc = parser
+        .parse_document()
+        .expect("a lenient parse recovers from every error");
+    project(source, doc, parser.recovered).blocks
+}
+
+fn project(source: &str, doc: crate::HickDocument, error: Option<crate::ParseError>) -> Structure {
     // The parser strips a leading BOM before it counts bytes; a reader that
     // holds the source as given must not.
     let shift = if source.starts_with('\u{feff}') { 3 } else { 0 };
@@ -210,6 +233,24 @@ fn collect_tag(tag: &HickTag, shift: usize, end: usize, out: &mut Structure) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn element_blocks_match_full_structure_with_custom_prefixes_and_recovery() {
+        let ordinary = "C# example: List<string>\n\n<!-- unfinished";
+        assert!(element_blocks(ordinary).is_empty());
+        assert!(structure(ordinary).error.is_some());
+        for source in [
+            "\u{feff}---\r\nprefix: work\r\n---\r\n<work:copy id=\"sample\">unfinished",
+            "<work:doc xmlns:work='http://www.hickorydocs.com/1.0'>\n<work:math>x\n</work:math>\n</work:doc>",
+            "Bare note\n<hick:math>x\n</hick:math>",
+            "```csharp path='Widget.cs'\r\nList<string> list = [];\r\n```\r\n",
+            "~~~patch\n--- a/file\n+++ b/file\n~~~\n",
+        ] {
+            let expected = structure(source).blocks;
+            assert!(!expected.is_empty());
+            assert_eq!(element_blocks(source), expected);
+        }
+    }
 
     fn names(s: &Structure) -> Vec<(&str, usize, usize, bool)> {
         s.tags

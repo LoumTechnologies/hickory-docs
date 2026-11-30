@@ -44,9 +44,9 @@ func coverageEngineMatches(_ current:Engine?,_ original:Engine?)->Bool {
             for buffer in workspace.buffers.values {observe(buffer)}
         }catch{if workspace.coverage === self,coverageEngineMatches(workspace.engine,engine),ticket==read {notice=error.localizedDescription}}}
     }
-    func observe(_ buffer:DocumentBuffer){guard projected[buffer.file.path] != nil else{return};digests.enqueue(buffer.file.path,source:buffer.text,current:{[weak buffer] in buffer?.text})}
+    func observe(_ buffer:DocumentBuffer){guard projected[buffer.file.path] != nil else{return};digests.enqueue(buffer.file.path,source:buffer.sourceRevision,current:{[weak buffer] in buffer?.sourceRevision})}
     func rows(_ buffer:DocumentBuffer)->[CoverageProjectedLine]{
-        guard let expected=record?.identity.source_hashes[buffer.file.path],digests.current(buffer.file.path,source:buffer.text)==expected.lowercased() else{return []}
+        guard let expected=record?.identity.source_hashes[buffer.file.path],digests.current(buffer.file.path,source:buffer.sourceRevision)==expected.lowercased() else{return []}
         return projected[buffer.file.path] ?? []
     }
 }

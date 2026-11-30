@@ -1,0 +1,5 @@
+module HickEditorABI [system] {
+    header "hick_editor.h"
+    link "hick_editor"
+    export *
+}

@@ -30,9 +30,15 @@ in each motion mode. It compares the same DOM editor, text, viewport dimensions
 and scroll position while the floating panel is visible. Media emulation changes
 the user's preference on the same page, exercising live reduced-motion updates.
 
+The opening Markdown replay can run in Chromium, Firefox, or WebKit.
+Set `HICKORY_SIMPLE_BROWSER` to the engine name and run
+`python3 scripts/test-simple-browser.py --rust-opening-markdown-only`.
+It delays final preview replies while the native field stays editable.
+
 <ui:copy id="simple-b622660cef-0">
-import { chromium, expect } from "../apps/web/node_modules/@playwright/test/index.mjs";
+import { chromium, expect, firefox, webkit } from "../apps/web/node_modules/@playwright/test/index.mjs";
 import { createInterface } from "node:readline";
+import { createRequire } from "node:module";
 let browser, page, nativeTable;
 let templateHeldRoute,templateHoldHandler;
 const capabilityGates = new Map();
@@ -52,6 +58,27 @@ const debugRail = () => page.locator(".cm-debug-rail");
 const sourceTestAction = name => debugRail().getByRole("button", {
   name: `Inspect source tests: ${name}`, exact: true, includeHidden: true,
 });
+
+async function observeRustEditor() {
+  await page.addInitScript(() => {
+    const instantiate = WebAssembly.instantiate;
+    window.rustReplacementBatches = [];
+    WebAssembly.instantiate = async (...args) => {
+      const result = await instantiate(...args);
+      const exports = (result.instance ?? result).exports;
+      if (typeof exports.hick_editor_open === "function") {
+        window.rustEditorInstantiated = true;
+        if (result.instance && typeof exports.hick_editor_wasm_replace_many === "function") {
+          return { ...result, instance: { exports: { ...exports, hick_editor_wasm_replace_many(...args) {
+            window.rustReplacementBatches.push(args[4]);
+            return exports.hick_editor_wasm_replace_many(...args);
+          } } } };
+        }
+      }
+      return result;
+    };
+  });
+}
 
 async function selectGutterAction(action) {
   await action.and(page.locator("[data-gutter-icon]")).waitFor({ state: "attached" });
@@ -96,16 +123,1061 @@ try {
       const request = JSON.parse(line);
       let value = null;
       switch (request.action) {
-        case "launch":
-          browser = await chromium.launch({ headless: true });
+        case "launch": {
+          const engine = process.env.HICKORY_SIMPLE_BROWSER ?? "chromium";
+          const browserType = new Map([["chromium", chromium], ["firefox", firefox], ["webkit", webkit]]).get(engine);
+          if (!browserType) throw new Error(`Unsupported Simple Browser test engine: ${engine}`);
+          browser = await browserType.launch({ headless: true });
           // The context outlives its first page so a popup can remain open after that page closes.
           page = await (await browser.newContext({ viewport: { width: 1100, height: 750 } })).newPage();
           page.on("pageerror", error => { pageErrors.push(String(error)); if (pageErrors.length > 8) pageErrors.shift(); });
           page.on("websocket",socket=>{for(const direction of ["framesent","framereceived"])socket.on(direction,({payload})=>{try{if(typeof payload==='string'||payload[0]!==3)return;const value=JSON.parse(new TextDecoder().decode(payload.subarray(1)));debugWire.push({direction,op:value.op,event:value.event,session:value.session,doc:value.doc,stop:value.stop,thread:value.thread,frame:value.frame,request_id:value.request_id,reference:value.reference,about:value.about,message:value.message,source_hash:value.source_hash,source_test:value.source_test?{candidate_id:value.source_test.candidate_id,selection:value.source_test.selection}:undefined});if(debugWire.length>512)debugWire.shift();}catch{}});});
           page.on("request",request=>{if(new URL(request.url()).pathname==="/api/agent-proposals/report"&&request.method()==="POST"){try{proposalReports.push(request.postDataJSON());if(proposalReports.length>8)proposalReports.shift();}catch{}}if(new URL(request.url()).pathname!=="/api/behavior/verify"||request.method()!=="POST")return;const body=request.postData();if(body&&body.length<=1048576){try{behaviorRequests.push(JSON.parse(body));if(behaviorRequests.length>16)behaviorRequests.shift();}catch{}}});
-          if (request.url) await page.goto(request.url); break;
+          if (request.url) await page.goto(request.url);
+          break;
+        }
         case "browser-surface":
           await page.close(); page = await browser.newPage({ viewport: { width: 1100, height: 750 } }); await page.goto(request.url); break;
+        case "rust-opening-markdown": {
+          await page.addInitScript(() => {
+            const NativeWorker = window.Worker;
+            const exact = [];
+            let held = true;
+            let denseDecoded = 0;
+            const parse = JSON.parse;
+            JSON.parse = (...args) => {
+              const value = parse(...args);
+              if (value?.kind === "equation" && value.source === "z_{dense}") denseDecoded++;
+              return value;
+            };
+            window.openingRichReplies = () => exact.filter(({ data }) => data.kind === "index").length;
+            window.openingRichEntries = () => exact.filter(({ data }) => data.kind === "index").map(({ data }) =>
+              data.index.inlines.starts instanceof Uint32Array && data.index.inlines.bytes instanceof Uint8Array
+                ? data.index.items.starts.length + data.index.inlines.starts.length : 0);
+            window.openingDenseDecoded = () => denseDecoded;
+            window.releaseOpeningRichReplies = () => {
+              held = false;
+              for (const { worker, data } of exact) worker.onmessage?.(new MessageEvent("message", { data }));
+            };
+            window.Worker = class extends NativeWorker {
+              constructor(url, options) {
+                super(url, options);
+                if (!/\/RustRichWorker(?:\.ts|-[^/.]+\.js)$/.test(new URL(url, location.href).pathname)) return;
+                this.addEventListener("message", event => {
+                  if (held && event.data.kind !== "opening") {
+                    exact.push({ worker: this, data: event.data });
+                    event.stopImmediatePropagation();
+                  }
+                });
+              }
+            };
+          });
+          await observeRustEditor();
+          const address = new URL(request.url);
+          address.searchParams.set("source-editor", "rust");
+          await page.goto(address.href);
+          await page.waitForFunction(() => window.rustEditorInstantiated === true);
+          await page.getByRole("button", { name: request.path, exact: true }).click();
+          const field = page.getByRole("textbox", { name: request.path, exact: true }).and(page.locator("textarea.rust-editor-field"));
+          await expect(field).toHaveValue(/^# Opening/);
+          const original = await field.elementHandle();
+          const tableButton = page.getByRole("button", { name: "Preview table on line 5", exact: true });
+          const openingEquation = page.locator('.simple-rust-inline-equation[data-equation="a^2"] .katex');
+          const table = page.getByRole("dialog", { name: "Table preview", exact: true });
+          const cell = table.getByRole("gridcell", { name: "23", exact: true });
+          await expect(openingEquation).toBeVisible();
+          await tableButton.click();
+          await expect(table.getByRole("status")).toHaveText("Read-only preview while the full document is scanned.");
+          await table.getByRole("cell", { name: "23", exact: true }).dblclick();
+          await expect(table.locator(".table-panel__input")).toHaveCount(0);
+          await expect.poll(() => page.evaluate(() => window.openingRichReplies()), { timeout: 20_000 }).toBe(1);
+
+          await field.focus();
+          await field.evaluate(node => node.setSelectionRange(2, 2));
+          await page.keyboard.insertText("Revised ");
+          await expect(field).toHaveValue(/^# Revised Opening/);
+          await expect(table.getByRole("status")).toHaveText("Table source changed. Reopen the current table to edit.");
+          await expect(table.getByRole("button", { name: "Show table source" })).toBeDisabled();
+          await table.getByRole("button", { name: "Close table preview" }).click();
+          await tableButton.click();
+          await expect(table.getByRole("status")).toHaveText("Read-only preview while the full document is scanned.");
+          await expect.poll(() => page.evaluate(() => window.openingRichReplies()), { timeout: 20_000 }).toBe(2);
+          const [firstIndexCount, nextIndexCount] = await page.evaluate(() => window.openingRichEntries());
+          expect(firstIndexCount).toBeGreaterThanOrEqual(40_003);
+          expect(nextIndexCount).toBe(firstIndexCount);
+
+          const view = () => field.evaluate(node => [node.selectionStart, node.selectionEnd, node.closest(".rust-editor").scrollTop]);
+          const before = await view();
+          await page.evaluate(() => window.releaseOpeningRichReplies());
+          await expect(table.getByRole("status")).toHaveCount(0);
+          await expect(cell).toBeVisible();
+          expect(await view()).toEqual(before);
+          await cell.dblclick();
+          const edit = table.locator(".table-panel__input");
+          await edit.fill("29");
+          await edit.press("Enter");
+          await expect(field).toHaveValue(/\| standalone \| 29 \|/);
+          await table.getByRole("button", { name: "Close table preview" }).click();
+          await menu("Edit", "Undo text edit");
+          await expect(field).toHaveValue(/^# Revised Opening[\s\S]+\| standalone \| 23 \|/);
+          expect(await field.evaluate((element, previous) => element === previous, original)).toBe(true);
+
+          await page.locator(".rust-editor").evaluate(node => { node.scrollTop = node.scrollHeight; });
+          await expect(field).toHaveValue(/Tail equation/);
+          await expect(page.locator('.simple-rust-inline-equation[data-equation="t^2"] .katex')).toBeVisible({ timeout: 20_000 });
+          expect(await page.evaluate(() => window.openingDenseDecoded())).toBe(0);
+          await page.locator(".rust-editor").evaluate(node => {
+            const field = node.querySelector("textarea");
+            const line = Number.parseFloat(getComputedStyle(field).lineHeight);
+            node.scrollTop = node.scrollHeight - node.clientHeight - 160 * line;
+          });
+          await expect(page.locator('.simple-rust-inline-equation[data-equation="z_{dense}"] .katex').first()).toBeVisible();
+          expect(await page.evaluate(() => window.openingDenseDecoded())).toBeGreaterThan(0);
+          break;
+        }
+        case "rust-inline-viewport": {
+          await page.setViewportSize({ width: 650, height: 350 });
+          await page.addInitScript(() => {
+            const seen = new Map();
+            const parse = JSON.parse;
+            JSON.parse = (...args) => {
+              const value = parse(...args);
+              if (value?.kind === "equation") seen.set(value.source, (seen.get(value.source) ?? 0) + 1);
+              return value;
+            };
+            window.inlinePreviewDecodes = formula => seen.get(formula) ?? 0;
+          });
+          await observeRustEditor();
+          const address = new URL(request.url);
+          address.searchParams.set("source-editor", "rust");
+          address.searchParams.set("source-wrap", "prose");
+          await page.goto(address.href);
+          await page.waitForFunction(() => window.rustEditorInstantiated === true);
+          await page.getByRole("button", { name: request.path, exact: true }).click();
+          const field = page.getByRole("textbox", { name: request.path, exact: true }).and(page.locator("textarea.rust-editor-field"));
+          const original = await field.elementHandle();
+          const viewport = page.locator(".rust-editor");
+          const equation = formula => page.locator(`.simple-rust-inline-equation[data-equation="${formula}"] .katex`);
+          await expect(equation("e^2")).toBeVisible({ timeout: 10_000 });
+          expect(await page.evaluate(() => window.inlinePreviewDecodes("z^2"))).toBe(0);
+          const earlier = await viewport.evaluate(node => {
+            if (node.scrollHeight <= node.clientHeight) throw new Error("The authored line did not wrap far enough");
+            node.scrollTop = node.scrollHeight;
+            return window.inlinePreviewDecodes("e^2");
+          });
+          await expect(equation("z^2")).toBeVisible({ timeout: 10_000 });
+          await expect(equation("e^2")).toHaveCount(0);
+          expect(await page.evaluate(() => window.inlinePreviewDecodes("e^2"))).toBe(earlier);
+          await viewport.evaluate(node => { node.scrollTop = 0; });
+          await expect(equation("e^2")).toBeVisible();
+          expect(await field.evaluate((node, previous) => node === previous, original)).toBe(true);
+          break;
+        }
+        case "rust-code-model-preview": {
+          await observeRustEditor();
+          const address = new URL(request.url);
+          address.searchParams.set("source-editor", "rust");
+          await page.goto(address.href);
+          await page.waitForFunction(() => window.rustEditorInstantiated === true);
+          await page.getByRole("button", { name: request.path, exact: true }).click();
+          const source = page.getByRole("textbox", { name: request.path, exact: true }).and(page.locator("textarea.rust-editor-field"));
+          await expect(source).toHaveValue(/function codeModelQuery/);
+          const mounted = await source.elementHandle();
+          const trigger = page.getByRole("button", { name: "Preview diagram on line 3", exact: true });
+          const dialog = page.getByRole("dialog", { name: "Diagram preview", exact: true });
+          const model = url => url.pathname === "/api/diagram/model";
+          let upstream;
+          let release;
+          const hold = new Promise(resolve => { release = resolve; });
+          const pending = async route => {
+            const response = await route.fetch();
+            upstream = { ok: response.ok(), body: await response.json() };
+            await hold;
+            await route.fulfill({ response });
+          };
+          await page.route(model, pending, { times: 1 });
+          try {
+            await trigger.click();
+            await expect.poll(() => upstream, { timeout: 30000 }).toBeDefined();
+            expect(upstream.ok, JSON.stringify(upstream.body)).toBe(true);
+            await dialog.getByRole("button", { name: "Show diagram source", exact: true }).click();
+            await expect(dialog).not.toBeAttached();
+            expect(await source.evaluate(node => node.value.slice(node.selectionStart, node.selectionEnd)))
+              .toMatch(/^<hick:diagram renderer="code-model">[\s\S]*<\/hick:diagram>$/);
+          } finally {
+            release();
+          }
+          await expect(dialog).not.toBeAttached();
+          expect(await source.evaluate((node, before) => node === before, mounted)).toBe(true);
+          await trigger.click();
+          const node = dialog.getByTestId("graph-node-model");
+          await expect(node.getByText("TypeScript module", { exact: true })).toBeVisible({ timeout: 30000 });
+          await node.click();
+          await expect(page.getByRole("textbox", { name: "model-target.ts", exact: true }).and(page.locator("textarea.rust-editor-field")))
+            .toHaveValue(/export const model = 42/);
+          break;
+        }
+        case "rust-workspace-room": {
+          const require = createRequire(new URL("../apps/web/package.json", import.meta.url));
+          const { Doc, createRelativePositionFromTypeIndex } = require("yjs");
+          const { Awareness, encodeAwarenessUpdate } = require("y-protocols/awareness");
+          const sync = require("y-protocols/sync");
+          const encoding = require("lib0/encoding");
+          const decoding = require("lib0/decoding");
+          const WebSocket = require("ws");
+          const address = new URL(request.url);
+          address.searchParams.set("source-editor", "rust-room");
+          async function openRoomPage(target) {
+            await target.addInitScript(() => {
+              for (const method of ["instantiate", "instantiateStreaming"]) {
+                const original = WebAssembly[method];
+                WebAssembly[method] = async (...args) => {
+                  const result = await original(...args);
+                  if (typeof (result.instance ?? result).exports.hick_editor_replica_open === "function") {
+                    window.rustRoomReady = true;
+                  }
+                  return result;
+                };
+              }
+            });
+            await target.goto(address.href);
+            await target.waitForFunction(() => window.rustRoomReady);
+            const input = target.getByRole("textbox", { name: request.path, exact: true });
+            const file = target.locator(`.file-tree button[title=${JSON.stringify(request.path)}]`);
+            try {
+              await expect(file.or(input).first()).toBeVisible({ timeout: 8000 });
+              if (!await input.isVisible()) await file.click();
+            } catch (error) {
+              throw Error(`Open room tab: ${error}\n${await target.locator("body").innerText()}`);
+            }
+            await expect(input).toHaveValue(/^<h:doc[^\n]+\n# Room 😀\nShared row 000/);
+            return input;
+          }
+          const isRoom = url => url.pathname === "/api/ws" && url.searchParams.get("doc")?.startsWith("doc:");
+          const pending = [];
+          let holding = true;
+          let closed = 0;
+          let connections = 0;
+          let endpoint;
+          await page.routeWebSocket(isRoom, client => {
+            connections++;
+            endpoint = client.url();
+            const server = client.connectToServer();
+            server.onMessage(message => holding ? pending.push(() => client.send(message)) : client.send(message));
+            server.onClose(() => { closed++; client.close(); });
+            client.onClose(() => { closed++; server.close(); });
+          });
+          const writes = [];
+          page.on("request", entry => {
+            if (entry.method() === "PUT" && new URL(entry.url()).pathname.startsWith("/api/source-history/")) writes.push(entry.url());
+          });
+          const isTypesetter = url => /\/katex[^/]*\.js$/.test(url.pathname);
+          let typesetterRequested = false;
+          let releaseTypesetter;
+          const typesetterGate = new Promise(resolve => { releaseTypesetter = resolve; });
+          const holdTypesetter = async route => {
+            typesetterRequested = true;
+            await typesetterGate;
+            await route.continue().catch(() => { /* The tab may have closed. */ });
+          };
+          await page.route(isTypesetter, holdTypesetter);
+          const first = await openRoomPage(page);
+          await expect(first).not.toBeEditable();
+          await first.focus();
+          await page.keyboard.insertText("blocked");
+          await expect(first).toHaveValue(/^<h:doc[^\n]+\n# Room 😀\nShared row 000/);
+          const original = await first.elementHandle();
+          holding = false;
+          for (const release of pending) release();
+          await expect(first).toBeEditable();
+          expect(await first.evaluate((element, original) => element === original, original)).toBe(true);
+          const lineOf = text => request.source.slice(0, request.source.indexOf(text)).split("\n").length;
+          const equations = page.getByRole("button", { name: `Equations on line ${lineOf("Compare")}`, exact: true });
+          const geometry = () => first.evaluate(element => {
+            const { x, y, width, height } = element.getBoundingClientRect();
+            return { x, y, width, height, top: element.closest(".rust-editor").scrollTop };
+          });
+          await expect(equations).toBeVisible();
+          const priorGeometry = await geometry();
+          const inline = page.locator('.simple-rust-inline-equation[data-equation="x^2"]');
+          const bold = page.locator('.simple-rust-mark[data-style="strong"]').filter({ hasText: "bold" });
+          const italic = page.locator('.simple-rust-mark[data-style="em"]').filter({ hasText: "quiet" });
+          const code = page.locator('.simple-rust-mark[data-style="code"]').filter({ hasText: "$literal$" });
+          try {
+            await expect.poll(() => typesetterRequested).toBe(true);
+            await expect(inline).toBeHidden();
+            await expect(bold).toBeVisible();
+            await expect(italic).toBeVisible();
+            await expect(code).toBeVisible();
+            await page.getByRole("button", { name: "Preview table on line " + lineOf("| Name |"), exact: true }).click();
+            const earlyGrid = page.getByRole("dialog", { name: "Table preview", exact: true });
+            await expect(earlyGrid.getByRole("gridcell", { name: "café", exact: true })).toBeVisible();
+            await earlyGrid.getByRole("button", { name: "Close table preview", exact: true }).click();
+          } finally {
+            releaseTypesetter();
+            await page.unroute(isTypesetter, holdTypesetter);
+          }
+          const marked = await bold.boundingBox();
+          if (!marked) throw Error("Bold text has no visible source rectangle.");
+          await page.mouse.click(marked.x + marked.width / 2, marked.y + marked.height / 2);
+          await expect(bold).toBeHidden();
+          expect(await first.evaluate(element => {
+            const start = element.value.indexOf("**bold**");
+            return element.selectionStart >= start && element.selectionStart <= start + "**bold**".length;
+          })).toBe(true);
+          await first.press("Home");
+          await expect(bold).toBeVisible();
+          expect(await geometry()).toEqual(priorGeometry);
+          await expect(inline.locator(".katex")).toBeVisible();
+          const projected = await inline.boundingBox();
+          if (!projected) throw Error("Inline equation has no visible source rectangle.");
+          await page.mouse.click(projected.x + projected.width / 2, projected.y + projected.height / 2);
+          await expect(inline).toBeHidden();
+          expect(await first.evaluate(element => {
+            const start = element.value.indexOf("$x^2$");
+            return element.selectionStart >= start && element.selectionStart <= start + "$x^2$".length;
+          })).toBe(true);
+          await first.press("Home");
+          await expect(inline.locator(".katex")).toBeVisible();
+          expect(await geometry()).toEqual(priorGeometry);
+          await equations.click();
+          const preview = page.getByRole("dialog", { name: "Equations", exact: true });
+          await expect(preview.getByRole("button", { name: /^Preview equation [0-9]+$/ })).toHaveCount(2);
+          await preview.getByRole("button", { name: "Preview equation 1", exact: true }).click();
+          await expect(preview.getByRole("math", { name: "x^2", exact: true }).locator(".katex")).toBeVisible();
+          expect(await geometry()).toEqual(priorGeometry);
+          await preview.getByRole("button", { name: "Show equation source", exact: true }).click();
+          expect(await first.evaluate(element => element.value.slice(element.selectionStart, element.selectionEnd))).toBe("$x^2$");
+          await expect(preview).not.toBeAttached();
+          await expect(page.getByRole("button", { name: `Preview equation on line ${lineOf("$fenced$")}`, exact: true })).toHaveCount(0);
+          const block = page.locator('.simple-rust-block-equation[data-equation*="z^2"]');
+          const dollars = page.locator('.simple-rust-block-equation[data-equation*="w^2"]');
+          const mixed = page.locator('.simple-rust-block-equation[data-equation="v^2"]');
+          await expect(block.locator(".katex-display")).toBeVisible();
+          await expect(dollars.locator(".katex-display")).toBeVisible();
+          await expect(mixed).toBeHidden();
+          const beforeBlock = await geometry();
+          const box = await block.boundingBox();
+          if (!box) throw Error("Display equation has no visible source rows.");
+          expect(box.height).toBe(54);
+          await page.mouse.click(box.x + 8, box.y + 27);
+          await expect(block).toBeHidden();
+          expect(await first.evaluate(element => {
+            const body = element.value.indexOf("z^2");
+            return element.selectionStart >= body && element.selectionStart <= body + 3;
+          })).toBe(true);
+          await first.press("ArrowUp");
+          await first.press("ArrowUp");
+          await expect(block.locator(".katex-display")).toBeVisible();
+          expect(await geometry()).toEqual(beforeBlock);
+          await page.getByRole("button", { name: `Preview equation on line ${lineOf("<h:math>")}`, exact: true }).click();
+          await expect(preview.getByRole("math", { name: /z\^2/ }).locator(".katex")).toBeVisible();
+          await page.keyboard.press("Escape");
+          await expect(preview).not.toBeAttached();
+          const peer = new Doc();
+          const source = peer.getText("source");
+          const awareness = new Awareness(peer);
+          const wire = new WebSocket(endpoint, { origin: address.origin });
+          function send(write) {
+            const packet = encoding.createEncoder();
+            encoding.writeUint8(packet, 0);
+            encoding.writeVarUint(packet, 0);
+            write(packet);
+            wire.send(encoding.toUint8Array(packet));
+          }
+          wire.on("error", () => { /* A missing connection fails the sync assertion. */ });
+          wire.on("open", () => send(packet => sync.writeSyncStep1(packet, peer)));
+          wire.on("message", frame => {
+            if (frame[0] !== 0) return;
+            const message = decoding.createDecoder(frame.subarray(1));
+            while (decoding.hasContent(message)) {
+              const kind = decoding.readVarUint(message);
+              if (kind === 1) { decoding.readVarUint8Array(message); continue; }
+              if (kind !== 0) return;
+              const reply = encoding.createEncoder();
+              sync.readSyncMessage(message, reply, peer, wire);
+              if (encoding.length(reply)) send(packet => encoding.writeUint8Array(packet, encoding.toUint8Array(reply)));
+            }
+          });
+          let receivedEdits = 0;
+          peer.on("update", (update, origin) => {
+            if (origin === wire) receivedEdits++;
+            else send(packet => sync.writeUpdate(packet, update));
+          });
+          try {
+            await expect.poll(() => source.toString()).toBe(request.source);
+            await first.press("Home");
+            await expect(inline.locator(".katex")).toBeVisible();
+            const point = createRelativePositionFromTypeIndex(source, source.toString().indexOf("$x^2$") + 2);
+            const publishPeerCaret = state => {
+              awareness.setLocalState(state);
+              const packet = encoding.createEncoder();
+              encoding.writeUint8(packet, 0);
+              encoding.writeVarUint(packet, 1);
+              encoding.writeVarUint8Array(packet, encodeAwarenessUpdate(awareness, [peer.clientID]));
+              wire.send(encoding.toUint8Array(packet));
+            };
+            publishPeerCaret({ cursor: { anchor: point, head: point } });
+            await expect(inline).toBeHidden();
+            publishPeerCaret(null);
+            await expect(inline.locator(".katex")).toBeVisible();
+            const blockPoint = createRelativePositionFromTypeIndex(source, source.toString().indexOf("z^2") + 1);
+            publishPeerCaret({ cursor: { anchor: blockPoint, head: blockPoint } });
+            await expect(block).toBeHidden();
+            publishPeerCaret(null);
+            await expect(block.locator(".katex-display")).toBeVisible();
+            const tablePreview = page.getByRole("dialog", { name: "Table preview", exact: true });
+            const editCell = async (before, after) => {
+              await tablePreview.getByRole("gridcell", { name: before, exact: true }).dblclick();
+              const field = tablePreview.locator(".table-panel__input");
+              await field.fill(after);
+              await field.press("Enter");
+              await expect(tablePreview.getByRole("gridcell", { name: after, exact: true })).toBeVisible();
+            };
+            const tableGeometry = await geometry();
+            await page.getByRole("button", { name: `Preview table on line ${lineOf("| Name |")}`, exact: true }).click();
+            await expect(tablePreview.getByTestId("table-panel")).toBeVisible();
+            expect(await geometry()).toEqual(tableGeometry);
+            await editCell("7", "9");
+            await editCell("café", "équipe");
+            const afterMarkdown = request.source.replace("| café | 7 |", "| équipe | 9 |");
+            await expect.poll(() => source.toString()).toBe(afterMarkdown);
+            await tablePreview.getByRole("gridcell", { name: "équipe", exact: true }).dblclick();
+            const draft = tablePreview.locator(".table-panel__input");
+            await draft.fill("stale draft");
+            const count = source.toString().indexOf("| équipe | 9 |") + "| équipe | ".length;
+            peer.transact(() => { source.delete(count, 1); source.insert(count, "11"); });
+            await expect(tablePreview.getByText("Table source changed. Reopen the current table to edit.", { exact: true })).toBeVisible();
+            await draft.press("Enter");
+            const afterPeer = afterMarkdown.replace("| équipe | 9 |", "| équipe | 11 |");
+            expect(source.toString()).toBe(afterPeer);
+            await tablePreview.getByRole("button", { name: "Close table preview", exact: true }).click();
+            await page.getByRole("button", { name: `Preview table on line ${lineOf("<h:table")}`, exact: true }).click();
+            await editCell("8", "10");
+            const tableEdited = afterPeer.replace("score,8", "score,10");
+            await expect.poll(() => source.toString()).toBe(tableEdited);
+            await tablePreview.getByRole("button", { name: "Close table preview", exact: true }).click();
+            const selectHeading = input => {
+              const offset = input.value.indexOf("Room 😀");
+              input.setSelectionRange(offset, offset);
+            };
+            await first.focus();
+            await first.evaluate(selectHeading);
+            await page.keyboard.insertText("Live ");
+            await expect.poll(() => source.toString()).toBe(tableEdited.replace("Room 😀", "Live Room 😀"));
+            const viewport = page.locator(".rust-editor");
+            await viewport.evaluate(element => { element.scrollTop = 92 * 18 + 3; });
+            await expect(first).toHaveValue(/Shared row 095/);
+            await viewport.click({ position: { x: 35, y: 8 } });
+            await first.evaluate(element => {
+              const text = "Shared row 095 😀";
+              const start = element.value.indexOf(text);
+              element.setSelectionRange(start, start + text.length, "backward");
+            });
+            const before = await viewport.evaluate(element => element.scrollTop);
+            expect(before).toBeGreaterThan(1600);
+            await page.locator('.file-tree button[title="notes.txt"]').click();
+            await expect(editor("notes.txt")).toBeEditable();
+            await expect(first).not.toBeAttached();
+            peer.transact(() => {
+              source.insert(source.toString().indexOf("Room 😀"), "Peer ");
+              source.insert(source.toString().indexOf("Shared row 002"), "Remote row 😀\r\n");
+              const emoji = source.toString().indexOf("003 😀") + 4;
+              source.delete(emoji, "😀".length);
+              source.insert(emoji, "🐝β");
+              const selectedText = "Shared row 095 😀";
+              const selected = source.toString().indexOf(selectedText);
+              source.insert(selected + selectedText.length, "]");
+              source.insert(selected, "[");
+            });
+            const expected = tableEdited.replace("Room 😀", "Live Peer Room 😀")
+              .replace("Shared row 002", "Remote row 😀\r\nShared row 002")
+              .replace("003 😀", "003 🐝β").replace("Shared row 095 😀", "[Shared row 095 😀]");
+            // Observe the engine's real disk read before showing the tab again.
+            const id = new URL(endpoint).searchParams.get("doc").slice(4);
+            await expect.poll(async () => {
+              const response = await page.request.get(new URL(`/api/docs/${id}`, address).href);
+              return (await response.json()).source;
+            }).toBe(expected);
+            await page.getByRole("tab", { name: request.path, exact: false }).click();
+            expect(await first.evaluate((element, original) => element === original, original)).toBe(true);
+            expect(await first.evaluate(element => ({
+              text: element.value.slice(element.selectionStart, element.selectionEnd),
+              direction: element.selectionDirection,
+              top: element.closest(".rust-editor").scrollTop,
+            }))).toEqual({ text: "Shared row 095 😀", direction: "backward", top: before + 18 });
+            await expect(page.getByLabel("Document status").getByText("Live room · saved", { exact: true })).toBeVisible();
+            // Undo the local heading after a peer edits that same line while the tab is detached.
+            const beforeReplay = receivedEdits;
+            await menu("Edit", "Undo text edit");
+            await expect.poll(() => source.toString()).toBe(expected.replace("Live Peer Room", "Peer Room"));
+            expect(receivedEdits).toBe(beforeReplay + 1);
+            await menu("Edit", "Redo text edit");
+            await expect.poll(() => source.toString()).toBe(expected);
+            expect(receivedEdits).toBe(beforeReplay + 2);
+            const shortcut = process.platform === "darwin" ? "Meta" : "Control";
+            const priorUpdates = receivedEdits;
+            await first.press(`${shortcut}+f`);
+            const find = page.getByRole("dialog", { name: "Find in document" });
+            const query = find.getByRole("textbox", { name: "Find", exact: true });
+            await query.fill("Shared row 01");
+            await find.getByRole("textbox", { name: "Replace", exact: true }).fill("Grouped 🐝 row 01");
+            await find.getByRole("button", { name: "Replace all", exact: true }).click();
+            await expect(find.getByRole("status")).toHaveText("Replaced 10 matches.");
+            await expect.poll(() => source.toString()).toBe(expected.replaceAll("Shared row 01", "Grouped 🐝 row 01"));
+            expect(receivedEdits).toBe(priorUpdates + 1);
+            await query.press("Escape");
+            await first.press(`${shortcut}+z`);
+            await expect.poll(() => source.toString()).toBe(expected);
+            expect(receivedEdits).toBe(priorUpdates + 2);
+
+            // A peer can still write inside a grouped replacement. Undo must keep that peer's text.
+            const unit = "⟿🐝", run = unit.repeat(256), replacementRun = "é".repeat(256);
+            const runAt = expected.indexOf("Live Peer Room");
+            const withRun = expected.slice(0, runAt) + run + expected.slice(runAt);
+            peer.transact(() => source.insert(runAt, run));
+            await viewport.evaluate(element => { element.scrollTop = 0; });
+            await expect(first).toHaveValue(/⟿🐝⟿🐝/);
+            const beforeDense = receivedEdits;
+            await first.press(`${shortcut}+f`);
+            await query.fill(unit);
+            await find.getByRole("textbox", { name: "Replace", exact: true }).fill("é");
+            await find.getByRole("button", { name: "Replace all", exact: true }).click();
+            await expect(find.getByRole("status")).toHaveText("Replaced 256 matches.");
+            await expect.poll(() => source.toString()).toBe(withRun.replace(run, replacementRun));
+            expect(receivedEdits).toBe(beforeDense + 1);
+            const peerMarker = "🧵";
+            peer.transact(() => source.insert(runAt + 128, peerMarker));
+            await expect(first).toHaveValue(/é🧵é/);
+            await query.press("Escape");
+            await first.press(`${shortcut}+z`);
+            await expect.poll(() => source.toString().replace(peerMarker, "")).toBe(withRun);
+            expect(source.toString()).toContain(peerMarker);
+            expect(receivedEdits).toBe(beforeDense + 2);
+            peer.transact(() => {
+              source.delete(source.toString().indexOf(peerMarker), peerMarker.length);
+              source.delete(runAt, run.length);
+            });
+            expect(source.toString()).toBe(expected);
+            await expect(page.getByLabel("Document status").getByText("Live room · saved", { exact: true })).toBeVisible();
+            await page.keyboard.press(process.platform === "darwin" ? "Meta+s" : "Control+s");
+            expect(writes).toHaveLength(0);
+            await viewport.evaluate(element => { element.scrollTop = element.scrollHeight; });
+            await expect(first).toHaveValue(/Tail equation/);
+            await expect(page.locator('.simple-rust-inline-equation[data-equation="t^2"] .katex')).toBeVisible();
+            await page.getByRole("button", { name: `Close ${request.path}`, exact: true }).click();
+            await expect(first).not.toBeAttached();
+            await expect.poll(() => closed).toBeGreaterThan(0);
+
+            await page.route(url => url.pathname === `/api/docs/${id}`, async route => {
+              const response = await route.fetch();
+              const doc = await response.json();
+              await route.fulfill({ response, json: { ...doc, save_guard: doc.save_guard + "-changed" } });
+            });
+            await page.locator(`.file-tree button[title=${JSON.stringify(request.path)}]`).click();
+            await expect(page.getByLabel("Document status").getByText("Live room · saved source changed", { exact: true })).toBeVisible();
+            await expect(first).not.toBeEditable();
+            await first.focus();
+            await page.keyboard.insertText("blocked");
+            await viewport.evaluate(element => { element.scrollTop = 0; });
+            await expect(first).toHaveValue(/# Live Peer Room 😀\nShared row 000[^\n]+\nShared row 001[^\n]+\nRemote row 😀\n/);
+            expect(source.toString()).toBe(expected);
+            expect(writes).toHaveLength(0);
+          } finally { wire.close(); awareness.destroy(); peer.destroy(); }
+
+          const roomsBefore = connections;
+          const isRichWorker = url => /\/RustRichWorker-[^/]+\.js$/.test(url.pathname);
+          let workerRequested = false;
+          let releaseRichWorker;
+          const richGate = new Promise(resolve => { releaseRichWorker = resolve; });
+          const holdRichWorker = async route => {
+            workerRequested = true;
+            await richGate;
+            await route.continue().catch(() => { /* The pane may have closed. */ });
+          };
+          await page.route(isRichWorker, holdRichWorker);
+          await page.locator(`.file-tree button[title=${JSON.stringify(request.oversized)}]`).click();
+          const guarded = page.getByRole("textbox", { name: request.oversized, exact: true });
+          await expect(guarded).toBeEditable();
+          await expect(guarded).toHaveValue(/# Oversized room 😀/);
+          const field = await guarded.elementHandle();
+          expect((await guarded.inputValue()).length).toBeLessThanOrEqual(32_768);
+          const leading = page.locator('.simple-rust-inline-equation[data-equation="a^2"] .katex');
+          try {
+            await expect.poll(() => workerRequested).toBe(true);
+            await expect(leading).toBeHidden();
+            await expect(guarded).toBeEditable();
+          } finally {
+            releaseRichWorker();
+            await page.unroute(isRichWorker, holdRichWorker);
+          }
+          await expect(leading).toBeVisible();
+          const localViewport = page.locator(".rust-editor");
+          await localViewport.evaluate(element => { element.scrollTop = element.scrollHeight; });
+          await expect(guarded).toHaveValue(/b\^2/);
+          await expect(page.locator('.simple-rust-block-equation[data-equation*="b^2"] .katex-display')).toBeVisible();
+          await localViewport.evaluate(element => { element.scrollTop = 0; });
+          await expect(guarded).toHaveValue(/# Oversized room 😀/);
+          await page.getByRole("button", { name: "Preview table on line 6", exact: true }).click();
+          const localTable = page.getByRole("dialog", { name: "Table preview", exact: true });
+          await localTable.getByRole("gridcell", { name: "23", exact: true }).dblclick();
+          const localCell = localTable.locator(".table-panel__input");
+          await localCell.fill("29");
+          await localCell.press("Enter");
+          await expect(localTable.getByRole("gridcell", { name: "29", exact: true })).toBeVisible();
+          await localTable.getByRole("button", { name: "Close table preview", exact: true }).click();
+          const saveShortcut = process.platform === "darwin" ? "Meta" : "Control";
+          await guarded.press(saveShortcut + "+z");
+          await expect(guarded).toHaveValue(/\| standalone \| 23 \|/);
+          await guarded.press(saveShortcut + "+Shift+z");
+          await expect(guarded).toHaveValue(/\| standalone \| 29 \|/);
+          expect(writes).toHaveLength(0);
+          await guarded.focus();
+          await guarded.evaluate(input => {
+            const start = input.value.indexOf("Oversized room");
+            input.setSelectionRange(start, start + "Oversized".length);
+          });
+          await page.keyboard.insertText("Saved oversized");
+          await expect(guarded).toHaveValue(/# Saved oversized room 😀/);
+          await page.keyboard.press(process.platform === "darwin" ? "Meta+s" : "Control+s");
+          await expect(page.getByLabel("Document status").getByText("Saved", { exact: true })).toBeVisible({ timeout: 20_000 });
+          expect(await guarded.evaluate((element, previous) => element === previous, field)).toBe(true);
+          expect(connections).toBe(roomsBefore);
+          expect(writes).toHaveLength(1);
+          const currentUrl = new URL(new URL(writes[0]).pathname.replace("/source-history", ""), address);
+          const saved = await (await page.request.get(currentUrl.href)).json();
+          const refusedSource = saved.source + "x".repeat(8 * 1024 * 1024 - Buffer.byteLength(saved.source) + 1);
+          const refused = await page.request.put(writes[0], { data: {
+            version: 1, request_id: "e".repeat(32), save_guard: saved.save_guard, source: refusedSource,
+            expected: { source: saved.source, disk: saved.source },
+          } });
+          expect(refused.status()).toBe(409);
+          expect(await refused.text()).toContain("8 MiB limit");
+          expect((await (await page.request.get(currentUrl.href)).json()).save_guard).toBe(saved.save_guard);
+          break;
+        }
+        case "rust-startup-source": {
+          const startup = await page.context().newPage();
+          try {
+            await startup.addInitScript(() => {
+              const owner = new Promise(resolve => { window.releaseStartupOwner = resolve; });
+              const rustReady = new Promise(resolve => {
+                const instantiate = WebAssembly.instantiate;
+                WebAssembly.instantiate = async (...args) => {
+                  const result = await instantiate(...args);
+                  if (typeof (result.instance ?? result).exports.hick_editor_open === "function") resolve();
+                  return result;
+                };
+              });
+              const load = window.fetch;
+              window.fetch = async (resource, options) => {
+                const path = new URL(resource, window.location.href).pathname;
+                // Release the raw source once Rust is available, independently
+                // of the tree and the later authoritative file response.
+                if (path === "/api/startup-source") await rustReady;
+                if (path === "/api/files") await owner;
+                return load(resource, options);
+              };
+            });
+            const address = new URL(request.url);
+            address.searchParams.set("source-editor", "rust");
+            address.searchParams.set("path", request.path);
+            await startup.goto(address.href, { waitUntil: "domcontentloaded" });
+            const input = startup.getByRole("textbox", { name: request.path, exact: true })
+              .and(startup.locator("textarea.rust-editor-field"));
+            await expect(input).toHaveValue(/Startup row 000/);
+            await expect(input).not.toBeEditable();
+            const original = await input.elementHandle();
+            const readView = () => input.evaluate(node => ({
+              source: node.value, start: node.selectionStart, end: node.selectionEnd,
+              direction: node.selectionDirection, top: node.closest(".rust-editor").scrollTop,
+            }));
+            await input.focus();
+            await startup.keyboard.insertText("denied");
+            await expect(input).toHaveValue(/Startup row 000/);
+            const viewport = startup.locator(".rust-editor");
+            await viewport.evaluate(node => { node.scrollTop = 1_440; });
+            await expect(input).not.toHaveValue(/^Startup row 000/);
+            await input.evaluate(node => {
+              const visibleRow = node.value.indexOf("Startup row 081");
+              if (visibleRow < 0) throw Error("The virtual window did not reach the selected row.");
+              node.setSelectionRange(visibleRow, visibleRow + 5, "backward");
+            });
+            const before = await readView();
+            expect(before.top).toBeGreaterThan(0);
+            expect(before.end - before.start).toBe(5);
+            await startup.evaluate(() => window.releaseStartupOwner());
+            await expect(input).toBeEditable();
+            expect(await input.evaluate((node, first) => node === first, original)).toBe(true);
+            expect(await readView()).toEqual(before);
+            await startup.keyboard.press("Home");
+            await startup.keyboard.insertText("edited");
+            await expect(input).toHaveValue(/edited/);
+          } finally {
+            await startup.close();
+          }
+          break;
+        }
+        case "rust-workspace-source": {
+          await observeRustEditor();
+          let releaseWasM;
+          const held = new Promise(resolve => { releaseWasM = resolve; });
+          const isRustAsset = url => /\/hick_editor(?:-[0-9a-f]{20})?\.wasm$/.test(new URL(url).pathname);
+          await page.route(isRustAsset, async route => {
+            await held;
+            await route.continue();
+          });
+          const location = new URL(request.url);
+          location.searchParams.set("source-editor", "rust");
+          await page.goto(location.href);
+          await page.getByRole("button", { name: "notes.txt", exact: true }).click();
+          const standard = editor("notes.txt");
+          await standard.waitFor();
+          const mounted = await standard.elementHandle();
+          await standard.press("End");
+          await page.keyboard.insertText(" unsaved");
+          const wasmResponse = page.waitForResponse(response => isRustAsset(response.url()));
+          releaseWasM();
+          const served = await wasmResponse;
+          const hashed = /\/assets\/hick_editor-[0-9a-f]{20}\.wasm$/.test(new URL(served.url()).pathname);
+          if (!served.ok() || !served.headers()["content-type"]?.startsWith("application/wasm") || hashed !== request.built) {
+            throw new Error("The Simple Browser server did not serve its packaged Rust editor as WebAssembly.");
+          }
+          await page.waitForFunction(() => window.rustEditorInstantiated === true);
+          if (!await standard.evaluate((node, previous) => node === previous, mounted) || await standard.innerText() !== "before unsaved") {
+            throw new Error("The late Rust module replaced the already edited source pane.");
+          }
+          // Standalone Markdown uses its rich rail without a room. Editing
+          // and saving it still use the authored text and guarded doc route.
+          const markdownPath = "rust-standalone.md";
+          await page.getByRole("button", { name: markdownPath, exact: true }).click();
+          const markdown = page.getByRole("textbox", { name: markdownPath, exact: true }).and(page.locator("textarea.rust-editor-field"));
+          await expect(markdown).toHaveValue(/Standalone equation/);
+          await expect(page.locator('.simple-rust-inline-equation[data-equation="x^2"] .katex')).toBeVisible();
+          await page.getByRole("button", { name: "Preview table on line 3", exact: true }).click();
+          const markdownTable = page.getByRole("dialog", { name: "Table preview" });
+          await expect(markdownTable.getByRole("gridcell", { name: "café", exact: true })).toBeVisible();
+          await markdownTable.getByRole("button", { name: "Close table preview", exact: true }).click();
+          const mountedMarkdown = await markdown.elementHandle();
+          const authoredMarkdown = await markdown.inputValue();
+          await page.getByRole("button", { name: "Preview diagram on line 7", exact: true }).click();
+          const diagram = page.getByRole("dialog", { name: "Diagram preview", exact: true });
+          await expect(diagram.locator(".diagram-figure svg")).toBeVisible();
+          await diagram.getByRole("button", { name: "Show diagram source", exact: true }).click();
+          await expect(diagram).not.toBeAttached();
+          expect(await markdown.evaluate(node => node.value.slice(node.selectionStart, node.selectionEnd)))
+            .toBe('<hick:diagram renderer="mermaid">\nflowchart LR\nA[Compile] --> B[Run]\n</hick:diagram>');
+          await page.getByRole("button", { name: "Preview diagram on line 12", exact: true }).click();
+          await expect(diagram.getByTestId("graph-node-main")).toBeVisible();
+          await page.keyboard.press("Escape");
+          await expect(diagram).not.toBeAttached();
+          await page.getByRole("button", { name: "Preview diagram on line 12", exact: true }).click();
+          await diagram.getByRole("button", { name: "Add node", exact: true }).click();
+          await expect(markdown).toHaveValue(/"id": "node-2"/);
+          await expect(diagram).not.toBeAttached();
+          await menu("Edit", "Undo text edit");
+          await expect(markdown).toHaveValue(authoredMarkdown);
+          expect(await markdown.evaluate((node, before) => node === before, mountedMarkdown)).toBe(true);
+          await markdown.focus();
+          await markdown.evaluate(node => node.setSelectionRange(0, 0));
+          await page.keyboard.insertText("!");
+          await expect(markdown).toHaveValue(/^!Standalone equation/);
+          const guardedDocument = url => url.pathname.startsWith("/api/source-history/docs/");
+          const savedDocument = response => response.request().method() === "PUT" && guardedDocument(new URL(response.url()));
+          let releaseSave;
+          const heldSave = new Promise(resolve => { releaseSave = resolve; });
+          let captureUpload;
+          const upload = new Promise(resolve => { captureUpload = resolve; });
+          const holdSave = async route => {
+            captureUpload(route.request());
+            await heldSave;
+            await route.continue();
+          };
+          await page.route(guardedDocument, holdSave, { times: 1 });
+          const firstSave = page.waitForResponse(savedDocument);
+          await menu("File", "Save");
+          try {
+            const request = await upload;
+            const { source } = request.postDataJSON();
+            expect(source).toMatch(/^!Standalone equation/);
+            await expect(markdown).toBeEditable();
+            await markdown.focus();
+            await markdown.evaluate(node => node.setSelectionRange(0, 0));
+            await page.keyboard.insertText("?");
+            await expect(markdown).toHaveValue(/^\?!Standalone equation/);
+            await menu("Edit", "Undo text edit");
+            await expect(markdown).toHaveValue(/^!Standalone equation/);
+            await menu("Edit", "Redo text edit");
+            await expect(markdown).toHaveValue(/^\?!Standalone equation/);
+          } finally {
+            releaseSave();
+          }
+          const firstResponse = await firstSave;
+          const firstReceipt = await firstResponse.json();
+          expect(firstResponse.ok()).toBe(true);
+          expect(firstReceipt.path).toBe(markdownPath);
+          expect(firstReceipt.history?.outcome).toBe("published");
+          await expect(page.getByRole("tab", { name: `${markdownPath} •`, exact: true })).toBeVisible();
+          await expect(markdown).toHaveValue(/^\?!Standalone equation/);
+          await expect.poll(async () => {
+            const loaded = await page.request.get(new URL(`/api/docs/${firstReceipt.id}`, location).href);
+            return (await loaded.json()).source;
+          }).toMatch(/^!Standalone equation/);
+
+          const secondSave = page.waitForResponse(savedDocument);
+          await menu("File", "Save");
+          const secondResponse = await secondSave;
+          const secondReceipt = await secondResponse.json();
+          expect(secondResponse.ok()).toBe(true);
+          expect(secondReceipt.history?.outcome).toBe("published");
+          await expect(page.getByRole("tab", { name: markdownPath, exact: true })).toBeVisible();
+
+          await page.getByRole("button", { name: request.path, exact: true }).click();
+          const source = page.getByRole("textbox", { name: request.path, exact: true }).and(page.locator("textarea.rust-editor-field"));
+          await source.waitFor();
+          if (await source.evaluate(node => node.value.length) > 4096) throw new Error("The Rust pane attached an unbounded input.");
+          await source.press("End");
+          await page.keyboard.insertText("!");
+          if (!await source.evaluate(node => node.value.includes("🐝tail!"))) throw new Error("The Rust pane did not edit the visible tail.");
+          await source.press("Shift+ArrowLeft");
+          await source.press("Shift+ArrowLeft");
+          const rustInput = await source.elementHandle();
+          const viewState = () => source.evaluate(node => ({
+            text: node.value, start: node.selectionStart, end: node.selectionEnd, direction: node.selectionDirection,
+            pan: node.closest(".rust-editor").scrollLeft,
+          }));
+          const suspended = await viewState();
+          if (suspended.start === suspended.end || suspended.direction !== "backward" || suspended.pan <= 0) {
+            throw new Error(`Could not arrange a non-collapsed, horizontally panned Rust selection: ${JSON.stringify(suspended).slice(0, 120)}`);
+          }
+          const tab = path => page.getByRole("tab", { name: `${path} •`, exact: true });
+          await tab("notes.txt").click();
+          await standard.waitFor();
+          if (!await standard.evaluate((node, previous) => node === previous, mounted) || await standard.innerText() !== "before unsaved") {
+            throw new Error("Returning after WASM load lost the original standard editor or its unsaved draft.");
+          }
+          await tab(request.path).click();
+          await source.waitFor();
+          if (!await source.evaluate((node, previous) => node === previous, rustInput) || JSON.stringify(await viewState()) !== JSON.stringify(suspended)) {
+            throw new Error("The Rust tab discarded its native input, selection or scroll when it was switched away.");
+          }
+          for (const name of ["rust-peer-a.txt", "rust-peer-b.txt", "rust-peer-c.txt"]) {
+            await page.getByRole("button", { name, exact: true }).click();
+            await page.getByRole("textbox", { name, exact: true }).and(page.locator("textarea.rust-editor-field")).waitFor();
+          }
+          await tab(request.path).click();
+          await source.waitFor();
+          if (await source.evaluate((node, previous) => node === previous, rustInput) || JSON.stringify(await viewState()) !== JSON.stringify(suspended)) {
+            throw new Error("The inactive pane eviction either retained the native input or lost the saved view state.");
+          }
+          const restoredInput = await source.elementHandle();
+          await menu("Edit", "Undo text edit");
+          await expect(source).toHaveValue(/🐝tail\n?$/);
+          await source.press("Meta+Shift+z");
+          await expect(source).toHaveValue(/🐝tail!\n?$/);
+          await source.press("Meta+z");
+          await expect(source).toHaveValue(/🐝tail\n?$/);
+          await menu("Edit", "Redo text edit");
+          await expect(source).toHaveValue(/🐝tail!\n?$/);
+          const save = page.waitForResponse(response => response.request().method() === "PUT" && new URL(response.url()).pathname === "/api/source-history/file");
+          await menu("File", "Save");
+          const response = await save;
+          const receipt = await response.json();
+          if (!response.ok() || receipt.path !== request.path || receipt.history?.outcome !== "published") {
+            throw new Error(`The Rust draft did not use guarded source publication: ${response.status()} ${JSON.stringify(receipt).slice(0, 400)}`);
+          }
+          await page.getByRole("button", { name: `Close ${request.path}`, exact: true }).click();
+          await source.waitFor({ state: "detached" });
+          await page.getByRole("button", { name: request.path, exact: true }).click();
+          await source.waitFor();
+          if (await source.evaluate((node, previous) => node === previous, restoredInput)) throw new Error("Closing a saved tab retained its Rust input.");
+          await source.press("Meta+z");
+          await expect(source).toHaveValue(/🐝tail!\n?$/);
+
+          const position = page.getByLabel("Document status").getByLabel("Editor position", { exact: true });
+          const prior = await position.innerText();
+          const peerName = "rust-peer-a.txt";
+          const peer = page.getByRole("textbox", { name: peerName, exact: true }).and(page.locator("textarea.rust-editor-field"));
+          await page.evaluate(detail => {
+            window.dispatchEvent(new CustomEvent("hickory:open-location", { detail }));
+          }, { path: peerName, line: 2, character: 3, expectedSource: "Peer source\r\nA🐝B tail\r\n" });
+          await peer.waitFor();
+          await expect(position).toHaveText("Ln 2, Col 4");
+          if (!request.built) {
+            const selection = await peer.evaluate(node => node.selectionStart);
+            await page.evaluate(async path => {
+              const { revealLine } = await import("/src/lib/revealLine.ts");
+              revealLine(path, 2, 2, { source: "Peer source\r\nA🐝B tail\r\n", current: () => true });
+              revealLine(path, 1, 0, { source: "obsolete content", current: () => true });
+            }, peerName);
+            if (await peer.evaluate(node => node.selectionStart) !== selection) throw new Error("The Rust pane applied an invalid or stale source coordinate.");
+          }
+
+          await menu("Edit", "Navigate back");
+          await source.waitFor();
+          await expect(position).toHaveText(prior);
+          await menu("Edit", "Navigate forward");
+          await peer.waitFor();
+          await expect(position).toHaveText("Ln 2, Col 4");
+
+          const findPath = "rust-find.txt";
+          await page.getByRole("button", { name: findPath, exact: true }).click();
+          const findSource = page.getByRole("textbox", { name: findPath, exact: true });
+          await findSource.waitFor();
+          const editorBox = () => findSource.locator("xpath=ancestor::div[contains(@class,'simple-rust-source-host')]").boundingBox();
+          const beforeFind = await editorBox();
+          await menu("Edit", "Find and replace");
+          const find = page.getByRole("dialog", { name: "Find in document" });
+          const query = find.getByRole("textbox", { name: "Find", exact: true });
+          await expect(query).toBeFocused();
+          if (JSON.stringify(await editorBox()) !== JSON.stringify(beforeFind)) throw new Error("Find changed the editor viewport.");
+          const selected = () => findSource.evaluate(node => node.value.slice(node.selectionStart, node.selectionEnd));
+          await query.fill("🐝Marker");
+          await query.press("Enter");
+          await expect.poll(selected).toBe("🐝Marker");
+          await query.press("Enter");
+          await expect.poll(selected).toBe("🐝marker");
+          await query.press("Shift+Enter");
+          await expect.poll(selected).toBe("🐝Marker");
+          await query.press("Shift+Enter");
+          await expect.poll(selected).toBe("🐝marker");
+          await find.getByLabel("Match case").check();
+          await query.press("Enter");
+          await expect.poll(selected).toBe("🐝Marker");
+          await find.getByRole("textbox", { name: "Replace", exact: true }).fill("🐝changed");
+          const replace = find.getByRole("button", { name: "Replace match" });
+          await findSource.press("Home");
+          await replace.click();
+          await expect(find.getByRole("status")).toHaveText("Selection changed. Find the match again.");
+          await query.press("Enter");
+          await expect.poll(selected).toBe("🐝Marker");
+          await replace.click();
+          await expect(find.getByRole("status")).toHaveText("Replaced match.");
+          await expect(findSource).toHaveValue(/🐝changed/);
+          await query.press("Escape");
+          await expect(find).toHaveCount(0);
+          await expect(findSource).toBeFocused();
+          await menu("Edit", "Undo text edit");
+          await expect(findSource).toHaveValue(/🐝Marker/);
+          await findSource.press("Meta+f");
+          await expect(query).toBeFocused();
+          await query.fill("[not a regex");
+          await query.press("Enter");
+          await expect(find.getByRole("status")).toHaveText("No matches.");
+          await query.fill("🐝Marker");
+          await find.getByRole("textbox", { name: "Replace", exact: true }).fill("é");
+          await find.getByRole("button", { name: "Replace all", exact: true }).click();
+          await expect(find.getByRole("status")).toHaveText("Replaced 2 matches.");
+          await query.press("Enter");
+          await expect(find.getByRole("status")).toHaveText("No matches.");
+          await query.press("Escape");
+          await menu("Edit", "Undo text edit");
+          await expect.poll(selected).toBe("🐝Marker");
+          await findSource.press("Meta+f");
+          await query.fill("🐝Marker");
+          await query.press("Enter");
+          await expect.poll(selected).toBe("🐝marker");
+          await query.press("Enter");
+          await expect.poll(selected).toBe("🐝Marker");
+          await query.press("Escape");
+          await menu("Edit", "Redo text edit");
+          const batchSave = page.waitForResponse(response => response.request().method() === "PUT" && new URL(response.url()).pathname === "/api/source-history/file");
+          await menu("File", "Save");
+          const batchResponse = await batchSave;
+          const batchReceipt = await batchResponse.json();
+          if (!batchResponse.ok() || batchReceipt.path !== findPath || batchReceipt.history?.outcome !== "published") {
+            throw new Error("The grouped replacements were not published through the guarded save route.");
+          }
+          await findSource.press("Meta+f");
+          await find.getByLabel("Regular expression").check();
+          await query.fill("^(a+)+z");
+          await query.press("Enter");
+          await expect(find.getByRole("status")).toHaveText("Finding…");
+          await expect(find.getByRole("status")).toHaveText("The expression took too long. Try a simpler pattern.");
+          await query.press("Enter");
+          await expect(find.getByRole("status")).toHaveText("Finding…");
+          await query.fill("é");
+          await query.press("Enter");
+          await expect.poll(selected).toBe("é");
+          await query.press("Escape");
+
+          const regexPath = "rust-regex.txt";
+          await page.getByRole("button", { name: regexPath, exact: true }).click();
+          const regexSource = page.getByRole("textbox", { name: regexPath, exact: true });
+          await regexSource.waitFor();
+          await menu("Edit", "Find and replace");
+          await find.getByLabel("Regular expression").check();
+          await query.fill("[");
+          await query.press("Enter");
+          await expect(find.getByRole("status")).toHaveText(/invalid regular expression/i);
+          await query.fill("(?=name=)");
+          await query.press("Enter");
+          await expect(find.getByRole("status")).toHaveText("Match ending at line 1, column 1.");
+          await query.press("Enter");
+          await expect(position).toHaveText("Ln 2, Col 1");
+          await query.fill("(name=12\\nname=34)");
+          await query.press("Enter");
+          await expect.poll(() => regexSource.evaluate(node => node.value.slice(node.selectionStart, node.selectionEnd)))
+            .toBe("name=12\nname=34");
+          await find.getByRole("textbox", { name: "Replace", exact: true }).fill("<$1>");
+          await find.getByRole("button", { name: "Replace match", exact: true }).click();
+          await expect(regexSource).toHaveValue("<name=12\nname=34>\n😀 keep\n");
+          await query.press("Escape");
+          await menu("Edit", "Undo text edit");
+          await expect(regexSource).toHaveValue("name=12\nname=34\n😀 keep\n");
+          await regexSource.press("Meta+f");
+          await find.getByLabel("Regular expression").check();
+          await query.fill("^name=(\\d+)$");
+          await find.getByRole("textbox", { name: "Replace", exact: true }).fill("value=$1");
+          await find.getByRole("button", { name: "Replace all", exact: true }).click();
+          await expect(find.getByRole("status")).toHaveText("Replaced 2 matches.");
+          await query.press("Escape");
+          await menu("Edit", "Undo text edit");
+          await expect(regexSource).toHaveValue("name=12\nname=34\n😀 keep\n");
+          await menu("Edit", "Redo text edit");
+          await expect(regexSource).toHaveValue("value=12\nvalue=34\n😀 keep\n");
+          const regexSave = page.waitForResponse(response => response.request().method() === "PUT" && new URL(response.url()).pathname === "/api/source-history/file");
+          await menu("File", "Save");
+          const regexResponse = await regexSave;
+          const regexReceipt = await regexResponse.json();
+          if (!regexResponse.ok() || regexReceipt.path !== regexPath || regexReceipt.history?.outcome !== "published") {
+            throw new Error("The regex replacements were not published through the guarded save route.");
+          }
+
+          // Both ends of this backward selection are inside occurrences in one long run.
+          // Keep those source boundaries, the logical count, and the batch small.
+          const densePath = "rust-dense-find.txt";
+          await page.getByRole("button", { name: densePath, exact: true }).click();
+          const dense = page.getByRole("textbox", { name: densePath, exact: true }).and(page.locator("textarea.rust-editor-field"));
+          await expect(dense).toHaveValue(/x🐝x🐝x🐝x🐝/);
+          await dense.evaluate(node => {
+            const start = node.value.indexOf("x🐝");
+            node.focus();
+            node.setSelectionRange(start + 4, start + 10, "backward");
+            window.rustReplacementBatches.length = 0;
+          });
+          const denseSelection = (token) => dense.evaluate((node, marker) => {
+            const start = node.value.indexOf(marker);
+            return [node.selectionStart - start, node.selectionEnd - start, node.selectionDirection];
+          }, token);
+          await menu("Edit", "Find and replace");
+          await query.fill("x🐝");
+          await find.getByRole("textbox", { name: "Replace", exact: true }).fill("é");
+          await find.getByRole("button", { name: "Replace all", exact: true }).click();
+          await expect(find.getByRole("status")).toHaveText("Replaced 350000 matches.");
+          await expect.poll(() => denseSelection("é")).toEqual([2, 4, "backward"]);
+          expect(await page.evaluate(() => window.rustReplacementBatches)).toEqual([3]);
+          await query.press("Escape");
+          await menu("Edit", "Undo text edit");
+          await expect.poll(() => denseSelection("x🐝")).toEqual([4, 10, "backward"]);
+          await menu("Edit", "Redo text edit");
+          await expect.poll(() => denseSelection("é")).toEqual([2, 4, "backward"]);
+          expect(await page.evaluate(() => window.rustReplacementBatches)).toEqual([3, 3, 3]);
+          const denseSave = page.waitForResponse(response => response.request().method() === "PUT" && new URL(response.url()).pathname === "/api/source-history/file");
+          await menu("File", "Save");
+          expect((await (await denseSave).json()).path).toBe(densePath);
+          break;
+        }
         case "workspace-welcome": {
           const files = "**/api/files";
           const unavailable = route => route.abort();

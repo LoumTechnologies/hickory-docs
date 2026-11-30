@@ -94,18 +94,34 @@ struct Engine {
         }
         origin = url; self.session = session
     }
-    func request<T: Decodable>(_ method: String, _ path: String, query: [URLQueryItem] = [], body: [String: Any]? = nil) async throws -> T {
+    private func exchange(_ method: String, _ path: String, query: [URLQueryItem],
+                          body: [String: Any]? = nil, accept: String? = nil, uploadFile: URL? = nil) async throws -> (Data, HTTPURLResponse) {
         var components = URLComponents(url: origin, resolvingAgainstBaseURL: false)!
         components.path = path; components.queryItems = query.isEmpty ? nil : query
         var request = URLRequest(url: components.url!); request.httpMethod = method; request.timeoutInterval = 30
+        if let accept {
+            request.setValue(accept, forHTTPHeaderField: "Accept")
+            request.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
+        }
         if let body { request.httpBody = try JSONSerialization.data(withJSONObject: body); request.setValue("application/json", forHTTPHeaderField: "Content-Type") }
-        let (data, response) = try await session.data(for: request)
+        let (data, response): (Data, URLResponse)
+        if let uploadFile {
+            request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            (data, response) = try await session.upload(for: request, fromFile: uploadFile)
+        } else {
+            (data, response) = try await session.data(for: request)
+        }
         guard let response = response as? HTTPURLResponse else { throw EngineError(message: "No server response. Check the workspace address and reconnect.") }
         guard (200..<300).contains(response.statusCode) else {
             let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
             let detail = object?["error"] as? String ?? String(data: data.prefix(600), encoding: .utf8) ?? "Request refused"
             throw EngineError(message: "\(detail) (HTTP \(response.statusCode)). Check the server and retry after reviewing its current state.")
         }
+        return (data, response)
+    }
+    func request<T: Decodable>(_ method: String, _ path: String, query: [URLQueryItem] = [], body: [String: Any]? = nil,
+                               accept: String? = nil, uploadFile: URL? = nil) async throws -> T {
+        let (data, _) = try await exchange(method, path, query: query, body: body, accept: accept, uploadFile: uploadFile)
         if path=="/api/launch-profiles"{try validateNativeJSON(data,canonicalVersionKeys:["debug_protocol"])}
         if path.hasSuffix("/fence-debug"){try validateNativeReviewJSON(data,maxBytes:4096,versionKeys:["version","opening_line"],label:"Recorded fence Debug")}
         if path.hasSuffix("/fence-construction") {
@@ -129,19 +145,86 @@ struct Engine {
         return WorkspaceSearchResult(hits: result.files.flatMap { file in file.matches.flatMap { row in row.at.map { occurrence in WorkspaceSearchHit(path: file.path, line: row.line, text: row.text, column: occurrence.column, sourceHash: file.source_hash, generatedBy: file.generated_by) } } }, truncated: result.truncated)
     }
     func files() async throws -> FileTree { try await request("GET", "/api/files") }
+    private struct SourceMetadata: Decodable {
+        let path: String
+        let hash: String?
+        let save_guard: String?
+        let save_guard_reason: String?
+        let version: Int?
+        let root_path: String?
+        let workspace_id: String?
+    }
+    private enum SourceReply {
+        case raw(SourceMetadata, String)
+        case legacy(Data)
+    }
+    private func readSource(_ path: String, query: [URLQueryItem] = []) async throws -> SourceReply {
+        let mediaType = "application/vnd.hickory.source+utf8"
+        let (data, response) = try await exchange("GET", path, query: query, accept: mediaType)
+        guard response.value(forHTTPHeaderField: "Content-Type") == mediaType else { return .legacy(data) }
+        guard data.count <= 40 * 1024 * 1024,
+              response.value(forHTTPHeaderField: "Content-Length").flatMap(Int.init) == data.count,
+              let encoded = response.value(forHTTPHeaderField: "X-Hickory-Source-Metadata"),
+              encoded.utf8.count <= 32 * 1024 else {
+            throw EngineError(message: "The source response has an invalid size or missing identity. Reopen the file.")
+        }
+        let base64 = encoded.replacingOccurrences(of: "-", with: "+").replacingOccurrences(of: "_", with: "/")
+        let padding = String(repeating: "=", count: (4 - base64.utf8.count % 4) % 4)
+        guard let metadata = Data(base64Encoded: base64 + padding), let source = Self.decodeSourceUTF8(data) else {
+            throw EngineError(message: "The source response is malformed. Reopen the file.")
+        }
+        if path == "/api/startup-source" {
+            try validateNativeReviewJSON(metadata, maxBytes: 32 * 1024, versionKeys: ["version"], label: "Startup source")
+        }
+        return .raw(try JSONDecoder().decode(SourceMetadata.self, from: metadata), source)
+    }
+    private static func decodeSourceUTF8(_ data: Data) -> String? {
+        if #available(macOS 15, iOS 18, *) {
+            return String(validating: data, as: UTF8.self)
+        }
+        guard let decoded = String(data: data, encoding: .utf8) else { return nil }
+        // Foundation consumes the first BOM. It is part of the source bytes.
+        return data.starts(with: [0xef, 0xbb, 0xbf]) ? "\u{feff}" + decoded : decoded
+    }
     func startupSource(_ path: String) async throws -> NativeStartupSource {
-        let reply: NativeStartupSource = try await request("GET", "/api/startup-source", query: [URLQueryItem(name: "path", value: path)])
+        let reply: NativeStartupSource
+        switch try await readSource("/api/startup-source", query: [URLQueryItem(name: "path", value: path)]) {
+        case let .raw(fields, text):
+            reply = NativeStartupSource(version: fields.version ?? 0, path: fields.path, content: text,
+                                        root_path: fields.root_path ?? "", workspace_id: fields.workspace_id)
+        case let .legacy(data):
+            try validateNativeReviewJSON(data, maxBytes: 64 * 1024 * 1024, versionKeys: ["version"], label: "Startup source")
+            reply = try JSONDecoder().decode(NativeStartupSource.self, from: data)
+        }
         guard reply.version == 1, exactUTF8(path, reply.path), !reply.root_path.isEmpty else {
             throw EngineError(message: "The server returned a different startup source. Open its exact path in Files.")
         }
         return reply
     }
     func file(_ file: FileNode) async throws -> FileText {
-        if let id = file.doc_id {
-            let document: SavedDocument = try await request("GET", "/api/docs/" + id)
-            return FileText(path: document.path ?? file.path, content: document.source, hash: "", save_guard: document.save_guard, save_guard_reason: document.save_guard_reason)
+        let text: FileText
+        let route = file.doc_id.map { "/api/docs/" + $0 } ?? "/api/file"
+        let query = file.doc_id == nil ? [URLQueryItem(name: "path", value: file.path)] : []
+        switch try await readSource(route, query: query) {
+        case let .raw(fields, content):
+            if file.doc_id == nil && fields.hash == nil {
+                throw EngineError(message: "The source response is missing its saved revision. Reopen the file.")
+            }
+            text = FileText(path: fields.path, content: content, hash: file.doc_id == nil ? fields.hash ?? "" : "",
+                            save_guard: fields.save_guard, save_guard_reason: fields.save_guard_reason)
+        case let .legacy(data):
+            if file.doc_id != nil {
+                let document = try JSONDecoder().decode(SavedDocument.self, from: data)
+                text = FileText(path: document.path ?? file.path, content: document.source, hash: "",
+                                save_guard: document.save_guard, save_guard_reason: document.save_guard_reason)
+            } else {
+                text = try JSONDecoder().decode(FileText.self, from: data)
+            }
         }
-        return try await request("GET", "/api/file", query: [URLQueryItem(name: "path", value: file.path)])
+        guard exactUTF8(text.path, file.path) else {
+            throw EngineError(message: "The server returned a different source. Open its exact path in Files.")
+        }
+        return text
     }
     @MainActor func save(_ buffer: DocumentBuffer, text: String, base: String, hash: String) async throws -> String {
         if let id = buffer.file.doc_id {
@@ -189,7 +272,7 @@ struct InlineReceipt: Decodable, Identifiable {
 }
 struct InlineReceiptPage: Decodable { var document: String; var source_hash: String; var blocks: [InlineReceipt] }
 func nativeSourceHash(_ source: String) -> String { SHA256.hash(data: Data(source.utf8)).map { String(format: "%02x", $0) }.joined() }
-struct NativeSemanticToken { var range: NSRange; var kind: String }
+struct NativeSemanticToken: Sendable { var range: NSRange; var kind: String }
 struct NativeDiagnostic: Identifiable {
     var id: Int; var message: String; var severity: Int; var range: NSRange?
     var location: SemanticLocation? = nil
@@ -249,24 +332,43 @@ func languagePosition(_ source: String, _ offset: Int) -> [String: Int] {
     return ["line": line, "character": end - start]
 }
 func decodeNativeTokens(_ data: [Int], legend: [String], source: String) -> [NativeSemanticToken] {
-    guard data.count % 5 == 0 else { return [] }
-    let lines = source.components(separatedBy: "\n")
-    var starts = [0]
-    for line in lines.dropLast() { starts.append(starts.last! + line.utf16.count + 1) }
-    var row = 0, column = 0, result: [NativeSemanticToken] = []
+    guard !data.isEmpty, data.count % 5 == 0 else { return [] }
+    let text = source as NSString
+    let units = text.length
+    func ending(from start: Int) -> Int {
+        let newline = text.range(of: "\n", options: .literal, range: NSRange(location: start, length: units - start))
+        return newline.location == NSNotFound ? units : newline.location
+    }
+
+    var row = 0, column = 0
+    var line = 0, lower = 0, upper = ending(from: 0)
+    var result: [NativeSemanticToken] = []
     for index in stride(from: 0, to: data.count, by: 5) {
         let delta = data[index], start = data[index + 1], length = data[index + 2], type = data[index + 3]
-        guard delta >= 0, start >= 0, length > 0, delta <= lines.count, start <= source.utf16.count else { return [] }
-        row += delta; column = delta == 0 ? column + start : start
-        guard row < lines.count, column <= lines[row].utf16.count, length <= lines[row].utf16.count - column,
+        guard !Task.isCancelled, delta >= 0, start >= 0, start <= units, length > 0 else { return [] }
+        let (nextRow, rowOverflow) = row.addingReportingOverflow(delta)
+        let (nextColumn, columnOverflow) = (delta == 0 ? column : 0).addingReportingOverflow(start)
+        guard !rowOverflow, !columnOverflow else { return [] }
+        row = nextRow
+        column = nextColumn
+        while line < row && upper < units {
+            line += 1
+            lower = upper + 1
+            upper = ending(from: lower)
+            if line % 256 == 0, Task.isCancelled { return [] }
+        }
+        if upper == units, delta > line + 1 { return [] }
+        let lineLength = upper - lower
+        guard line == row, column <= lineLength, length <= lineLength - column,
               type >= 0, type < legend.count else { continue }
-        result.append(NativeSemanticToken(range: NSRange(location: starts[row] + column, length: length), kind: legend[type]))
+        result.append(NativeSemanticToken(range: NSRange(location: lower + column, length: length), kind: legend[type]))
     }
     return result
 }
 // Rebase display-only spans through the smallest UTF-16 replacement. Discard
 // crossed tokens; retain the tentative classification when typing inside one token.
 func rebaseNativeTokens(_ tokens: [NativeSemanticToken], from old: String, to new: String) -> [NativeSemanticToken] {
+    guard !tokens.isEmpty else { return [] }
     let before = Array(old.utf16), after = Array(new.utf16)
     var prefix = 0, suffix = 0
     while prefix < min(before.count, after.count), before[prefix] == after[prefix] { prefix += 1 }
@@ -396,15 +498,28 @@ func validateNativeSourcePreparation(_ raw:Any,source:String,requireParsed:Bool=
         refreshTask?.cancel(); inspectionID = UUID(); completionID = UUID(); navigationID = UUID()
         if locationStatus == "Searching…" { locationStatus = "Source or provider changed. Run the query again." }
         if let buffer {
-            tokens = rebaseNativeTokens(tokens, from: tokenSource, to: buffer.text)
-            tokenSource = buffer.text
-            buffer.renderLanguage?(tokens, buffer.text)
+            if buffer.sourceRevision.isRetained {
+                tokens = []
+                tokenSource = ""
+            } else {
+                tokens = rebaseNativeTokens(tokens, from: tokenSource, to: buffer.text)
+                tokenSource = buffer.text
+                buffer.renderLanguage?(tokens, buffer.text)
+            }
         }
         let current = epoch
         let completionAtChange = completionID
         refreshTask = Task { [weak self] in
             try? await Task.sleep(for: .milliseconds(300))
             guard let self, !Task.isCancelled, self.epoch == current else { return }
+            if let buffer = self.buffer, buffer.sourceRevision.isRetained {
+                let revision = buffer.sourceEditIdentity
+                let captured = buffer.sourceRevision
+                let reader = Task.detached(priority: .utility) { captured.text }
+                _ = await reader.value
+                guard !Task.isCancelled, self.epoch == current, self.buffer === buffer,
+                      buffer.sourceEditIdentity == revision else { return }
+            }
             self.sync()
             if self.showingSuggestions {
                 Task { [weak self] in await self?.inspect() }
@@ -420,7 +535,18 @@ func validateNativeSourcePreparation(_ raw:Any,source:String,requireParsed:Bool=
                     let result = try await self.request("textDocument/semanticTokens/full", ["textDocument": ["uri": self.uri]]) as? [String: Any]
                     guard !Task.isCancelled, exactUTF8(self.buffer?.text,source), self.epoch == current else { return }
                     let data = result?["data"] as? [Int]
-                    let fresh = decodeNativeTokens(data ?? [], legend: self.legend, source: source)
+                    let legend = self.legend
+                    let fresh: [NativeSemanticToken]
+                    if let data, !data.isEmpty {
+                        let job = Task.detached(priority: .utility) {
+                            decodeNativeTokens(data, legend: legend, source: source)
+                        }
+                        fresh = await withTaskCancellationHandler(operation: { await job.value }, onCancel: { job.cancel() })
+                        guard !Task.isCancelled, self.epoch == current, self.legend == legend,
+                              exactUTF8(self.buffer?.text, source) else { return }
+                    } else {
+                        fresh = []
+                    }
                     if !fresh.isEmpty || (attempt == 4 && data?.isEmpty == true) {
                         self.tokens = fresh; self.tokenSource = source
                         self.buffer?.renderLanguage?(self.tokens, source)

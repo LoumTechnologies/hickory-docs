@@ -284,11 +284,13 @@ class MainActivity : ComponentActivity() {
 
 private fun multipleSelectionCommands(workspace: Workspace): List<WorkspaceCommand> {
     val buffer = workspace.currentBuffer ?: return emptyList()
-    val source = buffer.text
-    if (buffer.multiSource != source || buffer.multiRanges.size < 2) return emptyList()
+    // Opening a menu needs no document read when there are no selection edits.
+    if (buffer.multiRanges.size < 2) return emptyList()
+    val source = buffer.multiSource ?: return emptyList()
+    if (!buffer.matchesSource(source)) return emptyList()
     val revision = buffer.multiSelectionRevision
-    fun current() = workspace.currentBuffer === buffer && buffer.text == source &&
-        buffer.multiSource == source && buffer.multiSelectionRevision == revision
+    fun current() = workspace.currentBuffer === buffer && buffer.multiSelectionRevision == revision &&
+        buffer.multiSource == source && buffer.matchesSource(source)
     return listOf(
         WorkspaceCommand("editor.editSelections", "Edit selections", "Edit", null) {
             if (current()) buffer.showMulti = true

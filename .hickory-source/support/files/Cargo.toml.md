@@ -51,7 +51,7 @@ patch; do not edit or rehash the captured package.
 <book:patch id="compose-hickory-workspace" after="workspace-scaffold">
 --- a/Cargo.toml
 +++ b/Cargo.toml
-@@ -1,6 +1,91 @@
+@@ -1,6 +1,92 @@
 -[package]
 -name = "hickory_docs"
 -version = "0.1.0"
@@ -62,6 +62,7 @@ patch; do not edit or rehash the captured package.
 +resolver = "3"
 +members = [
 +    "crates/hick-coverage",
++    "crates/hick-editor",
 +    "crates/hick-profile",
 +    "crates/hick-case",
 +    "crates/hick-context-protocol",

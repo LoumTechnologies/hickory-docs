@@ -192,6 +192,19 @@ export function parseProtocolJson(raw:string,limits?:{bytes:number;depth:number;
 ### `request`
 
 <storycode:copy id="f-1e909407d4cd-request">
+async function requestResponse(path: string, init: RequestInit): Promise<Response> {
+  for (;;) {
+    const res = await fetch(path, init);
+    if (res.ok) return res;
+    if (res.status === 503 && res.headers.get("x-hickory-startup") === "pending") {
+      await res.body?.cancel();
+      await waitForWorkspace();
+      continue;
+    }
+    throw await apiError(res);
+  }
+}
+
 export async function request<T>(
   method: string,
   path: string,
@@ -207,25 +220,93 @@ export async function request<T>(
   // Preserve the exact requested bytes if preparation postpones dispatch;
   // editing a form while waiting must not change an already submitted act.
   const encoded = body === undefined ? undefined : JSON.stringify(body);
-  for (;;) {
-    const res = await fetch(path, {
+  const res = await requestResponse(path, {
       ...(keepalive ? { keepalive: true } : {}),
       method,
       headers,
       body: encoded,
-    });
-    if (!res.ok) {
-      if (res.status === 503 && res.headers.get("x-hickory-startup") === "pending") {
-        await res.body?.cancel();
-        await waitForWorkspace();
-        continue;
-      }
-      throw await apiError(res);
-    }
-    if (res.status === 204) return undefined as T;
-    if(path.startsWith('/api/templates/')||path.startsWith('/api/behavior/')||path.startsWith('/api/source-history')||path.startsWith('/api/git/conflict-resolution/')||path.startsWith('/api/agent-proposals')||path.startsWith('/api/workspace/recovery')){const raw=await res.text(),value=parseProtocolJson(raw,path.startsWith('/api/workspace/recovery')?{bytes:128*1024*1024,depth:64,containers:65536}:undefined);return decodeRaw?decodeRaw(raw):value as T;}
-    return decodeRaw?decodeRaw(await res.text()):(await res.json()) as T;
+  });
+  if (res.status === 204) return undefined as T;
+  if(path.startsWith('/api/templates/')||path.startsWith('/api/behavior/')||path.startsWith('/api/source-history')||path.startsWith('/api/git/conflict-resolution/')||path.startsWith('/api/agent-proposals')||path.startsWith('/api/workspace/recovery')){const raw=await res.text(),value=parseProtocolJson(raw,path.startsWith('/api/workspace/recovery')?{bytes:128*1024*1024,depth:64,containers:65536}:undefined);return decodeRaw?decodeRaw(raw):value as T;}
+  return decodeRaw?decodeRaw(await res.text()):(await res.json()) as T;
+}
+
+// Read identity from the small header. TextDecoder's ignoreBOM retains the
+// original leading scalar when it is part of the authored source.
+async function readSource<T>(path: string, key: "source" | "content"): Promise<T> {
+  if (mockHandler) return await mockHandler("GET", path, undefined) as T;
+  const media = "application/vnd.hickory.source+utf8";
+  const res = await requestResponse(path, { method: "GET", headers: { Accept: media } });
+  if (res.headers.get("content-type") !== media) return await res.json() as T;
+  const encoded = res.headers.get("x-hickory-source-metadata");
+  const length = res.headers.get("content-length");
+  const size = Number(length);
+  if (!encoded || encoded.length > 32 * 1024 || !/^[A-Za-z0-9_-]+$/.test(encoded) ||
+      length === null || !/^\d+$/.test(length) || size > 40 * 1024 * 1024) {
+    await res.body?.cancel();
+    throw Error("Source response has an invalid size or missing identity. Reopen the file.");
   }
+  const binary = atob(encoded.replaceAll("-", "+").replaceAll("_", "/"));
+  const decode = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
+  const metadata = parseProtocolJson(decode.decode(Uint8Array.from(binary, char => char.charCodeAt(0))));
+  if (!metadata || typeof metadata !== "object" || Array.isArray(metadata) ||
+      !("path" in metadata) || typeof metadata.path !== "string" || key in metadata) {
+    await res.body?.cancel();
+    throw Error("Source response has invalid identity metadata. Reopen the file.");
+  }
+  const bytes = await res.arrayBuffer();
+  if (bytes.byteLength !== size) throw Error("Source response length changed while reading. Reopen the file.");
+  return { ...metadata, [key]: decode.decode(bytes) } as T;
+}
+
+type GuardedDocumentBody = {
+  version: 1; request_id: string; save_guard: string;
+  source: string; expected: { source: string; disk: string };
+};
+
+export async function requestGuardedDocument<T>(path: string, body: GuardedDocumentBody,
+                                                current: () => boolean): Promise<T> {
+  if (mockHandler) return await mockHandler("PUT", path, body) as T;
+  let encoded: BodyInit;
+  if (Math.max(body.source.length, body.expected.source.length, body.expected.disk.length) <= 1024 * 1024) {
+    encoded = JSON.stringify(body);
+  } else {
+    // Each escaped piece stays small. A Blob exposes the completed content
+    // length to Fetch and works with the same upload APIs in Safari.
+    const { source, expected, ...identity } = body;
+    const parts: BlobPart[] = [JSON.stringify(identity).slice(0, -1)];
+    let sinceYield = 0;
+    async function append(field: string, text: string) {
+      parts.push(field, '"');
+      for (let start = 0; start < text.length;) {
+        let end = Math.min(start + 16 * 1024, text.length);
+        const next = text.charCodeAt(end);
+        if (next >= 0xdc00 && next <= 0xdfff) end--;
+        parts.push(JSON.stringify(text.slice(start, end)).slice(1, -1));
+        sinceYield += end - start;
+        start = end;
+        if (sinceYield >= 1024 * 1024) {
+          sinceYield = 0;
+          await new Promise<void>(resolve => setTimeout(resolve, 0));
+          if (!current()) throw Error("Source address or saved baseline changed before save admission.");
+        }
+      }
+      parts.push('"');
+    }
+    await append(',"source":', source);
+    await append(',"expected":{"source":', expected.source);
+    await append(',"disk":', expected.disk);
+    parts.push("}}");
+    encoded = new Blob(parts, { type: "application/json" });
+    if (encoded.size > 128 * 1024 * 1024) throw Error("The guarded save body exceeds 128 MiB. Your draft is retained.");
+  }
+  if (!current()) throw Error("Source address or saved baseline changed before save admission.");
+  const res = await requestResponse(path, {
+    method: "PUT",
+    headers: { "Content-Type": "application/json", Accept: "application/vnd.hickory.source-save+json" },
+    body: encoded,
+  });
+  return parseProtocolJson(await res.text()) as T;
 }
 
 </storycode:copy>
@@ -278,8 +359,12 @@ payloads, render deduplication, and special transport behavior. `request` still
 owns startup gating and errors for both kinds of adapter.
 
 <storycode:copy id="f-1e909407d4cd-api">
+const routes = generatedApi(request);
 export const api = {
-  ...generatedApi(request),
+  ...routes,
+  doc: (id: string) => readSource<Awaited<ReturnType<typeof routes.doc>>>(`/api/docs/${encodeURIComponent(id)}`, "source"),
+  file: (path: string) => readSource<Awaited<ReturnType<typeof routes.file>>>(`/api/file?path=${encodeURIComponent(path)}`, "content"),
+  startupSource: (path: string) => readSource<Awaited<ReturnType<typeof routes.startupSource>>>(`/api/startup-source?path=${encodeURIComponent(path)}`, "content"),
   render: (id: string) => dedupedRender(id),
   /** Adopt a plain file into a literate document, byte-exactly: the server
    * verifies the new document weaves the file's exact bytes before writing

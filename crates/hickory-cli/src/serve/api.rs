@@ -307,12 +307,47 @@ fn doc_json(state: &LocalState, id: &str) -> ApiResult<Value> {
     }))
 }
 
+const SOURCE_MEDIA_TYPE: &str = "application/vnd.hickory.source+utf8";
+const SOURCE_METADATA: &str = "x-hickory-source-metadata";
+
+pub(super) fn source_read_response(
+    headers: &axum::http::HeaderMap,
+    mut fields: Value,
+    text_key: &str,
+) -> ApiResult<Response> {
+    use axum::http::{HeaderValue, header};
+    use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+
+    let raw = headers.get(header::ACCEPT).is_some_and(|value| value == SOURCE_MEDIA_TYPE);
+    let mut response = if raw {
+        let source = match fields.as_object_mut().and_then(|fields| fields.remove(text_key)) {
+            Some(Value::String(source)) => source,
+            _ => return Err(ApiError::internal("Source read did not return text.")),
+        };
+        let metadata = URL_SAFE_NO_PAD.encode(fields.to_string());
+        let length = HeaderValue::from(source.len());
+        let mut response = source.into_response();
+        let headers = response.headers_mut();
+        headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(SOURCE_MEDIA_TYPE));
+        headers.insert(header::CONTENT_LENGTH, length);
+        headers.insert(SOURCE_METADATA, HeaderValue::from_str(&metadata)
+            .map_err(|_| ApiError::internal("Could not encode source metadata."))?);
+        response
+    } else {
+        Json(fields).into_response()
+    };
+    response.headers_mut().append(header::VARY, HeaderValue::from_static("Accept"));
+    Ok(response)
+}
 /// `GET /api/docs/:id`
 pub async fn get_doc(
     State(state): State<LocalState>,
     Path(id): Path<String>,
-) -> ApiResult<Json<Value>> {
-    Ok(Json(doc_json(&state, &id)?))
+    headers: axum::http::HeaderMap,
+) -> ApiResult<Response> {
+    tokio::task::spawn_blocking(move || source_read_response(&headers, doc_json(&state, &id)?, "source"))
+        .await
+        .map_err(|error| ApiError::internal(format!("Source read failed: {error}")))?
 }
 
 #[derive(Deserialize,serde::Serialize)]
@@ -376,15 +411,44 @@ pub async fn put_doc(
     state.rooms.apply_external_source(&id, &body.source).await;
     Ok(Json(doc_json(&state, &id)?))
 }
+// Preserve the existing serialized intent while avoiding a second copy of
+// the guarded upload during fingerprinting.
+fn guarded_doc_intent(id: &str, body: &SaveDoc) -> ApiResult<String> {
+    use std::io::{BufWriter, Write};
+    struct DigestWriter(ring::digest::Context);
+    impl Write for DigestWriter {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.update(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut digest = DigestWriter(ring::digest::Context::new(&ring::digest::SHA256));
+    {
+        let mut buffer = BufWriter::with_capacity(32 * 1024, &mut digest);
+        serde_json::to_writer(&mut buffer, &("PUT", format!("/api/source-history/docs/{id}"), body))
+            .map_err(|error| ApiError::internal(error.to_string()))?;
+        buffer.flush().map_err(|error| ApiError::internal(error.to_string()))?;
+    }
+    Ok(hex::encode(digest.0.finish().as_ref()))
+}
+
 /// A protocol-specific route cannot be mistaken for an older unguarded daemon.
-pub async fn put_doc_guarded(State(state):State<LocalState>,Path(id):Path<String>,Json(body):Json<SaveDoc>)->ApiResult<Json<Value>>{
+pub async fn put_doc_guarded(State(state):State<LocalState>,Path(id):Path<String>,headers:axum::http::HeaderMap,Json(body):Json<SaveDoc>)->ApiResult<Json<Value>>{
+ let confirmation_only = headers.get(axum::http::header::ACCEPT)
+     .is_some_and(|value| value == "application/vnd.hickory.source-save+json");
  let writes=state.writes.clone();crate::engine::writes::during(&writes,async{
  state.resource_root.check(state.index.root()).map_err(ApiError::conflict)?;
  if body.version!=Some(1)||body.request_id.is_none()||body.save_guard.is_none()||body.expected.is_none(){return Err(ApiError::conflict("Guarded document saves require protocol 1, captured source/disk baselines, a physical guard and request identity."))}
+ if body.source.len() as u64 > super::source_history::MAX_EDITOR_SOURCE_BYTES {
+  return Err(ApiError::conflict("The edited source exceeds the 40 MiB ordinary source limit. Your draft is retained."));
+ }
  let path=state.index.absolute(&id).ok_or_else(||ApiError::not_found("Source document is unavailable."))?;
  let declared=state.index.path_of(&id).ok_or_else(||ApiError::not_found("Source address is unavailable."))?;
  super::source_history::writable_source(&state,&path,&declared).map_err(ApiError::conflict)?;
- let intent=super::workspace_fs::view::hash(&serde_json::to_vec(&("PUT",format!("/api/source-history/docs/{id}"),&body)).map_err(|e|ApiError::internal(e.to_string()))?);
+ let intent=guarded_doc_intent(&id,&body)?;
  let request=body.request_id.as_deref().unwrap();let guard=body.save_guard.as_deref().unwrap();
  if !super::source_history::replay(state.index.root(),&path,&body.source,Some(request),Some(&intent)).map_err(ApiError::conflict)?{
   super::source_history::validate_guard(&state,&path,&declared,guard).map_err(ApiError::conflict)?;
@@ -402,7 +466,11 @@ pub async fn put_doc_guarded(State(state):State<LocalState>,Path(id):Path<String
  }
  let token=super::source_history::guard_for_result(&state,&path,&declared,&body.source,request,&intent).map_err(ApiError::conflict)?;
  let source_hash=super::workspace_fs::view::hash(body.source.as_bytes());
- Ok(Json(json!({"version":1,"history_protocol":1,"id":id,"path":declared,"source":body.source,"request_id":request,"source_hash":source_hash,"save_guard":token,"history":{"available":true,"outcome":"published","id":request}})))
+ let mut confirmation = json!({"version":1,"history_protocol":1,"id":id,"path":declared,"request_id":request,"source_hash":source_hash,"save_guard":token,"history":{"available":true,"outcome":"published","id":request}});
+ if !confirmation_only {
+  confirmation["source"] = Value::String(body.source);
+ }
+ Ok(Json(confirmation))
  }).await
 }
 

@@ -1,4 +1,5 @@
 import XCTest
+import CryptoKit
 import UIKit
 import SwiftUI
 import WebKit
@@ -1728,3 +1729,930 @@ extension UIKitParityAcceptanceTests {
         }
     }
 }
+#if HICKORY_IOS_RUST_EDITOR && canImport(HickoryRustEditor)
+import HickoryRustEditor
+
+extension UIKitParityAcceptanceTests {
+    func testNativeClipboardUsesWholeSourceAcrossWindows() async throws {
+        let source = String(repeating: "Clipboard café 😀\r\n", count: 12_000)
+        let surface = try XCTUnwrap(RustEditorSurface(text: source))
+        let boardName = UIPasteboard.Name(rawValue: UUID().uuidString)
+        let board = try XCTUnwrap(UIPasteboard(name: boardName, create: true))
+        surface.pasteboard = board
+        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let previous = scene.windows.first { $0.isKeyWindow }
+        let window = UIWindow(windowScene: scene)
+        window.frame = scene.coordinateSpace.bounds
+        window.rootViewController = UIHostingController(rootView: RustEditor(surface: surface))
+        window.makeKeyAndVisible()
+        defer {
+            UIPasteboard.remove(withName: boardName)
+            window.isHidden = true
+            window.rootViewController = nil
+            previous?.makeKey()
+        }
+        window.layoutIfNeeded()
+        let native = surface.editor
+        XCTAssertTrue(native.becomeFirstResponder())
+        XCTAssertTrue(surface.scroll(toLine: 10_000))
+        let mountedBeforeSelection = surface.mountedSourceRange
+        XCTAssertGreaterThan(mountedBeforeSelection.lowerBound, 0)
+        native.selectAll(nil)
+        let whole = NSRange(location: 0, length: source.utf16.count)
+        XCTAssertEqual(surface.sourceSelection, whole)
+        XCTAssertEqual(surface.mountedSourceRange, mountedBeforeSelection)
+        XCTAssertEqual(native.selectedRange.length, mountedBeforeSelection.count)
+        native.copy(nil)
+        XCTAssertTrue(exactUTF8(board.string, source))
+
+        surface.permitsEdit = { false }
+        native.cut(nil)
+        XCTAssertTrue(surface.snapshot.matchesText(source))
+        surface.permitsEdit = nil
+        native.cut(nil)
+        XCTAssertEqual(surface.snapshot.length, 0)
+        XCTAssertTrue(exactUTF8(board.string, source))
+        native.undoManager?.undo()
+        XCTAssertTrue(surface.snapshot.matchesText(source))
+        XCTAssertEqual(surface.sourceSelection, whole)
+        XCTAssertLessThanOrEqual(native.text.utf16.count, 8_192)
+
+        board.string = "New 🐝\r\n"
+        native.paste(nil)
+        XCTAssertTrue(surface.snapshot.matchesText("New 🐝\r\n"))
+        native.undoManager?.undo()
+        XCTAssertTrue(surface.snapshot.matchesText(source))
+        XCTAssertEqual(surface.sourceSelection, whole)
+        XCTAssertTrue(native.isFirstResponder && native.window === window)
+
+        let target = try XCTUnwrap(surface.snapshot.line(10_000)).lowerBound
+        let small = NSRange(location: target, length: "Clipboard".utf16.count)
+        XCTAssertTrue(surface.showSelection(small))
+        let payload = String(repeating: "New 🐝\r\n", count: 3_000)
+        let expected = (source as NSString).replacingCharacters(in: small, with: payload)
+        let pasteTarget: UITextPasteConfigurationSupporting = native
+        pasteTarget.paste?(itemProviders: [NSItemProvider(object: payload as NSString)])
+        for _ in 0..<200 where surface.snapshot.length == source.utf16.count {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertTrue(surface.snapshot.matchesText(expected))
+        XCTAssertEqual(surface.sourceSelection, NSRange(location: target + payload.utf16.count, length: 0))
+        XCTAssertLessThanOrEqual(native.text.utf16.count, 8_192)
+        native.undoManager?.undo()
+        XCTAssertTrue(surface.snapshot.matchesText(source))
+        XCTAssertEqual(surface.sourceSelection, small)
+
+        native.insertText(payload)
+        XCTAssertTrue(surface.snapshot.matchesText(expected))
+        XCTAssertLessThanOrEqual(native.text.utf16.count, 8_192)
+        native.undoManager?.undo()
+        XCTAssertTrue(surface.snapshot.matchesText(source))
+    }
+
+    func testMountedRustWorkspaceBlazorStartupAndEditing() async throws {
+        let environment = ProcessInfo.processInfo.environment
+        guard let origin = environment["HICKORY_IOS_BLAZOR_ORIGIN"] else {
+            throw XCTSkip("Supply the isolated Blazor benchmark workspace.")
+        }
+        let expectedBytes = try XCTUnwrap(environment["HICKORY_IOS_BLAZOR_BYTES"].flatMap(Int.init))
+        let expectedDigest = try XCTUnwrap(environment["HICKORY_IOS_BLAZOR_SHA256"])
+        let workspace = Workspace()
+        workspace.address = origin
+        let clock = ContinuousClock()
+        let start = clock.now
+        let mounted = try MountedIOSWorkspace(workspace: workspace, launchFile: "README.md")
+        defer { mounted.close() }
+        var reading: ContinuousClock.Instant?
+        var preview: ContinuousClock.Instant?
+        try await mounted.wait("The requested README should be visible") {
+            guard let buffer = workspace.currentBuffer, buffer.file.path == "README.md" else { return false }
+            if reading == nil { reading = clock.now }
+            if preview == nil, mounted.view(UITextView.self, matching: {
+                $0.accessibilityIdentifier == "rust-source-opening-preview" && !$0.text.isEmpty
+            }) != nil { preview = clock.now }
+            guard let surface = buffer.mobileRustEditor?.surface else { return false }
+            return surface.editor.window === mounted.window && !surface.editor.text.isEmpty && !buffer.visibleDebugLines.isEmpty
+        }
+        let visible = clock.now
+        let buffer = try XCTUnwrap(workspace.currentBuffer)
+        try await mounted.wait("The workspace should confirm the saved revision before editing") {
+            buffer.startupObservation == nil && buffer.savedGuard?.isEmpty == false && !buffer.readOnly
+        }
+        let guarded = clock.now
+        let source = buffer.base
+        XCTAssertEqual(source.utf8.count, expectedBytes)
+        XCTAssertEqual(SHA256.hash(data: Data(source.utf8)).map { String(format: "%02x", $0) }.joined(), expectedDigest)
+
+        let surface = try XCTUnwrap(buffer.mobileRustEditor?.surface)
+        let native = surface.editor
+        let snapshot = surface.snapshot
+        XCTAssertTrue(snapshot.matchesText(source))
+        XCTAssertLessThanOrEqual(native.text.utf16.count, 8_192)
+        let line = max(0, snapshot.lineCount - 51)
+        let target = try XCTUnwrap(snapshot.line(line)).lowerBound
+        let jumpStart = clock.now
+        XCTAssertTrue(surface.scroll(toLine: line))
+        mounted.host.view.layoutIfNeeded()
+        try await mounted.wait("Jump to source line \(line) should remain visible after native layout") {
+            surface.visibleSourceRows().contains { $0.line == line }
+        }
+        let jumped = clock.now
+        XCTAssertTrue(surface.showSelection(NSRange(location: target, length: 0)))
+        XCTAssertTrue(native.becomeFirstResponder())
+        let inputStart = clock.now
+        native.insertText("!")
+        let typed = clock.now
+        XCTAssertTrue(buffer.dirty)
+        XCTAssertEqual(buffer.selection.location, target + 1)
+        XCTAssertEqual(surface.snapshot.length, snapshot.length + 1)
+        XCTAssertEqual(surface.snapshot.string(in: target..<(target + 1)), "!")
+        let undoStart = clock.now
+        XCTAssertTrue(buffer.undoSource?() == true)
+        let undone = clock.now
+        XCTAssertTrue(surface.snapshot.matchesText(source))
+        XCTAssertFalse(buffer.dirty)
+        XCTAssertTrue(surface.editor === native && native.window === mounted.window)
+
+        func milliseconds(_ from: ContinuousClock.Instant, _ to: ContinuousClock.Instant) -> String {
+            let duration = from.duration(to: to).components
+            return String(format: "%.2f", Double(duration.seconds) * 1_000 + Double(duration.attoseconds) / 1e15)
+        }
+        let firstReading = try XCTUnwrap(reading)
+        let observedPreview = preview.map { "\(milliseconds(start, $0)) ms" } ?? "between observations"
+        print("Hickory iOS startup: file available \(milliseconds(start, firstReading)) ms, preview \(observedPreview), file-to-viewport \(milliseconds(firstReading, visible)) ms")
+        print("Hickory iOS Blazor \(expectedBytes) bytes, visible \(milliseconds(start, visible)) ms, guarded \(milliseconds(start, guarded)) ms, jump \(milliseconds(jumpStart, jumped)) ms, typing \(milliseconds(inputStart, typed)) ms, undo \(milliseconds(undoStart, undone)) ms")
+    }
+
+    func testUIKitRichPreviewIndexStopsAtVisibleBudgetAndKeepsSourceOrder() throws {
+        typealias Block = MobileRustWorkspaceEditor.RichBlock
+        func equation(at offset: Int, id: Int? = nil) -> Block {
+            .equation(InlineEquation(line: offset, range: NSRange(location: id ?? offset, length: 1), body: "x",
+                                     presentationRange: NSRange(location: offset, length: 3)))
+        }
+        let duplicate = equation(at: 4_999, id: 30_000)
+        let index = MobileRustWorkspaceEditor.RichBlockIndex((0..<20_000).map { equation(at: $0) } + [duplicate])
+        var visited: [Int] = []
+        let nearest = index.nearest(in: 0..<20_000, inlineWindow: 4_900..<5_100, to: 5_000, limit: 8) { block in
+            visited.append(block.range.location)
+            return ![5_000, 4_998].contains(block.range.location)
+        }
+        XCTAssertEqual(visited, [5_000, 4_999, 4_999, 5_001, 4_998, 5_002, 4_997, 5_003, 4_996, 5_004])
+        XCTAssertEqual(nearest.map(\.range.location), [4_999, 4_999, 5_001, 5_002, 4_997, 5_003, 4_996, 5_004])
+        XCTAssertEqual(nearest.prefix(2).map(\.key), [equation(at: 4_999).key, duplicate.key])
+        XCTAssertEqual(index.matching(duplicate)?.key, duplicate.key)
+        XCTAssertNil(index.matching(equation(at: 4_999, id: 30_001)))
+        XCTAssertTrue(index.nearest(in: 0..<20_000, inlineWindow: 20_000..<20_100, to: 20_000, limit: 8) { _ in true }.isEmpty)
+        var clipped: [Int] = []
+        _ = index.nearest(in: 0..<20_000, inlineWindow: 7_000..<7_002, to: 7_000, limit: 8) { block in
+            clipped.append(block.range.location)
+            return true
+        }
+        XCTAssertEqual(clipped, [7_000, 7_001])
+    }
+
+    func testUIKitInstallsRichPreviewSpacingInOneTextStorageEdit() throws {
+        let source = "Intro: $x^2$ here.\r\n<h:math>y^2</h:math>\r\nFollowing text.\r\n"
+        let font = UIFont.monospacedSystemFont(ofSize: 13, weight: .regular)
+        let surface = try XCTUnwrap(RustEditorSurface(text: source, font: font))
+        let snapshot = surface.snapshot
+        let selection = surface.sourceSelection
+        let top = surface.topVisibleSourceOffset
+        let text = source as NSString
+        let block = text.range(of: "<h:math>y^2</h:math>")
+        let inline = text.range(of: "$x^2$")
+        let storage = surface.editor.textStorage
+        @MainActor final class Updates { var count = 0 }
+        let updates = Updates()
+        let token = NotificationCenter.default.addObserver(forName: NSTextStorage.didProcessEditingNotification,
+                                                            object: storage, queue: nil) { _ in
+            MainActor.assumeIsolated { updates.count += 1 }
+        }
+        defer { NotificationCenter.default.removeObserver(token) }
+        let blockHeights: [NSRange: CGFloat] = [block: 64]
+        let inlineSizes = [inline: CGSize(width: 24, height: 20)]
+        surface.presentRichPreviews(blockHeights: blockHeights, inlineSizes: inlineSizes, in: snapshot)
+        XCTAssertEqual(updates.count, 1)
+        let paragraph = storage.attribute(.paragraphStyle, at: block.location, effectiveRange: nil) as? NSParagraphStyle
+        XCTAssertEqual(paragraph?.paragraphSpacing, 72)
+        XCTAssertEqual(storage.attribute(.foregroundColor, at: inline.location, effectiveRange: nil) as? UIColor, .clear)
+        surface.presentRichPreviews(blockHeights: blockHeights, inlineSizes: inlineSizes, in: snapshot)
+        let foreign = try XCTUnwrap(RustEditorSurface(text: source, font: font))
+        surface.presentRichPreviews(blockHeights: [:], inlineSizes: [:], in: foreign.snapshot)
+        XCTAssertEqual(updates.count, 1, "Repeated measurements and foreign revisions leave TextKit alone.")
+        surface.presentRichPreviews(blockHeights: [:], inlineSizes: [:], in: snapshot)
+        XCTAssertEqual(updates.count, 2)
+        XCTAssertEqual(surface.sourceSelection, selection)
+        XCTAssertEqual(surface.topVisibleSourceOffset, top)
+        XCTAssertTrue(surface.snapshot.matchesText(source))
+    }
+
+    func testMountedRustWorkspaceShowsOpeningGridBeforeExactParse() async throws {
+        let header = "| Name | Value |"
+        let source = "Opening source 🐝\r\n\r\n" + header + "\r\n| --- | --- |\r\n| café | two |\r\n\r\n"
+            + String(repeating: "A **measured** result with Unicode Δ and an exact source position.\r\n", count: 30_000)
+        let file = FileNode(name: "README.md", path: "README.md", dir: false)
+        let buffer = DocumentBuffer(file: file, text: FileText(path: file.path, content: source, hash: "fixture"))
+        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let previous = scene.windows.first { $0.isKeyWindow }
+        let window = UIWindow(windowScene: scene)
+        window.frame = scene.coordinateSpace.bounds
+        window.rootViewController = UIHostingController(rootView: LanguageEditor(buffer: buffer, debugger: nil))
+        window.makeKeyAndVisible()
+        defer { window.isHidden = true; window.rootViewController = nil; previous?.makeKey() }
+        let key = "rust-table:\((source as NSString).range(of: header).location)"
+        func grid() -> UIView? {
+            buffer.mobileRustEditor?.surface.editor.subviews.first { $0.accessibilityIdentifier == key }
+        }
+        func spreadsheet(_ view: UIView) -> WKWebView? {
+            if let web = view as? WKWebView { return web }
+            return view.subviews.lazy.compactMap { spreadsheet($0) }.first
+        }
+        for _ in 0..<500 where grid() == nil { try await Task.sleep(for: .milliseconds(10)) }
+        let opening = try XCTUnwrap(grid())
+        let surface = try XCTUnwrap(buffer.mobileRustEditor?.surface)
+        let selection = surface.sourceSelection
+        let top = surface.topVisibleSourceOffset
+        XCTAssertFalse(exactUTF8(buffer.inlineMarkup.source, source))
+        XCTAssertNil(spreadsheet(opening))
+        for _ in 0..<1_000 {
+            opening.layoutIfNeeded()
+            if spreadsheet(opening) != nil { break }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertTrue(exactUTF8(buffer.inlineMarkup.source, source), "The complete parse should finish")
+        XCTAssertNotNil(spreadsheet(opening), "The existing grid should mount its spreadsheet after the full parse")
+        XCTAssertTrue(grid() === opening && surface.editor.window === window)
+        XCTAssertTrue(surface.snapshot.matchesText(source))
+        XCTAssertEqual(surface.sourceSelection, selection)
+        XCTAssertEqual(surface.topVisibleSourceOffset, top)
+    }
+
+    func testMountedRustWorkspaceReplacesDistantFindMatchesInOneUndoStep() async throws {
+        let head = String(repeating: "ordinary authored source\r\n", count: 2_500)
+        let filler = String(repeating: "unchanged source stays readable during indexing\r\n", count: 620_000)
+        let source = head + "FFI 🐝\r\n" + filler + "Tail ﬃ\r\n"
+        let file = FileNode(name: "find-large.md", path: "find-large.md", dir: false)
+        let buffer = DocumentBuffer(file: file, text: FileText(path: file.path, content: source, hash: "fixture"))
+        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let previous = scene.windows.first { $0.isKeyWindow }
+        let window = UIWindow(windowScene: scene)
+        window.frame = scene.coordinateSpace.bounds
+        window.rootViewController = UIHostingController(rootView: LanguageEditor(buffer: buffer, debugger: nil))
+        window.makeKeyAndVisible()
+        defer { window.isHidden = true; window.rootViewController = nil; previous?.makeKey() }
+        for _ in 0..<300 {
+            if buffer.mobileRustEditor?.surface.editor.window === window { break }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        let surface = try XCTUnwrap(buffer.mobileRustEditor?.surface)
+        XCTAssertTrue(surface.editor.window === window)
+        let captured = buffer.searchSourceRevision
+        XCTAssertTrue(captured.isRetained)
+        XCTAssertFalse(captured.hasMaterializedText)
+        let request = NativeSearchRequest(source: captured, query: "ﬃ", replacement: "updated",
+                                          caseSensitive: false, regex: false)
+        let result = await Task.detached { nativeSearch(request) }.value
+        XCTAssertEqual(result.error, "")
+        XCTAssertEqual(result.edits.map(\.range.length), [3, 1])
+        XCTAssertFalse(captured.hasMaterializedText)
+        let first = try XCTUnwrap(result.edits.first), last = try XCTUnwrap(result.edits.last)
+        let select = try XCTUnwrap(buffer.selectRetainedSearchRange)
+        let apply = try XCTUnwrap(buffer.applyRetainedSearchEdits)
+        XCTAssertTrue(select(last.range, captured))
+        XCTAssertEqual(surface.sourceSelection, last.range)
+        let split = NativeSourceEdit(range: NSRange(location: NSMaxRange(first.range) + 2, length: 1), text: "bad")
+        XCTAssertFalse(apply([first, split], captured))
+        buffer.file.generated_by = "fixture"
+        XCTAssertFalse(apply(result.edits, captured))
+        buffer.file.generated_by = nil
+        buffer.saving = true
+        XCTAssertFalse(apply(result.edits, captured))
+        buffer.saving = false
+        XCTAssertTrue(surface.editor.becomeFirstResponder())
+        surface.editor.setMarkedText("候", selectedRange: NSRange(location: 1, length: 0))
+        XCTAssertTrue(surface.isComposingText)
+        XCTAssertFalse(apply(result.edits, captured))
+        surface.editor.setMarkedText("ﬃ", selectedRange: NSRange(location: 1, length: 0))
+        // End composition without a new authored change before reopening the saved source.
+        surface.editor.unmarkText()
+        if !captured.matches(source) || !surface.snapshot.matchesText(source) {
+            _ = buffer.undoSource?()
+        }
+        XCTAssertTrue(surface.snapshot.matchesText(source))
+        XCTAssertTrue(select(last.range, captured))
+        XCTAssertTrue(apply(result.edits, captured))
+        XCTAssertFalse(captured.hasMaterializedText)
+        XCTAssertFalse(buffer.sourceRevision.hasMaterializedText)
+        XCTAssertFalse(apply(result.edits, captured))
+        XCTAssertFalse(select(first.range, captured))
+        let expected = head + "updated 🐝\r\n" + filler + "Tail updated\r\n"
+        XCTAssertTrue(surface.snapshot.matchesText(expected))
+        XCTAssertTrue(buffer.undoSource?() == true)
+        XCTAssertTrue(surface.snapshot.matchesText(source))
+        XCTAssertEqual(surface.sourceSelection, last.range)
+        XCTAssertTrue(buffer.redoSource?() == true)
+        XCTAssertTrue(surface.snapshot.matchesText(expected))
+        XCTAssertTrue(surface.editor.window === window)
+    }
+
+    #if HICKORY_EDITOR_COLLABORATION
+    func testUIKitReplacementBatchAndUndoEachSendOneReplicaUpdate() throws {
+        let seed = try XCTUnwrap(RustEditorSurface(replica: RustEditorReplica(clientID: 101, localHistory: false)))
+        let local = try XCTUnwrap(RustEditorSurface(replica: RustEditorReplica(clientID: 102)))
+        let peer = try XCTUnwrap(RustEditorSurface(replica: RustEditorReplica(clientID: 103)))
+        let source = "one\r\n🐝 middle\r\none\r\n"
+        var seedPacket: Data?
+        seed.didProduceUpdate = { seedPacket = $0 }
+        XCTAssertTrue(seed.replaceBatch([EditorReplacement(range: 0..<0, text: source)], in: seed.snapshot))
+        XCTAssertTrue(local.applyRemote(try XCTUnwrap(seedPacket)))
+        XCTAssertTrue(peer.applyRemote(try XCTUnwrap(seedPacket)))
+        var packets: [Data] = []
+        local.didProduceUpdate = { packets.append($0) }
+        let last = source.utf16.count - 5
+        XCTAssertTrue(local.replaceBatch([EditorReplacement(range: 0..<3, text: "two"),
+            EditorReplacement(range: last..<(last + 3), text: "three")], in: local.snapshot))
+        XCTAssertEqual(packets.count, 1)
+        XCTAssertTrue(peer.applyRemote(try XCTUnwrap(packets.first)))
+        var peerPacket: Data?
+        peer.didProduceUpdate = { peerPacket = $0 }
+        XCTAssertTrue(peer.replaceBatch([EditorReplacement(range: 0..<0, text: "peer "),
+            EditorReplacement(range: 8..<8, text: "kept ")], in: peer.snapshot))
+        XCTAssertTrue(local.applyRemote(try XCTUnwrap(peerPacket)))
+        let combined = "peer two\r\n🐝 kept middle\r\nthree\r\n"
+        func contents(_ surface: RustEditorSurface) -> String? {
+            let current = surface.snapshot
+            return current.string(in: 0..<current.length)
+        }
+        XCTAssertEqual(contents(local), combined)
+        local.editor.undoManager?.undo()
+        XCTAssertEqual(packets.count, 2)
+        XCTAssertTrue(peer.applyRemote(try XCTUnwrap(packets.last)))
+        // Yrs places its restored original item before the later insertion
+        // anchored at the replaced edge. Both peer insertions survive.
+        let undone = "onepeer \r\n🐝 kept middle\r\none\r\n"
+        XCTAssertEqual(contents(local), undone)
+        XCTAssertEqual(contents(peer), undone)
+        local.editor.undoManager?.redo()
+        XCTAssertEqual(packets.count, 3)
+        XCTAssertTrue(peer.applyRemote(try XCTUnwrap(packets.last)))
+        XCTAssertEqual(contents(local), combined)
+        XCTAssertEqual(contents(peer), combined)
+    }
+    #endif
+
+    func testMountedRustWorkspaceEditsDistantTableAndUndoesInPlace() async throws {
+        let tableText = "| Name | Value |\n| --- | --- |\n| alpha | two |\n| beta | nine |"
+        let original = "Start 🐝\r\n" + String(repeating: "Separating authored line.\r\n", count: 9_000)
+            + "\r\n" + tableText + "\r\n\r\nAfter the table.\r\n"
+        let file = FileNode(name: "README.md", path: "README.md", dir: false)
+        let buffer = DocumentBuffer(file: file, text: FileText(path: file.path, content: original, hash: "fixture"))
+        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let previous = scene.windows.first { $0.isKeyWindow }
+        let window = UIWindow(windowScene: scene)
+        window.frame = scene.coordinateSpace.bounds
+        window.rootViewController = UIHostingController(rootView: LanguageEditor(buffer: buffer, debugger: nil))
+        window.makeKeyAndVisible()
+        defer { window.isHidden = true; window.rootViewController = nil; previous?.makeKey() }
+
+        for _ in 0..<300 {
+            if buffer.mobileRustEditor?.surface.editor.window === window { break }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        let surface = try XCTUnwrap(buffer.mobileRustEditor?.surface)
+        let originalSelection = surface.sourceSelection
+        let tableRange = (original as NSString).range(of: tableText)
+        let tableLine = try XCTUnwrap(surface.snapshot.line(at: tableRange.location))
+        XCTAssertTrue(surface.scroll(toLine: tableLine))
+        XCTAssertEqual(surface.sourceSelection, originalSelection)
+
+        func webView(_ view: UIView) -> WKWebView? {
+            if let web = view as? WKWebView { return web }
+            return view.subviews.lazy.compactMap { webView($0) }.first
+        }
+        let key = "rust-table:\(tableRange.location)"
+        var loaded: WKWebView?
+        for _ in 0..<300 {
+            if let grid = surface.editor.subviews.first(where: { $0.accessibilityIdentifier == key }),
+               let web = webView(grid),
+               (try? await web.evaluateJavaScript("Array.from(document.querySelectorAll('.table-panel__cell')).some(c => c.textContent.trim() === 'two')")) as? Bool == true {
+                loaded = web
+                break
+            }
+            try await Task.sleep(for: .milliseconds(25))
+        }
+        let web = try XCTUnwrap(loaded, "The distant grid should load the bundled spreadsheet")
+        func editCell(_ prior: String, to replacement: String, usingKeyboard: Bool = false) async throws {
+            let activation = usingKeyboard
+                ? "new KeyboardEvent('keydown', {key:'Enter', bubbles:true})"
+                : "new MouseEvent('dblclick', {bubbles:true})"
+            _ = try await web.evaluateJavaScript("""
+                Array.from(document.querySelectorAll('.table-panel__cell')).find(c => c.textContent.trim() === '\(prior)')
+                  .dispatchEvent(\(activation)); null
+                """)
+            for _ in 0..<100 {
+                if (try? await web.evaluateJavaScript("Boolean(document.querySelector('.table-panel__input'))")) as? Bool == true { break }
+                try await Task.sleep(for: .milliseconds(10))
+            }
+            _ = try await web.evaluateJavaScript("""
+                var field = document.querySelector('.table-panel__input');
+                Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(field, '\(replacement)');
+                field.dispatchEvent(new Event('input', {bubbles:true})); null
+                """)
+            _ = try await web.evaluateJavaScript("""
+                document.querySelector('.table-panel__input')
+                  .dispatchEvent(new KeyboardEvent('keydown', {key:'Enter', bubbles:true})); null
+                """)
+        }
+        try await editCell("two", to: "three")
+        let edited = original.replacingOccurrences(of: "| alpha | two |", with: "| alpha | three |")
+        var selected: String?
+        for _ in 0..<200 {
+            selected = (try? await web.evaluateJavaScript("document.querySelector('.table-panel__cell--selected')?.textContent.trim()")) as? String
+            let acknowledged = (try? await web.evaluateJavaScript("Array.from(document.querySelectorAll('.table-panel__cell')).some(c => c.textContent.trim() === 'three')")) as? Bool
+            if selected == "nine", acknowledged == true { break }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertTrue(buffer.sourceRevision.matches(edited))
+        XCTAssertTrue(surface.snapshot.matchesText(edited))
+        XCTAssertEqual(surface.sourceSelection, originalSelection)
+        XCTAssertGreaterThan(surface.mountedSourceRange.lowerBound, original.utf16.count / 2)
+        XCTAssertFalse(buffer.applyTableEdit?(NativeSourceEdit(range: tableRange, text: "stale"), original) == true)
+        let grid = try XCTUnwrap(surface.editor.subviews.first { $0.accessibilityIdentifier == key })
+        XCTAssertTrue(webView(grid) === web)
+        XCTAssertEqual(selected, "nine")
+        try await editCell("nine", to: "ten", usingKeyboard: true)
+        let again = edited.replacingOccurrences(of: "| beta | nine |", with: "| beta | ten |")
+        for _ in 0..<200 {
+            if buffer.sourceRevision.matches(again) { break }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertTrue(surface.snapshot.matchesText(again))
+        for _ in 0..<400 {
+            if exactUTF8(buffer.inlineMarkup.source, again) { break }
+            try await Task.sleep(for: .milliseconds(25))
+        }
+        _ = try XCTUnwrap(exactUTF8(buffer.inlineMarkup.source, again) ? buffer.inlineMarkup : nil)
+        let reparsedGrid = try XCTUnwrap(surface.editor.subviews.first { $0.accessibilityIdentifier == key })
+        XCTAssertTrue(reparsedGrid === grid && webView(reparsedGrid) === web)
+        XCTAssertEqual(buffer.undoSource?(), true)
+        XCTAssertTrue(surface.snapshot.matchesText(edited))
+        XCTAssertEqual(buffer.undoSource?(), true)
+        XCTAssertTrue(surface.snapshot.matchesText(original))
+        XCTAssertFalse(buffer.dirty)
+        XCTAssertEqual(surface.sourceSelection, originalSelection)
+        XCTAssertGreaterThan(surface.mountedSourceRange.lowerBound, original.utf16.count / 2)
+    }
+
+    func testMountedRustWorkspaceDoesNotMountEquationsOutsideWrappedViewport() async throws {
+        let near = "$a^2$", far = "$b^2$"
+        let source = "Introduction\n\nStart " + String(repeating: "more words ", count: 15)
+            + near + " " + String(repeating: "more words ", count: 200)
+            + " before " + far + " after." + String(repeating: "\nFollowing prose.", count: 13_000)
+        let file = FileNode(name: "README.md", path: "README.md", dir: false)
+        let buffer = DocumentBuffer(file: file, text: FileText(path: file.path, content: source, hash: "fixture"))
+        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let previous = scene.windows.first { $0.isKeyWindow }
+        let window = UIWindow(windowScene: scene)
+        window.frame = scene.coordinateSpace.bounds
+        window.rootViewController = UIHostingController(rootView: LanguageEditor(buffer: buffer, debugger: nil))
+        window.makeKeyAndVisible()
+        defer { window.isHidden = true; window.rootViewController = nil; previous?.makeKey() }
+
+        for _ in 0..<250 {
+            if buffer.mobileRustEditor?.surface.editor.window === window { break }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        let surface = try XCTUnwrap(buffer.mobileRustEditor?.surface)
+        let editor = surface.editor
+        XCTAssertTrue(editor.window === window)
+        let nearOffset = (source as NSString).range(of: near).location
+        let farOffset = (source as NSString).range(of: far).location
+        let snapshot = surface.snapshot
+        let mounted = surface.mountedSourceRange
+        XCTAssertTrue(surface.scroll(toLine: 0))
+        XCTAssertEqual(snapshot.line(at: nearOffset), snapshot.line(at: farOffset))
+        XCTAssertTrue(mounted.contains(farOffset))
+        func renderer(at offset: Int) -> UIView? {
+            editor.subviews.first { $0.accessibilityIdentifier == "rust-inline-equation:\(offset + 1)" }
+        }
+        func waitForRenderer(at offset: Int) async throws -> UIView {
+            for _ in 0..<500 {
+                if let view = renderer(at: offset), view.alpha == 1, view.frame.intersects(editor.bounds) { return view }
+                try await Task.sleep(for: .milliseconds(25))
+            }
+            XCTFail("No visible equation at \(offset). Viewport \(editor.bounds), source \(String(describing: surface.visibleInlineSourceRange())), renderer \(String(describing: renderer(at: offset)?.frame)).")
+            return try XCTUnwrap(renderer(at: offset))
+        }
+        let first = try await waitForRenderer(at: nearOffset)
+        XCTAssertTrue(first.frame.intersects(editor.bounds))
+        XCTAssertFalse(try XCTUnwrap(surface.visibleInlineSourceRange()).contains(farOffset))
+        XCTAssertNil(renderer(at: farOffset))
+
+        let selection = surface.sourceSelection
+        let fraction = (Double(farOffset) + 0.5) / Double(snapshot.length)
+        XCTAssertTrue(surface.scroll(toDocumentFraction: fraction))
+        let second = try await waitForRenderer(at: farOffset)
+        XCTAssertTrue(second.frame.intersects(editor.bounds))
+        XCTAssertNil(first.superview)
+        XCTAssertEqual(surface.mountedSourceRange, mounted)
+        XCTAssertEqual(surface.sourceSelection, selection)
+        XCTAssertTrue(surface.snapshot.matchesText(source))
+        XCTAssertFalse(buffer.dirty)
+    }
+
+    func testMountedRustWorkspaceStylesDistantWindowsWithoutChangingSource() async throws {
+        let firstEquation = "<h:math>x^2</h:math>"
+        let farEquation = "<h:math>y^2</h:math>"
+        let inlineEquation = "$z^2$"
+        let original = "# First heading\r\n\r\n**Bold** with `code`.\r\n" + firstEquation + "\r\n"
+            + String(repeating: "An authored line above the far heading.\r\n", count: 6_000)
+            + "\r\n# Far heading\r\nCompare " + inlineEquation + " with source.\r\n"
+            + farEquation + "\r\nFollowing the equation.\r\n"
+        let file = FileNode(name: "README.md", path: "README.md", dir: false)
+        let buffer = DocumentBuffer(file: file, text: FileText(path: file.path, content: original, hash: "fixture"))
+        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let previous = scene.windows.first { $0.isKeyWindow }
+        let window = UIWindow(windowScene: scene)
+        window.frame = scene.coordinateSpace.bounds
+        window.rootViewController = UIHostingController(rootView: LanguageEditor(buffer: buffer, debugger: nil))
+        window.makeKeyAndVisible()
+        defer { window.isHidden = true; window.rootViewController = nil; previous?.makeKey() }
+
+        for _ in 0..<300 {
+            if buffer.mobileRustEditor?.surface.editor.window === window { break }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        let surface = try XCTUnwrap(buffer.mobileRustEditor?.surface)
+        let editor = surface.editor
+        XCTAssertTrue(editor.window === window)
+        let snapshot = surface.snapshot
+        func equationPreview(_ source: String) async throws -> UIView {
+            let sourceOffset = (original as NSString).range(of: source).location
+            let id = sourceOffset + "<h:math>".utf16.count
+            let identifier = "rust-display-equation:\(id)"
+            for _ in 0..<500 {
+                if let view = editor.subviews.first(where: { $0.accessibilityIdentifier == identifier && $0.alpha == 1 }) {
+                    let local = sourceOffset - surface.mountedSourceRange.lowerBound
+                    let paragraph = editor.textStorage.attribute(.paragraphStyle, at: local, effectiveRange: nil) as? NSParagraphStyle
+                    XCTAssertEqual(paragraph?.paragraphSpacing, view.frame.height + 8)
+                    return view
+                }
+                try await Task.sleep(for: .milliseconds(10))
+            }
+            let mounted = editor.subviews.compactMap(\.accessibilityIdentifier).filter { $0.hasPrefix("rust-display-equation:") }
+            let range = NSRange(location: sourceOffset, length: source.utf16.count)
+            let frame = surface.blockPreviewFrame(after: range, height: 1)
+            return try XCTUnwrap(nil as UIView?, "The display equation did not render: \(source), mounted: \(mounted), window: \(surface.mountedSourceRange), frame: \(String(describing: frame))")
+        }
+        let firstPreview = try await equationPreview(firstEquation)
+        let firstFont = editor.textStorage.attribute(.font, at: 0, effectiveRange: nil) as? UIFont
+        XCTAssertEqual(firstFont?.pointSize, 23)
+        let code = (editor.text as NSString).range(of: "`code`")
+        XCTAssertNotEqual(code.location, NSNotFound)
+        if code.location != NSNotFound {
+            XCTAssertEqual(editor.textStorage.attribute(.backgroundColor, at: code.location, effectiveRange: nil) as? UIColor,
+                           UIColor.secondarySystemBackground)
+        }
+        let far = (original as NSString).range(of: "# Far heading").location
+        let selection = NSRange(location: far, length: 0)
+        XCTAssertTrue(surface.showSelection(selection))
+        XCTAssertTrue(editor.becomeFirstResponder())
+        let local = (editor.text as NSString).range(of: "# Far heading").location
+        XCTAssertNotEqual(local, NSNotFound)
+        if local != NSNotFound {
+            XCTAssertEqual((editor.textStorage.attribute(.font, at: local, effectiveRange: nil) as? UIFont)?.pointSize, 23)
+        }
+        XCTAssertEqual(surface.sourceSelection, selection)
+        let farBlock = (original as NSString).range(of: farEquation)
+        let farBlockLine = try XCTUnwrap(snapshot.line(at: farBlock.location))
+        let beforeEquationSeek = surface.mountedSourceRange
+        XCTAssertTrue(surface.scroll(toLine: farBlockLine))
+        XCTAssertEqual(surface.mountedSourceRange, beforeEquationSeek)
+        let farPreview = try await equationPreview(farEquation)
+        XCTAssertTrue(editor.bounds.intersects(farPreview.frame),
+                      "Equation frame \(farPreview.frame), viewport \(editor.bounds), content \(editor.contentSize), adjusted insets \(editor.adjustedContentInset), top source offset \(String(describing: surface.topVisibleSourceOffset)), target \(farBlock.location)")
+        XCTAssertTrue(editor.isFirstResponder)
+        let previewHeight = farPreview.frame.height
+        let originalContentHeight = editor.contentSize.height
+        surface.presentBlockGaps([farBlock: previewHeight + 64], in: snapshot)
+        surface.view.layoutIfNeeded()
+        XCTAssertGreaterThan(editor.contentSize.height, originalContentHeight)
+        XCTAssertEqual(editor.bounds.maxY, editor.contentSize.height + editor.adjustedContentInset.bottom, accuracy: 1)
+        surface.presentBlockGaps([farBlock: previewHeight], in: snapshot)
+        XCTAssertNil(firstPreview.superview)
+        XCTAssertEqual(surface.sourceSelection, selection)
+        XCTAssertTrue(snapshot.matchesText(original))
+        XCTAssertFalse(buffer.dirty)
+
+        let inlineRange = (original as NSString).range(of: inlineEquation)
+        let inlineKey = "rust-inline-equation:\(inlineRange.location + 1)"
+        let inlineLine = try XCTUnwrap(snapshot.line(at: inlineRange.location))
+        XCTAssertTrue(surface.scroll(toLine: inlineLine))
+        for _ in 0..<400 {
+            if editor.subviews.contains(where: { $0.accessibilityIdentifier == inlineKey && $0.alpha == 1 }) { break }
+            try await Task.sleep(for: .milliseconds(25))
+        }
+        let inlinePreview = try XCTUnwrap(editor.subviews.first { $0.accessibilityIdentifier == inlineKey })
+        XCTAssertEqual(inlinePreview.alpha, 1)
+        let frame = try XCTUnwrap(surface.inlinePreviewFrame(for: inlineRange))
+        let localInlineStart = inlineRange.location - surface.mountedSourceRange.lowerBound
+        let before = try XCTUnwrap(editor.position(from: editor.beginningOfDocument, offset: localInlineStart - 1))
+        let after = try XCTUnwrap(editor.position(from: editor.beginningOfDocument, offset: localInlineStart + inlineRange.length))
+        let beforeRect = editor.caretRect(for: before), afterRect = editor.caretRect(for: after)
+        XCTAssertLessThan(beforeRect.minX, frame.minX)
+        XCTAssertGreaterThanOrEqual(afterRect.minX, frame.maxX - 2)
+        XCTAssertTrue(afterRect.minY < frame.maxY && afterRect.maxY > frame.minY)
+        XCTAssertTrue(surface.showSelection(NSRange(location: inlineRange.location + 1, length: 0)))
+        XCTAssertNil(surface.inlinePreviewFrame(for: inlineRange))
+        let literalColor = editor.textStorage.attribute(.foregroundColor, at: localInlineStart, effectiveRange: nil) as? UIColor
+        XCTAssertNotEqual(literalColor, .clear)
+        XCTAssertTrue(surface.snapshot.matchesText(original))
+        XCTAssertTrue(surface.showSelection(selection))
+        XCTAssertNotNil(surface.inlinePreviewFrame(for: inlineRange))
+        XCTAssertTrue(editor.subviews.first { $0.accessibilityIdentifier == inlineKey } === inlinePreview)
+
+        let stale = try XCTUnwrap(EditorStyleIndex(source: snapshot, spans: [.init(range: far..<(far + 1), paletteIndex: 0)]))
+        let palette: [[NSAttributedString.Key: Any]] = [[.foregroundColor: UIColor.systemPurple]]
+        editor.setMarkedText("候", selectedRange: NSRange(location: 1, length: 0))
+        XCTAssertTrue(surface.isComposingText)
+        XCTAssertTrue(surface.presentStyles(stale, palette: palette))
+        XCTAssertTrue(surface.isComposingText)
+        XCTAssertTrue(surface.snapshot.matches(snapshot))
+        editor.unmarkText()
+        XCTAssertFalse(surface.presentStyles(stale, palette: palette))
+        let edited = (original as NSString).replacingCharacters(in: selection, with: "候")
+        XCTAssertTrue(buffer.sourceRevision.matches(edited))
+        XCTAssertTrue(buffer.dirty)
+        XCTAssertTrue(buffer.undoSource?() == true)
+        XCTAssertTrue(buffer.sourceRevision.matches(original))
+        XCTAssertTrue(surface.editor === editor && editor.window === window)
+    }
+
+    func testMountedRustWorkspaceKeepsExactDraftAndView() async throws {
+        let line = "Large café 😀 source with visible rows.\r\n"
+        try await verifyMountedRustDraft(String(repeating: line, count: 8_000), path: "README.md", revealLine: 6_387)
+    }
+
+    func testMountedRustWorkspaceAutomaticallyOpensLargePlainFile() async throws {
+        let line = "Build log with source rows and Unicode café 😀.\r\n"
+        let source = String(repeating: line, count: 8 * 1024 * 1024 / line.utf8.count + 1)
+        try await verifyMountedRustDraft(source, path: "build-output", checkOpening: true)
+    }
+
+    private func verifyMountedRustDraft(_ original: String, path: String, revealLine: Int? = nil,
+                                        checkOpening: Bool = false) async throws {
+        let file = FileNode(name: path, path: path, dir: false)
+        let firstSource = checkOpening ? "Superseded opening revision\r\n" + original : original
+        let buffer = DocumentBuffer(file: file, text: FileText(path: file.path, content: firstSource, hash: "fixture"))
+        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let previous = scene.windows.first { $0.isKeyWindow }
+        let window = UIWindow(windowScene: scene)
+        window.frame = scene.coordinateSpace.bounds
+        let host = UIHostingController(rootView: LanguageEditor(buffer: buffer, debugger: nil))
+        window.rootViewController = host
+        window.makeKeyAndVisible()
+        defer {
+            window.isHidden = true
+            window.rootViewController = nil
+            previous?.makeKey()
+        }
+        var openingView: UITextView?
+        var editorHost: UIView?
+        if checkOpening {
+            window.layoutIfNeeded()
+            host.view.layoutIfNeeded()
+            func preview(in view: UIView) -> UITextView? {
+                if let text = view as? UITextView, text.accessibilityIdentifier == "rust-source-opening-preview" {
+                    return text
+                }
+                return view.subviews.lazy.compactMap { preview(in: $0) }.first
+            }
+            openingView = try XCTUnwrap(preview(in: host.view))
+            editorHost = try XCTUnwrap(openingView?.superview)
+            XCTAssertTrue(openingView?.text.hasPrefix("Superseded opening revision") == true)
+            XCTAssertEqual(openingView?.isEditable, false)
+            XCTAssertNil(buffer.mobileRustEditor)
+            buffer.base = original
+            buffer.text = original
+        }
+        for _ in 0..<150 {
+            if buffer.sourceEditorState?()?.attached == true, !buffer.visibleDebugLines.isEmpty { break }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        let coordinator = try XCTUnwrap(buffer.mobileRustEditor)
+        let view = coordinator.surface.editor
+        XCTAssertTrue(view.window === window)
+        XCTAssertFalse(buffer.visibleDebugLines.isEmpty)
+        XCTAssertTrue(view.becomeFirstResponder())
+        let snapshot = coordinator.surface.snapshot
+        if let editorHost {
+            XCTAssertTrue(coordinator.surface.view.superview === editorHost)
+            XCTAssertNil(openingView?.superview)
+            XCTAssertTrue(snapshot.matchesText(original))
+        }
+        if let revealLine {
+            let revealOffset = try XCTUnwrap(snapshot.line(revealLine)).lowerBound
+            XCTAssertLessThan(Int(Double(snapshot.length) * (Double(revealOffset) / Double(snapshot.length))), revealOffset)
+            let selectionBeforeReveal = buffer.selection
+            XCTAssertTrue(buffer.revealDebugLine?(revealLine) == true)
+            XCTAssertEqual(coordinator.surface.visibleSourceRows().first?.line, revealLine)
+            XCTAssertEqual(coordinator.surface.sourceSelection, selectionBeforeReveal)
+            XCTAssertEqual(buffer.selection, selectionBeforeReveal)
+            XCTAssertTrue(view.isFirstResponder)
+            let viewportAfterReveal = view.contentOffset
+            XCTAssertFalse(buffer.revealDebugLine?(snapshot.lineCount) == true)
+            XCTAssertEqual(view.contentOffset, viewportAfterReveal)
+        }
+        let nearEnd = try XCTUnwrap(snapshot.line(snapshot.lineCount - 51)).lowerBound
+        XCTAssertTrue(buffer.selectSourceRange?(NSRange(location: nearEnd, length: 0), original) == true)
+        XCTAssertLessThanOrEqual(view.text.utf16.count, 8_192)
+        view.insertText("!")
+        XCTAssertTrue(buffer.sourceRevision.isRetained)
+        XCTAssertEqual(buffer.selection.location, nearEnd + 1)
+        XCTAssertTrue(buffer.dirty)
+        let expected = (original as NSString).replacingCharacters(in: NSRange(location: nearEnd, length: 0), with: "!")
+        XCTAssertTrue(buffer.sourceRevision.matches(expected))
+        XCTAssertTrue(buffer.undoSource?() == true)
+        XCTAssertTrue(buffer.sourceRevision.matches(original))
+        XCTAssertFalse(buffer.dirty)
+        let replacement = "external\r\n" + original
+        buffer.text = replacement
+        for _ in 0..<150 {
+            if coordinator.surface.snapshot.matchesText(replacement) { break }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertTrue(coordinator.surface.snapshot.matchesText(replacement))
+        XCTAssertTrue(coordinator.surface.editor === view && view.window === window)
+        XCTAssertFalse(buffer.canUndoSource?() == true)
+    }
+}
+#endif
+#if HICKORY_IOS_RUST_EDITOR && HICKORY_EDITOR_COLLABORATION && canImport(HickoryRustEditor)
+extension UIKitParityAcceptanceTests {
+    func testNativeInsertionPreservesYrsAnchorInsideRepeatedText() throws {
+        let replica = RustEditorReplica(clientID: 37)
+        let surface = try XCTUnwrap(RustEditorSurface(replica: replica))
+        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let previous = scene.windows.first { $0.isKeyWindow }
+        let window = UIWindow(windowScene: scene)
+        window.frame = scene.coordinateSpace.bounds
+        window.rootViewController = UIHostingController(rootView: RustEditor(surface: surface))
+        window.makeKeyAndVisible()
+        defer {
+            window.isHidden = true
+            window.rootViewController = nil
+            previous?.makeKey()
+        }
+        window.layoutIfNeeded()
+        let prefix = String(repeating: "Distant native view 😀\r\n", count: 1_700)
+        let start = prefix.utf16.count
+        let caret = NSRange(location: start, length: 0)
+        XCTAssertTrue(surface.replaceFromWidget(0..<0, in: surface.snapshot, with: prefix + "aaaa\r\n", selection: caret))
+        let anchor = try XCTUnwrap(replica.relativePosition(in: surface.snapshot, offset: start + 1))
+        XCTAssertEqual(replica.resolve(anchor), start + 1)
+        XCTAssertTrue(surface.editor.becomeFirstResponder())
+        surface.editor.insertText("a")
+        XCTAssertTrue(surface.snapshot.matchesText(prefix + "aaaaa\r\n"))
+        XCTAssertEqual(surface.sourceSelection.location, start + 1)
+        XCTAssertEqual(replica.resolve(anchor), start + 2)
+
+        let native = surface.editor
+        native.undoManager?.undo()
+        XCTAssertTrue(surface.snapshot.matchesText(prefix + "aaaa\r\n"))
+        XCTAssertEqual(replica.resolve(anchor), start + 1)
+        XCTAssertGreaterThan(surface.mountedSourceRange.lowerBound, 0)
+
+        for useInsertText in [false, true] {
+            XCTAssertTrue(surface.showSelection(caret))
+            let before = surface.snapshot
+            let oversized = String(repeating: "候", count: 20_000)
+            let mounted = native.text
+            native.setMarkedText(oversized, selectedRange: NSRange(location: oversized.utf16.count, length: 0))
+            XCTAssertFalse(surface.isComposingText)
+            XCTAssertEqual(native.text, mounted)
+            var changes = 0
+            surface.didEdit = { _, _ in changes += 1 }
+            native.setMarkedText("候", selectedRange: NSRange(location: 1, length: 0))
+            XCTAssertTrue(surface.isComposingText)
+            let smallDraft = native.text
+            native.setMarkedText(oversized, selectedRange: NSRange(location: oversized.utf16.count, length: 0))
+            XCTAssertTrue(surface.isComposingText)
+            XCTAssertEqual(native.text, smallDraft)
+            XCTAssertTrue(surface.snapshot.matches(before))
+            XCTAssertEqual(changes, 0)
+
+            if useInsertText {
+                native.insertText("a")
+            } else {
+                native.setMarkedText("a", selectedRange: NSRange(location: 1, length: 0))
+                XCTAssertTrue(surface.snapshot.matches(before))
+                native.unmarkText()
+            }
+            XCTAssertFalse(surface.isComposingText)
+            XCTAssertTrue(surface.snapshot.matchesText(prefix + "aaaaa\r\n"))
+            XCTAssertEqual(surface.sourceSelection.location, start + 1)
+            XCTAssertEqual(replica.resolve(anchor), start + 2, "Commit must insert at the original mark, before the identical run")
+            XCTAssertEqual(changes, 1)
+            native.undoManager?.undo()
+            XCTAssertTrue(surface.snapshot.matchesText(prefix + "aaaa\r\n"))
+            XCTAssertEqual(replica.resolve(anchor), start + 1)
+            XCTAssertTrue(surface.editor === native && native.window === window)
+        }
+    }
+
+    func testMountedRustWorkspaceConfirmsLiveRoomSave() async throws {
+        let environment = ProcessInfo.processInfo.environment
+        let origin = try XCTUnwrap(environment["HICKORY_IOS_WORKSPACE_ROOM_ORIGIN"], "Supply an owned live-room fixture.")
+        XCTAssertEqual(environment["HICKORY_RUST_ROOM"], "1")
+        let engine = try Engine(address: origin)
+        let tree = try await engine.files()
+        let file = try XCTUnwrap(tree.tree.first(where: { $0.path == "room.md" }))
+        let id = try XCTUnwrap(file.doc_id)
+        let saved = try await engine.file(file)
+        XCTAssertTrue(saved.content.hasPrefix("iOS live-room fixture café 😀\r\n"))
+        XCTAssertGreaterThan(saved.content.utf8.count, 200_000)
+        XCTAssertFalse(try XCTUnwrap(saved.save_guard).isEmpty)
+        let workspace = Workspace()
+        let buffer = workspace.retainBuffer(file, text: saved, engine: engine)
+        let initialSelection = NSRange(location: 1, length: 3)
+        buffer.selection = initialSelection
+        let peerReplica = RustEditorReplica()
+        let peer = try XCTUnwrap(RustEditorSurface(replica: peerReplica))
+        var address = try XCTUnwrap(URLComponents(url: engine.origin, resolvingAgainstBaseURL: false))
+        address.scheme = "ws"
+        address.path = "/api/ws"
+        address.queryItems = [URLQueryItem(name: "doc", value: "doc:" + id)]
+        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let previous = scene.windows.first { $0.isKeyWindow }
+        let window = UIWindow(windowScene: scene)
+        window.frame = scene.coordinateSpace.bounds
+        let host = UIHostingController(rootView: HStack {
+            LanguageEditor(buffer: buffer, debugger: nil)
+            RustEditor(surface: peer)
+        })
+        window.rootViewController = host
+        window.makeKeyAndVisible()
+        defer {
+            window.isHidden = true
+            window.rootViewController = nil
+            previous?.makeKey()
+        }
+        let endpoint = try XCTUnwrap(address.url)
+        let peerRoom = try XCTUnwrap(RustEditorRoom(surface: peer, endpoint: endpoint, session: engine.session))
+        func wait(_ message: String, _ condition: () -> Bool) async throws {
+            let deadline = ContinuousClock.now.advanced(by: .seconds(10))
+            while !condition() {
+                guard ContinuousClock.now < deadline else { throw EngineError(message: message) }
+                try await Task.sleep(for: .milliseconds(20))
+            }
+        }
+        try await wait("Both editable rooms must bind the exact fixture") {
+            buffer.liveRoomStatus == "Live room · saved" && peerRoom.state == .synced
+        }
+        let editor = try XCTUnwrap(buffer.mobileRustEditor)
+        let native = editor.surface.editor
+        XCTAssertTrue(native.window === window)
+        XCTAssertEqual(buffer.selection, initialSelection)
+        XCTAssertTrue(buffer.sourceRevision.matches(saved.content))
+        XCTAssertTrue(peer.snapshot.matchesText(saved.content))
+        let target = try XCTUnwrap(editor.surface.snapshot.line(7_900)).lowerBound
+        XCTAssertTrue(native.becomeFirstResponder())
+        XCTAssertTrue(buffer.selectSourceRange?(NSRange(location: target, length: 0), saved.content) == true)
+        XCTAssertLessThanOrEqual(native.text.utf16.count, 8_192)
+        native.insertText("!")
+        let expected = (saved.content as NSString).replacingCharacters(in: NSRange(location: target, length: 0), with: "!")
+        XCTAssertTrue(buffer.liveRoomPending)
+        XCTAssertTrue(buffer.sourceRevision.matches(expected))
+        try await wait("Server must relay the mounted workspace edit") { peer.snapshot.matchesText(expected) }
+        XCTAssertTrue(peer.showSelection(NSRange(location: target + 1, length: 0)))
+        try await wait("Workspace must resolve the live peer caret") { editor.surface.peerCaretOffset(clientID: peerReplica.clientID) == target + 1 }
+        await buffer.save(using: engine)
+        XCTAssertFalse(buffer.dirty, buffer.error)
+        XCTAssertEqual(buffer.liveRoomStatus, "Live room · saved")
+        let observed = try await engine.file(file)
+        XCTAssertTrue(exactUTF8(observed.content, expected))
+        XCTAssertEqual(buffer.savedGuard, observed.save_guard)
+        XCTAssertNotEqual(buffer.savedGuard, saved.save_guard)
+        XCTAssertTrue(peer.editor.becomeFirstResponder())
+        peer.editor.insertText("?")
+        let merged = (expected as NSString).replacingCharacters(in: NSRange(location: target + 1, length: 0), with: "?")
+        try await wait("Workspace must retain the peer edit") { buffer.sourceRevision.matches(merged) }
+        XCTAssertTrue(buffer.liveRoomPending)
+        XCTAssertTrue(editor.surface.editor === native && native.window === window)
+        await buffer.save(using: engine)
+        XCTAssertFalse(buffer.dirty, buffer.error)
+        let final = try await engine.file(file)
+        XCTAssertTrue(exactUTF8(final.content, merged))
+        XCTAssertEqual(buffer.savedGuard, final.save_guard)
+        XCTAssertNotEqual(buffer.savedGuard, observed.save_guard)
+        var moved = buffer.file
+        moved.path = "retired.md"
+        buffer.file = moved
+        XCTAssertFalse(native.isEditable)
+        native.insertText("blocked")
+        XCTAssertTrue(buffer.sourceRevision.matches(merged))
+        XCTAssertEqual(buffer.liveRoomStatus, "Live room · reopen source")
+        await peerRoom.close()
+    }
+}
+#endif

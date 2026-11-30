@@ -33,7 +33,7 @@ func snippetHistoryCost(_ value:SourceSnippetHistoryContext?)->Int {
     @ObservationIgnored var commitParallel:((ParallelSnippetChange,String)->Bool)?
     init(buffer:DocumentBuffer){self.buffer=buffer}
     var parallel: ParallelSnippet? {
-        guard let buffer, let group, exactUTF8(buffer.text, group.source) else { return nil }
+        guard let buffer, let group, buffer.sourceRevision.matches(group.source) else { return nil }
         return group
     }
 
@@ -109,7 +109,7 @@ func snippetHistoryCost(_ value:SourceSnippetHistoryContext?)->Int {
         reportInputRefusal()
         return true
     }
-    var active:SnippetSession? {guard let buffer,let session,exactUTF8(buffer.text,session.source) else{return nil};return session}
+    var active:SnippetSession? {guard let buffer,let session,buffer.sourceRevision.matches(session.source) else{return nil};return session}
     var choices:[String] {
         if let parallel {
             let fields=parallel.peers.compactMap{peer in peer.session.flatMap{live in live.fields.first{$0.id==live.current&&$0.index>0}}}
@@ -139,8 +139,8 @@ func snippetHistoryCost(_ value:SourceSnippetHistoryContext?)->Int {
         restore(SnippetSession(source:buffer.text,fields:context.fields,active:context.active,current:context.current,scopes:context.scopes))
     }
     func restore(_ value:SnippetSession?) {session=value;group=nil;intent+=1;report()}
-    func sourceChanged(_ source:String) {
-        if let expected=group?.source ?? session?.source,!exactUTF8(source,expected){finish()}
+    func sourceChanged(_ source:ExactSourceText) {
+        if let expected=group?.source ?? session?.source,!source.matches(expected){finish()}
     }
     func selectionChanged(_ selected:NSRange) {
         if let buffer,!buffer.applyingMulti,let parallel,orderedRanges(parallel).first != selected {_ = finish()}
