@@ -1555,6 +1555,90 @@ void check_code_wrap(GtkWindow *window) {
     std::cout << "GTK kept multiline code runs intact with native wrapping and exact CRLF across a distant edit\n";
 }
 
+void check_accessible_text(GtkWindow *window, const std::filesystem::path &directory) {
+#if GTK_CHECK_VERSION(4, 22, 0)
+    require(gtk_check_version(4, 22, 0) == nullptr, "GTK accessible selection replay needs runtime 4.22 or newer");
+    const std::string source = "one café 🐝 e\u0301 אבג\r\nsecond\r\n";
+    const std::string display = "one café 🐝 e\u0301 אבג\nsecond\n";
+    struct State {
+        std::string text;
+        unsigned caret;
+        std::vector<std::pair<size_t, size_t>> selections;
+        bool operator==(const State &) const = default;
+    };
+    const auto replay = [&](GtkTextView *view, GtkWidget *editor, const char *profile) {
+        require(GTK_IS_ACCESSIBLE_TEXT(view), "GTK view does not expose accessible text");
+        auto *accessible = GTK_ACCESSIBLE_TEXT(view);
+        auto *api = GTK_ACCESSIBLE_TEXT_GET_IFACE(accessible);
+        require(api->get_contents && api->get_selection && api->get_caret_position
+                && api->set_caret_position && api->set_selection, "GTK accessible text has incomplete query or selection support");
+        std::vector<State> states;
+        const auto capture = [&] {
+            settle_viewport();
+            const std::unique_ptr<GBytes, decltype(&g_bytes_unref)> bytes(api->get_contents(accessible, 0, G_MAXUINT), g_bytes_unref);
+            require(bool(bytes), "GTK accessibility returned no text");
+            gsize count = 0;
+            const auto *text = static_cast<const char *>(g_bytes_get_data(bytes.get(), &count));
+            // GTK may include one trailing terminator in its byte container.
+            if (count && text[count - 1] == '\0') --count;
+            State state{std::string(text, count), api->get_caret_position(accessible), {}};
+            GtkAccessibleTextRange *ranges = nullptr;
+            gsize n = 0;
+            const auto selected = api->get_selection(accessible, &n, &ranges);
+            require(selected == (n > 0), "GTK accessibility selection presence disagrees with its ranges");
+            for (gsize i = 0; i < n; ++i) state.selections.emplace_back(ranges[i].start, ranges[i].length);
+            g_free(ranges);
+            const std::unique_ptr<GKeyFile, decltype(&g_key_file_unref)> receipt(g_key_file_new(), g_key_file_unref);
+            g_key_file_set_string(receipt.get(), "accessible", "text", state.text.c_str());
+            g_key_file_set_int64(receipt.get(), "accessible", "caretScalars", state.caret);
+            g_key_file_set_int64(receipt.get(), "accessible", "rangeCount", state.selections.size());
+            for (size_t i = 0; i < state.selections.size(); ++i) {
+                const auto key = "range" + std::to_string(i);
+                g_key_file_set_string(receipt.get(), "accessible", key.c_str(),
+                    (std::to_string(state.selections[i].first) + ":" + std::to_string(state.selections[i].second)).c_str());
+            }
+            const auto stem = std::string(profile) + "-" + std::to_string(states.size() + 1);
+            require(g_key_file_save_to_file(receipt.get(), (directory / (stem + ".ini")).c_str(), nullptr),
+                    "Could not retain GTK accessibility state");
+            capture_text_view(window, view, directory / (stem + ".png"));
+            states.push_back(std::move(state));
+        };
+        require(api->set_caret_position(accessible, 0), "GTK accessibility refused the source head");
+        capture();
+        GtkAccessibleTextRange selection{4, 6};
+        require(api->set_selection(accessible, 0, &selection), "GTK accessibility refused a Unicode selection");
+        capture();
+        require(states.back().selections == std::vector<std::pair<size_t, size_t>>{{4, 6}},
+                "GTK accessibility did not retain the requested range");
+        g_signal_emit_by_name(view, "backspace");
+        g_signal_emit_by_name(view, "insert-at-cursor", "X");
+        capture();
+        const auto from = g_utf8_offset_to_pointer(source.c_str(), 4) - source.c_str();
+        const auto to = g_utf8_offset_to_pointer(source.c_str(), 10) - source.c_str();
+        auto replaced = source;
+        replaced.replace(from, to - from, "X");
+        if (editor) check_text(editor, replaced);
+        const auto end = static_cast<unsigned>(g_utf8_strlen(states.back().text.c_str(), -1));
+        require(api->set_caret_position(accessible, end), "GTK accessibility refused the source tail");
+        g_signal_emit_by_name(view, "insert-at-cursor", "!");
+        capture();
+        if (editor) check_text(editor, replaced + "!");
+        return states;
+    };
+    auto *stock = GTK_TEXT_VIEW(gtk_text_view_new());
+    gtk_text_view_set_monospace(stock, TRUE);
+    gtk_text_buffer_set_text(gtk_text_view_get_buffer(stock), display.data(), display.size());
+    mount_widget(window, GTK_WIDGET(stock));
+    const auto baseline = replay(stock, nullptr, "stock");
+    auto *editor = mount(window, source);
+    const auto embedded = replay(editor_text_view(editor), editor, "rust");
+    require(baseline == embedded, "GTK accessible text, caret or selection differs from the stock control");
+    std::cout << "Matched four GTK accessible-text states, Unicode range setters and source-mapped edits against GtkTextView\n";
+#else
+    throw std::runtime_error("This accessible selection replay requires GTK 4.22 headers and runtime");
+#endif
+}
+
 void benchmark_gtk(const char *input, const char *output) {
     const auto directory = std::filesystem::path(output);
     require(std::filesystem::create_directory(directory), "Supply a new GTK benchmark directory");
@@ -1675,6 +1759,17 @@ void benchmark_gtk(const char *input, const char *output) {
 
 int main(int argc, char **argv) {
     try {
+        if (argc == 3 && std::string_view(argv[1]) == "--accessibility-only") {
+            const auto directory = std::filesystem::path(argv[2]);
+            require(std::filesystem::create_directory(directory), "Supply a new GTK accessibility directory");
+            require(gtk_init_check(), "GTK could not open a display");
+            g_object_set(gtk_settings_get_default(), "gtk-enable-animations", FALSE, "gtk-cursor-blink", FALSE, nullptr);
+            auto *window = GTK_WINDOW(gtk_window_new());
+            gtk_window_set_default_size(window, 560, 216);
+            check_accessible_text(window, directory);
+            gtk_window_destroy(window);
+            return 0;
+        }
         if (argc == 4 && std::string_view(argv[1]) == "--benchmark") {
             benchmark_gtk(argv[2], argv[3]);
             return 0;

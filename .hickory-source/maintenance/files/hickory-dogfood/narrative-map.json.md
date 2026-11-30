@@ -566,6 +566,14 @@ The entry below owns this output. Its metadata is separate from semantic verific
       "original_range": null
     },
     {
+      "id": "editor-gtk-accessibility",
+      "output": "crates/hick-editor/examples/gtk/verify.cpp",
+      "page": ".hickory-source/mechanisms/crates/hick-editor/gtk-host.md",
+      "symbol": "Compare native accessible text and selection setters",
+      "basis": "explained-behavior",
+      "original_range": null
+    },
+    {
       "id": "editor-gtk-benchmark",
       "output": "crates/hick-editor/examples/gtk/verify.cpp",
       "page": ".hickory-source/mechanisms/crates/hick-editor/gtk-host.md",

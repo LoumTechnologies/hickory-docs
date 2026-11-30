@@ -367,6 +367,30 @@ unwrapped plain text and do not establish rich-feature interference, balanced
 prose, real input/IME/accessibility latency, collaboration memory or steady
 wheel scrolling. The remaining cross-host requirements above stay open.
 
+### GTK native accessibility-interface witness
+
+The verifier now provides `--accessibility-only NEW_DIRECTORY` for GTK 4.22
+headers/runtime. It queries the native `GtkAccessibleText` interface, sets a
+Unicode range and caret through that interface, deletes/inserts through GTK text
+actions, and checks exact CRLF Rust source. The four recorded text/caret/range
+states matched stock GtkTextView. PNGs are retained for inspection but differ
+because this fixture mounts the stock view directly rather than in Hickory's
+scrolling container; it does not assert layout or pixel parity.
+
+The final replay used `DISPLAY=:1 GDK_BACKEND=x11` with the Release fixture;
+artifacts and source/binary hashes are in
+`target/editor-linux/gtk-accessibility-runtime-guard/`. The first attempt asserted the
+wrong result for `insert-at-cursor`: both stock and embedded views inserted
+without replacing the selected text. The corrected replay explicitly deletes
+the selection before inserting. This was a verifier correction, not an editor
+fix. Older GTK header builds explicitly refuse this replay rather than skip it.
+
+This is in-process interface evidence, not AT-SPI delivery, event notification
+ordering, screen-reader acceptance or accessibility across virtual window
+boundaries. The native interface currently sees the mounted GTK text window;
+whole-source accessible navigation remains required. Synthetic composition and
+small native accessibility checks do not close real IME or assistive-client work.
+
 ## Interpret the results within their scope
 
 These checks exercise core reconstruction and byte mapping; failed saves and discard ordering; serialized generated saves; selected-context coordinates and stale folds; debugger prerequisite setup and dismissal; and disabled actions during a run. They do not certify every clause, native window destruction, real adapter downloads, paid-provider behavior or released-package acceptance.

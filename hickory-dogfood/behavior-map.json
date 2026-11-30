@@ -36604,6 +36604,7 @@
       "construction": "fragments",
       "fragments": [
         "editor-gtk-replay",
+        "editor-gtk-accessibility",
         "editor-gtk-benchmark",
         "editor-gtk-verifier-main"
       ],

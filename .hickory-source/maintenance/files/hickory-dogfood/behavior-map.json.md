@@ -36612,6 +36612,7 @@ The entry below owns this output. Its metadata is separate from semantic verific
       "construction": "fragments",
       "fragments": [
         "editor-gtk-replay",
+        "editor-gtk-accessibility",
         "editor-gtk-benchmark",
         "editor-gtk-verifier-main"
       ],
