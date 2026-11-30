@@ -20,6 +20,17 @@ import android.view.PixelCopy
 import android.view.inputmethod.BaseInputConnection
 import android.view.inputmethod.EditorInfo
 import android.widget.EditText
+import android.widget.GridLayout
+import android.widget.TextView
+import androidx.compose.foundation.layout.Box
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.unit.IntOffset
+import androidx.compose.ui.window.Popup
+import androidx.compose.ui.window.PopupProperties
+import com.hickorydocs.simple.NativeMathView
+import org.hickorydocs.editor.EditorMarkdownBlock
+import java.util.concurrent.CountDownLatch
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.compose.foundation.layout.fillMaxSize
@@ -66,9 +77,25 @@ class FixtureActivity : ComponentActivity() {
     private val sourceChanges = mutableListOf<SourceChange>()
     private val sourceTransactions = mutableListOf<List<SourceChange>>()
 
+    private val richOpened = mutableStateOf<EditorMarkdownBlock?>(null)
+    private val richModels = mutableStateOf<List<EditorMarkdownBlock>>(emptyList())
+    private var richBase: EditorSnapshot? = null
+    private val richReadings = mutableListOf<EditorSnapshot>()
+    private val richGate = CountDownLatch(1)
+    private var richPending = false
+    private var richStale = 0
+    private var richGrid: GridLayout? = null
+    private var richEntry: EditText? = null
+    private var richStaleEntry: EditText? = null
+    private var richCommit: Boolean? = null
+    private var richOpen = false
+    private var richTypeset: String? = null
+    private var richError: String? = null
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         profile = intent.getStringExtra("profile") ?: "rust"
+        if (profile == "rich") { mountRich(); return }
         if (profile == "benchmark") { startBenchmark(); return }
         if (profile == "replicas") { mountReplicas(); return }
         if (profile == "live-pair") { mountLivePair(); return }
@@ -401,6 +428,147 @@ class FixtureActivity : ComponentActivity() {
             view.postOnAnimation {
                 initialRenderMs = (SystemClock.elapsedRealtimeNanos() - startup) / 1_000_000.0
                 record("ready")
+            }
+        }
+    }
+
+    private fun mountRich() {
+        val initial = "😀 Math $\\frac{a}{b}$.\r\nLead **bold** and `code`.\r\n\r\n" +
+            "| Item | Value |\r\n| --- | --- |\r\n| **sample** | 🐝 |\r\n\r\n" +
+            "$$\r\nx^2+y^2\r\n$$\r\n"
+        val document = EditorBuffer(initial.toByteArray(Charsets.UTF_8))
+        buffer = document
+        val started = SystemClock.elapsedRealtimeNanos()
+        setContent {
+            Box(Modifier.fillMaxSize()) {
+                RustEditor(document, Modifier.fillMaxSize(), allowSourceChange = { !denyEdits },
+                    onSourceChange = { requestRichIndex() }) { view ->
+                    ready(view, started)
+                    requestRichIndex()
+                }
+                val block = richOpened.value
+                val base = richBase
+                val view = control as? RustEditorView
+                if (block != null && base != null && view != null) {
+                    val y = view.visibleSourceLineTop(block.firstLine)
+                    if (y != null) Popup(Alignment.TopEnd, IntOffset(0, y),
+                        onDismissRequest = { richOpened.value = null }, properties = PopupProperties(focusable = true)) {
+                        val equation = block.equation
+                        if (equation != null) {
+                            NativeMathView(equation, Modifier.width(300.dp).height(160.dp), onReady = {
+                                if (richOpened.value == block && view.sourceSnapshot().use { it.matches(base) }) richTypeset = equation
+                            }, onUnavailable = { richError = "Native math renderer unavailable" })
+                        } else AndroidView(factory = { context ->
+                            GridLayout(context).apply {
+                                richGrid = this
+                                setBackgroundColor(Color.WHITE)
+                                columnCount = block.rows.firstOrNull()?.size ?: 1
+                                block.rows.forEachIndexed { row, cells -> cells.forEachIndexed { column, cell ->
+                                    val child = if (row > 0 && cell.start != null && cell.end != null && !denyEdits) {
+                                        EditText(context).also { entry ->
+                                            entry.setSingleLine(true)
+                                            entry.showSoftInputOnFocus = false
+                                            entry.imeOptions = EditorInfo.IME_ACTION_DONE
+                                            entry.setText(cell.text)
+                                            entry.contentDescription = "Table cell $row,$column"
+                                            entry.setOnEditorActionListener { _, action, _ ->
+                                                if (action != EditorInfo.IME_ACTION_DONE) false else {
+                                                    richCommit = view.replaceMarkdownCell(base, cell, entry.text.toString())
+                                                    if (richCommit == true) richOpened.value = null
+                                                    true
+                                                }
+                                            }
+                                            richEntry = entry
+                                            if (richStaleEntry == null) richStaleEntry = entry
+                                        }
+                                    } else TextView(context).apply { text = cell.text; setPadding(12, 12, 12, 12) }
+                                    addView(child, GridLayout.LayoutParams(GridLayout.spec(row), GridLayout.spec(column)).apply {
+                                        width = (140 * resources.displayMetrics.density).toInt()
+                                        height = android.view.ViewGroup.LayoutParams.WRAP_CONTENT
+                                    })
+                                } }
+                            }
+                        })
+                    }
+                }
+            }
+        }
+    }
+
+    private fun requestRichIndex() {
+        richOpened.value = null
+        richTypeset = null
+        richModels.value = emptyList()
+        richBase = null
+        if (richPending || isDestroyed) return
+        val view = control as? RustEditorView ?: return
+        val base = view.sourceSnapshot()
+        richPending = true
+        Thread {
+            try {
+                richGate.await()
+                val blocks = base.markdownBlocks()
+                runOnUiThread {
+                    richPending = false
+                    if (isDestroyed) base.close()
+                    else if (view.sourceSnapshot().use { it.matches(base) }) {
+                        richReadings += base
+                        richBase = base
+                        richModels.value = blocks
+                    } else {
+                        richStale++
+                        base.close()
+                        requestRichIndex()
+                    }
+                }
+            } catch (error: Throwable) {
+                base.close()
+                runOnUiThread { richPending = false; richError = error.toString() }
+            }
+        }.start()
+    }
+
+    private fun richCommand(command: Intent) {
+        val view = control as? RustEditorView ?: return
+        if (command.hasExtra("denyEdits")) denyEdits = command.getBooleanExtra("denyEdits", false)
+        when (command.getStringExtra("richAction")) {
+            "release-index" -> richGate.countDown()
+            "close-preview" -> richOpened.value = null
+            "denied-cell" -> richBase?.let { base ->
+                richModels.value.firstOrNull { it.equation == null }?.rows?.getOrNull(1)?.getOrNull(1)?.let { cell ->
+                    richCommit = view.replaceMarkdownCell(base, cell, "blocked")
+                }
+            }
+            "open-table", "open-inline", "open-display" -> {
+                val action = command.getStringExtra("richAction")
+                val base = richBase
+                val block = richModels.value.firstOrNull {
+                    when (action) {
+                        "open-table" -> it.equation == null
+                        "open-inline" -> it.equation != null && it.inline != null
+                        else -> it.equation != null && it.inline == null
+                    }
+                }
+                richOpen = base != null && block != null && view.sourceSnapshot().use { it.matches(base) } &&
+                    view.visibleSourceLineTop(block.firstLine) != null
+                if (richOpen) { richTypeset = null; richOpened.value = block }
+            }
+            "focus-cell" -> { richEntry?.requestFocus(); richEntry?.selectAll() }
+            "commit-cell" -> {
+                if (command.getBooleanExtra("invalidRichCell", false)) richEntry?.setText("one|two")
+                richEntry?.onEditorAction(EditorInfo.IME_ACTION_DONE)
+            }
+            "stale-cell" -> { richStaleEntry?.setText("Stale"); richStaleEntry?.onEditorAction(EditorInfo.IME_ACTION_DONE) }
+            "select-code" -> richBase?.let { base ->
+                val source = checkNotNull(base.read(0, base.length))
+                val at = source.indexOf("`code`").toLong()
+                richOpened.value = null
+                check(view.selectSource(base, SourceSelection(at + 6, at)))
+            }
+            "reveal-inline" -> richModels.value.firstOrNull { it.inline != null }?.inline?.let { range ->
+                richOpened.value = null
+                check(view.revealSourceOffset(range.first + 1))
+                view.requestFocus()
             }
         }
     }
@@ -742,6 +910,7 @@ class FixtureActivity : ComponentActivity() {
             "undo" -> view.onTextContextMenuItem(android.R.id.undo)
             "redo" -> view.onTextContextMenuItem(android.R.id.redo)
         }
+        if (profile == "rich") richCommand(intent)
         val composedPixels = intent.getBooleanExtra("composedPixels", false)
         val immediatePasteUnits = if (largePaste) view.length() else null
         view.postOnAnimation { view.postOnAnimation { record(token, composedPixels, immediatePasteUnits) } }
@@ -857,7 +1026,26 @@ class FixtureActivity : ComponentActivity() {
                 .put("actions", JSONArray(node.actionList.map { it.id }.sorted())))
             trace.put("accessibilityActionResult", accessibilityActionResult)
         }
-        if (profile == "selection" || profile == "wrap-prose" || profile == "wrap-bidi" || profile.endsWith("accessibility")) {
+        if (profile == "rich") {
+            trace.put("richPending", richPending).put("richStale", richStale)
+                .put("richCurrent", richBase?.let { base -> rust?.sourceSnapshot()?.use { it.matches(base) } } == true)
+                .put("richBlocks", richModels.value.size).put("richOpen", richOpen)
+                .put("richView", System.identityHashCode(view))
+                .put("richCommit", richCommit).put("richTypeset", richTypeset)
+                .put("richError", richError).put("richDraft", richEntry?.text?.toString())
+                .put("richCellKinds", richGrid?.let { grid -> JSONArray((0 until grid.childCount).map { grid.getChildAt(it).javaClass.name }) })
+                .put("richEntryFocused", richEntry?.hasFocus() == true)
+            val base = richBase
+            val inline = richModels.value.firstOrNull { it.inline != null }
+            val inlineRange = inline?.inline
+            if (base != null && inlineRange != null) {
+                trace.put("richInline", JSONArray(listOf(inlineRange.first, inlineRange.last + 1)))
+                trace.put("richRect", rust?.visibleInlineSourceRect(base, inlineRange)?.let {
+                    JSONArray(listOf(it.left, it.top, it.right, it.bottom))
+                })
+            }
+        }
+        if (profile == "rich" || profile == "selection" || profile == "wrap-prose" || profile == "wrap-bidi" || profile.endsWith("accessibility")) {
             val clip = getSystemService(ClipboardManager::class.java).primaryClip
             trace.put("clipboard", clip?.getItemAt(0)?.text?.toString() ?: JSONObject.NULL)
         }
@@ -910,6 +1098,9 @@ class FixtureActivity : ComponentActivity() {
 
     override fun onDestroy() {
         super.onDestroy()
+        richGate.countDown()
+        richReadings.forEach { it.close() }
+        richReadings.clear()
         pairRooms.forEach { it.close() }
         pairRooms.clear()
         val room = liveRoom

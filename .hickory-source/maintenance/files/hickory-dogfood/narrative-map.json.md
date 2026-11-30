@@ -310,6 +310,14 @@ The entry below owns this output. Its metadata is separate from semantic verific
       "original_range": null
     },
     {
+      "id": "editor-android-fixture-rich",
+      "output": "crates/hick-editor/examples/android/src/main/kotlin/org/hickorydocs/editor/fixture/FixtureActivity.kt",
+      "page": ".hickory-source/mechanisms/crates/hick-editor/android-host.md",
+      "symbol": "Drive native rich controls against current source and real local math rendering",
+      "basis": "explained-behavior",
+      "original_range": null
+    },
+    {
       "id": "editor-android-fixture-benchmark",
       "output": "crates/hick-editor/examples/android/src/main/kotlin/org/hickorydocs/editor/fixture/FixtureActivity.kt",
       "page": ".hickory-source/mechanisms/crates/hick-editor/android-host.md",

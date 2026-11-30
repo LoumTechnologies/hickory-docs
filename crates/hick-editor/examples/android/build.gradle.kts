@@ -5,6 +5,12 @@ plugins {
 
 layout.buildDirectory.set(file(providers.gradleProperty("editorBuildDir").get()))
 val editorJniDir = rootProject.file(providers.gradleProperty("editorJniDir").get())
+val richMathDir = layout.buildDirectory.dir("generated/rich-math").get().asFile
+val richMathSources = tasks.register<Sync>("prepareRichMathRenderer") {
+    from(rootProject.file("../../../../apps/android-simple/app/src/main/java/com/hickorydocs/simple/InlineMath.kt"))
+    into(richMathDir)
+}
+
 
 android {
     namespace = "org.hickorydocs.editor.fixture"
@@ -21,6 +27,8 @@ android {
             })
         }
     }
+    sourceSets["main"].kotlin.directories.add(richMathDir.absolutePath)
+    sourceSets["main"].assets.srcDir(rootProject.file("../../../../apps/apple-simple/Sources/Resources"))
     buildFeatures { compose = true }
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
@@ -38,3 +46,5 @@ dependencies {
     implementation("androidx.compose.ui:ui")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.10.2")
 }
+
+tasks.matching { it.name == "preBuild" }.configureEach { dependsOn(richMathSources) }

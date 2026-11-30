@@ -36807,6 +36807,7 @@ The entry below owns this output. Its metadata is separate from semantic verific
         "editor-android-fixture-mount",
         "editor-android-live-pair",
         "editor-android-fixture-open",
+        "editor-android-fixture-rich",
         "editor-android-fixture-benchmark",
         "editor-android-fixture-record"
       ],

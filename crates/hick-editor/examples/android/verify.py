@@ -127,6 +127,7 @@ def main():
     parser.add_argument("--room-host", type=Path)
     parser.add_argument("--room-fault", choices=("disconnect", "silent"), default="disconnect")
     focus = parser.add_mutually_exclusive_group()
+    focus.add_argument("--rich-only", action="store_true")
     focus.add_argument("--benchmark-only", action="store_true")
     focus.add_argument("--accessibility-only", action="store_true")
     focus.add_argument("--native-parity-only", action="store_true")
@@ -187,7 +188,7 @@ def main():
                 image = adb("exec-out", "run-as", PACKAGE, "cat", f"files/{token}.png").stdout
                 assert image.startswith(b"\x89PNG\r\n\x1a\n"), f"Missing editor image for {name}"
                 (args.output / f"{name}.png").write_bytes(image)
-                if args.native_parity_only or args.accessibility_only:
+                if args.native_parity_only or args.accessibility_only or args.rich_only:
                     (args.output / f"{name}.json").write_text(json.dumps(state, ensure_ascii=False, indent=2) + "\n")
                 return state
             extras = ()
@@ -719,6 +720,72 @@ def main():
     try:
         if args.live_room_only:
             asyncio.run(replay_live_pair(args, adb, shell, read))
+            return
+        if args.rich_only:
+            initial = activate("rich")
+            original = initial["source"]
+            identity = initial["richView"]
+            assert initial["richPending"] and initial["richBlocks"] == 0
+            record("rich-head", "--el", "reveal", "0")
+            key("keyevent", "KEYCODE_X")
+            typed = record("rich-input-while-pending", accept=lambda state: state["source"] == "x" + original)
+            assert typed["richPending"] and typed["richBlocks"] == 0 and typed["richView"] == identity
+            released = record("rich-current", "--es", "richAction", "release-index",
+                              accept=lambda state: state["richCurrent"] and state["richStale"] > 0)
+            assert released["richBlocks"] >= 3 and not released.get("richError")
+            record("rich-undo-pending-input", "--es", "history", "undo",
+                   accept=lambda state: state["source"] == original and state["richCurrent"])
+            selected = record("rich-code-selected", "--es", "richAction", "select-code")
+            selected = record("rich-code-copied", "--es", "clipboardAction", "copy")
+            assert selected["clipboard"] == "`code`"
+            selected_source = selected["sourceSelection"]
+            table = record("rich-table", "--es", "richAction", "open-table",
+                           accept=lambda state: state["richOpen"] and state.get("richCellKinds", []).count("android.widget.EditText") == 1)
+            (args.output / "table-screen.png").write_bytes(adb("exec-out", "screencap", "-p").stdout)
+            refused = record("rich-refuse-syntax", "--es", "richAction", "commit-cell", "--ez", "invalidRichCell", "true")
+            assert refused["richCommit"] is False and refused["source"] == original
+            record("rich-focus-cell", "--es", "richAction", "focus-cell", accept=lambda state: state["richEntryFocused"])
+            key("text", "value42")
+            draft = record("rich-native-cell-draft", accept=lambda state: state.get("richDraft") == "value42")
+            assert draft["source"] == original
+            changed = original.replace("| 🐝 |", "| value42 |")
+            committed = record("rich-cell-committed", "--es", "richAction", "commit-cell",
+                               accept=lambda state: state["source"] == changed and state["richCurrent"])
+            assert committed["richCommit"] and committed["sourceSelection"] == selected_source
+            stale = record("rich-old-cell-refused", "--es", "richAction", "stale-cell")
+            assert stale["richCommit"] is False and stale["source"] == changed
+            record("rich-cell-undone", "--es", "history", "undo",
+                   accept=lambda state: state["source"] == original and state["richCurrent"])
+            stale = record("rich-equal-bytes-stale-cell", "--es", "richAction", "stale-cell")
+            assert stale["richCommit"] is False and stale["source"] == original
+            inline = record("rich-inline-math", "--es", "richAction", "open-inline",
+                            accept=lambda state: state.get("richTypeset") == "\\frac{a}{b}")
+            assert inline["richRect"][2] > inline["richRect"][0] and inline["richRect"][3] > inline["richRect"][1]
+            raw = original.encode("utf-16-le")
+            a, b = inline["richInline"]
+            assert "\\frac{a}{b}" in raw[a * 2:b * 2].decode("utf-16-le")
+            (args.output / "inline-math-screen.png").write_bytes(adb("exec-out", "screencap", "-p").stdout)
+            record("rich-reveal-inline", "--es", "richAction", "reveal-inline")
+            key("keyevent", "KEYCODE_X")
+            edited = original.replace("\\frac", "x\\frac", 1)
+            record("rich-adjacent-input", accept=lambda state: state["source"] == edited and state["richCurrent"])
+            record("rich-current-inline-math", "--es", "richAction", "open-inline",
+                   accept=lambda state: state.get("richTypeset") == "x\\frac{a}{b}")
+            record("rich-math-undone", "--es", "history", "undo",
+                   accept=lambda state: state["source"] == original and state["richCurrent"])
+            display = record("rich-display-math", "--es", "richAction", "open-display",
+                             accept=lambda state: state.get("richTypeset", "").strip() == "x^2+y^2")
+            assert display["richView"] == identity
+            (args.output / "display-math-screen.png").write_bytes(adb("exec-out", "screencap", "-p").stdout)
+            record("rich-close-math", "--es", "richAction", "close-preview")
+            readonly = record("rich-readonly-table", "--ez", "denyEdits", "true", "--es", "richAction", "open-table",
+                              accept=lambda state: bool(state.get("richCellKinds")) and all(kind == "android.widget.TextView" for kind in state["richCellKinds"]))
+            denied = record("rich-denied-cell", "--es", "richAction", "denied-cell")
+            assert denied["richCommit"] is False and denied["source"] == original
+            evidence.update(sourceExact=True, view=identity, staleResults=denied["richStale"], typeset=["\\frac{a}{b}", "x\\frac{a}{b}", "x^2+y^2"])
+            (args.output / "rich.json").write_text(json.dumps(evidence, ensure_ascii=False, indent=2) + "\n")
+            (args.output / "webview.txt").write_bytes(shell("dumpsys", "webviewupdate"))
+            print("Android native table edits, stale/denied refusal, local math typesetting and source mappings passed with the mounted editor retained.")
             return
         if args.benchmark_only:
             import hashlib

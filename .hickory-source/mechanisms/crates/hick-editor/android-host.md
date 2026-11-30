@@ -3290,6 +3290,12 @@ plugins {
 
 layout.buildDirectory.set(file(providers.gradleProperty("editorBuildDir").get()))
 val editorJniDir = rootProject.file(providers.gradleProperty("editorJniDir").get())
+val richMathDir = layout.buildDirectory.dir("generated/rich-math").get().asFile
+val richMathSources = tasks.register<Sync>("prepareRichMathRenderer") {
+    from(rootProject.file("../../../../apps/android-simple/app/src/main/java/com/hickorydocs/simple/InlineMath.kt"))
+    into(richMathDir)
+}
+
 
 android {
     namespace = "org.hickorydocs.editor.fixture"
@@ -3306,6 +3312,8 @@ android {
             })
         }
     }
+    sourceSets["main"].kotlin.directories.add(richMathDir.absolutePath)
+    sourceSets["main"].assets.srcDir(rootProject.file("../../../../apps/apple-simple/Sources/Resources"))
     buildFeatures { compose = true }
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
@@ -3323,6 +3331,8 @@ dependencies {
     implementation("androidx.compose.ui:ui")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.10.2")
 }
+
+tasks.matching { it.name == "preBuild" }.configureEach { dependsOn(richMathSources) }
 </androideditor:copy>
 
 Enable AndroidX for Compose and limit the fixture build heap.
@@ -3398,6 +3408,17 @@ import android.view.PixelCopy
 import android.view.inputmethod.BaseInputConnection
 import android.view.inputmethod.EditorInfo
 import android.widget.EditText
+import android.widget.GridLayout
+import android.widget.TextView
+import androidx.compose.foundation.layout.Box
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.unit.IntOffset
+import androidx.compose.ui.window.Popup
+import androidx.compose.ui.window.PopupProperties
+import com.hickorydocs.simple.NativeMathView
+import org.hickorydocs.editor.EditorMarkdownBlock
+import java.util.concurrent.CountDownLatch
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.compose.foundation.layout.fillMaxSize
@@ -3444,9 +3465,25 @@ class FixtureActivity : ComponentActivity() {
     private val sourceChanges = mutableListOf<SourceChange>()
     private val sourceTransactions = mutableListOf<List<SourceChange>>()
 
+    private val richOpened = mutableStateOf<EditorMarkdownBlock?>(null)
+    private val richModels = mutableStateOf<List<EditorMarkdownBlock>>(emptyList())
+    private var richBase: EditorSnapshot? = null
+    private val richReadings = mutableListOf<EditorSnapshot>()
+    private val richGate = CountDownLatch(1)
+    private var richPending = false
+    private var richStale = 0
+    private var richGrid: GridLayout? = null
+    private var richEntry: EditText? = null
+    private var richStaleEntry: EditText? = null
+    private var richCommit: Boolean? = null
+    private var richOpen = false
+    private var richTypeset: String? = null
+    private var richError: String? = null
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         profile = intent.getStringExtra("profile") ?: "rust"
+        if (profile == "rich") { mountRich(); return }
         if (profile == "benchmark") { startBenchmark(); return }
         if (profile == "replicas") { mountReplicas(); return }
         if (profile == "live-pair") { mountLivePair(); return }
@@ -3827,6 +3864,167 @@ an external UIAutomator hierarchy after replacement. This is not
 TalkBack, a full accessibility-service gesture replay, or whole-source exposure
 through a bounded window. Keep those acceptance gaps explicit.
 
+## Mount native rich controls against retained source
+
+The rich fixture uses the component's real Markdown index and guarded cell-edit
+API. Its first worker waits behind a test latch, leaving the native editor
+readable and editable. A result captured before an edit must be discarded; a
+current reading supplies source-line anchors and inline source geometry.
+Keep old readings owned until the activity closes so retained native controls
+can exercise stale-revision refusal without dereferencing a released handle.
+
+A native GridLayout contains labels for markup and editable literal cells.
+The IME Done action commits through `replaceMarkdownCell`, retaining source
+selection semantics and history. Preview rendering reuses the Simple frontend's
+maintained NativeMathView and local assets through a build copy, rather than a
+second renderer implementation. Popups follow the source line, and math readiness
+is admitted only while its captured source and opened block remain current.
+The fixture exposes no new product toolbar or sidebar.
+
+<androideditor:copy id="editor-android-fixture-rich">
+    private fun mountRich() {
+        val initial = "😀 Math $\\frac{a}{b}$.\r\nLead **bold** and `code`.\r\n\r\n" +
+            "| Item | Value |\r\n| --- | --- |\r\n| **sample** | 🐝 |\r\n\r\n" +
+            "$$\r\nx^2+y^2\r\n$$\r\n"
+        val document = EditorBuffer(initial.toByteArray(Charsets.UTF_8))
+        buffer = document
+        val started = SystemClock.elapsedRealtimeNanos()
+        setContent {
+            Box(Modifier.fillMaxSize()) {
+                RustEditor(document, Modifier.fillMaxSize(), allowSourceChange = { !denyEdits },
+                    onSourceChange = { requestRichIndex() }) { view ->
+                    ready(view, started)
+                    requestRichIndex()
+                }
+                val block = richOpened.value
+                val base = richBase
+                val view = control as? RustEditorView
+                if (block != null && base != null && view != null) {
+                    val y = view.visibleSourceLineTop(block.firstLine)
+                    if (y != null) Popup(Alignment.TopEnd, IntOffset(0, y),
+                        onDismissRequest = { richOpened.value = null }, properties = PopupProperties(focusable = true)) {
+                        val equation = block.equation
+                        if (equation != null) {
+                            NativeMathView(equation, Modifier.width(300.dp).height(160.dp), onReady = {
+                                if (richOpened.value == block && view.sourceSnapshot().use { it.matches(base) }) richTypeset = equation
+                            }, onUnavailable = { richError = "Native math renderer unavailable" })
+                        } else AndroidView(factory = { context ->
+                            GridLayout(context).apply {
+                                richGrid = this
+                                setBackgroundColor(Color.WHITE)
+                                columnCount = block.rows.firstOrNull()?.size ?: 1
+                                block.rows.forEachIndexed { row, cells -> cells.forEachIndexed { column, cell ->
+                                    val child = if (row > 0 && cell.start != null && cell.end != null && !denyEdits) {
+                                        EditText(context).also { entry ->
+                                            entry.setSingleLine(true)
+                                            entry.showSoftInputOnFocus = false
+                                            entry.imeOptions = EditorInfo.IME_ACTION_DONE
+                                            entry.setText(cell.text)
+                                            entry.contentDescription = "Table cell $row,$column"
+                                            entry.setOnEditorActionListener { _, action, _ ->
+                                                if (action != EditorInfo.IME_ACTION_DONE) false else {
+                                                    richCommit = view.replaceMarkdownCell(base, cell, entry.text.toString())
+                                                    if (richCommit == true) richOpened.value = null
+                                                    true
+                                                }
+                                            }
+                                            richEntry = entry
+                                            if (richStaleEntry == null) richStaleEntry = entry
+                                        }
+                                    } else TextView(context).apply { text = cell.text; setPadding(12, 12, 12, 12) }
+                                    addView(child, GridLayout.LayoutParams(GridLayout.spec(row), GridLayout.spec(column)).apply {
+                                        width = (140 * resources.displayMetrics.density).toInt()
+                                        height = android.view.ViewGroup.LayoutParams.WRAP_CONTENT
+                                    })
+                                } }
+                            }
+                        })
+                    }
+                }
+            }
+        }
+    }
+
+    private fun requestRichIndex() {
+        richOpened.value = null
+        richTypeset = null
+        richModels.value = emptyList()
+        richBase = null
+        if (richPending || isDestroyed) return
+        val view = control as? RustEditorView ?: return
+        val base = view.sourceSnapshot()
+        richPending = true
+        Thread {
+            try {
+                richGate.await()
+                val blocks = base.markdownBlocks()
+                runOnUiThread {
+                    richPending = false
+                    if (isDestroyed) base.close()
+                    else if (view.sourceSnapshot().use { it.matches(base) }) {
+                        richReadings += base
+                        richBase = base
+                        richModels.value = blocks
+                    } else {
+                        richStale++
+                        base.close()
+                        requestRichIndex()
+                    }
+                }
+            } catch (error: Throwable) {
+                base.close()
+                runOnUiThread { richPending = false; richError = error.toString() }
+            }
+        }.start()
+    }
+
+    private fun richCommand(command: Intent) {
+        val view = control as? RustEditorView ?: return
+        if (command.hasExtra("denyEdits")) denyEdits = command.getBooleanExtra("denyEdits", false)
+        when (command.getStringExtra("richAction")) {
+            "release-index" -> richGate.countDown()
+            "close-preview" -> richOpened.value = null
+            "denied-cell" -> richBase?.let { base ->
+                richModels.value.firstOrNull { it.equation == null }?.rows?.getOrNull(1)?.getOrNull(1)?.let { cell ->
+                    richCommit = view.replaceMarkdownCell(base, cell, "blocked")
+                }
+            }
+            "open-table", "open-inline", "open-display" -> {
+                val action = command.getStringExtra("richAction")
+                val base = richBase
+                val block = richModels.value.firstOrNull {
+                    when (action) {
+                        "open-table" -> it.equation == null
+                        "open-inline" -> it.equation != null && it.inline != null
+                        else -> it.equation != null && it.inline == null
+                    }
+                }
+                richOpen = base != null && block != null && view.sourceSnapshot().use { it.matches(base) } &&
+                    view.visibleSourceLineTop(block.firstLine) != null
+                if (richOpen) { richTypeset = null; richOpened.value = block }
+            }
+            "focus-cell" -> { richEntry?.requestFocus(); richEntry?.selectAll() }
+            "commit-cell" -> {
+                if (command.getBooleanExtra("invalidRichCell", false)) richEntry?.setText("one|two")
+                richEntry?.onEditorAction(EditorInfo.IME_ACTION_DONE)
+            }
+            "stale-cell" -> { richStaleEntry?.setText("Stale"); richStaleEntry?.onEditorAction(EditorInfo.IME_ACTION_DONE) }
+            "select-code" -> richBase?.let { base ->
+                val source = checkNotNull(base.read(0, base.length))
+                val at = source.indexOf("`code`").toLong()
+                richOpened.value = null
+                check(view.selectSource(base, SourceSelection(at + 6, at)))
+            }
+            "reveal-inline" -> richModels.value.firstOrNull { it.inline != null }?.inline?.let { range ->
+                richOpened.value = null
+                check(view.revealSourceOffset(range.first + 1))
+                view.requestFocus()
+            }
+        }
+    }
+
+</androideditor:copy>
+
 ## Measure Android operations through submitted native frames
 
 The benchmark runs one fresh process per open sample. Time file reading
@@ -4190,6 +4388,7 @@ rendering rather than counting a missing frame callback as success.
             "undo" -> view.onTextContextMenuItem(android.R.id.undo)
             "redo" -> view.onTextContextMenuItem(android.R.id.redo)
         }
+        if (profile == "rich") richCommand(intent)
         val composedPixels = intent.getBooleanExtra("composedPixels", false)
         val immediatePasteUnits = if (largePaste) view.length() else null
         view.postOnAnimation { view.postOnAnimation { record(token, composedPixels, immediatePasteUnits) } }
@@ -4305,7 +4504,26 @@ rendering rather than counting a missing frame callback as success.
                 .put("actions", JSONArray(node.actionList.map { it.id }.sorted())))
             trace.put("accessibilityActionResult", accessibilityActionResult)
         }
-        if (profile == "selection" || profile == "wrap-prose" || profile == "wrap-bidi" || profile.endsWith("accessibility")) {
+        if (profile == "rich") {
+            trace.put("richPending", richPending).put("richStale", richStale)
+                .put("richCurrent", richBase?.let { base -> rust?.sourceSnapshot()?.use { it.matches(base) } } == true)
+                .put("richBlocks", richModels.value.size).put("richOpen", richOpen)
+                .put("richView", System.identityHashCode(view))
+                .put("richCommit", richCommit).put("richTypeset", richTypeset)
+                .put("richError", richError).put("richDraft", richEntry?.text?.toString())
+                .put("richCellKinds", richGrid?.let { grid -> JSONArray((0 until grid.childCount).map { grid.getChildAt(it).javaClass.name }) })
+                .put("richEntryFocused", richEntry?.hasFocus() == true)
+            val base = richBase
+            val inline = richModels.value.firstOrNull { it.inline != null }
+            val inlineRange = inline?.inline
+            if (base != null && inlineRange != null) {
+                trace.put("richInline", JSONArray(listOf(inlineRange.first, inlineRange.last + 1)))
+                trace.put("richRect", rust?.visibleInlineSourceRect(base, inlineRange)?.let {
+                    JSONArray(listOf(it.left, it.top, it.right, it.bottom))
+                })
+            }
+        }
+        if (profile == "rich" || profile == "selection" || profile == "wrap-prose" || profile == "wrap-bidi" || profile.endsWith("accessibility")) {
             val clip = getSystemService(ClipboardManager::class.java).primaryClip
             trace.put("clipboard", clip?.getItemAt(0)?.text?.toString() ?: JSONObject.NULL)
         }
@@ -4358,6 +4576,9 @@ rendering rather than counting a missing frame callback as success.
 
     override fun onDestroy() {
         super.onDestroy()
+        richGate.countDown()
+        richReadings.forEach { it.close() }
+        richReadings.clear()
         pairRooms.forEach { it.close() }
         pairRooms.clear()
         val room = liveRoom
@@ -4550,6 +4771,7 @@ def main():
     parser.add_argument("--room-host", type=Path)
     parser.add_argument("--room-fault", choices=("disconnect", "silent"), default="disconnect")
     focus = parser.add_mutually_exclusive_group()
+    focus.add_argument("--rich-only", action="store_true")
     focus.add_argument("--benchmark-only", action="store_true")
     focus.add_argument("--accessibility-only", action="store_true")
     focus.add_argument("--native-parity-only", action="store_true")
@@ -4610,7 +4832,7 @@ def main():
                 image = adb("exec-out", "run-as", PACKAGE, "cat", f"files/{token}.png").stdout
                 assert image.startswith(b"\x89PNG\r\n\x1a\n"), f"Missing editor image for {name}"
                 (args.output / f"{name}.png").write_bytes(image)
-                if args.native_parity_only or args.accessibility_only:
+                if args.native_parity_only or args.accessibility_only or args.rich_only:
                     (args.output / f"{name}.json").write_text(json.dumps(state, ensure_ascii=False, indent=2) + "\n")
                 return state
             extras = ()
@@ -5143,6 +5365,72 @@ def main():
         if args.live_room_only:
             asyncio.run(replay_live_pair(args, adb, shell, read))
             return
+        if args.rich_only:
+            initial = activate("rich")
+            original = initial["source"]
+            identity = initial["richView"]
+            assert initial["richPending"] and initial["richBlocks"] == 0
+            record("rich-head", "--el", "reveal", "0")
+            key("keyevent", "KEYCODE_X")
+            typed = record("rich-input-while-pending", accept=lambda state: state["source"] == "x" + original)
+            assert typed["richPending"] and typed["richBlocks"] == 0 and typed["richView"] == identity
+            released = record("rich-current", "--es", "richAction", "release-index",
+                              accept=lambda state: state["richCurrent"] and state["richStale"] > 0)
+            assert released["richBlocks"] >= 3 and not released.get("richError")
+            record("rich-undo-pending-input", "--es", "history", "undo",
+                   accept=lambda state: state["source"] == original and state["richCurrent"])
+            selected = record("rich-code-selected", "--es", "richAction", "select-code")
+            selected = record("rich-code-copied", "--es", "clipboardAction", "copy")
+            assert selected["clipboard"] == "`code`"
+            selected_source = selected["sourceSelection"]
+            table = record("rich-table", "--es", "richAction", "open-table",
+                           accept=lambda state: state["richOpen"] and state.get("richCellKinds", []).count("android.widget.EditText") == 1)
+            (args.output / "table-screen.png").write_bytes(adb("exec-out", "screencap", "-p").stdout)
+            refused = record("rich-refuse-syntax", "--es", "richAction", "commit-cell", "--ez", "invalidRichCell", "true")
+            assert refused["richCommit"] is False and refused["source"] == original
+            record("rich-focus-cell", "--es", "richAction", "focus-cell", accept=lambda state: state["richEntryFocused"])
+            key("text", "value42")
+            draft = record("rich-native-cell-draft", accept=lambda state: state.get("richDraft") == "value42")
+            assert draft["source"] == original
+            changed = original.replace("| 🐝 |", "| value42 |")
+            committed = record("rich-cell-committed", "--es", "richAction", "commit-cell",
+                               accept=lambda state: state["source"] == changed and state["richCurrent"])
+            assert committed["richCommit"] and committed["sourceSelection"] == selected_source
+            stale = record("rich-old-cell-refused", "--es", "richAction", "stale-cell")
+            assert stale["richCommit"] is False and stale["source"] == changed
+            record("rich-cell-undone", "--es", "history", "undo",
+                   accept=lambda state: state["source"] == original and state["richCurrent"])
+            stale = record("rich-equal-bytes-stale-cell", "--es", "richAction", "stale-cell")
+            assert stale["richCommit"] is False and stale["source"] == original
+            inline = record("rich-inline-math", "--es", "richAction", "open-inline",
+                            accept=lambda state: state.get("richTypeset") == "\\frac{a}{b}")
+            assert inline["richRect"][2] > inline["richRect"][0] and inline["richRect"][3] > inline["richRect"][1]
+            raw = original.encode("utf-16-le")
+            a, b = inline["richInline"]
+            assert "\\frac{a}{b}" in raw[a * 2:b * 2].decode("utf-16-le")
+            (args.output / "inline-math-screen.png").write_bytes(adb("exec-out", "screencap", "-p").stdout)
+            record("rich-reveal-inline", "--es", "richAction", "reveal-inline")
+            key("keyevent", "KEYCODE_X")
+            edited = original.replace("\\frac", "x\\frac", 1)
+            record("rich-adjacent-input", accept=lambda state: state["source"] == edited and state["richCurrent"])
+            record("rich-current-inline-math", "--es", "richAction", "open-inline",
+                   accept=lambda state: state.get("richTypeset") == "x\\frac{a}{b}")
+            record("rich-math-undone", "--es", "history", "undo",
+                   accept=lambda state: state["source"] == original and state["richCurrent"])
+            display = record("rich-display-math", "--es", "richAction", "open-display",
+                             accept=lambda state: state.get("richTypeset", "").strip() == "x^2+y^2")
+            assert display["richView"] == identity
+            (args.output / "display-math-screen.png").write_bytes(adb("exec-out", "screencap", "-p").stdout)
+            record("rich-close-math", "--es", "richAction", "close-preview")
+            readonly = record("rich-readonly-table", "--ez", "denyEdits", "true", "--es", "richAction", "open-table",
+                              accept=lambda state: bool(state.get("richCellKinds")) and all(kind == "android.widget.TextView" for kind in state["richCellKinds"]))
+            denied = record("rich-denied-cell", "--es", "richAction", "denied-cell")
+            assert denied["richCommit"] is False and denied["source"] == original
+            evidence.update(sourceExact=True, view=identity, staleResults=denied["richStale"], typeset=["\\frac{a}{b}", "x\\frac{a}{b}", "x^2+y^2"])
+            (args.output / "rich.json").write_text(json.dumps(evidence, ensure_ascii=False, indent=2) + "\n")
+            (args.output / "webview.txt").write_bytes(shell("dumpsys", "webviewupdate"))
+            print("Android native table edits, stale/denied refusal, local math typesetting and source mappings passed with the mounted editor retained.")
+            return
         if args.benchmark_only:
             import hashlib
             source = args.readme.read_bytes()
@@ -5550,7 +5838,7 @@ if __name__ == "__main__":
 <androideditor:file path="crates/hick-editor/examples/android/build.gradle.kts"><androideditor:paste select="#editor-android-gradle-build"/></androideditor:file>
 <androideditor:file path="crates/hick-editor/examples/android/gradle.properties"><androideditor:paste select="#editor-android-gradle-properties"/></androideditor:file>
 <androideditor:file path="crates/hick-editor/examples/android/src/main/AndroidManifest.xml"><androideditor:paste select="#editor-android-fixture-manifest"/></androideditor:file>
-<androideditor:file path="crates/hick-editor/examples/android/src/main/kotlin/org/hickorydocs/editor/fixture/FixtureActivity.kt"><androideditor:paste select="#editor-android-fixture-mount"/><androideditor:paste select="#editor-android-live-pair"/><androideditor:paste select="#editor-android-fixture-open"/><androideditor:paste select="#editor-android-fixture-benchmark"/><androideditor:paste select="#editor-android-fixture-record"/></androideditor:file>
+<androideditor:file path="crates/hick-editor/examples/android/src/main/kotlin/org/hickorydocs/editor/fixture/FixtureActivity.kt"><androideditor:paste select="#editor-android-fixture-mount"/><androideditor:paste select="#editor-android-live-pair"/><androideditor:paste select="#editor-android-fixture-open"/><androideditor:paste select="#editor-android-fixture-rich"/><androideditor:paste select="#editor-android-fixture-benchmark"/><androideditor:paste select="#editor-android-fixture-record"/></androideditor:file>
 <androideditor:file path="crates/hick-editor/examples/android/verify.py"><androideditor:paste select="#editor-android-adb-replay"/><androideditor:paste select="#editor-android-room-replay"/><androideditor:paste select="#editor-android-adb-main"/></androideditor:file>
 
 From the repository root, set `ANDROID_HOME` and `ANDROID_NDK_HOME`, use Java

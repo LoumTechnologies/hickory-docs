@@ -16,6 +16,62 @@ and linked against the installed native libraries because system package
 installation requires authentication. No application source was changed for
 that SDK setup.
 
+### Android native rich editing and local math previews
+
+The focused `verify.py --rich-only` replay passed on the existing Android 16,
+API 36 x86_64 emulator with 4096-byte pages. The fixture holds a real Markdown
+index worker behind a latch while an ADB-dispatched key changes the mounted
+editor. Releasing the worker rejects one obsolete result and adopts the current
+index without replacing the editor. This controlled delay proves availability
+during indexing, not rich-mode parsing latency on a large document.
+
+A native GridLayout contains three TextViews and one editable literal cell.
+ADB types `value42` into the focused EditText; its native Done action commits the
+source-mapped replacement while preserving the source selection. A pipe-bearing
+draft, an old cell callback after a source change, that same callback after Undo
+restores equal bytes, and a current callback with writes denied all refuse.
+Undo restores the exact original CRLF/Unicode source. Backward selection and
+Copy retain the literal inline code delimiters and contents. The read-only grid exposes labels.
+
+The fixture compiles a build-generated exact copy of the existing Simple
+frontend's `InlineMath.kt` and packages its existing local math resources.
+The production NativeMathView reports actual KaTeX readiness for
+`\frac{a}{b}`, edited `x\frac{a}{b}`, and display `x^2+y^2`. The inline-source
+range has a nonempty native rectangle; revealing that range and typing edits
+the expected adjacent source. Full-screen captures show the actual popup
+surface, including the stacked fraction and display superscripts. Undo again
+restores exact source, with the same editor identity throughout.
+
+Run the focused replay with:
+
+```sh
+python3 crates/hick-editor/examples/android/verify.py \
+  target/editor-android/sdk/platform-tools/adb emulator-5554 \
+  target/editor-android/app/outputs/apk/debug/HickEditorAndroid-debug.apk \
+  examples/projects/blazor-todos/README.md \
+  target/editor-android/rich-permission --expect-page-size 4096 --rich-only
+```
+
+Artifacts in `target/editor-android/rich-permission` retain per-step JSON,
+editor captures, full popup captures, `rich.json`, the WebView provider report
+and `build-hashes.json`. Byte comparisons confirmed the renderer copy and APK
+`assets/math.html` match their maintained sources. Initial build integration
+errors were corrected using the built-in Kotlin source set. The first runtime
+replay exposed a fixture-only permission flag routing omission; after correcting
+that routing, the full replay passed, including denied writes. No production
+editor or renderer implementation changed in this checkpoint.
+
+The same APK also passed `--native-parity-only`: six stock/embedded text and
+selection states matched, with six byte-identical PNGs retained in
+`target/editor-android/rich-native-parity`.
+
+These are native popup previews of inline-source and display equations, not
+acceptance of a complete inline overlay or the whole Simple frontend. Code and
+emphasis remain raw source in this fixture. Rich-mode performance, physical IME,
+rich accessibility and remaining platform acceptance stay open. Only focused
+checks were run; broad regression and post-commit monitoring remain with the
+maintainer through `just checks-status`.
+
 ### Executed Qt witnesses
 
 Commands use `target/editor-linux/qt/hick-editor-qt-verify`, built from
