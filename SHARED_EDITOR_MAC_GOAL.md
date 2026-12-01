@@ -33,6 +33,43 @@ regressions and all post-commit status monitoring to the maintainer. Keep the
 full goal open until each required platform and behavior has native evidence.
 A Mac build or headless managed model does not establish Windows behavior.
 
+### Word dragging: interior pointer and backward traversal diagnostics — 2026-12-01
+
+Moving the previous temporary word-drag witness from x=0 to x=20 did not change
+forward behavior. Both 10 ms and 50 ms motion intervals ended at source 1,418,
+viewport Y zero, and failed Hickory's source-window traversal assertion. These
+runs exited one without timeout; owned servers were reaped. GTK 4.22.4's
+[upstream text-view implementation](https://github.com/GNOME/gtk/blob/4.22.4/gtk/gtktextview.c)
+provides a consistent explanation: the word-selection branch selects ascending
+start/end as insert/bound, then scrolls insert onscreen; its scan timeout also
+scrolls insert. This inspection plus runtime evidence explains the forward
+limitation; it does not establish that every GTK word gesture has that limit.
+
+A backward-only probe focused the window, sent Ctrl+End, then double-clicked and
+held inside text at x=20, height−48. An earlier height−16 attempt failed to
+establish a nonempty starting word selection near the trailing empty row and is
+retained as a driver failure. In the corrected replay, rows and wrapped rows
+both completed stock/Hickory backward selection, native/source mapping, exact
+selected-byte Copy, Hickory Cut/Undo and screenshots. Hickory traversed mounted
+heads 11,670→0 (rows) and 12,126→0 (wrapped rows), with 1,754/1,753 native marks.
+Source range anchors were 14,333 and 14,403 and the extending endpoints reached
+zero; raw native mark orientation was checked separately from range direction.
+Stock started much later, at 60,541/60,611. Thus these Hickory cases prove backward
+word traversal from a mounted-tail region, not from the complete document end.
+
+The same run then failed the oversized-line stock reach-zero assertion. Its
+terminal exit was one; do not report the whole three-case profile as passing.
+No production source changed. The disparity after Ctrl+End is a concrete next
+navigation check: the adapter's move-cursor handler currently only cancels prose
+scroll, leaving GTK to navigate the mounted buffer. Isolate whole-source Home/End
+and shifted selection before changing that behavior. Forward word autoscrolling,
+oversized-line word traversal and other native platforms remain unverified.
+
+The ignored `target/editor-handoff/gtk-word-interior-backward-diagnostics.tar.gz`
+retains all temporary source/binary pairs, four run directories, linked libraries,
+private runner and inspected upstream source. Transfer separately; SHA-256:
+`440be142f2a381de6ad68d039560e0985b9266a5d57336d6c26046cf06a48bfa`.
+
 ### Word-drag window probe remains inconclusive — 2026-12-01
 
 Three temporary full-build GTK/X11 verifiers tried double-click-and-hold followed
