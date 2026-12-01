@@ -386,6 +386,58 @@ Wayland, and other explicitly unverified cases in the record remain visible
 follow-ups. Platform variants such as Android ARM/16 KB pages are additional
 unverified configurations, not evidence that the tested x86_64 emulator failed.
 
+### Cache oversized GTK logical ranges without scanning on GTK — 2026-12-01
+
+The maintained bridge now prepares whole-paragraph Pango cursor, word and
+sentence boundaries on the source-diff worker. Store scalar-to-UTF-8 byte offsets
+beside them. Oversized character/word/sentence/paragraph queries binary-search
+these immutable indices and return shared GBytes ranges, avoiding paragraph
+scans/copies in the GTK getter. Capture language on GTK and admit source and
+language together. Keep visual-line and separator-sensitive native models outside
+this logical cache. No native view, selection or reading mark is replaced.
+
+Fix a readiness edge case as well: if language changes and reverts before an
+obsolete worker is admitted, the valid original cache is usable immediately.
+Clear Busy for that cache even while irrelevant work remains in flight. Mark
+Busy promptly for genuinely unavailable source/language analysis, including its
+coordinate-preparation phase. The external driver clears its AT-SPI state cache
+and waits for fresh non-Busy state as well as whole-source text before querying.
+
+On GTK 4.22.4 / Pango 1.57.0 X11/cairo, the previously failing default oversized
+paragraph replay now passes ASCII, astral/selected-emoji replacement, combining
+input and Return. A dependency-minimal build passes the astral replay too. A
+short-line external replay and the native accessibility/boundary corpus pass.
+These compare exact source, directed selection, counts, word ranges, attributes,
+native character geometry/hit tests and exact events through Undo/Redo with
+independent stock and embedded controls. This supersedes the preceding checkpoint's
+specific oversized-word failure; it does not establish native visual-row parity.
+
+The new `--accessibility-logical-only NEW_DIRECTORY` profile compares 40 character,
+word, sentence and paragraph results per build against stock on a long mixed
+Latin/combining/astral/Hebrew/Japanese paragraph. Full and `ffi`-only builds pass
+all 40, preserving selection and reading position. Both verify c→fr→c reversion
+before GTK can admit the alternate worker: stale language data refuses, the
+original cache resumes without changing source identity, and Busy clears.
+Returned oversized paragraph bytes remain exact after the editor's weak root
+is released. The earlier cache-ordering implementation, linked to the new verifier,
+is a regression control: it exits one specifically at `Cached original language
+stayed busy behind obsolete work`. The corrected builds exit zero.
+
+Ten final focused runs pass; the eleventh is that expected regression-control
+failure. All finish without timeout and reap owned Xvfb processes. Query timings
+in the native INI files include verification readback and are not a pure getter
+or input-latency distribution. Native visual-line layout/context, oversized
+separator-sensitive models, general custom styles/off-window geometry, active
+accessibility large-file latency/memory, native Apple/Windows and the full goal
+remain open. The normal granularity profile retains its visual-line checks;
+the new logical profile does not replace them.
+
+Transfer ignored `target/editor-handoff/accessible-semantics-replay.tar.gz`
+separately: 297 checksum-verified payloads retain exact source/API/driver,
+full/plain/control binaries, both Rust libraries, native results/captures,
+terminal receipts and build/run helpers. GTK/AT-SPI dependencies are not included.
+Archive SHA-256: `5f7360ad1747fe6c2701f76608293c354379de67257ce27a99bb6e6b52ff3be9`.
+
 ### Publish source-coordinate GTK accessibility in the maintained component — 2026-12-01
 
 The GTK 4.22+ native text-view subclass now implements GtkAccessibleText over the

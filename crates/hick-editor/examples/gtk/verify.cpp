@@ -4519,7 +4519,7 @@ void await_document_coordinates(GtkWidget *editor) {
     require(index && hick_editor_projection_matches(index.get(), editor_snapshot(editor)), "Accessible source coordinates did not become ready");
 }
 
-void check_accessible_granularity(GtkWindow *window, const std::filesystem::path &directory, bool short_corpus = false) {
+void check_accessible_granularity(GtkWindow *window, const std::filesystem::path &directory, bool short_corpus = false, bool logical_only = false) {
 #if GTK_CHECK_VERSION(4, 22, 0)
     require(gtk_check_version(4, 22, 0) == nullptr, "Accessible granularity replay needs GTK 4.22");
     std::string source = "lead café 🐝\r\n";
@@ -4550,6 +4550,18 @@ void check_accessible_granularity(GtkWindow *window, const std::filesystem::path
         do { settle_viewport(); } while (g_get_monotonic_time() < deadline);
         const auto stem = std::string(embedded ? "embedded" : "stock");
         capture_ready_frame(window, GTK_WIDGET(view), directory / (stem + ".png"));
+        if (logical_only && editor) {
+            const auto ready_deadline = g_get_monotonic_time() + 10 * G_TIME_SPAN_SECOND;
+            bool ready = false;
+            do {
+                unsigned first = 0, last = 0;
+                const std::unique_ptr<GBytes, decltype(&g_bytes_unref)> bytes(api->get_contents_at(accessible,
+                    unsigned(length / 2), GTK_ACCESSIBLE_TEXT_GRANULARITY_WORD, &first, &last), g_bytes_unref);
+                ready = bool(bytes);
+                if (!ready) { while (g_main_context_iteration(nullptr, FALSE)) {} g_usleep(1000); }
+            } while (!ready && g_get_monotonic_time() < ready_deadline);
+            require(ready, "Oversized logical boundaries did not become ready");
+        }
         const auto before = editor ? editor_source_selection(editor).value() : SourceSelection{length, length};
         auto *horizontal = gtk_scrollable_get_hadjustment(GTK_SCROLLABLE(view));
         auto *vertical = gtk_scrollable_get_vadjustment(GTK_SCROLLABLE(view));
@@ -4564,7 +4576,8 @@ void check_accessible_granularity(GtkWindow *window, const std::filesystem::path
         for (const auto &[name, granularity] : std::vector<std::pair<const char *, GtkAccessibleTextGranularity>>{
             {"character", GTK_ACCESSIBLE_TEXT_GRANULARITY_CHARACTER}, {"word", GTK_ACCESSIBLE_TEXT_GRANULARITY_WORD},
             {"sentence", GTK_ACCESSIBLE_TEXT_GRANULARITY_SENTENCE}, {"line", GTK_ACCESSIBLE_TEXT_GRANULARITY_LINE},
-            {"paragraph", GTK_ACCESSIBLE_TEXT_GRANULARITY_PARAGRAPH}}) for (auto probe : probes) {
+            {"paragraph", GTK_ACCESSIBLE_TEXT_GRANULARITY_PARAGRAPH}})
+            if (!logical_only || granularity != GTK_ACCESSIBLE_TEXT_GRANULARITY_LINE) for (auto probe : probes) {
             Result result{probe <= advertised, 0, 0, {}};
             const auto began = g_get_monotonic_time();
             if (result.queried) {
@@ -4599,6 +4612,53 @@ void check_accessible_granularity(GtkWindow *window, const std::filesystem::path
             check_text(editor, source);
             const auto after = editor_source_selection(editor).value();
             require(after.anchor == before.anchor && after.caret == before.caret, "Accessible text queries moved the source selection");
+            if (logical_only) {
+                auto *context = gtk_text_view_get_ltr_context(view);
+                auto *original_language = pango_context_get_language(context);
+                const std::string original = original_language ? pango_language_to_string(original_language) : "";
+                const auto alternate = original == "fr" ? "ja" : "fr";
+                const auto revision = editor_capture_source(editor);
+                pango_context_set_language(context, pango_language_from_string(alternate));
+                unsigned first = 0, last = 0;
+                const std::unique_ptr<GBytes, decltype(&g_bytes_unref)> stale(api->get_contents_at(accessible,
+                    unsigned(length / 2), GTK_ACCESSIBLE_TEXT_GRANULARITY_WORD, &first, &last), g_bytes_unref);
+                require(!stale, "Old language boundaries remained available after a context change");
+                auto *unexpected = gtk_test_accessible_check_state(GTK_ACCESSIBLE(accessible), GTK_ACCESSIBLE_STATE_BUSY, TRUE);
+                const bool requested = unexpected == nullptr; g_free(unexpected);
+                require(requested, "Changed language did not mark semantic preparation busy");
+                // Revert before GTK can admit the alternate-language worker.
+                // The already-valid original cache must become ready at once.
+                pango_context_set_language(context, original_language);
+                const std::unique_ptr<GBytes, decltype(&g_bytes_unref)> resumed(api->get_contents_at(accessible,
+                    unsigned(length / 2), GTK_ACCESSIBLE_TEXT_GRANULARITY_WORD, &first, &last), g_bytes_unref);
+                require(bool(resumed), "Reverted language did not reuse its valid cached boundaries");
+                unexpected = gtk_test_accessible_check_state(GTK_ACCESSIBLE(accessible), GTK_ACCESSIBLE_STATE_BUSY, FALSE);
+                const bool ready = unexpected == nullptr; g_free(unexpected);
+                require(ready, "Cached original language stayed busy behind obsolete work");
+                require(hick_editor_snapshot_matches(revision.get(), editor_snapshot(editor)), "Language preparation changed source revision");
+                g_key_file_set_string(receipt.get(), "language", "original", original.c_str());
+                g_key_file_set_string(receipt.get(), "language", "temporary", alternate);
+                g_key_file_set_boolean(receipt.get(), "language", "cachedReversionReady", TRUE);
+                const std::unique_ptr<GBytes, decltype(&g_bytes_unref)> held(api->get_contents_at(accessible,
+                    unsigned(length / 2), GTK_ACCESSIBLE_TEXT_GRANULARITY_PARAGRAPH, &first, &last), g_bytes_unref);
+                require(bool(held), "Cached paragraph returned no retained bytes");
+                gsize count = 0;
+                const auto *data = static_cast<const char *>(g_bytes_get_data(held.get(), &count));
+                const std::string expected(data, count);
+                require(count > 32768, "Retained paragraph did not exercise the oversized cache");
+                GWeakRef weak; g_weak_ref_init(&weak, G_OBJECT(editor));
+                gtk_window_set_child(window, nullptr);
+                const auto alive = [&] { auto *value = g_weak_ref_get(&weak); if (value) g_object_unref(value); return value != nullptr; };
+                const auto release_deadline = g_get_monotonic_time() + 2 * G_TIME_SPAN_SECOND;
+                while (alive() && g_get_monotonic_time() < release_deadline) {
+                    while (g_main_context_iteration(nullptr, FALSE)) {} g_usleep(1000);
+                }
+                const bool released = !alive(); g_weak_ref_clear(&weak);
+                data = static_cast<const char *>(g_bytes_get_data(held.get(), &count));
+                require(released && std::string(data, count) == expected, "Retained paragraph bytes depended on a live editor");
+                g_key_file_set_boolean(receipt.get(), "lifetime", "retainedParagraphAfterClose", TRUE);
+                require(g_key_file_save_to_file(receipt.get(), (directory / (stem + ".ini")).c_str(), nullptr), "Could not retain paragraph lifetime result");
+            }
         } else require(api->get_caret_position(accessible) == length, "Stock queries moved the document caret");
     }
     require(passed, "GTK source character/word/sentence/line/paragraph queries differ from stock");
@@ -5952,12 +6012,14 @@ int main(int argc, char **argv) {
             return 0;
         }
         if (argc == 3 && (std::string_view(argv[1]) == "--accessibility-granularity-only"
-            || std::string_view(argv[1]) == "--accessibility-boundary-corpus-only")) {
+            || std::string_view(argv[1]) == "--accessibility-boundary-corpus-only"
+            || std::string_view(argv[1]) == "--accessibility-logical-only")) {
             const auto directory = std::filesystem::path(argv[2]);
             require(std::filesystem::create_directory(directory), "Supply a new granularity directory");
             require(gtk_init_check(), "GTK could not open a display");
             auto *window = GTK_WINDOW(gtk_window_new()); gtk_window_set_default_size(window, 560, 216);
-            check_accessible_granularity(window, directory, std::string_view(argv[1]) == "--accessibility-boundary-corpus-only");
+            check_accessible_granularity(window, directory, std::string_view(argv[1]) == "--accessibility-boundary-corpus-only",
+                std::string_view(argv[1]) == "--accessibility-logical-only");
             gtk_window_destroy(window); return 0;
         }
         if (argc == 3 && std::string_view(argv[1]) == "--accessibility-attributes-only") {

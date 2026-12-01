@@ -400,6 +400,9 @@ struct Action {
 };
 
 
+#if GTK_CHECK_VERSION(4, 22, 0)
+struct AccessibleSemanticIndex;
+#endif
 class Editor {
 public:
     explicit Editor(std::string_view text)
@@ -737,6 +740,9 @@ public:
     void accessibility_changed();
 #if GTK_CHECK_VERSION(4, 22, 0)
     bool accessible_active = false, accessible_diff_pending = false;
+    std::shared_ptr<const AccessibleSemanticIndex> accessible_semantics;
+    GBytes *accessible_semantic_contents(HickEditorRange line, size_t offset,
+        GtkAccessibleTextGranularity granularity, unsigned *first, unsigned *last);
     Snapshot accessible_announced_source{nullptr, hick_editor_release};
     struct AccessiblePayload { unsigned first, last; std::string text; };
     std::optional<AccessiblePayload> accessible_payload;
@@ -2252,9 +2258,9 @@ authored source with CRLF collapsed and visible placeholders for lone CR/NUL;
 prose folding and rich previews do not replace source in this interface. Busy
 queries do not scan source to build that index. Keep native hit testing and extents for mounted
 characters, translated back to source; unavailable off-window geometry refuses
-instead of constructing a whole-document native layout on GTK. Semantic/model
-queries are bounded to one normal source window; oversized paragraph semantics
-still need background preparation. Older GTK retains its original interface.
+instead of constructing a whole-document native layout on GTK. Logical boundaries for oversized paragraphs are prepared on the worker;
+visual-line and separator-sensitive model queries still need native background
+layout support. Older GTK retains its original interface.
 
 Block the native view's window-relative insertion/deletion notifications. Once
 accessibility is requested, normalize and diff immutable source on a worker;
@@ -2267,18 +2273,142 @@ the latest source.
 This first maintained bridge uses a whole-source worker diff; bounded receipt
 optimization and oversized semantic/layout capabilities remain follow-up work.
 
+## Prepare oversized logical boundaries off the GTK thread
+
+A word query must see the complete paragraph, including text outside the mounted
+window, without rescanning that paragraph on GTK. Build native Pango cursor,
+word and sentence boundaries on the source-diff worker. Index UTF-8 byte offsets
+alongside scalar positions so a query needs only a binary search and direct
+array lookup. Keep the normalized paragraph immutable and share its bytes with
+the returned GBytes; a large paragraph result does not copy or scan it on GTK.
+
+Capture the context language on GTK. Admit source and language together, and
+refresh after either changes. If the language reverts while obsolete work is
+pending, serve the already-valid cache and clear Busy immediately; an irrelevant
+worker must not keep a valid capability unavailable. Verify each normalized paragraph against its exact
+source line before caching it. Unicode separator cases that require GTK's native
+model, and visual-line layout queries, remain unavailable for oversized lines;
+logical paragraph analysis does not establish native visual-row context.
+
+<gtkhost:copy id="editor-gtk-accessible-semantics">
+#if GTK_CHECK_VERSION(4, 22, 0)
+std::string accessible_language(GtkTextView *view) {
+    auto *language = pango_context_get_language(gtk_text_view_get_ltr_context(view));
+    return language ? pango_language_to_string(language) : "";
+}
+struct AccessibleSemanticIndex {
+    struct Paragraph {
+        HickEditorRange source;
+        size_t base;
+        std::string text;
+        std::vector<uint32_t> bytes, cursors, words, sentences;
+    };
+    std::string language;
+    std::vector<Paragraph> paragraphs;
+};
+std::shared_ptr<const AccessibleSemanticIndex> prepare_accessible_semantics(
+    const HickEditorSnapshot *source, const std::string &display, const std::string &language) {
+    auto result = std::make_shared<AccessibleSemanticIndex>();
+    result->language = language;
+    DocumentCoordinates coordinates(hick_editor_projection_open(source), hick_editor_projection_close);
+    if (!coordinates) return result;
+    size_t begin = 0, base = 0;
+    while (begin < display.size()) {
+        const auto found = display.find('\n', begin);
+        const auto end = found == std::string::npos ? display.size() : found;
+        const bool terminated = found != std::string::npos;
+        const std::string_view text(display.data() + begin, end - begin);
+        const auto length = size_t(g_utf8_strlen(text.data(), text.size()));
+        if (text.size() > window_units && text.size() <= G_MAXINT && length < G_MAXINT
+            && text.find("\xe2\x80\xa8") == std::string_view::npos && text.find("\xe2\x80\xa9") == std::string_view::npos) {
+            size_t first, last, row; HickEditorRange line;
+            if (hick_editor_projection_to_utf16(coordinates.get(), base, &first) == HICK_EDITOR_OK
+                && hick_editor_projection_to_utf16(coordinates.get(), base + length + size_t(terminated), &last) == HICK_EDITOR_OK
+                && hick_editor_line_at(source, first, &row) == HICK_EDITOR_OK
+                && hick_editor_line_utf16(source, row, &line) == HICK_EDITOR_OK
+                && line.start == first && line.end == last && last - first > window_units) {
+                AccessibleSemanticIndex::Paragraph paragraph{line, base, std::string(text), {}, {}, {}, {}};
+                paragraph.bytes.reserve(length + 1);
+                for (size_t at = 0; at < text.size();)
+                    { paragraph.bytes.push_back(uint32_t(at)); at = size_t(g_utf8_next_char(text.data() + at) - text.data()); }
+                paragraph.bytes.push_back(uint32_t(text.size()));
+                std::vector<PangoLogAttr> attrs(length + 1);
+                pango_get_log_attrs(text.data(), int(text.size()), -1,
+                    language.empty() ? nullptr : pango_language_from_string(language.c_str()), attrs.data(), int(attrs.size()));
+                for (size_t at = 0; at <= length; ++at) {
+                    if (attrs[at].is_cursor_position) paragraph.cursors.push_back(uint32_t(at));
+                    if (attrs[at].is_word_start) paragraph.words.push_back(uint32_t(at));
+                    if (attrs[at].is_sentence_start) paragraph.sentences.push_back(uint32_t(at));
+                }
+                result->paragraphs.push_back(std::move(paragraph));
+            }
+        }
+        base += length + size_t(terminated);
+        begin = end + size_t(terminated);
+    }
+    return result;
+}
+
+</gtkhost:copy>
+
+After admission, validate the paragraph range, source revision and language
+before using the cache. Binary-search logical boundaries and index byte offsets
+directly. Give each returned GBytes a shared owner of the immutable cache so its
+range remains valid across later analysis or editor teardown. These queries do
+not change native text, selection or reading position.
+
+`--accessibility-logical-only NEW_DIRECTORY` compares character, word, sentence
+and paragraph ranges with stock GTK on a long mixed-script paragraph. It checks
+reading/selection preservation, a language change reverted before worker
+admission, and paragraph bytes held after the editor's weak root is released.
+The normal granularity profile still includes visual-line queries; this logical
+profile does not establish row-layout or separator-sensitive model parity.
+
+<gtkhost:copy id="editor-gtk-accessible-semantic-queries">
+GBytes *Editor::accessible_semantic_contents(HickEditorRange line, size_t offset,
+    GtkAccessibleTextGranularity granularity, unsigned *start, unsigned *end) {
+    accessibility_changed();
+    if (!accessible_semantics || !accessible_announced_source
+        || !hick_editor_snapshot_matches(accessible_announced_source.get(), published_snapshot())
+        || accessible_semantics->language != accessible_language(view) || granularity == GTK_ACCESSIBLE_TEXT_GRANULARITY_LINE) return nullptr;
+    const auto &paragraphs = accessible_semantics->paragraphs;
+    auto at = std::lower_bound(paragraphs.begin(), paragraphs.end(), line.start,
+        [](const auto &paragraph, size_t source) { return paragraph.source.start < source; });
+    if (at == paragraphs.end() || at->source.start != line.start || at->source.end != line.end || offset < at->base) return nullptr;
+    const auto length = at->bytes.size() - 1, local = offset - at->base;
+    if (local > length) return nullptr;
+    size_t first = local, last = local;
+    if (granularity == GTK_ACCESSIBLE_TEXT_GRANULARITY_PARAGRAPH) { first = 0; last = length; }
+    else {
+        const auto &boundaries = granularity == GTK_ACCESSIBLE_TEXT_GRANULARITY_CHARACTER ? at->cursors
+            : granularity == GTK_ACCESSIBLE_TEXT_GRANULARITY_WORD ? at->words : at->sentences;
+        auto next = std::upper_bound(boundaries.begin(), boundaries.end(), local);
+        if (granularity != GTK_ACCESSIBLE_TEXT_GRANULARITY_CHARACTER)
+            first = next == boundaries.begin() ? 0 : *std::prev(next);
+        last = next == boundaries.end() ? length : *next;
+    }
+    if (start) *start = unsigned(at->base + first); if (end) *end = unsigned(at->base + last);
+    auto *owner = new std::shared_ptr<const AccessibleSemanticIndex>(accessible_semantics);
+    return g_bytes_new_with_free_func(at->text.data() + at->bytes[first], at->bytes[last] - at->bytes[first],
+        +[](gpointer data) { delete static_cast<std::shared_ptr<const AccessibleSemanticIndex> *>(data); }, owner);
+}
+#endif
+</gtkhost:copy>
+
 <gtkhost:copy id="editor-gtk-accessible-source">
 #if GTK_CHECK_VERSION(4, 22, 0)
 struct SourceAccessibleRequest {
     Snapshot before, after;
+    std::string language;
     GWeakRef view;
-    SourceAccessibleRequest(Snapshot before, Snapshot after, GtkTextView *widget)
-        : before(std::move(before)), after(std::move(after)) { g_weak_ref_init(&view, G_OBJECT(widget)); }
+    SourceAccessibleRequest(Snapshot before, Snapshot after, std::string language, GtkTextView *widget)
+        : before(std::move(before)), after(std::move(after)), language(std::move(language)) { g_weak_ref_init(&view, G_OBJECT(widget)); }
     ~SourceAccessibleRequest() { g_weak_ref_clear(&view); }
 };
 struct SourceAccessibleDelta {
     unsigned first, old_end, new_end;
     std::string removed, inserted;
+    std::shared_ptr<const AccessibleSemanticIndex> semantics;
 };
 std::string accessible_plain_text(std::string_view source) {
     std::string display;
@@ -2293,15 +2423,20 @@ std::string accessible_plain_text(std::string_view source) {
 }
 
 void Editor::accessibility_changed() {
-    if (!accessible_active || accessible_diff_pending || !view || installing || grouping || pending || preediting || ime_checkpoint) return;
-    if (accessible_announced_source && hick_editor_snapshot_matches(accessible_announced_source.get(), published_snapshot())) return;
+    if (!accessible_active || !view || installing || grouping || pending || preediting || ime_checkpoint) return;
+    if (accessible_announced_source && hick_editor_snapshot_matches(accessible_announced_source.get(), published_snapshot())
+        && accessible_semantics && accessible_semantics->language == accessible_language(view)) {
+        gtk_accessible_update_state(GTK_ACCESSIBLE(view), GTK_ACCESSIBLE_STATE_BUSY, FALSE, -1);
+        return;
+    }
+    gtk_accessible_update_state(GTK_ACCESSIBLE(view), GTK_ACCESSIBLE_STATE_BUSY, TRUE, -1);
+    if (accessible_diff_pending) return;
     if (document_coordinates_pending || !document_coordinates
         || !hick_editor_projection_matches(document_coordinates.get(), published_snapshot())) {
         prepare_document_coordinates();
         return;
     }
     accessible_diff_pending = true;
-    gtk_accessible_update_state(GTK_ACCESSIBLE(view), GTK_ACCESSIBLE_STATE_BUSY, TRUE, -1);
     auto *task = g_task_new(nullptr, nullptr, +[](GObject *, GAsyncResult *result, gpointer) {
         auto *task = G_TASK(result);
         auto &request = *static_cast<SourceAccessibleRequest *>(g_task_get_task_data(task));
@@ -2312,7 +2447,9 @@ void Editor::accessibility_changed() {
         if (editor) {
             const std::unique_ptr<GtkWidget, decltype(&g_object_unref)> keep(GTK_WIDGET(g_object_ref(editor->root)), g_object_unref);
             if (delta && hick_editor_snapshot_matches(request.after.get(), editor->published_snapshot())
+                && request.language == accessible_language(editor->view)
                 && !editor->installing && !editor->grouping && !editor->pending && !editor->ime_checkpoint) {
+                editor->accessible_semantics = delta->semantics;
                 const auto publish = [&](GtkAccessibleTextContentChange kind, unsigned last, const std::string &text) {
                     if (last == delta->first) return;
                     editor->accessible_payload = AccessiblePayload{delta->first, last, text};
@@ -2335,7 +2472,7 @@ void Editor::accessibility_changed() {
     }, nullptr);
     Snapshot before(accessible_announced_source ? hick_editor_preview_replace(accessible_announced_source.get(), 0, 0, nullptr, 0) : nullptr, hick_editor_release);
     Snapshot after(hick_editor_preview_replace(published_snapshot(), 0, 0, nullptr, 0), hick_editor_release);
-    g_task_set_task_data(task, new SourceAccessibleRequest(std::move(before), std::move(after), view),
+    g_task_set_task_data(task, new SourceAccessibleRequest(std::move(before), std::move(after), accessible_language(view), view),
         +[](gpointer data) { delete static_cast<SourceAccessibleRequest *>(data); });
     g_task_run_in_thread(task, +[](GTask *task, gpointer, gpointer data, GCancellable *) {
         const auto &request = *static_cast<SourceAccessibleRequest *>(data);
@@ -2354,7 +2491,8 @@ void Editor::accessibility_changed() {
         g_task_return_pointer(task, new SourceAccessibleDelta{first,
             first + unsigned(g_utf8_strlen(before.data() + prefix, removed)),
             first + unsigned(g_utf8_strlen(after.data() + prefix, inserted)),
-            before.substr(prefix, removed), after.substr(prefix, inserted)},
+            before.substr(prefix, removed), after.substr(prefix, inserted),
+            prepare_accessible_semantics(request.after.get(), after, request.language)},
             +[](gpointer data) { delete static_cast<SourceAccessibleDelta *>(data); });
     });
     g_object_unref(task);
@@ -2365,8 +2503,9 @@ void Editor::accessibility_changed() {
 Read source through the prepared index and normalize only the requested range.
 For character/word/sentence queries, keep the paragraph context and use native
 Pango boundaries; separator-sensitive and visual-line queries use a bounded
-native model with the same font and view settings. Refuse an oversized paragraph
-for now instead of shaping it synchronously. Hit tests and extents translate
+native model with the same font and view settings. Oversized logical queries
+use the prepared cache; visual-line/model queries still refuse rather than shape
+the paragraph synchronously. Hit tests and extents translate
 only exact mounted endpoints; off-window geometry remains unavailable.
 
 <gtkhost:copy id="editor-gtk-accessible-queries">
@@ -2423,7 +2562,8 @@ void source_accessible_text_init(GtkAccessibleTextInterface *api) {
         size_t row; HickEditorRange line;
         if (!position || hick_editor_line_at(source, *position, &row) != HICK_EDITOR_OK
             || hick_editor_line_utf16(source, row, &line) != HICK_EDITOR_OK) return nullptr;
-        if (line.end - line.start > window_units) return nullptr;
+        if (line.end - line.start > window_units)
+            return editor->accessible_semantic_contents(line, offset, granularity, start, end);
         const auto base = editor->accessible_position(line.start);
         const auto text = read(source, line.start, line.end);
         if (!base || !text) return nullptr;
@@ -11411,7 +11551,7 @@ void await_document_coordinates(GtkWidget *editor) {
     require(index && hick_editor_projection_matches(index.get(), editor_snapshot(editor)), "Accessible source coordinates did not become ready");
 }
 
-void check_accessible_granularity(GtkWindow *window, const std::filesystem::path &directory, bool short_corpus = false) {
+void check_accessible_granularity(GtkWindow *window, const std::filesystem::path &directory, bool short_corpus = false, bool logical_only = false) {
 #if GTK_CHECK_VERSION(4, 22, 0)
     require(gtk_check_version(4, 22, 0) == nullptr, "Accessible granularity replay needs GTK 4.22");
     std::string source = "lead café 🐝\r\n";
@@ -11442,6 +11582,18 @@ void check_accessible_granularity(GtkWindow *window, const std::filesystem::path
         do { settle_viewport(); } while (g_get_monotonic_time() < deadline);
         const auto stem = std::string(embedded ? "embedded" : "stock");
         capture_ready_frame(window, GTK_WIDGET(view), directory / (stem + ".png"));
+        if (logical_only && editor) {
+            const auto ready_deadline = g_get_monotonic_time() + 10 * G_TIME_SPAN_SECOND;
+            bool ready = false;
+            do {
+                unsigned first = 0, last = 0;
+                const std::unique_ptr<GBytes, decltype(&g_bytes_unref)> bytes(api->get_contents_at(accessible,
+                    unsigned(length / 2), GTK_ACCESSIBLE_TEXT_GRANULARITY_WORD, &first, &last), g_bytes_unref);
+                ready = bool(bytes);
+                if (!ready) { while (g_main_context_iteration(nullptr, FALSE)) {} g_usleep(1000); }
+            } while (!ready && g_get_monotonic_time() < ready_deadline);
+            require(ready, "Oversized logical boundaries did not become ready");
+        }
         const auto before = editor ? editor_source_selection(editor).value() : SourceSelection{length, length};
         auto *horizontal = gtk_scrollable_get_hadjustment(GTK_SCROLLABLE(view));
         auto *vertical = gtk_scrollable_get_vadjustment(GTK_SCROLLABLE(view));
@@ -11456,7 +11608,8 @@ void check_accessible_granularity(GtkWindow *window, const std::filesystem::path
         for (const auto &[name, granularity] : std::vector<std::pair<const char *, GtkAccessibleTextGranularity>>{
             {"character", GTK_ACCESSIBLE_TEXT_GRANULARITY_CHARACTER}, {"word", GTK_ACCESSIBLE_TEXT_GRANULARITY_WORD},
             {"sentence", GTK_ACCESSIBLE_TEXT_GRANULARITY_SENTENCE}, {"line", GTK_ACCESSIBLE_TEXT_GRANULARITY_LINE},
-            {"paragraph", GTK_ACCESSIBLE_TEXT_GRANULARITY_PARAGRAPH}}) for (auto probe : probes) {
+            {"paragraph", GTK_ACCESSIBLE_TEXT_GRANULARITY_PARAGRAPH}})
+            if (!logical_only || granularity != GTK_ACCESSIBLE_TEXT_GRANULARITY_LINE) for (auto probe : probes) {
             Result result{probe <= advertised, 0, 0, {}};
             const auto began = g_get_monotonic_time();
             if (result.queried) {
@@ -11491,6 +11644,53 @@ void check_accessible_granularity(GtkWindow *window, const std::filesystem::path
             check_text(editor, source);
             const auto after = editor_source_selection(editor).value();
             require(after.anchor == before.anchor && after.caret == before.caret, "Accessible text queries moved the source selection");
+            if (logical_only) {
+                auto *context = gtk_text_view_get_ltr_context(view);
+                auto *original_language = pango_context_get_language(context);
+                const std::string original = original_language ? pango_language_to_string(original_language) : "";
+                const auto alternate = original == "fr" ? "ja" : "fr";
+                const auto revision = editor_capture_source(editor);
+                pango_context_set_language(context, pango_language_from_string(alternate));
+                unsigned first = 0, last = 0;
+                const std::unique_ptr<GBytes, decltype(&g_bytes_unref)> stale(api->get_contents_at(accessible,
+                    unsigned(length / 2), GTK_ACCESSIBLE_TEXT_GRANULARITY_WORD, &first, &last), g_bytes_unref);
+                require(!stale, "Old language boundaries remained available after a context change");
+                auto *unexpected = gtk_test_accessible_check_state(GTK_ACCESSIBLE(accessible), GTK_ACCESSIBLE_STATE_BUSY, TRUE);
+                const bool requested = unexpected == nullptr; g_free(unexpected);
+                require(requested, "Changed language did not mark semantic preparation busy");
+                // Revert before GTK can admit the alternate-language worker.
+                // The already-valid original cache must become ready at once.
+                pango_context_set_language(context, original_language);
+                const std::unique_ptr<GBytes, decltype(&g_bytes_unref)> resumed(api->get_contents_at(accessible,
+                    unsigned(length / 2), GTK_ACCESSIBLE_TEXT_GRANULARITY_WORD, &first, &last), g_bytes_unref);
+                require(bool(resumed), "Reverted language did not reuse its valid cached boundaries");
+                unexpected = gtk_test_accessible_check_state(GTK_ACCESSIBLE(accessible), GTK_ACCESSIBLE_STATE_BUSY, FALSE);
+                const bool ready = unexpected == nullptr; g_free(unexpected);
+                require(ready, "Cached original language stayed busy behind obsolete work");
+                require(hick_editor_snapshot_matches(revision.get(), editor_snapshot(editor)), "Language preparation changed source revision");
+                g_key_file_set_string(receipt.get(), "language", "original", original.c_str());
+                g_key_file_set_string(receipt.get(), "language", "temporary", alternate);
+                g_key_file_set_boolean(receipt.get(), "language", "cachedReversionReady", TRUE);
+                const std::unique_ptr<GBytes, decltype(&g_bytes_unref)> held(api->get_contents_at(accessible,
+                    unsigned(length / 2), GTK_ACCESSIBLE_TEXT_GRANULARITY_PARAGRAPH, &first, &last), g_bytes_unref);
+                require(bool(held), "Cached paragraph returned no retained bytes");
+                gsize count = 0;
+                const auto *data = static_cast<const char *>(g_bytes_get_data(held.get(), &count));
+                const std::string expected(data, count);
+                require(count > 32768, "Retained paragraph did not exercise the oversized cache");
+                GWeakRef weak; g_weak_ref_init(&weak, G_OBJECT(editor));
+                gtk_window_set_child(window, nullptr);
+                const auto alive = [&] { auto *value = g_weak_ref_get(&weak); if (value) g_object_unref(value); return value != nullptr; };
+                const auto release_deadline = g_get_monotonic_time() + 2 * G_TIME_SPAN_SECOND;
+                while (alive() && g_get_monotonic_time() < release_deadline) {
+                    while (g_main_context_iteration(nullptr, FALSE)) {} g_usleep(1000);
+                }
+                const bool released = !alive(); g_weak_ref_clear(&weak);
+                data = static_cast<const char *>(g_bytes_get_data(held.get(), &count));
+                require(released && std::string(data, count) == expected, "Retained paragraph bytes depended on a live editor");
+                g_key_file_set_boolean(receipt.get(), "lifetime", "retainedParagraphAfterClose", TRUE);
+                require(g_key_file_save_to_file(receipt.get(), (directory / (stem + ".ini")).c_str(), nullptr), "Could not retain paragraph lifetime result");
+            }
         } else require(api->get_caret_position(accessible) == length, "Stock queries moved the document caret");
     }
     require(passed, "GTK source character/word/sentence/line/paragraph queries differ from stock");
@@ -13232,12 +13432,14 @@ int main(int argc, char **argv) {
             return 0;
         }
         if (argc == 3 && (std::string_view(argv[1]) == "--accessibility-granularity-only"
-            || std::string_view(argv[1]) == "--accessibility-boundary-corpus-only")) {
+            || std::string_view(argv[1]) == "--accessibility-boundary-corpus-only"
+            || std::string_view(argv[1]) == "--accessibility-logical-only")) {
             const auto directory = std::filesystem::path(argv[2]);
             require(std::filesystem::create_directory(directory), "Supply a new granularity directory");
             require(gtk_init_check(), "GTK could not open a display");
             auto *window = GTK_WINDOW(gtk_window_new()); gtk_window_set_default_size(window, 560, 216);
-            check_accessible_granularity(window, directory, std::string_view(argv[1]) == "--accessibility-boundary-corpus-only");
+            check_accessible_granularity(window, directory, std::string_view(argv[1]) == "--accessibility-boundary-corpus-only",
+                std::string_view(argv[1]) == "--accessibility-logical-only");
             gtk_window_destroy(window); return 0;
         }
         if (argc == 3 && std::string_view(argv[1]) == "--accessibility-attributes-only") {
@@ -13897,6 +14099,10 @@ def drive(binary, out, text_case, fixture):
             node = until(find, 'external native text interface unavailable')
             active_pid = proc.pid
 
+            def analysis_ready():
+                node.clear_cache()
+                return not node.get_state_set().contains(Atspi.StateType.BUSY)
+
             def snapshot():
                 nonlocal serial
                 serial += 1
@@ -13915,13 +14121,14 @@ def drive(binary, out, text_case, fixture):
             subprocess.run(['xdotool', 'windowfocus', '--sync', str(window)], check=True)
             drain(0.4)
             assert initial['nativeText'], (profile, 'native source hidden while capability loads')
-            until(lambda: Atspi.Text.get_text(node, 0, -1) == display, 'whole-source accessibility did not become ready')
+            until(lambda: Atspi.Text.get_text(node, 0, -1) == display and analysis_ready(), 'whole-source accessibility did not become ready')
             actions = []
             query_pass = True
 
             def record(name, begin, expected, expected_caret=None, expected_anchor=None):
                 nonlocal query_pass
                 drain(0.25)
+                until(analysis_ready, 'source analysis remained busy')
                 state = snapshot()
                 observed = Atspi.Text.get_text(node, 0, -1)
                 caret = Atspi.Text.get_caret_offset(node)
@@ -14066,7 +14273,7 @@ if __name__ == '__main__':
 <gtkhost:file path="crates/hick-editor/examples/gtk/verify_atspi_events.py"><gtkhost:paste select="#editor-gtk-atspi-event-processes"/><gtkhost:paste select="#editor-gtk-atspi-event-driver"/></gtkhost:file>
 
 <gtkhost:file path="crates/hick-editor/examples/gtk/rust_editor.hpp"><gtkhost:paste select="#editor-gtk-interface"/></gtkhost:file>
-<gtkhost:file path="crates/hick-editor/examples/gtk/rust_editor.cpp"><gtkhost:paste select="#editor-gtk-window"/><gtkhost:paste select="#editor-gtk-native-text"/><gtkhost:paste select="#editor-gtk-editor"/><gtkhost:paste select="#editor-gtk-document-coordinates"/><gtkhost:paste select="#editor-gtk-edits"/><gtkhost:paste select="#editor-gtk-scroll"/><gtkhost:paste select="#editor-gtk-paragraph-projection"/><gtkhost:paste select="#editor-gtk-native-wrap"/><gtkhost:paste select="#editor-gtk-balanced-prose"/><gtkhost:paste select="#editor-gtk-prose-measurements"/><gtkhost:paste select="#editor-gtk-prose-restrictions"/><gtkhost:paste select="#editor-gtk-wrap-reading"/><gtkhost:paste select="#editor-gtk-history"/><gtkhost:paste select="#editor-gtk-accessible-source"/><gtkhost:paste select="#editor-gtk-accessible-queries"/><gtkhost:paste select="#editor-gtk-accessible-attributes"/><gtkhost:paste select="#editor-gtk-accessible-actions"/><gtkhost:paste select="#editor-gtk-ime"/><gtkhost:paste select="#editor-gtk-clipboard"/><gtkhost:paste select="#editor-gtk-find"/><gtkhost:paste select="#editor-gtk-tables"/><gtkhost:paste select="#editor-gtk-equations"/><gtkhost:paste select="#editor-gtk-mathjax"/><gtkhost:paste select="#editor-gtk-collaboration"/><gtkhost:paste select="#editor-gtk-presence"/><gtkhost:paste select="#editor-gtk-mount"/><gtkhost:paste select="#editor-gtk-paragraph-api"/><gtkhost:paste select="#editor-gtk-wrap-api"/></gtkhost:file>
+<gtkhost:file path="crates/hick-editor/examples/gtk/rust_editor.cpp"><gtkhost:paste select="#editor-gtk-window"/><gtkhost:paste select="#editor-gtk-native-text"/><gtkhost:paste select="#editor-gtk-editor"/><gtkhost:paste select="#editor-gtk-document-coordinates"/><gtkhost:paste select="#editor-gtk-edits"/><gtkhost:paste select="#editor-gtk-scroll"/><gtkhost:paste select="#editor-gtk-paragraph-projection"/><gtkhost:paste select="#editor-gtk-native-wrap"/><gtkhost:paste select="#editor-gtk-balanced-prose"/><gtkhost:paste select="#editor-gtk-prose-measurements"/><gtkhost:paste select="#editor-gtk-prose-restrictions"/><gtkhost:paste select="#editor-gtk-wrap-reading"/><gtkhost:paste select="#editor-gtk-history"/><gtkhost:paste select="#editor-gtk-accessible-semantics"/><gtkhost:paste select="#editor-gtk-accessible-semantic-queries"/><gtkhost:paste select="#editor-gtk-accessible-source"/><gtkhost:paste select="#editor-gtk-accessible-queries"/><gtkhost:paste select="#editor-gtk-accessible-attributes"/><gtkhost:paste select="#editor-gtk-accessible-actions"/><gtkhost:paste select="#editor-gtk-ime"/><gtkhost:paste select="#editor-gtk-clipboard"/><gtkhost:paste select="#editor-gtk-find"/><gtkhost:paste select="#editor-gtk-tables"/><gtkhost:paste select="#editor-gtk-equations"/><gtkhost:paste select="#editor-gtk-mathjax"/><gtkhost:paste select="#editor-gtk-collaboration"/><gtkhost:paste select="#editor-gtk-presence"/><gtkhost:paste select="#editor-gtk-mount"/><gtkhost:paste select="#editor-gtk-paragraph-api"/><gtkhost:paste select="#editor-gtk-wrap-api"/></gtkhost:file>
 <gtkhost:file path="crates/hick-editor/examples/gtk/mathjax_equation.cjs"><gtkhost:paste select="#editor-gtk-mathjax-helper"/></gtkhost:file>
 <gtkhost:file path="crates/hick-editor/examples/gtk/editor_room.hpp"><gtkhost:paste select="#editor-gtk-room-interface"/></gtkhost:file>
 <gtkhost:file path="crates/hick-editor/examples/gtk/editor_room.cpp"><gtkhost:paste select="#editor-gtk-room-transport"/></gtkhost:file>

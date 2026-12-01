@@ -125,6 +125,10 @@ def drive(binary, out, text_case, fixture):
             node = until(find, 'external native text interface unavailable')
             active_pid = proc.pid
 
+            def analysis_ready():
+                node.clear_cache()
+                return not node.get_state_set().contains(Atspi.StateType.BUSY)
+
             def snapshot():
                 nonlocal serial
                 serial += 1
@@ -143,13 +147,14 @@ def drive(binary, out, text_case, fixture):
             subprocess.run(['xdotool', 'windowfocus', '--sync', str(window)], check=True)
             drain(0.4)
             assert initial['nativeText'], (profile, 'native source hidden while capability loads')
-            until(lambda: Atspi.Text.get_text(node, 0, -1) == display, 'whole-source accessibility did not become ready')
+            until(lambda: Atspi.Text.get_text(node, 0, -1) == display and analysis_ready(), 'whole-source accessibility did not become ready')
             actions = []
             query_pass = True
 
             def record(name, begin, expected, expected_caret=None, expected_anchor=None):
                 nonlocal query_pass
                 drain(0.25)
+                until(analysis_ready, 'source analysis remained busy')
                 state = snapshot()
                 observed = Atspi.Text.get_text(node, 0, -1)
                 caret = Atspi.Text.get_caret_offset(node)
