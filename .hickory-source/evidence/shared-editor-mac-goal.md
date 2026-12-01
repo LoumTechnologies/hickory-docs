@@ -386,6 +386,49 @@ Wayland, and other explicitly unverified cases in the record remain visible
 follow-ups. Platform variants such as Android ARM/16 KB pages are additional
 unverified configurations, not evidence that the tested x86_64 emulator failed.
 
+### GTK cached wrapped rows under real IBus composition — 2026-12-01
+
+The maintained service driver adds `--wrapped-wide` with `--wide-only
+--frontend gtk`. Its stock/source profiles wrap the 120106-unit Greek/emoji
+fixture and select source60004..60008. Before input, the source profile must
+admit context metadata at a nonzero head; retained states show initial head47716
+without metadata followed by native-row head47701 with two context scalars.
+This prevents an unwrapped or not-yet-admitted cache from passing the witness.
+Use the same existing driver arguments (binary, IBus SDK, Xvfb, fresh output),
+add `--wide-profile stock|rust` for one profile, and `--anthy SDK` for Japanese.
+The private merged candidate uses `HICKORY_OVERFLOW_REPLAY=1`; production has no
+row cache and cannot satisfy that admission assertion.
+
+Final real IBus runs pass twelve cancel/commit cases: stock/full/plain with
+Simple Unicode entry and stock/full/plain with Japanese Anthy. They verify the
+loaded native IBus module and actual server keys; Anthy additionally retains raw
+X11 keys. Resize to width640 during preedit keeps the same source control,
+native draft and directed source selection. Cancel restores exact source and
+selection; commit supplies the actual candidate and one Hickory Undo restores
+original source. Stock commit takes two Undo commands, retained as native
+behavior. Full/plain signal-driven whole-selection suites also pass six cases
+each; those are separate evidence from actual service composition.
+
+Keep three failed diagnostic attempts: an unscrolled stock wrapped view requests
+an oversized X11 window and fails BadAlloc; adding a native scroller then reaches
+the source fixture but the new diagnostic unwraps an unavailable mapping during
+composition. Final diagnostics report JSON null while the authoritative source
+mapping API is busy. The initial plain Simple run fails its first native-frame
+capture before composition. The same final binary passes in isolation; capture
+intermittency remains unresolved and is not counted as fixed. Earlier partial
+stock successes are not added to the twelve final cases.
+
+Transfer ignored `target/editor-handoff/gtk-cache-ime-replay.tar.gz` separately:
+550 checksum-verified payloads retain all ten terminal run roots, exact final
+and failed verifier/binary variants, driver/helpers, input-context and raw-key
+receipts, source/selection states and PNGs. SHA-256:
+`7b2c68c5bf08a6cf98488a3e12d3ff55f052694a65b8e437b6b684cff97259fc`.
+Owned clients, input services and Xvfb are stopped/reaped by the driver; the two
+signal roots additionally record no timeout and reaped Xvfb. Runtime SDKs remain
+separate prerequisites. Production integration, general shaping/styles,
+cache-aware accessibility/peers and latency/memory acceptance remain open,
+alongside native Apple/Windows checks and the overall shared-editor goal.
+
 ### GTK replay cache merged with current PRIMARY — 2026-12-01
 
 A private three-way merge combines the tested pre-bracket numeric replay cache

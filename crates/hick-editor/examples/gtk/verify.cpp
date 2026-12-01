@@ -4331,11 +4331,12 @@ std::string ime_json(std::string_view value) {
 
 #ifdef GDK_WINDOWING_X11
 int service_ime_client(const std::string& profile, const std::filesystem::path& directory, const char* endpoint = nullptr, uint32_t actor = 0) {
-    require(profile == "stock" || profile == "rust" || profile == "rust-prose" || profile == "rust-code" || profile == "stock-wide" || profile == "rust-wide", "Unknown GTK service IME profile");
+    require(profile == "stock" || profile == "rust" || profile == "rust-prose" || profile == "rust-code" || profile == "stock-wide" || profile == "rust-wide" || profile == "stock-wide-wrapped" || profile == "rust-wide-wrapped", "Unknown GTK service IME profile");
     require(std::filesystem::create_directory(directory), "Use a fresh GTK service IME directory");
     require(gtk_init_check() && GDK_IS_X11_DISPLAY(gdk_display_get_default()), "Run GTK service IME on private X11");
-    const bool stock_profile = profile == "stock" || profile == "stock-wide";
-    const bool wide = profile == "stock-wide" || profile == "rust-wide";
+    const bool stock_profile = profile.starts_with("stock");
+    const bool wide = profile.find("-wide") != std::string::npos;
+    const bool wrapped = profile.ends_with("-wrapped");
     require(!wide || !endpoint, "The wide service IME fixture is standalone");
     const std::string prose = "one café 🐝 with alpha, beta, gamma, delta, epsilon, zeta, eta, theta, iota, kappa, lambda.";
     std::string prefix;
@@ -4362,9 +4363,17 @@ int service_ime_client(const std::string& profile, const std::filesystem::path& 
         gtk_text_buffer_set_enable_undo(buffer, TRUE);
         gtk_text_view_set_monospace(view, TRUE);
     }
-    gtk_window_set_child(window, editor ? editor : GTK_WIDGET(view));
+    if (wrapped && !editor) {
+        auto *scroll = gtk_scrolled_window_new();
+        gtk_scrolled_window_set_child(GTK_SCROLLED_WINDOW(scroll), GTK_WIDGET(view));
+        gtk_window_set_child(window, scroll);
+    } else gtk_window_set_child(window, editor ? editor : GTK_WIDGET(view));
     if (profile == "rust-prose") editor_set_prose_wrap(editor, true);
     if (profile == "rust-code") editor_set_code_wrap(editor, true);
+    if (wrapped) {
+        if (editor) editor_set_native_wrap(editor, GTK_WRAP_WORD_CHAR);
+        else gtk_text_view_set_wrap_mode(view, GTK_WRAP_WORD_CHAR);
+    }
     gtk_window_present(window);
     gtk_widget_grab_focus(GTK_WIDGET(view));
     settle_viewport();
@@ -4418,7 +4427,7 @@ int service_ime_client(const std::string& profile, const std::filesystem::path& 
             if (action && std::string_view(action.get()) == "quit") { g_main_loop_quit(state.loop); return G_SOURCE_CONTINUE; }
             if (action && std::string_view(action.get()) == "select") {
                 GtkTextIter first, last;
-                const bool wide = state.profile == "stock-wide" || state.profile == "rust-wide";
+                const bool wide = state.profile.find("-wide") != std::string::npos;
                 if (wide && state.editor) {
                     require(editor_reveal(state.editor, 60004), "Could not reveal the distant IME selection");
                     g_signal_emit_by_name(state.view, "move-cursor", GTK_MOVEMENT_LOGICAL_POSITIONS, 4, TRUE);
@@ -4429,6 +4438,7 @@ int service_ime_client(const std::string& profile, const std::filesystem::path& 
                     if (wide) gtk_text_view_scroll_to_mark(state.view, gtk_text_buffer_get_insert(state.buffer), 0, TRUE, .5, 0);
                 }
             }
+            if (action && std::string_view(action.get()) == "resize") gtk_window_set_default_size(state.window, 640, 280);
             if (action && std::string_view(action.get()) == "pan-resize") {
                 if (state.editor) gtk_adjustment_set_value(editor_source_columns(state.editor), 90000);
                 gtk_window_set_default_size(state.window, 640, 280);
@@ -4487,7 +4497,12 @@ int service_ime_client(const std::string& profile, const std::filesystem::path& 
                     peer = "[" + std::to_string(selection->anchor) + "," + std::to_string(selection->caret) + "]";
             }
 #endif
+            const auto source_head = state.editor ? editor_source_offset(state.editor, 0) : std::optional<size_t>{0};
+            int context_scalars = 0;
+            while (state.editor && source_head && context_scalars < gtk_text_buffer_get_char_count(state.buffer)
+                && editor_source_offset(state.editor, context_scalars + 1) == source_head) ++context_scalars;
             const auto json = "{\"serial\":" + std::to_string(serial) + ",\"source\":" + ime_json(source) + ",\"nativeText\":" + ime_json(text.get())
+                + ",\"sourceHead\":" + (source_head ? std::to_string(*source_head) : "null") + ",\"contextScalars\":" + (source_head ? std::to_string(context_scalars) : "null")
                 + ",\"sourceColumn\":" + (state.editor ? std::to_string(gtk_adjustment_get_value(editor_source_columns(state.editor))) : "null")
                 + ",\"width\":" + std::to_string(gtk_widget_get_width(GTK_WIDGET(state.window)))
                 + ",\"visibleNativeUtf16\":" + std::to_string(offset(visible_native))

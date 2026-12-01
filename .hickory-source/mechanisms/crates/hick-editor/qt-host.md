@@ -6782,6 +6782,7 @@ def outer(args):
                 *(["--room-host", str(args.room_host)] if args.room_host else []),
                 *(["--anthy", str(args.anthy)] if args.anthy else []),
                 *(["--wide-only"] if args.wide_only else []),
+                *(["--wrapped-wide"] if args.wrapped_wide else []),
                 *(["--wide-profile", args.wide_profile] if args.wide_profile else []), "--inside"], env=environment)
             return result.returncode
         finally:
@@ -6855,6 +6856,7 @@ def inside(args):
             records = []
             profiles = ["stock-wide", "rust-wide"] if args.wide_only else ["stock", "rust", "rust-prose", "rust-code"]
             if args.wide_profile: profiles = [args.wide_profile + "-wide"]
+            if args.wrapped_wide: profiles = [profile + "-wrapped" for profile in profiles]
             for profile in profiles:
                 for scenario in ["cancel", "commit"]:
                     records.append(replay(args, bus, profile, scenario))
@@ -6896,6 +6898,16 @@ that the same native control and draft text remain in place. After finishing
 composition, locate the uniquely numbered native tail slice in the source and
 require GTK's visible native offset to map to the requested UTF-16 column. A changed scrollbar value
 alone is insufficient. Require exact source history before accepting the run. Other profiles retain their original scope and input-delivery checks.
+
+For GTK row-cache diagnosis, add `--wrapped-wide` to `--wide-only --frontend
+gtk`. This selects the wrapped stock/source profiles, requires visible wrapped
+rows and, for Hickory, a nonzero mounted source head with admitted context
+metadata before sending real input. Resize during service preedit without a
+horizontal pan; keep the same control, draft and source selection, then require
+cancel restoration or candidate commit and exact Undo. This is a cache admission
+witness: a production adapter without that cache is expected to fail admission,
+not to count as a skipped success. The ordinary wide-pan replay keeps its
+existing source-column checks.
 
 <qthost:copy id="editor-qt-service-ime-replay">
 def source_slice(text, start, end):
@@ -6966,6 +6978,10 @@ def replay(args, bus, profile, scenario):
             info = json.loads(ready.read_text())
             subprocess.run(["xdotool", "windowfocus", "--sync", str(info["window"])], check=True)
             initial = command("select")
+            if args.wrapped_wide:
+                if not stock:
+                    initial = wait(lambda state: state["sourceHead"] is not None and state["sourceHead"] > 0 and state["contextScalars"] > 0, "admitted wrapped context")
+                assert initial["visualRows"] > initial["logicalRows"], "Wrapped IME did not mount wrapped rows"
             (directory / "context-before.json").write_text(json.dumps({"before": before_context, "current": bus.current_input_context(), "focused": initial["focused"]}, indent=2) + "\n")
             maps = Path(f"/proc/{client.pid}/maps").read_text()
             (directory / "input-plugin.txt").write_text("\n".join(line for line in maps.splitlines() if "inputcontext" in line or "libim-ibus" in line))
@@ -7004,7 +7020,14 @@ def replay(args, bus, profile, scenario):
             if not stock:
                 assert pending["source"] == original, "Service preedit escaped into authored source"
                 assert [pending["anchor"], pending["caret"]] == [start, end], "Service preedit lost the source selection"
-            if args.wide_only:
+            if args.wrapped_wide:
+                resized = command("resize")
+                assert resized["width"] == 640
+                if not stock:
+                    assert resized["source"] == original and [resized["anchor"], resized["caret"]] == [start, end]
+                    assert resized["nativeText"] == pending["nativeText"], "Resize remounted composing wrapped text"
+                    assert resized["control"] == initial["control"]
+            if args.wide_only and not args.wrapped_wide:
                 resized = command("pan-resize")
                 assert resized["width"] == 640, "The live IME resize did not reach native allocation"
                 if not stock:
@@ -7019,7 +7042,7 @@ def replay(args, bus, profile, scenario):
                     assert final["source"] == original and [final["anchor"], final["caret"]] == [start, end], "Cancel lost source or selection"
                 else:
                     assert final["source"] in [normalize(original), normalize(source_replace(original, start, end, ""))], "Unexpected stock cancellation source"
-                if args.wide_only and not stock:
+                if args.wide_only and not args.wrapped_wide and not stock:
                     final = wait(lambda state: state["sourceColumn"] >= 89900 and wide_pan_mounted(state), "mounted deferred pan after cancellation")
                     assert final["source"] == original and [final["anchor"], final["caret"]] == [start, end]
                 undos = 0
@@ -7031,7 +7054,7 @@ def replay(args, bus, profile, scenario):
                     assert [event["commit"] for event in final["events"] if event["commit"]] == [candidate]
                 else:
                     assert candidate in final["insertions"], "The native GTK buffer did not receive the candidate"
-                if args.wide_only and not stock:
+                if args.wide_only and not args.wrapped_wide and not stock:
                     final = wait(lambda state: state["sourceColumn"] >= 89900 and wide_pan_mounted(state), "mounted deferred pan after commit")
                     assert final["source"] == expected
                 key("ctrl+z")
@@ -7079,9 +7102,12 @@ def main():
     parser.add_argument("--room-host", type=Path, help="Also replay native composition with two processes on this workspace host")
     parser.add_argument("--anthy", type=Path, help="Use an extracted Japanese Anthy SDK instead of Simple Unicode entry")
     parser.add_argument("--wide-only", action="store_true", help="Stock/source composition on an oversized row with deferred pan and resize")
+    parser.add_argument("--wrapped-wide", action="store_true", help="GTK oversized wrapped composition and resize with admitted row context")
     parser.add_argument("--wide-profile", choices=["stock", "rust"], help="Select one oversized fixture for focused diagnosis")
     parser.add_argument("--inside", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()
+    if args.wrapped_wide and (not args.wide_only or args.frontend != "gtk"):
+        parser.error("--wrapped-wide requires --wide-only --frontend gtk")
     if args.wide_only and args.room_host:
         parser.error("--wide-only requires standalone clients")
     if args.wide_profile and not args.wide_only:
