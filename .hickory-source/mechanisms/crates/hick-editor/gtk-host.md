@@ -309,6 +309,14 @@ same paragraph each time it reaches the mounted head; the source caret could
 never cross into earlier text. Keep the byte budget authoritative while retaining
 both the requested paragraph and available earlier context.
 
+Whole-document refresh must preserve the native selection through the final
+mark assignment as well as through text replacement. Set the final clipped
+insert/bound marks directly to buffer start/end before restoring Select All.
+An intermediate collapsed caret releases PRIMARY; its asynchronous release can
+then clear the newly restored selection and publish a false peer caret. The
+live composition-room check below waits through subsequent event-loop turns
+and compares source selection with the remote actor's presence.
+
 <gtkhost:copy id="editor-gtk-editor">
 using Selection = SourceSelection;
 
@@ -513,7 +521,12 @@ public:
                 static_cast<int>(std::min(found, boundaries.end() - 1) - boundaries.begin()));
             return found != boundaries.end() && *found == offset;
         };
-        if (keep) {
+        if (select_document) {
+            // Keep the final clipped selection nonempty throughout reinstallation.
+            // Collapsing it before select_all releases PRIMARY asynchronously;
+            // that old release can later clear the newly restored selection.
+            gtk_text_buffer_get_bounds(buffer, &insert, &bound);
+        } else if (keep) {
             const bool anchor_mounted = project(keep->anchor, bound);
             const bool caret_mounted = project(keep->caret, insert);
             if (!anchor_mounted || !caret_mounted)
@@ -5031,6 +5044,14 @@ source or presence; only the room carries those updates. The same driver accepts
 host owns its input and cursor assertions, while this driver owns faults and
 exact workspace persistence.
 
+Use `--whole-composition --artifacts NEW_DIRECTORY` with GTK to verify the
+room retry queue through whole-source composition from a virtualized tail.
+The driver authors a disposable 1,200-row Unicode/CRLF document and launches
+two mapped room views. It waits for actual persisted peer edits before ending
+the private IM draft and checks source, presence, native scenes and persisted
+actor Undo. This focused mode uses public IM-context signals and one GTK event
+loop; the separate-process IBus replay remains a different witness.
+
 <gtkhost:copy id="editor-gtk-room-driver">
 import argparse
 import asyncio
@@ -5218,6 +5239,44 @@ async def replay(host_path, editor_path, fault, directory, separate_processes=Fa
         await stop(host)
 
 
+
+async def replay_whole_composition(host_path, editor_path, directory):
+    """Exercise the real room's Busy retry queue through a virtualized IM draft."""
+    if os.name == "posix":
+        asyncio.get_running_loop().add_signal_handler(signal.SIGTERM, asyncio.current_task().cancel)
+    workspace = directory / "workspace"
+    workspace.mkdir()
+    document = workspace / "room.md"
+    source = ("row café 🐝 e\u0301 0123456789\r\n" * 1200).encode()
+    document.write_bytes(source)
+    env = {**os.environ, "HICKORY_STATE_DIR": str(directory / "state")}
+    with (directory / "host.log").open("wb") as host_log, (directory / "editor.log").open("wb") as editor_log:
+        host = await asyncio.create_subprocess_exec(host_path, "--workspace-host", str(workspace), "0", env=env,
+            stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=host_log, start_new_session=True)
+        editor = None
+        try:
+            port = await asyncio.wait_for(host_port(host), 20)
+            entry = await asyncio.wait_for(wait_for_room(port), 20)
+            endpoint = f"ws://127.0.0.1:{port}/api/ws?doc=doc:{entry}"
+            command = [str(editor_path), "--whole-composing-room-only", endpoint, str(directory / "native"), str(document)]
+            editor = await asyncio.create_subprocess_exec(*command, env=env, stdout=editor_log, stderr=editor_log,
+                start_new_session=True)
+            await asyncio.wait_for(successful_exit(editor), 90)
+            if document.read_bytes() != source:
+                raise RuntimeError("Whole-composition actor Undo did not persist the original CRLF source")
+            print("Verified live GTK whole-source composition, deferred peer updates and persisted actor-local Undo.")
+        finally:
+            if editor is not None:
+                await stop(editor)
+            await stop(host)
+            (directory / "processes.json").write_text(json.dumps({
+                "host": {"pid": host.pid, "status": host.returncode},
+                "editor": None if editor is None else {"pid": editor.pid, "status": editor.returncode},
+                "command": command if editor is not None else None,
+                "sourceBytes": len(source), "nativeTimeoutSeconds": 90,
+            }, indent=2) + "\n")
+
+
 def main():
     parser = argparse.ArgumentParser(description="Replay native editor room recovery against a local Hickory host.")
     parser.add_argument("host", type=Path)
@@ -5228,7 +5287,15 @@ def main():
     parser.add_argument("--artifacts", type=Path, help="Retain synthetic workspace, peer logs and captures in a new directory")
     parser.add_argument("--frontend", choices=("gtk", "qt"), default="gtk",
                         help="Select native host for evidence; Qt requires separate processes")
+    parser.add_argument("--whole-composition", action="store_true",
+                        help="Check whole-source IM commit/cancel and actor Undo through two GTK room views")
     args = parser.parse_args()
+    if args.whole_composition:
+        if args.frontend != "gtk" or args.separate_processes or args.artifacts is None:
+            parser.error("--whole-composition requires GTK and --artifacts, with two views in one process")
+        args.artifacts.mkdir()
+        asyncio.run(replay_whole_composition(args.host.resolve(), args.editor.resolve(), args.artifacts.resolve()))
+        return
     if args.frontend == "qt" and not args.separate_processes:
         parser.error("Qt replay requires --separate-processes")
     if args.artifacts:
@@ -8758,6 +8825,13 @@ after merge and each Undo, and restore the composition actor's selection. Captur
 the draft and converged scenes. These signal-level checks do not simulate a network room or
 an operating-system IME service.
 
+The live-room variant selects all 32,400 source units from a mounted tail.
+Wait until the disposable workspace persists a peer suffix, then keep the
+private draft unchanged through several room retry intervals. Commit or cancel
+must converge automatically through the WebSocket room, with peer presence and
+persisted bytes following both actor Undo operations. Use distinct actors on
+each join so a fresh editor never reuses an actor's existing Yrs history.
+
 <gtkhost:copy id="editor-gtk-prose-replicas">
 #ifdef HICK_EDITOR_GTK_COLLABORATION
 void check_balanced_prose_replicas(GtkWindow *window) {
@@ -8923,6 +8997,96 @@ void check_composing_replicas(GtkWindow *window, const std::filesystem::path &di
     }
     std::cout << "Verified two GTK replicas defer and retry peer packets through IM commit/cancel and actor-local Undo\n";
 }
+
+#ifdef HICK_EDITOR_GTK_ROOMS
+void check_whole_composing_room(const char *endpoint, const std::filesystem::path &directory,
+                                const std::filesystem::path &document) {
+#ifdef GDK_WINDOWING_X11
+    std::string source;
+    for (int n = 0; n < 1200; ++n) source += "row café 🐝 e\u0301 0123456789\r\n";
+    const auto persisted = [&](const std::string &expected) {
+        const auto deadline = g_get_monotonic_time() + 10 * G_TIME_SPAN_SECOND;
+        do {
+            std::ifstream file(document, std::ios::binary);
+            if (std::string(std::istreambuf_iterator<char>(file), {}) == expected) return;
+            while (g_main_context_iteration(nullptr, FALSE)) {} g_usleep(2000);
+        } while (g_get_monotonic_time() < deadline);
+        throw std::runtime_error("Live composition room did not persist expected source");
+    };
+    for (bool commit : {false, true}) {
+        const uint32_t actor = commit ? 421 : 411;
+        auto *window = GTK_WINDOW(gtk_window_new()); auto *other = GTK_WINDOW(gtk_window_new());
+        gtk_window_set_default_size(window, 560, 216); gtk_window_set_default_size(other, 560, 216);
+        auto *first = mount_widget(window, create_collaborative_editor(actor));
+        auto *second = mount_widget(other, create_collaborative_editor(actor + 1));
+        require(editor_join_room(first, endpoint) && editor_join_room(second, endpoint), "Could not join whole-composition room");
+        await_room(first, second); await_text(first, source); await_text(second, source);
+        auto *view = editor_text_view(first); GtkIMContext *context = nullptr;
+        const std::unique_ptr<GListModel, decltype(&g_object_unref)> controllers(gtk_widget_observe_controllers(GTK_WIDGET(view)), g_object_unref);
+        for (guint n = 0; n < g_list_model_get_n_items(controllers.get()); ++n) {
+            const std::unique_ptr<GObject, decltype(&g_object_unref)> item(G_OBJECT(g_list_model_get_item(controllers.get(), n)), g_object_unref);
+            if (GTK_IS_EVENT_CONTROLLER_KEY(item.get())) context = gtk_event_controller_key_get_im_context(GTK_EVENT_CONTROLLER_KEY(item.get()));
+            if (context) break;
+        }
+        require(context, "Whole-composition room has no native IM context");
+        const auto xid = std::to_string(gdk_x11_surface_get_xid(gtk_native_get_surface(GTK_NATIVE(window))));
+        dispatch_pointer({"windowfocus", "--sync", xid, "key", "ctrl+End", "key", "ctrl+a", "sleep", "0.15"});
+        const auto selected = editor_source_selection(first);
+        require(selected && selected->anchor == 32400 && selected->caret == 0 && editor_source_offset(first, 0).value_or(0) > 0,
+                "Room replay did not select whole source through a virtualized tail");
+        await_peer_selection(second, actor, *selected);
+        g_signal_emit_by_name(context, "preedit-start"); gtk_text_buffer_delete_selection(native(first), TRUE, TRUE);
+        require(editor_reveal(second, hick_editor_utf16_length(editor_snapshot(second))), "Could not reveal live peer suffix");
+        g_signal_emit_by_name(editor_text_view(second), "insert-at-cursor", "REMOTE");
+        await_text(second, source + "REMOTE"); persisted(source + "REMOTE");
+        // The server has accepted the peer mutation. Give the room multiple
+        // 25ms drain turns while the native draft remains authoritative.
+        for (int turn = 0; turn < 5; ++turn) {
+            settle_viewport(); check_text(first, source);
+            const auto range = editor_source_selection(first);
+            require(range && range->anchor == 32400 && range->caret == 0, "Live peer traffic changed private whole-source selection");
+        }
+        const auto stem = std::string(commit ? "commit" : "cancel");
+        std::ofstream receipt(directory / (stem + ".csv")); receipt << "phase,firstUnits,secondUnits,anchor,caret\n";
+        const auto record = [&](const char *phase) {
+            const auto range = editor_source_selection(first); require(bool(range), "Live room selection stayed busy");
+            receipt << phase << ',' << hick_editor_utf16_length(editor_snapshot(first)) << ',' << hick_editor_utf16_length(editor_snapshot(second))
+                << ',' << range->anchor << ',' << range->caret << std::endl;
+        };
+        record("deferred");
+        if (commit) g_signal_emit_by_name(context, "commit", "候補🐝"); else g_signal_emit_by_name(context, "preedit-end");
+        const auto merged = commit ? std::string("候補🐝REMOTE") : source + "REMOTE";
+        await_text(first, merged); await_text(second, merged); persisted(merged); record("converged");
+        const auto range = editor_source_selection(first); require(bool(range), "Converged whole selection unavailable");
+        for (int turn = 0; turn < 5; ++turn) {
+            settle_viewport(); record("presence-wait");
+            const auto stable = editor_source_selection(first);
+            require(stable && stable->anchor == range->anchor && stable->caret == range->caret,
+                    "Native refresh asynchronously changed the converged source selection");
+        }
+        await_peer_selection(second, actor, *range);
+        gtk_window_present(window); settle_viewport();
+        const auto paint_deadline = g_get_monotonic_time() + 2 * G_TIME_SPAN_SECOND;
+        while (capture_widget(window, GTK_WIDGET(view), directory / (stem + "-merged.png"), true).empty()) {
+            require(g_get_monotonic_time() < paint_deadline, "Live composition produced no native render node");
+            gtk_widget_queue_draw(GTK_WIDGET(view)); settle_viewport();
+        }
+        if (commit) {
+            require(gtk_widget_activate_action(GTK_WIDGET(view), "text.undo", nullptr), "Whole-composition actor Undo unavailable");
+            await_text(first, source + "REMOTE"); await_text(second, source + "REMOTE"); persisted(source + "REMOTE"); record("local-undo");
+            const auto restored = editor_source_selection(first); require(bool(restored), "Whole-composition Undo selection unavailable");
+            await_peer_selection(second, actor, *restored);
+        }
+        require(gtk_widget_activate_action(GTK_WIDGET(editor_text_view(second)), "text.undo", nullptr), "Live suffix actor Undo unavailable");
+        await_text(first, source); await_text(second, source); persisted(source); record("peer-undo");
+        gtk_window_destroy(other); gtk_window_destroy(window);
+    }
+    std::cout << "Verified live GTK room defers whole-source composition, converges and persists both actor Undo operations\n";
+#else
+    throw std::runtime_error("Whole-composition room replay requires X11");
+#endif
+}
+#endif
 
 #endif
 
@@ -10900,6 +11064,13 @@ int main(int argc, char **argv) {
             g_object_set(gtk_settings_get_default(), "gtk-enable-animations", FALSE, nullptr);
             check_room_process(std::string_view(argv[2]) == "first", argv[3], argv[4]);
             return 0;
+        }
+        if (argc == 5 && std::string_view(argv[1]) == "--whole-composing-room-only") {
+            const auto directory = std::filesystem::path(argv[3]);
+            require(std::filesystem::create_directory(directory), "Supply a new whole-composition room directory");
+            require(gtk_init_check(), "GTK could not open a display");
+            g_object_set(gtk_settings_get_default(), "gtk-enable-animations", FALSE, nullptr);
+            check_whole_composing_room(argv[2], directory, argv[4]); return 0;
         }
         const bool direct_room = argc == 3 && std::string_view(argv[1]) == "--room-only";
         const bool dropped_room = argc == 5 && std::string_view(argv[1]) == "--room-drop-only";

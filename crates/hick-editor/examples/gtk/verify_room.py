@@ -184,6 +184,44 @@ async def replay(host_path, editor_path, fault, directory, separate_processes=Fa
         await stop(host)
 
 
+
+async def replay_whole_composition(host_path, editor_path, directory):
+    """Exercise the real room's Busy retry queue through a virtualized IM draft."""
+    if os.name == "posix":
+        asyncio.get_running_loop().add_signal_handler(signal.SIGTERM, asyncio.current_task().cancel)
+    workspace = directory / "workspace"
+    workspace.mkdir()
+    document = workspace / "room.md"
+    source = ("row café 🐝 e\u0301 0123456789\r\n" * 1200).encode()
+    document.write_bytes(source)
+    env = {**os.environ, "HICKORY_STATE_DIR": str(directory / "state")}
+    with (directory / "host.log").open("wb") as host_log, (directory / "editor.log").open("wb") as editor_log:
+        host = await asyncio.create_subprocess_exec(host_path, "--workspace-host", str(workspace), "0", env=env,
+            stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=host_log, start_new_session=True)
+        editor = None
+        try:
+            port = await asyncio.wait_for(host_port(host), 20)
+            entry = await asyncio.wait_for(wait_for_room(port), 20)
+            endpoint = f"ws://127.0.0.1:{port}/api/ws?doc=doc:{entry}"
+            command = [str(editor_path), "--whole-composing-room-only", endpoint, str(directory / "native"), str(document)]
+            editor = await asyncio.create_subprocess_exec(*command, env=env, stdout=editor_log, stderr=editor_log,
+                start_new_session=True)
+            await asyncio.wait_for(successful_exit(editor), 90)
+            if document.read_bytes() != source:
+                raise RuntimeError("Whole-composition actor Undo did not persist the original CRLF source")
+            print("Verified live GTK whole-source composition, deferred peer updates and persisted actor-local Undo.")
+        finally:
+            if editor is not None:
+                await stop(editor)
+            await stop(host)
+            (directory / "processes.json").write_text(json.dumps({
+                "host": {"pid": host.pid, "status": host.returncode},
+                "editor": None if editor is None else {"pid": editor.pid, "status": editor.returncode},
+                "command": command if editor is not None else None,
+                "sourceBytes": len(source), "nativeTimeoutSeconds": 90,
+            }, indent=2) + "\n")
+
+
 def main():
     parser = argparse.ArgumentParser(description="Replay native editor room recovery against a local Hickory host.")
     parser.add_argument("host", type=Path)
@@ -194,7 +232,15 @@ def main():
     parser.add_argument("--artifacts", type=Path, help="Retain synthetic workspace, peer logs and captures in a new directory")
     parser.add_argument("--frontend", choices=("gtk", "qt"), default="gtk",
                         help="Select native host for evidence; Qt requires separate processes")
+    parser.add_argument("--whole-composition", action="store_true",
+                        help="Check whole-source IM commit/cancel and actor Undo through two GTK room views")
     args = parser.parse_args()
+    if args.whole_composition:
+        if args.frontend != "gtk" or args.separate_processes or args.artifacts is None:
+            parser.error("--whole-composition requires GTK and --artifacts, with two views in one process")
+        args.artifacts.mkdir()
+        asyncio.run(replay_whole_composition(args.host.resolve(), args.editor.resolve(), args.artifacts.resolve()))
+        return
     if args.frontend == "qt" and not args.separate_processes:
         parser.error("Qt replay requires --separate-processes")
     if args.artifacts:

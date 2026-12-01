@@ -4222,4 +4222,54 @@ library, exact source and complete final run. Archive SHA-256:
 Transfer it separately from Git if the Mac needs these captures. Keep the full
 platform goal open.
 
+### GTK live-room whole-selection refresh preserves PRIMARY — 2026-12-01
+
+A new focused live-room replay found a delayed native selection loss after
+whole-source IM cancellation and peer delivery. Both editors and workspace
+bytes converged, but the local whole selection `32406..0` later collapsed to
+`31401..31401`; the peer received that false caret. The before-fix trace retains
+all five subsequent event-loop observations and exits nonzero without timeout.
+The adapter preserved selected text while installing the next window, then
+briefly collapsed the native marks before restoring Select All. That intermediate
+collapse released PRIMARY asynchronously. The maintained fix assigns the final
+clipped start/end marks directly, retaining native selection ownership through
+the complete refresh.
+
+Run this focused profile on an isolated X11 display with the existing GTK SDK:
+
+```sh
+python3 crates/hick-editor/examples/gtk/verify_room.py \
+  target/debug/examples/simple_dev target/editor-linux/gtk/hick_editor_gtk_verify \
+  --whole-composition --artifacts NEW_DIRECTORY
+```
+
+The driver authors a disposable 1,200-row Unicode/CRLF document: 37,200 bytes,
+32,400 UTF-16 units. Two actual mapped GTK editors join the real workspace
+WebSocket room. The first selects all from a virtualized tail; the second
+appends `REMOTE`. The workspace must persist the peer edit before commit/cancel.
+The composing source and selection remain private through multiple room retry
+intervals. Delivery resumes automatically without direct adapter packet calls.
+
+Final private-X11 run `target/editor-linux/run-gtk-live-whole-composition-final`
+passed, with both host and editor exiting zero and no timeout. Cancellation
+preserves selection `32406..0` through subsequent event-loop turns and peer
+presence. Commit converges to `候補🐝REMOTE` (10 units); the composition actor's
+Undo restores the original plus the peer suffix, and the suffix actor's Undo
+restores the original source and `32400..0`. Every phase checks exact workspace
+persistence. Converged native PNGs and endpoint CSVs are retained; the cancellation
+scene was visually inspected. Full and plain builds also passed the focused
+buffer-end/Copy and whole-selection IME profiles; the full build passed the
+existing composing-replicas profile. Reconstruction, ownership and whitespace
+checks passed. This is one GTK event loop with two room views and public native
+IM-context signals; it is not a fresh real-IME-service, separate-process,
+accessibility or cross-platform acceptance result.
+
+The ignored archive `target/editor-handoff/gtk-live-whole-composition.tar.gz`
+contains 120 checksum-verified payloads, including exact before/fix editor
+sources and executables, final runtime library pairs, traces and captures.
+SHA-256: `517781cc64cf4a2ff126f70298f85abbbf79c11bfb304c8a22ed3c864184ffa0`.
+The existing workspace-host binary's hash is recorded; its source revision was
+not independently established. Transfer the archive separately from Git if
+needed on the Mac. The full editor/platform goal remains open.
+
 </book:doc>

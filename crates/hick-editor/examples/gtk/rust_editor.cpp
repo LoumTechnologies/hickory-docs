@@ -355,7 +355,12 @@ public:
                 static_cast<int>(std::min(found, boundaries.end() - 1) - boundaries.begin()));
             return found != boundaries.end() && *found == offset;
         };
-        if (keep) {
+        if (select_document) {
+            // Keep the final clipped selection nonempty throughout reinstallation.
+            // Collapsing it before select_all releases PRIMARY asynchronously;
+            // that old release can later clear the newly restored selection.
+            gtk_text_buffer_get_bounds(buffer, &insert, &bound);
+        } else if (keep) {
             const bool anchor_mounted = project(keep->anchor, bound);
             const bool caret_mounted = project(keep->caret, insert);
             if (!anchor_mounted || !caret_mounted)
