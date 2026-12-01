@@ -12536,6 +12536,11 @@ rectangle. Initial stock caret movement can leave its glyph offscreen; retain
 that exact offscreen rectangle and do not claim it is an onscreen hit test.
 Retain failed query values alongside state/events before failing the final gate.
 Plain-head agreement does not establish arbitrary offscreen rich attributes.
+Query word text and scalar endpoints at the source head, both sides of the
+caret, the final newline and EOF after every action. Compare each answer with stock
+GTK, including empty end ranges and combining/astral edits. This exercises
+external word navigation independently of whole-text and geometry getters;
+it does not establish sentence, visual-line or arbitrary-language boundaries.
 
 This gate compares text-change events and final caret state. It retains caret
 and selection notifications but does not claim their complete ordering, real
@@ -12552,6 +12557,7 @@ def drive(binary, out, text_case):
     payload, input_key = {'ascii': ('x', 'x'), 'astral': ('🐝', 'U1f41d'), 'combining': ('\u0301', 'U0301')}[text_case]
     stock_selections = {}
     stock_head_attributes = {}
+    stock_word_ranges = {}
     context = GLib.MainContext.default()
     events = []
     active_pid = None
@@ -12666,6 +12672,15 @@ def drive(binary, out, text_case):
                 head_attributes = (dict(attrs), attr_start, attr_end)
                 if profile.startswith('stock'):
                     stock_head_attributes[name] = head_attributes
+                word_ranges = []
+                for position in sorted({0, 1, max(0, caret - 1), caret, len(observed) - 1, len(observed)}):
+                    span = Atspi.Text.get_string_at_offset(node, position, Atspi.TextGranularity.WORD)
+                    word_ranges.append({'offset': position, 'text': span.content,
+                        'start': span.start_offset, 'end': span.end_offset,
+                        'sourceMatches': 0 <= span.start_offset <= span.end_offset <= len(observed)
+                            and span.content == observed[span.start_offset:span.end_offset]})
+                if profile.startswith('stock'):
+                    stock_word_ranges[name] = word_ranges
                 rect = Atspi.Text.get_character_extents(node, caret, Atspi.CoordType.WINDOW)
                 extents = [rect.x, rect.y, rect.width, rect.height]
                 native_extents = state['characterWindowRect']
@@ -12674,8 +12689,10 @@ def drive(binary, out, text_case):
                     hit = Atspi.Text.get_offset_at_point(node, native_extents[0] + 1,
                         native_extents[1] + native_extents[3] // 2, Atspi.CoordType.WINDOW)
                 query_matches = reported_count == len(observed) and head_attributes == stock_head_attributes[name]
+                query_matches = query_matches and word_ranges == stock_word_ranges[name] and all(
+                    span['sourceMatches'] for span in word_ranges)
                 query_matches = query_matches and extents == native_extents and (hit is None or hit == caret)
-                query = {'characterCount': reported_count, 'headAttributes': head_attributes,
+                query = {'characterCount': reported_count, 'headAttributes': head_attributes, 'wordRanges': word_ranges,
                     'characterWindowRect': extents, 'nativeCharacterWindowRect': native_extents,
                     'hitTestQueried': hit is not None, 'hitOffset': hit, 'matches': query_matches}
                 query_pass = query_matches and query_pass

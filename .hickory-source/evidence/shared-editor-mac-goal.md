@@ -386,6 +386,42 @@ Wayland, and other explicitly unverified cases in the record remain visible
 follow-ups. Platform variants such as Android ARM/16 KB pages are additional
 unverified configurations, not evidence that the tested x86_64 emulator failed.
 
+### Verify external word ranges against source and stock — 2026-12-01
+
+The maintained external AT-SPI client now calls `GetStringAtOffset` with word
+granularity at document offsets 0 and 1, immediately before/at the caret, the
+final newline and EOF after every action. Require stock-equal text and scalar
+endpoints plus exact reconstruction from the whole accessible source. Retain
+all answers with the event, source, selection and independent geometry records.
+This checks external word navigation rather than inferring it from whole text.
+
+The full-feature private probe passes eight astral replacement/history actions;
+the plain probe passes four combining-mark insertion/history actions. Both
+match stock at all queried positions. Initially `second ` spans 105,091–105,098;
+after astral insertion `second🐝 ` spans 105,091–105,099. EOF returns the empty
+range 105,103–105,103 initially and 105,104–105,104 after insertion. Every returned
+range reconstructs its text from the corresponding source scalars.
+
+A negative adapter restores only inherited `get_contents_at`, leaving the
+correct whole-text, notifications, geometry and attribute bridge in place.
+The final gate fails: head queries return two U+200E padding marks instead of
+`α🐝 `, while tail queries return empty mounted EOF 12,325 instead of the source
+word/range. Both clients still complete their input/history sequence. All three
+final roots finish without timeout, reap owned Xvfb and close six clients with
+exit zero; the negative outer gate intentionally exits one.
+
+This establishes only the selected word queries in the GTK 4.22.4 X11/cairo
+fixture and its Unicode edits. Arbitrary languages, sentence/visual-line ranges,
+rich styles, scale, real screenreader interaction, IME/peers, bounded background
+work and production integration remain open, alongside Apple/Windows checks.
+The prototype still performs synchronous full-source work and is not promoted.
+
+Transfer ignored `target/editor-handoff/gtk-external-words-replay.tar.gz`
+separately: 146 checksum-verified payloads include the exact final client,
+private positive/negative adapters and binaries, full/plain Rust libraries,
+source/header, build helpers and raw final queries/events/states/screenshots.
+SHA-256: `c987f4ce4bca045df31b28ff3e24e30ec0c5d9f00768056f930273eaa9c9cc99`.
+
 ### Match external counts and geometry to native character bounds — 2026-12-01
 
 The maintained external AT-SPI gate now checks character count, plain document-
