@@ -66,6 +66,11 @@ SharedSource editor_capture_source(GtkWidget *editor);
 // Retained results remain readable; check projection_matches before using on a view.
 using DocumentCoordinates = std::unique_ptr<HickEditorProjection, decltype(&hick_editor_projection_close)>;
 DocumentCoordinates editor_capture_document_coordinates(GtkWidget *editor);
+// GTK-thread notification after a current worker result is admitted. Registration
+// never invokes synchronously; capture also handles an already-warm index.
+// An empty callback unsubscribes. A callback may close the editor.
+using DocumentCoordinatesReady = std::function<void()>;
+void editor_on_document_coordinates(GtkWidget *editor, DocumentCoordinatesReady ready);
 class ProseEndings;
 // Worker-safe: sorted UTF-16 starts of model-classified soft LF, CRLF or CR endings.
 // Invalid, duplicate or partial-CRLF positions return nullptr without changing a view.

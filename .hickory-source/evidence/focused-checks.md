@@ -6217,4 +6217,38 @@ separately: 18 checksum-verified payloads retain exact maintained sources,
 full/plain binaries and Rust libraries, build/run helpers and native terminal
 receipts/logs. Archive SHA-256: `6d10c7ab8f153c9f34b95c3f286d9aa1757be42c1236a78251b10f765a28ba94`.
 
+## Notify GTK coordinate consumers after safe admission — 2026-12-01
+
+Add `editor_on_document_coordinates` so the future accessibility bridge can
+resume after cold coordinate preparation without polling. Registration starts
+preparation and never calls the subscriber inline; capture still handles an
+already-warm index. Notify only after the current revision's worker is admitted
+on GTK. Copy the callable before invocation and avoid later owner access, so a
+subscriber may close its editor. Empty registration unsubscribes. While this
+editor's worker is pending, captures stay unavailable even if Rust's shared
+cache has warmed; ready state follows the GTK completion boundary.
+
+The extended `--document-coordinates-only` check passes in full-feature and
+`ffi`-only GTK 4.22.4 X11/cairo builds. Alongside the prior 200,000-row mapping
+checks, eight repeated cold captures plus an immediate edit produce one current
+notification on the GTK context. Unsubscribe prevents notification after another
+edit and completed preparation. A separate subscriber captures the ready index,
+detaches its own editor, and returns safely: the root weak reference clears and
+the retained three-scalar Unicode/CRLF index remains valid. Both final terminal
+receipts report exit zero, no timeout and owned Xvfb exit zero.
+
+The first full/plain witnesses expected immediate weak-root release at the end
+of the callback and exited one at that assertion. GTK still held the root until
+deferred work ran. The corrected witness waits for actual weak-reference release
+with a bounded deadline, rather than assuming detachment implies immediate
+finalization. These retained failures are timing assumptions in the witness,
+not crashes or passing negative controls. This verifies close from a subscriber,
+not closing before a worker completes. The GtkAccessibleText bridge, native
+layout work, Apple/Windows checks and the full goal remain open.
+
+Transfer ignored `target/editor-handoff/coordinate-observer-replay.tar.gz`
+separately: 29 checksum-verified payloads retain first/final witnesses,
+maintained API/adapter/verifier, binaries, both Rust libraries, native terminal
+receipts/logs and build/run helpers. Archive SHA-256: `eb5bfd2fe4d6dbe8af8c726bdb712ffbbc711f9682eab1f5ba932cbeafad9881`.
+
 </book:doc>

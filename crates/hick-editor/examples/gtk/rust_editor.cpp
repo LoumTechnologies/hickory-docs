@@ -545,6 +545,7 @@ public:
     const HickEditorSnapshot *published_snapshot() const;
     DocumentCoordinates document_coordinates{nullptr, hick_editor_projection_close};
     bool document_coordinates_pending = false;
+    DocumentCoordinatesReady document_coordinates_ready;
     void prepare_document_coordinates();
     bool is_collaborative() const;
     bool open_replica(uint32_t actor);
@@ -645,9 +646,13 @@ void Editor::prepare_document_coordinates() {
         auto *editor = static_cast<Editor *>(g_object_get_data(G_OBJECT(widget), owner_key));
         if (editor) {
             editor->document_coordinates_pending = false;
-            if (index && hick_editor_snapshot_matches(request.source.get(), editor->published_snapshot()))
+            if (index && hick_editor_snapshot_matches(request.source.get(), editor->published_snapshot())) {
                 editor->document_coordinates = std::move(index);
-            else if (index) editor->prepare_document_coordinates();
+                // The subscriber may destroy the owner. Retain the callable and
+                // never access editor again after invoking it.
+                auto ready = editor->document_coordinates_ready;
+                if (ready) ready();
+            } else if (index) editor->prepare_document_coordinates();
         }
         g_object_unref(widget);
     }, nullptr);
@@ -3713,14 +3718,23 @@ bool editor_reveal(GtkWidget *widget, size_t utf16) {
            editor.show(line, utf16);
 }
 
+void editor_on_document_coordinates(GtkWidget *widget, DocumentCoordinatesReady ready) {
+    auto &editor = *owner(widget);
+    editor.document_coordinates_ready = std::move(ready);
+    if (editor.document_coordinates_ready) editor.prepare_document_coordinates();
+}
+
 DocumentCoordinates editor_capture_document_coordinates(GtkWidget *widget) {
     auto &editor = *owner(widget);
-    if (editor.grouping || editor.pending || editor.installing || editor.ime_checkpoint)
+    if (editor.grouping || editor.pending || editor.installing || editor.ime_checkpoint || editor.document_coordinates_pending)
         return {nullptr, hick_editor_projection_close};
     const auto *source = editor.published_snapshot();
     if (!editor.document_coordinates || !hick_editor_projection_matches(editor.document_coordinates.get(), source)) {
         editor.document_coordinates = DocumentCoordinates(hick_editor_projection_try_open(source), hick_editor_projection_close);
-        if (!editor.document_coordinates) editor.prepare_document_coordinates();
+        if (!editor.document_coordinates) {
+            editor.prepare_document_coordinates();
+            return {nullptr, hick_editor_projection_close};
+        }
     }
     return {hick_editor_projection_try_open(source), hick_editor_projection_close};
 }

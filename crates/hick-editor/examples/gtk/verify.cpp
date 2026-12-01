@@ -3127,6 +3127,70 @@ void check_document_coordinates(GtkWindow *window) {
     std::cout << "Verified worker-prepared whole-document coordinates, busy capture, retained lifetime and stale-source rejection across 200000 Unicode CRLF rows\n";
 }
 
+void check_document_coordinate_notifications(GtkWindow *window) {
+    std::string source;
+    for (int row = 0; row < 200000; ++row) source += "α🐝\r\n";
+    auto *editor = mount(window, source);
+    bool registering = true;
+    unsigned notifications = 0;
+    editor_on_document_coordinates(editor, [&] {
+        require(!registering && g_main_context_is_owner(g_main_context_default()), "Coordinate notification escaped GTK admission");
+        auto index = editor_capture_document_coordinates(editor);
+        require(index && hick_editor_projection_matches(index.get(), editor_snapshot(editor)), "Coordinate subscriber received an obsolete source");
+        ++notifications;
+    });
+    registering = false;
+    require(notifications == 0, "Coordinate registration invoked its subscriber synchronously");
+    for (int n = 0; n < 8; ++n) editor_capture_document_coordinates(editor);
+    // A completion cannot run on GTK before this edit; stale work must not notify.
+    g_signal_emit_by_name(editor_text_view(editor), "insert-at-cursor", "Z");
+    const auto deadline = g_get_monotonic_time() + 10 * G_TIME_SPAN_SECOND;
+    while (!notifications && g_get_monotonic_time() < deadline) {
+        while (g_main_context_iteration(nullptr, FALSE)) {} g_usleep(1000);
+    }
+    require(notifications == 1, "Coalesced coordinate requests did not notify exactly once for current source");
+    editor_on_document_coordinates(editor, {});
+    g_signal_emit_by_name(editor_text_view(editor), "insert-at-cursor", "!");
+    const auto unsubscribed_deadline = g_get_monotonic_time() + 10 * G_TIME_SPAN_SECOND;
+    DocumentCoordinates after(nullptr, hick_editor_projection_close);
+    do {
+        while (g_main_context_iteration(nullptr, FALSE)) {}
+        after = editor_capture_document_coordinates(editor);
+        if (!after) g_usleep(1000);
+    } while (!after && g_get_monotonic_time() < unsubscribed_deadline);
+    require(after && notifications == 1, "Unsubscribed coordinate observer received a completion");
+    check_text(editor, "Z!" + source);
+
+    editor = mount(window, "α🐝\r\n");
+    GWeakRef root; g_weak_ref_init(&root, G_OBJECT(editor));
+    bool closed = false;
+    DocumentCoordinates retained(nullptr, hick_editor_projection_close);
+    editor_on_document_coordinates(editor, [&] {
+        retained = editor_capture_document_coordinates(editor);
+        require(bool(retained), "Closing coordinate subscriber received no index");
+        gtk_window_set_child(window, nullptr);
+        closed = true;
+    });
+    const auto close_deadline = g_get_monotonic_time() + 10 * G_TIME_SPAN_SECOND;
+    while (!closed && g_get_monotonic_time() < close_deadline) {
+        while (g_main_context_iteration(nullptr, FALSE)) {} g_usleep(1000);
+    }
+    const auto alive = [&] {
+        auto *value = g_weak_ref_get(&root);
+        if (value) g_object_unref(value);
+        return value != nullptr;
+    };
+    const auto release_deadline = g_get_monotonic_time() + 2 * G_TIME_SPAN_SECOND;
+    while (alive() && g_get_monotonic_time() < release_deadline) {
+        while (g_main_context_iteration(nullptr, FALSE)) {} g_usleep(1000);
+    }
+    const bool released = !alive();
+    g_weak_ref_clear(&root);
+    require(closed && released && retained && hick_editor_projection_length(retained.get()) == 3,
+            "Coordinate callback could not safely release its editor and retain the index");
+    std::cout << "Verified GTK coordinate readiness notification, request coalescing, unsubscribe and close from subscriber\n";
+}
+
 void check_plain_atomic_actions(GtkWindow *window, const std::filesystem::path &directory) {
     require(std::filesystem::create_directory(directory), "Supply a new atomic-action directory");
     const std::string original = "A🐝\r\nB";
@@ -5801,7 +5865,8 @@ int main(int argc, char **argv) {
         if (argc == 2 && std::string_view(argv[1]) == "--document-coordinates-only") {
             require(gtk_init_check(), "GTK could not open a display");
             auto *window = GTK_WINDOW(gtk_window_new()); gtk_window_set_default_size(window, 800, 500);
-            check_document_coordinates(window); gtk_window_destroy(window); return 0;
+            check_document_coordinates(window); check_document_coordinate_notifications(window);
+            gtk_window_destroy(window); return 0;
         }
         if (argc == 3 && std::string_view(argv[1]) == "--plain-atomic-actions") {
             require(gtk_init_check(), "GTK could not open a display");
