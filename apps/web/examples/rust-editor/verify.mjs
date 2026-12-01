@@ -231,8 +231,14 @@ async function verifyProseComposition() {
     const canceledAt = projected.indexOf("cc");
     await field.evaluate((input, start) => {
       input.setSelectionRange(start, start + 2, "backward");
+      input.dispatchEvent(new InputEvent("beforeinput", { bubbles: true, data: null, inputType: "deleteByComposition", isComposing: true }));
+      input.setRangeText("", start, start + 2, "end");
+      input.dispatchEvent(new InputEvent("input", { bubbles: true, data: null, inputType: "deleteByComposition", isComposing: true }));
+    }, canceledAt);
+    assert.equal(await read(), source, "pre-compositionstart deletion must remain private");
+    await field.evaluate((input, start) => {
       input.dispatchEvent(new CompositionEvent("compositionstart", { data: "cc" }));
-      input.setRangeText("u20ac", start, start + 2, "end");
+      input.setRangeText("u20ac", start, start, "end");
       input.dispatchEvent(new InputEvent("input", { bubbles: true, data: "u20ac", inputType: "insertCompositionText", isComposing: true }));
     }, canceledAt);
     assert.equal(await read(), source, "a selected preedit must remain private");

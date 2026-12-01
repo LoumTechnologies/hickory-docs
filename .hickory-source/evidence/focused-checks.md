@@ -16,6 +16,66 @@ and linked against the installed native libraries because system package
 installation requires authentication. No application source was changed for
 that SDK setup.
 
+### React holds WebKit's pre-composition deletion private
+
+The same private IBus investigation was extended to WebKit GTK 26.6. Its actual
+trusted events arrive in a different order: `beforeinput`/`input` with
+`inputType=deleteByComposition` and `isComposing=true` remove the selected text
+before `compositionstart` is dispatched. The old handler published that deletion
+into CRLF source before the draft began. This was reproduced in the plain Rust
+control while the native preedit still contained `u20ac`, not inferred solely
+from final cancellation behavior.
+
+A composing beforeinput now starts the private composition before any native
+mutation. The later compositionstart is idempotent, retaining the original source
+selection and local replacement range rather than overwriting them with the
+already-deleted native range. Native composing input bypasses ordinary edits,
+history and window reveal; cancellation uses the previous retained-source fix.
+A nonempty result still commits one guarded source transaction.
+
+Sixteen real-service comparisons completed on the final source: cancel and
+commit for stock, plain Rust, prose wrap and code wrap in both Chromium
+153.0.8010.12 and WebKit GTK 26.6. Every Rust mode held source private through
+preedit, restored exact CRLF and 4–8 forward selection on cancel, and passed
+one Undo/Redo around the committed bee with the same textarea. WebKit's draft,
+cancel and Redo images were inspected. Chromium compositionend remains
+`isTrusted=false`; WebKit reports it true. Both have trusted preedit/input and
+new private service contexts; the event flag difference is retained.
+
+Stock WebKit committed the bee but did not recover its source through the tested
+real Ctrl+Z/Ctrl+Shift+Z history shortcuts, matching its earlier system-clipboard
+reference anomaly. Its explicit `undoRestoredSource` and `redoRestoredCommit`
+flags are both false. These reference outcomes are recorded, not required of
+Hickory or counted as successful stock recovery. All Rust history flags are
+true. The reused environment driver's generic success summary is not evidence
+that the stock history flags passed; those per-case observations are authoritative.
+
+The maintained three-engine prose replay now sends a composing deletion before
+compositionstart and checks source immediately, before sending the delayed start.
+Chromium, Firefox and WebKit passed private source, backward selection restoration,
+unchanged redo branch and the existing whitespace commit/prose checks.
+
+Firefox's stock native baseline did not produce preedit for either Simple hex
+entry or an Anthy attempt; its characters arrived as ordinary input. Native
+`IMEHandler` logs show IBus selected but `mLastFocusedWindow=0x0` and rejected
+SetInputContext/OnKeyEvent calls even while DOM focus and the private input
+context existed. An extracted Openbox on the owned X server, native window
+activation and a real pointer click did not repair that admission. No system
+packages or user desktop settings were changed. These are failed host-baseline
+checks, not evidence of broken Hickory Firefox composition or a passing service
+IME flow. Firefox's real native IME remains open; DOM focus/context registration
+alone are insufficient admission evidence on this host.
+
+Accepted runs are in `target/editor-browser/ibus-service-chromium-order-fixed`
+and `ibus-service-webkit-order-fixed`. Failed WebKit source privacy is retained
+in `ibus-service-webkit-ready`; Firefox diagnostics retain the `ibus-service-firefox-*`
+receipts/logs. A transfer archive at
+`target/editor-handoff/browser-ime-order-fixed.tar.gz` contains tested source,
+script snapshots, source/Wasm/native hashes and the successful/failed scope.
+Wayland, live-peer browser composition, actual Japanese conversion in a browser
+and native Apple/Windows acceptance remain open. Broad/post-commit monitoring
+stays with the maintainer through `just checks-status`.
+
 ### React cancellation through a real Chromium IBus context
 
 An independent investigation reused the maintained Qt/GTK private IBus setup

@@ -271,11 +271,14 @@ source/selection/editor identity. The retained runs include roughly 63 ms maximu
 heartbeat gaps; they do not establish smooth 60 Hz delivery or real-IME coverage
 during the large parse. Capture commands and raw measurements are in the focused
 evidence and a separate local transfer archive.
-A real Chromium/private-IBus replay subsequently found and fixed React's
-selected-source deletion on cancelled preedit. Plain/prose/code modes now retain
-exact CRLF and selection on cancel and pass real commit/Undo/Redo. The focused
-three-engine replay also checks backward selection and redo-branch preservation;
-Firefox/WebKit service IME and Safari remain separate pending native checks.
+Real Chromium/WebKit private-IBus replays found and fixed React's selected-source
+deletion on cancel and WebKit's deletion before compositionstart. Plain/prose/code
+modes now retain exact CRLF and selection and pass real commit/Undo/Redo. The
+three-engine focused replay also covers backward selection and redo preservation.
+Stock WebKit's tested history shortcuts did not recover its source; that reference
+anomaly is explicit. Firefox's stock service-IME baseline fails native window
+focus admission on this host despite DOM focus; a private window manager did not
+resolve it. Keep Firefox real IME, Safari and live-peer composition checks open.
 
 These are scoped results, not blanket acceptance of every local behavior. Rich
 performance interference, broader touch/hover and system-IME/browser coverage,

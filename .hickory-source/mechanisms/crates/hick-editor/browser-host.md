@@ -1914,6 +1914,10 @@ remove the provisional selection even on cancellation, so reinstall the retained
 source selection instead of diffing that deletion into the rope. Canceling must
 not add history or discard a prior redo branch; a nonempty committed result still
 uses the original composition range and normal guarded source transaction.
+A composing `beforeinput` may arrive before `compositionstart`; retain that
+original range immediately and keep the subsequent start event idempotent.
+Neither the early `deleteByComposition` nor later preedit updates may publish
+source or rebase the composing window.
 
 On the next animation frame, resolve the remote anchors and draw only the
 carets inside the current viewport. Measure their horizontal position using
@@ -3600,6 +3604,10 @@ function mount(buffer: EditorDocument, viewport: HTMLDivElement, spacer: HTMLDiv
   }
 
   function beforeInput(event: InputEvent) {
+    // WebKit can delete its selected draft before dispatching compositionstart.
+    // Retain the original window range before that native deletion happens.
+    if (event.isComposing) compositionStart();
+    if (composing) return;
     if (stageNativeMove(event)) return;
     if (!composing && (event.inputType === "historyUndo" || event.inputType === "historyRedo")) {
       if (event.cancelable) {
@@ -4162,6 +4170,7 @@ The wrapped workspace replay exercises this ordering in all browser engines.
     };
   });
   const compositionStart = () => {
+    if (composing) return;
     historyRun = undefined;
     // Subsequent beforeinput events address the marked draft. Retain the
     // original window range so the final diff cannot reinterpret a folded CRLF.
@@ -4855,8 +4864,14 @@ async function verifyProseComposition() {
     const canceledAt = projected.indexOf("cc");
     await field.evaluate((input, start) => {
       input.setSelectionRange(start, start + 2, "backward");
+      input.dispatchEvent(new InputEvent("beforeinput", { bubbles: true, data: null, inputType: "deleteByComposition", isComposing: true }));
+      input.setRangeText("", start, start + 2, "end");
+      input.dispatchEvent(new InputEvent("input", { bubbles: true, data: null, inputType: "deleteByComposition", isComposing: true }));
+    }, canceledAt);
+    assert.equal(await read(), source, "pre-compositionstart deletion must remain private");
+    await field.evaluate((input, start) => {
       input.dispatchEvent(new CompositionEvent("compositionstart", { data: "cc" }));
-      input.setRangeText("u20ac", start, start + 2, "end");
+      input.setRangeText("u20ac", start, start, "end");
       input.dispatchEvent(new InputEvent("input", { bubbles: true, data: "u20ac", inputType: "insertCompositionText", isComposing: true }));
     }, canceledAt);
     assert.equal(await read(), source, "a selected preedit must remain private");

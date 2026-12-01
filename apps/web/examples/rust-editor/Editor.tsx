@@ -1845,6 +1845,10 @@ function mount(buffer: EditorDocument, viewport: HTMLDivElement, spacer: HTMLDiv
   }
 
   function beforeInput(event: InputEvent) {
+    // WebKit can delete its selected draft before dispatching compositionstart.
+    // Retain the original window range before that native deletion happens.
+    if (event.isComposing) compositionStart();
+    if (composing) return;
     if (stageNativeMove(event)) return;
     if (!composing && (event.inputType === "historyUndo" || event.inputType === "historyRedo")) {
       if (event.cancelable) {
@@ -2365,6 +2369,7 @@ function mount(buffer: EditorDocument, viewport: HTMLDivElement, spacer: HTMLDiv
     };
   });
   const compositionStart = () => {
+    if (composing) return;
     historyRun = undefined;
     // Subsequent beforeinput events address the marked draft. Retain the
     // original window range so the final diff cannot reinterpret a folded CRLF.
