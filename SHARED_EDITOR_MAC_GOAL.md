@@ -378,6 +378,49 @@ Wayland, and other explicitly unverified cases in the record remain visible
 follow-ups. Platform variants such as Android ARM/16 KB pages are additional
 unverified configurations, not evidence that the tested x86_64 emulator failed.
 
+### GTK bracket history and numeric contents — 2026-12-01
+
+The maintained strict verifier now adds `implicit-bracket-nested` (three paired
+delimiters), `implicit-bracket-unicode`, `implicit-bracket-closed` (an early
+completed pair and late unmatched close), and `implicit-bracket-numbers`.
+The numeric fixture follows its digits with neutral punctuation and asserts that
+the final digit boundary, source 80005, precedes the candidate mounted head,
+107675. It reuses the recorded transition coordinate with
+`overflowTransitionBeforeHead=true`; the field now also witnesses numeric
+context leaving the mounted window. The closing-bracket probe still uses stock
+coordinates and exact RGBA remains mandatory.
+
+The earlier source-derived bracket replay passes nested, Unicode and closed
+fixtures, but fails numeric contents: rows match while pointer, hit grid and
+closing-bracket probe fail, with 65 differing pixels. A private revision retains
+coalesced European/Arabic numeric-type transitions after the first bracket,
+using representative numeric scalars. All visible replay metadata receives zero
+scale and transparent foreground; ascent measurement applies matching scale.
+Formatting/bracket events reset coalescing. This preserves the missing numeric
+context for the fixture without injecting a known opener.
+
+Both full and plain final builds pass all four strict cases. Disabling numeric
+markers in the same binaries reproduces the 65-pixel and hit failures in both
+builds. Current production, rebuilt against the final verifier, fails the numeric
+case with different rows, pointer/grid/probe hits and 447 pixels. These are
+experimental cache results, not a production repair. Source equality and EOF
+mapping assertions precede the comparisons. All 17 retained native roots finish
+without timeout and reap their owned Xvfb servers.
+
+Transfer ignored `target/editor-handoff/gtk-bracket-expanded-replay.tar.gz`
+separately: 189 checksum-verified payloads retain exact variant source/binary
+pairs, successful and failing controls, final full/plain matrix, raw scenes/images,
+build/running helpers and terminal ledgers. SHA-256:
+`56c61e839b7d9197345e17bc876041dc3630b7fb3137bbee79943d595dd165d3`.
+Earlier replay/auto-bracket archives retain additional runtime prerequisites.
+
+Numbers before the first bracket, other weak/neutral combinations, shaping,
+arbitrary styles and editing/IME/a11y/peer/memory behavior remain unverified.
+These focused cases do not establish general bidi correctness. The private
+adapter still predates the PRIMARY repair and retains its metadata budgets;
+port verified mechanisms into current maintained source. Keep native Apple and
+Windows checks and the full shared-editor goal open.
+
 ### GTK source-derived bracket replay — 2026-12-01
 
 A private follow-up to the native history replay removes its fixture-supplied

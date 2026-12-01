@@ -2431,7 +2431,7 @@ void check_pointer_vertical(GtkWindow *window, const std::filesystem::path &dire
         }
     }
     else require(layout_context.empty() || layout_context == "ltr" || layout_context == "implicit-digits" || layout_context == "implicit-aligned"
-        || layout_context == "implicit-isolate" || layout_context == "implicit-latin" || layout_context == "implicit-bracket", "Unknown EOF paragraph context");
+        || layout_context == "implicit-isolate" || layout_context == "implicit-latin" || layout_context == "implicit-bracket" || layout_context == "implicit-bracket-nested" || layout_context == "implicit-bracket-unicode" || layout_context == "implicit-bracket-closed" || layout_context == "implicit-bracket-numbers", "Unknown EOF paragraph context");
     if (layout_context == "implicit-digits") {
         line = "مرحبا "; for (int n = 0; n < 5000; ++n) line += "12-34 56,78 /90 "; line += "\r\n";
     }
@@ -2446,6 +2446,17 @@ void check_pointer_vertical(GtkWindow *window, const std::filesystem::path &dire
     }
     if (layout_context == "implicit-bracket") {
         line = "مرحبا A("; for (int n = 0; n < 3000; ++n) line += "alpha beta gamma delta epsilon "; line += ") אב\r\n";
+    }
+    if (layout_context == "implicit-bracket-nested" || layout_context == "implicit-bracket-unicode" || layout_context == "implicit-bracket-closed") {
+        line = layout_context == "implicit-bracket-nested" ? "مرحبا A([⟦" : layout_context == "implicit-bracket-unicode" ? "مرحبا A⟦" : "مرحبا A(early) ";
+        for (int n = 0; n < 3000; ++n) line += "alpha beta gamma delta epsilon ";
+        line += layout_context == "implicit-bracket-nested" ? "⟧]) אב\r\n" : layout_context == "implicit-bracket-unicode" ? "⟧ אב\r\n" : ") אב\r\n";
+    }
+    if (layout_context == "implicit-bracket-numbers") {
+        line = "A אב(";
+        for (int n = 0; n < 5000; ++n) line += "12-34 /56 78,90 ";
+        for (int n = 0; n < 20000; ++n) line += ". ";
+        line += ") Latin\r\n";
     }
     std::vector<size_t> soft;
     if (prose) {
@@ -2569,9 +2580,15 @@ void check_pointer_vertical(GtkWindow *window, const std::filesystem::path &dire
                 require(end && end->anchor == fixture.native_source.back() && end->caret == end->anchor, "Word drag did not begin at whole-source EOF");
                 if (geometry_only) {
                     std::optional<size_t> source_probe, overflow_transition;
-                    if (layout_context == "implicit-bracket") {
-                        const auto close = fixture.display.rfind(')'); require(close != std::string::npos, "Bracket fixture has no closing bracket");
+                    if (layout_context.starts_with("implicit-bracket")) {
+                        const auto close = layout_context == "implicit-bracket-unicode" ? fixture.display.rfind("⟧") : fixture.display.rfind(')'); require(close != std::string::npos, "Bracket fixture has no closing bracket");
                         source_probe = fixture.native_source.at(size_t(g_utf8_pointer_to_offset(fixture.display.c_str(), fixture.display.c_str() + close)));
+                    }
+                    if (layout_context == "implicit-bracket-numbers") {
+                        const std::string last_numbers = "12-34 /56 78,90 ";
+                        const auto digits = fixture.display.rfind(last_numbers);
+                        require(digits != std::string::npos, "Numeric bracket fixture lost its digits");
+                        overflow_transition = fixture.native_source.at(size_t(g_utf8_pointer_to_offset(fixture.display.c_str(), fixture.display.c_str() + digits + last_numbers.size())));
                     }
                     if (layout_context == "overflow-pop" || layout_context == "overflow-isolate-pop" || layout_context == "overflow-unwind" || layout_context == "overflow-neutral-isolate-pop" || layout_context == "overflow-isolate-post") {
                         const auto footer = fixture.display.rfind("after-overflow");
@@ -2581,7 +2598,7 @@ void check_pointer_vertical(GtkWindow *window, const std::filesystem::path &dire
                         source_probe = fixture.native_source.at(size_t(g_utf8_pointer_to_offset(fixture.display.c_str(), fixture.display.c_str() + footer)));
                         overflow_transition = fixture.native_source.at(size_t(g_utf8_pointer_to_offset(fixture.display.c_str(), fixture.display.c_str() + before + marker.size())));
                     }
-                    capture_wrapped_eof_geometry(window, view, editor, fixture, directory / (std::string("eof-") + profile), source_probe, overflow_transition, layout_context == "overflow-isolate-post");
+                    capture_wrapped_eof_geometry(window, view, editor, fixture, directory / (std::string("eof-") + profile), source_probe, overflow_transition, layout_context == "overflow-isolate-post" || layout_context == "implicit-bracket-numbers");
                     if (editor && !layout_context.empty()) require_wrapped_eof_context(directory, layout_context, raster_required);
                     return;
                 }
@@ -5020,7 +5037,7 @@ int main(int argc, char **argv) {
                 || context == "isolate-rtl" || context == "isolate-nested" || context == "isolate-pop" || context == "fsi-ltr"
                 || context == "fsi-rtl" || context == "fsi-skip" || context == "overflow" || context == "overflow-pop"
                 || context == "overflow-isolate-pop" || context == "overflow-neutral-isolate-pop" || context == "overflow-isolate-post" || context == "overflow-unwind" || context == "overflow-budget" || context == "implicit-digits"
-                || context == "implicit-aligned" || context == "implicit-isolate" || context == "implicit-latin" || context == "implicit-bracket", "Unknown EOF context case");
+                || context == "implicit-aligned" || context == "implicit-isolate" || context == "implicit-latin" || context == "implicit-bracket" || context == "implicit-bracket-nested" || context == "implicit-bracket-unicode" || context == "implicit-bracket-closed" || context == "implicit-bracket-numbers", "Unknown EOF context case");
             const auto directory = std::filesystem::path(argv[3]);
             require(std::filesystem::create_directory(directory), "Supply a new EOF context directory");
             require(gtk_init_check(), "GTK could not open a display");
