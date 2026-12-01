@@ -1925,8 +1925,8 @@ void check_pointer_windows(GtkWindow *window, const std::filesystem::path &direc
 class PointerProseArrival {
 public:
     PointerProseArrival(GtkWindow *window, GtkTextView *view, GtkWidget *editor, const PointerText &fixture,
-                        std::filesystem::path prefix, bool enabled)
-        : window_(window), view_(view), editor_(editor), fixture_(fixture), prefix_(std::move(prefix)), enabled_(enabled && editor) {
+                        std::filesystem::path prefix, bool enabled, bool continuous)
+        : window_(window), view_(view), editor_(editor), fixture_(fixture), prefix_(std::move(prefix)), enabled_(enabled && editor), continuous_(continuous) {
         if (!enabled_) return;
         buffer_ = gtk_text_view_get_buffer(view_);
         source_ = editor_capture_source(editor_);
@@ -1980,7 +1980,7 @@ public:
         }
         if (!submitted_ && work_.wait_for(std::chrono::milliseconds(0)) == std::future_status::ready) {
             if (!ready_observed_) ready_observed_ = now - began;
-            if (now - last_motion_ > 120 * G_TIME_SPAN_MILLISECOND) {
+            if (continuous_ || now - last_motion_ > 120 * G_TIME_SPAN_MILLISECOND) {
                 require(button_held(), "Deferred prose missed the held native quiet interval");
                 before_ = editor_source_selection(editor_);
                 submission_motions_ = motions_;
@@ -2005,8 +2005,10 @@ public:
         require(scalar == '\n' || scalar == ' ', "Unexpected native soft-ending character");
         if (scalar == '\n') return; // Admission queues projection; it is not a completion receipt.
         const auto after = editor_source_selection(editor_);
-        require(button_held() && motions_ == submission_motions_, "Projection arrived outside the controlled held pause");
-        require(after && before_->anchor == after->anchor && before_->caret == after->caret,
+        require(button_held(), "Projection arrived after button release");
+        require(continuous_ ? motions_ > submission_motions_ : motions_ == submission_motions_,
+            "Projection missed the requested motion or quiet interval");
+        require(after && before_->anchor == after->anchor && (continuous_ || before_->caret == after->caret),
             "Applied paragraph metadata changed the directed source selection");
         require(editor_text_view(editor_) == view_ && gtk_text_view_get_buffer(view_) == buffer_
             && hick_editor_snapshot_matches(source_.get(), editor_snapshot(editor_)), "Metadata replaced the editor or source revision");
@@ -2089,7 +2091,7 @@ private:
         return false;
     }
     GtkWindow *window_; GtkTextView *view_; GtkWidget *editor_; GtkTextBuffer *buffer_ = nullptr;
-    const PointerText &fixture_; std::filesystem::path prefix_; bool enabled_, applied_ = false;
+    const PointerText &fixture_; std::filesystem::path prefix_; bool enabled_, continuous_, applied_ = false;
     SharedSource source_; GtkEventController *motion_ = nullptr;
     GdkFrameClock *clock_ = nullptr; gulong paint_handler_ = 0;
     size_t paints_ = 0, application_paints_ = 0; gint64 applied_at_ = 0; bool rendered_ = false;
@@ -2099,7 +2101,7 @@ private:
     std::future<std::shared_ptr<const ProseEndings>> work_;
 };
 
-void check_pointer_vertical(GtkWindow *window, const std::filesystem::path &directory, bool partial_only, bool fast = false, bool code = false, bool prose = false, bool late = false) {
+void check_pointer_vertical(GtkWindow *window, const std::filesystem::path &directory, bool partial_only, bool fast = false, bool code = false, bool prose = false, bool late = false, bool continuous = false) {
 #ifdef GDK_WINDOWING_X11
     require(GDK_IS_X11_DISPLAY(gdk_display_get_default()), "Run vertical pointer replay on an owned X11 display");
     std::string rows;
@@ -2144,7 +2146,7 @@ void check_pointer_vertical(GtkWindow *window, const std::filesystem::path &dire
         int stock_break = -1;
         const auto replay = [&](GtkTextView *view, GtkWidget *editor, const char *profile) {
             auto *buffer = gtk_text_view_get_buffer(view);
-            PointerProseArrival arrival(window, view, editor, fixture, directory / (std::string(test.name) + "-" + profile), late);
+            PointerProseArrival arrival(window, view, editor, fixture, directory / (std::string(test.name) + "-" + profile), late, continuous);
             settle_viewport();
             arrival.capture_literal();
             if (code) {
@@ -2274,7 +2276,7 @@ void check_pointer_vertical(GtkWindow *window, const std::filesystem::path &dire
                 std::vector<std::string> motion;
                 const auto steps = (backward ? 120 : 80) * (fast ? 5 : 1);
                 for (int step = 0; step < steps; ++step) {
-                    if (late && !backward && step == 150) motion.insert(motion.end(), {"sleep", "1"});
+                    if (late && !continuous && !backward && step == 150) motion.insert(motion.end(), {"sleep", "1"});
                     const auto batch = std::vector<std::string>{"mousemove", "--window", xid, "--", "0",
                         std::to_string((backward ? (prose ? -200 : -100) : height + (prose ? 200 : 100)) + step % 2), "sleep", fast ? "0.01" : "0.05"};
                     motion.insert(motion.end(), batch.begin(), batch.end());
@@ -2291,8 +2293,8 @@ void check_pointer_vertical(GtkWindow *window, const std::filesystem::path &dire
                 g_key_file_set_integer(result.get(), "progress", "requestedMotionIntervalMs", fast ? 10 : 50);
                 g_key_file_set_integer(result.get(), "progress", "sentMotionSteps", steps);
                 g_key_file_set_integer(result.get(), "progress", "requestedOutsideDistancePixels", prose ? 200 : 100);
-                g_key_file_set_integer(result.get(), "progress", "requestedPauseMs", late && !backward ? 1000 : 0);
-                g_key_file_set_integer(result.get(), "progress", "requestedPauseAfterSteps", late && !backward ? 150 : -1);
+                g_key_file_set_integer(result.get(), "progress", "requestedPauseMs", late && !continuous && !backward ? 1000 : 0);
+                g_key_file_set_integer(result.get(), "progress", "requestedPauseAfterSteps", late && !continuous && !backward ? 150 : -1);
                 require(g_key_file_save_to_file(result.get(), (directory / (stem + ".ini")).c_str(), nullptr),
                     "Could not retain vertical pointer progress result");
                 require(final && !progress.lost && final->anchor == start->anchor, "Vertical pointer lost its original source anchor");
@@ -4304,18 +4306,18 @@ int main(int argc, char **argv) {
         }
         if (argc == 3 && (std::string_view(argv[1]) == "--pointer-vertical-only" || std::string_view(argv[1]) == "--pointer-wrapped-line-only"
             || std::string_view(argv[1]) == "--pointer-vertical-fast-only" || std::string_view(argv[1]) == "--pointer-wrapped-line-fast-only"
-            || std::string_view(argv[1]) == "--pointer-code-fast-only" || std::string_view(argv[1]) == "--pointer-prose-fast-only" || std::string_view(argv[1]) == "--pointer-prose-late-only")) {
+            || std::string_view(argv[1]) == "--pointer-code-fast-only" || std::string_view(argv[1]) == "--pointer-prose-fast-only" || (std::string_view(argv[1]) == "--pointer-prose-late-only" || std::string_view(argv[1]) == "--pointer-prose-continuous-only"))) {
             const auto directory = std::filesystem::path(argv[2]);
             require(std::filesystem::create_directory(directory), "Supply a new GTK vertical-pointer directory");
             require(gtk_init_check(), "GTK could not open a display");
             g_object_set(gtk_settings_get_default(), "gtk-enable-animations", FALSE, "gtk-cursor-blink", FALSE, nullptr);
-            auto *window = GTK_WINDOW(gtk_window_new()); gtk_window_set_default_size(window, (std::string_view(argv[1]) == "--pointer-prose-fast-only" || std::string_view(argv[1]) == "--pointer-prose-late-only") ? 150 : 560, 216);
+            auto *window = GTK_WINDOW(gtk_window_new()); gtk_window_set_default_size(window, (std::string_view(argv[1]) == "--pointer-prose-fast-only" || (std::string_view(argv[1]) == "--pointer-prose-late-only" || std::string_view(argv[1]) == "--pointer-prose-continuous-only")) ? 150 : 560, 216);
             const std::string_view mode(argv[1]);
             check_pointer_vertical(window, directory, mode == "--pointer-wrapped-line-only" || mode == "--pointer-wrapped-line-fast-only",
                 mode == "--pointer-vertical-fast-only" || mode == "--pointer-wrapped-line-fast-only" || mode == "--pointer-code-fast-only"
-                    || mode == "--pointer-prose-fast-only" || mode == "--pointer-prose-late-only",
-                mode == "--pointer-code-fast-only", mode == "--pointer-prose-fast-only" || mode == "--pointer-prose-late-only",
-                mode == "--pointer-prose-late-only");
+                    || mode == "--pointer-prose-fast-only" || (mode == "--pointer-prose-late-only" || mode == "--pointer-prose-continuous-only"),
+                mode == "--pointer-code-fast-only", mode == "--pointer-prose-fast-only" || (mode == "--pointer-prose-late-only" || mode == "--pointer-prose-continuous-only"),
+                (mode == "--pointer-prose-late-only" || mode == "--pointer-prose-continuous-only"), mode == "--pointer-prose-continuous-only");
             gtk_window_destroy(window); return 0;
         }
         if (argc == 3 && (std::string_view(argv[1]) == "--pointer-window-only" || std::string_view(argv[1]) == "--pointer-window-rounded-only")) {

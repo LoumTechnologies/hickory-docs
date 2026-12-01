@@ -33,6 +33,33 @@ regressions and all post-commit status monitoring to the maintainer. Keep the
 full goal open until each required platform and behavior has native evidence.
 A Mac build or headless managed model does not establish Windows behavior.
 
+### Maintained continuous-motion GTK profile — 2026-12-01
+
+Run `hick_editor_gtk_verify --pointer-prose-continuous-only NEW_DIRECTORY`
+on an owned X11 display. This companion to `--pointer-prose-late-only` admits
+worker metadata immediately, requests no replay pause, and requires native
+motion between admission and actual text application. It preserves the anchor;
+the caret may advance with real input. Existing every-mark direction checks,
+source/native mapping, selected bytes, Copy/Cut/Undo and later paint checks stay
+active. The held-pause profile retains exact directed-selection preservation.
+
+Focused native replays passed in full and plain GTK builds, plus the full-build
+held-pause safety replay. All three exited zero without timeout and reaped their
+owned X servers. Full-build admission/application were 1,021,963/1,114,457 µs,
+with motions 63→66 and selection 0..11,065→0..11,232. Plain-build phases were
+1,038,587/1,130,541 µs, motions 64→67 and selection 0..11,238→0..11,420.
+View/buffer/source revision and authored CRLF mapping survived. The native
+balanced/greedy row comparison and nonempty later paint capture passed.
+No production adapter behavior changed. These small-fixture X11 checks do not
+establish a frame-time budget, Wayland, IME or other-platform behavior.
+
+The ignored `target/editor-handoff/gtk-prose-continuous-maintained.tar.gz` retains
+maintained source, full/plain executables and libraries, the private runner and
+all three runtime receipt directories. Transfer separately; SHA-256:
+`d288695727e558ed548f058e851ca0bc7dad0243db3de986a4b99c8e5166d3d6`.
+It supersedes the temporary probe for repeatability and accurate pause metadata;
+the preceding diagnostic record remains historical evidence.
+
 ### GTK uninterrupted-motion metadata diagnostic — 2026-12-01
 
 A temporary verifier derived from the maintained held-pause profile removed the
