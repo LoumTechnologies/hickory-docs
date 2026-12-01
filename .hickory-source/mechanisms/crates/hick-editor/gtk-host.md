@@ -8780,9 +8780,31 @@ exact grid's native snapshot after stopping the heartbeat; creating a widget is
 not proof that its rendering subtree is available.
 The existing command without a directory still runs its source/preview assertions.
 
+The input witness now opens/closes a complete native user action while the
+opening table is still read-only. Its intermediate source revision must remain
+unpublished. On exact-range arrival, compare the same editor, popover, directed
+selection and native first-visible glyph/source/pixel inset, not just the scroll
+rail. `--opening-markdown-mathjax FIXTURE NEW_DIRECTORY NODE HELPER` also requires
+an actual distant equation texture after a table edit and Undo. Check the TeX
+mapping, an adjacent native edit/Undo, explicit RGBA opaque dark pixels and
+size bounds, then retain its PNG;
+a label or transparent texture cannot count as rendered mathematics. The default
+opening mode remains a labelled range probe and records that distinction.
+
+`--opening-markdown-x11 FIXTURE NEW_DIRECTORY NODE HELPER` adds a real `z`
+keystroke after that atomic insertion, while the new rich revision is pending.
+A passive capture-phase key controller counts delivery on the existing source
+view; wait for the committed UTF-16 length, then compare exact source bytes.
+Record external dispatch/commit time separately, including xdotool process and
+X11 focus work. Also retain capture-phase event-delivery-to-source-commit and
+event-delivery-to-paint times so launcher delay is not confused with handler
+work; these still exclude pre-delivery device/OS latency. A missing backend or key is a failure, not a skipped success.
+The ordinary opening and MathJax modes remain usable without this X11 gate.
+
 <gtkhost:copy id="editor-gtk-rich-opening-replay">
 #ifdef HICK_EDITOR_GTK_MARKDOWN
-void check_opening_rich(GtkWindow *window, const char *fixture, const std::filesystem::path &directory = {}) {
+void check_opening_rich(GtkWindow *window, const char *fixture, const std::filesystem::path &directory = {},
+                        const char *node = nullptr, const char *helper = nullptr, bool native_keys = false) {
     std::ifstream input(fixture, std::ios::binary);
     require(bool(input), "The Blazor Markdown fixture is required");
     const std::string demo((std::istreambuf_iterator<char>(input)), std::istreambuf_iterator<char>());
@@ -8793,9 +8815,11 @@ void check_opening_rich(GtkWindow *window, const char *fixture, const std::files
     auto *editor = mount(window, source);
     auto *view = editor_text_view(editor);
     require(editor_reveal(editor, authored_offset(source, "Item")), "Could not reach the opening table");
-    require(editor_set_equation_renderer(editor, [](std::string_view formula, bool) {
+    const bool real_math = node && helper;
+    const EquationRenderer renderer = real_math ? mathjax_renderer(node, helper) : EquationRenderer([](std::string_view formula, bool) {
         return gtk_label_new(std::string(formula).c_str());
-    }), "Could not enable equations");
+    });
+    require(editor_set_equation_renderer(editor, renderer), "Could not enable equations");
     const auto start = g_get_monotonic_time();
     require(editor_enable_table_preview(editor, true), "Could not enable tables");
     auto *opening = expect_table(editor, "Item", "23");
@@ -8806,11 +8830,68 @@ void check_opening_rich(GtkWindow *window, const char *fixture, const std::files
     require(editor_reveal(editor, authored_offset(source, "Item")), "Could not reach the heading to edit it");
     GtkTextIter heading;
     gtk_text_buffer_get_iter_at_mark(native(editor), &heading, gtk_text_buffer_get_insert(native(editor)));
+    const auto input_revision = editor_capture_source(editor);
+    require(bool(input_revision), "Could not retain rich input revision");
     const auto edited_at = g_get_monotonic_time();
+    gtk_text_buffer_begin_user_action(native(editor));
     gtk_text_buffer_insert(native(editor), &heading, "New ", 4);
+    require(hick_editor_snapshot_matches(input_revision.get(), editor_snapshot(editor)), "Pending rich input published an intermediate revision");
+    gtk_text_buffer_end_user_action(native(editor));
     const auto dispatch_ms = (g_get_monotonic_time() - edited_at) / 1000.0;
     require(!table_preview(view) && !editor_show_table_preview(editor),
             "A table from an obsolete snapshot survived typing");
+    double keyboard_dispatch_ms = 0, key_delivery_commit_ms = 0;
+    gint64 key_delivered_at = 0;
+    int keyboard_events = 0;
+    if (native_keys) {
+#ifdef GDK_WINDOWING_X11
+        require(GDK_IS_X11_DISPLAY(gdk_display_get_default()), "Rich key routing witness requires X11");
+        struct KeyWitness {
+            GtkWidget *view;
+            GtkEventController *controller = gtk_event_controller_key_new();
+            int count = 0;
+            gint64 delivered_at = 0;
+            explicit KeyWitness(GtkWidget *view) : view(view) {
+                gtk_event_controller_set_propagation_phase(controller, GTK_PHASE_CAPTURE);
+                g_signal_connect(controller, "key-pressed", G_CALLBACK(+[](GtkEventControllerKey *, guint key, guint, GdkModifierType, gpointer data) -> gboolean {
+                    if (key == GDK_KEY_z) {
+                        auto &self = *static_cast<KeyWitness *>(data);
+                        ++self.count;
+                        if (!self.delivered_at) self.delivered_at = g_get_monotonic_time();
+                    }
+                    return FALSE;
+                }), this);
+                gtk_widget_add_controller(view, controller);
+            }
+            ~KeyWitness() { gtk_widget_remove_controller(view, controller); }
+        } witness(GTK_WIDGET(view));
+        const auto dispatch = [](std::vector<std::string> arguments) {
+            std::vector<char *> argv;
+            for (auto &arg : arguments) argv.push_back(arg.data());
+            argv.push_back(nullptr); gint status = 0;
+            return g_spawn_sync(nullptr, argv.data(), nullptr, G_SPAWN_SEARCH_PATH, nullptr, nullptr,
+                                nullptr, nullptr, &status, nullptr) && g_spawn_check_wait_status(status, nullptr);
+        };
+        require(gtk_widget_grab_focus(GTK_WIDGET(view)), "Could not focus source while rich ranges were pending");
+        const auto window_id = gdk_x11_surface_get_xid(gtk_native_get_surface(GTK_NATIVE(window)));
+        const auto target_length = hick_editor_utf16_length(editor_snapshot(editor)) + 1;
+        const auto keyboard_start = g_get_monotonic_time();
+        require(dispatch({"xdotool", "windowfocus", "--sync", std::to_string(window_id)})
+            && dispatch({"xdotool", "key", "--clearmodifiers", "z"}), "Could not deliver rich-pending X11 key");
+        const auto deadline = g_get_monotonic_time() + 5 * G_TIME_SPAN_SECOND;
+        while (hick_editor_utf16_length(editor_snapshot(editor)) != target_length && g_get_monotonic_time() < deadline) {
+            if (!g_main_context_iteration(nullptr, FALSE)) g_usleep(1000);
+        }
+        keyboard_dispatch_ms = (g_get_monotonic_time() - keyboard_start) / 1000.0;
+        keyboard_events = witness.count;
+        require(keyboard_events > 0 && hick_editor_utf16_length(editor_snapshot(editor)) == target_length,
+                "The pending-rich source editor did not receive and commit its actual X11 key");
+        key_delivered_at = witness.delivered_at;
+        key_delivery_commit_ms = (g_get_monotonic_time() - key_delivered_at) / 1000.0;
+#else
+        throw std::runtime_error("Rich key routing witness requires the X11 backend");
+#endif
+    }
     auto *clock = gtk_widget_get_frame_clock(GTK_WIDGET(view));
     require(clock, "The staged opening editor has no frame clock");
     bool painted = false;
@@ -8827,12 +8908,14 @@ void check_opening_rich(GtkWindow *window, const char *fixture, const std::files
     g_signal_handler_disconnect(clock, handler);
     require(painted, "Input did not reach a GTK paint while rich ranges were pending");
     const auto input_paint_ms = (g_get_monotonic_time() - edited_at) / 1000.0;
+    const auto key_delivery_paint_ms = key_delivered_at ? (g_get_monotonic_time() - key_delivered_at) / 1000.0 : 0;
     // Expected-source construction and full-source checks are outside the input clock.
-    source.insert(source.find("Item"), "New ");
+    source.insert(source.find("Item"), native_keys ? "New z" : "New ");
     check_text(editor, source);
     if (!directory.empty()) capture_text_view(window, view, directory / "input-painted.png");
-    require(editor_reveal(editor, authored_offset(source, "New Item")), "Could not reach the current table");
-    opening = expect_table(editor, "New Item", "23");
+    const char *edited_heading = native_keys ? "New zItem" : "New Item";
+    require(editor_reveal(editor, authored_offset(source, edited_heading)), "Could not reach the current table");
+    opening = expect_table(editor, edited_heading, "23");
     const auto reopened_ms = (g_get_monotonic_time() - edited_at) / 1000;
     require(GTK_IS_LABEL(gtk_grid_get_child_at(opening, 1, 1)), "A stale result upgraded the current table");
     auto *popover = table_preview(view);
@@ -8843,6 +8926,16 @@ void check_opening_rich(GtkWindow *window, const char *fixture, const std::files
     const auto top = gtk_adjustment_get_value(editor_source_rows(editor));
     const auto source_selection = editor_source_selection(editor);
     require(source_selection.has_value(), "The staged opening source selection is unavailable");
+    const auto reading_mark = [&] {
+        GdkRectangle visible, glyph; GtkTextIter first;
+        gtk_text_view_get_visible_rect(view, &visible);
+        gtk_text_view_get_iter_at_location(view, &first, visible.x, visible.y);
+        gtk_text_view_get_iter_location(view, &first, &glyph);
+        const auto at = editor_source_offset(editor, gtk_text_iter_get_offset(&first));
+        require(bool(at), "Could not map rich-opening reading glyph");
+        return std::pair{*at, std::pair{visible.x - glyph.x, visible.y - glyph.y}};
+    };
+    const auto before_reading = reading_mark();
     // Sample only the asynchronous upgrade wait, excluding fixture source reads and PNG writes.
     struct Heartbeat {
         gint64 last = g_get_monotonic_time();
@@ -8889,6 +8982,7 @@ void check_opening_rich(GtkWindow *window, const char *fixture, const std::files
     require(exact_selection && exact_selection->anchor == source_selection->anchor
             && exact_selection->caret == source_selection->caret,
             "The exact index moved the directed source selection");
+    require(reading_mark() == before_reading, "The exact index moved the native reading glyph or pixel inset");
     gtk_editable_set_text(GTK_EDITABLE(entry), "29");
     g_signal_emit_by_name(entry, "activate");
     auto changed = source;
@@ -8898,13 +8992,60 @@ void check_opening_rich(GtkWindow *window, const char *fixture, const std::files
     check_text(editor, source);
     require(editor_reveal(editor, authored_offset(source, "Tail $t^2$.") + 7), "Could not reach the final equation");
     expect_equation(editor);
-    require(std::string_view(gtk_label_get_text(GTK_LABEL(gtk_popover_get_child(table_preview(view))))) == "t^2",
-            "The full reading lost the distant equation");
+    int equation_width = 0, equation_height = 0;
+    size_t equation_dark_pixels = 0;
+    if (real_math) {
+#if GTK_CHECK_VERSION(4, 10, 0)
+        auto *contents = gtk_popover_get_child(table_preview(view));
+        auto *picture = GTK_PICTURE(gtk_widget_get_first_child(contents));
+        require(GTK_IS_PICTURE(picture), "The full reading did not mount a MathJax picture");
+        const auto *alternative = gtk_picture_get_alternative_text(picture);
+        require(alternative && std::string_view(alternative) == "t^2", "The full reading mapped the wrong MathJax equation");
+        const auto deadline = g_get_monotonic_time() + 6 * G_TIME_SPAN_SECOND;
+        while (!gtk_picture_get_paintable(picture) && g_get_monotonic_time() < deadline) {
+            if (!g_main_context_iteration(nullptr, FALSE)) g_usleep(1000);
+        }
+        require(GDK_IS_TEXTURE(gtk_picture_get_paintable(picture)), "Pending MathJax did not produce an actual equation texture");
+        auto *texture = GDK_TEXTURE(gtk_picture_get_paintable(picture));
+        equation_width = gdk_texture_get_width(texture); equation_height = gdk_texture_get_height(texture);
+        require(equation_width > 10 && equation_height > 10 && equation_width <= 640 && equation_height <= 240,
+                "Rich opening equation texture has invalid bounds");
+        const std::unique_ptr<GdkTextureDownloader, decltype(&gdk_texture_downloader_free)> download(
+            gdk_texture_downloader_new(texture), gdk_texture_downloader_free);
+        gdk_texture_downloader_set_format(download.get(), GDK_MEMORY_R8G8B8A8);
+        std::vector<uint8_t> pixels(equation_width * equation_height * 4);
+        gdk_texture_downloader_download_into(download.get(), pixels.data(), equation_width * 4);
+        for (size_t index = 0; index < pixels.size(); index += 4)
+            if (pixels[index + 3] > 128 && pixels[index] < 100 && pixels[index + 1] < 100 && pixels[index + 2] < 100)
+                ++equation_dark_pixels;
+        require(equation_dark_pixels > 5, "MathJax texture contains no opaque dark formula glyphs");
+        if (!directory.empty()) require(gdk_texture_save_to_png(texture, (directory / "equation-texture.png").c_str()), "Could not retain actual equation texture");
+        check_text(editor, source);
+#else
+        throw std::runtime_error("MathJax pixel witness requires GTK 4.10 headers");
+#endif
+    } else require(std::string_view(gtk_label_get_text(GTK_LABEL(gtk_popover_get_child(table_preview(view))))) == "t^2",
+                   "The full reading lost the distant equation");
+    require(editor_reveal(editor, authored_offset(source, "Tail $t^2$.") + 10), "Could not reach text beside the rendered equation");
+    require(!editor_show_equation_preview(editor), "The source position after the equation still mapped inside it");
+    gtk_text_buffer_begin_user_action(native(editor));
+    g_signal_emit_by_name(view, "insert-at-cursor", "!");
+    gtk_text_buffer_end_user_action(native(editor));
+    auto adjacent = source; adjacent.insert(adjacent.find("Tail $t^2$.") + 10, "!");
+    check_text(editor, adjacent);
+    require(gtk_widget_activate_action(GTK_WIDGET(view), "text.undo", nullptr), "Adjacent equation edit Undo was unavailable");
+    check_text(editor, source);
     if (!directory.empty()) {
         const std::unique_ptr<GKeyFile, decltype(&g_key_file_unref)> receipt(g_key_file_new(), g_key_file_unref);
         const auto number = [&](const char *key, double value) { g_key_file_set_double(receipt.get(), "opening", key, value); };
+        g_key_file_set_string(receipt.get(), "opening", "equationRenderer", real_math ? "mathjax" : "label-range-probe");
+        number("equationWidth", equation_width); number("equationHeight", equation_height); number("equationOpaqueDarkPixels", equation_dark_pixels);
+        g_key_file_set_boolean(receipt.get(), "opening", "atomicInputRevision", TRUE);
+        g_key_file_set_boolean(receipt.get(), "opening", "nativeX11KeyboardInput", native_keys);
+        g_key_file_set_boolean(receipt.get(), "opening", "nativeReadingPreserved", TRUE);
+        g_key_file_set_boolean(receipt.get(), "opening", "adjacentEquationEditUndo", TRUE);
         number("sourceBytes", source.size()); number("openingMs", first_ms); number("reopenedMs", reopened_ms);
-        number("exactMs", exact_ms); number("inputDispatchMs", dispatch_ms); number("inputPaintMs", input_paint_ms);
+        number("exactMs", exact_ms); number("inputDispatchMs", dispatch_ms); number("x11KeyDispatchMs", keyboard_dispatch_ms); number("x11KeyEvents", keyboard_events); number("keyDeliveryCommitMs", key_delivery_commit_ms); number("keyDeliveryPaintMs", key_delivery_paint_ms); number("inputPaintMs", input_paint_ms);
         number("upgradeWaitMs", upgrade_wait_ms); number("heartbeatCount", heartbeat.gaps.size());
         if (!heartbeat.gaps.empty()) {
             g_key_file_set_double_list(receipt.get(), "opening", "heartbeatGapsMs", heartbeat.gaps.data(), heartbeat.gaps.size());
@@ -12532,15 +12673,17 @@ int main(int argc, char **argv) {
             return 0;
         }
         const bool opening_rich = (argc == 3 || argc == 4) && std::string_view(argv[1]) == "--opening-markdown-only";
-        if (opening_rich || (argc == 2 && std::string_view(argv[1]) == "--rich-only")) {
+        const bool opening_x11 = argc == 6 && std::string_view(argv[1]) == "--opening-markdown-x11";
+        const bool opening_math = argc == 6 && (std::string_view(argv[1]) == "--opening-markdown-mathjax" || opening_x11);
+        if (opening_rich || opening_math || (argc == 2 && std::string_view(argv[1]) == "--rich-only")) {
             require(gtk_init_check(), "GTK could not open a display");
             g_object_set(gtk_settings_get_default(), "gtk-enable-animations", FALSE, nullptr);
             auto *window = GTK_WINDOW(gtk_window_new());
             gtk_window_set_default_size(window, 800, 500);
-            if (opening_rich) {
-                const auto directory = argc == 4 ? std::filesystem::path(argv[3]) : std::filesystem::path{};
+            if (opening_rich || opening_math) {
+                const auto directory = argc >= 4 ? std::filesystem::path(argv[3]) : std::filesystem::path{};
                 require(directory.empty() || std::filesystem::create_directory(directory), "Supply a new staged GTK opening directory");
-                check_opening_rich(window, argv[2], directory);
+                check_opening_rich(window, argv[2], directory, opening_math ? argv[4] : nullptr, opening_math ? argv[5] : nullptr, opening_x11);
             } else {
                 check_tables(window);
                 check_equations(window);

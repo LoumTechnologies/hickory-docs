@@ -6008,4 +6008,68 @@ viewport captures, paired JSON, build/link flags and helpers plus CPU/OS/loader
 provenance. SHA-256:
 `45b57b4655c78c3ecea9f65584ab8abb51bd25421baba6512f6ea9182f2705b3`.
 
+### Keep native GTK input live while rich ranges arrive — 2026-12-01
+
+The maintained rich-opening replay now types through a complete native user
+action while its opening table is read-only. The intermediate source revision
+must remain unpublished. Exact-range arrival must upgrade the same popover on
+the same native editor, preserving source bytes, directed selection and the
+actual first-visible source glyph/pixel inset rather than only a scroll rail.
+A table cell edit/Undo and an edit/Undo immediately after the distant equation
+also retain exact authored source.
+
+Two explicit modes extend the original labelled range probe:
+
+- `--opening-markdown-mathjax FIXTURE NEW_DIRECTORY NODE HELPER` requires an
+  actual equation texture with the expected TeX alternative text and bounded
+  dimensions. Download explicit RGBA and count opaque dark glyph pixels;
+  transparent alpha cannot satisfy the rendered-math gate.
+- `--opening-markdown-x11 FIXTURE NEW_DIRECTORY NODE HELPER` additionally injects
+  a real X11 `z` key while the new rich source revision is pending. A passive
+  capture-phase key controller observes delivery on the existing source view,
+  and exact source checks confirm its commit at the intended heading. Record
+  event-delivery-to-commit/paint separately from external focus/xdotool overhead.
+  This is injected native input, not a physical hardware latency measurement.
+
+Four final full-feature GTK 4.22.4 X11/cairo roots exercise 30,477,533-byte
+label/MathJax cases and a 30,477,534-byte native-key case (the additional `z`).
+The document contains the exact demo ×128 plus the leading table/math fixture
+and distant equation. The three positive modes pass. Single-run observations:
+
+| Mode | Atomic dispatch ms | Whole input-to-paint ms | Exact-upgrade wait ms | Heartbeats / max gap ms |
+| --- | ---: | ---: | ---: | ---: |
+| Labelled range probe | 0.061 | 3.024 | 232.207 | 43 / 5.546 |
+| MathJax | 0.060 | 4.215 | 230.236 | 42 / 5.757 |
+| Native X11 + MathJax | 0.059 | 45.476 | 230.398 | 42 / 9.156 |
+
+In the native-key run, the source view observes one `z` press. External
+focus/process dispatch plus commit takes 43.285 ms; capture-phase delivery to
+observed source commit is 0.474 ms, and delivery to paint is 2.600 ms. The whole
+input clock includes the preceding synthetic atomic insertion and launcher
+work. Heartbeats sample only the asynchronous exact-upgrade wait, excluding
+fixture reads, expected-source construction and PNG writes. These are individual
+observations, not distributions or a general input-latency guarantee.
+
+Both actual-MathJax modes produce the mapped `t^2` equation as a 14×15 texture
+with 25 opaque dark pixels, retained as PNG. The original opening mode records
+`label-range-probe` and does not claim actual typesetting. A dimension-valid
+transparent SVG helper is a fault control: it reaches the texture path but fails
+with `MathJax texture contains no opaque dark formula glyphs`. It exits one as
+expected; no placeholder is counted as rendered mathematics. All four final
+roots finish without timeout and reap owned Xvfb processes.
+
+This uses the shipping adapter and its current atomic source publication, with
+Rust `ffi,collaboration,markdown`, Node 26.13.0 and MathJax 3.2.2. It establishes
+this large-file opening/input/table/equation flow without replacing the source
+editor. Wrapping, arbitrary formulas/styles/scale, IME/peer arrivals, production
+whole-source accessibility admission and native Apple/Windows checks remain
+open with the full goal.
+
+Transfer ignored `target/editor-handoff/rich-native-input-replay.tar.gz`
+separately: 48 checksum-verified payloads retain exact shared/GTK/verifier sources,
+full library and binary, real/blank equation helpers, installed dependency lock
+and version metadata, native run logs/receipts/captures, actual equation PNGs
+and replay/build helpers. SHA-256:
+`746e271fbecac017927c91782358db2933d55ab1e0490831edc884a430ac445e`.
+
 </book:doc>
