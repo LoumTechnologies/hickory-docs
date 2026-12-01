@@ -2116,9 +2116,18 @@ void Editor::finish_ime(const char* candidate) {
 
 </gtkhost:copy>
 
+Select All is a logical whole-document selection even when the native buffer
+mounts only a slice. Return complete source endpoints to composition, history,
+presence and callers; a private IME checkpoint keeps its captured selection until
+reconciliation. When native marks move, validate the whole-selection flag against
+the actual mounted marks rather than asking this logical query to validate itself.
+That preserves normal deselection while keeping source consumers out of the
+native clipping coordinate space.
+
 <gtkhost:copy id="editor-gtk-clipboard">
 Selection Editor::selection() const {
     if (ime_checkpoint) return ime_checkpoint->selection;
+    if (whole_selection) return {hick_editor_utf16_length(snapshot.get()), 0};
     if (parked)
         return *parked;
     GtkTextIter anchor, caret;
@@ -3963,9 +3972,11 @@ void Editor::mount(GtkWidget *root) {
             }
             editor.close_rich_preview();
             if (editor.whole_selection) {
-                const auto selected = editor.selection();
-                editor.whole_selection = selected.anchor == editor.boundaries.back() &&
-                                         selected.caret == editor.boundaries.front();
+                GtkTextIter bound; GtkTextIter insert;
+                gtk_text_buffer_get_iter_at_mark(native, &bound, gtk_text_buffer_get_selection_bound(native));
+                gtk_text_buffer_get_iter_at_mark(native, &insert, gtk_text_buffer_get_insert(native));
+                editor.whole_selection = editor.boundaries.at(gtk_text_iter_get_offset(&bound)) == editor.boundaries.back()
+                    && editor.boundaries.at(gtk_text_iter_get_offset(&insert)) == editor.boundaries.front();
             }
             editor.schedule_presence();
             editor.update_find_actions();
@@ -7630,6 +7641,70 @@ stock controls, including an offscreen anchor and read-only navigation. Check
 exact source selection and Copy bytes after each jump; retain native screenshots
 and raw endpoint receipts for multiline and wrapped oversized-line fixtures.
 
+A whole-document composition must replace the logical selection even when GTK
+mounts only a tail slice. Use actual Ctrl+End/Select All input and GTK's public IM
+context signals to test commit, cancel and permission revocation. Record source
+UTF-16 endpoints and retain native scenes; commit must produce only the candidate,
+with one composition Undo/Redo restoring the complete authored bytes and selection.
+This is a native signal-level test, not an operating-system IME-service witness.
+
+<gtkhost:copy id="editor-gtk-whole-selection-ime">
+void check_whole_selection_ime(GtkWindow *window, const std::filesystem::path &directory) {
+#ifdef GDK_WINDOWING_X11
+    for (bool wide : {false, true}) for (const std::string action : {"commit", "cancel", "deny"}) {
+        std::string source;
+        for (int row = 0; row < 1200; ++row) source += "row café 🐝 e\u0301 0123456789" + std::string(wide ? " " : "\r\n");
+        const PointerText fixture(source);
+        auto *editor = mount(window, source); auto *view = editor_text_view(editor);
+        editor_set_native_wrap(editor, wide ? GTK_WRAP_WORD_CHAR : GTK_WRAP_NONE); settle_viewport();
+        GtkIMContext *context = nullptr;
+        const std::unique_ptr<GListModel, decltype(&g_object_unref)> controllers(gtk_widget_observe_controllers(GTK_WIDGET(view)), g_object_unref);
+        for (guint n = 0; n < g_list_model_get_n_items(controllers.get()); ++n) {
+            const std::unique_ptr<GObject, decltype(&g_object_unref)> item(G_OBJECT(g_list_model_get_item(controllers.get(), n)), g_object_unref);
+            if (GTK_IS_EVENT_CONTROLLER_KEY(item.get())) context = gtk_event_controller_key_get_im_context(GTK_EVENT_CONTROLLER_KEY(item.get()));
+            if (context) break;
+        }
+        require(context, "Whole-selection replay has no native IM context");
+        const auto xid = std::to_string(gdk_x11_surface_get_xid(gtk_native_get_surface(GTK_NATIVE(window))));
+        dispatch_pointer({"windowfocus", "--sync", xid, "key", "ctrl+End", "key", "ctrl+a", "sleep", "0.15"});
+        const auto stem = std::string(wide ? "wide-" : "rows-") + action;
+        std::ofstream receipt(directory / (stem + ".csv")); receipt << "phase,sourceUnits,anchor,caret\n";
+        const auto record = [&](const char *phase) {
+            const auto selected = editor_source_selection(editor);
+            require(bool(selected), "Whole-selection source range remained busy");
+            receipt << phase << ',' << hick_editor_utf16_length(editor_snapshot(editor)) << ',' << selected->anchor << ',' << selected->caret << std::endl;
+            return *selected;
+        };
+        record("before");
+        g_signal_emit_by_name(context, "preedit-start"); check_text(editor, source);
+        if (action == "cancel") g_signal_emit_by_name(context, "preedit-end");
+        else {
+            if (action == "deny") gtk_text_view_set_editable(view, FALSE);
+            g_signal_emit_by_name(context, "commit", "候補🐝");
+        }
+        settle_viewport(); record("after");
+        capture_text_view(window, view, directory / (stem + ".png"));
+        if (action == "commit") {
+            check_text(editor, "候補🐝");
+            auto range = record("committed"); require(range.anchor == 4 && range.caret == 4, "IME whole replacement caret is not source UTF-16");
+            require(gtk_widget_activate_action(GTK_WIDGET(view), "text.undo", nullptr), "Whole-selection IME Undo unavailable");
+            settle_viewport(); check_text(editor, source);
+            range = record("undo"); require(range.anchor == fixture.native_source.back() && range.caret == 0, "IME Undo lost the logical whole-source selection");
+            require(gtk_widget_activate_action(GTK_WIDGET(view), "text.redo", nullptr), "Whole-selection IME Redo unavailable");
+            settle_viewport(); check_text(editor, "候補🐝"); record("redo");
+        } else {
+            check_text(editor, source);
+            const auto range = record("restored");
+            require(range.anchor == fixture.native_source.back() && range.caret == 0, "IME cancel or denied commit lost whole-source selection");
+        }
+    }
+#else
+    throw std::runtime_error("Whole-selection IME replay requires owned X11");
+#endif
+}
+
+</gtkhost:copy>
+
 <gtkhost:copy id="editor-gtk-buffer-ends-replay">
 void check_buffer_ends(GtkWindow *window, const std::filesystem::path &directory) {
 #ifdef GDK_WINDOWING_X11
@@ -7672,7 +7747,7 @@ void check_buffer_ends(GtkWindow *window, const std::filesystem::path &directory
                 dispatch_pointer({"key", "ctrl+c"});
                 require(clipboard_text(GTK_WIDGET(view)) == fixture.selected_bytes({4, end}, !editor), "Buffer-end selection Copy lost authored source bytes");
                 key("ctrl+shift+Home", 4, 0);
-                dispatch_pointer({"key", "ctrl+a"});
+                key("ctrl+a", end, 0);
                 key("ctrl+shift+Home", end, 0);
                 key("ctrl+shift+End", end, end);
                 key("ctrl+shift+Home", end, 0);
@@ -10582,6 +10657,13 @@ int main(int argc, char **argv) {
                 true, false, false, false, false, true);
             gtk_window_destroy(window); return 0;
         }
+        if (argc == 3 && std::string_view(argv[1]) == "--whole-selection-ime-only") {
+            const auto directory = std::filesystem::path(argv[2]);
+            require(std::filesystem::create_directory(directory), "Supply a new whole-selection IME directory");
+            require(gtk_init_check(), "GTK could not open a display");
+            auto *window = GTK_WINDOW(gtk_window_new()); gtk_window_set_default_size(window, 560, 216);
+            check_whole_selection_ime(window, directory); gtk_window_destroy(window); return 0;
+        }
         if (argc == 3 && std::string_view(argv[1]) == "--buffer-ends-only") {
             const auto directory = std::filesystem::path(argv[2]);
             require(std::filesystem::create_directory(directory), "Supply a new buffer-end directory");
@@ -10882,5 +10964,5 @@ int main(int argc, char **argv) {
 
 <gtkhost:file path="crates/hick-editor/examples/gtk/verify_room.py"><gtkhost:paste select="#editor-gtk-room-driver"/></gtkhost:file>
 <gtkhost:file path="crates/hick-editor/examples/gtk/CMakeLists.txt"><gtkhost:paste select="#editor-gtk-cmake"/></gtkhost:file>
-<gtkhost:file path="crates/hick-editor/examples/gtk/verify.cpp"><gtkhost:paste select="#editor-gtk-replay"/><gtkhost:paste select="#editor-gtk-pointer-replay"/><gtkhost:paste select="#editor-gtk-pointer-window-replay"/><gtkhost:paste select="#editor-gtk-prose-arrival-replay"/><gtkhost:paste select="#editor-gtk-buffer-ends-replay"/><gtkhost:paste select="#editor-gtk-wrapped-eof-geometry"/><gtkhost:paste select="#editor-gtk-pointer-vertical-replay"/><gtkhost:paste select="#editor-gtk-rich-opening-replay"/><gtkhost:paste select="#editor-gtk-plain-replay"/><gtkhost:paste select="#editor-gtk-room-process-replay"/><gtkhost:paste select="#editor-gtk-primary-replay"/><gtkhost:paste select="#editor-gtk-prose-replay"/><gtkhost:paste select="#editor-gtk-prose-replicas"/><gtkhost:paste select="#editor-gtk-paragraph-replay"/><gtkhost:paste select="#editor-gtk-rich-prose-replay"/><gtkhost:paste select="#editor-gtk-accessibility"/><gtkhost:paste select="#editor-gtk-service-ime"/><gtkhost:paste select="#editor-gtk-selection-island-replay"/><gtkhost:paste select="#editor-gtk-horizontal-replay"/><gtkhost:paste select="#editor-gtk-benchmark"/><gtkhost:paste select="#editor-gtk-verifier-main"/></gtkhost:file>
+<gtkhost:file path="crates/hick-editor/examples/gtk/verify.cpp"><gtkhost:paste select="#editor-gtk-replay"/><gtkhost:paste select="#editor-gtk-pointer-replay"/><gtkhost:paste select="#editor-gtk-pointer-window-replay"/><gtkhost:paste select="#editor-gtk-prose-arrival-replay"/><gtkhost:paste select="#editor-gtk-whole-selection-ime"/><gtkhost:paste select="#editor-gtk-buffer-ends-replay"/><gtkhost:paste select="#editor-gtk-wrapped-eof-geometry"/><gtkhost:paste select="#editor-gtk-pointer-vertical-replay"/><gtkhost:paste select="#editor-gtk-rich-opening-replay"/><gtkhost:paste select="#editor-gtk-plain-replay"/><gtkhost:paste select="#editor-gtk-room-process-replay"/><gtkhost:paste select="#editor-gtk-primary-replay"/><gtkhost:paste select="#editor-gtk-prose-replay"/><gtkhost:paste select="#editor-gtk-prose-replicas"/><gtkhost:paste select="#editor-gtk-paragraph-replay"/><gtkhost:paste select="#editor-gtk-rich-prose-replay"/><gtkhost:paste select="#editor-gtk-accessibility"/><gtkhost:paste select="#editor-gtk-service-ime"/><gtkhost:paste select="#editor-gtk-selection-island-replay"/><gtkhost:paste select="#editor-gtk-horizontal-replay"/><gtkhost:paste select="#editor-gtk-benchmark"/><gtkhost:paste select="#editor-gtk-verifier-main"/></gtkhost:file>
 </gtkhost:doc>

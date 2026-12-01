@@ -1660,6 +1660,7 @@ void Editor::finish_ime(const char* candidate) {
 
 Selection Editor::selection() const {
     if (ime_checkpoint) return ime_checkpoint->selection;
+    if (whole_selection) return {hick_editor_utf16_length(snapshot.get()), 0};
     if (parked)
         return *parked;
     GtkTextIter anchor, caret;
@@ -3308,9 +3309,11 @@ void Editor::mount(GtkWidget *root) {
             }
             editor.close_rich_preview();
             if (editor.whole_selection) {
-                const auto selected = editor.selection();
-                editor.whole_selection = selected.anchor == editor.boundaries.back() &&
-                                         selected.caret == editor.boundaries.front();
+                GtkTextIter bound; GtkTextIter insert;
+                gtk_text_buffer_get_iter_at_mark(native, &bound, gtk_text_buffer_get_selection_bound(native));
+                gtk_text_buffer_get_iter_at_mark(native, &insert, gtk_text_buffer_get_insert(native));
+                editor.whole_selection = editor.boundaries.at(gtk_text_iter_get_offset(&bound)) == editor.boundaries.back()
+                    && editor.boundaries.at(gtk_text_iter_get_offset(&insert)) == editor.boundaries.front();
             }
             editor.schedule_presence();
             editor.update_find_actions();

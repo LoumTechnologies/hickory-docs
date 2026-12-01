@@ -386,6 +386,24 @@ Wayland, and other explicitly unverified cases in the record remain visible
 follow-ups. Platform variants such as Android ARM/16 KB pages are additional
 unverified configurations, not evidence that the tested x86_64 emulator failed.
 
+### GTK whole-source selection and composition — 2026-12-01
+
+The maintained GTK adapter now reports Select All as the complete source range,
+independent of the mounted native slice. Native mark movement still validates
+and clears that logical selection against the actual mounted marks. The old
+multiline EOF selection reported 32400..31752; committing `候補🐝` incorrectly
+retained 31752 source units. The fixed native signal replay produces exactly
+four UTF-16 units, and one composition Undo restores all original bytes and
+selection 32400..0. Cancel and a commit denied after permission revocation
+preserve both source and selection. Wrapped Unicode fixtures also pass.
+
+Focused full and plain GTK builds passed `--buffer-ends-only` and
+`--whole-selection-ime-only` on private X11 displays. The full build also passed
+`--composition-only` and `--replicas-only`. This tests public GTK IM-context
+signals; it is not a new operating-system IME-service acceptance result.
+These results supersede the earlier clipped whole-selection query/IME finding,
+not the experimental direction-prefix layout limitations or pending platforms.
+
 ### Zero-source direction prefix passes RTL editing checks; override context remains open — 2026-12-01
 
 A separate cache prototype now carries a hidden paragraph's strong base direction
