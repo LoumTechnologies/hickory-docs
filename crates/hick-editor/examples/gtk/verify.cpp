@@ -3118,6 +3118,103 @@ void check_balanced_prose_replicas(GtkWindow *window) {
     gtk_window_destroy(other);
     std::cout << "Two balanced GTK prose views preserved a peer caret, native mark and actor-local Undo through concurrent edits\n";
 }
+
+void check_composing_replicas(GtkWindow *window, const std::filesystem::path &directory) {
+    // A valid source mutation may precede the native paint frame. Capture only
+    // an actual render node, with a bounded wait rather than a fixed sleep.
+    const auto capture = [](GtkWindow *host, GtkTextView *view, const std::filesystem::path &path) {
+        gtk_window_present(host);
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+        do {
+            gtk_widget_queue_draw(GTK_WIDGET(view)); settle_viewport();
+            if (!capture_widget(host, GTK_WIDGET(view), path, true).empty()) return;
+        } while (std::chrono::steady_clock::now() < deadline);
+        throw std::runtime_error("Composing replica produced no native frame for " + path.string());
+    };
+    for (bool commit : {false, true}) {
+        auto *other = GTK_WINDOW(gtk_window_new()); gtk_window_set_default_size(other, 560, 216);
+        auto *first = mount_widget(window, create_collaborative_editor(401));
+        auto *second = mount_widget(other, create_collaborative_editor(402));
+        const std::string source = "aa café 🐝\r\nsecond row\r\n";
+        const std::unique_ptr<HickEditorReplica, decltype(&hick_editor_replica_close)> seed(hick_editor_replica_open(403), hick_editor_replica_close);
+        const std::unique_ptr<HickEditorSnapshot, decltype(&hick_editor_release)> base(hick_editor_replica_snapshot(seed.get()), hick_editor_release);
+        const std::unique_ptr<HickEditorBlob, decltype(&hick_editor_blob_close)> packet(hick_editor_replica_replace(seed.get(), base.get(), 0, 0,
+            reinterpret_cast<const uint8_t *>(source.data()), source.size()), hick_editor_blob_close);
+        require(bool(packet), "Could not seed composing replicas");
+        const std::span<const uint8_t> bytes(hick_editor_blob_data(packet.get()), hick_editor_blob_len(packet.get()));
+        require(editor_apply_update(first, bytes) == ReplicaUpdate::Applied && editor_apply_update(second, bytes) == ReplicaUpdate::Applied,
+                "Could not join composing replicas");
+        auto *view = editor_text_view(first); GtkIMContext *context = nullptr;
+        const std::unique_ptr<GListModel, decltype(&g_object_unref)> controllers(gtk_widget_observe_controllers(GTK_WIDGET(view)), g_object_unref);
+        for (guint n = 0; n < g_list_model_get_n_items(controllers.get()); ++n) {
+            const std::unique_ptr<GObject, decltype(&g_object_unref)> item(G_OBJECT(g_list_model_get_item(controllers.get(), n)), g_object_unref);
+            if (GTK_IS_EVENT_CONTROLLER_KEY(item.get())) context = gtk_event_controller_key_get_im_context(GTK_EVENT_CONTROLLER_KEY(item.get()));
+            if (context) break;
+        }
+        require(context, "Composing replica has no native IM context");
+        settle_viewport();
+        GtkTextIter start; GtkTextIter end;
+        gtk_text_buffer_get_iter_at_offset(native(first), &start, 0); gtk_text_buffer_get_iter_at_offset(native(first), &end, 2);
+        gtk_text_buffer_select_range(native(first), &end, &start); finish_native_gesture(GTK_WIDGET(view));
+        const auto selected = editor_source_selection(first);
+        require(selected && selected->anchor == 0 && selected->caret == 2, "Could not select composing replica source");
+        g_signal_emit_by_name(context, "preedit-start");
+        gtk_text_buffer_delete_selection(native(first), TRUE, TRUE);
+        const auto vector = editor_state_vector(first).value();
+        std::vector<uint8_t> peer_caret;
+        require(editor_on_local_caret(second, [&](auto position) { peer_caret = std::move(position); }), "Could not observe composing peer caret");
+        require(editor_reveal(second, hick_editor_utf16_length(editor_snapshot(second))), "Could not place peer suffix");
+        g_signal_emit_by_name(editor_text_view(second), "insert-at-cursor", "REMOTE");
+        settle_viewport();
+        const auto deferred = editor_update_since(second, vector).value();
+        require(editor_apply_update(first, deferred) == ReplicaUpdate::Busy, "Peer packet changed a composing native draft");
+        check_text(first, source); check_text(second, source + "REMOTE");
+        const auto stem = std::string(commit ? "commit" : "cancel");
+        std::ofstream receipt(directory / (stem + ".csv")); receipt << "phase,firstUnits,secondUnits\n";
+        const auto record = [&](const char *phase) { receipt << phase << ',' << hick_editor_utf16_length(editor_snapshot(first)) << ','
+            << hick_editor_utf16_length(editor_snapshot(second)) << std::endl; };
+        record("deferred"); capture(window, view, directory / (stem + "-draft.png"));
+        if (commit) g_signal_emit_by_name(context, "commit", "候補🐝"); else g_signal_emit_by_name(context, "preedit-end");
+        settle_viewport();
+        const auto local = commit ? std::string("候補🐝") + source.substr(2) : source;
+        check_text(first, local);
+        require(editor_apply_update(first, deferred) == ReplicaUpdate::Applied, "Retained peer packet failed after composition");
+        require(editor_apply_update(first, deferred) == ReplicaUpdate::Unchanged, "Retried peer packet was not idempotent");
+        require(editor_apply_update(second, editor_update_since(first, editor_state_vector(second).value()).value()) == (commit ? ReplicaUpdate::Applied : ReplicaUpdate::Unchanged),
+                "Could not publish composition to peer");
+        settle_viewport(); check_text(first, local + "REMOTE"); check_text(second, local + "REMOTE"); record("converged");
+        require(!peer_caret.empty() && editor_set_peer_caret(first, 402, peer_caret, GdkRGBA{1, 0, 1, 1})
+            && editor_peer_caret(first, 402) == hick_editor_utf16_length(editor_snapshot(first)),
+            "Peer caret failed to resolve after deferred composition merge");
+        capture(window, view, directory / (stem + "-converged.png"));
+        gtk_window_present(other); settle_viewport();
+        capture(other, editor_text_view(second), directory / (stem + "-peer.png"));
+        gtk_window_present(window); settle_viewport();
+        if (commit) {
+            require(gtk_widget_activate_action(GTK_WIDGET(view), "text.undo", nullptr), "Composition local Undo unavailable");
+            settle_viewport(); check_text(first, source + "REMOTE");
+            const auto restored = editor_source_selection(first);
+            require(restored && restored->anchor == 0 && restored->caret == 2,
+                    "Composition actor Undo lost its original source selection");
+            require(editor_peer_caret(first, 402) == hick_editor_utf16_length(editor_snapshot(first)),
+                    "Composition actor Undo displaced the peer suffix caret");
+            require(editor_apply_update(second, editor_update_since(first, editor_state_vector(second).value()).value()) == ReplicaUpdate::Applied,
+                    "Could not deliver composition actor Undo");
+            check_text(second, source + "REMOTE"); record("local-undo");
+        }
+        require(gtk_widget_activate_action(GTK_WIDGET(editor_text_view(second)), "text.undo", nullptr), "Peer suffix Undo unavailable");
+        settle_viewport(); check_text(second, source);
+        require(editor_apply_update(first, editor_update_since(second, editor_state_vector(first).value()).value()) == ReplicaUpdate::Applied,
+                "Could not deliver suffix actor Undo");
+        check_text(first, source); record("peer-undo");
+        require(editor_peer_caret(first, 402) == hick_editor_utf16_length(editor_snapshot(first)),
+                "Peer caret failed to follow suffix actor Undo");
+        editor_on_local_caret(second, {});
+        gtk_window_destroy(other);
+    }
+    std::cout << "Verified two GTK replicas defer and retry peer packets through IM commit/cancel and actor-local Undo\n";
+}
+
 #endif
 
 void check_prose_paragraphs(GtkWindow *window, const std::filesystem::path &directory) {
@@ -4487,6 +4584,14 @@ int main(int argc, char **argv) {
             return 0;
         }
 #ifdef HICK_EDITOR_GTK_COLLABORATION
+        if (argc == 3 && std::string_view(argv[1]) == "--composing-replicas-only") {
+            const auto directory = std::filesystem::path(argv[2]);
+            require(std::filesystem::create_directory(directory), "Supply a new composing-replicas directory");
+            require(gtk_init_check(), "GTK could not open a display");
+            g_object_set(gtk_settings_get_default(), "gtk-enable-animations", FALSE, nullptr);
+            auto *window = GTK_WINDOW(gtk_window_new()); gtk_window_set_default_size(window, 560, 216);
+            check_composing_replicas(window, directory); gtk_window_destroy(window); return 0;
+        }
         if (argc == 2 && std::string_view(argv[1]) == "--replicas-only") {
             require(gtk_init_check(), "GTK could not open a display");
             g_object_set(gtk_settings_get_default(), "gtk-enable-animations", FALSE, nullptr);

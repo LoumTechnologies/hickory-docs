@@ -378,6 +378,42 @@ Wayland, and other explicitly unverified cases in the record remain visible
 follow-ups. Platform variants such as Android ARM/16 KB pages are additional
 unverified configurations, not evidence that the tested x86_64 emulator failed.
 
+### GTK peer packets during composition — 2026-12-01
+
+The maintained `--composing-replicas-only NEWDIR` profile mounts two real GTK
+editors with separate Yrs actors. The first selects source `aa` and starts a
+private native IM-context draft; the second appends `REMOTE`. Delivery to the
+composing editor returns Busy and leaves its source unchanged. After commit or
+cancel, the caller retries that same retained packet. Delivery applies once,
+then returns Unchanged on duplicate retry. Both editors converge exactly.
+
+For commit, both replicas reach 32 UTF-16 units. The composition actor's Undo
+restores the original 0..2 selection and retains the peer suffix (30 units);
+the suffix actor's Undo then restores the original 24-unit CRLF/Unicode source.
+For cancel, replicas converge at 30 units, and suffix Undo restores 24. The
+peer's relative caret resolves at source EOF after merge and both Undo steps.
+The final private-X11 run `target/editor-linux/run-gtk-composing-replicas-frame`
+exited zero without timeout. Native draft, converged and peer-window PNGs and
+CSV states were retained; the commit peer scene was visually inspected.
+
+Two earlier strengthened runs stopped at screenshot capture before reaching
+Undo assertions: the driver tried to snapshot before a native render node
+existed. The maintained profile now queues a draw and waits up to two seconds
+for a nonempty native scene, rather than accepting a missing screenshot. The
+initial source/history-only run passed, and the final strengthened run passed.
+The plain GTK build also compiled with collaboration excluded. Reconstruction,
+ownership audit and whitespace checks passed. This adds test coverage without
+changing the production adapter. Public IM-context signals establish this
+adapter boundary; they do not establish real IME-service, network-room,
+large-file, screen-reader or Apple/Windows behavior.
+
+The ignored archive `target/editor-handoff/gtk-composing-replicas.tar.gz`
+contains 16 checksum-verified payloads, including the final executable, Rust
+library, exact source and complete final run. Archive SHA-256:
+`e30feb6117583c50025c01a7e191c43adf96984b18fe1ea6cf62f049399b12ab`.
+Transfer it separately from Git if the Mac needs these captures. Keep the full
+platform goal open.
+
 ### GTK whole-source selection and composition — 2026-12-01
 
 The maintained GTK adapter now reports Select All as the complete source range,
@@ -426,7 +462,7 @@ assertion failures remain recorded; they do not establish a prefix history bug.
 A callback-macro compile failure and subsequent missing-binary launch are also
 retained as build/driver errors, not native-editor outcomes.
 
-Two gaps still prevent a production merge. An authored RTL override initially
+At that prototype revision, two gaps prevented a production merge. An authored RTL override initially
 passed the single whitespace-pointer test, but failed the interior hit grid;
 base direction alone does not carry embedding/override/isolate context. Also,
 the public selection query reports the mounted clip for Select All even though
