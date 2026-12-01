@@ -4720,4 +4720,41 @@ arbitrary styles, editing/IME, accessibility, peers and large-file interaction
 remain unverified for this cache. Keep the original cross-platform goal open,
 including native Apple/Windows checks on their actual hosts.
 
+### GTK source-derived bracket replay — 2026-12-01
+
+A private follow-up to the native history replay removes its fixture-supplied
+opening bracket. During whole-source replay construction, the host FriBidi
+paired-bracket property selects actual opening and closing bracket events.
+Both reset strong-marker coalescing. Visible bracket metadata receives zero
+scale and transparent foreground in the mounted prefix; scratch ascent
+measurement applies the same scale. Directional controls keep their metrics.
+The helper explicitly links the installed FriBidi library; this experiment
+changes neither the maintained adapter nor its production dependencies.
+
+With `HICKORY_OVERFLOW_REPLAY=1` and no forced-bracket flag, full and plain
+`implicit-bracket` runs pass rows, pointer, hit grid, source probe, zero prefix
+advance and exact decoded RGBA. Setting `HICKORY_SKIP_REPLAY_BRACKETS=1` in the
+same binaries makes both fail the source probe and differ by 546 pixels, while
+rows and the regular hit grid still match. Those failed controls demonstrate why
+the dedicated closing-bracket probe matters. The full numeric and
+`overflow-isolate-post` runs also pass strict comparisons. All six native runs
+finish without timeout and reap their owned Xvfb servers. This is a focused
+six-run subset, not a rerun of the previous full matrix.
+
+Transfer ignored `target/editor-handoff/gtk-auto-bracket-replay.tar.gz` separately
+for 74 checksum-verified payloads: exact adapter/verifier and full/plain binaries,
+raw successes and failures, scenes/images, runner/build helpers, run ledger,
+FriBidi library/header and dependency paths. SHA-256:
+`2eb958a6976ee2319a61a32363a242e8be3aea4cd754c07298ddf5dc4e231129`.
+The earlier replay archive remains useful for the full matrix and prerequisites.
+
+This candidate remains private and predates the production PRIMARY repair.
+General bracket inference is still unverified: next checks should include
+nested/Unicode brackets, pairs closed before the mounted head, and numeric-only
+bracket contents whose digits have left the window. Arbitrary weak/shaping
+context, styles, editing/IME, accessibility, peers and latency/memory acceptance
+also remain open. Port verified mechanisms into current owning source; do not
+replace production with this probe. Continue the native Apple work on the Mac
+and retain Windows as pending until an actual Windows runtime is exercised.
+
 </book:doc>
