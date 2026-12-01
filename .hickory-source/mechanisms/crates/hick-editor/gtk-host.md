@@ -224,6 +224,16 @@ at scalar boundaries. Right-first order leaves the old left offsets valid.
 The final mapped selection remains authoritative; this fast path changes only
 how exact projected bytes enter GTK, not the source or Yrs transaction.
 
+A disjoint viewport may have no selected byte island in common. When the new
+clipped selection is non-empty, insert the next bounded window before the old
+text, select its projected range, then delete the old tail. A native selection
+stays non-empty throughout, so GTK retains the same PRIMARY provider rather than
+releasing it and asynchronously collapsing a later restored range. Installing
+still suppresses authored edits; the temporary text is at most two bounded
+windows. A wholly off-screen source range may project to an empty highlight and
+continues to use the ordinary replacement path. External ownership changes keep
+GTK's normal selection behavior.
+
 <gtkhost:copy id="editor-gtk-native-text">
 void patch_native_text(GtkTextBuffer *buffer, std::string_view prior, std::string_view next, int base) {
     if (prior == next) return;
@@ -265,6 +275,17 @@ void install_native_text(GtkTextBuffer *buffer, std::string_view next,
             patch_native_text(buffer, prior.substr(0, start), next.substr(0, next_start), 0);
             return;
         }
+        // Transfer the native selection before removing a disjoint old window.
+        // Keeping it non-empty retains GTK's PRIMARY provider through this rebase.
+        gtk_text_buffer_get_start_iter(buffer, &first);
+        gtk_text_buffer_insert(buffer, &first, next.data(), static_cast<int>(next.size()));
+        gtk_text_buffer_get_iter_at_offset(buffer, &first, preserved->first);
+        gtk_text_buffer_get_iter_at_offset(buffer, &last, preserved->second);
+        gtk_text_buffer_select_range(buffer, &last, &first);
+        gtk_text_buffer_get_iter_at_offset(buffer, &first, g_utf8_strlen(next.data(), next.size()));
+        gtk_text_buffer_get_end_iter(buffer, &last);
+        gtk_text_buffer_delete(buffer, &first, &last);
+        return;
     }
     patch_native_text(buffer, prior, next, 0);
 }
@@ -456,11 +477,15 @@ public:
         projection_dirty = false;
         std::optional<std::pair<int, int>> preserved;
         const auto selected = keep.value_or(Selection{anchor.value_or(position), position});
-        if (selected.anchor != selected.caret) {
+        if (select_document && boundaries.size() > 1) {
+            preserved = std::pair{0, static_cast<int>(boundaries.size() - 1)};
+        } else if (selected.anchor != selected.caret) {
             const auto a = std::lower_bound(boundaries.begin(), boundaries.end(), selected.anchor);
             const auto c = std::lower_bound(boundaries.begin(), boundaries.end(), selected.caret);
-            if (a != boundaries.end() && c != boundaries.end() && *a == selected.anchor && *c == selected.caret)
-                preserved = std::minmax(static_cast<int>(a - boundaries.begin()), static_cast<int>(c - boundaries.begin()));
+            const auto clipped_a = std::min(a, boundaries.end() - 1) - boundaries.begin();
+            const auto clipped_c = std::min(c, boundaries.end() - 1) - boundaries.begin();
+            if (clipped_a != clipped_c)
+                preserved = std::minmax(static_cast<int>(clipped_a), static_cast<int>(clipped_c));
         }
         install_native_text(buffer, next.text, preserved);
         wrap_dirty = code_wrap || prose_wrap;
@@ -6880,15 +6905,31 @@ bounded slice and clip its visible highlight to the full source range.
 This fixture checks behavior rather than equal scrolling speed: stock shapes the
 whole row and Hickory mounts a bounded window, so elapsed dispatch can end at
 different source carets. Each final selected range is checked independently by
-Copy against an authored UTF-16-to-byte index. Cut/Undo on Hickory then proves
-that the final parked range edits the intended source and restores exact bytes.
+Copy against an authored UTF-16-to-byte index. Real Ctrl+C/Ctrl+X/Ctrl+Z input
+then proves that the final parked range edits the intended source and restores
+exact bytes. Finish GTK's native selection-release delivery before starting Undo;
+immediate same-turn action calls can reproduce stock's recorded PRIMARY race.
 The source includes an emoji, combining mark and CRLF; reject a surrogate-interior
 endpoint. This is X11 mouse/native-wrap coverage, not touch or Wayland acceptance.
 The dispatcher keeps GTK live, bounds the child lifetime and drains its completion
 before propagating an observer assertion failure.
 
+After the gestures and Cut/Undo, pan both views to source UTF-16 1000 and require
+the same first visible source glyph with unchanged selection and bytes. Retain
+native context rounding flags, viewport sizes and glyph/caret geometry alongside
+the PNG. This removes elapsed drag speed from the rendering comparison.
+`--pointer-window-rounded-only NEW_DIRECTORY` configures both native Pango text
+contexts to round glyph positions and requires exact RGBA in the common viewport
+region. The ordinary profile retains native defaults. A zero-rise tag invalidates
+layout equally in both cases; neither configuration inserts or replaces source.
+The application host does not change GTK's font policy. Fractional glyph advances
+can give a bounded paragraph a different subpixel phase after its earlier prefix
+is unmounted, even at the same visible source glyph. The full text view and the
+bounded view also have different heights because of Hickory's source scrollbar;
+the rounded comparison does not claim identical scrollbar or whole-widget pixels.
+
 <gtkhost:copy id="editor-gtk-pointer-window-replay">
-void check_pointer_windows(GtkWindow *window, const std::filesystem::path &directory) {
+void check_pointer_windows(GtkWindow *window, const std::filesystem::path &directory, bool rounded = false) {
 #ifdef GDK_WINDOWING_X11
     require(GDK_IS_X11_DISPLAY(gdk_display_get_default()), "Run pointer-window replay on an owned X11 display");
     std::string source = "café 🐝 e\u0301 ";
@@ -6911,8 +6952,18 @@ void check_pointer_windows(GtkWindow *window, const std::filesystem::path &direc
         require(c < bytes.size() && bytes[a] != SIZE_MAX && bytes[c] != SIZE_MAX, "Pointer source range split a scalar");
         return source.substr(bytes[a], bytes[c] - bytes[a]);
     };
+    std::vector<uint8_t> stock_reading_pixels;
+    int stock_reading_width = 0, stock_reading_height = 0;
     const auto replay = [&](GtkTextView *view, GtkWidget *editor, const char *profile) {
         auto *buffer = gtk_text_view_get_buffer(view);
+        if (rounded) {
+            pango_context_set_round_glyph_positions(gtk_text_view_get_ltr_context(view), TRUE);
+            pango_context_set_round_glyph_positions(gtk_text_view_get_rtl_context(view), TRUE);
+        }
+        // Invalidate native layout equally in both profiles without changing text or font.
+        GtkTextIter first, last; gtk_text_buffer_get_bounds(buffer, &first, &last);
+        auto *refresh = gtk_text_buffer_create_tag(buffer, nullptr, "rise", 0, nullptr);
+        gtk_text_buffer_apply_tag(buffer, refresh, &first, &last);
         settle_viewport();
         const auto xid = std::to_string(gdk_x11_surface_get_xid(gtk_native_get_surface(GTK_NATIVE(window))));
         const auto width = gtk_widget_get_width(GTK_WIDGET(view));
@@ -6985,16 +7036,18 @@ void check_pointer_windows(GtkWindow *window, const std::filesystem::path &direc
                 check_text(editor, source);
             }
             capture_text_view(window, view, directory / (stem + ".png"));
-            g_signal_emit_by_name(view, "copy-clipboard");
+            dispatch_pointer({"key", "ctrl+c"});
             require(clipboard_text(GTK_WIDGET(view)) == selected_bytes(final), "Pointer Copy used a clipped native range");
             if (editor && backward) {
                 auto removed = source;
                 const auto [a, c] = std::minmax(final.anchor, final.caret);
                 removed.erase(bytes[a], bytes[c] - bytes[a]);
-                g_signal_emit_by_name(view, "cut-clipboard");
+                dispatch_pointer({"key", "ctrl+x"});
+                finish_native_gesture(GTK_WIDGET(view));
                 check_text(editor, removed);
                 require(clipboard_text(GTK_WIDGET(view)) == selected_bytes(final), "Pointer Cut copied a clipped native range");
-                require(gtk_widget_activate_action(GTK_WIDGET(view), "text.undo", nullptr), "Could not undo the pointer-selected Cut");
+                dispatch_pointer({"key", "ctrl+z"});
+                finish_native_gesture(GTK_WIDGET(view));
                 check_text(editor, source);
                 const auto restored = editor_source_selection(editor);
                 require(restored && restored->anchor == final.anchor && restored->caret == final.caret,
@@ -7002,6 +7055,55 @@ void check_pointer_windows(GtkWindow *window, const std::filesystem::path &direc
                 settle_viewport();
                 capture_text_view(window, view, directory / (stem + "-undo.png"));
             }
+        }
+        // Compare a fixed source origin after input; elapsed drag speed is not this oracle.
+        const auto before_pan = selected();
+        if (editor) {
+            gtk_adjustment_set_value(editor_source_columns(editor), 1000);
+        } else {
+            const auto scalar = std::lower_bound(native_source.begin(), native_source.end(), size_t(1000));
+            GtkTextIter origin; GdkRectangle glyph;
+            gtk_text_buffer_get_iter_at_offset(buffer, &origin, int(scalar - native_source.begin()));
+            gtk_text_view_get_iter_location(view, &origin, &glyph);
+            gtk_adjustment_set_value(gtk_scrollable_get_hadjustment(GTK_SCROLLABLE(view)), glyph.x);
+        }
+        finish_native_gesture(GTK_WIDGET(view));
+        settle_viewport();
+        require(selected().anchor == before_pan.anchor && selected().caret == before_pan.caret,
+            "Reading-origin comparison changed directed source selection");
+        if (editor) check_text(editor, source);
+        const auto pixels = capture_text_view(window, view, directory / (std::string(profile) + "-reading.png"));
+        GdkRectangle visible, glyph, cursor; GtkTextIter first_reading, caret;
+        gtk_text_view_get_visible_rect(view, &visible);
+        gtk_text_view_get_iter_at_location(view, &first_reading, visible.x, visible.y);
+        gtk_text_view_get_iter_location(view, &first_reading, &glyph);
+        gtk_text_buffer_get_iter_at_mark(buffer, &caret, gtk_text_buffer_get_insert(buffer));
+        gtk_text_view_get_cursor_locations(view, &caret, &cursor, nullptr);
+        const auto reading = editor ? editor_source_offset(editor, gtk_text_iter_get_offset(&first_reading)).value()
+            : native_source.at(gtk_text_iter_get_offset(&first_reading));
+        require(reading == 1000, "Fixed reading origin did not reveal its requested source glyph");
+        const bool ltr_round = pango_context_get_round_glyph_positions(gtk_text_view_get_ltr_context(view));
+        const bool rtl_round = pango_context_get_round_glyph_positions(gtk_text_view_get_rtl_context(view));
+        require(!rounded || (ltr_round && rtl_round), "Native context discarded rounded glyph positions");
+        const auto height = gtk_widget_get_height(GTK_WIDGET(view));
+        const std::unique_ptr<GKeyFile, decltype(&g_key_file_unref)> state(g_key_file_new(), g_key_file_unref);
+        g_key_file_set_integer(state.get(), "reading", "sourceUtf16", reading);
+        g_key_file_set_double(state.get(), "reading", "nativeHorizontal", gtk_adjustment_get_value(gtk_scrollable_get_hadjustment(GTK_SCROLLABLE(view))));
+        g_key_file_set_integer(state.get(), "reading", "glyphInsetX", glyph.x - visible.x);
+        g_key_file_set_integer(state.get(), "reading", "caretX", cursor.x - visible.x);
+        g_key_file_set_integer(state.get(), "reading", "width", width);
+        g_key_file_set_integer(state.get(), "reading", "height", height);
+        g_key_file_set_boolean(state.get(), "reading", "ltrRoundGlyphs", ltr_round);
+        g_key_file_set_boolean(state.get(), "reading", "rtlRoundGlyphs", rtl_round);
+        require(g_key_file_save_to_file(state.get(), (directory / (std::string(profile) + "-reading.ini")).c_str(), nullptr),
+            "Could not retain native reading geometry");
+        if (!editor) {
+            stock_reading_pixels = pixels; stock_reading_width = width; stock_reading_height = height;
+        } else if (rounded) {
+            require(width == stock_reading_width, "Rounded native reading viewport widths differ");
+            const auto shared_bytes = size_t(width) * 4 * std::min(height, stock_reading_height);
+            require(std::equal(pixels.begin(), pixels.begin() + shared_bytes, stock_reading_pixels.begin()),
+                "Rounded native reading glyph pixels differ in the common viewport region");
         }
     };
     auto *stock = mount_stock_view(window, display, GTK_WRAP_NONE);
@@ -9505,14 +9607,15 @@ int main(int argc, char **argv) {
             gtk_window_destroy(window);
             return 0;
         }
-        if (argc == 3 && std::string_view(argv[1]) == "--pointer-window-only") {
+        if (argc == 3 && (std::string_view(argv[1]) == "--pointer-window-only" || std::string_view(argv[1]) == "--pointer-window-rounded-only")) {
             const auto directory = std::filesystem::path(argv[2]);
             require(std::filesystem::create_directory(directory), "Supply a new GTK pointer-window directory");
             require(gtk_init_check(), "GTK could not open a display");
             g_object_set(gtk_settings_get_default(), "gtk-enable-animations", FALSE, "gtk-cursor-blink", FALSE, nullptr);
             auto *window = GTK_WINDOW(gtk_window_new());
             gtk_window_set_default_size(window, 560, 216);
-            check_pointer_windows(window, directory); gtk_window_destroy(window); return 0;
+            check_pointer_windows(window, directory, std::string_view(argv[1]) == "--pointer-window-rounded-only");
+            gtk_window_destroy(window); return 0;
         }
         if (argc == 3 && (std::string_view(argv[1]) == "--pointer-only" || std::string_view(argv[1]) == "--pointer-word-only")) {
             const auto directory = std::filesystem::path(argv[2]);

@@ -16,6 +16,70 @@ and linked against the installed native libraries because system package
 installation requires authentication. No application source was changed for
 that SDK setup.
 
+### GTK preserves PRIMARY while panning a selected window; rendering phase is explicit
+
+Following the oversized-row pixel difference found another selection defect.
+After the real pointer-selected Cut/Undo sequence, panning from the restored
+source head to UTF-16 1000 sometimes changed the directed source range. Both
+pre-fix full and plain binaries reproduced the failure with actual Ctrl+C,
+Ctrl+X and Ctrl+Z input. An earlier immediate-action-call failure was not enough
+to attribute it to Hickory because stock's same-turn PRIMARY race was already
+known; the real-key failures established that a separate viewport problem remained.
+
+A disjoint native text replacement can delete the selected GtkTextBuffer range,
+release its PRIMARY provider, then receive a delayed ownership notification that
+collapses the newly installed highlight. The host now passes the new clipped
+non-empty range (including whole-document selection) to its native installer.
+When an unchanged selected island cannot be retained, insert the next bounded
+window before the old text, select the new range, then delete the old tail. The
+selection stays non-empty and GTK retains its provider. The ordinary island
+fast path remains, native edit callbacks stay guarded, and temporary text is
+bounded by two mounted windows rather than the source document. A wholly
+off-screen range with an empty native highlight still uses the ordinary path;
+this is not whole-source PRIMARY transfer acceptance.
+
+The maintained pointer-window profile now uses real clipboard/history keys,
+finishes native event delivery between Cut and Undo, and drains ownership events
+after the final pan. It requires unchanged directed selection and exact authored
+bytes, with the requested source glyph 1000 first visible. The full native-default
+run and full/plain rounded-context runs all exited zero after the fix. Existing
+full horizontal-source and PRIMARY event-boundary safety profiles, the plain
+optional-capability/input/history/Copy profile, and the replica/selected-island
+profile also passed. These are focused native checks, not broad regressions.
+
+The rendering comparison now has a fixed source origin, independent of drag
+speed. Actual LTR/RTL native Pango flags are retained in INI files. With the
+host's default fractional advances both flags are false, both views show source
+UTF-16 1000 at integer glyph inset zero, but 3,186 common-region RGB pixels differ
+at x8–545/y2–13. No selection or source drift accompanies that glyph-pixel phase.
+With both native contexts explicitly rounding advances, both flags are true and
+all RGBA bytes match in the 546×202 common region, in full and plain builds.
+Stock's complete text viewport remains 546×216 because it lacks Hickory's dedicated
+source-position scrollbar. The extra native caret coordinates are clipped local
+marks, not a claim that off-screen whole-source caret geometry matches stock.
+
+`--pointer-window-rounded-only NEW_DIRECTORY` is a verifier configuration, not a
+new application font policy. Both profiles invalidate layout with the same
+zero-rise tag, without changing text or font. The application continues to use
+native defaults and bounded paragraphs for large-row responsiveness; fractional
+phase after dropping a shaped prefix remains an explicit rendering difference.
+The rounded experiment establishes parity only for this fixture/configuration,
+not arbitrary fonts, tags, bidi contexts, HiDPI, touch, Wayland, or full-widget
+scrollbar rendering. Default fractional oversized-row exact pixel parity remains
+unproven. Apple/Windows and whole-source accessibility requirements remain open.
+
+Accepted captures, CSVs, INI flags/geometry and terminal receipts are under
+`target/editor-linux/gtk-pointer-render-synchronized-{default,rounded,plain-rounded}`;
+the matching horizontal, PRIMARY, plain and replica safety runs use that prefix.
+Pre-fix real-key failures are in `gtk-pointer-render-native-keys-rounded` and
+`gtk-pointer-render-native-keys-plain-rounded`; their binaries and implementation
+source were preserved before rebuilding. Earlier geometry/rounding and action-call
+trials are retained as diagnostic evidence, not final acceptance. Sources,
+binary hashes, the private driver and captures are packaged in
+`target/editor-handoff/gtk-primary-pan-rendering.tar.gz`, transferred separately
+from Git. The Mac goal carries these results and limits; the maintainer can use
+`just checks-status` for post-commit checks.
+
 ### GTK held pointer selection retains its anchor across source windows
 
 A real repeated-motion X11 probe found a source-selection defect beyond the

@@ -304,6 +304,17 @@ scrollbar changes viewport height, and forward glyph pixels differ from stock
 in the common region; exact large-row rendering parity remains unproven. Keep
 these scoped differences and raw captures with the native-host continuation.
 
+The fixed-origin GTK comparison then found and fixed delayed selection collapse
+when a disjoint native slice replacement released PRIMARY ownership. The native
+installer now transfers a non-empty clipped selection before removing old text,
+using at most two bounded windows. Real clipboard/history keys, a post-Undo pan
+and drained ownership events pass in full/plain focused runs. Native-default
+fractional rendering still differs in glyph pixels at the same source origin;
+configuring both native Pango contexts to round advances gives exact common-region
+pixels for the recorded fixture. This is a verifier option, not an application
+font-policy change or blanket font/HiDPI acceptance. Whole-source PRIMARY and
+accessibility, vertical/wrapped drag and remaining native-host checks stay open.
+
 These are scoped results, not blanket acceptance of every local behavior. Rich
 performance interference, broader touch/hover and system-IME/browser coverage,
 Wayland, and other explicitly unverified cases in the record remain visible

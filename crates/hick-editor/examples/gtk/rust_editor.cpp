@@ -137,6 +137,17 @@ void install_native_text(GtkTextBuffer *buffer, std::string_view next,
             patch_native_text(buffer, prior.substr(0, start), next.substr(0, next_start), 0);
             return;
         }
+        // Transfer the native selection before removing a disjoint old window.
+        // Keeping it non-empty retains GTK's PRIMARY provider through this rebase.
+        gtk_text_buffer_get_start_iter(buffer, &first);
+        gtk_text_buffer_insert(buffer, &first, next.data(), static_cast<int>(next.size()));
+        gtk_text_buffer_get_iter_at_offset(buffer, &first, preserved->first);
+        gtk_text_buffer_get_iter_at_offset(buffer, &last, preserved->second);
+        gtk_text_buffer_select_range(buffer, &last, &first);
+        gtk_text_buffer_get_iter_at_offset(buffer, &first, g_utf8_strlen(next.data(), next.size()));
+        gtk_text_buffer_get_end_iter(buffer, &last);
+        gtk_text_buffer_delete(buffer, &first, &last);
+        return;
     }
     patch_native_text(buffer, prior, next, 0);
 }
@@ -320,11 +331,15 @@ public:
         projection_dirty = false;
         std::optional<std::pair<int, int>> preserved;
         const auto selected = keep.value_or(Selection{anchor.value_or(position), position});
-        if (selected.anchor != selected.caret) {
+        if (select_document && boundaries.size() > 1) {
+            preserved = std::pair{0, static_cast<int>(boundaries.size() - 1)};
+        } else if (selected.anchor != selected.caret) {
             const auto a = std::lower_bound(boundaries.begin(), boundaries.end(), selected.anchor);
             const auto c = std::lower_bound(boundaries.begin(), boundaries.end(), selected.caret);
-            if (a != boundaries.end() && c != boundaries.end() && *a == selected.anchor && *c == selected.caret)
-                preserved = std::minmax(static_cast<int>(a - boundaries.begin()), static_cast<int>(c - boundaries.begin()));
+            const auto clipped_a = std::min(a, boundaries.end() - 1) - boundaries.begin();
+            const auto clipped_c = std::min(c, boundaries.end() - 1) - boundaries.begin();
+            if (clipped_a != clipped_c)
+                preserved = std::minmax(static_cast<int>(clipped_a), static_cast<int>(clipped_c));
         }
         install_native_text(buffer, next.text, preserved);
         wrap_dirty = code_wrap || prose_wrap;
