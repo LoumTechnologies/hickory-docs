@@ -4474,4 +4474,45 @@ payloads retain source/binary pairs, controls, failures, captures and run ledger
 SHA-256: `7e50fce5a64ed643a5cb395529c9d3bf4b6c169151a6877086cc44a574f9bc74`.
 The full shared-editor goal remains open.
 
+### GTK PRIMARY exports only a mounted slice — 2026-12-01
+
+The new maintained `--primary-export-only NEW_DIRECTORY` witness exposes a
+production gap in both full and plain GTK builds. It mounts stock and embedded
+controls, delivers real Ctrl+End/Ctrl+A input, then reads PRIMARY through GDK
+without Copy, for many-line and oversized Unicode sources, editable and
+read-only. All eight profiles retain expected/actual bytes, endpoint receipts
+and native images before the aggregate export assertion fails.
+
+Stock exports all 36,000 normalized LF bytes in all four profiles. Hickory's
+many-line fixture reports the full directed source range 32400..0 but exports
+720 of 37,200 authored bytes; its oversized-line fixture reports 31200..0 but
+exports 14,176 of 36,000 bytes. Both permission states reproduce both failures
+in both builds. The ordinary clipboard sentinel remains unchanged and source
+snapshots remain exact. The earlier six-case temporary observation agrees;
+its non-gating exit zero is not an acceptance result. These are same-process
+native-provider reads, not independent-app middle-click paste receipts.
+
+The adapter is unchanged. The existing full-build whole-selection IM-context
+commit/cancel/denial check passes after the verifier helper gains an explicit
+PRIMARY selector; that signal check does not establish OS IME-service behavior.
+Both maintained PRIMARY runs terminate with the intended export assertion,
+without timeout. All four archived native runs reap their owned Xvfb servers.
+
+Next, fix PRIMARY at the source selection boundary and test ownership loss,
+selection collapse, viewport remount, source revision, read-only editing and
+widget teardown. Inspect the native lifecycle before replacing the provider:
+[GTK 4.22.4 GtkTextBuffer](https://raw.githubusercontent.com/GNOME/gtk/4.22.4/gtk/gtktextbuffer.c)
+clears selection when its provider detaches and reference-counts selection
+clipboard registration; [GtkTextView](https://raw.githubusercontent.com/GNOME/gtk/4.22.4/gtk/gtktextview.c)
+registers that buffer during realization. Copy correctness cannot establish
+PRIMARY correctness. Keep the new gate failing until source-aware export is
+implemented and the relevant lifecycle behavior is verified.
+
+Transfer ignored `target/editor-handoff/gtk-primary-export-gap.tar.gz` separately
+if needed. Its 126 checksum-verified payloads retain exact source/binary pairs,
+full/plain libraries, baseline observation, maintained failures, IM-context
+safety run, native images and notes. SHA-256:
+`24e5b4fae21299216b641f2ec675b09cf1c35315341d46c21350efef37cad56c`.
+The shared-editor goal and native Apple/Windows checks remain open.
+
 </book:doc>

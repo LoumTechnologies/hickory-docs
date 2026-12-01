@@ -5433,7 +5433,7 @@ GtkTextBuffer *native(GtkWidget *widget) {
     return gtk_text_view_get_buffer(editor_text_view(widget));
 }
 
-std::string clipboard_text(GtkWidget *editor) {
+std::string clipboard_text(GtkWidget *editor, bool primary = false) {
     struct Transfer {
         GMainLoop *loop;
         gchar *text = nullptr;
@@ -5443,7 +5443,7 @@ std::string clipboard_text(GtkWidget *editor) {
         g_cancellable_cancel(G_CANCELLABLE(data));
         return G_SOURCE_CONTINUE;
     }, cancel);
-    auto *clipboard = gtk_widget_get_clipboard(editor);
+    auto *clipboard = primary ? gtk_widget_get_primary_clipboard(editor) : gtk_widget_get_clipboard(editor);
     gdk_clipboard_read_text_async(clipboard, cancel, +[](GObject *object, GAsyncResult *result, gpointer data) {
         auto &transfer = *static_cast<Transfer *>(data);
         transfer.text = gdk_clipboard_read_text_finish(GDK_CLIPBOARD(object), result, nullptr);
@@ -8769,7 +8769,75 @@ the final states and images. The boundary does not reselect after a failure or
 change the live-room selection assertions; it delivers the preceding gesture's
 pending notifications before the next gesture starts.
 
+Run `--primary-export-only NEW_DIRECTORY` independently to check a different
+boundary: PRIMARY must export the logical selection, not the mounted native
+slice. Real Ctrl+End/Ctrl+A input selects many-line and oversized Unicode sources
+in both stock and embedded controls, editable and read-only. Stock exports its
+normalized native LF text; Hickory must retain authored CRLF bytes. Read PRIMARY
+through GDK without issuing Copy, retain actual/expected bytes and source ranges,
+and verify the ordinary clipboard sentinel stays unchanged. Capture every case
+before failing the aggregate export assertion so a first mismatch cannot hide
+other profiles. These same-process GDK transfers establish native provider
+content, not an independent application's middle-click paste behavior.
+
 <gtkhost:copy id="editor-gtk-primary-replay">
+void check_primary_export(GtkWindow *window, const std::filesystem::path &directory) {
+#ifdef GDK_WINDOWING_X11
+    require(GDK_IS_X11_DISPLAY(gdk_display_get_default()), "PRIMARY export replay requires owned X11");
+    bool exports_match = true;
+    for (bool wide : {false, true}) for (bool embedded : {false, true}) for (bool read_only : {false, true}) {
+        std::string source;
+        for (int row = 0; row < 1200; ++row) source += "row café 🐝 e\u0301 0123456789" + std::string(wide ? " " : "\r\n");
+        const auto expected = embedded ? source : PointerText(source).display;
+        GtkWidget *editor = nullptr;
+        GtkTextView *view;
+        if (embedded) { editor = mount(window, source); view = editor_text_view(editor); }
+        else {
+            view = GTK_TEXT_VIEW(gtk_text_view_new());
+            const auto normalized = PointerText(source).display;
+            gtk_text_buffer_set_text(gtk_text_view_get_buffer(view), normalized.data(), int(normalized.size()));
+            gtk_window_set_child(window, GTK_WIDGET(view)); gtk_window_present(window);
+        }
+        if (embedded) editor_set_native_wrap(editor, wide ? GTK_WRAP_WORD_CHAR : GTK_WRAP_NONE);
+        else gtk_text_view_set_wrap_mode(view, wide ? GTK_WRAP_WORD_CHAR : GTK_WRAP_NONE);
+        gtk_text_view_set_editable(view, !read_only); settle_viewport();
+        const std::string sentinel = "ordinary clipboard remains separate 🐝";
+        gdk_clipboard_set_text(gtk_widget_get_clipboard(GTK_WIDGET(view)), sentinel.c_str());
+        const auto xid = std::to_string(gdk_x11_surface_get_xid(gtk_native_get_surface(GTK_NATIVE(window))));
+        dispatch_pointer({"windowfocus", "--sync", xid, "key", "ctrl+End", "key", "ctrl+a", "sleep", "0.15"});
+        settle_viewport();
+        const auto actual = clipboard_text(GTK_WIDGET(view), true);
+        const auto stem = std::string(wide ? "wide-" : "rows-") + (embedded ? "embedded" : "stock") + (read_only ? "-readonly" : "-editable");
+        std::ofstream(directory / (stem + "-actual.txt"), std::ios::binary) << actual;
+        std::ofstream(directory / (stem + "-expected.txt"), std::ios::binary) << expected;
+        std::ofstream receipt(directory / (stem + ".ini"));
+        receipt << "expectedBytes=" << expected.size() << "\nactualBytes=" << actual.size()
+                << "\nexact=" << (actual == expected) << '\n';
+        if (embedded) {
+            const auto selected = editor_source_selection(editor);
+            require(bool(selected), "PRIMARY source selection unavailable");
+            receipt << "anchor=" << selected->anchor << "\ncaret=" << selected->caret << '\n';
+            require(selected->anchor == hick_editor_utf16_length(editor_snapshot(editor)) && selected->caret == 0,
+                    "PRIMARY fixture did not select the logical whole source");
+            check_text(editor, source);
+        } else {
+            auto *buffer = gtk_text_view_get_buffer(view); GtkTextIter anchor, caret;
+            gtk_text_buffer_get_iter_at_mark(buffer, &anchor, gtk_text_buffer_get_selection_bound(buffer));
+            gtk_text_buffer_get_iter_at_mark(buffer, &caret, gtk_text_buffer_get_insert(buffer));
+            receipt << "anchor=" << gtk_text_iter_get_offset(&anchor) << "\ncaret=" << gtk_text_iter_get_offset(&caret) << '\n';
+            require(gtk_text_iter_get_offset(&anchor) == gtk_text_buffer_get_char_count(buffer) && gtk_text_iter_get_offset(&caret) == 0,
+                    "Stock PRIMARY fixture did not select the native whole source");
+        }
+        require(clipboard_text(GTK_WIDGET(view)) == sentinel, "PRIMARY selection changed the ordinary clipboard");
+        capture_text_view(window, view, directory / (stem + ".png"));
+        exports_match = exports_match && actual == expected;
+    }
+    require(exports_match, "PRIMARY exports only part of the logical source; inspect per-profile actual and expected bytes");
+#else
+    throw std::runtime_error("PRIMARY export replay requires owned X11");
+#endif
+}
+
 void check_primary_gestures(GtkWindow *window, const std::filesystem::path &directory) {
     const std::string source = "one 😀\r\nsecond line\r\n";
     for (const bool embedded : {false, true}) {
@@ -11118,6 +11186,13 @@ int main(int argc, char **argv) {
             check_pointer_vertical(window, directory, std::string_view(argv[1]) == "--pointer-word-oversized-backward-only",
                 true, false, false, false, false, true);
             gtk_window_destroy(window); return 0;
+        }
+        if (argc == 3 && std::string_view(argv[1]) == "--primary-export-only") {
+            const auto directory = std::filesystem::path(argv[2]);
+            require(std::filesystem::create_directory(directory), "Supply a new PRIMARY export directory");
+            require(gtk_init_check(), "GTK could not open a display");
+            auto *window = GTK_WINDOW(gtk_window_new()); gtk_window_set_default_size(window, 560, 216);
+            check_primary_export(window, directory); gtk_window_destroy(window); return 0;
         }
         if (argc == 3 && std::string_view(argv[1]) == "--whole-selection-ime-only") {
             const auto directory = std::filesystem::path(argv[2]);
