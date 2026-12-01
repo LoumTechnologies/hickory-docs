@@ -187,6 +187,7 @@ struct Viewport {
     double horizontal;
     bool display_row = false;
     std::optional<size_t> source_column;
+    bool reveal_caret = false;
 };
 
 struct Checkpoint {
@@ -828,6 +829,8 @@ void Editor::synchronize_scroll() {
 
             }
             installing = false;
+            if (position->reveal_caret && !parked)
+                gtk_text_view_scroll_mark_onscreen(view, gtk_text_buffer_get_insert(buffer));
         }
         previous_scroll = gtk_adjustment_get_value(vertical);
         positioning = false;
@@ -1281,8 +1284,14 @@ Checkpoint Editor::checkpoint() const {
         if (offset < boundaries.size()) {
             gtk_text_view_get_iter_location(view, &first, &glyph);
             const auto source = boundaries[offset];
+            GtkTextIter caret;
+            GdkRectangle cursor;
+            gtk_text_buffer_get_iter_at_mark(buffer, &caret, gtk_text_buffer_get_insert(buffer));
+            gtk_text_view_get_cursor_locations(view, &caret, &cursor, nullptr);
+            const bool caret_visible = !parked && cursor.x >= visible.x && cursor.x < visible.x + visible.width
+                && cursor.y >= visible.y && cursor.y < visible.y + visible.height;
             reading = std::pair{source, Viewport{visible.y - glyph.y,
-                gtk_adjustment_get_value(native_horizontal) - glyph.x, true, source}};
+                gtk_adjustment_get_value(native_horizontal) - glyph.x, true, source, caret_visible}};
         }
     }
     return {retain_source(), selection(), row, reading};
@@ -1335,7 +1344,10 @@ void Editor::finish_action() {
         return;
     }
     history.erase(history.begin() + history_cursor, history.end());
-    history.push_back({std::move(*before), checkpoint()});
+    auto after = checkpoint();
+    const bool visible_edit = before->reading && before->reading->second.reveal_caret;
+    if (after.reading) after.reading->second.reveal_caret = visible_edit;
+    history.push_back({std::move(*before), std::move(after)});
     if (history.size() > 128)
         history.pop_front();
     history_cursor = history.size();

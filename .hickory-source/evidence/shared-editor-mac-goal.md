@@ -260,6 +260,11 @@ The post-fix GTK painted benchmark also passed all four original workloads,
 including the 30.5 MB scaled Blazor source and 15 MB Unicode row. Raw samples,
 input hashes and source-safety limits are in the focused evidence; rich-load
 interference was not requested in that benchmark.
+A subsequent real-key GTK edge replay found that Redo could restore correct
+source while leaving its caret clipped. History now minimally reveals a caret
+that was visible before the edit, after restoring the reading mark. Full/plain
+edge tests and the external replay pass; geometry polling distinguishes GTK's
+transient scroll animation from a settled failure.
 
 These are scoped results, not blanket acceptance of every local behavior. Rich
 performance interference, broader touch/hover and system-IME/browser coverage,

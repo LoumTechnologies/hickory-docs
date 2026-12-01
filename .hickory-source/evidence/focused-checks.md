@@ -16,6 +16,64 @@ and linked against the installed native libraries because system package
 installation requires authentication. No application source was changed for
 that SDK setup.
 
+### GTK edge Redo minimally reveals a previously visible caret
+
+A real-key investigation on private X11/D-Bus moved to the first row's right
+edge, typed `z`, then issued Ctrl+Z and Ctrl+Shift+Z once per profile. Source
+restored exactly in stock GtkTextView and Hickory, but the committed reading-mark
+restoration left the redone caret clipped. The snapshot client now retains
+GTK's strong caret and visible rectangles in buffer pixels, plus the native
+horizontal adjustment. AT-SPI character extents at a newline describe the next
+row rather than this insertion caret; the initial screen-coordinate request was
+also refused by stock GTK. Those queries are not used to assert caret visibility.
+
+Initial captures also showed a typing clip, which proved transient while the
+embedded scroller animated. A settled comparison using the committed product
+fragments and the new observation-only fixture confirmed a separate persistent
+Redo failure: after 500 ms the caret was at x=739 while the viewport spanned
+[426,732). Original typing had settled to [434,740), with a visible caret.
+Stock retained a visible caret in all three states. The comparison's failed
+assertion and source/capture records remain locally; its binary was subsequently
+rebuilt rather than retained as a separate baseline executable.
+
+Checkpoints now preserve whether the edit began at a visible native caret.
+The after-edit checkpoint inherits that intent even if GTK has not completed
+its automatic scroll. Restoring its saved reading mark then asks GTK to minimally
+reveal the caret only when that intent applies and the selection is not parked
+off-window. This preserves context at the left/panned positions while admitting
+the small edge scroll needed by Redo. Original typing retains GTK's own behavior;
+a trial explicit reveal after original typing was removed after the animation
+comparison showed it was unnecessary. Source/write authority is unchanged.
+
+The final external replay exited zero. Each actual key sequence is sent once;
+only geometry/source snapshots are polled, under a two-second deadline, while
+native scrolling settles. Hickory required two observations after typing/Redo
+and one after Undo; stock required one for each. The final redone caret x=739
+lies inside [434,740), and its screenshot was inspected. Stock uses a directly
+mounted view while Hickory includes its scroller, so this asserts visibility in
+each widget's own viewport rather than equal viewport widths or whole-image parity.
+
+The maintained `--accessibility-only` now adds an edge case to its existing zero
+and 80-pixel reading origins. It requires a visible caret through edit and
+Undo/Redo/Undo, with exact CRLF source. Full and optional-feature-free plain GTK
+builds passed. Focused full-profile native parity (nine text/selection/caret/pixel
+states), oversized horizontal traversal, composition and folded-paragraph
+reading/selection checks also passed. These retain existing off-window selection
+behavior rather than revealing a clamped native endpoint. A focused painted
+15,000,000-byte Unicode benchmark also passed 20 exact tail edit/Undo, seek,
+source-adjustment scroll and resize samples. Typing p95 was 18.23 ms through
+paint/capture and process peak RSS 263.47 MiB on this shared host. It runs with
+wrapping off and no rich work; it does not isolate this change's cost.
+
+Accepted external states, notifications, geometry polls and PNGs are in
+`target/editor-linux/gtk-keyboard-edge-final`; focused captures use the
+`gtk-edge-final-*` directories. A checksummed transfer archive at
+`target/editor-handoff/gtk-edge-caret-fixed.tar.gz` includes final source/native
+hashes, the exact investigation scripts and the failed settled comparison log.
+This does not establish real-service IME, whole-source accessibility, Orca,
+Wayland or Apple/Windows acceptance. Broad/post-commit status monitoring remains
+with the maintainer through `just checks-status`.
+
 ### GTK large-file measurements after source reading checkpoints
 
 The history fix adds native glyph geometry to stable checkpoints, so the focused

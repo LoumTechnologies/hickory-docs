@@ -2534,33 +2534,50 @@ void check_accessible_text(GtkWindow *window, const std::filesystem::path &direc
     const auto embedded = replay(editor_text_view(editor), editor, "rust");
     require(baseline == embedded, "GTK accessible text, caret or selection differs from the stock control");
     const std::string wide_source = "one café 🐝 " + std::string(180, 'w') + "\r\nsecond\r\n";
-    for (const auto horizontal : {0.0, 80.0}) {
+    for (const auto horizontal : {0.0, 80.0, -1.0}) {
+        const bool edge = horizontal < 0;
         auto *history = mount(window, wide_source);
         auto *view = editor_text_view(history);
         auto *accessible = GTK_ACCESSIBLE_TEXT(view);
         auto *api = GTK_ACCESSIBLE_TEXT_GET_IFACE(accessible);
-        const unsigned caret = horizontal == 0 ? 4 : 20;
+        const unsigned caret = edge ? 180 : horizontal == 0 ? 4 : 20;
         require(api->set_caret_position(accessible, caret), "Could not place accessible history caret");
         settle_viewport();
         auto *adjustment = gtk_scrollable_get_hadjustment(GTK_SCROLLABLE(view));
-        gtk_adjustment_set_value(adjustment, horizontal);
+        if (edge) gtk_text_view_scroll_mark_onscreen(view, gtk_text_buffer_get_insert(gtk_text_view_get_buffer(view)));
+        else gtk_adjustment_set_value(adjustment, horizontal);
         settle_viewport();
-        require(std::abs(gtk_adjustment_get_value(adjustment) - horizontal) < .5,
+        require(edge || std::abs(gtk_adjustment_get_value(adjustment) - horizontal) < .5,
                 "Could not establish the horizontal history viewport");
+        const auto require_visible_caret = [&] {
+            GtkTextIter insert;
+            GdkRectangle cursor, visible;
+            gtk_text_buffer_get_iter_at_mark(gtk_text_view_get_buffer(view), &insert,
+                                            gtk_text_buffer_get_insert(gtk_text_view_get_buffer(view)));
+            gtk_text_view_get_cursor_locations(view, &insert, &cursor, nullptr);
+            gtk_text_view_get_visible_rect(view, &visible);
+            require(cursor.x >= visible.x && cursor.x < visible.x + visible.width
+                    && cursor.y >= visible.y && cursor.y < visible.y + visible.height,
+                    "GTK history left its previously visible caret outside the viewport");
+        };
+        require_visible_caret();
         auto edited = wide_source;
         edited.insert(g_utf8_offset_to_pointer(wide_source.c_str(), caret) - wide_source.c_str(), "z");
         g_signal_emit_by_name(view, "insert-at-cursor", "z");
+        if (edge) gtk_text_view_scroll_mark_onscreen(view, gtk_text_buffer_get_insert(gtk_text_view_get_buffer(view)));
         settle_viewport();
         check_text(history, edited);
+        require_visible_caret();
         for (const auto backward : {true, false, true}) {
             require(gtk_widget_activate_action(GTK_WIDGET(view), backward ? "text.undo" : "text.redo", nullptr),
                     "Could not invoke accessible history action");
             settle_viewport();
             check_text(history, backward ? wide_source : edited);
-            require(std::abs(gtk_adjustment_get_value(adjustment) - horizontal) < .5,
+            require(edge || std::abs(gtk_adjustment_get_value(adjustment) - horizontal) < .5,
                     "GTK history moved the horizontal reading position");
+            require_visible_caret();
         }
-        capture_text_view(window, view, directory / (horizontal == 0 ? "history-origin.png" : "history-panned.png"));
+        capture_text_view(window, view, directory / (edge ? "history-edge.png" : horizontal == 0 ? "history-origin.png" : "history-panned.png"));
     }
     std::cout << "Matched four GTK accessible-text states, Unicode range setters and source-mapped edits against GtkTextView\n";
 #else
@@ -2798,6 +2815,12 @@ int service_ime_client(const std::string& profile, const std::filesystem::path& 
             GtkTextIter visible_native;
             gtk_text_view_get_visible_rect(state.view, &visible);
             gtk_text_view_get_iter_at_location(state.view, &visible_native, visible.x, visible.y);
+            GdkRectangle caret_rect;
+            gtk_text_view_get_cursor_locations(state.view, &caret, &caret_rect, nullptr);
+            const auto rectangle_json = [](const GdkRectangle& value) {
+                return "[" + std::to_string(value.x) + "," + std::to_string(value.y) + ","
+                    + std::to_string(value.width) + "," + std::to_string(value.height) + "]";
+            };
             auto selection = SourceSelection{offset(anchor), offset(caret)};
             auto source = std::string(text.get());
             if (state.editor) {
@@ -2824,6 +2847,11 @@ int service_ime_client(const std::string& profile, const std::filesystem::path& 
                 + ",\"sourceColumn\":" + (state.editor ? std::to_string(gtk_adjustment_get_value(editor_source_columns(state.editor))) : "null")
                 + ",\"width\":" + std::to_string(gtk_widget_get_width(GTK_WIDGET(state.window)))
                 + ",\"visibleNativeUtf16\":" + std::to_string(offset(visible_native))
+                + ",\"caretBufferRect\":" + rectangle_json(caret_rect)
+                + ",\"visibleBufferRect\":" + rectangle_json(visible)
+                + ",\"horizontalValue\":" + std::to_string(gtk_adjustment_get_value(gtk_scrollable_get_hadjustment(GTK_SCROLLABLE(state.view))))
+                + ",\"horizontalUpper\":" + std::to_string(gtk_adjustment_get_upper(gtk_scrollable_get_hadjustment(GTK_SCROLLABLE(state.view))))
+                + ",\"horizontalPage\":" + std::to_string(gtk_adjustment_get_page_size(gtk_scrollable_get_hadjustment(GTK_SCROLLABLE(state.view))))
                 + ",\"anchor\":" + std::to_string(selection.anchor) + ",\"caret\":" + std::to_string(selection.caret)
                 + ",\"control\":" + ime_json(std::to_string(reinterpret_cast<std::uintptr_t>(state.view))) + ",\"focused\":" + (gtk_widget_has_focus(GTK_WIDGET(state.view)) ? "true" : "false")
                 + ",\"visualRows\":" + std::to_string(rows) + ",\"logicalRows\":" + std::to_string(gtk_text_buffer_get_line_count(state.buffer))
