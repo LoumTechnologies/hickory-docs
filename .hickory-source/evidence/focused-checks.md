@@ -6357,4 +6357,37 @@ full/plain/control binaries, both Rust libraries, native results/captures,
 terminal receipts and build/run helpers. GTK/AT-SPI dependencies are not included.
 Archive SHA-256: `5f7360ad1747fe6c2701f76608293c354379de67257ce27a99bb6e6b52ff3be9`.
 
+### Bound GTK accessibility edit work with exact receipts — 2026-12-01
+
+The maintained GTK adapter now derives notification text from exact single-edit
+receipts, with CRLF-safe neighboring context and a full-worker fallback when a
+receipt is absent, oversized or incompatible. Unchanged oversized paragraphs
+share immutable Pango analysis after current line-boundary validation; edits
+inside a paragraph rebuild it. Returned word bytes retain only the payload.
+
+Focused full/plain native logical checks passed: 40 stock comparisons, prefix
+edit and Undo sharing the original payload, inside-paragraph rebuild, CRLF
+split/join and two Undos, language reversion and held bytes after root release.
+External astral insertion, selected emoji replacement and Undo/Redo passed on
+both receipt and forced-full paths with matching native source/events. External
+Return on the oversized paragraph and combining input on many short lines with
+the plain build also passed. For
+those tail edits the trace reports 10–14 payload source bytes plus one semantic
+boundary byte, versus 330222–330226 bytes on the full path. These counters do
+not include coordinate-index construction, GetText, allocations or rendering;
+they do not establish a latency bound. Source snapshot and test results are
+under `target/editor-linux/gtk-receipt-delta-v4-*` (ignored; transfer separately).
+
+Transfer `target/editor-handoff/receipt-delta-replay.tar.gz` separately (173
+payloads; SHA-256 `2016c2f42e24d5739b77be193a14ad369cfdaab19133c2fd99f7bdd84560f90a`).
+It retains the final source snapshot, full/plain binaries and Rust libraries,
+native results and external driver. GTK/AT-SPI dependencies are not bundled.
+
+Apple/Windows native acceptance, visual-line/Unicode-separator layout and the
+remaining large-file responsiveness/performance requirements remain open.
+Run the native steps below on the Mac; do not count Linux evidence as native
+Apple or Windows verification. After this commit use `just checks-status` to
+inspect the thorough post-commit checks; the agent has not monitored them.
+
+
 </book:doc>

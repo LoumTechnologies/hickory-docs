@@ -4613,6 +4613,95 @@ void check_accessible_granularity(GtkWindow *window, const std::filesystem::path
             const auto after = editor_source_selection(editor).value();
             require(after.anchor == before.anchor && after.caret == before.caret, "Accessible text queries moved the source selection");
             if (logical_only) {
+                using Bytes = std::unique_ptr<GBytes, decltype(&g_bytes_unref)>;
+                const auto word_at = [&](unsigned point, unsigned &first, unsigned &last) -> Bytes {
+                    const auto until = g_get_monotonic_time() + 10 * G_TIME_SPAN_SECOND;
+                    do {
+                        Bytes bytes(api->get_contents_at(accessible, point, GTK_ACCESSIBLE_TEXT_GRANULARITY_WORD, &first, &last), g_bytes_unref);
+                        auto *unexpected = gtk_test_accessible_check_state(GTK_ACCESSIBLE(accessible), GTK_ACCESSIBLE_STATE_BUSY, FALSE);
+                        const bool ready = unexpected == nullptr; g_free(unexpected);
+                        if (bytes && ready) return bytes;
+                        while (g_main_context_iteration(nullptr, FALSE)) {} g_usleep(1000);
+                    } while (g_get_monotonic_time() < until);
+                    throw std::runtime_error("Edited paragraph semantics did not become ready");
+                };
+                const auto text_of = [](GBytes *bytes) {
+                    gsize size = 0; const auto *data = static_cast<const char *>(g_bytes_get_data(bytes, &size));
+                    if (size && data[size - 1] == '\0') --size;
+                    return std::string(data, size);
+                };
+                unsigned old_first = 0, old_last = 0, next_first = 0, next_last = 0;
+                auto original_word = word_at(unsigned(length / 2), old_first, old_last);
+                const auto original_text = text_of(original_word.get());
+                const auto *original_pointer = g_bytes_get_data(original_word.get(), nullptr);
+                require(editor_reveal(editor, 0), "Could not place prefix edit before cached paragraph");
+                g_signal_emit_by_name(view, "insert-at-cursor", "Z"); check_text(editor, "Z" + source);
+                auto shifted = word_at(unsigned(length / 2 + 1), next_first, next_last);
+                require(next_first == old_first + 1 && next_last == old_last + 1 && text_of(shifted.get()) == original_text
+                    && g_bytes_get_data(shifted.get(), nullptr) == original_pointer, "Untouched paragraph payload was rebuilt or misbased after prefix edit");
+                require(gtk_widget_activate_action(GTK_WIDGET(view), "text.undo", nullptr), "Prefix cache edit Undo unavailable");
+                check_text(editor, source);
+                auto restored = word_at(unsigned(length / 2), next_first, next_last);
+                require(next_first == old_first && next_last == old_last && text_of(restored.get()) == original_text
+                    && g_bytes_get_data(restored.get(), nullptr) == original_pointer, "Prefix Undo did not retain the proven paragraph payload");
+                HickEditorRange paragraph;
+                require(hick_editor_line_utf16(editor_snapshot(editor), 1, &paragraph) == HICK_EDITOR_OK, "Could not find cached paragraph source");
+                size_t paragraph_base = 0;
+                auto coordinates = editor_capture_document_coordinates(editor);
+                require(coordinates && hick_editor_projection_from_utf16(coordinates.get(), paragraph.start, &paragraph_base) == HICK_EDITOR_OK,
+                    "Could not map cached paragraph head");
+                unsigned head_first = 0, head_last = 0;
+                auto head = word_at(unsigned(paragraph_base), head_first, head_last);
+                const auto head_text = text_of(head.get());
+                require(editor_reveal(editor, paragraph.start), "Could not place edit inside cached paragraph");
+                g_signal_emit_by_name(view, "insert-at-cursor", "Q");
+                auto edited = source; edited.insert(edited.find("Word"), "Q"); check_text(editor, edited);
+                auto changed = word_at(unsigned(paragraph_base), next_first, next_last);
+                require(next_first == head_first && next_last == head_last + 1 && text_of(changed.get()) == "Q" + head_text
+                    && g_bytes_get_data(changed.get(), nullptr) != g_bytes_get_data(head.get(), nullptr),
+                    "Changed paragraph reused stale logical analysis");
+                require(gtk_widget_activate_action(GTK_WIDGET(view), "text.undo", nullptr), "Paragraph cache edit Undo unavailable");
+                check_text(editor, source);
+                auto original_head = word_at(unsigned(paragraph_base), next_first, next_last);
+                require(next_first == head_first && next_last == head_last && text_of(original_head.get()) == head_text,
+                    "Changed paragraph Undo did not restore logical ranges");
+                g_key_file_set_boolean(receipt.get(), "edits", "prefixSharedPayload", TRUE);
+                g_key_file_set_boolean(receipt.get(), "edits", "prefixUndoSharedPayload", TRUE);
+                g_key_file_set_boolean(receipt.get(), "edits", "insideEditRebuiltPayload", TRUE);
+                const auto split_byte = source.find("Word", source.size() / 2);
+                size_t split_source = 0, split_scalar = 0;
+                require(split_byte != std::string::npos
+                    && hick_editor_byte_to_utf16(editor_snapshot(editor), split_byte, &split_source) == HICK_EDITOR_OK,
+                    "Could not place paragraph split");
+                coordinates = editor_capture_document_coordinates(editor);
+                require(coordinates && hick_editor_projection_from_utf16(coordinates.get(), split_source, &split_scalar) == HICK_EDITOR_OK,
+                    "Could not map paragraph split");
+                unsigned split_first = 0, split_last = 0;
+                auto split_word = word_at(unsigned(split_scalar), split_first, split_last);
+                const auto split_text = text_of(split_word.get());
+                require(editor_reveal(editor, split_source), "Could not reveal paragraph split");
+                g_signal_emit_by_name(view, "insert-at-cursor", "\n");
+                auto divided = source; divided.insert(split_byte, "\r\n"); check_text(editor, divided);
+                auto right_word = word_at(unsigned(split_scalar + 1), next_first, next_last);
+                require(next_first == split_first + 1 && next_last == split_last + 1 && text_of(right_word.get()) == split_text,
+                    "Split paragraph did not produce correct logical ranges");
+                require(editor_reveal(editor, split_source + 2), "Could not reveal paragraph join");
+                g_signal_emit_by_name(view, "backspace"); check_text(editor, source);
+                auto joined_word = word_at(unsigned(split_scalar), next_first, next_last);
+                require(next_first == split_first && next_last == split_last && text_of(joined_word.get()) == split_text,
+                    "Joined paragraph did not rebuild correct logical ranges");
+                require(gtk_widget_activate_action(GTK_WIDGET(view), "text.undo", nullptr), "Paragraph join Undo unavailable");
+                check_text(editor, divided);
+                right_word = word_at(unsigned(split_scalar + 1), next_first, next_last);
+                require(next_first == split_first + 1 && next_last == split_last + 1 && text_of(right_word.get()) == split_text,
+                    "Paragraph join Undo lost its split ranges");
+                require(gtk_widget_activate_action(GTK_WIDGET(view), "text.undo", nullptr), "Paragraph split Undo unavailable");
+                check_text(editor, source);
+                joined_word = word_at(unsigned(split_scalar), next_first, next_last);
+                require(next_first == split_first && next_last == split_last && text_of(joined_word.get()) == split_text,
+                    "Paragraph split Undo lost its joined ranges");
+                g_key_file_set_boolean(receipt.get(), "edits", "splitJoinUndoRanges", TRUE);
+                coordinates.reset();
                 auto *context = gtk_text_view_get_ltr_context(view);
                 auto *original_language = pango_context_get_language(context);
                 const std::string original = original_language ? pango_language_to_string(original_language) : "";

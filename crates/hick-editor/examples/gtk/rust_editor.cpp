@@ -1724,22 +1724,47 @@ std::string accessible_language(GtkTextView *view) {
     auto *language = pango_context_get_language(gtk_text_view_get_ltr_context(view));
     return language ? pango_language_to_string(language) : "";
 }
+std::string accessible_plain_text(std::string_view source);
 struct AccessibleSemanticIndex {
-    struct Paragraph {
-        HickEditorRange source;
-        size_t base;
+    struct Payload {
         std::string text;
         std::vector<uint32_t> bytes, cursors, words, sentences;
     };
+    struct Paragraph {
+        HickEditorRange source;
+        size_t base;
+        std::shared_ptr<const Payload> data;
+    };
     std::string language;
+    DocumentCoordinates coordinates{nullptr, hick_editor_projection_close};
     std::vector<Paragraph> paragraphs;
+    size_t source_read_bytes = 0, reused = 0, rebuilt = 0;
 };
+std::shared_ptr<const AccessibleSemanticIndex::Payload> accessible_paragraph_data(std::string_view text, const std::string &language) {
+    const auto length = size_t(g_utf8_strlen(text.data(), text.size()));
+    if (text.size() > G_MAXINT || length >= G_MAXINT || text.find("\xe2\x80\xa8") != std::string_view::npos
+        || text.find("\xe2\x80\xa9") != std::string_view::npos) return {};
+    auto data = std::make_shared<AccessibleSemanticIndex::Payload>();
+    data->text = std::string(text); data->bytes.reserve(length + 1);
+    for (size_t at = 0; at < text.size();)
+        { data->bytes.push_back(uint32_t(at)); at = size_t(g_utf8_next_char(text.data() + at) - text.data()); }
+    data->bytes.push_back(uint32_t(text.size()));
+    std::vector<PangoLogAttr> attrs(length + 1);
+    pango_get_log_attrs(text.data(), int(text.size()), -1,
+        language.empty() ? nullptr : pango_language_from_string(language.c_str()), attrs.data(), int(attrs.size()));
+    for (size_t at = 0; at <= length; ++at) {
+        if (attrs[at].is_cursor_position) data->cursors.push_back(uint32_t(at));
+        if (attrs[at].is_word_start) data->words.push_back(uint32_t(at));
+        if (attrs[at].is_sentence_start) data->sentences.push_back(uint32_t(at));
+    }
+    return data;
+}
 std::shared_ptr<const AccessibleSemanticIndex> prepare_accessible_semantics(
-    const HickEditorSnapshot *source, const std::string &display, const std::string &language) {
-    auto result = std::make_shared<AccessibleSemanticIndex>();
-    result->language = language;
-    DocumentCoordinates coordinates(hick_editor_projection_open(source), hick_editor_projection_close);
-    if (!coordinates) return result;
+    const HickEditorSnapshot *source, const std::string &display, const std::string &language, size_t source_read_bytes = 0) {
+    auto result = std::make_shared<AccessibleSemanticIndex>(); result->language = language;
+    result->source_read_bytes = source_read_bytes;
+    result->coordinates = DocumentCoordinates(hick_editor_projection_open(source), hick_editor_projection_close);
+    if (!result->coordinates) return result;
     size_t begin = 0, base = 0;
     while (begin < display.size()) {
         const auto found = display.find('\n', begin);
@@ -1747,77 +1772,121 @@ std::shared_ptr<const AccessibleSemanticIndex> prepare_accessible_semantics(
         const bool terminated = found != std::string::npos;
         const std::string_view text(display.data() + begin, end - begin);
         const auto length = size_t(g_utf8_strlen(text.data(), text.size()));
-        if (text.size() > window_units && text.size() <= G_MAXINT && length < G_MAXINT
-            && text.find("\xe2\x80\xa8") == std::string_view::npos && text.find("\xe2\x80\xa9") == std::string_view::npos) {
+        if (text.size() > window_units) {
             size_t first, last, row; HickEditorRange line;
-            if (hick_editor_projection_to_utf16(coordinates.get(), base, &first) == HICK_EDITOR_OK
-                && hick_editor_projection_to_utf16(coordinates.get(), base + length + size_t(terminated), &last) == HICK_EDITOR_OK
+            if (hick_editor_projection_to_utf16(result->coordinates.get(), base, &first) == HICK_EDITOR_OK
+                && hick_editor_projection_to_utf16(result->coordinates.get(), base + length + size_t(terminated), &last) == HICK_EDITOR_OK
                 && hick_editor_line_at(source, first, &row) == HICK_EDITOR_OK
                 && hick_editor_line_utf16(source, row, &line) == HICK_EDITOR_OK
                 && line.start == first && line.end == last && last - first > window_units) {
-                AccessibleSemanticIndex::Paragraph paragraph{line, base, std::string(text), {}, {}, {}, {}};
-                paragraph.bytes.reserve(length + 1);
-                for (size_t at = 0; at < text.size();)
-                    { paragraph.bytes.push_back(uint32_t(at)); at = size_t(g_utf8_next_char(text.data() + at) - text.data()); }
-                paragraph.bytes.push_back(uint32_t(text.size()));
-                std::vector<PangoLogAttr> attrs(length + 1);
-                pango_get_log_attrs(text.data(), int(text.size()), -1,
-                    language.empty() ? nullptr : pango_language_from_string(language.c_str()), attrs.data(), int(attrs.size()));
-                for (size_t at = 0; at <= length; ++at) {
-                    if (attrs[at].is_cursor_position) paragraph.cursors.push_back(uint32_t(at));
-                    if (attrs[at].is_word_start) paragraph.words.push_back(uint32_t(at));
-                    if (attrs[at].is_sentence_start) paragraph.sentences.push_back(uint32_t(at));
-                }
-                result->paragraphs.push_back(std::move(paragraph));
+                auto data = accessible_paragraph_data(text, language);
+                if (data) { result->paragraphs.push_back({line, base, std::move(data)}); ++result->rebuilt; }
             }
         }
-        base += length + size_t(terminated);
-        begin = end + size_t(terminated);
+        base += length + size_t(terminated); begin = end + size_t(terminated);
     }
     return result;
 }
 
+bool accessible_paragraph_range(const HickEditorSnapshot *source, HickEditorRange line, size_t &materialized_bytes) {
+    size_t row; HickEditorRange actual;
+    if (hick_editor_line_at(source, line.start, &row) != HICK_EDITOR_OK
+        || hick_editor_line_utf16(source, row, &actual) != HICK_EDITOR_OK
+        || actual.start != line.start || actual.end != line.end) return false;
+    const auto boundary = [&](size_t point) {
+        const auto text = read(source, point - 1, point);
+        if (text) materialized_bytes += text->size();
+        return text == "\n";
+    };
+    return (!line.start || boundary(line.start))
+        && (line.end == hick_editor_utf16_length(source) || boundary(line.end));
+}
+std::shared_ptr<const AccessibleSemanticIndex> update_accessible_semantics(
+    const AccessibleSemanticIndex &previous, const HickEditorSnapshot *source, DocumentCoordinates coordinates,
+    HickEditorRange removed, HickEditorRange inserted) {
+    auto result = std::make_shared<AccessibleSemanticIndex>(); result->language = previous.language;
+    result->coordinates = std::move(coordinates);
+    for (const auto &paragraph : previous.paragraphs) {
+        auto line = paragraph.source;
+        if (line.end <= removed.start) {}
+        else if (line.start >= removed.end) {
+            line.start = inserted.end + (line.start - removed.end);
+            line.end = inserted.end + (line.end - removed.end);
+        } else continue;
+        size_t base;
+        if (accessible_paragraph_range(source, line, result->source_read_bytes)
+            && hick_editor_projection_from_utf16(result->coordinates.get(), line.start, &base) == HICK_EDITOR_OK) {
+            result->paragraphs.push_back({line, base, paragraph.data}); ++result->reused;
+        }
+    }
+    size_t first, last;
+    if (hick_editor_line_at(source, inserted.start, &first) != HICK_EDITOR_OK
+        || hick_editor_line_at(source, inserted.end, &last) != HICK_EDITOR_OK) return {};
+    for (size_t row = first; row <= last; ++row) {
+        HickEditorRange line; size_t base;
+        if (hick_editor_line_utf16(source, row, &line) != HICK_EDITOR_OK) return {};
+        if (line.end - line.start <= window_units || !accessible_paragraph_range(source, line, result->source_read_bytes)) continue;
+        if (std::any_of(result->paragraphs.begin(), result->paragraphs.end(), [&](const auto &p) {
+            return p.source.start == line.start && p.source.end == line.end; })) continue;
+        const auto text = read(source, line.start, line.end);
+        if (!text || hick_editor_projection_from_utf16(result->coordinates.get(), line.start, &base) != HICK_EDITOR_OK) return {};
+        result->source_read_bytes += text->size();
+        auto display = accessible_plain_text(*text);
+        if (!display.empty() && display.back() == '\n') display.pop_back();
+        auto data = accessible_paragraph_data(display, result->language);
+        if (data) { result->paragraphs.push_back({line, base, std::move(data)}); ++result->rebuilt; }
+    }
+    std::sort(result->paragraphs.begin(), result->paragraphs.end(), [](const auto &a, const auto &b) { return a.source.start < b.source.start; });
+    return result;
+}
 GBytes *Editor::accessible_semantic_contents(HickEditorRange line, size_t offset,
     GtkAccessibleTextGranularity granularity, unsigned *start, unsigned *end) {
     accessibility_changed();
     if (!accessible_semantics || !accessible_announced_source
         || !hick_editor_snapshot_matches(accessible_announced_source.get(), published_snapshot())
+        || !hick_editor_projection_matches(accessible_semantics->coordinates.get(), published_snapshot())
         || accessible_semantics->language != accessible_language(view) || granularity == GTK_ACCESSIBLE_TEXT_GRANULARITY_LINE) return nullptr;
     const auto &paragraphs = accessible_semantics->paragraphs;
     auto at = std::lower_bound(paragraphs.begin(), paragraphs.end(), line.start,
         [](const auto &paragraph, size_t source) { return paragraph.source.start < source; });
     if (at == paragraphs.end() || at->source.start != line.start || at->source.end != line.end || offset < at->base) return nullptr;
-    const auto length = at->bytes.size() - 1, local = offset - at->base;
+    const auto &data = *at->data;
+    const auto length = data.bytes.size() - 1, local = offset - at->base;
     if (local > length) return nullptr;
     size_t first = local, last = local;
     if (granularity == GTK_ACCESSIBLE_TEXT_GRANULARITY_PARAGRAPH) { first = 0; last = length; }
     else {
-        const auto &boundaries = granularity == GTK_ACCESSIBLE_TEXT_GRANULARITY_CHARACTER ? at->cursors
-            : granularity == GTK_ACCESSIBLE_TEXT_GRANULARITY_WORD ? at->words : at->sentences;
+        const auto &boundaries = granularity == GTK_ACCESSIBLE_TEXT_GRANULARITY_CHARACTER ? data.cursors
+            : granularity == GTK_ACCESSIBLE_TEXT_GRANULARITY_WORD ? data.words : data.sentences;
         auto next = std::upper_bound(boundaries.begin(), boundaries.end(), local);
         if (granularity != GTK_ACCESSIBLE_TEXT_GRANULARITY_CHARACTER)
             first = next == boundaries.begin() ? 0 : *std::prev(next);
         last = next == boundaries.end() ? length : *next;
     }
     if (start) *start = unsigned(at->base + first); if (end) *end = unsigned(at->base + last);
-    auto *owner = new std::shared_ptr<const AccessibleSemanticIndex>(accessible_semantics);
-    return g_bytes_new_with_free_func(at->text.data() + at->bytes[first], at->bytes[last] - at->bytes[first],
-        +[](gpointer data) { delete static_cast<std::shared_ptr<const AccessibleSemanticIndex> *>(data); }, owner);
+    auto *owner = new std::shared_ptr<const AccessibleSemanticIndex::Payload>(at->data);
+    return g_bytes_new_with_free_func(data.text.data() + data.bytes[first], data.bytes[last] - data.bytes[first],
+        +[](gpointer data) { delete static_cast<std::shared_ptr<const AccessibleSemanticIndex::Payload> *>(data); }, owner);
 }
 #endif
 #if GTK_CHECK_VERSION(4, 22, 0)
 struct SourceAccessibleRequest {
     Snapshot before, after;
     std::string language;
+    std::shared_ptr<const AccessibleSemanticIndex> previous;
+    bool force_full = g_getenv("HICKORY_A11Y_FORCE_FULL_DELTA") != nullptr;
     GWeakRef view;
-    SourceAccessibleRequest(Snapshot before, Snapshot after, std::string language, GtkTextView *widget)
-        : before(std::move(before)), after(std::move(after)), language(std::move(language)) { g_weak_ref_init(&view, G_OBJECT(widget)); }
+    SourceAccessibleRequest(Snapshot before, Snapshot after, std::string language,
+        std::shared_ptr<const AccessibleSemanticIndex> previous, GtkTextView *widget)
+        : before(std::move(before)), after(std::move(after)), language(std::move(language)), previous(std::move(previous)) { g_weak_ref_init(&view, G_OBJECT(widget)); }
     ~SourceAccessibleRequest() { g_weak_ref_clear(&view); }
 };
 struct SourceAccessibleDelta {
     unsigned first, old_end, new_end;
     std::string removed, inserted;
     std::shared_ptr<const AccessibleSemanticIndex> semantics;
+    size_t source_bytes = 0;
+    bool bounded = false;
 };
 std::string accessible_plain_text(std::string_view source) {
     std::string display;
@@ -1831,10 +1900,92 @@ std::string accessible_plain_text(std::string_view source) {
     return display;
 }
 
+struct AccessibleReceiptWindow {
+    HickEditorRange removed, inserted;
+    size_t base, source_bytes;
+    std::string before, after;
+};
+std::optional<AccessibleReceiptWindow> accessible_receipt_window(const SourceAccessibleRequest &request, const HickEditorProjection *next) {
+    if (request.force_full || !request.before || !request.previous
+        || !hick_editor_projection_matches(request.previous->coordinates.get(), request.before.get())) return {};
+    const auto *old = request.before.get(), *source = request.after.get();
+    HickEditorRange removed{}, inserted{};
+    if (hick_editor_snapshot_change(source, old, &removed, &inserted) != HICK_EDITOR_OK
+        || removed.end - removed.start > 65536 || inserted.end - inserted.start > 65536) return {};
+    size_t first, old_last, new_first, new_last, start, old_end, new_end;
+    if (hick_editor_byte_to_utf16(old, removed.start, &first) != HICK_EDITOR_OK
+        || hick_editor_byte_to_utf16(old, removed.end, &old_last) != HICK_EDITOR_OK
+        || hick_editor_byte_to_utf16(source, inserted.start, &new_first) != HICK_EDITOR_OK || first != new_first
+        || hick_editor_byte_to_utf16(source, inserted.end, &new_last) != HICK_EDITOR_OK
+        || hick_editor_utf16_to_scalar(old, first, &start) != HICK_EDITOR_OK
+        || hick_editor_utf16_to_scalar(old, old_last, &old_end) != HICK_EDITOR_OK
+        || hick_editor_utf16_to_scalar(source, new_last, &new_end) != HICK_EDITOR_OK) return {};
+    auto left = start ? start - 1 : 0;
+    size_t left_units, old_left, new_left;
+    while (true) {
+        if (hick_editor_scalar_to_utf16(old, left, &left_units) != HICK_EDITOR_OK) return {};
+        if (hick_editor_projection_from_utf16(request.previous->coordinates.get(), left_units, &old_left) == HICK_EDITOR_OK
+            && hick_editor_projection_from_utf16(next, left_units, &new_left) == HICK_EDITOR_OK) break;
+        if (!left) return {}; --left;
+    }
+    if (old_left != new_left) return {};
+    const auto old_count = hick_editor_scalar_length(old), new_count = hick_editor_scalar_length(source);
+    auto suffix = std::min(size_t(2), old_count - old_end);
+    size_t old_right, new_right, ignored;
+    while (true) {
+        if (suffix > new_count - new_end
+            || hick_editor_scalar_to_utf16(old, old_end + suffix, &old_right) != HICK_EDITOR_OK
+            || hick_editor_scalar_to_utf16(source, new_end + suffix, &new_right) != HICK_EDITOR_OK) return {};
+        if (hick_editor_projection_from_utf16(request.previous->coordinates.get(), old_right, &ignored) == HICK_EDITOR_OK
+            && hick_editor_projection_from_utf16(next, new_right, &ignored) == HICK_EDITOR_OK) break;
+        if (old_end + suffix == old_count) return {}; ++suffix;
+    }
+    const auto before = read(old, left_units, old_right), after = read(source, left_units, new_right);
+    if (!before || !after) return {};
+    return AccessibleReceiptWindow{{first, old_last}, {new_first, new_last}, old_left, before->size() + after->size(),
+        accessible_plain_text(*before), accessible_plain_text(*after)};
+}
+std::unique_ptr<SourceAccessibleDelta> source_accessible_delta(const SourceAccessibleRequest &request) {
+    DocumentCoordinates next(hick_editor_projection_open(request.after.get()), hick_editor_projection_close);
+    auto window = accessible_receipt_window(request, next.get());
+    std::string before, after; size_t base = 0, source_bytes = 0;
+    std::shared_ptr<const AccessibleSemanticIndex> semantics;
+    if (window) {
+        base = window->base; source_bytes = window->source_bytes;
+        before = std::move(window->before); after = std::move(window->after);
+        if (request.previous->language == request.language)
+            semantics = update_accessible_semantics(*request.previous, request.after.get(), std::move(next), window->removed, window->inserted);
+        if (!semantics) {
+            const auto text = read(request.after.get(), 0, hick_editor_utf16_length(request.after.get()));
+            if (!text) return {};
+            semantics = prepare_accessible_semantics(request.after.get(), accessible_plain_text(*text), request.language, text->size());
+        }
+    } else {
+        const auto old = request.before ? read(request.before.get(), 0, hick_editor_utf16_length(request.before.get())) : std::optional<std::string>{std::string{}};
+        const auto text = read(request.after.get(), 0, hick_editor_utf16_length(request.after.get()));
+        if (!old || !text) return {};
+        source_bytes = old->size() + text->size();
+        before = accessible_plain_text(*old); after = accessible_plain_text(*text);
+        semantics = prepare_accessible_semantics(request.after.get(), after, request.language);
+    }
+    size_t prefix = 0, suffix = 0;
+    while (prefix < before.size() && prefix < after.size() && before[prefix] == after[prefix]) ++prefix;
+    while (prefix && prefix < before.size() && (uint8_t(before[prefix]) & 0xc0) == 0x80) --prefix;
+    while (suffix < before.size() - prefix && suffix < after.size() - prefix
+        && before[before.size() - suffix - 1] == after[after.size() - suffix - 1]) ++suffix;
+    while (suffix && (uint8_t(before[before.size() - suffix]) & 0xc0) == 0x80) --suffix;
+    const auto first = unsigned(base + g_utf8_strlen(before.data(), prefix));
+    const auto removed = before.size() - prefix - suffix, inserted = after.size() - prefix - suffix;
+    return std::make_unique<SourceAccessibleDelta>(SourceAccessibleDelta{first,
+        first + unsigned(g_utf8_strlen(before.data() + prefix, removed)), first + unsigned(g_utf8_strlen(after.data() + prefix, inserted)),
+        before.substr(prefix, removed), after.substr(prefix, inserted), std::move(semantics), source_bytes, bool(window)});
+}
+
 void Editor::accessibility_changed() {
     if (!accessible_active || !view || installing || grouping || pending || preediting || ime_checkpoint) return;
     if (accessible_announced_source && hick_editor_snapshot_matches(accessible_announced_source.get(), published_snapshot())
-        && accessible_semantics && accessible_semantics->language == accessible_language(view)) {
+        && accessible_semantics && hick_editor_projection_matches(accessible_semantics->coordinates.get(), published_snapshot())
+        && accessible_semantics->language == accessible_language(view)) {
         gtk_accessible_update_state(GTK_ACCESSIBLE(view), GTK_ACCESSIBLE_STATE_BUSY, FALSE, -1);
         return;
     }
@@ -1859,6 +2010,9 @@ void Editor::accessibility_changed() {
                 && request.language == accessible_language(editor->view)
                 && !editor->installing && !editor->grouping && !editor->pending && !editor->ime_checkpoint) {
                 editor->accessible_semantics = delta->semantics;
+                if (g_getenv("HICKORY_A11Y_TRACE_DELTA")) g_printerr("A11Y_DELTA mode=%s payload_source_bytes=%zu semantic_source_bytes=%zu reused=%zu rebuilt=%zu\n",
+                    delta->bounded ? "receipt" : "full", delta->source_bytes, delta->semantics->source_read_bytes,
+                    delta->semantics->reused, delta->semantics->rebuilt);
                 const auto publish = [&](GtkAccessibleTextContentChange kind, unsigned last, const std::string &text) {
                     if (last == delta->first) return;
                     editor->accessible_payload = AccessiblePayload{delta->first, last, text};
@@ -1881,28 +2035,12 @@ void Editor::accessibility_changed() {
     }, nullptr);
     Snapshot before(accessible_announced_source ? hick_editor_preview_replace(accessible_announced_source.get(), 0, 0, nullptr, 0) : nullptr, hick_editor_release);
     Snapshot after(hick_editor_preview_replace(published_snapshot(), 0, 0, nullptr, 0), hick_editor_release);
-    g_task_set_task_data(task, new SourceAccessibleRequest(std::move(before), std::move(after), accessible_language(view), view),
+    g_task_set_task_data(task, new SourceAccessibleRequest(std::move(before), std::move(after), accessible_language(view), accessible_semantics, view),
         +[](gpointer data) { delete static_cast<SourceAccessibleRequest *>(data); });
     g_task_run_in_thread(task, +[](GTask *task, gpointer, gpointer data, GCancellable *) {
         const auto &request = *static_cast<SourceAccessibleRequest *>(data);
-        const auto old = request.before ? read(request.before.get(), 0, hick_editor_utf16_length(request.before.get())) : std::optional<std::string>{std::string{}};
-        const auto next = read(request.after.get(), 0, hick_editor_utf16_length(request.after.get()));
-        if (!old || !next) { g_task_return_pointer(task, nullptr, nullptr); return; }
-        const auto before = accessible_plain_text(*old), after = accessible_plain_text(*next);
-        size_t prefix = 0, suffix = 0;
-        while (prefix < before.size() && prefix < after.size() && before[prefix] == after[prefix]) ++prefix;
-        while (prefix && prefix < before.size() && (uint8_t(before[prefix]) & 0xc0) == 0x80) --prefix;
-        while (suffix < before.size() - prefix && suffix < after.size() - prefix
-            && before[before.size() - suffix - 1] == after[after.size() - suffix - 1]) ++suffix;
-        while (suffix && (uint8_t(before[before.size() - suffix]) & 0xc0) == 0x80) --suffix;
-        const auto first = unsigned(g_utf8_strlen(before.data(), prefix));
-        const auto removed = before.size() - prefix - suffix, inserted = after.size() - prefix - suffix;
-        g_task_return_pointer(task, new SourceAccessibleDelta{first,
-            first + unsigned(g_utf8_strlen(before.data() + prefix, removed)),
-            first + unsigned(g_utf8_strlen(after.data() + prefix, inserted)),
-            before.substr(prefix, removed), after.substr(prefix, inserted),
-            prepare_accessible_semantics(request.after.get(), after, request.language)},
-            +[](gpointer data) { delete static_cast<SourceAccessibleDelta *>(data); });
+        auto delta = source_accessible_delta(request);
+        g_task_return_pointer(task, delta.release(), +[](gpointer data) { delete static_cast<SourceAccessibleDelta *>(data); });
     });
     g_object_unref(task);
 }
