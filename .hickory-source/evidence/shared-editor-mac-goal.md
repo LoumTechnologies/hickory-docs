@@ -41,6 +41,36 @@ regressions and all post-commit status monitoring to the maintainer. Keep the
 full goal open until each required platform and behavior has native evidence.
 A Mac build or headless managed model does not establish Windows behavior.
 
+### Word-drag window probe remains inconclusive — 2026-12-01
+
+Three temporary full-build GTK/X11 verifiers tried double-click-and-hold followed
+by the existing 400/600-step out-of-view motion sequence. The first failed the
+character-drag anchor assertion on stock GTK. Native word selection kept insert
+at zero while moving selection-bound: its raw initial marks were 3..0. This is
+not evidence of Hickory losing an anchor. A second probe compared range endpoints
+in motion direction; stock passed those assertions, then Hickory correctly
+exposed that the remaining native-highlight assertion still assumed character
+mark orientation. The third compared native marks against the raw Hickory source
+selection while retaining range-direction assertions and exact mounted text.
+
+The third run reached the intended cross-window assertion and exited one there:
+stock and Hickory both extended only to source offset 1,418, with viewport Y zero
+and no source-window movement. Hickory's mounted bounds stayed 0..14,482.
+Its per-mark range anchor/direction checks passed (1,182 native marks), but this
+sequence did not exercise virtual-window word traversal. The third run's stock
+forward/backward range receipts passed as well. All three private runs terminated
+without timeout and reaped their owned X servers. No production change or new
+maintained profile follows from this inconclusive driver. A future witness must
+first establish actual stock word autoscrolling, retaining raw native/source
+mark orientation separately from range-extension measurements. Character-drag
+coverage does not establish word-drag coverage.
+
+The ignored `target/editor-handoff/gtk-word-window-diagnostics.tar.gz` retains
+all three temporary source/binary pairs, receipts, linked native/Rust libraries
+and the private runner. Transfer separately; SHA-256:
+`f1756305aff0f5bc1a9ca215595633ded8f864bcea020eb0c1347b701a07ac0e`.
+These are failed diagnostic receipts, not accepted platform evidence.
+
 ### Maintained continuous-motion GTK profile — 2026-12-01
 
 Run `hick_editor_gtk_verify --pointer-prose-continuous-only NEW_DIRECTORY`
@@ -413,8 +443,9 @@ retains that context and extends source-bound extent correction to prose. Relate
 paragraph/resize/stale-metadata, raggedness/font, composition-signal and replica
 checks passed. Transfer `target/editor-handoff/gtk-projected-prose-pointer.tar.gz`
 separately for exact controls and capture receipts. This is fixed-allocation,
-preclassified X11/Cairo evidence; metadata arriving during dragging, richer or
-word/horizontal gestures, held-drag font/resize changes, real-service IME during
+preclassified X11/Cairo evidence. The later held-pause and continuous-motion
+profiles below extend metadata-arrival coverage; richer or word/horizontal
+gestures, held-drag font/resize changes, real-service IME during
 that gesture, touch and Wayland remain distinct checks.
 
 The later `--pointer-prose-late-only NEW_DIRECTORY` GTK profile also passes in
@@ -427,8 +458,10 @@ capture; admission, text application and paint are distinct. The public GTK API
 comment now makes queued admission explicit. Transfer
 `target/editor-handoff/gtk-prose-worker-arrival.tar.gz` separately for the raw
 controls, diagnostics, images and phase receipts. This covers a small declared
-classification during a held pause, not uninterrupted-motion publication or
-large-load latency; live IME/peer arrival, word/touch/Wayland and native Apple/Windows
+classification during a held pause. The maintained continuous-motion profile
+near the start of this file separately proves application with intervening native
+motions in full/plain builds. Neither establishes large-load latency; live
+IME/peer arrival, word/touch/Wayland and native Apple/Windows
 counterparts remain unverified. The original cross-platform goal remains intact.
 
 These are scoped results, not blanket acceptance of every local behavior. Rich

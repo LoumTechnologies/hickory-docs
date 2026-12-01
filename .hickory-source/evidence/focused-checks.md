@@ -16,6 +16,36 @@ and linked against the installed native libraries because system package
 installation requires authentication. No application source was changed for
 that SDK setup.
 
+### Word-drag window probe remains inconclusive — 2026-12-01
+
+Three temporary full-build GTK/X11 verifiers tried double-click-and-hold followed
+by the existing 400/600-step out-of-view motion sequence. The first failed the
+character-drag anchor assertion on stock GTK. Native word selection kept insert
+at zero while moving selection-bound: its raw initial marks were 3..0. This is
+not evidence of Hickory losing an anchor. A second probe compared range endpoints
+in motion direction; stock passed those assertions, then Hickory correctly
+exposed that the remaining native-highlight assertion still assumed character
+mark orientation. The third compared native marks against the raw Hickory source
+selection while retaining range-direction assertions and exact mounted text.
+
+The third run reached the intended cross-window assertion and exited one there:
+stock and Hickory both extended only to source offset 1,418, with viewport Y zero
+and no source-window movement. Hickory's mounted bounds stayed 0..14,482.
+Its per-mark range anchor/direction checks passed (1,182 native marks), but this
+sequence did not exercise virtual-window word traversal. The third run's stock
+forward/backward range receipts passed as well. All three private runs terminated
+without timeout and reaped their owned X servers. No production change or new
+maintained profile follows from this inconclusive driver. A future witness must
+first establish actual stock word autoscrolling, retaining raw native/source
+mark orientation separately from range-extension measurements. Character-drag
+coverage does not establish word-drag coverage.
+
+The ignored `target/editor-handoff/gtk-word-window-diagnostics.tar.gz` retains
+all three temporary source/binary pairs, receipts, linked native/Rust libraries
+and the private runner. Transfer separately; SHA-256:
+`f1756305aff0f5bc1a9ca215595633ded8f864bcea020eb0c1347b701a07ac0e`.
+These are failed diagnostic receipts, not accepted platform evidence.
+
 ### Maintained continuous-motion GTK profile — 2026-12-01
 
 Run `hick_editor_gtk_verify --pointer-prose-continuous-only NEW_DIRECTORY`
