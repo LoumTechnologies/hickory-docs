@@ -378,6 +378,22 @@ Wayland, and other explicitly unverified cases in the record remain visible
 follow-ups. Platform variants such as Android ARM/16 KB pages are additional
 unverified configurations, not evidence that the tested x86_64 emulator failed.
 
+### Complete the focused GTK receipt input matrix — 2026-12-01
+
+On source revision `5c8b87cb8`, external AT-SPI replay against stock GTK passed
+ASCII and combining-character insertion with Undo/Redo on the full build, plus
+astral insertion and selected emoji replacement with Undo/Redo on the plain
+build. Each process completed without timeout. This supplements the prior
+Return, full-build astral and short-line checks; it does not establish complete
+accessibility, visual-line parity or large-file latency.
+
+Artifacts: `target/editor-linux/gtk-receipt-delta-final-*`. Transfer the ignored
+`target/editor-handoff/receipt-delta-matrix.tar.gz` separately (106 payloads;
+SHA-256 `7a423adf7677423cb29e46dd8c44bdf56ada9cd60c12d2303ae4ec7ccd022bcb`). Use the previous replay archive for the tested binaries and
+Rust libraries. Apple/Windows native checks and the remaining implementation
+and performance gaps below stay open. Monitor post-commit checks yourself with
+`just checks-status`.
+
 ### Bound GTK accessibility edit work with exact receipts — 2026-12-01
 
 The maintained GTK adapter now derives notification text from exact single-edit
