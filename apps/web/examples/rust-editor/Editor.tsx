@@ -2379,7 +2379,12 @@ function mount(buffer: EditorDocument, viewport: HTMLDivElement, spacer: HTMLDiv
   };
   const compositionEnd = (event: CompositionEvent) => {
     composing = false;
-    if (parked && parked.start !== parked.end && event.data && input.value !== window.text) {
+    if (compositionSelection && event.data === "") {
+      // A canceled native preedit can delete its provisional selection. The
+      // source was private throughout; restore it without creating history.
+      pending = undefined;
+      install(compositionSelection.source, true);
+    } else if (parked && parked.start !== parked.end && event.data && input.value !== window.text) {
       pending = undefined;
       replaceSelection(parked, window.replacement(event.data));
     } else {

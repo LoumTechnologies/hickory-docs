@@ -1909,7 +1909,11 @@ valid selection. If the selection lies outside the new window, keep its
 source position until the reader clicks somewhere else or resumes editing.
 During composition, keep the current window until the browser commits its
 value. Delegate every final edit to the snapshot that the native control
-displayed.
+displayed. An empty composition result cancels the draft. Some native engines
+remove the provisional selection even on cancellation, so reinstall the retained
+source selection instead of diffing that deletion into the rope. Canceling must
+not add history or discard a prior redo branch; a nonempty committed result still
+uses the original composition range and normal guarded source transaction.
 
 On the next animation frame, resolve the remote anchors and draw only the
 carets inside the current viewport. Measure their horizontal position using
@@ -4172,7 +4176,12 @@ The wrapped workspace replay exercises this ordering in all browser engines.
   };
   const compositionEnd = (event: CompositionEvent) => {
     composing = false;
-    if (parked && parked.start !== parked.end && event.data && input.value !== window.text) {
+    if (compositionSelection && event.data === "") {
+      // A canceled native preedit can delete its provisional selection. The
+      // source was private throughout; restore it without creating history.
+      pending = undefined;
+      install(compositionSelection.source, true);
+    } else if (parked && parked.start !== parked.end && event.data && input.value !== window.text) {
       pending = undefined;
       replaceSelection(parked, window.replacement(event.data));
     } else {
@@ -4605,6 +4614,13 @@ replays do not collide. An explicitly supplied room UI port remains authoritativ
 Give each replay a separate Vite dependency cache and remove it on close so a
 parallel fixture cannot invalidate the modules another browser is comparing.
 
+The prose composition replay also models native cancellation after a selected
+range has already disappeared from the draft textarea. Require unchanged CRLF
+source, the restored backward selection and the old redo branch. A nonempty
+whitespace composition remains a real commit. These focused replays run in all
+three engines; real service-IME evidence is recorded separately rather than
+attributed to synthetic events.
+
 <webhost:copy id="editor-browser-fixture-replay">
 import assert from "node:assert/strict";
 import { execFile, spawn } from "node:child_process";
@@ -4836,6 +4852,28 @@ async function verifyProseComposition() {
     assert.equal(await read(), source, "one undo removes the entire composition");
     assert.equal(await field.evaluate(input => input.selectionStart), at);
     assert.equal(await field.inputValue(), projected);
+    const canceledAt = projected.indexOf("cc");
+    await field.evaluate((input, start) => {
+      input.setSelectionRange(start, start + 2, "backward");
+      input.dispatchEvent(new CompositionEvent("compositionstart", { data: "cc" }));
+      input.setRangeText("u20ac", start, start + 2, "end");
+      input.dispatchEvent(new InputEvent("input", { bubbles: true, data: "u20ac", inputType: "insertCompositionText", isComposing: true }));
+    }, canceledAt);
+    assert.equal(await read(), source, "a selected preedit must remain private");
+    await field.evaluate((input, start) => {
+      // Chromium/IBus clears its selected draft before reporting cancellation.
+      input.setRangeText("", start, start + "u20ac".length, "end");
+      input.dispatchEvent(new InputEvent("input", { bubbles: true, data: null, inputType: "insertCompositionText", isComposing: true }));
+      input.dispatchEvent(new CompositionEvent("compositionend", { data: "" }));
+    }, canceledAt);
+    assert.equal(await read(), source, "cancellation must not commit the native selected-text deletion");
+    assert.equal(await field.inputValue(), projected);
+    assert.deepEqual(await field.evaluate(input => [input.selectionStart, input.selectionEnd, input.selectionDirection]),
+      [canceledAt, canceledAt + 2, "backward"], "cancellation restores the directed selection");
+    await field.press(`${modifier}+Shift+z`);
+    assert.equal(await read(), edited, "cancellation must preserve the existing redo branch");
+    await field.press(`${modifier}+z`);
+    assert.equal(await read(), source);
     console.log(`${engine}: ${native ? "native" : "replayed"} composition kept folded CRLF source private until a single exact commit and Undo.`);
   } finally {
     await page.close();

@@ -271,6 +271,11 @@ source/selection/editor identity. The retained runs include roughly 63 ms maximu
 heartbeat gaps; they do not establish smooth 60 Hz delivery or real-IME coverage
 during the large parse. Capture commands and raw measurements are in the focused
 evidence and a separate local transfer archive.
+A real Chromium/private-IBus replay subsequently found and fixed React's
+selected-source deletion on cancelled preedit. Plain/prose/code modes now retain
+exact CRLF and selection on cancel and pass real commit/Undo/Redo. The focused
+three-engine replay also checks backward selection and redo-branch preservation;
+Firefox/WebKit service IME and Safari remain separate pending native checks.
 
 These are scoped results, not blanket acceptance of every local behavior. Rich
 performance interference, broader touch/hover and system-IME/browser coverage,

@@ -228,6 +228,28 @@ async function verifyProseComposition() {
     assert.equal(await read(), source, "one undo removes the entire composition");
     assert.equal(await field.evaluate(input => input.selectionStart), at);
     assert.equal(await field.inputValue(), projected);
+    const canceledAt = projected.indexOf("cc");
+    await field.evaluate((input, start) => {
+      input.setSelectionRange(start, start + 2, "backward");
+      input.dispatchEvent(new CompositionEvent("compositionstart", { data: "cc" }));
+      input.setRangeText("u20ac", start, start + 2, "end");
+      input.dispatchEvent(new InputEvent("input", { bubbles: true, data: "u20ac", inputType: "insertCompositionText", isComposing: true }));
+    }, canceledAt);
+    assert.equal(await read(), source, "a selected preedit must remain private");
+    await field.evaluate((input, start) => {
+      // Chromium/IBus clears its selected draft before reporting cancellation.
+      input.setRangeText("", start, start + "u20ac".length, "end");
+      input.dispatchEvent(new InputEvent("input", { bubbles: true, data: null, inputType: "insertCompositionText", isComposing: true }));
+      input.dispatchEvent(new CompositionEvent("compositionend", { data: "" }));
+    }, canceledAt);
+    assert.equal(await read(), source, "cancellation must not commit the native selected-text deletion");
+    assert.equal(await field.inputValue(), projected);
+    assert.deepEqual(await field.evaluate(input => [input.selectionStart, input.selectionEnd, input.selectionDirection]),
+      [canceledAt, canceledAt + 2, "backward"], "cancellation restores the directed selection");
+    await field.press(`${modifier}+Shift+z`);
+    assert.equal(await read(), edited, "cancellation must preserve the existing redo branch");
+    await field.press(`${modifier}+z`);
+    assert.equal(await read(), source);
     console.log(`${engine}: ${native ? "native" : "replayed"} composition kept folded CRLF source private until a single exact commit and Undo.`);
   } finally {
     await page.close();

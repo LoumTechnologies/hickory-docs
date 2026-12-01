@@ -16,6 +16,65 @@ and linked against the installed native libraries because system package
 installation requires authentication. No application source was changed for
 that SDK setup.
 
+### React cancellation through a real Chromium IBus context
+
+An independent investigation reused the maintained Qt/GTK private IBus setup
+with a new private Xvfb display and private D-Bus session. Each headed Chromium
+case had to publish its own X11 window, retain document focus and register a new
+current IBus input context before any input. The Simple engine was
+`xkb:us::eng`. Actual X11 Ctrl+Shift+U/hex keys produced trusted composition
+start/update and input events. Euro preedit (`20ac`) tested cancellation; bee
+preedit (`1f41d`) tested commit over the selected `café` range.
+
+Initial harness failures exposed asynchronous window-title publication and an
+incorrect requirement that compositionend be trusted. On this actual native
+path Chromium 153.0.8010.12 reports both cancellation and commit compositionend
+with `isTrusted=false`, despite trusted preedit/input and actual key delivery.
+The probe does not synthesize composition events. Final admission therefore
+requires the private context and trusted preedit while retaining the end flag
+as observed rather than calling it trusted.
+
+Stock cancellation removes the selected text from its LF textarea. The initial
+Rust-backed case likewise deleted `café` from authored CRLF source on cancel:
+its composition-end handler diffed the canceled native deletion into the rope.
+This was a product failure, distinct from the harness corrections. An empty
+composition result now reinstalls the retained source selection without a
+source transaction or history change. Nonempty commits still use the original
+range and guarded source path. This intentionally preserves source on cancel
+even when stock discards its provisional selection.
+
+The final real-service replay passed eight scenarios: cancel and commit for
+stock textarea, plain Hickory, prose wrap and code wrap. All three Hickory modes
+kept exact source private during preedit, restored exact original CRLF and the
+4–8 forward selection on cancellation, committed only the bee on Return, and
+restored exact source through one Undo and one Redo. Every observed state kept
+the same native textarea. Stock also recovered its source with one Undo/Redo,
+but its Undo selection was 4–10, unlike Hickory's restored 4–8 range. These are
+scoped source/selection results, not blanket pixel parity or Japanese conversion.
+
+The maintained `HICKORY_RUST_PROSE_EDIT_ONLY=1` replay now models the native
+selected-text deletion before cancellation over a folded paragraph. Chromium,
+Firefox and WebKit passed unchanged CRLF source, restored backward selection
+and preservation of the preceding redo branch. Existing nonempty/whitespace
+composition commit, Undo and prose editing checks also passed. Chromium uses
+its native CDP composition path for the existing commit subcase; the new cancel
+subcase and Firefox/WebKit composition cases are explicit event replays. Real
+IBus runtime evidence in this investigation is Chromium only.
+
+Final cases, raw DOM events, input contexts, source/selection states and native
+PNGs are retained in `target/editor-browser/ibus-cancel-final`. Plain Rust
+cancellation and commit/Redo captures were inspected. The failing product case
+is retained in `ibus-native-cancel-baseline`. The driver awaits browser/server
+closure and stops its owned daemon/display; the overall final process exited
+zero. Its normal shutdown X11 warnings remain in the log. Investigation scripts
+are exact machine-specific snapshots, not a newly installed service verifier.
+A checksummed transfer archive at
+`target/editor-handoff/browser-ibus-cancel-fixed.tar.gz` includes those scripts,
+focused logs and tested source/Wasm/daemon hashes. Firefox/WebKit service IME,
+Wayland, browser composition with live peers and remaining native Apple/Windows
+acceptance stay open. Broad/post-commit monitoring remains with the maintainer
+through `just checks-status`.
+
 ### GTK input and main-loop progress while large rich ranges remain pending
 
 The existing staged-opening fixture already loads 128 copies of the actual
