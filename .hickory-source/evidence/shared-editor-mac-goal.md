@@ -386,6 +386,35 @@ Wayland, and other explicitly unverified cases in the record remain visible
 follow-ups. Platform variants such as Android ARM/16 KB pages are additional
 unverified configurations, not evidence that the tested x86_64 emulator failed.
 
+### Recheck GTK composition after atomic publication — 2026-12-01
+
+The production adapter from `dacd3f05b`, verifier from `826fa88ba`, and the
+`ffi,collaboration,markdown` Rust library pass focused composition checks on
+GTK 4.22.4 under owned X11 displays. The lifecycle check covers refused read-only
+commits, end-before-commit ordering, one history entry for multiple commit
+signals, cancellation, and close with pending reconciliation. The separate
+composition check preserves source/selection through deferred wrap, pan and
+resize, commit, Undo and Redo. Both wrapper receipts report terminal exit zero,
+no timeout and owned Xvfb exit zero.
+
+Real IBus Simple and Japanese Anthy each pass four stock/embedded GTK profiles
+with commit and cancellation: eight native clients per engine. Anthy verifies
+phonetic and converted candidate preedit. Four additional Simple clients cover
+stock/embedded oversized unwrapped rows, deferring pan and resize during
+composition. Each client must preserve exact source and directed selection
+during preedit, then pass commit/cancel and history assertions before a clean
+client exit. The final driver summaries report success; no matching driver
+remains running. The real-service drivers retain per-client results and PNGs,
+but do not emit an outer process-exit/cleanup receipt like the lifecycle wrapper.
+
+These checks exercise the current shipping atomic publication path. They do
+not admit the private wrapped-wide/accessibility prototype, establish arbitrary
+IME behavior, or close native Apple/Windows verification. The full goal remains
+open. Transfer ignored `target/editor-handoff/current-gtk-ime-replay.tar.gz`
+separately; Git does not carry these runtime artifacts. Its 433 checksum-verified
+payloads retain native states/captures, logs, wrapper, exact adapter/verifier and
+IME driver sources, binary and Rust library. Archive SHA-256: `e518c1968dd0e9c0a6ebf53cc877f5215747e2f7cce7960b4005ba543ab4e666`.
+
 ### Keep native GTK input live while rich ranges arrive — 2026-12-01
 
 The maintained rich-opening replay now types through a complete native user
