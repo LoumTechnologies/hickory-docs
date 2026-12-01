@@ -16,6 +16,57 @@ and linked against the installed native libraries because system package
 installation requires authentication. No application source was changed for
 that SDK setup.
 
+### Qt native table rows fit their source allocation
+
+The KDE rich screenshot prompted a focused Qt geometry assertion. It confirmed
+a real defect: a two-body-row table's last cell ended at pixel 58 inside a
+36-pixel native viewport. Fixed native default row heights clipped the final
+source row. The Qt Markdown table now sizes its heading from the native font
+plus padding, distributes body rows across the available height with a readable
+minimum, and uses pixel scrolling when overflow requires it.
+
+A table that cannot fit even one readable row and the needed native furniture
+now exposes literal source instead of covering it with a clipped grid. It opts
+into a heightForWidth check; unrelated preview factories retain their behavior.
+The same wrapper/preview can return when widening the editor or restoring column
+width. Native column and scrollbar-range changes request the same visibility
+recheck. The source block's rectangle is unchanged throughout.
+
+The final focused Qt `--markdown-only` replay passed: the last cell ends at 41
+inside a 43-pixel viewport. With an overflowing column and horizontal scrollbar,
+pixel scrolling reveals that cell at 5–20 inside 22 pixels. The 130-pixel-wide
+single-body table shows literal source, widening restores the preview, column
+expansion restores literal source, and shrinking that column returns the same
+grid. Directed backwards selection and the complete original Unicode/CRLF
+source remain exact through those transitions. Existing read-only, invalid-cell,
+edit/Undo and distant-table checks also passed.
+
+The same final Qt executable passed `--opening-markdown-only` on 30,477,561
+bytes: its provisional table opened at 105 ms and upgraded after editing by
+515 ms without moving caret/viewport. These are single observations, not a
+latency distribution. The Markdown-off verifier rebuilt successfully as well.
+The first strict overflow assertion exposed insufficient room below the old
+heading; the final compact heading and literal fallback resolve that boundary.
+A fixture initially omitted the blank before Tail (so GFM parsed it as another
+body row), and its source-equality assertion initially forgot readLine's optional
+return. Both fixture errors were corrected before the final accepted run.
+
+After rebuilding/installing KDE with that Qt control, `--native-rich-only`
+passed actual AT-SPI source/table exposure, external cell geometry, real X11
+cell editing, exact Save/Undo, adjacent typing/Undo and actual local KaTeX/font
+checks. The cell is now inside the table's accessible bounds. The updated native
+opening screenshot was inspected. Pixel comparison against the earlier accepted
+opening image found differences only within table bounds [250,98,1120,152]; no
+pixels changed outside them, including the following source line.
+
+Final KDE state, accessible geometry, source/binary hashes, real-window captures
+and the image-difference bounds are under
+`target/editor-linux/kde-native/rich-table-fit-final`. Focused Qt logs remain in
+`/tmp/hickory-table-fit-checked{,-opening}.log`. The original shared-editor goal
+and remaining Apple/Windows checks are preserved in `SHARED_EDITOR_MAC_GOAL.md`.
+Broad and post-commit monitoring remain with the maintainer via
+`just checks-status`.
+
 ### KDE native accessibility exposure and actual rich workspace edits
 
 The focused `scripts/test-simple-linux.mjs --native-rich-only` flow runs the

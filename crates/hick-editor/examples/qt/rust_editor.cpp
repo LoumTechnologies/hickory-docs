@@ -40,6 +40,7 @@
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QTableWidget>
+#include <QHeaderView>
 #endif
 #ifdef HICK_EDITOR_QT_KATEX
 #include <QDir>
@@ -1136,6 +1137,11 @@ void Editor::refreshBlocks() {
             layout->addWidget(content);
             blockViews_.insert(id, view);
         }
+        const auto* content = view->layout()->itemAt(0)->widget();
+        if (content->property("hickorySourceHeightForWidth").toBool() && content->heightForWidth(rect.width()) > rect.height()) {
+            view->hide();
+            continue;
+        }
         view->setAttribute(Qt::WA_TransparentForMouseEvents, isInline || !block->source.interactive);
         if (view->geometry() != rect) view->setGeometry(rect);
         if (view->isHidden()) view->show();
@@ -1156,8 +1162,25 @@ namespace {
 // Ask the current source control before opening a delegate in a literal cell.
 class MarkdownTable final : public QTableWidget {
 public:
-    MarkdownTable(int rows, int columns, QPlainTextEdit& source, QWidget* parent)
-        : QTableWidget(rows, columns, parent), source_(source) {}
+    MarkdownTable(int rows, int columns, QPlainTextEdit& source, QWidget* parent, std::function<void()> changed)
+        : QTableWidget(rows, columns, parent), source_(source) {
+        setProperty("hickorySourceHeightForWidth", true);
+        horizontalHeader()->setFixedHeight(horizontalHeader()->fontMetrics().height() + 6);
+        verticalHeader()->setMinimumSectionSize(fontMetrics().height() + 2);
+        verticalHeader()->setSectionResizeMode(QHeaderView::Stretch);
+        setVerticalScrollMode(QAbstractItemView::ScrollPerPixel);
+        connect(horizontalHeader(), &QHeaderView::sectionResized, this, changed);
+        connect(horizontalScrollBar(), &QScrollBar::rangeChanged, this, std::move(changed));
+    }
+
+    int heightForWidth(int width) const override {
+        const auto frame = 2 * frameWidth();
+        const auto columns = width - frame - verticalHeader()->sizeHint().width()
+            - (rowCount() > 1 ? verticalScrollBar()->sizeHint().width() : 0);
+        const auto horizontal = horizontalHeader()->length() > columns ? horizontalScrollBar()->sizeHint().height() : 0;
+        return frame + horizontalHeader()->height() + horizontal
+            + (rowCount() ? verticalHeader()->minimumSectionSize() : 0);
+    }
 
 protected:
     bool edit(const QModelIndex& index, EditTrigger trigger, QEvent* event) override {
@@ -1357,7 +1380,8 @@ void Editor::startMarkdownReading(bool opening) {
             const auto id = label + QStringLiteral("table-%1").arg(first);
             blocks.push_back({first, end, id, [owner, revision, rows, id](QWidget* parent) {
                 const auto header = rows.at(0).toArray();
-                auto* grid = new MarkdownTable(int(rows.size()) - 1, int(header.size()), *owner->control_, parent);
+                auto* grid = new MarkdownTable(int(rows.size()) - 1, int(header.size()), *owner->control_, parent,
+                    [owner] { if (owner) owner->scheduleBlocks(); });
                 grid->setObjectName(id);
                 QStringList headings;
                 for (const auto& cell : header) headings.push_back(cell.toObject().value(QStringLiteral("text")).toString());

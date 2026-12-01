@@ -438,6 +438,7 @@ both endpoints on Unicode scalar boundaries.
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QTableWidget>
+#include <QHeaderView>
 #endif
 #ifdef HICK_EDITOR_QT_KATEX
 #include <QDir>
@@ -722,6 +723,20 @@ line extents to look up the corresponding source offsets. Geometry checks
 still decide which glyphs a preview can cover, including in bidirectional
 text.
 Mounting plain text, scrolling, and selecting never wait for either parse.
+
+Markdown tables occupy the existing source-row rectangle. Native default row
+heights can exceed that allocation and clip the last body row, even in a small
+table. Size the column heading from its native font plus padding instead of a
+large style default. Let the vertical header distribute the available viewport height across
+body rows, retaining a minimum based on the native font. If furniture such as a
+horizontal scrollbar leaves too little room for every row, pixel scrolling must
+still reveal the final row fully. For an allocation too short even for one
+readable row and the required native furniture, hide the table wrapper to reveal
+literal source. The existing wrapper can return on a wider allocation. Tables
+opt into this check through QWidget's heightForWidth; unrelated preview factories
+keep their existing behavior. Recheck when native column widths or scrollbar
+ranges change as well as on editor resize. Neither case enlarges the source
+block or moves neighboring source lines.
 
 <qthost:copy id="editor-qt-mount">
 class Editor::TextControl final : public QPlainTextEdit {
@@ -1606,6 +1621,11 @@ void Editor::refreshBlocks() {
             layout->addWidget(content);
             blockViews_.insert(id, view);
         }
+        const auto* content = view->layout()->itemAt(0)->widget();
+        if (content->property("hickorySourceHeightForWidth").toBool() && content->heightForWidth(rect.width()) > rect.height()) {
+            view->hide();
+            continue;
+        }
         view->setAttribute(Qt::WA_TransparentForMouseEvents, isInline || !block->source.interactive);
         if (view->geometry() != rect) view->setGeometry(rect);
         if (view->isHidden()) view->show();
@@ -1626,8 +1646,25 @@ namespace {
 // Ask the current source control before opening a delegate in a literal cell.
 class MarkdownTable final : public QTableWidget {
 public:
-    MarkdownTable(int rows, int columns, QPlainTextEdit& source, QWidget* parent)
-        : QTableWidget(rows, columns, parent), source_(source) {}
+    MarkdownTable(int rows, int columns, QPlainTextEdit& source, QWidget* parent, std::function<void()> changed)
+        : QTableWidget(rows, columns, parent), source_(source) {
+        setProperty("hickorySourceHeightForWidth", true);
+        horizontalHeader()->setFixedHeight(horizontalHeader()->fontMetrics().height() + 6);
+        verticalHeader()->setMinimumSectionSize(fontMetrics().height() + 2);
+        verticalHeader()->setSectionResizeMode(QHeaderView::Stretch);
+        setVerticalScrollMode(QAbstractItemView::ScrollPerPixel);
+        connect(horizontalHeader(), &QHeaderView::sectionResized, this, changed);
+        connect(horizontalScrollBar(), &QScrollBar::rangeChanged, this, std::move(changed));
+    }
+
+    int heightForWidth(int width) const override {
+        const auto frame = 2 * frameWidth();
+        const auto columns = width - frame - verticalHeader()->sizeHint().width()
+            - (rowCount() > 1 ? verticalScrollBar()->sizeHint().width() : 0);
+        const auto horizontal = horizontalHeader()->length() > columns ? horizontalScrollBar()->sizeHint().height() : 0;
+        return frame + horizontalHeader()->height() + horizontal
+            + (rowCount() ? verticalHeader()->minimumSectionSize() : 0);
+    }
 
 protected:
     bool edit(const QModelIndex& index, EditTrigger trigger, QEvent* event) override {
@@ -1827,7 +1864,8 @@ void Editor::startMarkdownReading(bool opening) {
             const auto id = label + QStringLiteral("table-%1").arg(first);
             blocks.push_back({first, end, id, [owner, revision, rows, id](QWidget* parent) {
                 const auto header = rows.at(0).toArray();
-                auto* grid = new MarkdownTable(int(rows.size()) - 1, int(header.size()), *owner->control_, parent);
+                auto* grid = new MarkdownTable(int(rows.size()) - 1, int(header.size()), *owner->control_, parent,
+                    [owner] { if (owner) owner->scheduleBlocks(); });
                 grid->setObjectName(id);
                 QStringList headings;
                 for (const auto& cell : header) headings.push_back(cell.toObject().value(QStringLiteral("text")).toString());
@@ -5604,6 +5642,29 @@ void verifyMarkdownTables(const QFont& font) {
     require(grid->item(0, 1)->text() == QStringLiteral("3") && !gridAt(far) &&
             !grid->item(1, 0)->flags().testFlag(Qt::ItemIsEditable),
             "Markdown table did not retain its bounds or exposed a markup cell as a text edit.");
+    const auto lastCell = grid->visualItemRect(grid->item(grid->rowCount() - 1, 0));
+    std::printf("Qt table viewport %d px, last cell bottom %d px.\n", grid->viewport()->height(), lastCell.bottom());
+    require(lastCell.top() >= 0 && lastCell.bottom() < grid->viewport()->height(),
+            "The native Markdown table clipped its last source row.");
+    const auto columnWidth = grid->columnWidth(0);
+    grid->setColumnWidth(0, grid->width() * 2);
+    require(until([&] { return grid->horizontalScrollBar()->isVisible(); }),
+            "The overflowing native table did not expose its horizontal scrollbar.");
+    require(until([&] { return grid->verticalScrollBar()->maximum() > 0; }),
+            "The overflowing native table did not publish its pixel scroll range.");
+    grid->scrollToItem(grid->item(grid->rowCount() - 1, 0), QAbstractItemView::PositionAtBottom);
+    std::printf("Qt overflow viewport %d px, cell %d..%d, scroll %d/%d, font %d px.\n",
+                grid->viewport()->height(), grid->visualItemRect(grid->item(grid->rowCount() - 1, 0)).top(),
+                grid->visualItemRect(grid->item(grid->rowCount() - 1, 0)).bottom(),
+                grid->verticalScrollBar()->value(), grid->verticalScrollBar()->maximum(), grid->fontMetrics().height());
+    require(until([&] {
+        const auto cell = grid->visualItemRect(grid->item(grid->rowCount() - 1, 0));
+        return cell.top() >= 0 && cell.bottom() < grid->viewport()->height();
+    }), "The native table could not reveal its last row above the horizontal scrollbar.");
+    grid->setColumnWidth(0, columnWidth);
+    grid->scrollToTop();
+    require(until([&] { return !grid->horizontalScrollBar()->isVisible(); }),
+            "The compact native table did not release its horizontal scrollbar.");
     auto* count = grid->item(0, 1);
     grid->editItem(count);
     require(!grid->findChild<QLineEdit*>(), "A read-only source opened a table cell editor.");
@@ -5631,6 +5692,44 @@ void verifyMarkdownTables(const QFont& font) {
     editor.setMarkdownTablesEnabled(false);
     require(!gridAt(far) && input->toPlainText().contains(QStringLiteral("| City | Count |")),
             "Disabling Markdown obscured readable source.");
+    const auto shortSource = QStringLiteral("Lead\r\n\r\n| City | Count |\r\n| --- | --- |\r\n| Oslo | 3 |\r\n\r\nTail café 🐝\r\n");
+    Editor compact(shortSource.toUtf8());
+    compact.textControl()->setFont(font);
+    compact.resize(130, 300);
+    compact.show();
+    compact.setMarkdownTablesEnabled(true);
+    const auto compactGrid = [&] { return compact.textControl()->viewport()->findChild<QTableWidget*>(QStringLiteral("markdown-table-2")); };
+    require(until([&] { return compactGrid() != nullptr; }), "The compact native table was not constructed.");
+    std::printf("Qt compact width %d, grid %dx%d, required %d, visible %d, literal %d.\n", compact.width(),
+                compactGrid()->parentWidget()->width(), compactGrid()->parentWidget()->height(),
+                compactGrid()->heightForWidth(compact.width()), int(compactGrid()->isVisible()),
+                int(compact.textControl()->toPlainText().contains(QStringLiteral("| Oslo | 3 |"))));
+    require(!compactGrid()->isVisible()
+            && compact.textControl()->toPlainText().contains(QStringLiteral("| Oslo | 3 |")),
+            "A table too short for readable native furniture did not reveal literal source.");
+    auto directed = compact.textControl()->textCursor();
+    const auto tailAt = compact.textControl()->toPlainText().indexOf(QStringLiteral("Tail"));
+    directed.setPosition(int(tailAt + 4));
+    directed.setPosition(int(tailAt), QTextCursor::KeepAnchor);
+    compact.textControl()->setTextCursor(directed);
+    const auto before = compact.sourceSelection();
+    require(before.anchor > before.caret, "The compact table fixture did not create a backwards selection.");
+    compact.resize(560, 300);
+    require(until([&] { return compactGrid() && compactGrid()->isVisible(); }),
+            "Widening the native table did not restore the retained preview.");
+    auto* retainedGrid = compactGrid();
+    const auto compactColumn = retainedGrid->columnWidth(0);
+    retainedGrid->setColumnWidth(0, retainedGrid->width() * 2);
+    require(until([&] { return !retainedGrid->isVisible(); }),
+            "A column resize did not expose literal source when native furniture no longer fit.");
+    retainedGrid->setColumnWidth(0, compactColumn);
+    require(until([&] { return retainedGrid->isVisible() && compactGrid() == retainedGrid; }),
+            "Restoring column width did not return the retained native preview.");
+    QString finalSource;
+    for (std::size_t line = 0; line < compact.lineCount(); ++line) finalSource += compact.readLine(line).value();
+    require(compact.sourceSelection().anchor == before.anchor && compact.sourceSelection().caret == before.caret
+            && finalSource == shortSource,
+            "Native table fallback changed source selection or the following row.");
     std::puts("Discovered Qt Markdown tables in Rust, mounted visible grids, and reindexed committed and undone cell edits.");
 }
 #endif

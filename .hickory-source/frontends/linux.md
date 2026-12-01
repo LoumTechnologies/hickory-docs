@@ -1473,6 +1473,9 @@ print(json.dumps(out))
   }, "local KaTeX in the embedded native equation page");
   await capture("native-rich-opening");
   const cell = tree.find(node => node.role === "table cell" && node.name === "3");
+  const table = tree.find(node => node.role === "table");
+  assert.ok(table && cell.y >= table.y && cell.y + cell.height <= table.y + table.height,
+    "The accessible native table cell extended below its allocated source block.");
   await xdotool(["windowfocus", "--sync", window, "mousemove", String(Math.round(cell.x + cell.width / 2)),
     String(Math.round(cell.y + cell.height / 2)), "click", "--repeat", "2", "--delay", "100", "1"]);
   await xdotool(["key", "--clearmodifiers", "ctrl+a"]);
