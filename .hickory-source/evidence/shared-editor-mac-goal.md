@@ -386,6 +386,29 @@ Wayland, and other explicitly unverified cases in the record remain visible
 follow-ups. Platform variants such as Android ARM/16 KB pages are additional
 unverified configurations, not evidence that the tested x86_64 emulator failed.
 
+### Retain complete GTK granularity failure evidence — 2026-12-01
+
+The maintained verifier now waits for oversized logical analysis in both long
+profiles, records missing callback results rather than aborting before saving,
+and advances the stock comparison cursor even for missing results. Every absent
+or unequal result still fails the final comparison. Adapter behavior is unchanged.
+
+The full long-paragraph profile exits 1: 46/50 comparisons match stock; visual
+LINE queries at scalar offsets 12, 16, 18 and 18009 return no bytes. The matching
+paragraph and later-line results are retained independently. This is a confirmed
+implementation gap, not a passing acceptance check. With the same final binary,
+the logical profile passes all 40 comparisons plus edit/lifetime checks, and the
+short Unicode/separator corpus passes all 490 comparisons. All three native
+processes terminate without timeout and preserve the checked reading position.
+
+Transfer ignored `target/editor-handoff/gtk-visual-diagnostic.tar.gz` separately
+(24 payloads; SHA-256 `0027e82c7ee5e9465105064744e94fa42b6fa1e0d97e8963ee9db5b336df7a77`). It contains the final probe/verifier/adapter,
+receipts and captures. Use the receipt replay archive for its Rust libraries.
+Do not replace the full profile with the passing logical subset. The next GTK
+implementation step is revision-safe native visual-row analysis for oversized
+paragraphs, including width, direction, style and source-coordinate admission.
+Apple/Windows checks and all other goal gaps remain open.
+
 ### Complete the focused GTK receipt input matrix — 2026-12-01
 
 On source revision `5c8b87cb8`, external AT-SPI replay against stock GTK passed

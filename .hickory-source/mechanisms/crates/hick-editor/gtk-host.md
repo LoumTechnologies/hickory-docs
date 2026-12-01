@@ -11694,6 +11694,14 @@ This is a focused admission/lifetime witness, not notification-order or input-
 latency acceptance. The barrier and admission-source tag belong only to the
 private prototype; do not add them to product UI or silently skip this gate.
 
+The complete granularity profile must retain unsupported results before failing.
+Wait for oversized logical analysis in both long-paragraph profiles, then mark
+an absent callback result as unqueried and continue recording the matrix. The
+final all-results comparison still fails for every absent or mismatched result;
+this separates readiness from missing visual-line support without accepting it.
+Advance the stock cursor even when a result is absent so one missing query
+cannot shift every later comparison.
+
 <gtkhost:copy id="editor-gtk-accessibility">
 void await_document_coordinates(GtkWidget *editor) {
     if (!editor) return;
@@ -11737,7 +11745,7 @@ void check_accessible_granularity(GtkWindow *window, const std::filesystem::path
         do { settle_viewport(); } while (g_get_monotonic_time() < deadline);
         const auto stem = std::string(embedded ? "embedded" : "stock");
         capture_ready_frame(window, GTK_WIDGET(view), directory / (stem + ".png"));
-        if (logical_only && editor) {
+        if (!short_corpus && editor) {
             const auto ready_deadline = g_get_monotonic_time() + 10 * G_TIME_SPAN_SECOND;
             bool ready = false;
             do {
@@ -11769,14 +11777,17 @@ void check_accessible_granularity(GtkWindow *window, const std::filesystem::path
             const auto began = g_get_monotonic_time();
             if (result.queried) {
                 const std::unique_ptr<GBytes, decltype(&g_bytes_unref)> bytes(api->get_contents_at(accessible, probe, granularity, &result.start, &result.end), g_bytes_unref);
-                require(bool(bytes), "Granularity callback returned no bytes");
-                gsize count = 0; const auto *text = static_cast<const char *>(g_bytes_get_data(bytes.get(), &count));
-                if (count && text[count - 1] == '\0') --count;
-                if (count) result.text.assign(text, count);
+                result.queried = bool(bytes);
+                if (bytes) {
+                    gsize count = 0; const auto *text = static_cast<const char *>(g_bytes_get_data(bytes.get(), &count));
+                    if (count && text[count - 1] == '\0') --count;
+                    if (count) result.text.assign(text, count);
+                }
             }
             const auto elapsed = g_get_monotonic_time() - began;
             if (!embedded) stock.push_back(result);
-            const bool matches = result.queried && result == stock.at(index++);
+            const auto &expected = stock.at(index++);
+            const bool matches = result.queried && result == expected;
             passed = matches && passed;
             const auto group = std::string(name) + "-" + std::to_string(probe);
             g_key_file_set_boolean(receipt.get(), group.c_str(), "queried", result.queried);
