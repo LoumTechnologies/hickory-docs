@@ -33,6 +33,61 @@ regressions and all post-commit status monitoring to the maintainer. Keep the
 full goal open until each required platform and behavior has native evidence.
 A Mac build or headless managed model does not establish Windows behavior.
 
+### Source-bound native row-cache prototype corrects LTR, but not RTL context — 2026-12-01
+
+A separate adapter build on baseline `c68f620ee` now exercises the intended cache
+path, not just reference shaping. It captures an immutable source/line request
+and copied native font/width state, reads and projects the entire line on a GTask
+worker, shapes it with an isolated Pango map and indexes row starts in one linear
+UTF-8/source pass. The GTK callback checks source identity and captured style,
+uses a weak native view reference, and aligns bounded windows to cached global
+row starts. The readable native slice stays mounted while work is pending.
+Prototype changes remain in the ignored evidence archive; production is unchanged.
+
+The initial full-build geometry run matched global LTR rows but clipped the EOF
+caret: its y was 216 pixels into a 216-pixel view. A pinned-tail reprojection
+variant fixed that. Full and plain geometry checks then passed with source head
+91,605, matching stock whole-paragraph row starts and pointer source 103,766.
+The source caret remains 103,903 at viewport-relative y=200 with height 16.
+The actual tail scene was inspected. These are source-row/pointer/visibility
+checks, not an assertion of identical fractional rasterization.
+
+Controlled race checks delayed result publication by 250 ms on the worker.
+A real prefix edit (Z), resize and native-widget replacement all passed final
+geometry/source checks. Traces show rejection of the old source (`source=0`),
+rejection of the old width (`style=0`) and safe disposal after `widget-gone`,
+followed by admission of the current result. The delay is a race-test gate, not
+cache latency evidence. The first source-edit driver accidentally let xdotool
+`type` consume later command arguments; that exit-one receipt is retained and
+superseded by the actual Shift+Z key replay. The ungated resize/replacement
+checks passed too, but did not prove the old result was still in flight.
+
+An aligned LTR oversized-line word replay also exited zero: stock and Hickory
+both started at range anchor 103,774 and reached zero; Hickory mounted heads
+traversed 91,605→0. Its 2,725 native marks, exact source/native mapping,
+Copy/Cut/Undo and raw selection-direction restoration checks passed. All accepted
+private runs terminated without timeout and reaped their owned X servers.
+
+RTL blocks treating this as a general native-layout fix. With a strong Arabic
+prefix followed by a large Latin suffix, row arrays still match globally, but
+the source under the same pointer differs: stock 103,832, Hickory 103,772.
+Both screenshots show the missing paragraph alignment context. A direction-tag
+variant also exited one at that assertion. GTK 4.22.4's
+[paragraph setup](https://github.com/GNOME/gtk/blob/4.22.4/gtk/gtktextlayout.c)
+uses tag direction only when the paragraph has no strong base direction; a strong
+Latin suffix therefore does not inherit the hidden Arabic prefix through that
+tag. Row starts alone cannot establish native bidi/hit-test parity. Full paragraph
+context, bidi controls/isolates, bounded coverage for unbreakable rows, custom
+tags/styles, real IME/peer arrival and large-line memory/latency still need work
+before this prototype can replace the maintained adapter. The full goal stays open.
+
+Transfer `target/editor-handoff/gtk-native-row-cache-prototype.tar.gz` separately.
+Its 114 checksum-verified payloads retain exact adapter/verifier variants,
+full/plain binaries and libraries, build helpers/metadata, fixture, inspected GTK
+source and all twelve runtime directories, including the clipped-caret, driver
+and RTL failures. NOTES.txt identifies source pairs and controlled gates.
+SHA-256: `fe7c6daf74b608fee2512e9e0f6fe368e75a04e75983692f700dc52674ac323f`.
+
 ### Isolated Pango worker reproduces references during native navigation — 2026-12-01
 
 Temporary variants of the maintained EOF geometry verifier tested the background
