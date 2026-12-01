@@ -16,6 +16,48 @@ and linked against the installed native libraries because system package
 installation requires authentication. No application source was changed for
 that SDK setup.
 
+### GTK text operations through an independent AT-SPI client
+
+A separate Python GI/AT-SPI process reached stock GtkTextView and Hickory's
+native text widget on a new private Xvfb display and private D-Bus session.
+The probe reused `hick_editor_gtk_verify --ime-client stock|rust NEW_DIRECTORY`
+for independent source snapshots and painted native captures. It identified the
+accessible text node by the launched process PID, rather than accepting another
+application's text object. No in-process GtkAccessibleText call supplied the
+client's text, selection or editing result.
+
+Both profiles exposed the complete small fixture through AT-SPI Text. The
+external client moved the caret to scalar zero, selected scalar range 4–8,
+deleted that range through EditableText and inserted `α🐝` at scalar four.
+The resulting accessible text matched the independently observed native text.
+The selected range and post-edit states matched stock, including caret scalar
+six after insertion; Hickory independently reported source caret UTF-16 seven.
+Hickory's Rust snapshot retained exact CRLF source through both edits, while
+stock/display text used LF. Initial carets differ: stock starts at its tail and
+Hickory at zero. This does not claim identical initial selection or pixel layout;
+the stock view is mounted directly and Hickory includes its scrolling container.
+Both final native viewport images were inspected.
+
+The accepted probe exited zero at source revision `b06bde93f` using GTK 4.22.4.
+Its first attempt failed because GI's accessible convenience method shadowed the
+Text interface method; the corrected probe calls `Atspi.Text` explicitly.
+That failed attempt is not passing runtime evidence. The accepted directory
+`target/editor-linux/gtk-external-atspi-static` contains four source/AT-SPI states
+and PNGs per profile, exact investigation scripts, launch logs and source/native
+binary hashes. Both launched client PIDs were confirmed gone after completion.
+A transfer archive at `target/editor-handoff/gtk-external-atspi-b06bde93f.tar.gz`
+was extracted and all 28 payload files verified against its checksum manifest.
+These are local ignored artifacts; Git carries this scoped receipt only. The
+scripts record this investigation with machine-specific paths, not a new
+maintained general-purpose verifier.
+
+This extends the earlier in-process interface witness to external AT-SPI text,
+selection and editing delivery. It does not establish event notification order,
+Orca usability, read-only actions, rich previews, virtual-window boundaries,
+whole-source accessible navigation or Wayland. The earlier accessibility
+limitations remain open outside this small mounted-text flow. Broad/post-commit
+monitoring remains with the maintainer through `just checks-status`.
+
 ### Browser system clipboard through private X11 and an independent GTK owner
 
 The browser host now has `HICKORY_RUST_SYSTEM_CLIPBOARD_ONLY=1`. It launches a

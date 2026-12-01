@@ -243,6 +243,12 @@ anomalies, Firefox's read-only Cut-to-Copy behavior, and WebKit's trailing-line
 selection-paint difference while requiring exact Hickory source history. Verify
 Safari/system clipboard behavior on the Mac separately.
 
+An independent Linux AT-SPI client also reached stock and embedded GTK text,
+selected/deleted a range and inserted Unicode while independent source snapshots
+retained exact Hickory CRLF. This covers a small mounted text flow; whole-source
+accessible navigation, notification order and screen-reader usability remain
+open. The receipt identifies a separate transferable local capture archive.
+
 These are scoped results, not blanket acceptance of every local behavior. Rich
 performance interference, broader touch/hover and system-IME/browser coverage,
 Wayland, and other explicitly unverified cases in the record remain visible
