@@ -686,6 +686,14 @@ The entry below owns this output. Its metadata is separate from semantic verific
       "original_range": null
     },
     {
+      "id": "editor-gtk-pointer-replay",
+      "output": "crates/hick-editor/examples/gtk/verify.cpp",
+      "page": ".hickory-source/mechanisms/crates/hick-editor/gtk-host.md",
+      "symbol": "Compare real X11 pointer gestures, hover cursor and source selection with stock GTK",
+      "basis": "explained-behavior",
+      "original_range": null
+    },
+    {
       "id": "editor-gtk-rich-opening-replay",
       "output": "crates/hick-editor/examples/gtk/verify.cpp",
       "page": ".hickory-source/mechanisms/crates/hick-editor/gtk-host.md",

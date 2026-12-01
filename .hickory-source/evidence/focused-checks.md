@@ -16,6 +16,50 @@ and linked against the installed native libraries because system package
 installation requires authentication. No application source was changed for
 that SDK setup.
 
+### GTK real pointer and hover, with an unresolved stock word baseline
+
+A new focused `--pointer-only NEW_DIRECTORY` verifier uses external xdotool
+motion/button input on an owned Xvfb/X11 display. It compares stock GtkTextView
+with the actual embedded Rust editor at the same allocation. Both the full
+Markdown/Yrs/room build and the plain optional-features-off build passed six
+states: hover, click, forward/backward selection, drag across a visual wrap and
+Shift-click. Native text, directed scalar selection, caret/viewport geometry,
+I-beam cursor identity and viewport RGBA pixels matched exactly. Independently
+walking the original UTF-8 verifies authored UTF-16 endpoints across emoji and
+CRLF; source bytes remain unchanged. Each view received actual surface-backed
+motion and at least nine button presses. PNGs capture the native text viewport;
+the OS cursor is checked separately by its surface cursor name.
+
+The refactored stock-container helper also passed the existing
+`--native-parity-only NEW_DIRECTORY` nine-state text-action/pixel check. Only
+verifier scaffolding changed; no editor product behavior changed. Build and
+execution completed with terminal status zero for those three focused runs.
+
+Double-click word selection remains unverified. The separate strict
+`--pointer-word-only NEW_DIRECTORY` profile exits one in the stock control before
+mounting Hickory. Native event timestamps show presses inside the configured
+400 ms interval; diagnostic observation of the existing GtkGestureClick showed
+separate `n_press=1` signals even for the two presses at the same coordinates.
+Both synchronous and asynchronous dispatch and a held dispatcher connection
+failed the stock baseline. The strict expected word range remains in the
+verifier. This is not a passing word-selection check or evidence of a Hickory
+word-selection defect; the exact native reset cause remains unresolved.
+An initial asynchronous trial also timed out because `mousemove --sync` waits
+when the pointer already occupies its target. The accepted driver uses ordinary
+motion followed by native-loop settling and bounded asynchronous child reaping.
+
+Raw INI states, PNGs and terminal launch receipts are in
+`target/editor-linux/gtk-pointer-six`, `gtk-pointer-six-plain`,
+`gtk-pointer-action-safety` and `gtk-pointer-word-final`. Earlier failed trials
+retain timing/gesture diagnostics in `gtk-pointer-timing`, `gtk-pointer-stopped`
+and `gtk-pointer-held-client`. A private-launcher snapshot, binary/source hashes
+and these captures are packaged in
+`target/editor-handoff/gtk-pointer-hover.tar.gz`; transfer that local ignored
+archive separately from Git. This record covers native-wrap X11 behavior, not
+Wayland, touch, rich-preview pointer tools or giant-window selection. The Mac
+handoff retains those limits and the pending Apple/Windows checks. Broad and
+post-commit monitoring remains with the maintainer via `just checks-status`.
+
 ### Independent Firefox stock baseline without an automation connection
 
 A separate stock-only experiment removed the Playwright connection entirely.

@@ -5234,6 +5234,25 @@ std::vector<uint8_t> capture_text_view(GtkWindow *window, GtkTextView *view,
     return capture_widget(window, GTK_WIDGET(view), path);
 }
 
+// Match the editor's native viewport allocation; the independent stock buffer
+// still owns all text behavior, selection, rendering and pointer conventions.
+GtkTextView *mount_stock_view(GtkWindow *window, std::string_view text, GtkWrapMode wrap) {
+    auto *stock = GTK_TEXT_VIEW(gtk_text_view_new());
+    gtk_text_view_set_monospace(stock, TRUE);
+    gtk_text_view_set_wrap_mode(stock, wrap);
+    gtk_text_buffer_set_text(gtk_text_view_get_buffer(stock), text.data(), text.size());
+    auto *box = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 0);
+    auto *scroll = gtk_scrolled_window_new();
+    gtk_widget_set_hexpand(scroll, TRUE);
+    gtk_widget_set_vexpand(scroll, TRUE);
+    gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(scroll), GTK_POLICY_AUTOMATIC, GTK_POLICY_EXTERNAL);
+    gtk_scrolled_window_set_child(GTK_SCROLLED_WINDOW(scroll), GTK_WIDGET(stock));
+    gtk_box_append(GTK_BOX(box), scroll);
+    gtk_box_append(GTK_BOX(box), gtk_scrollbar_new(GTK_ORIENTATION_VERTICAL, nullptr));
+    mount_widget(window, box);
+    return stock;
+}
+
 void check_native_action_parity(GtkWindow *window, const std::filesystem::path &directory = {}) {
     std::string source = "one café 😀 e\u0301 abc אבג ";
     for (int word = 0; word < 90; ++word)
@@ -5302,19 +5321,7 @@ void check_native_action_parity(GtkWindow *window, const std::filesystem::path &
         return states;
     };
 
-    auto *stock = GTK_TEXT_VIEW(gtk_text_view_new());
-    gtk_text_view_set_monospace(stock, TRUE);
-    gtk_text_view_set_wrap_mode(stock, GTK_WRAP_WORD_CHAR);
-    gtk_text_buffer_set_text(gtk_text_view_get_buffer(stock), source.c_str(), -1);
-    auto *box = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 0);
-    auto *scroll = gtk_scrolled_window_new();
-    gtk_widget_set_hexpand(scroll, TRUE);
-    gtk_widget_set_vexpand(scroll, TRUE);
-    gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(scroll), GTK_POLICY_AUTOMATIC, GTK_POLICY_EXTERNAL);
-    gtk_scrolled_window_set_child(GTK_SCROLLED_WINDOW(scroll), GTK_WIDGET(stock));
-    gtk_box_append(GTK_BOX(box), scroll);
-    gtk_box_append(GTK_BOX(box), gtk_scrollbar_new(GTK_ORIENTATION_VERTICAL, nullptr));
-    mount_widget(window, box);
+    auto *stock = mount_stock_view(window, source, GTK_WRAP_WORD_CHAR);
     const auto expected = replay(stock, nullptr, "stock");
     auto *editor = mount(window, source);
     editor_set_native_wrap(editor, GTK_WRAP_WORD_CHAR);
@@ -6601,6 +6608,214 @@ void check_code_wrap(GtkWindow *window) {
     await_layout(false);
     check_text(editor, "ok" + source.substr(2));
     std::cout << "GTK kept multiline code runs intact with native wrapping and exact CRLF across a distant edit\n";
+}
+
+</gtkhost:copy>
+
+## Compare actual pointer gestures and native hover
+
+The text-action replay does not prove mouse delivery. Use `--pointer-only
+NEW_DIRECTORY` on an owned X11 display to compare stock GtkTextView with the
+embedded editor. A shared reference container gives both text views the same
+allocation; GTK still supplies the stock control's input and rendering behavior.
+External X11 motion/button events drive hover, click, forward/backward drag,
+wrapped drag and Shift-click. The separate `--pointer-word-only NEW_DIRECTORY`
+profile additionally requires double-click word selection and refuses when the
+stock control fails that baseline. Observe the native
+surface's I-beam cursor and count server-backed events reaching the view.
+Viewport PNGs contain native text/selection/caret rendering, not the OS cursor
+bitmap; cursor identity is retained separately.
+Keep GTK's main loop live while the external dispatcher runs, including inside
+a click command's press/release sequence. Preliminary synchronous and
+asynchronous trials both failed the stock word-selection assertion; timing
+alone did not explain that failure. Retain the native double-click interval
+and raw button timestamps alongside the strict optional assertion. A
+bounded asynchronous wait reaps the child before its stack callback data expires.
+Do not use `mousemove --sync`: xdotool waits for a motion that never arrives
+when a requested position already matches the pointer. Drain GTK after dispatch.
+
+Use Unicode, bidi text and authored CRLF. Independently walk authored UTF-8 to
+map native scalar offsets into source UTF-16, including the second-line word
+past a CRLF and supplementary character. The source must remain byte-exact
+through every pointer gesture. Compare directed ranges, geometry and viewport
+pixels with stock, while retaining all screenshots and observable state.
+These are native-wrap X11 checks, not rich-preview, touch, Wayland or giant-window
+selection acceptance. Remove the observer controller before its stack data dies.
+
+<gtkhost:copy id="editor-gtk-pointer-replay">
+void check_pointer_parity(GtkWindow *window, const std::filesystem::path &directory, bool include_word) {
+#ifdef GDK_WINDOWING_X11
+    require(GDK_IS_X11_DISPLAY(gdk_display_get_default()), "Run GTK pointer parity on an owned X11 display");
+    std::string source = "one café 🐝 e\u0301 abc אבג ";
+    for (int word = 0; word < 90; ++word) source += "wrap ";
+    source += "\r\nsecond line\r\n";
+    auto display = source;
+    for (size_t at = 0; (at = display.find("\r\n", at)) != std::string::npos;) display.erase(at, 1);
+    // Native GTK offsets count scalars and one displayed newline. Independently
+    // walk the authored UTF-8 to verify the host's UTF-16/CRLF source mapping.
+    const auto source_offset = [&](int scalar) {
+        auto *at = source.c_str(); size_t units = 0;
+        for (int index = 0; index < scalar; ++index) {
+            require(*at, "Pointer selection exceeded authored text");
+            if (at[0] == '\r' && at[1] == '\n') { at += 2; units += 2; }
+            else { units += g_utf8_get_char(at) > 0xffff ? 2 : 1; at = g_utf8_next_char(at); }
+        }
+        return units;
+    };
+    struct State {
+        std::string text, cursor;
+        int anchor, caret, x, y, width, height;
+        std::vector<uint8_t> pixels;
+    };
+    const auto replay = [&](GtkTextView *view, GtkWidget *editor, const char *profile) {
+        auto *buffer = gtk_text_view_get_buffer(view);
+        gint double_click_time = 0;
+        g_object_get(gtk_settings_get_default(), "gtk-double-click-time", &double_click_time, nullptr);
+        require(double_click_time > 0, "Native double click is disabled");
+        auto *surface = gtk_native_get_surface(GTK_NATIVE(window));
+        auto *pointer = gdk_seat_get_pointer(gdk_display_get_default_seat(gdk_surface_get_display(surface)));
+        require(pointer, "The GTK pointer replay has no native pointer device");
+        const auto xid = std::to_string(gdk_x11_surface_get_xid(surface));
+        struct Counts { int motion = 0, press = 0; std::string buttons; } counts;
+        auto *controller = gtk_event_controller_legacy_new();
+        gtk_event_controller_set_propagation_phase(controller, GTK_PHASE_CAPTURE);
+        g_signal_connect(controller, "event", G_CALLBACK(+[](GtkEventControllerLegacy *, GdkEvent *event, gpointer data) -> gboolean {
+            auto &counts = *static_cast<Counts *>(data);
+            if (gdk_event_get_surface(event)) {
+                if (gdk_event_get_event_type(event) == GDK_MOTION_NOTIFY) ++counts.motion;
+                if (gdk_event_get_event_type(event) == GDK_BUTTON_PRESS) ++counts.press;
+                if (gdk_event_get_event_type(event) == GDK_BUTTON_PRESS || gdk_event_get_event_type(event) == GDK_BUTTON_RELEASE)
+                    counts.buttons += std::to_string(int(gdk_event_get_event_type(event))) + ":" + std::to_string(gdk_event_get_time(event)) + ",";
+            }
+            return FALSE;
+        }), &counts);
+        gtk_widget_add_controller(GTK_WIDGET(view), controller);
+        const auto remove = [view](GtkEventController *controller) { gtk_widget_remove_controller(GTK_WIDGET(view), controller); };
+        const std::unique_ptr<GtkEventController, decltype(remove)> observation(controller, remove);
+        const auto send = [&](std::vector<std::string> arguments) {
+            arguments.insert(arguments.begin(), "xdotool");
+            std::vector<char *> argv;
+            for (auto &argument : arguments) argv.push_back(argument.data());
+            argv.push_back(nullptr);
+            const std::unique_ptr<GSubprocess, decltype(&g_object_unref)> process(
+                g_subprocess_newv(const_cast<const gchar * const *>(argv.data()), G_SUBPROCESS_FLAGS_NONE, nullptr), g_object_unref);
+            require(bool(process), "Could not launch X11 pointer dispatch");
+            struct Completion { bool done = false, waited = false; } completion;
+            g_subprocess_wait_async(process.get(), nullptr, +[](GObject *object, GAsyncResult *result, gpointer data) {
+                auto &completion = *static_cast<Completion *>(data);
+                completion.waited = g_subprocess_wait_finish(G_SUBPROCESS(object), result, nullptr);
+                completion.done = true;
+            }, &completion);
+            const auto deadline = g_get_monotonic_time() + 5 * G_TIME_SPAN_SECOND;
+            bool timed_out = false;
+            while (!completion.done) {
+                if (!timed_out && g_get_monotonic_time() >= deadline) {
+                    timed_out = true; g_subprocess_force_exit(process.get());
+                }
+                while (g_main_context_iteration(nullptr, FALSE)) {}
+                if (!completion.done) g_usleep(1000);
+            }
+            require(!timed_out && completion.waited && g_subprocess_get_successful(process.get()), "X11 pointer dispatch failed");
+            settle_viewport();
+        };
+        const auto move = [&](int scalar) {
+            GtkTextIter iter; GdkRectangle cursor;
+            gtk_text_buffer_get_iter_at_offset(buffer, &iter, scalar);
+            gtk_text_view_get_cursor_locations(view, &iter, &cursor, nullptr);
+            int x, y;
+            gtk_text_view_buffer_to_window_coords(view, GTK_TEXT_WINDOW_WIDGET, cursor.x, cursor.y + cursor.height / 2, &x, &y);
+            const graphene_point_t zero{0, 0}; graphene_point_t origin;
+            require(gtk_widget_compute_point(GTK_WIDGET(view), GTK_WIDGET(window), &zero, &origin), "Could not map the GTK pointer target");
+            send({"mousemove", "--window", xid, std::to_string(int(origin.x) + x), std::to_string(int(origin.y) + y)});
+        };
+        const auto click = [&](int scalar) { move(scalar); send({"click", "1"}); finish_native_gesture(GTK_WIDGET(view)); };
+        std::vector<State> states;
+        const auto capture = [&](const char *label) {
+            settle_viewport();
+            GtkTextIter first, last, anchor, caret; GdkRectangle location, visible;
+            gtk_text_buffer_get_bounds(buffer, &first, &last);
+            gtk_text_buffer_get_iter_at_mark(buffer, &anchor, gtk_text_buffer_get_selection_bound(buffer));
+            gtk_text_buffer_get_iter_at_mark(buffer, &caret, gtk_text_buffer_get_insert(buffer));
+            const std::unique_ptr<char, decltype(&g_free)> text(gtk_text_buffer_get_text(buffer, &first, &last, TRUE), g_free);
+            auto *cursor = gdk_surface_get_device_cursor(surface, pointer);
+            if (!cursor) cursor = gdk_surface_get_cursor(surface);
+            const auto *name = cursor ? gdk_cursor_get_name(cursor) : nullptr;
+            gtk_text_view_get_cursor_locations(view, &caret, &location, nullptr);
+            gtk_text_view_get_visible_rect(view, &visible);
+            const auto stem = std::string(profile) + "-" + label;
+            State state{text.get(), name ? name : "<default>", gtk_text_iter_get_offset(&anchor), gtk_text_iter_get_offset(&caret),
+                location.x - visible.x, location.y - visible.y, visible.width, visible.height,
+                capture_text_view(window, view, directory / (stem + ".png"))};
+            require(state.text == display, "Pointer input changed native text");
+            require(state.cursor == "text", "Native text hover did not expose an I-beam cursor");
+            if (editor) {
+                check_text(editor, source);
+                const auto selected = editor_source_selection(editor);
+                require(selected && selected->anchor == source_offset(state.anchor) && selected->caret == source_offset(state.caret),
+                    "Pointer selection did not map to exact authored UTF-16 positions");
+            }
+            const std::unique_ptr<GKeyFile, decltype(&g_key_file_unref)> receipt(g_key_file_new(), g_key_file_unref);
+            g_key_file_set_string(receipt.get(), "pointer", "nativeText", state.text.c_str());
+            g_key_file_set_string(receipt.get(), "pointer", "cursor", state.cursor.c_str());
+            g_key_file_set_integer(receipt.get(), "pointer", "anchorScalars", state.anchor);
+            g_key_file_set_integer(receipt.get(), "pointer", "caretScalars", state.caret);
+            g_key_file_set_int64(receipt.get(), "pointer", "expectedSourceAnchorUtf16", source_offset(state.anchor));
+            g_key_file_set_int64(receipt.get(), "pointer", "expectedSourceCaretUtf16", source_offset(state.caret));
+            g_key_file_set_integer(receipt.get(), "pointer", "doubleClickTimeMs", double_click_time);
+            g_key_file_set_integer(receipt.get(), "pointer", "nativeMotionEvents", counts.motion);
+            g_key_file_set_integer(receipt.get(), "pointer", "nativeButtonPresses", counts.press);
+            g_key_file_set_string(receipt.get(), "pointer", "buttonTimeline", counts.buttons.c_str());
+            require(g_key_file_save_to_file(receipt.get(), (directory / (stem + ".ini")).c_str(), nullptr), "Could not retain native pointer state");
+            states.push_back(std::move(state));
+        };
+        send({"windowfocus", "--sync", xid});
+        click(0); // Normalize the stock buffer's initial insertion mark through real input.
+        move(5); capture("hover");
+        click(5); capture("click");
+        const auto drag = [&](int from, int to, const char *name) {
+            click(0); move(from); send({"mousedown", "1"}); move(to); send({"mouseup", "1"});
+            finish_native_gesture(GTK_WIDGET(view)); capture(name);
+        };
+        drag(4, 8, "forward");
+        require(states.back().anchor == 4 && states.back().caret == 8, "Forward pointer drag missed cafe");
+        drag(8, 4, "backward");
+        require(states.back().anchor == 8 && states.back().caret == 4, "Backward pointer drag lost its direction");
+        GtkTextIter head, continuation; GdkRectangle a, b;
+        gtk_text_buffer_get_iter_at_offset(buffer, &head, 4); gtk_text_buffer_get_iter_at_offset(buffer, &continuation, 82);
+        gtk_text_view_get_cursor_locations(view, &head, &a, nullptr); gtk_text_view_get_cursor_locations(view, &continuation, &b, nullptr);
+        require(b.y > a.y, "The pointer fixture did not cross a visual wrap");
+        drag(4, 82, "wrapped");
+        move(0); send({"keydown", "Shift_L"}); send({"click", "1"}); send({"keyup", "Shift_L"});
+        finish_native_gesture(GTK_WIDGET(view)); capture("shift");
+        if (include_word) {
+            const auto second = int(g_utf8_pointer_to_offset(display.c_str(), display.c_str() + display.find("second")));
+            move(second + 2);
+            // The main loop stays live throughout the external two-click sequence.
+            send({"mousedown", "1", "sleep", "0.05", "mouseup", "1", "sleep", "0.10",
+                "mousedown", "1", "sleep", "0.05", "mouseup", "1", "sleep", "0.10"});
+            finish_native_gesture(GTK_WIDGET(view)); capture("word");
+            require(std::min(states.back().anchor, states.back().caret) == second && std::max(states.back().anchor, states.back().caret) == second + 6,
+                "Double click did not select the second-line word");
+        }
+        require(counts.motion > 0 && counts.press >= 7, "Native pointer events did not reach the GTK view");
+        return states;
+    };
+    auto *stock = mount_stock_view(window, display, GTK_WRAP_WORD_CHAR);
+    const auto baseline = replay(stock, nullptr, "stock");
+    auto *editor = mount(window, source); editor_set_native_wrap(editor, GTK_WRAP_WORD_CHAR);
+    const auto embedded = replay(editor_text_view(editor), editor, "rust");
+    require(baseline.size() == embedded.size(), "GTK pointer state count differed");
+    for (size_t at = 0; at < baseline.size(); ++at) {
+        const auto &a = baseline[at], &b = embedded[at];
+        require(a.text == b.text && a.anchor == b.anchor && a.caret == b.caret && a.cursor == b.cursor,
+            "GTK stock/embedded pointer text, direction or hover cursor differed");
+        require(a.x == b.x && a.y == b.y && a.width == b.width && a.height == b.height && a.pixels == b.pixels,
+            "GTK stock/embedded pointer geometry or pixels differed");
+    }
+    std::cout << "Matched " << baseline.size() << " real GTK X11 pointer/hover states with exact CRLF source mapping and native pixels\n";
+#else
+    throw std::runtime_error("The real pointer witness requires GTK's X11 backend");
+#endif
 }
 
 </gtkhost:copy>
@@ -9095,6 +9310,15 @@ int main(int argc, char **argv) {
             gtk_window_destroy(window);
             return 0;
         }
+        if (argc == 3 && (std::string_view(argv[1]) == "--pointer-only" || std::string_view(argv[1]) == "--pointer-word-only")) {
+            const auto directory = std::filesystem::path(argv[2]);
+            require(std::filesystem::create_directory(directory), "Supply a new GTK pointer directory");
+            require(gtk_init_check(), "GTK could not open a display");
+            g_object_set(gtk_settings_get_default(), "gtk-enable-animations", FALSE, "gtk-cursor-blink", FALSE, nullptr);
+            auto *window = GTK_WINDOW(gtk_window_new());
+            gtk_window_set_default_size(window, 560, 216);
+            check_pointer_parity(window, directory, std::string_view(argv[1]) == "--pointer-word-only"); gtk_window_destroy(window); return 0;
+        }
         if ((argc == 2 || argc == 3) && std::string_view(argv[1]) == "--native-parity-only") {
             const auto directory = argc == 3 ? std::filesystem::path(argv[2]) : std::filesystem::path{};
             if (!directory.empty())
@@ -9353,5 +9577,5 @@ int main(int argc, char **argv) {
 
 <gtkhost:file path="crates/hick-editor/examples/gtk/verify_room.py"><gtkhost:paste select="#editor-gtk-room-driver"/></gtkhost:file>
 <gtkhost:file path="crates/hick-editor/examples/gtk/CMakeLists.txt"><gtkhost:paste select="#editor-gtk-cmake"/></gtkhost:file>
-<gtkhost:file path="crates/hick-editor/examples/gtk/verify.cpp"><gtkhost:paste select="#editor-gtk-replay"/><gtkhost:paste select="#editor-gtk-rich-opening-replay"/><gtkhost:paste select="#editor-gtk-plain-replay"/><gtkhost:paste select="#editor-gtk-room-process-replay"/><gtkhost:paste select="#editor-gtk-primary-replay"/><gtkhost:paste select="#editor-gtk-prose-replay"/><gtkhost:paste select="#editor-gtk-prose-replicas"/><gtkhost:paste select="#editor-gtk-paragraph-replay"/><gtkhost:paste select="#editor-gtk-rich-prose-replay"/><gtkhost:paste select="#editor-gtk-accessibility"/><gtkhost:paste select="#editor-gtk-service-ime"/><gtkhost:paste select="#editor-gtk-selection-island-replay"/><gtkhost:paste select="#editor-gtk-horizontal-replay"/><gtkhost:paste select="#editor-gtk-benchmark"/><gtkhost:paste select="#editor-gtk-verifier-main"/></gtkhost:file>
+<gtkhost:file path="crates/hick-editor/examples/gtk/verify.cpp"><gtkhost:paste select="#editor-gtk-replay"/><gtkhost:paste select="#editor-gtk-pointer-replay"/><gtkhost:paste select="#editor-gtk-rich-opening-replay"/><gtkhost:paste select="#editor-gtk-plain-replay"/><gtkhost:paste select="#editor-gtk-room-process-replay"/><gtkhost:paste select="#editor-gtk-primary-replay"/><gtkhost:paste select="#editor-gtk-prose-replay"/><gtkhost:paste select="#editor-gtk-prose-replicas"/><gtkhost:paste select="#editor-gtk-paragraph-replay"/><gtkhost:paste select="#editor-gtk-rich-prose-replay"/><gtkhost:paste select="#editor-gtk-accessibility"/><gtkhost:paste select="#editor-gtk-service-ime"/><gtkhost:paste select="#editor-gtk-selection-island-replay"/><gtkhost:paste select="#editor-gtk-horizontal-replay"/><gtkhost:paste select="#editor-gtk-benchmark"/><gtkhost:paste select="#editor-gtk-verifier-main"/></gtkhost:file>
 </gtkhost:doc>

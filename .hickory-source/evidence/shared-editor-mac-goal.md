@@ -283,6 +283,16 @@ focus rejection. The matched unmodified Firefox comparison stopped earlier at
 page-focus admission, so it does not resolve build-versus-host causality. Keep
 Firefox real IME, Safari and live-peer composition checks open.
 
+The GTK `--pointer-only NEW_DIRECTORY` profile now compares six actual X11
+hover/click/drag/Shift-click scenes with stock, including directed Unicode/CRLF
+source mapping and exact viewport pixels. `--pointer-word-only NEW_DIRECTORY`
+adds a strict double-click word assertion. Its stock baseline remains unresolved:
+this host delivers two native presses inside the configured interval, but stock
+GtkTextView reports separate single-click gestures and leaves a collapsed range.
+Do not count word selection as passed or attribute this stock failure to Hickory.
+Continue that diagnostic on an appropriate GTK host; this does not substitute
+for native pointer/hover checks on the Mac or Windows.
+
 These are scoped results, not blanket acceptance of every local behavior. Rich
 performance interference, broader touch/hover and system-IME/browser coverage,
 Wayland, and other explicitly unverified cases in the record remain visible
