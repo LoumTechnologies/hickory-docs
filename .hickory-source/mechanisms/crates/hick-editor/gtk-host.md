@@ -8047,7 +8047,7 @@ stock. Keep both original PNGs and select strict raster mode for a rendering cla
 
 <gtkhost:copy id="editor-gtk-wrapped-eof-geometry">
 void capture_wrapped_eof_geometry(GtkWindow *window, GtkTextView *view, GtkWidget *editor,
-                                  const PointerText &fixture, const std::filesystem::path &prefix, std::optional<size_t> source_probe = {}) {
+                                  const PointerText &fixture, const std::filesystem::path &prefix, std::optional<size_t> source_probe = {}, std::optional<size_t> overflow_transition = {}, bool transition_before_head = false) {
     settle_viewport();
     auto *buffer = gtk_text_view_get_buffer(view); GtkTextIter first, last;
     gtk_text_buffer_get_bounds(buffer, &first, &last);
@@ -8057,6 +8057,9 @@ void capture_wrapped_eof_geometry(GtkWindow *window, GtkTextView *view, GtkWidge
     };
     const auto head = source(first), tail = source(last);
     require(tail == fixture.native_source.back(), "EOF geometry did not mount the source tail");
+    if (overflow_transition) require(*overflow_transition < tail
+        && (editor && transition_before_head ? *overflow_transition < head : head < *overflow_transition),
+        "Overflow transition is not on the declared side of the mounted head");
     const auto base = std::lower_bound(fixture.native_source.begin(), fixture.native_source.end(), head);
     require(base != fixture.native_source.end() && *base == head, "EOF geometry starts outside a source scalar");
     std::vector<int> native;
@@ -8097,6 +8100,10 @@ void capture_wrapped_eof_geometry(GtkWindow *window, GtkTextView *view, GtkWidge
     g_key_file_set_double(result.get(), "geometry", "verticalValue", gtk_adjustment_get_value(vertical));
     g_key_file_set_double(result.get(), "geometry", "verticalUpper", gtk_adjustment_get_upper(vertical));
     g_key_file_set_double(result.get(), "geometry", "verticalPage", gtk_adjustment_get_page_size(vertical));
+    if (overflow_transition) {
+        number("overflowTransitionSource", *overflow_transition);
+        g_key_file_set_boolean(result.get(), "geometry", "overflowTransitionBeforeHead", *overflow_transition < head);
+    }
     number("sourceHead", head); number("sourceTail", tail); number("viewportX", visible.x); number("viewportY", visible.y);
     number("viewportWidth", visible.width); number("viewportHeight", visible.height); number("shapingWidth", width);
     GtkTextIter point;
@@ -8212,7 +8219,25 @@ The focused EOF context cases retain authored Arabic, override, nesting, PDF
 and isolate controls before the mounted tail. Add nested/terminated isolates and
 FSI with LTR, RTL and nested-isolate first-strong candidates. The nested candidate
 must not choose the surrounding FSI's direction. A 128-override prefix exercises
-native depth overflow. A separate Arabic-prefix paragraph contains only numbers
+native depth overflow. Add `overflow-pop` to put seventy PDFs after the mounted
+head and compare a stock-anchored footer hit afterwards. Add
+`overflow-isolate-pop` to put overflowing isolates before the head, then interleave
+PDIs and PDFs in the mounted suffix. `overflow-neutral-isolate-pop` does the same
+under neutral embeddings at the other maximum-level parity. PDFs inside an overflow isolate must not
+consume the enclosing overflow embeddings. Record the source transition and
+require it to lie inside the mounted window: merely rendering an unclosed
+overflow prefix cannot establish that its ignored counts survive a later pop.
+`overflow-unwind` exhausts the valid and ignored scopes with extra PDFs;
+`overflow-budget` supplies 2,000 initiators to exercise a probe's bounded
+metadata refusal. Keep the latter's source/readability receipt separate from
+native rendering acceptance; a safe refusal is not stock parity.
+`overflow-isolate-post` extends the final suffix so the mounted head lies after
+the transition. It tests reconstructed past state rather than delegating the
+terminators to the mounted GTK buffer. A matching EOF frame with the transition
+still mounted cannot establish that independent property. Likewise, retain
+selective omission results even when they pass; do not invent isolate-counter
+coverage from a fixture that cannot distinguish that omission.
+A separate Arabic-prefix paragraph contains only numbers
 and punctuation afterwards: correct row breaks do not prove its weak bidi types
 or interior hit positions match. Keep all of these as stock comparisons, rather
 than claiming a full bidi algorithm from one reconstructed control stack.
@@ -8263,8 +8288,26 @@ void check_pointer_vertical(GtkWindow *window, const std::filesystem::path &dire
     else if (layout_context == "fsi-ltr") line = "\u202eouter\u2068" + line;
     else if (layout_context == "fsi-rtl") line = "\u202eouter\u2068אב " + line;
     else if (layout_context == "fsi-skip") line = "\u202eouter\u2068\u2067אב\u2069" + line;
-    else if (layout_context == "overflow") {
-        std::string controls; for (int n = 0; n < 128; ++n) controls += "\u202e"; line = controls + line;
+    else if (layout_context == "overflow" || layout_context == "overflow-pop" || layout_context == "overflow-isolate-pop"
+        || layout_context == "overflow-unwind" || layout_context == "overflow-budget" || layout_context == "overflow-neutral-isolate-pop"
+        || layout_context == "overflow-isolate-post") {
+        const bool isolated = layout_context == "overflow-isolate-pop" || layout_context == "overflow-neutral-isolate-pop" || layout_context == "overflow-isolate-post";
+        const bool neutral = layout_context == "overflow-neutral-isolate-pop";
+        std::string controls = neutral ? "\u202e" : "";
+        for (int n = 0; n < (layout_context == "overflow-budget" ? 2000 : 128); ++n) controls += neutral ? "\u202a" : "\u202e";
+        if (isolated) controls += "\u2067\u2066\u2067\u2066";
+        line = controls + line;
+        if (layout_context != "overflow" && layout_context != "overflow-budget") {
+            line.resize(line.size() - 2); line += "before-overflow-pop ";
+            if (isolated) line += "\u2069\u2069\u2069";
+            for (int n = 0; n < (layout_context == "overflow-unwind" ? 140 : 70); ++n) line += "\u202c";
+            if (isolated) {
+                line += "\u2069";
+                for (int n = 0; n < 60; ++n) line += "\u202c";
+            }
+            for (int n = 0; n < (layout_context == "overflow-isolate-post" ? 4000 : 40); ++n) line += "tail alpha beta 0123456789 ";
+            line += "after-overflow אב 12-34\r\n";
+        }
     }
     else require(layout_context.empty() || layout_context == "ltr" || layout_context == "implicit-digits" || layout_context == "implicit-aligned"
         || layout_context == "implicit-isolate" || layout_context == "implicit-latin" || layout_context == "implicit-bracket", "Unknown EOF paragraph context");
@@ -8404,12 +8447,20 @@ void check_pointer_vertical(GtkWindow *window, const std::filesystem::path &dire
                 const auto end = selected();
                 require(end && end->anchor == fixture.native_source.back() && end->caret == end->anchor, "Word drag did not begin at whole-source EOF");
                 if (geometry_only) {
-                    std::optional<size_t> source_probe;
+                    std::optional<size_t> source_probe, overflow_transition;
                     if (layout_context == "implicit-bracket") {
                         const auto close = fixture.display.rfind(')'); require(close != std::string::npos, "Bracket fixture has no closing bracket");
                         source_probe = fixture.native_source.at(size_t(g_utf8_pointer_to_offset(fixture.display.c_str(), fixture.display.c_str() + close)));
                     }
-                    capture_wrapped_eof_geometry(window, view, editor, fixture, directory / (std::string("eof-") + profile), source_probe);
+                    if (layout_context == "overflow-pop" || layout_context == "overflow-isolate-pop" || layout_context == "overflow-unwind" || layout_context == "overflow-neutral-isolate-pop" || layout_context == "overflow-isolate-post") {
+                        const auto footer = fixture.display.rfind("after-overflow");
+                        const std::string marker = "before-overflow-pop ";
+                        const auto before = fixture.display.rfind(marker);
+                        require(footer != std::string::npos && before != std::string::npos, "Overflow fixture markers are absent");
+                        source_probe = fixture.native_source.at(size_t(g_utf8_pointer_to_offset(fixture.display.c_str(), fixture.display.c_str() + footer)));
+                        overflow_transition = fixture.native_source.at(size_t(g_utf8_pointer_to_offset(fixture.display.c_str(), fixture.display.c_str() + before + marker.size())));
+                    }
+                    capture_wrapped_eof_geometry(window, view, editor, fixture, directory / (std::string("eof-") + profile), source_probe, overflow_transition, layout_context == "overflow-isolate-post");
                     if (editor && !layout_context.empty()) require_wrapped_eof_context(directory, layout_context, raster_required);
                     return;
                 }
@@ -11420,7 +11471,8 @@ int main(int argc, char **argv) {
             require(context == "ltr" || context == "rtl" || context == "override" || context == "override-pop"
                 || context == "override-nested" || context == "override-rtl" || context == "override-isolate"
                 || context == "isolate-rtl" || context == "isolate-nested" || context == "isolate-pop" || context == "fsi-ltr"
-                || context == "fsi-rtl" || context == "fsi-skip" || context == "overflow" || context == "implicit-digits"
+                || context == "fsi-rtl" || context == "fsi-skip" || context == "overflow" || context == "overflow-pop"
+                || context == "overflow-isolate-pop" || context == "overflow-neutral-isolate-pop" || context == "overflow-isolate-post" || context == "overflow-unwind" || context == "overflow-budget" || context == "implicit-digits"
                 || context == "implicit-aligned" || context == "implicit-isolate" || context == "implicit-latin" || context == "implicit-bracket", "Unknown EOF context case");
             const auto directory = std::filesystem::path(argv[3]);
             require(std::filesystem::create_directory(directory), "Supply a new EOF context directory");

@@ -386,6 +386,64 @@ Wayland, and other explicitly unverified cases in the record remain visible
 follow-ups. Platform variants such as Android ARM/16 KB pages are additional
 unverified configurations, not evidence that the tested x86_64 emulator failed.
 
+### GTK overflow transitions and native history replay — 2026-12-01
+
+The maintained strict oracle adds PDF/PDI transition, neutral-embedding, complete
+unwind, metadata-budget and after-head fixtures. It records the transition in
+source UTF-16 units and asserts its declared side of the mounted head. Footer
+hits use stock coordinates. These are different checks: GTK can process future
+terminators that remain mounted while a cache still reconstructs past state
+incorrectly after those terminators leave the window.
+
+[UAX #9 X1–X7](https://www.unicode.org/reports/tr9/tr9-52.html#X1)
+distinguishes overflow counters from valid directional-stack entries. A private
+bounded encoding of both passes 23 strict rendering fixtures, including the
+previously rejected overflow case, and refuses the separate budget case. Dropping
+ignored embeddings still passes the unclosed prefix but fails the PDF suffix:
+41,781 differing pixels, wrong interior hits and wrong footer hit. Preserve that
+contrast rather than treating an unclosed-prefix pass as state coverage.
+
+Two selective isolate-omission controls unexpectedly pass their EOF checks.
+The original secondary diagnostic runner exits one for those unmet negative
+expectations; they are not proof that isolate counters are correct or
+unnecessary. Separate Pango 1.57.0 direction diagnostics retain the same
+non-discriminating outcomes and are not editor/conformance acceptance evidence.
+
+The new `overflow-isolate-post` fixture moves the transition to source 104053
+and the mounted head to 199918. Compressed counter state then fails the hit grid
+and footer, with 41,226 differing pixels despite matching rows. The same failing
+output is reproduced by disabling replay in the revised binary. A native replay
+of original formatting operations and coalesced original strong-type markers
+instead delegates past-state processing to the host; it retains the existing
+whole-source FSI resolution. It removes that mismatch without a fixture-specific
+state correction.
+
+With replay enabled, the expanded full-build matrix has 24 strict context/
+zero-advance/RGBA passes and one expected metadata-budget refusal. The plain
+build passes post-transition, neutral-isolate, bracket and numeric strict cases;
+its budget case also refuses. Source equality and EOF mapping assertions run
+before the retained budget/context failure. Refusal is not rendering parity.
+Current production full/plain post-transition checks still fail context parity;
+the shipping layout adapter is unchanged. Bracket probes still force one known
+opener, so general bracket inference is not established.
+
+All 78 retained native roots finish without timeout and reap owned Xvfb servers.
+Transfer ignored `target/editor-handoff/gtk-overflow-native-replay.tar.gz`
+separately if needed: 1,055 checksum-verified payloads retain the source/binary
+variants, successful and failed controls, directions, scenes/images, libraries
+and ledgers. Two earlier production receipts lack their overwritten binary
+pair; archive notes distinguish those from exact current production pairs.
+SHA-256: `fe54b0300f133a2f69cf0441923699c77abdafb6ba198197ec0efd8f0caca7a8`.
+
+The candidate remains private and predates the PRIMARY repair. Replay still
+shares the earlier one-MiB canonical-context guard and adds a window-derived
+8,190-event limit; boundedness is not a latency or memory acceptance receipt.
+Port verified mechanisms into current maintained source rather than replacing
+the adapter with a probe. General weak/non-strong, bracket and shaping context,
+arbitrary styles, editing/IME, accessibility, peers and large-file interaction
+remain unverified for this cache. Keep the original cross-platform goal open,
+including native Apple/Windows checks on their actual hosts.
+
 ### GTK strict raster gate and prefix fallback-font ascent — 2026-12-01
 
 The maintained verifier now offers `--wrapped-eof-raster-only CASE NEW_DIRECTORY`.
