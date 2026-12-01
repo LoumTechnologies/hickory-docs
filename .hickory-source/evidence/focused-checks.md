@@ -16,6 +16,51 @@ and linked against the installed native libraries because system package
 installation requires authentication. No application source was changed for
 that SDK setup.
 
+### GTK external AT-SPI notifications across Unicode input and Undo
+
+An independent listener on a private X11 display and private D-Bus session
+extended the preceding external accessibility probe. It registered Text changed,
+selection changed and caret moved events, matched the launched process PID and
+retained the unnormalized event stream. The accepted run reused the existing
+`--ime-client` fixture for independent Rust/native snapshots and painted captures;
+no application or adapter implementation changed.
+
+For both stock and embedded GTK, the observed text events were deletion of
+`café` at scalar four/count four, insertion of `α🐝` at four/count two, then
+insertion of `z` at six/count one through a real X11 key. The fixture recorded
+the server-backed key event. A real Ctrl+Z then exposed a history difference:
+stock GTK coalesced the accessible insertion with the following key and deleted
+`α🐝z` at four/count three, while Hickory deleted only `z` at six/count one.
+Explicit profile-specific assertions retain both results. Hickory's source
+remained exactly CRLF, and its independent caret was UTF-16 seven after Undo,
+matching accessible scalar six. Replaying each complete Text changed sequence
+from the original accessible text exactly reconstructed its final text.
+Selection/caret notifications reached the external client during range setup.
+This does not assert a caret notification for every edit; those are not present
+in the captured sequence even though querying the final caret succeeds.
+
+The first key/Undo trial failed an incorrect stock history expectation. A
+diagnostic replay identified the grouping difference; the final replay then
+required the specific source and text-event outcomes above and exited zero.
+This passes scoped notification/source assertions, not complete native parity.
+The launcher retained its AT-SPI cache warnings and both processes were confirmed
+gone. Revision `1b7e67871`, commands, source/binary hashes, exact investigation
+scripts, six state/PNG pairs per profile and raw notifications are retained in
+`target/editor-linux/gtk-external-atspi-events-accepted`. The transfer archive
+`target/editor-handoff/gtk-atspi-events-1b7e67871.tar.gz` was extracted and all 36
+payload files checked against its manifest. These scripts are machine-specific
+investigation snapshots rather than an installed maintained verifier.
+
+Inspecting both final Undo captures exposed a separate unresolved reading-position
+failure: stock retained visible native UTF-16 offset zero; Hickory moved from
+zero to seven, clipping the prefix at its left edge despite a correct source and
+caret. `show_checkpoint` currently restores through `show(line, caret, anchor)`,
+whose reveal aligns its mark at the viewport origin. This is a concrete Linux
+follow-up, not an accepted intentional difference. The notification success does
+not close it, broader caret-event completeness, whole-source accessibility,
+read-only/rich interactions, Orca usability or Wayland. Broad/post-commit status
+monitoring remains with the maintainer through `just checks-status`.
+
 ### GTK text operations through an independent AT-SPI client
 
 A separate Python GI/AT-SPI process reached stock GtkTextView and Hickory's

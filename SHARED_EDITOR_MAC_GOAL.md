@@ -241,6 +241,12 @@ retained exact Hickory CRLF. This covers a small mounted text flow; whole-source
 accessible navigation, notification order and screen-reader usability remain
 open. The receipt identifies a separate transferable local capture archive.
 
+A later external GTK notification probe reconstructed final accessible text
+exactly through Unicode edits, real typing and Undo. It retained stock/Hickory
+history grouping differences and found an unresolved Linux viewport failure:
+Hickory Undo moved the left reading edge from UTF-16 zero to seven. Keep that
+failure open; passing source/notification assertions do not prove visual parity.
+
 These are scoped results, not blanket acceptance of every local behavior. Rich
 performance interference, broader touch/hover and system-IME/browser coverage,
 Wayland, and other explicitly unverified cases in the record remain visible
