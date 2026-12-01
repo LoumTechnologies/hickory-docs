@@ -16,6 +16,56 @@ and linked against the installed native libraries because system package
 installation requires authentication. No application source was changed for
 that SDK setup.
 
+### Zero-source direction prefix passes RTL editing checks; override context remains open — 2026-12-01
+
+A separate cache prototype now carries a hidden paragraph's strong base direction
+with an invisible LRM/RLM prefix. The inferred prefix maps to a zero-length
+source span and is protected from native edits; source-to-native caret placement
+skips it. It is not appended to the immutable document. Full-build Arabic-prefix
+geometry passed the whole/slice row reference, EOF caret visibility and the stock
+pointer source 103,832. A stronger twelve-point hit grid inside visible glyph
+areas also matched stock. The RTL word replay used an upper-right out-of-view
+target, reached source zero in both controls from matching anchor 103,833, and
+passed exact Copy/Cut/Undo and raw range restoration; Hickory traversed mounted
+heads 91,611→0 with 2,718 native marks.
+
+Select All followed by typing initially failed. The prototype had to recognize
+the native boundary after the metadata prefix and discard the leftover protected
+prefix after whole-source deletion, revalidating the native iterators. Final
+full/plain checks replaced the entire authored document with x, restored exact
+bytes through Undo/Redo, and copied the complete original source both while the
+prefix was active and after history restoration. No inferred marker entered the
+copied payload. The source snapshot checks include the authored CRLF and Unicode.
+
+The first history driver incorrectly expected one Undo to restore replacement.
+An independent control linked against the unchanged maintained adapter compared
+stock/Hickory LTR and RTL files. All four followed the same sequence: x → empty
+→ original over two Undo steps, then empty → x over two Redo steps. The final
+prototype history test uses this measured native baseline. Earlier single-Undo
+assertion failures remain recorded; they do not establish a prefix history bug.
+A callback-macro compile failure and subsequent missing-binary launch are also
+retained as build/driver errors, not native-editor outcomes.
+
+Two gaps still prevent a production merge. An authored RTL override initially
+passed the single whitespace-pointer test, but failed the interior hit grid;
+base direction alone does not carry embedding/override/isolate context. Also,
+the public selection query reports the mounted clip for Select All even though
+Copy has separate whole-document handling. In the prototype it reported
+103,909..91,611 before replacement and 103,909..91,621 after restoration while
+Copy still returned every original byte. The unchanged adapter's selection()
+implementation has the same clipped-query design. Add focused whole-source
+selection and IME checks next: finish_ime derives its edit range from the saved
+selection, so that path needs direct verification before changing it. These
+observations do not establish whole-source accessibility, IME or peer-cursor
+correctness for the inferred prefix. The maintained production adapter is unchanged.
+
+All accepted private runs exited zero without timeout and reaped their owned
+servers. Transfer `target/editor-handoff/gtk-direction-prefix-prototype.tar.gz`
+separately: 182 checksum-verified payloads retain built source/binary variants,
+full/plain libraries, baseline history control, raw failures and final receipts.
+NOTES.txt identifies case variables, source pairings and invalid early assertions.
+SHA-256: `180b97523e50bd910e03264e491721884f85667e220b7ed8a7b3ccbd08b14a58`.
+
 ### Source-bound native row-cache prototype corrects LTR, but not RTL context — 2026-12-01
 
 A separate adapter build on baseline `c68f620ee` now exercises the intended cache

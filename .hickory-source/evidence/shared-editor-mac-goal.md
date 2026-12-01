@@ -41,6 +41,401 @@ regressions and all post-commit status monitoring to the maintainer. Keep the
 full goal open until each required platform and behavior has native evidence.
 A Mac build or headless managed model does not establish Windows behavior.
 
+## Prepare the transferred checkout
+
+Read `AGENTS.md`, `project.md`, and
+[the literate workflow](docs/developers/literate-workflow.md). Use the
+`audience-first-literate-docs` skill for maintained changes. Preserve unrelated
+work: the Linux checkout had an untracked `apps/desktop/src-tauri/` directory.
+
+```sh
+git cat-file -t 569b57d4
+git log -1 --oneline
+git status --short
+just literate-bootstrap
+git config --get core.hooksPath
+git config --get hickory.projectEntry
+git config --get hickory.projectVerifier
+just literate-sync
+```
+
+Hooks must resolve to `.githooks`, the entry must be `project.md`, the verifier
+must exist and be executable, and both hook scripts must be executable. Recheck
+before committing. After a pull/switch, run synchronization before source edits.
+If synchronization refuses, inspect `behavior.py edits` and reconcile actual
+captured differences. Preserve the journal and capture history.
+
+The maintained host readings are
+[AppKit/UIKit/SwiftUI](.hickory-source/mechanisms/crates/hick-editor/macos-host.md),
+[WinForms](.hickory-source/mechanisms/crates/hick-editor/windows-host.md), and
+[React](.hickory-source/mechanisms/crates/hick-editor/browser-host.md).
+Use `python3 hickory-dogfood/tools/behavior.py locate OUTPUT_PATH` before editing.
+Inspect `hickory-dogfood/narrative-map.json` for explanation gaps.
+
+## First native macOS pass
+
+Use a signed-in desktop. Record `sw_vers`, `uname -m`, Xcode/Swift/Rust versions,
+the tested Git revision, build features and executable hashes. Use new artifact
+directories; a launch or successful build alone is not a passing witness.
+The package is at `crates/hick-editor/Package.swift`.
+
+```sh
+mkdir -p target/editor-host
+CARGO_TARGET_DIR=target/editor-host cargo rustc --release --locked -p hick-editor --features ffi --lib --crate-type staticlib
+swift build --package-path crates/hick-editor --scratch-path target/editor-host/swift -c release -Xlinker -L"$PWD/target/editor-host/release"
+target/editor-host/swift/release/compare target/editor-host/native
+target/editor-host/swift/release/compare target/editor-host/rust --rust
+diff -r target/editor-host/native target/editor-host/rust
+```
+
+Run the focused entry points below, recording each command, terminal exit,
+source/selection state and its actual coverage. The first two capture arguments
+are directories; every capture directory must be new.
+
+```sh
+target/editor-host/swift/release/compare --verify-words target/editor-host/words
+target/editor-host/swift/release/compare --verify-vertical target/editor-host/vertical
+target/editor-host/swift/release/compare --verify-pointer-selection target/editor-host/pointer-wrapped wrapped
+target/editor-host/swift/release/compare --verify-pointer-selection target/editor-host/pointer-affinity wrapped-affinity
+target/editor-host/swift/release/compare --verify-pointer-selection target/editor-host/pointer-shift wrapped-shift
+target/editor-host/swift/release/compare --verify-composition-parity target/editor-host/composition-parity
+target/editor-host/swift/release/compare --verify-wrapped-composition target/editor-host/wrapped-composition
+target/editor-host/swift/release/compare --verify-edits
+target/editor-host/swift/release/compare --verify-edit-actions
+target/editor-host/swift/release/compare --verify-context-menu
+target/editor-host/swift/release/compare --verify-hover-geometry
+target/editor-host/swift/release/compare --verify-accessibility
+target/editor-host/swift/release/compare --verify-prose-edit
+target/editor-host/swift/release/compare --verify-code-context
+target/editor-host/swift/release/compare --verify-wrap-cache
+target/editor-host/swift/release/compare --verify-wrap-reuse
+target/editor-host/swift/release/compare --verify-wrap-scroll-reuse
+target/editor-host/swift/release/compare --verify-long-line target/editor-host/long-line
+target/editor-host/swift/release/compare --verify-horizontal-metrics target/editor-host/horizontal-metrics
+target/editor-host/swift/release/compare --verify-horizontal-tabs target/editor-host/horizontal-tabs
+target/editor-host/swift/release/compare --verify-caret target/editor-host/caret
+target/editor-host/swift/release/rich-preview target/editor-host/rich
+```
+
+Inspect the images. Marked-text API replay is scoped IME evidence; exercise an
+actual system input method as well and retain its configuration. Accessibility
+interface checks do not prove VoiceOver usability. Check the actual SwiftUI
+workspace embedding, permission changes and view lifetime, beyond the standalone
+component. The Linux KDE probe found that an otherwise working native overlay
+could be entirely absent from the external accessibility tree.
+
+## Complete Apple workload and rich-loading measurements
+
+Existing starting points are:
+
+```sh
+target/editor-host/swift/release/compare --measure examples/projects/blazor-todos/README.md 1
+target/editor-host/swift/release/compare --measure examples/projects/blazor-todos/README.md 1 --rust
+target/editor-host/swift/release/compare --measure examples/projects/blazor-todos/README.md 128 --rust
+target/editor-host/swift/release/compare --measure-wrap examples/projects/blazor-todos/README.md 8
+target/editor-host/swift/release/compare --measure-wrap-start
+target/editor-host/swift/release/compare --measure-wrap-resize
+```
+
+Also prepare many-line and oversized Unicode inputs. The Linux benchmark inputs
+were 238,105 bytes (actual Blazor), 30,477,440 bytes (128 copies), 16,000,000 bytes
+(million CRLF rows), and 15,000,000 bytes (one Unicode line); record the actual
+current input hashes and sizes rather than assuming those old sizes still apply.
+The existing `--measure FILE COPIES [--rust]` entry accepts supplied text.
+Inspect its clocks and extend focused witnesses for any missing scroll, resize,
+memory or rich/background-work samples. Retain raw timings, process memory and
+source hashes. Input must remain usable while capabilities are pending; stale
+replies cannot move selection, remount the native editor or claim a save worked.
+
+## iOS simulator pass
+
+Use full Xcode and a deliberately selected booted simulator. Read the UIKit
+witness section in the maintained Apple host page for complete build commands.
+On Apple Silicon, its current build is:
+
+```sh
+rustup target add aarch64-apple-ios-sim
+CARGO_TARGET_DIR=target/editor-ios cargo rustc --release --locked -p hick-editor --features ffi --target aarch64-apple-ios-sim --lib --crate-type staticlib
+fixture=$(mktemp -d "$PWD/target/editor-ios-check.XXXXXX")
+app="$fixture/HickoryEditorWitness.app"
+mkdir -p "$app"
+cp crates/hick-editor/examples/ios/Info.plist "$app/Info.plist"
+cp examples/projects/blazor-todos/README.md "$app/DotnetDemo.md"
+xcrun --sdk iphonesimulator swiftc -target arm64-apple-ios17.0-simulator -sdk "$(xcrun --sdk iphonesimulator --show-sdk-path)" -swift-version 6 -parse-as-library -I crates/hick-editor/include -L target/editor-ios/aarch64-apple-ios-sim/release crates/hick-editor/apple/RustEditor.swift crates/hick-editor/examples/ios/Witness.swift -o "$app/HickoryEditorWitness"
+codesign --force --sign - "$app"
+xcrun simctl list devices booted
+```
+
+For an Intel Mac, choose the corresponding x86_64 simulator Rust/Swift targets.
+Set `simulatorDevice` to the chosen simulator UDID, then install and launch:
+
+```sh
+xcrun simctl install "$simulatorDevice" "$app"
+xcrun simctl launch --terminate-running-process "$simulatorDevice" com.hickorydocs.editor.ioswitness
+xcrun simctl get_app_container "$simulatorDevice" com.hickorydocs.editor.ioswitness data
+```
+
+Read `Documents/result.txt`, which contains PASS/FAIL verdicts. For each new
+launch, remove or archive the prior verdict first and require a newly written
+file from that launch; an old PASS is not evidence. Retain simulator screenshots,
+logs and process state. Run the default and focused `--wrap-resize`,
+`--wrap-window`, `--code-wrap`, `--code-context`, `--code-long-line` and
+`--measure-editor` arguments separately. Existing measurement clocks end at
+caret geometry and exclude file I/O, rich parsing and hardware presentation;
+fill the remaining goal's measurement gaps explicitly. Add stock UITextView,
+external accessibility, real keyboard and rich-table/equation comparisons where
+the witness does not already prove them.
+
+## Real collaboration, with Yrs remaining optional
+
+Keep the plain profile above as an independent optional-dependency witness.
+Build the collaboration profile separately, matching Swift defines and Rust:
+
+```sh
+CARGO_TARGET_DIR=target/editor-native-room cargo rustc --release --locked -p hick-editor --features ffi,collaboration --lib --crate-type staticlib
+HICKORY_EDITOR_COLLABORATION=1 swift build --package-path crates/hick-editor --scratch-path target/editor-native-room/swift -c release -Xlinker -L"$PWD/target/editor-native-room/release"
+target/editor-native-room/swift/release/compare --verify-collaboration target/editor-native-room/capture
+```
+
+That packet-exchange fixture alone is not a transport/reconnect receipt. Run
+`compare --verify-room ENDPOINT NEW_DIRECTORY [PROXY_ENDPOINT]` against a
+throwaway workspace document, then use the browser-peer witness described in
+the Apple host reading. Retain two running instances, peer-cursor geometry,
+concurrent edits, actor-local Undo/Redo and exact source after disconnect and
+reconnect. For iOS, rebuild its simulator archive with `ffi,collaboration`, pass
+`-D HICKORY_EDITOR_COLLABORATION` to swiftc, and run `--replicas` and `--room URL`.
+The iOS live-room fixture expects `one 😀` and `second line`, each ending in CRLF.
+Do not point a fault replay at a real working document.
+
+## Keep Windows pending until it runs on Windows
+
+Use a signed-in Windows desktop, .NET 10 and a matching Rust DLL. See the
+maintained Windows host reading for the exact native build. Start with
+`Verify.dll --native-parity-only NEW_DIRECTORY`, then focused
+`--workspace-source-only`, `--composition-only`, `--markdown-only`,
+`--opening-markdown-only README`, `--wrap-only README`, `--code-context-only`,
+`--large-paste-only` and `--replicas-only`. Enable WebView2/local KaTeX for its
+separate `--katex-only` check. The general `Verify.dll README NEW_DIRECTORY`
+profile includes large-file and oversized-line work. Check what each profile
+actually measures, add missing operation/memory evidence, and verify real
+WinForms workspace integration and live-room recovery. A managed model can run
+on the Mac but cannot replace these native receipts.
+
+## Linux handoff and completion evidence
+
+The authoritative scoped record is
+[focused-checks.md](.hickory-source/evidence/focused-checks.md). Earlier failures
+remain there; later scoped records supersede only their specific behaviors.
+Local ignored `target/` captures are on the Linux computer and do not travel
+with Git. Transfer wanted artifacts separately or rerun focused checks; source
+pages and passing logs alone are not portable screenshot archives.
+
+Recent verified milestones include Qt/GTK large-file native windows and painted
+workloads; real IBus/Anthy composition, wide-row panning and room traffic;
+Chromium/Firefox/WebKit native behavior, large-file benchmarks, history/rooms and
+wrapped equation source editing; Android frame-committed workloads, rich controls,
+accessibility and real LatinIME history/resize; and KDE actual native source,
+clipboard/permissions, live rooms, external native accessibility and rich edits.
+The later Linux system-clipboard witness uses private forced-X11 displays,
+actual key events and independent GTK clipboard owners/readers in all three
+engines. It records stock Chromium branch-Redo and GTK WebKit clipboard-history
+anomalies, Firefox's read-only Cut-to-Copy behavior, and WebKit's trailing-line
+selection-paint difference while requiring exact Hickory source history. Verify
+Safari/system clipboard behavior on the Mac separately.
+
+An independent Linux AT-SPI client also reached stock and embedded GTK text,
+selected/deleted a range and inserted Unicode while independent source snapshots
+retained exact Hickory CRLF. This covers a small mounted text flow; whole-source
+accessible navigation, notification order and screen-reader usability remain
+open. The receipt identifies a separate transferable local capture archive.
+
+A later external GTK notification probe reconstructed final accessible text
+exactly through Unicode edits, real typing and Undo. Its captured Undo viewport
+failure was fixed by retaining the source reading mark in history checkpoints.
+The external replay now preserves the left reading edge, and focused full/plain
+GTK assertions cover Undo/Redo at both zero and panned horizontal origins.
+Stock/Hickory history grouping differences remain explicit; these scoped results
+do not establish whole-source accessibility or complete visual parity.
+The post-fix GTK painted benchmark also passed all four original workloads,
+including the 30.5 MB scaled Blazor source and 15 MB Unicode row. Raw samples,
+input hashes and source-safety limits are in the focused evidence; rich-load
+interference was not requested in that benchmark.
+A subsequent real-key GTK edge replay found that Redo could restore correct
+source while leaving its caret clipped. History now minimally reveals a caret
+that was visible before the edit, after restoring the reading mark. Full/plain
+edge tests and the external replay pass; geometry polling distinguishes GTK's
+transient scroll animation from a settled failure.
+GTK's staged 30.5 MB rich-opening test now also records edit-to-paint and
+main-loop heartbeat observations before exact ranges are ready, with preserved
+source/selection/editor identity. The retained runs include roughly 63 ms maximum
+heartbeat gaps; they do not establish smooth 60 Hz delivery or real-IME coverage
+during the large parse. Capture commands and raw measurements are in the focused
+evidence and a separate local transfer archive.
+Real Chromium/WebKit private-IBus replays found and fixed React's selected-source
+deletion on cancel and WebKit's deletion before compositionstart. Plain/prose/code
+modes now retain exact CRLF and selection and pass real commit/Undo/Redo. The
+three-engine focused replay also covers backward selection and redo preservation.
+Stock WebKit's tested history shortcuts did not recover its source; that reference
+anomaly is explicit. Firefox's stock service-IME baseline fails native window
+focus admission on this host despite DOM focus; a private window manager did not
+resolve it. A stock-only run without an automation connection reproduced native
+focus rejection. The matched unmodified Firefox comparison stopped earlier at
+page-focus admission, so it does not resolve build-versus-host causality. Keep
+Firefox real IME, Safari and live-peer composition checks open.
+
+The GTK `--pointer-only NEW_DIRECTORY` profile now compares six actual X11
+hover/click/drag/Shift-click scenes with stock, including directed Unicode/CRLF
+source mapping and exact viewport pixels. `--pointer-word-only NEW_DIRECTORY`
+adds a strict double-click word assertion. After allowing the preceding gesture
+to expire using GTK's configured timeout, both full and plain builds pass all
+seven states with identical native pixels and directed source selection. The
+earlier tightly sequenced stock failure is retained as a driver-timing limit;
+it does not invalidate the isolated double-click result or establish a Hickory
+product defect. These X11 checks do not substitute for native pointer/hover
+checks on the Mac or Windows, Wayland or rich-preview tools.
+
+A later GTK held-drag test found and fixed source-anchor loss when its bounded
+native buffer rebases. Full/plain `--pointer-window-only NEW_DIRECTORY` runs now
+retain forward/backward anchors, clip native highlights, Copy the full source
+range and restore it through Cut/Undo on a 55 KB oversized Unicode row. The same
+new assertion fails against the pre-fix implementation. This covers unwrapped
+horizontal X11 rebases, not vertical/wrapped drag or touch. The dedicated source
+scrollbar changes viewport height, and forward glyph pixels differ from stock
+in the common region; exact large-row rendering parity remains unproven. Keep
+these scoped differences and raw captures with the native-host continuation.
+
+The fixed-origin GTK comparison then found and fixed delayed selection collapse
+when a disjoint native slice replacement released PRIMARY ownership. The native
+installer now transfers a non-empty clipped selection before removing old text,
+using at most two bounded windows. Real clipboard/history keys, a post-Undo pan
+and drained ownership events pass in full/plain focused runs. Native-default
+fractional rendering still differs in glyph pixels at the same source origin;
+configuring both native Pango contexts to round advances gives exact common-region
+pixels for the recorded fixture. This is a verifier option, not an application
+font-policy change or blanket font/HiDPI acceptance. Whole-source PRIMARY and
+accessibility, balanced/code-wrap dragging and remaining native-host checks stay open.
+
+GTK vertical mouse dragging now has full/plain native evidence through unwrapped
+rows, wrapped rows and a partial oversized wrapped line. The last case found and
+fixed a temporary opposite-direction caret jump: the host applies the bounded
+reading viewport before another held-pointer hit test. A subsequent fast-motion
+probe also found estimated native line heights and stale deferred restores. The
+host now finishes native layout and consumes completed pointer checkpoints before
+later motion; ordinary non-pointer layout retains its deferred path. All three fixtures preserve source direction, anchors, native
+mapping, full-range Copy and Cut/Undo; the same direction assertion fails against
+the pre-fix implementation. Stock and Hickory can travel different distances
+under timed motion, so this is not equal-scroll-speed or exact-pixel acceptance.
+It uses fixed allocation and both 50 ms and requested 10 ms motion intervals.
+The fast profile passed in full/plain builds with independent native-mark direction
+checks, while recording requested cadence separately from coalesced delivered
+motion. Its negative controls and accepted captures are in the separate local
+`target/editor-handoff/gtk-fast-pointer-viewport.tar.gz` archive. Transfer that
+archive with the other evidence; Git does not contain it. Balanced wrapping,
+code/rich-tool gestures beyond the profile below, drag-resize, touch and Wayland
+remain separate checks.
+
+A subsequent `--pointer-code-fast-only NEW_DIRECTORY` witness found an
+opposite-direction Hickory endpoint during source rebasing at `35d790bf0`; stock
+controls passed, including a separate stock control with identical native
+nonbreaking string tags. The later fix preserves a source-bound reading reference
+through native extent corrections, which can shift the viewport even at unchanged
+widget size. Rebuilt full/plain hosts now pass the unchanged strict code-wrap
+profile, including selected-range Copy and Cut/Undo. The final full host also
+passes all three fast ordinary native-wrap cases, focused multiline code wrapping
+and composition signal safety. These are fixed-allocation X11/Cairo results;
+balanced-prose, horizontal/rich-tool code gestures, other fonts/scales, drag-resize,
+touch and Wayland remain open. Composition signal replay does not establish
+real-service IME during dragging. Transfer both the historical failure archive
+`target/editor-handoff/gtk-code-pointer-regression.tar.gz` and the new fix/geometry
+archive `target/editor-handoff/gtk-pointer-extent-reading.tar.gz` separately from Git.
+
+The later `--pointer-prose-fast-only NEW_DIRECTORY` profile also passes in
+full/plain GTK builds. It preclassifies 240 two-line Unicode paragraphs, folds
+known CRLF endings to spaces, proves an actual balanced native row break, then
+checks directed dragging, native/source mapping and authored selected-range
+Copy/Cut/Undo across source windows. The old host stopped at paragraph 63 while
+dragging backward because paragraph alignment discarded earlier context. The fix
+retains that context and extends source-bound extent correction to prose. Related
+paragraph/resize/stale-metadata, raggedness/font, composition-signal and replica
+checks passed. Transfer `target/editor-handoff/gtk-projected-prose-pointer.tar.gz`
+separately for exact controls and capture receipts. This is fixed-allocation,
+preclassified X11/Cairo evidence. The later held-pause and continuous-motion
+profiles below extend metadata-arrival coverage; richer or word/horizontal
+gestures, held-drag font/resize changes, real-service IME during
+that gesture, touch and Wayland remain distinct checks.
+
+The later `--pointer-prose-late-only NEW_DIRECTORY` GTK profile also passes in
+full/plain builds. A worker prepares declared endings after dragging begins;
+matching metadata is admitted and actually applied during a controlled held
+pause, then native motion resumes. Native button/motion evidence, exact directed
+selection, editor/buffer identity, source revision, projected source bounds and
+non-greedy native rows all pass. A separate after-paint receipt precedes actual
+capture; admission, text application and paint are distinct. The public GTK API
+comment now makes queued admission explicit. Transfer
+`target/editor-handoff/gtk-prose-worker-arrival.tar.gz` separately for the raw
+controls, diagnostics, images and phase receipts. This covers a small declared
+classification during a held pause. The maintained continuous-motion profile
+near the start of this file separately proves application with intervening native
+motions in full/plain builds. Neither establishes large-load latency; live
+IME/peer arrival, word/touch/Wayland and native Apple/Windows
+counterparts remain unverified. The original cross-platform goal remains intact.
+
+These are scoped results, not blanket acceptance of every local behavior. Rich
+performance interference, broader touch/hover and system-IME/browser coverage,
+Wayland, and other explicitly unverified cases in the record remain visible
+follow-ups. Platform variants such as Android ARM/16 KB pages are additional
+unverified configurations, not evidence that the tested x86_64 emulator failed.
+
+### Zero-source direction prefix passes RTL editing checks; override context remains open — 2026-12-01
+
+A separate cache prototype now carries a hidden paragraph's strong base direction
+with an invisible LRM/RLM prefix. The inferred prefix maps to a zero-length
+source span and is protected from native edits; source-to-native caret placement
+skips it. It is not appended to the immutable document. Full-build Arabic-prefix
+geometry passed the whole/slice row reference, EOF caret visibility and the stock
+pointer source 103,832. A stronger twelve-point hit grid inside visible glyph
+areas also matched stock. The RTL word replay used an upper-right out-of-view
+target, reached source zero in both controls from matching anchor 103,833, and
+passed exact Copy/Cut/Undo and raw range restoration; Hickory traversed mounted
+heads 91,611→0 with 2,718 native marks.
+
+Select All followed by typing initially failed. The prototype had to recognize
+the native boundary after the metadata prefix and discard the leftover protected
+prefix after whole-source deletion, revalidating the native iterators. Final
+full/plain checks replaced the entire authored document with x, restored exact
+bytes through Undo/Redo, and copied the complete original source both while the
+prefix was active and after history restoration. No inferred marker entered the
+copied payload. The source snapshot checks include the authored CRLF and Unicode.
+
+The first history driver incorrectly expected one Undo to restore replacement.
+An independent control linked against the unchanged maintained adapter compared
+stock/Hickory LTR and RTL files. All four followed the same sequence: x → empty
+→ original over two Undo steps, then empty → x over two Redo steps. The final
+prototype history test uses this measured native baseline. Earlier single-Undo
+assertion failures remain recorded; they do not establish a prefix history bug.
+A callback-macro compile failure and subsequent missing-binary launch are also
+retained as build/driver errors, not native-editor outcomes.
+
+Two gaps still prevent a production merge. An authored RTL override initially
+passed the single whitespace-pointer test, but failed the interior hit grid;
+base direction alone does not carry embedding/override/isolate context. Also,
+the public selection query reports the mounted clip for Select All even though
+Copy has separate whole-document handling. In the prototype it reported
+103,909..91,611 before replacement and 103,909..91,621 after restoration while
+Copy still returned every original byte. The unchanged adapter's selection()
+implementation has the same clipped-query design. Add focused whole-source
+selection and IME checks next: finish_ime derives its edit range from the saved
+selection, so that path needs direct verification before changing it. These
+observations do not establish whole-source accessibility, IME or peer-cursor
+correctness for the inferred prefix. The maintained production adapter is unchanged.
+
+All accepted private runs exited zero without timeout and reaped their owned
+servers. Transfer `target/editor-handoff/gtk-direction-prefix-prototype.tar.gz`
+separately: 182 checksum-verified payloads retain built source/binary variants,
+full/plain libraries, baseline history control, raw failures and final receipts.
+NOTES.txt identifies case variables, source pairings and invalid early assertions.
+SHA-256: `180b97523e50bd910e03264e491721884f85667e220b7ed8a7b3ccbd08b14a58`.
+
 ### Source-bound native row-cache prototype corrects LTR, but not RTL context — 2026-12-01
 
 A separate adapter build on baseline `c68f620ee` now exercises the intended cache
@@ -424,351 +819,6 @@ receipts. SHA-256: `3def653396aff6d45ab9af5e599d5da494268ddde9d1446e998cffec8003
 Transfer it separately. The inherited progress receipt still says a pause was
 requested: that metadata was not changed in this temporary probe. The archived
 driver source, not that inherited field, establishes removal of the pause.
-
-## Prepare the transferred checkout
-
-Read `AGENTS.md`, `project.md`, and
-[the literate workflow](docs/developers/literate-workflow.md). Use the
-`audience-first-literate-docs` skill for maintained changes. Preserve unrelated
-work: the Linux checkout had an untracked `apps/desktop/src-tauri/` directory.
-
-```sh
-git cat-file -t 569b57d4
-git log -1 --oneline
-git status --short
-just literate-bootstrap
-git config --get core.hooksPath
-git config --get hickory.projectEntry
-git config --get hickory.projectVerifier
-just literate-sync
-```
-
-Hooks must resolve to `.githooks`, the entry must be `project.md`, the verifier
-must exist and be executable, and both hook scripts must be executable. Recheck
-before committing. After a pull/switch, run synchronization before source edits.
-If synchronization refuses, inspect `behavior.py edits` and reconcile actual
-captured differences. Preserve the journal and capture history.
-
-The maintained host readings are
-[AppKit/UIKit/SwiftUI](.hickory-source/mechanisms/crates/hick-editor/macos-host.md),
-[WinForms](.hickory-source/mechanisms/crates/hick-editor/windows-host.md), and
-[React](.hickory-source/mechanisms/crates/hick-editor/browser-host.md).
-Use `python3 hickory-dogfood/tools/behavior.py locate OUTPUT_PATH` before editing.
-Inspect `hickory-dogfood/narrative-map.json` for explanation gaps.
-
-## First native macOS pass
-
-Use a signed-in desktop. Record `sw_vers`, `uname -m`, Xcode/Swift/Rust versions,
-the tested Git revision, build features and executable hashes. Use new artifact
-directories; a launch or successful build alone is not a passing witness.
-The package is at `crates/hick-editor/Package.swift`.
-
-```sh
-mkdir -p target/editor-host
-CARGO_TARGET_DIR=target/editor-host cargo rustc --release --locked -p hick-editor --features ffi --lib --crate-type staticlib
-swift build --package-path crates/hick-editor --scratch-path target/editor-host/swift -c release -Xlinker -L"$PWD/target/editor-host/release"
-target/editor-host/swift/release/compare target/editor-host/native
-target/editor-host/swift/release/compare target/editor-host/rust --rust
-diff -r target/editor-host/native target/editor-host/rust
-```
-
-Run the focused entry points below, recording each command, terminal exit,
-source/selection state and its actual coverage. The first two capture arguments
-are directories; every capture directory must be new.
-
-```sh
-target/editor-host/swift/release/compare --verify-words target/editor-host/words
-target/editor-host/swift/release/compare --verify-vertical target/editor-host/vertical
-target/editor-host/swift/release/compare --verify-pointer-selection target/editor-host/pointer-wrapped wrapped
-target/editor-host/swift/release/compare --verify-pointer-selection target/editor-host/pointer-affinity wrapped-affinity
-target/editor-host/swift/release/compare --verify-pointer-selection target/editor-host/pointer-shift wrapped-shift
-target/editor-host/swift/release/compare --verify-composition-parity target/editor-host/composition-parity
-target/editor-host/swift/release/compare --verify-wrapped-composition target/editor-host/wrapped-composition
-target/editor-host/swift/release/compare --verify-edits
-target/editor-host/swift/release/compare --verify-edit-actions
-target/editor-host/swift/release/compare --verify-context-menu
-target/editor-host/swift/release/compare --verify-hover-geometry
-target/editor-host/swift/release/compare --verify-accessibility
-target/editor-host/swift/release/compare --verify-prose-edit
-target/editor-host/swift/release/compare --verify-code-context
-target/editor-host/swift/release/compare --verify-wrap-cache
-target/editor-host/swift/release/compare --verify-wrap-reuse
-target/editor-host/swift/release/compare --verify-wrap-scroll-reuse
-target/editor-host/swift/release/compare --verify-long-line target/editor-host/long-line
-target/editor-host/swift/release/compare --verify-horizontal-metrics target/editor-host/horizontal-metrics
-target/editor-host/swift/release/compare --verify-horizontal-tabs target/editor-host/horizontal-tabs
-target/editor-host/swift/release/compare --verify-caret target/editor-host/caret
-target/editor-host/swift/release/rich-preview target/editor-host/rich
-```
-
-Inspect the images. Marked-text API replay is scoped IME evidence; exercise an
-actual system input method as well and retain its configuration. Accessibility
-interface checks do not prove VoiceOver usability. Check the actual SwiftUI
-workspace embedding, permission changes and view lifetime, beyond the standalone
-component. The Linux KDE probe found that an otherwise working native overlay
-could be entirely absent from the external accessibility tree.
-
-## Complete Apple workload and rich-loading measurements
-
-Existing starting points are:
-
-```sh
-target/editor-host/swift/release/compare --measure examples/projects/blazor-todos/README.md 1
-target/editor-host/swift/release/compare --measure examples/projects/blazor-todos/README.md 1 --rust
-target/editor-host/swift/release/compare --measure examples/projects/blazor-todos/README.md 128 --rust
-target/editor-host/swift/release/compare --measure-wrap examples/projects/blazor-todos/README.md 8
-target/editor-host/swift/release/compare --measure-wrap-start
-target/editor-host/swift/release/compare --measure-wrap-resize
-```
-
-Also prepare many-line and oversized Unicode inputs. The Linux benchmark inputs
-were 238,105 bytes (actual Blazor), 30,477,440 bytes (128 copies), 16,000,000 bytes
-(million CRLF rows), and 15,000,000 bytes (one Unicode line); record the actual
-current input hashes and sizes rather than assuming those old sizes still apply.
-The existing `--measure FILE COPIES [--rust]` entry accepts supplied text.
-Inspect its clocks and extend focused witnesses for any missing scroll, resize,
-memory or rich/background-work samples. Retain raw timings, process memory and
-source hashes. Input must remain usable while capabilities are pending; stale
-replies cannot move selection, remount the native editor or claim a save worked.
-
-## iOS simulator pass
-
-Use full Xcode and a deliberately selected booted simulator. Read the UIKit
-witness section in the maintained Apple host page for complete build commands.
-On Apple Silicon, its current build is:
-
-```sh
-rustup target add aarch64-apple-ios-sim
-CARGO_TARGET_DIR=target/editor-ios cargo rustc --release --locked -p hick-editor --features ffi --target aarch64-apple-ios-sim --lib --crate-type staticlib
-fixture=$(mktemp -d "$PWD/target/editor-ios-check.XXXXXX")
-app="$fixture/HickoryEditorWitness.app"
-mkdir -p "$app"
-cp crates/hick-editor/examples/ios/Info.plist "$app/Info.plist"
-cp examples/projects/blazor-todos/README.md "$app/DotnetDemo.md"
-xcrun --sdk iphonesimulator swiftc -target arm64-apple-ios17.0-simulator -sdk "$(xcrun --sdk iphonesimulator --show-sdk-path)" -swift-version 6 -parse-as-library -I crates/hick-editor/include -L target/editor-ios/aarch64-apple-ios-sim/release crates/hick-editor/apple/RustEditor.swift crates/hick-editor/examples/ios/Witness.swift -o "$app/HickoryEditorWitness"
-codesign --force --sign - "$app"
-xcrun simctl list devices booted
-```
-
-For an Intel Mac, choose the corresponding x86_64 simulator Rust/Swift targets.
-Set `simulatorDevice` to the chosen simulator UDID, then install and launch:
-
-```sh
-xcrun simctl install "$simulatorDevice" "$app"
-xcrun simctl launch --terminate-running-process "$simulatorDevice" com.hickorydocs.editor.ioswitness
-xcrun simctl get_app_container "$simulatorDevice" com.hickorydocs.editor.ioswitness data
-```
-
-Read `Documents/result.txt`, which contains PASS/FAIL verdicts. For each new
-launch, remove or archive the prior verdict first and require a newly written
-file from that launch; an old PASS is not evidence. Retain simulator screenshots,
-logs and process state. Run the default and focused `--wrap-resize`,
-`--wrap-window`, `--code-wrap`, `--code-context`, `--code-long-line` and
-`--measure-editor` arguments separately. Existing measurement clocks end at
-caret geometry and exclude file I/O, rich parsing and hardware presentation;
-fill the remaining goal's measurement gaps explicitly. Add stock UITextView,
-external accessibility, real keyboard and rich-table/equation comparisons where
-the witness does not already prove them.
-
-## Real collaboration, with Yrs remaining optional
-
-Keep the plain profile above as an independent optional-dependency witness.
-Build the collaboration profile separately, matching Swift defines and Rust:
-
-```sh
-CARGO_TARGET_DIR=target/editor-native-room cargo rustc --release --locked -p hick-editor --features ffi,collaboration --lib --crate-type staticlib
-HICKORY_EDITOR_COLLABORATION=1 swift build --package-path crates/hick-editor --scratch-path target/editor-native-room/swift -c release -Xlinker -L"$PWD/target/editor-native-room/release"
-target/editor-native-room/swift/release/compare --verify-collaboration target/editor-native-room/capture
-```
-
-That packet-exchange fixture alone is not a transport/reconnect receipt. Run
-`compare --verify-room ENDPOINT NEW_DIRECTORY [PROXY_ENDPOINT]` against a
-throwaway workspace document, then use the browser-peer witness described in
-the Apple host reading. Retain two running instances, peer-cursor geometry,
-concurrent edits, actor-local Undo/Redo and exact source after disconnect and
-reconnect. For iOS, rebuild its simulator archive with `ffi,collaboration`, pass
-`-D HICKORY_EDITOR_COLLABORATION` to swiftc, and run `--replicas` and `--room URL`.
-The iOS live-room fixture expects `one 😀` and `second line`, each ending in CRLF.
-Do not point a fault replay at a real working document.
-
-## Keep Windows pending until it runs on Windows
-
-Use a signed-in Windows desktop, .NET 10 and a matching Rust DLL. See the
-maintained Windows host reading for the exact native build. Start with
-`Verify.dll --native-parity-only NEW_DIRECTORY`, then focused
-`--workspace-source-only`, `--composition-only`, `--markdown-only`,
-`--opening-markdown-only README`, `--wrap-only README`, `--code-context-only`,
-`--large-paste-only` and `--replicas-only`. Enable WebView2/local KaTeX for its
-separate `--katex-only` check. The general `Verify.dll README NEW_DIRECTORY`
-profile includes large-file and oversized-line work. Check what each profile
-actually measures, add missing operation/memory evidence, and verify real
-WinForms workspace integration and live-room recovery. A managed model can run
-on the Mac but cannot replace these native receipts.
-
-## Linux handoff and completion evidence
-
-The authoritative scoped record is
-[focused-checks.md](.hickory-source/evidence/focused-checks.md). Earlier failures
-remain there; later scoped records supersede only their specific behaviors.
-Local ignored `target/` captures are on the Linux computer and do not travel
-with Git. Transfer wanted artifacts separately or rerun focused checks; source
-pages and passing logs alone are not portable screenshot archives.
-
-Recent verified milestones include Qt/GTK large-file native windows and painted
-workloads; real IBus/Anthy composition, wide-row panning and room traffic;
-Chromium/Firefox/WebKit native behavior, large-file benchmarks, history/rooms and
-wrapped equation source editing; Android frame-committed workloads, rich controls,
-accessibility and real LatinIME history/resize; and KDE actual native source,
-clipboard/permissions, live rooms, external native accessibility and rich edits.
-The later Linux system-clipboard witness uses private forced-X11 displays,
-actual key events and independent GTK clipboard owners/readers in all three
-engines. It records stock Chromium branch-Redo and GTK WebKit clipboard-history
-anomalies, Firefox's read-only Cut-to-Copy behavior, and WebKit's trailing-line
-selection-paint difference while requiring exact Hickory source history. Verify
-Safari/system clipboard behavior on the Mac separately.
-
-An independent Linux AT-SPI client also reached stock and embedded GTK text,
-selected/deleted a range and inserted Unicode while independent source snapshots
-retained exact Hickory CRLF. This covers a small mounted text flow; whole-source
-accessible navigation, notification order and screen-reader usability remain
-open. The receipt identifies a separate transferable local capture archive.
-
-A later external GTK notification probe reconstructed final accessible text
-exactly through Unicode edits, real typing and Undo. Its captured Undo viewport
-failure was fixed by retaining the source reading mark in history checkpoints.
-The external replay now preserves the left reading edge, and focused full/plain
-GTK assertions cover Undo/Redo at both zero and panned horizontal origins.
-Stock/Hickory history grouping differences remain explicit; these scoped results
-do not establish whole-source accessibility or complete visual parity.
-The post-fix GTK painted benchmark also passed all four original workloads,
-including the 30.5 MB scaled Blazor source and 15 MB Unicode row. Raw samples,
-input hashes and source-safety limits are in the focused evidence; rich-load
-interference was not requested in that benchmark.
-A subsequent real-key GTK edge replay found that Redo could restore correct
-source while leaving its caret clipped. History now minimally reveals a caret
-that was visible before the edit, after restoring the reading mark. Full/plain
-edge tests and the external replay pass; geometry polling distinguishes GTK's
-transient scroll animation from a settled failure.
-GTK's staged 30.5 MB rich-opening test now also records edit-to-paint and
-main-loop heartbeat observations before exact ranges are ready, with preserved
-source/selection/editor identity. The retained runs include roughly 63 ms maximum
-heartbeat gaps; they do not establish smooth 60 Hz delivery or real-IME coverage
-during the large parse. Capture commands and raw measurements are in the focused
-evidence and a separate local transfer archive.
-Real Chromium/WebKit private-IBus replays found and fixed React's selected-source
-deletion on cancel and WebKit's deletion before compositionstart. Plain/prose/code
-modes now retain exact CRLF and selection and pass real commit/Undo/Redo. The
-three-engine focused replay also covers backward selection and redo preservation.
-Stock WebKit's tested history shortcuts did not recover its source; that reference
-anomaly is explicit. Firefox's stock service-IME baseline fails native window
-focus admission on this host despite DOM focus; a private window manager did not
-resolve it. A stock-only run without an automation connection reproduced native
-focus rejection. The matched unmodified Firefox comparison stopped earlier at
-page-focus admission, so it does not resolve build-versus-host causality. Keep
-Firefox real IME, Safari and live-peer composition checks open.
-
-The GTK `--pointer-only NEW_DIRECTORY` profile now compares six actual X11
-hover/click/drag/Shift-click scenes with stock, including directed Unicode/CRLF
-source mapping and exact viewport pixels. `--pointer-word-only NEW_DIRECTORY`
-adds a strict double-click word assertion. After allowing the preceding gesture
-to expire using GTK's configured timeout, both full and plain builds pass all
-seven states with identical native pixels and directed source selection. The
-earlier tightly sequenced stock failure is retained as a driver-timing limit;
-it does not invalidate the isolated double-click result or establish a Hickory
-product defect. These X11 checks do not substitute for native pointer/hover
-checks on the Mac or Windows, Wayland or rich-preview tools.
-
-A later GTK held-drag test found and fixed source-anchor loss when its bounded
-native buffer rebases. Full/plain `--pointer-window-only NEW_DIRECTORY` runs now
-retain forward/backward anchors, clip native highlights, Copy the full source
-range and restore it through Cut/Undo on a 55 KB oversized Unicode row. The same
-new assertion fails against the pre-fix implementation. This covers unwrapped
-horizontal X11 rebases, not vertical/wrapped drag or touch. The dedicated source
-scrollbar changes viewport height, and forward glyph pixels differ from stock
-in the common region; exact large-row rendering parity remains unproven. Keep
-these scoped differences and raw captures with the native-host continuation.
-
-The fixed-origin GTK comparison then found and fixed delayed selection collapse
-when a disjoint native slice replacement released PRIMARY ownership. The native
-installer now transfers a non-empty clipped selection before removing old text,
-using at most two bounded windows. Real clipboard/history keys, a post-Undo pan
-and drained ownership events pass in full/plain focused runs. Native-default
-fractional rendering still differs in glyph pixels at the same source origin;
-configuring both native Pango contexts to round advances gives exact common-region
-pixels for the recorded fixture. This is a verifier option, not an application
-font-policy change or blanket font/HiDPI acceptance. Whole-source PRIMARY and
-accessibility, balanced/code-wrap dragging and remaining native-host checks stay open.
-
-GTK vertical mouse dragging now has full/plain native evidence through unwrapped
-rows, wrapped rows and a partial oversized wrapped line. The last case found and
-fixed a temporary opposite-direction caret jump: the host applies the bounded
-reading viewport before another held-pointer hit test. A subsequent fast-motion
-probe also found estimated native line heights and stale deferred restores. The
-host now finishes native layout and consumes completed pointer checkpoints before
-later motion; ordinary non-pointer layout retains its deferred path. All three fixtures preserve source direction, anchors, native
-mapping, full-range Copy and Cut/Undo; the same direction assertion fails against
-the pre-fix implementation. Stock and Hickory can travel different distances
-under timed motion, so this is not equal-scroll-speed or exact-pixel acceptance.
-It uses fixed allocation and both 50 ms and requested 10 ms motion intervals.
-The fast profile passed in full/plain builds with independent native-mark direction
-checks, while recording requested cadence separately from coalesced delivered
-motion. Its negative controls and accepted captures are in the separate local
-`target/editor-handoff/gtk-fast-pointer-viewport.tar.gz` archive. Transfer that
-archive with the other evidence; Git does not contain it. Balanced wrapping,
-code/rich-tool gestures beyond the profile below, drag-resize, touch and Wayland
-remain separate checks.
-
-A subsequent `--pointer-code-fast-only NEW_DIRECTORY` witness found an
-opposite-direction Hickory endpoint during source rebasing at `35d790bf0`; stock
-controls passed, including a separate stock control with identical native
-nonbreaking string tags. The later fix preserves a source-bound reading reference
-through native extent corrections, which can shift the viewport even at unchanged
-widget size. Rebuilt full/plain hosts now pass the unchanged strict code-wrap
-profile, including selected-range Copy and Cut/Undo. The final full host also
-passes all three fast ordinary native-wrap cases, focused multiline code wrapping
-and composition signal safety. These are fixed-allocation X11/Cairo results;
-balanced-prose, horizontal/rich-tool code gestures, other fonts/scales, drag-resize,
-touch and Wayland remain open. Composition signal replay does not establish
-real-service IME during dragging. Transfer both the historical failure archive
-`target/editor-handoff/gtk-code-pointer-regression.tar.gz` and the new fix/geometry
-archive `target/editor-handoff/gtk-pointer-extent-reading.tar.gz` separately from Git.
-
-The later `--pointer-prose-fast-only NEW_DIRECTORY` profile also passes in
-full/plain GTK builds. It preclassifies 240 two-line Unicode paragraphs, folds
-known CRLF endings to spaces, proves an actual balanced native row break, then
-checks directed dragging, native/source mapping and authored selected-range
-Copy/Cut/Undo across source windows. The old host stopped at paragraph 63 while
-dragging backward because paragraph alignment discarded earlier context. The fix
-retains that context and extends source-bound extent correction to prose. Related
-paragraph/resize/stale-metadata, raggedness/font, composition-signal and replica
-checks passed. Transfer `target/editor-handoff/gtk-projected-prose-pointer.tar.gz`
-separately for exact controls and capture receipts. This is fixed-allocation,
-preclassified X11/Cairo evidence. The later held-pause and continuous-motion
-profiles below extend metadata-arrival coverage; richer or word/horizontal
-gestures, held-drag font/resize changes, real-service IME during
-that gesture, touch and Wayland remain distinct checks.
-
-The later `--pointer-prose-late-only NEW_DIRECTORY` GTK profile also passes in
-full/plain builds. A worker prepares declared endings after dragging begins;
-matching metadata is admitted and actually applied during a controlled held
-pause, then native motion resumes. Native button/motion evidence, exact directed
-selection, editor/buffer identity, source revision, projected source bounds and
-non-greedy native rows all pass. A separate after-paint receipt precedes actual
-capture; admission, text application and paint are distinct. The public GTK API
-comment now makes queued admission explicit. Transfer
-`target/editor-handoff/gtk-prose-worker-arrival.tar.gz` separately for the raw
-controls, diagnostics, images and phase receipts. This covers a small declared
-classification during a held pause. The maintained continuous-motion profile
-near the start of this file separately proves application with intervening native
-motions in full/plain builds. Neither establishes large-load latency; live
-IME/peer arrival, word/touch/Wayland and native Apple/Windows
-counterparts remain unverified. The original cross-platform goal remains intact.
-
-These are scoped results, not blanket acceptance of every local behavior. Rich
-performance interference, broader touch/hover and system-IME/browser coverage,
-Wayland, and other explicitly unverified cases in the record remain visible
-follow-ups. Platform variants such as Android ARM/16 KB pages are additional
-unverified configurations, not evidence that the tested x86_64 emulator failed.
 
 For each original requirement, retain its tested revision/features, command and
 terminal status, raw state/source, actual screenshot, relevant source/binary
