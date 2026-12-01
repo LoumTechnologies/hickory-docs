@@ -3744,6 +3744,19 @@ void check_composing_replicas(GtkWindow *window, const std::filesystem::path &di
             require(editor_apply_update(second, editor_update_since(first, editor_state_vector(second).value()).value()) == ReplicaUpdate::Applied,
                     "Could not deliver composition actor Undo");
             check_text(second, source + "REMOTE"); record("local-undo");
+            require(gtk_widget_activate_action(GTK_WIDGET(view), "text.redo", nullptr), "Composition local Redo unavailable");
+            settle_viewport(); check_text(first, local + "REMOTE");
+            require(editor_apply_update(second, editor_update_since(first, editor_state_vector(second).value()).value()) == ReplicaUpdate::Applied,
+                    "Could not deliver composition actor Redo");
+            check_text(second, local + "REMOTE"); record("local-redo");
+            require(editor_peer_caret(first, 402) == hick_editor_utf16_length(editor_snapshot(first)),
+                    "Composition actor Redo displaced the peer suffix caret");
+            capture(window, view, directory / "commit-local-redo.png");
+            require(gtk_widget_activate_action(GTK_WIDGET(view), "text.undo", nullptr), "Composition repeated Undo unavailable");
+            settle_viewport(); check_text(first, source + "REMOTE");
+            require(editor_apply_update(second, editor_update_since(first, editor_state_vector(second).value()).value()) == ReplicaUpdate::Applied,
+                    "Could not deliver repeated composition actor Undo");
+            check_text(second, source + "REMOTE");
         }
         require(gtk_widget_activate_action(GTK_WIDGET(editor_text_view(second)), "text.undo", nullptr), "Peer suffix Undo unavailable");
         settle_viewport(); check_text(second, source);
@@ -3752,10 +3765,23 @@ void check_composing_replicas(GtkWindow *window, const std::filesystem::path &di
         check_text(first, source); record("peer-undo");
         require(editor_peer_caret(first, 402) == hick_editor_utf16_length(editor_snapshot(first)),
                 "Peer caret failed to follow suffix actor Undo");
+        require(gtk_widget_activate_action(GTK_WIDGET(editor_text_view(second)), "text.redo", nullptr), "Peer suffix Redo unavailable");
+        settle_viewport(); check_text(second, source + "REMOTE");
+        require(editor_apply_update(first, editor_update_since(second, editor_state_vector(first).value()).value()) == ReplicaUpdate::Applied,
+                "Could not deliver suffix actor Redo");
+        check_text(first, source + "REMOTE"); record("peer-redo");
+        require(editor_peer_caret(first, 402) == hick_editor_utf16_length(editor_snapshot(first)),
+                "Peer caret failed to follow suffix actor Redo");
+        capture(window, view, directory / (stem + "-peer-redo.png"));
+        require(gtk_widget_activate_action(GTK_WIDGET(editor_text_view(second)), "text.undo", nullptr), "Peer repeated Undo unavailable");
+        settle_viewport(); check_text(second, source);
+        require(editor_apply_update(first, editor_update_since(second, editor_state_vector(first).value()).value()) == ReplicaUpdate::Applied,
+                "Could not deliver repeated suffix actor Undo");
+        check_text(first, source); record("restored");
         editor_on_local_caret(second, {});
         gtk_window_destroy(other);
     }
-    std::cout << "Verified two GTK replicas defer and retry peer packets through IM commit/cancel and actor-local Undo\n";
+    std::cout << "Verified two GTK replicas defer and retry peer packets through IM commit/cancel and actor-local Undo/Redo\n";
 }
 
 #ifdef HICK_EDITOR_GTK_ROOMS

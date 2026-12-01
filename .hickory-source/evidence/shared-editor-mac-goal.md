@@ -386,6 +386,32 @@ Wayland, and other explicitly unverified cases in the record remain visible
 follow-ups. Platform variants such as Android ARM/16 KB pages are additional
 unverified configurations, not evidence that the tested x86_64 emulator failed.
 
+### Deliver actor-local Redo after GTK composition — 2026-12-01
+
+The current production adapter passes the existing two-editor composition gate.
+Inspection found that its signal-level commit/cancel test stopped after actor
+Undo. Extend the maintained `--composing-replicas-only NEW_DIRECTORY` verifier
+to Redo each actor, deliver its incremental Yrs update to the other running
+editor, assert exact source convergence and peer caret position, then Undo again.
+The composition actor's Redo must preserve the peer suffix; the suffix actor's
+Redo must not revive the undone composition.
+
+The rebuilt full-feature GTK verifier passes under private X11/cairo with fatal
+GTK criticals enabled: terminal exit zero, no timeout, owned Xvfb exit zero.
+Commit-path CSV records matching source lengths of 32 units after local Redo,
+30 after peer Redo, and the original 24 after both repeated Undos; cancellation
+also returns both editors to 24. These lengths supplement exact byte assertions,
+not replace them. PNGs capture both peer-Redo states and the local composition
+Redo; the latter visibly includes the restored candidate, remote suffix and
+magenta peer cursor. This is public GtkIMContext signal injection and direct
+packet delivery, not real service IME, network reconnect, or native Apple/Windows
+evidence. Those requirements and the full goal remain open.
+
+Transfer ignored `target/editor-handoff/composing-redo-replay.tar.gz` separately.
+Its 32 checksum-verified payloads retain baseline/extended results, CSVs,
+PNGs, exact adapter/verifier sources, binary, full Rust library and build/run
+helpers. Archive SHA-256: `89db4fc6827f0cc3537966ade07c327a17f9d6d08a679afddcfee3be3245dcfb`.
+
 ### Recheck GTK composition after atomic publication — 2026-12-01
 
 The production adapter from `dacd3f05b`, verifier from `826fa88ba`, and the
