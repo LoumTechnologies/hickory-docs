@@ -228,6 +228,13 @@ Chromium/Firefox/WebKit native behavior, large-file benchmarks, history/rooms an
 wrapped equation source editing; Android frame-committed workloads, rich controls,
 accessibility and real LatinIME history/resize; and KDE actual native source,
 clipboard/permissions, live rooms, external native accessibility and rich edits.
+The later Linux system-clipboard witness uses private forced-X11 displays,
+actual key events and independent GTK clipboard owners/readers in all three
+engines. It records stock Chromium branch-Redo and GTK WebKit clipboard-history
+anomalies, Firefox's read-only Cut-to-Copy behavior, and WebKit's trailing-line
+selection-paint difference while requiring exact Hickory source history. Verify
+Safari/system clipboard behavior on the Mac separately.
+
 These are scoped results, not blanket acceptance of every local behavior. Rich
 performance interference, broader touch/hover and system-IME/browser coverage,
 Wayland, and other explicitly unverified cases in the record remain visible

@@ -4607,7 +4607,8 @@ parallel fixture cannot invalidate the modules another browser is comparing.
 
 <webhost:copy id="editor-browser-fixture-replay">
 import assert from "node:assert/strict";
-import { execFile } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
+import { once } from "node:events";
 import { mkdir, readFile, writeFile, rm } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -4629,6 +4630,7 @@ const uiPort = process.env.HICKORY_RUST_ROOM_UI_PORT ?? "0";
 assert(/^(0|[1-9][0-9]*)$/.test(uiPort) && Number(uiPort) <= 65535,
   "HICKORY_RUST_ROOM_UI_PORT must be an integer from 0 through 65535.");
 const replayConfig = Object.freeze({
+  systemClipboard: binaryFlag("HICKORY_RUST_SYSTEM_CLIPBOARD_ONLY"),
   verticalRange: binaryFlag("HICKORY_RUST_VERTICAL_RANGE_ONLY"),
   benchmark: binaryFlag("HICKORY_RUST_BENCHMARK_ONLY"),
   accessibility: binaryFlag("HICKORY_RUST_ACCESSIBILITY_ONLY"),
@@ -4683,13 +4685,36 @@ await new Promise((resolve, reject) => {
   });
 }).catch(async error => { await vite.close(); await rm(cacheDir, { recursive: true, force: true }); throw error; });
 const url = `http://127.0.0.1:${http.address().port}/`;
-let browser;
+let browser, clipboardDisplay;
 const nativeCompare = process.env.HICKORY_RUST_ROOM_NATIVE_COMPARE;
 const roomOnly = process.env.HICKORY_RUST_ROOM_ONLY === "1";
 
 try {
-  browser = replayConfig.benchmark ? undefined : await browserType.launch();
-  if (replayConfig.benchmark) await verifyBenchmarks();
+  if (replayConfig.systemClipboard) {
+    const xvfb = process.env.HICKORY_RUST_XVFB;
+    assert(xvfb, "Supply HICKORY_RUST_XVFB for a private system-clipboard display.");
+    clipboardDisplay = spawn(xvfb, ["-displayfd", "3", "-screen", "0", "1280x900x24", "-nolisten", "tcp"],
+      { stdio: ["ignore", "ignore", "pipe", "pipe"] });
+    clipboardDisplay.stderr.resume();
+    process.env.DISPLAY = await new Promise((resolve, reject) => {
+      clipboardDisplay.once("error", reject);
+      clipboardDisplay.once("exit", code => reject(new Error(`Private clipboard display exited ${code}`)));
+      clipboardDisplay.stdio[3].once("data", data => {
+        const display = data.toString().trim();
+        if (!/^\d+$/.test(display)) reject(new Error("Invalid private Xvfb display number"));
+        else resolve(":" + display);
+      });
+    });
+    delete process.env.WAYLAND_DISPLAY;
+    process.env.GDK_BACKEND = "x11";
+    process.env.XDG_SESSION_TYPE = "x11";
+    process.env.MOZ_ENABLE_WAYLAND = "0";
+  }
+  browser = replayConfig.benchmark ? undefined : await browserType.launch({ headless: !replayConfig.systemClipboard,
+    env: replayConfig.systemClipboard ? { ...process.env } : undefined,
+    args: replayConfig.systemClipboard && engine === "chromium" ? ["--ozone-platform=x11"] : undefined });
+  if (replayConfig.systemClipboard) await verifySystemClipboard();
+  else if (replayConfig.benchmark) await verifyBenchmarks();
   else if (replayConfig.verticalRange) await verifyVerticalRange();
   else if (replayConfig.accessibility) await verifyAccessibility();
   else if (process.env.HICKORY_RUST_NATIVE_REPLAY_ONLY === "1") await verifyNativeReplay();
@@ -4723,10 +4748,20 @@ try {
     if (nativeCompare || roomOnly || process.env.HICKORY_RUST_ROOM_ORIGIN) await verifyRoom();
   }
 } finally {
-  await browser?.close();
-  await vite.close();
-  await new Promise((resolve, reject) => http.close(error => error ? reject(error) : resolve()));
-  await rm(cacheDir, { recursive: true, force: true });
+  try {
+    await browser?.close();
+    await vite.close();
+    await new Promise((resolve, reject) => http.close(error => error ? reject(error) : resolve()));
+    await rm(cacheDir, { recursive: true, force: true });
+  } finally {
+    if (clipboardDisplay) {
+      if (clipboardDisplay.pid && clipboardDisplay.exitCode === null && clipboardDisplay.signalCode === null) {
+        const exited = once(clipboardDisplay, "exit"); clipboardDisplay.kill("SIGTERM"); await exited;
+      }
+      await writeFile(join(output, "display-cleanup.json"), JSON.stringify({ pid: clipboardDisplay.pid,
+        exitCode: clipboardDisplay.exitCode, signal: clipboardDisplay.signalCode }, null, 2));
+    }
+  }
 }
 
 async function verifyProseEdit() {
@@ -6023,6 +6058,28 @@ screen-reader access. CDP snapshots do not prove AT-SPI events or speech output,
 and this entry does not substitute DOM-derived ARIA snapshots for Firefox or
 WebKit platform accessibility evidence.
 
+Use `HICKORY_RUST_SYSTEM_CLIPBOARD_ONLY=1` and an explicit
+`HICKORY_RUST_XVFB` executable for the headed Linux clipboard replay. It also
+requires xdotool and /usr/bin/python3 with GI/Gtk 3.0. Clipboard reads wait for
+the expected external value without repeating the keyboard action. Spawn a
+private display, force the browser's X11 backend (including Chromium Ozone and
+Firefox), remove inherited Wayland selection, and verify/focus the mapped private
+window before any clipboard action. Send the shortcut keys through X11 itself
+so GTK launcher bindings participate, then compare Copy/Cut against an independent GTK
+UTF8_STRING reader. Paste from a separate GTK clipboard owner and inspect the
+trusted browser paste payload; native textarea newline normalization is recorded
+separately from Rust's exact authored source. Observe stock Cut/Paste Undo and Redo after two frames, including trusted input
+events and whether each source was recovered. Keep ignored commands or an
+anomalous baseline instead of requiring Hickory to reproduce missing history.
+Hickory must restore its exact original and pasted branch. Stock readonly Cut
+may Copy the selection; record it while requiring Hickory to preserve the
+external clipboard owner. Reset that owner before readonly Paste so the guard
+always faces different text. Check readonly
+Cut/Paste/Copy without replacing the native field. Retain state and screenshots.
+The private display and external clipboard owner are reaped on close, keeping
+this check isolated from the user's desktop clipboard. This is X11 browser
+clipboard evidence, not a Wayland or mobile clipboard receipt.
+
 <webhost:copy id="editor-browser-native-replays">
 async function verifyAccessibility() {
   assert.equal(engine, "chromium", "This replay requires Chromium's actual CDP Accessibility tree.");
@@ -6124,6 +6181,200 @@ async function verifyAccessibility() {
   } finally { await page.close(); }
   await writeFile(join(output, "accessibility.json"), JSON.stringify(evidence, null, 2));
   console.log(`${engine}: ten stock/embedded accessibility states matched; three bounded windows retained one native node and exact source.`);
+}
+
+async function verifySystemClipboard() {
+  const gtk = `import gi,json,sys
+
+gi.require_version('Gtk','3.0')
+from gi.repository import Gtk,Gdk,GLib
+Gtk.init([])
+clipboard=Gtk.Clipboard.get(Gdk.SELECTION_CLIPBOARD)
+`;
+  const readClipboard = async () => {
+    const reply = await promisify(execFile)("/usr/bin/python3", ["-c", gtk + `
+value=clipboard.wait_for_contents(Gdk.Atom.intern('UTF8_STRING',False))
+print(json.dumps(value.get_data().decode('utf-8') if value is not None else None,ensure_ascii=False))
+`], { timeout: 10000 });
+    return JSON.parse(reply.stdout);
+  };
+  const expectClipboard = async expected => {
+    let actual;
+    for (let attempt = 0; attempt < 30; attempt++) {
+      actual = await readClipboard();
+      if (actual === expected) return actual;
+      await new Promise(resolve => setTimeout(resolve, 30));
+    }
+    await writeFile(join(output, "clipboard-failure.json"), JSON.stringify({ expected, actual }, null, 2));
+    assert.equal(actual, expected, "The independent system clipboard did not reach the expected value");
+  };
+  const focusWindow = async (page, label) => {
+    await page.bringToFront();
+    const title = `Clipboard ${label}`;
+    await page.evaluate(title => { document.title = title; }, title);
+    let window;
+    for (let attempt = 0; attempt < 30 && !window; attempt++) {
+      const found = await promisify(execFile)("xdotool", ["search", "--onlyvisible", "--name", title]).catch(() => null);
+      window = found?.stdout.trim().split("\n")[0];
+      if (!window) await page.waitForTimeout(50);
+    }
+    if (!window) {
+      const found = await promisify(execFile)("xdotool", ["search", "--onlyvisible", "--name", ".*"]).catch(error => ({ stdout: "", stderr: String(error) }));
+      const windows = [];
+      for (const id of found.stdout.trim().split("\n").filter(Boolean).slice(0, 20)) {
+        const name = await promisify(execFile)("xdotool", ["getwindowname", id]).catch(() => ({ stdout: "" }));
+        windows.push({ id, name: name.stdout.trim() });
+      }
+      await writeFile(join(output, "window-diagnostic.json"), JSON.stringify({ display: process.env.DISPLAY,
+        executable: browserType.executablePath(), windows, error: found.stderr, title: await page.title() }, null, 2));
+    }
+    assert(window, "The private browser window did not map on X11.");
+    await promisify(execFile)("xdotool", ["windowfocus", "--sync", window], { timeout: 5000 });
+    await page.waitForFunction(() => document.hasFocus());
+  };
+  const press = chord => promisify(execFile)("xdotool", ["key", "--clearmodifiers",
+    chord.replaceAll("Control", "ctrl").replaceAll("Meta", "super").replaceAll("Shift", "shift")], { timeout: 5000 });
+  const providerReply = async provider => {
+    let timeout;
+    try {
+      return await Promise.race([
+        once(provider.stdout, "data").then(([data]) => data.toString().trim()),
+        once(provider, "exit").then(([code]) => { throw new Error(`GTK clipboard owner exited ${code}`); }),
+        new Promise((_, reject) => { timeout = setTimeout(() => reject(new Error("GTK clipboard owner did not respond")), 10000); }),
+      ]);
+    } finally { clearTimeout(timeout); }
+  };
+  const authored = "First café 🐝\r\nSecond e\u0301 row\r\n";
+  const external = "External α🐝\r\ncombining e\u0301\r\n";
+  const normalized = value => value.replace(/\r\n/g, "\n");
+  const evidence = { engine, version: browser.version(), display: process.env.DISPLAY, providerPids: [], profiles: [] };
+  for (const mode of ["native", "rust"]) {
+    const page = await open(mode, authored);
+    let provider;
+    try {
+      await focusWindow(page, mode);
+      const input = page.getByRole("textbox", { name: "Source editor" });
+      const node = await input.elementHandle();
+      await writeFile(join(output, `${mode}-runtime.json`), JSON.stringify({ engine, version: browser.version(),
+        display: process.env.DISPLAY, platform: await page.evaluate(() => navigator.platform), input: "X11 xdotool" }, null, 2));
+      const original = mode === "native" ? normalized(authored) : authored;
+      const [modifier] = await wholeDocumentKeys(page);
+      const redoKey = engine === "webkit" ? `${modifier}+Shift+z` : `${modifier}+y`;
+      await input.evaluate(element => {
+        window.systemInputEvents = [];
+        for (const name of ["beforeinput", "input"]) element.addEventListener(name, event =>
+          window.systemInputEvents.push({ name, type: event.inputType, trusted: event.isTrusted }));
+      });
+      const read = () => page.evaluate(() => window.editorFixture.read(true));
+      const states = [];
+      async function record(action, expected) {
+        await page.waitForFunction(value => window.editorFixture.read(true) === value, expected).catch(async error => {
+          await writeFile(join(output, `${mode}-${action}-failure.json`), JSON.stringify({ expected,
+            actual: await read(), events: await page.evaluate(() => window.systemInputEvents) }, null, 2));
+          throw error;
+        });
+        assert.equal(await read(), expected);
+        assert.equal(await input.evaluate((element, before) => element === before, node), true);
+        states.push({ action, source: expected, ...await input.evaluate(element => ({
+          native: element.value, selection: [element.selectionStart, element.selectionEnd, element.selectionDirection],
+        })) });
+        await page.locator("#fixture").screenshot({ path: join(output, `${mode}-${action}.png`), caret: "hide" });
+      }
+      await input.focus();
+      await press(`${modifier}+a`);
+      await page.waitForFunction(() => {
+        const input = document.querySelector(".rust-editor-field");
+        return input.selectionStart === 0 && input.selectionEnd === input.value.length;
+      });
+      await press(`${modifier}+c`);
+      const copied = await expectClipboard(original);
+      await record("copied", original);
+      await press(`${modifier}+x`);
+      await expectClipboard(original);
+      await record("cut", "");
+      await press(`${modifier}+z`);
+      await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+      const cutUndone = mode === "native" ? await read() : original;
+      assert([original, ""].includes(cutUndone), "Stock Cut Undo produced unexpected source");
+      await record("cut-undone", cutUndone);
+
+      provider = spawn("/usr/bin/python3", ["-c", gtk + `
+clipboard.set_text(sys.argv[1],-1)
+def reset_clipboard(source,condition):
+ if not source.readline():return False
+ clipboard.set_text(sys.argv[1],-1)
+ print('READY',flush=True)
+ return True
+GLib.io_add_watch(sys.stdin,GLib.IO_IN,reset_clipboard)
+print('READY',flush=True)
+Gtk.main()
+`, external], { stdio: ["pipe", "pipe", "pipe"] });
+      evidence.providerPids.push(provider.pid);
+      provider.stderr.resume();
+      assert.equal(await providerReply(provider), "READY");
+      await expectClipboard(external);
+      await input.evaluate(element => {
+        window.systemPasteEvents = [];
+        element.addEventListener("paste", event => window.systemPasteEvents.push({
+          trusted: event.isTrusted, text: event.clipboardData?.getData("text/plain"),
+        }));
+      });
+      await press(`${modifier}+a`);
+      await press(`${modifier}+v`);
+      await page.waitForFunction(() => window.systemPasteEvents.length === 1);
+      const [paste] = await page.evaluate(() => window.systemPasteEvents);
+      assert.equal(paste.trusted, true);
+      assert.equal(normalized(paste.text), normalized(external));
+      const pasted = mode === "native" ? normalized(paste.text) : paste.text;
+      await record("external-paste", pasted);
+      await press(`${modifier}+z`);
+      await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+      const pasteUndone = mode === "native" ? await read() : original;
+      await record("paste-undone", pasteUndone);
+      await press(redoKey);
+      await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+      const redone = mode === "native" ? await read() : pasted;
+      await record("paste-redone", redone);
+      const nativeRedoEvent = await page.evaluate(() => window.systemInputEvents.some(event =>
+        event.name === "input" && event.type === "historyRedo" && event.trusted));
+
+      const readonly = await open(`${mode}&readonly=1`, authored);
+      let readonlyCutClipboard;
+      try {
+        await focusWindow(readonly, `${mode}-readonly`);
+        const field = readonly.getByRole("textbox", { name: "Source editor" });
+        assert.equal(await field.isEditable(), false);
+        await field.focus();
+        await press(`${modifier}+a`);
+        await press(`${modifier}+x`);
+        readonlyCutClipboard = await readClipboard();
+        if (mode === "rust") assert.equal(readonlyCutClipboard, external, "Read-only Cut replaced the external clipboard owner");
+        else assert([external, original].includes(readonlyCutClipboard), "Stock read-only Cut published unexpected text");
+        assert.equal(await readonly.evaluate(() => window.editorFixture.read(true)), original);
+        const reset = providerReply(provider);
+        provider.stdin.write("RESET\n");
+        assert.equal(await reset, "READY");
+        await expectClipboard(external);
+        await press(`${modifier}+v`);
+        assert.equal(await readonly.evaluate(() => window.editorFixture.read(true)), original);
+        await press(`${modifier}+c`);
+        await expectClipboard(original);
+        await readonly.locator("#fixture").screenshot({ path: join(output, `${mode}-readonly.png`), caret: "hide" });
+      } finally { await readonly.close(); }
+      evidence.profiles.push({ mode, copied, external, paste, pasted, redoKey, cutUndone, pasteUndone, redone,
+        cutUndoRestoredSource: cutUndone === original, pasteUndoRestoredPrevious: pasteUndone === cutUndone,
+        nativeRedoEvent, redoRestoredPaste: (mode === "rust" || nativeRedoEvent) && redone === pasted,
+        readonlyCutClipboard, readonlyGuard: true, states,
+        inputEvents: await page.evaluate(() => window.systemInputEvents) });
+    } finally {
+      if (provider && provider.exitCode === null && provider.signalCode === null) {
+        const exited = once(provider, "exit"); provider.kill("SIGTERM"); await exited;
+      }
+      await page.close();
+    }
+  }
+  await writeFile(join(output, "system-clipboard.json"), JSON.stringify(evidence, null, 2));
+  console.log(`${engine}: verified system Copy/Cut/Paste and read-only guards; retained stock Redo behavior and required exact Hickory history.`);
 }
 
 async function verifyNativeReplay() {

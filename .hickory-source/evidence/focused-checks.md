@@ -16,6 +16,72 @@ and linked against the installed native libraries because system package
 installation requires authentication. No application source was changed for
 that SDK setup.
 
+### Browser system clipboard through private X11 and an independent GTK owner
+
+The browser host now has `HICKORY_RUST_SYSTEM_CLIPBOARD_ONLY=1`. It launches a
+private Xvfb display from `HICKORY_RUST_XVFB`, explicitly forces X11 in Chromium,
+Firefox and WebKit, and verifies/focuses the mapped private window before any
+clipboard shortcut. Actual X11 keys drive Copy, Cut, Paste and history. An
+independent GTK 3 process reads UTF8_STRING bytes; another owns external Unicode
+clipboard text and stays alive to serve browser requests. No synthetic
+ClipboardEvent supplies these transfers. Source snapshots, DOM selection,
+trusted paste/input events and native viewport PNGs are retained.
+
+Final runs passed on Chromium 153.0.8010.12, Firefox 155.0 and Linux WebKit GTK
+26.6 with a freshly checked plain-ffi Wasm build. Hickory Copy and read-only Copy
+returned exact authored CRLF text, including the bee emoji and decomposed accent.
+Stock textarea Copy returned its normalized LF value. Paste used real GTK-owned
+Greek/emoji/combining text; each host inserted exactly the trusted paste payload
+it received. Chromium and WebKit delivered that payload with CRLF, while Firefox
+normalized the paste event text to LF. Hickory restored the exact original and
+pasted sources through Undo/Redo while keeping the same textarea.
+
+Read-only Cut/Paste preserved source. Hickory Cut also preserved the external
+clipboard owner. Stock Firefox read-only Cut copied the selection, so that
+observed reference difference is retained explicitly. The driver resets the
+external clipboard to different text before read-only Paste, then checks that
+Copy still works. External clipboard reads wait for the observed value; keyboard
+actions are sent only once, not retried to obtain a desired outcome.
+
+The reference controls have additional scoped history differences in this
+clipboard sequence. Chromium processed trusted Redo but returned the older empty
+cut state after undo-cut/paste branching. The Linux WebKit GTK launcher left Cut
+and Paste unchanged on the tested Undo/Redo shortcuts, with no history input
+event. Firefox recovered each source. The accepted receipt records these stock
+outcomes and flags instead of treating them as successful reference recovery or
+requiring Hickory to reproduce missing/lost history. Every Hickory profile still
+requires exact Cut Undo, Paste Undo and Paste Redo. These results do not establish
+Safari's native clipboard history on macOS.
+
+Four stock/Hickory PNG pairs (Copy, Cut, external Paste and read-only Copy) were
+byte-identical in Chromium and Firefox. WebKit's Cut/Paste pairs matched; its
+Copy/read-only pairs differ only in trailing-line selection fill within
+[103,17,558,35]. Both native values and UTF-16 selection ranges are identical,
+and clipboard bytes remain correct. Both WebKit Copy images were inspected.
+This retains a declared selection-paint difference rather than claiming blanket
+pixel parity. The existing headless Chromium native replay also passed eight
+state/pixel pairs after the launch-path change.
+
+Initial trials are not accepted evidence: Chromium inherited Wayland and may
+have put fixture text on the desktop clipboard before the GTK reader found no
+private-X11 owner. That browser closed; the final fixture removes inherited
+Wayland selection, forces X11 and requires its own mapped window before acting.
+Other fixture failures exposed launcher window-title prefixes, asynchronous
+clipboard publication, and incorrect assumptions about reference history and
+read-only Cut. The failed logs/receipts remain locally rather than being counted
+as passing native behavior.
+
+Final receipts are in `target/editor-browser/system-clipboard-ENGINE-accepted`
+for chromium/firefox/webkit. `system-clipboard-evidence.json` alongside them
+retains command/build descriptions, source/Wasm/Xvfb hashes, browser versions,
+raw comparison outcomes and pixel-difference bounds. Every accepted private
+display and GTK owner PID was confirmed gone after completion; cleanup receipts
+include the display's terminal status. This is a small-source X11 system-clipboard
+witness, not Wayland, mobile, macOS or whole-document screen-reader acceptance.
+The overall goal and native-host requirements remain in
+`SHARED_EDITOR_MAC_GOAL.md`; broad/post-commit checks remain with the maintainer
+through `just checks-status`.
+
 ### Qt native table rows fit their source allocation
 
 The KDE rich screenshot prompted a focused Qt geometry assertion. It confirmed
