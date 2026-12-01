@@ -60,7 +60,7 @@ def drive(binary, out, text_case):
     gi.require_version('Atspi', '2.0')
     from gi.repository import Atspi, GLib
     Atspi.set_timeout(2000, 2000)
-    payload, input_key = {'ascii': ('x', 'x'), 'astral': ('🐝', 'U1f41d'), 'combining': ('\u0301', 'U0301')}[text_case]
+    payload, input_key = {'ascii': ('x', 'x'), 'astral': ('🐝', 'U1f41d'), 'combining': ('\u0301', 'U0301'), 'newline': ('\n', 'Return')}[text_case]
     stock_selections = {}
     stock_head_attributes = {}
     stock_word_ranges = {}
@@ -212,7 +212,8 @@ def drive(binary, out, text_case):
             until(lambda: Atspi.Text.get_caret_offset(node) == q, 'tail caret did not settle')
             remount = record('tail-remount', begin, source, q)
             profile_pass = not remount
-            expected = source[:raw] + payload + source[raw:]
+            source_payload = '\r\n' if text_case == 'newline' and '\r\n' in source else payload
+            expected = source[:raw] + source_payload + source[raw:]
             for key, name, after, caret, kind in [(input_key, 'insert', expected, q + 1, 'insert'), ('ctrl+z', 'undo', source, q, 'delete'), ('ctrl+shift+z', 'redo', expected, q + 1, 'insert')]:
                 begin = len(events)
                 subprocess.run(['xdotool', 'key', '--clearmodifiers', key], check=True)
@@ -272,7 +273,7 @@ def main():
     parser.add_argument('directory', type=Path, help='new receipt directory')
     parser.add_argument('--xvfb', default=shutil.which('Xvfb'), help='Xvfb executable, including a pinned SDK path')
     parser.add_argument('--timeout', type=int, default=90)
-    parser.add_argument('--text-case', choices=['ascii', 'astral', 'combining'], default='ascii', help='single Unicode scalar keyboard input; astral also replaces a selected emoji')
+    parser.add_argument('--text-case', choices=['ascii', 'astral', 'combining', 'newline'], default='ascii', help='single Unicode scalar keyboard input; astral also replaces a selected emoji, newline uses Return')
     parser.add_argument('--driver', action='store_true', help=argparse.SUPPRESS)
     args = parser.parse_args()
     binary, out = (args.binary.resolve(), args.directory.resolve())

@@ -48,6 +48,9 @@ size_t hick_editor_utf16_length(const HickEditorSnapshot *snapshot);
 size_t hick_editor_scalar_length(const HickEditorSnapshot *snapshot);
 int32_t hick_editor_scalar_to_utf16(const HickEditorSnapshot *snapshot, size_t scalar, size_t *out);
 int32_t hick_editor_utf16_to_scalar(const HickEditorSnapshot *snapshot, size_t utf16, size_t *out);
+/* Indexed authored-byte conversion for receipt endpoints. Accept EOF; refuse
+ * UTF-8 interiors, out-of-range/null input and null output without modifying out. */
+int32_t hick_editor_byte_to_utf16(const HickEditorSnapshot *snapshot, size_t byte, size_t *out);
 /* Explicit CRLF-to-one-scalar index, retaining its immutable source. A cache miss
  * scans source once; call on a worker before publishing this optional capability.
  * Close each returned handle once. Null open returns null; null close is allowed.

@@ -378,6 +378,61 @@ Wayland, and other explicitly unverified cases in the record remain visible
 follow-ups. Platform variants such as Android ARM/16 KB pages are additional
 unverified configurations, not evidence that the tested x86_64 emulator failed.
 
+### Consume single-edit receipts in the GTK notification prototype — 2026-12-01
+
+The shared C ABI now exposes `hick_editor_byte_to_utf16` using the rope's exact
+indexed conversion. Receipt byte endpoints need not trigger a prefix copy/scan.
+The focused coordinate test passes for ASCII, CR/LF, astral/combining characters,
+NUL, EOF, UTF-8 interiors, invalid/null inputs, unchanged output sentinels and
+retained snapshots after closing the buffer. This is a plain `ffi` build.
+
+The private GTK accessibility adapter now retains the announced source snapshot
+and projection rather than a second full announced-text string. For an exact
+single replacement with usable indexes, it reads the replacement plus untouched
+neighbor scalars, expands endpoints out of CRLF interiors, normalizes that small
+window and computes complete scalar payloads. The document offset comes from the
+retained projection. Replacement ranges over 65,536 raw bytes per side, missing
+receipts and unavailable mappings retain the explicit full reconciliation path.
+
+The first attempt still copied both whole sources: ordinary insertion shifts a
+later CRLF, so the new index is a cache miss. The final private variant queues a
+GTask worker for that missing index, keeps only a weak widget reference and
+admits its result only for the exact current source. Stable event delivery then
+retries. One pending job is allowed per editor; no UI widget is touched by the
+index worker. The tested callbacks all report current-source admission. Obsolete
+result/close-pending races are not established by these successful callbacks.
+
+Four final external-client roots pass: astral replacement/history, combining
+insertion/history, Return/history and an astral control forced to reconcile full
+text. The receipt path copies 10 bytes for initial astral insertion, and 8 bytes
+for combining or Return, beginning at projected scalar 105,096. The forced-full
+astral control copies 330,222 bytes for the same first insertion. Both produce
+the same source-aware event, word-range, directed-selection, character-count and
+independent native geometry outcomes as stock. All roots finish without timeout,
+reap Xvfb and close eight clients with exit zero.
+
+The first Return oracle incorrectly expected LF source bytes from Hickory.
+Actual source snapshots confirmed its existing intentional CRLF preservation;
+stock GtkTextView stores LF. The maintained `--text-case newline` gate now requires
+the exact bytes appropriate to each fixture and the same one-scalar LF external
+notification. The initial failed root remains at
+`target/editor-linux/gtk-receipt-bridge-newline-initial`; the final Return root
+passes insert, Undo and Redo with this explicit source convention.
+
+This is a plain GTK 4.22.4 X11/cairo prototype, not production promotion. Undo/Redo
+and multi-step selected replacement still copy/scan full sources. Initial index
+construction and external getter/model work remain synchronous. Rapid changes,
+obsolete workers, close-pending cleanup, IME/peers, general styles/scale and
+bounded reconciliation after a missed transaction still need focused evidence.
+Copied-byte counters do not measure input latency, whole-operation allocation or
+memory. Apple/Windows and the full editor goal remain open.
+
+Transfer ignored `target/editor-handoff/receipt-bridge-replay.tar.gz` separately:
+171 checksum-verified payloads retain exact final shared source/header/client,
+private adapter/verifier/binary, plain library, helpers/build/test logs, four raw
+final roots, source states, events, query results and screenshots. SHA-256:
+`8bcac9ddc52461b50f65577824916aa3acf572a9fe5ab1f14c2cb7bc7d050109`.
+
 ### Retain exact single-edit source receipts without full-text comparison — 2026-12-01
 
 `Snapshot::change_from` and `hick_editor_snapshot_change` now return the exact

@@ -19,7 +19,9 @@ receipt can identify the changed byte ranges without joining either document.
 Expose it through the same ownership boundary: borrow both snapshots, validate
 the exact predecessor, and write both output ranges only after success. Null,
 aliased outputs and missing receipts leave output memory unchanged. These are
-UTF-8 source ranges even though the editing ABI accepts UTF-16 selections. A
+UTF-8 source ranges even though the editing ABI accepts UTF-16 selections. Use
+the rope-indexed byte-to-UTF-16 query for receipt endpoints; it refuses UTF-8
+interiors instead of scanning a prefix or rounding inside a scalar. A
 host must still map normalization boundaries and schedule reconciliation for a
 receipt miss; this API does not make a full-text accessibility bridge bounded.
 
@@ -206,6 +208,20 @@ unsafe extern "C" fn hick_editor_utf16_to_scalar(
         return INVALID;
     };
     let Some(mapped) = snapshot.utf16_to_scalar(offset) else { return INVALID };
+    *out = mapped;
+    OK
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn hick_editor_byte_to_utf16(
+    snapshot: *const Snapshot,
+    offset: usize,
+    out: *mut usize,
+) -> i32 {
+    // SAFETY: source and exclusive output storage remain live for this query.
+    let (Some(snapshot), Some(out)) = (unsafe { snapshot.as_ref() }, unsafe { out.as_mut() })
+    else { return INVALID };
+    let Some(mapped) = snapshot.byte_to_utf16(offset) else { return INVALID };
     *out = mapped;
     OK
 }
@@ -953,6 +969,20 @@ mod tests {
             let base = hick_editor_snapshot(buffer);
             assert_eq!(hick_editor_scalar_length(base), 7);
             assert_eq!(hick_editor_utf16_length(base), 8);
+            for (byte, utf16) in [(0,0), (1,1), (2,2), (3,3), (7,5), (8,6), (10,7), (11,8)] {
+                let mut mapped = usize::MAX;
+                assert_eq!(hick_editor_byte_to_utf16(base, byte, &mut mapped), OK);
+                assert_eq!(mapped, utf16);
+            }
+            for byte in [4,5,6,9,12,usize::MAX] {
+                let mut mapped = 42;
+                assert_eq!(hick_editor_byte_to_utf16(base, byte, &mut mapped), INVALID);
+                assert_eq!(mapped, 42);
+            }
+            let mut byte_sentinel = 42;
+            assert_eq!(hick_editor_byte_to_utf16(ptr::null(), 0, &mut byte_sentinel), INVALID);
+            assert_eq!(byte_sentinel, 42);
+            assert_eq!(hick_editor_byte_to_utf16(base, 0, ptr::null_mut()), INVALID);
             let boundaries = [0, 1, 2, 3, 5, 6, 7, 8];
             for (scalar, utf16) in boundaries.into_iter().enumerate() {
                 let mut mapped = usize::MAX;
@@ -981,6 +1011,10 @@ mod tests {
             let mut mapped = usize::MAX;
             assert_eq!(hick_editor_scalar_to_utf16(base, 4, &mut mapped), OK);
             assert_eq!(mapped, 5);
+            assert_eq!(hick_editor_byte_to_utf16(base, 7, &mut mapped), OK);
+            assert_eq!(mapped, 5);
+            assert_eq!(hick_editor_byte_to_utf16(edited, 4, &mut mapped), OK);
+            assert_eq!(mapped, 4);
             assert_eq!(hick_editor_scalar_to_utf16(edited, 4, &mut mapped), OK);
             assert_eq!(mapped, 4);
             assert_eq!(hick_editor_scalar_length(edited), 7);
@@ -1108,6 +1142,9 @@ size_t hick_editor_utf16_length(const HickEditorSnapshot *snapshot);
 size_t hick_editor_scalar_length(const HickEditorSnapshot *snapshot);
 int32_t hick_editor_scalar_to_utf16(const HickEditorSnapshot *snapshot, size_t scalar, size_t *out);
 int32_t hick_editor_utf16_to_scalar(const HickEditorSnapshot *snapshot, size_t utf16, size_t *out);
+/* Indexed authored-byte conversion for receipt endpoints. Accept EOF; refuse
+ * UTF-8 interiors, out-of-range/null input and null output without modifying out. */
+int32_t hick_editor_byte_to_utf16(const HickEditorSnapshot *snapshot, size_t byte, size_t *out);
 /* Explicit CRLF-to-one-scalar index, retaining its immutable source. A cache miss
  * scans source once; call on a worker before publishing this optional capability.
  * Close each returned handle once. Null open returns null; null close is allowed.

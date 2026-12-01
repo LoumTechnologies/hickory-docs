@@ -156,6 +156,20 @@ unsafe extern "C" fn hick_editor_utf16_to_scalar(
 }
 
 #[unsafe(no_mangle)]
+unsafe extern "C" fn hick_editor_byte_to_utf16(
+    snapshot: *const Snapshot,
+    offset: usize,
+    out: *mut usize,
+) -> i32 {
+    // SAFETY: source and exclusive output storage remain live for this query.
+    let (Some(snapshot), Some(out)) = (unsafe { snapshot.as_ref() }, unsafe { out.as_mut() })
+    else { return INVALID };
+    let Some(mapped) = snapshot.byte_to_utf16(offset) else { return INVALID };
+    *out = mapped;
+    OK
+}
+
+#[unsafe(no_mangle)]
 unsafe extern "C" fn hick_editor_projection_open(snapshot: *const Snapshot) -> *mut SourceProjection {
     // SAFETY: the caller keeps the immutable source alive during construction.
     let Some(snapshot) = (unsafe { snapshot.as_ref() }) else { return ptr::null_mut() };
@@ -865,6 +879,20 @@ mod tests {
             let base = hick_editor_snapshot(buffer);
             assert_eq!(hick_editor_scalar_length(base), 7);
             assert_eq!(hick_editor_utf16_length(base), 8);
+            for (byte, utf16) in [(0,0), (1,1), (2,2), (3,3), (7,5), (8,6), (10,7), (11,8)] {
+                let mut mapped = usize::MAX;
+                assert_eq!(hick_editor_byte_to_utf16(base, byte, &mut mapped), OK);
+                assert_eq!(mapped, utf16);
+            }
+            for byte in [4,5,6,9,12,usize::MAX] {
+                let mut mapped = 42;
+                assert_eq!(hick_editor_byte_to_utf16(base, byte, &mut mapped), INVALID);
+                assert_eq!(mapped, 42);
+            }
+            let mut byte_sentinel = 42;
+            assert_eq!(hick_editor_byte_to_utf16(ptr::null(), 0, &mut byte_sentinel), INVALID);
+            assert_eq!(byte_sentinel, 42);
+            assert_eq!(hick_editor_byte_to_utf16(base, 0, ptr::null_mut()), INVALID);
             let boundaries = [0, 1, 2, 3, 5, 6, 7, 8];
             for (scalar, utf16) in boundaries.into_iter().enumerate() {
                 let mut mapped = usize::MAX;
@@ -893,6 +921,10 @@ mod tests {
             let mut mapped = usize::MAX;
             assert_eq!(hick_editor_scalar_to_utf16(base, 4, &mut mapped), OK);
             assert_eq!(mapped, 5);
+            assert_eq!(hick_editor_byte_to_utf16(base, 7, &mut mapped), OK);
+            assert_eq!(mapped, 5);
+            assert_eq!(hick_editor_byte_to_utf16(edited, 4, &mut mapped), OK);
+            assert_eq!(mapped, 4);
             assert_eq!(hick_editor_scalar_to_utf16(edited, 4, &mut mapped), OK);
             assert_eq!(mapped, 4);
             assert_eq!(hick_editor_scalar_length(edited), 7);
