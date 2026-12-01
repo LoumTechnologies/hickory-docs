@@ -590,6 +590,14 @@ The entry below owns this output. Its metadata is separate from semantic verific
       "original_range": null
     },
     {
+      "id": "editor-gtk-accessible-visual-rows",
+      "output": "crates/hick-editor/examples/gtk/rust_editor.cpp",
+      "page": ".hickory-source/mechanisms/crates/hick-editor/gtk-host.md",
+      "symbol": "Admit isolated native visual-row analysis by exact source and copied style",
+      "basis": "explained-behavior",
+      "original_range": null
+    },
+    {
       "id": "editor-gtk-accessible-semantic-queries",
       "output": "crates/hick-editor/examples/gtk/rust_editor.cpp",
       "page": ".hickory-source/mechanisms/crates/hick-editor/gtk-host.md",

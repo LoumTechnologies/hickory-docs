@@ -6456,4 +6456,40 @@ verifiers/binaries, adapter snapshot, source-generation/runner helpers and nativ
 receipts/captures. Use the prior receipt replay archive for Rust libraries.
 The full goal, Mac/Windows checks and other documented gaps remain open.
 
+### Admit untagged GTK accessible visual rows in the maintained adapter — 2026-12-01
+
+The GTK component now prepares oversized-paragraph LINE ranges on a separate
+GTask worker using shared immutable paragraph bytes and a copied native style.
+Its isolated PangoCairo map never accesses widgets. Source identity, width,
+wrap, font/context serials, language, tabs, indent and the other captured settings
+must match before admission or use. A weak view protects callback lifetime and
+the root is retained through delivery. A later query retries rejected work.
+One row request per editor can be pending. This cache does not remount content.
+
+The full `--accessibility-granularity-only` profile now passes all 50 stock
+comparisons on full and `ffi`-only builds, including the four previously missing
+LINE results. Both builds pass current-style reuse after obsolete indent work,
+indent invalidation, conservative tag refusal and source prefix-edit/Undo row
+ranges. The initial query comparison preserves source, directed selection and
+reading position; later deliberate edits have separate assertions. The full
+build passes all 490 short Unicode/separator comparisons and external astral
+insertion/selected-emoji replacement with exact source/events through Undo/Redo.
+The same adapter passes all 40 logical comparisons and existing logical edit/
+lifetime checks. Every accepted process terminates without timeout.
+
+This supersedes the four missing untagged LINE results recorded below. It does
+not establish arbitrary tagged paragraphs: any tag-bearing native buffer refuses
+this new base-style path. Oversized Unicode-separator models, row-worker close-
+pending cleanup, arbitrary style/scale matrices, complete RTL hit tests and
+large-file layout latency/memory remain unverified. Native row rasterization and
+bounded-window alignment are separate from accessible range parity. Apple and
+Windows checks and all other remaining goal requirements stay open.
+
+Transfer ignored `target/editor-handoff/gtk-accessible-rows-maintained.tar.gz`
+separately (87 payloads; SHA-256 `668ed52ad7ad2b81a884754c4fd35959ba6fd6b9618c57f2707098e5bd6c3cc9`). It retains final adapter/verifier,
+full/plain probes and Rust libraries, API/driver/helpers and native results,
+captures and terminal receipts. GTK/AT-SPI dependencies are not bundled.
+Monitor post-commit checks with `just checks-status`; the agent leaves those to
+the maintainer.
+
 </book:doc>

@@ -118,6 +118,7 @@ const HickEditorSnapshot *editor_snapshot(GtkWidget *editor);
 
 <gtkhost:copy id="editor-gtk-window">
 #include "rust_editor.hpp"
+#include <pango/pangocairo.h>
 
 #include <algorithm>
 #include <cmath>
@@ -402,6 +403,7 @@ struct Action {
 
 #if GTK_CHECK_VERSION(4, 22, 0)
 struct AccessibleSemanticIndex;
+struct AccessibleRowIndex;
 #endif
 class Editor {
 public:
@@ -741,6 +743,8 @@ public:
 #if GTK_CHECK_VERSION(4, 22, 0)
     bool accessible_active = false, accessible_diff_pending = false;
     std::shared_ptr<const AccessibleSemanticIndex> accessible_semantics;
+    std::shared_ptr<const AccessibleRowIndex> accessible_rows;
+    bool accessible_rows_pending = false;
     GBytes *accessible_semantic_contents(HickEditorRange line, size_t offset,
         GtkAccessibleTextGranularity granularity, unsigned *first, unsigned *last);
     Snapshot accessible_announced_source{nullptr, hick_editor_release};
@@ -2259,8 +2263,8 @@ prose folding and rich previews do not replace source in this interface. Busy
 queries do not scan source to build that index. Keep native hit testing and extents for mounted
 characters, translated back to source; unavailable off-window geometry refuses
 instead of constructing a whole-document native layout on GTK. Logical boundaries for oversized paragraphs are prepared on the worker;
-visual-line and separator-sensitive model queries still need native background
-layout support. Older GTK retains its original interface.
+visual-line queries use a separate native-style worker below; separator-sensitive
+models still need background support. Older GTK retains its original interface.
 
 Block the native view's window-relative insertion/deletion notifications. Once
 accessibility is requested, normalize and diff immutable source on a worker;
@@ -2293,8 +2297,9 @@ refresh after either changes. If the language reverts while obsolete work is
 pending, serve the already-valid cache and clear Busy immediately; an irrelevant
 worker must not keep a valid capability unavailable. Verify each normalized paragraph against its exact
 source line before caching it. Unicode separator cases that require GTK's native
-model, and visual-line layout queries, remain unavailable for oversized lines;
-logical paragraph analysis does not establish native visual-row context.
+model remain unavailable for oversized lines. Logical paragraph analysis alone
+does not establish native visual-row context; the next cache prepares that
+independently for untagged paragraphs.
 
 <gtkhost:copy id="editor-gtk-accessible-semantics">
 #if GTK_CHECK_VERSION(4, 22, 0)
@@ -2443,6 +2448,164 @@ std::shared_ptr<const AccessibleSemanticIndex> update_accessible_semantics(
 }
 </gtkhost:copy>
 
+## Prepare native visual ranges independently of logical analysis
+
+A LINE query depends on native width and font settings as well as source.
+Capture copied style on GTK, then shape the immutable paragraph payload with an
+isolated PangoCairo map on a worker. Cache scalar row ranges separately so word
+queries and shared paragraph bytes do not depend on layout completion. Admission
+requires the same source and native style; keep only a weak view in flight and
+retain the root during delivery. A stale result refuses and a later query queues
+the current request. Neither admission nor querying remounts or scrolls content.
+
+This first native-row path handles untagged paragraphs. Refuse tag-bearing native
+buffers rather than assert that copied base style describes arbitrary tag spans.
+Unicode-separator models remain outside the cached paragraph path. Busy describes
+pending requested layout work while readable text and unrelated input stay live.
+
+<gtkhost:copy id="editor-gtk-accessible-visual-rows">
+#if GTK_CHECK_VERSION(4, 22, 0)
+struct AccessibleRowsStyle {
+    int width, indent; GtkWrapMode wrap; guint serial, map_serial;
+    PangoDirection direction; PangoGravity gravity; PangoGravityHint hint;
+    bool round; double dpi; cairo_font_type_t type;
+    std::string language, tab_key;
+    std::optional<PangoMatrix> matrix;
+    std::unique_ptr<PangoFontDescription, decltype(&pango_font_description_free)> font{nullptr, pango_font_description_free};
+    std::unique_ptr<cairo_font_options_t, decltype(&cairo_font_options_destroy)> options{nullptr, cairo_font_options_destroy};
+    std::unique_ptr<PangoTabArray, decltype(&pango_tab_array_free)> tabs{nullptr, pango_tab_array_free};
+    static std::shared_ptr<AccessibleRowsStyle> capture(GtkTextView *view) {
+        if (!gtk_widget_get_mapped(GTK_WIDGET(view))
+            || gtk_text_tag_table_get_size(gtk_text_buffer_get_tag_table(gtk_text_view_get_buffer(view))) != 0) return {};
+        auto *context = gtk_text_view_get_ltr_context(view);
+        auto *map = pango_context_get_font_map(context);
+        auto *description = pango_context_get_font_description(context);
+        if (!PANGO_IS_CAIRO_FONT_MAP(map) || !description) return {};
+        GdkRectangle visible; gtk_text_view_get_visible_rect(view, &visible);
+        const auto width = visible.width - 1 - gtk_text_view_get_left_margin(view) - gtk_text_view_get_right_margin(view);
+        if (width <= 0) return {};
+        auto style = std::make_shared<AccessibleRowsStyle>();
+        style->width = width; style->indent = gtk_text_view_get_indent(view); style->wrap = gtk_text_view_get_wrap_mode(view);
+        style->serial = pango_context_get_serial(context); style->map_serial = pango_font_map_get_serial(map);
+        style->direction = pango_context_get_base_dir(context); style->gravity = pango_context_get_base_gravity(context);
+        style->hint = pango_context_get_gravity_hint(context); style->round = pango_context_get_round_glyph_positions(context);
+        style->dpi = pango_cairo_font_map_get_resolution(PANGO_CAIRO_FONT_MAP(map));
+        style->type = pango_cairo_font_map_get_font_type(PANGO_CAIRO_FONT_MAP(map));
+        style->language = pango_language_to_string(pango_context_get_language(context));
+        if (const auto *matrix = pango_context_get_matrix(context)) style->matrix = *matrix;
+        style->font.reset(pango_font_description_copy(description));
+        const auto *options = pango_cairo_context_get_font_options(context);
+        style->options.reset(options ? cairo_font_options_copy(options) : cairo_font_options_create());
+        style->tabs.reset(gtk_text_view_get_tabs(view));
+        if (style->tabs) { char *text = pango_tab_array_to_string(style->tabs.get()); style->tab_key = text; g_free(text); }
+        return style;
+    }
+    bool same(const AccessibleRowsStyle &other) const {
+        const auto equal_matrix = [&] {
+            if (bool(matrix) != bool(other.matrix)) return false;
+            if (!matrix) return true;
+            const auto &a = *matrix, &b = *other.matrix;
+            return a.xx == b.xx && a.xy == b.xy && a.yx == b.yx && a.yy == b.yy && a.x0 == b.x0 && a.y0 == b.y0;
+        };
+        return width == other.width && indent == other.indent && wrap == other.wrap && serial == other.serial && map_serial == other.map_serial
+            && direction == other.direction && gravity == other.gravity && hint == other.hint && round == other.round
+            && dpi == other.dpi && type == other.type && language == other.language && tab_key == other.tab_key
+            && equal_matrix() && pango_font_description_equal(font.get(), other.font.get()) && cairo_font_options_equal(options.get(), other.options.get());
+    }
+};
+std::vector<std::pair<unsigned,unsigned>> shape_accessible_rows(const std::string &text, const AccessibleRowsStyle &style) {
+    const std::unique_ptr<PangoFontMap, decltype(&g_object_unref)> map(pango_cairo_font_map_new_for_font_type(style.type), g_object_unref);
+    if (!map) return {};
+    pango_cairo_font_map_set_resolution(PANGO_CAIRO_FONT_MAP(map.get()), style.dpi);
+    const std::unique_ptr<PangoContext, decltype(&g_object_unref)> context(pango_font_map_create_context(map.get()), g_object_unref);
+    pango_context_set_font_description(context.get(), style.font.get());
+    pango_context_set_language(context.get(), pango_language_from_string(style.language.c_str()));
+    pango_context_set_base_dir(context.get(), style.direction); pango_context_set_base_gravity(context.get(), style.gravity);
+    pango_context_set_gravity_hint(context.get(), style.hint); pango_context_set_round_glyph_positions(context.get(), style.round);
+    if (style.matrix) pango_context_set_matrix(context.get(), &*style.matrix);
+    pango_cairo_context_set_font_options(context.get(), style.options.get());
+    const std::unique_ptr<PangoLayout, decltype(&g_object_unref)> layout(pango_layout_new(context.get()), g_object_unref);
+    pango_layout_set_text(layout.get(), text.data(), text.size());
+    pango_layout_set_width(layout.get(), style.wrap == GTK_WRAP_NONE ? -1 : style.width * PANGO_SCALE);
+    pango_layout_set_indent(layout.get(), style.indent * PANGO_SCALE);
+    pango_layout_set_tabs(layout.get(), style.tabs.get());
+    pango_layout_set_wrap(layout.get(), style.wrap == GTK_WRAP_CHAR ? PANGO_WRAP_CHAR : style.wrap == GTK_WRAP_WORD ? PANGO_WRAP_WORD : PANGO_WRAP_WORD_CHAR);
+    std::vector<std::pair<unsigned,unsigned>> rows;
+    size_t byte = 0; unsigned scalar = 0;
+    const auto advance = [&](size_t target) {
+        while (byte < target) { byte = size_t(g_utf8_next_char(text.data() + byte) - text.data()); ++scalar; }
+        return scalar;
+    };
+    for (int n=0; n<pango_layout_get_line_count(layout.get()); ++n) {
+        const auto *line=pango_layout_get_line_readonly(layout.get(),n);
+        const auto first = advance(size_t(line->start_index));
+        const auto last = advance(size_t(line->start_index + line->length));
+        rows.emplace_back(first, last);
+    }
+    return rows;
+}
+
+struct AccessibleRowIndex {
+    Snapshot source{nullptr, hick_editor_release};
+    std::shared_ptr<const AccessibleRowsStyle> style;
+    std::shared_ptr<const AccessibleSemanticIndex::Payload> data;
+    std::vector<std::pair<unsigned, unsigned>> rows;
+};
+struct AccessibleRowsRequest {
+    GWeakRef view;
+    std::shared_ptr<AccessibleRowIndex> result;
+    AccessibleRowsRequest(GtkTextView *widget, std::shared_ptr<AccessibleRowIndex> result)
+        : result(std::move(result)) { g_weak_ref_init(&view, G_OBJECT(widget)); }
+    ~AccessibleRowsRequest() { g_weak_ref_clear(&view); }
+};
+std::optional<std::pair<unsigned, unsigned>> accessible_visual_range(Editor &editor,
+    const std::shared_ptr<const AccessibleSemanticIndex::Payload> &data, unsigned local) {
+    const auto style = AccessibleRowsStyle::capture(editor.view);
+    if (!style) return {};
+    const auto &cached = editor.accessible_rows;
+    if (cached && cached->data == data && hick_editor_snapshot_matches(cached->source.get(), editor.published_snapshot())
+        && cached->style->same(*style)) {
+        auto at = std::upper_bound(cached->rows.begin(), cached->rows.end(), local,
+            [](unsigned point, const auto &row) { return point < row.first; });
+        if (at == cached->rows.begin()) return {};
+        return *std::prev(at);
+    }
+    if (editor.accessible_rows_pending) return {};
+    editor.accessible_rows_pending = true;
+    gtk_accessible_update_state(GTK_ACCESSIBLE(editor.view), GTK_ACCESSIBLE_STATE_BUSY, TRUE, -1);
+    auto result = std::make_shared<AccessibleRowIndex>();
+    result->source = Snapshot(hick_editor_preview_replace(editor.published_snapshot(), 0, 0, nullptr, 0), hick_editor_release);
+    result->style = style; result->data = data;
+    auto *task = g_task_new(nullptr, nullptr, +[](GObject *, GAsyncResult *answer, gpointer) {
+        auto &request = *static_cast<AccessibleRowsRequest *>(g_task_get_task_data(G_TASK(answer)));
+        const auto completed = g_task_propagate_boolean(G_TASK(answer), nullptr);
+        auto *widget = g_weak_ref_get(&request.view);
+        if (!widget) return;
+        if (auto *editor = static_cast<Editor *>(g_object_get_data(G_OBJECT(widget), owner_key))) {
+            const std::unique_ptr<GtkWidget, decltype(&g_object_unref)> keep(GTK_WIDGET(g_object_ref(editor->root)), g_object_unref);
+            const auto current = AccessibleRowsStyle::capture(editor->view);
+            if (completed && current && request.result->style->same(*current)
+                && hick_editor_snapshot_matches(request.result->source.get(), editor->published_snapshot())
+                && !editor->installing && !editor->grouping && !editor->pending && !editor->preediting && !editor->ime_checkpoint)
+                editor->accessible_rows = request.result;
+            editor->accessible_rows_pending = false;
+            editor->accessibility_changed();
+        }
+        g_object_unref(widget);
+    }, nullptr);
+    g_task_set_task_data(task, new AccessibleRowsRequest(editor.view, std::move(result)),
+        +[](gpointer value) { delete static_cast<AccessibleRowsRequest *>(value); });
+    g_task_run_in_thread(task, +[](GTask *task, gpointer, gpointer value, GCancellable *) {
+        auto &request = *static_cast<AccessibleRowsRequest *>(value);
+        request.result->rows = shape_accessible_rows(request.result->data->text, *request.result->style);
+        g_task_return_boolean(task, !request.result->rows.empty());
+    });
+    g_object_unref(task);
+    return {};
+}
+#endif
+</gtkhost:copy>
+
 <gtkhost:copy id="editor-gtk-accessible-semantic-queries">
 GBytes *Editor::accessible_semantic_contents(HickEditorRange line, size_t offset,
     GtkAccessibleTextGranularity granularity, unsigned *start, unsigned *end) {
@@ -2450,7 +2613,7 @@ GBytes *Editor::accessible_semantic_contents(HickEditorRange line, size_t offset
     if (!accessible_semantics || !accessible_announced_source
         || !hick_editor_snapshot_matches(accessible_announced_source.get(), published_snapshot())
         || !hick_editor_projection_matches(accessible_semantics->coordinates.get(), published_snapshot())
-        || accessible_semantics->language != accessible_language(view) || granularity == GTK_ACCESSIBLE_TEXT_GRANULARITY_LINE) return nullptr;
+        || accessible_semantics->language != accessible_language(view)) return nullptr;
     const auto &paragraphs = accessible_semantics->paragraphs;
     auto at = std::lower_bound(paragraphs.begin(), paragraphs.end(), line.start,
         [](const auto &paragraph, size_t source) { return paragraph.source.start < source; });
@@ -2459,7 +2622,11 @@ GBytes *Editor::accessible_semantic_contents(HickEditorRange line, size_t offset
     const auto length = data.bytes.size() - 1, local = offset - at->base;
     if (local > length) return nullptr;
     size_t first = local, last = local;
-    if (granularity == GTK_ACCESSIBLE_TEXT_GRANULARITY_PARAGRAPH) { first = 0; last = length; }
+    if (granularity == GTK_ACCESSIBLE_TEXT_GRANULARITY_LINE) {
+        const auto range = accessible_visual_range(*this, at->data, unsigned(local));
+        if (!range) return nullptr;
+        first = range->first; last = range->second;
+    } else if (granularity == GTK_ACCESSIBLE_TEXT_GRANULARITY_PARAGRAPH) { first = 0; last = length; }
     else {
         const auto &boundaries = granularity == GTK_ACCESSIBLE_TEXT_GRANULARITY_CHARACTER ? data.cursors
             : granularity == GTK_ACCESSIBLE_TEXT_GRANULARITY_WORD ? data.words : data.sentences;
@@ -2594,7 +2761,7 @@ void Editor::accessibility_changed() {
     if (accessible_announced_source && hick_editor_snapshot_matches(accessible_announced_source.get(), published_snapshot())
         && accessible_semantics && hick_editor_projection_matches(accessible_semantics->coordinates.get(), published_snapshot())
         && accessible_semantics->language == accessible_language(view)) {
-        gtk_accessible_update_state(GTK_ACCESSIBLE(view), GTK_ACCESSIBLE_STATE_BUSY, FALSE, -1);
+        gtk_accessible_update_state(GTK_ACCESSIBLE(view), GTK_ACCESSIBLE_STATE_BUSY, accessible_rows_pending, -1);
         return;
     }
     gtk_accessible_update_state(GTK_ACCESSIBLE(view), GTK_ACCESSIBLE_STATE_BUSY, TRUE, -1);
@@ -2659,8 +2826,9 @@ Read source through the prepared index and normalize only the requested range.
 For character/word/sentence queries, keep the paragraph context and use native
 Pango boundaries; separator-sensitive and visual-line queries use a bounded
 native model with the same font and view settings. Oversized logical queries
-use the prepared cache; visual-line/model queries still refuse rather than shape
-the paragraph synchronously. Hit tests and extents translate
+use the prepared cache; untagged visual-line queries request the separate worker
+and refuse until a current result is admitted. Unsupported model queries refuse
+rather than shape the paragraph synchronously. Hit tests and extents translate
 only exact mounted endpoints; off-window geometry remains unavailable.
 
 <gtkhost:copy id="editor-gtk-accessible-queries">
@@ -11700,7 +11868,12 @@ an absent callback result as unqueried and continue recording the matrix. The
 final all-results comparison still fails for every absent or mismatched result;
 this separates readiness from missing visual-line support without accepting it.
 Advance the stock cursor even when a result is absent so one missing query
-cannot shift every later comparison.
+cannot shift every later comparison. LINE queries allow a bounded wait for the
+independently requested row capability. Check all 50 results against stock before
+intentional edits. Then verify indent invalidation, reversion before the obsolete
+worker can be admitted, conservative tag refusal, and prefix edit/Undo ranges.
+The current cached rows must survive obsolete style delivery; a changed source
+must refuse those rows until current paragraph analysis and layout arrive.
 
 <gtkhost:copy id="editor-gtk-accessibility">
 void await_document_coordinates(GtkWidget *editor) {
@@ -11776,7 +11949,14 @@ void check_accessible_granularity(GtkWindow *window, const std::filesystem::path
             Result result{probe <= advertised, 0, 0, {}};
             const auto began = g_get_monotonic_time();
             if (result.queried) {
-                const std::unique_ptr<GBytes, decltype(&g_bytes_unref)> bytes(api->get_contents_at(accessible, probe, granularity, &result.start, &result.end), g_bytes_unref);
+                std::unique_ptr<GBytes, decltype(&g_bytes_unref)> bytes(api->get_contents_at(accessible, probe, granularity, &result.start, &result.end), g_bytes_unref);
+                if (!bytes && embedded && !short_corpus && granularity == GTK_ACCESSIBLE_TEXT_GRANULARITY_LINE) {
+                    const auto until = g_get_monotonic_time() + 5 * G_TIME_SPAN_SECOND;
+                    do {
+                        while (g_main_context_iteration(nullptr, FALSE)) {} g_usleep(1000);
+                        bytes.reset(api->get_contents_at(accessible, probe, granularity, &result.start, &result.end));
+                    } while (!bytes && g_get_monotonic_time() < until);
+                }
                 result.queried = bool(bytes);
                 if (bytes) {
                     gsize count = 0; const auto *text = static_cast<const char *>(g_bytes_get_data(bytes.get(), &count));
@@ -11810,6 +11990,72 @@ void check_accessible_granularity(GtkWindow *window, const std::filesystem::path
             check_text(editor, source);
             const auto after = editor_source_selection(editor).value();
             require(after.anchor == before.anchor && after.caret == before.caret, "Accessible text queries moved the source selection");
+            if (!logical_only && !short_corpus) {
+                using Bytes = std::unique_ptr<GBytes, decltype(&g_bytes_unref)>;
+                const auto point = unsigned(length / 2);
+                unsigned first = 0, last = 0;
+                const Bytes held(api->get_contents_at(accessible, point, GTK_ACCESSIBLE_TEXT_GRANULARITY_LINE, &first, &last), g_bytes_unref);
+                require(bool(held), "Current visual row cache disappeared");
+                const auto indent = gtk_text_view_get_indent(view);
+                gtk_text_view_set_indent(view, indent + 13);
+                const Bytes stale(api->get_contents_at(accessible, point, GTK_ACCESSIBLE_TEXT_GRANULARITY_LINE, nullptr, nullptr), g_bytes_unref);
+                require(!stale, "Changed indent reused stale visual rows");
+                gtk_text_view_set_indent(view, indent);
+                const auto check_original = [&] {
+                    unsigned begin = 0, end = 0;
+                    const Bytes restored(api->get_contents_at(accessible, point, GTK_ACCESSIBLE_TEXT_GRANULARITY_LINE, &begin, &end), g_bytes_unref);
+                    require(restored && begin == first && end == last && g_bytes_equal(restored.get(), held.get()),
+                        "Obsolete indent worker displaced the current visual cache");
+                };
+                check_original();
+                const auto until = g_get_monotonic_time() + 5 * G_TIME_SPAN_SECOND;
+                bool ready = false;
+                do {
+                    while (g_main_context_iteration(nullptr, FALSE)) {} g_usleep(1000);
+                    auto *failure = gtk_test_accessible_check_state(GTK_ACCESSIBLE(view), GTK_ACCESSIBLE_STATE_BUSY, FALSE);
+                    ready = failure == nullptr; g_free(failure);
+                } while (!ready && g_get_monotonic_time() < until);
+                require(ready, "Obsolete visual-row worker left accessibility busy");
+                check_original();
+                auto *tag = gtk_text_buffer_create_tag(native(editor), nullptr, "weight", PANGO_WEIGHT_BOLD, nullptr);
+                const Bytes tagged(api->get_contents_at(accessible, point, GTK_ACCESSIBLE_TEXT_GRANULARITY_LINE, nullptr, nullptr), g_bytes_unref);
+                require(!tagged, "Tag-bearing buffer claimed base-style visual parity");
+                gtk_text_tag_table_remove(gtk_text_buffer_get_tag_table(native(editor)), tag);
+                check_original();
+                const auto line_at = [&](unsigned point, unsigned &begin, unsigned &end) -> Bytes {
+                    const auto until = g_get_monotonic_time() + 10 * G_TIME_SPAN_SECOND;
+                    do {
+                        Bytes bytes(api->get_contents_at(accessible, point, GTK_ACCESSIBLE_TEXT_GRANULARITY_LINE, &begin, &end), g_bytes_unref);
+                        auto *failure = gtk_test_accessible_check_state(GTK_ACCESSIBLE(view), GTK_ACCESSIBLE_STATE_BUSY, FALSE);
+                        const bool ready = failure == nullptr; g_free(failure);
+                        if (bytes && ready) return bytes;
+                        while (g_main_context_iteration(nullptr, FALSE)) {} g_usleep(1000);
+                    } while (g_get_monotonic_time() < until);
+                    throw std::runtime_error("Current visual rows did not become ready");
+                };
+                gtk_text_view_set_indent(view, indent + 13);
+                const Bytes queued(api->get_contents_at(accessible, point, GTK_ACCESSIBLE_TEXT_GRANULARITY_LINE, nullptr, nullptr), g_bytes_unref);
+                require(!queued, "Could not queue stale-source row request");
+                require(editor_reveal(editor, 0), "Could not reveal visual-cache prefix edit");
+                g_signal_emit_by_name(view, "insert-at-cursor", "Z"); check_text(editor, "Z" + source);
+                gtk_text_view_set_indent(view, indent);
+                const Bytes obsolete(api->get_contents_at(accessible, point + 1, GTK_ACCESSIBLE_TEXT_GRANULARITY_LINE, nullptr, nullptr), g_bytes_unref);
+                require(!obsolete, "Changed source exposed obsolete visual rows");
+                unsigned shifted_first = 0, shifted_last = 0;
+                const auto shifted = line_at(point + 1, shifted_first, shifted_last);
+                require(shifted_first == first + 1 && shifted_last == last + 1 && g_bytes_equal(shifted.get(), held.get()),
+                    "Prefix edit visual rows were stale or misbased");
+                require(gtk_widget_activate_action(GTK_WIDGET(view), "text.undo", nullptr), "Visual-cache prefix Undo unavailable");
+                check_text(editor, source);
+                const auto undone = line_at(point, shifted_first, shifted_last);
+                require(shifted_first == first && shifted_last == last && g_bytes_equal(undone.get(), held.get()),
+                    "Visual-cache prefix Undo did not restore row coordinates");
+                g_key_file_set_boolean(receipt.get(), "visualCache", "sourceEditUndoRanges", TRUE);
+                g_key_file_set_boolean(receipt.get(), "visualCache", "indentInvalidated", TRUE);
+                g_key_file_set_boolean(receipt.get(), "visualCache", "obsoleteIndentRejected", TRUE);
+                g_key_file_set_boolean(receipt.get(), "visualCache", "taggedBufferRefused", TRUE);
+                require(g_key_file_save_to_file(receipt.get(), (directory / "embedded.ini").c_str(), nullptr), "Could not save visual cache checks");
+            }
             if (logical_only) {
                 using Bytes = std::unique_ptr<GBytes, decltype(&g_bytes_unref)>;
                 const auto word_at = [&](unsigned point, unsigned &first, unsigned &last) -> Bytes {
@@ -14528,7 +14774,7 @@ if __name__ == '__main__':
 <gtkhost:file path="crates/hick-editor/examples/gtk/verify_atspi_events.py"><gtkhost:paste select="#editor-gtk-atspi-event-processes"/><gtkhost:paste select="#editor-gtk-atspi-event-driver"/></gtkhost:file>
 
 <gtkhost:file path="crates/hick-editor/examples/gtk/rust_editor.hpp"><gtkhost:paste select="#editor-gtk-interface"/></gtkhost:file>
-<gtkhost:file path="crates/hick-editor/examples/gtk/rust_editor.cpp"><gtkhost:paste select="#editor-gtk-window"/><gtkhost:paste select="#editor-gtk-native-text"/><gtkhost:paste select="#editor-gtk-editor"/><gtkhost:paste select="#editor-gtk-document-coordinates"/><gtkhost:paste select="#editor-gtk-edits"/><gtkhost:paste select="#editor-gtk-scroll"/><gtkhost:paste select="#editor-gtk-paragraph-projection"/><gtkhost:paste select="#editor-gtk-native-wrap"/><gtkhost:paste select="#editor-gtk-balanced-prose"/><gtkhost:paste select="#editor-gtk-prose-measurements"/><gtkhost:paste select="#editor-gtk-prose-restrictions"/><gtkhost:paste select="#editor-gtk-wrap-reading"/><gtkhost:paste select="#editor-gtk-history"/><gtkhost:paste select="#editor-gtk-accessible-semantics"/><gtkhost:paste select="#editor-gtk-accessible-semantic-edits"/><gtkhost:paste select="#editor-gtk-accessible-semantic-queries"/><gtkhost:paste select="#editor-gtk-accessible-source"/><gtkhost:paste select="#editor-gtk-accessible-queries"/><gtkhost:paste select="#editor-gtk-accessible-attributes"/><gtkhost:paste select="#editor-gtk-accessible-actions"/><gtkhost:paste select="#editor-gtk-ime"/><gtkhost:paste select="#editor-gtk-clipboard"/><gtkhost:paste select="#editor-gtk-find"/><gtkhost:paste select="#editor-gtk-tables"/><gtkhost:paste select="#editor-gtk-equations"/><gtkhost:paste select="#editor-gtk-mathjax"/><gtkhost:paste select="#editor-gtk-collaboration"/><gtkhost:paste select="#editor-gtk-presence"/><gtkhost:paste select="#editor-gtk-mount"/><gtkhost:paste select="#editor-gtk-paragraph-api"/><gtkhost:paste select="#editor-gtk-wrap-api"/></gtkhost:file>
+<gtkhost:file path="crates/hick-editor/examples/gtk/rust_editor.cpp"><gtkhost:paste select="#editor-gtk-window"/><gtkhost:paste select="#editor-gtk-native-text"/><gtkhost:paste select="#editor-gtk-editor"/><gtkhost:paste select="#editor-gtk-document-coordinates"/><gtkhost:paste select="#editor-gtk-edits"/><gtkhost:paste select="#editor-gtk-scroll"/><gtkhost:paste select="#editor-gtk-paragraph-projection"/><gtkhost:paste select="#editor-gtk-native-wrap"/><gtkhost:paste select="#editor-gtk-balanced-prose"/><gtkhost:paste select="#editor-gtk-prose-measurements"/><gtkhost:paste select="#editor-gtk-prose-restrictions"/><gtkhost:paste select="#editor-gtk-wrap-reading"/><gtkhost:paste select="#editor-gtk-history"/><gtkhost:paste select="#editor-gtk-accessible-semantics"/><gtkhost:paste select="#editor-gtk-accessible-semantic-edits"/><gtkhost:paste select="#editor-gtk-accessible-visual-rows"/><gtkhost:paste select="#editor-gtk-accessible-semantic-queries"/><gtkhost:paste select="#editor-gtk-accessible-source"/><gtkhost:paste select="#editor-gtk-accessible-queries"/><gtkhost:paste select="#editor-gtk-accessible-attributes"/><gtkhost:paste select="#editor-gtk-accessible-actions"/><gtkhost:paste select="#editor-gtk-ime"/><gtkhost:paste select="#editor-gtk-clipboard"/><gtkhost:paste select="#editor-gtk-find"/><gtkhost:paste select="#editor-gtk-tables"/><gtkhost:paste select="#editor-gtk-equations"/><gtkhost:paste select="#editor-gtk-mathjax"/><gtkhost:paste select="#editor-gtk-collaboration"/><gtkhost:paste select="#editor-gtk-presence"/><gtkhost:paste select="#editor-gtk-mount"/><gtkhost:paste select="#editor-gtk-paragraph-api"/><gtkhost:paste select="#editor-gtk-wrap-api"/></gtkhost:file>
 <gtkhost:file path="crates/hick-editor/examples/gtk/mathjax_equation.cjs"><gtkhost:paste select="#editor-gtk-mathjax-helper"/></gtkhost:file>
 <gtkhost:file path="crates/hick-editor/examples/gtk/editor_room.hpp"><gtkhost:paste select="#editor-gtk-room-interface"/></gtkhost:file>
 <gtkhost:file path="crates/hick-editor/examples/gtk/editor_room.cpp"><gtkhost:paste select="#editor-gtk-room-transport"/></gtkhost:file>

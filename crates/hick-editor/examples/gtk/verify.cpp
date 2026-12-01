@@ -4581,7 +4581,14 @@ void check_accessible_granularity(GtkWindow *window, const std::filesystem::path
             Result result{probe <= advertised, 0, 0, {}};
             const auto began = g_get_monotonic_time();
             if (result.queried) {
-                const std::unique_ptr<GBytes, decltype(&g_bytes_unref)> bytes(api->get_contents_at(accessible, probe, granularity, &result.start, &result.end), g_bytes_unref);
+                std::unique_ptr<GBytes, decltype(&g_bytes_unref)> bytes(api->get_contents_at(accessible, probe, granularity, &result.start, &result.end), g_bytes_unref);
+                if (!bytes && embedded && !short_corpus && granularity == GTK_ACCESSIBLE_TEXT_GRANULARITY_LINE) {
+                    const auto until = g_get_monotonic_time() + 5 * G_TIME_SPAN_SECOND;
+                    do {
+                        while (g_main_context_iteration(nullptr, FALSE)) {} g_usleep(1000);
+                        bytes.reset(api->get_contents_at(accessible, probe, granularity, &result.start, &result.end));
+                    } while (!bytes && g_get_monotonic_time() < until);
+                }
                 result.queried = bool(bytes);
                 if (bytes) {
                     gsize count = 0; const auto *text = static_cast<const char *>(g_bytes_get_data(bytes.get(), &count));
@@ -4615,6 +4622,72 @@ void check_accessible_granularity(GtkWindow *window, const std::filesystem::path
             check_text(editor, source);
             const auto after = editor_source_selection(editor).value();
             require(after.anchor == before.anchor && after.caret == before.caret, "Accessible text queries moved the source selection");
+            if (!logical_only && !short_corpus) {
+                using Bytes = std::unique_ptr<GBytes, decltype(&g_bytes_unref)>;
+                const auto point = unsigned(length / 2);
+                unsigned first = 0, last = 0;
+                const Bytes held(api->get_contents_at(accessible, point, GTK_ACCESSIBLE_TEXT_GRANULARITY_LINE, &first, &last), g_bytes_unref);
+                require(bool(held), "Current visual row cache disappeared");
+                const auto indent = gtk_text_view_get_indent(view);
+                gtk_text_view_set_indent(view, indent + 13);
+                const Bytes stale(api->get_contents_at(accessible, point, GTK_ACCESSIBLE_TEXT_GRANULARITY_LINE, nullptr, nullptr), g_bytes_unref);
+                require(!stale, "Changed indent reused stale visual rows");
+                gtk_text_view_set_indent(view, indent);
+                const auto check_original = [&] {
+                    unsigned begin = 0, end = 0;
+                    const Bytes restored(api->get_contents_at(accessible, point, GTK_ACCESSIBLE_TEXT_GRANULARITY_LINE, &begin, &end), g_bytes_unref);
+                    require(restored && begin == first && end == last && g_bytes_equal(restored.get(), held.get()),
+                        "Obsolete indent worker displaced the current visual cache");
+                };
+                check_original();
+                const auto until = g_get_monotonic_time() + 5 * G_TIME_SPAN_SECOND;
+                bool ready = false;
+                do {
+                    while (g_main_context_iteration(nullptr, FALSE)) {} g_usleep(1000);
+                    auto *failure = gtk_test_accessible_check_state(GTK_ACCESSIBLE(view), GTK_ACCESSIBLE_STATE_BUSY, FALSE);
+                    ready = failure == nullptr; g_free(failure);
+                } while (!ready && g_get_monotonic_time() < until);
+                require(ready, "Obsolete visual-row worker left accessibility busy");
+                check_original();
+                auto *tag = gtk_text_buffer_create_tag(native(editor), nullptr, "weight", PANGO_WEIGHT_BOLD, nullptr);
+                const Bytes tagged(api->get_contents_at(accessible, point, GTK_ACCESSIBLE_TEXT_GRANULARITY_LINE, nullptr, nullptr), g_bytes_unref);
+                require(!tagged, "Tag-bearing buffer claimed base-style visual parity");
+                gtk_text_tag_table_remove(gtk_text_buffer_get_tag_table(native(editor)), tag);
+                check_original();
+                const auto line_at = [&](unsigned point, unsigned &begin, unsigned &end) -> Bytes {
+                    const auto until = g_get_monotonic_time() + 10 * G_TIME_SPAN_SECOND;
+                    do {
+                        Bytes bytes(api->get_contents_at(accessible, point, GTK_ACCESSIBLE_TEXT_GRANULARITY_LINE, &begin, &end), g_bytes_unref);
+                        auto *failure = gtk_test_accessible_check_state(GTK_ACCESSIBLE(view), GTK_ACCESSIBLE_STATE_BUSY, FALSE);
+                        const bool ready = failure == nullptr; g_free(failure);
+                        if (bytes && ready) return bytes;
+                        while (g_main_context_iteration(nullptr, FALSE)) {} g_usleep(1000);
+                    } while (g_get_monotonic_time() < until);
+                    throw std::runtime_error("Current visual rows did not become ready");
+                };
+                gtk_text_view_set_indent(view, indent + 13);
+                const Bytes queued(api->get_contents_at(accessible, point, GTK_ACCESSIBLE_TEXT_GRANULARITY_LINE, nullptr, nullptr), g_bytes_unref);
+                require(!queued, "Could not queue stale-source row request");
+                require(editor_reveal(editor, 0), "Could not reveal visual-cache prefix edit");
+                g_signal_emit_by_name(view, "insert-at-cursor", "Z"); check_text(editor, "Z" + source);
+                gtk_text_view_set_indent(view, indent);
+                const Bytes obsolete(api->get_contents_at(accessible, point + 1, GTK_ACCESSIBLE_TEXT_GRANULARITY_LINE, nullptr, nullptr), g_bytes_unref);
+                require(!obsolete, "Changed source exposed obsolete visual rows");
+                unsigned shifted_first = 0, shifted_last = 0;
+                const auto shifted = line_at(point + 1, shifted_first, shifted_last);
+                require(shifted_first == first + 1 && shifted_last == last + 1 && g_bytes_equal(shifted.get(), held.get()),
+                    "Prefix edit visual rows were stale or misbased");
+                require(gtk_widget_activate_action(GTK_WIDGET(view), "text.undo", nullptr), "Visual-cache prefix Undo unavailable");
+                check_text(editor, source);
+                const auto undone = line_at(point, shifted_first, shifted_last);
+                require(shifted_first == first && shifted_last == last && g_bytes_equal(undone.get(), held.get()),
+                    "Visual-cache prefix Undo did not restore row coordinates");
+                g_key_file_set_boolean(receipt.get(), "visualCache", "sourceEditUndoRanges", TRUE);
+                g_key_file_set_boolean(receipt.get(), "visualCache", "indentInvalidated", TRUE);
+                g_key_file_set_boolean(receipt.get(), "visualCache", "obsoleteIndentRejected", TRUE);
+                g_key_file_set_boolean(receipt.get(), "visualCache", "taggedBufferRefused", TRUE);
+                require(g_key_file_save_to_file(receipt.get(), (directory / "embedded.ini").c_str(), nullptr), "Could not save visual cache checks");
+            }
             if (logical_only) {
                 using Bytes = std::unique_ptr<GBytes, decltype(&g_bytes_unref)>;
                 const auto word_at = [&](unsigned point, unsigned &first, unsigned &last) -> Bytes {
