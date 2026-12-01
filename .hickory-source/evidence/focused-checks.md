@@ -16,6 +16,60 @@ and linked against the installed native libraries because system package
 installation requires authentication. No application source was changed for
 that SDK setup.
 
+### GTK input and main-loop progress while large rich ranges remain pending
+
+The existing staged-opening fixture already loads 128 copies of the actual
+Blazor README between an opening table and a distant equation. It now accepts
+`--opening-markdown-only FILE NEW_DIRECTORY` and retains source/input and exact
+table screenshots with an `opening.ini` receipt. Its implementation has its own
+explained construction, `editor-gtk-rich-opening-replay`, reusing the existing
+native/source helpers. No editor adapter implementation or public API changed.
+
+Two focused runs on GTK 4.22.4/X11 exited zero for 30,477,533 bytes, including the
+inserted heading. The initial table is read-only while exact ranges are pending.
+Direct native-buffer input adds `New `; the stale preview retires synchronously,
+and the same native editor reaches a GTK after-paint with the new text. Source
+expectation assembly, full-source checks and PNG writes occur outside that input
+clock. This is buffer dispatch, not physical keyboard/IME or hardware latency.
+
+| Observation | Dispatch ms | Edit-to-paint ms | Exact-upgrade wait ms | Heartbeat samples | Maximum heartbeat gap ms |
+|---|---:|---:|---:|---:|---:|
+| Framed first run | 0.031 | 10.31 | 228.17 | 31 | 63.05 |
+| Fresh run with process memory | 0.033 | 16.80 | 237.37 | 32 | 63.73 |
+
+A five-millisecond GTK timeout records main-loop gaps only during the exact
+upgrade wait. The same popover upgrades to editable cells; directed source
+selection, native caret, source reading row and native editor identity remain
+unchanged. Editing its cell, Undo and reaching the distant equation still check
+exact source. The equation renderer is a native label here; actual MathJax loading
+has separate scoped evidence. Opening/read-only previews arrived at 106/105 ms
+from requesting rich capability, and exact current ranges at 432/441 ms. Those
+clocks exclude initial file reading, source assembly and mounting; they are not
+whole-file Open times or isolated parser-worker durations.
+
+The fresh run's whole GTK child peak RSS was 499,012 KiB (487.32 MiB), measured
+with Linux child resource usage in a fresh runner. It includes source assembly,
+workers, GTK and verifier checks, so it is not comparable as isolated parser
+memory to the different plain benchmark harness. The heartbeat includes GTK
+render/upgrade callbacks and shared-host scheduling; the 63 ms gaps remain visible
+rather than being called smooth 60 Hz delivery. These are two observations, not
+latency guarantees or complete rich-load/input coverage.
+
+The first capture attempt requested a newly created grid before its native
+render subtree existed and failed. The final exact-grid capture waits for native
+layout after stopping heartbeat measurement. Both retained final PNGs were
+inspected. The original command without an output directory also passed, as did
+`--rich-only`; the rebuilt Markdown/Yrs-free GTK profile passed `--plain-only`.
+The source hash was independently reconstructed from the current README recipe.
+
+Raw receipts, PNGs and source/native hashes remain in
+`target/editor-linux/gtk-rich-pending-framed` and `gtk-rich-pending-accepted`.
+The checksummed transfer archive is
+`target/editor-handoff/gtk-rich-pending-020d0ea0f.tar.gz`. Native Apple/Windows,
+real-key/IME interference during this large parse, accessibility and the wider
+performance goal remain open. Broad/post-commit monitoring remains with the
+maintainer through `just checks-status`.
+
 ### GTK edge Redo minimally reveals a previously visible caret
 
 A real-key investigation on private X11/D-Bus moved to the first row's right

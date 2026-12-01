@@ -5113,6 +5113,7 @@ replacement must stay in place rather than being reset by a buffer rebuild.
 #include <iterator>
 #include <memory>
 #include <source_location>
+#include <utility>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -5836,79 +5837,6 @@ size_t authored_offset(const std::string &source, std::string_view target) {
     for (const char *at = source.data(); at < source.data() + byte; at = g_utf8_next_char(at))
         offset += g_utf8_get_char(at) > 0xffff ? 2 : 1;
     return offset;
-}
-
-void check_opening_rich(GtkWindow *window, const char *fixture) {
-    std::ifstream input(fixture, std::ios::binary);
-    require(bool(input), "The Blazor Markdown fixture is required");
-    const std::string demo((std::istreambuf_iterator<char>(input)), std::istreambuf_iterator<char>());
-    std::string source = "😀 Lead $a^2$.\r\n\r\n| Item | Value |\r\n| --- | --- |\r\n| sample | 23 |\r\n\r\n";
-    for (int copy = 0; copy < 128; ++copy)
-        source += demo;
-    source += "\r\n\r\nTail $t^2$.\r\n";
-    auto *editor = mount(window, source);
-    auto *view = editor_text_view(editor);
-    require(editor_reveal(editor, authored_offset(source, "Item")), "Could not reach the opening table");
-    require(editor_set_equation_renderer(editor, [](std::string_view formula, bool) {
-        return gtk_label_new(std::string(formula).c_str());
-    }), "Could not enable equations");
-    const auto start = g_get_monotonic_time();
-    require(editor_enable_table_preview(editor, true), "Could not enable tables");
-    auto *opening = expect_table(editor, "Item", "23");
-    require(GTK_IS_LABEL(gtk_grid_get_child_at(opening, 1, 1)),
-            "The opening table did not mount before editable ranges");
-    const auto first_ms = (g_get_monotonic_time() - start) / 1000;
-
-    require(editor_reveal(editor, authored_offset(source, "Item")), "Could not reach the heading to edit it");
-    GtkTextIter heading;
-    gtk_text_buffer_get_iter_at_mark(native(editor), &heading, gtk_text_buffer_get_insert(native(editor)));
-    gtk_text_buffer_insert(native(editor), &heading, "New ", 4);
-    source.insert(source.find("Item"), "New ");
-    const auto edited_at = g_get_monotonic_time();
-    check_text(editor, source);
-    require(!table_preview(view) && !editor_show_table_preview(editor),
-            "A table from an obsolete snapshot survived typing");
-    require(editor_reveal(editor, authored_offset(source, "New Item")), "Could not reach the current table");
-    opening = expect_table(editor, "New Item", "23");
-    const auto reopened_ms = (g_get_monotonic_time() - edited_at) / 1000;
-    require(GTK_IS_LABEL(gtk_grid_get_child_at(opening, 1, 1)), "A stale result upgraded the current table");
-    auto *popover = table_preview(view);
-    g_object_ref(popover);
-    GtkTextIter caret;
-    gtk_text_buffer_get_iter_at_mark(native(editor), &caret, gtk_text_buffer_get_insert(native(editor)));
-    const auto position = gtk_text_iter_get_offset(&caret);
-    const auto top = gtk_adjustment_get_value(editor_source_rows(editor));
-    GtkWidget *entry = nullptr;
-    const auto limit = g_get_monotonic_time() + 10 * G_TIME_SPAN_SECOND;
-    while (g_get_monotonic_time() < limit) {
-        if (auto *grid = visible_table_grid(view); grid && GTK_IS_ENTRY(gtk_grid_get_child_at(grid, 1, 1))) {
-            entry = gtk_grid_get_child_at(grid, 1, 1);
-            break;
-        }
-        if (!g_main_context_iteration(nullptr, FALSE))
-            g_usleep(1000);
-    }
-    const auto exact_ms = (g_get_monotonic_time() - start) / 1000;
-    require(entry && table_preview(view) == popover, "The exact reading did not upgrade the same popover");
-    g_object_unref(popover);
-    gtk_text_buffer_get_iter_at_mark(native(editor), &caret, gtk_text_buffer_get_insert(native(editor)));
-    require(gtk_text_iter_get_offset(&caret) == position &&
-            gtk_adjustment_get_value(editor_source_rows(editor)) == top,
-            "Staged previews moved the native caret or viewport");
-    gtk_editable_set_text(GTK_EDITABLE(entry), "29");
-    g_signal_emit_by_name(entry, "activate");
-    auto changed = source;
-    changed.replace(changed.find("23 |"), 2, "29");
-    check_text(editor, changed);
-    gtk_widget_activate_action(GTK_WIDGET(view), "text.undo", nullptr);
-    check_text(editor, source);
-    require(editor_reveal(editor, authored_offset(source, "Tail $t^2$.") + 7), "Could not reach the final equation");
-    expect_equation(editor);
-    require(std::string_view(gtk_label_get_text(GTK_LABEL(gtk_popover_get_child(table_preview(view))))) == "t^2",
-            "The full reading lost the distant equation");
-    std::cout << source.size() << " bytes: opened a read-only table at " << first_ms
-              << " ms, reopened the edited heading in " << reopened_ms
-              << " ms, then upgraded the same popover at " << exact_ms << " ms\n";
 }
 
 void check_equations(GtkWindow *window) {
@@ -6674,6 +6602,178 @@ void check_code_wrap(GtkWindow *window) {
     check_text(editor, "ok" + source.substr(2));
     std::cout << "GTK kept multiline code runs intact with native wrapping and exact CRLF across a distant edit\n";
 }
+
+</gtkhost:copy>
+
+## Measure input while a large rich index is still pending
+
+Use the actual Blazor fixture and 128 copies between a small opening table and
+a distant equation. The opening index must expose a read-only table first. Edit
+its heading before exact ranges are ready: the old preview must retire immediately,
+and the same native source editor must reach a paint with the new text. Time
+native buffer dispatch and the next after-paint separately; expected-source
+construction, complete source reads and PNG writing stay outside that clock.
+This is native buffer input, not physical keyboard or hardware presentation timing.
+
+Once the current read-only preview reopens, run a five-millisecond GTK heartbeat
+only while waiting for its exact index to upgrade that same popover. Retain raw
+gaps and the wait duration instead of inferring responsiveness from the opening
+index's fast result. The heartbeat includes main-thread upgrade work and scheduler
+load, but excludes fixture source checking and screenshots. It does not isolate
+worker CPU time. Keep exact source, caret and reading-row assertions through the
+upgrade, editable-cell action/Undo and the distant equation. The equation renderer
+here is a native label; actual MathJax loading has its separate focused replay.
+
+Pass a new output directory after `--opening-markdown-only FILE` to retain input
+and exact-table PNGs with the measurement receipt and source hash. Wait for the
+exact grid's native snapshot after stopping the heartbeat; creating a widget is
+not proof that its rendering subtree is available.
+The existing command without a directory still runs its source/preview assertions.
+
+<gtkhost:copy id="editor-gtk-rich-opening-replay">
+#ifdef HICK_EDITOR_GTK_MARKDOWN
+void check_opening_rich(GtkWindow *window, const char *fixture, const std::filesystem::path &directory = {}) {
+    std::ifstream input(fixture, std::ios::binary);
+    require(bool(input), "The Blazor Markdown fixture is required");
+    const std::string demo((std::istreambuf_iterator<char>(input)), std::istreambuf_iterator<char>());
+    std::string source = "😀 Lead $a^2$.\r\n\r\n| Item | Value |\r\n| --- | --- |\r\n| sample | 23 |\r\n\r\n";
+    for (int copy = 0; copy < 128; ++copy)
+        source += demo;
+    source += "\r\n\r\nTail $t^2$.\r\n";
+    auto *editor = mount(window, source);
+    auto *view = editor_text_view(editor);
+    require(editor_reveal(editor, authored_offset(source, "Item")), "Could not reach the opening table");
+    require(editor_set_equation_renderer(editor, [](std::string_view formula, bool) {
+        return gtk_label_new(std::string(formula).c_str());
+    }), "Could not enable equations");
+    const auto start = g_get_monotonic_time();
+    require(editor_enable_table_preview(editor, true), "Could not enable tables");
+    auto *opening = expect_table(editor, "Item", "23");
+    require(GTK_IS_LABEL(gtk_grid_get_child_at(opening, 1, 1)),
+            "The opening table did not mount before editable ranges");
+    const auto first_ms = (g_get_monotonic_time() - start) / 1000;
+
+    require(editor_reveal(editor, authored_offset(source, "Item")), "Could not reach the heading to edit it");
+    GtkTextIter heading;
+    gtk_text_buffer_get_iter_at_mark(native(editor), &heading, gtk_text_buffer_get_insert(native(editor)));
+    const auto edited_at = g_get_monotonic_time();
+    gtk_text_buffer_insert(native(editor), &heading, "New ", 4);
+    const auto dispatch_ms = (g_get_monotonic_time() - edited_at) / 1000.0;
+    require(!table_preview(view) && !editor_show_table_preview(editor),
+            "A table from an obsolete snapshot survived typing");
+    auto *clock = gtk_widget_get_frame_clock(GTK_WIDGET(view));
+    require(clock, "The staged opening editor has no frame clock");
+    bool painted = false;
+    const auto handler = g_signal_connect(clock, "after-paint", G_CALLBACK(+[](GdkFrameClock *, gpointer data) {
+        *static_cast<bool *>(data) = true;
+    }), &painted);
+    gtk_widget_queue_draw(GTK_WIDGET(view));
+    gdk_frame_clock_request_phase(clock, GDK_FRAME_CLOCK_PHASE_AFTER_PAINT);
+    const auto paint_deadline = g_get_monotonic_time() + 5 * G_TIME_SPAN_SECOND;
+    while (!painted && g_get_monotonic_time() < paint_deadline) {
+        while (g_main_context_iteration(nullptr, FALSE)) {}
+        if (!painted) g_usleep(1000);
+    }
+    g_signal_handler_disconnect(clock, handler);
+    require(painted, "Input did not reach a GTK paint while rich ranges were pending");
+    const auto input_paint_ms = (g_get_monotonic_time() - edited_at) / 1000.0;
+    // Expected-source construction and full-source checks are outside the input clock.
+    source.insert(source.find("Item"), "New ");
+    check_text(editor, source);
+    if (!directory.empty()) capture_text_view(window, view, directory / "input-painted.png");
+    require(editor_reveal(editor, authored_offset(source, "New Item")), "Could not reach the current table");
+    opening = expect_table(editor, "New Item", "23");
+    const auto reopened_ms = (g_get_monotonic_time() - edited_at) / 1000;
+    require(GTK_IS_LABEL(gtk_grid_get_child_at(opening, 1, 1)), "A stale result upgraded the current table");
+    auto *popover = table_preview(view);
+    g_object_ref(popover);
+    GtkTextIter caret;
+    gtk_text_buffer_get_iter_at_mark(native(editor), &caret, gtk_text_buffer_get_insert(native(editor)));
+    const auto position = gtk_text_iter_get_offset(&caret);
+    const auto top = gtk_adjustment_get_value(editor_source_rows(editor));
+    const auto source_selection = editor_source_selection(editor);
+    require(source_selection.has_value(), "The staged opening source selection is unavailable");
+    // Sample only the asynchronous upgrade wait, excluding fixture source reads and PNG writes.
+    struct Heartbeat {
+        gint64 last = g_get_monotonic_time();
+        std::vector<double> gaps;
+        guint timer = 0;
+        Heartbeat() {
+            timer = g_timeout_add(5, +[](gpointer data) -> gboolean {
+                auto &heartbeat = *static_cast<Heartbeat *>(data);
+                const auto now = g_get_monotonic_time();
+                heartbeat.gaps.push_back((now - heartbeat.last) / 1000.0);
+                heartbeat.last = now;
+                return G_SOURCE_CONTINUE;
+            }, this);
+        }
+        void stop() { if (timer) g_source_remove(std::exchange(timer, 0)); }
+        ~Heartbeat() { stop(); }
+    } heartbeat;
+    const auto upgrade_start = g_get_monotonic_time();
+    GtkWidget *entry = nullptr;
+    const auto limit = g_get_monotonic_time() + 10 * G_TIME_SPAN_SECOND;
+    while (g_get_monotonic_time() < limit) {
+        if (auto *grid = visible_table_grid(view); grid && GTK_IS_ENTRY(gtk_grid_get_child_at(grid, 1, 1))) {
+            entry = gtk_grid_get_child_at(grid, 1, 1);
+            break;
+        }
+        if (!g_main_context_iteration(nullptr, FALSE))
+            g_usleep(1000);
+    }
+    heartbeat.stop();
+    const auto upgrade_wait_ms = (g_get_monotonic_time() - upgrade_start) / 1000.0;
+    const auto exact_ms = (g_get_monotonic_time() - start) / 1000;
+    require(entry && table_preview(view) == popover, "The exact reading did not upgrade the same popover");
+    require(editor_text_view(editor) == view, "Rich readiness replaced the native source editor");
+    if (!directory.empty()) {
+        settle_viewport();
+        capture_widget(window, gtk_widget_get_parent(entry), directory / "exact-table.png");
+    }
+    g_object_unref(popover);
+    gtk_text_buffer_get_iter_at_mark(native(editor), &caret, gtk_text_buffer_get_insert(native(editor)));
+    require(gtk_text_iter_get_offset(&caret) == position &&
+            gtk_adjustment_get_value(editor_source_rows(editor)) == top,
+            "Staged previews moved the native caret or viewport");
+    const auto exact_selection = editor_source_selection(editor);
+    require(exact_selection && exact_selection->anchor == source_selection->anchor
+            && exact_selection->caret == source_selection->caret,
+            "The exact index moved the directed source selection");
+    gtk_editable_set_text(GTK_EDITABLE(entry), "29");
+    g_signal_emit_by_name(entry, "activate");
+    auto changed = source;
+    changed.replace(changed.find("23 |"), 2, "29");
+    check_text(editor, changed);
+    gtk_widget_activate_action(GTK_WIDGET(view), "text.undo", nullptr);
+    check_text(editor, source);
+    require(editor_reveal(editor, authored_offset(source, "Tail $t^2$.") + 7), "Could not reach the final equation");
+    expect_equation(editor);
+    require(std::string_view(gtk_label_get_text(GTK_LABEL(gtk_popover_get_child(table_preview(view))))) == "t^2",
+            "The full reading lost the distant equation");
+    if (!directory.empty()) {
+        const std::unique_ptr<GKeyFile, decltype(&g_key_file_unref)> receipt(g_key_file_new(), g_key_file_unref);
+        const auto number = [&](const char *key, double value) { g_key_file_set_double(receipt.get(), "opening", key, value); };
+        number("sourceBytes", source.size()); number("openingMs", first_ms); number("reopenedMs", reopened_ms);
+        number("exactMs", exact_ms); number("inputDispatchMs", dispatch_ms); number("inputPaintMs", input_paint_ms);
+        number("upgradeWaitMs", upgrade_wait_ms); number("heartbeatCount", heartbeat.gaps.size());
+        if (!heartbeat.gaps.empty()) {
+            g_key_file_set_double_list(receipt.get(), "opening", "heartbeatGapsMs", heartbeat.gaps.data(), heartbeat.gaps.size());
+            number("heartbeatMaximumMs", *std::max_element(heartbeat.gaps.begin(), heartbeat.gaps.end()));
+        }
+        const std::unique_ptr<gchar, decltype(&g_free)> hash(g_compute_checksum_for_data(G_CHECKSUM_SHA256,
+            reinterpret_cast<const guchar *>(source.data()), source.size()), g_free);
+        g_key_file_set_string(receipt.get(), "opening", "sourceSha256", hash.get());
+        g_key_file_set_string(receipt.get(), "opening", "nativeControl", std::to_string(reinterpret_cast<uintptr_t>(view)).c_str());
+        g_key_file_set_boolean(receipt.get(), "opening", "openingReadOnly", TRUE);
+        g_key_file_set_boolean(receipt.get(), "opening", "sourceAndSelectionPreserved", TRUE);
+        require(g_key_file_save_to_file(receipt.get(), (directory / "opening.ini").c_str(), nullptr),
+                "Could not retain the staged GTK opening measurements");
+    }
+    std::cout << source.size() << " bytes: opened a read-only table at " << first_ms
+              << " ms, reopened the edited heading in " << reopened_ms
+              << " ms, then upgraded the same popover at " << exact_ms << " ms\n";
+}
+#endif
 
 </gtkhost:copy>
 
@@ -9031,15 +9131,17 @@ int main(int argc, char **argv) {
             gtk_window_destroy(window);
             return 0;
         }
-        const bool opening_rich = argc == 3 && std::string_view(argv[1]) == "--opening-markdown-only";
+        const bool opening_rich = (argc == 3 || argc == 4) && std::string_view(argv[1]) == "--opening-markdown-only";
         if (opening_rich || (argc == 2 && std::string_view(argv[1]) == "--rich-only")) {
             require(gtk_init_check(), "GTK could not open a display");
             g_object_set(gtk_settings_get_default(), "gtk-enable-animations", FALSE, nullptr);
             auto *window = GTK_WINDOW(gtk_window_new());
             gtk_window_set_default_size(window, 800, 500);
-            if (opening_rich)
-                check_opening_rich(window, argv[2]);
-            else {
+            if (opening_rich) {
+                const auto directory = argc == 4 ? std::filesystem::path(argv[3]) : std::filesystem::path{};
+                require(directory.empty() || std::filesystem::create_directory(directory), "Supply a new staged GTK opening directory");
+                check_opening_rich(window, argv[2], directory);
+            } else {
                 check_tables(window);
                 check_equations(window);
                 check_dense_wrapped_equations(window);
@@ -9251,5 +9353,5 @@ int main(int argc, char **argv) {
 
 <gtkhost:file path="crates/hick-editor/examples/gtk/verify_room.py"><gtkhost:paste select="#editor-gtk-room-driver"/></gtkhost:file>
 <gtkhost:file path="crates/hick-editor/examples/gtk/CMakeLists.txt"><gtkhost:paste select="#editor-gtk-cmake"/></gtkhost:file>
-<gtkhost:file path="crates/hick-editor/examples/gtk/verify.cpp"><gtkhost:paste select="#editor-gtk-replay"/><gtkhost:paste select="#editor-gtk-plain-replay"/><gtkhost:paste select="#editor-gtk-room-process-replay"/><gtkhost:paste select="#editor-gtk-primary-replay"/><gtkhost:paste select="#editor-gtk-prose-replay"/><gtkhost:paste select="#editor-gtk-prose-replicas"/><gtkhost:paste select="#editor-gtk-paragraph-replay"/><gtkhost:paste select="#editor-gtk-rich-prose-replay"/><gtkhost:paste select="#editor-gtk-accessibility"/><gtkhost:paste select="#editor-gtk-service-ime"/><gtkhost:paste select="#editor-gtk-selection-island-replay"/><gtkhost:paste select="#editor-gtk-horizontal-replay"/><gtkhost:paste select="#editor-gtk-benchmark"/><gtkhost:paste select="#editor-gtk-verifier-main"/></gtkhost:file>
+<gtkhost:file path="crates/hick-editor/examples/gtk/verify.cpp"><gtkhost:paste select="#editor-gtk-replay"/><gtkhost:paste select="#editor-gtk-rich-opening-replay"/><gtkhost:paste select="#editor-gtk-plain-replay"/><gtkhost:paste select="#editor-gtk-room-process-replay"/><gtkhost:paste select="#editor-gtk-primary-replay"/><gtkhost:paste select="#editor-gtk-prose-replay"/><gtkhost:paste select="#editor-gtk-prose-replicas"/><gtkhost:paste select="#editor-gtk-paragraph-replay"/><gtkhost:paste select="#editor-gtk-rich-prose-replay"/><gtkhost:paste select="#editor-gtk-accessibility"/><gtkhost:paste select="#editor-gtk-service-ime"/><gtkhost:paste select="#editor-gtk-selection-island-replay"/><gtkhost:paste select="#editor-gtk-horizontal-replay"/><gtkhost:paste select="#editor-gtk-benchmark"/><gtkhost:paste select="#editor-gtk-verifier-main"/></gtkhost:file>
 </gtkhost:doc>

@@ -36623,6 +36623,7 @@ The entry below owns this output. Its metadata is separate from semantic verific
       "construction": "fragments",
       "fragments": [
         "editor-gtk-replay",
+        "editor-gtk-rich-opening-replay",
         "editor-gtk-plain-replay",
         "editor-gtk-room-process-replay",
         "editor-gtk-primary-replay",

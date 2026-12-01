@@ -257,6 +257,12 @@ source while leaving its caret clipped. History now minimally reveals a caret
 that was visible before the edit, after restoring the reading mark. Full/plain
 edge tests and the external replay pass; geometry polling distinguishes GTK's
 transient scroll animation from a settled failure.
+GTK's staged 30.5 MB rich-opening test now also records edit-to-paint and
+main-loop heartbeat observations before exact ranges are ready, with preserved
+source/selection/editor identity. The retained runs include roughly 63 ms maximum
+heartbeat gaps; they do not establish smooth 60 Hz delivery or real-IME coverage
+during the large parse. Capture commands and raw measurements are in the focused
+evidence and a separate local transfer archive.
 
 These are scoped results, not blanket acceptance of every local behavior. Rich
 performance interference, broader touch/hover and system-IME/browser coverage,
