@@ -7875,6 +7875,17 @@ stock character rectangle and query both controls there. A closing bracket may
 still differ after row starts and all twelve regular points agree. Retain the
 requested source boundary separately from the actual native hit: at a bidi
 boundary the stock hit need not equal the character used to choose coordinates.
+Also enumerate native prefix positions that share one source boundary and record
+each glyph's width. Zero source width does not imply zero native advance: a
+transparent synthetic bracket can repair the closing hit while consuming pixels
+at the mounted head. Require every prefix width to be zero in this strict native
+paragraph profile. A production adapter with no inferred prefix has no extra
+advance to check. The measurements remain distinct from semantic hit parity.
+Record exact downloaded texture equality and differing pixel count separately.
+These values are diagnostic here: this gate checks native paragraph context,
+not full rendering acceptance. A matching row/hit/prefix result cannot excuse
+an unexplained wrapped-frame difference, even if the later typed frame matches
+stock. Keep both original PNGs for that review.
 
 <gtkhost:copy id="editor-gtk-wrapped-eof-geometry">
 void capture_wrapped_eof_geometry(GtkWindow *window, GtkTextView *view, GtkWidget *editor,
@@ -7962,6 +7973,17 @@ void capture_wrapped_eof_geometry(GtkWindow *window, GtkTextView *view, GtkWidge
         GtkTextIter hit; gtk_text_view_get_iter_at_location(view, &hit, visible.x + x, visible.y + y);
         number("contextProbeTarget", *source_probe); number("contextHitX", x); number("contextHitY", y); number("contextHitSource", source(hit));
     }
+    if (editor) {
+        size_t count = 0;
+        while (count < size_t(gtk_text_buffer_get_char_count(buffer)) && editor_source_offset(editor, int(count + 1)) == std::optional<size_t>(head)) ++count;
+        number("inferredPrefixUnits", count);
+        std::vector<int> widths;
+        for (size_t n = 0; n < count; ++n) {
+            GtkTextIter at; gtk_text_buffer_get_iter_at_offset(buffer, &at, int(n));
+            GdkRectangle glyph; gtk_text_view_get_iter_location(view, &at, &glyph); widths.push_back(glyph.width);
+        }
+        if (!widths.empty()) g_key_file_set_integer_list(result.get(), "geometry", "inferredPrefixWidths", widths.data(), widths.size());
+    }
     require(g_key_file_save_to_file(result.get(), (prefix.string() + ".ini").c_str(), nullptr), "Could not retain EOF geometry");
     capture_text_view(window, view, prefix.string() + ".png");
     if (editor) {
@@ -7986,14 +8008,38 @@ void require_wrapped_eof_context(const std::filesystem::path &directory, std::st
     const bool context_probe = !g_key_file_has_key(stock.get(), "geometry", "contextHitSource", nullptr)
         || (g_key_file_has_key(rust.get(), "geometry", "contextHitSource", nullptr)
             && g_key_file_get_int64(stock.get(), "geometry", "contextHitSource", nullptr) == g_key_file_get_int64(rust.get(), "geometry", "contextHitSource", nullptr));
+    const std::unique_ptr<GdkTexture, decltype(&g_object_unref)> stock_frame(
+        gdk_texture_new_from_filename((directory / "eof-stock.png").c_str(), nullptr), g_object_unref), rust_frame(
+        gdk_texture_new_from_filename((directory / "eof-rust.png").c_str(), nullptr), g_object_unref);
+    require(stock_frame && rust_frame, "Could not load native context frames");
+    const bool same_size = gdk_texture_get_width(stock_frame.get()) == gdk_texture_get_width(rust_frame.get())
+        && gdk_texture_get_height(stock_frame.get()) == gdk_texture_get_height(rust_frame.get());
+    gint64 raster_difference = -1;
+    if (same_size) {
+        const auto stride = size_t(gdk_texture_get_width(stock_frame.get())) * 4;
+        std::vector<uint8_t> a_pixels(stride * gdk_texture_get_height(stock_frame.get())), b_pixels(a_pixels.size());
+        gdk_texture_download(stock_frame.get(), a_pixels.data(), stride); gdk_texture_download(rust_frame.get(), b_pixels.data(), stride);
+        raster_difference = 0;
+        for (size_t pixel = 0; pixel < a_pixels.size(); pixel += 4)
+            if (!std::equal(a_pixels.begin() + pixel, a_pixels.begin() + pixel + 4, b_pixels.begin() + pixel)) ++raster_difference;
+    }
+    const auto prefix_count = g_key_file_get_int64(rust.get(), "geometry", "inferredPrefixUnits", nullptr);
+    gsize width_count = 0;
+    const std::unique_ptr<gint, decltype(&g_free)> widths(g_key_file_get_integer_list(rust.get(), "geometry", "inferredPrefixWidths", &width_count, nullptr), g_free);
+    const bool prefix_zero = !prefix_count || (widths && width_count == size_t(prefix_count)
+        && std::all_of(widths.get(), widths.get() + width_count, [](int width) { return width == 0; }));
     const std::unique_ptr<GKeyFile, decltype(&g_key_file_unref)> comparison(g_key_file_new(), g_key_file_unref);
     g_key_file_set_string(comparison.get(), "comparison", "context", std::string(context).c_str());
     g_key_file_set_boolean(comparison.get(), "comparison", "wholeRowsMatch", rows);
     g_key_file_set_boolean(comparison.get(), "comparison", "pointerMatches", point);
     g_key_file_set_boolean(comparison.get(), "comparison", "hitGridMatches", grid);
     g_key_file_set_boolean(comparison.get(), "comparison", "contextProbeMatches", context_probe);
+    g_key_file_set_boolean(comparison.get(), "comparison", "prefixZeroAdvance", prefix_zero);
+    g_key_file_set_boolean(comparison.get(), "comparison", "rasterDimensionsMatch", same_size);
+    g_key_file_set_boolean(comparison.get(), "comparison", "rasterMatches", same_size && raster_difference == 0);
+    g_key_file_set_int64(comparison.get(), "comparison", "rasterDifferentPixels", raster_difference);
     require(g_key_file_save_to_file(comparison.get(), (directory / "comparison.ini").c_str(), nullptr), "Could not retain native EOF context comparison");
-    require(rows && point && grid && context_probe, "Native EOF paragraph context differs from stock; inspect comparison.ini and endpoint receipts");
+    require(rows && point && grid && context_probe && prefix_zero, "Native EOF paragraph context differs from stock; inspect comparison.ini and endpoint receipts");
 }
 
 </gtkhost:copy>

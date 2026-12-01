@@ -378,6 +378,53 @@ Wayland, and other explicitly unverified cases in the record remain visible
 follow-ups. Platform variants such as Android ARM/16 KB pages are additional
 unverified configurations, not evidence that the tested x86_64 emulator failed.
 
+### GTK zero-size bracket context primitive — 2026-12-01
+
+For the next native-editor maintainer: the maintained GTK EOF oracle now
+requires inferred context characters to have zero queried advance. It also
+records decoded viewport raster differences separately; raster equality is
+not part of this context gate. Passing its exit status does not establish
+complete rendering parity.
+
+A private adapter supplies one known opening parenthesis after its direction
+and strong-context marks. This is a primitive, not automatic bracket inference.
+Four native treatments isolate its formatting:
+
+| Treatment | Queried bracket width | Target hit matches stock | Zero advance |
+| --- | ---: | --- | --- |
+| Transparent | 8 | Yes | No |
+| Invisible | 8 | No | No |
+| Scale zero | 0 | Yes | Yes |
+| Size zero | 0 | Yes | Yes |
+
+The invisible character's reported width does not establish its physical
+advance. The maintained oracle reproduces these outcomes. Removing the forced
+opener leaves zero-width marks but fails the bracket target, so neither zero
+width nor the fixed hit grid establishes sufficient context.
+
+Real whole-source typing and Copy match measured stock behavior in full builds
+with scale/size zero and a plain build with scale zero. Two Undo and two Redo
+steps preserve the same source states and raw directed endpoints: original
+93014..0, typed `x` 1..1, empty 0..0, original 93014..0, empty 0..0, `x` 1..1,
+then original after restoring with Undo. Copy before editing and after Undo is
+byte-exact. All three typed viewport frames match stock in decoded RGBA.
+Signal-level IM-context commit/cancel/denial also passes full/plain checks with
+five inferred scalars active before each wide-fixture action. Candidate glyphs
+remain nonzero-sized. These are not actual OS IME-service receipts.
+
+The wrapped original frames still differ from stock by 27,462 pixels at
+546×216. The cause is unestablished; do not classify this as an intentional
+rendering difference. Production still fails bracket-context parity. General
+bracket inference and preceding context, arbitrary styles, accessibility,
+peer traffic and large-line memory remain unverified for this private adapter.
+
+All 26 retained runs completed without timeout and reaped their owned servers.
+Transfer `target/editor-handoff/gtk-zero-bracket-context.tar.gz` separately if
+needed; ignored artifacts do not push with Git. Its 290 checksum-verified
+payloads retain source/binary pairs, controls, failures, captures and run ledger.
+SHA-256: `7e50fce5a64ed643a5cb395529c9d3bf4b6c169151a6877086cc44a574f9bc74`.
+The full shared-editor goal remains open.
+
 ### GTK weak-context probe repairs numeric hits; bracket dependency remains — 2026-12-01
 
 The maintained strict profile adds `implicit-aligned`, `implicit-isolate`,
