@@ -134,12 +134,25 @@ impl Snapshot {
         Some(self.rope.char_to_utf16_cu(scalar))
     }
 
-    pub fn utf16_to_byte(&self, offset: usize) -> Option<usize> {
+    /// Authored Unicode scalars; CR and LF, and combining marks, remain separate.
+    pub fn len_scalars(&self) -> usize {
+        self.rope.len_chars()
+    }
+
+    pub fn scalar_to_utf16(&self, offset: usize) -> Option<usize> {
+        (offset <= self.len_scalars()).then(|| self.rope.char_to_utf16_cu(offset))
+    }
+
+    pub fn utf16_to_scalar(&self, offset: usize) -> Option<usize> {
         if offset > self.len_utf16() {
             return None;
         }
         let scalar = self.rope.utf16_cu_to_char(offset);
-        (self.rope.char_to_utf16_cu(scalar) == offset).then(|| self.rope.char_to_byte(scalar))
+        (self.rope.char_to_utf16_cu(scalar) == offset).then_some(scalar)
+    }
+
+    pub fn utf16_to_byte(&self, offset: usize) -> Option<usize> {
+        Some(self.rope.char_to_byte(self.utf16_to_scalar(offset)?))
     }
 
     /// Reads a source range without allocating or joining the underlying chunks.

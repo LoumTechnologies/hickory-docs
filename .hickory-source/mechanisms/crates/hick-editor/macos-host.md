@@ -115,11 +115,55 @@ Literal search exposes only its match ranges. Keep the visitor synchronous
 so the caller can stop at a cancellation or result limit and release its
 context as soon as the call returns.
 
+Expose checked authored-scalar/UTF-16 conversions on the retained snapshot so
+native accessibility adapters can translate document coordinates independently
+of mounted slices. Validate both the handle and writable output before mapping;
+invalid offsets never overwrite the caller's previous value. This ABI does not
+normalize CRLF or implement GTK's accessible projection, geometry or events.
+
 <host:copy id="editor-c-ranges">
 #[unsafe(no_mangle)]
 unsafe extern "C" fn hick_editor_utf16_length(snapshot: *const Snapshot) -> usize {
     // SAFETY: the caller keeps the immutable snapshot handle live.
     unsafe { snapshot.as_ref() }.map_or(0, Snapshot::len_utf16)
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn hick_editor_scalar_length(snapshot: *const Snapshot) -> usize {
+    // SAFETY: the caller keeps the immutable snapshot handle live.
+    unsafe { snapshot.as_ref() }.map_or(0, Snapshot::len_scalars)
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn hick_editor_scalar_to_utf16(
+    snapshot: *const Snapshot,
+    offset: usize,
+    out: *mut usize,
+) -> i32 {
+    // SAFETY: the snapshot is live and out is null or exclusively writable.
+    let (Some(snapshot), Some(out)) = (unsafe { snapshot.as_ref() }, unsafe { out.as_mut() })
+    else {
+        return INVALID;
+    };
+    let Some(mapped) = snapshot.scalar_to_utf16(offset) else { return INVALID };
+    *out = mapped;
+    OK
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn hick_editor_utf16_to_scalar(
+    snapshot: *const Snapshot,
+    offset: usize,
+    out: *mut usize,
+) -> i32 {
+    // SAFETY: the snapshot is live and out is null or exclusively writable.
+    let (Some(snapshot), Some(out)) = (unsafe { snapshot.as_ref() }, unsafe { out.as_mut() })
+    else {
+        return INVALID;
+    };
+    let Some(mapped) = snapshot.utf16_to_scalar(offset) else { return INVALID };
+    *out = mapped;
+    OK
 }
 
 #[unsafe(no_mangle)]
@@ -414,6 +458,11 @@ pub(crate) unsafe extern "C" fn hick_editor_replace_utf16_many(
 The focused witness keeps a revision after closing its buffer. It also checks
 that a split surrogate, a stale edit and an undersized output are rejected.
 
+The scalar-coordinate witness distinguishes astral characters, combining marks,
+CRLF and NUL with fixed expected boundaries. It checks invalid/null outputs and
+split surrogates, then edits the document and closes its buffer while both old
+and new snapshots remain usable. An empty snapshot still accepts its EOF zero.
+
 <host:copy id="editor-c-ownership-test">
 #[cfg(test)]
 mod tests {
@@ -462,6 +511,61 @@ mod tests {
         let next = buffer.snapshot();
         assert_eq!(next.chunks(0..next.len_bytes()).unwrap().collect::<String>(), "z🐝\r\n");
         assert_eq!(base.chunks(0..base.len_bytes()).unwrap().collect::<String>(), "a😀\r\n");
+    }
+
+    #[test]
+    fn scalar_coordinates_keep_authored_boundaries_after_edits_and_buffer_close() {
+        let text = "A\r\n🐝e\u{0301}\0";
+        // SAFETY: all handles are retained until release; outputs are live exclusive locals.
+        unsafe {
+            let buffer = hick_editor_open(text.as_ptr(), text.len());
+            assert!(!buffer.is_null());
+            let base = hick_editor_snapshot(buffer);
+            assert_eq!(hick_editor_scalar_length(base), 7);
+            assert_eq!(hick_editor_utf16_length(base), 8);
+            let boundaries = [0, 1, 2, 3, 5, 6, 7, 8];
+            for (scalar, utf16) in boundaries.into_iter().enumerate() {
+                let mut mapped = usize::MAX;
+                assert_eq!(hick_editor_scalar_to_utf16(base, scalar, &mut mapped), OK);
+                assert_eq!(mapped, utf16);
+                assert_eq!(hick_editor_utf16_to_scalar(base, utf16, &mut mapped), OK);
+                assert_eq!(mapped, scalar);
+            }
+            for utf16 in [4, 9, usize::MAX] {
+                let mut untouched = 42;
+                assert_eq!(hick_editor_utf16_to_scalar(base, utf16, &mut untouched), INVALID);
+                assert_eq!(untouched, 42);
+            }
+            let mut untouched = 42;
+            assert_eq!(hick_editor_scalar_to_utf16(base, 8, &mut untouched), INVALID);
+            assert_eq!(untouched, 42);
+            assert_eq!(hick_editor_scalar_to_utf16(ptr::null(), 0, &mut untouched), INVALID);
+            assert_eq!(hick_editor_utf16_to_scalar(ptr::null(), 0, &mut untouched), INVALID);
+            assert_eq!(untouched, 42);
+            assert_eq!(hick_editor_scalar_to_utf16(base, 0, ptr::null_mut()), INVALID);
+            assert_eq!(hick_editor_utf16_to_scalar(base, 0, ptr::null_mut()), INVALID);
+            assert_eq!(hick_editor_scalar_length(ptr::null()), 0);
+            assert_eq!(hick_editor_replace(buffer, base, 3, 5, b"X".as_ptr(), 1), OK);
+            let edited = hick_editor_snapshot(buffer);
+            hick_editor_close(buffer);
+            let mut mapped = usize::MAX;
+            assert_eq!(hick_editor_scalar_to_utf16(base, 4, &mut mapped), OK);
+            assert_eq!(mapped, 5);
+            assert_eq!(hick_editor_scalar_to_utf16(edited, 4, &mut mapped), OK);
+            assert_eq!(mapped, 4);
+            assert_eq!(hick_editor_scalar_length(edited), 7);
+            hick_editor_release(edited);
+            hick_editor_release(base);
+            let empty = hick_editor_open(ptr::null(), 0);
+            let empty_base = hick_editor_snapshot(empty);
+            assert_eq!(hick_editor_scalar_length(empty_base), 0);
+            assert_eq!(hick_editor_scalar_to_utf16(empty_base, 0, &mut mapped), OK);
+            assert_eq!(mapped, 0);
+            assert_eq!(hick_editor_utf16_to_scalar(empty_base, 0, &mut mapped), OK);
+            assert_eq!(mapped, 0);
+            hick_editor_close(empty);
+            hick_editor_release(empty_base);
+        }
     }
 
     #[test]
@@ -559,6 +663,12 @@ bool hick_editor_snapshot_equal(const HickEditorSnapshot *a, const HickEditorSna
 bool hick_editor_snapshot_equal_bytes(const HickEditorSnapshot *snapshot, const uint8_t *bytes, size_t len);
 
 size_t hick_editor_utf16_length(const HickEditorSnapshot *snapshot);
+/* Authored Unicode scalars: CR/LF and combining marks remain separate; no display normalization.
+ * Null snapshots have length zero. Conversions accept EOF, reject out-of-range or
+ * split-surrogate positions, and leave out unchanged on HICK_EDITOR_INVALID. */
+size_t hick_editor_scalar_length(const HickEditorSnapshot *snapshot);
+int32_t hick_editor_scalar_to_utf16(const HickEditorSnapshot *snapshot, size_t scalar, size_t *out);
+int32_t hick_editor_utf16_to_scalar(const HickEditorSnapshot *snapshot, size_t utf16, size_t *out);
 size_t hick_editor_line_count(const HickEditorSnapshot *snapshot);
 int32_t hick_editor_line_utf16(const HickEditorSnapshot *snapshot, size_t line,
                                HickEditorRange *out);

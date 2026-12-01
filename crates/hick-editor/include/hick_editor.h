@@ -33,6 +33,12 @@ bool hick_editor_snapshot_equal(const HickEditorSnapshot *a, const HickEditorSna
 bool hick_editor_snapshot_equal_bytes(const HickEditorSnapshot *snapshot, const uint8_t *bytes, size_t len);
 
 size_t hick_editor_utf16_length(const HickEditorSnapshot *snapshot);
+/* Authored Unicode scalars: CR/LF and combining marks remain separate; no display normalization.
+ * Null snapshots have length zero. Conversions accept EOF, reject out-of-range or
+ * split-surrogate positions, and leave out unchanged on HICK_EDITOR_INVALID. */
+size_t hick_editor_scalar_length(const HickEditorSnapshot *snapshot);
+int32_t hick_editor_scalar_to_utf16(const HickEditorSnapshot *snapshot, size_t scalar, size_t *out);
+int32_t hick_editor_utf16_to_scalar(const HickEditorSnapshot *snapshot, size_t utf16, size_t *out);
 size_t hick_editor_line_count(const HickEditorSnapshot *snapshot);
 int32_t hick_editor_line_utf16(const HickEditorSnapshot *snapshot, size_t line,
                                HickEditorRange *out);

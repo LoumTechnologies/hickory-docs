@@ -63,6 +63,14 @@ For literal Find, borrow a window inside one rope chunk or join only the
 requested window when it spans chunks. Search the UTF-8 bytes and translate
 only the matches back to UTF-16. Stop when the host has enough matches.
 
+Accessibility APIs commonly count Unicode scalars while source selections use
+UTF-16. Convert through the immutable rope's indexed counts, retaining EOF as a
+valid position and refusing UTF-16 positions inside a surrogate pair. These are
+authored-source coordinates: CR and LF each count once, an astral character
+counts once, and combining marks remain separate scalars. A host that normalizes
+line endings or folds prose must map that projection separately. The shared
+conversion does not count a mounted editor's synthetic rendering metadata.
+
 <editor:copy id="editor-buffer-snapshots">
 #[cfg(feature = "collaboration")]
 pub mod collaboration;
@@ -200,12 +208,25 @@ impl Snapshot {
         Some(self.rope.char_to_utf16_cu(scalar))
     }
 
-    pub fn utf16_to_byte(&self, offset: usize) -> Option<usize> {
+    /// Authored Unicode scalars; CR and LF, and combining marks, remain separate.
+    pub fn len_scalars(&self) -> usize {
+        self.rope.len_chars()
+    }
+
+    pub fn scalar_to_utf16(&self, offset: usize) -> Option<usize> {
+        (offset <= self.len_scalars()).then(|| self.rope.char_to_utf16_cu(offset))
+    }
+
+    pub fn utf16_to_scalar(&self, offset: usize) -> Option<usize> {
         if offset > self.len_utf16() {
             return None;
         }
         let scalar = self.rope.utf16_cu_to_char(offset);
-        (self.rope.char_to_utf16_cu(scalar) == offset).then(|| self.rope.char_to_byte(scalar))
+        (self.rope.char_to_utf16_cu(scalar) == offset).then_some(scalar)
+    }
+
+    pub fn utf16_to_byte(&self, offset: usize) -> Option<usize> {
+        Some(self.rope.char_to_byte(self.utf16_to_scalar(offset)?))
     }
 
     /// Reads a source range without allocating or joining the underlying chunks.

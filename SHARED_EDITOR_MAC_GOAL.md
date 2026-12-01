@@ -378,6 +378,47 @@ Wayland, and other explicitly unverified cases in the record remain visible
 follow-ups. Platform variants such as Android ARM/16 KB pages are additional
 unverified configurations, not evidence that the tested x86_64 emulator failed.
 
+### Shared authored-scalar coordinate foundation — 2026-12-01
+
+The maintained Rust snapshot now exposes `len_scalars`, `scalar_to_utf16` and
+`utf16_to_scalar` using the rope's indexed coordinates. The existing UTF-16/byte
+conversion reuses the checked scalar boundary. Additive C exports provide
+`hick_editor_scalar_length`, `hick_editor_scalar_to_utf16` and
+`hick_editor_utf16_to_scalar` on retained immutable snapshots. EOF is valid;
+out-of-range and split-surrogate positions are refused, and invalid conversions
+leave writable outputs unchanged. No host needs to count its mounted metadata
+to obtain these authored document positions.
+
+These are authored Unicode scalars, not display characters or graphemes. CR and
+LF each count once; astral characters count once, combining marks remain separate,
+and NUL counts normally. GTK's normalized/folded accessible projection still
+needs an explicit mapping. This foundation does not repair accessible text,
+caret/range actions, geometry or notifications by itself.
+
+Two focused Rust witnesses pass separately: the new scalar boundary/retained
+revision test and the existing invalid/stale edit and retained-text test. The
+new test covers CRLF, astral/combining/NUL input, invalid/null outputs, empty EOF,
+source edits and closing the buffer while snapshots survive. A separately built
+C11 caller, compiled with warnings as errors against the actual shared library,
+checks all 4096 Unicode blocks across rope nodes, refused half-surrogates, edited
+and retained EOF positions. The dedicated `target/editor-scalar-map-ffi` build
+keeps libraries used by previous native receipts intact. An initial build command
+put `--crate-type` on the rustc side and failed dependency-format resolution;
+passing Cargo's `--crate-type cdylib` option succeeds without a source workaround.
+
+To repeat the new Rust check, run `cargo test --locked -p hick-editor --features
+ffi --lib scalar_coordinates_keep_authored_boundaries_after_edits_and_buffer_close`.
+The native GTK whole-document failure remains pending; its adapter has not yet
+been wired to this source-coordinate layer.
+
+Transfer ignored `target/editor-handoff/scalar-map-replay.tar.gz` separately for
+17 checksum-verified payloads: exact Rust/header inputs and dedicated shared
+library, C source/binary, successful and failed build/test logs and compiler info.
+SHA-256: `ed243b5482cf168f64344c1c1ff5b4b85ddeb644f40cd37250b69580c79a9cc4`.
+Continue the coherent GTK accessibility implementation, cache integration and
+remaining native Apple/Windows, shaping/styles, peer and performance checks;
+the complete shared-editor goal stays open.
+
 ### GTK whole-document accessibility fails after windowing — 2026-12-01
 
 The maintained `--accessibility-window-only NEW_DIRECTORY` witness queries the
