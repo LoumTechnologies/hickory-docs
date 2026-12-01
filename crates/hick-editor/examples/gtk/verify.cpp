@@ -2657,12 +2657,22 @@ void check_pointer_vertical(GtkWindow *window, const std::filesystem::path &dire
                             && editor_source_offset(editor, gtk_text_iter_get_offset(&c)).value() == std::clamp(raw.caret, head, tail),
                             "Vertical native highlight does not clip the full directed source range");
                         GtkTextIter first; gtk_text_buffer_get_start_iter(buffer, &first);
+                        int context_chars = 0;
+                        while (gtk_text_iter_compare(&first, &last) < 0
+                            && editor_source_offset(editor, context_chars + 1).value() == head) {
+                            const auto character = gtk_text_iter_get_char(&first);
+                            require(head > 0 && (character == 0x200e || character == 0x200f || character == 0x061c),
+                                "Vertical fixture contains unexpected source-collapsed metadata");
+                            gtk_text_iter_forward_char(&first); ++context_chars;
+                        }
+                        require(gtk_text_iter_get_offset(&a) >= context_chars && gtk_text_iter_get_offset(&c) >= context_chars,
+                            "Vertical native selection entered its context metadata");
                         const std::unique_ptr<char, decltype(&g_free)> text(gtk_text_buffer_get_text(buffer, &first, &last, TRUE), g_free);
                         require(text && text.get() == (arrival.projected() ? fixture : *literal).selected_bytes({head, tail}, true), "Vertical window text does not match authored source");
                         const auto native_head = std::lower_bound(fixture.native_source.begin(), fixture.native_source.end(), head);
                         require(native_head != fixture.native_source.end() && *native_head == head,
                             "Vertical window starts inside a source scalar or CRLF");
-                        const auto native_caret = size_t(native_head - fixture.native_source.begin()) + gtk_text_iter_get_offset(&c);
+                        const auto native_caret = size_t(native_head - fixture.native_source.begin()) + gtk_text_iter_get_offset(&c) - context_chars;
                         require(native_caret < fixture.native_source.size() && fixture.native_source[native_caret] == editor_source_selection(editor)->caret,
                             "Vertical caret does not map independently to authored UTF-16");
                     }

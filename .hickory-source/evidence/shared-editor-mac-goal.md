@@ -386,6 +386,47 @@ Wayland, and other explicitly unverified cases in the record remain visible
 follow-ups. Platform variants such as Android ARM/16 KB pages are additional
 unverified configurations, not evidence that the tested x86_64 emulator failed.
 
+### GTK replay cache merged with current PRIMARY — 2026-12-01
+
+A private three-way merge combines the tested pre-bracket numeric replay cache
+with the current adapter's immutable-source PRIMARY provider, using the adapter
+before `cadaf2a95` as the merge base. It retains provider publication, foreign
+ownership collapse, realize/unrealize registration, teardown and source snapshot
+lifetime. Unlike earlier cache variants, this candidate includes the PRIMARY
+repair. Production still has no native row cache.
+
+Merged full and plain builds pass all eight cross-process PRIMARY export
+profiles each: multiline/oversized, stock/embedded and editable/read-only.
+Receipts retain exact original-source exports, separate ordinary clipboard,
+replacement plus two native Undo states, foreign ownership without reclamation,
+logical caret collapse and retained immutable provider reads after widget
+teardown. Wide embedded profiles actually mount a replay prefix at source18854.
+The earlier unmerged cache binary fails the same suite at restored-selection
+PRIMARY behavior; preserve that failed control. The merged full build also
+passes the strict preceding-number/bracket frame.
+
+An initial oversized backward-word replay fails because the maintained gesture
+oracle compares native context metadata as authored bytes. The revised oracle
+separately checks leading source-collapsed scalars: only LRM/RLM/ALM are allowed
+at a nonzero head in this ordinary fixture, and neither native selection mark
+may enter the prefix. It still requires exact mounted body bytes and independent
+authored caret mapping, adjusting only the metadata scalar count. Both full and
+plain merged candidates then pass backward word selection from anchor103774 to
+caret0, across mounted heads0..91605, plus Copy/Cut/Undo and raw source direction.
+The initial failure remains in the archive rather than being counted as a pass.
+All seven retained native roots finish without timeout and reap owned Xvfb.
+
+Transfer ignored `target/editor-handoff/gtk-cache-current-replay.tar.gz`
+separately for 184 checksum-verified payloads: merge base/current/old adapters,
+exact verifier/binary variants, raw success/failure receipts, frames and build/run
+helpers. SHA-256:
+`b4e6b3fbf11993928af76f1d8cb215b14666fcf62cf1cefecd1dbeb21569e347`.
+Earlier archives retain additional runtime dependencies. General weak/shaping
+and style behavior, cache-aware IME/accessibility/peer flows, memory/latency and
+safe production integration remain open. Port from this merged candidate rather
+than restoring an old adapter that loses PRIMARY. Native Apple and Windows
+checks and the full shared-editor goal remain pending.
+
 ### GTK numeric context before the opener — 2026-12-01
 
 The maintained `implicit-bracket-preceding-number` strict fixture places an
