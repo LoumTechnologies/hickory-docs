@@ -378,6 +378,55 @@ Wayland, and other explicitly unverified cases in the record remain visible
 follow-ups. Platform variants such as Android ARM/16 KB pages are additional
 unverified configurations, not evidence that the tested x86_64 emulator failed.
 
+### Compare external AT-SPI text-change events — 2026-12-01
+
+A maintained Linux verifier now runs stock and embedded GTK controls inside an
+owned Xvfb and private session/accessibility bus:
+`/usr/bin/python3 crates/hick-editor/examples/gtk/verify_atspi_events.py VERIFIER NEWDIR --xvfb PATH`.
+It uses the existing wide wrapped native client, registers an actual external
+AT-SPI listener, drives real X11 keyboard input, and retains source snapshots,
+screenshots and event payloads. Ownership maps now locate both process and
+behavior fragments. Existing explanation gaps and historical counts are retained.
+
+This exposes a failure direct getters did not catch. Both previous and current
+shared Rust libraries with the pre-bridge private adapter report whole text and
+correct final source/caret, but a source-preserving remount emits three false
+text-change events. Typing `x` is announced at mounted offset 12,319 with payload
+`🐝`, instead of document scalar 105,097 with `x`. Undo/Redo each announce three
+mounted-buffer events. Stock emits no text change for remount and exactly one
+correct insert/delete/insert for typing, Undo and Redo.
+
+A private bridge blocks the native buffer insert/delete accessibility handlers
+(one matched handler per signal in this GTK build), waits for a stable edit,
+and emits source-coordinate text deltas. A temporary payload supplies the old
+removed text when GTK packages a removal event. Full and plain probes linked
+against the latest `ec32afcee` Rust libraries now match stock: event counts
+`0,1,1,1`, offset 105,097, length one, payload `x`. Whole accessible text,
+authored bytes, accessible caret and collapsed authored UTF-16 selection agree
+after every final-run action. Both clients exit zero in every retained run.
+The current-library pre-bridge control still fails the same event assertions.
+
+This is external AT-SPI text-change evidence, not screenreader acceptance or
+complete notification parity. Caret/selection event ordering is recorded but
+not compared. Unicode and CRLF surround an ASCII mutation; Unicode replacement
+payloads, IME, peers, rapid transactions, style arrival and pending-close cases
+remain unverified. The prototype copies and normalizes full source and compares
+full projected strings; its timer and handler interception need a bounded,
+reviewed source-change mechanism before production. Synchronous projection
+admission also remains open. Shipping adapter code is unchanged by this
+checkpoint; Git adds the reusable verifier and its maintained construction.
+
+Transfer ignored `target/editor-handoff/gtk-atspi-events-replay.tar.gz`
+separately for 189 checksum-verified payloads. Five paired native roots retain
+three successes and two failures: the original external control/bridge pair
+and the final full/plain/control runs. All finish without timeout, reap owned
+Xvfb, and record terminal client status. The archive includes exact private
+adapters/binaries, final and initial drivers, full/plain current and earlier
+libraries with source pairing, shared sources/header, GTK reference, helpers,
+build receipts, raw events, source states and screenshots. SHA-256:
+`795209a0211990e56d382024346e26bb8350e29704573ea6563c606d6f243933`.
+Keep the complete cross-platform goal and native Apple/Windows checks open.
+
 ### Reduce shared CRLF projection construction cost — 2026-12-01
 
 The maintained shared Rust `SourceProjection` now scans rope chunks for CRLF

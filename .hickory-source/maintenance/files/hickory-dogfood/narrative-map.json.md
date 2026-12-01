@@ -143689,6 +143689,22 @@ The entry below owns this output. Its metadata is separate from semantic verific
       "original_range": null
     },
     {
+      "id": "editor-gtk-atspi-event-processes",
+      "output": "crates/hick-editor/examples/gtk/verify_atspi_events.py",
+      "page": ".hickory-source/mechanisms/crates/hick-editor/gtk-host.md",
+      "symbol": "Own a disposable X11 and AT-SPI session with terminal receipts",
+      "basis": "explained-behavior",
+      "original_range": null
+    },
+    {
+      "id": "editor-gtk-atspi-event-driver",
+      "output": "crates/hick-editor/examples/gtk/verify_atspi_events.py",
+      "page": ".hickory-source/mechanisms/crates/hick-editor/gtk-host.md",
+      "symbol": "Compare external source text events across remount, typing and history",
+      "basis": "explained-behavior",
+      "original_range": null
+    },
+    {
       "id": "editor-collaboration-history",
       "output": "crates/hick-editor/src/collaboration.rs",
       "page": ".hickory-source/mechanisms/crates/hick-editor/collaboration.md",

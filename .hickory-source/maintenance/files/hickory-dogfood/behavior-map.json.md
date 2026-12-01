@@ -69721,6 +69721,19 @@ The entry below owns this output. Its metadata is separate from semantic verific
       "construction": "raw-file",
       "sha256": "e29fd51883ede540d13057d74be20d83156abe243ce51e465c4844b737555352"
     },
+    "crates/hick-editor/examples/gtk/verify_atspi_events.py": {
+      "source": ".hickory-source/mechanisms/crates/hick-editor/gtk-host.md",
+      "owner": "shared",
+      "used_by": [],
+      "role": "test",
+      "sha256": "de1a5668f163252a5dfc6c98e77b65e198a96d4c58072a56076e9a3e894cf5c2",
+      "construction": "fragments",
+      "fragments": [
+        "editor-gtk-atspi-event-processes",
+        "editor-gtk-atspi-event-driver"
+      ],
+      "narrative_owner": "mechanism:crates/hick-editor"
+    },
     "crates/hick-editor/examples/gtk/verify_ime_room.py": {
       "source": ".hickory-source/mechanisms/crates/hick-editor/gtk-host.md",
       "owner": "shared",
