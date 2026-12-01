@@ -10279,17 +10279,28 @@ query durations separately from the correctness comparison; these are query
 costs rather than editor input-latency measurements. This tests source queries separately
 from the editor's mounted line layout; no getter may remount the visible editor
 to answer a read-only request.
+The companion `--accessibility-boundary-corpus-only` checks every scalar position
+in a compact corpus covering punctuation, combining and joined emoji/flags,
+Arabic/Hebrew/CJK/Thai, CRLF, Unicode separators, empty lines and EOF. Keep all
+five granularities and the same source/selection/reading checks, so a faster
+boundary implementation cannot pass by sampling only the oversized Latin case.
 
 <gtkhost:copy id="editor-gtk-accessibility">
-void check_accessible_granularity(GtkWindow *window, const std::filesystem::path &directory) {
+void check_accessible_granularity(GtkWindow *window, const std::filesystem::path &directory, bool short_corpus = false) {
 #if GTK_CHECK_VERSION(4, 22, 0)
     require(gtk_check_version(4, 22, 0) == nullptr, "Accessible granularity replay needs GTK 4.22");
     std::string source = "lead café 🐝\r\n";
     for (int n = 0; n < 1800; ++n) source += "Word e\u0301 🐝. אבג 日本語! ";
     source += "\r\nafter\r\n";
+    if (short_corpus) source = "  word,, next. Two!?\r\n"
+        "e\u0301 A\u030a 🐝 👩\u200d💻 🇺🇸.\r\n"
+        "مرحبا 12-34 (אבג) 日本語 中文。\r\n"
+        "ภาษาไทย — quoted!?\r\n"
+        "one\u2028two\u2029three\r\n\r\n";
     const PointerText fixture(source);
     const auto length = size_t(g_utf8_strlen(fixture.display.c_str(), fixture.display.size()));
-    const std::vector<unsigned int> probes{0, 5, 10, 11, 12, 16, 18, unsigned(length / 2), unsigned(length - 3), unsigned(length)};
+    std::vector<unsigned int> probes{0, 5, 10, 11, 12, 16, 18, unsigned(length / 2), unsigned(length - 3), unsigned(length)};
+    if (short_corpus) { probes.clear(); for (size_t at = 0; at <= length; ++at) probes.push_back(unsigned(at)); }
     struct Result { bool queried; unsigned int start, end; std::string text; bool operator==(const Result &) const = default; };
     std::vector<Result> stock;
     bool passed = true;
@@ -11726,12 +11737,14 @@ int main(int argc, char **argv) {
             gtk_window_destroy(window);
             return 0;
         }
-        if (argc == 3 && std::string_view(argv[1]) == "--accessibility-granularity-only") {
+        if (argc == 3 && (std::string_view(argv[1]) == "--accessibility-granularity-only"
+            || std::string_view(argv[1]) == "--accessibility-boundary-corpus-only")) {
             const auto directory = std::filesystem::path(argv[2]);
             require(std::filesystem::create_directory(directory), "Supply a new granularity directory");
             require(gtk_init_check(), "GTK could not open a display");
             auto *window = GTK_WINDOW(gtk_window_new()); gtk_window_set_default_size(window, 560, 216);
-            check_accessible_granularity(window, directory); gtk_window_destroy(window); return 0;
+            check_accessible_granularity(window, directory, std::string_view(argv[1]) == "--accessibility-boundary-corpus-only");
+            gtk_window_destroy(window); return 0;
         }
         if (argc == 3 && std::string_view(argv[1]) == "--accessibility-window-only") {
             const auto directory = std::filesystem::path(argv[2]);

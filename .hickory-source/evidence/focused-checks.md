@@ -5180,4 +5180,50 @@ The shipping GTK adapter is unchanged. Cache integration, general shaping/styles
 peers, memory/latency and native Apple/Windows checks remain open, and the
 complete shared-editor goal is unchanged.
 
+### GTK logical boundaries and cached wrapped rows — 2026-12-01
+
+A private acceleration replaces repeated paragraph-model shaping with
+[Pango logical attributes](https://docs.gtk.org/Pango/func.get_log_attrs.html)
+for character/word/sentence queries and direct paragraph bounds. It preserves
+complete paragraph context rather than using a short substring. Wrapped-line
+queries reuse the existing background row result only when source, paragraph
+and captured style match; other calls retain the native-model fallback.
+
+The first accelerated run matches all 50 oversized-query comparisons, with an
+observed maximum of 9.377 ms. Forcing the old model in the same binary also
+matches all 50 but peaks at 101.377 ms. Diagnostics show 40 logical-boundary
+answers, four cached-row hits and six short native-model fallbacks in the fast
+run. These are direct query observations, not an input-latency or large-file
+acceptance claim.
+
+The maintained `--accessibility-boundary-corpus-only NEW_DIRECTORY` witness now
+checks every scalar position plus EOF in a compact mixed corpus: 98 positions
+across five granularities, or 490 comparisons. It includes punctuation, joined
+emoji/flags, combining marks, Arabic/Hebrew/CJK/Thai, CRLF, Unicode separators and
+empty lines. The initial fast implementation fails 23 comparisons around the
+separators, while forced native lookup passes all 490. A logical rope line can
+contain multiple native paragraphs; treating it as one boundary context is
+incorrect. Keep native fallback for U+2028/U+2029 compound lines until their
+semantic partitioning and row gaps are handled explicitly.
+
+The guarded full and plain candidates pass all 490 corpus comparisons and all
+50 oversized comparisons with source, selection and reading adjustments intact.
+Disabling that separator guard in the same final binary reproduces exactly the
+23 mismatches; they remain failed controls. Final oversized maxima are 9.085 ms
+full and 9.044 ms plain; corpus maxima are 0.742/0.691 ms. Per-query paragraph
+scans, lazy synchronous source-index construction and cold/compound fallbacks
+still need work before production. Geometry/attributes, notifications, external
+assistive behavior, capability arrival and giant-file memory remain unverified.
+
+All nine native roots finish without timeout and reap owned Xvfb: seven scoped
+successes and two retained failures. Transfer ignored
+`target/editor-handoff/gtk-a11y-boundary-replay.tar.gz` separately for 94 checksum-
+verified payloads: exact guarded/unguarded C++ and verifier/binary variants,
+current full/plain Rust libraries and inputs, controls, raw query/reading
+receipts, PNGs and helpers. SHA-256:
+`e4b71260ebe1d76d79d57db8bdaa76a37d9f2abb90aba746f50b28ef1df4f42d`.
+The shipping GTK adapter is unchanged. Keep the full shared-editor goal open,
+including production cache/accessibility integration, general shaping/styles,
+peers, performance and native Apple/Windows checks.
+
 </book:doc>
