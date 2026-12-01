@@ -575,6 +575,29 @@ mod tests {
     }
 
     #[test]
+    fn source_projection_chunk_partitions_preserve_crlf_scalar_positions() {
+        let source = "😀\r\n\r\r\n\0e\u{301}\n\r🐝\r\n".repeat(128);
+        let mut previous_cr = false;
+        let expected: Vec<_> = source.chars().enumerate().filter_map(|(at, character)| {
+            let inside = previous_cr && character == '\n';
+            previous_cr = character == '\r';
+            inside.then_some(at)
+        }).collect();
+        let boundaries: Vec<_> = source.char_indices().map(|(at, _)| at)
+            .chain(std::iter::once(source.len())).collect();
+        for &split in &boundaries {
+            let chunks = [&source[..split], "", &source[split..]];
+            assert_eq!(SourceProjection::crlf_positions(chunks.into_iter()), expected, "split {split}");
+        }
+        for width in 1..=8 {
+            let chunks = (0..boundaries.len() - 1).step_by(width).map(|start| {
+                &source[boundaries[start]..boundaries[(start + width).min(boundaries.len() - 1)]]
+            });
+            assert_eq!(SourceProjection::crlf_positions(chunks), expected, "width {width}");
+        }
+    }
+
+    #[test]
     fn source_projection_matches_all_short_line_ending_sequences() {
         for len in 0..=6 {
             for encoded in 0..4usize.pow(len) {

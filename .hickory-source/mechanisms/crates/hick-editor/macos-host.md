@@ -540,7 +540,10 @@ input with fixed boundaries, then enumerate every string up to six scalars from
 an ASCII/CR/LF/astral alphabet. An independent streaming boundary list checks
 adjacent pairs, isolated CR and EOF against the indexed conversions. Keep
 invalid outputs unchanged and test stale-revision admission and index lifetime
-after releasing every source handle.
+after releasing every source handle. Force every UTF-8 split of a repeated mixed
+fixture, including an empty intervening chunk, plus scalar chunk widths one
+through eight. Compare the chunk scanner's removed positions with a separate
+character-by-character reference before testing coordinate queries.
 
 <host:copy id="editor-c-ownership-test">
 #[cfg(test)]
@@ -636,6 +639,29 @@ mod tests {
             assert_eq!(unchanged, 13);
             hick_editor_projection_close(projection);
             hick_editor_projection_close(ptr::null_mut());
+        }
+    }
+
+    #[test]
+    fn source_projection_chunk_partitions_preserve_crlf_scalar_positions() {
+        let source = "😀\r\n\r\r\n\0e\u{301}\n\r🐝\r\n".repeat(128);
+        let mut previous_cr = false;
+        let expected: Vec<_> = source.chars().enumerate().filter_map(|(at, character)| {
+            let inside = previous_cr && character == '\n';
+            previous_cr = character == '\r';
+            inside.then_some(at)
+        }).collect();
+        let boundaries: Vec<_> = source.char_indices().map(|(at, _)| at)
+            .chain(std::iter::once(source.len())).collect();
+        for &split in &boundaries {
+            let chunks = [&source[..split], "", &source[split..]];
+            assert_eq!(SourceProjection::crlf_positions(chunks.into_iter()), expected, "split {split}");
+        }
+        for width in 1..=8 {
+            let chunks = (0..boundaries.len() - 1).step_by(width).map(|start| {
+                &source[boundaries[start]..boundaries[(start + width).min(boundaries.len() - 1)]]
+            });
+            assert_eq!(SourceProjection::crlf_positions(chunks), expected, "width {width}");
         }
     }
 

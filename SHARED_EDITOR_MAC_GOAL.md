@@ -378,6 +378,51 @@ Wayland, and other explicitly unverified cases in the record remain visible
 follow-ups. Platform variants such as Android ARM/16 KB pages are additional
 unverified configurations, not evidence that the tested x86_64 emulator failed.
 
+### Reduce shared CRLF projection construction cost — 2026-12-01
+
+The maintained shared Rust `SourceProjection` now scans rope chunks for CRLF
+byte pairs and counts disjoint scalar spans. ASCII chunks use byte offsets
+directly. Carry a trailing CR across chunk boundaries and empty chunks. The
+index still stores only CRLF interior positions, retains source identity and
+uses the existing query conversions; no source copy or synchronous Buffer-open
+work was added. Construction remains linear and must run on a worker.
+
+Three focused projection tests pass in plain `ffi` and full
+`ffi,markdown,collaboration` builds: fixed mixed boundaries/lifetime/invalid
+outputs, all 5,461 short line-ending sequences, and every UTF-8 partition plus
+chunk widths 1–8 of repeated Unicode/CRLF/NUL content. The C11 warnings-as-errors
+ABI executable also passes 4,096 Unicode blocks, CRLF/surrogate guards and
+retained revisions after all source handles close.
+
+Linux release `ffi`-only construction medians in milliseconds, seven samples
+per variant after warmup, with alternating baseline/candidate order:
+
+| Input | Previous library | Chunk scan |
+| --- | ---: | ---: |
+| Actual Blazor demo, 238,105 bytes | 0.675 | 0.184 |
+| Blazor ×128, 30,477,440 bytes | 89.569 | 24.396 |
+| One million Unicode CRLF lines | 37.737 | 14.711 |
+| One oversized Unicode line | 28.769 | 5.843 |
+| Eight million adjacent CRLF pairs | 75.441 | 60.587 |
+
+These measure projection construction including index allocation, excluding
+snapshot opening, text preparation, queries and destruction. Each constructed
+index's length and EOF mapping are checked separately. They do not establish
+editor open/input latency or peak memory. The first general-chunk attempt was
+about 5% slower on dense CRLF; its source/library/raw batch is retained. The
+ASCII path improves every median in the final paired batch. Host timing varies
+between batches; compare each candidate with its interleaved baseline.
+
+Transfer ignored `target/editor-handoff/projection-chunk-scan-replay.tar.gz`
+separately: 28 checksum-verified payloads include previous/first/final libraries
+and source pairing, raw samples, deterministic replay helper and Blazor input,
+C ABI executable/source, build/test receipts and manifests. SHA-256:
+`edbac19ecdd10911af800b5364a5e745fffab255c9461a17f04fe91fecd660e2`.
+The current Rust change and partition test are maintained in Git. Native
+prototype calls that construct indexes synchronously still need asynchronous
+admission; this optimization does not complete that work. Keep native host,
+accessibility integration and the original cross-platform goal open.
+
 ### Map native attribute queries and returned runs to source — 2026-12-01
 
 The maintained `--accessibility-attributes-only NEWDIR` gate compares stock

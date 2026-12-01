@@ -76,7 +76,13 @@ native character. Build an explicit `SourceProjection` from a retained snapshot,
 recording only positions inside CRLF pairs. Queries binary-search those removed
 positions and use the rope's authored coordinates. Reject both surrogate halves
 and the source boundary inside CRLF; accept EOF and adjacent pairs. Construction
-is linear and must run off the input path. Revision identity prevents attaching
+is linear and must run off the input path. Search each chunk for the ASCII CRLF
+byte pair and count disjoint scalar spans instead of decoding every character
+through the rope iterator. ASCII chunks use byte offsets directly, avoiding a
+scalar count per pair in dense CRLF input. Carry a trailing CR across chunk boundaries, including
+empty chunks, so segmentation cannot change the index. The focused partition
+test compares every split and several chunk widths with an independent
+character-by-character reference. Revision identity prevents attaching
 an index computed for a different source. Bare CR/NUL replacement glyphs and
 prose-folded spaces preserve scalar counts and remain host rendering choices.
 
@@ -356,15 +362,39 @@ pub struct SourceProjection {
 
 impl SourceProjection {
     pub fn new(source: Snapshot) -> Self {
+        let crlf = Self::crlf_positions(source.rope.chunks());
+        Self { source, crlf }
+    }
+
+    fn crlf_positions<'a>(chunks: impl Iterator<Item = &'a str>) -> Vec<usize> {
         let mut crlf = Vec::new();
+        let mut scalar = 0;
         let mut previous_cr = false;
-        for (scalar, character) in source.rope.chars().enumerate() {
-            if previous_cr && character == '\n' {
+        for chunk in chunks {
+            if chunk.is_empty() {
+                continue;
+            }
+            if previous_cr && chunk.starts_with('\n') {
                 crlf.push(scalar);
             }
-            previous_cr = character == '\r';
+            if chunk.is_ascii() {
+                for (byte, _) in chunk.match_indices("\r\n") {
+                    crlf.push(scalar + byte + 1);
+                }
+                scalar += chunk.len();
+            } else {
+                let mut through = 0;
+                for (byte, _) in chunk.match_indices("\r\n") {
+                    // Count each scalar span once; the CR is included and LF is not.
+                    scalar += chunk[through..byte + 1].chars().count();
+                    crlf.push(scalar);
+                    through = byte + 1;
+                }
+                scalar += chunk[through..].chars().count();
+            }
+            previous_cr = chunk.ends_with('\r');
         }
-        Self { source, crlf }
+        crlf
     }
 
     /// Check revision identity before attaching an asynchronously built index.

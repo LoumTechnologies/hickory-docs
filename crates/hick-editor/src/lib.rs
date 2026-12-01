@@ -273,15 +273,39 @@ pub struct SourceProjection {
 
 impl SourceProjection {
     pub fn new(source: Snapshot) -> Self {
+        let crlf = Self::crlf_positions(source.rope.chunks());
+        Self { source, crlf }
+    }
+
+    fn crlf_positions<'a>(chunks: impl Iterator<Item = &'a str>) -> Vec<usize> {
         let mut crlf = Vec::new();
+        let mut scalar = 0;
         let mut previous_cr = false;
-        for (scalar, character) in source.rope.chars().enumerate() {
-            if previous_cr && character == '\n' {
+        for chunk in chunks {
+            if chunk.is_empty() {
+                continue;
+            }
+            if previous_cr && chunk.starts_with('\n') {
                 crlf.push(scalar);
             }
-            previous_cr = character == '\r';
+            if chunk.is_ascii() {
+                for (byte, _) in chunk.match_indices("\r\n") {
+                    crlf.push(scalar + byte + 1);
+                }
+                scalar += chunk.len();
+            } else {
+                let mut through = 0;
+                for (byte, _) in chunk.match_indices("\r\n") {
+                    // Count each scalar span once; the CR is included and LF is not.
+                    scalar += chunk[through..byte + 1].chars().count();
+                    crlf.push(scalar);
+                    through = byte + 1;
+                }
+                scalar += chunk[through..].chars().count();
+            }
+            previous_cr = chunk.ends_with('\r');
         }
-        Self { source, crlf }
+        crlf
     }
 
     /// Check revision identity before attaching an asynchronously built index.
