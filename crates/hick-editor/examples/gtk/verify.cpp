@@ -5322,7 +5322,8 @@ void benchmark_gtk(const char *input, const char *output, bool wheel_replay = fa
         } while (now() < deadline);
         require(false, "GTK benchmark never produced a current native viewport snapshot");
     };
-    std::vector<double> open, seek, typing, scroll, resize;
+    std::vector<double> open, seek, typing, typing_dispatch, scroll, resize;
+    size_t typing_retained_revision = 0;
     const auto measure = [&](std::vector<double> &samples, auto action, GtkWidget *editor) {
         const auto start = now();
         action();
@@ -5338,17 +5339,41 @@ void benchmark_gtk(const char *input, const char *output, bool wheel_replay = fa
     const auto length = hick_editor_utf16_length(editor_snapshot(editor));
     const auto lines = hick_editor_line_count(editor_snapshot(editor));
     auto *view = editor_text_view(editor);
+    const auto reading_mark = [&] {
+        GdkRectangle visible, glyph; GtkTextIter first;
+        gtk_text_view_get_visible_rect(view, &visible);
+        gtk_text_view_get_iter_at_location(view, &first, visible.x, visible.y);
+        gtk_text_view_get_iter_location(view, &first, &glyph);
+        const auto source_offset = editor_source_offset(editor, gtk_text_iter_get_offset(&first));
+        require(bool(source_offset), "GTK benchmark could not map its native reading glyph");
+        return std::pair{*source_offset, std::pair{visible.x - glyph.x, visible.y - glyph.y}};
+    };
     for (int sample = 0; sample < 20; ++sample) {
         std::cerr << "benchmark seek " << sample << "\n";
         measure(seek, [&] { require(editor_reveal(editor, sample % 2 ? length : 0), "GTK seek failed"); }, editor);
         require(editor_reveal(editor, length), "GTK tail preparation failed");
         frame(editor);
         std::cerr << "benchmark typing " << sample << "\n";
-        measure(typing, [&] { g_signal_emit_by_name(view, "insert-at-cursor", "x"); }, editor);
+        const auto before_typing = editor_capture_source(editor);
+        require(bool(before_typing), "Could not retain typing baseline");
+        measure(typing, [&] {
+            const auto dispatch_start = now();
+            gtk_text_buffer_begin_user_action(native(editor));
+            g_signal_emit_by_name(view, "insert-at-cursor", "x");
+            if (hick_editor_snapshot_matches(before_typing.get(), editor_snapshot(editor))) ++typing_retained_revision;
+            gtk_text_buffer_end_user_action(native(editor));
+            typing_dispatch.push_back((now() - dispatch_start) / 1000.0);
+        }, editor);
         check_text(editor, source + "x");
+        const auto typed_selection = editor_source_selection(editor);
+        require(typed_selection && typed_selection->anchor == length + 1 && typed_selection->caret == length + 1,
+                "GTK benchmark typing lost its source selection");
         gtk_widget_activate_action(GTK_WIDGET(view), "text.undo", nullptr);
         frame(editor);
         check_text(editor, source);
+        const auto undone_selection = editor_source_selection(editor);
+        require(undone_selection && undone_selection->anchor == length && undone_selection->caret == length,
+                "GTK benchmark Undo lost its source selection");
         require(editor_reveal(editor, length), "GTK scroll preparation failed");
         frame(editor);
         auto *adjustment = lines > 1 ? editor_source_rows(editor)
@@ -5359,6 +5384,9 @@ void benchmark_gtk(const char *input, const char *output, bool wheel_replay = fa
         measure(scroll, [&] { gtk_adjustment_set_value(adjustment, 0); }, editor);
         require(gtk_adjustment_get_value(adjustment) == 0, "GTK scroll adjustment failed");
         std::cerr << "benchmark resize " << sample << "\n";
+        const auto before_resize = editor_source_selection(editor);
+        require(bool(before_resize), "GTK benchmark has no resize source selection");
+        const auto before_reading = reading_mark();
         measure(resize, [&] {
             const auto width = sample % 2 ? 800 : 560, height = sample % 2 ? 500 : 360;
             gtk_window_set_default_size(window, width, height);
@@ -5373,6 +5401,11 @@ void benchmark_gtk(const char *input, const char *output, bool wheel_replay = fa
         check_text(editor, source);
         require(gtk_widget_get_width(editor) == (sample % 2 ? 800 : 560)
                 && gtk_widget_get_height(editor) == (sample % 2 ? 500 : 360), "GTK benchmark resize did not change allocation");
+        const auto after_resize = editor_source_selection(editor);
+        require(after_resize && after_resize->anchor == before_resize->anchor && after_resize->caret == before_resize->caret,
+                "GTK benchmark resize changed source selection");
+        require(gtk_adjustment_get_value(adjustment) == 0, "GTK benchmark resize displaced its source reading origin");
+        require(reading_mark() == before_reading, "GTK benchmark resize displaced its native reading glyph or pixel inset");
         require(gtk_text_buffer_get_char_count(native(editor)) <= 32768, "GTK benchmark exceeded its native text bound");
     }
     std::vector<double> wheel_forward, wheel_reverse;
@@ -5451,6 +5484,11 @@ void benchmark_gtk(const char *input, const char *output, bool wheel_replay = fa
     g_key_file_set_string(receipt.get(), "run", "display", G_OBJECT_TYPE_NAME(gdk_display_get_default()));
     g_key_file_set_string(receipt.get(), "run", "timing", "next GTK after-paint plus offscreen viewport capture");
     g_key_file_set_string(receipt.get(), "run", "wrap", "off");
+    g_key_file_set_string(receipt.get(), "run", "typingAction", "explicit outer GTK user action: begin, insert-at-cursor, end");
+    g_key_file_set_string(receipt.get(), "run", "typingDispatchTiming", "synchronous action and source commit only; excludes after-paint and capture; not physical key latency");
+    integer("typingRetainedOriginalRevision", typing_retained_revision);
+    integer("typingUndoSelectionChecks", typing.size());
+    integer("resizeSelectionReadingChecks", resize.size());
     g_key_file_set_string(receipt.get(), "run", "scrollAxis", lines > 1 ? "source-rows" : gtk_adjustment_get_upper(editor_source_columns(editor)) > 0 ? "source-columns" : "native-slice-horizontal");
     g_key_file_set_double(receipt.get(), "run", "fileReadMs", read_ms);
     integer("sourceBytes", source.size()); integer("sourceUtf16", length);
@@ -5465,7 +5503,8 @@ void benchmark_gtk(const char *input, const char *output, bool wheel_replay = fa
         g_key_file_set_double(receipt.get(), name, "p95Ms", values[(values.size() * 95 + 99) / 100 - 1]);
         g_key_file_set_double(receipt.get(), name, "maxMs", values.back());
     };
-    record("open", open); record("seek", seek); record("typing", typing); record("scroll", scroll); record("resize", resize);
+    record("open", open); record("seek", seek); record("typing", typing); record("typingDispatch", typing_dispatch);
+    record("scroll", scroll); record("resize", resize);
     if (wheel_replay) {
         record("wheelForward", wheel_forward); record("wheelReverse", wheel_reverse);
         integer("wheelEvents", wheel_events); integer("wheelEventsPerDirection", 128);

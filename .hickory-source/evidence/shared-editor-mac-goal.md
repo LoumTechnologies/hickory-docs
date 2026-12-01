@@ -386,6 +386,76 @@ Wayland, and other explicitly unverified cases in the record remain visible
 follow-ups. Platform variants such as Android ARM/16 KB pages are additional
 unverified configurations, not evidence that the tested x86_64 emulator failed.
 
+### Measure atomic GTK typing and preserve native reading through resize — 2026-12-01
+
+The maintained GTK benchmark now explicitly begins/ends an outer native user
+action for typing. It records synchronous `typingDispatch` separately from the
+existing action-to-after-paint/offscreen-capture timing. The published-revision
+counter is 20/20 for the current atomic adapter and 0/20 for the pre-change
+adapter, confirming the measured source-publication paths. Both use the same
+plain Rust library; the C++ adapters come from `dacd3f05b` and `7533dd076`.
+
+Eight serial paired runs cover the exact Blazor demo document, its byte-for-byte
+×128 concatenation, one million `x\n` records (including Rope's final empty
+logical line), and one oversized line of `α🐝é ` repeated 200,000 times. Fixture
+constructions are checked, not inferred from filenames. Before/current order
+alternates by input. Each root performs twenty tail insert/Undo sequences,
+seeks, scrolls and resizes. Exact source bytes and the native buffer bound remain
+checked. New assertions preserve collapsed EOF selection through typing/Undo,
+then retain source selection and the actual first-visible native glyph's source
+offset and pixel inset through resize, alongside the source reading adjustment.
+The reader is at the source head while its source caret is parked at EOF.
+All eight roots pass without timeout and reap owned Xvfb; final native buffers
+remain below 32,768 scalars. These assertions are executed in both adapters.
+
+Synchronous typing dispatch, p50 / p95 in milliseconds:
+
+| Input (UTF-8 bytes) | Before | Current |
+| --- | ---: | ---: |
+| Blazor (238,105) | 0.124 / 0.144 | 0.134 / 0.153 |
+| Blazor ×128 (30,477,440) | 0.124 / 0.139 | 0.134 / 0.167 |
+| Million LF records (2,000,000) | 0.126 / 0.139 | 0.127 / 0.153 |
+| Oversized Unicode line (2,000,000) | 0.728 / 0.741 | 0.741 / 0.774 |
+
+Current observations, all milliseconds. Read and mount/first-frame are single
+observations; the other columns are p95 of twenty samples. GTK initialization
+is outside both read and mount timers, so these are not cold application launch
+latencies. Read includes the benchmark's stream/string work, not just storage I/O.
+
+| Input | Read | Mount + frame | Seek | Type + frame | Scroll | Resize |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Blazor | 0.915 | 31.758 | 21.131 | 17.168 | 19.682 | 41.245 |
+| Blazor ×128 | 84.631 | 59.269 | 17.650 | 17.158 | 18.599 | 40.023 |
+| Million LF records | 8.724 | 30.828 | 18.500 | 16.817 | 19.425 | 38.112 |
+| Oversized Unicode line | 6.306 | 40.141 | 18.425 | 17.793 | 18.810 | 41.511 |
+
+Current native-process memory and final mounted scalars:
+
+| Input | Mounted RSS KiB | Peak RSS KiB | Native scalars |
+| --- | ---: | ---: | ---: |
+| Blazor | 150,344 | 154,632 | 8,712 |
+| Blazor ×128 | 214,128 | 246,760 | 8,712 |
+| Million LF records | 154,232 | 158,732 | 384 |
+| Oversized Unicode line | 155,356 | 157,888 | 426 |
+
+RSS includes GTK/fonts/caches, the retained fixture string and full-string test
+assertion temporaries; it is not allocator-only editor memory. Keep baseline,
+final and peak readings plus all raw samples in the receipts. These are GTK
+4.22.4 X11/cairo runs with wrapping and accessibility off, plain capabilities,
+synthetic native actions and process order recorded. Scroll uses source
+row/column adjustment writes, not physical wheel delivery. These runs do not
+establish physical-key latency, statistical speedup, nonzero/soft-wrap reading anchors,
+rich features arriving in the background, peer/IME throughput or other platforms.
+The complete editor goal remains open, including private accessibility admission
+and native Apple/Windows checks.
+
+Transfer ignored `target/editor-handoff/atomic-benchmark-reading-replay.tar.gz`
+separately: 77 checksum-verified payloads retain exact adapters/verifier/binaries,
+shared source/header/library, all four fixtures, raw eight-root receipts and
+viewport captures, paired JSON, build/link flags and helpers plus CPU/OS/loader
+provenance. SHA-256:
+`45b57b4655c78c3ecea9f65584ab8abb51bd25421baba6512f6ea9182f2705b3`.
+
 ### Publish plain GTK native actions atomically — 2026-12-01
 
 The shipping GTK adapter now stages a plain editor's native user action in
