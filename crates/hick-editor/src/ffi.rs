@@ -141,6 +141,15 @@ unsafe extern "C" fn hick_editor_projection_open(snapshot: *const Snapshot) -> *
 }
 
 #[unsafe(no_mangle)]
+unsafe extern "C" fn hick_editor_projection_try_open(snapshot: *const Snapshot) -> *mut SourceProjection {
+    // SAFETY: the caller keeps this immutable snapshot live during the cache query.
+    let Some(snapshot) = (unsafe { snapshot.as_ref() }) else { return ptr::null_mut() };
+    SourceProjection::try_new(snapshot.clone()).map_or(ptr::null_mut(), |projection| {
+        Box::into_raw(Box::new(projection))
+    })
+}
+
+#[unsafe(no_mangle)]
 unsafe extern "C" fn hick_editor_projection_close(projection: *mut SourceProjection) {
     if !projection.is_null() {
         // SAFETY: this owns the pointer returned by projection_open exactly once.
@@ -571,6 +580,172 @@ mod tests {
             assert_eq!(unchanged, 13);
             hick_editor_projection_close(projection);
             hick_editor_projection_close(ptr::null_mut());
+        }
+    }
+
+    fn assert_source_projection(text: &str, projection: &SourceProjection) {
+        let mut boundaries = vec![0];
+        let mut chars = text.chars().peekable();
+        let mut utf16 = 0;
+        while let Some(character) = chars.next() {
+            utf16 += character.len_utf16();
+            if character == '\r' && chars.peek() == Some(&'\n') {
+                chars.next();
+                utf16 += 1;
+            }
+            boundaries.push(utf16);
+        }
+        assert_eq!(projection.len_scalars(), boundaries.len() - 1, "{text:?}");
+        for (scalar, utf16) in boundaries.iter().copied().enumerate() {
+            assert_eq!(projection.scalar_to_utf16(scalar), Some(utf16), "{text:?}");
+        }
+        for at in 0..=utf16 {
+            assert_eq!(projection.utf16_to_scalar(at), boundaries.iter().position(|offset| *offset == at), "{text:?}");
+        }
+    }
+
+    #[test]
+    fn source_projection_try_open_keeps_weak_cache_and_never_waits_for_lock() {
+        // SAFETY: every owned handle is released once and sources stay live during calls.
+        unsafe {
+            assert!(hick_editor_projection_try_open(ptr::null()).is_null());
+            for text in ["", "head\r\n🐝"] {
+                let buffer = hick_editor_open(text.as_ptr(), text.len());
+                let source = hick_editor_snapshot(buffer);
+                assert!(hick_editor_projection_try_open(source).is_null());
+                let first = hick_editor_projection_open(source);
+                let second = hick_editor_projection_try_open(source);
+                assert!(!second.is_null() && second != first);
+                assert!(hick_editor_projection_matches(second, source));
+                let source_ref = &*source;
+                let busy = source_ref.rope.projection.lock().unwrap();
+                assert!(hick_editor_projection_try_open(source).is_null());
+                drop(busy);
+                hick_editor_projection_close(first);
+                assert_source_projection(text, &*second);
+                hick_editor_projection_close(second);
+                // Snapshot ownership alone must not retain the index allocation.
+                assert!(hick_editor_projection_try_open(source).is_null());
+                let rebuilt = hick_editor_projection_open(source);
+                assert_source_projection(text, &*rebuilt);
+                hick_editor_projection_close(rebuilt);
+                hick_editor_release(source);
+                hick_editor_close(buffer);
+            }
+        }
+    }
+
+    #[test]
+    fn source_projection_live_cache_reuses_only_verified_single_edits_and_restore() {
+        for (text, range, replacement, reusable) in [
+            ("A\rX\nB", 2..3, "Q", true),
+            ("A\rX\nB", 2..3, "", false),
+            ("A\r\nB", 0..1, "🐝", true),
+            ("A\r\nB", 0..0, "x", false),
+            ("A\r\nB", 4..4, "x", true),
+            ("A\r\nB", 3..4, "", true),
+            ("A\r\nB", 1..2, "", false),
+            ("A\r\nB", 2..2, "x", false),
+            ("\r", 1..1, "\n", false),
+            ("\n", 0..0, "\r", false),
+            ("ab", 0..2, "\r\n", false),
+            ("ab", 0..2, "🐝\n", true),
+            ("🐝X\n", 0..4, "a", true),
+            ("ab", 1..1, "", true),
+        ] {
+            let mut buffer = Buffer::new(text);
+            let before = buffer.snapshot();
+            let retained = SourceProjection::new(before.clone());
+            let expected = format!("{}{}{}", &text[..range.start], replacement, &text[range.end..]);
+            buffer.replace(&before, range, replacement).unwrap();
+            let after = buffer.snapshot();
+            let fast = SourceProjection::try_new(after.clone());
+            assert_eq!(fast.is_some(), reusable, "{text:?} -> {expected:?}");
+            let projection = fast.unwrap_or_else(|| SourceProjection::new(after.clone()));
+            assert_source_projection(&expected, &projection);
+            buffer.restore(&after, &before).unwrap();
+            let restored = buffer.snapshot();
+            assert!(!retained.matches(&restored));
+            assert_source_projection(text, &SourceProjection::try_new(restored).unwrap());
+        }
+    }
+
+    #[test]
+    fn source_projection_live_cache_checks_intermediate_batch_boundaries() {
+        for (text, edits, expected, reusable) in [
+            ("ab", vec![(0..1, "\r"), (1..2, "\n")], "\r\n", false),
+            ("ab", vec![(0..0, "\r"), (0..0, "\n")], "\r\nab", false),
+            ("A\r\nB", vec![(0..1, "🐝"), (3..4, "Q")], "🐝\r\nQ", true),
+            ("a\rX\nb", vec![(0..1, "Q"), (2..3, "")], "Q\r\nb", false),
+            ("ab\ncd", vec![(0..1, "🐝"), (3..5, "z\n")], "🐝b\nz\n", true),
+        ] {
+            let mut buffer = Buffer::new(text);
+            let before = buffer.snapshot();
+            let retained = SourceProjection::new(before.clone());
+            buffer.replace_many(&before, edits).unwrap();
+            let after = buffer.snapshot();
+            let fast = SourceProjection::try_new(after.clone());
+            assert_eq!(fast.is_some(), reusable, "{text:?}");
+            assert_source_projection(expected, &fast.unwrap_or_else(|| SourceProjection::new(after.clone())));
+            assert_source_projection(text, &retained);
+        }
+    }
+
+    #[test]
+    fn source_projection_worker_cache_cannot_publish_into_a_later_revision() {
+        use std::sync::{Arc, Barrier};
+        let text = "a\rX\n🐝 ".repeat(1024);
+        let mut buffer = Buffer::new(&text);
+        let before = buffer.snapshot();
+        let gate = Arc::new(Barrier::new(2));
+        let worker_source = before.clone();
+        let worker_gate = gate.clone();
+        let worker = std::thread::spawn(move || {
+            worker_gate.wait();
+            SourceProjection::new(worker_source)
+        });
+        buffer.replace(&before, 1..3, "\r\n").unwrap();
+        let after = buffer.snapshot();
+        gate.wait();
+        let old = worker.join().unwrap();
+        assert!(old.matches(&before));
+        assert!(!old.matches(&after));
+        assert!(SourceProjection::try_new(after.clone()).is_none());
+        let expected = format!("{}{}{}", &text[..1], "\r\n", &text[3..]);
+        assert_source_projection(&text, &old);
+        assert_source_projection(&expected, &SourceProjection::new(after));
+    }
+
+    #[test]
+    fn source_projection_live_cache_matches_all_short_replacements() {
+        for len in 0..=4 {
+            for encoded in 0..4usize.pow(len) {
+                let mut digits = encoded;
+                let text: String = (0..len).map(|_| {
+                    let character = ['a', '\r', '\n', '🐝'][digits % 4];
+                    digits /= 4;
+                    character
+                }).collect();
+                let mut buffer = Buffer::new(&text);
+                let before = buffer.snapshot();
+                let _retained = SourceProjection::new(before.clone());
+                let boundaries: Vec<_> = text.char_indices().map(|(at, _)| at)
+                    .chain(std::iter::once(text.len())).collect();
+                for &start in &boundaries {
+                    for &end in boundaries.iter().filter(|end| **end >= start) {
+                        for replacement in ["", "a", "\r", "\n", "\r\n", "🐝", "e\u{301}", "\0"] {
+                            let current = buffer.snapshot();
+                            buffer.replace(&current, start..end, replacement).unwrap();
+                            let after = buffer.snapshot();
+                            let projection = SourceProjection::try_new(after.clone())
+                                .unwrap_or_else(|| SourceProjection::new(after.clone()));
+                            let expected = format!("{}{}{}", &text[..start], replacement, &text[end..]);
+                            assert_source_projection(&expected, &projection);
+                            buffer.restore(&after, &before).unwrap();
+                        }
+                    }
+                }
+            }
         }
     }
 

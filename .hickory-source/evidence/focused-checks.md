@@ -5488,4 +5488,64 @@ build receipts, raw events, source states and screenshots. SHA-256:
 `795209a0211990e56d382024346e26bb8350e29704573ea6563c606d6f243933`.
 Keep the complete cross-platform goal and native Apple/Windows checks open.
 
+### Reuse live coordinate vectors after verified edits — 2026-12-01
+
+The shared Rust/C ABI now offers `SourceProjection::try_new` and
+`hick_editor_projection_try_open`. They only upgrade live verified metadata;
+a cold, expired, busy or unproven cache returns a miss without scanning source
+or waiting for its cache lock. Queue ordinary projection construction on a
+worker after a miss. Keep the previous projection live while editing and trying
+the new revision; snapshots alone retain only weak cache references, so Undo
+snapshots do not pin every full CRLF vector.
+
+Revision-local caches reuse scalar-position vectors for CRLF-free text, edits
+after the final CRLF, and scalar-count-preserving edits that touch no pair.
+Replacement text and both joins must not create CRLF; batches check each actual
+intermediate rope. Source byte/UTF-16 metrics always come from the new rope.
+Restores may reuse a saved live vector but publish a fresh source identity;
+sharing coordinate data never makes old source handles current. Construction
+still uses the worker path when reuse cannot be proved.
+
+Eight focused projection tests pass in plain and full-feature builds. They
+include 36,712 short replacements against an independent streaming oracle,
+all 5,461 earlier line-ending sequences, partition boundaries, adjacent batch
+joins, Unicode scalar-preserving changes, restores, weak expiry, a held-lock
+miss and a worker completing for an older revision. Two C11 warnings-as-errors
+executables pass the new API's ownership/revision/surrogate/expiry checks and
+the existing 4,096-block retained-source checks.
+
+Observed Linux release C ABI harness medians in microseconds, seven paired
+samples after warmup with the previous projection kept live:
+
+| Edit/input | Previous full refresh | Cached-path refresh |
+| --- | ---: | ---: |
+| Actual Blazor, tail edit | 181.591 | 1.232 |
+| Blazor ×128, tail edit | 24467.625 | 2.074 |
+| Million LF lines, body insertion | 6647.922 | 2.274 |
+| Million CRLF lines, tail edit | 14778.173 | 2.315 |
+| Oversized Unicode line, tail edit | 5913.111 | 1.573 |
+| Blazor ×128, insertion before later CRLF | 24914.496 | 24729.077 |
+| Blazor ×128, scalar-preserving Unicode replacement | 24805.551 | 2.295 |
+
+The length-changing body edit correctly misses; its lookup alone takes about
+1.2 microseconds, followed by full construction. The harness calls that
+construction inline; native hosts must queue it on a worker. Other cases hit. Each result checks exact current revision, projected length and UTF-16 EOF.
+These include Python/C dispatch and are core refresh measurements, not UI input
+latency guarantees. Cold construction, other edits and host scheduling still
+need worker admission; the private GTK event bridge still copies full text.
+
+Relinked full/plain private GTK probes also pass the external AT-SPI text-event,
+whole-source, caret and authored UTF-16 selection replay. Both owned native roots
+finish without timeout, reap Xvfb and close both clients successfully. Native
+Apple/Windows, host asynchronous integration and the original full goal remain
+open. This checkpoint changes the shared core/API and focused tests; it does
+not promote the private GTK accessibility adapter.
+
+Transfer ignored `target/editor-handoff/projection-cache-replay.tar.gz`
+separately for 103 checksum-verified payloads: exact new/baseline sources and
+libraries, raw paired samples and helper, C executables/source, focused test and
+build receipts, native probes/drivers, event streams, states and screenshots.
+SHA-256:
+`23a92eaf86bb2388fbc641c5c9cf59076800f9acd207696a4574226deac6984b`.
+
 </book:doc>

@@ -75,7 +75,7 @@ A source projection needs a second coordinate space when CRLF becomes one
 native character. Build an explicit `SourceProjection` from a retained snapshot,
 recording only positions inside CRLF pairs. Queries binary-search those removed
 positions and use the rope's authored coordinates. Reject both surrogate halves
-and the source boundary inside CRLF; accept EOF and adjacent pairs. Construction
+and the source boundary inside CRLF; accept EOF and adjacent pairs. Cold construction
 is linear and must run off the input path. Search each chunk for the ASCII CRLF
 byte pair and count disjoint scalar spans instead of decoding every character
 through the rope iterator. ASCII chunks use byte offsets directly, avoiding a
@@ -85,6 +85,24 @@ test compares every split and several chunk widths with an independent
 character-by-character reference. Revision identity prevents attaching
 an index computed for a different source. Bare CR/NUL replacement glyphs and
 prose-folded spaces preserve scalar counts and remain host rendering choices.
+
+Keep the optional projection vector in a weak cache beside each immutable
+rope revision. Snapshots alone must not pin a full CRLF index for every Undo
+revision. `try_new` only upgrades a live cached vector; a busy cache, expired
+vector or unproven edit is a miss, requiring normal worker construction.
+The cache uses `try_lock` and never waits for another builder. Duplicate worker
+builds remain valid for their own immutable source; admission still compares
+exact source revision identity.
+
+Reuse a vector across a verified edit only when every CRLF interior keeps its
+scalar position. A CRLF-free vector can survive changes anywhere, and edits
+after the final pair can change length. Before a later pair, require unchanged
+scalar count and no touched pair. Check replacement bytes and both source joins
+for a newly formed CRLF, including deletion that joins a bare CR and LF. Apply
+these checks against each actual intermediate rope during a batch; conservatively
+stop reusing after the first miss. Restore may reuse a saved live vector while
+publishing a fresh source identity. Rope byte/UTF-16 metrics always come from
+the new revision, even when an astral character becomes one ASCII scalar.
 
 <editor:copy id="editor-buffer-snapshots">
 #[cfg(feature = "collaboration")]
@@ -101,12 +119,62 @@ pub mod layout;
 pub mod wrapping;
 
 use ropey::Rope;
-use std::{io, ops::Range, sync::Arc};
+use std::{io, ops::Range, sync::{Arc, Mutex, Weak}};
+
+struct SourceRevision {
+    text: Rope,
+    projection: Mutex<Weak<Vec<usize>>>,
+}
+
+impl SourceRevision {
+    fn new(text: Rope, projection: Option<&Arc<Vec<usize>>>) -> Self {
+        Self {
+            text,
+            projection: Mutex::new(projection.map_or_else(Weak::new, Arc::downgrade)),
+        }
+    }
+
+    fn cached_projection(&self) -> Option<Arc<Vec<usize>>> {
+        self.projection.try_lock().ok()?.upgrade()
+    }
+
+    fn cache_projection(&self, projection: &Arc<Vec<usize>>) {
+        if let Ok(mut cached) = self.projection.try_lock() {
+            *cached = Arc::downgrade(projection);
+        }
+    }
+
+    fn can_reuse_projection(text: &Rope, range: &Range<usize>, replacement: &str, index: &[usize]) -> bool {
+        // Before an existing pair, all later scalar positions must stay fixed.
+        if index.last().is_some_and(|last| range.start <= *last) {
+            if replacement.chars().count() != range.end - range.start {
+                return false;
+            }
+            let next = index.partition_point(|inside| *inside < range.start);
+            if index.get(next).is_some_and(|inside| *inside <= range.end) {
+                return false;
+            }
+        }
+        if replacement.contains("\r\n") {
+            return false;
+        }
+        let left = range.start.checked_sub(1).and_then(|at| text.get_char(at));
+        let right = text.get_char(range.end);
+        let first = replacement.chars().next().or(right);
+        let last = replacement.chars().next_back().or(left);
+        !(left == Some('\r') && first == Some('\n') || last == Some('\r') && right == Some('\n'))
+    }
+}
+
+impl std::ops::Deref for SourceRevision {
+    type Target = Rope;
+    fn deref(&self) -> &Rope { &self.text }
+}
 
 /// An immutable text revision. Cloning a snapshot shares all its text.
 #[derive(Clone)]
 pub struct Snapshot {
-    rope: Arc<Rope>,
+    rope: Arc<SourceRevision>,
     recent_edit: Option<usize>,
 }
 
@@ -338,11 +406,14 @@ impl Snapshot {
         if start == end && replacement.is_empty() {
             return Some(self.clone());
         }
-        let mut text = (*self.rope).clone();
+        let projection = self.rope.cached_projection().filter(|index| {
+            SourceRevision::can_reuse_projection(&self.rope, &(start..end), replacement, index)
+        });
+        let mut text = self.rope.text.clone();
         text.remove(start..end);
         text.insert(start, replacement);
         Some(Self {
-            rope: Arc::new(text),
+            rope: Arc::new(SourceRevision::new(text, projection.as_ref())),
             recent_edit: Some(bytes.start),
         })
     }
@@ -350,20 +421,31 @@ impl Snapshot {
 
 /// Source coordinates with each CRLF pair projected to one scalar.
 ///
-/// Build explicitly on a worker: construction scans source once and stores only
-/// the scalar positions inside CRLF pairs, while retaining the immutable rope.
+/// Build explicitly on a worker when no live verified cache exists. Construction
+/// then scans source once, storing only CRLF interior scalar positions and a
+/// retained immutable rope. `try_new` never scans or waits for the cache lock.
 /// It does not copy source text or change Buffer's synchronous opening path.
 /// Bare CR, NUL, combining marks and astral characters each remain one scalar;
 /// visible replacement glyphs and prose folding belong to the host projection.
 pub struct SourceProjection {
     source: Snapshot,
-    crlf: Vec<usize>,
+    crlf: Arc<Vec<usize>>,
 }
 
 impl SourceProjection {
     pub fn new(source: Snapshot) -> Self {
-        let crlf = Self::crlf_positions(source.rope.chunks());
+        let crlf = source.rope.cached_projection().unwrap_or_else(|| {
+            let index = Arc::new(Self::crlf_positions(source.rope.chunks()));
+            source.rope.cache_projection(&index);
+            index
+        });
         Self { source, crlf }
+    }
+
+    /// Reuse a live verified vector without scanning or waiting for its cache lock.
+    pub fn try_new(source: Snapshot) -> Option<Self> {
+        let crlf = source.rope.cached_projection()?;
+        Some(Self { source, crlf })
     }
 
     fn crlf_positions<'a>(chunks: impl Iterator<Item = &'a str>) -> Vec<usize> {
@@ -470,7 +552,7 @@ impl Buffer {
     fn with_rope(text: Rope) -> Self {
         Self {
             current: Snapshot {
-                rope: Arc::new(text),
+                rope: Arc::new(SourceRevision::new(text, None)),
                 recent_edit: None,
             },
         }
@@ -490,7 +572,7 @@ impl Buffer {
             return Err(EditError::StaleSnapshot);
         }
         self.current = Snapshot {
-            rope: Arc::new((*saved.rope).clone()),
+            rope: Arc::new(SourceRevision::new(saved.rope.text.clone(), saved.rope.cached_projection().as_ref())),
             recent_edit: saved.recent_edit,
         };
         Ok(())
@@ -542,15 +624,21 @@ impl Buffer {
         }
         if let Some((first, _)) = changes.first() {
             let recent_edit = Some(base.rope.char_to_byte(first.start));
-            let mut text = (*base.rope).clone();
+            let mut projection = base.rope.cached_projection();
+            let mut text = base.rope.text.clone();
             // Later replacements cannot move the earlier source coordinates.
             for (range, replacement) in changes.into_iter().rev() {
+                if projection.as_ref().is_some_and(|index| {
+                    !SourceRevision::can_reuse_projection(&text, &range, replacement.as_ref(), index)
+                }) {
+                    projection = None;
+                }
                 let start = range.start;
                 text.remove(range);
                 text.insert(start, replacement.as_ref());
             }
             self.current = Snapshot {
-                rope: Arc::new(text),
+                rope: Arc::new(SourceRevision::new(text, projection.as_ref())),
                 recent_edit,
             };
         }

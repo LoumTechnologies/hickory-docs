@@ -40,7 +40,7 @@ size_t hick_editor_utf16_length(const HickEditorSnapshot *snapshot);
 size_t hick_editor_scalar_length(const HickEditorSnapshot *snapshot);
 int32_t hick_editor_scalar_to_utf16(const HickEditorSnapshot *snapshot, size_t scalar, size_t *out);
 int32_t hick_editor_utf16_to_scalar(const HickEditorSnapshot *snapshot, size_t utf16, size_t *out);
-/* Explicit CRLF-to-one-scalar index, retaining its immutable source. Construction
+/* Explicit CRLF-to-one-scalar index, retaining its immutable source. A cache miss
  * scans source once; call on a worker before publishing this optional capability.
  * Close each returned handle once. Null open returns null; null close is allowed.
  * Other scalars keep their count. No prose/layout/rendering markers are inserted.
@@ -48,6 +48,11 @@ int32_t hick_editor_utf16_to_scalar(const HickEditorSnapshot *snapshot, size_t u
  * Mapping accepts EOF, refuses surrogate/CRLF interiors and invalid/null outputs,
  * and leaves out unchanged on failure. Null projection length is zero. */
 HickEditorProjection *hick_editor_projection_open(const HickEditorSnapshot *snapshot);
+/* No source scan or cache-lock wait. NULL means a cold, expired, busy or unproven
+ * cache: queue projection_open on a worker. Keep the old projection alive while
+ * editing and trying the new snapshot; snapshots alone do not retain its vector.
+ * A returned handle owns its source, and still needs exact-revision admission. */
+HickEditorProjection *hick_editor_projection_try_open(const HickEditorSnapshot *snapshot);
 void hick_editor_projection_close(HickEditorProjection *projection);
 bool hick_editor_projection_matches(const HickEditorProjection *projection, const HickEditorSnapshot *snapshot);
 size_t hick_editor_projection_length(const HickEditorProjection *projection);
