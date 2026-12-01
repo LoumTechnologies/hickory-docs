@@ -10263,6 +10263,10 @@ Small mounted fixtures cannot establish these whole-document coordinates, and
 zero visual advance does not establish that assistive text omits metadata.
 Retain failed whole-window receipts even when rendering and small accessibility
 checks pass; do not accept the mounted slice as the accessible document.
+Also query a word near document EOF through `get_contents_at` and compare both
+its text and returned document offsets with stock GTK. A prototype that fixes
+full text and caret methods while inheriting mounted-buffer word lookup must
+still fail this gate. A passing direct text read is not whole-interface parity.
 
 <gtkhost:copy id="editor-gtk-accessibility">
 void check_accessible_window(GtkWindow *window, const std::filesystem::path &directory) {
@@ -10273,13 +10277,16 @@ void check_accessible_window(GtkWindow *window, const std::filesystem::path &dir
     const PointerText fixture(source);
     const auto expected_caret = size_t(g_utf8_strlen(fixture.display.c_str(), fixture.display.size()));
     bool passed = true;
+    std::string stock_word;
+    unsigned int stock_word_start = 0, stock_word_end = 0;
     for (bool embedded : {false, true}) {
         auto *editor = embedded ? mount(window, source) : nullptr;
         auto *view = editor ? editor_text_view(editor) : mount_stock_view(window, fixture.display, GTK_WRAP_WORD_CHAR);
         if (editor) editor_set_native_wrap(editor, GTK_WRAP_WORD_CHAR);
         require(GTK_IS_ACCESSIBLE_TEXT(view), "Window replay has no native accessible text");
         auto *accessible = GTK_ACCESSIBLE_TEXT(view); auto *api = GTK_ACCESSIBLE_TEXT_GET_IFACE(accessible);
-        require(api->get_contents && api->get_caret_position && api->set_caret_position, "Window accessibility API is incomplete");
+        require(api->get_contents && api->get_contents_at && api->get_caret_position && api->set_caret_position,
+            "Window accessibility API is incomplete");
         if (editor) require(editor_reveal(editor, fixture.native_source.back()), "Could not reveal accessible source tail");
         else require(api->set_caret_position(accessible, expected_caret), "Stock accessible tail was refused");
         const auto deadline = g_get_monotonic_time() + 300 * G_TIME_SPAN_MILLISECOND;
@@ -10292,6 +10299,21 @@ void check_accessible_window(GtkWindow *window, const std::filesystem::path &dir
         if (count && data[count - 1] == '\0') --count;
         const std::string actual(data, count);
         const auto caret = api->get_caret_position(accessible);
+        const auto word_probe = static_cast<unsigned int>(expected_caret - 10);
+        unsigned int word_start = 0, word_end = 0;
+        const std::unique_ptr<GBytes, decltype(&g_bytes_unref)> word_bytes(
+            api->get_contents_at(accessible, word_probe, GTK_ACCESSIBLE_TEXT_GRANULARITY_WORD, &word_start, &word_end), g_bytes_unref);
+        require(bool(word_bytes), "Window accessibility returned no word contents");
+        gsize word_size = 0; const auto *word_data = static_cast<const char *>(g_bytes_get_data(word_bytes.get(), &word_size));
+        if (word_size && word_data[word_size - 1] == '\0') --word_size;
+        const std::string word(word_data, word_size);
+        if (!embedded) {
+            require(word_start <= word_probe && word_end > word_probe && word_end <= expected_caret,
+                "Stock accessible word does not contain its requested document offset");
+            stock_word = word; stock_word_start = word_start; stock_word_end = word_end;
+        }
+        const bool word_matches = word == stock_word && word_start == stock_word_start && word_end == stock_word_end;
+        std::ofstream(directory / (stem + "-word.txt"), std::ios::binary) << word;
         const auto head = editor ? editor_source_offset(editor, 0).value() : 0;
         int prefix = 0;
         while (editor && prefix < gtk_text_buffer_get_char_count(gtk_text_view_get_buffer(view))
@@ -10310,11 +10332,12 @@ void check_accessible_window(GtkWindow *window, const std::filesystem::path &dir
                 << "\nsourceHead=" << head << "\ncontextScalars=" << prefix << "\naccessibleCaret=" << caret
                 << "\ncontentsMatch=" << contents_match << "\ncaretMatches=" << caret_matches
                 << "\nheadAccepted=" << accepted << "\nheadSourceAnchor=" << selected->anchor << "\nheadSourceCaret=" << selected->caret
-                << "\nheadMatches=" << head_matches << '\n';
+                << "\nheadMatches=" << head_matches << "\nwordProbe=" << word_probe
+                << "\nwordStart=" << word_start << "\nwordEnd=" << word_end << "\nwordMatches=" << word_matches << '\n';
         require(bool(receipt), "Could not retain accessible window receipt");
-        passed = contents_match && caret_matches && head_matches && passed;
+        passed = contents_match && caret_matches && head_matches && word_matches && passed;
     }
-    require(passed, "GTK accessible window does not expose whole source text and source-coordinate caret actions");
+    require(passed, "GTK accessible window does not expose whole source text, word ranges and source-coordinate caret actions");
 #else
     throw std::runtime_error("Accessible window replay requires GTK 4.22 headers and runtime");
 #endif

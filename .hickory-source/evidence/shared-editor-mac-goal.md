@@ -386,6 +386,56 @@ Wayland, and other explicitly unverified cases in the record remain visible
 follow-ups. Platform variants such as Android ARM/16 KB pages are additional
 unverified configurations, not evidence that the tested x86_64 emulator failed.
 
+### GTK source-query prototype and whole-word gate — 2026-12-01
+
+A private GTK interface prototype uses the shared source projection for full
+contents, caret queries, range queries/setters and caret setters. Against the
+original three-part whole-document check, it exposes all 30000 normalized source
+scalars without the two rendering markers, reports EOF caret30000 and maps
+accessible caret zero to authored source zero from mounted head18854. The
+production adapter is unchanged. These are direct native-interface observations,
+not external AT-SPI/screenreader acceptance.
+
+The small native suite catches the first prototype's range direction: a range
+starting at4 with length6 must leave the caret at4 as stock GTK does, not10.
+The revised prototype sets anchor=end/caret=start, then passes the existing
+small-file text/range, Unicode edit and history suite. Preserve the initial
+failed direction receipt rather than counting every native attempt as passing.
+
+The maintained whole-document gate now also calls `get_contents_at` for WORD
+near EOF and compares both text and returned document offsets against stock.
+Stock returns29989..30000 for probe29990. The prototypes still inherit that
+callback and fail the expanded check even though full contents, EOF caret and
+head action pass. Both the retained production runtime and a production-adapter
+build linked against current Rust also fail the expanded gate: only11815 source
+scalars are exposed, accessible zero reaches source18913, and word lookup is
+wrong. This guards against calling a few corrected getters full accessibility.
+
+Seven retained native roots finish without timeout and reap owned Xvfb: the
+old three-part prototype check and corrected small suite pass; the initial small
+suite, two expanded prototype checks and two production controls fail. These are
+scoped observations, not seven editor passes. The dedicated full-feature Rust
+build leaves earlier runtime libraries intact. An initial prototype link used
+the old library search path; corrected build helpers use the current isolated
+library and record its actual loaded path.
+
+The candidate remains private. It constructs the index lazily and synchronously
+and uses full-range C++ projection allocation during text reads; responsiveness
+and memory acceptance are not established. Granular lookup, geometry/attributes,
+notifications and capability arrival still need coherent source-coordinate
+handling. Do not ship this partial interface or treat the small-suite pass as a
+substitute for the failing whole-document check.
+
+Transfer ignored `target/editor-handoff/gtk-a11y-source-replay.tar.gz`
+separately for 139 checksum-verified payloads: exact prototype/production C++
+and verifier variants, current Rust source/library and retained production
+library, seven raw run roots, successful/failed controls, PNGs and helpers.
+SHA-256: `75ee8e2e685e7e969c1bfa89673ce36eebc95e37809e675eeb0a8fd3cd1ec642`.
+Source pairing for the older production Rust runtime remains with earlier
+records; the current-Rust control is paired here. Cache integration, general
+shaping/styles, peers, performance and native Apple/Windows checks remain open,
+and the complete shared-editor goal stays unchanged.
+
 ### Shared CRLF projection index for accessibility coordinates — 2026-12-01
 
 The maintained `SourceProjection` retains an immutable source revision and maps
