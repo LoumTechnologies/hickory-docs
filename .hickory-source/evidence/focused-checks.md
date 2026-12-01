@@ -16,6 +16,70 @@ and linked against the installed native libraries because system package
 installation requires authentication. No application source was changed for
 that SDK setup.
 
+### GTK worker metadata applies during a held prose gesture without replacing its editor — 2026-12-01
+
+The new maintained `--pointer-prose-late-only NEW_DIRECTORY` profile verifies
+worker preparation, GTK-thread admission, native text application and later paint
+as distinct phases. It uses the same 240 declared two-line Unicode/CRLF paragraphs
+as the preclassified profile. The worker prepares those declared source endings;
+it does not discover Markdown semantics or benchmark parsing throughput. Literal
+source remains readable and independently source-mapped before application.
+
+Start the worker after native marks have extended the forward drag. The replay
+requests 400/600 forward/backward motions at 10 ms intervals and a one-second
+held pause after forward step 150. Submit a ready packet during that pause, then
+wait until a declared CRLF actually appears as a native space. Query the surface
+pointer mask to prove button 1 remains held, and require unchanged native motion
+counts between admission and application. At that point the exact source anchor
+and caret, native editor/buffer identity and source revision must remain unchanged.
+The CRLF-to-space source bounds and complete-paragraph native row starts are
+checked independently; native balanced rows differ from a same-context greedy
+Pango layout. Input resumes afterward under the existing strict direction,
+anchor, native-text, source-mapping and real Copy/Cut/Undo assertions.
+
+Rebuilt full Markdown/Yrs/rooms and plain optional-features-off hosts both passed
+with native terminal exit zero and no timeout. The full run launched/observed-ready/
+admitted/applied the packet at approximately 1.005/1.026/1.696/1.778 seconds;
+the plain run at 1.013/1.035/1.685/1.769 seconds. These include deliberate replay
+coordination and polling, not a latency or throughput budget. Full native motion
+counts stayed 96/96 across admission/application with selection `0..16952` intact;
+plain counts stayed 95/95 with `0..16782` intact. Both preserve native view/buffer
+identity and the captured source revision. Full forward/backward native mark
+counts were 767/1037 and plain counts 759/1032. All eight direction receipts retain
+anchors and report no reversal, with mounted source heads spanning 0..34460 and
+returning to source zero. Copy retains the complete selected authored CRLF range;
+Cut/Undo restores exact source and directed selection.
+
+Screenshots wait for a subsequent native after-paint and a non-empty scene. Full
+paint counts advance 116→117 before capture at 1.803 seconds, and plain 117→118
+before capture at 1.793 seconds; button 1 remains held. Source text can be applied
+before a paintable scene exists. The first full maintained run passed its arrival
+assertions but failed an immediate scene capture; it is retained and is not
+counted as a terminal pass. The final profile requires the distinct paint receipt
+and actual image rather than accepting a pending capture or forcing a frame.
+
+Earlier unpaused probes made two driver mistakes: a device modifier query did
+not establish button state, and a successful admission was treated as immediate
+projected text. The byte trace showed literal LF at byte 180 immediately after
+admission, matching the adapter's queued projection. Those diagnostics are not
+reported as component failures. The public header now clarifies that true queues
+projection and is not a native-text completion receipt. Production adapter logic
+is unchanged from `da8d8b2f8`.
+
+The final full host also passed the preclassified prose profile and focused
+paragraph attachment/stale or busy metadata, exact editing/Copy/Undo, 128-line
+reading/resize/clear and replica checks. No broad regression or post-commit status
+monitoring ran. The separately transferable local capture archive is
+`target/editor-handoff/gtk-prose-worker-arrival.tar.gz` (4,560,509 bytes,
+SHA-256 `33e15bb5eb19ba314e469c640bba7fc8461932cc1cbda2cfb8f58c657820a97a`).
+All 193 payload checksums passed after extraction. It retains final raw state,
+layout/paint receipts, screenshots/CSV, diagnostic failures and source/binary hashes.
+This establishes controlled held-pause application plus continued dragging in
+X11/Cairo at the recorded font/allocation. It does not establish application under
+uninterrupted motion, large-load input latency, live IME/peer traffic at arrival,
+word/touch/Wayland variants or native Apple/Windows behavior. Those remain part of
+the full goal and host handoff.
+
 ### GTK dragging crosses projected prose paragraphs in both directions — 2026-12-01
 
 The new maintained `--pointer-prose-fast-only NEW_DIRECTORY` profile exercises

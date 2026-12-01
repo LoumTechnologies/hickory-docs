@@ -67,6 +67,8 @@ std::shared_ptr<const ProseEndings> prepare_prose_endings(SharedSource source, s
 // GTK-thread admission is constant-time. False for stale source or an active native edit/IME.
 // nullptr is refused; a valid empty classification clears folding.
 // The document model owns classification and ordering of same-revision requests.
+// True queues projection on the GTK loop; it does not mean native text changed yet.
+// Existing readable text and its source mapping remain mounted until projection applies.
 bool editor_set_prose_endings(GtkWidget *editor, std::shared_ptr<const ProseEndings> endings);
 // False when this build has no Markdown support.
 bool editor_enable_table_preview(GtkWidget *editor, bool enabled);

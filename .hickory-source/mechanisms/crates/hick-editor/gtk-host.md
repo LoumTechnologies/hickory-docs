@@ -86,6 +86,8 @@ std::shared_ptr<const ProseEndings> prepare_prose_endings(SharedSource source, s
 // GTK-thread admission is constant-time. False for stale source or an active native edit/IME.
 // nullptr is refused; a valid empty classification clears folding.
 // The document model owns classification and ordering of same-revision requests.
+// True queues projection on the GTK loop; it does not mean native text changed yet.
+// Existing readable text and its source mapping remain mounted until projection applies.
 bool editor_set_prose_endings(GtkWidget *editor, std::shared_ptr<const ProseEndings> endings);
 // False when this build has no Markdown support.
 bool editor_enable_table_preview(GtkWidget *editor, bool enabled);
@@ -7383,8 +7385,220 @@ Classification is already attached here: this is not evidence of parsing or
 classification arriving during a held gesture, richer preview tools, touch,
 Wayland or resize/font changes while dragging.
 
+### Observe admission and application during a held gesture
+
+`editor_set_prose_endings` admits matching metadata and queues projection. Its
+true return is not a native-render completion receipt. Keep testing literal
+mounted text until a declared ending actually becomes a projected space; the
+native scalar/source mapping remains independently checkable in either state.
+The first unpaused probe incorrectly expected immediate projected bytes and is
+retained as a driver error, not a component failure.
+
+For `--pointer-prose-late-only NEW_DIRECTORY`, start a worker after real native
+marks have extended the forward drag. Deliver its result during a one-second
+replay pause after 150 motions, with button 1 still held. Observe native motion
+counts in a separate passive controller, so no new pointer input can explain a
+selection change between admission and visible application. Query the surface's
+pointer mask; the device modifier property did not establish button state in
+the initial driver. The pause is part of the requested input sequence, not an
+event discarded by the editor. Motion resumes afterward under the same strict
+source-direction, mapping and clipboard/history assertions.
+
+At application, require the exact directed source selection, native view/buffer
+identity and captured source revision to survive. Prove the projected CRLF bounds
+and compare actual rows of a complete paragraph with native greedy Pango rows at
+the same width/font. Retain both row arrays, timing/admission/application phases,
+button/motion evidence, and literal/arrival screenshots. Text application and a
+rendered scene are separate phases too: observe a subsequent native after-paint,
+then capture a non-empty cached scene. A pending paintable is not an accepted
+screenshot. Retain a separate paint receipt; do not force a frame or block input
+while waiting for it. Hold the observed native
+objects alive and remove the passive controller before its stack owner expires;
+the worker captures immutable source, never GTK objects. This is small-fixture
+admission/application evidence, not a parsing-throughput benchmark or live IME.
+
+<gtkhost:copy id="editor-gtk-prose-arrival-replay">
+class PointerProseArrival {
+public:
+    PointerProseArrival(GtkWindow *window, GtkTextView *view, GtkWidget *editor, const PointerText &fixture,
+                        std::filesystem::path prefix, bool enabled)
+        : window_(window), view_(view), editor_(editor), fixture_(fixture), prefix_(std::move(prefix)), enabled_(enabled && editor) {
+        if (!enabled_) return;
+        buffer_ = gtk_text_view_get_buffer(view_);
+        source_ = editor_capture_source(editor_);
+        require(bool(source_), "Could not capture the source before deferred prose input");
+        clock_ = gtk_widget_get_frame_clock(GTK_WIDGET(view_));
+        require(clock_, "Deferred prose has no native frame clock");
+        g_object_ref(view_); g_object_ref(buffer_); g_object_ref(clock_);
+        paint_handler_ = g_signal_connect_after(clock_, "after-paint", G_CALLBACK(+[](GdkFrameClock *, gpointer data) {
+            ++static_cast<PointerProseArrival *>(data)->paints_;
+        }), this);
+        motion_ = gtk_event_controller_legacy_new();
+        gtk_event_controller_set_propagation_phase(motion_, GTK_PHASE_CAPTURE);
+        g_signal_connect(motion_, "event", G_CALLBACK(+[](GtkEventControllerLegacy *, GdkEvent *event, gpointer data) -> gboolean {
+            if (gdk_event_get_event_type(event) == GDK_MOTION_NOTIFY) {
+                auto &arrival = *static_cast<PointerProseArrival *>(data);
+                arrival.last_motion_ = g_get_monotonic_time(); ++arrival.motions_;
+            }
+            return FALSE;
+        }), this);
+        gtk_widget_add_controller(GTK_WIDGET(view_), motion_);
+    }
+    ~PointerProseArrival() {
+        if (motion_) gtk_widget_remove_controller(GTK_WIDGET(view_), motion_);
+        if (enabled_) {
+            g_signal_handler_disconnect(clock_, paint_handler_);
+            g_object_unref(clock_); g_object_unref(buffer_); g_object_unref(view_);
+        }
+    }
+    PointerProseArrival(const PointerProseArrival &) = delete;
+    bool ready() const { return !enabled_ || rendered_; }
+    bool projected() const { return !enabled_ || applied_; }
+    void capture_literal() const {
+        if (!enabled_) return;
+        GtkTextIter iter;
+        gtk_text_buffer_get_iter_at_offset(buffer_, &iter, int(fixture_.folded.front()));
+        require(gtk_text_iter_get_char(&iter) == '\n', "Deferred prose did not begin with readable literal source");
+        check_text(editor_, fixture_.source);
+        capture_text_view(window_, view_, prefix_.string() + "-literal.png");
+    }
+    void observe(gint64 now, gint64 began, size_t marks) {
+        if (!enabled_) return;
+        require(editor_text_view(editor_) == view_ && gtk_text_view_get_buffer(view_) == buffer_, "Deferred metadata replaced a native editor surface");
+        if (applied_) { capture_after_paint(began); return; }
+        if (now - began <= G_TIME_SPAN_SECOND) return;
+        if (!started_) {
+            require(marks > 0, "No native drag preceded the classification worker");
+            started_ = now - began; launch_marks_ = marks;
+            work_ = std::async(std::launch::async, [source = source_, starts = fixture_.folded] {
+                return prepare_prose_endings(source, starts);
+            });
+        }
+        if (!submitted_ && work_.wait_for(std::chrono::milliseconds(0)) == std::future_status::ready) {
+            if (!ready_observed_) ready_observed_ = now - began;
+            if (now - last_motion_ > 120 * G_TIME_SPAN_MILLISECOND) {
+                require(button_held(), "Deferred prose missed the held native quiet interval");
+                before_ = editor_source_selection(editor_);
+                submission_motions_ = motions_;
+                auto endings = work_.get();
+                require(before_ && bool(endings) && editor_set_prose_endings(editor_, std::move(endings)),
+                    "Could not admit worker metadata during a held gesture");
+                submitted_ = now - began; submission_marks_ = marks;
+            }
+        }
+        if (!submitted_) return;
+        const auto head = editor_source_offset(editor_, 0).value();
+        GtkTextIter last;
+        gtk_text_buffer_get_end_iter(buffer_, &last);
+        const auto tail = editor_source_offset(editor_, gtk_text_iter_get_offset(&last)).value();
+        const auto ending = std::lower_bound(fixture_.folded.begin(), fixture_.folded.end(), head);
+        require(ending != fixture_.folded.end() && *ending + 2 <= tail, "No complete declared ending in the arrival window");
+        const auto base = std::lower_bound(fixture_.native_source.begin(), fixture_.native_source.end(), head);
+        const auto join = std::lower_bound(fixture_.native_source.begin(), fixture_.native_source.end(), *ending) - base;
+        GtkTextIter iter;
+        gtk_text_buffer_get_iter_at_offset(buffer_, &iter, int(join));
+        const auto scalar = gtk_text_iter_get_char(&iter);
+        require(scalar == '\n' || scalar == ' ', "Unexpected native soft-ending character");
+        if (scalar == '\n') return; // Admission queues projection; it is not a completion receipt.
+        const auto after = editor_source_selection(editor_);
+        require(button_held() && motions_ == submission_motions_, "Projection arrived outside the controlled held pause");
+        require(after && before_->anchor == after->anchor && before_->caret == after->caret,
+            "Applied paragraph metadata changed the directed source selection");
+        require(editor_text_view(editor_) == view_ && gtk_text_view_get_buffer(view_) == buffer_
+            && hick_editor_snapshot_matches(source_.get(), editor_snapshot(editor_)), "Metadata replaced the editor or source revision");
+        require(editor_source_offset(editor_, int(join)).value() == *ending
+            && editor_source_offset(editor_, int(join + 1)).value() == *ending + 2, "Arrived space lost its authored CRLF bounds");
+        const std::unique_ptr<GKeyFile, decltype(&g_key_file_unref)> result(g_key_file_new(), g_key_file_unref);
+        require(prove_balancing(head, tail, result.get()), "Arrived prose never differed from native greedy layout");
+        const auto number = [&](const char *key, gint64 value) { g_key_file_set_int64(result.get(), "arrival", key, value); };
+        number("workerLaunchedUs", started_); number("workerReadyObservedUs", ready_observed_);
+        number("admittedUs", submitted_); number("appliedUs", now - began);
+        number("marksAtLaunch", launch_marks_); number("marksAtAdmission", submission_marks_); number("marksAtApplication", marks);
+        number("motionsAtAdmission", submission_motions_); number("motionsAtApplication", motions_);
+        number("sourceAnchorBefore", before_->anchor); number("sourceCaretBefore", before_->caret);
+        number("sourceAnchorAfter", after->anchor); number("sourceCaretAfter", after->caret);
+        number("sourceHead", head); number("sourceTail", tail); number("projectedEndingSource", *ending);
+        for (const auto *key : {"button1Held", "editorIdentityPreserved", "bufferIdentityPreserved", "sourceRevisionPreserved"})
+            g_key_file_set_boolean(result.get(), "arrival", key, TRUE);
+        require(g_key_file_save_to_file(result.get(), (prefix_.string() + "-arrival.ini").c_str(), nullptr), "Could not retain metadata arrival proof");
+        applied_ = true;
+        applied_at_ = now - began;
+        application_paints_ = paints_;
+    }
+private:
+    void capture_after_paint(gint64 began) {
+        if (rendered_ || paints_ <= application_paints_ || !button_held()) return;
+        const auto pixels = capture_widget(window_, GTK_WIDGET(view_), prefix_.string() + "-arrival.png", true);
+        if (pixels.empty()) return;
+        const auto range = editor_source_selection(editor_);
+        require(range && hick_editor_snapshot_matches(source_.get(), editor_snapshot(editor_)), "Arrival paint changed source revision");
+        const std::unique_ptr<GKeyFile, decltype(&g_key_file_unref)> result(g_key_file_new(), g_key_file_unref);
+        g_key_file_set_int64(result.get(), "render", "projectionAppliedUs", applied_at_);
+        g_key_file_set_int64(result.get(), "render", "captureCompletedUs", g_get_monotonic_time() - began);
+        g_key_file_set_int64(result.get(), "render", "paintsAtApplication", application_paints_);
+        g_key_file_set_int64(result.get(), "render", "paintsAtCapture", paints_);
+        g_key_file_set_int64(result.get(), "render", "sourceAnchorAtCapture", range->anchor);
+        g_key_file_set_int64(result.get(), "render", "sourceCaretAtCapture", range->caret);
+        g_key_file_set_boolean(result.get(), "render", "button1Held", TRUE);
+        require(g_key_file_save_to_file(result.get(), (prefix_.string() + "-render.ini").c_str(), nullptr), "Could not retain arrival paint proof");
+        rendered_ = true;
+    }
+    bool button_held() const {
+        auto *pointer = gdk_seat_get_pointer(gdk_display_get_default_seat(gdk_display_get_default()));
+        GdkModifierType mask = GdkModifierType(0); double x = 0, y = 0;
+        gdk_surface_get_device_position(gtk_native_get_surface(GTK_NATIVE(window_)), pointer, &x, &y, &mask);
+        return (mask & GDK_BUTTON1_MASK) != 0;
+    }
+    bool prove_balancing(size_t head, size_t tail, GKeyFile *result) const {
+        const auto base = std::lower_bound(fixture_.native_source.begin(), fixture_.native_source.end(), head);
+        require(base != fixture_.native_source.end() && *base == head, "Arrival window starts outside the authored scalar index");
+        int checked = 0;
+        for (size_t i = 0; i < fixture_.folded.size(); ++i) {
+            const auto begin = fixture_.folded[i] - fixture_.folded.front();
+            const auto next = i + 1 < fixture_.folded.size() ? fixture_.folded[i + 1] - fixture_.folded.front() : fixture_.native_source.back();
+            if (begin < head || next > tail) continue;
+            const auto first = int(std::lower_bound(fixture_.native_source.begin(), fixture_.native_source.end(), begin) - base);
+            const auto last = int(std::lower_bound(fixture_.native_source.begin(), fixture_.native_source.end(), next - 4) - base);
+            GtkTextIter start, end;
+            gtk_text_buffer_get_iter_at_offset(buffer_, &start, first);
+            gtk_text_buffer_get_iter_at_offset(buffer_, &end, last);
+            require(gtk_text_iter_starts_line(&start) && gtk_text_iter_ends_line(&end), "Arrived paragraph has incorrect native hard boundaries");
+            const std::unique_ptr<char, decltype(&g_free)> text(gtk_text_buffer_get_text(buffer_, &start, &end, TRUE), g_free);
+            const std::unique_ptr<PangoLayout, decltype(&g_object_unref)> greedy(gtk_widget_create_pango_layout(GTK_WIDGET(view_), text.get()), g_object_unref);
+            GdkRectangle visible; gtk_text_view_get_visible_rect(view_, &visible);
+            pango_layout_set_width(greedy.get(), (visible.width - gtk_text_view_get_left_margin(view_) - gtk_text_view_get_right_margin(view_)) * PANGO_SCALE);
+            pango_layout_set_wrap(greedy.get(), PANGO_WRAP_WORD_CHAR);
+            std::vector<int> greedy_starts, actual_starts{0};
+            for (int row = 0; row < pango_layout_get_line_count(greedy.get()); ++row)
+                greedy_starts.push_back(int(g_utf8_strlen(text.get(), pango_layout_line_get_start_index(pango_layout_get_line_readonly(greedy.get(), row)))));
+            auto row = start;
+            while (gtk_text_view_forward_display_line(view_, &row) && gtk_text_iter_get_line(&row) == gtk_text_iter_get_line(&start)
+                && gtk_text_iter_compare(&row, &end) < 0) actual_starts.push_back(gtk_text_iter_get_offset(&row) - first);
+            if (actual_starts != greedy_starts) {
+                g_key_file_set_int64(result, "layout", "paragraphSourceStart", begin);
+                g_key_file_set_integer_list(result, "layout", "nativeBalancedStarts", actual_starts.data(), actual_starts.size());
+                g_key_file_set_integer_list(result, "layout", "nativeGreedyStarts", greedy_starts.data(), greedy_starts.size());
+                return true;
+            }
+            if (++checked == 4) break;
+        }
+        return false;
+    }
+    GtkWindow *window_; GtkTextView *view_; GtkWidget *editor_; GtkTextBuffer *buffer_ = nullptr;
+    const PointerText &fixture_; std::filesystem::path prefix_; bool enabled_, applied_ = false;
+    SharedSource source_; GtkEventController *motion_ = nullptr;
+    GdkFrameClock *clock_ = nullptr; gulong paint_handler_ = 0;
+    size_t paints_ = 0, application_paints_ = 0; gint64 applied_at_ = 0; bool rendered_ = false;
+    gint64 last_motion_ = 0, started_ = 0, ready_observed_ = 0, submitted_ = 0;
+    size_t motions_ = 0, submission_motions_ = 0, launch_marks_ = 0, submission_marks_ = 0;
+    std::optional<SourceSelection> before_;
+    std::future<std::shared_ptr<const ProseEndings>> work_;
+};
+
+</gtkhost:copy>
+
 <gtkhost:copy id="editor-gtk-pointer-vertical-replay">
-void check_pointer_vertical(GtkWindow *window, const std::filesystem::path &directory, bool partial_only, bool fast = false, bool code = false, bool prose = false) {
+void check_pointer_vertical(GtkWindow *window, const std::filesystem::path &directory, bool partial_only, bool fast = false, bool code = false, bool prose = false, bool late = false) {
 #ifdef GDK_WINDOWING_X11
     require(GDK_IS_X11_DISPLAY(gdk_display_get_default()), "Run vertical pointer replay on an owned X11 display");
     std::string rows;
@@ -7417,17 +7631,21 @@ void check_pointer_vertical(GtkWindow *window, const std::filesystem::path &dire
     }
     const PointerText multiline(std::move(rows), std::move(soft)), oversized(std::move(line));
     struct Case { const char *name; const PointerText *text; GtkWrapMode wrap; };
-    const std::vector<Case> cases = prose ? std::vector<Case>{{"prose", &multiline, GTK_WRAP_WORD_CHAR}}
+    const std::vector<Case> cases = prose ? std::vector<Case>{{late ? "prose-late" : "prose", &multiline, GTK_WRAP_WORD_CHAR}}
         : code ? std::vector<Case>{{"code", &multiline, GTK_WRAP_WORD_CHAR}}
         : partial_only ? std::vector<Case>{{"partial", &oversized, GTK_WRAP_WORD_CHAR}}
         : std::vector<Case>{{"rows", &multiline, GTK_WRAP_NONE}, {"wrapped", &multiline, GTK_WRAP_WORD_CHAR},
                             {"partial", &oversized, GTK_WRAP_WORD_CHAR}};
     for (const auto &test : cases) {
         const auto &fixture = *test.text;
+        std::optional<PointerText> literal;
+        if (late) literal.emplace(fixture.source);
         int stock_break = -1;
         const auto replay = [&](GtkTextView *view, GtkWidget *editor, const char *profile) {
             auto *buffer = gtk_text_view_get_buffer(view);
+            PointerProseArrival arrival(window, view, editor, fixture, directory / (std::string(test.name) + "-" + profile), late);
             settle_viewport();
+            arrival.capture_literal();
             if (code) {
                 const auto protected_string = [&] {
                     GtkTextIter first, begin, end;
@@ -7450,7 +7668,7 @@ void check_pointer_vertical(GtkWindow *window, const std::filesystem::path &dire
                     "Code pointer fixture did not distinguish protected strings from native greedy wrapping");
                 capture_text_view(window, view, directory / (std::string(test.name) + "-" + profile + "-initial.png"));
             }
-            if (prose) {
+            if (prose && (!late || !editor)) {
                 const auto folded = std::lower_bound(fixture.native_source.begin(), fixture.native_source.end(), fixture.folded.front());
                 require(folded != fixture.native_source.end() && *folded == fixture.folded.front(), "Prose fixture split its first declared ending");
                 const auto join = int(folded - fixture.native_source.begin());
@@ -7523,6 +7741,7 @@ void check_pointer_vertical(GtkWindow *window, const std::filesystem::path &dire
                     const auto now = g_get_monotonic_time();
                     if (now < next_sample) return;
                     next_sample = now + 20 * G_TIME_SPAN_MILLISECOND;
+                    if (!backward) arrival.observe(now, began, progress.marks);
                     const auto range = selected(); require(bool(range), "Vertical source selection unavailable outside native dispatch");
                     progress.note(*range);
                     maximum = std::max(maximum, range->caret); minimum = std::min(minimum, range->caret);
@@ -7540,7 +7759,7 @@ void check_pointer_vertical(GtkWindow *window, const std::filesystem::path &dire
                             "Vertical native highlight does not clip the full directed source range");
                         GtkTextIter first; gtk_text_buffer_get_start_iter(buffer, &first);
                         const std::unique_ptr<char, decltype(&g_free)> text(gtk_text_buffer_get_text(buffer, &first, &last, TRUE), g_free);
-                        require(text && text.get() == fixture.selected_bytes({head, tail}, true), "Vertical window text does not match authored source");
+                        require(text && text.get() == (arrival.projected() ? fixture : *literal).selected_bytes({head, tail}, true), "Vertical window text does not match authored source");
                         const auto native_head = std::lower_bound(fixture.native_source.begin(), fixture.native_source.end(), head);
                         require(native_head != fixture.native_source.end() && *native_head == head,
                             "Vertical window starts inside a source scalar or CRLF");
@@ -7554,6 +7773,7 @@ void check_pointer_vertical(GtkWindow *window, const std::filesystem::path &dire
                 std::vector<std::string> motion;
                 const auto steps = (backward ? 120 : 80) * (fast ? 5 : 1);
                 for (int step = 0; step < steps; ++step) {
+                    if (late && !backward && step == 150) motion.insert(motion.end(), {"sleep", "1"});
                     const auto batch = std::vector<std::string>{"mousemove", "--window", xid, "--", "0",
                         std::to_string((backward ? (prose ? -200 : -100) : height + (prose ? 200 : 100)) + step % 2), "sleep", fast ? "0.01" : "0.05"};
                     motion.insert(motion.end(), batch.begin(), batch.end());
@@ -7561,6 +7781,7 @@ void check_pointer_vertical(GtkWindow *window, const std::filesystem::path &dire
                 motion.insert(motion.end(), {"mouseup", "1", "sleep", "0.2"});
                 dispatch_pointer(std::move(motion), observe, 8); observe(); progress.active = false;
                 const auto final = selected();
+                require(arrival.ready(), "Deferred metadata did not apply during the held forward gesture");
                 const std::unique_ptr<GKeyFile, decltype(&g_key_file_unref)> result(g_key_file_new(), g_key_file_unref);
                 g_key_file_set_boolean(result.get(), "progress", "anchorLost", progress.lost);
                 g_key_file_set_boolean(result.get(), "progress", "reversed", progress.reversed);
@@ -7569,6 +7790,8 @@ void check_pointer_vertical(GtkWindow *window, const std::filesystem::path &dire
                 g_key_file_set_integer(result.get(), "progress", "requestedMotionIntervalMs", fast ? 10 : 50);
                 g_key_file_set_integer(result.get(), "progress", "sentMotionSteps", steps);
                 g_key_file_set_integer(result.get(), "progress", "requestedOutsideDistancePixels", prose ? 200 : 100);
+                g_key_file_set_integer(result.get(), "progress", "requestedPauseMs", late && !backward ? 1000 : 0);
+                g_key_file_set_integer(result.get(), "progress", "requestedPauseAfterSteps", late && !backward ? 150 : -1);
                 require(g_key_file_save_to_file(result.get(), (directory / (stem + ".ini")).c_str(), nullptr),
                     "Could not retain vertical pointer progress result");
                 require(final && !progress.lost && final->anchor == start->anchor, "Vertical pointer lost its original source anchor");
@@ -7609,8 +7832,10 @@ void check_pointer_vertical(GtkWindow *window, const std::filesystem::path &dire
         if (code) editor_set_code_wrap(editor, true);
         if (prose) {
             editor_set_prose_wrap(editor, true);
-            auto endings = prepare_prose_endings(editor_capture_source(editor), fixture.folded);
-            require(bool(endings) && editor_set_prose_endings(editor, std::move(endings)), "Could not attach declared pointer paragraphs");
+            if (!late) {
+                auto endings = prepare_prose_endings(editor_capture_source(editor), fixture.folded);
+                require(bool(endings) && editor_set_prose_endings(editor, std::move(endings)), "Could not attach declared pointer paragraphs");
+            }
         }
         replay(editor_text_view(editor), editor, "rust");
     }
@@ -10113,17 +10338,18 @@ int main(int argc, char **argv) {
         }
         if (argc == 3 && (std::string_view(argv[1]) == "--pointer-vertical-only" || std::string_view(argv[1]) == "--pointer-wrapped-line-only"
             || std::string_view(argv[1]) == "--pointer-vertical-fast-only" || std::string_view(argv[1]) == "--pointer-wrapped-line-fast-only"
-            || std::string_view(argv[1]) == "--pointer-code-fast-only" || std::string_view(argv[1]) == "--pointer-prose-fast-only")) {
+            || std::string_view(argv[1]) == "--pointer-code-fast-only" || std::string_view(argv[1]) == "--pointer-prose-fast-only" || std::string_view(argv[1]) == "--pointer-prose-late-only")) {
             const auto directory = std::filesystem::path(argv[2]);
             require(std::filesystem::create_directory(directory), "Supply a new GTK vertical-pointer directory");
             require(gtk_init_check(), "GTK could not open a display");
             g_object_set(gtk_settings_get_default(), "gtk-enable-animations", FALSE, "gtk-cursor-blink", FALSE, nullptr);
-            auto *window = GTK_WINDOW(gtk_window_new()); gtk_window_set_default_size(window, std::string_view(argv[1]) == "--pointer-prose-fast-only" ? 150 : 560, 216);
+            auto *window = GTK_WINDOW(gtk_window_new()); gtk_window_set_default_size(window, (std::string_view(argv[1]) == "--pointer-prose-fast-only" || std::string_view(argv[1]) == "--pointer-prose-late-only") ? 150 : 560, 216);
             const std::string_view mode(argv[1]);
             check_pointer_vertical(window, directory, mode == "--pointer-wrapped-line-only" || mode == "--pointer-wrapped-line-fast-only",
                 mode == "--pointer-vertical-fast-only" || mode == "--pointer-wrapped-line-fast-only" || mode == "--pointer-code-fast-only"
-                    || mode == "--pointer-prose-fast-only",
-                mode == "--pointer-code-fast-only", mode == "--pointer-prose-fast-only");
+                    || mode == "--pointer-prose-fast-only" || mode == "--pointer-prose-late-only",
+                mode == "--pointer-code-fast-only", mode == "--pointer-prose-fast-only" || mode == "--pointer-prose-late-only",
+                mode == "--pointer-prose-late-only");
             gtk_window_destroy(window); return 0;
         }
         if (argc == 3 && (std::string_view(argv[1]) == "--pointer-window-only" || std::string_view(argv[1]) == "--pointer-window-rounded-only")) {
@@ -10403,5 +10629,5 @@ int main(int argc, char **argv) {
 
 <gtkhost:file path="crates/hick-editor/examples/gtk/verify_room.py"><gtkhost:paste select="#editor-gtk-room-driver"/></gtkhost:file>
 <gtkhost:file path="crates/hick-editor/examples/gtk/CMakeLists.txt"><gtkhost:paste select="#editor-gtk-cmake"/></gtkhost:file>
-<gtkhost:file path="crates/hick-editor/examples/gtk/verify.cpp"><gtkhost:paste select="#editor-gtk-replay"/><gtkhost:paste select="#editor-gtk-pointer-replay"/><gtkhost:paste select="#editor-gtk-pointer-window-replay"/><gtkhost:paste select="#editor-gtk-pointer-vertical-replay"/><gtkhost:paste select="#editor-gtk-rich-opening-replay"/><gtkhost:paste select="#editor-gtk-plain-replay"/><gtkhost:paste select="#editor-gtk-room-process-replay"/><gtkhost:paste select="#editor-gtk-primary-replay"/><gtkhost:paste select="#editor-gtk-prose-replay"/><gtkhost:paste select="#editor-gtk-prose-replicas"/><gtkhost:paste select="#editor-gtk-paragraph-replay"/><gtkhost:paste select="#editor-gtk-rich-prose-replay"/><gtkhost:paste select="#editor-gtk-accessibility"/><gtkhost:paste select="#editor-gtk-service-ime"/><gtkhost:paste select="#editor-gtk-selection-island-replay"/><gtkhost:paste select="#editor-gtk-horizontal-replay"/><gtkhost:paste select="#editor-gtk-benchmark"/><gtkhost:paste select="#editor-gtk-verifier-main"/></gtkhost:file>
+<gtkhost:file path="crates/hick-editor/examples/gtk/verify.cpp"><gtkhost:paste select="#editor-gtk-replay"/><gtkhost:paste select="#editor-gtk-pointer-replay"/><gtkhost:paste select="#editor-gtk-pointer-window-replay"/><gtkhost:paste select="#editor-gtk-prose-arrival-replay"/><gtkhost:paste select="#editor-gtk-pointer-vertical-replay"/><gtkhost:paste select="#editor-gtk-rich-opening-replay"/><gtkhost:paste select="#editor-gtk-plain-replay"/><gtkhost:paste select="#editor-gtk-room-process-replay"/><gtkhost:paste select="#editor-gtk-primary-replay"/><gtkhost:paste select="#editor-gtk-prose-replay"/><gtkhost:paste select="#editor-gtk-prose-replicas"/><gtkhost:paste select="#editor-gtk-paragraph-replay"/><gtkhost:paste select="#editor-gtk-rich-prose-replay"/><gtkhost:paste select="#editor-gtk-accessibility"/><gtkhost:paste select="#editor-gtk-service-ime"/><gtkhost:paste select="#editor-gtk-selection-island-replay"/><gtkhost:paste select="#editor-gtk-horizontal-replay"/><gtkhost:paste select="#editor-gtk-benchmark"/><gtkhost:paste select="#editor-gtk-verifier-main"/></gtkhost:file>
 </gtkhost:doc>

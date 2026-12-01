@@ -355,6 +355,20 @@ preclassified X11/Cairo evidence; metadata arriving during dragging, richer or
 word/horizontal gestures, held-drag font/resize changes, real-service IME during
 that gesture, touch and Wayland remain distinct checks.
 
+The later `--pointer-prose-late-only NEW_DIRECTORY` GTK profile also passes in
+full/plain builds. A worker prepares declared endings after dragging begins;
+matching metadata is admitted and actually applied during a controlled held
+pause, then native motion resumes. Native button/motion evidence, exact directed
+selection, editor/buffer identity, source revision, projected source bounds and
+non-greedy native rows all pass. A separate after-paint receipt precedes actual
+capture; admission, text application and paint are distinct. The public GTK API
+comment now makes queued admission explicit. Transfer
+`target/editor-handoff/gtk-prose-worker-arrival.tar.gz` separately for the raw
+controls, diagnostics, images and phase receipts. This covers a small declared
+classification during a held pause, not uninterrupted-motion publication or
+large-load latency; live IME/peer arrival, word/touch/Wayland and native Apple/Windows
+counterparts remain unverified. The original cross-platform goal remains intact.
+
 These are scoped results, not blanket acceptance of every local behavior. Rich
 performance interference, broader touch/hover and system-IME/browser coverage,
 Wayland, and other explicitly unverified cases in the record remain visible
