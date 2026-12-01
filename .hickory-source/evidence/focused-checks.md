@@ -16,6 +16,47 @@ and linked against the installed native libraries because system package
 installation requires authentication. No application source was changed for
 that SDK setup.
 
+### EOF geometry isolates oversized wrapping's slice phase — 2026-12-01
+
+Run `hick_editor_gtk_verify --wrapped-eof-geometry-only NEW_DIRECTORY` on owned
+X11. This short maintained diagnostic stops before word selection. It records
+native source row starts, viewport, pointer/caret source positions, native caret
+geometry and an actual screenshot after Ctrl+End. It compares the last twelve
+rows against whole-text and mounted-suffix Pango models using the native LTR
+context. GTK 4.22.4 reserves one pixel for the cursor in its
+[screen-width calculation](https://github.com/GNOME/gtk/blob/4.22.4/gtk/gtktextview.c),
+so both models use 545 pixels for a 546-pixel view. Initial 546-pixel controls did
+not reproduce stock; changing only to the native context did not fix that
+reference. The corrected control reproduces stock exactly.
+
+Final full/plain diagnostic runs exited zero without timeout and reaped their
+owned servers. Stock and Hickory views were both 546×216. At EOF, stock's native
+rows matched whole-paragraph shaping. Hickory mounted source 91,615..103,903;
+its native rows matched suffix-only shaping, while whole-paragraph rows differed.
+Near the pointer, stock's row starts at source 103,764 and Hickory's at 103,712;
+pointer source positions are 103,766/103,714. Both source carets remain exactly
+103,903. Hickory's native caret y=3,026 lies 200 pixels into its viewport at
+y=2,826, with height 16. The source bytes and mounted head remain unchanged by
+the diagnostic. Actual native EOF screenshots were inspected before maintenance.
+
+This isolates the earlier starting-word discrepancy to wrapping context before
+the gesture: native shaping of a suffix restarts the paragraph's greedy row
+phase. It is not evidence of a drag-selection mapping failure. The diagnostic
+requires valid native reference models, but records whole-source parity as a
+boolean; it does not require today's known difference to persist. A zero exit
+means the measurement/reference checks passed, not that Hickory has stock row
+parity. No production fix was made. A repair must preserve immediate readable
+text and authoritative revision/font/width checks rather than introduce unbounded
+whole-paragraph shaping on the UI thread. Broader script/bidi/font and viewport
+positions remain unverified by this single Unicode-prefixed fixture.
+
+Transfer the ignored `target/editor-handoff/gtk-wrapped-eof-geometry.tar.gz`
+separately. Its 61 checksum-verified payloads retain final full/plain source and
+binaries, libraries, fixture, four diagnostic source/binary pairs, private runner,
+raw receipts and captures. NOTES.txt explains inherited temporary CLI/success text
+and CSV column units; those geometry-only runs did not execute drag assertions.
+SHA-256: `29b8919c1090ce5334aca2260b2baccf5e72b1c9339ee5c8e1c52ccfad7cf98b`.
+
 ### Maintained oversized-line backward word traversal — 2026-12-01
 
 Run `hick_editor_gtk_verify --pointer-word-oversized-backward-only NEW_DIRECTORY`

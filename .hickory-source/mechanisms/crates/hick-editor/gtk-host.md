@@ -7710,8 +7710,89 @@ This checks traversal and source integrity; nearby starting word offsets may
 differ because mounted and whole-paragraph native wrapping need separate visual
 comparison. Do not infer matching layout from successful range/mapping assertions.
 
+Capture EOF geometry before selection to distinguish native row layout from drag
+handling. The short `--wrapped-eof-geometry-only NEW_DIRECTORY` diagnostic records
+actual source row starts and compares them with whole-text and mounted-suffix
+Pango shaping. Use GtkTextView's native LTR context and reserve its one cursor
+pixel; an uncorrected whole-widget width did not reproduce stock GTK. Require
+the stock reference and mounted-suffix reference to match their native controls.
+Record whole-source parity as a boolean, not a requirement that today's known
+difference persist. This model is scoped to the plain GTK 4.22 fixture, not a
+production strategy that shapes an unbounded document on the UI thread.
+
+<gtkhost:copy id="editor-gtk-wrapped-eof-geometry">
+void capture_wrapped_eof_geometry(GtkWindow *window, GtkTextView *view, GtkWidget *editor,
+                                  const PointerText &fixture, const std::filesystem::path &prefix) {
+    settle_viewport();
+    auto *buffer = gtk_text_view_get_buffer(view); GtkTextIter first, last;
+    gtk_text_buffer_get_bounds(buffer, &first, &last);
+    const auto source = [&](const GtkTextIter &iter) {
+        const auto n = gtk_text_iter_get_offset(&iter);
+        return editor ? editor_source_offset(editor, n).value() : fixture.native_source.at(n);
+    };
+    const auto head = source(first), tail = source(last);
+    require(tail == fixture.native_source.back(), "EOF geometry did not mount the source tail");
+    const auto base = std::lower_bound(fixture.native_source.begin(), fixture.native_source.end(), head);
+    require(base != fixture.native_source.end() && *base == head, "EOF geometry starts outside a source scalar");
+    std::vector<int> native;
+    auto row = first;
+    for (;;) {
+        const auto offset = int(source(row));
+        if (native.empty() || native.back() != offset) native.push_back(offset);
+        if (!gtk_text_view_forward_display_line(view, &row)) {
+            if (gtk_text_iter_starts_line(&row) && native.back() != int(source(row))) native.push_back(int(source(row)));
+            break;
+        }
+    }
+    if (native.size() > 12) native.erase(native.begin(), native.end() - 12);
+    GdkRectangle visible; gtk_text_view_get_visible_rect(view, &visible);
+    // GTK 4.22 reserves one horizontal pixel for the cursor before shaping text.
+    const auto width = visible.width - 1 - gtk_text_view_get_left_margin(view) - gtk_text_view_get_right_margin(view);
+    require(width > 0, "EOF geometry has no usable native text width");
+    const auto shape = [&](size_t begin) {
+        const auto text = fixture.display.substr(fixture.native_bytes.at(begin));
+        const std::unique_ptr<PangoLayout, decltype(&g_object_unref)> layout(pango_layout_new(gtk_text_view_get_ltr_context(view)), g_object_unref);
+        pango_layout_set_text(layout.get(), text.c_str(), text.size());
+        pango_layout_set_width(layout.get(), width * PANGO_SCALE);
+        pango_layout_set_wrap(layout.get(), PANGO_WRAP_WORD_CHAR);
+        std::vector<int> starts;
+        const auto count = pango_layout_get_line_count(layout.get());
+        for (int n = std::max(0, count - 12); n < count; ++n) {
+            const auto *line = pango_layout_get_line_readonly(layout.get(), n);
+            const auto scalar = begin + g_utf8_pointer_to_offset(text.c_str(), text.c_str() + line->start_index);
+            starts.push_back(int(fixture.native_source.at(scalar)));
+        }
+        return starts;
+    };
+    auto full = shape(0), slice = shape(size_t(base - fixture.native_source.begin()));
+    require(native == slice && (editor || native == full), "EOF Pango reference did not reproduce the native control");
+    const std::unique_ptr<GKeyFile, decltype(&g_key_file_unref)> result(g_key_file_new(), g_key_file_unref);
+    const auto number = [&](const char *key, gint64 value) { g_key_file_set_int64(result.get(), "geometry", key, value); };
+    number("sourceHead", head); number("sourceTail", tail); number("viewportX", visible.x); number("viewportY", visible.y);
+    number("viewportWidth", visible.width); number("viewportHeight", visible.height); number("shapingWidth", width);
+    GtkTextIter point;
+    gtk_text_view_get_iter_at_location(view, &point, visible.x + 20, visible.y + gtk_widget_get_height(GTK_WIDGET(view)) - 48);
+    number("pointerSource", source(point));
+    gtk_text_buffer_get_iter_at_mark(buffer, &point, gtk_text_buffer_get_insert(buffer));
+    GdkRectangle caret; gtk_text_view_get_iter_location(view, &point, &caret);
+    number("caretSource", source(point)); number("caretX", caret.x); number("caretY", caret.y); number("caretHeight", caret.height);
+    g_key_file_set_integer_list(result.get(), "geometry", "nativeSourceRows", native.data(), native.size());
+    g_key_file_set_integer_list(result.get(), "geometry", "wholeSourceRows", full.data(), full.size());
+    g_key_file_set_integer_list(result.get(), "geometry", "sliceSourceRows", slice.data(), slice.size());
+    g_key_file_set_boolean(result.get(), "geometry", "nativeMatchesWhole", native == full);
+    g_key_file_set_boolean(result.get(), "geometry", "nativeMatchesSlice", native == slice);
+    require(g_key_file_save_to_file(result.get(), (prefix.string() + ".ini").c_str(), nullptr), "Could not retain EOF geometry");
+    capture_text_view(window, view, prefix.string() + ".png");
+    if (editor) {
+        check_text(editor, fixture.source);
+        require(editor_source_offset(editor, 0).value() == head, "EOF geometry changed its source window");
+    }
+}
+
+</gtkhost:copy>
+
 <gtkhost:copy id="editor-gtk-pointer-vertical-replay">
-void check_pointer_vertical(GtkWindow *window, const std::filesystem::path &directory, bool partial_only, bool fast = false, bool code = false, bool prose = false, bool late = false, bool continuous = false, bool word = false) {
+void check_pointer_vertical(GtkWindow *window, const std::filesystem::path &directory, bool partial_only, bool fast = false, bool code = false, bool prose = false, bool late = false, bool continuous = false, bool word = false, bool geometry_only = false) {
 #ifdef GDK_WINDOWING_X11
     require(GDK_IS_X11_DISPLAY(gdk_display_get_default()), "Run vertical pointer replay on an owned X11 display");
     std::string rows;
@@ -7844,6 +7925,10 @@ void check_pointer_vertical(GtkWindow *window, const std::filesystem::path &dire
                 dispatch_pointer({"windowfocus", "--sync", xid, "key", "ctrl+End", "sleep", "0.5"});
                 const auto end = selected();
                 require(end && end->anchor == fixture.native_source.back() && end->caret == end->anchor, "Word drag did not begin at whole-source EOF");
+                if (geometry_only) {
+                    capture_wrapped_eof_geometry(window, view, editor, fixture, directory / (std::string("eof-") + profile));
+                    return;
+                }
             }
             for (bool backward : {false, true}) {
                 if (word && !backward) continue;
@@ -7978,7 +8063,8 @@ void check_pointer_vertical(GtkWindow *window, const std::filesystem::path &dire
         }
         replay(editor_text_view(editor), editor, "rust");
     }
-    if (word) std::cout << "Preserved backward GTK word ranges, raw source direction and Copy/Cut/Undo across source windows\n";
+    if (geometry_only) std::cout << "Captured native EOF rows and whole/slice shaping references\n";
+    else if (word) std::cout << "Preserved backward GTK word ranges, raw source direction and Copy/Cut/Undo across source windows\n";
     else std::cout << "Preserved real GTK vertical source direction, native mapping and Copy/Cut/Undo across row and partial-line windows\n";
 #else
     throw std::runtime_error("The vertical pointer witness requires GTK's X11 backend");
@@ -10476,6 +10562,15 @@ int main(int argc, char **argv) {
             gtk_window_destroy(window);
             return 0;
         }
+        if (argc == 3 && std::string_view(argv[1]) == "--wrapped-eof-geometry-only") {
+            const auto directory = std::filesystem::path(argv[2]);
+            require(std::filesystem::create_directory(directory), "Supply a new EOF geometry directory");
+            require(gtk_init_check(), "GTK could not open a display");
+            g_object_set(gtk_settings_get_default(), "gtk-enable-animations", FALSE, "gtk-cursor-blink", FALSE, nullptr);
+            auto *window = GTK_WINDOW(gtk_window_new()); gtk_window_set_default_size(window, 560, 216);
+            check_pointer_vertical(window, directory, true, true, false, false, false, false, true, true);
+            gtk_window_destroy(window); return 0;
+        }
         if (argc == 3 && (std::string_view(argv[1]) == "--pointer-word-backward-only"
             || std::string_view(argv[1]) == "--pointer-word-oversized-backward-only")) {
             const auto directory = std::filesystem::path(argv[2]);
@@ -10787,5 +10882,5 @@ int main(int argc, char **argv) {
 
 <gtkhost:file path="crates/hick-editor/examples/gtk/verify_room.py"><gtkhost:paste select="#editor-gtk-room-driver"/></gtkhost:file>
 <gtkhost:file path="crates/hick-editor/examples/gtk/CMakeLists.txt"><gtkhost:paste select="#editor-gtk-cmake"/></gtkhost:file>
-<gtkhost:file path="crates/hick-editor/examples/gtk/verify.cpp"><gtkhost:paste select="#editor-gtk-replay"/><gtkhost:paste select="#editor-gtk-pointer-replay"/><gtkhost:paste select="#editor-gtk-pointer-window-replay"/><gtkhost:paste select="#editor-gtk-prose-arrival-replay"/><gtkhost:paste select="#editor-gtk-buffer-ends-replay"/><gtkhost:paste select="#editor-gtk-pointer-vertical-replay"/><gtkhost:paste select="#editor-gtk-rich-opening-replay"/><gtkhost:paste select="#editor-gtk-plain-replay"/><gtkhost:paste select="#editor-gtk-room-process-replay"/><gtkhost:paste select="#editor-gtk-primary-replay"/><gtkhost:paste select="#editor-gtk-prose-replay"/><gtkhost:paste select="#editor-gtk-prose-replicas"/><gtkhost:paste select="#editor-gtk-paragraph-replay"/><gtkhost:paste select="#editor-gtk-rich-prose-replay"/><gtkhost:paste select="#editor-gtk-accessibility"/><gtkhost:paste select="#editor-gtk-service-ime"/><gtkhost:paste select="#editor-gtk-selection-island-replay"/><gtkhost:paste select="#editor-gtk-horizontal-replay"/><gtkhost:paste select="#editor-gtk-benchmark"/><gtkhost:paste select="#editor-gtk-verifier-main"/></gtkhost:file>
+<gtkhost:file path="crates/hick-editor/examples/gtk/verify.cpp"><gtkhost:paste select="#editor-gtk-replay"/><gtkhost:paste select="#editor-gtk-pointer-replay"/><gtkhost:paste select="#editor-gtk-pointer-window-replay"/><gtkhost:paste select="#editor-gtk-prose-arrival-replay"/><gtkhost:paste select="#editor-gtk-buffer-ends-replay"/><gtkhost:paste select="#editor-gtk-wrapped-eof-geometry"/><gtkhost:paste select="#editor-gtk-pointer-vertical-replay"/><gtkhost:paste select="#editor-gtk-rich-opening-replay"/><gtkhost:paste select="#editor-gtk-plain-replay"/><gtkhost:paste select="#editor-gtk-room-process-replay"/><gtkhost:paste select="#editor-gtk-primary-replay"/><gtkhost:paste select="#editor-gtk-prose-replay"/><gtkhost:paste select="#editor-gtk-prose-replicas"/><gtkhost:paste select="#editor-gtk-paragraph-replay"/><gtkhost:paste select="#editor-gtk-rich-prose-replay"/><gtkhost:paste select="#editor-gtk-accessibility"/><gtkhost:paste select="#editor-gtk-service-ime"/><gtkhost:paste select="#editor-gtk-selection-island-replay"/><gtkhost:paste select="#editor-gtk-horizontal-replay"/><gtkhost:paste select="#editor-gtk-benchmark"/><gtkhost:paste select="#editor-gtk-verifier-main"/></gtkhost:file>
 </gtkhost:doc>
