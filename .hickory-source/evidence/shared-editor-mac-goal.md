@@ -386,6 +386,56 @@ Wayland, and other explicitly unverified cases in the record remain visible
 follow-ups. Platform variants such as Android ARM/16 KB pages are additional
 unverified configurations, not evidence that the tested x86_64 emulator failed.
 
+### GTK strict raster gate and prefix fallback-font ascent — 2026-12-01
+
+The maintained verifier now offers `--wrapped-eof-raster-only CASE NEW_DIRECTORY`.
+It writes `rasterRequired=true`, retains the context/zero-advance checks, then
+requires equal dimensions and zero differing decoded RGBA pixels. Context-only
+mode keeps raster diagnostic. A controlled old numeric probe passes context-only
+with 28,415 differing pixels, while strict mode rejects it at the new raster
+assertion after every context/width check passes. The production full/plain
+bracket cases still fail their existing context requirements; the shipping
+layout adapter is unchanged.
+
+Pango run inspection of the mounted numeric text explains the ineffective rise:
+the hidden prefix resolves to FreeMono with ascent 10,922 Pango units, while the
+body resolves to DejaVu Sans Mono with ascent 12,673. Raising that prefix by the
+714-unit origin remainder still leaves it below the body's existing ascent.
+The predicted correction is `12673 + 714 - 10922 = 2465`, which gives zero
+differing pixels. Applying only the 1,751-unit ascent difference reproduces the
+28,415-pixel mismatch. Larger unsuccessful rise controls remain in the receipts.
+For LTR, both ascents are 12,673 and the remainder alone suffices.
+
+A revised private adapter caches each native row's ascent and origin, inspects
+the bounded mounted prefix's resolved Pango run extents, and calculates its rise
+from those metrics. It hardcodes neither the font names nor the fixture ascent.
+The native independent stock comparison, rather than the diagnostic layout,
+is the acceptance witness for this tested configuration.
+
+The full strict matrix passes 18 of 19 named cases, including the formerly
+failing numeric RTL case. The existing explicit-depth overflow guard refuses
+its context, so that case still fails rows, hit parity and raster (54,342
+pixels); the matrix correctly exits one. Do not report all 19 green or remove
+the guard merely to change that status. The plain build passes strict numeric,
+bracket and LTR cases. Bracket runs still supply one known opener explicitly;
+this does not establish automatic paired-bracket inference.
+
+All 36 retained run roots finish without timeout and reap their owned Xvfb.
+Transfer ignored `target/editor-handoff/gtk-prefix-ascent-raster.tar.gz`
+separately if needed: 490 checksum-verified payloads retain source/binary pairs,
+font metrics, strict failures and successes, images/scenes, libraries, controls
+and run ledger. SHA-256:
+`886474a9adb8b70e3d276dbbe9d2381a1b2a796a9ba5f0d7eda9631418df92b5`.
+
+The cache remains private. Its adapters predate the PRIMARY fix, and the new
+bounded main-thread Pango inspection has no input-latency or memory acceptance
+receipt yet. Port verified mechanisms into current maintained source; do not
+replace the shipping adapter with a probe. Overflow, general bracket context,
+arbitrary styles, editing/IME, accessibility and peers remain pending for this
+cache. Native Apple/Windows and the rest of the original shared-editor goal
+remain open. This supersedes the preceding numeric raster gap only within the
+stated native fixtures and configuration.
+
 ### GTK wrapped raster gap traced to fractional layout origins — 2026-12-01
 
 The maintained EOF oracle now retains optional native `.node` render scenes and

@@ -2326,7 +2326,7 @@ void capture_wrapped_eof_geometry(GtkWindow *window, GtkTextView *view, GtkWidge
 }
 
 
-void require_wrapped_eof_context(const std::filesystem::path &directory, std::string_view context) {
+void require_wrapped_eof_context(const std::filesystem::path &directory, std::string_view context, bool raster_required = false) {
     const std::unique_ptr<GKeyFile, decltype(&g_key_file_unref)> stock(g_key_file_new(), g_key_file_unref), rust(g_key_file_new(), g_key_file_unref);
     require(g_key_file_load_from_file(stock.get(), (directory / "eof-stock.ini").c_str(), G_KEY_FILE_NONE, nullptr)
         && g_key_file_load_from_file(rust.get(), (directory / "eof-rust.ini").c_str(), G_KEY_FILE_NONE, nullptr), "Could not load native EOF context receipts");
@@ -2368,14 +2368,16 @@ void require_wrapped_eof_context(const std::filesystem::path &directory, std::st
     g_key_file_set_boolean(comparison.get(), "comparison", "hitGridMatches", grid);
     g_key_file_set_boolean(comparison.get(), "comparison", "contextProbeMatches", context_probe);
     g_key_file_set_boolean(comparison.get(), "comparison", "prefixZeroAdvance", prefix_zero);
+    g_key_file_set_boolean(comparison.get(), "comparison", "rasterRequired", raster_required);
     g_key_file_set_boolean(comparison.get(), "comparison", "rasterDimensionsMatch", same_size);
     g_key_file_set_boolean(comparison.get(), "comparison", "rasterMatches", same_size && raster_difference == 0);
     g_key_file_set_int64(comparison.get(), "comparison", "rasterDifferentPixels", raster_difference);
     require(g_key_file_save_to_file(comparison.get(), (directory / "comparison.ini").c_str(), nullptr), "Could not retain native EOF context comparison");
     require(rows && point && grid && context_probe && prefix_zero, "Native EOF paragraph context differs from stock; inspect comparison.ini and endpoint receipts");
+    require(!raster_required || (same_size && raster_difference == 0), "Native EOF viewport raster differs from stock; inspect comparison.ini and native scenes");
 }
 
-void check_pointer_vertical(GtkWindow *window, const std::filesystem::path &directory, bool partial_only, bool fast = false, bool code = false, bool prose = false, bool late = false, bool continuous = false, bool word = false, bool geometry_only = false, std::string_view layout_context = {}) {
+void check_pointer_vertical(GtkWindow *window, const std::filesystem::path &directory, bool partial_only, bool fast = false, bool code = false, bool prose = false, bool late = false, bool continuous = false, bool word = false, bool geometry_only = false, std::string_view layout_context = {}, bool raster_required = false) {
 #ifdef GDK_WINDOWING_X11
     require(GDK_IS_X11_DISPLAY(gdk_display_get_default()), "Run vertical pointer replay on an owned X11 display");
     std::string rows;
@@ -2547,7 +2549,7 @@ void check_pointer_vertical(GtkWindow *window, const std::filesystem::path &dire
                         source_probe = fixture.native_source.at(size_t(g_utf8_pointer_to_offset(fixture.display.c_str(), fixture.display.c_str() + close)));
                     }
                     capture_wrapped_eof_geometry(window, view, editor, fixture, directory / (std::string("eof-") + profile), source_probe);
-                    if (editor && !layout_context.empty()) require_wrapped_eof_context(directory, layout_context);
+                    if (editor && !layout_context.empty()) require_wrapped_eof_context(directory, layout_context, raster_required);
                     return;
                 }
             }
@@ -4976,7 +4978,9 @@ int main(int argc, char **argv) {
             gtk_window_destroy(window);
             return 0;
         }
-        if (argc == 4 && std::string_view(argv[1]) == "--wrapped-eof-context-only") {
+        if (argc == 4 && (std::string_view(argv[1]) == "--wrapped-eof-context-only"
+            || std::string_view(argv[1]) == "--wrapped-eof-raster-only")) {
+            const bool raster_required = std::string_view(argv[1]) == "--wrapped-eof-raster-only";
             const std::string_view context = argv[2];
             require(context == "ltr" || context == "rtl" || context == "override" || context == "override-pop"
                 || context == "override-nested" || context == "override-rtl" || context == "override-isolate"
@@ -4988,7 +4992,7 @@ int main(int argc, char **argv) {
             require(gtk_init_check(), "GTK could not open a display");
             g_object_set(gtk_settings_get_default(), "gtk-enable-animations", FALSE, "gtk-cursor-blink", FALSE, nullptr);
             auto *window = GTK_WINDOW(gtk_window_new()); gtk_window_set_default_size(window, 560, 216);
-            check_pointer_vertical(window, directory, true, true, false, false, false, false, true, true, context);
+            check_pointer_vertical(window, directory, true, true, false, false, false, false, true, true, context, raster_required);
             gtk_window_destroy(window); return 0;
         }
         if (argc == 3 && std::string_view(argv[1]) == "--wrapped-eof-geometry-only") {
