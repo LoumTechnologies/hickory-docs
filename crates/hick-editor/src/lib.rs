@@ -69,6 +69,13 @@ impl std::ops::Deref for SourceRevision {
 pub struct Snapshot {
     rope: Arc<SourceRevision>,
     recent_edit: Option<usize>,
+    change: Option<DirectChange>,
+}
+
+#[derive(Clone)]
+struct DirectChange {
+    predecessor: Weak<SourceRevision>,
+    ranges: Change,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -78,7 +85,7 @@ pub enum EditError {
 }
 
 /// The affected ranges in the previous and current snapshots, in UTF-8 bytes.
-#[derive(Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Change {
     pub before: Range<usize>,
     pub after: Range<usize>,
@@ -88,6 +95,17 @@ impl Snapshot {
     /// Compare immutable revision identity without reading any source bytes.
     pub fn same_revision(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.rope, &other.rope)
+    }
+
+    /// Exact single-replacement ranges from this revision's immediate predecessor.
+    ///
+    /// Constant work: never compares source bytes or walks history. A missing
+    /// receipt (including restore, batch, unrelated or skipped revisions) is not
+    /// evidence of unchanged text. Ranges are authored UTF-8 byte boundaries.
+    pub fn change_from(&self, before: &Self) -> Option<&Change> {
+        let change = self.change.as_ref()?;
+        Weak::ptr_eq(&change.predecessor, &Arc::downgrade(&before.rope))
+            .then_some(&change.ranges)
     }
 
     /// Equal bytes can belong to different revisions, for example after Undo.
@@ -308,7 +326,29 @@ impl Snapshot {
         Some(Self {
             rope: Arc::new(SourceRevision::new(text, projection.as_ref())),
             recent_edit: Some(bytes.start),
+            change: Some(DirectChange {
+                predecessor: Arc::downgrade(&self.rope),
+                ranges: Change { after: bytes.start..bytes.start + replacement.len(), before: bytes },
+            }),
         })
+    }
+}
+
+#[cfg(test)]
+mod direct_change_retention {
+    use super::*;
+
+    #[test]
+    fn direct_change_receipt_does_not_retain_predecessor_text() {
+        let mut buffer = Buffer::new("old".repeat(100_000).as_str());
+        let before = buffer.snapshot();
+        let old_root = Arc::downgrade(&before.rope);
+        buffer.replace(&before, 0..before.len_bytes(), "new").unwrap();
+        let after = buffer.snapshot();
+        assert!(after.change_from(&before).is_some());
+        drop(before);
+        assert!(old_root.upgrade().is_none());
+        assert_eq!(after.chunks(0..3).unwrap().collect::<String>(), "new");
     }
 }
 
@@ -428,6 +468,7 @@ impl Buffer {
             current: Snapshot {
                 rope: Arc::new(SourceRevision::new(text, None)),
                 recent_edit: None,
+                change: None,
             },
         }
     }
@@ -448,6 +489,7 @@ impl Buffer {
         self.current = Snapshot {
             rope: Arc::new(SourceRevision::new(saved.rope.text.clone(), saved.rope.cached_projection().as_ref())),
             recent_edit: saved.recent_edit,
+            change: None,
         };
         Ok(())
     }
@@ -514,6 +556,7 @@ impl Buffer {
             self.current = Snapshot {
                 rope: Arc::new(SourceRevision::new(text, projection.as_ref())),
                 recent_edit,
+                change: None,
             };
         }
         Ok(())

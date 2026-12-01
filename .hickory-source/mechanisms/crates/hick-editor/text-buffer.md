@@ -104,6 +104,23 @@ stop reusing after the first miss. Restore may reuse a saved live vector while
 publishing a fresh source identity. Rope byte/UTF-16 metrics always come from
 the new revision, even when an astral character becomes one ASCII scalar.
 
+A host announcing one edit should not copy a million-line document merely to
+rediscover the replacement it just made. Retain a receipt with the new snapshot:
+the predecessor's weak revision identity and the authored UTF-8 ranges before
+and after replacement. Querying that exact predecessor takes constant work and
+returns no text. The weak reference prevents the receipt from retaining a chain
+of source revisions. It also keeps the old identity allocation from being reused
+while a receipt exists. Equal bytes are insufficient: an unrelated snapshot or a
+missed intermediate revision cannot establish the range.
+
+Receipts describe the replacement operation, not a minimal byte difference:
+replacing text with identical bytes still has an exact receipt. Empty insertion
+keeps the same revision. Restore and grouped replacements currently publish no
+receipt; a miss requires a separately scheduled reconciliation or a host's own
+validated transaction data. Never interpret a miss as “no change,” perform an
+implicit full scan on the input path, or apply raw byte ranges directly to a
+normalized accessibility projection. CRLF joins can change projected neighbors.
+
 <editor:copy id="editor-buffer-snapshots">
 #[cfg(feature = "collaboration")]
 pub mod collaboration;
@@ -176,6 +193,13 @@ impl std::ops::Deref for SourceRevision {
 pub struct Snapshot {
     rope: Arc<SourceRevision>,
     recent_edit: Option<usize>,
+    change: Option<DirectChange>,
+}
+
+#[derive(Clone)]
+struct DirectChange {
+    predecessor: Weak<SourceRevision>,
+    ranges: Change,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -185,7 +209,7 @@ pub enum EditError {
 }
 
 /// The affected ranges in the previous and current snapshots, in UTF-8 bytes.
-#[derive(Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Change {
     pub before: Range<usize>,
     pub after: Range<usize>,
@@ -195,6 +219,17 @@ impl Snapshot {
     /// Compare immutable revision identity without reading any source bytes.
     pub fn same_revision(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.rope, &other.rope)
+    }
+
+    /// Exact single-replacement ranges from this revision's immediate predecessor.
+    ///
+    /// Constant work: never compares source bytes or walks history. A missing
+    /// receipt (including restore, batch, unrelated or skipped revisions) is not
+    /// evidence of unchanged text. Ranges are authored UTF-8 byte boundaries.
+    pub fn change_from(&self, before: &Self) -> Option<&Change> {
+        let change = self.change.as_ref()?;
+        Weak::ptr_eq(&change.predecessor, &Arc::downgrade(&before.rope))
+            .then_some(&change.ranges)
     }
 
     /// Equal bytes can belong to different revisions, for example after Undo.
@@ -415,7 +450,29 @@ impl Snapshot {
         Some(Self {
             rope: Arc::new(SourceRevision::new(text, projection.as_ref())),
             recent_edit: Some(bytes.start),
+            change: Some(DirectChange {
+                predecessor: Arc::downgrade(&self.rope),
+                ranges: Change { after: bytes.start..bytes.start + replacement.len(), before: bytes },
+            }),
         })
+    }
+}
+
+#[cfg(test)]
+mod direct_change_retention {
+    use super::*;
+
+    #[test]
+    fn direct_change_receipt_does_not_retain_predecessor_text() {
+        let mut buffer = Buffer::new("old".repeat(100_000).as_str());
+        let before = buffer.snapshot();
+        let old_root = Arc::downgrade(&before.rope);
+        buffer.replace(&before, 0..before.len_bytes(), "new").unwrap();
+        let after = buffer.snapshot();
+        assert!(after.change_from(&before).is_some());
+        drop(before);
+        assert!(old_root.upgrade().is_none());
+        assert_eq!(after.chunks(0..3).unwrap().collect::<String>(), "new");
     }
 }
 
@@ -554,6 +611,7 @@ impl Buffer {
             current: Snapshot {
                 rope: Arc::new(SourceRevision::new(text, None)),
                 recent_edit: None,
+                change: None,
             },
         }
     }
@@ -574,6 +632,7 @@ impl Buffer {
         self.current = Snapshot {
             rope: Arc::new(SourceRevision::new(saved.rope.text.clone(), saved.rope.cached_projection().as_ref())),
             recent_edit: saved.recent_edit,
+            change: None,
         };
         Ok(())
     }
@@ -640,6 +699,7 @@ impl Buffer {
             self.current = Snapshot {
                 rope: Arc::new(SourceRevision::new(text, projection.as_ref())),
                 recent_edit,
+                change: None,
             };
         }
         Ok(())
@@ -660,6 +720,83 @@ use hick_editor::{Buffer, Change, EditError, Snapshot};
 
 fn read(snapshot: &Snapshot, bytes: std::ops::Range<usize>) -> String {
     snapshot.chunks(bytes).unwrap().collect()
+}
+
+#[test]
+fn direct_change_ranges_reconstruct_every_scalar_aligned_replacement() {
+    for source in ["", "a", "α🐝\r\nend", "e\u{301}\0\rX\n"] {
+        let boundaries: Vec<_> = source.char_indices().map(|(at, _)| at)
+            .chain(std::iter::once(source.len())).collect();
+        for &start in &boundaries {
+            for &end in boundaries.iter().filter(|&&at| at >= start) {
+                for replacement in ["", "x", "👝e\u{301}", "\r\n", "\0"] {
+                    let mut buffer = Buffer::new(source);
+                    let before = buffer.snapshot();
+                    buffer.replace(&before, start..end, replacement).unwrap();
+                    let after = buffer.snapshot();
+                    if start == end && replacement.is_empty() {
+                        assert!(after.same_revision(&before));
+                        continue;
+                    }
+                    let change = after.change_from(&before).unwrap();
+                    let rebuilt = format!("{}{}{}", read(&before, 0..change.before.start),
+                        read(&after, change.after.clone()), read(&before, change.before.end..before.len_bytes()));
+                    assert_eq!(rebuilt, read(&after, 0..after.len_bytes()));
+                    assert_eq!(change.before, start..end);
+                    assert_eq!(read(&after, change.after.clone()), replacement);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn direct_change_receipts_require_the_exact_predecessor() {
+    let mut buffer = Buffer::new("α🐝\r\nend");
+    let base = buffer.snapshot();
+    let equal = Buffer::new("α🐝\r\nend").snapshot();
+    assert!(base.change_from(&base).is_none());
+    assert!(buffer.replace(&base, 3..6, "x").is_err());
+    assert!(buffer.snapshot().same_revision(&base));
+    let ranges = buffer.replace(&base, 2..6, "👝e\u{301}").unwrap();
+    let edited = buffer.snapshot();
+    assert_eq!(edited.change_from(&base), Some(&ranges));
+    assert_eq!(edited.change_from(&base.clone()), Some(&ranges));
+    assert!(edited.change_from(&equal).is_none());
+    assert!(edited.change_from(&edited).is_none());
+    let change = edited.change_from(&base).unwrap();
+    assert_eq!(read(&base, change.before.clone()), "🐝");
+    assert_eq!(read(&edited, change.after.clone()), "👝e\u{301}");
+    buffer.replace(&edited, edited.len_bytes()..edited.len_bytes(), "!").unwrap();
+    let next = buffer.snapshot();
+    assert!(next.change_from(&base).is_none());
+    assert!(next.change_from(&edited).is_some());
+    buffer.restore(&next, &edited).unwrap();
+    let restored = buffer.snapshot();
+    assert!(restored.same_text(&edited));
+    assert!(restored.change_from(&edited).is_none());
+    assert!(restored.change_from(&next).is_none());
+    buffer.replace_many(&restored, [(0..2, "a"), (restored.len_bytes()..restored.len_bytes(), "!")]).unwrap();
+    assert!(buffer.snapshot().change_from(&restored).is_none());
+}
+
+#[test]
+fn direct_change_receipts_cover_empty_deletion_and_identical_replacement() {
+    let mut buffer = Buffer::new("x\r\n🐝");
+    let base = buffer.snapshot();
+    buffer.replace(&base, 0..0, "").unwrap();
+    assert!(buffer.snapshot().same_revision(&base));
+    let identical = buffer.replace(&base, 3..7, "🐝").unwrap();
+    let same = buffer.snapshot();
+    assert!(same.same_text(&base));
+    assert!(!same.same_revision(&base));
+    assert_eq!(same.change_from(&base), Some(&identical));
+    let deletion = buffer.replace(&same, 0..same.len_bytes(), "").unwrap();
+    let empty = buffer.snapshot();
+    assert_eq!(empty.change_from(&same), Some(&deletion));
+    assert_eq!(deletion.after, 0..0);
+    let insertion = buffer.replace(&empty, 0..0, "🐝\r\n").unwrap();
+    assert_eq!(buffer.snapshot().change_from(&empty), Some(&insertion));
 }
 
 #[test]

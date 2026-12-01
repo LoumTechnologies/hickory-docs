@@ -14,6 +14,15 @@ the buffer. This lets a host capture a snapshot for layout or analysis and
 drop it whenever the consumer finishes. The host supplies slices with explicit
 lengths so embedded NUL bytes remain readable.
 
+When a host already retains the previous published snapshot, the single-edit
+receipt can identify the changed byte ranges without joining either document.
+Expose it through the same ownership boundary: borrow both snapshots, validate
+the exact predecessor, and write both output ranges only after success. Null,
+aliased outputs and missing receipts leave output memory unchanged. These are
+UTF-8 source ranges even though the editing ABI accepts UTF-16 selections. A
+host must still map normalization boundaries and schedule reconciliation for a
+receipt miss; this API does not make a full-text accessibility bridge bounded.
+
 <host:copy id="editor-c-ownership">
 use crate::{Buffer, EditError, Snapshot, SourceProjection};
 use std::{ffi::c_void, ops::Range, ptr, slice, str};
@@ -80,6 +89,28 @@ unsafe extern "C" fn hick_editor_snapshot_matches(a: *const Snapshot, b: *const 
     // SAFETY: each non-null pointer belongs to an independently retained snapshot.
     let (Some(a), Some(b)) = (unsafe { a.as_ref() }, unsafe { b.as_ref() }) else { return false };
     a.same_revision(b)
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn hick_editor_snapshot_change(
+    after: *const Snapshot,
+    before: *const Snapshot,
+    removed: *mut HickEditorRange,
+    inserted: *mut HickEditorRange,
+) -> i32 {
+    // SAFETY: live source handles are borrowed; distinct output ranges are
+    // exclusively writable for this call. Do not touch either output on miss.
+    if removed.is_null() || inserted.is_null() || removed == inserted {
+        return INVALID;
+    }
+    let (Some(after), Some(before)) = (unsafe { after.as_ref() }, unsafe { before.as_ref() })
+    else { return INVALID };
+    let Some(change) = after.change_from(before) else { return INVALID };
+    unsafe {
+        removed.write(HickEditorRange { start: change.before.start, end: change.before.end });
+        inserted.write(HickEditorRange { start: change.after.start, end: change.after.end });
+    }
+    OK
 }
 
 #[unsafe(no_mangle)]
@@ -616,6 +647,35 @@ mod tests {
     }
 
     #[test]
+    fn direct_change_ffi_receipt_refuses_misses_without_partial_outputs() {
+        let mut buffer = Buffer::new("a🐝\r\n");
+        let before = buffer.snapshot();
+        buffer.replace(&before, 1..5, "👝e\u{301}").unwrap();
+        let after = buffer.snapshot();
+        let unrelated = Buffer::new("a🐝\r\n").snapshot();
+        let mut removed = HickEditorRange { start: 71, end: 72 };
+        let mut inserted = HickEditorRange { start: 81, end: 82 };
+        // SAFETY: all snapshots and distinct output storage remain live.
+        unsafe {
+            for (new, old) in [(&after as *const _, &unrelated as *const _),
+                              (&after, &after), (ptr::null(), &before), (&after, ptr::null())] {
+                assert_eq!(hick_editor_snapshot_change(new, old, &mut removed, &mut inserted), INVALID);
+                assert_eq!((removed.start, removed.end, inserted.start, inserted.end), (71,72,81,82));
+            }
+            assert_eq!(hick_editor_snapshot_change(&after, &before, ptr::null_mut(), &mut inserted), INVALID);
+            assert_eq!(hick_editor_snapshot_change(&after, &before, &mut removed, ptr::null_mut()), INVALID);
+            let same = &mut removed as *mut _;
+            assert_eq!(hick_editor_snapshot_change(&after, &before, same, same), INVALID);
+            assert_eq!((removed.start, removed.end, inserted.start, inserted.end), (71,72,81,82));
+            assert_eq!(hick_editor_snapshot_change(&after, &before, &mut removed, &mut inserted), OK);
+            assert_eq!((removed.start, removed.end, inserted.start, inserted.end), (1,5,1,8));
+            buffer.restore(&after, &before).unwrap();
+            assert_eq!(hick_editor_snapshot_change(&buffer.snapshot(), &after, &mut removed, &mut inserted), INVALID);
+            assert_eq!((removed.start, removed.end, inserted.start, inserted.end), (1,5,1,8));
+        }
+    }
+
+    #[test]
     fn source_projection_preserves_crlf_boundaries_and_retained_revision() {
         let text = "a\r\n🐝\rX\n\0e\u{301}\r\n";
         // SAFETY: owned handles and exclusive output locals remain valid until release.
@@ -1032,6 +1092,14 @@ void hick_editor_release(HickEditorSnapshot *snapshot);
 bool hick_editor_snapshot_matches(const HickEditorSnapshot *a, const HickEditorSnapshot *b);
 bool hick_editor_snapshot_equal(const HickEditorSnapshot *a, const HickEditorSnapshot *b);
 bool hick_editor_snapshot_equal_bytes(const HickEditorSnapshot *snapshot, const uint8_t *bytes, size_t len);
+
+/* Exact single-replacement receipt in authored UTF-8 bytes, without scanning text.
+ * OK writes removed (before) and inserted (after) ranges. Output ranges must be
+ * distinct. INVALID (nulls, same/unrelated/skipped revision, restore or batch)
+ * leaves both unchanged; it does not imply equal text. Keep both snapshots live.
+ * No implicit fallback, minimal diff, history chain or display normalization. */
+int32_t hick_editor_snapshot_change(const HickEditorSnapshot *after, const HickEditorSnapshot *before,
+                                  HickEditorRange *removed, HickEditorRange *inserted);
 
 size_t hick_editor_utf16_length(const HickEditorSnapshot *snapshot);
 /* Authored Unicode scalars: CR/LF and combining marks remain separate; no display normalization.

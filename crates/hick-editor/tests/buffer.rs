@@ -5,6 +5,83 @@ fn read(snapshot: &Snapshot, bytes: std::ops::Range<usize>) -> String {
 }
 
 #[test]
+fn direct_change_ranges_reconstruct_every_scalar_aligned_replacement() {
+    for source in ["", "a", "α🐝\r\nend", "e\u{301}\0\rX\n"] {
+        let boundaries: Vec<_> = source.char_indices().map(|(at, _)| at)
+            .chain(std::iter::once(source.len())).collect();
+        for &start in &boundaries {
+            for &end in boundaries.iter().filter(|&&at| at >= start) {
+                for replacement in ["", "x", "👝e\u{301}", "\r\n", "\0"] {
+                    let mut buffer = Buffer::new(source);
+                    let before = buffer.snapshot();
+                    buffer.replace(&before, start..end, replacement).unwrap();
+                    let after = buffer.snapshot();
+                    if start == end && replacement.is_empty() {
+                        assert!(after.same_revision(&before));
+                        continue;
+                    }
+                    let change = after.change_from(&before).unwrap();
+                    let rebuilt = format!("{}{}{}", read(&before, 0..change.before.start),
+                        read(&after, change.after.clone()), read(&before, change.before.end..before.len_bytes()));
+                    assert_eq!(rebuilt, read(&after, 0..after.len_bytes()));
+                    assert_eq!(change.before, start..end);
+                    assert_eq!(read(&after, change.after.clone()), replacement);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn direct_change_receipts_require_the_exact_predecessor() {
+    let mut buffer = Buffer::new("α🐝\r\nend");
+    let base = buffer.snapshot();
+    let equal = Buffer::new("α🐝\r\nend").snapshot();
+    assert!(base.change_from(&base).is_none());
+    assert!(buffer.replace(&base, 3..6, "x").is_err());
+    assert!(buffer.snapshot().same_revision(&base));
+    let ranges = buffer.replace(&base, 2..6, "👝e\u{301}").unwrap();
+    let edited = buffer.snapshot();
+    assert_eq!(edited.change_from(&base), Some(&ranges));
+    assert_eq!(edited.change_from(&base.clone()), Some(&ranges));
+    assert!(edited.change_from(&equal).is_none());
+    assert!(edited.change_from(&edited).is_none());
+    let change = edited.change_from(&base).unwrap();
+    assert_eq!(read(&base, change.before.clone()), "🐝");
+    assert_eq!(read(&edited, change.after.clone()), "👝e\u{301}");
+    buffer.replace(&edited, edited.len_bytes()..edited.len_bytes(), "!").unwrap();
+    let next = buffer.snapshot();
+    assert!(next.change_from(&base).is_none());
+    assert!(next.change_from(&edited).is_some());
+    buffer.restore(&next, &edited).unwrap();
+    let restored = buffer.snapshot();
+    assert!(restored.same_text(&edited));
+    assert!(restored.change_from(&edited).is_none());
+    assert!(restored.change_from(&next).is_none());
+    buffer.replace_many(&restored, [(0..2, "a"), (restored.len_bytes()..restored.len_bytes(), "!")]).unwrap();
+    assert!(buffer.snapshot().change_from(&restored).is_none());
+}
+
+#[test]
+fn direct_change_receipts_cover_empty_deletion_and_identical_replacement() {
+    let mut buffer = Buffer::new("x\r\n🐝");
+    let base = buffer.snapshot();
+    buffer.replace(&base, 0..0, "").unwrap();
+    assert!(buffer.snapshot().same_revision(&base));
+    let identical = buffer.replace(&base, 3..7, "🐝").unwrap();
+    let same = buffer.snapshot();
+    assert!(same.same_text(&base));
+    assert!(!same.same_revision(&base));
+    assert_eq!(same.change_from(&base), Some(&identical));
+    let deletion = buffer.replace(&same, 0..same.len_bytes(), "").unwrap();
+    let empty = buffer.snapshot();
+    assert_eq!(empty.change_from(&same), Some(&deletion));
+    assert_eq!(deletion.after, 0..0);
+    let insertion = buffer.replace(&empty, 0..0, "🐝\r\n").unwrap();
+    assert_eq!(buffer.snapshot().change_from(&empty), Some(&insertion));
+}
+
+#[test]
 fn restored_text_does_not_reactivate_old_revisions() {
     let mut buffer = Buffer::new("😀\r\n");
     let original = buffer.snapshot();

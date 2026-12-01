@@ -378,6 +378,52 @@ Wayland, and other explicitly unverified cases in the record remain visible
 follow-ups. Platform variants such as Android ARM/16 KB pages are additional
 unverified configurations, not evidence that the tested x86_64 emulator failed.
 
+### Retain exact single-edit source receipts without full-text comparison — 2026-12-01
+
+`Snapshot::change_from` and `hick_editor_snapshot_change` now return the exact
+UTF-8 byte ranges of an immediate single replacement, tied to the predecessor's
+immutable revision identity. The query neither scans text nor walks history.
+The receipt holds only a weak predecessor reference, so keeping the new snapshot
+does not retain the old text. Snapshot clones retain the receipt. Equal source
+bytes in an unrelated revision do not establish a relationship.
+
+Restores, grouped edits and missed intermediate revisions deliberately have no
+receipt. An empty insertion retains the same revision; replacing identical text
+still records the replacement operation. A miss is not proof of unchanged text
+and must not trigger a hidden full scan on the input path. Raw source byte ranges
+also need projection-aware neighbor handling when CR/LF join or separate.
+
+Five focused tests pass with `ffi` and with `ffi,collaboration`: scalar-aligned
+replacement reconstruction across ASCII, astral/combining, CRLF and NUL fixtures;
+exact predecessor/clone versus unrelated/skipped revisions; identical replacement,
+empty insertion/deletion; weak predecessor text release; and C ABI null/aliased
+outputs, no partial writes on misses and restore refusal. Failed source edits
+preserve the current revision. No broad regression checks were run.
+
+A compiled C11 caller using the public header and a new plain release library
+retains both snapshots after closing the mutable buffer, reads the inserted byte,
+checks source ranges and verifies unchanged output sentinels on a miss. Nine
+100,000-query samples per fixture give these median receipt-query costs:
+
+| Input | UTF-8 bytes | Median µs/query |
+| --- | ---: | ---: |
+| Actual Blazor demo document | 238,105 | 0.019811 |
+| Blazor ×128 | 30,477,440 | 0.009754 |
+| Million LF lines | 2,000,000 | 0.009736 |
+| Oversized Unicode line | 2,000,000 | 0.009749 |
+
+These are local Linux query measurements, not an input-latency promise or an edit,
+open, parse, scroll, resize or memory benchmark. The GTK accessibility prototype
+still copies/scans full text; consuming receipts, bounded reconciliation after a
+miss, worker admission and native host checks remain required. This change does
+not promote that prototype or complete the cross-platform goal.
+
+Transfer ignored `target/editor-handoff/change-receipt-replay.tar.gz`
+separately: 18 checksum-verified payloads contain exact shared sources/header/tests,
+plain release library, C11 caller/binary, four fixtures, focused test/build logs,
+raw timing results and pairing metadata. SHA-256:
+`eb88d932008cdf24ad7deb1b419cfa6755c882a8efe389111c71811a20f84a66`.
+
 ### Verify external word ranges against source and stock — 2026-12-01
 
 The maintained external AT-SPI client now calls `GetStringAtOffset` with word
