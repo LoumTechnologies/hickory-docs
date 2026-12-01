@@ -16,6 +16,52 @@ and linked against the installed native libraries because system package
 installation requires authentication. No application source was changed for
 that SDK setup.
 
+### Independent Firefox stock baseline without an automation connection
+
+A separate stock-only experiment removed the Playwright connection entirely.
+Node's built-in HTTP server served a literal textarea, an observer and private
+snapshot endpoints. Firefox launched with a new profile and no automation
+protocol flag. An owned Xvfb/Openbox/D-Bus/IBus environment supplied native
+activation and actual pointer/key input. No React component or Rust/Wasm buffer
+was mounted, and the observer did not synthesize composition events.
+
+The cached Firefox 155.0 build still received ordinary trusted key/input events
+instead of preedit. Its DOM reported focus, a private IBus input context existed,
+and its native IME log again rejected calls with `mLastFocusedWindow=0x0`.
+This reproduces native focus rejection without an active browser automation
+connection. It rules out that connection as the sole explanation; it does not
+rule out the distributed build or the host windowing/input stack.
+
+A matched unmodified Firefox 155.0 archive was downloaded from
+[Mozilla's release archive](https://archive.mozilla.org/pub/firefox/releases/155.0/linux-x86_64/en-US/).
+Its 86,978,904 bytes matched the exact entry in Mozilla's
+[SHA-512 manifest](https://archive.mozilla.org/pub/firefox/releases/155.0/SHA512SUMS)
+before extraction or execution. With the same stock HTTP fixture and private
+window manager, that build loaded the page but did not admit document focus.
+The retained capture shows a logo-only Firefox surface covering it. Waiting
+15 seconds and one native Escape dismissal attempt did not produce focused
+page admission. The final observer state reported focus false and zero input
+events. Therefore this comparison did not reach IME and cannot establish an
+unmodified-Firefox IME failure or resolve build-versus-host causality.
+
+The initial full-fixture attempt could not import Vite because the shared
+frontend dependency directories were empty at inspection. The stock-only
+experiment deliberately needs no frontend packages. It is not a replacement
+for verification of the actual Hickory component. No editor code changed and
+none of these failed native baselines is counted as passing service evidence.
+Existing Chromium/WebKit results remain scoped to their recorded builds.
+
+Commands, exact HTTP/observer and private-launcher snapshots, source/selection
+receipts, native focus logs and full private-display PNGs are retained under
+`target/editor-browser/ibus-service-firefox-standalone-http` and
+`ibus-service-firefox-official155-dismiss`. The downloaded package's provenance
+is in `mozilla-firefox-155-sdk`; the binary itself is not in the small handoff
+archive at `target/editor-handoff/firefox-independent-focus.tar.gz`.
+Firefox native IME, native Apple/Windows checks and the full shared-editor goal
+remain open. A valid native focus/preedit baseline on an appropriate host is
+required before attributing this failure to Hickory. Broad/post-commit monitoring
+remains with the maintainer through `just checks-status`.
+
 ### React holds WebKit's pre-composition deletion private
 
 The same private IBus investigation was extended to WebKit GTK 26.6. Its actual

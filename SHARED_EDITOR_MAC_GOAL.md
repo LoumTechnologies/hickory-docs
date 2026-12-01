@@ -270,7 +270,10 @@ three-engine focused replay also covers backward selection and redo preservation
 Stock WebKit's tested history shortcuts did not recover its source; that reference
 anomaly is explicit. Firefox's stock service-IME baseline fails native window
 focus admission on this host despite DOM focus; a private window manager did not
-resolve it. Keep Firefox real IME, Safari and live-peer composition checks open.
+resolve it. A stock-only run without an automation connection reproduced native
+focus rejection. The matched unmodified Firefox comparison stopped earlier at
+page-focus admission, so it does not resolve build-versus-host causality. Keep
+Firefox real IME, Safari and live-peer composition checks open.
 
 These are scoped results, not blanket acceptance of every local behavior. Rich
 performance interference, broader touch/hover and system-IME/browser coverage,
