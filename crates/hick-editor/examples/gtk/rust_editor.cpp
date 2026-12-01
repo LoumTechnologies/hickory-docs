@@ -543,6 +543,9 @@ public:
     bool finish_plain_action(const Checkpoint &before, bool failed);
     Snapshot retain_source() const;
     const HickEditorSnapshot *published_snapshot() const;
+    DocumentCoordinates document_coordinates{nullptr, hick_editor_projection_close};
+    bool document_coordinates_pending = false;
+    void prepare_document_coordinates();
     bool is_collaborative() const;
     bool open_replica(uint32_t actor);
     std::optional<uint32_t> actor_id() const;
@@ -620,6 +623,44 @@ public:
     void begin_ime();
     void finish_ime(const char* candidate);
 };
+struct DocumentCoordinateRequest {
+    Snapshot source;
+    GWeakRef view;
+    DocumentCoordinateRequest(Snapshot captured, GtkTextView *widget) : source(std::move(captured)) {
+        g_weak_ref_init(&view, G_OBJECT(widget));
+    }
+    ~DocumentCoordinateRequest() { g_weak_ref_clear(&view); }
+};
+
+void Editor::prepare_document_coordinates() {
+    if (document_coordinates_pending || grouping || pending || installing || ime_checkpoint) return;
+    if (document_coordinates && hick_editor_projection_matches(document_coordinates.get(), published_snapshot())) return;
+    document_coordinates_pending = true;
+    auto *task = g_task_new(nullptr, nullptr, +[](GObject *, GAsyncResult *result, gpointer) {
+        auto *task = G_TASK(result);
+        auto &request = *static_cast<DocumentCoordinateRequest *>(g_task_get_task_data(task));
+        DocumentCoordinates index(static_cast<HickEditorProjection *>(g_task_propagate_pointer(task, nullptr)), hick_editor_projection_close);
+        auto *widget = g_weak_ref_get(&request.view);
+        if (!widget) return;
+        auto *editor = static_cast<Editor *>(g_object_get_data(G_OBJECT(widget), owner_key));
+        if (editor) {
+            editor->document_coordinates_pending = false;
+            if (index && hick_editor_snapshot_matches(request.source.get(), editor->published_snapshot()))
+                editor->document_coordinates = std::move(index);
+            else if (index) editor->prepare_document_coordinates();
+        }
+        g_object_unref(widget);
+    }, nullptr);
+    Snapshot captured(hick_editor_preview_replace(published_snapshot(), 0, 0, nullptr, 0), hick_editor_release);
+    g_task_set_task_data(task, new DocumentCoordinateRequest(std::move(captured), view),
+        +[](gpointer data) { delete static_cast<DocumentCoordinateRequest *>(data); });
+    g_task_run_in_thread(task, +[](GTask *task, gpointer, gpointer data, GCancellable *) {
+        const auto &request = *static_cast<DocumentCoordinateRequest *>(data);
+        g_task_return_pointer(task, hick_editor_projection_open(request.source.get()),
+            +[](gpointer data) { hick_editor_projection_close(static_cast<HickEditorProjection *>(data)); });
+    });
+    g_object_unref(task);
+}
 bool Editor::replace(int first, int end, std::string_view text) {
     if (!gtk_text_view_get_editable(view) || parked || first < 0 || end < first ||
         static_cast<size_t>(end) >= boundaries.size() ||
@@ -3670,6 +3711,18 @@ bool editor_reveal(GtkWidget *widget, size_t utf16) {
     size_t line;
     return !editor.preediting && hick_editor_line_at(editor.snapshot.get(), utf16, &line) == HICK_EDITOR_OK &&
            editor.show(line, utf16);
+}
+
+DocumentCoordinates editor_capture_document_coordinates(GtkWidget *widget) {
+    auto &editor = *owner(widget);
+    if (editor.grouping || editor.pending || editor.installing || editor.ime_checkpoint)
+        return {nullptr, hick_editor_projection_close};
+    const auto *source = editor.published_snapshot();
+    if (!editor.document_coordinates || !hick_editor_projection_matches(editor.document_coordinates.get(), source)) {
+        editor.document_coordinates = DocumentCoordinates(hick_editor_projection_try_open(source), hick_editor_projection_close);
+        if (!editor.document_coordinates) editor.prepare_document_coordinates();
+    }
+    return {hick_editor_projection_try_open(source), hick_editor_projection_close};
 }
 
 SharedSource editor_capture_source(GtkWidget *widget) {

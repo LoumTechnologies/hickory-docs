@@ -6184,4 +6184,37 @@ Transfer ignored `target/editor-handoff/mixed-atomic-replay.tar.gz` separately:
 Rust libraries, CSVs, captures, terminal receipts and build/run helpers.
 Archive SHA-256: `bd9769579e06fa008f7950e87cb8d9917a3be5d7a28034c02afec26ee97fb862`.
 
+## Prepare whole-source GTK coordinates in production — 2026-12-01
+
+Add `editor_capture_document_coordinates` to the maintained GTK component.
+This is a CRLF-normalized whole-source scalar index independent of the mounted
+native slice. A cold getter returns unavailable immediately and coalesces a
+GTask worker; subsequent getters use the nonblocking verified-cache lookup.
+The worker retains immutable source and a weak native view. Its GTK completion
+requires exact published revision identity, discards obsolete results and
+requests the latest revision. Native actions and IME refuse capture while busy.
+An admitted index is retained by the editor, and callers can retain their own
+index while checking `hick_editor_projection_matches` before applying positions.
+
+The focused `--document-coordinates-only` verifier passes with both full-feature
+and `ffi`-only Rust libraries on GTK 4.22.4 X11/cairo. It requests a cold index
+for 200,000 Unicode CRLF rows and edits before GTK can admit the old completion.
+Returned coordinates must match the new revision and map three source rows,
+including off-screen middle/tail rows, to independent expected scalar/UTF-16
+positions. It rejects CRLF interiors without overwriting the output sentinel,
+preserves source selection, refuses capture during a native action, and retains
+a valid old index across a second edit while requiring a fresh current result.
+Both terminal receipts report exit zero, no timeout and owned Xvfb exit zero.
+
+This implements the coordinate prerequisite for the accessibility bridge. It
+does not yet replace GtkAccessibleText getters/events or admit the private
+native row/layout prototype. The focused check does not prove editor-close
+callback behavior, style/layout parity, main-loop latency distributions or native
+Apple/Windows behavior. Those and the full goal remain open.
+
+Transfer ignored `target/editor-handoff/document-coordinate-replay.tar.gz`
+separately: 18 checksum-verified payloads retain exact maintained sources,
+full/plain binaries and Rust libraries, build/run helpers and native terminal
+receipts/logs. Archive SHA-256: `6d10c7ab8f153c9f34b95c3f286d9aa1757be42c1236a78251b10f765a28ba94`.
+
 </book:doc>

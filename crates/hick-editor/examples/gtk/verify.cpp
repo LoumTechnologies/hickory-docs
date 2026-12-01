@@ -3073,6 +3073,60 @@ void check_plain_editor(GtkWindow *window) {
 }
 #endif
 
+void check_document_coordinates(GtkWindow *window) {
+    std::string source;
+    for (int row = 0; row < 200000; ++row) source += "α🐝\r\n";
+    auto *editor = mount(window, source);
+    const auto old = editor_capture_source(editor);
+    require(!editor_capture_document_coordinates(editor), "Cold document coordinates blocked until ready");
+    // Do not pump GTK between the cold request and edit: the old worker's
+    // completion cannot attach until the published source has changed.
+    g_signal_emit_by_name(editor_text_view(editor), "insert-at-cursor", "Z");
+    const auto current = editor_capture_source(editor);
+    require(!hick_editor_snapshot_matches(old.get(), current.get()), "Coordinate race did not change source");
+    const auto selection = editor_source_selection(editor).value();
+    DocumentCoordinates coordinates(nullptr, hick_editor_projection_close);
+    const auto deadline = g_get_monotonic_time() + 10 * G_TIME_SPAN_SECOND;
+    do {
+        coordinates = editor_capture_document_coordinates(editor);
+        if (!coordinates) { while (g_main_context_iteration(nullptr, FALSE)) {} g_usleep(1000); }
+    } while (!coordinates && g_get_monotonic_time() < deadline);
+    require(coordinates && hick_editor_projection_matches(coordinates.get(), current.get())
+        && !hick_editor_projection_matches(coordinates.get(), old.get()), "Stale document coordinates attached to edited source");
+    require(hick_editor_projection_length(coordinates.get()) == 600001, "Whole-source coordinate length used the mounted window");
+    for (size_t row : {size_t(0), size_t(99999), size_t(199999)}) {
+        size_t mapped = 0;
+        require(hick_editor_projection_to_utf16(coordinates.get(), 1 + row * 3, &mapped) == HICK_EDITOR_OK && mapped == 1 + row * 5,
+                "Offscreen document scalar mapped to the wrong source row");
+        require(hick_editor_projection_from_utf16(coordinates.get(), 1 + row * 5, &mapped) == HICK_EDITOR_OK && mapped == 1 + row * 3,
+                "Offscreen source row mapped to the wrong document scalar");
+    }
+    size_t mapped = 71;
+    require(hick_editor_projection_from_utf16(coordinates.get(), 5, &mapped) == HICK_EDITOR_INVALID && mapped == 71,
+            "CRLF interior acquired a document coordinate");
+    const auto after = editor_source_selection(editor).value();
+    require(selection.anchor == after.anchor && selection.caret == after.caret, "Coordinate admission moved source selection");
+    check_text(editor, "Z" + source);
+    gtk_text_buffer_begin_user_action(native(editor));
+    require(!editor_capture_document_coordinates(editor), "Unfinished native action exposed document coordinates");
+    gtk_text_buffer_end_user_action(native(editor));
+    g_signal_emit_by_name(editor_text_view(editor), "insert-at-cursor", "!");
+    const auto latest = editor_capture_source(editor);
+    DocumentCoordinates refreshed(nullptr, hick_editor_projection_close);
+    const auto refresh_deadline = g_get_monotonic_time() + 10 * G_TIME_SPAN_SECOND;
+    do {
+        refreshed = editor_capture_document_coordinates(editor);
+        if (!refreshed) { while (g_main_context_iteration(nullptr, FALSE)) {} g_usleep(1000); }
+    } while (!refreshed && g_get_monotonic_time() < refresh_deadline);
+    require(refreshed && hick_editor_projection_matches(refreshed.get(), latest.get())
+        && !hick_editor_projection_matches(coordinates.get(), latest.get())
+        && hick_editor_projection_matches(coordinates.get(), current.get()), "Retained coordinates crossed source revisions");
+    require(hick_editor_projection_length(coordinates.get()) == 600001
+        && hick_editor_projection_length(refreshed.get()) == 600002, "Retained coordinate lifetime lost its source");
+    check_text(editor, "Z!" + source);
+    std::cout << "Verified worker-prepared whole-document coordinates, busy capture, retained lifetime and stale-source rejection across 200000 Unicode CRLF rows\n";
+}
+
 void check_plain_atomic_actions(GtkWindow *window, const std::filesystem::path &directory) {
     require(std::filesystem::create_directory(directory), "Supply a new atomic-action directory");
     const std::string original = "A🐝\r\nB";
@@ -5743,6 +5797,11 @@ int main(int argc, char **argv) {
             check_ime_lifecycle(window);
             gtk_window_destroy(window);
             return 0;
+        }
+        if (argc == 2 && std::string_view(argv[1]) == "--document-coordinates-only") {
+            require(gtk_init_check(), "GTK could not open a display");
+            auto *window = GTK_WINDOW(gtk_window_new()); gtk_window_set_default_size(window, 800, 500);
+            check_document_coordinates(window); gtk_window_destroy(window); return 0;
         }
         if (argc == 3 && std::string_view(argv[1]) == "--plain-atomic-actions") {
             require(gtk_init_check(), "GTK could not open a display");

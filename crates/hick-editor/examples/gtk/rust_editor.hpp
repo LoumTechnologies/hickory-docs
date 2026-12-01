@@ -60,6 +60,12 @@ void editor_set_prose_wrap(GtkWidget *editor, bool enabled);
 // This independently retained source can be read on workers.
 using SharedSource = std::shared_ptr<const HickEditorSnapshot>;
 SharedSource editor_capture_source(GtkWidget *editor);
+// Whole-source scalar coordinates with CRLF collapsed; independent of mounted text.
+// GTK thread only: starts/coalesces background preparation and returns nullptr
+// while unavailable or editing. Never scans source or waits for the index lock.
+// Retained results remain readable; check projection_matches before using on a view.
+using DocumentCoordinates = std::unique_ptr<HickEditorProjection, decltype(&hick_editor_projection_close)>;
+DocumentCoordinates editor_capture_document_coordinates(GtkWidget *editor);
 class ProseEndings;
 // Worker-safe: sorted UTF-16 starts of model-classified soft LF, CRLF or CR endings.
 // Invalid, duplicate or partial-CRLF positions return nullptr without changing a view.

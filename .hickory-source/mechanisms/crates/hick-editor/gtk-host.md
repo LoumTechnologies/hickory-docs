@@ -79,6 +79,12 @@ void editor_set_prose_wrap(GtkWidget *editor, bool enabled);
 // This independently retained source can be read on workers.
 using SharedSource = std::shared_ptr<const HickEditorSnapshot>;
 SharedSource editor_capture_source(GtkWidget *editor);
+// Whole-source scalar coordinates with CRLF collapsed; independent of mounted text.
+// GTK thread only: starts/coalesces background preparation and returns nullptr
+// while unavailable or editing. Never scans source or waits for the index lock.
+// Retained results remain readable; check projection_matches before using on a view.
+using DocumentCoordinates = std::unique_ptr<HickEditorProjection, decltype(&hick_editor_projection_close)>;
+DocumentCoordinates editor_capture_document_coordinates(GtkWidget *editor);
 class ProseEndings;
 // Worker-safe: sorted UTF-16 starts of model-classified soft LF, CRLF or CR endings.
 // Invalid, duplicate or partial-CRLF positions return nullptr without changing a view.
@@ -718,6 +724,9 @@ public:
     bool finish_plain_action(const Checkpoint &before, bool failed);
     Snapshot retain_source() const;
     const HickEditorSnapshot *published_snapshot() const;
+    DocumentCoordinates document_coordinates{nullptr, hick_editor_projection_close};
+    bool document_coordinates_pending = false;
+    void prepare_document_coordinates();
     bool is_collaborative() const;
     bool open_replica(uint32_t actor);
     std::optional<uint32_t> actor_id() const;
@@ -808,6 +817,63 @@ scroll position.
 The window reserves space for typing. Reject edits that exceed that space
 or join a visible lone CR to another line's LF across the edit boundary.
 Pointer-driven selection across windows requires further host work.
+
+## Prepare whole-source coordinates without blocking readable text
+
+An accessibility client needs positions beyond the mounted native slice. Reuse
+Rust's immutable CRLF coordinate index, but never build it inside a GTK getter.
+The public capture returns unavailable immediately on a cold cache, coalesces
+one worker per editor, and retains an admitted index for subsequent captures.
+Parsing, wrapping, selection and native text installation do not wait for it.
+This is a coordinate capability, not yet the GtkAccessibleText bridge.
+
+The worker owns its immutable source and only a weak native view. On the GTK
+thread, resolve the current owner and require exact published revision identity
+before attaching. A stale completion requests the latest revision instead;
+closing or detaching the owner discards it. Captures during an unfinished native
+action or IME refuse rather than mixing private drafts with published positions.
+A retained old index remains usable for its own source, never for a newer view.
+
+<gtkhost:copy id="editor-gtk-document-coordinates">
+struct DocumentCoordinateRequest {
+    Snapshot source;
+    GWeakRef view;
+    DocumentCoordinateRequest(Snapshot captured, GtkTextView *widget) : source(std::move(captured)) {
+        g_weak_ref_init(&view, G_OBJECT(widget));
+    }
+    ~DocumentCoordinateRequest() { g_weak_ref_clear(&view); }
+};
+
+void Editor::prepare_document_coordinates() {
+    if (document_coordinates_pending || grouping || pending || installing || ime_checkpoint) return;
+    if (document_coordinates && hick_editor_projection_matches(document_coordinates.get(), published_snapshot())) return;
+    document_coordinates_pending = true;
+    auto *task = g_task_new(nullptr, nullptr, +[](GObject *, GAsyncResult *result, gpointer) {
+        auto *task = G_TASK(result);
+        auto &request = *static_cast<DocumentCoordinateRequest *>(g_task_get_task_data(task));
+        DocumentCoordinates index(static_cast<HickEditorProjection *>(g_task_propagate_pointer(task, nullptr)), hick_editor_projection_close);
+        auto *widget = g_weak_ref_get(&request.view);
+        if (!widget) return;
+        auto *editor = static_cast<Editor *>(g_object_get_data(G_OBJECT(widget), owner_key));
+        if (editor) {
+            editor->document_coordinates_pending = false;
+            if (index && hick_editor_snapshot_matches(request.source.get(), editor->published_snapshot()))
+                editor->document_coordinates = std::move(index);
+            else if (index) editor->prepare_document_coordinates();
+        }
+        g_object_unref(widget);
+    }, nullptr);
+    Snapshot captured(hick_editor_preview_replace(published_snapshot(), 0, 0, nullptr, 0), hick_editor_release);
+    g_task_set_task_data(task, new DocumentCoordinateRequest(std::move(captured), view),
+        +[](gpointer data) { delete static_cast<DocumentCoordinateRequest *>(data); });
+    g_task_run_in_thread(task, +[](GTask *task, gpointer, gpointer data, GCancellable *) {
+        const auto &request = *static_cast<DocumentCoordinateRequest *>(data);
+        g_task_return_pointer(task, hick_editor_projection_open(request.source.get()),
+            +[](gpointer data) { hick_editor_projection_close(static_cast<HickEditorProjection *>(data)); });
+    });
+    g_object_unref(task);
+}
+</gtkhost:copy>
 
 <gtkhost:copy id="editor-gtk-edits">
 bool Editor::replace(int first, int end, std::string_view text) {
@@ -4406,6 +4472,18 @@ CRLF. Preparation calls no GTK API. The UI admission step only compares retained
 revision identity and installs the already owned metadata.
 
 <gtkhost:copy id="editor-gtk-paragraph-api">
+DocumentCoordinates editor_capture_document_coordinates(GtkWidget *widget) {
+    auto &editor = *owner(widget);
+    if (editor.grouping || editor.pending || editor.installing || editor.ime_checkpoint)
+        return {nullptr, hick_editor_projection_close};
+    const auto *source = editor.published_snapshot();
+    if (!editor.document_coordinates || !hick_editor_projection_matches(editor.document_coordinates.get(), source)) {
+        editor.document_coordinates = DocumentCoordinates(hick_editor_projection_try_open(source), hick_editor_projection_close);
+        if (!editor.document_coordinates) editor.prepare_document_coordinates();
+    }
+    return {hick_editor_projection_try_open(source), hick_editor_projection_close};
+}
+
 SharedSource editor_capture_source(GtkWidget *widget) {
     auto &editor = *owner(widget);
     if (editor.grouping || editor.pending || editor.installing) return {};
@@ -9098,6 +9176,13 @@ entire expected string from the original; one Undo and Redo must recover both
 exact versions. This checks the draft-envelope algorithm across changing offsets,
 not just a fixed delete/insert example.
 
+`--document-coordinates-only` requests the new capability cold, edits before
+GTK can admit the old completion, then checks off-screen source rows across
+200,000 Unicode CRLF lines. It rejects a CRLF interior and capture during a
+native action, preserves directed selection, and retains an old index across a
+second edit while requiring a fresh result for the new source. It does not claim
+native accessibility events, layout geometry or editor-close callback coverage.
+
 <gtkhost:copy id="editor-gtk-plain-replay">
 #if !defined(HICK_EDITOR_GTK_MARKDOWN) && !defined(HICK_EDITOR_GTK_COLLABORATION)
 void check_plain_editor(GtkWindow *window) {
@@ -9135,6 +9220,60 @@ void check_plain_editor(GtkWindow *window) {
     std::cout << "Plain GTK host refused unavailable capabilities and retained native input, Undo and exact source Copy\n";
 }
 #endif
+
+void check_document_coordinates(GtkWindow *window) {
+    std::string source;
+    for (int row = 0; row < 200000; ++row) source += "α🐝\r\n";
+    auto *editor = mount(window, source);
+    const auto old = editor_capture_source(editor);
+    require(!editor_capture_document_coordinates(editor), "Cold document coordinates blocked until ready");
+    // Do not pump GTK between the cold request and edit: the old worker's
+    // completion cannot attach until the published source has changed.
+    g_signal_emit_by_name(editor_text_view(editor), "insert-at-cursor", "Z");
+    const auto current = editor_capture_source(editor);
+    require(!hick_editor_snapshot_matches(old.get(), current.get()), "Coordinate race did not change source");
+    const auto selection = editor_source_selection(editor).value();
+    DocumentCoordinates coordinates(nullptr, hick_editor_projection_close);
+    const auto deadline = g_get_monotonic_time() + 10 * G_TIME_SPAN_SECOND;
+    do {
+        coordinates = editor_capture_document_coordinates(editor);
+        if (!coordinates) { while (g_main_context_iteration(nullptr, FALSE)) {} g_usleep(1000); }
+    } while (!coordinates && g_get_monotonic_time() < deadline);
+    require(coordinates && hick_editor_projection_matches(coordinates.get(), current.get())
+        && !hick_editor_projection_matches(coordinates.get(), old.get()), "Stale document coordinates attached to edited source");
+    require(hick_editor_projection_length(coordinates.get()) == 600001, "Whole-source coordinate length used the mounted window");
+    for (size_t row : {size_t(0), size_t(99999), size_t(199999)}) {
+        size_t mapped = 0;
+        require(hick_editor_projection_to_utf16(coordinates.get(), 1 + row * 3, &mapped) == HICK_EDITOR_OK && mapped == 1 + row * 5,
+                "Offscreen document scalar mapped to the wrong source row");
+        require(hick_editor_projection_from_utf16(coordinates.get(), 1 + row * 5, &mapped) == HICK_EDITOR_OK && mapped == 1 + row * 3,
+                "Offscreen source row mapped to the wrong document scalar");
+    }
+    size_t mapped = 71;
+    require(hick_editor_projection_from_utf16(coordinates.get(), 5, &mapped) == HICK_EDITOR_INVALID && mapped == 71,
+            "CRLF interior acquired a document coordinate");
+    const auto after = editor_source_selection(editor).value();
+    require(selection.anchor == after.anchor && selection.caret == after.caret, "Coordinate admission moved source selection");
+    check_text(editor, "Z" + source);
+    gtk_text_buffer_begin_user_action(native(editor));
+    require(!editor_capture_document_coordinates(editor), "Unfinished native action exposed document coordinates");
+    gtk_text_buffer_end_user_action(native(editor));
+    g_signal_emit_by_name(editor_text_view(editor), "insert-at-cursor", "!");
+    const auto latest = editor_capture_source(editor);
+    DocumentCoordinates refreshed(nullptr, hick_editor_projection_close);
+    const auto refresh_deadline = g_get_monotonic_time() + 10 * G_TIME_SPAN_SECOND;
+    do {
+        refreshed = editor_capture_document_coordinates(editor);
+        if (!refreshed) { while (g_main_context_iteration(nullptr, FALSE)) {} g_usleep(1000); }
+    } while (!refreshed && g_get_monotonic_time() < refresh_deadline);
+    require(refreshed && hick_editor_projection_matches(refreshed.get(), latest.get())
+        && !hick_editor_projection_matches(coordinates.get(), latest.get())
+        && hick_editor_projection_matches(coordinates.get(), current.get()), "Retained coordinates crossed source revisions");
+    require(hick_editor_projection_length(coordinates.get()) == 600001
+        && hick_editor_projection_length(refreshed.get()) == 600002, "Retained coordinate lifetime lost its source");
+    check_text(editor, "Z!" + source);
+    std::cout << "Verified worker-prepared whole-document coordinates, busy capture, retained lifetime and stale-source rejection across 200000 Unicode CRLF rows\n";
+}
 
 void check_plain_atomic_actions(GtkWindow *window, const std::filesystem::path &directory) {
     require(std::filesystem::create_directory(directory), "Supply a new atomic-action directory");
@@ -12478,6 +12617,11 @@ int main(int argc, char **argv) {
             gtk_window_destroy(window);
             return 0;
         }
+        if (argc == 2 && std::string_view(argv[1]) == "--document-coordinates-only") {
+            require(gtk_init_check(), "GTK could not open a display");
+            auto *window = GTK_WINDOW(gtk_window_new()); gtk_window_set_default_size(window, 800, 500);
+            check_document_coordinates(window); gtk_window_destroy(window); return 0;
+        }
         if (argc == 3 && std::string_view(argv[1]) == "--plain-atomic-actions") {
             require(gtk_init_check(), "GTK could not open a display");
             auto *window = GTK_WINDOW(gtk_window_new()); gtk_window_set_default_size(window, 320, 216);
@@ -13366,7 +13510,7 @@ if __name__ == '__main__':
 <gtkhost:file path="crates/hick-editor/examples/gtk/verify_atspi_events.py"><gtkhost:paste select="#editor-gtk-atspi-event-processes"/><gtkhost:paste select="#editor-gtk-atspi-event-driver"/></gtkhost:file>
 
 <gtkhost:file path="crates/hick-editor/examples/gtk/rust_editor.hpp"><gtkhost:paste select="#editor-gtk-interface"/></gtkhost:file>
-<gtkhost:file path="crates/hick-editor/examples/gtk/rust_editor.cpp"><gtkhost:paste select="#editor-gtk-window"/><gtkhost:paste select="#editor-gtk-native-text"/><gtkhost:paste select="#editor-gtk-editor"/><gtkhost:paste select="#editor-gtk-edits"/><gtkhost:paste select="#editor-gtk-scroll"/><gtkhost:paste select="#editor-gtk-paragraph-projection"/><gtkhost:paste select="#editor-gtk-native-wrap"/><gtkhost:paste select="#editor-gtk-balanced-prose"/><gtkhost:paste select="#editor-gtk-prose-measurements"/><gtkhost:paste select="#editor-gtk-prose-restrictions"/><gtkhost:paste select="#editor-gtk-wrap-reading"/><gtkhost:paste select="#editor-gtk-history"/><gtkhost:paste select="#editor-gtk-ime"/><gtkhost:paste select="#editor-gtk-clipboard"/><gtkhost:paste select="#editor-gtk-find"/><gtkhost:paste select="#editor-gtk-tables"/><gtkhost:paste select="#editor-gtk-equations"/><gtkhost:paste select="#editor-gtk-mathjax"/><gtkhost:paste select="#editor-gtk-collaboration"/><gtkhost:paste select="#editor-gtk-presence"/><gtkhost:paste select="#editor-gtk-mount"/><gtkhost:paste select="#editor-gtk-paragraph-api"/><gtkhost:paste select="#editor-gtk-wrap-api"/></gtkhost:file>
+<gtkhost:file path="crates/hick-editor/examples/gtk/rust_editor.cpp"><gtkhost:paste select="#editor-gtk-window"/><gtkhost:paste select="#editor-gtk-native-text"/><gtkhost:paste select="#editor-gtk-editor"/><gtkhost:paste select="#editor-gtk-document-coordinates"/><gtkhost:paste select="#editor-gtk-edits"/><gtkhost:paste select="#editor-gtk-scroll"/><gtkhost:paste select="#editor-gtk-paragraph-projection"/><gtkhost:paste select="#editor-gtk-native-wrap"/><gtkhost:paste select="#editor-gtk-balanced-prose"/><gtkhost:paste select="#editor-gtk-prose-measurements"/><gtkhost:paste select="#editor-gtk-prose-restrictions"/><gtkhost:paste select="#editor-gtk-wrap-reading"/><gtkhost:paste select="#editor-gtk-history"/><gtkhost:paste select="#editor-gtk-ime"/><gtkhost:paste select="#editor-gtk-clipboard"/><gtkhost:paste select="#editor-gtk-find"/><gtkhost:paste select="#editor-gtk-tables"/><gtkhost:paste select="#editor-gtk-equations"/><gtkhost:paste select="#editor-gtk-mathjax"/><gtkhost:paste select="#editor-gtk-collaboration"/><gtkhost:paste select="#editor-gtk-presence"/><gtkhost:paste select="#editor-gtk-mount"/><gtkhost:paste select="#editor-gtk-paragraph-api"/><gtkhost:paste select="#editor-gtk-wrap-api"/></gtkhost:file>
 <gtkhost:file path="crates/hick-editor/examples/gtk/mathjax_equation.cjs"><gtkhost:paste select="#editor-gtk-mathjax-helper"/></gtkhost:file>
 <gtkhost:file path="crates/hick-editor/examples/gtk/editor_room.hpp"><gtkhost:paste select="#editor-gtk-room-interface"/></gtkhost:file>
 <gtkhost:file path="crates/hick-editor/examples/gtk/editor_room.cpp"><gtkhost:paste select="#editor-gtk-room-transport"/></gtkhost:file>
