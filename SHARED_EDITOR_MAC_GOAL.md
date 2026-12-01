@@ -378,6 +378,26 @@ Wayland, and other explicitly unverified cases in the record remain visible
 follow-ups. Platform variants such as Android ARM/16 KB pages are additional
 unverified configurations, not evidence that the tested x86_64 emulator failed.
 
+### Final Linux handoff checkpoint — 2026-12-01
+
+The verified boundary corpus and focused receipts are committed in `1fb8c65f4`
+and pushed. Start the Mac continuation from that revision plus this handoff
+update. The native Apple/iOS and Windows checks remain required; follow the
+preparation and goal above. Monitor subsequent post-commit checks yourself with
+`just checks-status`; this session does not monitor regression status.
+
+Accessibility geometry remains an explicit next task. A final ignored Linux
+prototype, `target/editor-linux/gtk-a11y-geometry-probe.cpp`, attempts source
+coordinate hit testing and offscreen bounds through a native paragraph model.
+Its first build failed on copying a `std::unique_ptr` at the model helper return.
+It has no runtime evidence and is not a production change or an accepted fix.
+The prototype and `/tmp/hickory-a11y-geometry-build.log` are local scratch files,
+not part of the pushed checkout. Continue from the maintained verifier and the
+checksum-verified boundary replay archive below; that archive does not contain
+this unfinished geometry experiment. Verify visible and offscreen bounds, hit
+testing, source/selection/scroll preservation, attributes, notifications and
+external assistive behavior before accepting source accessibility.
+
 ### GTK logical boundaries and cached wrapped rows — 2026-12-01
 
 A private acceleration replaces repeated paragraph-model shaping with

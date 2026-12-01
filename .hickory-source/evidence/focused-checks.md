@@ -5226,4 +5226,14 @@ The shipping GTK adapter is unchanged. Keep the full shared-editor goal open,
 including production cache/accessibility integration, general shaping/styles,
 peers, performance and native Apple/Windows checks.
 
+### Final Linux handoff checkpoint — 2026-12-01
+
+The final private GTK geometry experiment did not compile: the model helper
+attempts to copy a `std::unique_ptr` at its return. No geometry runtime check was
+executed and no shipping adapter code changed. Its ignored source and temporary
+build log are not included in Git or the boundary replay archive. The Mac goal
+records this unfinished experiment and preserves the required geometry,
+attributes, notifications and external assistive checks. Previously verified
+boundary results remain scoped to their recorded binaries and receipts.
+
 </book:doc>
