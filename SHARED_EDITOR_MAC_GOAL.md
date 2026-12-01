@@ -378,6 +378,40 @@ Wayland, and other explicitly unverified cases in the record remain visible
 follow-ups. Platform variants such as Android ARM/16 KB pages are additional
 unverified configurations, not evidence that the tested x86_64 emulator failed.
 
+### GTK source geometry compared with stock — 2026-12-01
+
+The private geometry prototype now builds after removing `const` from its
+owned model return. This supersedes the compile-only checkpoint below. The
+maintained `--accessibility-window-only` verifier now checks nine widget-point
+hits and twelve single-character rectangles in the 30,000-scalar Unicode
+paragraph. It explicitly scrolls stock to EOF and repeats embedded reveal after
+row layout; the first setup only set the stock caret, leaving its view at the
+head, and its raw mismatches were not accepted as geometry evidence.
+
+With aligned tail views, all nine hit offsets and twelve rectangles agree,
+including offscreen document head and midpoint. Source bytes, directed
+selection and native scroll survive the queries. The geometry adapter maps
+mounted hit offsets through source coordinates, delegates mounted bounds, and
+translates offscreen bounds from a full-source native model using a visible
+anchor. The earlier boundary-only adapter fails this same verifier with mounted
+hit offsets (first hit 11,131 instead of 29,258). The geometry variant also passes
+the focused 490-query Unicode boundary corpus after factoring model creation.
+All three retained native runs finish without timeout and reap their owned Xvfb.
+
+This is private X11/cairo GTK 4.22.4 evidence using the full-feature Rust library,
+one font/scale and one wrapped paragraph. Shipping adapter code is unchanged.
+Full-source model allocation/query costs, compound/multiple-paragraph geometry,
+style variation, HiDPI, IME/capability arrival, attributes, notifications and
+external AT-SPI/screenreader behavior remain unverified. The plain-feature
+geometry variant has not run. Keep the original cross-platform goal open.
+
+Transfer ignored `target/editor-handoff/gtk-a11y-geometry-replay.tar.gz`
+separately: 46 checksum-verified payloads include exact final verifier,
+geometry/control adapters and binaries, current Rust sources/header/library,
+three raw run roots, geometry receipts and screenshots. SHA-256:
+`ad1d891461ad96439bfc5605191673e31465ba2a4cf2e573e15c0547202cb2c4`.
+Git contains the verifier and this evidence, not the private adapter/archive.
+
 ### Final Linux handoff checkpoint — 2026-12-01
 
 The verified boundary corpus and focused receipts are committed in `1fb8c65f4`

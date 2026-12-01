@@ -4210,6 +4210,8 @@ void check_accessible_window(GtkWindow *window, const std::filesystem::path &dir
     bool passed = true;
     std::string stock_word;
     unsigned int stock_word_start = 0, stock_word_end = 0;
+    std::vector<std::pair<bool, unsigned int>> stock_hits;
+    std::vector<std::pair<bool, graphene_rect_t>> stock_bounds;
     for (bool embedded : {false, true}) {
         auto *editor = embedded ? mount(window, source) : nullptr;
         auto *view = editor ? editor_text_view(editor) : mount_stock_view(window, fixture.display, GTK_WRAP_WORD_CHAR);
@@ -4222,6 +4224,11 @@ void check_accessible_window(GtkWindow *window, const std::filesystem::path &dir
         else require(api->set_caret_position(accessible, expected_caret), "Stock accessible tail was refused");
         const auto deadline = g_get_monotonic_time() + 300 * G_TIME_SPAN_MILLISECOND;
         do { settle_viewport(); } while (g_get_monotonic_time() < deadline);
+        if (editor) require(editor_reveal(editor, fixture.native_source.back()), "Could not repeat geometry tail reveal");
+        else { GtkTextIter tail; gtk_text_buffer_get_end_iter(gtk_text_view_get_buffer(view), &tail);
+            gtk_text_view_scroll_to_iter(view, &tail, 0, TRUE, 0, 1); }
+        const auto geometry_deadline = g_get_monotonic_time() + 300 * G_TIME_SPAN_MILLISECOND;
+        do { settle_viewport(); } while (g_get_monotonic_time() < geometry_deadline);
         const auto stem = std::string(embedded ? "embedded" : "stock");
         capture_ready_frame(window, GTK_WIDGET(view), directory / (stem + ".png"));
         const std::unique_ptr<GBytes, decltype(&g_bytes_unref)> bytes(api->get_contents(accessible, 0, G_MAXUINT), g_bytes_unref);
@@ -4229,6 +4236,50 @@ void check_accessible_window(GtkWindow *window, const std::filesystem::path &dir
         gsize count = 0; const auto *data = static_cast<const char *>(g_bytes_get_data(bytes.get(), &count));
         if (count && data[count - 1] == '\0') --count;
         const std::string actual(data, count);
+        const auto before_geometry = editor ? editor_source_selection(editor).value() : SourceSelection{expected_caret, expected_caret};
+        auto *geometry_h = gtk_scrollable_get_hadjustment(GTK_SCROLLABLE(view));
+        auto *geometry_v = gtk_scrollable_get_vadjustment(GTK_SCROLLABLE(view));
+        const auto geometry_x = gtk_adjustment_get_value(geometry_h), geometry_y = gtk_adjustment_get_value(geometry_v);
+        size_t hit_index = 0, bounds_index = 0;
+        const auto advertised = size_t(g_utf8_strlen(actual.c_str(), actual.size()));
+        std::ofstream geometry(directory / (stem + "-geometry.txt"));
+        std::vector<unsigned int> ranges{0, unsigned(expected_caret / 2), unsigned(expected_caret - 10)};
+        for (float y : {32.f, 96.f, 160.f}) for (float x : {32.f, 180.f, 340.f}) {
+            const graphene_point_t point{x, y}; unsigned int offset = G_MAXUINT;
+            const bool ok = api->get_offset(accessible, &point, &offset);
+            if (!embedded) stock_hits.push_back({ok, offset});
+            const auto expected = stock_hits.at(hit_index++);
+            const bool match = ok == expected.first && (!ok || offset == expected.second);
+            geometry << "hit " << x << ' ' << y << " ok=" << ok << " offset=" << offset << " matches=" << match << '\n';
+            passed = match && passed;
+            if (expected.first && expected.second < expected_caret) ranges.push_back(expected.second);
+        }
+        for (auto offset : ranges) {
+            graphene_rect_t rect{};
+            const bool queried = offset + 1 <= advertised;
+            const bool ok = queried && api->get_extents(accessible, offset, offset + 1, &rect);
+            if (!embedded) stock_bounds.push_back({ok, rect});
+            const auto expected = stock_bounds.at(bounds_index++);
+            const auto &r = expected.second;
+            const bool match = queried && ok && expected.first
+                && std::abs(rect.origin.x - r.origin.x) < 0.001
+                && std::abs(rect.origin.y - r.origin.y) < 0.001
+                && std::abs(rect.size.width - r.size.width) < 0.001
+                && std::abs(rect.size.height - r.size.height) < 0.001;
+            geometry << "bounds " << offset << " ok=" << ok << " queried=" << queried << " xywh="
+                << rect.origin.x << ',' << rect.origin.y << ',' << rect.size.width << ',' << rect.size.height
+                << " expected=" << r.origin.x << ',' << r.origin.y << ',' << r.size.width << ',' << r.size.height
+                << " matches=" << match << '\n';
+            passed = match && passed;
+        }
+        settle_viewport();
+        const auto after_geometry = editor ? editor_source_selection(editor).value() : SourceSelection{api->get_caret_position(accessible), api->get_caret_position(accessible)};
+        const bool preserved = before_geometry.anchor == after_geometry.anchor && before_geometry.caret == after_geometry.caret
+            && std::abs(gtk_adjustment_get_value(geometry_h) - geometry_x) < 0.001
+            && std::abs(gtk_adjustment_get_value(geometry_v) - geometry_y) < 0.001;
+        geometry << "readingPreserved=" << preserved << '\n';
+        passed = preserved && passed;
+        if (editor) check_text(editor, source);
         const auto caret = api->get_caret_position(accessible);
         const auto word_probe = static_cast<unsigned int>(expected_caret - 10);
         unsigned int word_start = 0, word_end = 0;
@@ -4270,7 +4321,7 @@ void check_accessible_window(GtkWindow *window, const std::filesystem::path &dir
         require(bool(receipt), "Could not retain accessible window receipt");
         passed = contents_match && caret_matches && head_matches && word_matches && passed;
     }
-    require(passed, "GTK accessible window does not expose whole source text, word ranges and source-coordinate caret actions");
+    require(passed, "GTK accessible window does not expose whole source text, word ranges, geometry and source-coordinate caret actions");
 #else
     throw std::runtime_error("Accessible window replay requires GTK 4.22 headers and runtime");
 #endif
