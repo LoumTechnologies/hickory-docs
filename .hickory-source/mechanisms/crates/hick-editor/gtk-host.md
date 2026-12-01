@@ -7972,7 +7972,13 @@ void require_wrapped_eof_context(const std::filesystem::path &directory, std::st
 </gtkhost:copy>
 
 The focused EOF context cases retain authored Arabic, override, nesting, PDF
-and isolate controls before the mounted tail. `--wrapped-eof-context-only CASE
+and isolate controls before the mounted tail. Add nested/terminated isolates and
+FSI with LTR, RTL and nested-isolate first-strong candidates. The nested candidate
+must not choose the surrounding FSI's direction. A 128-override prefix exercises
+native depth overflow. A separate Arabic-prefix paragraph contains only numbers
+and punctuation afterwards: correct row breaks do not prove its weak bidi types
+or interior hit positions match. Keep all of these as stock comparisons, rather
+than claiming a full bidi algorithm from one reconstructed control stack. `--wrapped-eof-context-only CASE
 NEW_DIRECTORY` requires stock row and pointer parity for one named case. Current
 bounded-tail rendering can fail these requirements; retain its nonzero receipt
 and captures. Do not weaken a case to the slice's own rendering or use a passing
@@ -7998,7 +8004,19 @@ void check_pointer_vertical(GtkWindow *window, const std::filesystem::path &dire
     else if (layout_context == "override-nested") line = "\u202eouter\u202dinner\u202c" + line;
     else if (layout_context == "override-rtl") line = "مرحبا \u202e" + line;
     else if (layout_context == "override-isolate") line = "\u202eouter\u2066" + line;
-    else require(layout_context.empty() || layout_context == "ltr", "Unknown EOF paragraph context");
+    else if (layout_context == "isolate-rtl") line = "مرحبا \u2066" + line;
+    else if (layout_context == "isolate-nested") line = "\u202eouter\u2066inner\u2067" + line;
+    else if (layout_context == "isolate-pop") line = "\u202eouter\u2066inner\u2069" + line;
+    else if (layout_context == "fsi-ltr") line = "\u202eouter\u2068" + line;
+    else if (layout_context == "fsi-rtl") line = "\u202eouter\u2068אב " + line;
+    else if (layout_context == "fsi-skip") line = "\u202eouter\u2068\u2067אב\u2069" + line;
+    else if (layout_context == "overflow") {
+        std::string controls; for (int n = 0; n < 128; ++n) controls += "\u202e"; line = controls + line;
+    }
+    else require(layout_context.empty() || layout_context == "ltr" || layout_context == "implicit-digits", "Unknown EOF paragraph context");
+    if (layout_context == "implicit-digits") {
+        line = "مرحبا "; for (int n = 0; n < 5000; ++n) line += "12-34 56,78 /90 "; line += "\r\n";
+    }
     std::vector<size_t> soft;
     if (prose) {
         rows.clear();
@@ -10972,7 +10990,9 @@ int main(int argc, char **argv) {
         if (argc == 4 && std::string_view(argv[1]) == "--wrapped-eof-context-only") {
             const std::string_view context = argv[2];
             require(context == "ltr" || context == "rtl" || context == "override" || context == "override-pop"
-                || context == "override-nested" || context == "override-rtl" || context == "override-isolate", "Unknown EOF context case");
+                || context == "override-nested" || context == "override-rtl" || context == "override-isolate"
+                || context == "isolate-rtl" || context == "isolate-nested" || context == "isolate-pop" || context == "fsi-ltr"
+                || context == "fsi-rtl" || context == "fsi-skip" || context == "overflow" || context == "implicit-digits", "Unknown EOF context case");
             const auto directory = std::filesystem::path(argv[3]);
             require(std::filesystem::create_directory(directory), "Supply a new EOF context directory");
             require(gtk_init_check(), "GTK could not open a display");

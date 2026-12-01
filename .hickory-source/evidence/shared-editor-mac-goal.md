@@ -386,6 +386,59 @@ Wayland, and other explicitly unverified cases in the record remain visible
 follow-ups. Platform variants such as Android ARM/16 KB pages are additional
 unverified configurations, not evidence that the tested x86_64 emulator failed.
 
+### GTK isolate-stack probe passes; implicit numeric context still fails — 2026-12-01
+
+The maintained strict EOF context profile now also accepts `isolate-rtl`,
+`isolate-nested`, `isolate-pop`, `fsi-ltr`, `fsi-rtl`, `fsi-skip`, `overflow`
+and `implicit-digits`. The last case is an Arabic prefix followed by repeated
+`12-34 56,78 /90 `, so a control-stack fix cannot hide missing weak-type context.
+All eight additions and the existing isolate case reproduce genuine parity
+failures in the maintained full adapter; plain reproduces `fsi-skip` and
+`implicit-digits`. Their stock/native references and source checks complete
+before the strict comparison exits one. Production rendering is unchanged.
+
+A private cache variant now reconstructs a bounded explicit-control stack,
+resolves FSI from its direct contents while skipping nested isolates, and maps
+its variable-length prefix to duplicate source boundaries. Admission handles
+isolate/PDF termination and tracks active overflow; source coordinates, prefix
+protection and whole-selection restoration now account for more than one
+synthetic scalar. The thirteen ordinary/override/isolate/FSI geometry cases all
+pass whole-row, pointer and 12-position hit-grid comparisons. The previous
+RLO + LRI counterexample now matches stock. Selected plain isolate/FSI cases
+also pass. These are executed cases, not Unicode conformance evidence.
+
+The numeric counterexample remains: stock displays `34-12` where the probe
+shows `12-34`. Whole rows and the original pointer coordinate match, but an
+interior source hit is 79320 versus 79321. The stock/probe scenes were inspected.
+Plain reproduces the same hit-grid failure. Explicit-stack reconstruction is
+therefore still insufficient; preserve this case when adding implicit context.
+The [Unicode algorithm](https://www.unicode.org/reports/tr9/) distinguishes
+explicit status from its subsequent weak/neutral resolution.
+
+Full/plain signal-level composition checks mount an actual three-scalar
+zero-source prefix before each wide commit/cancel/readonly-refusal case. They
+preserve exact authored Unicode/CRLF and logical selection; commit produces only
+`候補🐝`, and one composition Undo/Redo restores the 31,207-unit source/candidate.
+The final runs also Copy the complete source while the prefix is active and
+after Undo, rejecting any inferred-control leak. This is not OS IME-service,
+ordinary typing/Cut or peer-traffic acceptance for multi-control metadata.
+
+Separate traced probes decline active overflow and two metadata-budget fixtures.
+The limits cover 16,384 records and 1 MiB of prefix-string payload, not Pango,
+FSI-scan, projection or total worker memory. The resulting fallback still fails
+stock parity; a resource decline is not a layout fix. The cache stays private.
+Custom styles, arbitrary middle-window context, complete bidi behavior and
+large-line memory still need verification before production admission.
+
+All 36 retained runs finished without timeout and reaped their private servers.
+Reconstruction, ownership and whitespace checks passed. Transfer the ignored
+`target/editor-handoff/gtk-context-stack-prototype.tar.gz` separately if needed:
+342 checksum-verified payloads retain exact source/binary variants, full/plain
+libraries, native frames, CSV endpoints, guard traces and a run ledger. NOTES.txt
+pairs the initial geometry, composition and final Copy variants. SHA-256:
+`3a1a10f5aa2e06a713cfca94b6bcecc83ab59fcd4f199cd6ba62c38b02f0225c`.
+The maintained change adds reproducible cases; the full platform goal stays open.
+
 ### GTK paragraph-context parity now has a strict native witness — 2026-12-01
 
 The maintained verifier accepts `--wrapped-eof-context-only CASE NEW_DIRECTORY`
