@@ -386,6 +386,41 @@ Wayland, and other explicitly unverified cases in the record remain visible
 follow-ups. Platform variants such as Android ARM/16 KB pages are additional
 unverified configurations, not evidence that the tested x86_64 emulator failed.
 
+### GTK multi-paragraph geometry exposes remaining gaps — 2026-12-01
+
+Run the maintained `--accessibility-multiline-only NEWDIR` command against the
+private geometry adapter. It keeps the original window gate and adds CRLF every
+seven mixed Latin/Hebrew/Japanese chunks: 39,771 projected scalars across many
+paragraphs. Both full-feature and plain Rust variants expose the complete text,
+correct caret/word/head actions, nine correct source hit offsets, and unchanged
+source bytes, directed selection and scroll. Both fail all twelve exact bounds.
+Visible rectangles are one pixel above stock. Offscreen head y is -128 instead
+of -12,986; midpoint y is 141 instead of -6,403. These failures remain acceptance
+gaps; the previous single-paragraph pass cannot establish general geometry.
+The plain variant separately passes the original single-paragraph gate.
+
+Inspecting native GTK confirms separate incremental layout validation. The
+unparented full-source model does not provide trustworthy global paragraph
+heights immediately after construction. Two private attempts—querying every
+logical line location and reallocating the model with a very large height—retain
+the wrong offscreen values. Neither is a repair, and no such code was promoted.
+The one-pixel mounted displacement is separately unresolved. Keep comparisons
+exact and fix actual layout/reading alignment rather than accepting an arbitrary
+rectangle tolerance. A future model needs authoritative paragraph layout and
+must preserve responsive input; synchronously shaping a second full document
+has not met the large-file requirement.
+
+All five retained X11/cairo native roots terminate without timeout and reap
+owned Xvfb: the plain single-paragraph success and four retained failures.
+Transfer ignored `target/editor-handoff/gtk-a11y-multiline-geometry-replay.tar.gz`
+separately for 89 checksum-verified payloads: exact verifier and private adapter
+variants, binaries, full/plain libraries, shared Rust sources/header, receipts
+and screenshots. SHA-256:
+`b96f078b361263f572fe5acf4d4ab2a6f07472efd88a950b787788d95e860987`.
+The shipping adapter remains unchanged. Source attributes, notifications,
+external assistive behavior, styles/scale, capability arrival/performance and
+native Apple/Windows checks remain required by the original goal.
+
 ### GTK source geometry compared with stock — 2026-12-01
 
 The private geometry prototype now builds after removing `const` from its
