@@ -2101,6 +2101,65 @@ private:
     std::future<std::shared_ptr<const ProseEndings>> work_;
 };
 
+void check_buffer_ends(GtkWindow *window, const std::filesystem::path &directory) {
+#ifdef GDK_WINDOWING_X11
+    require(GDK_IS_X11_DISPLAY(gdk_display_get_default()), "Buffer-end replay requires owned X11");
+    for (bool wide : {false, true}) {
+        std::string source;
+        for (int row = 0; row < 1200; ++row) source += "row café 🐝 e\u0301 0123456789" + std::string(wide ? " " : "\r\n");
+        const PointerText fixture(source);
+        const auto replay = [&](GtkTextView *view, GtkWidget *editor, const char *profile) {
+            settle_viewport();
+            const auto xid = std::to_string(gdk_x11_surface_get_xid(gtk_native_get_surface(GTK_NATIVE(window))));
+            dispatch_pointer({"windowfocus", "--sync", xid});
+            const auto stem = std::string(wide ? "wide-" : "rows-") + profile;
+            std::ofstream receipt(directory / (stem + ".csv"));
+            receipt << "key,anchor,caret,readOnly\n";
+            const auto selected = [&]() {
+                if (editor) return editor_source_selection(editor).value();
+                auto *buffer = gtk_text_view_get_buffer(view); GtkTextIter a, c;
+                gtk_text_buffer_get_iter_at_mark(buffer, &a, gtk_text_buffer_get_selection_bound(buffer));
+                gtk_text_buffer_get_iter_at_mark(buffer, &c, gtk_text_buffer_get_insert(buffer));
+                return SourceSelection{fixture.native_source.at(gtk_text_iter_get_offset(&a)), fixture.native_source.at(gtk_text_iter_get_offset(&c))};
+            };
+            const auto key = [&](const char *name, size_t anchor, size_t caret) {
+                dispatch_pointer({"key", name, "sleep", "0.15"}); settle_viewport();
+                const auto range = selected();
+                receipt << name << ',' << range.anchor << ',' << range.caret << ',' << !gtk_text_view_get_editable(view) << std::endl;
+                require(range.anchor == anchor && range.caret == caret, "Buffer-end navigation stopped at a mounted boundary or lost its source anchor");
+                if (editor) check_text(editor, source);
+            };
+            const auto end = fixture.native_source.back();
+            for (bool read_only : {false, true}) {
+                gtk_text_view_set_editable(view, !read_only);
+                key("ctrl+End", end, end);
+                capture_text_view(window, view, directory / (stem + (read_only ? "-readonly-end.png" : "-end.png")));
+                key("ctrl+shift+Home", end, 0);
+                key("ctrl+shift+End", end, end);
+                key("ctrl+Home", 0, 0);
+                for (int n = 0; n < 4; ++n) dispatch_pointer({"key", "Right"});
+                key("ctrl+shift+End", 4, end);
+                dispatch_pointer({"key", "ctrl+c"});
+                require(clipboard_text(GTK_WIDGET(view)) == fixture.selected_bytes({4, end}, !editor), "Buffer-end selection Copy lost authored source bytes");
+                key("ctrl+shift+Home", 4, 0);
+                dispatch_pointer({"key", "ctrl+a"});
+                key("ctrl+shift+Home", end, 0);
+                key("ctrl+shift+End", end, end);
+                key("ctrl+shift+Home", end, 0);
+                capture_text_view(window, view, directory / (stem + (read_only ? "-readonly-home.png" : "-home.png")));
+                key("ctrl+Home", 0, 0);
+            }
+        };
+        replay(mount_stock_view(window, fixture.display, wide ? GTK_WRAP_WORD_CHAR : GTK_WRAP_NONE), nullptr, "stock");
+        auto *editor = mount(window, source);
+        editor_set_native_wrap(editor, wide ? GTK_WRAP_WORD_CHAR : GTK_WRAP_NONE);
+        replay(editor_text_view(editor), editor, "rust");
+    }
+#else
+    throw std::runtime_error("Buffer-end replay requires GTK X11");
+#endif
+}
+
 void check_pointer_vertical(GtkWindow *window, const std::filesystem::path &directory, bool partial_only, bool fast = false, bool code = false, bool prose = false, bool late = false, bool continuous = false) {
 #ifdef GDK_WINDOWING_X11
     require(GDK_IS_X11_DISPLAY(gdk_display_get_default()), "Run vertical pointer replay on an owned X11 display");
@@ -4303,6 +4362,13 @@ int main(int argc, char **argv) {
             check_wrap_reading_position(window);
             gtk_window_destroy(window);
             return 0;
+        }
+        if (argc == 3 && std::string_view(argv[1]) == "--buffer-ends-only") {
+            const auto directory = std::filesystem::path(argv[2]);
+            require(std::filesystem::create_directory(directory), "Supply a new buffer-end directory");
+            require(gtk_init_check(), "GTK could not open a display");
+            auto *window = GTK_WINDOW(gtk_window_new()); gtk_window_set_default_size(window, 560, 216);
+            check_buffer_ends(window, directory); gtk_window_destroy(window); return 0;
         }
         if (argc == 3 && (std::string_view(argv[1]) == "--pointer-vertical-only" || std::string_view(argv[1]) == "--pointer-wrapped-line-only"
             || std::string_view(argv[1]) == "--pointer-vertical-fast-only" || std::string_view(argv[1]) == "--pointer-wrapped-line-fast-only"

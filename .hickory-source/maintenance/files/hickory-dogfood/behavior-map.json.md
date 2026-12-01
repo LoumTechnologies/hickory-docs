@@ -36626,6 +36626,7 @@ The entry below owns this output. Its metadata is separate from semantic verific
         "editor-gtk-pointer-replay",
         "editor-gtk-pointer-window-replay",
         "editor-gtk-prose-arrival-replay",
+        "editor-gtk-buffer-ends-replay",
         "editor-gtk-pointer-vertical-replay",
         "editor-gtk-rich-opening-replay",
         "editor-gtk-plain-replay",

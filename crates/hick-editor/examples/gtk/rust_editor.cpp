@@ -3244,8 +3244,20 @@ void Editor::mount(GtkWidget *root) {
         return FALSE;
     }), nullptr);
     gtk_widget_add_controller(GTK_WIDGET(view), clicks);
-    g_signal_connect(view, "move-cursor", G_CALLBACK(+[](GtkTextView *, GtkMovementStep, int, gboolean, gpointer data) {
-        static_cast<Editor *>(data)->cancel_prose_scroll();
+    g_signal_connect(view, "move-cursor", G_CALLBACK(+[](GtkTextView *view, GtkMovementStep step, int count, gboolean extend, gpointer data) {
+        auto &editor = *static_cast<Editor *>(data);
+        editor.cancel_prose_scroll();
+        if (step != GTK_MOVEMENT_BUFFER_ENDS || count == 0) return;
+        // GTK only knows the mounted slice. Resolve document ends in source units,
+        // retaining an offscreen Shift anchor through show()'s guarded projection.
+        g_signal_stop_emission_by_name(view, "move-cursor");
+        if (editor.installing || editor.preediting || editor.ime_checkpoint || editor.grouping || editor.pending) return;
+        const auto length = hick_editor_utf16_length(editor.snapshot.get());
+        const auto target = count < 0 ? size_t(0) : length;
+        const auto anchor = extend ? (editor.whole_selection ? length : editor.selection().anchor) : target;
+        size_t row = 0;
+        if (hick_editor_line_at(editor.snapshot.get(), target, &row) != HICK_EDITOR_OK || !editor.show(row, target, anchor))
+            gtk_widget_error_bell(GTK_WIDGET(view));
     }), this);
     g_signal_connect(view, "move-viewport", G_CALLBACK(+[](GtkTextView *, GtkScrollStep, int, gpointer data) {
         static_cast<Editor *>(data)->cancel_prose_scroll();

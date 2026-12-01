@@ -41,6 +41,43 @@ regressions and all post-commit status monitoring to the maintainer. Keep the
 full goal open until each required platform and behavior has native evidence.
 A Mac build or headless managed model does not establish Windows behavior.
 
+### GTK whole-source Home/End and Shift anchors — 2026-12-01
+
+The maintained `hick_editor_gtk_verify --buffer-ends-only NEW_DIRECTORY` profile
+isolated the preceding Ctrl+End discrepancy. Before the fix, stock completed all
+multiline editable/read-only key sequences at source end 32,400; Hickory's first
+Ctrl+End stopped at 5,184. The terminal replay exited one without timeout. Its
+exact executable, native library and verifier/adapter sources are retained.
+
+The GTK move-cursor handler now intercepts only nonzero
+`GTK_MOVEMENT_BUFFER_ENDS`, resolves Home/End against the immutable whole-source
+snapshot and uses the existing guarded `show` projection. Shift retains the
+source anchor, including an offscreen anchor and whole-document Select All.
+The native default is stopped for that step; composition, checkpointed IME,
+unfinished edits and installation refuse the jump. Other movement remains native.
+Read-only navigation is allowed because no source bytes change.
+
+Final full/plain native X11/Cairo replays both exited zero without timeout and
+reaped their owned X servers. Each compared stock/Hickory multiline CRLF and
+wrapped oversized Unicode-line fixtures, source ends 32,400 and 31,200. Actual
+Ctrl+Home/End and Shift sequences, opposite-end and interior anchors, Select All
+extension, editable/read-only views, exact source-preserving Copy, source bytes
+and endpoint screenshots passed. A wide-line end capture was visually inspected:
+the caret is visible at the final displayed source edge. The related full-build
+composition profile passed. These fixtures establish whole-source navigation
+past mounted windows, not large-file throughput or every platform's shortcuts.
+The earlier backward word-drag evidence remains scoped to its original starting
+positions; it was not rerun from EOF after this fix. Forward word autoscrolling
+and oversized-line word traversal remain separate open checks.
+
+Transfer the ignored `target/editor-handoff/gtk-whole-source-buffer-ends.tar.gz`
+separately. It contains the exact before pair, final full/plain source and binaries,
+linked libraries, private runner and terminal receipts/captures. Intermediate
+pre-Select-All-expansion receipts are included as diagnostics; their overwritten
+verifier executable is not claimed as an exact retained pair. SHA-256:
+`2ffac77f011ef988417f85bf3792116ca1e89b37b8bf0f76b456a233724d7e08`.
+This supersedes only the whole-source Home/End gap identified below.
+
 ### Word dragging: interior pointer and backward traversal diagnostics — 2026-12-01
 
 Moving the previous temporary word-drag witness from x=0 to x=20 did not change

@@ -3674,6 +3674,12 @@ notifications. Reapply source history state after the widget's handler. On the
 the guarded source transaction before GTK starts changing its buffer. Keep
 the selection anchor relative to the insertion, as GTK does for short input.
 
+GTK's buffer-end movement addresses its mounted buffer, so intercept that one
+movement step before the native default runs. Resolve its target in source UTF-16
+and reuse guarded window projection to retain an offscreen Shift anchor. Other
+movement stays native. Refuse the jump during composition or an unfinished native
+edit; read-only views still navigate because this changes no document bytes.
+
 <gtkhost:copy id="editor-gtk-mount">
 void Editor::mount_find(GtkOverlay *overlay) {
     find_panel = gtk_frame_new(nullptr);
@@ -3893,8 +3899,20 @@ void Editor::mount(GtkWidget *root) {
         return FALSE;
     }), nullptr);
     gtk_widget_add_controller(GTK_WIDGET(view), clicks);
-    g_signal_connect(view, "move-cursor", G_CALLBACK(+[](GtkTextView *, GtkMovementStep, int, gboolean, gpointer data) {
-        static_cast<Editor *>(data)->cancel_prose_scroll();
+    g_signal_connect(view, "move-cursor", G_CALLBACK(+[](GtkTextView *view, GtkMovementStep step, int count, gboolean extend, gpointer data) {
+        auto &editor = *static_cast<Editor *>(data);
+        editor.cancel_prose_scroll();
+        if (step != GTK_MOVEMENT_BUFFER_ENDS || count == 0) return;
+        // GTK only knows the mounted slice. Resolve document ends in source units,
+        // retaining an offscreen Shift anchor through show()'s guarded projection.
+        g_signal_stop_emission_by_name(view, "move-cursor");
+        if (editor.installing || editor.preediting || editor.ime_checkpoint || editor.grouping || editor.pending) return;
+        const auto length = hick_editor_utf16_length(editor.snapshot.get());
+        const auto target = count < 0 ? size_t(0) : length;
+        const auto anchor = extend ? (editor.whole_selection ? length : editor.selection().anchor) : target;
+        size_t row = 0;
+        if (hick_editor_line_at(editor.snapshot.get(), target, &row) != HICK_EDITOR_OK || !editor.show(row, target, anchor))
+            gtk_widget_error_bell(GTK_WIDGET(view));
     }), this);
     g_signal_connect(view, "move-viewport", G_CALLBACK(+[](GtkTextView *, GtkScrollStep, int, gpointer data) {
         static_cast<Editor *>(data)->cancel_prose_scroll();
@@ -7606,6 +7624,74 @@ private:
 
 </gtkhost:copy>
 
+Whole-document keyboard movement must use authored source bounds even when GTK
+mounts only a slice. Replay actual Ctrl+Home/End with and without Shift against
+stock controls, including an offscreen anchor and read-only navigation. Check
+exact source selection and Copy bytes after each jump; retain native screenshots
+and raw endpoint receipts for multiline and wrapped oversized-line fixtures.
+
+<gtkhost:copy id="editor-gtk-buffer-ends-replay">
+void check_buffer_ends(GtkWindow *window, const std::filesystem::path &directory) {
+#ifdef GDK_WINDOWING_X11
+    require(GDK_IS_X11_DISPLAY(gdk_display_get_default()), "Buffer-end replay requires owned X11");
+    for (bool wide : {false, true}) {
+        std::string source;
+        for (int row = 0; row < 1200; ++row) source += "row café 🐝 e\u0301 0123456789" + std::string(wide ? " " : "\r\n");
+        const PointerText fixture(source);
+        const auto replay = [&](GtkTextView *view, GtkWidget *editor, const char *profile) {
+            settle_viewport();
+            const auto xid = std::to_string(gdk_x11_surface_get_xid(gtk_native_get_surface(GTK_NATIVE(window))));
+            dispatch_pointer({"windowfocus", "--sync", xid});
+            const auto stem = std::string(wide ? "wide-" : "rows-") + profile;
+            std::ofstream receipt(directory / (stem + ".csv"));
+            receipt << "key,anchor,caret,readOnly\n";
+            const auto selected = [&]() {
+                if (editor) return editor_source_selection(editor).value();
+                auto *buffer = gtk_text_view_get_buffer(view); GtkTextIter a, c;
+                gtk_text_buffer_get_iter_at_mark(buffer, &a, gtk_text_buffer_get_selection_bound(buffer));
+                gtk_text_buffer_get_iter_at_mark(buffer, &c, gtk_text_buffer_get_insert(buffer));
+                return SourceSelection{fixture.native_source.at(gtk_text_iter_get_offset(&a)), fixture.native_source.at(gtk_text_iter_get_offset(&c))};
+            };
+            const auto key = [&](const char *name, size_t anchor, size_t caret) {
+                dispatch_pointer({"key", name, "sleep", "0.15"}); settle_viewport();
+                const auto range = selected();
+                receipt << name << ',' << range.anchor << ',' << range.caret << ',' << !gtk_text_view_get_editable(view) << std::endl;
+                require(range.anchor == anchor && range.caret == caret, "Buffer-end navigation stopped at a mounted boundary or lost its source anchor");
+                if (editor) check_text(editor, source);
+            };
+            const auto end = fixture.native_source.back();
+            for (bool read_only : {false, true}) {
+                gtk_text_view_set_editable(view, !read_only);
+                key("ctrl+End", end, end);
+                capture_text_view(window, view, directory / (stem + (read_only ? "-readonly-end.png" : "-end.png")));
+                key("ctrl+shift+Home", end, 0);
+                key("ctrl+shift+End", end, end);
+                key("ctrl+Home", 0, 0);
+                for (int n = 0; n < 4; ++n) dispatch_pointer({"key", "Right"});
+                key("ctrl+shift+End", 4, end);
+                dispatch_pointer({"key", "ctrl+c"});
+                require(clipboard_text(GTK_WIDGET(view)) == fixture.selected_bytes({4, end}, !editor), "Buffer-end selection Copy lost authored source bytes");
+                key("ctrl+shift+Home", 4, 0);
+                dispatch_pointer({"key", "ctrl+a"});
+                key("ctrl+shift+Home", end, 0);
+                key("ctrl+shift+End", end, end);
+                key("ctrl+shift+Home", end, 0);
+                capture_text_view(window, view, directory / (stem + (read_only ? "-readonly-home.png" : "-home.png")));
+                key("ctrl+Home", 0, 0);
+            }
+        };
+        replay(mount_stock_view(window, fixture.display, wide ? GTK_WRAP_WORD_CHAR : GTK_WRAP_NONE), nullptr, "stock");
+        auto *editor = mount(window, source);
+        editor_set_native_wrap(editor, wide ? GTK_WRAP_WORD_CHAR : GTK_WRAP_NONE);
+        replay(editor_text_view(editor), editor, "rust");
+    }
+#else
+    throw std::runtime_error("Buffer-end replay requires GTK X11");
+#endif
+}
+
+</gtkhost:copy>
+
 <gtkhost:copy id="editor-gtk-pointer-vertical-replay">
 void check_pointer_vertical(GtkWindow *window, const std::filesystem::path &directory, bool partial_only, bool fast = false, bool code = false, bool prose = false, bool late = false, bool continuous = false) {
 #ifdef GDK_WINDOWING_X11
@@ -10345,6 +10431,13 @@ int main(int argc, char **argv) {
             gtk_window_destroy(window);
             return 0;
         }
+        if (argc == 3 && std::string_view(argv[1]) == "--buffer-ends-only") {
+            const auto directory = std::filesystem::path(argv[2]);
+            require(std::filesystem::create_directory(directory), "Supply a new buffer-end directory");
+            require(gtk_init_check(), "GTK could not open a display");
+            auto *window = GTK_WINDOW(gtk_window_new()); gtk_window_set_default_size(window, 560, 216);
+            check_buffer_ends(window, directory); gtk_window_destroy(window); return 0;
+        }
         if (argc == 3 && (std::string_view(argv[1]) == "--pointer-vertical-only" || std::string_view(argv[1]) == "--pointer-wrapped-line-only"
             || std::string_view(argv[1]) == "--pointer-vertical-fast-only" || std::string_view(argv[1]) == "--pointer-wrapped-line-fast-only"
             || std::string_view(argv[1]) == "--pointer-code-fast-only" || std::string_view(argv[1]) == "--pointer-prose-fast-only" || (std::string_view(argv[1]) == "--pointer-prose-late-only" || std::string_view(argv[1]) == "--pointer-prose-continuous-only"))) {
@@ -10638,5 +10731,5 @@ int main(int argc, char **argv) {
 
 <gtkhost:file path="crates/hick-editor/examples/gtk/verify_room.py"><gtkhost:paste select="#editor-gtk-room-driver"/></gtkhost:file>
 <gtkhost:file path="crates/hick-editor/examples/gtk/CMakeLists.txt"><gtkhost:paste select="#editor-gtk-cmake"/></gtkhost:file>
-<gtkhost:file path="crates/hick-editor/examples/gtk/verify.cpp"><gtkhost:paste select="#editor-gtk-replay"/><gtkhost:paste select="#editor-gtk-pointer-replay"/><gtkhost:paste select="#editor-gtk-pointer-window-replay"/><gtkhost:paste select="#editor-gtk-prose-arrival-replay"/><gtkhost:paste select="#editor-gtk-pointer-vertical-replay"/><gtkhost:paste select="#editor-gtk-rich-opening-replay"/><gtkhost:paste select="#editor-gtk-plain-replay"/><gtkhost:paste select="#editor-gtk-room-process-replay"/><gtkhost:paste select="#editor-gtk-primary-replay"/><gtkhost:paste select="#editor-gtk-prose-replay"/><gtkhost:paste select="#editor-gtk-prose-replicas"/><gtkhost:paste select="#editor-gtk-paragraph-replay"/><gtkhost:paste select="#editor-gtk-rich-prose-replay"/><gtkhost:paste select="#editor-gtk-accessibility"/><gtkhost:paste select="#editor-gtk-service-ime"/><gtkhost:paste select="#editor-gtk-selection-island-replay"/><gtkhost:paste select="#editor-gtk-horizontal-replay"/><gtkhost:paste select="#editor-gtk-benchmark"/><gtkhost:paste select="#editor-gtk-verifier-main"/></gtkhost:file>
+<gtkhost:file path="crates/hick-editor/examples/gtk/verify.cpp"><gtkhost:paste select="#editor-gtk-replay"/><gtkhost:paste select="#editor-gtk-pointer-replay"/><gtkhost:paste select="#editor-gtk-pointer-window-replay"/><gtkhost:paste select="#editor-gtk-prose-arrival-replay"/><gtkhost:paste select="#editor-gtk-buffer-ends-replay"/><gtkhost:paste select="#editor-gtk-pointer-vertical-replay"/><gtkhost:paste select="#editor-gtk-rich-opening-replay"/><gtkhost:paste select="#editor-gtk-plain-replay"/><gtkhost:paste select="#editor-gtk-room-process-replay"/><gtkhost:paste select="#editor-gtk-primary-replay"/><gtkhost:paste select="#editor-gtk-prose-replay"/><gtkhost:paste select="#editor-gtk-prose-replicas"/><gtkhost:paste select="#editor-gtk-paragraph-replay"/><gtkhost:paste select="#editor-gtk-rich-prose-replay"/><gtkhost:paste select="#editor-gtk-accessibility"/><gtkhost:paste select="#editor-gtk-service-ime"/><gtkhost:paste select="#editor-gtk-selection-island-replay"/><gtkhost:paste select="#editor-gtk-horizontal-replay"/><gtkhost:paste select="#editor-gtk-benchmark"/><gtkhost:paste select="#editor-gtk-verifier-main"/></gtkhost:file>
 </gtkhost:doc>
