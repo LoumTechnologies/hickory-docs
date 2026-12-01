@@ -16,6 +16,58 @@ and linked against the installed native libraries because system package
 installation requires authentication. No application source was changed for
 that SDK setup.
 
+### GTK fast pointer motion completes and retires the native viewport
+
+A 10 ms requested-motion replay found a timing gap left by the 50 ms witness
+below. In the full build, the unwrapped forward selection reversed from source
+25654 to 24818 across a window rebase. In the plain build, wrapped forward motion
+reversed from 14241 to 12886. Instrumented native layout showed the same target
+reported at paragraph y=16 before validation and y=384 afterward. Applying an
+unvalidated viewport therefore left the next native hit test using the wrong
+reading position. One same-size allocation pass did not finish that validation.
+
+The host now finishes native text layout with a temporary GtkTextView snapshot
+before restoring a held-pointer viewport. It releases that render node immediately
+without producing a texture or presenting another frame. A second negative
+control exposed an older deferred restore overriding newer backward motion even
+after validation. Completed pointer checkpoints are now consumed, so later input
+cannot be overwritten by that stale restore. Private IME transactions, pending
+source edits, unmapped widgets and stale source revisions retain their guards;
+ordinary non-pointer layout keeps its deferred path. See the explanation and
+actual fragments in [the GTK host](../mechanisms/crates/hick-editor/gtk-host.md).
+
+Both full Markdown/Yrs/rooms and plain optional-features-off builds passed
+`--pointer-vertical-fast-only NEW_DIRECTORY` with terminal exit zero on owned
+X11 displays using the Cairo renderer. Each compares stock and embedded native
+controls in unwrapped rows, wrapped rows and a partial oversized wrapped line,
+forward and backward. All 24 progress receipts report `anchorLost=false` and
+`reversed=false`, with 7353 and 7354 native mark notifications across the full
+and plain runs. Independent source/native scalar mapping, mounted source bytes,
+CRLF, directed selection, actual Copy and Cut/Undo checks pass. The maintained
+fast profile requests 400 forward and 600 backward steps at 10 ms, preserving the
+four/six-second motion periods of the 50 ms profile. Receipts distinguish requested
+cadence and sent steps from delivered native marks: this is not a guaranteed
+100 Hz delivery or equal native scroll-speed claim.
+
+The rebuilt full host also passed all three original 50 ms
+`--pointer-vertical-only` cases with terminal exit zero and no anchor loss or
+reversal. It passed focused `--horizontal-source-only` traversal,
+Unicode/selection/history/wrap/RTL checks and `--composition-only` native signal
+replay with exact CRLF commit, Undo and Redo. The latter is an in-process
+composition safety witness, not new real-service IME evidence. Fixed allocation,
+X11/Cairo and the tested default wrapping bound this evidence. Drag-resize,
+Wayland/touch and balanced/code/rich-tool pointer behavior remain open.
+
+The transferable local archive is
+`target/editor-handoff/gtk-fast-pointer-viewport.tar.gz`. It retains final run
+receipts, raw state/CSV/screenshots, diagnostic failures and layout traces, exact
+pre-fix binaries/source, final source/binary hashes and a payload checksum manifest.
+Its 460 payload checksums passed after extraction; the 18,639,383-byte archive
+has SHA-256 `c380287fcf48211fd76d0ce87d17032e5a48ca4141eccfa264231857d4587d81`.
+Transfer it separately from Git. Historical negative results are retained rather
+than replaced by passing reruns. Snapshot-only intermediary binaries are diagnostic;
+the archive does not claim an exact uninstrumented intermediary source pairing.
+
 ### GTK vertical dragging keeps its source direction across wrapped slice rebases
 
 The next real X11 probe checked what the horizontal witness did not: vertical

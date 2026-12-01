@@ -310,13 +310,20 @@ accessibility, balanced/code-wrap dragging and remaining native-host checks stay
 GTK vertical mouse dragging now has full/plain native evidence through unwrapped
 rows, wrapped rows and a partial oversized wrapped line. The last case found and
 fixed a temporary opposite-direction caret jump: the host applies the bounded
-reading viewport before another held-pointer hit test, then keeps its deferred
-layout refinement. All three fixtures preserve source direction, anchors, native
+reading viewport before another held-pointer hit test. A subsequent fast-motion
+probe also found estimated native line heights and stale deferred restores. The
+host now finishes native layout and consumes completed pointer checkpoints before
+later motion; ordinary non-pointer layout retains its deferred path. All three fixtures preserve source direction, anchors, native
 mapping, full-range Copy and Cut/Undo; the same direction assertion fails against
 the pre-fix implementation. Stock and Hickory can travel different distances
 under timed motion, so this is not equal-scroll-speed or exact-pixel acceptance.
-It uses fixed allocation and 50 ms motion intervals. Balanced/code-wrap/rich-tool
-dragging, faster input, drag-resize, touch and Wayland remain separate checks.
+It uses fixed allocation and both 50 ms and requested 10 ms motion intervals.
+The fast profile passed in full/plain builds with independent native-mark direction
+checks, while recording requested cadence separately from coalesced delivered
+motion. Its negative controls and accepted captures are in the separate local
+`target/editor-handoff/gtk-fast-pointer-viewport.tar.gz` archive. Transfer that
+archive with the other evidence; Git does not contain it. Balanced/code-wrap/rich-tool
+dragging, drag-resize, touch and Wayland remain separate checks.
 
 These are scoped results, not blanket acceptance of every local behavior. Rich
 performance interference, broader touch/hover and system-IME/browser coverage,

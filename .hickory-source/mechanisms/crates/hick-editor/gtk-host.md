@@ -532,10 +532,8 @@ public:
                 remember_horizontal_head();
             }
         }
-        // Keep the new slice's coordinates current before the next held-pointer hit.
-        // The deferred pass still refines the viewport after GTK's layout idles.
-        if (primary_selecting && queued_viewport && gtk_widget_get_mapped(GTK_WIDGET(view)))
-            apply_viewport(*queued_viewport);
+        // Complete and retire this pointer viewport before later native motion.
+        finish_pointer_viewport();
         installing = false;
         schedule_scroll();
         refresh_peer_highlights();
@@ -645,6 +643,8 @@ public:
         rich_index{nullptr, hick_editor_table_index_close};
 #endif
     Viewport viewport(int inset = 0) const;
+    void validate_pointer_layout();
+    bool finish_pointer_viewport();
     void apply_viewport(const Viewport &position);
     void schedule_scroll();
     void synchronize_scroll();
@@ -841,13 +841,21 @@ does not advance. Move the slice using the first visible display row's source
 offset and reuse its pixel inset. Keep overlapping display rows on a forward
 move so GTK has the same break near the viewport. When moving back, load
 earlier source and anchor the display row that contains the old top offset.
-During a held pointer gesture, restore that bounded reading position immediately
-as well as in the deferred layout pass. GTK's next drag hit test must not apply
-the old pixel adjustment to a new slice: that can temporarily select the new
-window's tail and jump backward when its reading position finally arrives. Reuse
-the same viewport mechanism for both passes; keep its installation guard nested
-so native notifications during remounting cannot become source edits. No pointer
-event is discarded or synthesized to hide an obsolete viewport.
+During a held pointer gesture, finish the bounded reading viewport before the
+next dependent native input event. Retire its checkpoint after applying it, so
+an older deferred restore cannot override later drag motion. Ordinary non-pointer
+layout keeps the deferred path. Both paths reuse the viewport mechanism with a
+nested installation guard, so native notifications cannot become source edits.
+Applying the old pixel adjustment to a new slice can temporarily select its tail
+and then reverse when the proper reading position arrives.
+GTK can still report estimated paragraph heights before its first validation
+idle. Before restoring a held-pointer viewport, request a temporary native
+snapshot of the already mapped text view. Its snapshot completes GTK's pending
+text-layout validation; immediately release the bounded render node without
+allocating a texture or presenting an extra frame. The normal frame loop remains
+in charge of painting. A single same-size allocation pass did not finish those
+validations in the fast-input probe. No pointer event is discarded or synthesized
+to hide an obsolete viewport.
 
 Keep the directed source selection during either kind of scroll. If an
 endpoint falls outside the mounted slice, park it in source coordinates and
@@ -889,6 +897,34 @@ The native slice uses four viewport widths with a 512-unit floor so reaching a
 distant source column does not require shaping a giant line.
 
 <gtkhost:copy id="editor-gtk-scroll">
+void Editor::validate_pointer_layout() {
+    // GtkTextView's snapshot completes its pending native layout validation.
+    // A coordinate query alone can still read estimated paragraph heights.
+    auto *native_snapshot = gtk_snapshot_new();
+    GTK_WIDGET_GET_CLASS(view)->snapshot(GTK_WIDGET(view), native_snapshot);
+    auto *node = gtk_snapshot_free_to_node(native_snapshot);
+    if (node) gsk_render_node_unref(node);
+}
+
+bool Editor::finish_pointer_viewport() {
+    if (!primary_selecting || !positioning || !queued_viewport || preediting || ime_checkpoint || grouping || pending
+        || !gtk_widget_get_mapped(GTK_WIDGET(view))) return false;
+    if (prose_scroll_source && !hick_editor_snapshot_matches(prose_scroll_source.get(), snapshot.get())) {
+        cancel_prose_scroll();
+        return false;
+    }
+    const auto position = *std::exchange(queued_viewport, std::nullopt);
+    const bool guarded = std::exchange(installing, true);
+    validate_pointer_layout();
+    apply_viewport(position);
+    previous_scroll = gtk_adjustment_get_value(vertical);
+    positioning = false;
+    prose_scroll_pending = false;
+    prose_scroll_source.reset();
+    installing = guarded;
+    return true;
+}
+
 void Editor::apply_viewport(const Viewport &position) {
     GtkTextIter iter;
     gtk_text_buffer_get_iter_at_mark(buffer, &iter, reveal_mark);
@@ -1039,6 +1075,7 @@ void Editor::pan_horizontal(size_t column, double inset) {
     gtk_text_buffer_move_mark(buffer, reveal_mark, &mark);
     positioning = true;
     queued_viewport = Viewport{0, inset, false, origin};
+    finish_pointer_viewport();
     schedule_scroll();
 }
 
@@ -1073,6 +1110,7 @@ void Editor::synchronize_scroll() {
         }
     }
     if (positioning) {
+        if (finish_pointer_viewport()) return;
         // GTK's pending mark scroll validates changed paragraph heights. Let it
         // run before applying a precise pixel inset against those new heights.
         if (std::exchange(prose_scroll_pending, false)) { schedule_scroll(); return; }
@@ -3738,10 +3776,14 @@ void Editor::mount(GtkWidget *root) {
         auto *editor = widget ? static_cast<Editor *>(g_object_get_data(G_OBJECT(widget), owner_key)) : nullptr;
         if (editor) {
             const auto type = gdk_event_get_event_type(event);
-            if (type == GDK_BUTTON_PRESS && gdk_button_event_get_button(event) == GDK_BUTTON_PRIMARY)
-                editor->primary_selecting = true;
-            else if ((type == GDK_BUTTON_RELEASE && gdk_button_event_get_button(event) == GDK_BUTTON_PRIMARY)
-                || type == GDK_GRAB_BROKEN || (type == GDK_FOCUS_CHANGE && !gdk_focus_event_get_in(event)))
+            const bool primary = (type == GDK_BUTTON_PRESS || type == GDK_BUTTON_RELEASE)
+                && gdk_button_event_get_button(event) == GDK_BUTTON_PRIMARY;
+            if (primary && type == GDK_BUTTON_PRESS) editor->primary_selecting = true;
+            if (!editor->installing && editor->primary_selecting && (type == GDK_MOTION_NOTIFY
+                || type == GDK_BUTTON_PRESS || type == GDK_BUTTON_RELEASE || type == GDK_KEY_PRESS || type == GDK_SCROLL))
+                editor->finish_pointer_viewport();
+            if ((primary && type == GDK_BUTTON_RELEASE) || type == GDK_GRAB_BROKEN
+                || (type == GDK_FOCUS_CHANGE && !gdk_focus_event_get_in(event)))
                 editor->primary_selecting = false;
             if (type == GDK_BUTTON_PRESS || type == GDK_SCROLL || type == GDK_KEY_PRESS || type == GDK_TOUCH_BEGIN)
                 editor->cancel_prose_scroll();
@@ -7167,6 +7209,12 @@ Use `--pointer-vertical-only NEW_DIRECTORY` on an owned X11 display. Compare
 stock and Hickory using real repeated vertical motion in unwrapped rows, wrapped
 rows, and one wrapped line longer than the mounted budget. The focused
 `--pointer-wrapped-line-only NEW_DIRECTORY` selects just the partial-line case.
+`--pointer-vertical-fast-only NEW_DIRECTORY` and
+`--pointer-wrapped-line-fast-only NEW_DIRECTORY` request 10 ms motion intervals
+with five times as many steps, keeping each directional motion period at four
+or six seconds. Retain the requested interval and sent-step count separately
+from delivered native marks: GTK/X11 may coalesce motion. The same source-direction,
+byte, mapping and history assertions apply at both cadences.
 Inset the native window so both outside-edge targets remain on the display.
 Every fixture contains Unicode and authored CRLF; unique row/token labels let an
 independent byte index identify the actual mounted source text.
@@ -7190,7 +7238,7 @@ mapping. Touch, Wayland, screen readers, giant-file latency and balanced/code-wr
 pointer gestures remain separate acceptance work.
 
 <gtkhost:copy id="editor-gtk-pointer-vertical-replay">
-void check_pointer_vertical(GtkWindow *window, const std::filesystem::path &directory, bool partial_only) {
+void check_pointer_vertical(GtkWindow *window, const std::filesystem::path &directory, bool partial_only, bool fast = false) {
 #ifdef GDK_WINDOWING_X11
     require(GDK_IS_X11_DISPLAY(gdk_display_get_default()), "Run vertical pointer replay on an owned X11 display");
     std::string rows;
@@ -7291,9 +7339,10 @@ void check_pointer_vertical(GtkWindow *window, const std::filesystem::path &dire
                         << gtk_text_iter_get_offset(&a) << ',' << gtk_text_iter_get_offset(&c) << ',' << visible.y << '\n';
                 };
                 std::vector<std::string> motion;
-                for (int step = 0; step < (backward ? 120 : 80); ++step) {
+                const auto steps = (backward ? 120 : 80) * (fast ? 5 : 1);
+                for (int step = 0; step < steps; ++step) {
                     const auto batch = std::vector<std::string>{"mousemove", "--window", xid, "--", "0",
-                        std::to_string((backward ? -100 : height + 100) + step % 2), "sleep", "0.05"};
+                        std::to_string((backward ? -100 : height + 100) + step % 2), "sleep", fast ? "0.01" : "0.05"};
                     motion.insert(motion.end(), batch.begin(), batch.end());
                 }
                 motion.insert(motion.end(), {"mouseup", "1", "sleep", "0.2"});
@@ -7304,6 +7353,8 @@ void check_pointer_vertical(GtkWindow *window, const std::filesystem::path &dire
                 g_key_file_set_boolean(result.get(), "progress", "reversed", progress.reversed);
                 g_key_file_set_int64(result.get(), "progress", "nativeMarks", progress.marks);
                 g_key_file_set_int64(result.get(), "progress", "totalChecks", progress.checks);
+                g_key_file_set_integer(result.get(), "progress", "requestedMotionIntervalMs", fast ? 10 : 50);
+                g_key_file_set_integer(result.get(), "progress", "sentMotionSteps", steps);
                 require(g_key_file_save_to_file(result.get(), (directory / (stem + ".ini")).c_str(), nullptr),
                     "Could not retain vertical pointer progress result");
                 require(final && !progress.lost && final->anchor == start->anchor, "Vertical pointer lost its original source anchor");
@@ -9840,13 +9891,16 @@ int main(int argc, char **argv) {
             gtk_window_destroy(window);
             return 0;
         }
-        if (argc == 3 && (std::string_view(argv[1]) == "--pointer-vertical-only" || std::string_view(argv[1]) == "--pointer-wrapped-line-only")) {
+        if (argc == 3 && (std::string_view(argv[1]) == "--pointer-vertical-only" || std::string_view(argv[1]) == "--pointer-wrapped-line-only"
+            || std::string_view(argv[1]) == "--pointer-vertical-fast-only" || std::string_view(argv[1]) == "--pointer-wrapped-line-fast-only")) {
             const auto directory = std::filesystem::path(argv[2]);
             require(std::filesystem::create_directory(directory), "Supply a new GTK vertical-pointer directory");
             require(gtk_init_check(), "GTK could not open a display");
             g_object_set(gtk_settings_get_default(), "gtk-enable-animations", FALSE, "gtk-cursor-blink", FALSE, nullptr);
             auto *window = GTK_WINDOW(gtk_window_new()); gtk_window_set_default_size(window, 560, 216);
-            check_pointer_vertical(window, directory, std::string_view(argv[1]) == "--pointer-wrapped-line-only");
+            const std::string_view mode(argv[1]);
+            check_pointer_vertical(window, directory, mode == "--pointer-wrapped-line-only" || mode == "--pointer-wrapped-line-fast-only",
+                mode == "--pointer-vertical-fast-only" || mode == "--pointer-wrapped-line-fast-only");
             gtk_window_destroy(window); return 0;
         }
         if (argc == 3 && (std::string_view(argv[1]) == "--pointer-window-only" || std::string_view(argv[1]) == "--pointer-window-rounded-only")) {

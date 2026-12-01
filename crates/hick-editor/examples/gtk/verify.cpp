@@ -1913,7 +1913,7 @@ void check_pointer_windows(GtkWindow *window, const std::filesystem::path &direc
     throw std::runtime_error("The pointer-window witness requires GTK's X11 backend");
 #endif
 }
-void check_pointer_vertical(GtkWindow *window, const std::filesystem::path &directory, bool partial_only) {
+void check_pointer_vertical(GtkWindow *window, const std::filesystem::path &directory, bool partial_only, bool fast = false) {
 #ifdef GDK_WINDOWING_X11
     require(GDK_IS_X11_DISPLAY(gdk_display_get_default()), "Run vertical pointer replay on an owned X11 display");
     std::string rows;
@@ -2014,9 +2014,10 @@ void check_pointer_vertical(GtkWindow *window, const std::filesystem::path &dire
                         << gtk_text_iter_get_offset(&a) << ',' << gtk_text_iter_get_offset(&c) << ',' << visible.y << '\n';
                 };
                 std::vector<std::string> motion;
-                for (int step = 0; step < (backward ? 120 : 80); ++step) {
+                const auto steps = (backward ? 120 : 80) * (fast ? 5 : 1);
+                for (int step = 0; step < steps; ++step) {
                     const auto batch = std::vector<std::string>{"mousemove", "--window", xid, "--", "0",
-                        std::to_string((backward ? -100 : height + 100) + step % 2), "sleep", "0.05"};
+                        std::to_string((backward ? -100 : height + 100) + step % 2), "sleep", fast ? "0.01" : "0.05"};
                     motion.insert(motion.end(), batch.begin(), batch.end());
                 }
                 motion.insert(motion.end(), {"mouseup", "1", "sleep", "0.2"});
@@ -2027,6 +2028,8 @@ void check_pointer_vertical(GtkWindow *window, const std::filesystem::path &dire
                 g_key_file_set_boolean(result.get(), "progress", "reversed", progress.reversed);
                 g_key_file_set_int64(result.get(), "progress", "nativeMarks", progress.marks);
                 g_key_file_set_int64(result.get(), "progress", "totalChecks", progress.checks);
+                g_key_file_set_integer(result.get(), "progress", "requestedMotionIntervalMs", fast ? 10 : 50);
+                g_key_file_set_integer(result.get(), "progress", "sentMotionSteps", steps);
                 require(g_key_file_save_to_file(result.get(), (directory / (stem + ".ini")).c_str(), nullptr),
                     "Could not retain vertical pointer progress result");
                 require(final && !progress.lost && final->anchor == start->anchor, "Vertical pointer lost its original source anchor");
@@ -4028,13 +4031,16 @@ int main(int argc, char **argv) {
             gtk_window_destroy(window);
             return 0;
         }
-        if (argc == 3 && (std::string_view(argv[1]) == "--pointer-vertical-only" || std::string_view(argv[1]) == "--pointer-wrapped-line-only")) {
+        if (argc == 3 && (std::string_view(argv[1]) == "--pointer-vertical-only" || std::string_view(argv[1]) == "--pointer-wrapped-line-only"
+            || std::string_view(argv[1]) == "--pointer-vertical-fast-only" || std::string_view(argv[1]) == "--pointer-wrapped-line-fast-only")) {
             const auto directory = std::filesystem::path(argv[2]);
             require(std::filesystem::create_directory(directory), "Supply a new GTK vertical-pointer directory");
             require(gtk_init_check(), "GTK could not open a display");
             g_object_set(gtk_settings_get_default(), "gtk-enable-animations", FALSE, "gtk-cursor-blink", FALSE, nullptr);
             auto *window = GTK_WINDOW(gtk_window_new()); gtk_window_set_default_size(window, 560, 216);
-            check_pointer_vertical(window, directory, std::string_view(argv[1]) == "--pointer-wrapped-line-only");
+            const std::string_view mode(argv[1]);
+            check_pointer_vertical(window, directory, mode == "--pointer-wrapped-line-only" || mode == "--pointer-wrapped-line-fast-only",
+                mode == "--pointer-vertical-fast-only" || mode == "--pointer-wrapped-line-fast-only");
             gtk_window_destroy(window); return 0;
         }
         if (argc == 3 && (std::string_view(argv[1]) == "--pointer-window-only" || std::string_view(argv[1]) == "--pointer-window-rounded-only")) {

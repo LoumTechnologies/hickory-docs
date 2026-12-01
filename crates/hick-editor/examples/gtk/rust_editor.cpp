@@ -386,10 +386,8 @@ public:
                 remember_horizontal_head();
             }
         }
-        // Keep the new slice's coordinates current before the next held-pointer hit.
-        // The deferred pass still refines the viewport after GTK's layout idles.
-        if (primary_selecting && queued_viewport && gtk_widget_get_mapped(GTK_WIDGET(view)))
-            apply_viewport(*queued_viewport);
+        // Complete and retire this pointer viewport before later native motion.
+        finish_pointer_viewport();
         installing = false;
         schedule_scroll();
         refresh_peer_highlights();
@@ -499,6 +497,8 @@ public:
         rich_index{nullptr, hick_editor_table_index_close};
 #endif
     Viewport viewport(int inset = 0) const;
+    void validate_pointer_layout();
+    bool finish_pointer_viewport();
     void apply_viewport(const Viewport &position);
     void schedule_scroll();
     void synchronize_scroll();
@@ -666,6 +666,34 @@ std::optional<std::string> Editor::native_input(size_t start, std::string_view t
     }
     return inserted;
 }
+void Editor::validate_pointer_layout() {
+    // GtkTextView's snapshot completes its pending native layout validation.
+    // A coordinate query alone can still read estimated paragraph heights.
+    auto *native_snapshot = gtk_snapshot_new();
+    GTK_WIDGET_GET_CLASS(view)->snapshot(GTK_WIDGET(view), native_snapshot);
+    auto *node = gtk_snapshot_free_to_node(native_snapshot);
+    if (node) gsk_render_node_unref(node);
+}
+
+bool Editor::finish_pointer_viewport() {
+    if (!primary_selecting || !positioning || !queued_viewport || preediting || ime_checkpoint || grouping || pending
+        || !gtk_widget_get_mapped(GTK_WIDGET(view))) return false;
+    if (prose_scroll_source && !hick_editor_snapshot_matches(prose_scroll_source.get(), snapshot.get())) {
+        cancel_prose_scroll();
+        return false;
+    }
+    const auto position = *std::exchange(queued_viewport, std::nullopt);
+    const bool guarded = std::exchange(installing, true);
+    validate_pointer_layout();
+    apply_viewport(position);
+    previous_scroll = gtk_adjustment_get_value(vertical);
+    positioning = false;
+    prose_scroll_pending = false;
+    prose_scroll_source.reset();
+    installing = guarded;
+    return true;
+}
+
 void Editor::apply_viewport(const Viewport &position) {
     GtkTextIter iter;
     gtk_text_buffer_get_iter_at_mark(buffer, &iter, reveal_mark);
@@ -816,6 +844,7 @@ void Editor::pan_horizontal(size_t column, double inset) {
     gtk_text_buffer_move_mark(buffer, reveal_mark, &mark);
     positioning = true;
     queued_viewport = Viewport{0, inset, false, origin};
+    finish_pointer_viewport();
     schedule_scroll();
 }
 
@@ -850,6 +879,7 @@ void Editor::synchronize_scroll() {
         }
     }
     if (positioning) {
+        if (finish_pointer_viewport()) return;
         // GTK's pending mark scroll validates changed paragraph heights. Let it
         // run before applying a precise pixel inset against those new heights.
         if (std::exchange(prose_scroll_pending, false)) { schedule_scroll(); return; }
@@ -3130,10 +3160,14 @@ void Editor::mount(GtkWidget *root) {
         auto *editor = widget ? static_cast<Editor *>(g_object_get_data(G_OBJECT(widget), owner_key)) : nullptr;
         if (editor) {
             const auto type = gdk_event_get_event_type(event);
-            if (type == GDK_BUTTON_PRESS && gdk_button_event_get_button(event) == GDK_BUTTON_PRIMARY)
-                editor->primary_selecting = true;
-            else if ((type == GDK_BUTTON_RELEASE && gdk_button_event_get_button(event) == GDK_BUTTON_PRIMARY)
-                || type == GDK_GRAB_BROKEN || (type == GDK_FOCUS_CHANGE && !gdk_focus_event_get_in(event)))
+            const bool primary = (type == GDK_BUTTON_PRESS || type == GDK_BUTTON_RELEASE)
+                && gdk_button_event_get_button(event) == GDK_BUTTON_PRIMARY;
+            if (primary && type == GDK_BUTTON_PRESS) editor->primary_selecting = true;
+            if (!editor->installing && editor->primary_selecting && (type == GDK_MOTION_NOTIFY
+                || type == GDK_BUTTON_PRESS || type == GDK_BUTTON_RELEASE || type == GDK_KEY_PRESS || type == GDK_SCROLL))
+                editor->finish_pointer_viewport();
+            if ((primary && type == GDK_BUTTON_RELEASE) || type == GDK_GRAB_BROKEN
+                || (type == GDK_FOCUS_CHANGE && !gdk_focus_event_get_in(event)))
                 editor->primary_selecting = false;
             if (type == GDK_BUTTON_PRESS || type == GDK_SCROLL || type == GDK_KEY_PRESS || type == GDK_TOUCH_BEGIN)
                 editor->cancel_prose_scroll();
