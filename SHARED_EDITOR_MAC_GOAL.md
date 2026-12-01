@@ -378,6 +378,34 @@ Wayland, and other explicitly unverified cases in the record remain visible
 follow-ups. Platform variants such as Android ARM/16 KB pages are additional
 unverified configurations, not evidence that the tested x86_64 emulator failed.
 
+### Verify mixed native-action receipts against independent text — 2026-12-01
+
+The current production GTK adapter passes an extended focused
+`--plain-atomic-actions NEW_DIRECTORY` check in both full-feature and `ffi`-only
+builds. Add 48 deterministic native user actions with seven draft mutations each.
+An independent UTF-8 string supplies scalar boundaries, collapsing only CRLF;
+mutations mix astral/combining insertions and overlapping/disjoint deletion
+across existing CRLF/LF lines. No intermediate draft may publish source. After
+each action, reconstruct the expected complete string using its direct receipt
+and original prefix/suffix, then require one-step exact Undo and Redo. The full
+and plain CSVs match byte-for-byte across all 336 mutations per build. Both
+native runs exit zero without timeout and reap their owned Xvfb process.
+
+The initial corpus incorrectly tried raw CR insertions through a path that
+explicitly refuses them; its first action exits one at expected-source checking.
+Retain that run as a driver-design failure, not a product regression or useful
+negative control. The corrected corpus uses accepted Unicode insertions and
+existing line endings. It does not establish native newline input policy, random
+coverage beyond the fixed seed, IME, whole-source accessibility or other platforms.
+This strengthens the exact-receipt prerequisite for accessibility notification
+work; the private accessibility/row-layout prototype is still not integrated.
+Native Apple/Windows and the full goal remain open.
+
+Transfer ignored `target/editor-handoff/mixed-atomic-replay.tar.gz` separately:
+45 checksum-verified payloads retain initial/final sources, binaries, both
+Rust libraries, CSVs, captures, terminal receipts and build/run helpers.
+Archive SHA-256: `bd9769579e06fa008f7950e87cb8d9917a3be5d7a28034c02afec26ee97fb862`.
+
 ### Preserve the other actor through real-IME peer history — 2026-12-01
 
 Extend the maintained live-room driver with GTK peer Undo/Redo after local

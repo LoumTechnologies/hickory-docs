@@ -3147,8 +3147,60 @@ void check_plain_atomic_actions(GtkWindow *window, const std::filesystem::path &
     require(gtk_widget_activate_action(GTK_WIDGET(editor_text_view(editor)), "text.undo", nullptr), "Wide action Undo unavailable");
     check_text(editor, large);
     capture_ready_frame(window, GTK_WIDGET(editor_text_view(editor)), directory / "wide-undo.png");
+    uint32_t random = 0x6849636b;
+    const auto next = [&]() { random = random * 1664525u + 1013904223u; return random; };
+    const std::vector<std::string> insertions = {"x", "🐝", "e\u0301", "αβ"};
+    std::ofstream corpus(directory / "mixed.csv");
+    corpus << "action,operations,beforeBytes,afterBytes,removedStart,removedEnd,insertedStart,insertedEnd\n";
+    for (unsigned action = 0; action < 48; ++action) {
+        const std::string initial = "α🐝e\u0301\r\nsecond\r\nthird\nlast";
+        editor = mount(window, initial); buffer = native(editor);
+        const auto retained = editor_capture_source(editor);
+        auto expected = initial;
+        gtk_text_buffer_begin_user_action(buffer);
+        for (unsigned operation = 0; operation < 7; ++operation) {
+            // GTK projects each CRLF pair to one scalar. Derive offsets without
+            // using the adapter's boundary vector or the Rust coordinate API.
+            std::vector<size_t> offsets{0};
+            for (size_t at = 0; at < expected.size();) {
+                if (expected[at] == '\r' && at + 1 < expected.size() && expected[at + 1] == '\n') at += 2;
+                else at = size_t(g_utf8_next_char(expected.data() + at) - expected.data());
+                offsets.push_back(at);
+            }
+            const auto length = offsets.size() - 1;
+            auto from = size_t(next()) % (length + 1), to = size_t(next()) % (length + 1);
+            if (from > to) std::swap(from, to);
+            if (operation % 3 == 0) to = from;
+            const auto replacement = operation == 6 ? std::string("#") : insertions[next() % insertions.size()];
+            gtk_text_buffer_get_iter_at_offset(buffer, &first, int(from));
+            gtk_text_buffer_get_iter_at_offset(buffer, &last, int(to));
+            gtk_text_buffer_delete(buffer, &first, &last);
+            gtk_text_buffer_insert(buffer, &first, replacement.data(), replacement.size());
+            expected.replace(offsets[from], offsets[to] - offsets[from], replacement);
+            require(hick_editor_snapshot_matches(retained.get(), editor_snapshot(editor)),
+                    "Mixed native draft published source before its action ended");
+        }
+        gtk_text_buffer_end_user_action(buffer);
+        check_text(editor, expected);
+        require(hick_editor_snapshot_change(editor_snapshot(editor), retained.get(), &removed, &inserted) == HICK_EDITOR_OK,
+                "Mixed native action lost its direct receipt");
+        require(removed.start <= removed.end && removed.end <= initial.size()
+            && inserted.start <= inserted.end && inserted.end <= expected.size()
+            && removed.start == inserted.start
+            && initial.substr(0, removed.start) + expected.substr(inserted.start, inserted.end - inserted.start)
+                + initial.substr(removed.end) == expected,
+                "Mixed native receipt did not reconstruct the exact source");
+        require(gtk_widget_activate_action(GTK_WIDGET(editor_text_view(editor)), "text.undo", nullptr), "Mixed action Undo unavailable");
+        check_text(editor, initial);
+        require(gtk_widget_activate_action(GTK_WIDGET(editor_text_view(editor)), "text.redo", nullptr), "Mixed action Redo unavailable");
+        check_text(editor, expected);
+        corpus << action << ",7," << initial.size() << ',' << expected.size() << ',' << removed.start << ',' << removed.end
+            << ',' << inserted.start << ',' << inserted.end << '\n';
+    }
+    require(bool(corpus), "Could not retain mixed-action corpus receipt");
+    capture_ready_frame(window, GTK_WIDGET(editor_text_view(editor)), directory / "mixed-redo.png");
     std::ofstream receipt(directory / "atomic.txt");
-    receipt << "selectionReplacement=1\nmidActionSourceStable=1\nrefusedSignal=1\nrefusedOversize=1\nrefusedCommit=1\ndisjointEnvelope=1\nwideRestore=1\nwideUndo=1\n";
+    receipt << "selectionReplacement=1\nmidActionSourceStable=1\nrefusedSignal=1\nrefusedOversize=1\nrefusedCommit=1\ndisjointEnvelope=1\nwideRestore=1\nwideUndo=1\nmixedActions=48\nmixedOperations=336\n";
     require(bool(receipt), "Could not retain atomic-action receipt");
 }
 
