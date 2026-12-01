@@ -425,6 +425,9 @@ public:
     int allocated_width = 0;
     double previous_scroll = 0;
     std::optional<Viewport> queued_viewport;
+    std::optional<std::pair<size_t, Viewport>> pointer_reading;
+    Snapshot pointer_reading_source{nullptr, hick_editor_release};
+    bool pointer_extent_pending = false;
     std::optional<size_t> deferred_source_row;
     struct WrapMode { GtkWrapMode native; bool code, prose; };
     std::optional<WrapMode> deferred_wrap;
@@ -497,6 +500,10 @@ public:
         rich_index{nullptr, hick_editor_table_index_close};
 #endif
     Viewport viewport(int inset = 0) const;
+    void clear_pointer_reading();
+    void remember_pointer_reading();
+    void restore_pointer_extent();
+    void before_pointer_input();
     void validate_pointer_layout();
     bool finish_pointer_viewport();
     void apply_viewport(const Viewport &position);
@@ -666,6 +673,45 @@ std::optional<std::string> Editor::native_input(size_t start, std::string_view t
     }
     return inserted;
 }
+void Editor::clear_pointer_reading() {
+    pointer_reading.reset();
+    pointer_reading_source.reset();
+    pointer_extent_pending = false;
+}
+
+void Editor::remember_pointer_reading() {
+    if (pointer_extent_pending || !primary_selecting || !code_wrap || installing || positioning
+        || preediting || ime_checkpoint || grouping || pending || !gtk_widget_get_mapped(GTK_WIDGET(view))) return;
+    pointer_reading = reading_position();
+    pointer_reading_source = retain_source();
+}
+
+void Editor::restore_pointer_extent() {
+    if (!primary_selecting || !code_wrap || installing || positioning || preediting || ime_checkpoint
+        || grouping || pending || !pointer_reading || !gtk_widget_get_mapped(GTK_WIDGET(view))
+        || !hick_editor_snapshot_matches(pointer_reading_source.get(), snapshot.get())) return;
+    const auto [offset, position] = *pointer_reading;
+    const auto at = std::lower_bound(boundaries.begin(), boundaries.end(), offset);
+    if (at == boundaries.end() || *at != offset) return;
+    pointer_extent_pending = true;
+    const bool guarded = std::exchange(installing, true);
+    GtkTextIter prior, target;
+    gtk_text_buffer_get_iter_at_mark(buffer, &prior, reveal_mark);
+    gtk_text_buffer_get_iter_at_offset(buffer, &target, int(at - boundaries.begin()));
+    gtk_text_buffer_move_mark(buffer, reveal_mark, &target);
+    apply_viewport(position);
+    gtk_text_buffer_move_mark(buffer, reveal_mark, &prior);
+    installing = guarded;
+}
+
+void Editor::before_pointer_input() {
+    if (pointer_extent_pending) {
+        restore_pointer_extent();
+        pointer_extent_pending = false;
+    }
+    finish_pointer_viewport();
+}
+
 void Editor::validate_pointer_layout() {
     // GtkTextView's snapshot completes its pending native layout validation.
     // A coordinate query alone can still read estimated paragraph heights.
@@ -684,8 +730,15 @@ bool Editor::finish_pointer_viewport() {
     }
     const auto position = *std::exchange(queued_viewport, std::nullopt);
     const bool guarded = std::exchange(installing, true);
+    if (code_wrap && std::exchange(wrap_dirty, false)) refresh_wrap();
     validate_pointer_layout();
     apply_viewport(position);
+    if (code_wrap) {
+        GtkTextIter point;
+        gtk_text_buffer_get_iter_at_mark(buffer, &point, reveal_mark);
+        pointer_reading = std::pair{boundaries.at(gtk_text_iter_get_offset(&point)), position};
+        pointer_reading_source = retain_source();
+    }
     previous_scroll = gtk_adjustment_get_value(vertical);
     positioning = false;
     prose_scroll_pending = false;
@@ -1044,6 +1097,7 @@ void Editor::set_native_wrap(GtkWrapMode mode, bool code, bool prose) {
     horizontal_reference.reset();
     const bool was_horizontal = horizontal_row.has_value();
     remember_reading_position();
+    clear_pointer_reading();
     if (prose_wrap != prose && (projected_soft || prose_current())) projection_dirty = true;
     code_wrap = code;
     prose_wrap = prose;
@@ -3110,6 +3164,7 @@ void Editor::mount(GtkWidget *root) {
     g_object_ref(native_horizontal);
     g_signal_connect_after(native_horizontal, "value-changed", G_CALLBACK(+[](GtkAdjustment *adjustment, gpointer data) {
         auto &editor = *static_cast<Editor *>(data);
+        editor.remember_pointer_reading();
         const auto value = gtk_adjustment_get_value(adjustment);
         const auto before = std::exchange(editor.previous_horizontal, value);
         if (!editor.installing && !editor.positioning) {
@@ -3145,8 +3200,12 @@ void Editor::mount(GtkWidget *root) {
     g_object_ref(rows);
     mount_find(overlay);
 
+    g_signal_connect_after(vertical, "changed", G_CALLBACK(+[](GtkAdjustment *, gpointer data) {
+        static_cast<Editor *>(data)->restore_pointer_extent();
+    }), this);
     g_signal_connect_after(vertical, "value-changed", G_CALLBACK(+[](GtkAdjustment *, gpointer data) {
         auto &editor = *static_cast<Editor *>(data);
+        editor.remember_pointer_reading();
         if (!editor.installing) {
             editor.close_rich_preview();
             editor.schedule_scroll();
@@ -3162,13 +3221,18 @@ void Editor::mount(GtkWidget *root) {
             const auto type = gdk_event_get_event_type(event);
             const bool primary = (type == GDK_BUTTON_PRESS || type == GDK_BUTTON_RELEASE)
                 && gdk_button_event_get_button(event) == GDK_BUTTON_PRIMARY;
-            if (primary && type == GDK_BUTTON_PRESS) editor->primary_selecting = true;
+            if (primary && type == GDK_BUTTON_PRESS) {
+                editor->clear_pointer_reading();
+                editor->primary_selecting = true;
+            }
             if (!editor->installing && editor->primary_selecting && (type == GDK_MOTION_NOTIFY
                 || type == GDK_BUTTON_PRESS || type == GDK_BUTTON_RELEASE || type == GDK_KEY_PRESS || type == GDK_SCROLL))
-                editor->finish_pointer_viewport();
+                editor->before_pointer_input();
             if ((primary && type == GDK_BUTTON_RELEASE) || type == GDK_GRAB_BROKEN
-                || (type == GDK_FOCUS_CHANGE && !gdk_focus_event_get_in(event)))
+                || (type == GDK_FOCUS_CHANGE && !gdk_focus_event_get_in(event))) {
                 editor->primary_selecting = false;
+                editor->clear_pointer_reading();
+            }
             if (type == GDK_BUTTON_PRESS || type == GDK_SCROLL || type == GDK_KEY_PRESS || type == GDK_TOUCH_BEGIN)
                 editor->cancel_prose_scroll();
         }

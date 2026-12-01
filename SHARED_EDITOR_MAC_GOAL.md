@@ -322,19 +322,24 @@ The fast profile passed in full/plain builds with independent native-mark direct
 checks, while recording requested cadence separately from coalesced delivered
 motion. Its negative controls and accepted captures are in the separate local
 `target/editor-handoff/gtk-fast-pointer-viewport.tar.gz` archive. Transfer that
-archive with the other evidence; Git does not contain it. Balanced/code-wrap/rich-tool
-dragging, drag-resize, touch and Wayland remain separate checks.
+archive with the other evidence; Git does not contain it. Balanced wrapping,
+code/rich-tool gestures beyond the profile below, drag-resize, touch and Wayland
+remain separate checks.
 
-A subsequent `--pointer-code-fast-only NEW_DIRECTORY` witness establishes that
-syntax-aware wrapping is active, then exposes a remaining opposite-direction
-Hickory endpoint during a source-window rebase in both full/plain builds. Stock
-controls pass, including a separate stock control with identical native nonbreaking
-string tags. Early tag application, repeated validation and tag-preservation
-experiments did not repair it and were removed. The production GTK adapter remains
-at `6c209e2b1`; retain the failing assertion as the next Linux debugging task.
-Transfer `target/editor-handoff/gtk-code-pointer-regression.tar.gz` separately for
-the raw failures, control screenshots and instrumented traces. This is a known
-code-wrap drag defect, not acceptance of that behavior or a native parity waiver.
+A subsequent `--pointer-code-fast-only NEW_DIRECTORY` witness found an
+opposite-direction Hickory endpoint during source rebasing at `35d790bf0`; stock
+controls passed, including a separate stock control with identical native
+nonbreaking string tags. The later fix preserves a source-bound reading reference
+through native extent corrections, which can shift the viewport even at unchanged
+widget size. Rebuilt full/plain hosts now pass the unchanged strict code-wrap
+profile, including selected-range Copy and Cut/Undo. The final full host also
+passes all three fast ordinary native-wrap cases, focused multiline code wrapping
+and composition signal safety. These are fixed-allocation X11/Cairo results;
+balanced-prose, horizontal/rich-tool code gestures, other fonts/scales, drag-resize,
+touch and Wayland remain open. Composition signal replay does not establish
+real-service IME during dragging. Transfer both the historical failure archive
+`target/editor-handoff/gtk-code-pointer-regression.tar.gz` and the new fix/geometry
+archive `target/editor-handoff/gtk-pointer-extent-reading.tar.gz` separately from Git.
 
 These are scoped results, not blanket acceptance of every local behavior. Rich
 performance interference, broader touch/hover and system-IME/browser coverage,

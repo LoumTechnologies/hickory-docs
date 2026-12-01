@@ -571,6 +571,9 @@ public:
     int allocated_width = 0;
     double previous_scroll = 0;
     std::optional<Viewport> queued_viewport;
+    std::optional<std::pair<size_t, Viewport>> pointer_reading;
+    Snapshot pointer_reading_source{nullptr, hick_editor_release};
+    bool pointer_extent_pending = false;
     std::optional<size_t> deferred_source_row;
     struct WrapMode { GtkWrapMode native; bool code, prose; };
     std::optional<WrapMode> deferred_wrap;
@@ -643,6 +646,10 @@ public:
         rich_index{nullptr, hick_editor_table_index_close};
 #endif
     Viewport viewport(int inset = 0) const;
+    void clear_pointer_reading();
+    void remember_pointer_reading();
+    void restore_pointer_extent();
+    void before_pointer_input();
     void validate_pointer_layout();
     bool finish_pointer_viewport();
     void apply_viewport(const Viewport &position);
@@ -857,6 +864,27 @@ in charge of painting. A single same-size allocation pass did not finish those
 validations in the fast-input probe. No pointer event is discarded or synthesized
 to hide an obsolete viewport.
 
+Code-wrap tags can change native paragraph heights after a replacement slice
+has already been shown. The native allocation can keep exactly the same width
+and height while GTK's incremental validation shifts the reading position. Keep
+a source-bound reading reference through those passive extent corrections, rather
+than trusting their pixel delta as user scrolling. On a native adjustment extent
+change, restore that reference under the installation guard. Do not recapture it
+from the correction's transient coordinates. Normal native horizontal and vertical
+adjustment changes record the next reference while no correction is pending.
+Immediately before the next native
+input, restore it once more, then allow ordinary drag scrolling to record the
+next source reading position. Refresh dirty code-wrap tags before finishing a
+new pointer viewport, so the initial reference uses the requested wrapping policy.
+
+The reference carries its immutable source snapshot and must still map into the
+mounted window. Reject obsolete revisions and leave private edits, preedit and
+unmapped views alone. Save and restore the existing reveal mark while applying
+an extent correction; this does not change the source selection. Clear the
+reference at gesture boundaries and wrapping-mode changes so it cannot retain
+an old source or steer a later gesture. Pointer events and their native source
+endpoints are not discarded or clamped.
+
 Keep the directed source selection during either kind of scroll. If an
 endpoint falls outside the mounted slice, park it in source coordinates and
 clip only the native highlight. Copy, Cut and Paste still use the complete
@@ -897,6 +925,45 @@ The native slice uses four viewport widths with a 512-unit floor so reaching a
 distant source column does not require shaping a giant line.
 
 <gtkhost:copy id="editor-gtk-scroll">
+void Editor::clear_pointer_reading() {
+    pointer_reading.reset();
+    pointer_reading_source.reset();
+    pointer_extent_pending = false;
+}
+
+void Editor::remember_pointer_reading() {
+    if (pointer_extent_pending || !primary_selecting || !code_wrap || installing || positioning
+        || preediting || ime_checkpoint || grouping || pending || !gtk_widget_get_mapped(GTK_WIDGET(view))) return;
+    pointer_reading = reading_position();
+    pointer_reading_source = retain_source();
+}
+
+void Editor::restore_pointer_extent() {
+    if (!primary_selecting || !code_wrap || installing || positioning || preediting || ime_checkpoint
+        || grouping || pending || !pointer_reading || !gtk_widget_get_mapped(GTK_WIDGET(view))
+        || !hick_editor_snapshot_matches(pointer_reading_source.get(), snapshot.get())) return;
+    const auto [offset, position] = *pointer_reading;
+    const auto at = std::lower_bound(boundaries.begin(), boundaries.end(), offset);
+    if (at == boundaries.end() || *at != offset) return;
+    pointer_extent_pending = true;
+    const bool guarded = std::exchange(installing, true);
+    GtkTextIter prior, target;
+    gtk_text_buffer_get_iter_at_mark(buffer, &prior, reveal_mark);
+    gtk_text_buffer_get_iter_at_offset(buffer, &target, int(at - boundaries.begin()));
+    gtk_text_buffer_move_mark(buffer, reveal_mark, &target);
+    apply_viewport(position);
+    gtk_text_buffer_move_mark(buffer, reveal_mark, &prior);
+    installing = guarded;
+}
+
+void Editor::before_pointer_input() {
+    if (pointer_extent_pending) {
+        restore_pointer_extent();
+        pointer_extent_pending = false;
+    }
+    finish_pointer_viewport();
+}
+
 void Editor::validate_pointer_layout() {
     // GtkTextView's snapshot completes its pending native layout validation.
     // A coordinate query alone can still read estimated paragraph heights.
@@ -915,8 +982,15 @@ bool Editor::finish_pointer_viewport() {
     }
     const auto position = *std::exchange(queued_viewport, std::nullopt);
     const bool guarded = std::exchange(installing, true);
+    if (code_wrap && std::exchange(wrap_dirty, false)) refresh_wrap();
     validate_pointer_layout();
     apply_viewport(position);
+    if (code_wrap) {
+        GtkTextIter point;
+        gtk_text_buffer_get_iter_at_mark(buffer, &point, reveal_mark);
+        pointer_reading = std::pair{boundaries.at(gtk_text_iter_get_offset(&point)), position};
+        pointer_reading_source = retain_source();
+    }
     previous_scroll = gtk_adjustment_get_value(vertical);
     positioning = false;
     prose_scroll_pending = false;
@@ -1329,6 +1403,7 @@ void Editor::set_native_wrap(GtkWrapMode mode, bool code, bool prose) {
     horizontal_reference.reset();
     const bool was_horizontal = horizontal_row.has_value();
     remember_reading_position();
+    clear_pointer_reading();
     if (prose_wrap != prose && (projected_soft || prose_current())) projection_dirty = true;
     code_wrap = code;
     prose_wrap = prose;
@@ -3726,6 +3801,7 @@ void Editor::mount(GtkWidget *root) {
     g_object_ref(native_horizontal);
     g_signal_connect_after(native_horizontal, "value-changed", G_CALLBACK(+[](GtkAdjustment *adjustment, gpointer data) {
         auto &editor = *static_cast<Editor *>(data);
+        editor.remember_pointer_reading();
         const auto value = gtk_adjustment_get_value(adjustment);
         const auto before = std::exchange(editor.previous_horizontal, value);
         if (!editor.installing && !editor.positioning) {
@@ -3761,8 +3837,12 @@ void Editor::mount(GtkWidget *root) {
     g_object_ref(rows);
     mount_find(overlay);
 
+    g_signal_connect_after(vertical, "changed", G_CALLBACK(+[](GtkAdjustment *, gpointer data) {
+        static_cast<Editor *>(data)->restore_pointer_extent();
+    }), this);
     g_signal_connect_after(vertical, "value-changed", G_CALLBACK(+[](GtkAdjustment *, gpointer data) {
         auto &editor = *static_cast<Editor *>(data);
+        editor.remember_pointer_reading();
         if (!editor.installing) {
             editor.close_rich_preview();
             editor.schedule_scroll();
@@ -3778,13 +3858,18 @@ void Editor::mount(GtkWidget *root) {
             const auto type = gdk_event_get_event_type(event);
             const bool primary = (type == GDK_BUTTON_PRESS || type == GDK_BUTTON_RELEASE)
                 && gdk_button_event_get_button(event) == GDK_BUTTON_PRIMARY;
-            if (primary && type == GDK_BUTTON_PRESS) editor->primary_selecting = true;
+            if (primary && type == GDK_BUTTON_PRESS) {
+                editor->clear_pointer_reading();
+                editor->primary_selecting = true;
+            }
             if (!editor->installing && editor->primary_selecting && (type == GDK_MOTION_NOTIFY
                 || type == GDK_BUTTON_PRESS || type == GDK_BUTTON_RELEASE || type == GDK_KEY_PRESS || type == GDK_SCROLL))
-                editor->finish_pointer_viewport();
+                editor->before_pointer_input();
             if ((primary && type == GDK_BUTTON_RELEASE) || type == GDK_GRAB_BROKEN
-                || (type == GDK_FOCUS_CHANGE && !gdk_focus_event_get_in(event)))
+                || (type == GDK_FOCUS_CHANGE && !gdk_focus_event_get_in(event))) {
                 editor->primary_selecting = false;
+                editor->clear_pointer_reading();
+            }
             if (type == GDK_BUTTON_PRESS || type == GDK_SCROLL || type == GDK_KEY_PRESS || type == GDK_TOUCH_BEGIN)
                 editor->cancel_prose_scroll();
         }
@@ -7234,8 +7319,8 @@ Cut/Undo and require exact bytes and the full directed range back. End native ow
 delivery between actions. Each view's final range is checked independently.
 Native event coalescing and layout cost can produce different travel under the
 same timed motion. The assertions cover directed source progress and native
-mapping. Touch, Wayland, screen readers, giant-file latency and balanced/code-wrap
-pointer gestures remain separate acceptance work.
+mapping. Touch, Wayland, screen readers, giant-file latency and wrapping modes
+outside the scoped profiles remain separate acceptance work.
 
 The `--pointer-code-fast-only NEW_DIRECTORY` profile uses the same strict
 source-direction and native mapping oracle with syntax-aware wrapping enabled.
@@ -7245,9 +7330,10 @@ Hickory keeps it on one display row, then capture both. This proves the wrapping
 policy is active rather than merely requested. The different row arrangement is
 intentional; compare source anchors, direction, mounted bytes and Copy/Cut/Undo,
 not identical scroll distance or pixels. The profile currently exposes an
-unresolved opposite-direction endpoint during a source-window rebase; keep the
-strict assertion so later fixes must address that observation. Passing the stock
-reference does not waive this failure. This profile does not cover prose
+opposite-direction endpoint during a source-window rebase in the earlier adapter.
+The source-bound extent correction above addresses that regression; keep the
+strict assertion and the earlier failure captures. Passing the stock reference
+alone does not establish Hickory's behavior. This profile does not cover prose
 projection, rich children, horizontal dragging or resizing during the gesture.
 
 <gtkhost:copy id="editor-gtk-pointer-vertical-replay">
