@@ -9,9 +9,9 @@ import subprocess
 import sys
 import time
 
-def run_private(binary, out, xvfb, timeout):
+def run_private(binary, out, xvfb, timeout, text_case):
     out.mkdir(exist_ok=False)
-    receipt = {'binary': str(binary), 'binarySha256': hashlib.sha256(binary.read_bytes()).hexdigest(), 'timeoutSeconds': timeout, 'backend': 'X11', 'renderer': 'cairo', 'accessibility': 'AT-SPI'}
+    receipt = {'binary': str(binary), 'binarySha256': hashlib.sha256(binary.read_bytes()).hexdigest(), 'timeoutSeconds': timeout, 'backend': 'X11', 'renderer': 'cairo', 'accessibility': 'AT-SPI', 'textCase': text_case}
     began = time.monotonic()
     code = 1
 
@@ -28,7 +28,7 @@ def run_private(binary, out, xvfb, timeout):
             for name in ('WAYLAND_DISPLAY', 'DBUS_SESSION_BUS_ADDRESS', 'AT_SPI_BUS_ADDRESS'):
                 env.pop(name, None)
             with (out / 'driver.log').open('wb') as driver_log:
-                driver = subprocess.Popen(['dbus-run-session', '--', sys.executable, str(Path(__file__).resolve()), str(binary), str(out), '--driver'], env=env, stdout=driver_log, stderr=subprocess.STDOUT, start_new_session=True)
+                driver = subprocess.Popen(['dbus-run-session', '--', sys.executable, str(Path(__file__).resolve()), str(binary), str(out), '--driver', '--text-case', text_case], env=env, stdout=driver_log, stderr=subprocess.STDOUT, start_new_session=True)
                 receipt.update(driverPid=driver.pid, status='running')
                 save()
                 try:
@@ -55,11 +55,13 @@ def run_private(binary, out, xvfb, timeout):
             save()
     print('External GTK native exit', code, 'timedOut', receipt.get('timedOut', False))
     return code
-def drive(binary, out):
+def drive(binary, out, text_case):
     import gi
     gi.require_version('Atspi', '2.0')
     from gi.repository import Atspi, GLib
     Atspi.set_timeout(2000, 2000)
+    payload, input_key = {'ascii': ('x', 'x'), 'astral': ('🐝', 'U1f41d'), 'combining': ('\u0301', 'U0301')}[text_case]
+    stock_selections = {}
     context = GLib.MainContext.default()
     events = []
     active_pid = None
@@ -140,22 +142,36 @@ def drive(binary, out):
             assert Atspi.Text.get_text(node, 0, -1) == display, (profile, 'initial whole text')
             actions = []
 
-            def record(name, begin, expected, expected_caret):
+            def record(name, begin, expected, expected_caret=None, expected_anchor=None):
                 drain(0.25)
                 state = snapshot()
                 observed = Atspi.Text.get_text(node, 0, -1)
                 caret = Atspi.Text.get_caret_offset(node)
                 assert state['source'] == expected, (profile, name, 'authored source mismatch')
                 assert observed == expected.replace('\r\n', '\n'), (profile, name, 'accessible whole text mismatch')
-                assert caret == expected_caret, (profile, name, 'accessible caret mismatch', caret, expected_caret)
-                source_at = 0
-                for _ in range(expected_caret):
-                    source_at += 2 if expected.startswith('\r\n', source_at) else 1
-                units = len(expected[:source_at].encode('utf-16-le')) // 2
-                assert state['anchor'] == units and state['caret'] == units, (profile, name, 'authored UTF-16 selection mismatch')
+                def source_scalar(units):
+                    encoded = expected.encode('utf-16-le')
+                    assert 0 <= units <= len(encoded) // 2, 'Native selection is outside source'
+                    prefix = encoded[:units * 2].decode('utf-16-le')
+                    assert not (prefix.endswith('\r') and expected[len(prefix):].startswith('\n')), 'Native selection splits CRLF'
+                    return len(prefix) - prefix.count('\r\n')
+                selected = (source_scalar(state['anchor']), source_scalar(state['caret']))
+                assert caret == selected[1], (profile, name, 'accessible/source caret disagreement')
+                if expected_caret is not None:
+                    desired = (expected_caret if expected_anchor is None else expected_anchor, expected_caret)
+                    assert selected == desired, (profile, name, 'authored UTF-16 selection mismatch', selected, desired)
+                if profile.startswith('stock'):
+                    stock_selections[name] = selected
+                else:
+                    assert selected == stock_selections[name], (profile, name, 'directed selection differs from stock', selected, stock_selections[name])
+                ranges = []
+                for index in range(Atspi.Text.get_n_selections(node)):
+                    span = Atspi.Text.get_selection(node, index)
+                    ranges.append([span.start_offset, span.end_offset])
+                assert ranges == ([list(sorted(selected))] if selected[0] != selected[1] else []), (profile, name, 'accessible/source selection disagreement')
                 batch = events[begin:]
                 changes = [e for e in batch if e.get('type', '').startswith('object:text-changed')]
-                entry = {'action': name, 'events': batch, 'changes': changes, 'sourceState': state, 'accessibleCaret': caret, 'accessibleScalars': len(observed)}
+                entry = {'action': name, 'events': batch, 'changes': changes, 'sourceState': state, 'accessibleCaret': caret, 'accessibleScalars': len(observed), 'directedSelectionScalars': selected, 'accessibleSelections': ranges}
                 actions.append(entry)
                 return changes
             begin = len(events)
@@ -163,15 +179,34 @@ def drive(binary, out):
             until(lambda: Atspi.Text.get_caret_offset(node) == q, 'tail caret did not settle')
             remount = record('tail-remount', begin, source, q)
             profile_pass = not remount
-            expected = source[:raw] + 'x' + source[raw:]
-            for key, name, after, caret, kind in [('x', 'insert', expected, q + 1, 'insert'), ('ctrl+z', 'undo', source, q, 'delete'), ('ctrl+shift+z', 'redo', expected, q + 1, 'insert')]:
+            expected = source[:raw] + payload + source[raw:]
+            for key, name, after, caret, kind in [(input_key, 'insert', expected, q + 1, 'insert'), ('ctrl+z', 'undo', source, q, 'delete'), ('ctrl+shift+z', 'redo', expected, q + 1, 'insert')]:
                 begin = len(events)
                 subprocess.run(['xdotool', 'key', '--clearmodifiers', key], check=True)
                 batch = record(name, begin, after, caret)
-                correct = len(batch) == 1 and batch[0]['type'].endswith(':' + kind) and (batch[0]['detail1'] == q) and (batch[0]['detail2'] == 1) and (batch[0]['data'] == 'x')
+                correct = len(batch) == 1 and batch[0]['type'].endswith(':' + kind) and (batch[0]['detail1'] == q) and (batch[0]['detail2'] == 1) and (batch[0]['data'] == payload)
                 actions[-1]['eventMatchesStockEdit'] = correct
                 profile_pass = correct and profile_pass
-            results[profile] = {'pid': proc.pid, 'role': node.get_role_name(), 'targetScalar': q, 'actions': actions, 'matches': profile_pass}
+            if text_case == 'astral':
+                begin = len(events)
+                subprocess.run(['xdotool', 'key', '--clearmodifiers', 'shift+Left'], check=True)
+                selected_changes = record('select-astral', begin, expected, q, q + 1)
+                profile_pass = not selected_changes and profile_pass
+                replacement = '👝'
+                replaced = source[:raw] + replacement + source[raw:]
+                for key, name, after, changes_expected, caret in [
+                    ('U1f45d', 'replace-astral', replaced, [('delete', payload), ('insert', replacement)], q + 1),
+                    ('ctrl+z', 'undo-replacement', expected, [('delete', replacement), ('insert', payload)], None),
+                    ('ctrl+shift+z', 'redo-replacement', replaced, [('delete', payload), ('insert', replacement)], None),
+                ]:
+                    begin = len(events)
+                    subprocess.run(['xdotool', 'key', '--clearmodifiers', key], check=True)
+                    batch = record(name, begin, after, caret)
+                    actual = [(event['type'].rsplit(':', 1)[-1], event['data']) for event in batch]
+                    correct = actual == changes_expected and all(event['detail1'] == q and event['detail2'] == 1 for event in batch)
+                    actions[-1]['eventMatchesStockEdit'] = correct
+                    profile_pass = correct and profile_pass
+            results[profile] = {'pid': proc.pid, 'role': node.get_role_name(), 'targetScalar': q, 'textCase': text_case, 'payload': payload, 'actions': actions, 'matches': profile_pass}
             passed = profile_pass and passed
             (out / 'result.json').write_text(json.dumps(results, ensure_ascii=False, indent=2) + '\n')
         finally:
@@ -203,15 +238,16 @@ def main():
     parser.add_argument('directory', type=Path, help='new receipt directory')
     parser.add_argument('--xvfb', default=shutil.which('Xvfb'), help='Xvfb executable, including a pinned SDK path')
     parser.add_argument('--timeout', type=int, default=90)
+    parser.add_argument('--text-case', choices=['ascii', 'astral', 'combining'], default='ascii', help='single Unicode scalar keyboard input; astral also replaces a selected emoji')
     parser.add_argument('--driver', action='store_true', help=argparse.SUPPRESS)
     args = parser.parse_args()
     binary, out = (args.binary.resolve(), args.directory.resolve())
     if args.driver:
-        return drive(binary, out)
+        return drive(binary, out, args.text_case)
     if not args.xvfb:
         parser.error('Xvfb is unavailable; supply --xvfb PATH')
     if args.timeout <= 0:
         parser.error('--timeout must be positive')
-    return run_private(binary, out, args.xvfb, args.timeout)
+    return run_private(binary, out, args.xvfb, args.timeout, args.text_case)
 if __name__ == '__main__':
     raise SystemExit(main())

@@ -386,6 +386,49 @@ Wayland, and other explicitly unverified cases in the record remain visible
 follow-ups. Platform variants such as Android ARM/16 KB pages are additional
 unverified configurations, not evidence that the tested x86_64 emulator failed.
 
+### Verify Unicode event payloads and directed replacement history — 2026-12-01
+
+The maintained external AT-SPI driver now accepts `--text-case ascii`,
+`--text-case astral` and `--text-case combining`; ASCII remains the default.
+The astral case types 🐝 through a real Unicode X11 keysym, performs Undo/Redo,
+selects it backward with Shift+Left, replaces it with 👝, then replays that
+replacement's Undo/Redo. The two emoji share leading and trailing UTF-8 bytes,
+so both notification-boundary guards must preserve complete scalar payloads.
+The combining case inserts U+0301 beside the existing `d` and replays history.
+These use GTK's simple input context, not an external IME composition scenario.
+
+The driver now compares directed native source selections with stock in
+projected scalar coordinates and independently checks AT-SPI selection ranges.
+Conversion from authored UTF-16 rejects out-of-source, split-surrogate and CRLF
+interior positions. Stock's actual selection after replacement Undo is the
+reference; its backward `[105098,105097]` selection must survive in Hickory too.
+Whole accessible text, authored source and accessible caret remain exact checks.
+
+Final full-feature and plain private probes pass astral replacement and combining
+input. The original ASCII case also passes after the selection checks were
+strengthened. Both stock and bridge produce astral action text-event counts
+`0,1,1,1,0,2,2,2`: remount and selection emit no text changes; replacement,
+Undo and Redo each emit the correct delete/insert pair at scalar 105,097,
+length one, with complete 🐝/👝 payloads. Source UTF-16 uses two units for each
+emoji, while U+0301 uses one and joins a visual grapheme. The pre-bridge current-
+library control fails with counts `3,1,3,3,0,2,3,3`, preserving the negative gate.
+
+This establishes these keyboard/text-event and final selection states in the
+wide wrapped Linux X11 fixture. Full caret/selection notification ordering,
+real screenreader use, external IME, peers, rapid overlapping actions,
+capability arrival and large-file input/memory remain unverified. The private
+bridge still copies whole projected source and is not promoted. The original
+cross-platform goal, asynchronous host admission and Apple/Windows checks remain
+open; this checkpoint changes only the maintained verifier and evidence.
+
+Transfer ignored `target/editor-handoff/gtk-atspi-unicode-replay.tar.gz`
+separately for 246 checksum-verified payloads: the exact final verifier, private
+bridge/control sources and binaries, current full/plain Rust libraries and
+sources/header, helpers, six native run roots, raw events/source states and
+screenshots. Five successes and one retained failure finish without timeout,
+reap owned Xvfb and close all twelve clients with exit zero. SHA-256:
+`f0137e4160f8e1f7161b8af5397d4a41d3be3028f91b3ddf371e88c0c8e3251d`.
+
 ### Reuse live coordinate vectors after verified edits — 2026-12-01
 
 The shared Rust/C ABI now offers `SourceProjection::try_new` and
