@@ -6127,4 +6127,33 @@ Its 32 checksum-verified payloads retain baseline/extended results, CSVs,
 PNGs, exact adapter/verifier sources, binary, full Rust library and build/run
 helpers. Archive SHA-256: `89db4fc6827f0cc3537966ade07c327a17f9d6d08a679afddcfee3be3245dcfb`.
 
+## Preserve the other actor through real-IME peer history — 2026-12-01
+
+Extend the maintained live-room driver with GTK peer Undo/Redo after local
+composition history. Focus the second native process and use real Ctrl+Z and
+Ctrl+Shift+Z shortcuts. Undo must remove only its suffix while preserving its
+prefix and the first actor's committed candidate (or cancelled source); Redo
+must restore only that suffix. Require both running editors and the disposable
+workspace's persisted bytes to match at each transition. Result receipts now
+retain the exact Undo/Redo sources and mark the native shortcut/persistence gates.
+Qt runs leave this new GTK-specific result null; no Qt peer-history claim follows.
+
+The current production GTK adapter, verifier from `a05680ab0`, full-feature Rust
+library and existing workspace host pass both real IBus Simple and Japanese
+Anthy runs. Each engine covers 12 rooms: plain/prose/code × commit/cancel ×
+online/reconnect, with distinct native processes per room. Both drivers finish
+with exit zero and passing room/standalone summaries. Each also repeats eight
+standalone stock/embedded composition scenarios. The reconnect uses the public
+suspend/resume interface; it does not simulate a network blackhole. Captured
+native state and frames supplement exact source/persistence assertions. Native
+Apple/Windows, production whole-source accessibility, and the full goal remain
+open.
+
+Transfer ignored `target/editor-handoff/ime-peer-history-replay.tar.gz` separately.
+Its 1912 checksum-verified payloads include results, native states/captures,
+logs, persisted documents, exact drivers/adapter/verifier, binary, Rust library
+and tested workspace host. Reuse the private IBus/Anthy SDK paths described in
+earlier IME evidence or rebuild those dependencies; they are not bundled here.
+Archive SHA-256: `c822bab0797dec32a47b7bbe2c5712e1c9f81a5e62eb8d29fc31e43e49a5a3ea`.
+
 </book:doc>

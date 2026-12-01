@@ -12248,7 +12248,10 @@ offline cases prove the peer sees no hidden candidate before reconnecting.
 Finish or cancel composition, converge both sources and relative selections,
 then Undo locally: both independent peer insertions must survive and the
 restored selection must include the prefix displacement. Redo restores
-only the local candidate. Inspect exact persisted bytes as the final boundary.
+only the local candidate. For GTK, focus the peer process and Undo its suffix
+while preserving its prefix and the committed local candidate; Redo must restore
+only that suffix. Require both processes and the persisted source to agree after
+each native shortcut. Inspect exact persisted bytes as the final boundary.
 This is a room reconnect witness through the public suspend/resume API, not a
 network-blackhole or platform-specific candidate-engine witness.
 
@@ -12340,11 +12343,26 @@ def replay_room(args, bus, until, stop, profile, scenario, disconnected):
                 first.wait(lambda state: state["source"] == merged, "Local IME Redo did not restore candidate")
                 second.wait(lambda state: state["source"] == merged, "Peer did not receive IME Redo")
             until(lambda: document.read_bytes() == merged.encode(), host, "Workspace persistence did not match converged IME source")
+            peer_history = None
+            if args.frontend == "gtk":
+                subprocess.run(["xdotool", "windowfocus", "--sync", str(second.info["window"])], check=True)
+                second.wait(lambda state: state["focused"], "Peer actor did not receive native focus")
+                without_suffix = "Peer " + local
+                key("ctrl+z")
+                second.wait(lambda state: state["source"] == without_suffix, "Peer Undo changed the local composition or prefix")
+                first.wait(lambda state: state["source"] == without_suffix, "First actor did not receive peer Undo")
+                until(lambda: document.read_bytes() == without_suffix.encode(), host, "Workspace did not persist peer Undo")
+                key("ctrl+shift+z")
+                second.wait(lambda state: state["source"] == merged, "Peer Redo failed to restore only its suffix")
+                first.wait(lambda state: state["source"] == merged, "First actor did not receive peer Redo")
+                until(lambda: document.read_bytes() == merged.encode(), host, "Workspace did not persist peer Redo")
+                peer_history = {"undoSource": without_suffix, "redoSource": merged,
+                    "nativeShortcuts": True, "persisted": True}
             raw_keys = (args.output / "xinput.log").read_text().count("RawKeyPress") - raw_before if args.anthy else 0
             if args.anthy: assert raw_keys > 0, "Japanese room replay saw no raw server key event"
             result = {"profile": profile, "scenario": scenario, "disconnected": disconnected,
                 "pids": [client.process.pid for client in clients], "endpoint": endpoint, "context": context,
-                "source": merged, "sourceSelection": selected, "localUndoPreservedPeer": True, "rawKeyPresses": raw_keys}
+                "source": merged, "sourceSelection": selected, "localUndoPreservedPeer": True, "peerHistory": peer_history, "rawKeyPresses": raw_keys}
             (directory / "result.json").write_text(json.dumps(result, ensure_ascii=False, indent=2) + "\n")
             for client in clients:
                 client.command("quit")
