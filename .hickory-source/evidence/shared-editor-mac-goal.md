@@ -386,7 +386,56 @@ Wayland, and other explicitly unverified cases in the record remain visible
 follow-ups. Platform variants such as Android ARM/16 KB pages are additional
 unverified configurations, not evidence that the tested x86_64 emulator failed.
 
+### GTK PRIMARY now exports immutable whole-source selections — 2026-12-01
+
+This repair supersedes the preceding PRIMARY-export gap. The adapter now offers
+a lazy, immutable source snapshot and mapped byte range instead of GTK's mounted
+buffer. Selection changes coalesce onto an idle without copying the document;
+text is materialized only when requested. Realize/unrealize and destruction
+balance GTK's native selection-clipboard registration. Foreign ownership cancels
+pending publication and collapses the logical selection at its caret without
+reclaiming PRIMARY. Preedit and pending source transactions retain the last
+committed offer rather than publishing a draft.
+
+The final maintained `--primary-export-only NEW_DIRECTORY` witness passes in
+both full and plain builds. Each runs eight isolated owner profiles with a
+separate GTK reader requesting text through X11: stock/embedded, many-line/
+oversized line, editable/read-only. Hickory now exports all 37,200 authored
+many-line bytes and all 36,000 oversized-line bytes; stock exports its complete
+36,000 normalized bytes. Local and external reads match exactly. The ordinary
+clipboard sentinel remains separate.
+
+All profiles verify source permissions and ownership loss. Stock and Hickory
+editable controls both produce `x`, empty, original across typing and two Undo
+steps; read-only controls refuse the same input. Restored PRIMARY matches the
+original bytes. Foreign ownership collapses selection without reclaim, and an
+old retained Hickory provider still returns its original snapshot after source
+changes, ownership loss and widget teardown. Both builds also pass the existing
+120-sequence PRIMARY gesture check and whole-selection IM-context check. The
+latter is signal-level, not an actual OS IME-service receipt.
+
+Intermediate harness failures remain evidence: reusing a process across foreign
+ownership and later stock controls lost the stock selection; separate profiles
+avoid that contamination. The first isolated harness incorrectly assumed one
+Undo for ordinary typing; the final test measures and asserts both stock and
+Hickory's two transactions. All 15 retained native run roots terminate without
+timeout and reap their owned Xvfb servers. Only final history-full/history-plain
+and gestures-plain runs pair exactly with the archived final verifier binaries;
+notes distinguish earlier verifier versions and failures. The adapter was the
+same for those later safety runs. Do not infer independent-app middle-click
+placement, Wayland, peer lifecycle or large-selection memory from these checks.
+
+Transfer ignored `target/editor-handoff/gtk-primary-source-aware.tar.gz`
+separately if needed: 333 checksum-verified payloads retain the final maintained
+source/binaries, libraries, native captures, earlier failure receipts and run
+ledger. SHA-256:
+`613b7b489d2d652b3577d1aa4567f5de6943680ad6f0532c3d64725c3f6cb440`.
+Wrapped raster parity, general bracket-context inference and native Apple/
+Windows verification remain open within the original shared-editor goal.
+
 ### GTK PRIMARY exports only a mounted slice — 2026-12-01
+
+Historical reproduction; superseded by the repair immediately above.
 
 The new maintained `--primary-export-only NEW_DIRECTORY` witness exposes a
 production gap in both full and plain GTK builds. It mounts stock and embedded

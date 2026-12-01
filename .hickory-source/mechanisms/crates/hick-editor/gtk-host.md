@@ -387,6 +387,9 @@ public:
           snapshot(source ? hick_editor_snapshot(source.get()) : nullptr, hick_editor_release) {}
 
     ~Editor() {
+        if (primary_clipboard && view && gtk_widget_get_realized(GTK_WIDGET(view)))
+            gtk_text_buffer_add_selection_clipboard(buffer, primary_clipboard);
+        release_primary();
         release_ime();
         if (find_job)
             g_cancellable_cancel(find_job.get());
@@ -562,6 +565,7 @@ public:
         installing = false;
         schedule_scroll();
         refresh_peer_highlights();
+        schedule_primary();
         schedule_presence();
         update_find_actions();
         return true;
@@ -589,6 +593,13 @@ public:
     std::vector<size_t> boundaries;
     bool installing = false;
     bool whole_selection = false, primary_selecting = false;
+    GdkClipboard *primary_clipboard = nullptr;
+    GdkContentProvider *primary_content = nullptr;
+    guint primary_idle = 0;
+    bool primary_changing = false;
+    void schedule_primary();
+    void publish_primary();
+    void release_primary();
     std::optional<Selection> parked;
     size_t selection_version = 0;
     guint scroll_idle = 0;
@@ -1852,6 +1863,7 @@ void Editor::update_history_actions() {
 
 void Editor::finish_action() {
     auto before = std::exchange(pending, std::nullopt);
+    schedule_primary();
     const auto failed = std::exchange(refused, false);
     if (before && (code_wrap || prose_wrap)) {
         wrap_dirty = true;
@@ -1876,6 +1888,7 @@ void Editor::finish_action() {
         history.pop_front();
     history_cursor = history.size();
     update_history_actions();
+    schedule_primary();
 }
 
 void Editor::replay(bool backward) {
@@ -1902,6 +1915,44 @@ G_DEFINE_TYPE(HistoryTextView, history_text_view, GTK_TYPE_TEXT_VIEW)
 void history_text_view_init(HistoryTextView *) {}
 
 void history_text_view_class_init(HistoryTextViewClass *klass) {
+    GTK_WIDGET_CLASS(klass)->realize = +[](GtkWidget *widget) {
+        GTK_WIDGET_CLASS(history_text_view_parent_class)->realize(widget);
+        auto *editor = static_cast<Editor *>(g_object_get_data(G_OBJECT(widget), owner_key));
+        if (!editor) return;
+        editor->primary_clipboard = GDK_CLIPBOARD(g_object_ref(gtk_widget_get_primary_clipboard(widget)));
+        const bool guarded = std::exchange(editor->installing, true);
+        gtk_text_buffer_remove_selection_clipboard(editor->buffer, editor->primary_clipboard);
+        editor->installing = guarded;
+        g_signal_connect(editor->primary_clipboard, "changed", G_CALLBACK(+[](GdkClipboard *clipboard, gpointer data) {
+            auto &editor = *static_cast<Editor *>(data);
+            if (editor.primary_changing || !editor.primary_content
+                || gdk_clipboard_get_content(clipboard) == editor.primary_content) return;
+            g_clear_object(&editor.primary_content);
+            if (editor.primary_idle) g_source_remove(std::exchange(editor.primary_idle, 0));
+            const auto caret = editor.selection().caret;
+            const bool guarded = std::exchange(editor.installing, true);
+            GtkTextIter at;
+            gtk_text_buffer_get_iter_at_mark(editor.buffer, &at, gtk_text_buffer_get_insert(editor.buffer));
+            gtk_text_buffer_place_cursor(editor.buffer, &at);
+            editor.whole_selection = false;
+            editor.parked = Selection();
+            editor.parked->anchor = editor.parked->caret = caret;
+            editor.installing = guarded;
+            ++editor.selection_version;
+            editor.schedule_presence();
+        }), editor);
+        editor->schedule_primary();
+    };
+    GTK_WIDGET_CLASS(klass)->unrealize = +[](GtkWidget *widget) {
+        auto *editor = static_cast<Editor *>(g_object_get_data(G_OBJECT(widget), owner_key));
+        if (editor && editor->primary_clipboard) {
+            auto *clipboard = GDK_CLIPBOARD(g_object_ref(editor->primary_clipboard));
+            editor->release_primary();
+            gtk_text_buffer_add_selection_clipboard(editor->buffer, clipboard);
+            g_object_unref(clipboard);
+        }
+        GTK_WIDGET_CLASS(history_text_view_parent_class)->unrealize(widget);
+    };
     GTK_WIDGET_CLASS(klass)->size_allocate = +[](GtkWidget *widget, int width, int height, int baseline) {
         auto *editor = static_cast<Editor *>(g_object_get_data(G_OBJECT(widget), owner_key));
         const bool changed = editor && std::exchange(editor->allocated_width, width) != width;
@@ -2137,7 +2188,98 @@ the actual mounted marks rather than asking this logical query to validate itsel
 That preserves normal deselection while keeping source consumers out of the
 native clipping coordinate space.
 
+PRIMARY must describe the same logical source range as Copy. A lazy content
+provider retains an immutable source snapshot and byte range, so moving a native
+mark does not copy the selected document. GDK serializes its string value only
+when a consumer requests it. Reject unsupported values and embedded NUL rather
+than exporting a silently truncated string. The snapshot stays valid even if
+the editor changes or closes while a reader retains its provider.
+
+The native text view registers its clipped buffer when realized. Replace that
+registration after the parent realizes, and restore the registration before the
+parent unrealizes so GTK's reference counts remain balanced. A coalesced idle
+publishes only after both native marks and logical selection state settle. While
+preedit or a source transaction is pending, retain the last committed offer.
+On foreign ownership, cancel a queued offer and collapse the logical selection
+at its caret without claiming PRIMARY back. Suppress ownership callbacks while
+replacing or releasing our own offer; disconnect before releasing editor state.
+
 <gtkhost:copy id="editor-gtk-clipboard">
+struct SourceSelectionContent {
+    GdkContentProvider parent;
+    struct Value { Snapshot source; HickEditorRange range; } *value;
+};
+using SourceSelectionContentClass = GdkContentProviderClass;
+G_DEFINE_TYPE(SourceSelectionContent, source_selection_content, GDK_TYPE_CONTENT_PROVIDER)
+void source_selection_content_init(SourceSelectionContent *content) { content->value = nullptr; }
+void source_selection_content_class_init(SourceSelectionContentClass *klass) {
+    G_OBJECT_CLASS(klass)->finalize = +[](GObject *object) {
+        delete reinterpret_cast<SourceSelectionContent *>(object)->value;
+        G_OBJECT_CLASS(source_selection_content_parent_class)->finalize(object);
+    };
+    klass->ref_formats = +[](GdkContentProvider *) { return gdk_content_formats_new_for_gtype(G_TYPE_STRING); };
+    klass->get_value = +[](GdkContentProvider *provider, GValue *value, GError **error) -> gboolean {
+        auto *data = reinterpret_cast<SourceSelectionContent *>(provider)->value;
+        if (!data || !G_VALUE_HOLDS_STRING(value)) {
+            g_set_error_literal(error, G_IO_ERROR, G_IO_ERROR_NOT_SUPPORTED, "Source selection is available as text"); return FALSE;
+        }
+        const auto length = data->range.end - data->range.start;
+        auto *text = static_cast<char *>(g_malloc(length + 1));
+        if (hick_editor_read_utf8(data->source.get(), data->range.start, data->range.end,
+                reinterpret_cast<uint8_t *>(text), length) != HICK_EDITOR_OK || std::memchr(text, '\0', length)) {
+            g_free(text); g_set_error_literal(error, G_IO_ERROR, G_IO_ERROR_INVALID_DATA, "Source selection cannot be exported as text"); return FALSE;
+        }
+        text[length] = '\0'; g_value_take_string(value, text); return TRUE;
+    };
+}
+
+void Editor::release_primary() {
+    if (primary_idle) g_source_remove(std::exchange(primary_idle, 0));
+    if (primary_clipboard) {
+        g_signal_handlers_disconnect_by_data(primary_clipboard, this);
+        if (primary_content && gdk_clipboard_get_content(primary_clipboard) == primary_content)
+            gdk_clipboard_set_content(primary_clipboard, nullptr);
+    }
+    g_clear_object(&primary_content);
+    g_clear_object(&primary_clipboard);
+}
+
+void Editor::schedule_primary() {
+    if (!primary_clipboard || primary_idle) return;
+    primary_idle = g_idle_add_full(G_PRIORITY_DEFAULT_IDLE, +[](gpointer data) -> gboolean {
+        auto &editor = *static_cast<Editor *>(data);
+        editor.primary_idle = 0; editor.publish_primary(); return G_SOURCE_REMOVE;
+    }, this, nullptr);
+}
+
+void Editor::publish_primary() {
+    if (!primary_clipboard || installing || grouping || pending || ime_checkpoint || preediting) return;
+    const auto selected = selection();
+    const auto [first, last] = std::minmax(selected.anchor, selected.caret);
+    const bool guarded = std::exchange(primary_changing, true);
+    if (first == last) {
+        if (primary_content && gdk_clipboard_get_content(primary_clipboard) == primary_content)
+            gdk_clipboard_set_content(primary_clipboard, nullptr);
+        g_clear_object(&primary_content);
+    } else {
+        auto retained = retain_source(); HickEditorRange range;
+        if (retained && hick_editor_snapshot_matches(retained.get(), snapshot.get())
+            && hick_editor_utf8_range(retained.get(), first, last, &range) == HICK_EDITOR_OK) {
+            auto *previous = primary_content ? reinterpret_cast<SourceSelectionContent *>(primary_content)->value : nullptr;
+            if (!previous || !hick_editor_snapshot_matches(previous->source.get(), retained.get())
+                || previous->range.start != range.start || previous->range.end != range.end) {
+                auto *content = reinterpret_cast<SourceSelectionContent *>(g_object_new(source_selection_content_get_type(), nullptr));
+                content->value = new SourceSelectionContent::Value{std::move(retained), range};
+                if (gdk_clipboard_set_content(primary_clipboard, GDK_CONTENT_PROVIDER(content))) {
+                    g_clear_object(&primary_content); primary_content = GDK_CONTENT_PROVIDER(content);
+                } else g_object_unref(content);
+            }
+        }
+    }
+    primary_changing = guarded;
+}
+
+
 Selection Editor::selection() const {
     if (ime_checkpoint) return ime_checkpoint->selection;
     if (whole_selection) return {hick_editor_utf16_length(snapshot.get()), 0};
@@ -2161,6 +2303,7 @@ void Editor::select_all() {
     whole_selection = !gtk_text_iter_equal(&first, &last);
     ++selection_version;
     installing = was_installing;
+    schedule_primary();
     schedule_presence();
 }
 
@@ -3991,6 +4134,7 @@ void Editor::mount(GtkWidget *root) {
                 editor.whole_selection = editor.boundaries.at(gtk_text_iter_get_offset(&bound)) == editor.boundaries.back()
                     && editor.boundaries.at(gtk_text_iter_get_offset(&insert)) == editor.boundaries.front();
             }
+            editor.schedule_primary();
             editor.schedule_presence();
             editor.update_find_actions();
         }
@@ -8777,15 +8921,51 @@ normalized native LF text; Hickory must retain authored CRLF bytes. Read PRIMARY
 through GDK without issuing Copy, retain actual/expected bytes and source ranges,
 and verify the ordinary clipboard sentinel stays unchanged. Capture every case
 before failing the aggregate export assertion so a first mismatch cannot hide
-other profiles. These same-process GDK transfers establish native provider
-content, not an independent application's middle-click paste behavior.
+other profiles. Each profile runs in its own GTK process so its teardown and
+foreign ownership cannot interfere with a later stock control. Then transfer ownership to another provider: the selection must
+collapse at its caret and pending publication must not reclaim PRIMARY. Deliver
+selection-release events between navigation and Select All, just as the existing
+native gesture replay does; otherwise stock GTK can lose the new selection to
+a preceding gesture's delayed notification. Tear down
+the editor and read its retained old provider to establish immutable snapshot
+lifetime. A separate GTK process requests each selection over X11 and retains
+its bytes while the owner services native events. Embedded editable controls
+also replace the selection with real typing and two Undo steps, observing the
+stock deletion/insertion transaction boundary; read-only controls must
+refuse the same input. These cover cross-process text transfer, not middle-click
+paste placement in an independent application's editor.
 
 <gtkhost:copy id="editor-gtk-primary-replay">
-void check_primary_export(GtkWindow *window, const std::filesystem::path &directory) {
+bool read_primary_process(const std::filesystem::path &destination, const std::string &profile = {}) {
+    const auto executable = std::filesystem::absolute(g_get_prgname()).string();
+    const std::unique_ptr<GSubprocess, decltype(&g_object_unref)> child(
+        g_subprocess_new(G_SUBPROCESS_FLAGS_NONE, nullptr, executable.c_str(), profile.empty() ? "--primary-reader" : "--primary-export-case", destination.c_str(), profile.empty() ? nullptr : profile.c_str(), nullptr), g_object_unref);
+    require(bool(child), "Could not launch independent PRIMARY reader");
+    struct Completion { bool done = false, waited = false; } completion;
+    g_subprocess_wait_async(child.get(), nullptr, +[](GObject *object, GAsyncResult *result, gpointer data) {
+        auto &completion = *static_cast<Completion *>(data);
+        completion.waited = g_subprocess_wait_finish(G_SUBPROCESS(object), result, nullptr); completion.done = true;
+    }, &completion);
+    const auto deadline = g_get_monotonic_time() + 10 * G_TIME_SPAN_SECOND;
+    bool timed_out = false;
+    while (!completion.done) {
+        if (!timed_out && g_get_monotonic_time() >= deadline) { timed_out = true; g_subprocess_force_exit(child.get()); }
+        while (g_main_context_iteration(nullptr, FALSE)) {}
+        if (!completion.done) g_usleep(1000);
+    }
+    const bool success = !timed_out && completion.waited && g_subprocess_get_successful(child.get());
+    require(!profile.empty() || success, "Independent PRIMARY reader failed");
+    return success;
+}
+
+void check_primary_export(GtkWindow *window, const std::filesystem::path &directory, std::string_view profile) {
 #ifdef GDK_WINDOWING_X11
     require(GDK_IS_X11_DISPLAY(gdk_display_get_default()), "PRIMARY export replay requires owned X11");
-    bool exports_match = true;
+    bool exports_match = true, found = false;
     for (bool wide : {false, true}) for (bool embedded : {false, true}) for (bool read_only : {false, true}) {
+        const auto stem = std::string(wide ? "wide-" : "rows-") + (embedded ? "embedded" : "stock") + (read_only ? "-readonly" : "-editable");
+        if (profile != stem) continue;
+        found = true;
         std::string source;
         for (int row = 0; row < 1200; ++row) source += "row café 🐝 e\u0301 0123456789" + std::string(wide ? " " : "\r\n");
         const auto expected = embedded ? source : PointerText(source).display;
@@ -8796,6 +8976,7 @@ void check_primary_export(GtkWindow *window, const std::filesystem::path &direct
             view = GTK_TEXT_VIEW(gtk_text_view_new());
             const auto normalized = PointerText(source).display;
             gtk_text_buffer_set_text(gtk_text_view_get_buffer(view), normalized.data(), int(normalized.size()));
+            gtk_text_buffer_set_enable_undo(gtk_text_view_get_buffer(view), TRUE);
             gtk_window_set_child(window, GTK_WIDGET(view)); gtk_window_present(window);
         }
         if (embedded) editor_set_native_wrap(editor, wide ? GTK_WRAP_WORD_CHAR : GTK_WRAP_NONE);
@@ -8804,13 +8985,19 @@ void check_primary_export(GtkWindow *window, const std::filesystem::path &direct
         const std::string sentinel = "ordinary clipboard remains separate 🐝";
         gdk_clipboard_set_text(gtk_widget_get_clipboard(GTK_WIDGET(view)), sentinel.c_str());
         const auto xid = std::to_string(gdk_x11_surface_get_xid(gtk_native_get_surface(GTK_NATIVE(window))));
-        dispatch_pointer({"windowfocus", "--sync", xid, "key", "ctrl+End", "key", "ctrl+a", "sleep", "0.15"});
+        dispatch_pointer({"windowfocus", "--sync", xid, "key", "ctrl+End"});
+        finish_native_gesture(GTK_WIDGET(view));
+        dispatch_pointer({"key", "ctrl+a", "sleep", "0.15"});
         settle_viewport();
         const auto actual = clipboard_text(GTK_WIDGET(view), true);
-        const auto stem = std::string(wide ? "wide-" : "rows-") + (embedded ? "embedded" : "stock") + (read_only ? "-readonly" : "-editable");
         std::ofstream(directory / (stem + "-actual.txt"), std::ios::binary) << actual;
         std::ofstream(directory / (stem + "-expected.txt"), std::ios::binary) << expected;
+        read_primary_process(directory / (stem + "-external.txt"));
+        std::ifstream input(directory / (stem + "-external.txt"), std::ios::binary);
+        const std::string external((std::istreambuf_iterator<char>(input)), std::istreambuf_iterator<char>());
+        require(external == actual, "Independent PRIMARY reader differs from the local native provider");
         std::ofstream receipt(directory / (stem + ".ini"));
+        receipt << "externalMatches=1\n";
         receipt << "expectedBytes=" << expected.size() << "\nactualBytes=" << actual.size()
                 << "\nexact=" << (actual == expected) << '\n';
         if (embedded) {
@@ -8831,7 +9018,50 @@ void check_primary_export(GtkWindow *window, const std::filesystem::path &direct
         require(clipboard_text(GTK_WIDGET(view)) == sentinel, "PRIMARY selection changed the ordinary clipboard");
         capture_text_view(window, view, directory / (stem + ".png"));
         exports_match = exports_match && actual == expected;
+        auto *primary = gtk_widget_get_primary_clipboard(GTK_WIDGET(view));
+        const std::unique_ptr<GdkContentProvider, decltype(&g_object_unref)> retained(
+            GDK_CONTENT_PROVIDER(g_object_ref(gdk_clipboard_get_content(primary))), g_object_unref);
+        const auto expect_text = [&](const std::string &text) {
+            if (embedded) check_text(editor, text);
+            else {
+                auto *buffer = gtk_text_view_get_buffer(view); GtkTextIter first, last;
+                gtk_text_buffer_get_bounds(buffer, &first, &last);
+                const std::unique_ptr<char, decltype(&g_free)> value(gtk_text_buffer_get_text(buffer, &first, &last, TRUE), g_free);
+                require(text == value.get(), "Stock PRIMARY source-change history differs");
+            }
+        };
+        dispatch_pointer({"key", "x", "sleep", "0.15"}); settle_viewport();
+        expect_text(read_only ? expected : "x");
+        if (!read_only) {
+            require(gtk_widget_activate_action(GTK_WIDGET(view), "text.undo", nullptr), "PRIMARY insertion Undo unavailable");
+            settle_viewport(); expect_text("");
+            require(gtk_widget_activate_action(GTK_WIDGET(view), "text.undo", nullptr), "PRIMARY selection-deletion Undo unavailable");
+            settle_viewport(); expect_text(expected);
+            receipt << "historyStates=x,empty,original\n";
+        }
+        require(clipboard_text(GTK_WIDGET(view), true) == expected, "PRIMARY did not follow the restored source selection");
+        receipt << "sourcePermissionAndHistory=1\n";
+        gdk_clipboard_set_text(primary, "foreign PRIMARY owner"); finish_native_gesture(GTK_WIDGET(view)); settle_viewport();
+        require(clipboard_text(GTK_WIDGET(view), true) == "foreign PRIMARY owner", "Editor reclaimed PRIMARY after ownership loss");
+        if (embedded) {
+            const auto collapsed = editor_source_selection(editor);
+            require(collapsed && collapsed->anchor == 0 && collapsed->caret == 0, "PRIMARY ownership loss did not collapse at the logical caret");
+            check_text(editor, source);
+        } else require(!gtk_text_buffer_get_has_selection(gtk_text_view_get_buffer(view)), "Stock PRIMARY ownership loss retained selection");
+        receipt << "ownershipLostWithoutReclaim=1\n";
+        gtk_window_set_child(window, nullptr); finish_native_gesture(GTK_WIDGET(window)); settle_viewport();
+        if (embedded) {
+            GValue value = G_VALUE_INIT; g_value_init(&value, G_TYPE_STRING);
+            const bool read = gdk_content_provider_get_value(retained.get(), &value, nullptr);
+            const bool exact = read && g_value_get_string(&value) && expected == g_value_get_string(&value);
+            g_value_unset(&value);
+            require(exact, "Retained source provider changed after ownership loss or widget teardown");
+            receipt << "retainedSnapshotAfterTeardown=1\n";
+        }
+        gdk_clipboard_set_content(gtk_widget_get_primary_clipboard(GTK_WIDGET(window)), nullptr);
+        finish_native_gesture(GTK_WIDGET(window)); settle_viewport();
     }
+    require(found, "Unknown PRIMARY export profile");
     require(exports_match, "PRIMARY exports only part of the logical source; inspect per-profile actual and expected bytes");
 #else
     throw std::runtime_error("PRIMARY export replay requires owned X11");
@@ -11019,6 +11249,7 @@ run a workload measurement, and measurement does not claim native parity.
 
 <gtkhost:copy id="editor-gtk-verifier-main">
 int main(int argc, char **argv) {
+    g_set_prgname(argv[0]);
     try {
         if (argc == 6 && std::string_view(argv[1]) == "--ime-room-client")
             return service_ime_client(argv[2], argv[3], argv[4], static_cast<uint32_t>(std::stoul(argv[5])));
@@ -11187,12 +11418,31 @@ int main(int argc, char **argv) {
                 true, false, false, false, false, true);
             gtk_window_destroy(window); return 0;
         }
+        if (argc == 3 && std::string_view(argv[1]) == "--primary-reader") {
+            require(gtk_init_check(), "PRIMARY reader could not open a display");
+            auto *window = gtk_window_new();
+            const auto text = clipboard_text(window, true);
+            require(g_file_set_contents(argv[2], text.data(), text.size(), nullptr), "Could not retain independent PRIMARY bytes");
+            gtk_window_destroy(GTK_WINDOW(window)); return 0;
+        }
+        if (argc == 4 && std::string_view(argv[1]) == "--primary-export-case") {
+            const auto directory = std::filesystem::path(argv[2]);
+            require(std::filesystem::create_directory(directory), "Supply a new PRIMARY profile directory");
+            require(gtk_init_check(), "PRIMARY profile could not open a display");
+            auto *window = GTK_WINDOW(gtk_window_new()); gtk_window_set_default_size(window, 560, 216);
+            check_primary_export(window, directory, argv[3]); gtk_window_destroy(window); return 0;
+        }
         if (argc == 3 && std::string_view(argv[1]) == "--primary-export-only") {
             const auto directory = std::filesystem::path(argv[2]);
             require(std::filesystem::create_directory(directory), "Supply a new PRIMARY export directory");
             require(gtk_init_check(), "GTK could not open a display");
-            auto *window = GTK_WINDOW(gtk_window_new()); gtk_window_set_default_size(window, 560, 216);
-            check_primary_export(window, directory); gtk_window_destroy(window); return 0;
+            bool passed = true;
+            for (bool wide : {false, true}) for (bool embedded : {false, true}) for (bool read_only : {false, true}) {
+                const auto profile = std::string(wide ? "wide-" : "rows-") + (embedded ? "embedded" : "stock") + (read_only ? "-readonly" : "-editable");
+                passed = read_primary_process(directory / profile, profile) && passed;
+            }
+            require(passed, "A PRIMARY export profile failed; inspect its retained receipts");
+            return 0;
         }
         if (argc == 3 && std::string_view(argv[1]) == "--whole-selection-ime-only") {
             const auto directory = std::filesystem::path(argv[2]);

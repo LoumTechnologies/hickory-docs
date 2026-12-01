@@ -221,6 +221,9 @@ public:
           snapshot(source ? hick_editor_snapshot(source.get()) : nullptr, hick_editor_release) {}
 
     ~Editor() {
+        if (primary_clipboard && view && gtk_widget_get_realized(GTK_WIDGET(view)))
+            gtk_text_buffer_add_selection_clipboard(buffer, primary_clipboard);
+        release_primary();
         release_ime();
         if (find_job)
             g_cancellable_cancel(find_job.get());
@@ -396,6 +399,7 @@ public:
         installing = false;
         schedule_scroll();
         refresh_peer_highlights();
+        schedule_primary();
         schedule_presence();
         update_find_actions();
         return true;
@@ -423,6 +427,13 @@ public:
     std::vector<size_t> boundaries;
     bool installing = false;
     bool whole_selection = false, primary_selecting = false;
+    GdkClipboard *primary_clipboard = nullptr;
+    GdkContentProvider *primary_content = nullptr;
+    guint primary_idle = 0;
+    bool primary_changing = false;
+    void schedule_primary();
+    void publish_primary();
+    void release_primary();
     std::optional<Selection> parked;
     size_t selection_version = 0;
     guint scroll_idle = 0;
@@ -1439,6 +1450,7 @@ void Editor::update_history_actions() {
 
 void Editor::finish_action() {
     auto before = std::exchange(pending, std::nullopt);
+    schedule_primary();
     const auto failed = std::exchange(refused, false);
     if (before && (code_wrap || prose_wrap)) {
         wrap_dirty = true;
@@ -1463,6 +1475,7 @@ void Editor::finish_action() {
         history.pop_front();
     history_cursor = history.size();
     update_history_actions();
+    schedule_primary();
 }
 
 void Editor::replay(bool backward) {
@@ -1489,6 +1502,44 @@ G_DEFINE_TYPE(HistoryTextView, history_text_view, GTK_TYPE_TEXT_VIEW)
 void history_text_view_init(HistoryTextView *) {}
 
 void history_text_view_class_init(HistoryTextViewClass *klass) {
+    GTK_WIDGET_CLASS(klass)->realize = +[](GtkWidget *widget) {
+        GTK_WIDGET_CLASS(history_text_view_parent_class)->realize(widget);
+        auto *editor = static_cast<Editor *>(g_object_get_data(G_OBJECT(widget), owner_key));
+        if (!editor) return;
+        editor->primary_clipboard = GDK_CLIPBOARD(g_object_ref(gtk_widget_get_primary_clipboard(widget)));
+        const bool guarded = std::exchange(editor->installing, true);
+        gtk_text_buffer_remove_selection_clipboard(editor->buffer, editor->primary_clipboard);
+        editor->installing = guarded;
+        g_signal_connect(editor->primary_clipboard, "changed", G_CALLBACK(+[](GdkClipboard *clipboard, gpointer data) {
+            auto &editor = *static_cast<Editor *>(data);
+            if (editor.primary_changing || !editor.primary_content
+                || gdk_clipboard_get_content(clipboard) == editor.primary_content) return;
+            g_clear_object(&editor.primary_content);
+            if (editor.primary_idle) g_source_remove(std::exchange(editor.primary_idle, 0));
+            const auto caret = editor.selection().caret;
+            const bool guarded = std::exchange(editor.installing, true);
+            GtkTextIter at;
+            gtk_text_buffer_get_iter_at_mark(editor.buffer, &at, gtk_text_buffer_get_insert(editor.buffer));
+            gtk_text_buffer_place_cursor(editor.buffer, &at);
+            editor.whole_selection = false;
+            editor.parked = Selection();
+            editor.parked->anchor = editor.parked->caret = caret;
+            editor.installing = guarded;
+            ++editor.selection_version;
+            editor.schedule_presence();
+        }), editor);
+        editor->schedule_primary();
+    };
+    GTK_WIDGET_CLASS(klass)->unrealize = +[](GtkWidget *widget) {
+        auto *editor = static_cast<Editor *>(g_object_get_data(G_OBJECT(widget), owner_key));
+        if (editor && editor->primary_clipboard) {
+            auto *clipboard = GDK_CLIPBOARD(g_object_ref(editor->primary_clipboard));
+            editor->release_primary();
+            gtk_text_buffer_add_selection_clipboard(editor->buffer, clipboard);
+            g_object_unref(clipboard);
+        }
+        GTK_WIDGET_CLASS(history_text_view_parent_class)->unrealize(widget);
+    };
     GTK_WIDGET_CLASS(klass)->size_allocate = +[](GtkWidget *widget, int width, int height, int baseline) {
         auto *editor = static_cast<Editor *>(g_object_get_data(G_OBJECT(widget), owner_key));
         const bool changed = editor && std::exchange(editor->allocated_width, width) != width;
@@ -1663,6 +1714,81 @@ void Editor::finish_ime(const char* candidate) {
     schedule_presence();
 }
 
+struct SourceSelectionContent {
+    GdkContentProvider parent;
+    struct Value { Snapshot source; HickEditorRange range; } *value;
+};
+using SourceSelectionContentClass = GdkContentProviderClass;
+G_DEFINE_TYPE(SourceSelectionContent, source_selection_content, GDK_TYPE_CONTENT_PROVIDER)
+void source_selection_content_init(SourceSelectionContent *content) { content->value = nullptr; }
+void source_selection_content_class_init(SourceSelectionContentClass *klass) {
+    G_OBJECT_CLASS(klass)->finalize = +[](GObject *object) {
+        delete reinterpret_cast<SourceSelectionContent *>(object)->value;
+        G_OBJECT_CLASS(source_selection_content_parent_class)->finalize(object);
+    };
+    klass->ref_formats = +[](GdkContentProvider *) { return gdk_content_formats_new_for_gtype(G_TYPE_STRING); };
+    klass->get_value = +[](GdkContentProvider *provider, GValue *value, GError **error) -> gboolean {
+        auto *data = reinterpret_cast<SourceSelectionContent *>(provider)->value;
+        if (!data || !G_VALUE_HOLDS_STRING(value)) {
+            g_set_error_literal(error, G_IO_ERROR, G_IO_ERROR_NOT_SUPPORTED, "Source selection is available as text"); return FALSE;
+        }
+        const auto length = data->range.end - data->range.start;
+        auto *text = static_cast<char *>(g_malloc(length + 1));
+        if (hick_editor_read_utf8(data->source.get(), data->range.start, data->range.end,
+                reinterpret_cast<uint8_t *>(text), length) != HICK_EDITOR_OK || std::memchr(text, '\0', length)) {
+            g_free(text); g_set_error_literal(error, G_IO_ERROR, G_IO_ERROR_INVALID_DATA, "Source selection cannot be exported as text"); return FALSE;
+        }
+        text[length] = '\0'; g_value_take_string(value, text); return TRUE;
+    };
+}
+
+void Editor::release_primary() {
+    if (primary_idle) g_source_remove(std::exchange(primary_idle, 0));
+    if (primary_clipboard) {
+        g_signal_handlers_disconnect_by_data(primary_clipboard, this);
+        if (primary_content && gdk_clipboard_get_content(primary_clipboard) == primary_content)
+            gdk_clipboard_set_content(primary_clipboard, nullptr);
+    }
+    g_clear_object(&primary_content);
+    g_clear_object(&primary_clipboard);
+}
+
+void Editor::schedule_primary() {
+    if (!primary_clipboard || primary_idle) return;
+    primary_idle = g_idle_add_full(G_PRIORITY_DEFAULT_IDLE, +[](gpointer data) -> gboolean {
+        auto &editor = *static_cast<Editor *>(data);
+        editor.primary_idle = 0; editor.publish_primary(); return G_SOURCE_REMOVE;
+    }, this, nullptr);
+}
+
+void Editor::publish_primary() {
+    if (!primary_clipboard || installing || grouping || pending || ime_checkpoint || preediting) return;
+    const auto selected = selection();
+    const auto [first, last] = std::minmax(selected.anchor, selected.caret);
+    const bool guarded = std::exchange(primary_changing, true);
+    if (first == last) {
+        if (primary_content && gdk_clipboard_get_content(primary_clipboard) == primary_content)
+            gdk_clipboard_set_content(primary_clipboard, nullptr);
+        g_clear_object(&primary_content);
+    } else {
+        auto retained = retain_source(); HickEditorRange range;
+        if (retained && hick_editor_snapshot_matches(retained.get(), snapshot.get())
+            && hick_editor_utf8_range(retained.get(), first, last, &range) == HICK_EDITOR_OK) {
+            auto *previous = primary_content ? reinterpret_cast<SourceSelectionContent *>(primary_content)->value : nullptr;
+            if (!previous || !hick_editor_snapshot_matches(previous->source.get(), retained.get())
+                || previous->range.start != range.start || previous->range.end != range.end) {
+                auto *content = reinterpret_cast<SourceSelectionContent *>(g_object_new(source_selection_content_get_type(), nullptr));
+                content->value = new SourceSelectionContent::Value{std::move(retained), range};
+                if (gdk_clipboard_set_content(primary_clipboard, GDK_CONTENT_PROVIDER(content))) {
+                    g_clear_object(&primary_content); primary_content = GDK_CONTENT_PROVIDER(content);
+                } else g_object_unref(content);
+            }
+        }
+    }
+    primary_changing = guarded;
+}
+
+
 Selection Editor::selection() const {
     if (ime_checkpoint) return ime_checkpoint->selection;
     if (whole_selection) return {hick_editor_utf16_length(snapshot.get()), 0};
@@ -1686,6 +1812,7 @@ void Editor::select_all() {
     whole_selection = !gtk_text_iter_equal(&first, &last);
     ++selection_version;
     installing = was_installing;
+    schedule_primary();
     schedule_presence();
 }
 
@@ -3320,6 +3447,7 @@ void Editor::mount(GtkWidget *root) {
                 editor.whole_selection = editor.boundaries.at(gtk_text_iter_get_offset(&bound)) == editor.boundaries.back()
                     && editor.boundaries.at(gtk_text_iter_get_offset(&insert)) == editor.boundaries.front();
             }
+            editor.schedule_primary();
             editor.schedule_presence();
             editor.update_find_actions();
         }
