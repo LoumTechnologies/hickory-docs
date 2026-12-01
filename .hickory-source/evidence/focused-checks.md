@@ -16,6 +16,33 @@ and linked against the installed native libraries because system package
 installation requires authentication. No application source was changed for
 that SDK setup.
 
+### GTK uninterrupted-motion metadata diagnostic — 2026-12-01
+
+A temporary verifier derived from the maintained held-pause profile removed the
+quiet gate and the driver's one-second pause. It retained the existing per-mark
+direction/anchor, source mapping, selected-byte and clipboard/history assertions.
+Only the arrival assertion allowed the caret to advance with real pointer input;
+the anchor still had to remain unchanged. No production adapter code changed.
+The full GTK build on private X11/Cairo exited zero without timeout, and its owned
+X server was reaped. This is one diagnostic run, not a maintained new profile or
+plain-build, Wayland, Apple, Windows or IME evidence.
+
+Worker admission occurred at 1,021,401 µs and native projection at 1,124,706 µs.
+Native motion counts increased from 63 to 68; source selection advanced from
+0..11,065 to 0..11,232. The source revision, view and buffer identity remained
+unchanged, and the projected space retained its authored CRLF bounds. Balanced
+and greedy native row starts differed. A real later paint was captured at
+1,147,253 µs with button 1 still held (paint count 79 to 81). This establishes
+application during continuing native motion; it does not establish a frame-time
+budget or exact selection preservation in the absence of input.
+
+The ignored archive `target/editor-handoff/gtk-prose-continuous-probe.tar.gz`
+contains the temporary source/binary, linked GTK and Rust libraries and runtime
+receipts. SHA-256: `3def653396aff6d45ab9af5e599d5da494268ddde9d1446e998cffec80039a0c`.
+Transfer it separately. The inherited progress receipt still says a pause was
+requested: that metadata was not changed in this temporary probe. The archived
+driver source, not that inherited field, establishes removal of the pause.
+
 ### GTK worker metadata applies during a held prose gesture without replacing its editor — 2026-12-01
 
 The new maintained `--pointer-prose-late-only NEW_DIRECTORY` profile verifies
