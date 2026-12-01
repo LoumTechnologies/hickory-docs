@@ -386,6 +386,49 @@ Wayland, and other explicitly unverified cases in the record remain visible
 follow-ups. Platform variants such as Android ARM/16 KB pages are additional
 unverified configurations, not evidence that the tested x86_64 emulator failed.
 
+### Map native attribute queries and returned runs to source — 2026-12-01
+
+The maintained `--accessibility-attributes-only NEWDIR` gate compares stock
+GTK defaults and explicit attribute runs in a 30,005-scalar fixture: a CRLF
+header followed by the oversized Unicode paragraph. Apply the same native bold
+tag across twenty tail scalars, including astral/combining content, leaving four
+trailing scalars unstyled. Query the document head, both sides of normalized
+CRLF, two styled tail positions and EOF; sort unordered attribute triples while
+preserving exact names, values, starts and lengths.
+
+The previous private adapter fails this gate. At document offset zero it
+publishes rendering-prefix attributes `editable=false` and `rise=972` over two
+scalars, though the authored head is plain. Both styled tail queries disappear
+because inherited lookup treats document offsets as mounted-buffer offsets.
+Native defaults already match stock. These failures are separate from text,
+word and geometry results and remain captured rather than inferred from those.
+
+A new private callback maps query offsets through the retained source projection
+and mounted scalar boundaries, skips source-collapsed prefix metadata, and maps
+each returned native attribute range back to projected document scalars. For an
+unmounted unstyled paragraph it queries a fresh native paragraph model without
+injecting the font tag used for shaping models. Full-feature and plain variants
+match all six queries plus defaults: the bold range is exactly `29981+20`.
+Source bytes, directed selection and native scroll remain unchanged.
+
+This is scoped attribute-coordinate evidence. The style is an explicit native
+fixture, not a parsed rich-document result. The offscreen model does not retain
+arbitrary authored/rich styles; unstyled-head success cannot establish that.
+Style retirement, arrival/IME, readonly semantics, notifications, external
+AT-SPI/screenreader behavior and large-file construction/query costs remain
+unverified. The callback is private and shipping adapter code is unchanged by
+this checkpoint. Keep the complete cross-platform goal open.
+
+Five native roots finish without timeout and reap owned Xvfb: three scoped
+successes and two retained failures, including the original two-probe fixture.
+Transfer ignored `target/editor-handoff/gtk-a11y-attribute-replay.tar.gz`
+separately for 55 checksum-verified payloads: exact adapter/verifier variants,
+matched binaries, current full/plain libraries and Rust sources/header,
+native GTK reference, replay/build helpers, raw receipts and captures. SHA-256:
+`79ded61fad545f9981cf78ced187424e9f414d01bab74c5b13aec41d8051d6c4`.
+Git contains the focused verifier and maintained evidence, not the private
+callback or ignored replay archive.
+
 ### Align native EOF and validate private paragraph distances — 2026-12-01
 
 The shipping GTK adapter now bottom-aligns an explicit source-EOF reveal. Other

@@ -4200,6 +4200,83 @@ void check_accessible_granularity(GtkWindow *window, const std::filesystem::path
 #endif
 }
 
+void check_accessible_attributes(GtkWindow *window, const std::filesystem::path &directory) {
+#if GTK_CHECK_VERSION(4, 22, 0)
+    std::string source = "head\r\n";
+    for (int row = 0; row < 1200; ++row) source += "row café 🐝 e\u0301 0123456789 ";
+    const PointerText fixture(source);
+    const auto length = size_t(g_utf8_strlen(fixture.display.c_str(), fixture.display.size()));
+    std::vector<std::string> stock_defaults;
+    std::vector<std::vector<std::string>> stock_runs;
+    bool passed = true;
+    for (bool embedded : {false, true}) {
+        auto *editor = embedded ? mount(window, source) : nullptr;
+        auto *view = editor ? editor_text_view(editor) : mount_stock_view(window, fixture.display, GTK_WRAP_WORD_CHAR);
+        if (editor) editor_set_native_wrap(editor, GTK_WRAP_WORD_CHAR);
+        auto *accessible = GTK_ACCESSIBLE_TEXT(view); auto *api = GTK_ACCESSIBLE_TEXT_GET_IFACE(accessible);
+        require(api->get_attributes && api->get_default_attributes, "Native attribute interface is incomplete");
+        if (editor) require(editor_reveal(editor, fixture.native_source.back()), "Could not mount attribute tail");
+        else require(api->set_caret_position(accessible, length), "Stock attribute tail was refused");
+        auto until = g_get_monotonic_time() + 300 * G_TIME_SPAN_MILLISECOND;
+        do { settle_viewport(); } while (g_get_monotonic_time() < until);
+        auto *buffer = gtk_text_view_get_buffer(view); const auto count = gtk_text_buffer_get_char_count(buffer);
+        require(count >= 24, "Attribute fixture is not mounted");
+        GtkTextIter first, last;
+        gtk_text_buffer_get_iter_at_offset(buffer, &first, count - 24);
+        gtk_text_buffer_get_iter_at_offset(buffer, &last, count - 4);
+        auto *bold = gtk_text_buffer_create_tag(buffer, nullptr, "weight", PANGO_WEIGHT_BOLD, nullptr);
+        gtk_text_buffer_apply_tag(buffer, bold, &first, &last);
+        until = g_get_monotonic_time() + 100 * G_TIME_SPAN_MILLISECOND;
+        do { settle_viewport(); } while (g_get_monotonic_time() < until);
+        const auto stem = std::string(embedded ? "embedded" : "stock");
+        capture_ready_frame(window, GTK_WIDGET(view), directory / (stem + ".png"));
+        auto *h = gtk_scrollable_get_hadjustment(GTK_SCROLLABLE(view)), *v = gtk_scrollable_get_vadjustment(GTK_SCROLLABLE(view));
+        const auto x = gtk_adjustment_get_value(h), y = gtk_adjustment_get_value(v);
+        const auto before = editor ? editor_source_selection(editor).value() : SourceSelection{length, length};
+        std::ofstream out(directory / (stem + "-attributes.txt"));
+        char **names = nullptr, **values = nullptr;
+        api->get_default_attributes(accessible, &names, &values);
+        std::vector<std::string> defaults;
+        for (size_t i = 0; names && names[i]; ++i) { require(values && values[i], "Attribute defaults are unpaired"); defaults.push_back(std::string(names[i]) + "=" + values[i]); }
+        g_strfreev(names); g_strfreev(values); std::sort(defaults.begin(), defaults.end());
+        if (!embedded) stock_defaults = defaults;
+        passed = defaults == stock_defaults && passed;
+        for (const auto &line : defaults) out << "default " << line << '\n';
+        const std::unique_ptr<GBytes, decltype(&g_bytes_unref)> contents(api->get_contents(accessible, 0, G_MAXUINT), g_bytes_unref);
+        require(bool(contents), "Attribute interface returned no contents");
+        gsize bytes = 0; const auto *text = static_cast<const char *>(g_bytes_get_data(contents.get(), &bytes));
+        if (bytes && text[bytes - 1] == '\0') --bytes;
+        const auto advertised = size_t(g_utf8_strlen(text, bytes));
+        size_t index = 0;
+        for (unsigned int at : {0u, 4u, 5u, unsigned(length - 18), unsigned(length - 10), unsigned(length)}) {
+            gsize count = 0; GtkAccessibleTextRange *ranges = nullptr; names = nullptr; values = nullptr;
+            const bool queried = at <= advertised;
+            const bool has = queried && api->get_attributes(accessible, at, &count, &ranges, &names, &values);
+            std::vector<std::string> runs;
+            for (size_t i = 0; i < count; ++i) {
+                require(ranges && names && names[i] && values && values[i], "Attribute run arrays are unpaired");
+                runs.push_back(std::string(names[i]) + "=" + values[i] + "@" + std::to_string(ranges[i].start) + "+" + std::to_string(ranges[i].length));
+            }
+            g_free(ranges); g_strfreev(names); g_strfreev(values); std::sort(runs.begin(), runs.end());
+            require(has == !runs.empty(), "Attribute flag and payload disagree");
+            if (!embedded) { if (at == length - 18 || at == length - 10) require(!runs.empty(), "Stock styled run was not observed"); stock_runs.push_back(runs); }
+            const bool matches = queried && runs == stock_runs.at(index++); passed = matches && passed;
+            out << "offset=" << at << " queried=" << queried << " matches=" << matches << '\n';
+            for (const auto &line : runs) out << "run " << line << '\n';
+        }
+        settle_viewport();
+        const auto after = editor ? editor_source_selection(editor).value() : SourceSelection{api->get_caret_position(accessible), api->get_caret_position(accessible)};
+        const bool preserved = before.anchor == after.anchor && before.caret == after.caret
+            && std::abs(gtk_adjustment_get_value(h) - x) < 0.001 && std::abs(gtk_adjustment_get_value(v) - y) < 0.001;
+        out << "readingPreserved=" << preserved << '\n'; require(bool(out), "Could not retain attribute receipt");
+        passed = preserved && passed; if (editor) check_text(editor, source);
+    }
+    require(passed, "GTK default or source attribute runs differ from stock");
+#else
+    throw std::runtime_error("Attribute replay requires GTK 4.22");
+#endif
+}
+
 void check_accessible_window(GtkWindow *window, const std::filesystem::path &directory, bool multiple_paragraphs = false, bool alignment_only = false) {
 #if GTK_CHECK_VERSION(4, 22, 0)
     require(gtk_check_version(4, 22, 0) == nullptr, "Accessible window replay needs GTK 4.22 or newer");
@@ -5299,6 +5376,13 @@ int main(int argc, char **argv) {
             auto *window = GTK_WINDOW(gtk_window_new()); gtk_window_set_default_size(window, 560, 216);
             check_accessible_granularity(window, directory, std::string_view(argv[1]) == "--accessibility-boundary-corpus-only");
             gtk_window_destroy(window); return 0;
+        }
+        if (argc == 3 && std::string_view(argv[1]) == "--accessibility-attributes-only") {
+            const auto directory = std::filesystem::path(argv[2]);
+            require(std::filesystem::create_directory(directory), "Supply a new attribute directory");
+            require(gtk_init_check(), "GTK could not open a display");
+            auto *window = GTK_WINDOW(gtk_window_new()); gtk_window_set_default_size(window, 560, 216);
+            check_accessible_attributes(window, directory); gtk_window_destroy(window); return 0;
         }
         if (argc == 3 && (std::string_view(argv[1]) == "--accessibility-window-only"
             || std::string_view(argv[1]) == "--accessibility-multiline-only"
