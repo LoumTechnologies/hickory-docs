@@ -4800,4 +4800,40 @@ adapter still predates the PRIMARY repair and retains its metadata budgets;
 port verified mechanisms into current maintained source. Keep native Apple and
 Windows checks and the full shared-editor goal open.
 
+### GTK numeric context before the opener — 2026-12-01
+
+The maintained `implicit-bracket-preceding-number` strict fixture places an
+Arabic-Indic digit after a Latin strong character and before the opening bracket,
+then supplies long Latin contents. Its digit and opener precede the measured
+mounted head at source 80726. The previous numeric replay begins only after the
+first bracket: rows, pointer and grid pass, but the dedicated closing-bracket
+probe fails and 546 pixels differ. This extends the evidence beyond the earlier
+numeric-inside-pair fixture.
+
+A private revision emits Arabic-number type transitions throughout the source.
+It also retains European-number transitions unless the preceding retained event
+is Latin strong, coalescing repeated numeric types. The omission after Latin
+keeps ordinary token-and-number input within the existing event budget; this
+focused result is not a general proof that the compression is correct under
+all embeddings, isolates and weak sequences. Visible numeric metadata continues
+to use zero scale and transparent foreground with matching ascent measurement.
+
+Full and plain candidates pass the new strict fixture. Disabling numeric events
+in each final binary reproduces the failed closing-bracket probe and 546-pixel
+mismatch, despite matching rows and grid. Full ordinary `ltr`, previous
+`implicit-bracket-numbers`, and `implicit-digits` also pass strict comparisons.
+All eight retained native roots finish without timeout and reap owned Xvfb
+servers. The verifier's source and EOF assertions remain authoritative; this
+candidate still predates the production PRIMARY fix and is not integrated.
+
+Transfer ignored `target/editor-handoff/gtk-prebracket-replay.tar.gz` separately
+for 94 checksum-verified payloads, exact adapter/verifier/binary variants, raw
+positive/negative frames, terminal ledgers and build/run helpers. SHA-256:
+`750905c40f3d2ed455bc41edd81dbaebb823b7a367598cab6c03706f30a1203b`.
+Earlier archives retain additional runtime prerequisites. The cache still needs
+general weak/neutral/shaping and style checks, editing/IME/a11y/peer behavior,
+latency/memory acceptance and safe integration with current source. Continue
+native Apple checks on the Mac and genuine Windows checks on a Windows host;
+the complete shared-editor goal remains open.
+
 </book:doc>
