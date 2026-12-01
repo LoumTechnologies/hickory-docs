@@ -16,6 +16,43 @@ and linked against the installed native libraries because system package
 installation requires authentication. No application source was changed for
 that SDK setup.
 
+### GTK large-file measurements after source reading checkpoints
+
+The history fix adds native glyph geometry to stable checkpoints, so the focused
+painted benchmark was repeated on its actual rebuilt full GTK binary at revision
+`b16ba7226`. The scaled input was verified byte-for-byte as 128 copies of the
+current Blazor README. Four independent processes exited zero; each checked
+20 tail insertions with exact source Undo, alternating head/tail seek, genuine
+nonzero-to-zero source adjustment scrolling, 20 changed native allocations and
+a native text bound of 32,768 scalars. Input uses `insert-at-cursor`, not physical
+keyboard delivery. Wrapping is off and rich metadata/rendering is not requested.
+
+| Input bytes | Open ms | Seek p95 ms | Type p95 ms | Scroll p95 ms | Resize p95 ms | Peak RSS MiB |
+|---|---:|---:|---:|---:|---:|---:|
+| Blazor, 238,105 | 168.78 | 20.80 | 19.82 | 19.19 | 44.01 | 245.61 |
+| Blazor ×128, 30,477,440 | 191.14 | 17.50 | 19.51 | 19.57 | 33.63 | 336.47 |
+| 1M rows, 16,000,000 | 214.99 | 19.34 | 19.45 | 18.66 | 32.39 | 268.51 |
+| Unicode row, 15,000,000 | 199.67 | 17.84 | 19.35 | 18.73 | 35.95 | 263.04 |
+
+Clocks end after GTK's next after-paint and offscreen viewport capture; file read
+has its own clock and is excluded from Open above. Open has one observation,
+while operation p95 uses 20 samples. Process peak RSS includes the whole parent
+process. Final mounted native scalar counts were 8712, 8712, 2112 and 465; the
+per-sample native bound was asserted, not inferred from only those final counts.
+The final oversized Unicode viewport was inspected. Shared-host load and caches
+are uncontrolled, so these observations do not isolate checkpoint overhead or
+establish a hardware presentation/60 Hz guarantee. They cover neither rich-work
+interference nor fresh real-wheel delivery; those earlier scoped receipts remain
+separate.
+
+Commands, terminal statuses, input/native hashes, raw timing samples and viewport
+PNGs are retained in `target/editor-linux/gtk-history-reading-workloads`.
+A checksummed transfer archive is at
+`target/editor-handoff/gtk-history-reading-workloads-b16ba7226.tar.gz`.
+No editor implementation change was needed for this recheck. The remaining
+native-host goal and accessibility limitations remain open. Broad/post-commit
+status monitoring stays with the maintainer through `just checks-status`.
+
 ### GTK history restores its source reading mark
 
 The external notification probe's Undo capture exposed a real viewport bug:
