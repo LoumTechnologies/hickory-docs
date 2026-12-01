@@ -1512,6 +1512,41 @@ void check_code_wrap(GtkWindow *window) {
     std::cout << "GTK kept multiline code runs intact with native wrapping and exact CRLF across a distant edit\n";
 }
 
+#ifdef GDK_WINDOWING_X11
+void dispatch_pointer(std::vector<std::string> arguments, std::function<void()> observe = {}, int seconds = 5) {
+    arguments.insert(arguments.begin(), "xdotool");
+    std::vector<char *> argv;
+    for (auto &argument : arguments) argv.push_back(argument.data());
+    argv.push_back(nullptr);
+    const std::unique_ptr<GSubprocess, decltype(&g_object_unref)> process(
+        g_subprocess_newv(const_cast<const gchar * const *>(argv.data()), G_SUBPROCESS_FLAGS_NONE, nullptr), g_object_unref);
+    require(bool(process), "Could not launch X11 pointer dispatch");
+    struct Completion { bool done = false, waited = false; } completion;
+    g_subprocess_wait_async(process.get(), nullptr, +[](GObject *object, GAsyncResult *result, gpointer data) {
+        auto &completion = *static_cast<Completion *>(data);
+        completion.waited = g_subprocess_wait_finish(G_SUBPROCESS(object), result, nullptr);
+        completion.done = true;
+    }, &completion);
+    const auto deadline = g_get_monotonic_time() + seconds * G_TIME_SPAN_SECOND;
+    bool timed_out = false;
+    std::exception_ptr observer_error;
+    while (!completion.done) {
+        if (!timed_out && g_get_monotonic_time() >= deadline) {
+            timed_out = true; g_subprocess_force_exit(process.get());
+        }
+        while (g_main_context_iteration(nullptr, FALSE)) {}
+        if (observe && !observer_error) {
+            try { observe(); }
+            catch (...) { observer_error = std::current_exception(); g_subprocess_force_exit(process.get()); }
+        }
+        if (!completion.done) g_usleep(1000);
+    }
+    if (observer_error) std::rethrow_exception(observer_error);
+    require(!timed_out && completion.waited && g_subprocess_get_successful(process.get()), "X11 pointer dispatch failed");
+    settle_viewport();
+}
+#endif
+
 void check_pointer_parity(GtkWindow *window, const std::filesystem::path &directory, bool include_word) {
 #ifdef GDK_WINDOWING_X11
     require(GDK_IS_X11_DISPLAY(gdk_display_get_default()), "Run GTK pointer parity on an owned X11 display");
@@ -1561,32 +1596,7 @@ void check_pointer_parity(GtkWindow *window, const std::filesystem::path &direct
         gtk_widget_add_controller(GTK_WIDGET(view), controller);
         const auto remove = [view](GtkEventController *controller) { gtk_widget_remove_controller(GTK_WIDGET(view), controller); };
         const std::unique_ptr<GtkEventController, decltype(remove)> observation(controller, remove);
-        const auto send = [&](std::vector<std::string> arguments) {
-            arguments.insert(arguments.begin(), "xdotool");
-            std::vector<char *> argv;
-            for (auto &argument : arguments) argv.push_back(argument.data());
-            argv.push_back(nullptr);
-            const std::unique_ptr<GSubprocess, decltype(&g_object_unref)> process(
-                g_subprocess_newv(const_cast<const gchar * const *>(argv.data()), G_SUBPROCESS_FLAGS_NONE, nullptr), g_object_unref);
-            require(bool(process), "Could not launch X11 pointer dispatch");
-            struct Completion { bool done = false, waited = false; } completion;
-            g_subprocess_wait_async(process.get(), nullptr, +[](GObject *object, GAsyncResult *result, gpointer data) {
-                auto &completion = *static_cast<Completion *>(data);
-                completion.waited = g_subprocess_wait_finish(G_SUBPROCESS(object), result, nullptr);
-                completion.done = true;
-            }, &completion);
-            const auto deadline = g_get_monotonic_time() + 5 * G_TIME_SPAN_SECOND;
-            bool timed_out = false;
-            while (!completion.done) {
-                if (!timed_out && g_get_monotonic_time() >= deadline) {
-                    timed_out = true; g_subprocess_force_exit(process.get());
-                }
-                while (g_main_context_iteration(nullptr, FALSE)) {}
-                if (!completion.done) g_usleep(1000);
-            }
-            require(!timed_out && completion.waited && g_subprocess_get_successful(process.get()), "X11 pointer dispatch failed");
-            settle_viewport();
-        };
+        const auto send = [&](std::vector<std::string> arguments) { dispatch_pointer(std::move(arguments)); };
         const auto move = [&](int scalar) {
             GtkTextIter iter; GdkRectangle cursor;
             gtk_text_buffer_get_iter_at_offset(buffer, &iter, scalar);
@@ -1693,6 +1703,131 @@ void check_pointer_parity(GtkWindow *window, const std::filesystem::path &direct
 #endif
 }
 
+void check_pointer_windows(GtkWindow *window, const std::filesystem::path &directory) {
+#ifdef GDK_WINDOWING_X11
+    require(GDK_IS_X11_DISPLAY(gdk_display_get_default()), "Run pointer-window replay on an owned X11 display");
+    std::string source = "café 🐝 e\u0301 ";
+    for (int i = 0; i < 5000; ++i) source += "0123456789 ";
+    source += "\r\n";
+    auto display = source; display.erase(display.size() - 2, 1);
+    std::vector<size_t> bytes{0}, native_source{0};
+    size_t units = 0;
+    for (const char *at = source.c_str(); *at;) {
+        const auto scalar = g_utf8_get_char(at);
+        const auto *next = g_utf8_next_char(at);
+        if (scalar > 0xffff) bytes.push_back(SIZE_MAX);
+        units += scalar > 0xffff ? 2 : 1;
+        bytes.push_back(size_t(next - source.c_str()));
+        if (scalar != '\r') native_source.push_back(units);
+        at = next;
+    }
+    const auto selected_bytes = [&](SourceSelection selected) {
+        const auto [a, c] = std::minmax(selected.anchor, selected.caret);
+        require(c < bytes.size() && bytes[a] != SIZE_MAX && bytes[c] != SIZE_MAX, "Pointer source range split a scalar");
+        return source.substr(bytes[a], bytes[c] - bytes[a]);
+    };
+    const auto replay = [&](GtkTextView *view, GtkWidget *editor, const char *profile) {
+        auto *buffer = gtk_text_view_get_buffer(view);
+        settle_viewport();
+        const auto xid = std::to_string(gdk_x11_surface_get_xid(gtk_native_get_surface(GTK_NATIVE(window))));
+        const auto width = gtk_widget_get_width(GTK_WIDGET(view));
+        // Leave physical display space on both sides for native edge dragging.
+        dispatch_pointer({"windowmove", xid, "200", "120"});
+        const auto selected = [&] {
+            if (editor) {
+                const auto range = editor_source_selection(editor);
+                require(bool(range), "Source selection unavailable outside native dispatch");
+                return *range;
+            }
+            GtkTextIter a, c;
+            gtk_text_buffer_get_iter_at_mark(buffer, &a, gtk_text_buffer_get_selection_bound(buffer));
+            gtk_text_buffer_get_iter_at_mark(buffer, &c, gtk_text_buffer_get_insert(buffer));
+            return SourceSelection{native_source.at(gtk_text_iter_get_offset(&a)), native_source.at(gtk_text_iter_get_offset(&c))};
+        };
+        for (bool backward : {false, true}) {
+            const auto stem = std::string(profile) + (backward ? "-backward" : "-forward");
+            dispatch_pointer({"windowfocus", "--sync", xid, "mousemove", "--window", xid,
+                std::to_string(backward ? width - 16 : 0), "8", "click", "1", "sleep", "0.5", "mousedown", "1", "sleep", "0.08"});
+            const auto start = selected();
+            require(start.anchor == start.caret && (backward ? start.anchor > 512 : start.anchor == 0),
+                "Pointer-window gesture did not start at an independent source caret");
+            const auto initial_head = editor ? editor_source_offset(editor, 0).value() : 0;
+            GtkTextIter end; gtk_text_buffer_get_end_iter(buffer, &end);
+            const auto initial_tail = editor ? editor_source_offset(editor, gtk_text_iter_get_offset(&end)).value() : units;
+            size_t maximum = start.caret, minimum = start.caret, maximum_head = initial_head, minimum_head = initial_head;
+            std::ofstream csv(directory / (stem + ".csv"));
+            require(bool(csv), "Could not retain pointer-window samples");
+            csv << "us,sourceAnchor,sourceCaret,sliceHead,sliceTail,nativeAnchor,nativeCaret\n";
+            const auto began = g_get_monotonic_time();
+            auto next_sample = began;
+            const auto observe = [&] {
+                const auto now = g_get_monotonic_time();
+                if (now < next_sample) return;
+                next_sample = now + 20 * G_TIME_SPAN_MILLISECOND;
+                const auto range = selected();
+                require(range.anchor == start.anchor, "Held pointer drag lost its source anchor across a rebase");
+                maximum = std::max(maximum, range.caret); minimum = std::min(minimum, range.caret);
+                GtkTextIter a, c, end;
+                gtk_text_buffer_get_iter_at_mark(buffer, &a, gtk_text_buffer_get_selection_bound(buffer));
+                gtk_text_buffer_get_iter_at_mark(buffer, &c, gtk_text_buffer_get_insert(buffer));
+                gtk_text_buffer_get_end_iter(buffer, &end);
+                const auto head = editor ? editor_source_offset(editor, 0).value() : 0;
+                const auto tail = editor ? editor_source_offset(editor, gtk_text_iter_get_offset(&end)).value() : units;
+                maximum_head = std::max(maximum_head, head); minimum_head = std::min(minimum_head, head);
+                if (editor) {
+                    require(editor_source_offset(editor, gtk_text_iter_get_offset(&a)).value() == std::clamp(range.anchor, head, tail)
+                        && editor_source_offset(editor, gtk_text_iter_get_offset(&c)).value() == range.caret,
+                        "Native pointer highlight does not clip the full directed source range");
+                }
+                csv << now - began << ',' << range.anchor << ',' << range.caret << ',' << head << ',' << tail << ','
+                    << gtk_text_iter_get_offset(&a) << ',' << gtk_text_iter_get_offset(&c) << '\n';
+            };
+            std::vector<std::string> motion;
+            for (int step = 0; step < (backward ? 120 : 80); ++step) {
+                const auto batch = std::vector<std::string>{"mousemove", "--window", xid, "--",
+                    std::to_string((backward ? -100 : width + 100) + step % 2), "8", "sleep", "0.05"};
+                motion.insert(motion.end(), batch.begin(), batch.end());
+            }
+            motion.insert(motion.end(), {"mouseup", "1", "sleep", "0.2"});
+            dispatch_pointer(std::move(motion), observe, 8);
+            observe();
+            const auto final = selected();
+            require(final.anchor == start.anchor && (backward ? final.caret == 0 : maximum > 768),
+                "Native pointer motion did not extend the directed source selection");
+            if (editor) {
+                require(backward ? minimum_head < initial_head : maximum_head > initial_head && maximum > initial_tail,
+                    "Held pointer did not cross a mounted source boundary");
+                check_text(editor, source);
+            }
+            capture_text_view(window, view, directory / (stem + ".png"));
+            g_signal_emit_by_name(view, "copy-clipboard");
+            require(clipboard_text(GTK_WIDGET(view)) == selected_bytes(final), "Pointer Copy used a clipped native range");
+            if (editor && backward) {
+                auto removed = source;
+                const auto [a, c] = std::minmax(final.anchor, final.caret);
+                removed.erase(bytes[a], bytes[c] - bytes[a]);
+                g_signal_emit_by_name(view, "cut-clipboard");
+                check_text(editor, removed);
+                require(clipboard_text(GTK_WIDGET(view)) == selected_bytes(final), "Pointer Cut copied a clipped native range");
+                require(gtk_widget_activate_action(GTK_WIDGET(view), "text.undo", nullptr), "Could not undo the pointer-selected Cut");
+                check_text(editor, source);
+                const auto restored = editor_source_selection(editor);
+                require(restored && restored->anchor == final.anchor && restored->caret == final.caret,
+                    "Undo did not restore the full directed pointer selection");
+                settle_viewport();
+                capture_text_view(window, view, directory / (stem + "-undo.png"));
+            }
+        }
+    };
+    auto *stock = mount_stock_view(window, display, GTK_WRAP_NONE);
+    replay(stock, nullptr, "stock");
+    auto *editor = mount(window, source);
+    replay(editor_text_view(editor), editor, "rust");
+    std::cout << "Preserved real GTK forward/backward pointer anchors across source windows, Copy and Cut/Undo\n";
+#else
+    throw std::runtime_error("The pointer-window witness requires GTK's X11 backend");
+#endif
+}
 #ifdef HICK_EDITOR_GTK_MARKDOWN
 void check_opening_rich(GtkWindow *window, const char *fixture, const std::filesystem::path &directory = {}) {
     std::ifstream input(fixture, std::ios::binary);
@@ -3649,6 +3784,15 @@ int main(int argc, char **argv) {
             check_wrap_reading_position(window);
             gtk_window_destroy(window);
             return 0;
+        }
+        if (argc == 3 && std::string_view(argv[1]) == "--pointer-window-only") {
+            const auto directory = std::filesystem::path(argv[2]);
+            require(std::filesystem::create_directory(directory), "Supply a new GTK pointer-window directory");
+            require(gtk_init_check(), "GTK could not open a display");
+            g_object_set(gtk_settings_get_default(), "gtk-enable-animations", FALSE, "gtk-cursor-blink", FALSE, nullptr);
+            auto *window = GTK_WINDOW(gtk_window_new());
+            gtk_window_set_default_size(window, 560, 216);
+            check_pointer_windows(window, directory); gtk_window_destroy(window); return 0;
         }
         if (argc == 3 && (std::string_view(argv[1]) == "--pointer-only" || std::string_view(argv[1]) == "--pointer-word-only")) {
             const auto directory = std::filesystem::path(argv[2]);

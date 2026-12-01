@@ -694,6 +694,14 @@ The entry below owns this output. Its metadata is separate from semantic verific
       "original_range": null
     },
     {
+      "id": "editor-gtk-pointer-window-replay",
+      "output": "crates/hick-editor/examples/gtk/verify.cpp",
+      "page": ".hickory-source/mechanisms/crates/hick-editor/gtk-host.md",
+      "symbol": "Retain native pointer source anchors across bounded GTK windows and Copy/Cut/Undo",
+      "basis": "explained-behavior",
+      "original_range": null
+    },
+    {
       "id": "editor-gtk-rich-opening-replay",
       "output": "crates/hick-editor/examples/gtk/verify.cpp",
       "page": ".hickory-source/mechanisms/crates/hick-editor/gtk-host.md",

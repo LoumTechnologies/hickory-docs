@@ -16,6 +16,68 @@ and linked against the installed native libraries because system package
 installation requires authentication. No application source was changed for
 that SDK setup.
 
+### GTK held pointer selection retains its anchor across source windows
+
+A real repeated-motion X11 probe found a source-selection defect beyond the
+small pointer fixture. In a 55,017-byte oversized Unicode row, rebasing the
+bounded GtkTextBuffer moved GTK's internal drag marks. Later mark notifications
+cleared Hickory's parked range, changing the original source anchor from zero
+to 1005 while the button remained down. The source bytes themselves did not
+change. The initial `gtk-drag-window-motions` receipt records that failure.
+
+The GTK host now tracks the primary button gesture. When a rebase parks its
+anchor outside the native slice, later native marks update the source caret
+while preserving that anchor and clipping the native selection bound to the
+slice edge. Release, focus loss or a broken grab ends this handling; the final
+parked range remains authoritative for Copy/Cut. A new primary click still
+starts a new native selection. No other frontend implementation changed.
+
+The maintained `--pointer-window-only NEW_DIRECTORY` profile passed with
+terminal status zero in both full Markdown/Yrs/room and plain features-off
+builds. Actual external X11 input drives stock and embedded GtkTextView forward,
+then a fresh backward drag. The embedded slice head moves from 0 through 810
+and back to 0 while each gesture retains its original source anchor. In both
+accepted runs the forward range ends at source UTF-16 0–1187; the backward range
+is directed anchor 1186 to caret 0. Native marks match the clipped full source
+range throughout the sampled drag. Copy agrees with an independently built
+UTF-16-to-authored-byte index; Cut deletes that complete backward range, and
+Undo restores exact source bytes and the full directed selection. The fixture
+includes an emoji, combining mark and untouched authored CRLF.
+
+Linking the same new verifier against the GTK implementation from `6317b723c`
+produced terminal status one at `Held pointer drag lost its source anchor across
+a rebase`. The accepted full/plain binaries pass that unchanged assertion.
+The existing seven-state pointer/hover profile passed in both builds, and full
+horizontal-source and PRIMARY event-boundary safety profiles also passed.
+The PRIMARY check still records the native stock same-turn ownership behavior;
+it is not silently reclassified as a Hickory regression.
+
+Capture scope is explicit. Stock has a 546×216 text viewport here; Hickory's
+source-position scrollbar leaves 546×202. Backward native pixels match exactly
+in their common region, while the forward common region differs in glyph pixels
+(the retained full run has 3,122 differing pixels, bounds x0–546/y2–13). Both
+forward screenshots were inspected; this is not exact oversized-row rendering
+parity or an equal-scroll-speed benchmark. The verifier checks each directed
+range independently. It does not establish vertical/wrapped cross-slice dragging,
+rich tools, touch, Wayland, giant-file input latency or whole-source accessibility.
+
+Driver setup failures are retained separately: a stationary pointer did not
+cross a slice, negative coordinates first needed xdotool's option terminator,
+and a window at the physical display edge prevented left-outside motion. The
+accepted driver insets its owned window and uses bounded repeated native motion.
+A later failed run passed source/Cut/Undo assertions but captured before GTK's
+Undo frame was ready; the accepted test settles that frame before capturing.
+None of these attempts is counted as a passing final run.
+
+Raw CSV/source boundaries, native PNGs, commands and terminal launch receipts
+are in `target/editor-linux/gtk-pointer-window-fixed-full`,
+`gtk-pointer-window-fixed-plain` and `gtk-pointer-window-before-regression`.
+Source/native hashes, the original probe and the focused safety captures are
+packaged in `target/editor-handoff/gtk-pointer-window-anchor.tar.gz`; transfer
+that ignored archive separately from Git. `SHARED_EDITOR_MAC_GOAL.md` retains
+these limits and pending host checks. Broad/post-commit monitoring remains with
+the maintainer via `just checks-status`.
+
 ### GTK independent double-click word selection now passes
 
 This follow-up resolves the isolated word-selection gap reported below. Keep

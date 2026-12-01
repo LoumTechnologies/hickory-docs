@@ -36624,6 +36624,7 @@ The entry below owns this output. Its metadata is separate from semantic verific
       "fragments": [
         "editor-gtk-replay",
         "editor-gtk-pointer-replay",
+        "editor-gtk-pointer-window-replay",
         "editor-gtk-rich-opening-replay",
         "editor-gtk-plain-replay",
         "editor-gtk-room-process-replay",

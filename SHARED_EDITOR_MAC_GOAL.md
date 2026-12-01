@@ -286,6 +286,16 @@ it does not invalidate the isolated double-click result or establish a Hickory
 product defect. These X11 checks do not substitute for native pointer/hover
 checks on the Mac or Windows, Wayland or rich-preview tools.
 
+A later GTK held-drag test found and fixed source-anchor loss when its bounded
+native buffer rebases. Full/plain `--pointer-window-only NEW_DIRECTORY` runs now
+retain forward/backward anchors, clip native highlights, Copy the full source
+range and restore it through Cut/Undo on a 55 KB oversized Unicode row. The same
+new assertion fails against the pre-fix implementation. This covers unwrapped
+horizontal X11 rebases, not vertical/wrapped drag or touch. The dedicated source
+scrollbar changes viewport height, and forward glyph pixels differ from stock
+in the common region; exact large-row rendering parity remains unproven. Keep
+these scoped differences and raw captures with the native-host continuation.
+
 These are scoped results, not blanket acceptance of every local behavior. Rich
 performance interference, broader touch/hover and system-IME/browser coverage,
 Wayland, and other explicitly unverified cases in the record remain visible

@@ -400,7 +400,7 @@ public:
     void remember_horizontal_head();
     std::vector<size_t> boundaries;
     bool installing = false;
-    bool whole_selection = false;
+    bool whole_selection = false, primary_selecting = false;
     std::optional<Selection> parked;
     size_t selection_version = 0;
     guint scroll_idle = 0;
@@ -3108,6 +3108,11 @@ void Editor::mount(GtkWidget *root) {
         auto *editor = widget ? static_cast<Editor *>(g_object_get_data(G_OBJECT(widget), owner_key)) : nullptr;
         if (editor) {
             const auto type = gdk_event_get_event_type(event);
+            if (type == GDK_BUTTON_PRESS && gdk_button_event_get_button(event) == GDK_BUTTON_PRIMARY)
+                editor->primary_selecting = true;
+            else if ((type == GDK_BUTTON_RELEASE && gdk_button_event_get_button(event) == GDK_BUTTON_PRIMARY)
+                || type == GDK_GRAB_BROKEN || (type == GDK_FOCUS_CHANGE && !gdk_focus_event_get_in(event)))
+                editor->primary_selecting = false;
             if (type == GDK_BUTTON_PRESS || type == GDK_SCROLL || type == GDK_KEY_PRESS || type == GDK_TOUCH_BEGIN)
                 editor->cancel_prose_scroll();
         }
@@ -3156,7 +3161,19 @@ void Editor::mount(GtkWidget *root) {
         if (!editor.installing && !editor.ime_checkpoint &&
             (mark == gtk_text_buffer_get_insert(native) || mark == gtk_text_buffer_get_selection_bound(native))) {
             ++editor.selection_version;
-            editor.parked.reset();
+            if (editor.primary_selecting && editor.parked) {
+                GtkTextIter caret; GtkTextIter clipped;
+                gtk_text_buffer_get_iter_at_mark(native, &caret, gtk_text_buffer_get_insert(native));
+                editor.parked->caret = editor.boundaries.at(gtk_text_iter_get_offset(&caret));
+                const auto anchor = std::lower_bound(editor.boundaries.begin(), editor.boundaries.end(), editor.parked->anchor);
+                gtk_text_buffer_get_iter_at_offset(native, &clipped,
+                    int(std::min(anchor, editor.boundaries.end() - 1) - editor.boundaries.begin()));
+                const bool guarded = std::exchange(editor.installing, true);
+                gtk_text_buffer_move_mark(native, gtk_text_buffer_get_selection_bound(native), &clipped);
+                editor.installing = guarded;
+            } else {
+                editor.parked.reset();
+            }
             editor.close_rich_preview();
             if (editor.whole_selection) {
                 const auto selected = editor.selection();
