@@ -4568,6 +4568,101 @@ void check_accessible_text(GtkWindow *window, const std::filesystem::path &direc
 #endif
 }
 
+// A prototype must implement the explicit worker barrier; a missing worker fails.
+void check_accessible_index_lifecycle(GtkWindow *window, const std::filesystem::path &directory,
+                                      std::string_view scenario) {
+    require(scenario == "current" || scenario == "stale" || scenario == "closed" || scenario == "detached", "Unknown index lifecycle scenario");
+    require(std::filesystem::create_directory(directory), "Supply a new lifecycle directory");
+    const auto barrier = std::filesystem::absolute(directory).string();
+    g_setenv("HICKORY_A11Y_INDEX_BARRIER", barrier.c_str(), TRUE);
+    const auto wait = [&](auto predicate, const char *message) {
+        const auto deadline = g_get_monotonic_time() + 5 * G_TIME_SPAN_SECOND;
+        while (!predicate() && g_get_monotonic_time() < deadline) {
+            if (!g_main_context_iteration(nullptr, FALSE)) g_usleep(1000);
+        }
+        require(predicate(), message);
+    };
+    std::string original = "head\r\n🐝e\u0301 body\r\n";
+    for (int row = 0; row < 80; ++row) original += "row " + std::to_string(row) + "\r\n";
+    auto *editor = mount(window, original);
+    auto *view = editor_text_view(editor);
+    struct ObservedView {
+        GWeakRef value;
+        explicit ObservedView(GtkTextView *view) { g_weak_ref_init(&value, view); }
+        ~ObservedView() { g_weak_ref_clear(&value); }
+    } weak(view);
+    require(editor_reveal(editor, 0), "Could not position lifecycle insertion");
+    g_signal_emit_by_name(view, "insert-at-cursor", "x");
+    wait([&] { return std::filesystem::exists(directory / "started"); }, "Index worker did not reach its barrier");
+    std::string expected = "x" + original;
+    if (scenario == "stale") {
+        g_signal_emit_by_name(view, "insert-at-cursor", "y");
+        expected = "xy" + original;
+    }
+    check_text(editor, expected);
+    { std::ofstream source(directory / "source-checked.md", std::ios::binary); source.write(expected.data(), expected.size()); require(bool(source), "Could not save checked source"); }
+    settle_viewport();
+    auto *horizontal = gtk_scrollable_get_hadjustment(GTK_SCROLLABLE(view));
+    auto *vertical = gtk_scrollable_get_vadjustment(GTK_SCROLLABLE(view));
+    gtk_adjustment_set_value(vertical, 80);
+    settle_viewport();
+    capture_ready_frame(window, GTK_WIDGET(view), directory / "before.png");
+    const auto selected = editor_source_selection(editor).value();
+    const auto x = gtk_adjustment_get_value(horizontal), y = gtk_adjustment_get_value(vertical);
+    require(y >= 40, "Lifecycle replay did not establish an off-caret reading position");
+    const bool closing = scenario == "closed" || scenario == "detached";
+    std::unique_ptr<GtkTextView, decltype(&g_object_unref)> retained_view(
+        scenario == "detached" ? GTK_TEXT_VIEW(g_object_ref(view)) : nullptr, g_object_unref);
+    if (closing) {
+        gtk_window_set_child(window, nullptr);
+        if (scenario == "detached") {
+            wait([&] { return !g_object_get_data(G_OBJECT(view), "hick-editor-gtk"); }, "Detached view retained its editor owner");
+        } else wait([&] {
+            auto *live = g_weak_ref_get(&weak.value);
+            if (live) g_object_unref(live);
+            return !live;
+        }, "Closing the editor retained its native text view");
+    }
+    { std::ofstream release(directory / "release"); release << "continue\n"; require(bool(release), "Could not release index worker"); }
+    wait([&] { return std::filesystem::exists(directory / "completed"); }, "Released index worker did not finish");
+    std::ifstream completed(directory / "completed");
+    std::string result; completed >> result;
+    const auto wanted = scenario == "current" ? "accepted" : scenario == "stale" ? "stale" : scenario == "detached" ? "owner-gone" : "gone";
+    bool source_preserved = true, selection_preserved = true, reading_preserved = true, attached_current = false, attached_present = false;
+    if (!closing) {
+        check_text(editor, expected);
+        source_preserved = hick_editor_snapshot_equal_bytes(editor_snapshot(editor),
+            reinterpret_cast<const uint8_t *>(expected.data()), expected.size());
+        const auto after = editor_source_selection(editor).value();
+        selection_preserved = selected.anchor == after.anchor && selected.caret == after.caret;
+        reading_preserved = std::abs(gtk_adjustment_get_value(horizontal) - x) < 0.001
+            && std::abs(gtk_adjustment_get_value(vertical) - y) < 0.001;
+        const auto *attached = static_cast<HickEditorSnapshot *>(g_object_get_data(G_OBJECT(view), "hickory-a11y-index-source"));
+        attached_present = attached;
+        attached_current = attached && hick_editor_snapshot_matches(attached, editor_snapshot(editor));
+        capture_ready_frame(window, GTK_WIDGET(view), directory / "after.png");
+    }
+    if (scenario == "detached") {
+        retained_view.reset();
+        wait([&] {
+            auto *live = g_weak_ref_get(&weak.value);
+            if (live) g_object_unref(live);
+            return !live;
+        }, "Releasing the detached native view did not expire its weak reference");
+    }
+    const bool passed = result == wanted && !std::filesystem::exists(directory / "expired")
+        && source_preserved && selection_preserved && reading_preserved
+        && (scenario != "current" || attached_current) && (scenario != "stale" || !attached_present);
+    std::ofstream receipt(directory / "lifecycle.txt");
+    receipt << "scenario=" << scenario << "\ncallback=" << result << "\nexpectedCallback=" << wanted
+        << "\nattachedPresent=" << attached_present << "\nattachedCurrent=" << attached_current << "\nsourcePreserved=" << source_preserved
+        << "\nselectionPreserved=" << selection_preserved << "\nreadingPreserved=" << reading_preserved
+        << "\nanchorBefore=" << selected.anchor << "\ncaretBefore=" << selected.caret
+        << "\nhorizontalBefore=" << x << "\nverticalBefore=" << y << "\npassed=" << passed << '\n';
+    receipt.close();
+    require(passed, "GTK accessibility index lifecycle admission failed");
+}
+
 void check_capture_readiness(GtkWindow *window, const std::filesystem::path &directory) {
     auto *view = mount_stock_view(window, "capture readiness café 🐝\n", GTK_WRAP_WORD_CHAR);
     gtk_widget_set_visible(GTK_WIDGET(view), FALSE); settle_viewport();
@@ -5312,6 +5407,12 @@ int main(int argc, char **argv) {
             return service_ime_client(argv[2], argv[3], argv[4], static_cast<uint32_t>(std::stoul(argv[5])));
         if (argc == 4 && std::string_view(argv[1]) == "--ime-client")
             return service_ime_client(argv[2], argv[3]);
+        if (argc == 4 && std::string_view(argv[1]) == "--accessibility-index-lifecycle") {
+            require(gtk_init_check(), "GTK could not open a display");
+            auto *window = GTK_WINDOW(gtk_window_new()); gtk_window_set_default_size(window, 320, 216);
+            check_accessible_index_lifecycle(window, argv[2], argv[3]);
+            gtk_window_destroy(window); return 0;
+        }
         if (argc == 3 && std::string_view(argv[1]) == "--capture-readiness-only") {
             const auto directory = std::filesystem::path(argv[2]);
             require(std::filesystem::create_directory(directory), "Supply a new capture readiness directory");

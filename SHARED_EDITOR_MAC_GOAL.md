@@ -378,6 +378,58 @@ Wayland, and other explicitly unverified cases in the record remain visible
 follow-ups. Platform variants such as Android ARM/16 KB pages are additional
 unverified configurations, not evidence that the tested x86_64 emulator failed.
 
+### Reject late GTK coordinate work across edits and editor teardown — 2026-12-01
+
+The maintained GTK verifier now provides
+`--accessibility-index-lifecycle NEW_DIRECTORY current|stale|closed|detached`.
+It requires an actual prototype worker barrier and fails if the worker never
+arrives; compiling the command does not establish shipping support. A private
+instrumented adapter pauses the real coordinate GTask before construction, then
+reports admission after release. The replay queries an independently retained
+snapshot tag through the public revision-identity ABI rather than trusting the
+callback label alone.
+
+The fixture contains an astral bee, combining accent, CRLF and eighty tail rows.
+After insertion starts the worker, move the reader to vertical position 80 while
+the source caret remains at 1 (or 2 after the second edit). Exact source bytes,
+selection and reading state are checked; retained screenshots show the reader
+away from the caret. Four final native cases pass with `G_DEBUG=fatal-criticals`:
+
+- Current source admits a snapshot matching the editor's exact current revision.
+- A second edit makes the paused request stale. Release rejects it and attaches
+  no snapshot; current source, directed selection and vertical 80 remain intact.
+- Closing the editor first expires its native-view weak reference. The released
+  callback observes `gone` without accessing an editor.
+- An external host retains the native text view while destroying its editor
+  owner. The callback observes `owner-gone`; releasing the host reference then
+  expires the native-view weak reference.
+
+For closed/detached cases, source and reading are checked before teardown; no
+post-destruction editor state is inferred. The open current/stale cases also
+check preservation after the callback. This fixture exercises vertical 80 and
+horizontal zero, not general nonzero horizontal or scale/style behavior.
+
+A fault control deliberately admits an obsolete result. Its callback says
+`accepted`, while the attached snapshot exists and fails exact-current identity.
+The gate retains `passed=0` and exits one. The four positive native cases exit
+zero. A separate external astral AT-SPI replay against the same instrumented
+adapter passes the existing event/source/selection/word/geometry checks; both
+clients exit zero and its first insertion still uses the 10-byte receipt path.
+All six final roots finish without timeout and reap owned Xvfb processes.
+
+This is a plain GTK 4.22.4 X11/cairo prototype admission/lifetime witness. It does
+not establish arbitrary interleavings, queued burst-event ordering, IME/peer
+changes, sanitizer coverage, large-file latency or bounded Undo/Redo. Full-source
+fallbacks and synchronous initial/getter work still need production integration.
+Apple/Windows and the full cross-platform editor goal remain open.
+
+Transfer ignored `target/editor-handoff/index-lifecycle-replay.tar.gz`
+separately: 114 checksum-verified payloads retain exact private sources/binaries,
+shared source/header/library, both tested verifier revisions, barrier/fault
+helpers, build receipts, five final native lifecycle roots and the external root,
+checked source bytes, state/callback markers and captures. SHA-256:
+`e45908930a40b061fde33adaae1ef9cb6926009d087d099bd8ba948fefdd3d81`.
+
 ### Consume single-edit receipts in the GTK notification prototype — 2026-12-01
 
 The shared C ABI now exposes `hick_editor_byte_to_utf16` using the rope's exact
