@@ -1,0 +1,262 @@
+<handoff:doc xmlns:handoff="http://www.hickorydocs.com/1.0">
+# Transfer the remaining shared-editor goal to the Mac
+
+For the maintainer and the next Mac session. Keep the original goal and its
+scoped evidence intact while making the first native-host actions executable.
+This entry publishes the requested plain Markdown handoff at the repository root.
+
+<handoff:entry path="SHARED_EDITOR_MAC_GOAL.md">
+# Finish shared editor verification on the Mac
+
+For the maintainer or Codex session taking over from the Linux computer.
+The maintainer requested this handoff after the locally runnable checks.
+Start from a checkout containing `dbcc1d688` (KDE native accessibility/rich
+workspace fix) and this document's commit. The original baseline `569b57d4`
+exists in the Linux checkout. Transfer all editor commits, not just this file.
+
+## Goal to give the Mac session
+
+Continue the Hickory Docs shared Rust editor from `569b57d4`. Finish and verify
+it as an embeddable component for Qt/KDE, GTK, SwiftUI on macOS and iOS,
+Jetpack Compose, WinForms, and React. Retain the scoped Linux/browser/Android
+runtime evidence already recorded. Use this Mac to run the pending native
+Apple checks, fix gaps in the maintained source, and arrange genuine Windows
+runtime checks where a Windows desktop is available.
+
+Compare each embedded editor with its stock control using repeatable input,
+screenshots and observable state. Cover navigation, directed selection,
+pointer/hover, clipboard, Undo/Redo, scrolling, IME, accessibility and rendering;
+record intentional differences. Benchmark the actual Blazor demo, its 128-copy
+version, many-line input and one oversized Unicode line for open, seek, typing,
+scroll, resize and memory. Verify readable/interactive source while parsing and
+rich features load. Preserve bytes, selection and reading position through
+Typst-style balanced prose and syntax-aware code wrapping. Exercise tables,
+inline content and actual equations, adjacent edits and source mapping. Keep
+Yrs optional; use two running editors to check concurrent edits, peer cursors,
+actor-local Undo and convergence after disconnect/reconnect.
+
+Use focused checks and configured Git hooks. Maintain `.hickory-source/`
+owning entries and regenerate outputs; commit them together. Leave broad
+regressions and all post-commit status monitoring to the maintainer. Keep the
+full goal open until each required platform and behavior has native evidence.
+A Mac build or headless managed model does not establish Windows behavior.
+
+## Prepare the transferred checkout
+
+Read `AGENTS.md`, `project.md`, and
+[the literate workflow](docs/developers/literate-workflow.md). Use the
+`audience-first-literate-docs` skill for maintained changes. Preserve unrelated
+work: the Linux checkout had an untracked `apps/desktop/src-tauri/` directory.
+
+```sh
+git cat-file -t 569b57d4
+git log -1 --oneline
+git status --short
+just literate-bootstrap
+git config --get core.hooksPath
+git config --get hickory.projectEntry
+git config --get hickory.projectVerifier
+just literate-sync
+```
+
+Hooks must resolve to `.githooks`, the entry must be `project.md`, the verifier
+must exist and be executable, and both hook scripts must be executable. Recheck
+before committing. After a pull/switch, run synchronization before source edits.
+If synchronization refuses, inspect `behavior.py edits` and reconcile actual
+captured differences. Preserve the journal and capture history.
+
+The maintained host readings are
+[AppKit/UIKit/SwiftUI](.hickory-source/mechanisms/crates/hick-editor/macos-host.md),
+[WinForms](.hickory-source/mechanisms/crates/hick-editor/windows-host.md), and
+[React](.hickory-source/mechanisms/crates/hick-editor/browser-host.md).
+Use `python3 hickory-dogfood/tools/behavior.py locate OUTPUT_PATH` before editing.
+Inspect `hickory-dogfood/narrative-map.json` for explanation gaps.
+
+## First native macOS pass
+
+Use a signed-in desktop. Record `sw_vers`, `uname -m`, Xcode/Swift/Rust versions,
+the tested Git revision, build features and executable hashes. Use new artifact
+directories; a launch or successful build alone is not a passing witness.
+The package is at `crates/hick-editor/Package.swift`.
+
+```sh
+mkdir -p target/editor-host
+CARGO_TARGET_DIR=target/editor-host cargo rustc --release --locked -p hick-editor --features ffi --lib --crate-type staticlib
+swift build --package-path crates/hick-editor --scratch-path target/editor-host/swift -c release -Xlinker -L"$PWD/target/editor-host/release"
+target/editor-host/swift/release/compare target/editor-host/native
+target/editor-host/swift/release/compare target/editor-host/rust --rust
+diff -r target/editor-host/native target/editor-host/rust
+```
+
+Run the focused entry points below, recording each command, terminal exit,
+source/selection state and its actual coverage. The first two capture arguments
+are directories; every capture directory must be new.
+
+```sh
+target/editor-host/swift/release/compare --verify-words target/editor-host/words
+target/editor-host/swift/release/compare --verify-vertical target/editor-host/vertical
+target/editor-host/swift/release/compare --verify-pointer-selection target/editor-host/pointer-wrapped wrapped
+target/editor-host/swift/release/compare --verify-pointer-selection target/editor-host/pointer-affinity wrapped-affinity
+target/editor-host/swift/release/compare --verify-pointer-selection target/editor-host/pointer-shift wrapped-shift
+target/editor-host/swift/release/compare --verify-composition-parity target/editor-host/composition-parity
+target/editor-host/swift/release/compare --verify-wrapped-composition target/editor-host/wrapped-composition
+target/editor-host/swift/release/compare --verify-edits
+target/editor-host/swift/release/compare --verify-edit-actions
+target/editor-host/swift/release/compare --verify-context-menu
+target/editor-host/swift/release/compare --verify-hover-geometry
+target/editor-host/swift/release/compare --verify-accessibility
+target/editor-host/swift/release/compare --verify-prose-edit
+target/editor-host/swift/release/compare --verify-code-context
+target/editor-host/swift/release/compare --verify-wrap-cache
+target/editor-host/swift/release/compare --verify-wrap-reuse
+target/editor-host/swift/release/compare --verify-wrap-scroll-reuse
+target/editor-host/swift/release/compare --verify-long-line target/editor-host/long-line
+target/editor-host/swift/release/compare --verify-horizontal-metrics target/editor-host/horizontal-metrics
+target/editor-host/swift/release/compare --verify-horizontal-tabs target/editor-host/horizontal-tabs
+target/editor-host/swift/release/compare --verify-caret target/editor-host/caret
+target/editor-host/swift/release/rich-preview target/editor-host/rich
+```
+
+Inspect the images. Marked-text API replay is scoped IME evidence; exercise an
+actual system input method as well and retain its configuration. Accessibility
+interface checks do not prove VoiceOver usability. Check the actual SwiftUI
+workspace embedding, permission changes and view lifetime, beyond the standalone
+component. The Linux KDE probe found that an otherwise working native overlay
+could be entirely absent from the external accessibility tree.
+
+## Complete Apple workload and rich-loading measurements
+
+Existing starting points are:
+
+```sh
+target/editor-host/swift/release/compare --measure examples/projects/blazor-todos/README.md 1
+target/editor-host/swift/release/compare --measure examples/projects/blazor-todos/README.md 1 --rust
+target/editor-host/swift/release/compare --measure examples/projects/blazor-todos/README.md 128 --rust
+target/editor-host/swift/release/compare --measure-wrap examples/projects/blazor-todos/README.md 8
+target/editor-host/swift/release/compare --measure-wrap-start
+target/editor-host/swift/release/compare --measure-wrap-resize
+```
+
+Also prepare many-line and oversized Unicode inputs. The Linux benchmark inputs
+were 238,105 bytes (actual Blazor), 30,477,440 bytes (128 copies), 16,000,000 bytes
+(million CRLF rows), and 15,000,000 bytes (one Unicode line); record the actual
+current input hashes and sizes rather than assuming those old sizes still apply.
+The existing `--measure FILE COPIES [--rust]` entry accepts supplied text.
+Inspect its clocks and extend focused witnesses for any missing scroll, resize,
+memory or rich/background-work samples. Retain raw timings, process memory and
+source hashes. Input must remain usable while capabilities are pending; stale
+replies cannot move selection, remount the native editor or claim a save worked.
+
+## iOS simulator pass
+
+Use full Xcode and a deliberately selected booted simulator. Read the UIKit
+witness section in the maintained Apple host page for complete build commands.
+On Apple Silicon, its current build is:
+
+```sh
+rustup target add aarch64-apple-ios-sim
+CARGO_TARGET_DIR=target/editor-ios cargo rustc --release --locked -p hick-editor --features ffi --target aarch64-apple-ios-sim --lib --crate-type staticlib
+fixture=$(mktemp -d "$PWD/target/editor-ios-check.XXXXXX")
+app="$fixture/HickoryEditorWitness.app"
+mkdir -p "$app"
+cp crates/hick-editor/examples/ios/Info.plist "$app/Info.plist"
+cp examples/projects/blazor-todos/README.md "$app/DotnetDemo.md"
+xcrun --sdk iphonesimulator swiftc -target arm64-apple-ios17.0-simulator -sdk "$(xcrun --sdk iphonesimulator --show-sdk-path)" -swift-version 6 -parse-as-library -I crates/hick-editor/include -L target/editor-ios/aarch64-apple-ios-sim/release crates/hick-editor/apple/RustEditor.swift crates/hick-editor/examples/ios/Witness.swift -o "$app/HickoryEditorWitness"
+codesign --force --sign - "$app"
+xcrun simctl list devices booted
+```
+
+For an Intel Mac, choose the corresponding x86_64 simulator Rust/Swift targets.
+Set `simulatorDevice` to the chosen simulator UDID, then install and launch:
+
+```sh
+xcrun simctl install "$simulatorDevice" "$app"
+xcrun simctl launch --terminate-running-process "$simulatorDevice" com.hickorydocs.editor.ioswitness
+xcrun simctl get_app_container "$simulatorDevice" com.hickorydocs.editor.ioswitness data
+```
+
+Read `Documents/result.txt`, which contains PASS/FAIL verdicts. For each new
+launch, remove or archive the prior verdict first and require a newly written
+file from that launch; an old PASS is not evidence. Retain simulator screenshots,
+logs and process state. Run the default and focused `--wrap-resize`,
+`--wrap-window`, `--code-wrap`, `--code-context`, `--code-long-line` and
+`--measure-editor` arguments separately. Existing measurement clocks end at
+caret geometry and exclude file I/O, rich parsing and hardware presentation;
+fill the remaining goal's measurement gaps explicitly. Add stock UITextView,
+external accessibility, real keyboard and rich-table/equation comparisons where
+the witness does not already prove them.
+
+## Real collaboration, with Yrs remaining optional
+
+Keep the plain profile above as an independent optional-dependency witness.
+Build the collaboration profile separately, matching Swift defines and Rust:
+
+```sh
+CARGO_TARGET_DIR=target/editor-native-room cargo rustc --release --locked -p hick-editor --features ffi,collaboration --lib --crate-type staticlib
+HICKORY_EDITOR_COLLABORATION=1 swift build --package-path crates/hick-editor --scratch-path target/editor-native-room/swift -c release -Xlinker -L"$PWD/target/editor-native-room/release"
+target/editor-native-room/swift/release/compare --verify-collaboration target/editor-native-room/capture
+```
+
+That packet-exchange fixture alone is not a transport/reconnect receipt. Run
+`compare --verify-room ENDPOINT NEW_DIRECTORY [PROXY_ENDPOINT]` against a
+throwaway workspace document, then use the browser-peer witness described in
+the Apple host reading. Retain two running instances, peer-cursor geometry,
+concurrent edits, actor-local Undo/Redo and exact source after disconnect and
+reconnect. For iOS, rebuild its simulator archive with `ffi,collaboration`, pass
+`-D HICKORY_EDITOR_COLLABORATION` to swiftc, and run `--replicas` and `--room URL`.
+The iOS live-room fixture expects `one 😀` and `second line`, each ending in CRLF.
+Do not point a fault replay at a real working document.
+
+## Keep Windows pending until it runs on Windows
+
+Use a signed-in Windows desktop, .NET 10 and a matching Rust DLL. See the
+maintained Windows host reading for the exact native build. Start with
+`Verify.dll --native-parity-only NEW_DIRECTORY`, then focused
+`--workspace-source-only`, `--composition-only`, `--markdown-only`,
+`--opening-markdown-only README`, `--wrap-only README`, `--code-context-only`,
+`--large-paste-only` and `--replicas-only`. Enable WebView2/local KaTeX for its
+separate `--katex-only` check. The general `Verify.dll README NEW_DIRECTORY`
+profile includes large-file and oversized-line work. Check what each profile
+actually measures, add missing operation/memory evidence, and verify real
+WinForms workspace integration and live-room recovery. A managed model can run
+on the Mac but cannot replace these native receipts.
+
+## Linux handoff and completion evidence
+
+The authoritative scoped record is
+[focused-checks.md](.hickory-source/evidence/focused-checks.md). Earlier failures
+remain there; later scoped records supersede only their specific behaviors.
+Local ignored `target/` captures are on the Linux computer and do not travel
+with Git. Transfer wanted artifacts separately or rerun focused checks; source
+pages and passing logs alone are not portable screenshot archives.
+
+Recent verified milestones include Qt/GTK large-file native windows and painted
+workloads; real IBus/Anthy composition, wide-row panning and room traffic;
+Chromium/Firefox/WebKit native behavior, large-file benchmarks, history/rooms and
+wrapped equation source editing; Android frame-committed workloads, rich controls,
+accessibility and real LatinIME history/resize; and KDE actual native source,
+clipboard/permissions, live rooms, external native accessibility and rich edits.
+These are scoped results, not blanket acceptance of every local behavior. Rich
+performance interference, broader touch/hover and system-IME/browser coverage,
+Wayland, and other explicitly unverified cases in the record remain visible
+follow-ups. Platform variants such as Android ARM/16 KB pages are additional
+unverified configurations, not evidence that the tested x86_64 emulator failed.
+
+For each original requirement, retain its tested revision/features, command and
+terminal status, raw state/source, actual screenshot, relevant source/binary
+hashes and measurement scope. Fix failures in owning literate entries, then run:
+
+```sh
+python3 hickory-dogfood/tools/behavior.py generate
+python3 hickory-dogfood/tools/behavior.py check
+python3 hickory-dogfood/tools/behavior.py audit
+git diff --check
+```
+
+Update focused evidence with what ran and what remains. Commit source and outputs
+together through installed hooks. Do not watch broad post-commit logs: the
+maintainer can use `just checks-status`. Keep the overall shared-editor goal open
+until requirement-by-requirement native evidence supports completion.
+</handoff:entry>
+
+</handoff:doc>

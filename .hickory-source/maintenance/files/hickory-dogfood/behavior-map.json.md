@@ -69759,6 +69759,12 @@ The entry below owns this output. Its metadata is separate from semantic verific
       "fragments": [
         "simple-desktop-source-selection-test"
       ]
+    },
+    "SHARED_EDITOR_MAC_GOAL.md": {
+      "source": ".hickory-source/evidence/shared-editor-mac-goal.md",
+      "owner": "shared",
+      "used_by": [],
+      "role": "documentation"
     }
   },
   "evidence_records": [
