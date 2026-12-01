@@ -2556,7 +2556,10 @@ struct AccessibleRowsRequest {
     std::shared_ptr<AccessibleRowIndex> result;
     AccessibleRowsRequest(GtkTextView *widget, std::shared_ptr<AccessibleRowIndex> result)
         : result(std::move(result)) { g_weak_ref_init(&view, G_OBJECT(widget)); }
-    ~AccessibleRowsRequest() { g_weak_ref_clear(&view); }
+    ~AccessibleRowsRequest() {
+        g_weak_ref_clear(&view); result.reset();
+        if (g_getenv("HICKORY_A11Y_TRACE_DELTA")) g_printerr("A11Y_ROWS request-released\n");
+    }
 };
 std::optional<std::pair<unsigned, unsigned>> accessible_visual_range(Editor &editor,
     const std::shared_ptr<const AccessibleSemanticIndex::Payload> &data, unsigned local) {
@@ -2580,7 +2583,10 @@ std::optional<std::pair<unsigned, unsigned>> accessible_visual_range(Editor &edi
         auto &request = *static_cast<AccessibleRowsRequest *>(g_task_get_task_data(G_TASK(answer)));
         const auto completed = g_task_propagate_boolean(G_TASK(answer), nullptr);
         auto *widget = g_weak_ref_get(&request.view);
-        if (!widget) return;
+        if (!widget) {
+            if (g_getenv("HICKORY_A11Y_TRACE_DELTA")) g_printerr("A11Y_ROWS discard=widget-gone\n");
+            return;
+        }
         if (auto *editor = static_cast<Editor *>(g_object_get_data(G_OBJECT(widget), owner_key))) {
             const std::unique_ptr<GtkWidget, decltype(&g_object_unref)> keep(GTK_WIDGET(g_object_ref(editor->root)), g_object_unref);
             const auto current = AccessibleRowsStyle::capture(editor->view);
@@ -2590,9 +2596,10 @@ std::optional<std::pair<unsigned, unsigned>> accessible_visual_range(Editor &edi
                 editor->accessible_rows = request.result;
             editor->accessible_rows_pending = false;
             editor->accessibility_changed();
-        }
+        } else if (g_getenv("HICKORY_A11Y_TRACE_DELTA")) g_printerr("A11Y_ROWS discard=owner-gone\n");
         g_object_unref(widget);
     }, nullptr);
+    if (g_getenv("HICKORY_A11Y_TRACE_DELTA")) g_printerr("A11Y_ROWS request-queued\n");
     g_task_set_task_data(task, new AccessibleRowsRequest(editor.view, std::move(result)),
         +[](gpointer value) { delete static_cast<AccessibleRowsRequest *>(value); });
     g_task_run_in_thread(task, +[](GTask *task, gpointer, gpointer value, GCancellable *) {
@@ -11874,6 +11881,10 @@ intentional edits. Then verify indent invalidation, reversion before the obsolet
 worker can be admitted, conservative tag refusal, and prefix edit/Undo ranges.
 The current cached rows must survive obsolete style delivery; a changed source
 must refuse those rows until current paragraph analysis and layout arrive.
+Finally queue fresh layout without iterating GTK, detach the root, and require
+both native weak roots to expire while held row bytes stay exact. Diagnostic
+traces must independently show discarded delivery and one release per queued
+request; a weak-root check alone does not prove the callback executed.
 
 <gtkhost:copy id="editor-gtk-accessibility">
 void await_document_coordinates(GtkWidget *editor) {
@@ -12054,6 +12065,37 @@ void check_accessible_granularity(GtkWindow *window, const std::filesystem::path
                 g_key_file_set_boolean(receipt.get(), "visualCache", "indentInvalidated", TRUE);
                 g_key_file_set_boolean(receipt.get(), "visualCache", "obsoleteIndentRejected", TRUE);
                 g_key_file_set_boolean(receipt.get(), "visualCache", "taggedBufferRefused", TRUE);
+                gtk_text_view_set_indent(view, indent + 13);
+                const Bytes closing(api->get_contents_at(accessible, point, GTK_ACCESSIBLE_TEXT_GRANULARITY_LINE, nullptr, nullptr), g_bytes_unref);
+                require(!closing, "Could not queue close-pending visual rows");
+                auto *unexpected = gtk_test_accessible_check_state(GTK_ACCESSIBLE(view), GTK_ACCESSIBLE_STATE_BUSY, TRUE);
+                const bool pending = unexpected == nullptr; g_free(unexpected);
+                require(pending, "Closing visual-row request was not pending");
+                gsize retained_count = 0;
+                const auto *retained_data = static_cast<const char *>(g_bytes_get_data(held.get(), &retained_count));
+                const std::string retained_text(retained_data, retained_count);
+                GWeakRef root_weak, view_weak;
+                g_weak_ref_init(&root_weak, G_OBJECT(editor)); g_weak_ref_init(&view_weak, G_OBJECT(view));
+                gtk_window_set_child(window, nullptr);
+                const auto alive = [](GWeakRef &weak) {
+                    auto *value = g_weak_ref_get(&weak); if (value) g_object_unref(value); return value != nullptr;
+                };
+                const auto release_until = g_get_monotonic_time() + 2 * G_TIME_SPAN_SECOND;
+                while ((alive(root_weak) || alive(view_weak)) && g_get_monotonic_time() < release_until) {
+                    while (g_main_context_iteration(nullptr, FALSE)) {} g_usleep(1000);
+                }
+                const bool released = !alive(root_weak) && !alive(view_weak);
+                g_weak_ref_clear(&root_weak); g_weak_ref_clear(&view_weak);
+                retained_data = static_cast<const char *>(g_bytes_get_data(held.get(), &retained_count));
+                require(released && std::string(retained_data, retained_count) == retained_text,
+                    "Pending visual rows retained a native widget or invalidated held bytes");
+                // Allow the queued completion to run after both native weak roots expire.
+                // The external trace audit must observe discard and balanced task release.
+                const auto deliver_until = g_get_monotonic_time() + 300 * G_TIME_SPAN_MILLISECOND;
+                do { while (g_main_context_iteration(nullptr, FALSE)) {} g_usleep(1000); }
+                while (g_get_monotonic_time() < deliver_until);
+                g_key_file_set_boolean(receipt.get(), "visualCache", "closedWhilePending", TRUE);
+                g_key_file_set_boolean(receipt.get(), "visualCache", "heldRowsAfterClose", TRUE);
                 require(g_key_file_save_to_file(receipt.get(), (directory / "embedded.ini").c_str(), nullptr), "Could not save visual cache checks");
             }
             if (logical_only) {

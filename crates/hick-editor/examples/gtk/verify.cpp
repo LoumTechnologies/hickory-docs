@@ -4686,6 +4686,37 @@ void check_accessible_granularity(GtkWindow *window, const std::filesystem::path
                 g_key_file_set_boolean(receipt.get(), "visualCache", "indentInvalidated", TRUE);
                 g_key_file_set_boolean(receipt.get(), "visualCache", "obsoleteIndentRejected", TRUE);
                 g_key_file_set_boolean(receipt.get(), "visualCache", "taggedBufferRefused", TRUE);
+                gtk_text_view_set_indent(view, indent + 13);
+                const Bytes closing(api->get_contents_at(accessible, point, GTK_ACCESSIBLE_TEXT_GRANULARITY_LINE, nullptr, nullptr), g_bytes_unref);
+                require(!closing, "Could not queue close-pending visual rows");
+                auto *unexpected = gtk_test_accessible_check_state(GTK_ACCESSIBLE(view), GTK_ACCESSIBLE_STATE_BUSY, TRUE);
+                const bool pending = unexpected == nullptr; g_free(unexpected);
+                require(pending, "Closing visual-row request was not pending");
+                gsize retained_count = 0;
+                const auto *retained_data = static_cast<const char *>(g_bytes_get_data(held.get(), &retained_count));
+                const std::string retained_text(retained_data, retained_count);
+                GWeakRef root_weak, view_weak;
+                g_weak_ref_init(&root_weak, G_OBJECT(editor)); g_weak_ref_init(&view_weak, G_OBJECT(view));
+                gtk_window_set_child(window, nullptr);
+                const auto alive = [](GWeakRef &weak) {
+                    auto *value = g_weak_ref_get(&weak); if (value) g_object_unref(value); return value != nullptr;
+                };
+                const auto release_until = g_get_monotonic_time() + 2 * G_TIME_SPAN_SECOND;
+                while ((alive(root_weak) || alive(view_weak)) && g_get_monotonic_time() < release_until) {
+                    while (g_main_context_iteration(nullptr, FALSE)) {} g_usleep(1000);
+                }
+                const bool released = !alive(root_weak) && !alive(view_weak);
+                g_weak_ref_clear(&root_weak); g_weak_ref_clear(&view_weak);
+                retained_data = static_cast<const char *>(g_bytes_get_data(held.get(), &retained_count));
+                require(released && std::string(retained_data, retained_count) == retained_text,
+                    "Pending visual rows retained a native widget or invalidated held bytes");
+                // Allow the queued completion to run after both native weak roots expire.
+                // The external trace audit must observe discard and balanced task release.
+                const auto deliver_until = g_get_monotonic_time() + 300 * G_TIME_SPAN_MILLISECOND;
+                do { while (g_main_context_iteration(nullptr, FALSE)) {} g_usleep(1000); }
+                while (g_get_monotonic_time() < deliver_until);
+                g_key_file_set_boolean(receipt.get(), "visualCache", "closedWhilePending", TRUE);
+                g_key_file_set_boolean(receipt.get(), "visualCache", "heldRowsAfterClose", TRUE);
                 require(g_key_file_save_to_file(receipt.get(), (directory / "embedded.ini").c_str(), nullptr), "Could not save visual cache checks");
             }
             if (logical_only) {

@@ -6492,4 +6492,29 @@ captures and terminal receipts. GTK/AT-SPI dependencies are not bundled.
 Monitor post-commit checks with `just checks-status`; the agent leaves those to
 the maintainer.
 
+### Verify GTK row-worker delivery after closing its editor — 2026-12-01
+
+The maintained full granularity profile now queues fresh visual-row work, checks
+pending Busy state, detaches the editor without admitting that queued completion,
+and requires both root and native-view weak references to expire. Held row bytes
+are compared with a copied pre-close string. An optional existing diagnostic
+trace records queued/released requests and discards after widget/owner loss.
+This changes diagnostics and the focused verifier, not row-shaping behavior.
+
+Full and `ffi`-only builds each pass all 50 stock comparisons and the existing
+style/source edit/Undo checks, then pass the new close-pending/retained-bytes
+checks. An independent trace audit verifies six requests queued and six released
+per process, with exactly one `discard=widget-gone` after closing. Both native
+processes and owned X servers terminate with exit 0 without timeout under fatal
+GTK criticals. This establishes the tested close-before-delivery path; it does
+not prove cancellation during arbitrary large shaping or a bounded memory/time
+limit. Tagged/Unicode-separator support, style/scale coverage, complete RTL
+geometry, performance and Apple/Windows native checks remain open.
+
+Transfer ignored `target/editor-handoff/gtk-row-lifetime.tar.gz` separately
+(25 payloads; SHA-256 `1a1cfc803ad81c287ce03184273974d2d134bc0053e7d5c106fef30ef8ffe72f`). It retains exact final source snapshots,
+full/plain probes and Rust libraries, API, runtime captures/receipts and the
+runner/build/trace-audit helpers. GTK/AT-SPI dependencies are not bundled.
+Monitor post-commit checks with `just checks-status`.
+
 </book:doc>

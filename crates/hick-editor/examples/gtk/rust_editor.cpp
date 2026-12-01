@@ -1935,7 +1935,10 @@ struct AccessibleRowsRequest {
     std::shared_ptr<AccessibleRowIndex> result;
     AccessibleRowsRequest(GtkTextView *widget, std::shared_ptr<AccessibleRowIndex> result)
         : result(std::move(result)) { g_weak_ref_init(&view, G_OBJECT(widget)); }
-    ~AccessibleRowsRequest() { g_weak_ref_clear(&view); }
+    ~AccessibleRowsRequest() {
+        g_weak_ref_clear(&view); result.reset();
+        if (g_getenv("HICKORY_A11Y_TRACE_DELTA")) g_printerr("A11Y_ROWS request-released\n");
+    }
 };
 std::optional<std::pair<unsigned, unsigned>> accessible_visual_range(Editor &editor,
     const std::shared_ptr<const AccessibleSemanticIndex::Payload> &data, unsigned local) {
@@ -1959,7 +1962,10 @@ std::optional<std::pair<unsigned, unsigned>> accessible_visual_range(Editor &edi
         auto &request = *static_cast<AccessibleRowsRequest *>(g_task_get_task_data(G_TASK(answer)));
         const auto completed = g_task_propagate_boolean(G_TASK(answer), nullptr);
         auto *widget = g_weak_ref_get(&request.view);
-        if (!widget) return;
+        if (!widget) {
+            if (g_getenv("HICKORY_A11Y_TRACE_DELTA")) g_printerr("A11Y_ROWS discard=widget-gone\n");
+            return;
+        }
         if (auto *editor = static_cast<Editor *>(g_object_get_data(G_OBJECT(widget), owner_key))) {
             const std::unique_ptr<GtkWidget, decltype(&g_object_unref)> keep(GTK_WIDGET(g_object_ref(editor->root)), g_object_unref);
             const auto current = AccessibleRowsStyle::capture(editor->view);
@@ -1969,9 +1975,10 @@ std::optional<std::pair<unsigned, unsigned>> accessible_visual_range(Editor &edi
                 editor->accessible_rows = request.result;
             editor->accessible_rows_pending = false;
             editor->accessibility_changed();
-        }
+        } else if (g_getenv("HICKORY_A11Y_TRACE_DELTA")) g_printerr("A11Y_ROWS discard=owner-gone\n");
         g_object_unref(widget);
     }, nullptr);
+    if (g_getenv("HICKORY_A11Y_TRACE_DELTA")) g_printerr("A11Y_ROWS request-queued\n");
     g_task_set_task_data(task, new AccessibleRowsRequest(editor.view, std::move(result)),
         +[](gpointer value) { delete static_cast<AccessibleRowsRequest *>(value); });
     g_task_run_in_thread(task, +[](GTask *task, gpointer, gpointer value, GCancellable *) {
