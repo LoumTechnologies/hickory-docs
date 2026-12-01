@@ -41,6 +41,46 @@ regressions and all post-commit status monitoring to the maintainer. Keep the
 full goal open until each required platform and behavior has native evidence.
 A Mac build or headless managed model does not establish Windows behavior.
 
+### Maintained backward word dragging from whole-source EOF — 2026-12-01
+
+Run `hick_editor_gtk_verify --pointer-word-backward-only NEW_DIRECTORY` on an
+owned X11 display. This maintained companion covers unwrapped and wrapped
+multiline fixtures only. It requires Ctrl+End to reach the complete source EOF,
+selects a nonempty word above the trailing empty row, then drags upward through
+600 real pointer motions. The preceding click's native multi-click interval
+expires first. Word-range extension is measured with ordered endpoints; native
+insert/bound marks are independently checked against the raw source selection.
+Cut/Undo must restore both raw source endpoints exactly, not just the same range.
+
+Final full/plain GTK replays exited zero without timeout and reaped their owned
+X servers. Stock and Hickory started at matching range anchors 60,541 (rows) and
+60,611 (wrapped rows), and reached zero. Hickory mounted heads traversed
+58,866→0 in both cases. Full-build native mark counts were 1,217/1,365;
+plain-build counts were 1,217/1,368. All range direction/anchor, authored/native
+text mapping, exact selected-byte Copy/Cut, source-preserving Undo and raw
+selection-direction checks passed, with actual end/Undo captures retained.
+Temporary whole-EOF probes passed in both builds before the profile was
+maintained. The shared wrapped-oversized-line *character* replay also passed.
+No production adapter behavior changed in this commit.
+
+The first maintained full/plain runs omitted the existing pointer suite's
+animation settings. Stock then failed the fixed-duration reach-zero assertion
+(for example, the full run stopped at 37,890). Restoring the established
+`gtk-enable-animations=false` and nonblinking cursor setup made both final runs
+pass. Retain those failures as driver diagnostics; this does not establish word
+scrolling speed with native animations enabled. Forward word autoscrolling,
+oversized-line word traversal, touch/Wayland and other platforms remain open.
+
+The ignored `target/editor-handoff/gtk-whole-source-backward-word.tar.gz` contains
+107 checksum-verified payloads: final full/plain source and binaries, linked
+libraries, temporary probe pairs, private runner and runtime receipts/captures.
+The first maintained-run receipts and character safety receipt are retained,
+but their overwritten intermediate verifier binaries are not claimed as exact
+pairs. Transfer separately; SHA-256:
+`3371551724f3a3a2c431ebb436e69fea5a30919e19e1633f51ad048246aa8c61`.
+This extends the earlier mounted-tail backward evidence to actual whole-source
+EOF after the Home/End fix; it does not supersede the unrelated failed cases.
+
 ### GTK whole-source Home/End and Shift anchors — 2026-12-01
 
 The maintained `hick_editor_gtk_verify --buffer-ends-only NEW_DIRECTORY` profile

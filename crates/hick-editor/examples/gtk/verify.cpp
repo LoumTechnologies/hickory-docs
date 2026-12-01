@@ -2160,7 +2160,7 @@ void check_buffer_ends(GtkWindow *window, const std::filesystem::path &directory
 #endif
 }
 
-void check_pointer_vertical(GtkWindow *window, const std::filesystem::path &directory, bool partial_only, bool fast = false, bool code = false, bool prose = false, bool late = false, bool continuous = false) {
+void check_pointer_vertical(GtkWindow *window, const std::filesystem::path &directory, bool partial_only, bool fast = false, bool code = false, bool prose = false, bool late = false, bool continuous = false, bool word = false) {
 #ifdef GDK_WINDOWING_X11
     require(GDK_IS_X11_DISPLAY(gdk_display_get_default()), "Run vertical pointer replay on an owned X11 display");
     std::string rows;
@@ -2199,6 +2199,7 @@ void check_pointer_vertical(GtkWindow *window, const std::filesystem::path &dire
         : std::vector<Case>{{"rows", &multiline, GTK_WRAP_NONE}, {"wrapped", &multiline, GTK_WRAP_WORD_CHAR},
                             {"partial", &oversized, GTK_WRAP_WORD_CHAR}};
     for (const auto &test : cases) {
+        if (word && std::string_view(test.name) == "partial") continue;
         const auto &fixture = *test.text;
         std::optional<PointerText> literal;
         if (late) literal.emplace(fixture.source);
@@ -2256,13 +2257,19 @@ void check_pointer_vertical(GtkWindow *window, const std::filesystem::path &dire
             const auto xid = std::to_string(gdk_x11_surface_get_xid(gtk_native_get_surface(GTK_NATIVE(window))));
             dispatch_pointer({"windowmove", xid, "200", prose ? "300" : "120"});
             const auto height = gtk_widget_get_height(GTK_WIDGET(view));
+            bool word_backward = false;
+            const auto directed = [&](SourceSelection range) {
+                if (!word) return range;
+                const auto [a, c] = std::minmax(range.anchor, range.caret);
+                return word_backward ? SourceSelection{c, a} : SourceSelection{a, c};
+            };
             const auto selected = [&]() -> std::optional<SourceSelection> {
-                if (editor) return editor_source_selection(editor);
+                if (editor) { const auto range = editor_source_selection(editor); return range ? std::optional<SourceSelection>(directed(*range)) : std::nullopt; }
                 GtkTextIter a, c;
                 gtk_text_buffer_get_iter_at_mark(buffer, &a, gtk_text_buffer_get_selection_bound(buffer));
                 gtk_text_buffer_get_iter_at_mark(buffer, &c, gtk_text_buffer_get_insert(buffer));
-                return SourceSelection{fixture.native_source.at(gtk_text_iter_get_offset(&a)),
-                                       fixture.native_source.at(gtk_text_iter_get_offset(&c))};
+                return directed(SourceSelection{fixture.native_source.at(gtk_text_iter_get_offset(&a)),
+                                       fixture.native_source.at(gtk_text_iter_get_offset(&c))});
             };
             struct Progress {
                 bool active = false, backward = false, lost = false, reversed = false;
@@ -2282,12 +2289,27 @@ void check_pointer_vertical(GtkWindow *window, const std::filesystem::path &dire
             }), &note);
             const auto disconnect = [handler](GtkTextBuffer *buffer) { g_signal_handler_disconnect(buffer, handler); };
             const std::unique_ptr<GtkTextBuffer, decltype(disconnect)> observation(buffer, disconnect);
+            if (word) {
+                dispatch_pointer({"windowfocus", "--sync", xid, "key", "ctrl+End", "sleep", "0.5"});
+                const auto end = selected();
+                require(end && end->anchor == fixture.native_source.back() && end->caret == end->anchor, "Word drag did not begin at whole-source EOF");
+            }
             for (bool backward : {false, true}) {
+                if (word && !backward) continue;
+                word_backward = backward;
                 const auto stem = std::string(test.name) + "-" + profile + (backward ? "-backward" : "-forward");
-                dispatch_pointer({"windowfocus", "--sync", xid, "mousemove", "--window", xid, "0",
-                    std::to_string(backward ? height - 16 : 8), "click", "1", "sleep", "0.5", "mousedown", "1", "sleep", "0.08"});
+                if (word) {
+                    gint interval = 0; g_object_get(gtk_settings_get_default(), "gtk-double-click-time", &interval, nullptr);
+                    require(interval > 0 && interval <= 2000, "Word gesture interval is outside the witness bound");
+                    dispatch_pointer({"windowfocus", "--sync", xid, "mousemove", "--window", xid, "20",
+                        std::to_string(height - 48), "click", "1", "sleep", std::to_string((interval + 20) / 1000.0),
+                        "mousedown", "1", "sleep", "0.05", "mouseup", "1", "sleep", "0.10", "mousedown", "1", "sleep", "0.08"});
+                } else {
+                    dispatch_pointer({"windowfocus", "--sync", xid, "mousemove", "--window", xid, "0",
+                        std::to_string(backward ? height - 16 : 8), "click", "1", "sleep", "0.5", "mousedown", "1", "sleep", "0.08"});
+                }
                 const auto start = selected();
-                require(start && start->anchor == start->caret && (backward ? start->anchor > 0 : start->anchor == 0),
+                require(start && (word ? start->anchor != start->caret : start->anchor == start->caret) && (backward ? start->anchor > 0 : start->anchor == 0),
                     "Vertical gesture did not start at an independent source caret");
                 progress = Progress{}; progress.active = true; progress.backward = backward;
                 progress.start = *start; progress.previous = start->caret;
@@ -2316,8 +2338,9 @@ void check_pointer_vertical(GtkWindow *window, const std::filesystem::path &dire
                     const auto tail = editor ? editor_source_offset(editor, gtk_text_iter_get_offset(&last)).value() : fixture.native_source.back();
                     max_head = std::max(max_head, head); min_head = std::min(min_head, head);
                     if (editor) {
-                        require(editor_source_offset(editor, gtk_text_iter_get_offset(&a)).value() == std::clamp(range->anchor, head, tail)
-                            && editor_source_offset(editor, gtk_text_iter_get_offset(&c)).value() == range->caret,
+                        const auto raw = editor_source_selection(editor).value();
+                        require(editor_source_offset(editor, gtk_text_iter_get_offset(&a)).value() == std::clamp(raw.anchor, head, tail)
+                            && editor_source_offset(editor, gtk_text_iter_get_offset(&c)).value() == std::clamp(raw.caret, head, tail),
                             "Vertical native highlight does not clip the full directed source range");
                         GtkTextIter first; gtk_text_buffer_get_start_iter(buffer, &first);
                         const std::unique_ptr<char, decltype(&g_free)> text(gtk_text_buffer_get_text(buffer, &first, &last, TRUE), g_free);
@@ -2326,7 +2349,7 @@ void check_pointer_vertical(GtkWindow *window, const std::filesystem::path &dire
                         require(native_head != fixture.native_source.end() && *native_head == head,
                             "Vertical window starts inside a source scalar or CRLF");
                         const auto native_caret = size_t(native_head - fixture.native_source.begin()) + gtk_text_iter_get_offset(&c);
-                        require(native_caret < fixture.native_source.size() && fixture.native_source[native_caret] == range->caret,
+                        require(native_caret < fixture.native_source.size() && fixture.native_source[native_caret] == editor_source_selection(editor)->caret,
                             "Vertical caret does not map independently to authored UTF-16");
                     }
                     csv << now - began << ',' << range->anchor << ',' << range->caret << ',' << head << ',' << tail << ','
@@ -2336,7 +2359,7 @@ void check_pointer_vertical(GtkWindow *window, const std::filesystem::path &dire
                 const auto steps = (backward ? 120 : 80) * (fast ? 5 : 1);
                 for (int step = 0; step < steps; ++step) {
                     if (late && !continuous && !backward && step == 150) motion.insert(motion.end(), {"sleep", "1"});
-                    const auto batch = std::vector<std::string>{"mousemove", "--window", xid, "--", "0",
+                    const auto batch = std::vector<std::string>{"mousemove", "--window", xid, "--", word ? "20" : "0",
                         std::to_string((backward ? (prose ? -200 : -100) : height + (prose ? 200 : 100)) + step % 2), "sleep", fast ? "0.01" : "0.05"};
                     motion.insert(motion.end(), batch.begin(), batch.end());
                 }
@@ -2371,6 +2394,7 @@ void check_pointer_vertical(GtkWindow *window, const std::filesystem::path &dire
                 require(clipboard_text(GTK_WIDGET(view)) == fixture.selected_bytes(*final, !editor),
                     "Vertical Copy did not preserve the selected source bytes or native stock endings");
                 if (editor && backward) {
+                    const auto raw_final = editor_source_selection(editor).value();
                     auto removed = fixture.source;
                     const auto [a, c] = std::minmax(final->anchor, final->caret);
                     removed.erase(fixture.bytes[a], fixture.bytes[c] - fixture.bytes[a]);
@@ -2379,6 +2403,8 @@ void check_pointer_vertical(GtkWindow *window, const std::filesystem::path &dire
                     require(clipboard_text(GTK_WIDGET(view)) == fixture.selected_bytes(*final), "Vertical Cut copied a clipped native range");
                     dispatch_pointer({"key", "ctrl+z"}); finish_native_gesture(GTK_WIDGET(view));
                     check_text(editor, fixture.source);
+                    const auto raw_restored = editor_source_selection(editor).value();
+                    require(raw_restored.anchor == raw_final.anchor && raw_restored.caret == raw_final.caret, "Cut/Undo lost raw source selection direction");
                     const auto restored = selected();
                     require(restored && restored->anchor == final->anchor && restored->caret == final->caret,
                         "Vertical Cut/Undo did not restore the directed source range");
@@ -2401,7 +2427,8 @@ void check_pointer_vertical(GtkWindow *window, const std::filesystem::path &dire
         }
         replay(editor_text_view(editor), editor, "rust");
     }
-    std::cout << "Preserved real GTK vertical source direction, native mapping and Copy/Cut/Undo across row and partial-line windows\n";
+    if (word) std::cout << "Preserved backward GTK word ranges, raw source direction and Copy/Cut/Undo across multiline windows\n";
+    else std::cout << "Preserved real GTK vertical source direction, native mapping and Copy/Cut/Undo across row and partial-line windows\n";
 #else
     throw std::runtime_error("The vertical pointer witness requires GTK's X11 backend");
 #endif
@@ -4362,6 +4389,15 @@ int main(int argc, char **argv) {
             check_wrap_reading_position(window);
             gtk_window_destroy(window);
             return 0;
+        }
+        if (argc == 3 && std::string_view(argv[1]) == "--pointer-word-backward-only") {
+            const auto directory = std::filesystem::path(argv[2]);
+            require(std::filesystem::create_directory(directory), "Supply a new backward-word directory");
+            require(gtk_init_check(), "GTK could not open a display");
+            g_object_set(gtk_settings_get_default(), "gtk-enable-animations", FALSE, "gtk-cursor-blink", FALSE, nullptr);
+            auto *window = GTK_WINDOW(gtk_window_new()); gtk_window_set_default_size(window, 560, 216);
+            check_pointer_vertical(window, directory, false, true, false, false, false, false, true);
+            gtk_window_destroy(window); return 0;
         }
         if (argc == 3 && std::string_view(argv[1]) == "--buffer-ends-only") {
             const auto directory = std::filesystem::path(argv[2]);
