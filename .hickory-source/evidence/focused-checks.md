@@ -16,7 +16,47 @@ and linked against the installed native libraries because system package
 installation requires authentication. No application source was changed for
 that SDK setup.
 
-### GTK real pointer and hover, with an unresolved stock word baseline
+### GTK independent double-click word selection now passes
+
+This follow-up resolves the isolated word-selection gap reported below. Keep
+separate gestures separate: after moving to the word on the second source line,
+allow the preceding click sequence to expire using GTK's configured 400 ms
+interval plus 20 ms. Process GTK events throughout that wait and throughout the
+external two-click sequence. The strict word-range, source-byte, directed-source
+mapping and exact viewport-pixel assertions remain unchanged. Settings outside
+1–2000 ms refuse this focused witness rather than extending its wait indefinitely.
+
+`--pointer-word-only NEW_DIRECTORY` then passed with terminal status zero in
+both the full Markdown/Yrs/room build and the rebuilt plain features-off build.
+Each compares all six previous scenes plus the independent double click. Stock
+and Hickory select native scalar anchor 479 to caret 473, which independently
+maps to authored UTF-16 anchor 481 to caret 475 after an emoji and CRLF. All seven
+stock/embedded RGBA viewport comparisons match in each build. The word PNG shows
+only `second` selected. Exact authored source remains unchanged throughout.
+
+Temporary instrumentation of the existing native GtkGestureClick observed
+`n_press=1` for each closely sequenced press before this boundary, then
+`n_press=2` with the timeout boundary. Both presses used the same native pointer
+device; their 150 ms spacing was already within the configured interval. The
+native stop stack occurs while processing the next press. This establishes
+sensitivity to the preceding gesture's lifetime; it does not establish a general
+GTK defect, a PRIMARY ownership cause or behavior on another backend. Temporary
+instrumentation is retained only in the diagnostic snapshot, not the verifier.
+The first plain invocation preceded regeneration and used the old object; its
+failure is excluded. The rebuilt plain binary is hashed with its passing run.
+
+Accepted captures and raw INI/terminal receipts are under
+`target/editor-linux/gtk-pointer-word-separated-full` and
+`gtk-pointer-word-separated-plain-current`. Traces retain the earlier same-device
+failure in `gtk-pointer-device-trace` / `gtk-pointer-distance-trace` and the
+successful native click-count observation in `gtk-pointer-separated-trace`.
+Source/binary hashes, the diagnostic builder, private launcher and captures are
+in `target/editor-handoff/gtk-pointer-word-separated.tar.gz`, which must be
+transferred separately from Git. No product implementation changed. Native-wrap
+X11 scope, rich/touch/Wayland exclusions, remaining Apple/Windows work and
+maintainer-owned `just checks-status` monitoring still apply.
+
+### Initial GTK pointer/hover evidence and stock word failure
 
 A new focused `--pointer-only NEW_DIRECTORY` verifier uses external xdotool
 motion/button input on an owned Xvfb/X11 display. It compares stock GtkTextView

@@ -6627,10 +6627,15 @@ Viewport PNGs contain native text/selection/caret rendering, not the OS cursor
 bitmap; cursor identity is retained separately.
 Keep GTK's main loop live while the external dispatcher runs, including inside
 a click command's press/release sequence. Preliminary synchronous and
-asynchronous trials both failed the stock word-selection assertion; timing
-alone did not explain that failure. Retain the native double-click interval
+asynchronous trials both failed the stock word-selection assertion. Short
+spacing between the two presses alone did not establish an independent gesture. Retain the native double-click interval
 and raw button timestamps alongside the strict optional assertion. A
 bounded asynchronous wait reaps the child before its stack callback data expires.
+Before the independent word gesture, let the preceding click sequence expire
+using GTK's configured timeout. Without that boundary this host reports two
+single clicks after the earlier gesture at another position; the word assertion
+must remain strict. Keep the timeout bounded so unusual settings refuse rather
+than holding this focused witness open indefinitely.
 Do not use `mousemove --sync`: xdotool waits for a motion that never arrives
 when a requested position already matches the pointer. Drain GTK after dispatch.
 
@@ -6671,7 +6676,7 @@ void check_pointer_parity(GtkWindow *window, const std::filesystem::path &direct
         auto *buffer = gtk_text_view_get_buffer(view);
         gint double_click_time = 0;
         g_object_get(gtk_settings_get_default(), "gtk-double-click-time", &double_click_time, nullptr);
-        require(double_click_time > 0, "Native double click is disabled");
+        require(double_click_time > 0 && double_click_time <= 2000, "Native double click interval is outside the focused witness wait bound");
         auto *surface = gtk_native_get_surface(GTK_NATIVE(window));
         auto *pointer = gdk_seat_get_pointer(gdk_display_get_default_seat(gdk_surface_get_display(surface)));
         require(pointer, "The GTK pointer replay has no native pointer device");
@@ -6790,6 +6795,12 @@ void check_pointer_parity(GtkWindow *window, const std::filesystem::path &direct
         if (include_word) {
             const auto second = int(g_utf8_pointer_to_offset(display.c_str(), display.c_str() + display.find("second")));
             move(second + 2);
+            // End the earlier gesture before testing an independent double click.
+            const auto next_gesture = g_get_monotonic_time() + (double_click_time + 20) * G_TIME_SPAN_MILLISECOND;
+            while (g_get_monotonic_time() < next_gesture) {
+                while (g_main_context_iteration(nullptr, FALSE)) {}
+                g_usleep(1000);
+            }
             // The main loop stays live throughout the external two-click sequence.
             send({"mousedown", "1", "sleep", "0.05", "mouseup", "1", "sleep", "0.10",
                 "mousedown", "1", "sleep", "0.05", "mouseup", "1", "sleep", "0.10"});

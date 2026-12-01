@@ -1540,7 +1540,7 @@ void check_pointer_parity(GtkWindow *window, const std::filesystem::path &direct
         auto *buffer = gtk_text_view_get_buffer(view);
         gint double_click_time = 0;
         g_object_get(gtk_settings_get_default(), "gtk-double-click-time", &double_click_time, nullptr);
-        require(double_click_time > 0, "Native double click is disabled");
+        require(double_click_time > 0 && double_click_time <= 2000, "Native double click interval is outside the focused witness wait bound");
         auto *surface = gtk_native_get_surface(GTK_NATIVE(window));
         auto *pointer = gdk_seat_get_pointer(gdk_display_get_default_seat(gdk_surface_get_display(surface)));
         require(pointer, "The GTK pointer replay has no native pointer device");
@@ -1659,6 +1659,12 @@ void check_pointer_parity(GtkWindow *window, const std::filesystem::path &direct
         if (include_word) {
             const auto second = int(g_utf8_pointer_to_offset(display.c_str(), display.c_str() + display.find("second")));
             move(second + 2);
+            // End the earlier gesture before testing an independent double click.
+            const auto next_gesture = g_get_monotonic_time() + (double_click_time + 20) * G_TIME_SPAN_MILLISECOND;
+            while (g_get_monotonic_time() < next_gesture) {
+                while (g_main_context_iteration(nullptr, FALSE)) {}
+                g_usleep(1000);
+            }
             // The main loop stays live throughout the external two-click sequence.
             send({"mousedown", "1", "sleep", "0.05", "mouseup", "1", "sleep", "0.10",
                 "mousedown", "1", "sleep", "0.05", "mouseup", "1", "sleep", "0.10"});
