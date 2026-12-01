@@ -10266,9 +10266,102 @@ checks pass; do not accept the mounted slice as the accessible document.
 Also query a word near document EOF through `get_contents_at` and compare both
 its text and returned document offsets with stock GTK. A prototype that fixes
 full text and caret methods while inheriting mounted-buffer word lookup must
-still fail this gate. A passing direct text read is not whole-interface parity.
+still fail this gate. A passing direct text read is not whole-interface parity. Never request a word
+beyond the count the interface actually advertised: record a missing whole-source
+range as a failure without sending an invalid offset to native Pango.
+
+`--accessibility-granularity-only` compares all five granularities at ten source
+positions in a large mixed Unicode paragraph with CRLF context on both sides.
+Include combining positions, an astral character, punctuation, Hebrew/Japanese,
+line boundaries and EOF. Compare text and both returned offsets with stock, and
+keep source bytes, selection and native scroll adjustments unchanged. Record
+query durations separately from the correctness comparison; these are query
+costs rather than editor input-latency measurements. This tests source queries separately
+from the editor's mounted line layout; no getter may remount the visible editor
+to answer a read-only request.
 
 <gtkhost:copy id="editor-gtk-accessibility">
+void check_accessible_granularity(GtkWindow *window, const std::filesystem::path &directory) {
+#if GTK_CHECK_VERSION(4, 22, 0)
+    require(gtk_check_version(4, 22, 0) == nullptr, "Accessible granularity replay needs GTK 4.22");
+    std::string source = "lead café 🐝\r\n";
+    for (int n = 0; n < 1800; ++n) source += "Word e\u0301 🐝. אבג 日本語! ";
+    source += "\r\nafter\r\n";
+    const PointerText fixture(source);
+    const auto length = size_t(g_utf8_strlen(fixture.display.c_str(), fixture.display.size()));
+    const std::vector<unsigned int> probes{0, 5, 10, 11, 12, 16, 18, unsigned(length / 2), unsigned(length - 3), unsigned(length)};
+    struct Result { bool queried; unsigned int start, end; std::string text; bool operator==(const Result &) const = default; };
+    std::vector<Result> stock;
+    bool passed = true;
+    for (bool embedded : {false, true}) {
+        auto *editor = embedded ? mount(window, source) : nullptr;
+        auto *view = editor ? editor_text_view(editor) : mount_stock_view(window, fixture.display, GTK_WRAP_WORD_CHAR);
+        if (editor) editor_set_native_wrap(editor, GTK_WRAP_WORD_CHAR);
+        auto *accessible = GTK_ACCESSIBLE_TEXT(view); auto *api = GTK_ACCESSIBLE_TEXT_GET_IFACE(accessible);
+        require(api->get_contents && api->get_contents_at && api->set_caret_position, "Granularity API is incomplete");
+        if (editor) require(editor_reveal(editor, fixture.native_source.back()), "Could not reveal granularity source tail");
+        else require(api->set_caret_position(accessible, length), "Stock granularity tail was refused");
+        const auto deadline = g_get_monotonic_time() + 300 * G_TIME_SPAN_MILLISECOND;
+        do { settle_viewport(); } while (g_get_monotonic_time() < deadline);
+        const auto stem = std::string(embedded ? "embedded" : "stock");
+        capture_ready_frame(window, GTK_WIDGET(view), directory / (stem + ".png"));
+        const auto before = editor ? editor_source_selection(editor).value() : SourceSelection{length, length};
+        auto *horizontal = gtk_scrollable_get_hadjustment(GTK_SCROLLABLE(view));
+        auto *vertical = gtk_scrollable_get_vadjustment(GTK_SCROLLABLE(view));
+        const auto before_x = gtk_adjustment_get_value(horizontal), before_y = gtk_adjustment_get_value(vertical);
+        const std::unique_ptr<GBytes, decltype(&g_bytes_unref)> contents(api->get_contents(accessible, 0, G_MAXUINT), g_bytes_unref);
+        require(bool(contents), "Granularity interface returned no text");
+        gsize size = 0; const auto *data = static_cast<const char *>(g_bytes_get_data(contents.get(), &size));
+        if (size && data[size - 1] == '\0') --size;
+        const auto advertised = size_t(g_utf8_strlen(data, size));
+        const std::unique_ptr<GKeyFile, decltype(&g_key_file_unref)> receipt(g_key_file_new(), g_key_file_unref);
+        size_t index = 0;
+        for (const auto &[name, granularity] : std::vector<std::pair<const char *, GtkAccessibleTextGranularity>>{
+            {"character", GTK_ACCESSIBLE_TEXT_GRANULARITY_CHARACTER}, {"word", GTK_ACCESSIBLE_TEXT_GRANULARITY_WORD},
+            {"sentence", GTK_ACCESSIBLE_TEXT_GRANULARITY_SENTENCE}, {"line", GTK_ACCESSIBLE_TEXT_GRANULARITY_LINE},
+            {"paragraph", GTK_ACCESSIBLE_TEXT_GRANULARITY_PARAGRAPH}}) for (auto probe : probes) {
+            Result result{probe <= advertised, 0, 0, {}};
+            const auto began = g_get_monotonic_time();
+            if (result.queried) {
+                const std::unique_ptr<GBytes, decltype(&g_bytes_unref)> bytes(api->get_contents_at(accessible, probe, granularity, &result.start, &result.end), g_bytes_unref);
+                require(bool(bytes), "Granularity callback returned no bytes");
+                gsize count = 0; const auto *text = static_cast<const char *>(g_bytes_get_data(bytes.get(), &count));
+                if (count && text[count - 1] == '\0') --count;
+                if (count) result.text.assign(text, count);
+            }
+            const auto elapsed = g_get_monotonic_time() - began;
+            if (!embedded) stock.push_back(result);
+            const bool matches = result.queried && result == stock.at(index++);
+            passed = matches && passed;
+            const auto group = std::string(name) + "-" + std::to_string(probe);
+            g_key_file_set_boolean(receipt.get(), group.c_str(), "queried", result.queried);
+            g_key_file_set_int64(receipt.get(), group.c_str(), "queryUs", elapsed);
+            g_key_file_set_boolean(receipt.get(), group.c_str(), "matches", matches);
+            g_key_file_set_uint64(receipt.get(), group.c_str(), "start", result.start);
+            g_key_file_set_uint64(receipt.get(), group.c_str(), "end", result.end);
+            g_key_file_set_string(receipt.get(), group.c_str(), "text", result.text.c_str());
+        }
+        settle_viewport();
+        const auto after_x = gtk_adjustment_get_value(horizontal), after_y = gtk_adjustment_get_value(vertical);
+        g_key_file_set_double(receipt.get(), "reading", "beforeX", before_x);
+        g_key_file_set_double(receipt.get(), "reading", "beforeY", before_y);
+        g_key_file_set_double(receipt.get(), "reading", "afterX", after_x);
+        g_key_file_set_double(receipt.get(), "reading", "afterY", after_y);
+        require(g_key_file_save_to_file(receipt.get(), (directory / (stem + ".ini")).c_str(), nullptr), "Could not retain granularity results");
+        require(std::abs(after_x - before_x) < 0.001 && std::abs(after_y - before_y) < 0.001,
+            "Accessible text queries moved the native reading position");
+        if (editor) {
+            check_text(editor, source);
+            const auto after = editor_source_selection(editor).value();
+            require(after.anchor == before.anchor && after.caret == before.caret, "Accessible text queries moved the source selection");
+        } else require(api->get_caret_position(accessible) == length, "Stock queries moved the document caret");
+    }
+    require(passed, "GTK source character/word/sentence/line/paragraph queries differ from stock");
+#else
+    throw std::runtime_error("Accessible granularity replay requires GTK 4.22");
+#endif
+}
+
 void check_accessible_window(GtkWindow *window, const std::filesystem::path &directory) {
 #if GTK_CHECK_VERSION(4, 22, 0)
     require(gtk_check_version(4, 22, 0) == nullptr, "Accessible window replay needs GTK 4.22 or newer");
@@ -10301,18 +10394,20 @@ void check_accessible_window(GtkWindow *window, const std::filesystem::path &dir
         const auto caret = api->get_caret_position(accessible);
         const auto word_probe = static_cast<unsigned int>(expected_caret - 10);
         unsigned int word_start = 0, word_end = 0;
-        const std::unique_ptr<GBytes, decltype(&g_bytes_unref)> word_bytes(
-            api->get_contents_at(accessible, word_probe, GTK_ACCESSIBLE_TEXT_GRANULARITY_WORD, &word_start, &word_end), g_bytes_unref);
-        require(bool(word_bytes), "Window accessibility returned no word contents");
-        gsize word_size = 0; const auto *word_data = static_cast<const char *>(g_bytes_get_data(word_bytes.get(), &word_size));
+        const bool word_queried = word_probe <= size_t(g_utf8_strlen(actual.c_str(), actual.size()));
+        const std::unique_ptr<GBytes, decltype(&g_bytes_unref)> word_bytes(word_queried
+            ? api->get_contents_at(accessible, word_probe, GTK_ACCESSIBLE_TEXT_GRANULARITY_WORD, &word_start, &word_end) : nullptr, g_bytes_unref);
+        require(!word_queried || bool(word_bytes), "Window accessibility returned no word contents");
+        gsize word_size = 0;
+        const auto *word_data = word_bytes ? static_cast<const char *>(g_bytes_get_data(word_bytes.get(), &word_size)) : nullptr;
         if (word_size && word_data[word_size - 1] == '\0') --word_size;
-        const std::string word(word_data, word_size);
+        const std::string word = word_size ? std::string(word_data, word_size) : std::string{};
         if (!embedded) {
             require(word_start <= word_probe && word_end > word_probe && word_end <= expected_caret,
                 "Stock accessible word does not contain its requested document offset");
             stock_word = word; stock_word_start = word_start; stock_word_end = word_end;
         }
-        const bool word_matches = word == stock_word && word_start == stock_word_start && word_end == stock_word_end;
+        const bool word_matches = word_queried && word == stock_word && word_start == stock_word_start && word_end == stock_word_end;
         std::ofstream(directory / (stem + "-word.txt"), std::ios::binary) << word;
         const auto head = editor ? editor_source_offset(editor, 0).value() : 0;
         int prefix = 0;
@@ -10333,7 +10428,7 @@ void check_accessible_window(GtkWindow *window, const std::filesystem::path &dir
                 << "\ncontentsMatch=" << contents_match << "\ncaretMatches=" << caret_matches
                 << "\nheadAccepted=" << accepted << "\nheadSourceAnchor=" << selected->anchor << "\nheadSourceCaret=" << selected->caret
                 << "\nheadMatches=" << head_matches << "\nwordProbe=" << word_probe
-                << "\nwordStart=" << word_start << "\nwordEnd=" << word_end << "\nwordMatches=" << word_matches << '\n';
+                << "\nwordQueried=" << word_queried << "\nwordStart=" << word_start << "\nwordEnd=" << word_end << "\nwordMatches=" << word_matches << '\n';
         require(bool(receipt), "Could not retain accessible window receipt");
         passed = contents_match && caret_matches && head_matches && word_matches && passed;
     }
@@ -11630,6 +11725,13 @@ int main(int argc, char **argv) {
 #endif
             gtk_window_destroy(window);
             return 0;
+        }
+        if (argc == 3 && std::string_view(argv[1]) == "--accessibility-granularity-only") {
+            const auto directory = std::filesystem::path(argv[2]);
+            require(std::filesystem::create_directory(directory), "Supply a new granularity directory");
+            require(gtk_init_check(), "GTK could not open a display");
+            auto *window = GTK_WINDOW(gtk_window_new()); gtk_window_set_default_size(window, 560, 216);
+            check_accessible_granularity(window, directory); gtk_window_destroy(window); return 0;
         }
         if (argc == 3 && std::string_view(argv[1]) == "--accessibility-window-only") {
             const auto directory = std::filesystem::path(argv[2]);

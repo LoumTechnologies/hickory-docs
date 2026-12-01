@@ -5128,4 +5128,56 @@ records; the current-Rust control is paired here. Cache integration, general
 shaping/styles, peers, performance and native Apple/Windows checks remain open,
 and the complete shared-editor goal stays unchanged.
 
+### GTK native paragraph granularity and query cost — 2026-12-01
+
+A private source-paragraph prototype now answers `get_contents_at` by delegating
+to native GTK on a temporary, unparented paragraph model, then translating its
+local offsets back to document coordinates. It preserves the source view and
+selection. Inspection of [GTK 4.22.4's text-view implementation](https://github.com/GNOME/gtk/blob/4.22.4/gtk/gtktextview.c#L10720)
+confirmed that inherited lookup uses the mounted buffer's line layout. The
+prototype uses public GTK operations; it does not copy upstream implementation.
+
+The original paragraph model passes the EOF word check and small accessibility
+suite, but matches only 46 of 50 broader queries. Four wrapped-line ranges differ
+because the unparented model does not inherit the live view's resolved font.
+Copying that font and language onto the model fixes those differences. Full and
+plain builds then match all 50 character/word/sentence/line/paragraph queries
+at ten positions in a large Unicode paragraph, with CRLF context, combining and
+astral characters, Hebrew/Japanese, punctuation and EOF. Exact source, directed
+selection and native scroll adjustments remain unchanged. The full revised
+candidate also passes the word/window and small-file gates.
+
+The maintained `--accessibility-granularity-only NEW_DIRECTORY` witness retains
+each returned text/range and query duration. Its window-word companion now
+checks the interface's advertised character count before sending a native
+request. A missing whole-document word still fails; it is recorded as not
+queried instead of sending an invalid offset to native Pango. Production's
+window check fails with that guard, and its matrix matches zero of 50 cases,
+including 15 unadvertised requests that are safely skipped and never counted
+as passes.
+
+The plain candidate links a dedicated release Rust build with
+`--no-default-features --features ffi`. Its recorded dependency tree excludes
+Yrs/Markdown, and replica exports are absent while projection exports remain.
+Correct paragraph queries do not require the optional collaboration engine.
+
+Performance is not accepted: the full candidate's 20 large-paragraph queries
+cost 86.897–93.424 ms each; its stock comparison peaks at 0.227 ms. Plain peaks
+at 99.075 ms. The 0.339 ms full-candidate median includes many short-paragraph
+queries and must not stand in for the oversized paragraph cost. These are direct
+query timings, not an editor input-latency measurement. Synchronous model
+construction/shaping needs reuse or background preparation before integration.
+Geometry/attributes, notifications, external assistive behavior and capability
+arrival still require coherent source-coordinate verification.
+
+All nine native roots terminate without timeout and reap owned Xvfb: six scoped
+successes and three retained failures. Transfer ignored
+`target/editor-handoff/gtk-a11y-gran-replay.tar.gz` separately for 154 checksum-
+verified payloads: exact prototype/production/verifier and full/plain Rust
+variants, raw query/reading receipts, PNGs, source-reference hashes and helpers.
+SHA-256: `dec08af897bb24ba246267c7bbfe1d4347a56c10e3f01efab004daa32f5e4ef8`.
+The shipping GTK adapter is unchanged. Cache integration, general shaping/styles,
+peers, memory/latency and native Apple/Windows checks remain open, and the
+complete shared-editor goal is unchanged.
+
 </book:doc>
