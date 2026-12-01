@@ -5825,4 +5825,55 @@ helpers, build receipts, five final native lifecycle roots and the external root
 checked source bytes, state/callback markers and captures. SHA-256:
 `e45908930a40b061fde33adaae1ef9cb6926009d087d099bd8ba948fefdd3d81`.
 
+### Prove adjacent Undo/Redo receipts without comparing source bytes — 2026-12-01
+
+The shared Rust buffer now separates source-revision identity from immutable
+text-state identity. Each single replacement gives its text state a weak origin
+token and exact UTF-8 ranges. Restore shares the saved text token but publishes
+a fresh source revision. One known adjacent relationship proves an inverse or
+forward replacement; a known same-text token proves empty ranges. No source
+comparison, arbitrary-history walk or retained predecessor text is needed.
+Exact source-revision checks still control writes, receipts and worker admission.
+Independently opened equal bytes, skipped text states and grouped edits cannot
+establish an adjacent receipt and continue to return a miss.
+
+The public C receipt ABI now accepts these proven restores; null/unrelated/missed
+queries still preserve output sentinels. Six focused tests pass both with `ffi`
+and with `ffi,collaboration`. The scalar-aligned replacement oracle now performs
+three Undo/Redo rounds per actual edit across ASCII, astral/combining, CR/LF and
+NUL fixtures, checking precise forward/inverse ranges and fresh revisions.
+A multi-level saved-history walk preserves those relationships; skipped and
+independently constructed same-byte states refuse them. Same-text restores
+return empty ranges while keeping fresh revision identity. Weak source and text
+origin tokens both fail to upgrade after the predecessor is released.
+The focused stale-write and restored-coordinate-cache checks also pass; an old
+projection still does not match the restored source revision.
+
+A new plain release library is linked into the private GTK notification probe.
+Four external AT-SPI roots pass: astral replacement/history, combining/history,
+Return/history and an astral control forced to reconcile full text. Ordinary
+insert, Undo and Redo now each use the receipt path: 10 copied bytes per astral
+change and 8 per combining or Return change at document scalar 105,096. The
+forced-full astral control copies 330,222 bytes for each of its first three text
+changes. All retain stock-equal event payloads/positions, exact source convention,
+directed selections, word ranges, counts and independent character geometry.
+All four roots finish without timeout, reap Xvfb and close eight clients with
+exit zero under `G_DEBUG=fatal-criticals`.
+
+This removes full-text difference discovery for these adjacent history cases.
+The coordinate worker can still scan source off-thread, and the copied-byte
+counter excludes that scan, getter work and whole-operation allocation/latency.
+Selected replacement publishes multiple edits, so that replacement and its
+Undo/Redo still take full reconciliation (330,226 copied bytes in this fixture).
+Batch/peer history, burst transactions, initial/getter work, rich scale/style,
+production admission and native Apple/Windows checks remain open. Optional Yrs
+compilation does not establish bounded peer notifications. The complete editor
+goal remains active.
+
+Transfer ignored `target/editor-handoff/restore-receipt-replay.tar.gz`
+separately: 172 checksum-verified payloads retain exact shared sources/header/tests,
+plain library, private adapter/verifier/binary, focused test/build logs, helpers,
+four raw event/source/query roots and screenshots. SHA-256:
+`bb179a79d5c8698207a24570c8d822083c3654cfc2a07f43007e8eed034ad525`.
+
 </book:doc>

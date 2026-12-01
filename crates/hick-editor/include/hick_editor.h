@@ -33,9 +33,10 @@ bool hick_editor_snapshot_matches(const HickEditorSnapshot *a, const HickEditorS
 bool hick_editor_snapshot_equal(const HickEditorSnapshot *a, const HickEditorSnapshot *b);
 bool hick_editor_snapshot_equal_bytes(const HickEditorSnapshot *snapshot, const uint8_t *bytes, size_t len);
 
-/* Exact single-replacement receipt in authored UTF-8 bytes, without scanning text.
+/* Exact replacement or proven adjacent-restore receipt in authored UTF-8 bytes,
+ * without scanning text. Restores retain fresh source revision identity.
  * OK writes removed (before) and inserted (after) ranges. Output ranges must be
- * distinct. INVALID (nulls, same/unrelated/skipped revision, restore or batch)
+ * distinct. INVALID (nulls, same/unrelated/skipped revision, unproven restore or batch)
  * leaves both unchanged; it does not imply equal text. Keep both snapshots live.
  * No implicit fallback, minimal diff, history chain or display normalization. */
 int32_t hick_editor_snapshot_change(const HickEditorSnapshot *after, const HickEditorSnapshot *before,

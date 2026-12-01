@@ -70,6 +70,16 @@ pub struct Snapshot {
     rope: Arc<SourceRevision>,
     recent_edit: Option<usize>,
     change: Option<DirectChange>,
+    text_identity: Arc<TextIdentity>,
+}
+
+struct TextIdentity {
+    origin: Option<TextOrigin>,
+}
+
+struct TextOrigin {
+    before: Weak<TextIdentity>,
+    ranges: Change,
 }
 
 #[derive(Clone)]
@@ -97,15 +107,29 @@ impl Snapshot {
         Arc::ptr_eq(&self.rope, &other.rope)
     }
 
-    /// Exact single-replacement ranges from this revision's immediate predecessor.
+    /// Exact replacement/known-restore ranges from this revision's immediate predecessor.
     ///
     /// Constant work: never compares source bytes or walks history. A missing
-    /// receipt (including restore, batch, unrelated or skipped revisions) is not
+    /// receipt (including unproven restore, batch, unrelated or skipped revisions) is not
     /// evidence of unchanged text. Ranges are authored UTF-8 byte boundaries.
     pub fn change_from(&self, before: &Self) -> Option<&Change> {
         let change = self.change.as_ref()?;
         Weak::ptr_eq(&change.predecessor, &Arc::downgrade(&before.rope))
             .then_some(&change.ranges)
+    }
+
+    fn restore_change(&self, saved: &Self) -> Option<Change> {
+        if Arc::ptr_eq(&self.text_identity, &saved.text_identity) {
+            return Some(Change { before: 0..0, after: 0..0 });
+        }
+        if let Some(origin) = &self.text_identity.origin {
+            if Weak::ptr_eq(&origin.before, &Arc::downgrade(&saved.text_identity)) {
+                return Some(Change { before: origin.ranges.after.clone(), after: origin.ranges.before.clone() });
+            }
+        }
+        let origin = saved.text_identity.origin.as_ref()?;
+        Weak::ptr_eq(&origin.before, &Arc::downgrade(&self.text_identity))
+            .then(|| origin.ranges.clone())
     }
 
     /// Equal bytes can belong to different revisions, for example after Undo.
@@ -323,13 +347,14 @@ impl Snapshot {
         let mut text = self.rope.text.clone();
         text.remove(start..end);
         text.insert(start, replacement);
+        let ranges = Change { after: bytes.start..bytes.start + replacement.len(), before: bytes.clone() };
         Some(Self {
             rope: Arc::new(SourceRevision::new(text, projection.as_ref())),
             recent_edit: Some(bytes.start),
-            change: Some(DirectChange {
-                predecessor: Arc::downgrade(&self.rope),
-                ranges: Change { after: bytes.start..bytes.start + replacement.len(), before: bytes },
+            text_identity: Arc::new(TextIdentity {
+                origin: Some(TextOrigin { before: Arc::downgrade(&self.text_identity), ranges: ranges.clone() }),
             }),
+            change: Some(DirectChange { predecessor: Arc::downgrade(&self.rope), ranges }),
         })
     }
 }
@@ -343,11 +368,13 @@ mod direct_change_retention {
         let mut buffer = Buffer::new("old".repeat(100_000).as_str());
         let before = buffer.snapshot();
         let old_root = Arc::downgrade(&before.rope);
+        let old_text = Arc::downgrade(&before.text_identity);
         buffer.replace(&before, 0..before.len_bytes(), "new").unwrap();
         let after = buffer.snapshot();
         assert!(after.change_from(&before).is_some());
         drop(before);
         assert!(old_root.upgrade().is_none());
+        assert!(old_text.upgrade().is_none());
         assert_eq!(after.chunks(0..3).unwrap().collect::<String>(), "new");
     }
 }
@@ -469,6 +496,7 @@ impl Buffer {
                 rope: Arc::new(SourceRevision::new(text, None)),
                 recent_edit: None,
                 change: None,
+                text_identity: Arc::new(TextIdentity { origin: None }),
             },
         }
     }
@@ -489,7 +517,10 @@ impl Buffer {
         self.current = Snapshot {
             rope: Arc::new(SourceRevision::new(saved.rope.text.clone(), saved.rope.cached_projection().as_ref())),
             recent_edit: saved.recent_edit,
-            change: None,
+            text_identity: Arc::clone(&saved.text_identity),
+            change: base.restore_change(saved).map(|ranges| DirectChange {
+                predecessor: Arc::downgrade(&base.rope), ranges,
+            }),
         };
         Ok(())
     }
@@ -557,6 +588,7 @@ impl Buffer {
                 rope: Arc::new(SourceRevision::new(text, projection.as_ref())),
                 recent_edit,
                 change: None,
+                text_identity: Arc::new(TextIdentity { origin: None }),
             };
         }
         Ok(())

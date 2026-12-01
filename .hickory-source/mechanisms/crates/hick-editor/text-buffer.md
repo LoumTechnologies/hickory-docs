@@ -115,10 +115,21 @@ missed intermediate revision cannot establish the range.
 
 Receipts describe the replacement operation, not a minimal byte difference:
 replacing text with identical bytes still has an exact receipt. Empty insertion
-keeps the same revision. Restore and grouped replacements currently publish no
-receipt; a miss requires a separately scheduled reconciliation or a host's own
-validated transaction data. Never interpret a miss as “no change,” perform an
-implicit full scan on the input path, or apply raw byte ranges directly to a
+keeps the same revision. To handle Undo/Redo without comparing bytes, give each
+text state a separate immutable identity token. A single replacement records its
+ranges and only a weak predecessor token. Restoring saved text shares its token
+while publishing a fresh source revision. If the current text directly came from
+the saved token, invert that replacement. If the saved text directly came from
+the current token, use its forward ranges. The same token proves an empty change.
+These checks take constant work and retain no predecessor text or snapshot.
+
+The text token preserves the original relationship through repeated Undo/Redo
+and a multi-level history walk; it never authorizes a stale write or worker result.
+Those checks still use exact source-revision identity. Independently opened equal
+bytes have different tokens. Grouped replacements and restores between unrelated
+or nonadjacent text states publish no receipt. A miss requires separately
+scheduled reconciliation or the host's own validated transaction data. Never
+interpret a miss as “no change,” perform an implicit full scan on the input path, or apply raw byte ranges directly to a
 normalized accessibility projection. CRLF joins can change projected neighbors.
 
 <editor:copy id="editor-buffer-snapshots">
@@ -194,6 +205,16 @@ pub struct Snapshot {
     rope: Arc<SourceRevision>,
     recent_edit: Option<usize>,
     change: Option<DirectChange>,
+    text_identity: Arc<TextIdentity>,
+}
+
+struct TextIdentity {
+    origin: Option<TextOrigin>,
+}
+
+struct TextOrigin {
+    before: Weak<TextIdentity>,
+    ranges: Change,
 }
 
 #[derive(Clone)]
@@ -221,15 +242,29 @@ impl Snapshot {
         Arc::ptr_eq(&self.rope, &other.rope)
     }
 
-    /// Exact single-replacement ranges from this revision's immediate predecessor.
+    /// Exact replacement/known-restore ranges from this revision's immediate predecessor.
     ///
     /// Constant work: never compares source bytes or walks history. A missing
-    /// receipt (including restore, batch, unrelated or skipped revisions) is not
+    /// receipt (including unproven restore, batch, unrelated or skipped revisions) is not
     /// evidence of unchanged text. Ranges are authored UTF-8 byte boundaries.
     pub fn change_from(&self, before: &Self) -> Option<&Change> {
         let change = self.change.as_ref()?;
         Weak::ptr_eq(&change.predecessor, &Arc::downgrade(&before.rope))
             .then_some(&change.ranges)
+    }
+
+    fn restore_change(&self, saved: &Self) -> Option<Change> {
+        if Arc::ptr_eq(&self.text_identity, &saved.text_identity) {
+            return Some(Change { before: 0..0, after: 0..0 });
+        }
+        if let Some(origin) = &self.text_identity.origin {
+            if Weak::ptr_eq(&origin.before, &Arc::downgrade(&saved.text_identity)) {
+                return Some(Change { before: origin.ranges.after.clone(), after: origin.ranges.before.clone() });
+            }
+        }
+        let origin = saved.text_identity.origin.as_ref()?;
+        Weak::ptr_eq(&origin.before, &Arc::downgrade(&self.text_identity))
+            .then(|| origin.ranges.clone())
     }
 
     /// Equal bytes can belong to different revisions, for example after Undo.
@@ -447,13 +482,14 @@ impl Snapshot {
         let mut text = self.rope.text.clone();
         text.remove(start..end);
         text.insert(start, replacement);
+        let ranges = Change { after: bytes.start..bytes.start + replacement.len(), before: bytes.clone() };
         Some(Self {
             rope: Arc::new(SourceRevision::new(text, projection.as_ref())),
             recent_edit: Some(bytes.start),
-            change: Some(DirectChange {
-                predecessor: Arc::downgrade(&self.rope),
-                ranges: Change { after: bytes.start..bytes.start + replacement.len(), before: bytes },
+            text_identity: Arc::new(TextIdentity {
+                origin: Some(TextOrigin { before: Arc::downgrade(&self.text_identity), ranges: ranges.clone() }),
             }),
+            change: Some(DirectChange { predecessor: Arc::downgrade(&self.rope), ranges }),
         })
     }
 }
@@ -467,11 +503,13 @@ mod direct_change_retention {
         let mut buffer = Buffer::new("old".repeat(100_000).as_str());
         let before = buffer.snapshot();
         let old_root = Arc::downgrade(&before.rope);
+        let old_text = Arc::downgrade(&before.text_identity);
         buffer.replace(&before, 0..before.len_bytes(), "new").unwrap();
         let after = buffer.snapshot();
         assert!(after.change_from(&before).is_some());
         drop(before);
         assert!(old_root.upgrade().is_none());
+        assert!(old_text.upgrade().is_none());
         assert_eq!(after.chunks(0..3).unwrap().collect::<String>(), "new");
     }
 }
@@ -612,6 +650,7 @@ impl Buffer {
                 rope: Arc::new(SourceRevision::new(text, None)),
                 recent_edit: None,
                 change: None,
+                text_identity: Arc::new(TextIdentity { origin: None }),
             },
         }
     }
@@ -632,7 +671,10 @@ impl Buffer {
         self.current = Snapshot {
             rope: Arc::new(SourceRevision::new(saved.rope.text.clone(), saved.rope.cached_projection().as_ref())),
             recent_edit: saved.recent_edit,
-            change: None,
+            text_identity: Arc::clone(&saved.text_identity),
+            change: base.restore_change(saved).map(|ranges| DirectChange {
+                predecessor: Arc::downgrade(&base.rope), ranges,
+            }),
         };
         Ok(())
     }
@@ -700,6 +742,7 @@ impl Buffer {
                 rope: Arc::new(SourceRevision::new(text, projection.as_ref())),
                 recent_edit,
                 change: None,
+                text_identity: Arc::new(TextIdentity { origin: None }),
             };
         }
         Ok(())
@@ -744,10 +787,61 @@ fn direct_change_ranges_reconstruct_every_scalar_aligned_replacement() {
                     assert_eq!(rebuilt, read(&after, 0..after.len_bytes()));
                     assert_eq!(change.before, start..end);
                     assert_eq!(read(&after, change.after.clone()), replacement);
+                    let inverse = Change { before: change.after.clone(), after: change.before.clone() };
+                    for _ in 0..3 {
+                        let current = buffer.snapshot();
+                        buffer.restore(&current, &before).unwrap();
+                        let undone = buffer.snapshot();
+                        assert_eq!(undone.change_from(&current), Some(&inverse));
+                        assert!(!undone.same_revision(&before));
+                        assert!(undone.same_text(&before));
+                        buffer.restore(&undone, &after).unwrap();
+                        let redone = buffer.snapshot();
+                        assert_eq!(redone.change_from(&undone), Some(change));
+                        assert!(redone.same_text(&after));
+                        assert!(!redone.same_revision(&after));
+                    }
                 }
             }
         }
     }
+}
+
+#[test]
+fn direct_change_restore_receipts_follow_adjacent_history_without_reactivating_revisions() {
+    let mut buffer = Buffer::new("α🐝\r\n");
+    let a = buffer.snapshot();
+    buffer.replace(&a, 2..6, "x").unwrap();
+    let b = buffer.snapshot();
+    buffer.replace(&b, 0..2, "e\u{301}").unwrap();
+    let c = buffer.snapshot();
+    for saved in [&b, &a, &b, &c, &b, &a] {
+        let previous = buffer.snapshot();
+        buffer.restore(&previous, saved).unwrap();
+        let current = buffer.snapshot();
+        let change = current.change_from(&previous).unwrap();
+        assert_eq!(format!("{}{}{}", read(&previous, 0..change.before.start),
+            read(&current, change.after.clone()), read(&previous, change.before.end..previous.len_bytes())),
+            read(saved, 0..saved.len_bytes()));
+        assert!(!current.same_revision(saved));
+        assert_eq!(buffer.replace(&previous, 0..0, "stale"), Err(EditError::StaleSnapshot));
+    }
+    let previous = buffer.snapshot();
+    buffer.restore(&previous, &c).unwrap(); // Skip B: no arbitrary-history search.
+    assert!(buffer.snapshot().change_from(&previous).is_none());
+    let previous = buffer.snapshot();
+    buffer.restore(&previous, &c).unwrap(); // Known same text, fresh source revision.
+    let same = buffer.snapshot();
+    assert_eq!(same.change_from(&previous), Some(&Change { before: 0..0, after: 0..0 }));
+    assert!(!same.same_revision(&previous));
+    let unrelated = Buffer::new(&read(&same, 0..same.len_bytes())).snapshot();
+    buffer.restore(&same, &unrelated).unwrap();
+    assert!(buffer.snapshot().change_from(&same).is_none());
+    let base = buffer.snapshot();
+    buffer.replace_many(&base, [(0..0, "start"), (base.len_bytes()..base.len_bytes(), "end")]).unwrap();
+    let batch = buffer.snapshot();
+    buffer.restore(&batch, &base).unwrap();
+    assert!(buffer.snapshot().change_from(&batch).is_none());
 }
 
 #[test]
@@ -775,7 +869,7 @@ fn direct_change_receipts_require_the_exact_predecessor() {
     let restored = buffer.snapshot();
     assert!(restored.same_text(&edited));
     assert!(restored.change_from(&edited).is_none());
-    assert!(restored.change_from(&next).is_none());
+    assert_eq!(restored.change_from(&next), Some(&Change { before: edited.len_bytes()..next.len_bytes(), after: edited.len_bytes()..edited.len_bytes() }));
     buffer.replace_many(&restored, [(0..2, "a"), (restored.len_bytes()..restored.len_bytes(), "!")]).unwrap();
     assert!(buffer.snapshot().change_from(&restored).is_none());
 }

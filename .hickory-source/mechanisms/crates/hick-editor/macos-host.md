@@ -14,7 +14,7 @@ the buffer. This lets a host capture a snapshot for layout or analysis and
 drop it whenever the consumer finishes. The host supplies slices with explicit
 lengths so embedded NUL bytes remain readable.
 
-When a host already retains the previous published snapshot, the single-edit
+When a host already retains the previous published snapshot, the replacement or proven adjacent-restore
 receipt can identify the changed byte ranges without joining either document.
 Expose it through the same ownership boundary: borrow both snapshots, validate
 the exact predecessor, and write both output ranges only after success. Null,
@@ -686,8 +686,12 @@ mod tests {
             assert_eq!(hick_editor_snapshot_change(&after, &before, &mut removed, &mut inserted), OK);
             assert_eq!((removed.start, removed.end, inserted.start, inserted.end), (1,5,1,8));
             buffer.restore(&after, &before).unwrap();
-            assert_eq!(hick_editor_snapshot_change(&buffer.snapshot(), &after, &mut removed, &mut inserted), INVALID);
-            assert_eq!((removed.start, removed.end, inserted.start, inserted.end), (1,5,1,8));
+            let restored = buffer.snapshot();
+            assert_eq!(hick_editor_snapshot_change(&restored, &after, &mut removed, &mut inserted), OK);
+            assert_eq!((removed.start, removed.end, inserted.start, inserted.end), (1,8,1,5));
+            buffer.restore(&restored, &unrelated).unwrap();
+            assert_eq!(hick_editor_snapshot_change(&buffer.snapshot(), &restored, &mut removed, &mut inserted), INVALID);
+            assert_eq!((removed.start, removed.end, inserted.start, inserted.end), (1,8,1,5));
         }
     }
 
@@ -1127,9 +1131,10 @@ bool hick_editor_snapshot_matches(const HickEditorSnapshot *a, const HickEditorS
 bool hick_editor_snapshot_equal(const HickEditorSnapshot *a, const HickEditorSnapshot *b);
 bool hick_editor_snapshot_equal_bytes(const HickEditorSnapshot *snapshot, const uint8_t *bytes, size_t len);
 
-/* Exact single-replacement receipt in authored UTF-8 bytes, without scanning text.
+/* Exact replacement or proven adjacent-restore receipt in authored UTF-8 bytes,
+ * without scanning text. Restores retain fresh source revision identity.
  * OK writes removed (before) and inserted (after) ranges. Output ranges must be
- * distinct. INVALID (nulls, same/unrelated/skipped revision, restore or batch)
+ * distinct. INVALID (nulls, same/unrelated/skipped revision, unproven restore or batch)
  * leaves both unchanged; it does not imply equal text. Keep both snapshots live.
  * No implicit fallback, minimal diff, history chain or display normalization. */
 int32_t hick_editor_snapshot_change(const HickEditorSnapshot *after, const HickEditorSnapshot *before,

@@ -26,10 +26,61 @@ fn direct_change_ranges_reconstruct_every_scalar_aligned_replacement() {
                     assert_eq!(rebuilt, read(&after, 0..after.len_bytes()));
                     assert_eq!(change.before, start..end);
                     assert_eq!(read(&after, change.after.clone()), replacement);
+                    let inverse = Change { before: change.after.clone(), after: change.before.clone() };
+                    for _ in 0..3 {
+                        let current = buffer.snapshot();
+                        buffer.restore(&current, &before).unwrap();
+                        let undone = buffer.snapshot();
+                        assert_eq!(undone.change_from(&current), Some(&inverse));
+                        assert!(!undone.same_revision(&before));
+                        assert!(undone.same_text(&before));
+                        buffer.restore(&undone, &after).unwrap();
+                        let redone = buffer.snapshot();
+                        assert_eq!(redone.change_from(&undone), Some(change));
+                        assert!(redone.same_text(&after));
+                        assert!(!redone.same_revision(&after));
+                    }
                 }
             }
         }
     }
+}
+
+#[test]
+fn direct_change_restore_receipts_follow_adjacent_history_without_reactivating_revisions() {
+    let mut buffer = Buffer::new("α🐝\r\n");
+    let a = buffer.snapshot();
+    buffer.replace(&a, 2..6, "x").unwrap();
+    let b = buffer.snapshot();
+    buffer.replace(&b, 0..2, "e\u{301}").unwrap();
+    let c = buffer.snapshot();
+    for saved in [&b, &a, &b, &c, &b, &a] {
+        let previous = buffer.snapshot();
+        buffer.restore(&previous, saved).unwrap();
+        let current = buffer.snapshot();
+        let change = current.change_from(&previous).unwrap();
+        assert_eq!(format!("{}{}{}", read(&previous, 0..change.before.start),
+            read(&current, change.after.clone()), read(&previous, change.before.end..previous.len_bytes())),
+            read(saved, 0..saved.len_bytes()));
+        assert!(!current.same_revision(saved));
+        assert_eq!(buffer.replace(&previous, 0..0, "stale"), Err(EditError::StaleSnapshot));
+    }
+    let previous = buffer.snapshot();
+    buffer.restore(&previous, &c).unwrap(); // Skip B: no arbitrary-history search.
+    assert!(buffer.snapshot().change_from(&previous).is_none());
+    let previous = buffer.snapshot();
+    buffer.restore(&previous, &c).unwrap(); // Known same text, fresh source revision.
+    let same = buffer.snapshot();
+    assert_eq!(same.change_from(&previous), Some(&Change { before: 0..0, after: 0..0 }));
+    assert!(!same.same_revision(&previous));
+    let unrelated = Buffer::new(&read(&same, 0..same.len_bytes())).snapshot();
+    buffer.restore(&same, &unrelated).unwrap();
+    assert!(buffer.snapshot().change_from(&same).is_none());
+    let base = buffer.snapshot();
+    buffer.replace_many(&base, [(0..0, "start"), (base.len_bytes()..base.len_bytes(), "end")]).unwrap();
+    let batch = buffer.snapshot();
+    buffer.restore(&batch, &base).unwrap();
+    assert!(buffer.snapshot().change_from(&batch).is_none());
 }
 
 #[test]
@@ -57,7 +108,7 @@ fn direct_change_receipts_require_the_exact_predecessor() {
     let restored = buffer.snapshot();
     assert!(restored.same_text(&edited));
     assert!(restored.change_from(&edited).is_none());
-    assert!(restored.change_from(&next).is_none());
+    assert_eq!(restored.change_from(&next), Some(&Change { before: edited.len_bytes()..next.len_bytes(), after: edited.len_bytes()..edited.len_bytes() }));
     buffer.replace_many(&restored, [(0..2, "a"), (restored.len_bytes()..restored.len_bytes(), "!")]).unwrap();
     assert!(buffer.snapshot().change_from(&restored).is_none());
 }

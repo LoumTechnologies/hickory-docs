@@ -596,8 +596,12 @@ mod tests {
             assert_eq!(hick_editor_snapshot_change(&after, &before, &mut removed, &mut inserted), OK);
             assert_eq!((removed.start, removed.end, inserted.start, inserted.end), (1,5,1,8));
             buffer.restore(&after, &before).unwrap();
-            assert_eq!(hick_editor_snapshot_change(&buffer.snapshot(), &after, &mut removed, &mut inserted), INVALID);
-            assert_eq!((removed.start, removed.end, inserted.start, inserted.end), (1,5,1,8));
+            let restored = buffer.snapshot();
+            assert_eq!(hick_editor_snapshot_change(&restored, &after, &mut removed, &mut inserted), OK);
+            assert_eq!((removed.start, removed.end, inserted.start, inserted.end), (1,8,1,5));
+            buffer.restore(&restored, &unrelated).unwrap();
+            assert_eq!(hick_editor_snapshot_change(&buffer.snapshot(), &restored, &mut removed, &mut inserted), INVALID);
+            assert_eq!((removed.start, removed.end, inserted.start, inserted.end), (1,8,1,5));
         }
     }
 
