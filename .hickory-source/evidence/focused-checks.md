@@ -4272,4 +4272,49 @@ The existing workspace-host binary's hash is recorded; its source revision was
 not independently established. Transfer the archive separately from Git if
 needed on the Mac. The full editor/platform goal remains open.
 
+### GTK paragraph-context parity now has a strict native witness — 2026-12-01
+
+The maintained verifier accepts `--wrapped-eof-context-only CASE NEW_DIRECTORY`
+with `ltr`, `rtl`, `override`, `override-pop`, `override-nested`, `override-rtl`
+or `override-isolate`. It uses actual stock/Hickory windows and independent
+whole/slice Pango references. It retains twelve source hit positions across
+three rows, scenes and `comparison.ini`, then requires whole-row, pointer and
+hit-grid parity. The original `--wrapped-eof-geometry-only` remains diagnostic;
+a successful reference model alone does not establish stock behavior.
+
+All seven strict cases currently exit one in the maintained full build, with
+all three comparisons false. The plain build reproduces the LTR and isolate
+failures. The original diagnostic profile passes both builds. These are known
+production layout gaps, not launch errors or broad regression receipts. Source
+bytes and native-reference assertions run before the parity failure.
+
+A private source-bound row-cache probe now carries simple explicit override
+state from the worker into its zero-source native prefix. It also incorporates
+the maintained logical selection, raw-mark validation and PRIMARY restoration
+fixes from `94b400241`. Its older grid verifier passes six cases (ordinary LTR,
+RTL, RLO, PDF termination, nested overrides and RTL plus RLO), but fails the
+isolate case. Plain passes RLO and fails isolate. Linking the exact new maintained
+strict verifier to this probe independently confirms LTR, RLO and RTL-plus-RLO
+parity, while isolate has matching rows and the original pointer coordinate but
+fails the interior grid. The native isolate stock/probe scenes were inspected:
+the probe reverses Latin glyphs that stock keeps left to right.
+
+The isolate counterexample is authored RLO + `outer` + LRI before the large
+line. Stock/probe agree at pointer source 103833, but the first grid entry is
+103269 versus 103327. A single point would incorrectly accept the rendering.
+The experimental parser is not [Unicode's full bidi algorithm](https://www.unicode.org/reports/tr9/):
+isolate state and overflow/depth admission remain missing. It stays private;
+no production cache, IME, peer, custom-style or large-line-memory acceptance is
+claimed here. The maintained change is the stronger executable witness.
+
+All runs terminated without timeout and reaped their private X servers.
+Reconstruction, ownership audit and whitespace checks passed. Transfer
+`target/editor-handoff/gtk-bidi-context-diagnostics.tar.gz` separately if needed:
+218 checksum-verified payloads preserve exact variants, full/plain binaries and
+libraries, native failures/positives, captures and case variables. NOTES.txt
+identifies source pairings and an unused older-verifier build excluded from
+runtime claims. Archive SHA-256:
+`3ec219702e773323d1f944052b0d12c0340a11716d9a494be88b9aa2fec3174b`.
+The full native-layout and platform goal remains open.
+
 </book:doc>

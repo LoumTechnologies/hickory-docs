@@ -2274,6 +2274,13 @@ void capture_wrapped_eof_geometry(GtkWindow *window, GtkTextView *view, GtkWidge
     g_key_file_set_integer_list(result.get(), "geometry", "sliceSourceRows", slice.data(), slice.size());
     g_key_file_set_boolean(result.get(), "geometry", "nativeMatchesWhole", native == full);
     g_key_file_set_boolean(result.get(), "geometry", "nativeMatchesSlice", native == slice);
+    std::vector<int> hit_grid;
+    for (int y : {40, 104, 168}) for (int x : {64, 200, 400, 520}) {
+        require(x < visible.width && y < visible.height, "EOF hit grid exceeds the native viewport");
+        GtkTextIter hit; gtk_text_view_get_iter_at_location(view, &hit, visible.x + x, visible.y + y);
+        hit_grid.push_back(int(source(hit)));
+    }
+    g_key_file_set_integer_list(result.get(), "geometry", "sourceHitGrid", hit_grid.data(), hit_grid.size());
     require(g_key_file_save_to_file(result.get(), (prefix.string() + ".ini").c_str(), nullptr), "Could not retain EOF geometry");
     capture_text_view(window, view, prefix.string() + ".png");
     if (editor) {
@@ -2282,7 +2289,29 @@ void capture_wrapped_eof_geometry(GtkWindow *window, GtkTextView *view, GtkWidge
     }
 }
 
-void check_pointer_vertical(GtkWindow *window, const std::filesystem::path &directory, bool partial_only, bool fast = false, bool code = false, bool prose = false, bool late = false, bool continuous = false, bool word = false, bool geometry_only = false) {
+
+void require_wrapped_eof_context(const std::filesystem::path &directory, std::string_view context) {
+    const std::unique_ptr<GKeyFile, decltype(&g_key_file_unref)> stock(g_key_file_new(), g_key_file_unref), rust(g_key_file_new(), g_key_file_unref);
+    require(g_key_file_load_from_file(stock.get(), (directory / "eof-stock.ini").c_str(), G_KEY_FILE_NONE, nullptr)
+        && g_key_file_load_from_file(rust.get(), (directory / "eof-rust.ini").c_str(), G_KEY_FILE_NONE, nullptr), "Could not load native EOF context receipts");
+    const bool rows = g_key_file_get_boolean(rust.get(), "geometry", "nativeMatchesWhole", nullptr);
+    const bool point = g_key_file_get_int64(stock.get(), "geometry", "pointerSource", nullptr)
+        == g_key_file_get_int64(rust.get(), "geometry", "pointerSource", nullptr);
+    gsize stock_count = 0, rust_count = 0;
+    const std::unique_ptr<gint, decltype(&g_free)> a(g_key_file_get_integer_list(stock.get(), "geometry", "sourceHitGrid", &stock_count, nullptr), g_free),
+        b(g_key_file_get_integer_list(rust.get(), "geometry", "sourceHitGrid", &rust_count, nullptr), g_free);
+    require(a && b && stock_count == 12 && rust_count == 12, "Native EOF context has no complete hit grid");
+    const bool grid = std::equal(a.get(), a.get() + stock_count, b.get());
+    const std::unique_ptr<GKeyFile, decltype(&g_key_file_unref)> comparison(g_key_file_new(), g_key_file_unref);
+    g_key_file_set_string(comparison.get(), "comparison", "context", std::string(context).c_str());
+    g_key_file_set_boolean(comparison.get(), "comparison", "wholeRowsMatch", rows);
+    g_key_file_set_boolean(comparison.get(), "comparison", "pointerMatches", point);
+    g_key_file_set_boolean(comparison.get(), "comparison", "hitGridMatches", grid);
+    require(g_key_file_save_to_file(comparison.get(), (directory / "comparison.ini").c_str(), nullptr), "Could not retain native EOF context comparison");
+    require(rows && point && grid, "Native EOF paragraph context differs from stock; inspect comparison.ini and endpoint receipts");
+}
+
+void check_pointer_vertical(GtkWindow *window, const std::filesystem::path &directory, bool partial_only, bool fast = false, bool code = false, bool prose = false, bool late = false, bool continuous = false, bool word = false, bool geometry_only = false, std::string_view layout_context = {}) {
 #ifdef GDK_WINDOWING_X11
     require(GDK_IS_X11_DISPLAY(gdk_display_get_default()), "Run vertical pointer replay on an owned X11 display");
     std::string rows;
@@ -2295,6 +2324,13 @@ void check_pointer_vertical(GtkWindow *window, const std::filesystem::path &dire
     std::string line = "café 🐝 e\u0301 ";
     for (int n = 0; n < 5000; ++n) line += "token" + std::to_string(n) + " 0123456789 ";
     line += "\r\n";
+    if (layout_context == "rtl") line = "مرحبا " + line;
+    else if (layout_context == "override") line = "\u202e" + line;
+    else if (layout_context == "override-pop") line = "\u202ehidden\u202c" + line;
+    else if (layout_context == "override-nested") line = "\u202eouter\u202dinner\u202c" + line;
+    else if (layout_context == "override-rtl") line = "مرحبا \u202e" + line;
+    else if (layout_context == "override-isolate") line = "\u202eouter\u2066" + line;
+    else require(layout_context.empty() || layout_context == "ltr", "Unknown EOF paragraph context");
     std::vector<size_t> soft;
     if (prose) {
         rows.clear();
@@ -2417,6 +2453,7 @@ void check_pointer_vertical(GtkWindow *window, const std::filesystem::path &dire
                 require(end && end->anchor == fixture.native_source.back() && end->caret == end->anchor, "Word drag did not begin at whole-source EOF");
                 if (geometry_only) {
                     capture_wrapped_eof_geometry(window, view, editor, fixture, directory / (std::string("eof-") + profile));
+                    if (editor && !layout_context.empty()) require_wrapped_eof_context(directory, layout_context);
                     return;
                 }
             }
@@ -4711,6 +4748,18 @@ int main(int argc, char **argv) {
             check_wrap_reading_position(window);
             gtk_window_destroy(window);
             return 0;
+        }
+        if (argc == 4 && std::string_view(argv[1]) == "--wrapped-eof-context-only") {
+            const std::string_view context = argv[2];
+            require(context == "ltr" || context == "rtl" || context == "override" || context == "override-pop"
+                || context == "override-nested" || context == "override-rtl" || context == "override-isolate", "Unknown EOF context case");
+            const auto directory = std::filesystem::path(argv[3]);
+            require(std::filesystem::create_directory(directory), "Supply a new EOF context directory");
+            require(gtk_init_check(), "GTK could not open a display");
+            g_object_set(gtk_settings_get_default(), "gtk-enable-animations", FALSE, "gtk-cursor-blink", FALSE, nullptr);
+            auto *window = GTK_WINDOW(gtk_window_new()); gtk_window_set_default_size(window, 560, 216);
+            check_pointer_vertical(window, directory, true, true, false, false, false, false, true, true, context);
+            gtk_window_destroy(window); return 0;
         }
         if (argc == 3 && std::string_view(argv[1]) == "--wrapped-eof-geometry-only") {
             const auto directory = std::filesystem::path(argv[2]);
