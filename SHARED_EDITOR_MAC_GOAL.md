@@ -378,6 +378,41 @@ Wayland, and other explicitly unverified cases in the record remain visible
 follow-ups. Platform variants such as Android ARM/16 KB pages are additional
 unverified configurations, not evidence that the tested x86_64 emulator failed.
 
+### GTK service capture waits for an available frame — 2026-12-01
+
+The maintained service observer now retries an absent native render node for at
+most 500 ms. Render/texture/save failures still fail immediately. It captures the
+frame before collecting source, native text, selection and geometry, with no
+intervening main-loop dispatch. This keeps a readiness retry from pairing state
+collected before the wait with a later screenshot. Each state records
+`captureAttempts` and `captureWaitUs`. This bounded observer wait does not
+establish editor input latency.
+
+The new `--capture-readiness-only NEW_DIRECTORY` witness hides a real stock view
+and schedules reveal through GTK's loop. Full/plain builds both require four
+attempts and produce a PNG after 7973/7914 microseconds. Keeping the view hidden
+instead refuses after 500596/501099 microseconds and produces no PNG. Native
+text remains exact. The refusal is an expected safety outcome, not a captured
+frame. Source/output and ownership checks pass.
+
+Real IBus Unicode cancel/commit with cached wrapped rows passes again in both
+full/plain builds. Their 24 state captures all succeed on the first attempt;
+maximum capture times are 18672/15736 microseconds. These runs preserve the same
+control/draft during preedit resize and exact source/history checks. They do not
+reproduce the earlier transient absence, so the original cause remains
+unproven. The pending-scene witness establishes the newly handled boundary;
+the earlier failed native capture remains in the previous IME archive.
+
+Transfer ignored `target/editor-handoff/gtk-capture-ready-replay.tar.gz`
+separately for 141 checksum-verified payloads, four terminal run roots, exact
+verifier/private adapter/binary variants, raw states/PNGs, helpers and ledgers.
+SHA-256: `49ae1dfc8d89422aa6de891602aa31449e07465bfda0d8f3c1d390f433a5540f`.
+Owned native runners finish without timeout and reap Xvfb; the service driver
+stops/reaps its owned clients/services/display. Earlier archives retain runtime
+prerequisites. Production cache integration, general shaping/styles,
+cache-aware accessibility/peers and memory/latency acceptance remain open,
+alongside native Apple/Windows checks and the overall shared-editor goal.
+
 ### GTK cached wrapped rows under real IBus composition — 2026-12-01
 
 The maintained service driver adds `--wrapped-wide` with `--wide-only

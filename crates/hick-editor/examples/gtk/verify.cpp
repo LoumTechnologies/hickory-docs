@@ -139,6 +139,20 @@ std::vector<uint8_t> capture_text_view(GtkWindow *window, GtkTextView *view,
     return capture_widget(window, GTK_WIDGET(view), path, false, scene_path);
 }
 
+std::pair<gint64, int> capture_ready_frame(GtkWindow *window, GtkWidget *widget, const std::filesystem::path &path) {
+    const auto began = g_get_monotonic_time();
+    const auto deadline = began + 500 * G_TIME_SPAN_MILLISECOND;
+    int attempts = 0;
+    for (;;) {
+        ++attempts;
+        if (!capture_widget(window, widget, path, true).empty())
+            return {g_get_monotonic_time() - began, attempts};
+        require(g_get_monotonic_time() < deadline, "GTK frame remained unavailable for 500 ms");
+        while (g_main_context_iteration(nullptr, FALSE)) {}
+        g_usleep(1000);
+    }
+}
+
 // Match the editor's native viewport allocation; the independent stock buffer
 // still owns all text behavior, selection, rendering and pointer conventions.
 GtkTextView *mount_stock_view(GtkWindow *window, std::string_view text, GtkWrapMode wrap) {
@@ -4229,6 +4243,30 @@ void check_accessible_text(GtkWindow *window, const std::filesystem::path &direc
 #endif
 }
 
+void check_capture_readiness(GtkWindow *window, const std::filesystem::path &directory) {
+    auto *view = mount_stock_view(window, "capture readiness café 🐝\n", GTK_WRAP_WORD_CHAR);
+    gtk_widget_set_visible(GTK_WIDGET(view), FALSE); settle_viewport();
+    g_idle_add(+[](gpointer data) -> gboolean {
+        gtk_widget_set_visible(GTK_WIDGET(data), TRUE); return G_SOURCE_REMOVE;
+    }, view);
+    const auto [wait, attempts] = capture_ready_frame(window, GTK_WIDGET(view), directory / "ready.png");
+    require(attempts > 1, "Capture readiness did not exercise a pending native frame");
+    GtkTextIter first, last; auto *buffer = gtk_text_view_get_buffer(view);
+    gtk_text_buffer_get_bounds(buffer, &first, &last);
+    const std::unique_ptr<char, decltype(&g_free)> text(gtk_text_buffer_get_text(buffer, &first, &last, TRUE), g_free);
+    require(text && std::string_view(text.get()) == "capture readiness café 🐝\n", "Waiting for capture changed native text");
+    gtk_widget_set_visible(GTK_WIDGET(view), FALSE); settle_viewport();
+    bool refused = false;
+    const auto began = g_get_monotonic_time();
+    try { capture_ready_frame(window, GTK_WIDGET(view), directory / "unavailable.png"); }
+    catch (const std::runtime_error &error) { refused = std::string_view(error.what()) == "GTK frame remained unavailable for 500 ms"; }
+    const auto elapsed = g_get_monotonic_time() - began;
+    require(refused && elapsed >= 500 * G_TIME_SPAN_MILLISECOND && elapsed < 2 * G_TIME_SPAN_SECOND
+        && !std::filesystem::exists(directory / "unavailable.png"), "Unavailable capture did not fail within its bound");
+    std::ofstream receipt(directory / "readiness.ini");
+    receipt << "readyAttempts=" << attempts << "\nreadyWaitUs=" << wait << "\nunavailableWaitUs=" << elapsed << "\nrefused=1\n";
+}
+
 void check_ime_lifecycle(GtkWindow* window) {
     const std::string source = "one café 🐝\r\nlast";
     const auto context_for = [](GtkTextView* view) {
@@ -4456,6 +4494,8 @@ int service_ime_client(const std::string& profile, const std::filesystem::path& 
             if (action && std::string_view(action.get()) == "online") editor_resume_room(state.editor);
 #endif
             settle_viewport();
+            const auto [capture_wait, capture_attempts] = capture_ready_frame(state.window, GTK_WIDGET(state.view),
+                state.directory / ("frame-" + std::to_string(serial) + ".png"));
             GtkTextIter first, last, caret, anchor;
             gtk_text_buffer_get_bounds(state.buffer, &first, &last);
             const std::unique_ptr<gchar, decltype(&g_free)> text(gtk_text_buffer_get_text(state.buffer, &first, &last, TRUE), g_free);
@@ -4504,6 +4544,7 @@ int service_ime_client(const std::string& profile, const std::filesystem::path& 
             const auto json = "{\"serial\":" + std::to_string(serial) + ",\"source\":" + ime_json(source) + ",\"nativeText\":" + ime_json(text.get())
                 + ",\"sourceHead\":" + (source_head ? std::to_string(*source_head) : "null") + ",\"contextScalars\":" + (source_head ? std::to_string(context_scalars) : "null")
                 + ",\"sourceColumn\":" + (state.editor ? std::to_string(gtk_adjustment_get_value(editor_source_columns(state.editor))) : "null")
+                + ",\"captureWaitUs\":" + std::to_string(capture_wait) + ",\"captureAttempts\":" + std::to_string(capture_attempts)
                 + ",\"width\":" + std::to_string(gtk_widget_get_width(GTK_WIDGET(state.window)))
                 + ",\"visibleNativeUtf16\":" + std::to_string(offset(visible_native))
                 + ",\"caretBufferRect\":" + rectangle_json(caret_rect)
@@ -4516,7 +4557,6 @@ int service_ime_client(const std::string& profile, const std::filesystem::path& 
                 + ",\"visualRows\":" + std::to_string(rows) + ",\"logicalRows\":" + std::to_string(gtk_text_buffer_get_line_count(state.buffer))
                 + ",\"roomState\":" + room + ",\"peerSelection\":" + peer
                 + ",\"events\":" + array(state.events) + ",\"keys\":" + array(state.keys) + ",\"insertions\":" + array(state.insertions) + '}';
-            capture_text_view(state.window, state.view, state.directory / ("frame-" + std::to_string(serial) + ".png"));
             require(g_file_set_contents_full((state.directory / ("state-" + std::to_string(serial) + ".json")).c_str(), json.data(), json.size(), G_FILE_SET_CONTENTS_CONSISTENT, 0600, nullptr), "Could not save GTK IME state");
         } catch (const std::exception& error) { state.error = error.what(); g_main_loop_quit(state.loop); }
         return G_SOURCE_CONTINUE;
@@ -4930,6 +4970,13 @@ int main(int argc, char **argv) {
             return service_ime_client(argv[2], argv[3], argv[4], static_cast<uint32_t>(std::stoul(argv[5])));
         if (argc == 4 && std::string_view(argv[1]) == "--ime-client")
             return service_ime_client(argv[2], argv[3]);
+        if (argc == 3 && std::string_view(argv[1]) == "--capture-readiness-only") {
+            const auto directory = std::filesystem::path(argv[2]);
+            require(std::filesystem::create_directory(directory), "Supply a new capture readiness directory");
+            require(gtk_init_check(), "GTK could not open a display");
+            auto *window = GTK_WINDOW(gtk_window_new()); gtk_window_set_default_size(window, 320, 216);
+            check_capture_readiness(window, directory); gtk_window_destroy(window); return 0;
+        }
         if (argc == 2 && std::string_view(argv[1]) == "--ime-lifecycle-only") {
             require(gtk_init_check(), "GTK could not open a display");
             auto* window = GTK_WINDOW(gtk_window_new());
