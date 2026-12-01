@@ -5876,4 +5876,66 @@ plain library, private adapter/verifier/binary, focused test/build logs, helpers
 four raw event/source/query roots and screenshots. SHA-256:
 `bb179a79d5c8698207a24570c8d822083c3654cfc2a07f43007e8eed034ad525`.
 
+### Publish plain GTK native actions atomically — 2026-12-01
+
+The shipping GTK adapter now stages a plain editor's native user action in
+immutable source previews while GTK updates the existing text widget immediately.
+Public source snapshots retain the original revision until the action ends.
+A changed-interval envelope combines deletion/insertion or disjoint native
+signals into one guarded source replacement and one history checkpoint. Recheck
+editability and the original source revision at commit. A refused signal or
+commit discards the preview and reinstalls authoritative source, selection and
+reading state; it publishes no partial source revision.
+
+The replacement read is limited to `window_units` (32,768 UTF-16 units). A wider
+native action atomically shares its final rope through guarded restore instead
+of copying the entire changed envelope. That unusual path can lack a receipt.
+Source-revision checks still reject stale capabilities prepared for previews;
+text remains readable in the same native control. This is source publication
+atomicity, not a new rendering or save-success claim.
+
+The maintained `--plain-atomic-actions NEW_DIRECTORY` gate passes against exact
+shipping adapter bytes in plain and feature-enabled GTK builds. It checks:
+
+- Astral selected replacement exposes the original source between delete/insert,
+  then publishes one exact receipt and supports one-step Undo/Redo.
+- Editability revoked at commit, a refused insertion and an oversized second
+  signal preserve the original source revision and directed selection.
+- Disjoint head/tail edits produce the correct common replacement envelope.
+- A 1,200-row two-window action exceeds the envelope budget, shares its final
+  rope without inventing a receipt, and still undoes in one step.
+
+An actual pre-change adapter fails the new gate at `Selection deletion escaped
+its pending native action`. That failure is retained beside positive receipts.
+Both current builds also match stock GTK text, selection, caret geometry and
+pixels for nine native action states. The plain optional-capability/Input/Undo/
+source-Copy gate and the feature-enabled two-replica action gate pass. The full
+Rust library is freshly built with `ffi,collaboration,markdown`; the plain build
+keeps Yrs and Markdown unavailable. Native library paths were independently
+checked with the loader.
+
+A separate private accessibility/row-cache adapter receives the same publication
+change. External astral and Return runs pass all existing event/source/selection/
+word/count/geometry checks. Selected replacement, its Undo and its Redo now each
+use a 14-byte delta instead of the earlier 330,226-byte full reconciliation;
+ordinary astral history remains 10 bytes per change, and Return history 8.
+This counter describes notification difference discovery, not whole-operation
+latency, allocations, getter scans or worker work.
+
+The intentional Hickory difference is explicit: a native user action publishes
+source at its guarded outer boundary, and loss of write authority rolls back
+that whole action. GTK's text widget still applies its native signals promptly.
+The private whole-source accessibility implementation is not promoted by this
+production source-publication fix. General burst/IME/peer notifications, wide
+fallback reconciliation, rich styles/scale, large-file timing/memory and native
+Apple/Windows verification remain open with the full editor goal.
+
+Nine final roots finish without timeout and reap owned Xvfb processes under
+`G_DEBUG=fatal-criticals`; only the pre-change control intentionally exits one.
+Transfer ignored `target/editor-handoff/gtk-atomic-replay.tar.gz` separately:
+213 checksum-verified payloads retain exact production/baseline/private sources
+and binaries, plain/full libraries, both verifier revisions, build helpers/logs,
+all nine raw roots, state receipts and screenshots. SHA-256:
+`4c616cf0454fec0dc5660251d48edd703f381ca220110caa9ac76ed7fbf4d065`.
+
 </book:doc>

@@ -713,6 +713,9 @@ public:
                        std::optional<size_t> anchor_after = std::nullopt);
     bool replace_source(const HickEditorSnapshot *base, size_t first, size_t last, std::string_view text);
     bool stage_native_edit(size_t first, size_t last, std::string_view text, size_t inserted_units);
+    struct Draft { size_t first, old_end, new_end; };
+    std::optional<Draft> plain_draft;
+    bool finish_plain_action(const Checkpoint &before, bool failed);
     Snapshot retain_source() const;
     const HickEditorSnapshot *published_snapshot() const;
     bool is_collaborative() const;
@@ -750,9 +753,6 @@ public:
     };
     void resolve_peer_caret(PeerCaret &peer) const;
     void refresh_peer_highlight(PeerCaret &peer);
-    struct Draft {
-        size_t first, old_end, new_end;
-    };
     std::unique_ptr<HickEditorReplica, decltype(&hick_editor_replica_close)>
         replica{nullptr, hick_editor_replica_close};
     std::optional<Draft> draft;
@@ -1785,8 +1785,8 @@ bool Editor::remember_reading_position() {
 Retain the rope snapshot and directed selection at both ends of GTK's
 outermost user action. A selection replacement can emit a deletion and an
 insertion, so finish history at the end of that whole action. When an
-edit is refused after a prior signal changed the source, restore the
-pre-action checkpoint. Edits without a user action finish on GTK's
+edit is refused after a prior signal changed the draft, discard that draft
+and reinstall the pre-action checkpoint. Edits without a user action finish on GTK's
 changed signal. New edits after undo remove the redo branch.
 
 The native text widget routes its keyboard shortcuts and context-menu
@@ -1813,6 +1813,22 @@ only for such an edit; this keeps a restored character from remaining clipped
 without snapping the saved reading origin to the caret. Original typing keeps
 GTK's own automatic scroll behavior. Parked off-window selections do not
 authorize a reveal of their clamped native endpoints.
+
+For a plain editor, keep native user-action changes in immutable previews while
+GTK immediately updates its existing text widget. Public source readers retain
+the pre-action revision until the entire action commits. Track the union of its
+changed UTF-16 interval, including intervening untouched text for disjoint native
+signals. At action end, replace that interval once against the original source
+revision. A selection deletion plus insertion then has one source receipt and
+one Undo checkpoint, without exposing an intermediate deletion as published text.
+
+Read at most the normal window budget for that replacement. If an unusual action
+spans more draft text, atomically share its final rope through guarded restore;
+that path may lack a change receipt but does not copy the whole envelope. Check
+current editability and the original revision at commit. If any signal or commit
+is refused, discard the preview and reinstall the authoritative source with its
+original directed selection and reading mark. Cancel capabilities prepared for
+the preview revision and let them attach to the final published revision later.
 
 <gtkhost:copy id="editor-gtk-history">
 Checkpoint Editor::checkpoint() const {
@@ -1870,6 +1886,31 @@ void Editor::update_history_actions() {
     update_find_actions();
 }
 
+bool Editor::finish_plain_action(const Checkpoint &before, bool failed) {
+    const auto staged = std::exchange(plain_draft, std::nullopt);
+    if (!staged) return true;
+    bool committed = false;
+    if (!failed && gtk_text_view_get_editable(view)) {
+        if (staged->new_end - staged->first <= window_units) {
+            const auto replacement = read(snapshot.get(), staged->first, staged->new_end);
+            if (replacement)
+                committed = replace_source(before.source.get(), staged->first, staged->old_end, *replacement);
+        } else {
+            // An unusually wide action still publishes atomically by sharing
+            // rope nodes; it does not copy an unbounded envelope on the UI path.
+            committed = hick_editor_restore(source.get(), before.source.get(), snapshot.get()) == HICK_EDITOR_OK;
+            if (committed) snapshot = retain_source();
+        }
+    }
+    if (!committed) {
+        snapshot = retain_source();
+        if (!show_checkpoint(before)) show(0);
+    }
+    rich_changed();
+    update_history_actions();
+    return committed;
+}
+
 void Editor::finish_action() {
     auto before = std::exchange(pending, std::nullopt);
     schedule_primary();
@@ -1882,6 +1923,7 @@ void Editor::finish_action() {
         finish_replica_action(*before, failed);
         return;
     }
+    if (before && plain_draft && !finish_plain_action(*before, failed)) return;
     if (!before || hick_editor_snapshot_matches(before->source.get(), snapshot.get()))
         return;
     if (failed) {
@@ -3325,6 +3367,14 @@ selection and viewport with Yrs anchors. Resolve them on the new revision
 and remount the bounded source window. Return Busy during a native action
 or IM preedit so the transport can retry when GTK is ready.
 
+The shared publication helpers below also stage plain native actions in
+immutable previews. Their local branch tracks a changed interval without
+publishing it until `finish_plain_action` commits against the original revision;
+`published_snapshot` keeps source readers on that original during the action.
+An empty preview clones the exact draft revision for internal retained readers.
+The replica branch continues to publish one Yrs transaction at its own guarded
+boundary; source and native selection readers remain busy until either completes.
+
 <gtkhost:copy id="editor-gtk-collaboration">
 #ifdef HICK_EDITOR_GTK_COLLABORATION
 using Blob = std::unique_ptr<HickEditorBlob, decltype(&hick_editor_blob_close)>;
@@ -3549,6 +3599,9 @@ void Editor::replay_replica(bool) {}
 #endif
 
 Snapshot Editor::retain_source() const {
+    if (plain_draft)
+        // An empty preview retains the exact immutable draft revision.
+        return {hick_editor_preview_replace(snapshot.get(), 0, 0, nullptr, 0), hick_editor_release};
 #ifdef HICK_EDITOR_GTK_COLLABORATION
     if (replica && !draft)
         return {hick_editor_replica_snapshot(replica.get()), hick_editor_release};
@@ -3557,6 +3610,7 @@ Snapshot Editor::retain_source() const {
 }
 
 const HickEditorSnapshot *Editor::published_snapshot() const {
+    if (plain_draft && pending) return pending->source.get();
 #ifdef HICK_EDITOR_GTK_COLLABORATION
     if (draft && pending)
         return pending->source.get();
@@ -3609,7 +3663,17 @@ bool Editor::stage_native_edit(size_t first, size_t last, std::string_view text,
         return true;
     }
 #endif
-    return replace_source(snapshot.get(), first, last, text);
+    if (!grouping) return replace_source(snapshot.get(), first, last, text);
+    Snapshot next(hick_editor_preview_replace(snapshot.get(), first, last, bytes(text), text.size()), hick_editor_release);
+    if (!next) return false;
+    if (plain_draft) {
+        const auto through = std::max(plain_draft->new_end, last);
+        plain_draft->first = std::min(plain_draft->first, first);
+        plain_draft->old_end += through - plain_draft->new_end;
+        plain_draft->new_end = through - (last - first) + inserted_units;
+    } else plain_draft = Draft{first, last, first + inserted_units};
+    snapshot = std::move(next);
+    return true;
 }
 </gtkhost:copy>
 
@@ -8875,6 +8939,15 @@ without moving selection, changing revision or making the editor read-only.
 The focused mode explicitly refuses feature-enabled builds rather than passing
 by skipping those assertions.
 
+`--plain-atomic-actions NEW_DIRECTORY` also runs in feature-enabled builds with
+a plain editor. Observe the original source between native deletion and
+insertion, then require one exact astral replacement receipt and single-step
+Undo/Redo. A refused signal or revoked editability at commit must keep the
+original source revision and directed selection. Disjoint edits share a bounded
+envelope; a deliberately distant two-window action uses atomic rope restore,
+returns no invented receipt and still undoes in one step. Retain captures and a
+terminal receipt so success is tied to these explicit cases.
+
 <gtkhost:copy id="editor-gtk-plain-replay">
 #if !defined(HICK_EDITOR_GTK_MARKDOWN) && !defined(HICK_EDITOR_GTK_COLLABORATION)
 void check_plain_editor(GtkWindow *window) {
@@ -8912,6 +8985,85 @@ void check_plain_editor(GtkWindow *window) {
     std::cout << "Plain GTK host refused unavailable capabilities and retained native input, Undo and exact source Copy\n";
 }
 #endif
+
+void check_plain_atomic_actions(GtkWindow *window, const std::filesystem::path &directory) {
+    require(std::filesystem::create_directory(directory), "Supply a new atomic-action directory");
+    const std::string original = "A🐝\r\nB";
+    auto *editor = mount(window, original); auto *view = editor_text_view(editor); auto *buffer = native(editor);
+    const auto before = editor_capture_source(editor);
+    GtkTextIter first, last;
+    gtk_text_buffer_get_iter_at_offset(buffer, &first, 1); gtk_text_buffer_get_iter_at_offset(buffer, &last, 2);
+    gtk_text_buffer_select_range(buffer, &first, &last);
+    gtk_text_buffer_begin_user_action(buffer);
+    gtk_text_buffer_delete_selection(buffer, TRUE, TRUE);
+    require(hick_editor_snapshot_matches(before.get(), editor_snapshot(editor)) && !editor_capture_source(editor),
+        "Selection deletion escaped its pending native action");
+    gtk_text_buffer_insert_at_cursor(buffer, "👝", -1);
+    require(hick_editor_snapshot_matches(before.get(), editor_snapshot(editor)), "Selection insertion published before commit");
+    gtk_text_buffer_end_user_action(buffer);
+    check_text(editor, "A👝\r\nB");
+    HickEditorRange removed{}, inserted{};
+    require(hick_editor_snapshot_change(editor_snapshot(editor), before.get(), &removed, &inserted) == HICK_EDITOR_OK
+        && removed.start == 1 && removed.end == 5 && inserted.start == 1 && inserted.end == 5,
+        "Grouped selected replacement did not publish one exact source receipt");
+    capture_ready_frame(window, GTK_WIDGET(view), directory / "replacement.png");
+    require(gtk_widget_activate_action(GTK_WIDGET(view), "text.undo", nullptr), "Grouped replacement Undo unavailable");
+    check_text(editor, original);
+    require(gtk_widget_activate_action(GTK_WIDGET(view), "text.redo", nullptr), "Grouped replacement Redo unavailable");
+    check_text(editor, "A👝\r\nB");
+    for (int refusal : {0, 1, 2}) {
+        editor = mount(window, original); view = editor_text_view(editor); buffer = native(editor);
+        const auto source = editor_capture_source(editor); const auto selected = editor_source_selection(editor).value();
+        gtk_text_buffer_begin_user_action(buffer);
+        gtk_text_buffer_get_iter_at_offset(buffer, &first, 1); gtk_text_buffer_get_iter_at_offset(buffer, &last, 2);
+        gtk_text_buffer_delete(buffer, &first, &last);
+        if (refusal < 2) gtk_text_view_set_editable(view, FALSE);
+        if (refusal == 1) g_signal_emit_by_name(view, "insert-at-cursor", "x");
+        if (refusal == 2) {
+            const std::string oversized(32769, 'x');
+            gtk_text_buffer_insert_at_cursor(buffer, oversized.data(), oversized.size());
+        }
+        gtk_text_buffer_end_user_action(buffer);
+        check_text(editor, original);
+        const auto after = editor_source_selection(editor).value();
+        require(hick_editor_snapshot_matches(source.get(), editor_snapshot(editor)) && selected.anchor == after.anchor
+            && selected.caret == after.caret && bool(gtk_text_view_get_editable(view)) == (refusal == 2),
+            "Refused native action changed published revision, selection or editability");
+        capture_ready_frame(window, GTK_WIDGET(view), directory / (refusal == 0 ? "refused-commit.png" : refusal == 1 ? "refused-signal.png" : "refused-oversize.png"));
+    }
+    editor = mount(window, "abcdef\r\n"); buffer = native(editor);
+    const auto disjoint = editor_capture_source(editor);
+    gtk_text_buffer_begin_user_action(buffer);
+    gtk_text_buffer_get_start_iter(buffer, &first); gtk_text_buffer_insert(buffer, &first, "X", 1);
+    gtk_text_buffer_get_end_iter(buffer, &last); gtk_text_buffer_insert(buffer, &last, "Y", 1);
+    check_text(editor, "abcdef\r\n");
+    gtk_text_buffer_end_user_action(buffer);
+    check_text(editor, "Xabcdef\r\nY");
+    require(hick_editor_snapshot_change(editor_snapshot(editor), disjoint.get(), &removed, &inserted) == HICK_EDITOR_OK
+        && removed.start == 0 && removed.end == 8 && inserted.start == 0 && inserted.end == 10,
+        "Disjoint native edits lost their common source envelope");
+    std::string large;
+    for (int row = 0; row < 1200; ++row) large += std::string(70, 'a') + "\r\n";
+    editor = mount(window, large); buffer = native(editor);
+    const auto wide = editor_capture_source(editor);
+    gtk_text_buffer_begin_user_action(buffer);
+    gtk_text_buffer_get_start_iter(buffer, &first); gtk_text_buffer_insert(buffer, &first, "X", 1);
+    require(editor_reveal(editor, hick_editor_utf16_length(wide.get()) + 1), "Could not reveal wide action tail");
+    g_signal_emit_by_name(editor_text_view(editor), "insert-at-cursor", "Y");
+    check_text(editor, large);
+    gtk_text_buffer_end_user_action(buffer);
+    check_text(editor, "X" + large + "Y");
+    removed = {71,72}; inserted = {81,82};
+    require(hick_editor_snapshot_change(editor_snapshot(editor), wide.get(), &removed, &inserted) == HICK_EDITOR_INVALID
+        && removed.start == 71 && removed.end == 72 && inserted.start == 81 && inserted.end == 82,
+        "Wide atomic restore invented a replacement receipt");
+    require(gtk_widget_activate_action(GTK_WIDGET(editor_text_view(editor)), "text.undo", nullptr), "Wide action Undo unavailable");
+    check_text(editor, large);
+    capture_ready_frame(window, GTK_WIDGET(editor_text_view(editor)), directory / "wide-undo.png");
+    std::ofstream receipt(directory / "atomic.txt");
+    receipt << "selectionReplacement=1\nmidActionSourceStable=1\nrefusedSignal=1\nrefusedOversize=1\nrefusedCommit=1\ndisjointEnvelope=1\nwideRestore=1\nwideUndo=1\n";
+    require(bool(receipt), "Could not retain atomic-action receipt");
+}
 
 </gtkhost:copy>
 
@@ -12026,6 +12178,11 @@ int main(int argc, char **argv) {
             check_ime_lifecycle(window);
             gtk_window_destroy(window);
             return 0;
+        }
+        if (argc == 3 && std::string_view(argv[1]) == "--plain-atomic-actions") {
+            require(gtk_init_check(), "GTK could not open a display");
+            auto *window = GTK_WINDOW(gtk_window_new()); gtk_window_set_default_size(window, 320, 216);
+            check_plain_atomic_actions(window, argv[2]); gtk_window_destroy(window); return 0;
         }
         if (argc == 2 && std::string_view(argv[1]) == "--plain-only") {
 #if !defined(HICK_EDITOR_GTK_MARKDOWN) && !defined(HICK_EDITOR_GTK_COLLABORATION)

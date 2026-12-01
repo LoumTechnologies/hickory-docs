@@ -538,6 +538,9 @@ public:
                        std::optional<size_t> anchor_after = std::nullopt);
     bool replace_source(const HickEditorSnapshot *base, size_t first, size_t last, std::string_view text);
     bool stage_native_edit(size_t first, size_t last, std::string_view text, size_t inserted_units);
+    struct Draft { size_t first, old_end, new_end; };
+    std::optional<Draft> plain_draft;
+    bool finish_plain_action(const Checkpoint &before, bool failed);
     Snapshot retain_source() const;
     const HickEditorSnapshot *published_snapshot() const;
     bool is_collaborative() const;
@@ -575,9 +578,6 @@ public:
     };
     void resolve_peer_caret(PeerCaret &peer) const;
     void refresh_peer_highlight(PeerCaret &peer);
-    struct Draft {
-        size_t first, old_end, new_end;
-    };
     std::unique_ptr<HickEditorReplica, decltype(&hick_editor_replica_close)>
         replica{nullptr, hick_editor_replica_close};
     std::optional<Draft> draft;
@@ -1448,6 +1448,31 @@ void Editor::update_history_actions() {
     update_find_actions();
 }
 
+bool Editor::finish_plain_action(const Checkpoint &before, bool failed) {
+    const auto staged = std::exchange(plain_draft, std::nullopt);
+    if (!staged) return true;
+    bool committed = false;
+    if (!failed && gtk_text_view_get_editable(view)) {
+        if (staged->new_end - staged->first <= window_units) {
+            const auto replacement = read(snapshot.get(), staged->first, staged->new_end);
+            if (replacement)
+                committed = replace_source(before.source.get(), staged->first, staged->old_end, *replacement);
+        } else {
+            // An unusually wide action still publishes atomically by sharing
+            // rope nodes; it does not copy an unbounded envelope on the UI path.
+            committed = hick_editor_restore(source.get(), before.source.get(), snapshot.get()) == HICK_EDITOR_OK;
+            if (committed) snapshot = retain_source();
+        }
+    }
+    if (!committed) {
+        snapshot = retain_source();
+        if (!show_checkpoint(before)) show(0);
+    }
+    rich_changed();
+    update_history_actions();
+    return committed;
+}
+
 void Editor::finish_action() {
     auto before = std::exchange(pending, std::nullopt);
     schedule_primary();
@@ -1460,6 +1485,7 @@ void Editor::finish_action() {
         finish_replica_action(*before, failed);
         return;
     }
+    if (before && plain_draft && !finish_plain_action(*before, failed)) return;
     if (!before || hick_editor_snapshot_matches(before->source.get(), snapshot.get()))
         return;
     if (failed) {
@@ -2891,6 +2917,9 @@ void Editor::replay_replica(bool) {}
 #endif
 
 Snapshot Editor::retain_source() const {
+    if (plain_draft)
+        // An empty preview retains the exact immutable draft revision.
+        return {hick_editor_preview_replace(snapshot.get(), 0, 0, nullptr, 0), hick_editor_release};
 #ifdef HICK_EDITOR_GTK_COLLABORATION
     if (replica && !draft)
         return {hick_editor_replica_snapshot(replica.get()), hick_editor_release};
@@ -2899,6 +2928,7 @@ Snapshot Editor::retain_source() const {
 }
 
 const HickEditorSnapshot *Editor::published_snapshot() const {
+    if (plain_draft && pending) return pending->source.get();
 #ifdef HICK_EDITOR_GTK_COLLABORATION
     if (draft && pending)
         return pending->source.get();
@@ -2951,7 +2981,17 @@ bool Editor::stage_native_edit(size_t first, size_t last, std::string_view text,
         return true;
     }
 #endif
-    return replace_source(snapshot.get(), first, last, text);
+    if (!grouping) return replace_source(snapshot.get(), first, last, text);
+    Snapshot next(hick_editor_preview_replace(snapshot.get(), first, last, bytes(text), text.size()), hick_editor_release);
+    if (!next) return false;
+    if (plain_draft) {
+        const auto through = std::max(plain_draft->new_end, last);
+        plain_draft->first = std::min(plain_draft->first, first);
+        plain_draft->old_end += through - plain_draft->new_end;
+        plain_draft->new_end = through - (last - first) + inserted_units;
+    } else plain_draft = Draft{first, last, first + inserted_units};
+    snapshot = std::move(next);
+    return true;
 }
 #ifdef HICK_EDITOR_GTK_COLLABORATION
 bool Editor::on_local_caret(LocalReplicaUpdate callback) {

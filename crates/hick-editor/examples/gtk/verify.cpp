@@ -2953,6 +2953,85 @@ void check_plain_editor(GtkWindow *window) {
 }
 #endif
 
+void check_plain_atomic_actions(GtkWindow *window, const std::filesystem::path &directory) {
+    require(std::filesystem::create_directory(directory), "Supply a new atomic-action directory");
+    const std::string original = "A🐝\r\nB";
+    auto *editor = mount(window, original); auto *view = editor_text_view(editor); auto *buffer = native(editor);
+    const auto before = editor_capture_source(editor);
+    GtkTextIter first, last;
+    gtk_text_buffer_get_iter_at_offset(buffer, &first, 1); gtk_text_buffer_get_iter_at_offset(buffer, &last, 2);
+    gtk_text_buffer_select_range(buffer, &first, &last);
+    gtk_text_buffer_begin_user_action(buffer);
+    gtk_text_buffer_delete_selection(buffer, TRUE, TRUE);
+    require(hick_editor_snapshot_matches(before.get(), editor_snapshot(editor)) && !editor_capture_source(editor),
+        "Selection deletion escaped its pending native action");
+    gtk_text_buffer_insert_at_cursor(buffer, "👝", -1);
+    require(hick_editor_snapshot_matches(before.get(), editor_snapshot(editor)), "Selection insertion published before commit");
+    gtk_text_buffer_end_user_action(buffer);
+    check_text(editor, "A👝\r\nB");
+    HickEditorRange removed{}, inserted{};
+    require(hick_editor_snapshot_change(editor_snapshot(editor), before.get(), &removed, &inserted) == HICK_EDITOR_OK
+        && removed.start == 1 && removed.end == 5 && inserted.start == 1 && inserted.end == 5,
+        "Grouped selected replacement did not publish one exact source receipt");
+    capture_ready_frame(window, GTK_WIDGET(view), directory / "replacement.png");
+    require(gtk_widget_activate_action(GTK_WIDGET(view), "text.undo", nullptr), "Grouped replacement Undo unavailable");
+    check_text(editor, original);
+    require(gtk_widget_activate_action(GTK_WIDGET(view), "text.redo", nullptr), "Grouped replacement Redo unavailable");
+    check_text(editor, "A👝\r\nB");
+    for (int refusal : {0, 1, 2}) {
+        editor = mount(window, original); view = editor_text_view(editor); buffer = native(editor);
+        const auto source = editor_capture_source(editor); const auto selected = editor_source_selection(editor).value();
+        gtk_text_buffer_begin_user_action(buffer);
+        gtk_text_buffer_get_iter_at_offset(buffer, &first, 1); gtk_text_buffer_get_iter_at_offset(buffer, &last, 2);
+        gtk_text_buffer_delete(buffer, &first, &last);
+        if (refusal < 2) gtk_text_view_set_editable(view, FALSE);
+        if (refusal == 1) g_signal_emit_by_name(view, "insert-at-cursor", "x");
+        if (refusal == 2) {
+            const std::string oversized(32769, 'x');
+            gtk_text_buffer_insert_at_cursor(buffer, oversized.data(), oversized.size());
+        }
+        gtk_text_buffer_end_user_action(buffer);
+        check_text(editor, original);
+        const auto after = editor_source_selection(editor).value();
+        require(hick_editor_snapshot_matches(source.get(), editor_snapshot(editor)) && selected.anchor == after.anchor
+            && selected.caret == after.caret && bool(gtk_text_view_get_editable(view)) == (refusal == 2),
+            "Refused native action changed published revision, selection or editability");
+        capture_ready_frame(window, GTK_WIDGET(view), directory / (refusal == 0 ? "refused-commit.png" : refusal == 1 ? "refused-signal.png" : "refused-oversize.png"));
+    }
+    editor = mount(window, "abcdef\r\n"); buffer = native(editor);
+    const auto disjoint = editor_capture_source(editor);
+    gtk_text_buffer_begin_user_action(buffer);
+    gtk_text_buffer_get_start_iter(buffer, &first); gtk_text_buffer_insert(buffer, &first, "X", 1);
+    gtk_text_buffer_get_end_iter(buffer, &last); gtk_text_buffer_insert(buffer, &last, "Y", 1);
+    check_text(editor, "abcdef\r\n");
+    gtk_text_buffer_end_user_action(buffer);
+    check_text(editor, "Xabcdef\r\nY");
+    require(hick_editor_snapshot_change(editor_snapshot(editor), disjoint.get(), &removed, &inserted) == HICK_EDITOR_OK
+        && removed.start == 0 && removed.end == 8 && inserted.start == 0 && inserted.end == 10,
+        "Disjoint native edits lost their common source envelope");
+    std::string large;
+    for (int row = 0; row < 1200; ++row) large += std::string(70, 'a') + "\r\n";
+    editor = mount(window, large); buffer = native(editor);
+    const auto wide = editor_capture_source(editor);
+    gtk_text_buffer_begin_user_action(buffer);
+    gtk_text_buffer_get_start_iter(buffer, &first); gtk_text_buffer_insert(buffer, &first, "X", 1);
+    require(editor_reveal(editor, hick_editor_utf16_length(wide.get()) + 1), "Could not reveal wide action tail");
+    g_signal_emit_by_name(editor_text_view(editor), "insert-at-cursor", "Y");
+    check_text(editor, large);
+    gtk_text_buffer_end_user_action(buffer);
+    check_text(editor, "X" + large + "Y");
+    removed = {71,72}; inserted = {81,82};
+    require(hick_editor_snapshot_change(editor_snapshot(editor), wide.get(), &removed, &inserted) == HICK_EDITOR_INVALID
+        && removed.start == 71 && removed.end == 72 && inserted.start == 81 && inserted.end == 82,
+        "Wide atomic restore invented a replacement receipt");
+    require(gtk_widget_activate_action(GTK_WIDGET(editor_text_view(editor)), "text.undo", nullptr), "Wide action Undo unavailable");
+    check_text(editor, large);
+    capture_ready_frame(window, GTK_WIDGET(editor_text_view(editor)), directory / "wide-undo.png");
+    std::ofstream receipt(directory / "atomic.txt");
+    receipt << "selectionReplacement=1\nmidActionSourceStable=1\nrefusedSignal=1\nrefusedOversize=1\nrefusedCommit=1\ndisjointEnvelope=1\nwideRestore=1\nwideUndo=1\n";
+    require(bool(receipt), "Could not retain atomic-action receipt");
+}
+
 #ifdef HICK_EDITOR_GTK_ROOMS
 // Markers coordinate replay phases only; document and presence cross the real
 // WebSocket server. Keep pumping this process's own GTK context while waiting.
@@ -5427,6 +5506,11 @@ int main(int argc, char **argv) {
             check_ime_lifecycle(window);
             gtk_window_destroy(window);
             return 0;
+        }
+        if (argc == 3 && std::string_view(argv[1]) == "--plain-atomic-actions") {
+            require(gtk_init_check(), "GTK could not open a display");
+            auto *window = GTK_WINDOW(gtk_window_new()); gtk_window_set_default_size(window, 320, 216);
+            check_plain_atomic_actions(window, argv[2]); gtk_window_destroy(window); return 0;
         }
         if (argc == 2 && std::string_view(argv[1]) == "--plain-only") {
 #if !defined(HICK_EDITOR_GTK_MARKDOWN) && !defined(HICK_EDITOR_GTK_COLLABORATION)
