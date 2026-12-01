@@ -378,6 +378,56 @@ Wayland, and other explicitly unverified cases in the record remain visible
 follow-ups. Platform variants such as Android ARM/16 KB pages are additional
 unverified configurations, not evidence that the tested x86_64 emulator failed.
 
+### GTK wrapped raster gap traced to fractional layout origins — 2026-12-01
+
+The maintained EOF oracle now retains optional native `.node` render scenes and
+raw double-valued scroll adjustment fields beside its images and integer
+geometry. Other witnesses keep their existing capture behavior. The scene text
+is diagnostic and may round printed coordinates; private probe receipts also
+retain precise GSK getter values. Reconstruction and owning explanations remain
+in the existing GTK source entry. The production layout adapter is unchanged.
+
+The prior bracket fixture's 27,462 differing pixels conceal a fractional origin
+error despite equal rows, hit grids and integer caret coordinates. Stock's last
+text baseline is 197.13671875 viewport pixels; the private slice's is
+196.4365234375. Their integer scroll values differ by 20,207, while the cached
+omitted-row origin carries a 718/1024-pixel remainder. The raw final baseline
+difference is 717/1024; preserving Pango's remainder can still give identical
+raster pixels despite that 1/1024 float-coordinate difference.
+
+A controlled native scroll subtraction of 0.701171875 records adjustment value
+2888.298828125, but GTK's scene translation becomes -2888. It leaves 24,561
+differing pixels. The opposite-sign request clamps at the old maximum; it is
+not an unconstrained negative-translation experiment. A synthetic-prefix rise
+of either 717 or 718 Pango units instead removes all 27,462 differing pixels,
+while source bytes, rows, hit grids, bracket target and zero advance still pass.
+These runs still force the previously known opening bracket.
+
+A second private adapter derives the remainder from cached native Pango row
+origins rather than a fixture constant. At this font, allocation and X11/cairo
+configuration, bracket, LTR, override, isolate-rtl and fsi-rtl frames match stock
+exactly in decoded RGBA. Numeric RTL still differs by 28,415 pixels. Its forced
+zero-rise control has identical pixels and the same last baseline as automatic
+rise, so this prefix mechanism does not preserve the origin there. All six
+fixtures pass the context and width gates; raster equality remains a separate diagnostic, not an
+acceptance gate. This is progress toward rendering parity, not complete layout.
+
+Both rebuilt production profiles retain the intended bracket-context failure
+and pass the separate EOF diagnostic, now emitting native scenes and raw scroll
+values. All 17 archived runs finish without timeout and reap owned servers.
+Transfer ignored `target/editor-handoff/gtk-wrapped-origin-phase.tar.gz`
+separately if needed: 256 checksum-verified payloads retain exact control/manual/
+automatic source and binary pairs, production full/plain pairs, scenes, images,
+metrics, libraries and run ledger. SHA-256:
+`2ff90a00889dd9557597d0aed92a6a11f93389b65a638192ff7888e041ac9fde`.
+
+Next, preserve native fractional origins even when control-only prefix metrics
+do not carry them in RTL. Keep the cache private until that mechanism, general
+bracket inference, editing/IME, accessibility, peer traffic, arbitrary styles
+and memory are verified. Those private adapters predate the PRIMARY repair;
+port a verified mechanism into current source rather than replacing the whole
+production adapter with a probe. The original cross-platform goal remains open.
+
 ### GTK PRIMARY now exports immutable whole-source selections — 2026-12-01
 
 This repair supersedes the preceding PRIMARY-export gap. The adapter now offers

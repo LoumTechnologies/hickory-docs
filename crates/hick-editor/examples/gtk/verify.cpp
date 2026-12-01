@@ -107,7 +107,8 @@ void finish_native_gesture(GtkWidget *widget) {
 }
 
 std::vector<uint8_t> capture_widget(GtkWindow *window, GtkWidget *widget,
-                                    const std::filesystem::path &path = {}, bool allow_pending = false) {
+                                    const std::filesystem::path &path = {}, bool allow_pending = false,
+                                    const std::filesystem::path &scene_path = {}) {
     const auto width = gtk_widget_get_width(widget), height = gtk_widget_get_height(widget);
     const std::unique_ptr<GdkPaintable, decltype(&g_object_unref)> paintable(
         gtk_widget_paintable_new(widget), g_object_unref);
@@ -117,6 +118,8 @@ std::vector<uint8_t> capture_widget(GtkWindow *window, GtkWidget *widget,
         gtk_snapshot_free_to_node(snapshot), gsk_render_node_unref);
     if (!scene && allow_pending) return {};
     require(bool(scene), "Could not capture the mounted GTK editor");
+    if (!scene_path.empty())
+        require(gsk_render_node_write_to_file(scene.get(), scene_path.c_str(), nullptr), "Could not retain the GTK render nodes");
     graphene_rect_t bounds;
     graphene_rect_init(&bounds, 0, 0, width, height);
     const std::unique_ptr<GdkTexture, decltype(&g_object_unref)> texture(
@@ -132,8 +135,8 @@ std::vector<uint8_t> capture_widget(GtkWindow *window, GtkWidget *widget,
 }
 
 std::vector<uint8_t> capture_text_view(GtkWindow *window, GtkTextView *view,
-                                     const std::filesystem::path &path = {}) {
-    return capture_widget(window, GTK_WIDGET(view), path);
+                                     const std::filesystem::path &path = {}, const std::filesystem::path &scene_path = {}) {
+    return capture_widget(window, GTK_WIDGET(view), path, false, scene_path);
 }
 
 // Match the editor's native viewport allocation; the independent stock buffer
@@ -2261,6 +2264,10 @@ void capture_wrapped_eof_geometry(GtkWindow *window, GtkTextView *view, GtkWidge
     require(native == slice && (editor || native == full), "EOF Pango reference did not reproduce the native control");
     const std::unique_ptr<GKeyFile, decltype(&g_key_file_unref)> result(g_key_file_new(), g_key_file_unref);
     const auto number = [&](const char *key, gint64 value) { g_key_file_set_int64(result.get(), "geometry", key, value); };
+    auto *vertical = gtk_scrollable_get_vadjustment(GTK_SCROLLABLE(view));
+    g_key_file_set_double(result.get(), "geometry", "verticalValue", gtk_adjustment_get_value(vertical));
+    g_key_file_set_double(result.get(), "geometry", "verticalUpper", gtk_adjustment_get_upper(vertical));
+    g_key_file_set_double(result.get(), "geometry", "verticalPage", gtk_adjustment_get_page_size(vertical));
     number("sourceHead", head); number("sourceTail", tail); number("viewportX", visible.x); number("viewportY", visible.y);
     number("viewportWidth", visible.width); number("viewportHeight", visible.height); number("shapingWidth", width);
     GtkTextIter point;
@@ -2311,7 +2318,7 @@ void capture_wrapped_eof_geometry(GtkWindow *window, GtkTextView *view, GtkWidge
         if (!widths.empty()) g_key_file_set_integer_list(result.get(), "geometry", "inferredPrefixWidths", widths.data(), widths.size());
     }
     require(g_key_file_save_to_file(result.get(), (prefix.string() + ".ini").c_str(), nullptr), "Could not retain EOF geometry");
-    capture_text_view(window, view, prefix.string() + ".png");
+    capture_text_view(window, view, prefix.string() + ".png", prefix.string() + ".node");
     if (editor) {
         check_text(editor, fixture.source);
         require(editor_source_offset(editor, 0).value() == head, "EOF geometry changed its source window");
