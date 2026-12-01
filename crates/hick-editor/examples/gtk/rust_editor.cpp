@@ -386,6 +386,10 @@ public:
                 remember_horizontal_head();
             }
         }
+        // Keep the new slice's coordinates current before the next held-pointer hit.
+        // The deferred pass still refines the viewport after GTK's layout idles.
+        if (primary_selecting && queued_viewport && gtk_widget_get_mapped(GTK_WIDGET(view)))
+            apply_viewport(*queued_viewport);
         installing = false;
         schedule_scroll();
         refresh_peer_highlights();
@@ -495,6 +499,7 @@ public:
         rich_index{nullptr, hick_editor_table_index_close};
 #endif
     Viewport viewport(int inset = 0) const;
+    void apply_viewport(const Viewport &position);
     void schedule_scroll();
     void synchronize_scroll();
     bool scroll_wrapped_slice(bool down, const GdkRectangle &visible);
@@ -661,6 +666,43 @@ std::optional<std::string> Editor::native_input(size_t start, std::string_view t
     }
     return inserted;
 }
+void Editor::apply_viewport(const Viewport &position) {
+    GtkTextIter iter;
+    gtk_text_buffer_get_iter_at_mark(buffer, &iter, reveal_mark);
+    int top;
+    int inset = position.inset;
+    if (position.display_row) {
+        GdkRectangle glyph;
+        gtk_text_view_get_iter_location(view, &iter, &glyph);
+        top = glyph.y;
+        inset = std::min(inset, std::max(0, glyph.height - 1));
+    } else {
+        gtk_text_view_get_line_yrange(view, &iter, &top, nullptr);
+    }
+    const bool guarded = std::exchange(installing, true);
+    gtk_adjustment_set_value(vertical, top + inset);
+    double horizontal = position.horizontal;
+    if (position.source_column) {
+        const auto at = std::lower_bound(boundaries.begin(), boundaries.end(), *position.source_column);
+        if (at != boundaries.end() && *at == *position.source_column) {
+            GtkTextIter origin;
+            gtk_text_buffer_get_iter_at_offset(buffer, &origin, int(at - boundaries.begin()));
+            GdkRectangle glyph; gtk_text_view_get_iter_location(view, &origin, &glyph);
+            horizontal = glyph.x + position.horizontal;
+        }
+    }
+    gtk_adjustment_set_value(gtk_scrollable_get_hadjustment(GTK_SCROLLABLE(view)), horizontal);
+    if (position.source_column && horizontal_row) {
+        HickEditorRange row{};
+        if (hick_editor_line_utf16(snapshot.get(), *horizontal_row, &row) == HICK_EDITOR_OK && *position.source_column >= row.start)
+            gtk_adjustment_set_value(columns, double(*position.source_column - row.start));
+
+    }
+    installing = guarded;
+    if (position.reveal_caret && !parked)
+        gtk_text_view_scroll_mark_onscreen(view, gtk_text_buffer_get_insert(buffer));
+}
+
 Viewport Editor::viewport(int inset) const {
     return {inset, gtk_adjustment_get_value(gtk_scrollable_get_hadjustment(GTK_SCROLLABLE(view)))};
 }
@@ -811,42 +853,7 @@ void Editor::synchronize_scroll() {
         // GTK's pending mark scroll validates changed paragraph heights. Let it
         // run before applying a precise pixel inset against those new heights.
         if (std::exchange(prose_scroll_pending, false)) { schedule_scroll(); return; }
-        if (auto position = std::exchange(queued_viewport, std::nullopt)) {
-            GtkTextIter iter;
-            gtk_text_buffer_get_iter_at_mark(buffer, &iter, reveal_mark);
-            int top;
-            int inset = position->inset;
-            if (position->display_row) {
-                GdkRectangle glyph;
-                gtk_text_view_get_iter_location(view, &iter, &glyph);
-                top = glyph.y;
-                inset = std::min(inset, std::max(0, glyph.height - 1));
-            } else {
-                gtk_text_view_get_line_yrange(view, &iter, &top, nullptr);
-            }
-            installing = true;
-            gtk_adjustment_set_value(vertical, top + inset);
-            double horizontal = position->horizontal;
-            if (position->source_column) {
-                const auto at = std::lower_bound(boundaries.begin(), boundaries.end(), *position->source_column);
-                if (at != boundaries.end() && *at == *position->source_column) {
-                    GtkTextIter origin;
-                    gtk_text_buffer_get_iter_at_offset(buffer, &origin, int(at - boundaries.begin()));
-                    GdkRectangle glyph; gtk_text_view_get_iter_location(view, &origin, &glyph);
-                    horizontal = glyph.x + position->horizontal;
-                }
-            }
-            gtk_adjustment_set_value(gtk_scrollable_get_hadjustment(GTK_SCROLLABLE(view)), horizontal);
-            if (position->source_column && horizontal_row) {
-                HickEditorRange row{};
-                if (hick_editor_line_utf16(snapshot.get(), *horizontal_row, &row) == HICK_EDITOR_OK && *position->source_column >= row.start)
-                    gtk_adjustment_set_value(columns, double(*position->source_column - row.start));
-
-            }
-            installing = false;
-            if (position->reveal_caret && !parked)
-                gtk_text_view_scroll_mark_onscreen(view, gtk_text_buffer_get_insert(buffer));
-        }
+        if (auto position = std::exchange(queued_viewport, std::nullopt)) apply_viewport(*position);
         previous_scroll = gtk_adjustment_get_value(vertical);
         positioning = false;
         prose_scroll_source.reset();

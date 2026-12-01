@@ -16,6 +16,72 @@ and linked against the installed native libraries because system package
 installation requires authentication. No application source was changed for
 that SDK setup.
 
+### GTK vertical dragging keeps its source direction across wrapped slice rebases
+
+The next real X11 probe checked what the horizontal witness did not: vertical
+selection through normal rows, wrapped rows and one wrapped source line longer
+than the mounted budget. The first two retained their anchor and direction. The
+partial-line probe retained anchor zero but briefly moved the caret to 47610,
+then back to 24882 during continued downward motion. Backward motion also had
+opposite-direction jumps. Source bytes were unchanged; the error was the
+selection endpoint observed while the replacement window was already mounted
+but GTK still had the previous slice's pixel adjustment.
+
+The host now applies the new bounded source reading viewport immediately during
+a held pointer gesture, before another native hit test can use those old pixel
+coordinates. The existing deferred pass still refines layout afterward. Both
+passes share `apply_viewport`, which preserves the nesting of the installation
+guard. No pointer event is discarded or synthesized, and this does not shape the
+whole source document. Unmapped widgets retain their existing deferred setup.
+
+The maintained `--pointer-vertical-only NEW_DIRECTORY` profile passed with
+terminal status zero in full Markdown/Yrs/room and plain optional-features-off
+builds. It compares stock and embedded GtkTextView for all three fixtures and
+both directions. Source windows advance and return to the head; original anchors,
+clipped native highlights, byte-exact source and independent scalar/UTF-16 mapping
+remain correct. Every native mark notification exposing a valid source selection
+checks direction, in addition to timed CSV samples. INI results distinguish native
+mark counts from total checks; all accepted cases report `anchorLost=false` and
+`reversed=false`. Unique row/token labels independently identify each mounted
+text slice. The fixture oracle rejects surrogate-interior and half-CRLF endpoints.
+
+Real Ctrl+C checks the entire selected range: stock uses LF and Hickory retains
+authored CRLF. On Hickory, real Ctrl+X/Ctrl+Z with native ownership boundaries
+restores exact bytes and directed selection after returning to the head. The accepted embedded
+slice-head maxima are 35078 (unwrapped rows), 12126 (wrapped rows), and 22935
+(partial line), returning to zero in each backward gesture. In the full run,
+forward endpoints are respectively 43210, 21689 and 34842; stock's partial-line
+endpoint is 13550 under the same timed motion. This is not equal-speed or exact
+pixel acceptance: event coalescing and full-paragraph layout cost differ. Motion
+is repeated at 50 ms intervals, with fixed allocation; faster pointer input or
+resize during a drag is not established here.
+
+The focused `--pointer-wrapped-line-only NEW_DIRECTORY` profile, linked against
+the GTK implementation from `adce54a8e`, exits one at the new direction assertion.
+Its retained result is `anchorLost=false`, `reversed=true`, with 241 native mark
+notifications and 345 total checks. The same final verifier passes against the
+fixed library. Initial exploratory probes, which only logged anchor/highlight
+checks, are not promoted into passing direction receipts. A path collision in
+one baseline launcher attempt stopped before any native process; the corrected
+fresh output directory holds the executed negative control.
+
+Existing rounded horizontal-pointer/PRIMARY-pan, horizontal-source/history/RTL,
+and paragraph-folding/reading/resize/replica safety profiles also passed. The
+shared large-pointer oracle now builds expected authored/native indices once;
+the small pointer scene retains its separate independent walk. No broad
+regression or post-commit status monitoring was performed.
+
+Raw CSVs, native PNGs, per-gesture INI results and terminal launch receipts are in
+`target/editor-linux/gtk-pointer-vertical-final-full`,
+`gtk-pointer-vertical-final-plain`, and `gtk-pointer-vertical-before-final-captures`.
+Earlier failing/successful prototypes, fixture reconstruction, source/binary hashes
+and safety receipts are packaged in
+`target/editor-handoff/gtk-vertical-pointer-direction.tar.gz`; transfer that local
+ignored archive separately from Git. This is native X11 mouse/GTK-wrap coverage,
+not balanced/code-wrap/rich-tool dragging, touch, Wayland, screen-reader, giant-file
+latency or native Apple/Windows acceptance. Those limits remain in the Mac goal.
+The maintainer can monitor later checks with `just checks-status`.
+
 ### GTK preserves PRIMARY while panning a selected window; rendering phase is explicit
 
 Following the oversized-row pixel difference found another selection defect.
