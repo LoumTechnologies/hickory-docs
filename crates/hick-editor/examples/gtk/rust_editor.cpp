@@ -275,7 +275,7 @@ public:
         if (prose_wrap && prose_current()) {
             if (const auto *paragraph = prose_endings->at(requested.start);
                 paragraph && paragraph->end - paragraph->start <= initial_units) {
-                first = paragraph->first_line;
+                first = std::min(first, paragraph->first_line);
                 last = std::max(last, paragraph->last_line);
             }
         }
@@ -680,14 +680,14 @@ void Editor::clear_pointer_reading() {
 }
 
 void Editor::remember_pointer_reading() {
-    if (pointer_extent_pending || !primary_selecting || !code_wrap || installing || positioning
+    if (pointer_extent_pending || !primary_selecting || (!code_wrap && !prose_wrap) || installing || positioning
         || preediting || ime_checkpoint || grouping || pending || !gtk_widget_get_mapped(GTK_WIDGET(view))) return;
     pointer_reading = reading_position();
     pointer_reading_source = retain_source();
 }
 
 void Editor::restore_pointer_extent() {
-    if (!primary_selecting || !code_wrap || installing || positioning || preediting || ime_checkpoint
+    if (!primary_selecting || (!code_wrap && !prose_wrap) || installing || positioning || preediting || ime_checkpoint
         || grouping || pending || !pointer_reading || !gtk_widget_get_mapped(GTK_WIDGET(view))
         || !hick_editor_snapshot_matches(pointer_reading_source.get(), snapshot.get())) return;
     const auto [offset, position] = *pointer_reading;
@@ -730,10 +730,10 @@ bool Editor::finish_pointer_viewport() {
     }
     const auto position = *std::exchange(queued_viewport, std::nullopt);
     const bool guarded = std::exchange(installing, true);
-    if (code_wrap && std::exchange(wrap_dirty, false)) refresh_wrap();
+    if ((code_wrap || prose_wrap) && std::exchange(wrap_dirty, false)) refresh_wrap();
     validate_pointer_layout();
     apply_viewport(position);
-    if (code_wrap) {
+    if (code_wrap || prose_wrap) {
         GtkTextIter point;
         gtk_text_buffer_get_iter_at_mark(buffer, &point, reveal_mark);
         pointer_reading = std::pair{boundaries.at(gtk_text_iter_get_offset(&point)), position};

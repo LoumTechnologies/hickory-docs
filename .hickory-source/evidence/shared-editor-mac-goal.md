@@ -349,6 +349,20 @@ real-service IME during dragging. Transfer both the historical failure archive
 `target/editor-handoff/gtk-code-pointer-regression.tar.gz` and the new fix/geometry
 archive `target/editor-handoff/gtk-pointer-extent-reading.tar.gz` separately from Git.
 
+The later `--pointer-prose-fast-only NEW_DIRECTORY` profile also passes in
+full/plain GTK builds. It preclassifies 240 two-line Unicode paragraphs, folds
+known CRLF endings to spaces, proves an actual balanced native row break, then
+checks directed dragging, native/source mapping and authored selected-range
+Copy/Cut/Undo across source windows. The old host stopped at paragraph 63 while
+dragging backward because paragraph alignment discarded earlier context. The fix
+retains that context and extends source-bound extent correction to prose. Related
+paragraph/resize/stale-metadata, raggedness/font, composition-signal and replica
+checks passed. Transfer `target/editor-handoff/gtk-projected-prose-pointer.tar.gz`
+separately for exact controls and capture receipts. This is fixed-allocation,
+preclassified X11/Cairo evidence; metadata arriving during dragging, richer or
+word/horizontal gestures, held-drag font/resize changes, real-service IME during
+that gesture, touch and Wayland remain distinct checks.
+
 These are scoped results, not blanket acceptance of every local behavior. Rich
 performance interference, broader touch/hover and system-IME/browser coverage,
 Wayland, and other explicitly unverified cases in the record remain visible

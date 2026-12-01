@@ -16,6 +16,75 @@ and linked against the installed native libraries because system package
 installation requires authentication. No application source was changed for
 that SDK setup.
 
+### GTK dragging crosses projected prose paragraphs in both directions — 2026-12-01
+
+The new maintained `--pointer-prose-fast-only NEW_DIRECTORY` profile exercises
+balanced native rows and actual soft-ending projection together. It declares
+240 two-line Unicode paragraphs with 720 authored CRLF endings: 93,010 bytes and
+92,050 UTF-16 units. Each paragraph's first ending becomes one native space;
+GLib independently counts authored UTF-16 units for those declarations. Stock
+receives the independently projected display; Hickory receives authored bytes
+and the source-bound classification. The first projected space must map over
+both CRLF units. Native first-row breaks are 16 for greedy stock and 12 for
+balanced Hickory at the recorded 136-pixel text width. Initial INI and screenshots
+prove that both projection and balancing are active before input.
+
+The unchanged pre-fix adapter failed this profile in both full and plain builds.
+Backward dragging reached source 24119 (paragraph 63, raw source row 189), native
+caret zero and native Y zero, then stopped. Anchors, direction and mounted-text
+mapping remained correct, but the destination assertion failed. Paragraph
+alignment was replacing the earlier scrolling context with the current
+paragraph's first row, so every attempted refill loaded that same paragraph.
+The host now takes the earlier context row instead of discarding it when adding
+a complete paragraph. The same source-bound extent correction already verified
+for code wrapping now covers balanced prose too. Keeping context alone exposed
+a forward-direction reflow reversal; the combined change passes without the
+experimental extra edge-refill mechanism. See the actual construction in
+[the GTK host](../mechanisms/crates/hick-editor/gtk-host.md).
+
+Rebuilt uninstrumented full Markdown/Yrs/rooms and plain optional-features-off
+hosts both passed with terminal exit zero. Every native mark still checks source
+direction, with independent authored/native scalar mapping and projected mounted
+bytes checked during motion. Both retain their original anchors, traverse a
+bounded source window, return to source zero, Copy the complete selected authored
+range with CRLF, and restore source/selection through real Cut/Undo. Hickory's
+full-build directions delivered 736/1015 native mark notifications and the plain
+build 736/1013, with source-window heads spanning 0..21055. The maintained verifier
+bytes are identical in before and after controls; no assertion was relaxed.
+
+The narrow 150-pixel window uses requested 10 ms motion 200 pixels outside its
+edges, with its top at 300 on the owned 900-pixel display. Both targets stay on
+the display. An earlier 100-pixel-distance probe never crossed the mounted budget
+and is retained as a fixture limit, not product failure or rebase acceptance.
+The accepted profile does not claim equal stock scroll distance, delivered 100 Hz,
+whole-file selection or 60 Hz performance.
+
+Focused full-host paragraph attachment/stale-metadata/editing/Copy/Undo and
+128-line paragraph reading/resize/clear checks passed, including their replica
+variant. The prose profile also passed native raggedness improvement, font changes,
+reading/selection preservation, composition signal commit/Undo/Redo and two-view
+peer/local-Undo checks. A repeated `--pointer-code-fast-only` safety run completed
+with native exit zero and no timeout using a receipt written before cleanup.
+The first code safety wrapper ended with exec status 143 after printing all native
+completion assertions but without a terminal receipt; it is not counted as a
+terminal pass. Its owned native processes were absent on inspection, its orphan
+X server was identified by the exact run log and terminated, and the interrupted
+record is retained. No broad regression or post-commit monitoring ran.
+
+The separately transferable local archive is
+`target/editor-handoff/gtk-projected-prose-pointer.tar.gz` (7,296,075 bytes,
+SHA-256 `0636f9dd81d0309d13718e17a1d8cff0d8d1431dc364d141c2036af55bdc4147`).
+All 271 payload checksums passed after extraction. It retains unchanged
+before/after verifier source, baseline/final binaries and hashes, native state,
+CSV/screenshots/layout proof, failed experiments, the interrupted and terminal
+safety receipts, and a payload checksum manifest. The fixture and expected display
+are reconstructed from the maintained generator, not runtime source dumps. These
+fixed-allocation X11/Cairo results supersede earlier pending status only for this
+preclassified vertical prose profile. Classification arriving during dragging,
+rich-child/word/horizontal gestures, font/resize changes during a held gesture,
+touch, Wayland and remaining native Apple/Windows checks stay open. Composition
+signal replay is not real-service IME during a held projected-prose gesture.
+
 ### GTK code-wrap dragging preserves reading through native extent corrections — 2026-12-01
 
 The regression captured below is fixed for the maintained X11 code-wrap profile.

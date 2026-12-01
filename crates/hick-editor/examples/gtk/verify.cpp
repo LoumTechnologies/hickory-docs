@@ -1514,12 +1514,14 @@ void check_code_wrap(GtkWindow *window) {
 
 struct PointerText {
     std::string source, display;
-    std::vector<size_t> bytes{0}, native_source{0};
-    explicit PointerText(std::string authored) : source(std::move(authored)) {
+    std::vector<size_t> bytes{0}, native_source{0}, native_bytes{0}, folded;
+    explicit PointerText(std::string authored, std::vector<size_t> soft = {})
+        : source(std::move(authored)), folded(std::move(soft)) {
         require(source.find('\0') == std::string::npos && g_utf8_validate(source.data(), source.size(), nullptr),
             "Pointer fixtures require valid UTF-8 without NUL");
         display.reserve(source.size());
         size_t units = 0;
+        bool join = false;
         for (const char *at = source.c_str(); *at;) {
             const auto scalar = g_utf8_get_char(at);
             const auto *next = g_utf8_next_char(at);
@@ -1528,9 +1530,13 @@ struct PointerText {
             bytes.push_back(size_t(next - source.c_str()));
             if (scalar == '\r') {
                 require(*next == '\n', "Pointer fixtures require paired authored CRLF");
+                join = std::binary_search(folded.begin(), folded.end(), units - 1);
             } else {
-                display.append(at, next - at);
+                if (scalar == '\n' && join) display += ' ';
+                else display.append(at, next - at);
+                join = false;
                 native_source.push_back(units);
+                native_bytes.push_back(display.size());
             }
             at = next;
         }
@@ -1541,9 +1547,12 @@ struct PointerText {
             && std::binary_search(native_source.begin(), native_source.end(), a)
             && std::binary_search(native_source.begin(), native_source.end(), c),
             "Pointer source range split a scalar or CRLF");
-        auto result = source.substr(bytes[a], bytes[c] - bytes[a]);
-        if (stock) result.erase(std::remove(result.begin(), result.end(), '\r'), result.end());
-        return result;
+        if (stock) {
+            const auto first = std::lower_bound(native_source.begin(), native_source.end(), a) - native_source.begin();
+            const auto last = std::lower_bound(native_source.begin(), native_source.end(), c) - native_source.begin();
+            return display.substr(native_bytes[first], native_bytes[last] - native_bytes[first]);
+        }
+        return source.substr(bytes[a], bytes[c] - bytes[a]);
     }
 };
 
@@ -1913,7 +1922,7 @@ void check_pointer_windows(GtkWindow *window, const std::filesystem::path &direc
     throw std::runtime_error("The pointer-window witness requires GTK's X11 backend");
 #endif
 }
-void check_pointer_vertical(GtkWindow *window, const std::filesystem::path &directory, bool partial_only, bool fast = false, bool code = false) {
+void check_pointer_vertical(GtkWindow *window, const std::filesystem::path &directory, bool partial_only, bool fast = false, bool code = false, bool prose = false) {
 #ifdef GDK_WINDOWING_X11
     require(GDK_IS_X11_DISPLAY(gdk_display_get_default()), "Run vertical pointer replay on an owned X11 display");
     std::string rows;
@@ -1926,14 +1935,34 @@ void check_pointer_vertical(GtkWindow *window, const std::filesystem::path &dire
     std::string line = "café 🐝 e\u0301 ";
     for (int n = 0; n < 5000; ++n) line += "token" + std::to_string(n) + " 0123456789 ";
     line += "\r\n";
-    const PointerText multiline(std::move(rows)), oversized(std::move(line));
+    std::vector<size_t> soft;
+    if (prose) {
+        rows.clear();
+        const std::string words = "aaaaa bbbbb ccc ddd eeeee ggggggg hhhh iiiii ";
+        std::string half;
+        for (int n = 0; n < 4; ++n) half += words;
+        size_t units = 0;
+        for (int paragraph = 0; paragraph < 240; ++paragraph) {
+            soft.push_back(units + half.size()); // The first half is ASCII.
+            const auto block = half + "\r\n" + half + "para" + std::to_string(paragraph) + " café 🐝 e\u0301\r\n\r\n";
+            glong length = 0;
+            const std::unique_ptr<gunichar2, decltype(&g_free)> utf16(
+                g_utf8_to_utf16(block.data(), block.size(), nullptr, &length, nullptr), g_free);
+            require(bool(utf16), "Could not index authored prose fixture units");
+            units += size_t(length);
+            rows += block;
+        }
+    }
+    const PointerText multiline(std::move(rows), std::move(soft)), oversized(std::move(line));
     struct Case { const char *name; const PointerText *text; GtkWrapMode wrap; };
-    const std::vector<Case> cases = code ? std::vector<Case>{{"code", &multiline, GTK_WRAP_WORD_CHAR}}
+    const std::vector<Case> cases = prose ? std::vector<Case>{{"prose", &multiline, GTK_WRAP_WORD_CHAR}}
+        : code ? std::vector<Case>{{"code", &multiline, GTK_WRAP_WORD_CHAR}}
         : partial_only ? std::vector<Case>{{"partial", &oversized, GTK_WRAP_WORD_CHAR}}
         : std::vector<Case>{{"rows", &multiline, GTK_WRAP_NONE}, {"wrapped", &multiline, GTK_WRAP_WORD_CHAR},
                             {"partial", &oversized, GTK_WRAP_WORD_CHAR}};
     for (const auto &test : cases) {
         const auto &fixture = *test.text;
+        int stock_break = -1;
         const auto replay = [&](GtkTextView *view, GtkWidget *editor, const char *profile) {
             auto *buffer = gtk_text_view_get_buffer(view);
             settle_viewport();
@@ -1959,8 +1988,31 @@ void check_pointer_vertical(GtkWindow *window, const std::filesystem::path &dire
                     "Code pointer fixture did not distinguish protected strings from native greedy wrapping");
                 capture_text_view(window, view, directory / (std::string(test.name) + "-" + profile + "-initial.png"));
             }
+            if (prose) {
+                const auto folded = std::lower_bound(fixture.native_source.begin(), fixture.native_source.end(), fixture.folded.front());
+                require(folded != fixture.native_source.end() && *folded == fixture.folded.front(), "Prose fixture split its first declared ending");
+                const auto join = int(folded - fixture.native_source.begin());
+                GtkTextIter iter;
+                gtk_text_buffer_get_iter_at_offset(buffer, &iter, join);
+                require(gtk_text_iter_get_char(&iter) == ' ', "Projected prose did not fold its declared CRLF to a space");
+                if (editor) require(editor_source_offset(editor, join).value() == fixture.folded.front()
+                    && editor_source_offset(editor, join + 1).value() == fixture.folded.front() + 2,
+                    "Projected space did not retain its independent CRLF source bounds");
+                gtk_text_buffer_get_start_iter(buffer, &iter);
+                require(gtk_text_view_forward_display_line(view, &iter), "Projected prose has no wrapped native row");
+                const auto first_break = gtk_text_iter_get_offset(&iter);
+                if (!editor) stock_break = first_break;
+                else require(first_break != stock_break, "Balanced prose did not differ from greedy native row layout");
+                const auto stem = std::string(test.name) + "-" + profile + "-initial";
+                const std::unique_ptr<GKeyFile, decltype(&g_key_file_unref)> result(g_key_file_new(), g_key_file_unref);
+                g_key_file_set_integer(result.get(), "layout", "firstDisplayBreak", first_break);
+                g_key_file_set_integer(result.get(), "layout", "declaredSoftEndings", fixture.folded.size());
+                g_key_file_set_integer(result.get(), "layout", "viewportWidth", gtk_widget_get_width(GTK_WIDGET(view)));
+                require(g_key_file_save_to_file(result.get(), (directory / (stem + ".ini")).c_str(), nullptr), "Could not retain prose layout proof");
+                capture_text_view(window, view, directory / (stem + ".png"));
+            }
             const auto xid = std::to_string(gdk_x11_surface_get_xid(gtk_native_get_surface(GTK_NATIVE(window))));
-            dispatch_pointer({"windowmove", xid, "200", "120"});
+            dispatch_pointer({"windowmove", xid, "200", prose ? "300" : "120"});
             const auto height = gtk_widget_get_height(GTK_WIDGET(view));
             const auto selected = [&]() -> std::optional<SourceSelection> {
                 if (editor) return editor_source_selection(editor);
@@ -2041,7 +2093,7 @@ void check_pointer_vertical(GtkWindow *window, const std::filesystem::path &dire
                 const auto steps = (backward ? 120 : 80) * (fast ? 5 : 1);
                 for (int step = 0; step < steps; ++step) {
                     const auto batch = std::vector<std::string>{"mousemove", "--window", xid, "--", "0",
-                        std::to_string((backward ? -100 : height + 100) + step % 2), "sleep", fast ? "0.01" : "0.05"};
+                        std::to_string((backward ? (prose ? -200 : -100) : height + (prose ? 200 : 100)) + step % 2), "sleep", fast ? "0.01" : "0.05"};
                     motion.insert(motion.end(), batch.begin(), batch.end());
                 }
                 motion.insert(motion.end(), {"mouseup", "1", "sleep", "0.2"});
@@ -2054,6 +2106,7 @@ void check_pointer_vertical(GtkWindow *window, const std::filesystem::path &dire
                 g_key_file_set_int64(result.get(), "progress", "totalChecks", progress.checks);
                 g_key_file_set_integer(result.get(), "progress", "requestedMotionIntervalMs", fast ? 10 : 50);
                 g_key_file_set_integer(result.get(), "progress", "sentMotionSteps", steps);
+                g_key_file_set_integer(result.get(), "progress", "requestedOutsideDistancePixels", prose ? 200 : 100);
                 require(g_key_file_save_to_file(result.get(), (directory / (stem + ".ini")).c_str(), nullptr),
                     "Could not retain vertical pointer progress result");
                 require(final && !progress.lost && final->anchor == start->anchor, "Vertical pointer lost its original source anchor");
@@ -2092,6 +2145,11 @@ void check_pointer_vertical(GtkWindow *window, const std::filesystem::path &dire
         replay(stock, nullptr, "stock");
         auto *editor = mount(window, fixture.source); editor_set_native_wrap(editor, test.wrap);
         if (code) editor_set_code_wrap(editor, true);
+        if (prose) {
+            editor_set_prose_wrap(editor, true);
+            auto endings = prepare_prose_endings(editor_capture_source(editor), fixture.folded);
+            require(bool(endings) && editor_set_prose_endings(editor, std::move(endings)), "Could not attach declared pointer paragraphs");
+        }
         replay(editor_text_view(editor), editor, "rust");
     }
     std::cout << "Preserved real GTK vertical source direction, native mapping and Copy/Cut/Undo across row and partial-line windows\n";
@@ -4058,16 +4116,17 @@ int main(int argc, char **argv) {
         }
         if (argc == 3 && (std::string_view(argv[1]) == "--pointer-vertical-only" || std::string_view(argv[1]) == "--pointer-wrapped-line-only"
             || std::string_view(argv[1]) == "--pointer-vertical-fast-only" || std::string_view(argv[1]) == "--pointer-wrapped-line-fast-only"
-            || std::string_view(argv[1]) == "--pointer-code-fast-only")) {
+            || std::string_view(argv[1]) == "--pointer-code-fast-only" || std::string_view(argv[1]) == "--pointer-prose-fast-only")) {
             const auto directory = std::filesystem::path(argv[2]);
             require(std::filesystem::create_directory(directory), "Supply a new GTK vertical-pointer directory");
             require(gtk_init_check(), "GTK could not open a display");
             g_object_set(gtk_settings_get_default(), "gtk-enable-animations", FALSE, "gtk-cursor-blink", FALSE, nullptr);
-            auto *window = GTK_WINDOW(gtk_window_new()); gtk_window_set_default_size(window, 560, 216);
+            auto *window = GTK_WINDOW(gtk_window_new()); gtk_window_set_default_size(window, std::string_view(argv[1]) == "--pointer-prose-fast-only" ? 150 : 560, 216);
             const std::string_view mode(argv[1]);
             check_pointer_vertical(window, directory, mode == "--pointer-wrapped-line-only" || mode == "--pointer-wrapped-line-fast-only",
-                mode == "--pointer-vertical-fast-only" || mode == "--pointer-wrapped-line-fast-only" || mode == "--pointer-code-fast-only",
-                mode == "--pointer-code-fast-only");
+                mode == "--pointer-vertical-fast-only" || mode == "--pointer-wrapped-line-fast-only" || mode == "--pointer-code-fast-only"
+                    || mode == "--pointer-prose-fast-only",
+                mode == "--pointer-code-fast-only", mode == "--pointer-prose-fast-only");
             gtk_window_destroy(window); return 0;
         }
         if (argc == 3 && (std::string_view(argv[1]) == "--pointer-window-only" || std::string_view(argv[1]) == "--pointer-window-rounded-only")) {
