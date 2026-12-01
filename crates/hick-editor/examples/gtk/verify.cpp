@@ -2199,7 +2199,7 @@ void check_pointer_vertical(GtkWindow *window, const std::filesystem::path &dire
         : std::vector<Case>{{"rows", &multiline, GTK_WRAP_NONE}, {"wrapped", &multiline, GTK_WRAP_WORD_CHAR},
                             {"partial", &oversized, GTK_WRAP_WORD_CHAR}};
     for (const auto &test : cases) {
-        if (word && std::string_view(test.name) == "partial") continue;
+        if (word && !partial_only && std::string_view(test.name) == "partial") continue;
         const auto &fixture = *test.text;
         std::optional<PointerText> literal;
         if (late) literal.emplace(fixture.source);
@@ -2255,7 +2255,7 @@ void check_pointer_vertical(GtkWindow *window, const std::filesystem::path &dire
                 capture_text_view(window, view, directory / (stem + ".png"));
             }
             const auto xid = std::to_string(gdk_x11_surface_get_xid(gtk_native_get_surface(GTK_NATIVE(window))));
-            dispatch_pointer({"windowmove", xid, "200", prose ? "300" : "120"});
+            dispatch_pointer({"windowmove", xid, "200", word && partial_only ? "500" : prose ? "300" : "120"});
             const auto height = gtk_widget_get_height(GTK_WIDGET(view));
             bool word_backward = false;
             const auto directed = [&](SourceSelection range) {
@@ -2356,15 +2356,15 @@ void check_pointer_vertical(GtkWindow *window, const std::filesystem::path &dire
                         << gtk_text_iter_get_offset(&a) << ',' << gtk_text_iter_get_offset(&c) << ',' << visible.y << '\n';
                 };
                 std::vector<std::string> motion;
-                const auto steps = (backward ? 120 : 80) * (fast ? 5 : 1);
+                const auto steps = word && partial_only ? 3000 : (backward ? 120 : 80) * (fast ? 5 : 1);
                 for (int step = 0; step < steps; ++step) {
                     if (late && !continuous && !backward && step == 150) motion.insert(motion.end(), {"sleep", "1"});
                     const auto batch = std::vector<std::string>{"mousemove", "--window", xid, "--", word ? "20" : "0",
-                        std::to_string((backward ? (prose ? -200 : -100) : height + (prose ? 200 : 100)) + step % 2), "sleep", fast ? "0.01" : "0.05"};
+                        std::to_string((backward ? (word && partial_only ? -400 : prose ? -200 : -100) : height + (prose ? 200 : 100)) + step % 2), "sleep", fast ? "0.01" : "0.05"};
                     motion.insert(motion.end(), batch.begin(), batch.end());
                 }
                 motion.insert(motion.end(), {"mouseup", "1", "sleep", "0.2"});
-                dispatch_pointer(std::move(motion), observe, 8); observe(); progress.active = false;
+                dispatch_pointer(std::move(motion), observe, word && partial_only ? 38 : 8); observe(); progress.active = false;
                 const auto final = selected();
                 require(arrival.ready(), "Deferred metadata did not apply during the held forward gesture");
                 const std::unique_ptr<GKeyFile, decltype(&g_key_file_unref)> result(g_key_file_new(), g_key_file_unref);
@@ -2374,7 +2374,7 @@ void check_pointer_vertical(GtkWindow *window, const std::filesystem::path &dire
                 g_key_file_set_int64(result.get(), "progress", "totalChecks", progress.checks);
                 g_key_file_set_integer(result.get(), "progress", "requestedMotionIntervalMs", fast ? 10 : 50);
                 g_key_file_set_integer(result.get(), "progress", "sentMotionSteps", steps);
-                g_key_file_set_integer(result.get(), "progress", "requestedOutsideDistancePixels", prose ? 200 : 100);
+                g_key_file_set_integer(result.get(), "progress", "requestedOutsideDistancePixels", word && partial_only ? 400 : prose ? 200 : 100);
                 g_key_file_set_integer(result.get(), "progress", "requestedPauseMs", late && !continuous && !backward ? 1000 : 0);
                 g_key_file_set_integer(result.get(), "progress", "requestedPauseAfterSteps", late && !continuous && !backward ? 150 : -1);
                 require(g_key_file_save_to_file(result.get(), (directory / (stem + ".ini")).c_str(), nullptr),
@@ -2427,7 +2427,7 @@ void check_pointer_vertical(GtkWindow *window, const std::filesystem::path &dire
         }
         replay(editor_text_view(editor), editor, "rust");
     }
-    if (word) std::cout << "Preserved backward GTK word ranges, raw source direction and Copy/Cut/Undo across multiline windows\n";
+    if (word) std::cout << "Preserved backward GTK word ranges, raw source direction and Copy/Cut/Undo across source windows\n";
     else std::cout << "Preserved real GTK vertical source direction, native mapping and Copy/Cut/Undo across row and partial-line windows\n";
 #else
     throw std::runtime_error("The vertical pointer witness requires GTK's X11 backend");
@@ -4390,13 +4390,15 @@ int main(int argc, char **argv) {
             gtk_window_destroy(window);
             return 0;
         }
-        if (argc == 3 && std::string_view(argv[1]) == "--pointer-word-backward-only") {
+        if (argc == 3 && (std::string_view(argv[1]) == "--pointer-word-backward-only"
+            || std::string_view(argv[1]) == "--pointer-word-oversized-backward-only")) {
             const auto directory = std::filesystem::path(argv[2]);
             require(std::filesystem::create_directory(directory), "Supply a new backward-word directory");
             require(gtk_init_check(), "GTK could not open a display");
             g_object_set(gtk_settings_get_default(), "gtk-enable-animations", FALSE, "gtk-cursor-blink", FALSE, nullptr);
             auto *window = GTK_WINDOW(gtk_window_new()); gtk_window_set_default_size(window, 560, 216);
-            check_pointer_vertical(window, directory, false, true, false, false, false, false, true);
+            check_pointer_vertical(window, directory, std::string_view(argv[1]) == "--pointer-word-oversized-backward-only",
+                true, false, false, false, false, true);
             gtk_window_destroy(window); return 0;
         }
         if (argc == 3 && std::string_view(argv[1]) == "--buffer-ends-only") {

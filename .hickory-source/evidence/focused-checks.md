@@ -16,6 +16,45 @@ and linked against the installed native libraries because system package
 installation requires authentication. No application source was changed for
 that SDK setup.
 
+### Maintained oversized-line backward word traversal — 2026-12-01
+
+Run `hick_editor_gtk_verify --pointer-word-oversized-backward-only NEW_DIRECTORY`
+on owned X11. The earlier six-second stock gesture stopped short of source zero;
+a longer, farther-out gesture now establishes traversal in both controls. This
+separate profile uses 3,000 motions at 10 ms, a 400-pixel upward target and a
+window at y=500 so the target remains on-screen. Its dispatch is bounded at
+38 seconds per control. Animations are disabled as in the established pointer
+suite. Both duration and distance changed; this does not isolate a timing cause.
+
+Temporary full/plain probes and final maintained full/plain replays all exited
+zero without timeout and reaped their owned X servers. The fixture is 103,907
+UTF-8 bytes / 103,903 UTF-16 units, one Unicode-prefixed authored line plus CRLF.
+Its independently reconstructed UTF-8 SHA-256 is
+`27883ce54efbde8580432fde4b1fbedec64e412aa71194f2e7d9af76efba0a00`.
+Both stock/Hickory ranges reached zero. Hickory mounted heads traversed
+91,615→0; final full/plain native mark counts were 2,726/2,717. Per-mark range
+anchor/direction, actual native/source mapping, exact authored-byte Copy/Cut,
+source-preserving Undo and raw source anchor/caret restoration all passed.
+The temporary full replay completed in 67.68 seconds. Actual selection/Undo
+captures are retained; a native selected scene at source zero was inspected.
+No production adapter behavior changed.
+
+This is not layout parity: at the same requested starting coordinates, stock
+selected a range ending at 103,774 while Hickory ended at 103,721. The nearby
+word ends differ (numeric text versus token4991). Retain this as an unresolved
+native layout/reading-position comparison, not an intentional difference already
+accepted or a source-mapping failure. A next witness should capture and compare
+native text/geometry at EOF before dragging to explain the discrepancy.
+Forward word autoscrolling, native animations, touch/Wayland and other platforms
+remain separate open checks. The earlier six-second failure stays historical;
+this longer sequence supersedes only the absence of oversized backward traversal
+evidence, not the different starting layout.
+
+Transfer `target/editor-handoff/gtk-oversized-backward-word.tar.gz` separately.
+Its 54 checksum-verified payloads include final source/binaries, linked libraries,
+probe pairs, reconstructed fixture, private runner and terminal receipts/captures.
+SHA-256: `2bc47b78d34179bc9ac3e39ca0695438169b7e5bc1c4898d3e0656566fb1fc09`.
+
 ### Maintained backward word dragging from whole-source EOF — 2026-12-01
 
 Run `hick_editor_gtk_verify --pointer-word-backward-only NEW_DIRECTORY` on an
