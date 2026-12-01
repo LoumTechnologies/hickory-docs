@@ -88,6 +88,12 @@ public:
         });
     }
 
+    ~SourceBridge() override
+    {
+        for (const auto &id : pending.keys()) closePane(id);
+        for (const auto &id : panes.keys()) closePane(id);
+    }
+
     bool collaboration() const
     {
 #ifdef HICK_EDITOR_QT_ROOMS
@@ -108,7 +114,7 @@ public slots:
 private:
     void mountPane(const QString &id, hick_editor::Editor::PreparedSource source, int caret, bool readOnly, bool markdown)
     {
-        auto owned = std::make_unique<hick_editor::Editor>(std::move(source), view);
+        auto owned = std::make_unique<hick_editor::Editor>(std::move(source), view->parentWidget());
         auto *editor = owned.get();
         editor->textControl()->setReadOnly(readOnly);
         prepareEditor(editor, caret, markdown);
@@ -154,7 +160,7 @@ private:
         query.addQueryItem(QStringLiteral("doc"), QStringLiteral("doc:") + document);
         endpoint.setQuery(query);
         auto owned = std::make_unique<hick_editor::Editor>(QRandomGenerator::global()->bounded(1u, 0xffffffffu),
-            std::move(source), view);
+            std::move(source), view->parentWidget());
         auto *editor = owned.get();
         prepareEditor(editor, caret, true);
         auto *room = new hick_editor::EditorRoom(*editor, endpoint, editor);
@@ -216,7 +222,7 @@ public slots:
         if (pane == panes.cend()) return;
         const QRect bounds = QRect(x, y, width, height).intersected(view->rect());
         if (bounds.isEmpty()) { pane->editor->hide(); return; }
-        pane->editor->setGeometry(bounds);
+        pane->editor->setGeometry(QRect(view->mapTo(pane->editor->parentWidget(), bounds.topLeft()), bounds.size()));
         pane->editor->raise();
         pane->editor->show();
     }
@@ -445,13 +451,18 @@ public:
         setWindowIcon(QIcon::fromTheme(QStringLiteral("accessories-text-editor")));
         resize(1120, 760);
 
-        view = new QWebEngineView(this);
+        auto *surface = new QWidget(this);
+        auto *layout = new QVBoxLayout(surface);
+        layout->setContentsMargins(0, 0, 0, 0);
+        layout->setSpacing(0);
+        view = new QWebEngineView(surface);
+        layout->addWidget(view);
+        setCentralWidget(surface);
         auto *page = new WorkspacePage(profile, workspace, view);
         view->setPage(page);
 #ifdef HICKORY_QT_SOURCE_EDITOR
         installSourceBridge(page, view);
 #endif
-        setCentralWidget(view);
         connect(page, &QWebEnginePage::windowCloseRequested, this, [this] {
             closeApproved = true;
             QTimer::singleShot(0, this, [this] { close(); });

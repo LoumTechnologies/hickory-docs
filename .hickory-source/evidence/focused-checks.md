@@ -16,6 +16,55 @@ and linked against the installed native libraries because system package
 installation requires authentication. No application source was changed for
 that SDK setup.
 
+### KDE native accessibility exposure and actual rich workspace edits
+
+The focused `scripts/test-simple-linux.mjs --native-rich-only` flow runs the
+actual installed KDE application with `HICKORY_RUST_EDITOR=1`. Its Markdown
+fixture mounts the native table and local KaTeX inline equation. The initial
+external AT-SPI probe exposed only the web workspace: native editors parented
+under WebEngine were absent from its accessibility tree. WebEngine publishes
+its DOM subtree and omitted these arbitrary native widget children.
+
+The window now owns a zero-margin container with WebEngine and native editors
+as siblings. Pane geometry is still clipped to the workspace view and translated
+to the sibling parent. SourceBridge retires pending opens and native callbacks
+before its WebEngine owner is destroyed; the container retains widget ownership.
+Both standalone and room panes use this parentage. No extra visible workspace
+surface or toolbar was added.
+
+The final rich replay passed. External AT-SPI now exposes actual native source
+text, a table, City/Count headers and Oslo/3 cells. The driver uses that cell's
+external screen geometry for real X11 double-click and typing, commits 27,
+requires disk to remain unchanged before Save, then saves exact Unicode/CRLF
+source and restores it with native Undo and Save. It separately types beside
+the formula and verifies exact saved Undo. A distinct native equation page has
+actual KaTeX superscript DOM, MathML annotation x^2 and loaded local KaTeX fonts.
+Opening and edited real-window screenshots were visually inspected.
+
+With the same rebuilt/installed application, the focused 30,477,708-byte native
+source flow passed EOF editing, exact saves and Undo/Redo, canceled-open reuse,
+Unicode clipboard/cut Undo and generated read-only guards. The focused room
+flow also passed two-process native peer edits, local Undo, hidden tabs and
+offline reconnect with the independent Qt component. These replays exercise
+pane placement, switching, close and room ownership after the sibling change.
+They do not establish screen-reader usability or every accessibility action.
+
+The first AT-SPI probe used a runtime path too long for its Unix socket and was
+rerun with a short private runtime directory. A later text-read probe selected
+a colliding GI Accessible.get_text method; explicitly calling Atspi.Text.get_text
+fixed that fixture error. Keep those probe failures separate from the confirmed
+missing-native-subtree defect. The final native tree and edited tree, actual
+window captures, command state and source/binary hashes are under
+`target/editor-linux/kde-native/rich-call-fixed`; focused safety receipts are
+`sibling-native-safety` and `sibling-room-safety` alongside it. Build and install
+used the existing isolated CMake tree. All runs used X11 and private DBus sessions.
+
+The maintainer will run Apple checks on their Mac. No matching Apple/Windows
+native receipts or configured host were found here; their checks remain pending.
+The requested Markdown handoff preserves those requirements and the complete
+original shared-editor goal. Broad and post-commit monitoring remain with the
+maintainer via `just checks-status`.
+
 ### Android real-IME preedit through native allocation changes
 
 The real LatinIME replay now shrinks both the stock EditText and the

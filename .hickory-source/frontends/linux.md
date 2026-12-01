@@ -135,6 +135,15 @@ closed/replaced panes or a snapshot different from the one delivered to the
 workspace. Publish the current pane revision with both UTF-16 endpoints. This
 updates status and command context without granting write permission.
 
+Native source panes must be siblings of WebEngine under the window's zero-margin
+container. WebEngine publishes its DOM accessibility tree and omits arbitrary
+QWidget children, so parenting native editors to it hides their text and table
+controls from AT-SPI. Keep the same clipped pane rectangle, translated into the
+sibling parent's coordinates. The bridge retires pending opens and native
+callbacks before its WebEngine owner is destroyed; the container then owns the
+remaining widget cleanup. The focused rich replay reads the external AT-SPI
+tree and drives the actual native table rather than substituting a web preview.
+
 <ui:copy id="linux-simple-workspace-window">
 #include <KAboutData>
 #include <KMainWindow>
@@ -226,6 +235,12 @@ public:
         });
     }
 
+    ~SourceBridge() override
+    {
+        for (const auto &id : pending.keys()) closePane(id);
+        for (const auto &id : panes.keys()) closePane(id);
+    }
+
     bool collaboration() const
     {
 #ifdef HICK_EDITOR_QT_ROOMS
@@ -246,7 +261,7 @@ public slots:
 private:
     void mountPane(const QString &id, hick_editor::Editor::PreparedSource source, int caret, bool readOnly, bool markdown)
     {
-        auto owned = std::make_unique<hick_editor::Editor>(std::move(source), view);
+        auto owned = std::make_unique<hick_editor::Editor>(std::move(source), view->parentWidget());
         auto *editor = owned.get();
         editor->textControl()->setReadOnly(readOnly);
         prepareEditor(editor, caret, markdown);
@@ -292,7 +307,7 @@ private:
         query.addQueryItem(QStringLiteral("doc"), QStringLiteral("doc:") + document);
         endpoint.setQuery(query);
         auto owned = std::make_unique<hick_editor::Editor>(QRandomGenerator::global()->bounded(1u, 0xffffffffu),
-            std::move(source), view);
+            std::move(source), view->parentWidget());
         auto *editor = owned.get();
         prepareEditor(editor, caret, true);
         auto *room = new hick_editor::EditorRoom(*editor, endpoint, editor);
@@ -354,7 +369,7 @@ public slots:
         if (pane == panes.cend()) return;
         const QRect bounds = QRect(x, y, width, height).intersected(view->rect());
         if (bounds.isEmpty()) { pane->editor->hide(); return; }
-        pane->editor->setGeometry(bounds);
+        pane->editor->setGeometry(QRect(view->mapTo(pane->editor->parentWidget(), bounds.topLeft()), bounds.size()));
         pane->editor->raise();
         pane->editor->show();
     }
@@ -583,13 +598,18 @@ public:
         setWindowIcon(QIcon::fromTheme(QStringLiteral("accessories-text-editor")));
         resize(1120, 760);
 
-        view = new QWebEngineView(this);
+        auto *surface = new QWidget(this);
+        auto *layout = new QVBoxLayout(surface);
+        layout->setContentsMargins(0, 0, 0, 0);
+        layout->setSpacing(0);
+        view = new QWebEngineView(surface);
+        layout->addWidget(view);
+        setCentralWidget(surface);
         auto *page = new WorkspacePage(profile, workspace, view);
         view->setPage(page);
 #ifdef HICKORY_QT_SOURCE_EDITOR
         installSourceBridge(page, view);
 #endif
-        setCentralWidget(view);
         connect(page, &QWebEnginePage::windowCloseRequested, this, [this] {
             closeApproved = true;
             QTimer::singleShot(0, this, [this] { close(); });
@@ -1160,6 +1180,16 @@ schemes. Table furniture must inherit the surrounding scheme and retain readable
 contrast; changing the scheme must keep the mounted widget and source intact.
 The graph and equation exercise the other shared renderers beside that table.
 
+Run `--native-rich-only` with the native editor opt-in for the Markdown workspace
+flow. Read external AT-SPI text and table-cell geometry, then double-click and
+edit that real cell with X11 input. Check exact disk bytes after explicit Save
+and Undo, and repeat adjacent source typing beside the inline formula. Observe
+the separate native equation page's actual KaTeX DOM and loaded fonts over the
+existing debug connection. Captures retain the real window, accessibility tree
+and current source. A short private XDG runtime path avoids the Unix socket path
+limit in the accessibility bridge; use a dedicated DBus session for this flow.
+This is interface exposure and editing evidence, not screen-reader usability.
+
 <ui:copy id="linux-simple-smoke">
 import assert from "node:assert/strict";
 import { execFile, spawn } from "node:child_process";
@@ -1177,6 +1207,8 @@ import { chromium, expect } from "../apps/web/node_modules/@playwright/test/inde
 const hostOnly = process.argv.includes("--host-only");
 const nativeEditor = !hostOnly && process.env.HICKORY_RUST_EDITOR === "1";
 const nativeRoom = process.argv.includes("--native-room-only");
+const nativeRich = process.argv.includes("--native-rich-only");
+if (nativeRich) assert.ok(nativeEditor && !nativeRoom, "Native rich checks require the standalone Rust editor.");
 if (nativeRoom) assert.ok(nativeEditor && process.env.HICKORY_RUST_ROOM === "1", "Native room checks require both Rust editor and room opt-ins.");
 const run = promisify(execFile);
 const binary = resolve(process.env.HICKORY_LINUX_TEST_BINARY ?? (hostOnly
@@ -1190,9 +1222,10 @@ const temporary = artifacts ? join(artifacts, "run") : await mkdtemp(join(tmpdir
 if (artifacts) await mkdir(temporary);
 const project = join(temporary, "workspace");
 await mkdir(project);
-const file = nativeRoom ? "room.md" : "note + #é.txt";
+const file = nativeRich ? "rich.md" : nativeRoom ? "room.md" : "note + #é.txt";
 const source = join(project, file);
-const fixture = nativeRoom ? Buffer.from('<h:doc xmlns:h="http://www.hickorydocs.com/1.0">\n# Room\n\ncafé 😀\n</h:doc>\n') : nativeEditor
+const richSource = "Lead $x^2$ stays beside source.\r\n\r\n| City | Count |\r\n| --- | --- |\r\n| Oslo | 3 |\r\n\r\nTail café 🐝\r\n";
+const fixture = nativeRich ? Buffer.from(richSource) : nativeRoom ? Buffer.from('<h:doc xmlns:h="http://www.hickorydocs.com/1.0">\n# Room\n\ncafé 😀\n</h:doc>\n') : nativeEditor
   ? Buffer.from("first line\r\n" + (await readFile("examples/projects/blazor-todos/README.md", "utf8") + "\r\n").repeat(128))
   : Buffer.from("first line\n");
 await writeFile(source, fixture);
@@ -1246,6 +1279,7 @@ const settings = {
   SHELL: "/bin/sh",
 };
 if (debug) settings.QTWEBENGINE_REMOTE_DEBUGGING = new URL(debug).host;
+if (nativeRich) settings.QT_LINUX_ACCESSIBILITY_ALWAYS_ON = "1";
 const args = hostOnly
   ? ["--linux-host", project, resolve("target/simple-linux/web"), "0"]
   : ["--port", "0", source];
@@ -1374,6 +1408,105 @@ async function verifyNativeEditor(page) {
     unicodeClipboard: true, cutUndo: true, generatedReadonlyClipboard: true,
   }, null, 2) + "\n");
   console.log(`KDE native source smoke saved an exact edit in ${fixture.length} bytes.`);
+}
+
+async function verifyNativeRich(page) {
+  const pane = page.locator(".simple-rust-source-host").filter({ hasNot: page.locator("pre") });
+  await expect(pane).toBeVisible({ timeout: 25000 });
+  const readTree = async () => JSON.parse((await run("/usr/bin/python3", ["-c", `
+import gi,json,sys
+
+gi.require_version('Atspi','2.0')
+from gi.repository import Atspi
+out=[]
+def visit(node,depth=0):
+ if depth>20 or len(out)>1200:return
+ try:
+  role=node.get_role_name();name=node.get_name()
+  item=dict(role=role,name=name)
+  component=node.get_component_iface()
+  if component:
+   r=component.get_extents(Atspi.CoordType.SCREEN)
+   item.update(x=r.x,y=r.y,width=r.width,height=r.height)
+  try:
+   text=node.get_text_iface()
+   if text:item['text']=Atspi.Text.get_text(text,0,min(512,Atspi.Text.get_character_count(text)))
+  except Exception as error:item['textError']=str(error)
+  out.append(item)
+ except Exception:pass
+ try:
+  for i in range(node.get_child_count()):visit(node.get_child_at_index(i),depth+1)
+ except Exception:pass
+root=Atspi.get_desktop(0)
+for i in range(root.get_child_count()):
+ child=root.get_child_at_index(i)
+ if child.get_process_id()==int(sys.argv[1]):visit(child)
+print(json.dumps(out))
+`, String(app.pid)], { timeout: 15000 })).stdout);
+  const tree = await until(async () => {
+    const nodes = await readTree();
+    return nodes.some(node => node.role === "table cell" && node.name === "3") ? nodes : null;
+  }, "the native accessible table");
+  if (artifacts) await writeFile(join(artifacts, "native-tree.json"), JSON.stringify(tree, null, 2));
+  assert.ok(tree.some(node => node.role === "text" && node.text?.startsWith("Lead $x^2$")),
+    "AT-SPI did not expose the actual native source text.");
+  const xdotool = args => run("xdotool", args, { timeout: 3000 });
+  const window = await until(async () => (await xdotool(["search", "--onlyvisible", "--all", "--pid", String(app.pid),
+    "--name", "^Hickory Docs"]).catch(() => null))?.stdout.trim().split("\n")[0], "the rich KDE window");
+  const capture = async name => {
+    if (!artifacts) return;
+    const geometry = (await xdotool(["getwindowgeometry", "--shell", window])).stdout;
+    const values = Object.fromEntries(geometry.trim().split("\n").map(line => line.split("=")));
+    await run("python3", ["-c", "from PIL import ImageGrab; import sys,os; x,y,w,h=map(int,sys.argv[2:]); ImageGrab.grab(bbox=(x,y,x+w,y+h),xdisplay=os.environ['DISPLAY']).save(sys.argv[1])",
+      join(artifacts, name + ".png"), values.X, values.Y, values.WIDTH, values.HEIGHT]);
+  };
+  const equation = await until(async () => {
+    for (const child of browser.contexts().flatMap(context => context.pages()).filter(child => child !== page)) {
+      const result = await child.evaluate(() => ({ url: location.href,
+        formula: document.querySelector('.katex-mathml annotation')?.textContent,
+        superscript: !!document.querySelector('.katex-html .msupsub'),
+        fonts: Array.from(document.fonts).some(font => font.family.includes('KaTeX_') && font.status === 'loaded'),
+      })).catch(() => null);
+      if (result?.formula === "x^2" && result.superscript && result.fonts) return result;
+    }
+    return null;
+  }, "local KaTeX in the embedded native equation page");
+  await capture("native-rich-opening");
+  const cell = tree.find(node => node.role === "table cell" && node.name === "3");
+  await xdotool(["windowfocus", "--sync", window, "mousemove", String(Math.round(cell.x + cell.width / 2)),
+    String(Math.round(cell.y + cell.height / 2)), "click", "--repeat", "2", "--delay", "100", "1"]);
+  await xdotool(["key", "--clearmodifiers", "ctrl+a"]);
+  await xdotool(["type", "--clearmodifiers", "27"]);
+  await xdotool(["key", "--clearmodifiers", "Return"]);
+  const editedTree = await until(async () => {
+    const nodes = await readTree();
+    return nodes.some(node => node.role === "table cell" && node.name === "27") ? nodes : null;
+  }, "the edited native cell");
+  assert.ok((await readFile(source)).equals(fixture), "Table editing saved without an explicit request.");
+  const rectangle = await pane.boundingBox();
+  await xdotool(["mousemove", "--window", window, String(Math.round(rectangle.x + 20)),
+    String(Math.round(rectangle.y + 10)), "click", "1"]);
+  const keys = (...sequence) => xdotool(["key", "--clearmodifiers", ...sequence]);
+  const save = async expected => {
+    await keys("ctrl+s");
+    await until(async () => (await readFile(source, "utf8")) === expected, "exact saved rich source");
+    await expect(page.locator('[aria-label="Document status"] [title="Saved"]')).toBeVisible();
+  };
+  await save(richSource.replace("| Oslo | 3 |", "| Oslo | 27 |"));
+  await capture("native-rich-edited");
+  await keys("ctrl+z");
+  await save(richSource);
+  await keys("ctrl+Home", "x");
+  await save("x" + richSource);
+  await keys("ctrl+z");
+  await save(richSource);
+  await capture("native-rich-restored");
+  if (artifacts) {
+    await writeFile(join(artifacts, "native-edited-tree.json"), JSON.stringify(editedTree, null, 2));
+    await writeFile(join(artifacts, "result.json"), JSON.stringify({ binary, pid: app.pid, equation,
+      accessibleSource: true, nativeCellEdited: true, exactSaveUndo: true, adjacentTypingUndo: true }, null, 2));
+  }
+  console.log("KDE exposed native text/table through AT-SPI and saved/undid native rich edits with local KaTeX.");
 }
 
 async function verifyNativeRoom(page) {
@@ -1579,7 +1712,8 @@ try {
     page = await until(() => browser.contexts().flatMap(context => context.pages())
       .find(candidate => new URL(candidate.url()).pathname === "/simple.html"), "the workspace window");
   }
-  if (nativeRoom) await verifyNativeRoom(page);
+  if (nativeRich) await verifyNativeRich(page);
+  else if (nativeRoom) await verifyNativeRoom(page);
   else if (nativeEditor) await verifyNativeEditor(page);
   else await verifyBrowserEditor(page);
 } finally {
