@@ -4836,6 +4836,20 @@ int service_ime_client(const std::string& profile, const std::filesystem::path& 
             gtk_text_view_get_iter_at_location(state.view, &visible_native, visible.x, visible.y);
             GdkRectangle caret_rect;
             gtk_text_view_get_cursor_locations(state.view, &caret, &caret_rect, nullptr);
+            GdkRectangle character_buffer, character_window;
+            gtk_text_view_get_iter_location(state.view, &caret, &character_buffer);
+            character_window = character_buffer;
+            gtk_text_view_buffer_to_window_coords(state.view, GTK_TEXT_WINDOW_WIDGET,
+                character_buffer.x, character_buffer.y, &character_window.x, &character_window.y);
+            const graphene_point_t point{float(character_window.x), float(character_window.y)};
+            graphene_point_t window_point;
+            require(gtk_widget_compute_point(GTK_WIDGET(state.view), GTK_WIDGET(state.window), &point, &window_point),
+                "Could not map native character bounds into the window");
+            character_window.x = int(window_point.x); character_window.y = int(window_point.y);
+            const bool character_visible = character_buffer.x >= visible.x && character_buffer.y >= visible.y
+                && character_buffer.x + character_buffer.width <= visible.x + visible.width
+                && character_buffer.y + character_buffer.height <= visible.y + visible.height;
+
             const auto rectangle_json = [](const GdkRectangle& value) {
                 return "[" + std::to_string(value.x) + "," + std::to_string(value.y) + ","
                     + std::to_string(value.width) + "," + std::to_string(value.height) + "]";
@@ -4873,6 +4887,9 @@ int service_ime_client(const std::string& profile, const std::filesystem::path& 
                 + ",\"width\":" + std::to_string(gtk_widget_get_width(GTK_WIDGET(state.window)))
                 + ",\"visibleNativeUtf16\":" + std::to_string(offset(visible_native))
                 + ",\"caretBufferRect\":" + rectangle_json(caret_rect)
+                + ",\"characterBufferRect\":" + rectangle_json(character_buffer)
+                + ",\"characterWindowRect\":" + rectangle_json(character_window)
+                + ",\"characterVisible\":" + (character_visible ? "true" : "false")
                 + ",\"visibleBufferRect\":" + rectangle_json(visible)
                 + ",\"horizontalValue\":" + std::to_string(gtk_adjustment_get_value(gtk_scrollable_get_hadjustment(GTK_SCROLLABLE(state.view))))
                 + ",\"horizontalUpper\":" + std::to_string(gtk_adjustment_get_upper(gtk_scrollable_get_hadjustment(GTK_SCROLLABLE(state.view))))

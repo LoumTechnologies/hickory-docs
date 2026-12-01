@@ -378,6 +378,51 @@ Wayland, and other explicitly unverified cases in the record remain visible
 follow-ups. Platform variants such as Android ARM/16 KB pages are additional
 unverified configurations, not evidence that the tested x86_64 emulator failed.
 
+### Match external counts and geometry to native character bounds — 2026-12-01
+
+The maintained external AT-SPI gate now checks character count, plain document-
+head attribute runs, character bounds in window coordinates and visible glyph
+hit testing after every action. The native client records an independent
+GtkTextView iterator rectangle, its public transform into the containing window,
+and visibility. Compare exact rectangles with AT-SPI; query source offset at an
+interior point from the native rectangle rather than from the accessible
+rectangle being tested. This avoids accepting two mutually consistent but
+misplaced accessible getters. Raw query results are retained before failure.
+
+Full-feature and plain private probes pass the eight-action astral replacement
+case; ASCII and combining cases also pass. Character count follows the whole
+source (105,103 before insertion, 105,104 afterward), not the mounted slice.
+Plain-head attributes agree with stock. External rectangles match the actual
+native iterator bounds, and visible hit tests return source scalar 105,097 or
+105,098 as appropriate. The stock caret-only tail action initially remains
+offscreen: retain its native/external `[48,55108,8,16]` rectangle and explicitly
+skip an onscreen hit test there. Subsequent typing brings the stock glyph into
+view. Embedded and stock allocation/reading origins can differ; each external
+rectangle must agree with its own rendered native control.
+
+A geometry-specific negative adapter restores only inherited native extents and
+point lookup, keeping whole-source text and the corrected notification bridge.
+Its text events still match stock, but its rectangle is `[0,-6285,0,0]` instead
+of native `[48,187,8,16]`, and hit lookup returns mounted 12,319 instead of
+source 105,097. The final gate fails while retaining those values. Text-event
+success therefore cannot hide incorrect external geometry.
+
+This is the wide wrapped GTK 4.22.4 X11/cairo fixture at its current font/scale.
+Plain-head attribute equality does not establish arbitrary offscreen rich
+styles. General ranges, HiDPI, caret/selection event ordering, real screenreader
+use, IME/peers, concurrent arrival and large-file responsiveness remain open.
+The private adapter is not promoted, and host asynchronous admission plus the
+complete Apple/Windows/cross-platform goal remain required.
+
+Transfer ignored `target/editor-handoff/gtk-external-queries-replay.tar.gz`
+separately: 222 checksum-verified payloads include exact verifier/client,
+private positive/negative sources and binaries, current full/plain libraries,
+shared sources/header, GTK reference, helpers, raw queries/events/source states
+and screenshots. Five native roots retain four successes and one failure;
+all finish without timeout, reap Xvfb and close all ten clients with exit zero.
+SHA-256:
+`126ee11b0814b5e6dcd1291f0c462868c586f7c8c417aedda3ecdf10549a5737`.
+
 ### Verify Unicode event payloads and directed replacement history — 2026-12-01
 
 The maintained external AT-SPI driver now accepts `--text-case ascii`,

@@ -62,6 +62,7 @@ def drive(binary, out, text_case):
     Atspi.set_timeout(2000, 2000)
     payload, input_key = {'ascii': ('x', 'x'), 'astral': ('🐝', 'U1f41d'), 'combining': ('\u0301', 'U0301')}[text_case]
     stock_selections = {}
+    stock_head_attributes = {}
     context = GLib.MainContext.default()
     events = []
     active_pid = None
@@ -141,8 +142,10 @@ def drive(binary, out, text_case):
             drain(0.4)
             assert Atspi.Text.get_text(node, 0, -1) == display, (profile, 'initial whole text')
             actions = []
+            query_pass = True
 
             def record(name, begin, expected, expected_caret=None, expected_anchor=None):
+                nonlocal query_pass
                 drain(0.25)
                 state = snapshot()
                 observed = Atspi.Text.get_text(node, 0, -1)
@@ -169,9 +172,27 @@ def drive(binary, out, text_case):
                     span = Atspi.Text.get_selection(node, index)
                     ranges.append([span.start_offset, span.end_offset])
                 assert ranges == ([list(sorted(selected))] if selected[0] != selected[1] else []), (profile, name, 'accessible/source selection disagreement')
+                reported_count = Atspi.Text.get_character_count(node)
+                attrs, attr_start, attr_end = Atspi.Text.get_attribute_run(node, 0, False)
+                head_attributes = (dict(attrs), attr_start, attr_end)
+                if profile.startswith('stock'):
+                    stock_head_attributes[name] = head_attributes
+                rect = Atspi.Text.get_character_extents(node, caret, Atspi.CoordType.WINDOW)
+                extents = [rect.x, rect.y, rect.width, rect.height]
+                native_extents = state['characterWindowRect']
+                hit = None
+                if state['characterVisible'] and native_extents[2] > 1 and native_extents[3] > 1:
+                    hit = Atspi.Text.get_offset_at_point(node, native_extents[0] + 1,
+                        native_extents[1] + native_extents[3] // 2, Atspi.CoordType.WINDOW)
+                query_matches = reported_count == len(observed) and head_attributes == stock_head_attributes[name]
+                query_matches = query_matches and extents == native_extents and (hit is None or hit == caret)
+                query = {'characterCount': reported_count, 'headAttributes': head_attributes,
+                    'characterWindowRect': extents, 'nativeCharacterWindowRect': native_extents,
+                    'hitTestQueried': hit is not None, 'hitOffset': hit, 'matches': query_matches}
+                query_pass = query_matches and query_pass
                 batch = events[begin:]
                 changes = [e for e in batch if e.get('type', '').startswith('object:text-changed')]
-                entry = {'action': name, 'events': batch, 'changes': changes, 'sourceState': state, 'accessibleCaret': caret, 'accessibleScalars': len(observed), 'directedSelectionScalars': selected, 'accessibleSelections': ranges}
+                entry = {'action': name, 'events': batch, 'changes': changes, 'sourceState': state, 'accessibleCaret': caret, 'accessibleScalars': len(observed), 'directedSelectionScalars': selected, 'accessibleSelections': ranges, 'externalQueries': query}
                 actions.append(entry)
                 return changes
             begin = len(events)
@@ -206,6 +227,7 @@ def drive(binary, out, text_case):
                     correct = actual == changes_expected and all(event['detail1'] == q and event['detail2'] == 1 for event in batch)
                     actions[-1]['eventMatchesStockEdit'] = correct
                     profile_pass = correct and profile_pass
+            profile_pass = query_pass and profile_pass
             results[profile] = {'pid': proc.pid, 'role': node.get_role_name(), 'targetScalar': q, 'textCase': text_case, 'payload': payload, 'actions': actions, 'matches': profile_pass}
             passed = profile_pass and passed
             (out / 'result.json').write_text(json.dumps(results, ensure_ascii=False, indent=2) + '\n')

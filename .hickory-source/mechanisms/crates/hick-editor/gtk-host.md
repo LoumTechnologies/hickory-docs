@@ -11134,6 +11134,20 @@ int service_ime_client(const std::string& profile, const std::filesystem::path& 
             gtk_text_view_get_iter_at_location(state.view, &visible_native, visible.x, visible.y);
             GdkRectangle caret_rect;
             gtk_text_view_get_cursor_locations(state.view, &caret, &caret_rect, nullptr);
+            GdkRectangle character_buffer, character_window;
+            gtk_text_view_get_iter_location(state.view, &caret, &character_buffer);
+            character_window = character_buffer;
+            gtk_text_view_buffer_to_window_coords(state.view, GTK_TEXT_WINDOW_WIDGET,
+                character_buffer.x, character_buffer.y, &character_window.x, &character_window.y);
+            const graphene_point_t point{float(character_window.x), float(character_window.y)};
+            graphene_point_t window_point;
+            require(gtk_widget_compute_point(GTK_WIDGET(state.view), GTK_WIDGET(state.window), &point, &window_point),
+                "Could not map native character bounds into the window");
+            character_window.x = int(window_point.x); character_window.y = int(window_point.y);
+            const bool character_visible = character_buffer.x >= visible.x && character_buffer.y >= visible.y
+                && character_buffer.x + character_buffer.width <= visible.x + visible.width
+                && character_buffer.y + character_buffer.height <= visible.y + visible.height;
+
             const auto rectangle_json = [](const GdkRectangle& value) {
                 return "[" + std::to_string(value.x) + "," + std::to_string(value.y) + ","
                     + std::to_string(value.width) + "," + std::to_string(value.height) + "]";
@@ -11171,6 +11185,9 @@ int service_ime_client(const std::string& profile, const std::filesystem::path& 
                 + ",\"width\":" + std::to_string(gtk_widget_get_width(GTK_WIDGET(state.window)))
                 + ",\"visibleNativeUtf16\":" + std::to_string(offset(visible_native))
                 + ",\"caretBufferRect\":" + rectangle_json(caret_rect)
+                + ",\"characterBufferRect\":" + rectangle_json(character_buffer)
+                + ",\"characterWindowRect\":" + rectangle_json(character_window)
+                + ",\"characterVisible\":" + (character_visible ? "true" : "false")
                 + ",\"visibleBufferRect\":" + rectangle_json(visible)
                 + ",\"horizontalValue\":" + std::to_string(gtk_adjustment_get_value(gtk_scrollable_get_hadjustment(GTK_SCROLLABLE(state.view))))
                 + ",\"horizontalUpper\":" + std::to_string(gtk_adjustment_get_upper(gtk_scrollable_get_hadjustment(GTK_SCROLLABLE(state.view))))
@@ -12510,6 +12527,16 @@ source positions, selection direction and Undo/Redo states. Use
 lengths and source UTF-16 units differ for astral input, while a combining mark
 joins an existing visual grapheme without becoming an astral pair.
 
+Every action also queries external character count, plain document-head
+attributes and the caret character's window rectangle. Compare the latter with
+the native GtkTextView iterator rectangle transformed into the same window
+space, independently of the accessible implementation. For fully visible
+characters, query the source offset at an interior point from that native
+rectangle. Initial stock caret movement can leave its glyph offscreen; retain
+that exact offscreen rectangle and do not claim it is an onscreen hit test.
+Retain failed query values alongside state/events before failing the final gate.
+Plain-head agreement does not establish arbitrary offscreen rich attributes.
+
 This gate compares text-change events and final caret state. It retains caret
 and selection notifications but does not claim their complete ordering, real
 screenreader acceptance, IME/peer-event coverage or large-file responsiveness.
@@ -12524,6 +12551,7 @@ def drive(binary, out, text_case):
     Atspi.set_timeout(2000, 2000)
     payload, input_key = {'ascii': ('x', 'x'), 'astral': ('🐝', 'U1f41d'), 'combining': ('\u0301', 'U0301')}[text_case]
     stock_selections = {}
+    stock_head_attributes = {}
     context = GLib.MainContext.default()
     events = []
     active_pid = None
@@ -12603,8 +12631,10 @@ def drive(binary, out, text_case):
             drain(0.4)
             assert Atspi.Text.get_text(node, 0, -1) == display, (profile, 'initial whole text')
             actions = []
+            query_pass = True
 
             def record(name, begin, expected, expected_caret=None, expected_anchor=None):
+                nonlocal query_pass
                 drain(0.25)
                 state = snapshot()
                 observed = Atspi.Text.get_text(node, 0, -1)
@@ -12631,9 +12661,27 @@ def drive(binary, out, text_case):
                     span = Atspi.Text.get_selection(node, index)
                     ranges.append([span.start_offset, span.end_offset])
                 assert ranges == ([list(sorted(selected))] if selected[0] != selected[1] else []), (profile, name, 'accessible/source selection disagreement')
+                reported_count = Atspi.Text.get_character_count(node)
+                attrs, attr_start, attr_end = Atspi.Text.get_attribute_run(node, 0, False)
+                head_attributes = (dict(attrs), attr_start, attr_end)
+                if profile.startswith('stock'):
+                    stock_head_attributes[name] = head_attributes
+                rect = Atspi.Text.get_character_extents(node, caret, Atspi.CoordType.WINDOW)
+                extents = [rect.x, rect.y, rect.width, rect.height]
+                native_extents = state['characterWindowRect']
+                hit = None
+                if state['characterVisible'] and native_extents[2] > 1 and native_extents[3] > 1:
+                    hit = Atspi.Text.get_offset_at_point(node, native_extents[0] + 1,
+                        native_extents[1] + native_extents[3] // 2, Atspi.CoordType.WINDOW)
+                query_matches = reported_count == len(observed) and head_attributes == stock_head_attributes[name]
+                query_matches = query_matches and extents == native_extents and (hit is None or hit == caret)
+                query = {'characterCount': reported_count, 'headAttributes': head_attributes,
+                    'characterWindowRect': extents, 'nativeCharacterWindowRect': native_extents,
+                    'hitTestQueried': hit is not None, 'hitOffset': hit, 'matches': query_matches}
+                query_pass = query_matches and query_pass
                 batch = events[begin:]
                 changes = [e for e in batch if e.get('type', '').startswith('object:text-changed')]
-                entry = {'action': name, 'events': batch, 'changes': changes, 'sourceState': state, 'accessibleCaret': caret, 'accessibleScalars': len(observed), 'directedSelectionScalars': selected, 'accessibleSelections': ranges}
+                entry = {'action': name, 'events': batch, 'changes': changes, 'sourceState': state, 'accessibleCaret': caret, 'accessibleScalars': len(observed), 'directedSelectionScalars': selected, 'accessibleSelections': ranges, 'externalQueries': query}
                 actions.append(entry)
                 return changes
             begin = len(events)
@@ -12668,6 +12716,7 @@ def drive(binary, out, text_case):
                     correct = actual == changes_expected and all(event['detail1'] == q and event['detail2'] == 1 for event in batch)
                     actions[-1]['eventMatchesStockEdit'] = correct
                     profile_pass = correct and profile_pass
+            profile_pass = query_pass and profile_pass
             results[profile] = {'pid': proc.pid, 'role': node.get_role_name(), 'targetScalar': q, 'textCase': text_case, 'payload': payload, 'actions': actions, 'matches': profile_pass}
             passed = profile_pass and passed
             (out / 'result.json').write_text(json.dumps(results, ensure_ascii=False, indent=2) + '\n')
