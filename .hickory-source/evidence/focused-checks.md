@@ -5036,4 +5036,46 @@ Continue the coherent GTK accessibility implementation, cache integration and
 remaining native Apple/Windows, shaping/styles, peer and performance checks;
 the complete shared-editor goal stays open.
 
+### Shared CRLF projection index for accessibility coordinates — 2026-12-01
+
+The maintained `SourceProjection` retains an immutable source revision and maps
+coordinates where CRLF counts as one scalar. Construction scans source once and
+stores only CRLF interior positions, without copying document text or changing
+the normal buffer opening/edit path. Hosts must build this optional index on a
+worker and check exact revision identity before admitting the result. Queries
+binary-search the index and use the rope's authored-scalar/UTF-16 conversions.
+
+The additive opaque C projection handle supports construction/release, revision
+matching, projected length and both coordinate directions. EOF is accepted;
+source positions inside CRLF or a surrogate pair are refused. Invalid/null
+conversions leave outputs unchanged. Bare CR, NUL, combining and astral scalars
+keep their count; visible control glyphs and prose-folded spaces remain host
+rendering choices. This map does not itself retrieve text or implement native
+accessibility geometry/events.
+
+Two focused Rust witnesses pass. One checks fixed mixed Unicode/line-ending
+boundaries, null/invalid arguments, source-revision admission and index lifetime
+after all source handles are released. The other checks every one of 5461
+strings up to six scalars from ASCII/CR/LF/astral input against an independent
+streaming boundary list. A real C11 caller, compiled with warnings as errors,
+passes 4096 Unicode blocks across rope nodes, CRLF/surrogate refusal and old/new
+EOF mappings after a CRLF-to-LF edit. Projected character counts stay equal while
+source offsets change, so stale-index rejection remains necessary.
+
+Repeat the focused Rust checks with:
+
+```sh
+cargo test --locked -p hick-editor --features ffi --lib source_projection_
+```
+
+The dedicated `target/editor-projection-ffi` build preserves previous native
+runtime libraries. Transfer ignored `target/editor-handoff/crlf-projection-replay.tar.gz`
+separately for 15 checksum-verified payloads: exact Rust/header/library inputs,
+C source/binary, compiler/link info and focused logs. SHA-256:
+`b5e298e9569506c645422cbd219815074278598016bce7e780850505d175c35f`.
+GTK still needs a coherent source-backed accessible text, caret/range, geometry
+and notification implementation using this layer. The earlier native failures,
+cache integration, general shaping/styles, peers, performance and native
+Apple/Windows checks remain open; the complete shared-editor goal is unchanged.
+
 </book:doc>

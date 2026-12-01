@@ -11,6 +11,7 @@ extern "C" {
 
 typedef struct HickEditorBuffer HickEditorBuffer;
 typedef struct HickEditorSnapshot HickEditorSnapshot;
+typedef struct HickEditorProjection HickEditorProjection;
 
 typedef struct HickEditorRange {
     size_t start;
@@ -39,6 +40,19 @@ size_t hick_editor_utf16_length(const HickEditorSnapshot *snapshot);
 size_t hick_editor_scalar_length(const HickEditorSnapshot *snapshot);
 int32_t hick_editor_scalar_to_utf16(const HickEditorSnapshot *snapshot, size_t scalar, size_t *out);
 int32_t hick_editor_utf16_to_scalar(const HickEditorSnapshot *snapshot, size_t utf16, size_t *out);
+/* Explicit CRLF-to-one-scalar index, retaining its immutable source. Construction
+ * scans source once; call on a worker before publishing this optional capability.
+ * Close each returned handle once. Null open returns null; null close is allowed.
+ * Other scalars keep their count. No prose/layout/rendering markers are inserted.
+ * Check exact source revision identity before attaching a worker result.
+ * Mapping accepts EOF, refuses surrogate/CRLF interiors and invalid/null outputs,
+ * and leaves out unchanged on failure. Null projection length is zero. */
+HickEditorProjection *hick_editor_projection_open(const HickEditorSnapshot *snapshot);
+void hick_editor_projection_close(HickEditorProjection *projection);
+bool hick_editor_projection_matches(const HickEditorProjection *projection, const HickEditorSnapshot *snapshot);
+size_t hick_editor_projection_length(const HickEditorProjection *projection);
+int32_t hick_editor_projection_to_utf16(const HickEditorProjection *projection, size_t scalar, size_t *out);
+int32_t hick_editor_projection_from_utf16(const HickEditorProjection *projection, size_t utf16, size_t *out);
 size_t hick_editor_line_count(const HickEditorSnapshot *snapshot);
 int32_t hick_editor_line_utf16(const HickEditorSnapshot *snapshot, size_t line,
                                HickEditorRange *out);

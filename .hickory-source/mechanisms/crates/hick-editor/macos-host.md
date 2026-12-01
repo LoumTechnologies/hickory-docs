@@ -15,7 +15,7 @@ drop it whenever the consumer finishes. The host supplies slices with explicit
 lengths so embedded NUL bytes remain readable.
 
 <host:copy id="editor-c-ownership">
-use crate::{Buffer, EditError, Snapshot};
+use crate::{Buffer, EditError, Snapshot, SourceProjection};
 use std::{ffi::c_void, ops::Range, ptr, slice, str};
 
 const OK: i32 = 0;
@@ -121,6 +121,13 @@ of mounted slices. Validate both the handle and writable output before mapping;
 invalid offsets never overwrite the caller's previous value. This ABI does not
 normalize CRLF or implement GTK's accessible projection, geometry or events.
 
+An optional projection handle collapses CRLF coordinates while retaining its
+source snapshot. Hosts explicitly construct it on a worker, then check revision
+identity before attaching it. Closing the buffer or the caller's snapshot does
+not invalidate the index. A source offset between CR and LF is refused rather
+than rounded into an unrelated accessible action. This layer maps positions;
+source-text retrieval and native accessibility events still belong to the host.
+
 <host:copy id="editor-c-ranges">
 #[unsafe(no_mangle)]
 unsafe extern "C" fn hick_editor_utf16_length(snapshot: *const Snapshot) -> usize {
@@ -162,6 +169,71 @@ unsafe extern "C" fn hick_editor_utf16_to_scalar(
         return INVALID;
     };
     let Some(mapped) = snapshot.utf16_to_scalar(offset) else { return INVALID };
+    *out = mapped;
+    OK
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn hick_editor_projection_open(snapshot: *const Snapshot) -> *mut SourceProjection {
+    // SAFETY: the caller keeps the immutable source alive during construction.
+    let Some(snapshot) = (unsafe { snapshot.as_ref() }) else { return ptr::null_mut() };
+    Box::into_raw(Box::new(SourceProjection::new(snapshot.clone())))
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn hick_editor_projection_close(projection: *mut SourceProjection) {
+    if !projection.is_null() {
+        // SAFETY: this owns the pointer returned by projection_open exactly once.
+        drop(unsafe { Box::from_raw(projection) });
+    }
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn hick_editor_projection_matches(
+    projection: *const SourceProjection,
+    snapshot: *const Snapshot,
+) -> bool {
+    // SAFETY: non-null handles remain live throughout this immutable query.
+    match (unsafe { projection.as_ref() }, unsafe { snapshot.as_ref() }) {
+        (Some(projection), Some(snapshot)) => projection.matches(snapshot),
+        _ => false,
+    }
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn hick_editor_projection_length(projection: *const SourceProjection) -> usize {
+    // SAFETY: non-null handles remain live throughout this immutable query.
+    unsafe { projection.as_ref() }.map_or(0, SourceProjection::len_scalars)
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn hick_editor_projection_to_utf16(
+    projection: *const SourceProjection,
+    offset: usize,
+    out: *mut usize,
+) -> i32 {
+    // SAFETY: the projection is live and out is null or exclusively writable.
+    let (Some(projection), Some(out)) = (unsafe { projection.as_ref() }, unsafe { out.as_mut() })
+    else {
+        return INVALID;
+    };
+    let Some(mapped) = projection.scalar_to_utf16(offset) else { return INVALID };
+    *out = mapped;
+    OK
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn hick_editor_projection_from_utf16(
+    projection: *const SourceProjection,
+    offset: usize,
+    out: *mut usize,
+) -> i32 {
+    // SAFETY: the projection is live and out is null or exclusively writable.
+    let (Some(projection), Some(out)) = (unsafe { projection.as_ref() }, unsafe { out.as_mut() })
+    else {
+        return INVALID;
+    };
+    let Some(mapped) = projection.utf16_to_scalar(offset) else { return INVALID };
     *out = mapped;
     OK
 }
@@ -463,6 +535,13 @@ CRLF and NUL with fixed expected boundaries. It checks invalid/null outputs and
 split surrogates, then edits the document and closes its buffer while both old
 and new snapshots remain usable. An empty snapshot still accepts its EOF zero.
 
+The projection witnesses use mixed CRLF, bare CR/LF, NUL, combining and astral
+input with fixed boundaries, then enumerate every string up to six scalars from
+an ASCII/CR/LF/astral alphabet. An independent streaming boundary list checks
+adjacent pairs, isolated CR and EOF against the indexed conversions. Keep
+invalid outputs unchanged and test stale-revision admission and index lifetime
+after releasing every source handle.
+
 <host:copy id="editor-c-ownership-test">
 #[cfg(test)]
 mod tests {
@@ -511,6 +590,85 @@ mod tests {
         let next = buffer.snapshot();
         assert_eq!(next.chunks(0..next.len_bytes()).unwrap().collect::<String>(), "z🐝\r\n");
         assert_eq!(base.chunks(0..base.len_bytes()).unwrap().collect::<String>(), "a😀\r\n");
+    }
+
+    #[test]
+    fn source_projection_preserves_crlf_boundaries_and_retained_revision() {
+        let text = "a\r\n🐝\rX\n\0e\u{301}\r\n";
+        // SAFETY: owned handles and exclusive output locals remain valid until release.
+        unsafe {
+            let buffer = hick_editor_open(text.as_ptr(), text.len());
+            let source = hick_editor_snapshot(buffer);
+            let projection = hick_editor_projection_open(source);
+            assert!(!projection.is_null());
+            assert!(hick_editor_projection_matches(projection, source));
+            assert_eq!(hick_editor_projection_length(projection), 10);
+            for (scalar, utf16) in [0, 1, 3, 5, 6, 7, 8, 9, 10, 11, 13].into_iter().enumerate() {
+                let mut mapped = usize::MAX;
+                assert_eq!(hick_editor_projection_to_utf16(projection, scalar, &mut mapped), OK);
+                assert_eq!(mapped, utf16);
+                assert_eq!(hick_editor_projection_from_utf16(projection, utf16, &mut mapped), OK);
+                assert_eq!(mapped, scalar);
+            }
+            for utf16 in [2, 4, 12, 14, usize::MAX] {
+                let mut unchanged = 42;
+                assert_eq!(hick_editor_projection_from_utf16(projection, utf16, &mut unchanged), INVALID);
+                assert_eq!(unchanged, 42);
+            }
+            let mut unchanged = 42;
+            assert_eq!(hick_editor_projection_to_utf16(projection, 11, &mut unchanged), INVALID);
+            assert_eq!(hick_editor_projection_to_utf16(ptr::null(), 0, &mut unchanged), INVALID);
+            assert_eq!(hick_editor_projection_from_utf16(ptr::null(), 0, &mut unchanged), INVALID);
+            assert_eq!(unchanged, 42);
+            assert_eq!(hick_editor_projection_to_utf16(projection, 0, ptr::null_mut()), INVALID);
+            assert_eq!(hick_editor_projection_from_utf16(projection, 0, ptr::null_mut()), INVALID);
+            assert!(hick_editor_projection_open(ptr::null()).is_null());
+            assert_eq!(hick_editor_projection_length(ptr::null()), 0);
+            assert!(!hick_editor_projection_matches(projection, ptr::null()));
+            assert!(!hick_editor_projection_matches(ptr::null(), source));
+            assert_eq!(hick_editor_replace(buffer, source, 1, 3, b"\n".as_ptr(), 1), OK);
+            let changed = hick_editor_snapshot(buffer);
+            assert!(!hick_editor_projection_matches(projection, changed));
+            hick_editor_release(changed);
+            hick_editor_release(source);
+            hick_editor_close(buffer);
+            assert_eq!(hick_editor_projection_to_utf16(projection, 10, &mut unchanged), OK);
+            assert_eq!(unchanged, 13);
+            hick_editor_projection_close(projection);
+            hick_editor_projection_close(ptr::null_mut());
+        }
+    }
+
+    #[test]
+    fn source_projection_matches_all_short_line_ending_sequences() {
+        for len in 0..=6 {
+            for encoded in 0..4usize.pow(len) {
+                let mut digits = encoded;
+                let source: String = (0..len).map(|_| {
+                    let character = ['a', '\r', '\n', '🐝'][digits % 4];
+                    digits /= 4;
+                    character
+                }).collect();
+                let projection = SourceProjection::new(Buffer::new(&source).snapshot());
+                let mut boundaries = vec![0];
+                let mut chars = source.chars().peekable();
+                let mut utf16 = 0;
+                while let Some(character) = chars.next() {
+                    utf16 += character.len_utf16();
+                    if character == '\r' && chars.peek() == Some(&'\n') {
+                        chars.next(); utf16 += 1;
+                    }
+                    boundaries.push(utf16);
+                }
+                assert_eq!(projection.len_scalars(), boundaries.len() - 1, "{source:?}");
+                for (scalar, utf16) in boundaries.iter().copied().enumerate() {
+                    assert_eq!(projection.scalar_to_utf16(scalar), Some(utf16), "{source:?}");
+                }
+                for utf16 in 0..=utf16 {
+                    assert_eq!(projection.utf16_to_scalar(utf16), boundaries.iter().position(|at| *at == utf16), "{source:?}");
+                }
+            }
+        }
     }
 
     #[test]
@@ -641,6 +799,7 @@ extern "C" {
 
 typedef struct HickEditorBuffer HickEditorBuffer;
 typedef struct HickEditorSnapshot HickEditorSnapshot;
+typedef struct HickEditorProjection HickEditorProjection;
 
 typedef struct HickEditorRange {
     size_t start;
@@ -669,6 +828,19 @@ size_t hick_editor_utf16_length(const HickEditorSnapshot *snapshot);
 size_t hick_editor_scalar_length(const HickEditorSnapshot *snapshot);
 int32_t hick_editor_scalar_to_utf16(const HickEditorSnapshot *snapshot, size_t scalar, size_t *out);
 int32_t hick_editor_utf16_to_scalar(const HickEditorSnapshot *snapshot, size_t utf16, size_t *out);
+/* Explicit CRLF-to-one-scalar index, retaining its immutable source. Construction
+ * scans source once; call on a worker before publishing this optional capability.
+ * Close each returned handle once. Null open returns null; null close is allowed.
+ * Other scalars keep their count. No prose/layout/rendering markers are inserted.
+ * Check exact source revision identity before attaching a worker result.
+ * Mapping accepts EOF, refuses surrogate/CRLF interiors and invalid/null outputs,
+ * and leaves out unchanged on failure. Null projection length is zero. */
+HickEditorProjection *hick_editor_projection_open(const HickEditorSnapshot *snapshot);
+void hick_editor_projection_close(HickEditorProjection *projection);
+bool hick_editor_projection_matches(const HickEditorProjection *projection, const HickEditorSnapshot *snapshot);
+size_t hick_editor_projection_length(const HickEditorProjection *projection);
+int32_t hick_editor_projection_to_utf16(const HickEditorProjection *projection, size_t scalar, size_t *out);
+int32_t hick_editor_projection_from_utf16(const HickEditorProjection *projection, size_t utf16, size_t *out);
 size_t hick_editor_line_count(const HickEditorSnapshot *snapshot);
 int32_t hick_editor_line_utf16(const HickEditorSnapshot *snapshot, size_t line,
                                HickEditorRange *out);

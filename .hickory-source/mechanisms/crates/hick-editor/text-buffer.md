@@ -71,6 +71,15 @@ counts once, and combining marks remain separate scalars. A host that normalizes
 line endings or folds prose must map that projection separately. The shared
 conversion does not count a mounted editor's synthetic rendering metadata.
 
+A source projection needs a second coordinate space when CRLF becomes one
+native character. Build an explicit `SourceProjection` from a retained snapshot,
+recording only positions inside CRLF pairs. Queries binary-search those removed
+positions and use the rope's authored coordinates. Reject both surrogate halves
+and the source boundary inside CRLF; accept EOF and adjacent pairs. Construction
+is linear and must run off the input path. Revision identity prevents attaching
+an index computed for a different source. Bare CR/NUL replacement glyphs and
+prose-folded spaces preserve scalar counts and remain host rendering choices.
+
 <editor:copy id="editor-buffer-snapshots">
 #[cfg(feature = "collaboration")]
 pub mod collaboration;
@@ -330,6 +339,69 @@ impl Snapshot {
             rope: Arc::new(text),
             recent_edit: Some(bytes.start),
         })
+    }
+}
+
+/// Source coordinates with each CRLF pair projected to one scalar.
+///
+/// Build explicitly on a worker: construction scans source once and stores only
+/// the scalar positions inside CRLF pairs, while retaining the immutable rope.
+/// It does not copy source text or change Buffer's synchronous opening path.
+/// Bare CR, NUL, combining marks and astral characters each remain one scalar;
+/// visible replacement glyphs and prose folding belong to the host projection.
+pub struct SourceProjection {
+    source: Snapshot,
+    crlf: Vec<usize>,
+}
+
+impl SourceProjection {
+    pub fn new(source: Snapshot) -> Self {
+        let mut crlf = Vec::new();
+        let mut previous_cr = false;
+        for (scalar, character) in source.rope.chars().enumerate() {
+            if previous_cr && character == '\n' {
+                crlf.push(scalar);
+            }
+            previous_cr = character == '\r';
+        }
+        Self { source, crlf }
+    }
+
+    /// Check revision identity before attaching an asynchronously built index.
+    pub fn matches(&self, source: &Snapshot) -> bool {
+        self.source.same_revision(source)
+    }
+
+    pub fn len_scalars(&self) -> usize {
+        self.source.len_scalars() - self.crlf.len()
+    }
+
+    pub fn scalar_to_utf16(&self, offset: usize) -> Option<usize> {
+        if offset > self.len_scalars() {
+            return None;
+        }
+        // Pair i ends at projected boundary crlf[i] - i. At that boundary
+        // include the removed scalar, so adjacent pairs and EOF map after LF.
+        let (mut low, mut high) = (0, self.crlf.len());
+        while low < high {
+            let middle = low + (high - low) / 2;
+            if self.crlf[middle] - middle <= offset {
+                low = middle + 1;
+            } else {
+                high = middle;
+            }
+        }
+        self.source.scalar_to_utf16(offset + low)
+    }
+
+    pub fn utf16_to_scalar(&self, offset: usize) -> Option<usize> {
+        let scalar = self.source.utf16_to_scalar(offset)?;
+        let before = self.crlf.partition_point(|inside| *inside < scalar);
+        // The source boundary between CR and LF has no projected counterpart.
+        if self.crlf.get(before) == Some(&scalar) {
+            return None;
+        }
+        Some(scalar - before)
     }
 }
 </editor:copy>
