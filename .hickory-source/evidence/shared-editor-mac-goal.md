@@ -41,6 +41,57 @@ regressions and all post-commit status monitoring to the maintainer. Keep the
 full goal open until each required platform and behavior has native evidence.
 A Mac build or headless managed model does not establish Windows behavior.
 
+### Isolated Pango worker reproduces references during native navigation — 2026-12-01
+
+Temporary variants of the maintained EOF geometry verifier tested the background
+shaping mechanism before adding a production alignment cache. The worker receives
+owned text and copied font description, Cairo backend/fontmap DPI/options,
+language, direction/gravity, matrix and glyph-position rounding settings. It
+creates its own PangoCairo fontmap, context and layout and asserts a different
+thread identity. It never accesses a GTK widget or borrowed native context.
+PangoCairo documents [per-thread fontmaps for multithreaded use](https://docs.gtk.org/PangoCairo/type_func.FontMap.get_default.html).
+The existing Rust code-wrap index is lexical; it does not provide these native
+font-dependent paragraph row breaks.
+
+Full/plain worker-only probes reproduced all native reference row arrays for the
+103,903-unit fixture. Final independent-input probes also passed in both builds,
+with actual X11 Left/Right events moving Hickory's caret 103,903→103,901→103,903
+before the whole-paragraph worker produced its result. Full-build action times
+were 27,447/46,035 µs, versus worker completion at 87,678 µs; plain times were
+21,286/42,582 µs versus completion at 84,522 µs. Independent 5 ms heartbeats
+continued, with maximum measured gaps 19,302 µs (full) and 12,065 µs (plain).
+The final interval is included. All native/reference, source-byte, source-window
+and geometry assertions passed. Every accepted run exited zero without timeout
+and reaped its owned X server.
+
+Stock is retained as a measured control: its second action followed worker
+completion, and its independent heartbeat gaps reached about 130 ms. The initial
+probe required stock actions to finish during computation and exited one; this
+was an unmet timing witness, not Hickory corruption. Later probes separated the
+component's during-computation assertion from the stock timing measurement.
+Intermediate heartbeat data was biased because one callback both pulsed and ran
+a nested input dispatcher. One version also omitted the final interval. Those
+raw receipts remain in the archive, but only the final independent-source metrics
+above support latency claims. Arrow completion and rendering latency remain
+different observations; these samples do not establish a 60 Hz guarantee.
+
+No production adapter or maintained verifier code changed in this commit. The
+ordinary geometry command still shapes its small reference synchronously. The
+isolated worker is a feasibility prototype, not an installed row cache: source,
+font/width, widget-lifetime and generation admission, cancellation/coalescing,
+large-line memory/latency, tabs/indent/bidi/custom fonts, actual edits/IME and
+preserved reading/selection through result application remain required work.
+The oversized native row-phase gap is still unfixed. A production request should
+capture the immutable source and perform its large text read on the worker,
+rather than copy a full paragraph on the UI thread as this small verifier does.
+
+Transfer `target/editor-handoff/gtk-isolated-worker-shaping.tar.gz` separately.
+Its 117 checksum-verified payloads retain prototype source/binary pairs, full/plain
+libraries/build metadata, fixture, private runner/build helpers and accepted plus
+failed/biased diagnostic receipts. NOTES.txt defines each metric and its limits.
+Baseline: `b64c5755c`. SHA-256:
+`136ecf20b7a55595c9179b4ff07cd685dc10fd22bdd835fcb4319e7966f94696`.
+
 ### EOF geometry isolates oversized wrapping's slice phase — 2026-12-01
 
 Run `hick_editor_gtk_verify --wrapped-eof-geometry-only NEW_DIRECTORY` on owned
