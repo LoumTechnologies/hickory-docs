@@ -182,10 +182,18 @@ struct FindResult {
     bool excess = false;
 };
 
+struct Viewport {
+    int inset;
+    double horizontal;
+    bool display_row = false;
+    std::optional<size_t> source_column;
+};
+
 struct Checkpoint {
     Snapshot source;
     Selection selection;
     std::optional<size_t> whole_selection_row;
+    std::optional<std::pair<size_t, Viewport>> reading;
 };
 
 struct Action {
@@ -193,12 +201,6 @@ struct Action {
     Checkpoint after;
 };
 
-struct Viewport {
-    int inset;
-    double horizontal;
-    bool display_row = false;
-    std::optional<size_t> source_column;
-};
 
 class Editor {
 public:
@@ -1269,7 +1271,21 @@ bool Editor::remember_reading_position() {
 Checkpoint Editor::checkpoint() const {
     auto row = whole_selection ? std::optional{static_cast<size_t>(gtk_adjustment_get_value(rows))}
                                : std::nullopt;
-    return {retain_source(), selection(), row};
+    std::optional<std::pair<size_t, Viewport>> reading;
+    if (!row && !positioning && gtk_widget_get_mapped(GTK_WIDGET(view))) {
+        GdkRectangle visible, glyph;
+        GtkTextIter first;
+        gtk_text_view_get_visible_rect(view, &visible);
+        gtk_text_view_get_iter_at_location(view, &first, visible.x, visible.y);
+        const auto offset = size_t(gtk_text_iter_get_offset(&first));
+        if (offset < boundaries.size()) {
+            gtk_text_view_get_iter_location(view, &first, &glyph);
+            const auto source = boundaries[offset];
+            reading = std::pair{source, Viewport{visible.y - glyph.y,
+                gtk_adjustment_get_value(native_horizontal) - glyph.x, true, source}};
+        }
+    }
+    return {retain_source(), selection(), row, reading};
 }
 
 bool Editor::restore(const Checkpoint &point) {
@@ -1284,6 +1300,9 @@ bool Editor::show_checkpoint(const Checkpoint &point) {
     if (point.whole_selection_row)
         return show(*point.whole_selection_row, std::nullopt, std::nullopt, true);
     size_t line;
+    if (point.reading && hick_editor_line_at(snapshot.get(), point.reading->first, &line) == HICK_EDITOR_OK)
+        return show(line, point.reading->first, std::nullopt, false,
+                    point.reading->second, point.selection);
     const auto [anchor, caret] = point.selection;
     return hick_editor_line_at(snapshot.get(), caret, &line) == HICK_EDITOR_OK &&
            show(line, caret, anchor);

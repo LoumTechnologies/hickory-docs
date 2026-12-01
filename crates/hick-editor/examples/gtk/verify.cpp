@@ -2533,6 +2533,35 @@ void check_accessible_text(GtkWindow *window, const std::filesystem::path &direc
     auto *editor = mount(window, source);
     const auto embedded = replay(editor_text_view(editor), editor, "rust");
     require(baseline == embedded, "GTK accessible text, caret or selection differs from the stock control");
+    const std::string wide_source = "one café 🐝 " + std::string(180, 'w') + "\r\nsecond\r\n";
+    for (const auto horizontal : {0.0, 80.0}) {
+        auto *history = mount(window, wide_source);
+        auto *view = editor_text_view(history);
+        auto *accessible = GTK_ACCESSIBLE_TEXT(view);
+        auto *api = GTK_ACCESSIBLE_TEXT_GET_IFACE(accessible);
+        const unsigned caret = horizontal == 0 ? 4 : 20;
+        require(api->set_caret_position(accessible, caret), "Could not place accessible history caret");
+        settle_viewport();
+        auto *adjustment = gtk_scrollable_get_hadjustment(GTK_SCROLLABLE(view));
+        gtk_adjustment_set_value(adjustment, horizontal);
+        settle_viewport();
+        require(std::abs(gtk_adjustment_get_value(adjustment) - horizontal) < .5,
+                "Could not establish the horizontal history viewport");
+        auto edited = wide_source;
+        edited.insert(g_utf8_offset_to_pointer(wide_source.c_str(), caret) - wide_source.c_str(), "z");
+        g_signal_emit_by_name(view, "insert-at-cursor", "z");
+        settle_viewport();
+        check_text(history, edited);
+        for (const auto backward : {true, false, true}) {
+            require(gtk_widget_activate_action(GTK_WIDGET(view), backward ? "text.undo" : "text.redo", nullptr),
+                    "Could not invoke accessible history action");
+            settle_viewport();
+            check_text(history, backward ? wide_source : edited);
+            require(std::abs(gtk_adjustment_get_value(adjustment) - horizontal) < .5,
+                    "GTK history moved the horizontal reading position");
+        }
+        capture_text_view(window, view, directory / (horizontal == 0 ? "history-origin.png" : "history-panned.png"));
+    }
     std::cout << "Matched four GTK accessible-text states, Unicode range setters and source-mapped edits against GtkTextView\n";
 #else
     throw std::runtime_error("This accessible selection replay requires GTK 4.22 headers and runtime");

@@ -16,6 +16,50 @@ and linked against the installed native libraries because system package
 installation requires authentication. No application source was changed for
 that SDK setup.
 
+### GTK history restores its source reading mark
+
+The external notification probe's Undo capture exposed a real viewport bug:
+source and caret restored correctly, but the native left reading edge moved
+from UTF-16 zero to seven. History checkpoints previously retained only source
+and selection, so restoration revealed the caret at the viewport origin.
+They now also retain a stable mapped reading glyph in source coordinates and
+its pixel inset. Restoring the checkpoint reuses the bounded source projection
+with that reading mark and independently restores the saved directed selection.
+Pending reveals retain their existing caret fallback; whole-document selection
+keeps its source-row restoration. Source revision/write checks are unchanged.
+
+The maintained `--accessibility-only NEW_DIRECTORY` replay now covers editing
+at accessible carets with horizontal origins zero and 80 pixels. For each origin,
+Undo, Redo and Undo retain the horizontal adjustment within half a pixel and
+restore exact CRLF source. Both the full GTK profile and the plain FFI-only
+profile passed these assertions, along with the existing four stock accessible
+text/selection states. The plain profile also passed `--plain-only`; Markdown,
+Yrs and room support remain disabled in its CMake configuration.
+
+The independent AT-SPI/X11 key replay passed again with an explicit assertion
+that both final reading offsets remain zero. Its exact Text changed event
+assertions and profile-specific history outcomes still pass: stock coalesces
+`α🐝z`, while Hickory undoes only `z`. The fixed Hickory Undo screenshot was
+inspected and shows the prefix again. This supersedes only the viewport failure
+recorded below; it does not assert identical stock history grouping, complete
+caret notification, Orca usability or whole-source accessibility.
+
+Focused safety replays on the rebuilt full profile also passed
+`--horizontal-source-only`, `--composition-only`, `--wrap-only` and
+`--paragraph-only`. These cover oversized Unicode traversal/history, synthetic
+native composition with exact Undo/Redo, bounded wrapping, and folded-paragraph
+reading/selection preservation including the replica variant. Real-service IME
+and room transport were not rerun for this checkpoint change.
+
+Logs and source/native hashes are retained with
+`target/editor-linux/gtk-external-atspi-reading-fixed` and the
+`gtk-history-reading-*` capture directories. The plain and full new viewport
+captures are in their respective accessibility directories. The transfer archive
+`target/editor-handoff/gtk-history-reading-fixed.tar.gz` includes the external
+probe, observed source/events/screenshots and focused replay logs. Broader
+regressions and all post-commit status monitoring remain with the maintainer
+through `just checks-status`. Apple/Windows evidence remains pending.
+
 ### GTK external AT-SPI notifications across Unicode input and Undo
 
 An independent listener on a private X11 display and private D-Bus session

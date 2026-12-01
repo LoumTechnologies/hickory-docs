@@ -242,10 +242,12 @@ accessible navigation, notification order and screen-reader usability remain
 open. The receipt identifies a separate transferable local capture archive.
 
 A later external GTK notification probe reconstructed final accessible text
-exactly through Unicode edits, real typing and Undo. It retained stock/Hickory
-history grouping differences and found an unresolved Linux viewport failure:
-Hickory Undo moved the left reading edge from UTF-16 zero to seven. Keep that
-failure open; passing source/notification assertions do not prove visual parity.
+exactly through Unicode edits, real typing and Undo. Its captured Undo viewport
+failure was fixed by retaining the source reading mark in history checkpoints.
+The external replay now preserves the left reading edge, and focused full/plain
+GTK assertions cover Undo/Redo at both zero and panned horizontal origins.
+Stock/Hickory history grouping differences remain explicit; these scoped results
+do not establish whole-source accessibility or complete visual parity.
 
 These are scoped results, not blanket acceptance of every local behavior. Rich
 performance interference, broader touch/hover and system-IME/browser coverage,

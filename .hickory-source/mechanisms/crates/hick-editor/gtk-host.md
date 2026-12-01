@@ -318,10 +318,18 @@ struct FindResult {
     bool excess = false;
 };
 
+struct Viewport {
+    int inset;
+    double horizontal;
+    bool display_row = false;
+    std::optional<size_t> source_column;
+};
+
 struct Checkpoint {
     Snapshot source;
     Selection selection;
     std::optional<size_t> whole_selection_row;
+    std::optional<std::pair<size_t, Viewport>> reading;
 };
 
 struct Action {
@@ -329,12 +337,6 @@ struct Action {
     Checkpoint after;
 };
 
-struct Viewport {
-    int inset;
-    double horizontal;
-    bool display_row = false;
-    std::optional<size_t> source_column;
-};
 
 class Editor {
 public:
@@ -1589,11 +1591,34 @@ where its anchor fits. Keep the last 128 actions using GTK's action
 boundaries. Each checkpoint shares
 the rope tree and does not retain a second full copy of the document.
 
+A visible caret is not the reading origin: aligning it at the left edge during
+Undo hides the prefix the reader was viewing. Capture the visible source glyph
+and its native pixel inset with each stable, mapped checkpoint. Restore that
+reading mark through the same bounded projection path used for scrolling, while
+restoring the saved selection independently. Skip an unstable pending reveal;
+its checkpoint still falls back to revealing the caret. Whole-document selection
+keeps its existing source-row restoration. The reading coordinate belongs to the
+same immutable source snapshot, so Undo and Redo cannot reuse it on other bytes.
+
 <gtkhost:copy id="editor-gtk-history">
 Checkpoint Editor::checkpoint() const {
     auto row = whole_selection ? std::optional{static_cast<size_t>(gtk_adjustment_get_value(rows))}
                                : std::nullopt;
-    return {retain_source(), selection(), row};
+    std::optional<std::pair<size_t, Viewport>> reading;
+    if (!row && !positioning && gtk_widget_get_mapped(GTK_WIDGET(view))) {
+        GdkRectangle visible, glyph;
+        GtkTextIter first;
+        gtk_text_view_get_visible_rect(view, &visible);
+        gtk_text_view_get_iter_at_location(view, &first, visible.x, visible.y);
+        const auto offset = size_t(gtk_text_iter_get_offset(&first));
+        if (offset < boundaries.size()) {
+            gtk_text_view_get_iter_location(view, &first, &glyph);
+            const auto source = boundaries[offset];
+            reading = std::pair{source, Viewport{visible.y - glyph.y,
+                gtk_adjustment_get_value(native_horizontal) - glyph.x, true, source}};
+        }
+    }
+    return {retain_source(), selection(), row, reading};
 }
 
 bool Editor::restore(const Checkpoint &point) {
@@ -1608,6 +1633,9 @@ bool Editor::show_checkpoint(const Checkpoint &point) {
     if (point.whole_selection_row)
         return show(*point.whole_selection_row, std::nullopt, std::nullopt, true);
     size_t line;
+    if (point.reading && hick_editor_line_at(snapshot.get(), point.reading->first, &line) == HICK_EDITOR_OK)
+        return show(line, point.reading->first, std::nullopt, false,
+                    point.reading->second, point.selection);
     const auto [anchor, caret] = point.selection;
     return hick_editor_line_at(snapshot.get(), caret, &line) == HICK_EDITOR_OK &&
            show(line, caret, anchor);
@@ -7657,6 +7685,13 @@ screen-reader acceptance, or whole-source accessibility proof for virtual window
 The fixture requires 4.22; older supported GTK builds still compile and explicitly
 refuse this new replay instead of treating a skipped interface as success.
 
+After the stock comparison, place the accessible caret in a long unwrapped row
+and insert at it with reading origins of zero and 80 pixels. Undo/Redo must
+restore exact CRLF source without snapping the reading origin to that caret.
+These assertions cover both the externally observed left-edge jump and a panned
+reader whose visible context must remain in place. Keep captures of both final
+viewports alongside the accessible state comparison.
+
 <gtkhost:copy id="editor-gtk-accessibility">
 void check_accessible_text(GtkWindow *window, const std::filesystem::path &directory) {
 #if GTK_CHECK_VERSION(4, 22, 0)
@@ -7736,6 +7771,35 @@ void check_accessible_text(GtkWindow *window, const std::filesystem::path &direc
     auto *editor = mount(window, source);
     const auto embedded = replay(editor_text_view(editor), editor, "rust");
     require(baseline == embedded, "GTK accessible text, caret or selection differs from the stock control");
+    const std::string wide_source = "one café 🐝 " + std::string(180, 'w') + "\r\nsecond\r\n";
+    for (const auto horizontal : {0.0, 80.0}) {
+        auto *history = mount(window, wide_source);
+        auto *view = editor_text_view(history);
+        auto *accessible = GTK_ACCESSIBLE_TEXT(view);
+        auto *api = GTK_ACCESSIBLE_TEXT_GET_IFACE(accessible);
+        const unsigned caret = horizontal == 0 ? 4 : 20;
+        require(api->set_caret_position(accessible, caret), "Could not place accessible history caret");
+        settle_viewport();
+        auto *adjustment = gtk_scrollable_get_hadjustment(GTK_SCROLLABLE(view));
+        gtk_adjustment_set_value(adjustment, horizontal);
+        settle_viewport();
+        require(std::abs(gtk_adjustment_get_value(adjustment) - horizontal) < .5,
+                "Could not establish the horizontal history viewport");
+        auto edited = wide_source;
+        edited.insert(g_utf8_offset_to_pointer(wide_source.c_str(), caret) - wide_source.c_str(), "z");
+        g_signal_emit_by_name(view, "insert-at-cursor", "z");
+        settle_viewport();
+        check_text(history, edited);
+        for (const auto backward : {true, false, true}) {
+            require(gtk_widget_activate_action(GTK_WIDGET(view), backward ? "text.undo" : "text.redo", nullptr),
+                    "Could not invoke accessible history action");
+            settle_viewport();
+            check_text(history, backward ? wide_source : edited);
+            require(std::abs(gtk_adjustment_get_value(adjustment) - horizontal) < .5,
+                    "GTK history moved the horizontal reading position");
+        }
+        capture_text_view(window, view, directory / (horizontal == 0 ? "history-origin.png" : "history-panned.png"));
+    }
     std::cout << "Matched four GTK accessible-text states, Unicode range setters and source-mapped edits against GtkTextView\n";
 #else
     throw std::runtime_error("This accessible selection replay requires GTK 4.22 headers and runtime");
