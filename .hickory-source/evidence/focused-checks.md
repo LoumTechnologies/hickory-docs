@@ -6251,4 +6251,58 @@ separately: 29 checksum-verified payloads retain first/final witnesses,
 maintained API/adapter/verifier, binaries, both Rust libraries, native terminal
 receipts/logs and build/run helpers. Archive SHA-256: `eb5bfd2fe4d6dbe8af8c726bdb712ffbbc711f9682eab1f5ba932cbeafad9881`.
 
+## Publish source-coordinate GTK accessibility in the maintained component — 2026-12-01
+
+The GTK 4.22+ native text-view subclass now implements GtkAccessibleText over the
+whole authored source, rather than exposing only its mounted slice. It shares
+the background coordinate capability; cold getters do not build that index on
+GTK. Normalize CRLF and visible lone-CR/NUL placeholders consistently. Source
+text stays mounted while capabilities prepare. Keep guarded source caret and
+selection actions, mounted native hit testing/extents and bounded semantic/model
+queries. The known zero endpoint maps immediately even on a cold index.
+
+Replace native window-relative content notifications with normalized source diffs
+built on a GTask worker. Retain immutable before/after revisions and a weak native
+view, admit only the current source, and provide exact removed/inserted payloads
+during notification. Keep the in-flight guard through reentrant native queries;
+then advance the announced revision and retry any newer source. The first bridge
+uses whole-source worker diffs, not yet bounded receipt diffs. It does not use the
+private native row/layout prototype. Older GTK keeps its prior text interface;
+this turn executes only GTK 4.22.4 X11/cairo, not older-version runtime checks.
+
+The new external `--fixture lines` retains the default oversized fixture while
+adding 1,400 short Unicode CRLF lines. Its initial 81,309-byte source projects to
+72,903 accessible scalars; at the tail only 1,299 native scalars are mounted.
+The driver requires native text before awaiting full-source accessibility. Full
+build replays pass ASCII, astral/selected-emoji replacement, combining input and
+Return. A dependency-minimal build passes the astral replay. Independent stock
+and embedded native processes agree on exact source, directed selection, counts,
+word ranges, default/head attributes, geometry against native Gtk iterators,
+hit testing and exact insertion/deletion payloads through Undo/Redo.
+
+Eleven final focused runs exit zero: those five external replays, full/plain
+native accessibility actions/history, the short boundary corpus, native interaction
+parity, coordinate admission/subscriber lifetime and signal-level IME lifecycle.
+No final run times out; all owned Xvfb processes are reaped. The earlier direct
+accessibility replay refused a cold source-head action. The final implementation
+maps its known zero endpoint immediately, and the maintained witness awaits
+coordinate readiness for subsequent queries; the old exit-one receipt is retained.
+
+The twelfth final run is still a required failure: the oversized-paragraph
+external replay exits one because its word ranges differ from stock. Whole text,
+source/caret/selection, exact events, character counts, head attributes and native
+character geometry pass its checks. Paragraphs beyond the normal window budget
+currently refuse semantic/model queries rather than shape an entire paragraph
+on GTK. Off-window geometry, general custom styles, native row/layout context,
+large-file latency/memory with accessibility active, close before a source-diff
+completion, native Apple/Windows and the full goal remain open. A short-line
+pass does not supersede the retained oversized failure.
+
+Transfer ignored `target/editor-handoff/accessible-source-bridge-replay.tar.gz`
+separately: 339 checksum-verified payloads retain exact source/API/driver,
+full/plain binaries and Rust libraries, first/final results, native states and
+captures, terminal receipts and replay/build helpers. Linux GTK/AT-SPI SDKs are
+not included; use the pinned paths in earlier evidence or rebuild dependencies.
+Archive SHA-256: `6cdc9641d6e98ef2e917a372f1fcf7a5ddca4b2ddbbe834a8c36f8c6f0151b22`.
+
 </book:doc>

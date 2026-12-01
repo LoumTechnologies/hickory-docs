@@ -402,6 +402,7 @@ public:
         schedule_primary();
         schedule_presence();
         update_find_actions();
+        accessibility_changed();
         return true;
     }
 
@@ -547,6 +548,41 @@ public:
     bool document_coordinates_pending = false;
     DocumentCoordinatesReady document_coordinates_ready;
     void prepare_document_coordinates();
+    void accessibility_changed();
+#if GTK_CHECK_VERSION(4, 22, 0)
+    bool accessible_active = false, accessible_diff_pending = false;
+    Snapshot accessible_announced_source{nullptr, hick_editor_release};
+    struct AccessiblePayload { unsigned first, last; std::string text; };
+    std::optional<AccessiblePayload> accessible_payload;
+    Selection accessible_last{};
+    HickEditorProjection *accessible_projection() {
+        if (!accessible_active) {
+            accessible_active = true;
+            gtk_accessible_update_state(GTK_ACCESSIBLE(view), GTK_ACCESSIBLE_STATE_BUSY, TRUE, -1);
+        }
+        accessibility_changed();
+        return !document_coordinates_pending && document_coordinates
+            && hick_editor_projection_matches(document_coordinates.get(), published_snapshot()) ? document_coordinates.get() : nullptr;
+    }
+    std::optional<size_t> accessible_source(size_t offset) {
+        auto *index = accessible_projection();
+        if (!offset) return 0;
+        size_t source;
+        return hick_editor_projection_to_utf16(index, offset, &source) == HICK_EDITOR_OK
+            ? std::optional<size_t>{source} : std::nullopt;
+    }
+    std::optional<size_t> accessible_position(size_t source) {
+        auto *index = accessible_projection();
+        if (!source) return 0;
+        size_t offset;
+        return hick_editor_projection_from_utf16(index, source, &offset) == HICK_EDITOR_OK
+            ? std::optional<size_t>{offset} : std::nullopt;
+    }
+    Selection accessible_selection() {
+        if (!installing && !pending && !grouping && !ime_checkpoint) accessible_last = selection();
+        return ime_checkpoint ? ime_checkpoint->selection : accessible_last;
+    }
+#endif
     bool is_collaborative() const;
     bool open_replica(uint32_t actor);
     std::optional<uint32_t> actor_id() const;
@@ -648,6 +684,7 @@ void Editor::prepare_document_coordinates() {
             editor->document_coordinates_pending = false;
             if (index && hick_editor_snapshot_matches(request.source.get(), editor->published_snapshot())) {
                 editor->document_coordinates = std::move(index);
+                editor->accessibility_changed();
                 // The subscriber may destroy the owner. Retain the callable and
                 // never access editor again after invoking it.
                 auto ready = editor->document_coordinates_ready;
@@ -1569,7 +1606,13 @@ struct HistoryTextView {
 };
 
 using HistoryTextViewClass = GtkTextViewClass;
+#if GTK_CHECK_VERSION(4, 22, 0)
+void source_accessible_text_init(GtkAccessibleTextInterface *api);
+G_DEFINE_TYPE_WITH_CODE(HistoryTextView, history_text_view, GTK_TYPE_TEXT_VIEW,
+    G_IMPLEMENT_INTERFACE(GTK_TYPE_ACCESSIBLE_TEXT, source_accessible_text_init))
+#else
 G_DEFINE_TYPE(HistoryTextView, history_text_view, GTK_TYPE_TEXT_VIEW)
+#endif
 
 void history_text_view_init(HistoryTextView *) {}
 
@@ -1670,6 +1713,321 @@ void history_text_view_class_init(HistoryTextViewClass *klass) {
                 editor->show_equation_preview();
         });
 }
+#if GTK_CHECK_VERSION(4, 22, 0)
+struct SourceAccessibleRequest {
+    Snapshot before, after;
+    GWeakRef view;
+    SourceAccessibleRequest(Snapshot before, Snapshot after, GtkTextView *widget)
+        : before(std::move(before)), after(std::move(after)) { g_weak_ref_init(&view, G_OBJECT(widget)); }
+    ~SourceAccessibleRequest() { g_weak_ref_clear(&view); }
+};
+struct SourceAccessibleDelta {
+    unsigned first, old_end, new_end;
+    std::string removed, inserted;
+};
+std::string accessible_plain_text(std::string_view source) {
+    std::string display;
+    display.reserve(source.size());
+    for (size_t i = 0; i < source.size(); ++i) {
+        if (source[i] == '\r' && i + 1 < source.size() && source[i + 1] == '\n') { display += '\n'; ++i; }
+        else if (source[i] == '\r') display += "␍";
+        else if (source[i] == 0) display += "␀";
+        else display += source[i];
+    }
+    return display;
+}
+
+void Editor::accessibility_changed() {
+    if (!accessible_active || accessible_diff_pending || !view || installing || grouping || pending || preediting || ime_checkpoint) return;
+    if (accessible_announced_source && hick_editor_snapshot_matches(accessible_announced_source.get(), published_snapshot())) return;
+    if (document_coordinates_pending || !document_coordinates
+        || !hick_editor_projection_matches(document_coordinates.get(), published_snapshot())) {
+        prepare_document_coordinates();
+        return;
+    }
+    accessible_diff_pending = true;
+    gtk_accessible_update_state(GTK_ACCESSIBLE(view), GTK_ACCESSIBLE_STATE_BUSY, TRUE, -1);
+    auto *task = g_task_new(nullptr, nullptr, +[](GObject *, GAsyncResult *result, gpointer) {
+        auto *task = G_TASK(result);
+        auto &request = *static_cast<SourceAccessibleRequest *>(g_task_get_task_data(task));
+        const std::unique_ptr<SourceAccessibleDelta> delta(static_cast<SourceAccessibleDelta *>(g_task_propagate_pointer(task, nullptr)));
+        auto *widget = g_weak_ref_get(&request.view);
+        if (!widget) return;
+        auto *editor = static_cast<Editor *>(g_object_get_data(G_OBJECT(widget), owner_key));
+        if (editor) {
+            const std::unique_ptr<GtkWidget, decltype(&g_object_unref)> keep(GTK_WIDGET(g_object_ref(editor->root)), g_object_unref);
+            if (delta && hick_editor_snapshot_matches(request.after.get(), editor->published_snapshot())
+                && !editor->installing && !editor->grouping && !editor->pending && !editor->ime_checkpoint) {
+                const auto publish = [&](GtkAccessibleTextContentChange kind, unsigned last, const std::string &text) {
+                    if (last == delta->first) return;
+                    editor->accessible_payload = AccessiblePayload{delta->first, last, text};
+                    gtk_accessible_text_update_contents(GTK_ACCESSIBLE_TEXT(widget), kind, delta->first, last);
+                    editor->accessible_payload.reset();
+                };
+                publish(GTK_ACCESSIBLE_TEXT_CONTENT_CHANGE_REMOVE, delta->old_end, delta->removed);
+                publish(GTK_ACCESSIBLE_TEXT_CONTENT_CHANGE_INSERT, delta->new_end, delta->inserted);
+                editor->accessible_announced_source = Snapshot(hick_editor_preview_replace(request.after.get(), 0, 0, nullptr, 0), hick_editor_release);
+                gtk_accessible_update_state(GTK_ACCESSIBLE(widget), GTK_ACCESSIBLE_STATE_BUSY, FALSE, -1);
+                gtk_accessible_text_update_caret_position(GTK_ACCESSIBLE_TEXT(widget));
+                gtk_accessible_text_update_selection_bound(GTK_ACCESSIBLE_TEXT(widget));
+            }
+            // Native notification callbacks may query this interface again.
+            // Keep the in-flight guard until every payload has been published.
+            editor->accessible_diff_pending = false;
+            editor->accessibility_changed();
+        }
+        g_object_unref(widget);
+    }, nullptr);
+    Snapshot before(accessible_announced_source ? hick_editor_preview_replace(accessible_announced_source.get(), 0, 0, nullptr, 0) : nullptr, hick_editor_release);
+    Snapshot after(hick_editor_preview_replace(published_snapshot(), 0, 0, nullptr, 0), hick_editor_release);
+    g_task_set_task_data(task, new SourceAccessibleRequest(std::move(before), std::move(after), view),
+        +[](gpointer data) { delete static_cast<SourceAccessibleRequest *>(data); });
+    g_task_run_in_thread(task, +[](GTask *task, gpointer, gpointer data, GCancellable *) {
+        const auto &request = *static_cast<SourceAccessibleRequest *>(data);
+        const auto old = request.before ? read(request.before.get(), 0, hick_editor_utf16_length(request.before.get())) : std::optional<std::string>{std::string{}};
+        const auto next = read(request.after.get(), 0, hick_editor_utf16_length(request.after.get()));
+        if (!old || !next) { g_task_return_pointer(task, nullptr, nullptr); return; }
+        const auto before = accessible_plain_text(*old), after = accessible_plain_text(*next);
+        size_t prefix = 0, suffix = 0;
+        while (prefix < before.size() && prefix < after.size() && before[prefix] == after[prefix]) ++prefix;
+        while (prefix && prefix < before.size() && (uint8_t(before[prefix]) & 0xc0) == 0x80) --prefix;
+        while (suffix < before.size() - prefix && suffix < after.size() - prefix
+            && before[before.size() - suffix - 1] == after[after.size() - suffix - 1]) ++suffix;
+        while (suffix && (uint8_t(before[before.size() - suffix]) & 0xc0) == 0x80) --suffix;
+        const auto first = unsigned(g_utf8_strlen(before.data(), prefix));
+        const auto removed = before.size() - prefix - suffix, inserted = after.size() - prefix - suffix;
+        g_task_return_pointer(task, new SourceAccessibleDelta{first,
+            first + unsigned(g_utf8_strlen(before.data() + prefix, removed)),
+            first + unsigned(g_utf8_strlen(after.data() + prefix, inserted)),
+            before.substr(prefix, removed), after.substr(prefix, inserted)},
+            +[](gpointer data) { delete static_cast<SourceAccessibleDelta *>(data); });
+    });
+    g_object_unref(task);
+}
+
+GtkAccessibleTextInterface *native_accessible_text = nullptr;
+using AccessibleModel = std::unique_ptr<GtkTextView, decltype(&g_object_unref)>;
+AccessibleModel accessible_model(Editor &editor, std::string_view text, bool full_document = false) {
+        auto *model = GTK_TEXT_VIEW(gtk_text_view_new()); g_object_ref_sink(model);
+        std::unique_ptr<GtkTextView, decltype(&g_object_unref)> owned(model, g_object_unref);
+        gtk_text_view_set_monospace(model, gtk_text_view_get_monospace(editor.view));
+        gtk_text_view_set_wrap_mode(model, gtk_text_view_get_wrap_mode(editor.view));
+        gtk_text_view_set_left_margin(model, gtk_text_view_get_left_margin(editor.view));
+        gtk_text_view_set_right_margin(model, gtk_text_view_get_right_margin(editor.view));
+        gtk_text_view_set_indent(model, gtk_text_view_get_indent(editor.view));
+        gtk_text_view_set_pixels_above_lines(model, gtk_text_view_get_pixels_above_lines(editor.view));
+        gtk_text_view_set_pixels_below_lines(model, gtk_text_view_get_pixels_below_lines(editor.view));
+        gtk_text_view_set_pixels_inside_wrap(model, gtk_text_view_get_pixels_inside_wrap(editor.view));
+        if (auto *tabs = gtk_text_view_get_tabs(editor.view)) { gtk_text_view_set_tabs(model, tabs); pango_tab_array_free(tabs); }
+        gtk_text_buffer_set_text(gtk_text_view_get_buffer(model), text.data(), int(text.size()));
+        auto *source_context = gtk_text_view_get_ltr_context(editor.view);
+        auto *description = pango_context_get_font_description(source_context);
+        auto *tag = gtk_text_buffer_create_tag(gtk_text_view_get_buffer(model), nullptr, "font-desc", description, nullptr);
+        if (auto *language = pango_context_get_language(source_context))
+            g_object_set(tag, "language", pango_language_to_string(language), nullptr);
+        GtkTextIter first_model, last_model;
+        gtk_text_buffer_get_bounds(gtk_text_view_get_buffer(model), &first_model, &last_model);
+        gtk_text_buffer_apply_tag(gtk_text_view_get_buffer(model), tag, &first_model, &last_model);
+
+        gtk_widget_allocate(GTK_WIDGET(model), gtk_widget_get_width(GTK_WIDGET(editor.view)), (full_document ? G_MAXINT / 4 : gtk_widget_get_height(GTK_WIDGET(editor.view))), -1, nullptr);
+        return owned;
+}
+void source_accessible_text_init(GtkAccessibleTextInterface *api) {
+    native_accessible_text = static_cast<GtkAccessibleTextInterface *>(g_type_interface_peek_parent(api));
+    api->get_contents = +[](GtkAccessibleText *self, unsigned int start, unsigned int end) -> GBytes * {
+        auto *editor = static_cast<Editor *>(g_object_get_data(G_OBJECT(self), owner_key));
+        if (!editor) return native_accessible_text->get_contents(self, start, end);
+        if (editor->accessible_payload && editor->accessible_payload->first == start && editor->accessible_payload->last == end)
+            return g_bytes_new(editor->accessible_payload->text.data(), editor->accessible_payload->text.size());
+
+        const auto length = hick_editor_projection_length(editor->accessible_projection());
+        const auto first = editor->accessible_source(std::min<size_t>(start, length));
+        const auto last = editor->accessible_source(std::min<size_t>(end, length));
+        if (!first || !last || *first > *last) return g_bytes_new(nullptr, 0);
+        const auto text = read(editor->published_snapshot(), *first, *last);
+        if (!text) return g_bytes_new(nullptr, 0);
+        Projection display(*first); display.append(*text);
+        return g_bytes_new(display.text.data(), display.text.size());
+    };
+    api->get_contents_at = +[](GtkAccessibleText *self, unsigned int offset, GtkAccessibleTextGranularity granularity,
+                               unsigned int *start, unsigned int *end) -> GBytes * {
+        auto *editor = static_cast<Editor *>(g_object_get_data(G_OBJECT(self), owner_key));
+        if (!editor) return native_accessible_text->get_contents_at(self, offset, granularity, start, end);
+        const auto position = editor->accessible_source(offset);
+        const auto *source = editor->published_snapshot();
+        size_t row; HickEditorRange line;
+        if (!position || hick_editor_line_at(source, *position, &row) != HICK_EDITOR_OK
+            || hick_editor_line_utf16(source, row, &line) != HICK_EDITOR_OK) return nullptr;
+        if (line.end - line.start > window_units) return nullptr;
+        const auto base = editor->accessible_position(line.start);
+        const auto text = read(source, line.start, line.end);
+        if (!base || !text) return nullptr;
+        Projection display(line.start); display.append(*text);
+        std::string_view semantic(display.text);
+        const bool terminated = !semantic.empty() && semantic.back() == '\n';
+        if (terminated) semantic.remove_suffix(1);
+        const auto length = display.boundaries.size() - 1 - size_t(terminated);
+        const auto local = size_t(offset - *base);
+        if (local > length || semantic.size() > G_MAXINT || length >= G_MAXINT) return nullptr;
+        const auto answer = [&](size_t first, size_t last) {
+            if (start) *start = unsigned(*base + first); if (end) *end = unsigned(*base + last);
+            const auto *a = g_utf8_offset_to_pointer(semantic.data(), first);
+            const auto *b = g_utf8_offset_to_pointer(semantic.data(), last);
+            return g_bytes_new(a, b - a);
+        };
+        const bool separators = semantic.find("\xe2\x80\xa8") != std::string_view::npos
+            || semantic.find("\xe2\x80\xa9") != std::string_view::npos;
+        const bool model_only = separators;
+        if (!model_only && granularity != GTK_ACCESSIBLE_TEXT_GRANULARITY_LINE) {
+            size_t first = local, last = local;
+            if (granularity == GTK_ACCESSIBLE_TEXT_GRANULARITY_PARAGRAPH) { first = 0; last = length; }
+            else {
+                std::vector<PangoLogAttr> attrs(length + 1);
+                pango_get_log_attrs(semantic.data(), int(semantic.size()), -1,
+                    pango_context_get_language(gtk_text_view_get_ltr_context(editor->view)), attrs.data(), int(attrs.size()));
+                if (granularity == GTK_ACCESSIBLE_TEXT_GRANULARITY_CHARACTER) {
+                    if (last < length) { ++last; while (last < length && !attrs[last].is_cursor_position) ++last; }
+                } else {
+                    const auto boundary = [&](size_t at) {
+                        return granularity == GTK_ACCESSIBLE_TEXT_GRANULARITY_WORD ? attrs[at].is_word_start : attrs[at].is_sentence_start;
+                    };
+                    while (first && !boundary(first)) --first;
+                    if (last < length && boundary(last)) ++last;
+                    while (last < length && !boundary(last)) ++last;
+                }
+            }
+            return answer(first, last);
+        }
+        auto owned = accessible_model(*editor, display.text); auto *model = owned.get();
+        GtkTextIter at; gtk_text_buffer_get_iter_at_offset(gtk_text_view_get_buffer(model), &at, int(offset - *base));
+        GdkRectangle rect; gtk_text_view_get_iter_location(model, &at, &rect);
+        unsigned int first = 0, last = 0;
+        auto *result = native_accessible_text->get_contents_at(GTK_ACCESSIBLE_TEXT(model), unsigned(offset - *base), granularity, &first, &last);
+        if (start) *start = unsigned(*base + first); if (end) *end = unsigned(*base + last);
+        return result;
+    };
+    api->get_offset = +[](GtkAccessibleText *self, const graphene_point_t *point, unsigned int *offset) -> gboolean {
+        auto *editor = static_cast<Editor *>(g_object_get_data(G_OBJECT(self), owner_key));
+        if (!editor) return native_accessible_text->get_offset(self, point, offset);
+        if (!point || !offset || editor->installing || editor->grouping || editor->pending || editor->preediting || editor->ime_checkpoint) return FALSE;
+        unsigned int local = 0;
+        if (!native_accessible_text->get_offset(self, point, &local) || local >= editor->boundaries.size()) return FALSE;
+        const auto mapped = editor->accessible_position(editor->boundaries[local]);
+        if (!mapped) return FALSE;
+        *offset = unsigned(*mapped); return TRUE;
+    };
+    api->get_extents = +[](GtkAccessibleText *self, unsigned int start, unsigned int end, graphene_rect_t *rect) -> gboolean {
+        auto *editor = static_cast<Editor *>(g_object_get_data(G_OBJECT(self), owner_key));
+        if (!editor) return native_accessible_text->get_extents(self, start, end, rect);
+        if (!rect || start > end || editor->installing || editor->grouping || editor->pending || editor->preediting || editor->ime_checkpoint) return FALSE;
+        const auto first = editor->accessible_source(start), last = editor->accessible_source(end);
+        if (!first || !last) return FALSE;
+        const auto native = [&](size_t source) -> std::optional<unsigned int> {
+            auto at = std::lower_bound(editor->boundaries.begin(), editor->boundaries.end(), source);
+            if (at == editor->boundaries.end() || *at != source) return {};
+            return unsigned(at - editor->boundaries.begin());
+        };
+        const auto a = native(*first), b = native(*last);
+        if (a && b) return native_accessible_text->get_extents(self, *a, *b, rect);
+        return FALSE;
+    };
+    api->get_attributes = +[](GtkAccessibleText *self, unsigned int offset, gsize *n_ranges,
+        GtkAccessibleTextRange **ranges, char ***names, char ***values) -> gboolean {
+        auto *editor = static_cast<Editor *>(g_object_get_data(G_OBJECT(self), owner_key));
+        if (!editor) return native_accessible_text->get_attributes(self, offset, n_ranges, ranges, names, values);
+        if (n_ranges) *n_ranges = 0; if (ranges) *ranges = nullptr;
+        if (names) *names = nullptr; if (values) *values = nullptr;
+        if (editor->installing || editor->grouping || editor->pending || editor->preediting || editor->ime_checkpoint) return FALSE;
+        const auto position = editor->accessible_source(offset);
+        if (!position) return FALSE;
+        auto at = std::lower_bound(editor->boundaries.begin(), editor->boundaries.end(), *position);
+        GtkAccessibleText *query = self;
+        std::unique_ptr<GtkTextView, decltype(&g_object_unref)> model(nullptr, g_object_unref);
+        size_t base = 0, local = 0, model_length = 0;
+        if (at != editor->boundaries.end() && *at == *position) local = at - editor->boundaries.begin();
+        else {
+            const auto *source = editor->published_snapshot(); size_t line_number = 0; HickEditorRange line;
+            if (hick_editor_line_at(source, *position, &line_number) != HICK_EDITOR_OK
+                || hick_editor_line_utf16(source, line_number, &line) != HICK_EDITOR_OK) return FALSE;
+            if (line.end - line.start > window_units) return FALSE;
+            const auto start = editor->accessible_position(line.start);
+            const auto text = read(source, line.start, line.end);
+            if (!start || !text) return FALSE;
+            Projection display(line.start); display.append(*text);
+            if (display.text.size() > G_MAXINT || offset < *start) return FALSE;
+            model.reset(GTK_TEXT_VIEW(gtk_text_view_new())); g_object_ref_sink(model.get());
+            gtk_text_buffer_set_text(gtk_text_view_get_buffer(model.get()), display.text.data(), int(display.text.size()));
+            query = GTK_ACCESSIBLE_TEXT(model.get()); base = *start; local = offset - base;
+            model_length = display.boundaries.size() - 1;
+            if (local > model_length) return FALSE;
+        }
+        gsize count = 0; GtkAccessibleTextRange *result = nullptr; char **keys = nullptr, **data = nullptr;
+        const bool has = native_accessible_text->get_attributes(query, unsigned(local), &count, &result, &keys, &data);
+        bool valid = true;
+        for (size_t i = 0; i < count; ++i) {
+            const auto first = result[i].start, span = result[i].length;
+            if (model) {
+                if (first > model_length || span > model_length - first) { valid = false; break; }
+                result[i].start += base;
+            } else {
+                if (first >= editor->boundaries.size() || span > editor->boundaries.size() - 1 - first) { valid = false; break; }
+                const auto a = editor->accessible_position(editor->boundaries[first]);
+                const auto b = editor->accessible_position(editor->boundaries[first + span]);
+                if (!a || !b || *b < *a) { valid = false; break; }
+                result[i].start = *a; result[i].length = *b - *a;
+            }
+        }
+        if (!valid) { g_free(result); g_strfreev(keys); g_strfreev(data); return FALSE; }
+        if (n_ranges) *n_ranges = count;
+        if (ranges) *ranges = result; else g_free(result);
+        if (names) *names = keys; else g_strfreev(keys);
+        if (values) *values = data; else g_strfreev(data);
+        return has;
+    };
+    api->get_caret_position = +[](GtkAccessibleText *self) -> unsigned int {
+        auto *editor = static_cast<Editor *>(g_object_get_data(G_OBJECT(self), owner_key));
+        if (!editor) return native_accessible_text->get_caret_position(self);
+        return static_cast<unsigned int>(editor->accessible_position(editor->accessible_selection().caret).value_or(0));
+    };
+    api->get_selection = +[](GtkAccessibleText *self, gsize *count, GtkAccessibleTextRange **ranges) -> gboolean {
+        auto *editor = static_cast<Editor *>(g_object_get_data(G_OBJECT(self), owner_key));
+        if (!editor) return native_accessible_text->get_selection(self, count, ranges);
+        if (count) *count = 0; if (ranges) *ranges = nullptr;
+        const auto selection = editor->accessible_selection();
+        const auto first = editor->accessible_position(std::min(selection.anchor, selection.caret));
+        const auto last = editor->accessible_position(std::max(selection.anchor, selection.caret));
+        if (!first || !last || *first == *last) return FALSE;
+        if (count) *count = 1;
+        if (ranges) { *ranges = g_new(GtkAccessibleTextRange, 1); **ranges = {*first, *last - *first}; }
+        return TRUE;
+    };
+    api->set_caret_position = +[](GtkAccessibleText *self, unsigned int offset) -> gboolean {
+        auto *editor = static_cast<Editor *>(g_object_get_data(G_OBJECT(self), owner_key));
+        if (!editor) return native_accessible_text->set_caret_position(self, offset);
+        if (editor->installing || editor->grouping || editor->pending || editor->preediting || editor->ime_checkpoint) return FALSE;
+        const auto source = editor->accessible_source(offset); size_t line;
+        if (!source || hick_editor_line_at(editor->snapshot.get(), *source, &line) != HICK_EDITOR_OK) return FALSE;
+        const auto changed = editor->show(line, *source);
+        if (changed) editor->accessible_last = {*source, *source};
+        return changed;
+    };
+    api->set_selection = +[](GtkAccessibleText *self, gsize index, GtkAccessibleTextRange *range) -> gboolean {
+        auto *editor = static_cast<Editor *>(g_object_get_data(G_OBJECT(self), owner_key));
+        if (!editor) return native_accessible_text->set_selection(self, index, range);
+        if (!range || index || editor->installing || editor->grouping || editor->pending || editor->preediting || editor->ime_checkpoint) return FALSE;
+        const auto length = hick_editor_projection_length(editor->accessible_projection());
+        if (range->start > length || range->length > length - range->start) return FALSE;
+        const auto first = editor->accessible_source(range->start), last = editor->accessible_source(range->start + range->length);
+        size_t line;
+        if (!first || !last || hick_editor_line_at(editor->snapshot.get(), *first, &line) != HICK_EDITOR_OK) return FALSE;
+        const auto changed = editor->show(line, *first, *last);
+        if (changed) editor->accessible_last = {*last, *first};
+        return changed;
+    };
+}
+#else
+void Editor::accessibility_changed() {}
+#endif
 void Editor::release_ime() {
     if (ime_idle) g_source_remove(std::exchange(ime_idle, 0));
     for (const auto [signal, hook] : ime_hooks) g_signal_remove_emission_hook(signal, hook);
@@ -2350,6 +2708,7 @@ void Editor::release_rich() {
 }
 
 void Editor::rich_changed() {
+    accessibility_changed();
     retire_prose();
     release_rich();
     schedule_rich();
@@ -2625,7 +2984,7 @@ bool Editor::set_equation_renderer(EquationRenderer) { return false; }
 bool Editor::show_equation_preview() { return false; }
 void Editor::close_rich_preview() {}
 void Editor::release_rich() {}
-void Editor::rich_changed() { retire_prose(); }
+void Editor::rich_changed() { accessibility_changed(); retire_prose(); }
 #endif
 #ifdef HICK_EDITOR_GTK_MARKDOWN
 GtkWidget *render_mathjax(const std::string &node, const std::string &helper,
@@ -3370,6 +3729,16 @@ void Editor::mount(GtkWidget *root) {
     gtk_text_view_set_monospace(view, TRUE);
     gtk_text_view_set_wrap_mode(view, GTK_WRAP_NONE);
     buffer = gtk_text_view_get_buffer(view);
+#if GTK_CHECK_VERSION(4, 22, 0)
+    // GtkTextView's content notifications use mounted-window offsets. Publish
+    // source-coordinate changes after the guarded background diff instead.
+    for (const char *signal : {"insert-text", "delete-range"}) {
+        const auto id = g_signal_lookup(signal, GTK_TYPE_TEXT_BUFFER);
+        g_signal_handlers_block_matched(buffer,
+            GSignalMatchType(G_SIGNAL_MATCH_ID | G_SIGNAL_MATCH_DATA), id, 0, nullptr, nullptr, view);
+    }
+#endif
+
     g_object_ref(buffer);
     GtkTextIter start;
     gtk_text_buffer_get_start_iter(buffer, &start);

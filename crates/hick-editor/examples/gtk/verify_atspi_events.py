@@ -9,9 +9,9 @@ import subprocess
 import sys
 import time
 
-def run_private(binary, out, xvfb, timeout, text_case):
+def run_private(binary, out, xvfb, timeout, text_case, fixture):
     out.mkdir(exist_ok=False)
-    receipt = {'binary': str(binary), 'binarySha256': hashlib.sha256(binary.read_bytes()).hexdigest(), 'timeoutSeconds': timeout, 'backend': 'X11', 'renderer': 'cairo', 'accessibility': 'AT-SPI', 'textCase': text_case}
+    receipt = {'binary': str(binary), 'binarySha256': hashlib.sha256(binary.read_bytes()).hexdigest(), 'timeoutSeconds': timeout, 'backend': 'X11', 'renderer': 'cairo', 'accessibility': 'AT-SPI', 'textCase': text_case, 'fixture': fixture}
     began = time.monotonic()
     code = 1
 
@@ -28,7 +28,7 @@ def run_private(binary, out, xvfb, timeout, text_case):
             for name in ('WAYLAND_DISPLAY', 'DBUS_SESSION_BUS_ADDRESS', 'AT_SPI_BUS_ADDRESS'):
                 env.pop(name, None)
             with (out / 'driver.log').open('wb') as driver_log:
-                driver = subprocess.Popen(['dbus-run-session', '--', sys.executable, str(Path(__file__).resolve()), str(binary), str(out), '--driver', '--text-case', text_case], env=env, stdout=driver_log, stderr=subprocess.STDOUT, start_new_session=True)
+                driver = subprocess.Popen(['dbus-run-session', '--', sys.executable, str(Path(__file__).resolve()), str(binary), str(out), '--driver', '--text-case', text_case, '--fixture', fixture], env=env, stdout=driver_log, stderr=subprocess.STDOUT, start_new_session=True)
                 receipt.update(driverPid=driver.pid, status='running')
                 save()
                 try:
@@ -55,7 +55,7 @@ def run_private(binary, out, xvfb, timeout, text_case):
             save()
     print('External GTK native exit', code, 'timedOut', receipt.get('timedOut', False))
     return code
-def drive(binary, out, text_case):
+def drive(binary, out, text_case, fixture):
     import gi
     gi.require_version('Atspi', '2.0')
     from gi.repository import Atspi, GLib
@@ -108,7 +108,8 @@ def drive(binary, out, text_case):
         assert listener.register(kind), kind
     results = {}
     passed = True
-    for profile in ['stock-wide-wrapped', 'rust-wide-wrapped']:
+    profiles = ['stock-lines-wrapped', 'rust-lines-wrapped'] if fixture == 'lines' else ['stock-wide-wrapped', 'rust-wide-wrapped']
+    for profile in profiles:
         directory = out / profile
         log = (out / (profile + '.log')).open('wb')
         proc = subprocess.Popen([str(binary), '--ime-client', profile, str(directory)], stdout=log, stderr=log)
@@ -141,7 +142,8 @@ def drive(binary, out, text_case):
             window = json.loads((directory / 'ready.json').read_text())['window']
             subprocess.run(['xdotool', 'windowfocus', '--sync', str(window)], check=True)
             drain(0.4)
-            assert Atspi.Text.get_text(node, 0, -1) == display, (profile, 'initial whole text')
+            assert initial['nativeText'], (profile, 'native source hidden while capability loads')
+            until(lambda: Atspi.Text.get_text(node, 0, -1) == display, 'whole-source accessibility did not become ready')
             actions = []
             query_pass = True
 
@@ -274,15 +276,16 @@ def main():
     parser.add_argument('--xvfb', default=shutil.which('Xvfb'), help='Xvfb executable, including a pinned SDK path')
     parser.add_argument('--timeout', type=int, default=90)
     parser.add_argument('--text-case', choices=['ascii', 'astral', 'combining', 'newline'], default='ascii', help='single Unicode scalar keyboard input; astral also replaces a selected emoji, newline uses Return')
+    parser.add_argument('--fixture', choices=['wide', 'lines'], default='wide', help='oversized paragraph or many short Unicode CRLF lines')
     parser.add_argument('--driver', action='store_true', help=argparse.SUPPRESS)
     args = parser.parse_args()
     binary, out = (args.binary.resolve(), args.directory.resolve())
     if args.driver:
-        return drive(binary, out, args.text_case)
+        return drive(binary, out, args.text_case, args.fixture)
     if not args.xvfb:
         parser.error('Xvfb is unavailable; supply --xvfb PATH')
     if args.timeout <= 0:
         parser.error('--timeout must be positive')
-    return run_private(binary, out, args.xvfb, args.timeout, args.text_case)
+    return run_private(binary, out, args.xvfb, args.timeout, args.text_case, args.fixture)
 if __name__ == '__main__':
     raise SystemExit(main())

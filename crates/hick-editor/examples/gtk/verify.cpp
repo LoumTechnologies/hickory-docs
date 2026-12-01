@@ -4508,6 +4508,17 @@ void check_rich_prose(GtkWindow *window, const std::filesystem::path &directory,
 }
 #endif
 
+void await_document_coordinates(GtkWidget *editor) {
+    if (!editor) return;
+    DocumentCoordinates index(nullptr, hick_editor_projection_close);
+    const auto deadline = g_get_monotonic_time() + 10 * G_TIME_SPAN_SECOND;
+    do {
+        index = editor_capture_document_coordinates(editor);
+        if (!index) { while (g_main_context_iteration(nullptr, FALSE)) {} g_usleep(1000); }
+    } while (!index && g_get_monotonic_time() < deadline);
+    require(index && hick_editor_projection_matches(index.get(), editor_snapshot(editor)), "Accessible source coordinates did not become ready");
+}
+
 void check_accessible_granularity(GtkWindow *window, const std::filesystem::path &directory, bool short_corpus = false) {
 #if GTK_CHECK_VERSION(4, 22, 0)
     require(gtk_check_version(4, 22, 0) == nullptr, "Accessible granularity replay needs GTK 4.22");
@@ -4530,6 +4541,7 @@ void check_accessible_granularity(GtkWindow *window, const std::filesystem::path
         auto *editor = embedded ? mount(window, source) : nullptr;
         auto *view = editor ? editor_text_view(editor) : mount_stock_view(window, fixture.display, GTK_WRAP_WORD_CHAR);
         if (editor) editor_set_native_wrap(editor, GTK_WRAP_WORD_CHAR);
+        await_document_coordinates(editor);
         auto *accessible = GTK_ACCESSIBLE_TEXT(view); auto *api = GTK_ACCESSIBLE_TEXT_GET_IFACE(accessible);
         require(api->get_contents && api->get_contents_at && api->set_caret_position, "Granularity API is incomplete");
         if (editor) require(editor_reveal(editor, fixture.native_source.back()), "Could not reveal granularity source tail");
@@ -4608,6 +4620,7 @@ void check_accessible_attributes(GtkWindow *window, const std::filesystem::path 
         auto *editor = embedded ? mount(window, source) : nullptr;
         auto *view = editor ? editor_text_view(editor) : mount_stock_view(window, fixture.display, GTK_WRAP_WORD_CHAR);
         if (editor) editor_set_native_wrap(editor, GTK_WRAP_WORD_CHAR);
+        await_document_coordinates(editor);
         auto *accessible = GTK_ACCESSIBLE_TEXT(view); auto *api = GTK_ACCESSIBLE_TEXT_GET_IFACE(accessible);
         require(api->get_attributes && api->get_default_attributes, "Native attribute interface is incomplete");
         if (editor) require(editor_reveal(editor, fixture.native_source.back()), "Could not mount attribute tail");
@@ -4692,6 +4705,7 @@ void check_accessible_window(GtkWindow *window, const std::filesystem::path &dir
         auto *editor = embedded ? mount(window, source) : nullptr;
         auto *view = editor ? editor_text_view(editor) : mount_stock_view(window, fixture.display, GTK_WRAP_WORD_CHAR);
         if (editor) editor_set_native_wrap(editor, GTK_WRAP_WORD_CHAR);
+        await_document_coordinates(editor);
         require(GTK_IS_ACCESSIBLE_TEXT(view), "Window replay has no native accessible text");
         auto *accessible = GTK_ACCESSIBLE_TEXT(view); auto *api = GTK_ACCESSIBLE_TEXT_GET_IFACE(accessible);
         require(api->get_contents && api->get_contents_at && api->get_caret_position && api->set_caret_position,
@@ -4853,6 +4867,7 @@ void check_accessible_text(GtkWindow *window, const std::filesystem::path &direc
         std::vector<State> states;
         const auto capture = [&] {
             settle_viewport();
+            await_document_coordinates(editor);
             const std::unique_ptr<GBytes, decltype(&g_bytes_unref)> bytes(api->get_contents(accessible, 0, G_MAXUINT), g_bytes_unref);
             require(bool(bytes), "GTK accessibility returned no text");
             gsize count = 0;
@@ -4881,6 +4896,8 @@ void check_accessible_text(GtkWindow *window, const std::filesystem::path &direc
             capture_text_view(window, view, directory / (stem + ".png"));
             states.push_back(std::move(state));
         };
+        require(api->set_caret_position(accessible, 0), "GTK accessibility refused the known source head before coordinate readiness");
+        await_document_coordinates(editor);
         require(api->set_caret_position(accessible, 0), "GTK accessibility refused the source head");
         capture();
         GtkAccessibleTextRange selection{4, 6};
@@ -4919,6 +4936,7 @@ void check_accessible_text(GtkWindow *window, const std::filesystem::path &direc
         auto *accessible = GTK_ACCESSIBLE_TEXT(view);
         auto *api = GTK_ACCESSIBLE_TEXT_GET_IFACE(accessible);
         const unsigned caret = edge ? 180 : horizontal == 0 ? 4 : 20;
+        await_document_coordinates(history);
         require(api->set_caret_position(accessible, caret), "Could not place accessible history caret");
         settle_viewport();
         auto *adjustment = gtk_scrollable_get_hadjustment(GTK_SCROLLABLE(view));
@@ -5184,7 +5202,7 @@ std::string ime_json(std::string_view value) {
 
 #ifdef GDK_WINDOWING_X11
 int service_ime_client(const std::string& profile, const std::filesystem::path& directory, const char* endpoint = nullptr, uint32_t actor = 0) {
-    require(profile == "stock" || profile == "rust" || profile == "rust-prose" || profile == "rust-code" || profile == "stock-wide" || profile == "rust-wide" || profile == "stock-wide-wrapped" || profile == "rust-wide-wrapped", "Unknown GTK service IME profile");
+    require(profile == "stock" || profile == "rust" || profile == "rust-prose" || profile == "rust-code" || profile == "stock-wide" || profile == "rust-wide" || profile == "stock-wide-wrapped" || profile == "rust-wide-wrapped" || profile == "stock-lines-wrapped" || profile == "rust-lines-wrapped", "Unknown GTK service IME profile");
     require(std::filesystem::create_directory(directory), "Use a fresh GTK service IME directory");
     require(gtk_init_check() && GDK_IS_X11_DISPLAY(gdk_display_get_default()), "Run GTK service IME on private X11");
     const bool stock_profile = profile.starts_with("stock");
@@ -5194,6 +5212,8 @@ int service_ime_client(const std::string& profile, const std::filesystem::path& 
     const std::string prose = "one café 🐝 with alpha, beta, gamma, delta, epsilon, zeta, eta, theta, iota, kappa, lambda.";
     std::string prefix;
     if (wide) for (int repeat = 0; repeat < 15000; ++repeat) prefix += "α🐝 ";
+    if (profile.find("-lines") != std::string::npos)
+        for (int row = 0; row < 1400; ++row) prefix += "row café 🐝 e\u0301 0123456789 ABCDEFGHIJKLMNOPQRSTUVWXYZ\r\n";
     std::string suffix;
     if (wide) {
         for (int block = 0; suffix.size() < 60000; ++block) suffix += "block " + std::to_string(block) + " " + std::string(48, 'b') + " ";
