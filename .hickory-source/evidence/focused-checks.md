@@ -16,6 +16,46 @@ and linked against the installed native libraries because system package
 installation requires authentication. No application source was changed for
 that SDK setup.
 
+### GTK syntax-aware wrapping still reverses a fast drag endpoint
+
+The maintained `--pointer-code-fast-only NEW_DIRECTORY` profile extends the
+vertical source-direction witness to actual syntax-aware wrapping. Its 800 Unicode
+CRLF rows contain quoted strings. Before motion, native geometry must show a stock
+greedy row break inside the string and an intact Hickory string on one display
+row. The retained initial screenshots also show that deliberate layout difference.
+It then uses the same real X11 input, every-native-mark direction assertion,
+independent source/native mapping, mounted-byte checks and Copy/Cut/Undo checks.
+The requested motion cadence is 10 ms, not a guarantee of delivered 100 Hz events.
+
+Full Markdown/Yrs/rooms and plain builds both fail with terminal exit one at the
+Hickory forward-direction assertion. Their stock forward/backward controls pass
+with no anchor loss or reversal. The failure occurs before Hickory Copy/Cut/Undo
+acceptance, so those later checks are not claimed for this profile. A separate
+diagnostic stock GtkTextView with the same native nonbreaking tags also passes
+both directions (742 and 987 native mark notifications). Its following Hickory
+case still fails. This comparison does not identify a complete GTK fix, but it
+rules out treating the observed failure as established stock behavior.
+
+In the first instrumented run, a source-window rebase changes head 23520 to 43119; downward
+motion then exposes source caret 47150, 46581 and 46872. Later diagnostic variants
+expose 47461 followed by 47382 while motion still points downward. Timed CSV
+samples can miss these transitions; the strict native-mark assertion catches
+them. Applying tags earlier, requeuing the reveal, validating a second snapshot,
+and preserving tags in unchanged complete rows each failed the same strict
+witness. Those unsuccessful implementation changes were removed. The production
+GTK adapter remains byte-identical to `6c209e2b1`; this change adds a reproducer
+and evidence, not a claimed repair.
+
+Continue at the source-window installation, native code-wrap tag/layout and
+held-pointer viewport boundary in [the GTK host](../mechanisms/crates/hick-editor/gtk-host.md).
+Preserve native anchors and source mapping; do not hide the reversal by clamping
+selection direction or suppressing observations. The local transfer archive
+`target/editor-handoff/gtk-code-pointer-regression.tar.gz` retains the raw failures,
+stock-tag control, initial screenshots, CSV/INI state, instrumented traces and
+source/binary hashes. Transfer it separately from Git. Code-wrap dragging remains
+open, as do balanced-prose projection, rich-tool dragging, drag-resize and other
+explicitly unverified cases.
+
 ### GTK fast pointer motion completes and retires the native viewport
 
 A 10 ms requested-motion replay found a timing gap left by the 50 ms witness

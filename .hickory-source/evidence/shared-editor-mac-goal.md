@@ -333,6 +333,17 @@ motion. Its negative controls and accepted captures are in the separate local
 archive with the other evidence; Git does not contain it. Balanced/code-wrap/rich-tool
 dragging, drag-resize, touch and Wayland remain separate checks.
 
+A subsequent `--pointer-code-fast-only NEW_DIRECTORY` witness establishes that
+syntax-aware wrapping is active, then exposes a remaining opposite-direction
+Hickory endpoint during a source-window rebase in both full/plain builds. Stock
+controls pass, including a separate stock control with identical native nonbreaking
+string tags. Early tag application, repeated validation and tag-preservation
+experiments did not repair it and were removed. The production GTK adapter remains
+at `6c209e2b1`; retain the failing assertion as the next Linux debugging task.
+Transfer `target/editor-handoff/gtk-code-pointer-regression.tar.gz` separately for
+the raw failures, control screenshots and instrumented traces. This is a known
+code-wrap drag defect, not acceptance of that behavior or a native parity waiver.
+
 These are scoped results, not blanket acceptance of every local behavior. Rich
 performance interference, broader touch/hover and system-IME/browser coverage,
 Wayland, and other explicitly unverified cases in the record remain visible

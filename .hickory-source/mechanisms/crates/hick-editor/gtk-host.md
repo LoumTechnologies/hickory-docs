@@ -7237,13 +7237,27 @@ same timed motion. The assertions cover directed source progress and native
 mapping. Touch, Wayland, screen readers, giant-file latency and balanced/code-wrap
 pointer gestures remain separate acceptance work.
 
+The `--pointer-code-fast-only NEW_DIRECTORY` profile uses the same strict
+source-direction and native mapping oracle with syntax-aware wrapping enabled.
+Its 800 CRLF rows include Unicode and a quoted string that crosses a greedy
+native line break. Before motion, require that stock GTK splits that string and
+Hickory keeps it on one display row, then capture both. This proves the wrapping
+policy is active rather than merely requested. The different row arrangement is
+intentional; compare source anchors, direction, mounted bytes and Copy/Cut/Undo,
+not identical scroll distance or pixels. The profile currently exposes an
+unresolved opposite-direction endpoint during a source-window rebase; keep the
+strict assertion so later fixes must address that observation. Passing the stock
+reference does not waive this failure. This profile does not cover prose
+projection, rich children, horizontal dragging or resizing during the gesture.
+
 <gtkhost:copy id="editor-gtk-pointer-vertical-replay">
-void check_pointer_vertical(GtkWindow *window, const std::filesystem::path &directory, bool partial_only, bool fast = false) {
+void check_pointer_vertical(GtkWindow *window, const std::filesystem::path &directory, bool partial_only, bool fast = false, bool code = false) {
 #ifdef GDK_WINDOWING_X11
     require(GDK_IS_X11_DISPLAY(gdk_display_get_default()), "Run vertical pointer replay on an owned X11 display");
     std::string rows;
     for (int row = 0; row < 800; ++row) {
         rows += "row " + std::to_string(row) + " café 🐝 e\u0301 ";
+        if (code) rows += "prefix prefix \"alpha, beta gamma delta epsilon zeta eta theta\" ";
         for (int n = 0; n < 5; ++n) rows += "0123456789 ";
         rows += "\r\n";
     }
@@ -7252,7 +7266,8 @@ void check_pointer_vertical(GtkWindow *window, const std::filesystem::path &dire
     line += "\r\n";
     const PointerText multiline(std::move(rows)), oversized(std::move(line));
     struct Case { const char *name; const PointerText *text; GtkWrapMode wrap; };
-    const std::vector<Case> cases = partial_only ? std::vector<Case>{{"partial", &oversized, GTK_WRAP_WORD_CHAR}}
+    const std::vector<Case> cases = code ? std::vector<Case>{{"code", &multiline, GTK_WRAP_WORD_CHAR}}
+        : partial_only ? std::vector<Case>{{"partial", &oversized, GTK_WRAP_WORD_CHAR}}
         : std::vector<Case>{{"rows", &multiline, GTK_WRAP_NONE}, {"wrapped", &multiline, GTK_WRAP_WORD_CHAR},
                             {"partial", &oversized, GTK_WRAP_WORD_CHAR}};
     for (const auto &test : cases) {
@@ -7260,6 +7275,28 @@ void check_pointer_vertical(GtkWindow *window, const std::filesystem::path &dire
         const auto replay = [&](GtkTextView *view, GtkWidget *editor, const char *profile) {
             auto *buffer = gtk_text_view_get_buffer(view);
             settle_viewport();
+            if (code) {
+                const auto protected_string = [&] {
+                    GtkTextIter first, begin, end;
+                    gtk_text_buffer_get_start_iter(buffer, &first);
+                    require(gtk_text_iter_forward_search(&first, "\"alpha, beta gamma delta epsilon zeta eta theta\"",
+                        GTK_TEXT_SEARCH_TEXT_ONLY, &begin, &end, nullptr), "Code pointer fixture lost its quoted run");
+                    gtk_text_iter_backward_char(&end);
+                    GdkRectangle a, c;
+                    gtk_text_view_get_iter_location(view, &begin, &a);
+                    gtk_text_view_get_iter_location(view, &end, &c);
+                    return a.y == c.y;
+                };
+                if (editor) {
+                    const auto deadline = g_get_monotonic_time() + 5 * G_TIME_SPAN_SECOND;
+                    while (!protected_string() && g_get_monotonic_time() < deadline) {
+                        if (!g_main_context_iteration(nullptr, FALSE)) g_usleep(1000);
+                    }
+                }
+                require(protected_string() == bool(editor),
+                    "Code pointer fixture did not distinguish protected strings from native greedy wrapping");
+                capture_text_view(window, view, directory / (std::string(test.name) + "-" + profile + "-initial.png"));
+            }
             const auto xid = std::to_string(gdk_x11_surface_get_xid(gtk_native_get_surface(GTK_NATIVE(window))));
             dispatch_pointer({"windowmove", xid, "200", "120"});
             const auto height = gtk_widget_get_height(GTK_WIDGET(view));
@@ -7392,6 +7429,7 @@ void check_pointer_vertical(GtkWindow *window, const std::filesystem::path &dire
         auto *stock = mount_stock_view(window, fixture.display, test.wrap);
         replay(stock, nullptr, "stock");
         auto *editor = mount(window, fixture.source); editor_set_native_wrap(editor, test.wrap);
+        if (code) editor_set_code_wrap(editor, true);
         replay(editor_text_view(editor), editor, "rust");
     }
     std::cout << "Preserved real GTK vertical source direction, native mapping and Copy/Cut/Undo across row and partial-line windows\n";
@@ -9892,7 +9930,8 @@ int main(int argc, char **argv) {
             return 0;
         }
         if (argc == 3 && (std::string_view(argv[1]) == "--pointer-vertical-only" || std::string_view(argv[1]) == "--pointer-wrapped-line-only"
-            || std::string_view(argv[1]) == "--pointer-vertical-fast-only" || std::string_view(argv[1]) == "--pointer-wrapped-line-fast-only")) {
+            || std::string_view(argv[1]) == "--pointer-vertical-fast-only" || std::string_view(argv[1]) == "--pointer-wrapped-line-fast-only"
+            || std::string_view(argv[1]) == "--pointer-code-fast-only")) {
             const auto directory = std::filesystem::path(argv[2]);
             require(std::filesystem::create_directory(directory), "Supply a new GTK vertical-pointer directory");
             require(gtk_init_check(), "GTK could not open a display");
@@ -9900,7 +9939,8 @@ int main(int argc, char **argv) {
             auto *window = GTK_WINDOW(gtk_window_new()); gtk_window_set_default_size(window, 560, 216);
             const std::string_view mode(argv[1]);
             check_pointer_vertical(window, directory, mode == "--pointer-wrapped-line-only" || mode == "--pointer-wrapped-line-fast-only",
-                mode == "--pointer-vertical-fast-only" || mode == "--pointer-wrapped-line-fast-only");
+                mode == "--pointer-vertical-fast-only" || mode == "--pointer-wrapped-line-fast-only" || mode == "--pointer-code-fast-only",
+                mode == "--pointer-code-fast-only");
             gtk_window_destroy(window); return 0;
         }
         if (argc == 3 && (std::string_view(argv[1]) == "--pointer-window-only" || std::string_view(argv[1]) == "--pointer-window-rounded-only")) {
