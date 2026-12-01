@@ -4370,4 +4370,61 @@ pairs the initial geometry, composition and final Copy variants. SHA-256:
 `3a1a10f5aa2e06a713cfca94b6bcecc83ab59fcd4f199cd6ba62c38b02f0225c`.
 The maintained change adds reproducible cases; the full platform goal stays open.
 
+### GTK weak-context probe repairs numeric hits; bracket dependency remains — 2026-12-01
+
+The maintained strict profile adds `implicit-aligned`, `implicit-isolate`,
+`implicit-latin` and `implicit-bracket`. A generic source-anchored probe records
+its target boundary and derives viewport coordinates from stock, then queries
+both controls there. Its hit is compared independently of the twelve regular
+points. All four new cases still fail production parity in the maintained full
+adapter; plain reproduces the number case with a hidden isolate and the bracket failure. Source and
+native-reference checks complete before these genuine strict comparison exits.
+The production adapter remains unchanged.
+
+A private worker now constructs explicit level runs and joins them across
+matching isolate/PDI boundaries, then retains the preceding strong type after
+W1 in each isolating run sequence. The inferred prefix distinguishes Arabic
+letter context from generic RTL context for native weak-type processing. It
+passes the original Arabic number case and both Latin placement contrasts,
+as well as the earlier ordinary, override and FSI cases: seventeen geometry
+contexts pass in total. Selected plain number and isolate cases pass too.
+This follows the context distinction in [Unicode's weak-type rules](https://www.unicode.org/reports/tr9/#Resolving_Weak_Types),
+not a claim of complete bidi conformance.
+
+A controlled 250 ms publication gate leaves head 67782 already at a global row
+start. Reprojecting that unchanged head passes rows, pointer and hit grid; a
+counterfactual differing only by skipping this reproject retains row parity but
+fails pointer and grid parity. The trace explicitly reports old=67782 and
+aligned=67782. The legacy `HICKORY_NATIVE_CACHE_CASE=source` variable gates only
+worker publication here; CLI fixture selection does not edit the source. This
+is a causality witness, not latency evidence.
+
+Paired brackets still defeat the probe. In the Arabic + `A(` + long Latin +
+`) אב` fixture, rows, the original pointer and all twelve regular points agree.
+The extra stock-coordinate query near the closing bracket maps to 93009 in
+stock and 93007 in the probe. The requested bracket boundary is 93008; native
+bidi-boundary hits need not equal the character used to anchor coordinates.
+Stock/probe scenes were inspected. Plain reproduces the bracket failure, and
+active depth overflow also remains a parity failure. Preserve this targeted
+query when adding neutral/paired-bracket context; accepting the fixed grid
+alone would incorrectly pass this case.
+
+Full/plain native signal-level composition checks pass commit/cancel/readonly
+refusal with a four-scalar zero-source prefix active before each wide case.
+Exact authored source, selection, single composition Undo/Redo and whole-source
+Copy while active and after Undo pass. The source/candidate lengths are 31,207
+and four UTF-16 units. This does not establish OS IME-service, ordinary typing/
+Cut, peer, custom-style or accessibility behavior for the new prefix. New
+per-character working arrays and Pango shaping still lack a total-memory or
+15 MB latency receipt. The cache stays private.
+
+All 32 retained runs finished without timeout and reaped their owned servers.
+Reconstruction, ownership and whitespace checks passed. Transfer the ignored
+`target/editor-handoff/gtk-weak-context-prototype.tar.gz` separately if needed:
+295 checksum-verified payloads retain exact initial/extended/counterfactual
+source and binary pairs, full/plain libraries, native captures and a run ledger.
+SHA-256: `7b370fa9f1e502781a8284cdffcefb006c770f7c655c7ec8476fb727d6267898`.
+The maintained change strengthens executable evidence; complete native layout
+and the full platform goal remain open.
+
 </book:doc>

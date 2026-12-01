@@ -7870,10 +7870,15 @@ and mounted-slice Pango row references. The strict context profile writes all
 three comparison results before failing if any differs; the original geometry
 profile remains diagnostic. This exposes a known implementation gap rather than
 turning a valid reference model into a claim of stock parity.
+A source-anchored probe can additionally take its viewport coordinates from the
+stock character rectangle and query both controls there. A closing bracket may
+still differ after row starts and all twelve regular points agree. Retain the
+requested source boundary separately from the actual native hit: at a bidi
+boundary the stock hit need not equal the character used to choose coordinates.
 
 <gtkhost:copy id="editor-gtk-wrapped-eof-geometry">
 void capture_wrapped_eof_geometry(GtkWindow *window, GtkTextView *view, GtkWidget *editor,
-                                  const PointerText &fixture, const std::filesystem::path &prefix) {
+                                  const PointerText &fixture, const std::filesystem::path &prefix, std::optional<size_t> source_probe = {}) {
     settle_viewport();
     auto *buffer = gtk_text_view_get_buffer(view); GtkTextIter first, last;
     gtk_text_buffer_get_bounds(buffer, &first, &last);
@@ -7939,6 +7944,24 @@ void capture_wrapped_eof_geometry(GtkWindow *window, GtkTextView *view, GtkWidge
         hit_grid.push_back(int(source(hit)));
     }
     g_key_file_set_integer_list(result.get(), "geometry", "sourceHitGrid", hit_grid.data(), hit_grid.size());
+    if (source_probe) {
+        int x = 0, y = 0;
+        if (!editor) {
+            const auto at = std::lower_bound(fixture.native_source.begin(), fixture.native_source.end(), *source_probe);
+            require(at != fixture.native_source.end() && *at == *source_probe, "Context probe is not a source boundary");
+            GtkTextIter probe; gtk_text_buffer_get_iter_at_offset(buffer, &probe, int(at - fixture.native_source.begin()));
+            GdkRectangle glyph; gtk_text_view_get_iter_location(view, &probe, &glyph);
+            x = glyph.x - visible.x + std::max(0, glyph.width / 2); y = glyph.y - visible.y + glyph.height / 2;
+        } else {
+            const std::unique_ptr<GKeyFile, decltype(&g_key_file_unref)> stock(g_key_file_new(), g_key_file_unref);
+            require(g_key_file_load_from_file(stock.get(), (prefix.parent_path() / "eof-stock.ini").c_str(), G_KEY_FILE_NONE, nullptr), "Could not load stock context-probe coordinates");
+            x = g_key_file_get_integer(stock.get(), "geometry", "contextHitX", nullptr);
+            y = g_key_file_get_integer(stock.get(), "geometry", "contextHitY", nullptr);
+        }
+        require(x >= 0 && x < visible.width && y >= 0 && y < visible.height, "Context probe lies outside native viewport");
+        GtkTextIter hit; gtk_text_view_get_iter_at_location(view, &hit, visible.x + x, visible.y + y);
+        number("contextProbeTarget", *source_probe); number("contextHitX", x); number("contextHitY", y); number("contextHitSource", source(hit));
+    }
     require(g_key_file_save_to_file(result.get(), (prefix.string() + ".ini").c_str(), nullptr), "Could not retain EOF geometry");
     capture_text_view(window, view, prefix.string() + ".png");
     if (editor) {
@@ -7960,13 +7983,17 @@ void require_wrapped_eof_context(const std::filesystem::path &directory, std::st
         b(g_key_file_get_integer_list(rust.get(), "geometry", "sourceHitGrid", &rust_count, nullptr), g_free);
     require(a && b && stock_count == 12 && rust_count == 12, "Native EOF context has no complete hit grid");
     const bool grid = std::equal(a.get(), a.get() + stock_count, b.get());
+    const bool context_probe = !g_key_file_has_key(stock.get(), "geometry", "contextHitSource", nullptr)
+        || (g_key_file_has_key(rust.get(), "geometry", "contextHitSource", nullptr)
+            && g_key_file_get_int64(stock.get(), "geometry", "contextHitSource", nullptr) == g_key_file_get_int64(rust.get(), "geometry", "contextHitSource", nullptr));
     const std::unique_ptr<GKeyFile, decltype(&g_key_file_unref)> comparison(g_key_file_new(), g_key_file_unref);
     g_key_file_set_string(comparison.get(), "comparison", "context", std::string(context).c_str());
     g_key_file_set_boolean(comparison.get(), "comparison", "wholeRowsMatch", rows);
     g_key_file_set_boolean(comparison.get(), "comparison", "pointerMatches", point);
     g_key_file_set_boolean(comparison.get(), "comparison", "hitGridMatches", grid);
+    g_key_file_set_boolean(comparison.get(), "comparison", "contextProbeMatches", context_probe);
     require(g_key_file_save_to_file(comparison.get(), (directory / "comparison.ini").c_str(), nullptr), "Could not retain native EOF context comparison");
-    require(rows && point && grid, "Native EOF paragraph context differs from stock; inspect comparison.ini and endpoint receipts");
+    require(rows && point && grid && context_probe, "Native EOF paragraph context differs from stock; inspect comparison.ini and endpoint receipts");
 }
 
 </gtkhost:copy>
@@ -7978,7 +8005,13 @@ must not choose the surrounding FSI's direction. A 128-override prefix exercises
 native depth overflow. A separate Arabic-prefix paragraph contains only numbers
 and punctuation afterwards: correct row breaks do not prove its weak bidi types
 or interior hit positions match. Keep all of these as stock comparisons, rather
-than claiming a full bidi algorithm from one reconstructed control stack. `--wrapped-eof-context-only CASE
+than claiming a full bidi algorithm from one reconstructed control stack.
+Contrast Latin preceding the numbers with Latin hidden inside an isolate; only
+the former supplies their strong predecessor. A padded numeric case lets a
+controlled cache probe exercise admission without head movement at the checked
+font/width. The bracket fixture keeps its opener outside the mounted tail and
+adds a stock-coordinate closing-bracket probe, so a fixed grid cannot hide the
+remaining paired-bracket dependency. `--wrapped-eof-context-only CASE
 NEW_DIRECTORY` requires stock row and pointer parity for one named case. Current
 bounded-tail rendering can fail these requirements; retain its nonzero receipt
 and captures. Do not weaken a case to the slice's own rendering or use a passing
@@ -8013,9 +8046,22 @@ void check_pointer_vertical(GtkWindow *window, const std::filesystem::path &dire
     else if (layout_context == "overflow") {
         std::string controls; for (int n = 0; n < 128; ++n) controls += "\u202e"; line = controls + line;
     }
-    else require(layout_context.empty() || layout_context == "ltr" || layout_context == "implicit-digits", "Unknown EOF paragraph context");
+    else require(layout_context.empty() || layout_context == "ltr" || layout_context == "implicit-digits" || layout_context == "implicit-aligned"
+        || layout_context == "implicit-isolate" || layout_context == "implicit-latin" || layout_context == "implicit-bracket", "Unknown EOF paragraph context");
     if (layout_context == "implicit-digits") {
         line = "مرحبا "; for (int n = 0; n < 5000; ++n) line += "12-34 56,78 /90 "; line += "\r\n";
+    }
+    if (layout_context == "implicit-aligned") {
+        line = "مرحبا "; for (int n = 0; n < 5000; ++n) line += "12-34 56,78 /90 "; line += std::string(62, 'q') + "\r\n";
+    }
+    if (layout_context == "implicit-isolate") {
+        line = "مرحبا \u2066Latin\u2069 "; for (int n = 0; n < 5000; ++n) line += "12-34 56,78 /90 "; line += "\r\n";
+    }
+    if (layout_context == "implicit-latin") {
+        line = "مرحبا Latin "; for (int n = 0; n < 5000; ++n) line += "12-34 56,78 /90 "; line += "\r\n";
+    }
+    if (layout_context == "implicit-bracket") {
+        line = "مرحبا A("; for (int n = 0; n < 3000; ++n) line += "alpha beta gamma delta epsilon "; line += ") אב\r\n";
     }
     std::vector<size_t> soft;
     if (prose) {
@@ -8138,7 +8184,12 @@ void check_pointer_vertical(GtkWindow *window, const std::filesystem::path &dire
                 const auto end = selected();
                 require(end && end->anchor == fixture.native_source.back() && end->caret == end->anchor, "Word drag did not begin at whole-source EOF");
                 if (geometry_only) {
-                    capture_wrapped_eof_geometry(window, view, editor, fixture, directory / (std::string("eof-") + profile));
+                    std::optional<size_t> source_probe;
+                    if (layout_context == "implicit-bracket") {
+                        const auto close = fixture.display.rfind(')'); require(close != std::string::npos, "Bracket fixture has no closing bracket");
+                        source_probe = fixture.native_source.at(size_t(g_utf8_pointer_to_offset(fixture.display.c_str(), fixture.display.c_str() + close)));
+                    }
+                    capture_wrapped_eof_geometry(window, view, editor, fixture, directory / (std::string("eof-") + profile), source_probe);
                     if (editor && !layout_context.empty()) require_wrapped_eof_context(directory, layout_context);
                     return;
                 }
@@ -10992,7 +11043,8 @@ int main(int argc, char **argv) {
             require(context == "ltr" || context == "rtl" || context == "override" || context == "override-pop"
                 || context == "override-nested" || context == "override-rtl" || context == "override-isolate"
                 || context == "isolate-rtl" || context == "isolate-nested" || context == "isolate-pop" || context == "fsi-ltr"
-                || context == "fsi-rtl" || context == "fsi-skip" || context == "overflow" || context == "implicit-digits", "Unknown EOF context case");
+                || context == "fsi-rtl" || context == "fsi-skip" || context == "overflow" || context == "implicit-digits"
+                || context == "implicit-aligned" || context == "implicit-isolate" || context == "implicit-latin" || context == "implicit-bracket", "Unknown EOF context case");
             const auto directory = std::filesystem::path(argv[3]);
             require(std::filesystem::create_directory(directory), "Supply a new EOF context directory");
             require(gtk_init_check(), "GTK could not open a display");
