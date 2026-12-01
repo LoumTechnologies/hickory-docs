@@ -6429,4 +6429,31 @@ implementation step is revision-safe native visual-row analysis for oversized
 paragraphs, including width, direction, style and source-coordinate admission.
 Apple/Windows checks and all other goal gaps remain open.
 
+### Reproduce current GTK accessible visual rows on an isolated worker — 2026-12-01
+
+Private verifier experiments on the unchanged `2af2a386b` adapter reproduce all
+10 stock accessible LINE ranges in the current long mixed Unicode fixture.
+A second fixture adds a strong Arabic prefix on the oversized paragraph,
+explicit tab stops at 40/104 pixels and 14-pixel indent; all 10 ranges match
+stock there too. This includes the four oversized-paragraph positions currently
+refused by the maintained adapter. The reference copies native font, width,
+wrap, indent, tabs, language, matrix and fontmap settings on GTK, then uses
+`std::launch::async` with an isolated PangoCairo map/context/layout. It does not
+access widgets on that worker. The main loop continues while awaiting the result.
+
+Both native runs terminate with exit 1, as expected: the ordinary adapter's
+full granularity comparison still fails. These are positive worker-reference
+comparisons inside a negative component check, not production acceptance.
+The experiment owns a complete display string; it does not prove bounded
+source capture, cancellation, source/style revision admission, background-load
+latency, arbitrary tags/fonts/scale, RTL hit tests or preserved row rasterization.
+Integrating immutable source reads and independent style-sensitive admission
+remains required before the four missing LINE results can be called fixed.
+
+Transfer ignored `target/editor-handoff/gtk-accessible-row-worker.tar.gz`
+separately (21 payloads; SHA-256 `24c7fdc7113c38b7e4dddcd00b0e0f6c882b52c0f9c398c14e785ffcae1d1928`). It retains both exact private
+verifiers/binaries, adapter snapshot, source-generation/runner helpers and native
+receipts/captures. Use the prior receipt replay archive for Rust libraries.
+The full goal, Mac/Windows checks and other documented gaps remain open.
+
 </book:doc>
