@@ -384,7 +384,7 @@ public:
             prose_scroll_source = retain_source();
             prose_scroll_pending = true;
         }
-        gtk_text_view_scroll_to_mark(view, reveal_mark, 0, TRUE, 0, 0);
+        gtk_text_view_scroll_to_mark(view, reveal_mark, 0, TRUE, 0, position == hick_editor_utf16_length(snapshot.get()) ? 1 : 0);
         gtk_adjustment_configure(rows, target_row, 0, count, 1, 24, 1);
         const auto column = configure_horizontal(target_row, viewport ? std::nullopt : std::optional(position));
         if (column && !viewport) queued_viewport = Viewport{0, 0, false, *column};

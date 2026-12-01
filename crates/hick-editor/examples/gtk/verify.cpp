@@ -4200,7 +4200,7 @@ void check_accessible_granularity(GtkWindow *window, const std::filesystem::path
 #endif
 }
 
-void check_accessible_window(GtkWindow *window, const std::filesystem::path &directory, bool multiple_paragraphs = false) {
+void check_accessible_window(GtkWindow *window, const std::filesystem::path &directory, bool multiple_paragraphs = false, bool alignment_only = false) {
 #if GTK_CHECK_VERSION(4, 22, 0)
     require(gtk_check_version(4, 22, 0) == nullptr, "Accessible window replay needs GTK 4.22 or newer");
     std::string source;
@@ -4213,6 +4213,7 @@ void check_accessible_window(GtkWindow *window, const std::filesystem::path &dir
     bool passed = true;
     std::string stock_word;
     unsigned int stock_word_start = 0, stock_word_end = 0;
+    GdkRectangle stock_tail{};
     std::vector<std::pair<bool, unsigned int>> stock_hits;
     std::vector<std::pair<bool, graphene_rect_t>> stock_bounds;
     for (bool embedded : {false, true}) {
@@ -4234,6 +4235,35 @@ void check_accessible_window(GtkWindow *window, const std::filesystem::path &dir
         do { settle_viewport(); } while (g_get_monotonic_time() < geometry_deadline);
         const auto stem = std::string(embedded ? "embedded" : "stock");
         capture_ready_frame(window, GTK_WIDGET(view), directory / (stem + ".png"));
+        if (alignment_only) {
+            GtkTextIter tail;
+            auto *native_buffer = gtk_text_view_get_buffer(view);
+            const auto local = gtk_text_buffer_get_char_count(native_buffer) - 10;
+            require(local >= 0, "Tail alignment fixture was not mounted");
+            gtk_text_buffer_get_iter_at_offset(native_buffer, &tail, local);
+            GdkRectangle rect; gtk_text_view_get_iter_location(view, &tail, &rect);
+            gtk_text_view_buffer_to_window_coords(view, GTK_TEXT_WINDOW_WIDGET, rect.x, rect.y, &rect.x, &rect.y);
+            if (!embedded) stock_tail = rect;
+            const auto expected_source = fixture.native_source.at(expected_caret - 10);
+            const auto actual_source = editor ? editor_source_offset(editor, local) : std::optional<size_t>{expected_source};
+            const bool source_matches = actual_source && *actual_source == expected_source;
+            const bool matches = rect.x == stock_tail.x && rect.y == stock_tail.y
+                && rect.width == stock_tail.width && rect.height == stock_tail.height;
+            const bool visible = rect.y >= 0 && rect.y + rect.height <= gtk_widget_get_height(GTK_WIDGET(view));
+            std::ofstream receipt(directory / (stem + "-tail.txt"));
+            receipt << "xywh=" << rect.x << ',' << rect.y << ',' << rect.width << ',' << rect.height
+                << "\nexpected=" << stock_tail.x << ',' << stock_tail.y << ',' << stock_tail.width << ',' << stock_tail.height
+                << "\nsourceMatches=" << source_matches << "\nvisible=" << visible << "\nmatches=" << matches << '\n';
+            require(bool(receipt), "Could not retain native tail alignment receipt");
+            if (editor) {
+                check_text(editor, source);
+                const auto selection = editor_source_selection(editor).value();
+                require(selection.anchor == fixture.native_source.back() && selection.caret == fixture.native_source.back(),
+                    "Tail alignment moved source selection");
+            }
+            passed = matches && source_matches && visible && passed;
+            continue;
+        }
         const std::unique_ptr<GBytes, decltype(&g_bytes_unref)> bytes(api->get_contents(accessible, 0, G_MAXUINT), g_bytes_unref);
         require(bool(bytes), "Window accessibility returned no contents");
         gsize count = 0; const auto *data = static_cast<const char *>(g_bytes_get_data(bytes.get(), &count));
@@ -4324,7 +4354,8 @@ void check_accessible_window(GtkWindow *window, const std::filesystem::path &dir
         require(bool(receipt), "Could not retain accessible window receipt");
         passed = contents_match && caret_matches && head_matches && word_matches && passed;
     }
-    require(passed, "GTK accessible window does not expose whole source text, word ranges, geometry and source-coordinate caret actions");
+    require(passed, alignment_only ? "GTK source EOF alignment differs from stock"
+        : "GTK accessible window does not expose whole source text, word ranges, geometry and source-coordinate caret actions");
 #else
     throw std::runtime_error("Accessible window replay requires GTK 4.22 headers and runtime");
 #endif
@@ -5270,12 +5301,14 @@ int main(int argc, char **argv) {
             gtk_window_destroy(window); return 0;
         }
         if (argc == 3 && (std::string_view(argv[1]) == "--accessibility-window-only"
-            || std::string_view(argv[1]) == "--accessibility-multiline-only")) {
+            || std::string_view(argv[1]) == "--accessibility-multiline-only"
+            || std::string_view(argv[1]) == "--eof-alignment-only")) {
             const auto directory = std::filesystem::path(argv[2]);
             require(std::filesystem::create_directory(directory), "Supply a new accessible window directory");
             require(gtk_init_check(), "GTK could not open a display");
             auto *window = GTK_WINDOW(gtk_window_new()); gtk_window_set_default_size(window, 560, 216);
-            check_accessible_window(window, directory, std::string_view(argv[1]) == "--accessibility-multiline-only");
+            check_accessible_window(window, directory, std::string_view(argv[1]) != "--accessibility-window-only",
+                std::string_view(argv[1]) == "--eof-alignment-only");
             gtk_window_destroy(window); return 0;
         }
         if (argc == 3 && std::string_view(argv[1]) == "--accessibility-only") {

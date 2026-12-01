@@ -378,6 +378,52 @@ Wayland, and other explicitly unverified cases in the record remain visible
 follow-ups. Platform variants such as Android ARM/16 KB pages are additional
 unverified configurations, not evidence that the tested x86_64 emulator failed.
 
+### Align native EOF and validate private paragraph distances — 2026-12-01
+
+The shipping GTK adapter now bottom-aligns an explicit source-EOF reveal. Other
+requested positions retain top alignment; a retained reading checkpoint still
+restores its own viewport. Native GTK can have one extra content pixel beneath
+the EOF caret with mixed fallback-font metrics. Clamping a top-aligned EOF
+request to the content limit put the viewport one pixel below stock's explicit
+bottom-aligned caret. The maintained `--eof-alignment-only NEWDIR` command
+isolates this behavior using mounted native glyph bounds and source mapping,
+independently of whole-document accessibility support.
+
+Full-feature and plain shipping adapters now agree with stock exactly:
+`xywh=289,200,8,16`, visible glyph, correct authored UTF-16 mapping, unchanged
+source bytes and EOF selection. The pre-fix shipping adapter fails the identical
+check with `y=199`. Both fixed builds also pass the existing focused native
+accessible text/selection and horizontal edit/history replay. These are scoped
+native X11/cairo checks, not broad regression results.
+
+The private offscreen geometry model also makes progress. Its first allocation
+must cover all paragraph layout; expanding a model after its initial allocation
+did not revalidate earlier heights. Giving the initial model a large height
+fixes the large paragraph-distance error but initially leaves all rectangles
+one pixel above stock. Combining this with EOF bottom alignment passes all nine
+hits and twelve exact bounds in the multi-paragraph fixture, full and plain;
+the full build also passes the original single-paragraph fixture. Queries keep
+source, directed selection and native scroll unchanged. This supersedes the
+specific correctness failures below for these paired private binaries.
+
+The private allocation uses a very large synthetic height and synchronously
+constructs/shapes full-source text. It remains unsuitable as the accepted
+large-file mechanism and is not in shipping code. General range bounds,
+paragraph styles, scale, IME/capability arrival, attributes, notifications,
+external AT-SPI/screenreader behavior and input/memory costs still need evidence.
+Keep the original shared-editor and native Apple/Windows goal open.
+
+Nine retained native roots finish without timeout and reap owned Xvfb: seven
+successes, the pre-fix shipping failure, and the intermediate one-pixel private
+failure. Transfer ignored `target/editor-handoff/gtk-tail-alignment-replay.tar.gz`
+separately for 149 checksum-verified payloads: exact production/private/control
+adapters and verifiers, binaries, full/plain Rust libraries and sources/header,
+GTK implementation references, build/replay helpers, raw receipts and captures.
+SHA-256:
+`e8d06bfe8e3df026cc17a7903036e627eb5679833d5d5cac492f370841915f95`.
+Git contains the shipping EOF fix, focused verifier and maintained evidence;
+the private adapter/archive need separate transfer.
+
 ### GTK multi-paragraph geometry exposes remaining gaps — 2026-12-01
 
 Run the maintained `--accessibility-multiline-only NEWDIR` command against the
