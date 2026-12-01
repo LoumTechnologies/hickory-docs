@@ -4113,6 +4113,61 @@ void check_rich_prose(GtkWindow *window, const std::filesystem::path &directory,
 }
 #endif
 
+void check_accessible_window(GtkWindow *window, const std::filesystem::path &directory) {
+#if GTK_CHECK_VERSION(4, 22, 0)
+    require(gtk_check_version(4, 22, 0) == nullptr, "Accessible window replay needs GTK 4.22 or newer");
+    std::string source;
+    for (int row = 0; row < 1200; ++row) source += "row café 🐝 e\u0301 0123456789 ";
+    const PointerText fixture(source);
+    const auto expected_caret = size_t(g_utf8_strlen(fixture.display.c_str(), fixture.display.size()));
+    bool passed = true;
+    for (bool embedded : {false, true}) {
+        auto *editor = embedded ? mount(window, source) : nullptr;
+        auto *view = editor ? editor_text_view(editor) : mount_stock_view(window, fixture.display, GTK_WRAP_WORD_CHAR);
+        if (editor) editor_set_native_wrap(editor, GTK_WRAP_WORD_CHAR);
+        require(GTK_IS_ACCESSIBLE_TEXT(view), "Window replay has no native accessible text");
+        auto *accessible = GTK_ACCESSIBLE_TEXT(view); auto *api = GTK_ACCESSIBLE_TEXT_GET_IFACE(accessible);
+        require(api->get_contents && api->get_caret_position && api->set_caret_position, "Window accessibility API is incomplete");
+        if (editor) require(editor_reveal(editor, fixture.native_source.back()), "Could not reveal accessible source tail");
+        else require(api->set_caret_position(accessible, expected_caret), "Stock accessible tail was refused");
+        const auto deadline = g_get_monotonic_time() + 300 * G_TIME_SPAN_MILLISECOND;
+        do { settle_viewport(); } while (g_get_monotonic_time() < deadline);
+        const auto stem = std::string(embedded ? "embedded" : "stock");
+        capture_ready_frame(window, GTK_WIDGET(view), directory / (stem + ".png"));
+        const std::unique_ptr<GBytes, decltype(&g_bytes_unref)> bytes(api->get_contents(accessible, 0, G_MAXUINT), g_bytes_unref);
+        require(bool(bytes), "Window accessibility returned no contents");
+        gsize count = 0; const auto *data = static_cast<const char *>(g_bytes_get_data(bytes.get(), &count));
+        if (count && data[count - 1] == '\0') --count;
+        const std::string actual(data, count);
+        const auto caret = api->get_caret_position(accessible);
+        const auto head = editor ? editor_source_offset(editor, 0).value() : 0;
+        int prefix = 0;
+        while (editor && prefix < gtk_text_buffer_get_char_count(gtk_text_view_get_buffer(view))
+            && editor_source_offset(editor, prefix + 1).value() == head) ++prefix;
+        std::ofstream(directory / (stem + "-actual.txt"), std::ios::binary) << actual;
+        std::ofstream(directory / (stem + "-expected.txt"), std::ios::binary) << fixture.display;
+        const bool accepted = api->set_caret_position(accessible, 0); settle_viewport();
+        const auto selected = editor ? editor_source_selection(editor) : std::optional<SourceSelection>{SourceSelection{api->get_caret_position(accessible), api->get_caret_position(accessible)}};
+        require(bool(selected), "Window source selection remained busy");
+        if (editor) check_text(editor, source);
+        const bool contents_match = actual == fixture.display;
+        const bool caret_matches = caret == expected_caret;
+        const bool head_matches = accepted && selected->anchor == 0 && selected->caret == 0;
+        std::ofstream receipt(directory / (stem + ".ini"));
+        receipt << "expectedScalars=" << expected_caret << "\nactualScalars=" << g_utf8_strlen(actual.c_str(), actual.size())
+                << "\nsourceHead=" << head << "\ncontextScalars=" << prefix << "\naccessibleCaret=" << caret
+                << "\ncontentsMatch=" << contents_match << "\ncaretMatches=" << caret_matches
+                << "\nheadAccepted=" << accepted << "\nheadSourceAnchor=" << selected->anchor << "\nheadSourceCaret=" << selected->caret
+                << "\nheadMatches=" << head_matches << '\n';
+        require(bool(receipt), "Could not retain accessible window receipt");
+        passed = contents_match && caret_matches && head_matches && passed;
+    }
+    require(passed, "GTK accessible window does not expose whole source text and source-coordinate caret actions");
+#else
+    throw std::runtime_error("Accessible window replay requires GTK 4.22 headers and runtime");
+#endif
+}
+
 void check_accessible_text(GtkWindow *window, const std::filesystem::path &directory) {
 #if GTK_CHECK_VERSION(4, 22, 0)
     require(gtk_check_version(4, 22, 0) == nullptr, "GTK accessible selection replay needs runtime 4.22 or newer");
@@ -5042,6 +5097,13 @@ int main(int argc, char **argv) {
 #endif
             gtk_window_destroy(window);
             return 0;
+        }
+        if (argc == 3 && std::string_view(argv[1]) == "--accessibility-window-only") {
+            const auto directory = std::filesystem::path(argv[2]);
+            require(std::filesystem::create_directory(directory), "Supply a new accessible window directory");
+            require(gtk_init_check(), "GTK could not open a display");
+            auto *window = GTK_WINDOW(gtk_window_new()); gtk_window_set_default_size(window, 560, 216);
+            check_accessible_window(window, directory); gtk_window_destroy(window); return 0;
         }
         if (argc == 3 && std::string_view(argv[1]) == "--accessibility-only") {
             const auto directory = std::filesystem::path(argv[2]);

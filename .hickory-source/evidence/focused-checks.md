@@ -4955,4 +4955,44 @@ prerequisites. Production cache integration, general shaping/styles,
 cache-aware accessibility/peers and memory/latency acceptance remain open,
 alongside native Apple/Windows checks and the overall shared-editor goal.
 
+### GTK whole-document accessibility fails after windowing — 2026-12-01
+
+The maintained `--accessibility-window-only NEW_DIRECTORY` witness queries the
+actual GtkAccessibleText interface after revealing the tail of an oversized
+wrapped Unicode paragraph. Its three checks require full normalized document
+text, the whole-document EOF caret, and an accepted accessible caret-zero action
+that reaches source zero. It records mounted source head and source-collapsed
+metadata separately and confirms unchanged authored bytes. This is native GTK
+interface evidence, not an external AT-SPI/screenreader run.
+
+All three stock baselines pass with 30000 accessible scalars, EOF caret30000 and
+a caret-zero action reaching the document head. The authored source has31200
+UTF-16 units. Rebuilt production exposes only11815 scalars, reports its mounted
+caret as the document caret, and maps accessible caret zero to source18913.
+Full/plain private merged caches both expose11873 scalars at source head18854,
+including two U+200E markers absent from authored source. Their caret-zero action
+is accepted but remains at source18854. Zero pixel advance and passing native
+pointer/IME checks therefore do not establish accessibility parity.
+
+All three native commands finish with exit1, without timeout, and reap their
+owned Xvfb servers. These are three failing embedded checks with passing stock
+controls, not three editor passes. No source or production adapter repair is
+claimed. Keep this strict failure as a production-integration gate.
+
+The next implementation needs coherent source-coordinate text, caret/range
+queries and setters, geometry and change notifications. Filtering markers from
+one getter while inherited buffer offsets/events still count them would leave
+assistive actions inconsistent. Whole-source navigation must also work beyond
+the mounted window; the small accessible-text fixture cannot prove that scope.
+
+Transfer ignored `target/editor-handoff/gtk-a11y-window-replay.tar.gz` separately
+for 48 checksum-verified payloads: exact production/candidate/verifier/binary
+pairs, native interface text/coordinate receipts, PNGs, build/run helpers and
+terminal ledgers. SHA-256:
+`11420775c945e56a3b2299a5fd1a8f2450d6489f66070035373853e4704e3b97`.
+Earlier archives retain runtime SDKs. Production cache integration, this
+whole-source accessibility repair, external assistive checks, general shaping/
+styles, peers and memory/latency acceptance remain open, alongside native
+Apple/Windows checks and the complete shared-editor goal.
+
 </book:doc>
