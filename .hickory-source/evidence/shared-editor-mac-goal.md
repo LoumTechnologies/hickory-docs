@@ -386,6 +386,67 @@ Wayland, and other explicitly unverified cases in the record remain visible
 follow-ups. Platform variants such as Android ARM/16 KB pages are additional
 unverified configurations, not evidence that the tested x86_64 emulator failed.
 
+### Traverse native GTK rows once and measure the 15 MB line — 2026-12-01
+
+The maintained accessible visual-row worker now walks Pango's borrowed line list
+once, preserving copied scalar ranges and the existing source/style/lifetime
+admission guards. It previously fetched each linked-list line by numeric index.
+The focused native profile still matches all 125 stock comparisons, with six
+balanced requests/releases and widget-gone rejection after close. This is the
+production change in this checkpoint; the larger native rendering port remains
+private.
+
+The private port's first 15,000,000-byte Unicode replay did not deliver rows
+within its 60-second driver deadline. The input has ten million scalars and
+eleven million UTF-16 units; SHA-256 is
+`ba21639bcc55e5ff5216a15bc67db87be1cb95c8c10940c4cbc40cfe949fe2e0`.
+Indexed line retrieval occurred in two private row passes, and the port built
+resolved glyph-run metadata even when no bracket pairs needed it. V17 walks the
+line lists once, skips that unused pass and avoids re-shaping an unchanged
+nonterminated paragraph merely to restore its text. The same input delivers
+150,000 row records in 9.85 seconds including setup, but its old 32-bit global
+origins overflow and correctly prevent layout admission.
+
+V18 accumulates native per-line extents in 64-bit global origins and keeps local
+GTK windows bounded. It delivers/adopts all 150,000 rows in 9.92 seconds, reaches
+native phase at source 10,987,680 and integral global Y 2,342,002, preserves exact
+source bytes, and ends with 11,202 mounted native scalars. First paint is 56 ms,
+EOF seek-to-paint 7 ms, and native left/right cursor dispatch 23 ms while row work
+is pending. The measured event-loop maximum gap is 48 ms. The midpoint quarter
+alignment and EOF RTL controls retain exact raster/native geometry. These are
+single-host observations, not controlled statistical speedup or broad parity.
+The native API movement measurement is not physical-key or typing latency.
+
+Memory remains a material gap. V18 whole-probe peak RSS is 1,608,984 KiB (about
+1.53 GiB), and observed RSS after view closure remains 1,035,812 KiB. These include
+input, runtime/font state, temporary analysis and allocator retention; they do
+not establish a per-editor allocation or a leak diagnosis. The baseline peak
+was 1,636,564 KiB. Its missing row count underflowed a private receipt field;
+`delivered=false` and the terminal failure are authoritative. The corrected
+measurement records zero rows when no delivery occurs. No large-input stock
+raster oracle or large-line typing/IME/peer acceptance is claimed.
+
+Two small held-job replays separately check safety. After an authored Q edit,
+the original request delivers with `source=0, style=1, accepted=0`; the edited
+source remains exact. After native closure, the view is already gone while the
+worker is held, delivery reports `widget-gone`, and that exact request releases.
+Both terminal exits are zero, without timeout, and reap their X servers. The
+private workload drivers also reap their X servers; v16 exits one on its own
+60-second deadline, while v17/v18 exit zero as measurement drivers. V17's exit
+zero does not override its explicit unusable-context result.
+
+Before integrating the private host, reduce/attribute its memory cost, bound
+obsolete work, finish wide-coordinate arithmetic and ascent validation, and
+verify native editing, selection/scroll intent, styles, rich content and peers.
+The full required workloads and platforms remain open. Transfer ignored
+`target/editor-handoff/gtk-native-large-rows-and-lifetime.tar.gz` separately;
+SHA-256 `9c143d4a155a5f64672aae6709c1647a66b5a9ced536cc8a515306a5e54ff401`.
+It retains exact adapters/verifiers/binaries, the input, failed and passing
+receipts, held-job identities and build/run/audit helpers. GTK SDK/plain Rust
+runtime dependencies are not bundled. Git carries the maintained traversal fix
+and Mac handoff. Broad regression monitoring stays with the maintainer through
+`just checks-status`.
+
 ### Carry native row phase and compare aligned GTK cursors — 2026-12-01
 
 The maintained interior probe now accepts `HICKORY_TEST_MIDDLE_YALIGN=0..1`

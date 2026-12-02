@@ -2790,6 +2790,12 @@ committed source alone does not describe that temporary layout. Verify that
 preedit refusal leaves committed GetText readable and cancellation restores the
 cached row. Signal replay checks this guard; it does not prove system-IME parity.
 
+Walk Pango's borrowed line list once when collecting source ranges. Fetching each
+line by index repeatedly walks the same linked list and becomes expensive on an
+oversized wrapped paragraph. The layout retains ownership throughout collection;
+we copy only scalar start/end ranges. Native shaping, source/style admission and
+late-result rejection keep their existing guards.
+
 <gtkhost:copy id="editor-gtk-accessible-visual-rows">
 #if GTK_CHECK_VERSION(4, 22, 0)
 struct AccessibleRowsStyle {
@@ -2870,8 +2876,8 @@ std::vector<std::pair<unsigned,unsigned>> shape_accessible_rows(std::string_view
         while (byte < target) { byte = size_t(g_utf8_next_char(text.data() + byte) - text.data()); ++scalar; }
         return scalar;
     };
-    for (int n=0; n<pango_layout_get_line_count(layout.get()); ++n) {
-        const auto *line=pango_layout_get_line_readonly(layout.get(),n);
+    for (auto *lines=pango_layout_get_lines_readonly(layout.get()); lines; lines=lines->next) {
+        const auto *line=static_cast<PangoLayoutLine *>(lines->data);
         const auto first = advance(size_t(line->start_index));
         const auto last = advance(size_t(line->start_index + line->length));
         rows.emplace_back(first, last);

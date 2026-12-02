@@ -2147,8 +2147,8 @@ std::vector<std::pair<unsigned,unsigned>> shape_accessible_rows(std::string_view
         while (byte < target) { byte = size_t(g_utf8_next_char(text.data() + byte) - text.data()); ++scalar; }
         return scalar;
     };
-    for (int n=0; n<pango_layout_get_line_count(layout.get()); ++n) {
-        const auto *line=pango_layout_get_line_readonly(layout.get(),n);
+    for (auto *lines=pango_layout_get_lines_readonly(layout.get()); lines; lines=lines->next) {
+        const auto *line=static_cast<PangoLayoutLine *>(lines->data);
         const auto first = advance(size_t(line->start_index));
         const auto last = advance(size_t(line->start_index + line->length));
         rows.emplace_back(first, last);
