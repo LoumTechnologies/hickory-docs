@@ -9682,4 +9682,26 @@ matched its starting hash. The transcript, witness source and hashes are
 under `target/editor-mac-workspace-ax/`. VoiceOver and an external workspace
 edit remain to be exercised.
 
+### Check startup, editing and external frame geometry in the macOS app — 2026-12-02
+
+The cached SwiftPM app opened the same disposable fixture through its normal
+SwiftUI window. The document-elements view arrived while the first source row
+and scrollbar position stayed in place. The external client's word selection
+attempts returned `cannotClickOffscreenElement` even with the first row on
+screen. A separate AppKit fixture measured the element frame and the viewport
+for each control. Both the stock NSTextView and the Rust editor reported
+whole-document element frames whose centers fell outside the viewport. The
+Rust editor returned an onscreen range frame for the first word.
+
+Command-Left and four Shift-Right presses selected `café`, which the external
+client read back. Pasting `λ` replaced the word and marked the draft modified
+with the first row still visible. Command-S left the draft modified in this
+build. The accessible File menu had no Save item even though the packaged
+catalog contained Save. Command-Z restored the original visible word and
+the Saved status. The file hash still matched the initial CRLF fixture.
+
+The transcript, executable hash and direct frame probe are under
+`target/editor-mac-workspace-ax/`. The normal-window run leaves the earlier
+viewport jump unexplained. Native Save needs a check on a current Mac build.
+
 </book:doc>
