@@ -2292,10 +2292,16 @@ boundary probes. It does not measure allocations or total editor work.
 
 A word query must see the complete paragraph, including text outside the mounted
 window, without rescanning that paragraph on GTK. Build native Pango cursor,
-word and sentence boundaries on an independent logical-analysis worker. Index UTF-8 byte offsets
-alongside scalar positions so a query needs only a binary search and direct
-array lookup. Keep the normalized paragraph immutable and share its bytes with
+word and sentence boundaries on an independent logical-analysis worker. Keep one UTF-8 checkpoint per 256 scalars rather than a byte offset for
+every character. Logical-boundary search remains a binary search; each endpoint then
+needs at most 255 local character advances. Reuse the same immutable sparse-text
+mechanism as GetText, including an endpoint exactly on a checkpoint. Keep the
+normalized paragraph immutable and share its bytes with
 the returned GBytes; a large paragraph result does not copy or scan it on GTK.
+Keep text ownership separate from cursor/word/sentence arrays, so retained byte
+views do not keep those analysis arrays alive after their index is discarded.
+The visual-row cache also owns this text object rather than the logical arrays;
+its source and style admission guards remain unchanged.
 
 Keep a worker-prepared normalized display string as well as paragraph analysis.
 Index every 256th scalar so a slice needs at most 255 local character advances
@@ -2354,8 +2360,9 @@ GBytes *accessible_display_bytes(const std::shared_ptr<const AccessibleDisplayTe
 }
 struct AccessibleSemanticIndex {
     struct Payload {
-        std::string text;
-        std::vector<uint32_t> bytes, cursors, words, sentences;
+        std::shared_ptr<const AccessibleDisplayText> display;
+        std::vector<uint32_t> cursors, words, sentences;
+        explicit Payload(std::string text) : display(std::make_shared<AccessibleDisplayText>(std::move(text))) {}
     };
     struct Paragraph {
         HickEditorRange source;
@@ -2384,11 +2391,7 @@ std::shared_ptr<const AccessibleSemanticIndex::Payload> accessible_paragraph_dat
     const auto length = size_t(g_utf8_strlen(text.data(), text.size()));
     if (text.size() > G_MAXINT || length >= G_MAXINT || text.find("\xe2\x80\xa8") != std::string_view::npos
         || text.find("\xe2\x80\xa9") != std::string_view::npos) return {};
-    auto data = std::make_shared<AccessibleSemanticIndex::Payload>();
-    data->text = std::string(text); data->bytes.reserve(length + 1);
-    for (size_t at = 0; at < text.size();)
-        { data->bytes.push_back(uint32_t(at)); at = size_t(g_utf8_next_char(text.data() + at) - text.data()); }
-    data->bytes.push_back(uint32_t(text.size()));
+    auto data = std::make_shared<AccessibleSemanticIndex::Payload>(std::string(text));
     std::vector<PangoLogAttr> attrs(length + 1);
     pango_get_log_attrs(text.data(), int(text.size()), -1,
         language.empty() ? nullptr : pango_language_from_string(language.c_str()), attrs.data(), int(attrs.size()));
@@ -2603,9 +2606,13 @@ void Editor::prepare_accessible_logical() {
             }
         }
         result->logical_ready = true;
-        if (g_getenv("HICKORY_A11Y_TRACE_DELTA"))
-            g_printerr("A11Y_LOGICAL job=%p stage=end time_us=%" G_GINT64_FORMAT " rebuilt=%zu\n",
-                static_cast<const void *>(&request), g_get_monotonic_time(), result->rebuilt);
+        if (g_getenv("HICKORY_A11Y_TRACE_DELTA")) {
+            size_t byte_index_bytes = 0;
+            for (const auto &paragraph : result->paragraphs)
+                if (paragraph.data) byte_index_bytes += paragraph.data->display->checkpoints.capacity() * sizeof(size_t);
+            g_printerr("A11Y_LOGICAL job=%p stage=end time_us=%" G_GINT64_FORMAT " rebuilt=%zu byte_index_bytes=%zu\n",
+                static_cast<const void *>(&request), g_get_monotonic_time(), result->rebuilt, byte_index_bytes);
+        }
         g_task_return_pointer(task, result.release(), +[](gpointer value) { delete static_cast<AccessibleSemanticIndex *>(value); });
     });
     g_object_unref(task);
@@ -2713,7 +2720,7 @@ std::vector<std::pair<unsigned,unsigned>> shape_accessible_rows(const std::strin
 struct AccessibleRowIndex {
     Snapshot source{nullptr, hick_editor_release};
     std::shared_ptr<const AccessibleRowsStyle> style;
-    std::shared_ptr<const AccessibleSemanticIndex::Payload> data;
+    std::shared_ptr<const AccessibleDisplayText> data;
     std::vector<std::pair<unsigned, unsigned>> rows;
 };
 struct AccessibleRowsRequest {
@@ -2731,7 +2738,7 @@ std::optional<std::pair<unsigned, unsigned>> accessible_visual_range(Editor &edi
     const auto style = AccessibleRowsStyle::capture(editor.view);
     if (!style) return {};
     const auto &cached = editor.accessible_rows;
-    if (cached && cached->data == data && hick_editor_snapshot_matches(cached->source.get(), editor.published_snapshot())
+    if (cached && cached->data == data->display && hick_editor_snapshot_matches(cached->source.get(), editor.published_snapshot())
         && cached->style->same(*style)) {
         auto at = std::upper_bound(cached->rows.begin(), cached->rows.end(), local,
             [](unsigned point, const auto &row) { return point < row.first; });
@@ -2743,7 +2750,7 @@ std::optional<std::pair<unsigned, unsigned>> accessible_visual_range(Editor &edi
     gtk_accessible_update_state(GTK_ACCESSIBLE(editor.view), GTK_ACCESSIBLE_STATE_BUSY, TRUE, -1);
     auto result = std::make_shared<AccessibleRowIndex>();
     result->source = Snapshot(hick_editor_preview_replace(editor.published_snapshot(), 0, 0, nullptr, 0), hick_editor_release);
-    result->style = style; result->data = data;
+    result->style = style; result->data = data->display;
     auto *task = g_task_new(nullptr, nullptr, +[](GObject *, GAsyncResult *answer, gpointer) {
         auto &request = *static_cast<AccessibleRowsRequest *>(g_task_get_task_data(G_TASK(answer)));
         const auto completed = g_task_propagate_boolean(G_TASK(answer), nullptr);
@@ -2782,16 +2789,17 @@ std::optional<std::pair<unsigned, unsigned>> accessible_visual_range(Editor &edi
 GBytes *Editor::accessible_semantic_contents(HickEditorRange line, size_t offset,
     GtkAccessibleTextGranularity granularity, unsigned *start, unsigned *end) {
     accessibility_changed();
-    if (!accessible_semantics || !accessible_announced_source
+    const auto index = accessible_semantics;
+    if (!index || !accessible_announced_source
         || !hick_editor_snapshot_matches(accessible_announced_source.get(), published_snapshot())
-        || !hick_editor_projection_matches(accessible_semantics->coordinates.get(), published_snapshot())
-        || accessible_semantics->language != accessible_language(view)) return nullptr;
-    const auto &paragraphs = accessible_semantics->paragraphs;
+        || !hick_editor_projection_matches(index->coordinates.get(), published_snapshot())
+        || index->language != accessible_language(view)) return nullptr;
+    const auto &paragraphs = index->paragraphs;
     auto at = std::lower_bound(paragraphs.begin(), paragraphs.end(), line.start,
         [](const auto &paragraph, size_t source) { return paragraph.source.start < source; });
     if (at == paragraphs.end() || at->source.start != line.start || at->source.end != line.end || offset < at->base || !at->data) return nullptr;
     const auto &data = *at->data;
-    const auto length = data.bytes.size() - 1, local = offset - at->base;
+    const auto length = data.display->length, local = offset - at->base;
     if (local > length) return nullptr;
     size_t first = local, last = local;
     if (granularity == GTK_ACCESSIBLE_TEXT_GRANULARITY_LINE) {
@@ -2808,9 +2816,7 @@ GBytes *Editor::accessible_semantic_contents(HickEditorRange line, size_t offset
         last = next == boundaries.end() ? length : *next;
     }
     if (start) *start = unsigned(at->base + first); if (end) *end = unsigned(at->base + last);
-    auto *owner = new std::shared_ptr<const AccessibleSemanticIndex::Payload>(at->data);
-    return g_bytes_new_with_free_func(data.text.data() + data.bytes[first], data.bytes[last] - data.bytes[first],
-        +[](gpointer data) { delete static_cast<std::shared_ptr<const AccessibleSemanticIndex::Payload> *>(data); }, owner);
+    return accessible_display_bytes(at->data->display, first, last);
 }
 #endif
 </gtkhost:copy>
@@ -12057,6 +12063,12 @@ This is a focused admission/lifetime witness, not notification-order or input-
 latency acceptance. The barrier and admission-source tag belong only to the
 private prototype; do not add them to product UI or silently skip this gate.
 
+The mixed oversized paragraph contains 1792 repeats, so its scalar length ends
+exactly on a 256-scalar checkpoint. Probe both sides of the 256/512/768 boundaries
+as well as the existing offsets; compare all 125 full-profile or 100 logical
+results against stock. Retain the text index through native state callbacks and
+let returned bytes own only their immutable paragraph payload.
+
 The complete granularity profile must retain unsupported results before failing.
 Wait for oversized logical analysis in both long-paragraph profiles, then mark
 an absent callback result as unqueried and continue recording the matrix. The
@@ -12110,7 +12122,7 @@ void check_accessible_granularity(GtkWindow *window, const std::filesystem::path
 #if GTK_CHECK_VERSION(4, 22, 0)
     require(gtk_check_version(4, 22, 0) == nullptr, "Accessible granularity replay needs GTK 4.22");
     std::string source = "lead café 🐝\r\n";
-    for (int n = 0; n < 1800; ++n) source += "Word e\u0301 🐝. אבג 日本語! ";
+    for (int n = 0; n < 1792; ++n) source += "Word e\u0301 🐝. אבג 日本語! ";
     source += "\r\nafter\r\n";
     if (short_corpus) source = "  word,, next. Two!?\r\n"
         "e\u0301 A\u030a 🐝 👩\u200d💻 🇺🇸.\r\n"
@@ -12120,6 +12132,10 @@ void check_accessible_granularity(GtkWindow *window, const std::filesystem::path
     const PointerText fixture(source);
     const auto length = size_t(g_utf8_strlen(fixture.display.c_str(), fixture.display.size()));
     std::vector<unsigned int> probes{0, 5, 10, 11, 12, 16, 18, unsigned(length / 2), unsigned(length - 3), unsigned(length)};
+    const auto paragraph_base = unsigned(g_utf8_strlen(fixture.display.data(), fixture.display.find('\n') + 1));
+    for (unsigned local : {253, 254, 255, 256, 257, 258, 509, 510, 511, 512, 513, 514, 767, 768, 769})
+        probes.push_back(paragraph_base + local);
+    std::sort(probes.begin(), probes.end()); probes.erase(std::unique(probes.begin(), probes.end()), probes.end());
     if (short_corpus) { probes.clear(); for (size_t at = 0; at <= length; ++at) probes.push_back(unsigned(at)); }
     struct Result { bool queried; unsigned int start, end; std::string text; bool operator==(const Result &) const = default; };
     std::vector<Result> stock;

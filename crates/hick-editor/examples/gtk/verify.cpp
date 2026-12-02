@@ -4523,7 +4523,7 @@ void check_accessible_granularity(GtkWindow *window, const std::filesystem::path
 #if GTK_CHECK_VERSION(4, 22, 0)
     require(gtk_check_version(4, 22, 0) == nullptr, "Accessible granularity replay needs GTK 4.22");
     std::string source = "lead café 🐝\r\n";
-    for (int n = 0; n < 1800; ++n) source += "Word e\u0301 🐝. אבג 日本語! ";
+    for (int n = 0; n < 1792; ++n) source += "Word e\u0301 🐝. אבג 日本語! ";
     source += "\r\nafter\r\n";
     if (short_corpus) source = "  word,, next. Two!?\r\n"
         "e\u0301 A\u030a 🐝 👩\u200d💻 🇺🇸.\r\n"
@@ -4533,6 +4533,10 @@ void check_accessible_granularity(GtkWindow *window, const std::filesystem::path
     const PointerText fixture(source);
     const auto length = size_t(g_utf8_strlen(fixture.display.c_str(), fixture.display.size()));
     std::vector<unsigned int> probes{0, 5, 10, 11, 12, 16, 18, unsigned(length / 2), unsigned(length - 3), unsigned(length)};
+    const auto paragraph_base = unsigned(g_utf8_strlen(fixture.display.data(), fixture.display.find('\n') + 1));
+    for (unsigned local : {253, 254, 255, 256, 257, 258, 509, 510, 511, 512, 513, 514, 767, 768, 769})
+        probes.push_back(paragraph_base + local);
+    std::sort(probes.begin(), probes.end()); probes.erase(std::unique(probes.begin(), probes.end()), probes.end());
     if (short_corpus) { probes.clear(); for (size_t at = 0; at <= length; ++at) probes.push_back(unsigned(at)); }
     struct Result { bool queried; unsigned int start, end; std::string text; bool operator==(const Result &) const = default; };
     std::vector<Result> stock;

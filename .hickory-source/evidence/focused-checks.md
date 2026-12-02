@@ -6774,4 +6774,50 @@ a new output directory; the external driver creates and audits the handshake
 files. Native exit 0 without that audit is insufficient. Monitor post-commit
 checks with `just checks-status`.
 
+### Reduce GTK paragraph byte-index memory without changing native ranges — 2026-12-01
+
+Paragraph payloads now share the same sparse immutable text mechanism as GetText:
+one UTF-8 checkpoint per 256 scalars, with at most 255 local advances per endpoint.
+The dense four-byte offset per scalar is removed. Word/cursor/sentence boundary
+arrays remain unchanged. Returned byte views and the visual-row cache hold the
+text object separately, so they do not retain those analysis arrays. A query
+keeps its immutable index alive across native state callbacks.
+
+The maintained mixed paragraph now has 1792 repeats and ends exactly on a
+256-scalar checkpoint. Added offsets straddle 256/512/768. Full/plain builds each
+pass all 125 stock comparisons; logical 100 and short-corpus 490 comparisons
+pass. Source-edit/Undo, byte sharing, language reversion, selection/reading and
+retained-data checks pass. Row lifetime audits retain six requests queued and
+released per build, with discarded close-pending delivery. The full logical-close
+handshake also passes with retained text exact after task cleanup. External full
+astral/selected-emoji and plain Return history replay pass. The real-X11 live
+profile still observes input, paint and exact current text during obsolete
+logical computation, rejects that result and admits the latest one.
+
+Paired `ffi`-only measurements on the identical 15,000,000-byte Unicode input
+compare source `6e3fcec22` with this implementation. The baseline adds only a
+capacity diagnostic; its original source snapshot matches that revision exactly.
+
+| Measurement | Dense baseline | Sparse text |
+| --- | ---: | ---: |
+| Paragraph byte-index capacity, initial bytes | 40,000,004 | 524,288 |
+| Initial process peak RSS KiB | 398,252 | 359,160 |
+| Prefix-edit/Undo process peak RSS KiB | 417,000 | 374,388 |
+| Three admitted GetText samples, µs | 9 / 8 / 10 | 10 / 15 / 9 |
+
+Byte-index capacity includes allocated vector elements only, not strings or the
+remaining boundary arrays. Process RSS includes test source/expected buffers,
+Pango and transient allocations, not net component memory. The paired probes run
+alongside close/short checks; three reads and single prefix-edit/Undo samples do
+not establish p95 or a memory ceiling. All returned bytes and raw source remain
+exact, and all final processes terminate without timeout. Paragraph analysis,
+remaining memory/cancellation work, tagged/separator models, broader native
+geometry and Apple/Windows host checks remain open. The full goal is not complete.
+
+Transfer ignored `target/editor-handoff/gtk-sparse-paragraph.tar.gz` separately
+(153 payloads; SHA-256 `2283a6ffe6e81dcfca3839a5aafd920922076046f5b5418c82cec7ed69216f3f`). It retains exact final/baseline source and
+probes, both Rust libraries, API/input, raw metrics/summary, captures/results and
+replay/audit/build helpers. Dependencies are not bundled. Monitor post-commit
+checks with `just checks-status`.
+
 </book:doc>
