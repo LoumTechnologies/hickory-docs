@@ -378,6 +378,27 @@ Wayland, and other explicitly unverified cases in the record remain visible
 follow-ups. Platform variants such as Android ARM/16 KB pages are additional
 unverified configurations, not evidence that the tested x86_64 emulator failed.
 
+### Recover oversized GTK paragraph wrapping without dropping bidi context — 2026-12-02
+
+The general native-row worker now keeps the whole paragraph and adds explicit
+font-fallback attributes at eligible ASCII-space boundaries after a nominal
+8192-byte item budget. Whole-paragraph cursor and line-break attributes guard
+those boundaries; bytes, embeddings and bracket context stay intact. Long spans
+without an eligible space remain unbounded and general wrapping remains open.
+
+Plain/full `--wrapped-periodic-middle-only NEW_DIRECTORY` both require 15001 rows
+for the former 930019-byte one-row fixture and match an independently phase-aligned
+shorter stock reference in cursor rectangles, source hit grid and every viewport
+pixel. Exact prefix editing/history passes. The old adapter fails the same new
+row-count assertion. Ordinary RTL, combining-mark mixed-script and nested-isolate
+focused checks also pass. The periodic reference applies only to its explicit
+fixture/default density/midpoint; it is not a generic oracle or all-font claim.
+
+Transfer `target/editor-handoff/gtk-native-item-boundaries.tar.gz` separately,
+SHA-256 `0f86fa16817c8b6573bc96b9ef02c8649a5c218960ce4a8001da29f365e19a59`. It retains final controls,
+failed exploratory references, sources, inputs and replay helpers. Continue the
+original large-file, rich/loading, Apple and Windows requirements below.
+
 ### Retain the native oversized-paragraph wrapping reproducer — 2026-12-02
 
 A standalone Pango 1.57.0/PangoCairo probe, without Hickory/Rust/GTK widgets,

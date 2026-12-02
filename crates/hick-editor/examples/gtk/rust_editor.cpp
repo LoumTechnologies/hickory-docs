@@ -341,6 +341,29 @@ bool visit_native_paragraph_rows(std::string_view text, PangoContext *context, i
     }
     return true;
 }
+using NativeItemAttributes=std::unique_ptr<PangoAttrList,decltype(&pango_attr_list_unref)>;
+NativeItemAttributes native_item_attributes(std::string_view text,size_t characters,PangoLanguage *language,const std::function<bool()> &cancelled) {
+    NativeItemAttributes attrs(pango_attr_list_new(),pango_attr_list_unref);
+    if(text.size()<65536)return attrs;
+    if(characters>=G_MAXINT)return NativeItemAttributes(nullptr,pango_attr_list_unref);
+    std::vector<PangoLogAttr> positions(characters+1);
+    pango_get_log_attrs(text.data(),int(text.size()),-1,language,positions.data(),int(positions.size()));
+    const auto append=[&](size_t first,size_t last) {
+        auto *attr=pango_attr_fallback_new(TRUE);attr->start_index=unsigned(first);attr->end_index=unsigned(last);pango_attr_list_insert(attrs.get(),attr);
+    };
+    size_t first=0,scalar=0;
+    for(const char *at=text.data();at<text.data()+text.size();at=g_utf8_next_char(at),++scalar) {
+        if(!(scalar%1024) && cancelled())return NativeItemAttributes(nullptr,pango_attr_list_unref);
+        const auto byte=size_t(at-text.data());
+        if(byte-first>=8192 && *at==' ' && positions[scalar].is_cursor_position
+            && positions[scalar+1].is_cursor_position && positions[scalar+1].is_line_break) {
+            append(first,byte);first=byte+1;
+        }
+    }
+    if(first<text.size())append(first,text.size());
+    return attrs;
+}
+
 struct NativeRowsStyle {
     int width, indent; GtkWrapMode wrap; guint serial, map_serial;
     PangoDirection direction; PangoGravity gravity; PangoGravityHint hint;
@@ -1506,6 +1529,9 @@ std::optional<size_t> Editor::native_row_start(size_t start) {
                     pango_layout_set_width(layout.get(), style.width * PANGO_SCALE); pango_layout_set_indent(layout.get(), style.indent * PANGO_SCALE);
                     pango_layout_set_tabs(layout.get(), style.tabs.get());
                     pango_layout_set_wrap(layout.get(), style.wrap == GTK_WRAP_CHAR ? PANGO_WRAP_CHAR : style.wrap == GTK_WRAP_WORD ? PANGO_WRAP_WORD : PANGO_WRAP_WORD_CHAR);
+                    const auto attrs=native_item_attributes(projection.text,projection.boundaries.size()-1,pango_context_get_language(context.get()),cancelled);
+                    if(!attrs) {finish({});return;}
+                    pango_layout_set_attributes(layout.get(),attrs.get());
                     result = std::make_unique<NativeRowsResult>();
                     result->scalar_length=unsigned(projection.boundaries.size()-1);
                     result->direction = pango_layout_get_direction(layout.get(), 0); stage("pango-shaped");

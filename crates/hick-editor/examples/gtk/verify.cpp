@@ -6729,7 +6729,7 @@ void check_native_prefix_edits(GtkWidget *editor, GtkTextView *view, const std::
     std::ofstream edits(directory/"prefix-edits.ini");edits<<"[edits]\nzeroSourcePrefix="<<prefix<<"\nsourceHead="<<head<<"\ntyping=true\nbackspace=true\nundoRedo=true\nselectAllDeleteUndo=true\nauthoredTextUntagged=true\n";
     require(bool(edits),"Could not retain prefix edit receipt");
 }
-void check_wrapped_middle(GtkWindow *window, const std::filesystem::path &directory, bool prefix_edits=false) {
+void check_wrapped_middle(GtkWindow *window, const std::filesystem::path &directory, bool prefix_edits=false,bool periodic=false) {
     require(std::filesystem::create_directory(directory), "Supply a new middle receipt directory");
     struct ProbeFont {
         GdkDisplay *display=nullptr;GtkCssProvider *provider=nullptr;
@@ -6747,8 +6747,8 @@ void check_wrapped_middle(GtkWindow *window, const std::filesystem::path &direct
         gtk_style_context_add_provider_for_display(font.display,GTK_STYLE_PROVIDER(font.provider),GTK_STYLE_PROVIDER_PRIORITY_APPLICATION);
     }
     std::string source = "مرحبا A(";
-    for (int n = 0; n < 6000; ++n) source += "alpha beta gamma delta epsilon ";
-    source += ") אב\r\n";
+    for (int n = 0; n < (periodic ? 30000 : 6000); ++n) source += "alpha beta gamma delta epsilon ";
+    source += periodic ? ") אב" : ") אב\r\n";
     const char *input_path=g_getenv("HICKORY_TEST_MIDDLE_INPUT");
     if(input_path) {
         std::ifstream file(input_path,std::ios::binary);require(bool(file),"Could not read middle probe input");
@@ -6764,19 +6764,32 @@ void check_wrapped_middle(GtkWindow *window, const std::filesystem::path &direct
     const char *align_text = g_getenv("HICKORY_TEST_MIDDLE_YALIGN");
     const double yalign = align_text ? std::stod(align_text) : 0.0;
     require(yalign >= 0.0 && yalign <= 1.0, "Middle alignment outside native bounds");
+    std::string reference_source="مرحبا A(";for(int n=0;n<5424;++n)reference_source+="alpha beta gamma delta epsilon ";reference_source+=") אב";
+    PointerText reference(reference_source);
+    const auto reference_target=periodic ? target-380928 : target;
+    std::string expected_periodic="مرحبا A(";for(int n=0;n<30000;++n)expected_periodic+="alpha beta gamma delta epsilon ";expected_periodic+=") אב";
+    require(!periodic || (percent==50 && yalign==0 && !font_size && !late_density && source==expected_periodic),"Periodic reference requires the exact default-density giant midpoint fixture");
+    const auto shift=periodic ? target-reference_target : 0;
     std::vector<int> stock_cursors;
     std::vector<size_t> stock_hits;
     std::vector<uint8_t> stock_pixels;
     for (bool embedded : {false, true}) {
         if(late_density) { gtk_css_provider_load_from_data(font.provider,"textview { font-size: 13px; }",-1);gtk_window_set_default_size(window,560,216);settle_viewport(); }
         GtkWidget *editor = embedded ? mount(window, source) : nullptr;
-        auto *view = embedded ? editor_text_view(editor) : mount_stock_view(window, fixture.display, GTK_WRAP_WORD_CHAR);
+        auto *view = embedded ? editor_text_view(editor) : mount_stock_view(window, periodic ? reference.display : fixture.display, GTK_WRAP_WORD_CHAR);
+        if(!editor && periodic) {
+            auto *layout=pango_layout_new(gtk_text_view_get_ltr_context(view));pango_layout_set_text(layout,reference.display.data(),reference.display.size());pango_layout_set_width(layout,545*PANGO_SCALE);pango_layout_set_wrap(layout,PANGO_WRAP_WORD_CHAR);
+            PangoRectangle logical;pango_layout_line_get_extents(pango_layout_get_line_readonly(layout,1),nullptr,&logical);
+            require(shift==380928 && shift/62==6144 && (int64_t(shift/62)*logical.height)%PANGO_SCALE==0,"Periodic reference does not preserve native baseline phase");
+            const auto margin=int((int64_t(shift/62)*logical.height)/PANGO_SCALE);gtk_text_view_set_top_margin(view,margin);g_object_unref(layout);
+        }
         if (editor) { editor_set_native_wrap(editor, GTK_WRAP_WORD_CHAR); require(editor_reveal(editor, target), "Middle reveal failed"); }
         for (int turn = 0; turn < 8; ++turn) settle_viewport();
-        if(editor && g_getenv("HICKORY_TEST_MIDDLE_PREPARED")) {
+        if(editor && (periodic || g_getenv("HICKORY_TEST_MIDDLE_PREPARED"))) {
             const auto until=g_get_monotonic_time()+60*G_TIME_SPAN_SECOND;
             while(GPOINTER_TO_INT(g_object_get_data(G_OBJECT(view),"hickory-test-native-result"))!=2 && g_get_monotonic_time()<until) { while(g_main_context_iteration(nullptr,FALSE)){}g_usleep(1000); }
             require(GPOINTER_TO_INT(g_object_get_data(G_OBJECT(view),"hickory-test-native-result"))==2 && GPOINTER_TO_INT(g_object_get_data(G_OBJECT(view),"hickory-test-native-complete"))==2,"Prepared middle scene has no current native rows");
+            if(periodic)require(GPOINTER_TO_SIZE(g_object_get_data(G_OBJECT(view),"hickory-test-native-rows"))==15002,"Giant paragraph did not produce 15001 native rows");
             require(editor_reveal(editor,target),"Prepared middle reveal failed");for(int turn=0;turn<8;++turn)settle_viewport();
         }
         size_t density_initial_span=0;
@@ -6806,7 +6819,7 @@ void check_wrapped_middle(GtkWindow *window, const std::filesystem::path &direct
             if (editor) {
                 for (int n = 0; n <= gtk_text_buffer_get_char_count(buffer); ++n)
                     if (editor_source_offset(editor, n) == std::optional<size_t>(target)) { offset = n; break; }
-            } else offset = int(std::lower_bound(fixture.native_source.begin(), fixture.native_source.end(), target) - fixture.native_source.begin());
+            } else { const auto &mapping=periodic ? reference.native_source : fixture.native_source;offset=int(std::lower_bound(mapping.begin(),mapping.end(),target-shift)-mapping.begin()); }
             if (offset >= 0) break;
         }
         require(offset >= 0, "Middle caret was not admitted");
@@ -6822,7 +6835,7 @@ void check_wrapped_middle(GtkWindow *window, const std::filesystem::path &direct
             for (int y : {24, 72, 120, 168}) for (int x : {40, 160, 320, 480}) {
                 GtkTextIter hit; gtk_text_view_get_iter_at_location(view, &hit, visible.x + x, visible.y + y);
                 const auto n = gtk_text_iter_get_offset(&hit);
-                hits.push_back(editor ? editor_source_offset(editor,n).value() : fixture.native_source.at(n));
+                hits.push_back(editor ? editor_source_offset(editor,n).value() : (periodic ? reference.native_source.at(n)+shift : fixture.native_source.at(n)));
             }
             return hits;
         };
@@ -6842,8 +6855,9 @@ void check_wrapped_middle(GtkWindow *window, const std::filesystem::path &direct
             cursors.push_back(cursor.width); cursors.push_back(cursor.height);
         }
         const auto pixels = capture_physical_text_view(window, view, stem.string()+".png", stem.string()+".node");
-        std::ofstream receipt(stem.string()+".txt"); receipt << "target=" << target << "\nhead=" << (editor ? editor_source_offset(editor,0).value() : 0)
-            << "\ntail=" << (editor ? editor_source_offset(editor,gtk_text_buffer_get_char_count(buffer)).value() : fixture.native_source.back())
+        std::ofstream receipt(stem.string()+".txt"); receipt << "target=" << target << "\nhead=" << (editor ? editor_source_offset(editor,0).value() : shift)
+            << "\ntail=" << (editor ? editor_source_offset(editor,gtk_text_buffer_get_char_count(buffer)).value() : (periodic ? reference.native_source.back()+shift : fixture.native_source.back()))
+            << "\nperiodicReference=" << periodic << "\nreferenceSourceShift=" << shift << "\nreferenceBytes=" << (periodic ? reference_source.size() : source.size())
             << "\nvisibleY=" << visible.y << "\nyalign=" << yalign << "\nreadinessPolls=" << readiness_polls << "\n";
         receipt << "input=" << (input_path ? input_path : "built-in-rtl") << "\ninputBytes=" << source.size()
             << "\ninputSha256=" << input_sha256 << "\n";
@@ -7465,11 +7479,12 @@ int main(int argc, char **argv) {
 #endif
         }
         if (argc == 3 && (std::string_view(argv[1]) == "--wrapped-middle-only"
-            || std::string_view(argv[1]) == "--wrapped-middle-prefix-edits-only")) {
+            || std::string_view(argv[1]) == "--wrapped-middle-prefix-edits-only"
+            || std::string_view(argv[1]) == "--wrapped-periodic-middle-only")) {
             require(gtk_init_check(), "GTK could not open a display");
             g_object_set(gtk_settings_get_default(), "gtk-enable-animations", FALSE, "gtk-cursor-blink", FALSE, nullptr);
             auto *window = GTK_WINDOW(gtk_window_new()); gtk_window_set_default_size(window, 560, 216);
-            check_wrapped_middle(window, argv[2], std::string_view(argv[1]) == "--wrapped-middle-prefix-edits-only"); gtk_window_destroy(window); return 0;
+            check_wrapped_middle(window, argv[2], std::string_view(argv[1]) != "--wrapped-middle-only", std::string_view(argv[1]) == "--wrapped-periodic-middle-only"); gtk_window_destroy(window); return 0;
         }
         if (argc == 6 && std::string_view(argv[1]) == "--ime-room-client")
             return service_ime_client(argv[2], argv[3], argv[4], static_cast<uint32_t>(std::stoul(argv[5])));

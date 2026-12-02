@@ -8609,4 +8609,56 @@ SHA-256 `823c7575708571b9bffa06f5c132c0b9f4bbf8de5e1f5d57acde1b0b1f425e73`. It i
 raw result, exact large RTL fixture and manifest; native libraries are not bundled.
 No production code changed. The original cross-platform goal remains open.
 
+### Preserve whole-paragraph context while avoiding oversized native items — 2026-12-02
+
+The general GTK native-row worker now retains its full immutable paragraph but
+adds explicit `fallback=true` attributes on ranges separated by ASCII spaces
+after a nominal 8192-byte item budget. Whole-paragraph Pango logical attributes
+require cursor boundaries on both sides and a legal line break after the space.
+No bytes, source mappings, bidi embeddings or bracket context are removed. This
+prevents the observed oversized native-item wrapping failure on the periodic
+930019-byte RTL fixture. Long spans without an eligible space remain unsplit;
+this is not a universal bound or proof for every font and paragraph. Logical
+analysis/shaping remain synchronous worker phases; cancellation is checked during
+the scalar boundary scan. The simple-LTR chunk path is unchanged.
+
+The new `--wrapped-periodic-middle-only NEW_DIRECTORY` profile requires 15001
+completed native rows. A stock control with the same prefix/suffix and 5424
+repeated groups provides an independent interior reference for Hickory's 30000
+groups. Mapped midpoints differ by 380928 scalars or 6144 rows. The test requires
+an integer baseline-period displacement in Pango units and applies its equivalent
+stock top margin. Cursor rectangles, the 16-point source hit grid, viewport size
+and every physical viewport pixel must match; no existing pixel gate is weakened.
+Both plain and full-feature builds pass, including exact source and actual prefix
+typing, Backspace, Undo/Redo and Select All deletion/restoration. A pre-fix adapter
+linked to the same new verifier exits 1 at `Giant paragraph did not produce 15001
+native rows`. All other native process exits are 0, without timeouts, and owned
+Xvfb processes exit 0.
+
+Three additional final plain-build focused cases pass: ordinary prepared RTL
+middle, a 119619-byte mixed Arabic/Hebrew/Latin fixture with combining marks after
+spaces, and physical EOF raster with nested override/isolate context. Middle
+cases preserve exact cursor/hit mapping, source edits/history and zero differing
+viewport pixels; the isolate case retains its existing strict geometry/raster
+gates. The final oversized native view capture was inspected and remains readable.
+These are native API/X11/Cairo observations, not real IME, peer arrival, touch,
+Wayland, other densities or complete large-paragraph acceptance.
+
+Exploratory evidence is retained separately. Explicit fallback tags in the full
+GTK stock buffer did not repair its degenerate layout. A 6000-group periodic
+reference matched geometry but differed by 3941 pixels; moving its top margin
+alone did not fix the baseline phase. The 5424-group/6144-row phase check gives
+zero differing pixels, first in the private candidate and then both maintained
+builds. One launch before its candidate executable existed is a harness failure.
+Standalone Pango controls show 1501/4001 rows unchanged for smaller inputs and
+6001/15001 rows recovered for the previously degenerate larger inputs in both
+directions; those native-only experiments do not replace embedded-editor evidence.
+
+Transfer `target/editor-handoff/gtk-native-item-boundaries.tar.gz` separately,
+SHA-256 `0f86fa16817c8b6573bc96b9ef02c8649a5c218960ce4a8001da29f365e19a59`. Its manifest records final
+source/binary/Rust-runtime hashes, raw final/negative/exploratory receipts,
+private candidate sources, native-only probe results, fixtures and replay helpers.
+SDK/runtime libraries are not bundled. The original cross-platform goal and
+remaining general large-file/rich/native-platform work remain open.
+
 </book:doc>
