@@ -6430,8 +6430,139 @@ void benchmark_gtk(const char *input, const char *output, bool wheel_replay = fa
     gtk_window_destroy(window);
 }
 
+void measure_accessible_cache(GtkWindow *window, const std::filesystem::path &input,
+    const std::filesystem::path &directory) {
+#if GTK_CHECK_VERSION(4, 22, 0) && defined(__linux__)
+    require(std::filesystem::create_directory(directory), "Supply a new cache measurement directory");
+    const std::unique_ptr<GKeyFile, decltype(&g_key_file_unref)> receipt(g_key_file_new(), g_key_file_unref);
+    const auto persist = [&] {
+        require(g_key_file_save_to_file(receipt.get(), (directory / "measure.ini").c_str(), nullptr),
+            "Could not save accessible-cache measurements");
+    };
+    const auto memory = [&](const char *group) {
+        std::ifstream status("/proc/self/status");
+        require(bool(status), "Linux process memory is unavailable");
+        unsigned found = 0;
+        for (std::string row; std::getline(status, row);) {
+            if (row.starts_with("VmRSS:")) {
+                g_key_file_set_uint64(receipt.get(), group, "rssKiB", std::stoull(row.substr(6))); ++found;
+            } else if (row.starts_with("VmHWM:")) {
+                g_key_file_set_uint64(receipt.get(), group, "processPeakRssKiB", std::stoull(row.substr(6))); ++found;
+            }
+        }
+        require(found == 2, "Linux process memory fields are incomplete");
+        persist();
+    };
+    memory("beforeInput");
+    std::ifstream file(input, std::ios::binary); require(bool(file), "Could not read cache measurement input");
+    const std::string source((std::istreambuf_iterator<char>(file)), {});
+    require(!source.empty(), "Cache measurement input is empty");
+    std::string expected; expected.reserve(source.size());
+    for (size_t at = 0; at < source.size(); ++at) {
+        if (source[at] == '\r' && at + 1 < source.size() && source[at + 1] == '\n') { expected += '\n'; ++at; }
+        else if (source[at] == '\r') expected += "␍";
+        else if (!source[at]) expected += "␀";
+        else expected += source[at];
+    }
+    g_key_file_set_uint64(receipt.get(), "input", "bytes", source.size());
+    char *hash = g_compute_checksum_for_data(G_CHECKSUM_SHA256, reinterpret_cast<const guchar *>(source.data()), source.size());
+    g_key_file_set_string(receipt.get(), "input", "sha256", hash); g_free(hash);
+    g_key_file_set_string(receipt.get(), "scope", "memory", "whole Linux probe; cumulative process high-water RSS, not per-phase peak or net editor memory");
+    g_key_file_set_string(receipt.get(), "scope", "action", "native insert-at-cursor and Undo API dispatch, not physical key latency");
+    g_key_file_set_string(receipt.get(), "scope", "wrap", "off");
+    memory("inputAndOracle");
+    auto *editor = mount(window, source); auto *view = editor_text_view(editor);
+    editor_set_native_wrap(editor, GTK_WRAP_NONE);
+    auto *accessible = GTK_ACCESSIBLE_TEXT(view); auto *api = GTK_ACCESSIBLE_TEXT_GET_IFACE(accessible);
+    require(api->get_contents, "Native accessible text getter is unavailable");
+    await_document_coordinates(editor);
+    if (auto *activate = api->get_contents(accessible, 0, 0)) g_bytes_unref(activate);
+    const auto await_ready = [&] {
+        const auto deadline = g_get_monotonic_time() + 30 * G_TIME_SPAN_SECOND;
+        bool ready = false;
+        do {
+            while (g_main_context_iteration(nullptr, FALSE)) {} g_usleep(1000);
+            auto *failure = gtk_test_accessible_check_state(GTK_ACCESSIBLE(view), GTK_ACCESSIBLE_STATE_BUSY, FALSE);
+            ready = failure == nullptr; g_free(failure);
+        } while (!ready && g_get_monotonic_time() < deadline);
+        require(ready, "Accessible-cache work did not become ready");
+    };
+    await_ready();
+    capture_ready_frame(window, GTK_WIDGET(view), directory / "ready.png");
+    memory("initialReady");
+    const auto selection = editor_source_selection(editor).value();
+    const auto x = gtk_adjustment_get_value(gtk_scrollable_get_hadjustment(GTK_SCROLLABLE(view)));
+    const auto y = gtk_adjustment_get_value(gtk_scrollable_get_vadjustment(GTK_SCROLLABLE(view)));
+    for (int sample = 0; sample < 3; ++sample) {
+        const auto began = g_get_monotonic_time();
+        const std::unique_ptr<GBytes, decltype(&g_bytes_unref)> bytes(api->get_contents(accessible, 0, G_MAXUINT), g_bytes_unref);
+        const auto elapsed = g_get_monotonic_time() - began;
+        require(bool(bytes), "Admitted cache text is unavailable");
+        gsize size = 0; const auto *data = static_cast<const char *>(g_bytes_get_data(bytes.get(), &size));
+        require(std::string_view(data, size) == expected, "Admitted cache text differs from source");
+        const auto group = "sample-" + std::to_string(sample);
+        g_key_file_set_int64(receipt.get(), group.c_str(), "getterUs", elapsed);
+        g_key_file_set_uint64(receipt.get(), group.c_str(), "returnedBytes", size);
+        memory(group.c_str());
+    }
+    check_text(editor, source);
+    const auto after = editor_source_selection(editor).value();
+    require(after.anchor == selection.anchor && after.caret == selection.caret, "Cache reads moved source selection");
+    require(x == gtk_adjustment_get_value(gtk_scrollable_get_hadjustment(GTK_SCROLLABLE(view)))
+        && y == gtk_adjustment_get_value(gtk_scrollable_get_vadjustment(GTK_SCROLLABLE(view))), "Cache reads moved reading position");
+    g_key_file_set_boolean(receipt.get(), "result", "exactBytesAndReading", TRUE); persist();
+    struct Pulse { gint64 last = 0, maximum = 0; size_t count = 0; } pulse;
+    struct Timer { guint id; ~Timer() { g_source_remove(id); } } timer{
+        g_timeout_add(5, +[](gpointer value) -> gboolean {
+            auto &pulse = *static_cast<Pulse *>(value); const auto now = g_get_monotonic_time();
+            pulse.maximum = std::max(pulse.maximum, now - pulse.last); pulse.last = now; ++pulse.count;
+            return G_SOURCE_CONTINUE;
+        }, &pulse)};
+    require(editor_reveal(editor, 0), "Could not place cache prefix edit");
+    for (bool undo : {false, true}) {
+        const char *group = undo ? "undo" : "prefixEdit";
+        pulse = {g_get_monotonic_time(), 0, 0};
+        const auto began = g_get_monotonic_time();
+        if (undo) require(gtk_widget_activate_action(GTK_WIDGET(view), "text.undo", nullptr), "Cache prefix Undo is unavailable");
+        else g_signal_emit_by_name(view, "insert-at-cursor", "Z");
+        const auto action = g_get_monotonic_time() - began;
+        const std::unique_ptr<GBytes, decltype(&g_bytes_unref)> cold(api->get_contents(accessible, 0, G_MAXUINT), g_bytes_unref);
+        require(cold && g_bytes_get_size(cold.get()) == 0, "Cold getter exposed obsolete cached text");
+        await_ready();
+        const auto admitted = g_get_monotonic_time(); pulse.maximum = std::max(pulse.maximum, admitted - pulse.last);
+        const auto getter = g_get_monotonic_time();
+        const std::unique_ptr<GBytes, decltype(&g_bytes_unref)> bytes(api->get_contents(accessible, 0, G_MAXUINT), g_bytes_unref);
+        const auto elapsed = g_get_monotonic_time() - getter;
+        require(bool(bytes), "Edited cache text is unavailable");
+        gsize size = 0; const auto *data = static_cast<const char *>(g_bytes_get_data(bytes.get(), &size));
+        require(undo ? std::string_view(data, size) == expected
+            : size == expected.size() + 1 && data[0] == 'Z' && std::string_view(data + 1, size - 1) == expected,
+            "Edited cache text differs from committed source");
+        g_key_file_set_int64(receipt.get(), group, "nativeActionUs", action);
+        g_key_file_set_int64(receipt.get(), group, "throughReadyUs", admitted - began);
+        g_key_file_set_int64(receipt.get(), group, "getterUs", elapsed);
+        g_key_file_set_int64(receipt.get(), group, "heartbeatMaxGapUs", pulse.maximum);
+        g_key_file_set_uint64(receipt.get(), group, "heartbeatCount", pulse.count);
+        memory(group);
+        check_text(editor, undo ? source : "Z" + source);
+    }
+    capture_ready_frame(window, GTK_WIDGET(view), directory / "undone.png");
+    g_key_file_set_boolean(receipt.get(), "result", "prefixEditUndoExact", TRUE); persist();
+#else
+    throw std::runtime_error("Accessible-cache memory measurement requires Linux GTK 4.22+");
+#endif
+}
+
 int main(int argc, char **argv) {
     g_set_prgname(argv[0]);
+    if (argc == 4 && std::string_view(argv[1]) == "--measure-accessible-cache") {
+        try {
+            require(gtk_init_check(), "GTK could not open a display");
+            auto *window = GTK_WINDOW(gtk_window_new()); gtk_window_set_default_size(window, 560, 216);
+            measure_accessible_cache(window, argv[2], argv[3]);
+            gtk_window_destroy(window); return 0;
+        } catch (const std::exception &error) { std::cerr << error.what() << "\n"; return 1; }
+    }
     try {
         if (argc == 6 && std::string_view(argv[1]) == "--ime-room-client")
             return service_ime_client(argv[2], argv[3], argv[4], static_cast<uint32_t>(std::stoul(argv[5])));

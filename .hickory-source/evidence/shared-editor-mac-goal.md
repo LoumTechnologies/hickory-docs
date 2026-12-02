@@ -386,6 +386,66 @@ Wayland, and other explicitly unverified cases in the record remain visible
 follow-ups. Platform variants such as Android ARM/16 KB pages are additional
 unverified configurations, not evidence that the tested x86_64 emulator failed.
 
+### Measure whole-probe GTK cache memory on the four workloads — 2026-12-01
+
+The maintained native verifier now provides
+`--measure-accessible-cache INPUT NEW_DIRECTORY` on Linux GTK 4.22+. It records
+input size/hash, three admitted GetText samples, process RSS and cumulative
+high-water RSS from `/proc/self/status`, then prefix edit/Undo dispatch,
+through-ready time and requested 5 ms heartbeat intervals. It requires exact
+current normalized text, rejection of cold obsolete text, unchanged source
+selection/reading position for reads, and exact authored source after editing.
+It retains ready/undone native screenshots. This focused command complements
+the existing open/seek/type/scroll/resize benchmark; it does not replace it.
+
+All five sequential ffi-only runs on private X11/Cairo exit zero without timeout
+and reap their owned X servers. The 128-copy Blazor fixture is verified byte-for-
+byte against 128 repetitions of the actual current 238,105-byte README. Raw
+input/binary hashes, source, receipts and audited summary are retained.
+
+| Input/implementation | Bytes | Initial-ready HWM KiB | Prefix-edit HWM KiB | Undo HWM KiB |
+| --- | ---: | ---: | ---: | ---: |
+| Unicode, dense baseline `dd95c4393` | 15,000,000 | 359,100 | 367,556 | 374,228 |
+| Unicode, adaptive cursor index `7b6f3d1f0` | 15,000,000 | 294,584 | 303,000 | 318,016 |
+| Actual Blazor, adaptive | 238,105 | 149,836 | 149,836 | 149,836 |
+| Blazor ×128, adaptive | 30,477,440 | 335,628 | 344,076 | 345,400 |
+| Million CRLF rows, adaptive | 16,000,000 | 249,552 | 257,780 | 258,764 |
+
+HWM means process high-water RSS at that sample, including earlier phases;
+it is not a reset per-phase peak or net editor allocation. Source/oracle strings,
+GTK/Pango, captures, source verification and allocator behavior contribute.
+Samples precede the following authored-source check and final undone capture;
+do not claim the Undo number is a post-teardown process maximum. The baseline
+adapter differs from `dd95c4393` only by a capacity diagnostic and uses exactly
+the same maintained verifier/input and Rust library as the adaptive run. These
+single paired observations support lower process high-water RSS at the measured
+phases, not a universal memory ceiling or repeated-trial speedup.
+
+Admitted initial GetText samples are 2–13 µs across the adaptive workloads.
+Prefix-edit/Undo through-ready times are 4.326/4.494 ms for actual Blazor,
+108.909/112.165 ms for ×128, 48.497/45.313 ms for million rows, and
+1,182.373/1,197.116 ms for the Unicode line. Largest recorded requested-heartbeat
+intervals are 4.326/4.364, 5.521/5.709, 5.596/5.830 and 6.723/5.915 ms respectively.
+The 4.326 ms Blazor prefix phase has zero timer callbacks: its interval is the
+whole phase, not an observed heartbeat period. The audit explicitly permits
+that sub-5 ms case rather than treating zero ticks as a failed sample.
+These are native API actions and readiness observations, not physical-key, IME,
+frame-budget or p95 evidence. No production adapter behavior changed here.
+
+Transfer ignored `target/editor-handoff/gtk-cursor-process-memory.tar.gz`
+separately (49 payloads; SHA-256
+`f47495a21916c01b2bfcc26d7462fb8197f3fdd515c87295c91ac8e1e3e0b679`).
+It includes final/baseline probes and source, the ffi-only Rust library, exact
+inputs, raw receipts/screenshots, summary and runner/auditor/link helpers.
+GTK SDK dependencies are not bundled. From an extraction root with the recorded
+Linux paths, use `python3 helpers/hickory-run-cache-memory.py BINARY INPUT NEW_DIRECTORY`
+and `python3 helpers/hickory-audit-cache-memory.py` for the archived named runs.
+The native command is repeatable on a prepared Linux host; Apple/Windows checks
+still follow the host plan above. Cancellation, memory under sustained edits,
+arbitrary native-tag geometry and other explicit gaps remain open. Keep the
+full shared-editor goal active. Use `just checks-status` for post-commit status;
+broad regressions were not run or monitored here.
+
 ### Compact GTK logical cursor indexes without scanning combining runs — 2026-12-01
 
 The maintained logical payload now stores dense cursor boundaries as one bit per
