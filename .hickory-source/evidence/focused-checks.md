@@ -9719,4 +9719,28 @@ file commands. An independent byte check found exactly one leading `q`
 and every original byte, including all CRLF line endings. The two scene
 builds, fixtures and hashes are under `target/editor-mac-save-menu/`.
 
+### Guard iOS Command-S during Japanese system composition — 2026-12-02
+
+An arm64 iOS 27.0 simulator test opened the 224418-byte CRLF fixture in
+the full Rust-enabled workspace app built for `22671be83`. The app copy
+loaded a test-only keyboard shim and a UIKit press observer. The shim
+used the system keyboard's reported end frame to check visibility.
+The text view's layout guide alone had reported 89 points with the
+software keyboard fully offscreen.
+
+XCTest tapped `q`, switched to Japanese Romaji, and tapped `nihonn` to
+produce the system's `日本` candidate. With File closed, Command-S showed
+the composition refusal and kept the candidate and dirty draft. The
+loopback file observer read the original SHA-256 at that point. XCTest
+then tapped the candidate and pressed Command-S again with File closed.
+UIKit reported both Command-S presses. Saved replaced Modified, and the
+file differed by exactly one `q日本` insertion with all CRLFs preserved.
+
+One focused test passed with zero failures or skips. The result bundle,
+the marked, refusal and saved captures, press trace and file hashes are
+under `target/editor-ios-command-composition/command-guard-retry/`.
+The replay restored the uninstrumented app and the three original
+simulator keyboard preference files byte for byte before leaving the
+simulator shut down.
+
 </book:doc>
