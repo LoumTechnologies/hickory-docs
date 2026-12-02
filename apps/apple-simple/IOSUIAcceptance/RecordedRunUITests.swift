@@ -1,3 +1,4 @@
+import CryptoKit
 import XCTest
 
 final class RecordedRunUITests: XCTestCase {
@@ -50,6 +51,60 @@ final class RecordedRunUITests: XCTestCase {
         XCTAssertEqual(editor.frame.width, width, accuracy: 2)
         XCTAssertEqual(editor.value as? String, draft)
 
+    }
+
+    @MainActor func testUIKitWitnessTouchParity() throws {
+        try XCTSkipUnless(ProcessInfo.processInfo.environment["HICKORY_IOS_EDITOR_WITNESS"] == "1",
+                          "This replay uses the standalone editor witness app.")
+        continueAfterFailure = false
+        let app = XCUIApplication(bundleIdentifier: "com.hickorydocs.editor.ioswitness")
+        let source = "café 🐝 first\r\n" + (1...85).map { "Row \($0) retains source and viewport.\r\n" }.joined()
+        func digest(_ text: String) -> String {
+            SHA256.hash(data: Data(text.utf8)).map { String(format: "%02x", $0) }.joined()
+        }
+        let original = digest(source)
+        let replacement = digest("x" + source.dropFirst(4))
+        for backend in ["stock", "editor"] {
+            app.launchArguments = ["--interactive-\(backend)"]
+            app.launch()
+            let editor = app.textViews["interactive-source"]
+            let read = app.buttons["Read editor state"]
+            let value = app.staticTexts["editor-receipt"]
+            XCTAssertTrue(editor.waitForExistence(timeout: 12), backend)
+            XCTAssertTrue(read.waitForExistence(timeout: 4), backend)
+            func record(_ stage: String, selection: [Int], hash: String) throws -> Int {
+                read.tap()
+                let fields = value.label.split(separator: " ")
+                XCTAssertEqual(fields.count, 4, backend + " " + stage)
+                XCTAssertEqual(fields.prefix(2).compactMap { Int($0) }, selection, backend + " " + stage)
+                XCTAssertEqual(String(fields[3]), hash, backend + " " + stage)
+                let offset = try XCTUnwrap(Int(fields[2]), backend + " " + stage)
+                NSLog("HickoryUIKitTouch \(backend) \(stage) \(value.label)")
+                return offset
+            }
+            func capture(_ stage: String) {
+                let attachment = XCTAttachment(screenshot: XCUIScreen.main.screenshot())
+                attachment.name = "\(backend) \(stage)"
+                attachment.lifetime = .keepAlways
+                add(attachment)
+            }
+            _ = try record("opening", selection: [0, 0], hash: original)
+            let firstWord = editor.coordinate(withNormalizedOffset: .zero)
+                .withOffset(CGVector(dx: 28, dy: 17))
+            firstWord.doubleTap()
+            _ = try record("double tap", selection: [0, 4], hash: original)
+            capture("word selected")
+            editor.typeText("x")
+            let top = try record("replacement", selection: [1, 0], hash: replacement)
+            editor.swipeUp()
+            let down = try record("swipe up", selection: [1, 0], hash: replacement)
+            XCTAssertGreaterThan(down, top, backend)
+            capture("scrolled")
+            editor.swipeDown()
+            let back = try record("swipe down", selection: [1, 0], hash: replacement)
+            XCTAssertLessThan(back, down, backend)
+            app.terminate()
+        }
     }
 
     @MainActor func testNativeDirtyTabCloseChoices() throws {

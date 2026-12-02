@@ -9116,6 +9116,14 @@ Compare caret and hit geometry at the same position after a vertical pan.
 The public UIKit replay methods exercise the controls from inside the
 fixture. System keyboard and external accessibility need separate runs.
 
+The interactive launch flags mount one editor at a time in the same frame.
+After the fixture is installed, put its native scroll view at the top so
+both launches begin with the same position for the first row. Leave input
+to the external test driver. The receipt button reads
+selection, scroll position and a hash of the authored source after a gesture.
+Use it to check the result without calling the editor's selection or scroll
+APIs from the witness.
+
 <host:copy id="editor-swiftui-uikit-witness">
 import CryptoKit
 import Foundation
@@ -9126,6 +9134,7 @@ import UIKit
 struct EditorWitness: App {
     @State private var host = RustEditorSurface(text: String(repeating: "café 😀 original\r\n", count: 120_000))!
     @State private var stock = UITextView()
+    @State private var interactionReceipt = ""
     #if HICKORY_EDITOR_COLLABORATION
     @State private var left = RustEditorSurface(replica: RustEditorReplica(clientID: 1))!
     @State private var right = RustEditorSurface(replica: RustEditorReplica(clientID: 2))!
@@ -9136,6 +9145,11 @@ struct EditorWitness: App {
         WindowGroup {
             editors.task {
                 try? await Task.sleep(for: .milliseconds(300))
+                if CommandLine.arguments.contains("--interactive-stock") ||
+                    CommandLine.arguments.contains("--interactive-editor") {
+                    prepareInteraction()
+                    return
+                }
                 let result = await runWitness()
                 let report = URL.documentsDirectory.appending(path: "result.txt")
                 try? result.write(to: report, atomically: true, encoding: .utf8)
@@ -9145,7 +9159,16 @@ struct EditorWitness: App {
     }
 
     @ViewBuilder private var editors: some View {
-        if CommandLine.arguments.contains("--verify-stock") {
+        if CommandLine.arguments.contains("--interactive-stock") ||
+            CommandLine.arguments.contains("--interactive-editor") {
+            VStack(spacing: 0) {
+                if interactiveInput === stock { StockEditor(view: stock) }
+                else { RustEditor(surface: host) }
+                Button("Read editor state", action: recordInteraction)
+                    .disabled(interactionReceipt.isEmpty)
+                Text(interactionReceipt).lineLimit(1).accessibilityIdentifier("editor-receipt")
+            }
+        } else if CommandLine.arguments.contains("--verify-stock") {
             VStack(spacing: 0) {
                 StockEditor(view: stock)
                 Divider()
@@ -9162,6 +9185,39 @@ struct EditorWitness: App {
         let view: UITextView
         func makeUIView(context: Context) -> UITextView { view }
         func updateUIView(_ view: UITextView, context: Context) {}
+    }
+
+    private var interactiveInput: UITextView {
+        CommandLine.arguments.contains("--interactive-stock") ? stock : host.editor
+    }
+
+    @MainActor private func prepareInteraction() {
+        let source = "café 🐝 first\r\n" + (1...85).map { "Row \($0) retains source and viewport.\r\n" }.joined()
+        let input = interactiveInput
+        if input === stock {
+            stock.font = host.editor.font
+            stock.textContainerInset = host.editor.textContainerInset
+            stock.textContainer.lineFragmentPadding = host.editor.textContainer.lineFragmentPadding
+            stock.autocorrectionType = .no
+            stock.text = source
+            stock.selectedRange = NSRange(location: 0, length: 0)
+        } else {
+            guard host.synchronize(source: source, selection: NSRange(location: 0, length: 0)) else { return }
+        }
+        input.layoutIfNeeded()
+        input.setContentOffset(CGPoint(x: -input.adjustedContentInset.left,
+                                      y: -input.adjustedContentInset.top), animated: false)
+        input.accessibilityIdentifier = "interactive-source"
+        recordInteraction()
+    }
+
+    @MainActor private func recordInteraction() {
+        let input = interactiveInput
+        let selection = input === stock ? stock.selectedRange : host.sourceSelection
+        let source = input === stock ? stock.text : host.snapshot.string(in: 0..<host.snapshot.length)
+        guard let source else { return }
+        let digest = SHA256.hash(data: Data(source.utf8)).map { String(format: "%02x", $0) }.joined()
+        interactionReceipt = "\(selection.location) \(selection.length) \(Int(input.contentOffset.y.rounded())) \(digest)"
     }
 
     @ViewBuilder private var regularEditors: some View {

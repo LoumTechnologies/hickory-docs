@@ -9409,4 +9409,27 @@ was 329891840 bytes. The Rust workloads recorded 279691264–401162240 bytes
 at final verification. The receipt table, raw timelines and binary
 hashes are under `target/editor-ios-workload-phases/`.
 
+### Replay UIKit touch delivery against the stock control — 2026-12-02
+
+The optimized arm64 iOS 27.0 standalone witness built from `0251e3244`
+plus this change ran with the Rust `ffi` archive. The out-of-process
+`testUIKitWitnessTouchParity` XCTest selected both separately launched
+controls through accessibility. It delivered the same double tap, typed
+replacement and two opposing swipes through the simulator.
+
+Both double taps selected UTF-16 range `{0, 4}` for `café`. Typing
+`x` replaced that word and left the caret at offset 1. The exact UTF-8
+hash of the authored source after replacement agreed in both launches.
+Both upward swipes moved to a content offset of 681 points. The
+opposite swipe returned to 16 points for stock and 29 for Rust.
+The source hash and caret remained fixed through both swipes.
+
+The initial test examined unequal starting viewports. The Rust fixture's
+source installation had left an eight-point offset, so the same tap
+selected the next row's first word. The verified run positions both
+fixtures at the native top before the external actions. One test passed
+with zero failures or skips. Paired selection and scrolled screenshots,
+binary hashes, the test configuration and raw transcript are under
+`target/editor-ios-touch-parity/`.
+
 </book:doc>
