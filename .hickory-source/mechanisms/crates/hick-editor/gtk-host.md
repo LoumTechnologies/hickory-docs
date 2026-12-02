@@ -14976,7 +14976,9 @@ EOF agreement can hide a phase error caused by slicing an oversized paragraph.
 This focused diagnostic gives stock GTK the complete authored paragraph and
 Hickory an independently revealed interior source position. The fixture keeps a
 matching bracket beyond the mounted tail. `HICKORY_TEST_MIDDLE_PERCENT` selects
-10 through 90 percent; the default is 50. Source coordinates come from the
+10 through 90 percent; the default is 50. `HICKORY_TEST_MIDDLE_YALIGN` selects
+native vertical alignment from 0 through 1 (default 0, the viewport top).
+Source coordinates come from the
 fixture's independent Unicode/CRLF map. Allow native work to settle before
 finding the requested source position, without requiring a particular hidden
 prefix or layout-cache implementation.
@@ -14992,6 +14994,10 @@ void check_wrapped_middle(GtkWindow *window, const std::filesystem::path &direct
     const auto percent = percent_text ? std::stoi(percent_text) : 50;
     require(percent >= 10 && percent <= 90, "Middle percentage outside focused fixture bounds");
     const auto target = fixture.native_source[(fixture.native_source.size()/100)*size_t(percent)];
+    const char *align_text = g_getenv("HICKORY_TEST_MIDDLE_YALIGN");
+    const double yalign = align_text ? std::stod(align_text) : 0.0;
+    require(yalign >= 0.0 && yalign <= 1.0, "Middle alignment outside native bounds");
+    std::vector<int> stock_cursors;
     std::vector<size_t> stock_hits;
     std::vector<uint8_t> stock_pixels;
     for (bool embedded : {false, true}) {
@@ -15018,7 +15024,9 @@ painted frame, and allow background row preparation up to five seconds to reach
 the independently observed stock hit grid. Record the number of polls; do not
 reissue the scroll or move the caret while waiting. A timeout still leaves the
 final comparison and failing assertion. This is a readiness observation, not
-proof of raster or selection parity. Keep the
+proof of raster or selection parity. Record the native strong and weak cursor
+rectangles relative to the viewport and compare them independently. A two-pixel
+caret displacement can survive a coarse source hit grid. Keep the
 full window scene and source bounds so an incorrect crop or an accidentally
 mounted EOF cannot masquerade as interior parity. This setup measures settled
 native geometry; it is not a responsiveness or physical-pointer-input test.
@@ -15026,7 +15034,7 @@ native geometry; it is not a responsiveness or physical-pointer-input test.
 <gtkhost:copy id="editor-gtk-middle-capture">
         gtk_text_buffer_get_iter_at_offset(buffer, &point, offset); gtk_text_buffer_place_cursor(buffer, &point);
         gtk_widget_grab_focus(GTK_WIDGET(view));
-        gtk_text_view_scroll_to_iter(view, &point, 0, TRUE, 0, 0); settle_viewport();
+        gtk_text_view_scroll_to_iter(view, &point, 0, TRUE, 0, yalign); settle_viewport();
         const auto stem = directory/(embedded ? "middle-rust" : "middle-stock");
         capture_ready_frame(window, GTK_WIDGET(window), stem.string()+"-ready-window.png");
         GdkRectangle visible;
@@ -15048,11 +15056,19 @@ native geometry; it is not a responsiveness or physical-pointer-input test.
             capture_ready_frame(window, GTK_WIDGET(window), {});
             hits = read_hits(); ++readiness_polls;
         }
+        GtkTextIter insert; gtk_text_buffer_get_iter_at_mark(buffer, &insert, gtk_text_buffer_get_insert(buffer));
+        GdkRectangle strong, weak; gtk_text_view_get_cursor_locations(view, &insert, &strong, &weak);
+        std::vector<int> cursors;
+        for (const auto &cursor : {strong, weak}) {
+            cursors.push_back(cursor.x-visible.x); cursors.push_back(cursor.y-visible.y);
+            cursors.push_back(cursor.width); cursors.push_back(cursor.height);
+        }
         const auto pixels = capture_physical_text_view(window, view, stem.string()+".png", stem.string()+".node");
         std::ofstream receipt(stem.string()+".txt"); receipt << "target=" << target << "\nhead=" << (editor ? editor_source_offset(editor,0).value() : 0)
             << "\ntail=" << (editor ? editor_source_offset(editor,gtk_text_buffer_get_char_count(buffer)).value() : fixture.native_source.back())
-            << "\nvisibleY=" << visible.y << "\nreadinessPolls=" << readiness_polls << "\n";
+            << "\nvisibleY=" << visible.y << "\nyalign=" << yalign << "\nreadinessPolls=" << readiness_polls << "\n";
         for (auto hit : hits) receipt << "hit=" << hit << "\n";
+        for (auto cursor : cursors) receipt << "cursor=" << cursor << "\n";
 </gtkhost:copy>
 
 Write the comparison before asserting it so a failing diagnostic leaves useful
@@ -15063,15 +15079,16 @@ opt-in diagnostic and currently exposes a shipping GTK layout gap; it is not a
 claim that the private rendering candidate is integrated.
 
 <gtkhost:copy id="editor-gtk-middle-compare">
-        if (!embedded) { stock_hits=hits; stock_pixels=pixels; }
+        if (!embedded) { stock_hits=hits; stock_pixels=pixels; stock_cursors=cursors; }
         else {
             check_text(editor, source);
             require(editor_source_offset(editor,gtk_text_buffer_get_char_count(buffer)).value() < fixture.native_source.back(), "Middle test retained whole-source EOF");
             size_t different = 0; for (size_t n=0;n<std::min(pixels.size(),stock_pixels.size());n+=4)
                 if (!std::equal(pixels.begin()+n,pixels.begin()+n+4,stock_pixels.begin()+n)) ++different;
-            std::ofstream result(directory/"comparison.txt"); result << "hitGridMatches=" << (hits==stock_hits) << "\nrasterDimensionsMatch=" << (pixels.size()==stock_pixels.size()) << "\nrasterDifferentPixels=" << different << "\n"; result.close();
+            std::ofstream result(directory/"comparison.txt"); result << "hitGridMatches=" << (hits==stock_hits) << "\ncursorRectanglesMatch=" << (cursors==stock_cursors) << "\nrasterDimensionsMatch=" << (pixels.size()==stock_pixels.size()) << "\nrasterDifferentPixels=" << different << "\n"; result.close();
             const auto selection = editor_source_selection(editor);
             require(selection && selection->anchor == target && selection->caret == target, "Middle row arrival changed the authored caret");
+            require(cursors==stock_cursors, "Middle native cursor rectangles differ from stock");
             require(hits==stock_hits, "Middle source hit grid differs from stock");
             require(pixels==stock_pixels, "Middle physical raster differs from stock");
         }

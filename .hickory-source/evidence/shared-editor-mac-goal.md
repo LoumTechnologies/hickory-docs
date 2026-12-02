@@ -386,6 +386,61 @@ Wayland, and other explicitly unverified cases in the record remain visible
 follow-ups. Platform variants such as Android ARM/16 KB pages are additional
 unverified configurations, not evidence that the tested x86_64 emulator failed.
 
+### Carry native row phase and compare aligned GTK cursors — 2026-12-01
+
+The maintained interior probe now accepts `HICKORY_TEST_MIDDLE_YALIGN=0..1`
+(default 0) and records native strong/weak cursor rectangles relative to the
+viewport. It asserts those independently of the sixteen source hits and physical
+RGBA. The earlier v11 candidate at quarter alignment passes hits but fails cursor
+rectangles and differs by two pixels: one black caret endpoint is missing at the
+top and one is added at the bottom. Keeping this negative prevents a coarse hit
+grid from accepting a displaced native caret.
+
+The private v12 visible-caret extension and v13 caret-based rendering anchor
+exposed a second distinction. V13 can match the entire three-quarter raster
+while still failing a native hit test. A text-only GSK translation cannot
+establish native layout parity. These candidates remain failed controls.
+
+The v14 experiment removes the text-phase snapshot override. Its zero-size,
+zero-source prefix carries a rise equal to the full native row ascent plus the
+omitted row's Pango-unit phase. This adjusts the first mounted row's native
+height, so subsequent native text, cursor and hit geometry share that phase.
+It retains a visible authored caret at its existing viewport inset during row
+reconciliation. All four midpoint alignments (0/.25/.5/.75), a 33-percent quarter
+position, four EOF controls and the accessible visual profile pass. However,
+the 90-percent three-quarter position still differs by 1,982 pixels in one text
+row despite matching cursor rectangles and all source hits.
+
+V15 retains native phase and adds a separate text-baseline precision experiment.
+For each supported text node, it rounds the baseline as a float at the full
+paragraph's integral Y origin and converts it back to local coordinates. It
+carries no uniform text translation. This fixes the single-row raster mismatch
+at integral origin 38,816. The final maintained probe passes all four midpoint
+alignments and the 90-percent three-quarter case with exact source, caret,
+strong/weak rectangles, sixteen native hits and zero differing pixels. An EOF
+RTL control passes exact raster/geometry, and accessibility passes all 125 stock
+comparisons, six balanced worker requests/releases and widget-gone rejection
+after close. All seven final v15 native processes exit zero without timeout and
+reap their X servers. This is scoped plain X11/Cairo evidence, not general
+floating-point or platform acceptance.
+
+No production host changed. Before integrating, check the first mounted row,
+font fallback/scales/spacing, arbitrary render wrappers, prefix ascent measurement
+and arithmetic bounds, mixed paragraphs, selection/scroll intent, source/style
+invalidation and close. Retire or guard cached rendering during native drafts,
+preedit and peer changes, and measure row-worker/scene memory and latency on the
+required workloads. The full cross-platform goal remains open. The maintained
+changes here extend the diagnostic; the native-layout mechanism is still private.
+
+Transfer ignored `target/editor-handoff/gtk-native-phase-and-precision.tar.gz`
+separately if needed; SHA-256
+`5a1826c745527263203ce1b7e338766db13c11e158cab304eecb37cdabce43f8`.
+It retains v12–v15 adapters/binaries, verifier variants, raw passing and failing
+scenes/PNGs/state, and build/run/audit helpers. Existing Linux GTK SDK/plain Rust
+dependencies are not bundled. Git carries this diagnostic and Mac handoff,
+not the ignored archive. Broad regression monitoring remains with the maintainer
+through `just checks-status`.
+
 ### Preserve the authored top caret when native GTK rows arrive — 2026-12-01
 
 The private v11 port now passes the maintained interior probe at 10/33/50/67/90

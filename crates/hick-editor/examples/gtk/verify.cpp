@@ -6706,6 +6706,10 @@ void check_wrapped_middle(GtkWindow *window, const std::filesystem::path &direct
     const auto percent = percent_text ? std::stoi(percent_text) : 50;
     require(percent >= 10 && percent <= 90, "Middle percentage outside focused fixture bounds");
     const auto target = fixture.native_source[(fixture.native_source.size()/100)*size_t(percent)];
+    const char *align_text = g_getenv("HICKORY_TEST_MIDDLE_YALIGN");
+    const double yalign = align_text ? std::stod(align_text) : 0.0;
+    require(yalign >= 0.0 && yalign <= 1.0, "Middle alignment outside native bounds");
+    std::vector<int> stock_cursors;
     std::vector<size_t> stock_hits;
     std::vector<uint8_t> stock_pixels;
     for (bool embedded : {false, true}) {
@@ -6726,7 +6730,7 @@ void check_wrapped_middle(GtkWindow *window, const std::filesystem::path &direct
         require(offset >= 0, "Middle caret was not admitted");
         gtk_text_buffer_get_iter_at_offset(buffer, &point, offset); gtk_text_buffer_place_cursor(buffer, &point);
         gtk_widget_grab_focus(GTK_WIDGET(view));
-        gtk_text_view_scroll_to_iter(view, &point, 0, TRUE, 0, 0); settle_viewport();
+        gtk_text_view_scroll_to_iter(view, &point, 0, TRUE, 0, yalign); settle_viewport();
         const auto stem = directory/(embedded ? "middle-rust" : "middle-stock");
         capture_ready_frame(window, GTK_WIDGET(window), stem.string()+"-ready-window.png");
         GdkRectangle visible;
@@ -6748,20 +6752,29 @@ void check_wrapped_middle(GtkWindow *window, const std::filesystem::path &direct
             capture_ready_frame(window, GTK_WIDGET(window), {});
             hits = read_hits(); ++readiness_polls;
         }
+        GtkTextIter insert; gtk_text_buffer_get_iter_at_mark(buffer, &insert, gtk_text_buffer_get_insert(buffer));
+        GdkRectangle strong, weak; gtk_text_view_get_cursor_locations(view, &insert, &strong, &weak);
+        std::vector<int> cursors;
+        for (const auto &cursor : {strong, weak}) {
+            cursors.push_back(cursor.x-visible.x); cursors.push_back(cursor.y-visible.y);
+            cursors.push_back(cursor.width); cursors.push_back(cursor.height);
+        }
         const auto pixels = capture_physical_text_view(window, view, stem.string()+".png", stem.string()+".node");
         std::ofstream receipt(stem.string()+".txt"); receipt << "target=" << target << "\nhead=" << (editor ? editor_source_offset(editor,0).value() : 0)
             << "\ntail=" << (editor ? editor_source_offset(editor,gtk_text_buffer_get_char_count(buffer)).value() : fixture.native_source.back())
-            << "\nvisibleY=" << visible.y << "\nreadinessPolls=" << readiness_polls << "\n";
+            << "\nvisibleY=" << visible.y << "\nyalign=" << yalign << "\nreadinessPolls=" << readiness_polls << "\n";
         for (auto hit : hits) receipt << "hit=" << hit << "\n";
-        if (!embedded) { stock_hits=hits; stock_pixels=pixels; }
+        for (auto cursor : cursors) receipt << "cursor=" << cursor << "\n";
+        if (!embedded) { stock_hits=hits; stock_pixels=pixels; stock_cursors=cursors; }
         else {
             check_text(editor, source);
             require(editor_source_offset(editor,gtk_text_buffer_get_char_count(buffer)).value() < fixture.native_source.back(), "Middle test retained whole-source EOF");
             size_t different = 0; for (size_t n=0;n<std::min(pixels.size(),stock_pixels.size());n+=4)
                 if (!std::equal(pixels.begin()+n,pixels.begin()+n+4,stock_pixels.begin()+n)) ++different;
-            std::ofstream result(directory/"comparison.txt"); result << "hitGridMatches=" << (hits==stock_hits) << "\nrasterDimensionsMatch=" << (pixels.size()==stock_pixels.size()) << "\nrasterDifferentPixels=" << different << "\n"; result.close();
+            std::ofstream result(directory/"comparison.txt"); result << "hitGridMatches=" << (hits==stock_hits) << "\ncursorRectanglesMatch=" << (cursors==stock_cursors) << "\nrasterDimensionsMatch=" << (pixels.size()==stock_pixels.size()) << "\nrasterDifferentPixels=" << different << "\n"; result.close();
             const auto selection = editor_source_selection(editor);
             require(selection && selection->anchor == target && selection->caret == target, "Middle row arrival changed the authored caret");
+            require(cursors==stock_cursors, "Middle native cursor rectangles differ from stock");
             require(hits==stock_hits, "Middle source hit grid differs from stock");
             require(pixels==stock_pixels, "Middle physical raster differs from stock");
         }
