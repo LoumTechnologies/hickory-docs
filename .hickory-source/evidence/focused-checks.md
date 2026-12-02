@@ -9275,4 +9275,27 @@ are in `target/editor-ios-stock-workloads.AHCsbU/verified/`. The follow-up
 binary and intermediate receipts are in
 `target/editor-ios-stock-workloads.AHCsbU/partial/`.
 
+### Isolate the iOS Japanese keyboard setup failure — 2026-12-02
+
+On `7801fb434`, a focused out-of-process XCUITest opened the original
+238105-byte Blazor README in the Rust-enabled iOS 27.0 workspace. The
+simulator's keyboard list was set to Japanese Romaji. The probe taps
+the letter keys and the conversion candidate `日本`, then uses the
+workspace Save action and checks the exact resulting source bytes.
+
+The initial run used an older workspace engine and stopped at connection.
+The current engine opened the editor and advanced to the keyboard query.
+On a 402 × 874 point simulator display, XCTest reported a keyboard
+starting at y = 891 and found no reachable letter keys. Turning off
+automatic keyboard minimization in simulator preferences and rebooting
+gave the same result. Repeating the interaction with the same bytes in
+`README.txt` used the workspace's non-Rust UIKit editor and also found
+the keyboard at y = 891 with no reachable letter keys. The source hash
+was unchanged in all three editor runs. The probe never reached a
+conversion or Save. System IME acceptance still requires an onscreen
+keyboard with working keys.
+
+The local probe patch, runner, screenshots, hashes and four result bundles
+are under `target/editor-ios-japanese-keyboard/`.
+
 </book:doc>
