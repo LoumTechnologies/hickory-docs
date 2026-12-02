@@ -378,6 +378,21 @@ Wayland, and other explicitly unverified cases in the record remain visible
 follow-ups. Platform variants such as Android ARM/16 KB pages are additional
 unverified configurations, not evidence that the tested x86_64 emulator failed.
 
+### Retain the native oversized-paragraph wrapping reproducer — 2026-12-02
+
+A standalone Pango 1.57.0/PangoCairo probe, without Hickory/Rust/GTK widgets,
+reproduces the large RTL oracle's one-row result and the same failure for LTR.
+At 545-pixel width, 248 KB gives 4001 rows, 372 KB one row, 620 KB 1544 rows and
+930 KB one row. Wrapped extents also become invalid for the requested width.
+This narrows the failure to a native-library reproduction, without proving its
+internal cause or fixing Hickory's general large-paragraph wrapping. Keep that
+requirement open; do not accept a degenerate oracle as correct geometry.
+Transfer `target/editor-handoff/pango-oversized-paragraph.tar.gz` separately,
+SHA-256 `823c7575708571b9bffa06f5c132c0b9f4bbf8de5e1f5d57acde1b0b1f425e73`. The standalone script,
+matching 930019-byte RTL fixture, raw measurements and loaded-library hashes
+are included. Repeat on the Mac's actual Pango only if relevant to its host;
+Apple native text behavior still requires its own evidence.
+
 ### Use consistent raw GTK process-memory receipts — 2026-12-02
 
 New `--measure-accessible-cache` receipts use the same sampler as wrapped input:

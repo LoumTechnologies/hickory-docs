@@ -8570,4 +8570,43 @@ Rust runtime and input hashes, raw captures/receipts and replay/audit helpers ar
 included or identified; dependencies are not bundled. The original native
 Apple/Windows and remaining editor requirements stay open.
 
+### Isolate oversized paragraph row failure outside the GTK editor — 2026-12-02
+
+A standalone ctypes/PangoCairo probe reproduces the earlier 930019-byte RTL
+whole-native-oracle one-row result without linking Hickory, Rust or GTK widgets.
+It uses installed Pango 1.57.0, a default Cairo font map, `monospace 10`, width
+545 pixels (558080 Pango units) and `PANGO_WRAP_WORD_CHAR`. Its generated RTL
+30000-repeat bytes exactly match the existing source-reachability fixture.
+The same word sequence is also tested with LTR prefix/suffix.
+
+| Repetitions | RTL bytes | RTL rows | LTR rows |
+| --- | ---: | ---: | ---: |
+| 3000 | 93019 | 1501 | 1501 |
+| 6000 | 186019 | 3001 | 3001 |
+| 8000 | 248019 | 4001 | 4001 |
+| 12000 | 372019 | 1 | 1 |
+| 15000 | 465019 | 1 | 1 |
+| 20000 | 620019 | 1544 | 1544 |
+| 30000 | 930019 | 1 | 1 |
+
+At 12000 repeats the wrapped extent is 1247518720 units for RTL and zero for
+LTR, against the requested 558080-unit width. At 30000 repeats it is 971350016
+and zero respectively. The discontinuous row counts and extents are consistent
+with an accumulated-size problem; this experiment does not identify the internal
+Pango cause or prove behavior on other versions/fonts. It establishes that this
+failure can arise below Hickory and is not specific to RTL or the GTK oracle's
+widget setup. It does not establish stock GtkTextView behavior for the entire
+fixture, justify accepting a one-row oracle as correct wrapping, or repair the
+remaining Hickory whole-paragraph rendering requirement. The bounded source
+reachability fix remains separately verified. A robust large-paragraph layout
+strategy must preserve bidi context, source mappings and reading position;
+blindly splitting bytes or suppressing the failed comparison is insufficient.
+
+The final standalone process exits 0 and records Python/Pango versions, exact
+reproducer SHA and loaded Pango/HarfBuzz/FriBidi/fontconfig library hashes.
+Transfer `target/editor-handoff/pango-oversized-paragraph.tar.gz` separately,
+SHA-256 `823c7575708571b9bffa06f5c132c0b9f4bbf8de5e1f5d57acde1b0b1f425e73`. It includes the reproducer,
+raw result, exact large RTL fixture and manifest; native libraries are not bundled.
+No production code changed. The original cross-platform goal remains open.
+
 </book:doc>
