@@ -7041,6 +7041,49 @@ void check_accessible_row_cancellation(GtkWindow *window, const std::filesystem:
 }
 #endif
 
+#if GTK_CHECK_VERSION(4, 22, 0) && defined(__linux__)
+void check_native_row_cancellation(GtkWindow *window, const std::filesystem::path &input,
+    const std::filesystem::path &directory, std::string_view scenario) {
+    require(scenario=="stale" || scenario=="closed" || scenario=="style","Unknown native row cancellation scenario");
+    require(std::filesystem::create_directory(directory),"Supply a new native row cancellation directory");
+    const auto barrier=std::filesystem::absolute(directory/"partial").string();
+    g_setenv("HICKORY_NATIVE_ROWS_CANCEL_BARRIER",barrier.c_str(),TRUE);
+    const auto source=native_line_input(input);auto *editor=mount(window,source);auto *view=editor_text_view(editor);
+    editor_set_native_wrap(editor,GTK_WRAP_WORD_CHAR);capture_ready_frame(window,GTK_WIDGET(view),directory/"initial.png");
+    const auto wait=[&](auto predicate,const char *message) {
+        const auto deadline=g_get_monotonic_time()+60*G_TIME_SPAN_SECOND;
+        while(!predicate() && g_get_monotonic_time()<deadline) { while(g_main_context_iteration(nullptr,FALSE)){}g_usleep(1000); }
+        require(predicate(),message);
+    };
+    wait([&] { return std::filesystem::exists(barrier); },"Native row worker did not pause after partial output");
+    std::ifstream partial(barrier);unsigned collected=0;partial>>collected;
+    require(collected==64,"Native cancellation did not exercise actual partial collection");
+    check_text(editor,source);GWeakRef weak;g_weak_ref_init(&weak,view);
+    const auto began=g_get_monotonic_time();
+    if(scenario=="stale") {
+        g_signal_emit_by_name(view,"insert-at-cursor","Q");check_text(editor,"Q"+source);
+    } else if(scenario=="style") {
+        const auto indent=gtk_text_view_get_indent(view);
+        gtk_text_view_set_indent(view,indent+13);require(editor_reveal(editor,0),"Could not refresh changed native style");
+        gtk_text_view_set_indent(view,indent);require(editor_reveal(editor,0),"Could not restore native style");check_text(editor,source);
+    } else gtk_window_set_child(window,nullptr);
+    wait([&] { return std::filesystem::exists(barrier+".cancelled"); },"Partial native row worker did not observe cancellation");
+    const auto cancellation_us=g_get_monotonic_time()-began;
+    if(scenario!="closed") {
+        wait([&] { return GPOINTER_TO_INT(g_object_get_data(G_OBJECT(view),"hickory-test-native-result"))==2; },"Current native rows did not recover after cancellation");
+        require(GPOINTER_TO_INT(g_object_get_data(G_OBJECT(view),"hickory-test-native-complete"))==2,"Recovered native context is incomplete");
+        check_text(editor,scenario=="stale" ? "Q"+source : source);
+        capture_ready_frame(window,GTK_WIDGET(view),directory/"current.png");gtk_window_set_child(window,nullptr);
+    }
+    wait([&] { auto *value=g_weak_ref_get(&weak);if(value)g_object_unref(value);return value==nullptr; },"Cancelled native row request retained the view");
+    g_weak_ref_clear(&weak);
+    const auto drain=g_get_monotonic_time()+100*G_TIME_SPAN_MILLISECOND;
+    do { while(g_main_context_iteration(nullptr,FALSE)){}g_usleep(1000); } while(g_get_monotonic_time()<drain);
+    std::ofstream receipt(directory/"verified.ini");receipt<<"[cancellation]\nscenario="<<scenario<<"\npartialRows="<<collected<<"\nobserved=true\nnativeViewReleased=true\ncancellationUs="<<cancellation_us<<"\n";
+    require(bool(receipt),"Could not save native cancellation receipt");
+}
+#endif
+
 int main(int argc, char **argv) {
     g_set_prgname(argv[0]);
     if (argc == 4 && std::string_view(argv[1]) == "--measure-accessible-cache") {
@@ -7052,6 +7095,14 @@ int main(int argc, char **argv) {
         } catch (const std::exception &error) { std::cerr << error.what() << "\n"; return 1; }
     }
     try {
+        if (argc==5 && std::string_view(argv[1])=="--cancel-native-rows") {
+#if GTK_CHECK_VERSION(4, 22, 0) && defined(__linux__)
+            require(gtk_init_check(),"GTK could not open a display");auto *window=GTK_WINDOW(gtk_window_new());gtk_window_set_default_size(window,560,216);
+            check_native_row_cancellation(window,argv[2],argv[3],argv[4]);gtk_window_destroy(window);return 0;
+#else
+            throw std::runtime_error("Native row cancellation replay requires Linux GTK 4.22+");
+#endif
+        }
         if (argc==5 && std::string_view(argv[1])=="--cancel-accessible-rows") {
 #if GTK_CHECK_VERSION(4, 22, 0) && defined(__linux__)
             require(gtk_init_check(),"GTK could not open a display");auto *window=GTK_WINDOW(gtk_window_new());gtk_window_set_default_size(window,560,216);

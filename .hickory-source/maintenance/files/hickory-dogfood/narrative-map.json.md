@@ -144031,6 +144031,14 @@ The entry below owns this output. Its metadata is separate from semantic verific
       "symbol": "Snapshot the existing native widget first",
       "basis": "explained-behavior",
       "original_range": null
+    },
+    {
+      "id": "editor-gtk-native-row-cancel-witness",
+      "output": "crates/hick-editor/examples/gtk/verify.cpp",
+      "page": ".hickory-source/mechanisms/crates/hick-editor/gtk-host.md",
+      "symbol": "Cancel partially collected native rows on source style reversion and close while recovering current metadata",
+      "basis": "explained-behavior",
+      "original_range": null
     }
   ],
   "explanation_gaps": {

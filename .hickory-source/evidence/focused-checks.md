@@ -7990,4 +7990,62 @@ runners. SDK/Rust runtime dependencies are not bundled. Use the normal CMake
 build with the matching Rust feature library when continuing. Leave broad
 post-commit monitoring to the maintainer through `just checks-status`.
 
+### Cancel obsolete native GTK rendering rows and recover after style restoration — 2026-12-02
+
+The maintained native rendering worker now owns a per-request atomic cancellation
+token independently of accessible LINE. Projection/rich-state refresh and row
+requests observe obsolete source, style/mode and provisional state; owner close
+cancels directly. Workers check before projection, around context preparation and
+between emitted rows. Cancellation destroys partial result vectors and completion
+checks the token again before admission. The token cannot revive after style
+restoration. Only completion clears pending request ownership. This cooperates
+with native calls; an in-progress Pango operation, projection or eligibility scan
+can still delay observation. No absolute cancellation/typing bound is established.
+
+`--cancel-native-rows INPUT NEW_DIRECTORY stale|style|closed` pauses after 64 real
+native row records, then edits source, changes/restores indent, or closes the view.
+On the 15 MB Unicode input all three final runs observe cancellation, return zero
+partial rows/capacity, balance native request queues/releases and release the
+native view. Source edit rejects the obsolete source and then admits a complete
+current-source result. Style restoration rejects the cancelled result even with
+`source=1 style=1`, then admits a fresh complete result. The controlled observed
+cancellation times are 35.257 ms for source edit, 2.997 ms for style restoration
+and 11.476 ms for close; these include the witness actions and are not physical-key
+or worst-case latency measurements. Current exact source bytes are checked.
+
+The first style-restoration run cancelled correctly but failed its 60-second
+recovery assertion. Its scheduled idle pass was consumed by viewport positioning
+without another pass requesting geometry. Completion now marks native geometry
+dirty even when no result is admitted, so finishing positioning schedules the
+replacement. The final style case passes; the failed receipt remains evidence
+of the bug. The archive contains a one-line reconstruction of its adapter source;
+the overwritten earlier failed binary is not retained.
+
+Fresh normal-CMake plain and Markdown/Yrs builds pass. The final full build passes
+the strict RTL middle hit grid/cursor/physical-raster and prefix-edit safety
+witness, focused replica native mark/PRIMARY checks and composition signal replay.
+The final plain host passes all 125 accessibility stock-range/invalidation/edit/
+Undo/preedit/close comparisons. Its ordinary 15 MB API run still matches all
+150,000 LINE scalar ranges and exact UTF-8 bytes against the separate native
+oracle, with unchanged source revision, selection and reading position and a
+released view. First paint is 58 ms, LINE readiness 9.89 seconds and whole-probe
+peak RSS 415,252 KiB (405.5 MiB); after-close RSS is 267,392 KiB without trimming.
+These include rendering, accessibility and logical jobs plus input/oracle records,
+excluding the separate oracle process. Every final native process exits zero
+without timeout and reaps its X server.
+
+This closes the tracked obsolete-native-worker and style-recovery cases for the
+controlled X11/Cairo GTK 4.22.4/Pango 1.57 runs. Coalescing rendering/accessibility
+layout work, the long-word cursor stall, real-service IME and prefix/peer/clipboard
+arrival, more scripts/fonts/backends/GTK versions and Apple/Windows checks remain
+open. Retain the full original shared-editor goal.
+
+Transfer ignored `target/editor-handoff/gtk-native-row-cancellation.tar.gz`
+separately if needed; SHA-256
+`7ad9d76114ea587eedf9869f76d94cda81914607630b462858ca6ca508bf5335`.
+It contains maintained adapter/verifier/CMake sources, final plain/full binaries,
+file hashes, input/oracle, lifecycle/geometry/API receipts, the failed style case
+and runners. SDK/Rust runtime dependencies are not bundled. Leave broad regression
+and post-commit monitoring to the maintainer through `just checks-status`.
+
 </book:doc>
