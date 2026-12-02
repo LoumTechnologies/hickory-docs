@@ -1729,6 +1729,31 @@ std::string accessible_language(GtkTextView *view) {
     return language ? pango_language_to_string(language) : "";
 }
 std::string accessible_plain_text(std::string_view source);
+struct AccessibleDisplayText {
+    std::string text;
+    std::vector<size_t> checkpoints{0};
+    size_t length = 0;
+    explicit AccessibleDisplayText(std::string value) : text(std::move(value)) {
+        for (size_t byte = 0; byte < text.size();) {
+            byte = size_t(g_utf8_next_char(text.data() + byte) - text.data());
+            if (++length % 256 == 0) checkpoints.push_back(byte);
+        }
+    }
+    size_t byte_at(size_t scalar) const {
+        scalar = std::min(scalar, length);
+        size_t byte = checkpoints.at(scalar / 256);
+        for (size_t n = scalar % 256; n; --n) byte = size_t(g_utf8_next_char(text.data() + byte) - text.data());
+        return byte;
+    }
+};
+GBytes *accessible_display_bytes(const std::shared_ptr<const AccessibleDisplayText> &display, size_t first, size_t last) {
+    first = std::min(first, display->length); last = std::min(last, display->length);
+    if (first > last) return g_bytes_new(nullptr, 0);
+    const auto a = display->byte_at(first), b = display->byte_at(last);
+    auto *owner = new std::shared_ptr<const AccessibleDisplayText>(display);
+    return g_bytes_new_with_free_func(display->text.data() + a, b - a,
+        +[](gpointer value) { delete static_cast<std::shared_ptr<const AccessibleDisplayText> *>(value); }, owner);
+}
 struct AccessibleSemanticIndex {
     struct Payload {
         std::string text;
@@ -1740,6 +1765,7 @@ struct AccessibleSemanticIndex {
         std::shared_ptr<const Payload> data;
     };
     std::string language;
+    std::shared_ptr<const AccessibleDisplayText> display;
     DocumentCoordinates coordinates{nullptr, hick_editor_projection_close};
     std::vector<Paragraph> paragraphs;
     size_t source_read_bytes = 0, reused = 0, rebuilt = 0;
@@ -1767,6 +1793,7 @@ std::shared_ptr<const AccessibleSemanticIndex> prepare_accessible_semantics(
     const HickEditorSnapshot *source, const std::string &display, const std::string &language, size_t source_read_bytes = 0) {
     auto result = std::make_shared<AccessibleSemanticIndex>(); result->language = language;
     result->source_read_bytes = source_read_bytes;
+    result->display = std::make_shared<AccessibleDisplayText>(display);
     result->coordinates = DocumentCoordinates(hick_editor_projection_open(source), hick_editor_projection_close);
     if (!result->coordinates) return result;
     size_t begin = 0, base = 0;
@@ -1807,9 +1834,20 @@ bool accessible_paragraph_range(const HickEditorSnapshot *source, HickEditorRang
 }
 std::shared_ptr<const AccessibleSemanticIndex> update_accessible_semantics(
     const AccessibleSemanticIndex &previous, const HickEditorSnapshot *source, DocumentCoordinates coordinates,
-    HickEditorRange removed, HickEditorRange inserted) {
+    HickEditorRange removed, HickEditorRange inserted, size_t base, const std::string &before, const std::string &after) {
+    if (!previous.display || base > previous.display->length) return {};
+    const auto old_length = size_t(g_utf8_strlen(before.data(), before.size()));
+    if (old_length > previous.display->length - base) return {};
+    const auto display_first = previous.display->byte_at(base), display_last = previous.display->byte_at(base + old_length);
+    if (std::string_view(previous.display->text).substr(display_first, display_last - display_first) != before) return {};
+    std::string text;
+    text.reserve(previous.display->text.size() - (display_last - display_first) + after.size());
+    text.append(previous.display->text, 0, display_first); text += after;
+    text.append(previous.display->text, display_last, std::string::npos);
     auto result = std::make_shared<AccessibleSemanticIndex>(); result->language = previous.language;
+    result->display = std::make_shared<AccessibleDisplayText>(std::move(text));
     result->coordinates = std::move(coordinates);
+    if (result->display->length != hick_editor_projection_length(result->coordinates.get())) return {};
     for (const auto &paragraph : previous.paragraphs) {
         auto line = paragraph.source;
         if (line.end <= removed.start) {}
@@ -2109,7 +2147,7 @@ std::unique_ptr<SourceAccessibleDelta> source_accessible_delta(const SourceAcces
         base = window->base; source_bytes = window->source_bytes;
         before = std::move(window->before); after = std::move(window->after);
         if (request.previous->language == request.language)
-            semantics = update_accessible_semantics(*request.previous, request.after.get(), std::move(next), window->removed, window->inserted);
+            semantics = update_accessible_semantics(*request.previous, request.after.get(), std::move(next), window->removed, window->inserted, base, before, after);
         if (!semantics) {
             const auto text = read(request.after.get(), 0, hick_editor_utf16_length(request.after.get()));
             if (!text) return {};
@@ -2236,9 +2274,17 @@ void source_accessible_text_init(GtkAccessibleTextInterface *api) {
             return g_bytes_new(editor->accessible_payload->text.data(), editor->accessible_payload->text.size());
 
         const auto length = hick_editor_projection_length(editor->accessible_projection());
+        const auto &prepared = editor->accessible_semantics;
+        if (prepared && prepared->display && prepared->display->length == length
+            && hick_editor_projection_matches(prepared->coordinates.get(), editor->published_snapshot()))
+            return accessible_display_bytes(prepared->display, start, end);
         const auto first = editor->accessible_source(std::min<size_t>(start, length));
         const auto last = editor->accessible_source(std::min<size_t>(end, length));
         if (!first || !last || *first > *last) return g_bytes_new(nullptr, 0);
+        if (*last - *first > window_units) {
+            gtk_accessible_update_state(GTK_ACCESSIBLE(self), GTK_ACCESSIBLE_STATE_BUSY, TRUE, -1);
+            return g_bytes_new(nullptr, 0);
+        }
         const auto text = read(editor->published_snapshot(), *first, *last);
         if (!text) return g_bytes_new(nullptr, 0);
         Projection display(*first); display.append(*text);

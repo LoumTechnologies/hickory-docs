@@ -4550,6 +4550,17 @@ void check_accessible_granularity(GtkWindow *window, const std::filesystem::path
         do { settle_viewport(); } while (g_get_monotonic_time() < deadline);
         const auto stem = std::string(embedded ? "embedded" : "stock");
         capture_ready_frame(window, GTK_WIDGET(view), directory / (stem + ".png"));
+        if (editor) {
+            if (auto *activate = api->get_contents(accessible, 0, 0)) g_bytes_unref(activate);
+            const auto until = g_get_monotonic_time() + 10 * G_TIME_SPAN_SECOND;
+            bool ready = false;
+            do {
+                while (g_main_context_iteration(nullptr, FALSE)) {} g_usleep(1000);
+                auto *failure = gtk_test_accessible_check_state(GTK_ACCESSIBLE(view), GTK_ACCESSIBLE_STATE_BUSY, FALSE);
+                ready = failure == nullptr; g_free(failure);
+            } while (!ready && g_get_monotonic_time() < until);
+            require(ready, "Whole-source display cache did not become ready");
+        }
         if (!short_corpus && editor) {
             const auto ready_deadline = g_get_monotonic_time() + 10 * G_TIME_SPAN_SECOND;
             bool ready = false;
@@ -4571,6 +4582,21 @@ void check_accessible_granularity(GtkWindow *window, const std::filesystem::path
         gsize size = 0; const auto *data = static_cast<const char *>(g_bytes_get_data(contents.get(), &size));
         if (size && data[size - 1] == '\0') --size;
         const auto advertised = size_t(g_utf8_strlen(data, size));
+        if (editor) {
+            for (const auto &[begin, end] : std::vector<std::pair<unsigned, unsigned>>{
+                {0, 0}, {0, 1}, {255, 257}, {256, 256}, {511, 513},
+                {unsigned(length - 1), G_MAXUINT}, {G_MAXUINT, G_MAXUINT}, {257, 255}}) {
+                const std::unique_ptr<GBytes, decltype(&g_bytes_unref)> slice(api->get_contents(accessible, begin, end), g_bytes_unref);
+                require(bool(slice), "Prepared text slice was unavailable");
+                gsize count = 0; const auto *observed = static_cast<const char *>(g_bytes_get_data(slice.get(), &count));
+                const auto first = std::min<size_t>(begin, length), last = std::min<size_t>(end, length);
+                const auto *a = g_utf8_offset_to_pointer(fixture.display.data(), first);
+                const auto *b = g_utf8_offset_to_pointer(fixture.display.data(), std::max(first, last));
+                require(count == size_t(b - a) && std::string_view(observed, count) == std::string_view(a, b - a),
+                    "Prepared text sparse-boundary slice differed from source");
+                if (count) require(observed == data + (a - fixture.display.data()), "Prepared text slice copied the requested bytes");
+            }
+        }
         const std::unique_ptr<GKeyFile, decltype(&g_key_file_unref)> receipt(g_key_file_new(), g_key_file_unref);
         size_t index = 0;
         for (const auto &[name, granularity] : std::vector<std::pair<const char *, GtkAccessibleTextGranularity>>{
@@ -4674,7 +4700,15 @@ void check_accessible_granularity(GtkWindow *window, const std::filesystem::path
                 const Bytes obsolete(api->get_contents_at(accessible, point + 1, GTK_ACCESSIBLE_TEXT_GRANULARITY_LINE, nullptr, nullptr), g_bytes_unref);
                 require(!obsolete, "Changed source exposed obsolete visual rows");
                 unsigned shifted_first = 0, shifted_last = 0;
+                const Bytes cold_text(api->get_contents(accessible, 0, G_MAXUINT), g_bytes_unref);
+                require(cold_text && g_bytes_get_size(cold_text.get()) == 0,
+                    "Unavailable current text exposed an obsolete whole-source cache");
                 const auto shifted = line_at(point + 1, shifted_first, shifted_last);
+                const Bytes shifted_text(api->get_contents(accessible, 0, G_MAXUINT), g_bytes_unref);
+                gsize shifted_size = 0;
+                const auto *shifted_data = static_cast<const char *>(g_bytes_get_data(shifted_text.get(), &shifted_size));
+                require(std::string(shifted_data, shifted_size) == "Z" + fixture.display,
+                    "Edited whole-source display cache was stale or mispatched");
                 require(shifted_first == first + 1 && shifted_last == last + 1 && g_bytes_equal(shifted.get(), held.get()),
                     "Prefix edit visual rows were stale or misbased");
                 require(gtk_widget_activate_action(GTK_WIDGET(view), "text.undo", nullptr), "Visual-cache prefix Undo unavailable");
@@ -4710,6 +4744,12 @@ void check_accessible_granularity(GtkWindow *window, const std::filesystem::path
                 retained_data = static_cast<const char *>(g_bytes_get_data(held.get(), &retained_count));
                 require(released && std::string(retained_data, retained_count) == retained_text,
                     "Pending visual rows retained a native widget or invalidated held bytes");
+                gsize whole_count = 0;
+                const auto *whole_data = static_cast<const char *>(g_bytes_get_data(contents.get(), &whole_count));
+                require(std::string(whole_data, whole_count) == fixture.display,
+                    "Held whole-source text depended on editor lifetime or later revisions");
+                g_key_file_set_boolean(receipt.get(), "displayCache", "sparseSlicesAndRetainedText", TRUE);
+                g_key_file_set_boolean(receipt.get(), "displayCache", "editedCurrentText", TRUE);
                 // Allow the queued completion to run after both native weak roots expire.
                 // The external trace audit must observe discard and balanced task release.
                 const auto deliver_until = g_get_monotonic_time() + 300 * G_TIME_SPAN_MILLISECOND;

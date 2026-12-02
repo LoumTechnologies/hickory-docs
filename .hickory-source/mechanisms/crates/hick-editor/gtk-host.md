@@ -2292,6 +2292,20 @@ alongside scalar positions so a query needs only a binary search and direct
 array lookup. Keep the normalized paragraph immutable and share its bytes with
 the returned GBytes; a large paragraph result does not copy or scan it on GTK.
 
+Keep a worker-prepared normalized display string as well as paragraph analysis.
+Index every 256th scalar so a slice needs at most 255 local character advances
+per endpoint. GBytes retains the immutable display payload, independently of
+editor lifetime. No requested-range normalization or full-file copy runs on GTK
+once that exact source is admitted. A small slice can retain the whole payload;
+consumer lifetime is therefore part of memory cost.
+
+An exact receipt patches copied cached display bytes using the validated local
+normalized window, then rebuilds the sparse index on the worker. This still
+copies and scans the complete normalized cache per edited source. It bounds GTK
+getter work, not background update time or total memory; the source-read trace
+does not include these cached copies. Missing or mismatched windows fall back
+to full-source preparation. Never serve a prior source's text as current.
+
 Capture the context language on GTK. Admit source and language together, and
 refresh after either changes. If the language reverts while obsolete work is
 pending, serve the already-valid cache and clear Busy immediately; an irrelevant
@@ -2308,6 +2322,31 @@ std::string accessible_language(GtkTextView *view) {
     return language ? pango_language_to_string(language) : "";
 }
 std::string accessible_plain_text(std::string_view source);
+struct AccessibleDisplayText {
+    std::string text;
+    std::vector<size_t> checkpoints{0};
+    size_t length = 0;
+    explicit AccessibleDisplayText(std::string value) : text(std::move(value)) {
+        for (size_t byte = 0; byte < text.size();) {
+            byte = size_t(g_utf8_next_char(text.data() + byte) - text.data());
+            if (++length % 256 == 0) checkpoints.push_back(byte);
+        }
+    }
+    size_t byte_at(size_t scalar) const {
+        scalar = std::min(scalar, length);
+        size_t byte = checkpoints.at(scalar / 256);
+        for (size_t n = scalar % 256; n; --n) byte = size_t(g_utf8_next_char(text.data() + byte) - text.data());
+        return byte;
+    }
+};
+GBytes *accessible_display_bytes(const std::shared_ptr<const AccessibleDisplayText> &display, size_t first, size_t last) {
+    first = std::min(first, display->length); last = std::min(last, display->length);
+    if (first > last) return g_bytes_new(nullptr, 0);
+    const auto a = display->byte_at(first), b = display->byte_at(last);
+    auto *owner = new std::shared_ptr<const AccessibleDisplayText>(display);
+    return g_bytes_new_with_free_func(display->text.data() + a, b - a,
+        +[](gpointer value) { delete static_cast<std::shared_ptr<const AccessibleDisplayText> *>(value); }, owner);
+}
 struct AccessibleSemanticIndex {
     struct Payload {
         std::string text;
@@ -2319,6 +2358,7 @@ struct AccessibleSemanticIndex {
         std::shared_ptr<const Payload> data;
     };
     std::string language;
+    std::shared_ptr<const AccessibleDisplayText> display;
     DocumentCoordinates coordinates{nullptr, hick_editor_projection_close};
     std::vector<Paragraph> paragraphs;
     size_t source_read_bytes = 0, reused = 0, rebuilt = 0;
@@ -2346,6 +2386,7 @@ std::shared_ptr<const AccessibleSemanticIndex> prepare_accessible_semantics(
     const HickEditorSnapshot *source, const std::string &display, const std::string &language, size_t source_read_bytes = 0) {
     auto result = std::make_shared<AccessibleSemanticIndex>(); result->language = language;
     result->source_read_bytes = source_read_bytes;
+    result->display = std::make_shared<AccessibleDisplayText>(display);
     result->coordinates = DocumentCoordinates(hick_editor_projection_open(source), hick_editor_projection_close);
     if (!result->coordinates) return result;
     size_t begin = 0, base = 0;
@@ -2410,9 +2451,20 @@ bool accessible_paragraph_range(const HickEditorSnapshot *source, HickEditorRang
 }
 std::shared_ptr<const AccessibleSemanticIndex> update_accessible_semantics(
     const AccessibleSemanticIndex &previous, const HickEditorSnapshot *source, DocumentCoordinates coordinates,
-    HickEditorRange removed, HickEditorRange inserted) {
+    HickEditorRange removed, HickEditorRange inserted, size_t base, const std::string &before, const std::string &after) {
+    if (!previous.display || base > previous.display->length) return {};
+    const auto old_length = size_t(g_utf8_strlen(before.data(), before.size()));
+    if (old_length > previous.display->length - base) return {};
+    const auto display_first = previous.display->byte_at(base), display_last = previous.display->byte_at(base + old_length);
+    if (std::string_view(previous.display->text).substr(display_first, display_last - display_first) != before) return {};
+    std::string text;
+    text.reserve(previous.display->text.size() - (display_last - display_first) + after.size());
+    text.append(previous.display->text, 0, display_first); text += after;
+    text.append(previous.display->text, display_last, std::string::npos);
     auto result = std::make_shared<AccessibleSemanticIndex>(); result->language = previous.language;
+    result->display = std::make_shared<AccessibleDisplayText>(std::move(text));
     result->coordinates = std::move(coordinates);
+    if (result->display->length != hick_editor_projection_length(result->coordinates.get())) return {};
     for (const auto &paragraph : previous.paragraphs) {
         auto line = paragraph.source;
         if (line.end <= removed.start) {}
@@ -2736,7 +2788,7 @@ std::unique_ptr<SourceAccessibleDelta> source_accessible_delta(const SourceAcces
         base = window->base; source_bytes = window->source_bytes;
         before = std::move(window->before); after = std::move(window->after);
         if (request.previous->language == request.language)
-            semantics = update_accessible_semantics(*request.previous, request.after.get(), std::move(next), window->removed, window->inserted);
+            semantics = update_accessible_semantics(*request.previous, request.after.get(), std::move(next), window->removed, window->inserted, base, before, after);
         if (!semantics) {
             const auto text = read(request.after.get(), 0, hick_editor_utf16_length(request.after.get()));
             if (!text) return {};
@@ -2829,7 +2881,10 @@ void Editor::accessibility_changed() {
 
 </gtkhost:copy>
 
-Read source through the prepared index and normalize only the requested range.
+Serve current admitted display bytes through the sparse index. While preparation
+is unavailable, normalize only bounded source requests. Large unavailable reads
+return no text with Busy set, matching the interface's existing cold-coordinate
+behavior; readable native content remains mounted and interaction stays live.
 For character/word/sentence queries, keep the paragraph context and use native
 Pango boundaries; separator-sensitive and visual-line queries use a bounded
 native model with the same font and view settings. Oversized logical queries
@@ -2875,9 +2930,17 @@ void source_accessible_text_init(GtkAccessibleTextInterface *api) {
             return g_bytes_new(editor->accessible_payload->text.data(), editor->accessible_payload->text.size());
 
         const auto length = hick_editor_projection_length(editor->accessible_projection());
+        const auto &prepared = editor->accessible_semantics;
+        if (prepared && prepared->display && prepared->display->length == length
+            && hick_editor_projection_matches(prepared->coordinates.get(), editor->published_snapshot()))
+            return accessible_display_bytes(prepared->display, start, end);
         const auto first = editor->accessible_source(std::min<size_t>(start, length));
         const auto last = editor->accessible_source(std::min<size_t>(end, length));
         if (!first || !last || *first > *last) return g_bytes_new(nullptr, 0);
+        if (*last - *first > window_units) {
+            gtk_accessible_update_state(GTK_ACCESSIBLE(self), GTK_ACCESSIBLE_STATE_BUSY, TRUE, -1);
+            return g_bytes_new(nullptr, 0);
+        }
         const auto text = read(editor->published_snapshot(), *first, *last);
         if (!text) return g_bytes_new(nullptr, 0);
         Projection display(*first); display.append(*text);
@@ -11929,6 +11992,17 @@ void check_accessible_granularity(GtkWindow *window, const std::filesystem::path
         do { settle_viewport(); } while (g_get_monotonic_time() < deadline);
         const auto stem = std::string(embedded ? "embedded" : "stock");
         capture_ready_frame(window, GTK_WIDGET(view), directory / (stem + ".png"));
+        if (editor) {
+            if (auto *activate = api->get_contents(accessible, 0, 0)) g_bytes_unref(activate);
+            const auto until = g_get_monotonic_time() + 10 * G_TIME_SPAN_SECOND;
+            bool ready = false;
+            do {
+                while (g_main_context_iteration(nullptr, FALSE)) {} g_usleep(1000);
+                auto *failure = gtk_test_accessible_check_state(GTK_ACCESSIBLE(view), GTK_ACCESSIBLE_STATE_BUSY, FALSE);
+                ready = failure == nullptr; g_free(failure);
+            } while (!ready && g_get_monotonic_time() < until);
+            require(ready, "Whole-source display cache did not become ready");
+        }
         if (!short_corpus && editor) {
             const auto ready_deadline = g_get_monotonic_time() + 10 * G_TIME_SPAN_SECOND;
             bool ready = false;
@@ -11950,6 +12024,21 @@ void check_accessible_granularity(GtkWindow *window, const std::filesystem::path
         gsize size = 0; const auto *data = static_cast<const char *>(g_bytes_get_data(contents.get(), &size));
         if (size && data[size - 1] == '\0') --size;
         const auto advertised = size_t(g_utf8_strlen(data, size));
+        if (editor) {
+            for (const auto &[begin, end] : std::vector<std::pair<unsigned, unsigned>>{
+                {0, 0}, {0, 1}, {255, 257}, {256, 256}, {511, 513},
+                {unsigned(length - 1), G_MAXUINT}, {G_MAXUINT, G_MAXUINT}, {257, 255}}) {
+                const std::unique_ptr<GBytes, decltype(&g_bytes_unref)> slice(api->get_contents(accessible, begin, end), g_bytes_unref);
+                require(bool(slice), "Prepared text slice was unavailable");
+                gsize count = 0; const auto *observed = static_cast<const char *>(g_bytes_get_data(slice.get(), &count));
+                const auto first = std::min<size_t>(begin, length), last = std::min<size_t>(end, length);
+                const auto *a = g_utf8_offset_to_pointer(fixture.display.data(), first);
+                const auto *b = g_utf8_offset_to_pointer(fixture.display.data(), std::max(first, last));
+                require(count == size_t(b - a) && std::string_view(observed, count) == std::string_view(a, b - a),
+                    "Prepared text sparse-boundary slice differed from source");
+                if (count) require(observed == data + (a - fixture.display.data()), "Prepared text slice copied the requested bytes");
+            }
+        }
         const std::unique_ptr<GKeyFile, decltype(&g_key_file_unref)> receipt(g_key_file_new(), g_key_file_unref);
         size_t index = 0;
         for (const auto &[name, granularity] : std::vector<std::pair<const char *, GtkAccessibleTextGranularity>>{
@@ -12053,7 +12142,15 @@ void check_accessible_granularity(GtkWindow *window, const std::filesystem::path
                 const Bytes obsolete(api->get_contents_at(accessible, point + 1, GTK_ACCESSIBLE_TEXT_GRANULARITY_LINE, nullptr, nullptr), g_bytes_unref);
                 require(!obsolete, "Changed source exposed obsolete visual rows");
                 unsigned shifted_first = 0, shifted_last = 0;
+                const Bytes cold_text(api->get_contents(accessible, 0, G_MAXUINT), g_bytes_unref);
+                require(cold_text && g_bytes_get_size(cold_text.get()) == 0,
+                    "Unavailable current text exposed an obsolete whole-source cache");
                 const auto shifted = line_at(point + 1, shifted_first, shifted_last);
+                const Bytes shifted_text(api->get_contents(accessible, 0, G_MAXUINT), g_bytes_unref);
+                gsize shifted_size = 0;
+                const auto *shifted_data = static_cast<const char *>(g_bytes_get_data(shifted_text.get(), &shifted_size));
+                require(std::string(shifted_data, shifted_size) == "Z" + fixture.display,
+                    "Edited whole-source display cache was stale or mispatched");
                 require(shifted_first == first + 1 && shifted_last == last + 1 && g_bytes_equal(shifted.get(), held.get()),
                     "Prefix edit visual rows were stale or misbased");
                 require(gtk_widget_activate_action(GTK_WIDGET(view), "text.undo", nullptr), "Visual-cache prefix Undo unavailable");
@@ -12089,6 +12186,12 @@ void check_accessible_granularity(GtkWindow *window, const std::filesystem::path
                 retained_data = static_cast<const char *>(g_bytes_get_data(held.get(), &retained_count));
                 require(released && std::string(retained_data, retained_count) == retained_text,
                     "Pending visual rows retained a native widget or invalidated held bytes");
+                gsize whole_count = 0;
+                const auto *whole_data = static_cast<const char *>(g_bytes_get_data(contents.get(), &whole_count));
+                require(std::string(whole_data, whole_count) == fixture.display,
+                    "Held whole-source text depended on editor lifetime or later revisions");
+                g_key_file_set_boolean(receipt.get(), "displayCache", "sparseSlicesAndRetainedText", TRUE);
+                g_key_file_set_boolean(receipt.get(), "displayCache", "editedCurrentText", TRUE);
                 // Allow the queued completion to run after both native weak roots expire.
                 // The external trace audit must observe discard and balanced task release.
                 const auto deliver_until = g_get_monotonic_time() + 300 * G_TIME_SPAN_MILLISECOND;

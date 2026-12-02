@@ -6559,4 +6559,70 @@ receipts and generation/build/run helpers. GTK/AT-SPI dependencies are omitted.
 The full goal and remaining native-host checks stay open. Monitor post-commit
 checks with `just checks-status`.
 
+### Serve current GTK accessible text from a worker-prepared cache — 2026-12-01
+
+The maintained component now keeps immutable normalized display bytes with one
+UTF-8 checkpoint per 256 scalars. Current GetText slices retain that payload and
+scan at most 255 characters per endpoint; they do not copy the requested range
+or normalize source on GTK. Returned bytes outlive both later source revisions
+and the editor. A small slice can retain the entire normalized payload.
+
+Full preparation builds this cache on the source worker. Exact receipt updates
+validate the old normalized window, assemble a new display string and rebuild
+the sparse index on the worker. This still copies/scans full cached text per
+update. It is not counted by the source-read trace. While a current cache is
+unavailable, only bounded source ranges are read on GTK; large reads return no
+text with Busy rather than expose stale text or rescan the whole source.
+
+Three warmed callback samples per unchanged, hash-matched input on the plain
+GTK 4.22.4 X11/cairo build compare with the preceding baseline:
+
+| Input | Previous getter ms | Cached getter µs | Process peak RSS KiB, before → after |
+| --- | ---: | ---: | ---: |
+| Blazor | 3.104–5.056 | 7–10 | 151,492 → 147,744 |
+| Blazor ×128 | 471.876–498.189 | 11–15 | 615,472 → 334,640 |
+| Million CRLF lines | 195.962–205.321 | 7–8 | 398,276 → 248,476 |
+| Oversized Unicode line | 194.490–198.723 | 11–14 | 491,428 → 411,976 |
+
+Separate single prefix-edit/Undo probes expose the remaining update costs:
+
+| Input | Native action µs, edit/Undo | Through-ready ms, edit/Undo | Largest 5 ms heartbeat gap, ms | Process peak RSS KiB |
+| --- | ---: | ---: | ---: | ---: |
+| Blazor | 73/247 | 3.503/2.578 | 3.503 | 148,724 |
+| Blazor ×128 | 86/260 | 107.016/111.671 | 5.904 | 344,232 |
+| Million CRLF lines | 76/182 | 48.934/44.557 | 5.728 | 257,648 |
+| Oversized Unicode line | 72/183 | 1293.865/1275.614 | 16.719 | 559,272 |
+
+Cold large reads are verified empty until current analysis is admitted. All
+admitted bytes and final raw source are exact. These action signals are native
+API replay, not real X11 key or IME latency. Through-ready includes coordinate,
+semantic and display work plus delivery, not just copying. The short Blazor edit
+finishes before the first heartbeat; its final interval is still included.
+Timing excludes byte validation and AT-SPI transport. Three read samples and
+one sample per edit/Undo do not establish p95 or 60 Hz guarantees. Concurrent
+pairs match the prior run grouping. Process peak RSS includes probe source/
+expected strings and validation; it is not net component memory. The oversized
+paragraph still requires roughly 1.3 s of background preparation and reaches
+559272 KiB in the update probe. Coalescing/cancellation and peak memory under
+arbitrary sustained input remain performance work.
+
+Full/plain native profiles each pass all 50 stock comparisons plus sparse
+slicing across 255/256 and 511/512, empty/reversed/clamped ranges, shared backing
+pointers, stale-cache refusal, current prefix-edit text, Undo and retained bytes
+after close. Independent row lifetime audits still see six requests queued and
+released per build and a discarded close-pending completion. Full-build logical
+40 and short Unicode/separator 490 comparisons pass. External full astral/
+selected-emoji and plain Return replay pass exact source/events through history.
+An initial short-corpus probe compared backing pointers before cache admission
+and failed; its receipt is retained. The final verifier waits for current
+non-Busy preparation before checking shared backing, then passes. Every final
+process terminates without timeout. Other platform, rich layout, tag/model and
+remaining full-goal requirements stay open.
+
+Transfer ignored `target/editor-handoff/gtk-display-cache.tar.gz` separately
+(170 payloads; SHA-256 `2b2629c9b875db60580f558d34fd5b619b4db9b2b810cfb6ca83399154de6a8d`). It retains exact final and failed-probe
+sources/binaries, both Rust libraries, inputs, raw measurements and summary,
+runtime receipts/captures and replay/audit/build helpers. Dependencies are not
+bundled. Monitor post-commit checks with `just checks-status`.
+
 </book:doc>
