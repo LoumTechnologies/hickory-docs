@@ -9098,4 +9098,23 @@ Their result bundles and receipts are under
 `target/editor-ios-workloads.ilxLzn/startup/`. The read-only first preview
 of files that need a bounded Rust source window remains a separate gap.
 
+### Compare the Rust UIKit host with stock UITextView — 2026-12-02
+
+The new `--verify-stock` launch wrote a fresh PASS verdict on the arm64
+iOS 27.0 simulator. The stock and Rust controls share the same window, font
+and source. The replay compares exact displayed UTF-8 and UTF-16 selection
+after selecting and copying an emoji, replacing it, Undo and Redo, setting
+and committing marked text, pasting the emoji, and panning. The Rust source
+snapshot stays unchanged during the provisional marked state. Both editors
+reached the same caret rectangle and the same hit at UTF-16 offset 490
+after panning 240 points. The paired captures both show the same visible
+authored rows. Their PNG files have different hashes.
+
+The signed test binary and archive hashes, exact traces, geometry,
+screenshots and launch receipt are under `target/editor-ios-stock.69fEse/`.
+The case uses a source small enough to fit in one Rust window. UIKit's
+public selected range describes endpoints. Directional selection, physical
+pointer and keyboard interaction, system IME and external accessibility
+need separate evidence.
+
 </book:doc>

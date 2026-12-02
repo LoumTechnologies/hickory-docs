@@ -9060,6 +9060,14 @@ Time UIKit layout after each operation. Print the individual samples and
 the process high-water RSS after each workload. Build and hash the input
 outside the clocks. Require exact source recovery after the final scroll.
 
+Use `--verify-stock` to mount a stock UITextView above the Rust-backed
+editor. Give both the same source, font and viewport size. Compare snapshots
+of the displayed text and UTF-16 selection after identical native inputs,
+then check the Rust snapshot through the marked-text preview and commit.
+Compare caret and hit geometry at the same position after a vertical pan.
+The public UIKit replay methods exercise the controls from inside the
+fixture. System keyboard and external accessibility need separate runs.
+
 <host:copy id="editor-swiftui-uikit-witness">
 import CryptoKit
 import Foundation
@@ -9069,6 +9077,7 @@ import UIKit
 @main
 struct EditorWitness: App {
     @State private var host = RustEditorSurface(text: String(repeating: "café 😀 original\r\n", count: 120_000))!
+    @State private var stock = UITextView()
     #if HICKORY_EDITOR_COLLABORATION
     @State private var left = RustEditorSurface(replica: RustEditorReplica(clientID: 1))!
     @State private var right = RustEditorSurface(replica: RustEditorReplica(clientID: 2))!
@@ -9088,6 +9097,24 @@ struct EditorWitness: App {
     }
 
     @ViewBuilder private var editors: some View {
+        if CommandLine.arguments.contains("--verify-stock") {
+            VStack(spacing: 0) {
+                StockEditor(view: stock)
+                Divider()
+                RustEditor(surface: host)
+            }
+        } else {
+            regularEditors
+        }
+    }
+
+    private struct StockEditor: UIViewRepresentable {
+        let view: UITextView
+        func makeUIView(context: Context) -> UITextView { view }
+        func updateUIView(_ view: UITextView, context: Context) {}
+    }
+
+    @ViewBuilder private var regularEditors: some View {
         #if HICKORY_EDITOR_COLLABORATION
         if roomEndpoint != nil || CommandLine.arguments.contains("--replicas") {
             HStack(spacing: 1) {
@@ -9103,6 +9130,7 @@ struct EditorWitness: App {
     }
 
     @MainActor private func runWitness() async -> String {
+        if CommandLine.arguments.contains("--verify-stock") { return await verifyStock() }
         #if HICKORY_EDITOR_COLLABORATION
         if let endpoint = roomEndpoint { return await verifyRoom(endpoint) }
         if CommandLine.arguments.contains("--replicas") { return verifyReplicas() }
@@ -9114,6 +9142,117 @@ struct EditorWitness: App {
         if CommandLine.arguments.contains("--code-long-line") { return await verifyCodeLongLine() }
         if CommandLine.arguments.contains("--measure-editor") { return measureEditor() }
         return verify()
+    }
+
+    @MainActor private func verifyStock() async -> String {
+        struct State: Encodable {
+            let event: String
+            let text: String
+            let selection: NSRange
+            let marked: Bool
+        }
+        let first = "café 🐝 first\r\n"
+        let source = first + (1...42).map { "Row \($0) retains source and viewport.\r\n" }.joined()
+        let range = (source as NSString).range(of: "🐝")
+        let editor = host.editor
+        stock.font = editor.font
+        stock.autocorrectionType = .no
+        stock.smartQuotesType = .no
+        stock.smartDashesType = .no
+        stock.textContainerInset = editor.textContainerInset
+        stock.textContainer.lineFragmentPadding = editor.textContainer.lineFragmentPadding
+        stock.text = source
+        guard let window = editor.window, stock.window === window, host.synchronize(source: source, selection: range) else {
+            return "FAIL stock and Rust must mount in the same window"
+        }
+        let board = UIPasteboard.general
+        let oldItems = board.items
+        defer { board.items = oldItems }
+        var trace: [String: [State]] = [:]
+        var geometry: [String: [CGFloat]] = [:]
+        for (name, view) in [("stock", stock), ("rust", editor)] {
+            guard view.becomeFirstResponder(), let history = view.undoManager else { return "FAIL \(name) responder" }
+            func record(_ event: String) {
+                trace[name, default: []].append(State(event: event, text: view.text, selection: view.selectedRange,
+                                                       marked: view.markedTextRange != nil))
+            }
+            view.selectedRange = range
+            record("select emoji")
+            board.string = nil
+            view.copy(nil)
+            guard board.string == "🐝" else { return "FAIL \(name) clipboard copy" }
+            history.beginUndoGrouping()
+            view.insertText("λ")
+            history.endUndoGrouping()
+            record("replace")
+            guard history.canUndo else { return "FAIL \(name) native undo registration" }
+            history.undo()
+            record("undo")
+            guard history.canRedo else { return "FAIL \(name) native redo registration" }
+            history.redo()
+            record("redo")
+            let beforeMark = host.snapshot
+            view.setMarkedText("候補", selectedRange: NSRange(location: 2, length: 0))
+            record("marked")
+            guard view.markedTextRange != nil, name != "rust" || host.snapshot.matches(beforeMark) else {
+                return "FAIL \(name) provisional composition"
+            }
+            view.unmarkText()
+            record("commit")
+            let beforePaste = view.text!
+            board.string = "🐝"
+            view.paste(nil)
+            for _ in 0..<80 {
+                if view.text != beforePaste { break }
+                try? await Task.sleep(for: .milliseconds(25))
+            }
+            record("paste")
+            guard view.text != beforePaste,
+                  name != "rust" || host.snapshot.matchesText(view.text) else { return "FAIL \(name) clipboard paste" }
+            window.layoutIfNeeded()
+            view.layoutIfNeeded()
+            guard let selected = view.selectedTextRange else { return "FAIL \(name) caret" }
+            let caret = view.caretRect(for: selected.start)
+            let pan = CGPoint(x: view.contentOffset.x, y: 240)
+            view.setContentOffset(pan, animated: false)
+            view.layoutIfNeeded()
+            let hitPoint = CGPoint(x: view.textContainerInset.left + view.textContainer.lineFragmentPadding,
+                                   y: pan.y + 2)
+            guard abs(view.contentOffset.y - pan.y) < 1, caret.height > 0,
+                  let hit = view.closestPosition(to: hitPoint) else { return "FAIL \(name) pan and hit" }
+            let offset = view.offset(from: view.beginningOfDocument, to: hit)
+            guard offset > first.utf16.count else { return "FAIL \(name) pan did not reach later text" }
+            geometry[name] = [caret.minX, caret.minY, caret.height, view.contentOffset.y, CGFloat(offset)]
+            record("pan")
+            let capture = UIGraphicsImageRenderer(bounds: view.bounds).image { _ in
+                view.drawHierarchy(in: view.bounds, afterScreenUpdates: true)
+            }
+            do {
+                guard let png = capture.pngData() else { return "FAIL \(name) screenshot encoding" }
+                try png.write(to: URL.documentsDirectory.appending(path: "stock-parity-\(name).png"))
+            } catch { return "FAIL \(name) screenshot \(error)" }
+        }
+        do {
+            let encoder = JSONEncoder()
+            encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+            try encoder.encode(trace).write(to: URL.documentsDirectory.appending(path: "stock-parity-trace.json"))
+            try encoder.encode(geometry).write(to: URL.documentsDirectory.appending(path: "stock-parity-geometry.json"))
+        } catch { return "FAIL stock parity evidence \(error)" }
+        guard let native = trace["stock"], let rust = trace["rust"], native.count == rust.count else {
+            return "FAIL stock parity trace"
+        }
+        for (expected, actual) in zip(native, rust) {
+            guard expected.event == actual.event, expected.text.utf8.elementsEqual(actual.text.utf8),
+                  expected.marked == actual.marked else { return "FAIL stock parity bytes at \(expected.event)" }
+            guard expected.selection == actual.selection else {
+                return "FAIL stock parity selection at \(expected.event): \(expected.selection) versus \(actual.selection)"
+            }
+        }
+        guard let expected = geometry["stock"], let actual = geometry["rust"],
+              expected.last == actual.last, zip(expected, actual).allSatisfy({ abs($0 - $1) <= 2 }) else {
+            return "FAIL stock parity geometry: \(geometry)"
+        }
+        return "PASS stock UITextView and Rust UIKit selection, editing, native Copy/Paste, Undo/Redo, marked text, pan and hit geometry"
     }
 
     @MainActor private func measureEditor() -> String {
