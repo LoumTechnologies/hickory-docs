@@ -32,6 +32,8 @@ struct EditorWitness: App {
                 Divider()
                 RustEditor(surface: host)
             }
+        } else if CommandLine.arguments.contains("--measure-stock") {
+            StockEditor(view: stock)
         } else {
             regularEditors
         }
@@ -70,6 +72,7 @@ struct EditorWitness: App {
         if CommandLine.arguments.contains("--code-context") { return await verifyCodeContext() }
         if CommandLine.arguments.contains("--code-long-line") { return await verifyCodeLongLine() }
         if CommandLine.arguments.contains("--measure-editor") { return measureEditor() }
+        if CommandLine.arguments.contains("--measure-stock") { return measureEditor(useStock: true) }
         return verify()
     }
 
@@ -184,32 +187,65 @@ struct EditorWitness: App {
         return "PASS stock UITextView and Rust UIKit selection, editing, native Copy/Paste, Undo/Redo, marked text, pan and hit geometry"
     }
 
-    @MainActor private func measureEditor() -> String {
+    @MainActor private func measureEditor(useStock: Bool = false) -> String {
         guard let url = Bundle.main.url(forResource: "DotnetDemo", withExtension: "md"),
               let demo = try? String(contentsOf: url, encoding: .utf8), !demo.isEmpty
         else { return "FAIL bundle the .NET demo as DotnetDemo.md before measuring" }
 
-        let workloads = [
-            ("Blazor", demo),
-            ("Blazor ×128", String(repeating: demo, count: 128)),
-            ("Million CRLF rows", String(repeating: "0123456789abcd\r\n", count: 1_000_000)),
-            ("Oversized Unicode line", String(repeating: "café 🐝 next ", count: 1_000_000)),
+        let workloads: [(id: String, label: String, text: () -> String)] = [
+            ("blazor", "Blazor", { demo }),
+            ("blazor128", "Blazor ×128", { String(repeating: demo, count: 128) }),
+            ("crlf", "Million CRLF rows", { String(repeating: "0123456789abcd\r\n", count: 1_000_000) }),
+            ("unicode", "Oversized Unicode line", { String(repeating: "café 🐝 next ", count: 1_000_000) }),
         ]
-        let input = host.editor
+        let args = CommandLine.arguments
+        let selected: [(id: String, label: String, text: () -> String)]
+        if let flag = args.firstIndex(of: "--workload") {
+            guard args.indices.contains(flag + 1), let workload = workloads.first(where: { $0.id == args[flag + 1] })
+            else { return "FAIL supply one workload id after --workload" }
+            selected = [workload]
+        } else {
+            selected = workloads
+        }
+        let input = useStock ? stock : host.editor
+        let layout = useStock ? stock : host.view
+        let backend = useStock ? "Stock UITextView" : "Rust UIKit"
+        if useStock {
+            stock.font = host.editor.font
+            stock.textContainerInset = host.editor.textContainerInset
+            stock.textContainer.lineFragmentPadding = host.editor.textContainer.lineFragmentPadding
+            stock.autocorrectionType = .no
+            stock.smartQuotesType = .no
+            stock.smartDashesType = .no
+        }
         let clock = ContinuousClock()
         let widths: [CGFloat] = [298, 344, 392, 366]
         let sampleCount = 24
         guard input.window != nil, input.becomeFirstResponder() else { return "FAIL mount benchmark input" }
 
         func layoutCaret() -> CGRect {
-            host.view.layoutIfNeeded()
+            layout.layoutIfNeeded()
             input.layoutIfNeeded()
             guard let selection = input.selectedTextRange else { return .null }
             return input.caretRect(for: selection.start)
         }
+        func sourceSelection() -> NSRange { useStock ? stock.selectedRange : host.sourceSelection }
         func placed(_ offset: Int, at caret: CGRect) -> Bool {
-            host.sourceSelection == NSRange(location: offset, length: 0)
+            sourceSelection() == NSRange(location: offset, length: 0)
                 && caret.minX.isFinite && caret.minY.isFinite && caret.height > 0
+        }
+        func reveal(_ offset: Int) -> Bool {
+            let range = NSRange(location: offset, length: 0)
+            if useStock {
+                stock.selectedRange = range
+                stock.scrollRangeToVisible(range)
+                return true
+            }
+            return host.showSelection(range)
+        }
+        func stage(_ stage: String, workload: String) {
+            try? "\(backend) \(workload): \(stage)\n".write(
+                to: URL.documentsDirectory.appending(path: "measurement-stage.txt"), atomically: true, encoding: .utf8)
         }
         func milliseconds(_ elapsed: Duration) -> String {
             let parts = elapsed.components
@@ -222,12 +258,18 @@ struct EditorWitness: App {
         }
 
         var rows: [String] = []
-        for (name, text) in workloads {
+        for workload in selected {
+            let name = workload.label
+            let text = workload.text()
             let reference = text as NSString
-            host.view.bounds.size.width = widths[0]
-            host.view.setNeedsLayout()
+            layout.bounds.size.width = widths[0]
+            layout.setNeedsLayout()
+            stage("open through first caret", workload: name)
             let openStart = clock.now
-            guard host.synchronize(source: text, selection: NSRange(location: 0, length: 0)) else {
+            if useStock {
+                stock.text = text
+                stock.selectedRange = NSRange(location: 0, length: 0)
+            } else if !host.synchronize(source: text, selection: NSRange(location: 0, length: 0)) {
                 return "FAIL \(name) open"
             }
             let firstCaret = layoutCaret()
@@ -237,13 +279,16 @@ struct EditorWitness: App {
             var seeks: [Duration] = []
             var inserts: [Duration] = []
             var resizes: [Duration] = []
-            for sample in 1...sampleCount {
-                let approximate = (reference.length / sampleCount) * sample
-                let offset = approximate < reference.length
+            func boundary(near approximate: Int) -> Int {
+                approximate < reference.length
                     ? reference.rangeOfComposedCharacterSequence(at: approximate).location
                     : reference.length
+            }
+            for sample in 1...sampleCount {
+                let offset = boundary(near: (reference.length / sampleCount) * sample)
+                stage("seek, insert and resize sample \(sample)", workload: name)
                 let started = clock.now
-                guard host.showSelection(NSRange(location: offset, length: 0)) else {
+                guard reveal(offset) else {
                     return "FAIL \(name) seek \(sample)"
                 }
                 let caret = layoutCaret()
@@ -255,37 +300,60 @@ struct EditorWitness: App {
                 let advanced = layoutCaret()
                 inserts.append(editStart.duration(to: clock.now))
                 largestWindow = max(largestWindow, input.textStorage.length)
-                guard placed(offset + 1, at: advanced), host.snapshot.string(in: offset..<offset + 1) == "x" else {
-                    return "FAIL \(name) insertion \(sample)"
-                }
+                guard placed(offset + 1, at: advanced) else { return "FAIL \(name) insertion caret \(sample)" }
+                let inserted = useStock
+                    ? stock.textStorage.attributedSubstring(from: NSRange(location: offset, length: 1)).string
+                    : host.snapshot.string(in: offset..<offset + 1)
+                guard inserted == "x" else { return "FAIL \(name) insertion \(sample)" }
                 input.deleteBackward()
                 guard placed(offset, at: layoutCaret()) else { return "FAIL \(name) deletion \(sample)" }
 
                 let resizeStart = clock.now
-                host.view.bounds.size.width = widths[sample % widths.count]
-                host.view.setNeedsLayout()
+                let width = widths[sample % widths.count]
+                layout.bounds.size.width = width
+                layout.setNeedsLayout()
                 let resized = layoutCaret()
                 resizes.append(resizeStart.duration(to: clock.now))
-                guard placed(offset, at: resized) else { return "FAIL \(name) resize \(sample)" }
+                guard abs(input.bounds.width - width) < 1, placed(offset, at: resized) else {
+                    return "FAIL \(name) resize \(sample)"
+                }
             }
-            let selection = host.sourceSelection
+            let completed = [("seek", seeks), ("insert", inserts), ("resize", resizes)]
+            let provisional = ["\(backend) \(name), \(text.utf8.count) bytes, open \(milliseconds(open)) ms",
+                               "Source verification follows the scroll phase."] + completed.map { operation, times in
+                "\(operation) p95 \(p95(times)) ms, samples in ms \(times.map(milliseconds).joined(separator: ", "))"
+            }
+            try? provisional.joined(separator: "\n").write(
+                to: URL.documentsDirectory.appending(path: "measurement-partial.txt"), atomically: true, encoding: .utf8)
+            let selection = sourceSelection()
             var scrolls: [Duration] = []
             for sample in 0..<sampleCount {
                 let previous = host.mountedSourceRange
+                let previousY = input.contentOffset.y
+                let fraction = sample.isMultiple(of: 2) ? 0.125 : 0.875
+                stage("scroll sample \(sample + 1)", workload: name)
                 let scrollStart = clock.now
-                guard host.scroll(toDocumentFraction: sample.isMultiple(of: 2) ? 0.125 : 0.875) else {
+                if useStock {
+                    let inset = stock.adjustedContentInset
+                    let top = -inset.top
+                    let bottom = max(top, stock.contentSize.height + inset.bottom - stock.bounds.height)
+                    stock.setContentOffset(CGPoint(x: stock.contentOffset.x,
+                                                  y: top + (bottom - top) * fraction), animated: false)
+                } else if !host.scroll(toDocumentFraction: fraction) {
                     return "FAIL \(name) scroll \(sample + 1)"
                 }
-                host.view.layoutIfNeeded()
+                layout.layoutIfNeeded()
                 input.layoutIfNeeded()
                 scrolls.append(scrollStart.duration(to: clock.now))
                 largestWindow = max(largestWindow, input.textStorage.length)
-                guard host.mountedSourceRange != previous, host.sourceSelection == selection,
+                guard useStock ? abs(input.contentOffset.y - previousY) > 1 : host.mountedSourceRange != previous,
+                      sourceSelection() == selection,
                       input.contentOffset.y.isFinite else {
                     return "FAIL \(name) scroll window and selection \(sample + 1)"
                 }
             }
-            guard largestWindow <= 8_193, host.snapshot.matchesText(text) else {
+            stage("verify exact source", workload: name)
+            guard useStock ? stock.text.utf8.elementsEqual(text.utf8) : largestWindow <= 8_193 && host.snapshot.matchesText(text) else {
                 return "FAIL \(name) native window bound or exact source recovery"
             }
             var usage = rusage()
@@ -298,7 +366,7 @@ struct EditorWitness: App {
                 rows.append("  \(operation) p95 \(p95(times)) ms, samples in ms \(times.map(milliseconds).joined(separator: ", "))")
             }
         }
-        return (["PASS native UIKit source and caret layout, \(sampleCount) samples per workload"] + rows).joined(separator: "\n")
+        return (["PASS \(backend) source and caret layout, \(sampleCount) samples per workload"] + rows).joined(separator: "\n")
     }
 
     @MainActor private func verifyCodeWrap() async -> String {

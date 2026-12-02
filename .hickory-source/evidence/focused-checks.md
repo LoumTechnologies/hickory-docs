@@ -9223,4 +9223,56 @@ table edit and Undo case. Its first Undo was 86.90 ms, followed by
 both runs. Build, profiling and test receipts are under
 `target/editor-ios-undo.UGky3M/`.
 
+### Run the UIKit workloads against stock TextKit storage — 2026-12-02
+
+The optimized Swift 6 witness on `545a6561f` plus this change ran on the
+arm64 iOS 27.0 simulator with the Rust `ffi` archive. Launches use
+`--measure-stock --workload ID` or `--measure-editor --workload ID`.
+Both backends use the same source generator, font, resize sequence and
+text input replay.
+The initial stock probe discovered that text-range reveal did not move
+the viewport in this test. The final stock scroll samples use native
+vertical fractions and require a changed content offset. Rust requests
+the corresponding source fractions and requires a changed native window.
+Both preserve the source selection. These scroll samples measure their
+respective navigation paths.
+
+All four Rust runs and the stock Blazor run recovered the exact input
+bytes. The source hashes match the previous AppKit and UIKit receipts.
+Peak process RSS is measured in each launch. It includes SwiftUI,
+TextKit and the harness.
+
+| Workload | Open ms | Seek p95 ms | Insert p95 ms | Scroll p95 ms | Resize p95 ms | Peak RSS bytes |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Stock Blazor | 42.86 | 6.38 | 3.20 | 37.12 | 2.90 | 333692928 |
+| Rust Blazor | 35.97 | 114.30 | 6.68 | 44.21 | 11.49 | 284852224 |
+| Rust Blazor ×128 | 79.57 | 35.54 | 5.21 | 1.05 | 6.27 | 326696960 |
+| Rust million CRLF rows | 74.98 | 34.33 | 5.99 | 1.67 | 6.16 | 300695552 |
+| Rust oversized Unicode line | 73.11 | 32.25 | 14.26 | 1.73 | 12.70 | 390742016 |
+
+The stock Blazor process mounted nearly 238000 UTF-16 units. Each Rust
+process mounted at most 8193. Open ends at the first caret layout.
+Operation timing ends at UIKit layout or caret geometry.
+
+The runner stopped each of the three larger stock launches at 45 seconds
+without a final verdict. Blazor ×128 and million CRLF rows reached the
+third scroll sample. The oversized Unicode line reached the second
+seek, insert and resize cycle. The limit includes startup and all elapsed
+work in the launch. These runs provide no final source or peak-RSS receipt.
+
+All three stock reruns reached the same stages. The follow-up build saved
+open and the 24 completed seek, insert and resize samples for the two
+stock workloads that entered the scroll phase. Rust Blazor passed again
+with the follow-up build.
+
+| Stock workload | Open ms | Seek p95 ms | Insert p95 ms | Resize p95 ms |
+| --- | ---: | ---: | ---: | ---: |
+| Blazor ×128 | 119.82 | 7.39 | 2.20 | 2.37 |
+| Million CRLF rows | 17.50 | 3.75 | 2.09 | 2.24 |
+
+The signed binary hashes, phase receipts, raw timings and screenshots
+are in `target/editor-ios-stock-workloads.AHCsbU/verified/`. The follow-up
+binary and intermediate receipts are in
+`target/editor-ios-stock-workloads.AHCsbU/partial/`.
+
 </book:doc>
