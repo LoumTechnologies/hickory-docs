@@ -6958,6 +6958,52 @@ void measure_accessible_rows(GtkWindow *window, const std::filesystem::path &inp
     GtkWidget *weak=GTK_WIDGET(view);g_object_add_weak_pointer(G_OBJECT(view),reinterpret_cast<gpointer *>(&weak));gtk_window_set_child(window,nullptr);settle_viewport();
     g_key_file_set_boolean(receipt.get(),"lifetime","nativeViewReleased",weak==nullptr);if(weak) g_object_remove_weak_pointer(G_OBJECT(weak),reinterpret_cast<gpointer *>(&weak));memory("afterClose");
 }
+
+
+void check_accessible_row_cancellation(GtkWindow *window, const std::filesystem::path &input,
+    const std::filesystem::path &directory, std::string_view scenario) {
+    require(scenario=="stale" || scenario=="closed","Unknown row cancellation scenario");
+    require(std::filesystem::create_directory(directory),"Supply a new row cancellation directory");
+    const auto barrier=std::filesystem::absolute(directory/"partial").string();
+    g_setenv("HICKORY_A11Y_ROWS_CANCEL_BARRIER",barrier.c_str(),TRUE);
+    const auto source=native_line_input(input);auto *editor=mount(window,source);auto *view=editor_text_view(editor);
+    editor_set_native_wrap(editor,GTK_WRAP_WORD_CHAR);capture_ready_frame(window,GTK_WIDGET(view),directory/"initial.png");
+    auto *accessible=GTK_ACCESSIBLE_TEXT(view);auto *api=GTK_ACCESSIBLE_TEXT_GET_IFACE(accessible);
+    const auto point=unsigned(g_utf8_strlen(source.data(),source.size())-1);
+    const auto wait=[&](auto predicate,const char *message) {
+        const auto deadline=g_get_monotonic_time()+60*G_TIME_SPAN_SECOND;
+        while(!predicate() && g_get_monotonic_time()<deadline) { while(g_main_context_iteration(nullptr,FALSE)) {}g_usleep(1000); }
+        require(predicate(),message);
+    };
+    wait([&] {
+        if(auto *bytes=api->get_contents(accessible,0,1))g_bytes_unref(bytes);
+        if(auto *bytes=api->get_contents_at(accessible,point,GTK_ACCESSIBLE_TEXT_GRANULARITY_LINE,nullptr,nullptr))g_bytes_unref(bytes);
+        return std::filesystem::exists(barrier);
+    },"Row worker did not pause after partial output");
+    std::ifstream partial(barrier);unsigned collected=0;partial>>collected;
+    require(collected==64,"Row cancellation did not exercise actual partial collection");
+    GWeakRef weak;g_weak_ref_init(&weak,view);
+    if(scenario=="stale") {
+        g_signal_emit_by_name(view,"insert-at-cursor","Q");check_text(editor,"Q"+source);
+        auto *stale=api->get_contents_at(accessible,point,GTK_ACCESSIBLE_TEXT_GRANULARITY_LINE,nullptr,nullptr);
+        if(stale)g_bytes_unref(stale);require(!stale,"Cancelled source reused obsolete rows");
+    } else gtk_window_set_child(window,nullptr);
+    wait([&] { return std::filesystem::exists(barrier+".cancelled"); },"Partial row worker did not observe cancellation");
+    if(scenario=="stale") {
+        wait([&] {
+            auto *bytes=api->get_contents_at(accessible,point+1,GTK_ACCESSIBLE_TEXT_GRANULARITY_LINE,nullptr,nullptr);
+            if(bytes)g_bytes_unref(bytes);return bytes!=nullptr;
+        },"Current source rows did not recover after cancellation");
+        check_text(editor,"Q"+source);capture_ready_frame(window,GTK_WIDGET(view),directory/"current.png");
+        gtk_window_set_child(window,nullptr);
+    }
+    wait([&] { auto *value=g_weak_ref_get(&weak);if(value)g_object_unref(value);return value==nullptr; },"Cancelled row request retained the native view");
+    g_weak_ref_clear(&weak);
+    const auto drain=g_get_monotonic_time()+100*G_TIME_SPAN_MILLISECOND;
+    do { while(g_main_context_iteration(nullptr,FALSE)){}g_usleep(1000); } while(g_get_monotonic_time()<drain);
+    std::ofstream receipt(directory/"verified.ini");receipt<<"[cancellation]\nscenario="<<scenario<<"\npartialRows="<<collected<<"\nobserved=true\nnativeViewReleased=true\n";
+    require(bool(receipt),"Could not save cancellation receipt");
+}
 #endif
 
 int main(int argc, char **argv) {
@@ -6971,6 +7017,14 @@ int main(int argc, char **argv) {
         } catch (const std::exception &error) { std::cerr << error.what() << "\n"; return 1; }
     }
     try {
+        if (argc==5 && std::string_view(argv[1])=="--cancel-accessible-rows") {
+#if GTK_CHECK_VERSION(4, 22, 0) && defined(__linux__)
+            require(gtk_init_check(),"GTK could not open a display");auto *window=GTK_WINDOW(gtk_window_new());gtk_window_set_default_size(window,560,216);
+            check_accessible_row_cancellation(window,argv[2],argv[3],argv[4]);gtk_window_destroy(window);return 0;
+#else
+            throw std::runtime_error("Row cancellation replay requires Linux GTK 4.22+");
+#endif
+        }
         if ((argc==4 && std::string_view(argv[1])=="--accessible-row-oracle")
             || (argc==5 && std::string_view(argv[1])=="--measure-accessible-rows")) {
 #if GTK_CHECK_VERSION(4, 22, 0) && defined(__linux__)

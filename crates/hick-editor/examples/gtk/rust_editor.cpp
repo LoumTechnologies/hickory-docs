@@ -231,6 +231,7 @@ public:
     ~Editor() {
 #if GTK_CHECK_VERSION(4, 22, 0)
         cancel_accessible_logical("owner-closed");
+        cancel_accessible_rows("owner-closed");
 #endif
         if (primary_clipboard && view && gtk_widget_get_realized(GTK_WIDGET(view)))
             gtk_text_buffer_add_selection_clipboard(buffer, primary_clipboard);
@@ -563,7 +564,10 @@ public:
 #if GTK_CHECK_VERSION(4, 22, 0)
     bool accessible_active = false, accessible_diff_pending = false;
     std::shared_ptr<const AccessibleSemanticIndex> accessible_semantics;
-    std::shared_ptr<const AccessibleRowIndex> accessible_rows;
+    std::shared_ptr<const AccessibleRowIndex> accessible_rows, accessible_rows_inflight;
+    std::shared_ptr<std::atomic_bool> accessible_rows_cancel;
+    void cancel_accessible_rows(const char *reason);
+    void cancel_obsolete_accessible_rows();
     bool accessible_rows_pending = false, accessible_logical_pending = false;
     std::shared_ptr<std::atomic_bool> accessible_logical_cancel;
     std::shared_ptr<const AccessibleSemanticIndex> accessible_logical_index;
@@ -2225,7 +2229,8 @@ struct AccessibleRowsStyle {
             && equal_matrix() && pango_font_description_equal(font.get(), other.font.get()) && cairo_font_options_equal(options.get(), other.options.get());
     }
 };
-std::vector<std::pair<unsigned,unsigned>> shape_accessible_rows(std::string_view text, size_t length, const AccessibleRowsStyle &style) {
+std::vector<std::pair<unsigned,unsigned>> shape_accessible_rows(std::string_view text, size_t length, const AccessibleRowsStyle &style, const std::atomic_bool &cancel) {
+    if (cancel.load(std::memory_order_relaxed)) return {};
     if (text.size() > G_MAXINT || length >= G_MAXINT) return {};
     const bool separators = text.find("\xe2\x80\xa8") != std::string_view::npos
         || text.find("\xe2\x80\xa9") != std::string_view::npos;
@@ -2251,9 +2256,24 @@ std::vector<std::pair<unsigned,unsigned>> shape_accessible_rows(std::string_view
     };
     if (!visit_native_paragraph_rows(text,context.get(),style.width,style.indent,style.wrap,style.tabs.get(),
         [&](size_t base, const PangoLayoutLine *line) {
+            if (cancel.load(std::memory_order_relaxed)) return false;
             const auto first=advance(base+size_t(line->start_index));
             const auto last=advance(base+size_t(line->start_index)+size_t(line->length));
             rows.emplace_back(first,last);
+            // Opt-in lifecycle witness: pause after real partial output exists.
+            if (rows.size()==64) if (const auto *barrier=g_getenv("HICKORY_A11Y_ROWS_CANCEL_BARRIER")) {
+                if (!g_file_test(barrier,G_FILE_TEST_EXISTS)) {
+                    if (!g_file_set_contents(barrier,"64",2,nullptr)) return false;
+                    const auto deadline=g_get_monotonic_time()+5*G_TIME_SPAN_SECOND;
+                    while (!cancel.load(std::memory_order_relaxed) && g_get_monotonic_time()<deadline) g_usleep(1000);
+                    if (cancel.load(std::memory_order_relaxed)) {
+                        const auto marker=std::string(barrier)+".cancelled";
+                        g_file_set_contents(marker.c_str(),"64",2,nullptr);
+                        return false;
+                    }
+                    return false;
+                }
+            }
             return true;
         })) return {};
     return rows;
@@ -2270,16 +2290,32 @@ struct AccessibleRowsRequest {
     std::shared_ptr<AccessibleRowIndex> result;
     std::shared_ptr<const AccessibleDisplayText> display;
     size_t first, last, length;
+    std::shared_ptr<std::atomic_bool> cancel;
     AccessibleRowsRequest(GtkTextView *widget, std::shared_ptr<AccessibleRowIndex> result,
-        std::shared_ptr<const AccessibleDisplayText> display, size_t first, size_t last, size_t length)
-        : result(std::move(result)), display(std::move(display)), first(first), last(last), length(length) { g_weak_ref_init(&view, G_OBJECT(widget)); }
+        std::shared_ptr<const AccessibleDisplayText> display, size_t first, size_t last, size_t length, std::shared_ptr<std::atomic_bool> cancel)
+        : result(std::move(result)), display(std::move(display)), first(first), last(last), length(length), cancel(std::move(cancel)) { g_weak_ref_init(&view, G_OBJECT(widget)); }
     ~AccessibleRowsRequest() {
         g_weak_ref_clear(&view); result.reset(); display.reset();
         if (g_getenv("HICKORY_A11Y_TRACE_DELTA")) g_printerr("A11Y_ROWS request-released\n");
     }
 };
+void Editor::cancel_accessible_rows(const char *reason) {
+    if (accessible_rows_cancel && !accessible_rows_cancel->exchange(true, std::memory_order_relaxed)
+        && g_getenv("HICKORY_A11Y_TRACE_DELTA"))
+        g_printerr("A11Y_ROWS cancel_requested token=%p reason=%s\n",
+            static_cast<const void *>(accessible_rows_cancel.get()), reason);
+}
+void Editor::cancel_obsolete_accessible_rows() {
+    if (!accessible_rows_inflight) return;
+    const auto current = AccessibleRowsStyle::capture(view);
+    if (!current || !accessible_rows_inflight->style->same(*current)
+        || !hick_editor_snapshot_matches(accessible_rows_inflight->source.get(), published_snapshot())
+        || installing || grouping || pending || preediting || ime_checkpoint)
+        cancel_accessible_rows("source-style-or-provisional");
+}
 std::optional<std::pair<unsigned, unsigned>> accessible_visual_range(Editor &editor,
     const std::shared_ptr<const AccessibleSemanticIndex> &index, const AccessibleSemanticIndex::Paragraph &paragraph, unsigned local) {
+    editor.cancel_obsolete_accessible_rows();
     if (editor.installing || editor.grouping || editor.pending || editor.preediting || editor.ime_checkpoint) {
         gtk_accessible_update_state(GTK_ACCESSIBLE(editor.view), GTK_ACCESSIBLE_STATE_BUSY, TRUE, -1);
         return {};
@@ -2302,6 +2338,8 @@ std::optional<std::pair<unsigned, unsigned>> accessible_visual_range(Editor &edi
     auto result = std::make_shared<AccessibleRowIndex>();
     result->source = std::move(source); result->line = paragraph.source;
     result->style = style;
+    editor.accessible_rows_inflight = result;
+    editor.accessible_rows_cancel = std::make_shared<std::atomic_bool>(false);
     auto *task = g_task_new(nullptr, nullptr, +[](GObject *, GAsyncResult *answer, gpointer) {
         auto &request = *static_cast<AccessibleRowsRequest *>(g_task_get_task_data(G_TASK(answer)));
         const auto completed = g_task_propagate_boolean(G_TASK(answer), nullptr);
@@ -2316,27 +2354,35 @@ std::optional<std::pair<unsigned, unsigned>> accessible_visual_range(Editor &edi
             if (!completed) request.result->rows.clear();
             const bool current_style = current && request.result->style->same(*current);
             const bool current_source = hick_editor_snapshot_matches(request.result->source.get(), editor->published_snapshot());
-            const bool cache = current_style && current_source
+            const bool cancelled = request.cancel->load(std::memory_order_relaxed);
+            const bool cache = !cancelled && current_style && current_source
                 && !editor->installing && !editor->grouping && !editor->pending && !editor->preediting && !editor->ime_checkpoint;
             if (g_getenv("HICKORY_A11Y_TRACE_DELTA"))
                 g_printerr("A11Y_ROWS delivery time_us=%" G_GINT64_FORMAT " source=%d style=%d cached=%d supported=%d\n",
                     g_get_monotonic_time(), current_source, current_style, cache, completed);
+            if (g_getenv("HICKORY_A11Y_TRACE_DELTA"))
+                g_printerr("A11Y_ROWS outcome cancelled=%d rows=%zu\n", cancelled, request.result->rows.size());
             if (cache) editor->accessible_rows = request.result;
             editor->accessible_rows_pending = false;
+            editor->accessible_rows_inflight.reset(); editor->accessible_rows_cancel.reset();
             editor->accessibility_changed();
         } else if (g_getenv("HICKORY_A11Y_TRACE_DELTA")) g_printerr("A11Y_ROWS discard=owner-gone\n");
         g_object_unref(widget);
     }, nullptr);
     if (g_getenv("HICKORY_A11Y_TRACE_DELTA")) g_printerr("A11Y_ROWS request-queued\n");
     g_task_set_task_data(task, new AccessibleRowsRequest(editor.view, std::move(result), index->display,
-        paragraph.byte_first, paragraph.byte_last, paragraph.scalar_length),
+        paragraph.byte_first, paragraph.byte_last, paragraph.scalar_length, editor.accessible_rows_cancel),
         +[](gpointer value) { delete static_cast<AccessibleRowsRequest *>(value); });
     g_task_run_in_thread(task, +[](GTask *task, gpointer, gpointer value, GCancellable *) {
         auto &request = *static_cast<AccessibleRowsRequest *>(value);
         const auto &text = request.display->text;
         if (request.first <= request.last && request.last <= text.size())
             request.result->rows = shape_accessible_rows(std::string_view(text).substr(request.first, request.last - request.first),
-                request.length, *request.result->style);
+                request.length, *request.result->style, *request.cancel);
+        if (request.cancel->load(std::memory_order_relaxed)) request.result->rows.clear();
+        if (g_getenv("HICKORY_A11Y_TRACE_DELTA"))
+            g_printerr("A11Y_ROWS worker-end cancelled=%d rows=%zu capacity=%zu\n",
+                request.cancel->load(std::memory_order_relaxed), request.result->rows.size(), request.result->rows.capacity());
         g_task_return_boolean(task, !request.result->rows.empty());
     });
     g_object_unref(task);
@@ -2499,6 +2545,7 @@ std::unique_ptr<SourceAccessibleDelta> source_accessible_delta(const SourceAcces
 }
 
 void Editor::accessibility_changed() {
+    if (view) cancel_obsolete_accessible_rows();
     if (view && accessible_logical_index && (accessible_semantics != accessible_logical_index
         || !hick_editor_projection_matches(accessible_logical_index->coordinates.get(), published_snapshot())
         || accessible_logical_index->language != accessible_language(view)))
