@@ -378,6 +378,56 @@ Wayland, and other explicitly unverified cases in the record remain visible
 follow-ups. Platform variants such as Android ARM/16 KB pages are additional
 unverified configurations, not evidence that the tested x86_64 emulator failed.
 
+### Carry inferred omitted brackets in the GTK prototype — 2026-12-01
+
+The current-host private prototype now discovers paired brackets from the actual
+paragraph using FriBidi bracket identities. It matches them in each isolating
+run sequence at the same explicit embedding level, then carries openers whose
+matching closer remains in the mounted slice. These controls retain duplicate
+source positions. The owned, noneditable context tag sets font size zero, keeping
+bidi input present without visible glyphs or advance. No fixture-specific forced
+opener is used. The source-to-native boundary rules and transactional source
+publication remain those of the current host.
+
+The first inferred version fixes the original bracket failure and passes nested,
+Unicode, already-closed-pair and numeric-body controls, but still fails the
+Arabic-numeral-before-opener control with 546 different pixels. Its predecessor
+was the last strong letter, which does not represent the numeric context used
+by bracket resolution. The revised v4 candidate maintains a separate numeric
+predecessor for bracket prefixes, while keeping the existing strong predecessor
+for the boundary's weak-character context.
+
+All six v4 bracket cases now pass strict whole-row, pointer, twelve-point grid,
+dedicated bracket target, zero-prefix-advance and physical RGBA comparisons,
+with zero differing pixels. Each then passes native insertion at the first
+source character after the prefix, exact insertion Undo, raw Unicode/CRLF Copy,
+Select All/Backspace with an empty native buffer, and full-selection Undo/Copy.
+The v4 accessible visual profile also passes all 125 stock comparisons, six
+balanced worker requests/releases and widget-gone rejection after native close.
+These are plain X11/Cairo scoped prototype results. All seven v4 native processes
+exit zero without timeout and reap their X servers.
+
+Do not call general paired-bracket handling complete yet. The private algorithm
+rescans matched pairs at each row and retains prefix strings per row; bound its
+cost before using it on adversarial bracket-heavy documents. Check bracket-depth
+overflow, resolved preceding brackets, NSMs and numbers across run boundaries,
+explicit embedding/isolate crossings, partial slices that omit closers, font
+fallback and accessibility geometry while bracket prefixes are active. Preserve
+the pending style, paragraph-position, lifetime, IME and peer checks. The earlier
+failing receipts remain useful controls; no production adapter changed here.
+
+Transfer ignored `target/editor-handoff/gtk-inferred-bracket-context.tar.gz`
+separately if resuming the Linux prototype elsewhere; SHA-256
+`a72ea7a7707691e9ca477bc5ab493887fe0c4669d86efefe445e6ab609b57284`.
+It retains v3/v4 adapters and binaries, private verifier, raw passing/failing
+receipts and inference/link/run/audit helpers. Existing GTK SDK and plain Rust
+library dependencies are not bundled. For v4 edit replays use
+`HICKORY_TEST_PREFIX_EDITS=1`, the context receipt helper and
+`--wrapped-eof-physical-raster-only` with each recorded bracket context.
+The Mac-native procedure and full cross-platform goal above remain outstanding;
+Git push transfers this handoff, not the ignored Linux archive. Broad regression
+monitoring stays with the maintainer: `just checks-status`.
+
 ### Verify current-host prefix edits and expose the bracket gap — 2026-12-01
 
 A focused private verifier built against the current v2 GTK port exercises the
