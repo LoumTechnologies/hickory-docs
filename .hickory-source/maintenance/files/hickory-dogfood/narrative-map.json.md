@@ -144137,6 +144137,22 @@ The entry below owns this output. Its metadata is separate from semantic verific
       "original_range": null
     },
     {
+      "id": "editor-gtk-han-reference",
+      "output": "crates/hick-editor/examples/gtk/verify.cpp",
+      "page": ".hickory-source/mechanisms/crates/hick-editor/gtk-host.md",
+      "symbol": "Derive uniform Han row counts and baseline-aligned reference coordinates from a small unmodified stock layout",
+      "basis": "explained-behavior",
+      "original_range": null
+    },
+    {
+      "id": "editor-gtk-middle-reference-mount",
+      "output": "crates/hick-editor/examples/gtk/verify.cpp",
+      "page": ".hickory-source/mechanisms/crates/hick-editor/gtk-host.md",
+      "symbol": "Mount the stock reference and require current complete native rows before geometry and raster comparisons",
+      "basis": "explained-behavior",
+      "original_range": null
+    },
+    {
       "id": "editor-gtk-native-row-reachability",
       "output": "crates/hick-editor/examples/gtk/rust_editor.cpp",
       "page": ".hickory-source/mechanisms/crates/hick-editor/gtk-host.md",

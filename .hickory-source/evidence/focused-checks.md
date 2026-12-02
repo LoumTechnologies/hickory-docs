@@ -8755,4 +8755,63 @@ executables and Rust libraries are not bundled. General spans without eligible
 whitespace, other fonts/scales, system IME/peers, screen-reader usability and
 native Apple/Windows work remain open with the full original goal.
 
+### Wrap unspaced Han text and preserve fallback-font prefix phase — 2026-12-02
+
+The native item helper now also admits a non-whitespace character when Pango
+permits line breaks on both sides, retaining cursor boundaries on both sides.
+This creates small shaping items in an unspaced Han paragraph without inserting
+bytes or losing paragraph bidi context. A native-only probe wraps 30000 Han
+characters but collapses 930000 to one row without item boundaries, in either
+direction; forced native item attributes restore its row count. That exploration
+is not the final embedded-editor witness.
+
+A separate pre-existing defect also reproduced in the unchanged shipping adapter
+with a 60000-character Han input: source hits match but the native cursor differs
+by one pixel and raster by 19344 pixels. The hidden zero-size context prefix's
+actual first-row ascent differs from the cached whole-paragraph ascent. A Pango
+model shows that the old rise leaves later rows missing the 783-unit global
+phase. Substituting maximum font metrics or retaining the first directional mark's
+normal size did not solve it. The maintained host instead measures the actual
+first row with the zero-size prefix and current guarded native style, then uses
+that ascent plus phase. The probe is limited to a complete first row within 4096
+native scalars; unavailable/oversized rows retain the earlier cached-ascent path.
+In the final medium case it measures 44 characters, cached ascent 15837 and
+mounted ascent 16847. No document-wide or whole-window metric probe is added.
+
+`HICKORY_TEST_PERIODIC_GLYPHS=han` constructs 930000 U+4E2D characters (about
+2.79 MB), with the existing LTR/RTL and shared/standalone LINE variants. A small
+unmodified stock layout establishes its uniform interior row length; a shorter
+stock reference preserves the final-row remainder and a whole 1024-row baseline
+period. Require every complete interior row's period, predicted full native row
+count, cursor rectangles, 16 source hits, exact LINE bytes and every viewport
+pixel. At the recorded font, row step is 40, displacement 10240 rows/409600
+scalars, and integer stock margin 197690 pixels. LF cases have 23252 rendered
+rows including the final empty row and 23251 accessible paragraph rows. The
+queried LINE is 464964..465004. Scene receipts retain these model parameters.
+
+Seven final focused processes pass: plain Han LTR standalone LINE, plain Han RTL
+shared LINE, full-feature Han RTL standalone LINE, medium Han against complete
+stock text, Latin standalone LINE, LTR EM-space standalone LINE, and physical EOF
+raster with nested isolate context. All retain their existing source/history and
+strict raster/geometry gates; six middle profiles have zero differing pixels and
+prefix typing, Backspace, Undo/Redo and whole-source deletion/restoration pass.
+Two pre-fix controls fail the expected large-row-count and medium-cursor gates.
+All positives exit 0, controls exit 1, without timeout; owned Xvfb exits are 0.
+The final Han capture was inspected and displays actual Han glyphs. Serialized
+nodes identify `Noto Sans Mono CJK JP 13.333px`; its font file hash is retained.
+
+Rejected experiments remain separate: natural item boundaries alone passed LINE
+and geometry but failed pixels against the shortened reference; empty font-feature
+tags did not repair the giant stock layout. Neither is accepted as a workaround.
+The uniform-Han reference is fixture-specific, and these concurrent API runs do
+not establish performance, arbitrary CJK prose/fonts, huge-cluster phase, system
+IME/peers, external screen-reader behavior or other native platforms.
+
+Transfer `target/editor-handoff/gtk-han-wrap-and-prefix.tar.gz` separately,
+SHA-256 `2bcdd315e79c592e6365fe7464dcb815b691d703e741737fdf3e0de06373cddc`. Source/runtime/font hashes,
+actual fixture hashes checked against scenes, raw final/control/exploratory
+captures, candidate sources and replay helpers are retained. SDK, binaries,
+Rust libraries and fonts are not bundled. Keep the original cross-platform goal
+open; monitor broad post-commit checks with `just checks-status`.
+
 </book:doc>

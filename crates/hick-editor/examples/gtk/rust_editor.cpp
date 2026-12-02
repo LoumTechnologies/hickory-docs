@@ -292,7 +292,8 @@ NativeItemAttributes native_item_attributes(std::string_view text,size_t charact
         if(!(scalar%1024) && cancelled())return NativeItemAttributes(nullptr,pango_attr_list_unref);
         const auto byte=size_t(at-text.data());
         const auto c=g_utf8_get_char(at);
-        if(byte-first>=8192 && g_unichar_isspace(c) && !g_unichar_iscntrl(c) && c!=0x2028 && c!=0x2029 && positions[scalar].is_cursor_position
+        const bool whitespace=g_unichar_isspace(c) && !g_unichar_iscntrl(c) && c!=0x2028 && c!=0x2029;
+        if(byte-first>=8192 && (whitespace || positions[scalar].is_line_break) && positions[scalar].is_cursor_position
             && positions[scalar+1].is_cursor_position && positions[scalar+1].is_line_break) {
             append(first,byte);first=size_t(g_utf8_next_char(at)-text.data());
         }
@@ -1801,7 +1802,32 @@ void Editor::apply_native_row_direction() {
         if (row != native_rows->starts.end() && *row == boundaries.front()) {
             const auto index = size_t(row-native_rows->starts.begin());
             const int phase = int(native_rows->origins.at(index) % PANGO_SCALE);
-            if (phase) rise = native_rows->ascents.at(index) + phase;
+            if (phase) {
+                int ascent=native_rows->ascents.at(index);
+                const auto next=index+1<native_rows->starts.size() ? native_rows->starts[index+1] : boundaries.back();
+                const auto edge=std::lower_bound(boundaries.begin()+native_context_prefix,boundaries.end(),next);
+                const auto count=size_t(edge-boundaries.begin());
+                if(edge!=boundaries.end() && count<=4096) {
+                    GtkTextIter end;gtk_text_buffer_get_iter_at_offset(buffer,&end,int(count));
+                    const std::unique_ptr<char,decltype(&g_free)> text(gtk_text_buffer_get_text(buffer,&first,&end,TRUE),g_free);
+                    const auto style=NativeRowsStyle::capture(view);
+                    if(text && style && native_rows_style && native_rows_style->same(*style)) {
+                        const std::unique_ptr<PangoLayout,decltype(&g_object_unref)> layout(pango_layout_new(gtk_text_view_get_ltr_context(view)),g_object_unref);
+                        pango_layout_set_text(layout.get(),text.get(),-1);pango_layout_set_width(layout.get(),style->width*PANGO_SCALE);pango_layout_set_indent(layout.get(),style->indent*PANGO_SCALE);pango_layout_set_tabs(layout.get(),style->tabs.get());
+                        pango_layout_set_wrap(layout.get(),style->wrap==GTK_WRAP_CHAR ? PANGO_WRAP_CHAR : style->wrap==GTK_WRAP_WORD ? PANGO_WRAP_WORD : PANGO_WRAP_WORD_CHAR);
+                        const std::unique_ptr<PangoAttrList,decltype(&pango_attr_list_unref)> attrs(pango_attr_list_new(),pango_attr_list_unref);
+                        auto *size=pango_attr_size_new(0);size->start_index=0;size->end_index=unsigned(g_utf8_offset_to_pointer(text.get(),native_context_prefix)-text.get());pango_attr_list_insert(attrs.get(),size);pango_layout_set_attributes(layout.get(),attrs.get());
+                        if(auto *line=pango_layout_get_line_readonly(layout.get(),0)) {
+                            PangoRectangle logical;pango_layout_line_get_extents(line,nullptr,&logical);const auto measured=-int64_t(logical.y);
+                            if(measured>=0 && measured<=G_MAXINT-phase) {
+                                ascent=int(measured);
+                                if(g_getenv("HICKORY_EDITOR_TRACE_LAYOUT"))g_printerr("NATIVE_PREFIX_METRICS chars=%zu cached=%d measured=%d\n",count,native_rows->ascents.at(index),ascent);
+                            }
+                        }
+                    }
+                }
+                rise=ascent+phase;
+            }
             if (g_getenv("HICKORY_EDITOR_TRACE_LAYOUT")) g_printerr("NATIVE_PHASE source=%zu phase=%d ascent=%d rise=%d\n",boundaries.front(),phase,native_rows->ascents.at(index),rise);
         }
     }

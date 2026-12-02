@@ -378,6 +378,28 @@ Wayland, and other explicitly unverified cases in the record remain visible
 follow-ups. Platform variants such as Android ARM/16 KB pages are additional
 unverified configurations, not evidence that the tested x86_64 emulator failed.
 
+### Wrap unspaced Han rows and preserve fallback-font reading geometry — 2026-12-02
+
+The native item helper accepts natural line-break boundaries on both sides of a
+character, with the existing grapheme guards, so a 930000-character unspaced Han
+paragraph no longer collapses to one row. A separate existing Han rendering bug
+needed the mounted zero-size prefix's first-row ascent rather than the cached
+whole-paragraph ascent. That metric probe is bounded to a complete row within
+4096 native scalars; oversized/unavailable rows retain the earlier fallback.
+
+Seven focused cases pass, including plain/full Han LTR/RTL shared/standalone
+LINE, smaller complete-stock Han, Latin/EM-space compatibility and nested
+isolates. Exact pixels, cursor/hit geometry, LINE bytes, source/selection/viewport
+and prefix history pass. Two pre-fix controls fail the intended row/cursor gates.
+Use `HICKORY_TEST_PERIODIC_GLYPHS=han` with the existing periodic profile. Its
+uniform reference derives the actual font's row period; it is not a generic CJK
+oracle. The recorded fallback font is Noto Sans Mono CJK JP at 13.333px.
+
+Transfer `target/editor-handoff/gtk-han-wrap-and-prefix.tar.gz` separately,
+SHA-256 `2bcdd315e79c592e6365fe7464dcb815b691d703e741737fdf3e0de06373cddc`. Raw successes, rejected
+experiments, font/source/runtime identities and replay helpers are retained.
+Continue the original general wrapping/rich/loading and Apple/Windows checks.
+
 ### Preserve Unicode word spaces across both native GTK row paths — 2026-12-02
 
 The native item helper now accepts Unicode whitespace with the same whole-
