@@ -6189,6 +6189,115 @@ void check_horizontal_source(GtkWindow *window, const std::filesystem::path &dir
     std::cout << "GTK global horizontal source traversal retained Unicode, directed selection, source history and wrap policy\n";
 }
 
+void check_accessible_language_cancel(GtkWindow *window, const std::filesystem::path &input,
+    const std::filesystem::path &directory) {
+#if GTK_CHECK_VERSION(4, 22, 0)
+    require(std::filesystem::create_directory(directory), "Supply a new language-cancel directory");
+    std::ifstream file(input, std::ios::binary); require(bool(file), "Could not read language-cancel input");
+    const std::string source((std::istreambuf_iterator<char>(file)), {});
+    require(source.size() >= 1000000 && source.starts_with("café "), "Language-cancel replay needs the oversized Unicode fixture");
+    std::string expected; expected.reserve(source.size());
+    for (size_t at = 0; at < source.size(); ++at) {
+        if (source[at] == '\r' && at + 1 < source.size() && source[at + 1] == '\n') { expected += '\n'; ++at; }
+        else if (source[at] == '\r') expected += "␍";
+        else if (!source[at]) expected += "␀";
+        else expected += source[at];
+    }
+    using Bytes = std::unique_ptr<GBytes, decltype(&g_bytes_unref)>;
+    const auto text_of = [](GBytes *bytes) {
+        gsize count = 0; const auto *data = static_cast<const char *>(g_bytes_get_data(bytes, &count));
+        if (count && !data[count - 1]) --count;
+        return std::string(data, count);
+    };
+    size_t prefix = 256;
+    while ((static_cast<unsigned char>(source[prefix]) & 0xc0) == 0x80) --prefix;
+    auto *stock = mount_stock_view(window, source.substr(0, prefix), GTK_WRAP_NONE);
+    const auto stock_language = std::string(pango_language_to_string(pango_context_get_language(gtk_text_view_get_ltr_context(stock))));
+    auto *stock_api = GTK_ACCESSIBLE_TEXT_GET_IFACE(GTK_ACCESSIBLE_TEXT(stock));
+    unsigned stock_first = 0, stock_last = 0;
+    const Bytes oracle(stock_api->get_contents_at(GTK_ACCESSIBLE_TEXT(stock), 0, GTK_ACCESSIBLE_TEXT_GRANULARITY_WORD,
+        &stock_first, &stock_last), g_bytes_unref);
+    require(bool(oracle), "Stock prefix WORD oracle is unavailable");
+    const auto stock_word = text_of(oracle.get());
+    auto *editor = mount(window, source); auto *view = editor_text_view(editor);
+    editor_set_native_wrap(editor, GTK_WRAP_NONE); await_document_coordinates(editor);
+    const auto revision = editor_capture_source(editor);
+    const auto selection = editor_source_selection(editor).value();
+    const auto x = gtk_adjustment_get_value(gtk_scrollable_get_hadjustment(GTK_SCROLLABLE(view)));
+    const auto y = gtk_adjustment_get_value(gtk_scrollable_get_vadjustment(GTK_SCROLLABLE(view)));
+    auto *accessible = GTK_ACCESSIBLE_TEXT(view); auto *api = GTK_ACCESSIBLE_TEXT_GET_IFACE(accessible);
+    auto *context = gtk_text_view_get_ltr_context(view); auto *original = pango_context_get_language(context);
+    const std::string language = pango_language_to_string(original);
+    require(language == stock_language, "Stock and embedded language contexts differ");
+    const auto exact_text = [&] {
+        const Bytes bytes(api->get_contents(accessible, 0, G_MAXUINT), g_bytes_unref);
+        if (!bytes) return false;
+        gsize count = 0; const auto *data = static_cast<const char *>(g_bytes_get_data(bytes.get(), &count));
+        return std::string_view(data, count) == expected;
+    };
+    const auto text_until = g_get_monotonic_time() + 15 * G_TIME_SPAN_SECOND;
+    while (!exact_text() && g_get_monotonic_time() < text_until) {
+        while (g_main_context_iteration(nullptr, FALSE)) {} g_usleep(1000);
+    }
+    require(exact_text(), "Committed text did not become readable before language replay");
+    { std::ofstream ready(directory / "ready.json"); ready << "{\"inputBytes\":" << source.size() << "}\n"; }
+    const auto request_until = g_get_monotonic_time() + 15 * G_TIME_SPAN_SECOND;
+    while (!std::filesystem::exists(directory / "language-request") && g_get_monotonic_time() < request_until) {
+        while (g_main_context_iteration(nullptr, FALSE)) {} g_usleep(1000);
+    }
+    require(std::filesystem::exists(directory / "language-request"), "No external language request during Pango");
+    capture_ready_frame(window, GTK_WIDGET(view), directory / "before.png");
+    const char *alternate = language == "fr" ? "ja" : "fr";
+    const auto changed = g_get_monotonic_time();
+    pango_context_set_language(context, pango_language_from_string(alternate));
+    const Bytes stale(api->get_contents_at(accessible, 0, GTK_ACCESSIBLE_TEXT_GRANULARITY_WORD, nullptr, nullptr), g_bytes_unref);
+    require(!stale && exact_text(), "Temporary language exposed old boundaries or hid readable text");
+    pango_context_set_language(context, original);
+    const Bytes resumed(api->get_contents_at(accessible, 0, GTK_ACCESSIBLE_TEXT_GRANULARITY_WORD, nullptr, nullptr), g_bytes_unref);
+    const auto reverted = g_get_monotonic_time();
+    require(!resumed && exact_text(), "Unfinished original boundaries became available during round trip");
+    g_printerr("LANGUAGE_CANCEL changed_us=%" G_GINT64_FORMAT " reverted_us=%" G_GINT64_FORMAT "\n", changed, reverted);
+    unsigned first = 0, last = 0;
+    Bytes word(nullptr, g_bytes_unref);
+    const auto ready_until = g_get_monotonic_time() + 30 * G_TIME_SPAN_SECOND;
+    bool ready = false;
+    do {
+        while (g_main_context_iteration(nullptr, FALSE)) {} g_usleep(1000);
+        word.reset(api->get_contents_at(accessible, 0, GTK_ACCESSIBLE_TEXT_GRANULARITY_WORD, &first, &last));
+        auto *failure = gtk_test_accessible_check_state(GTK_ACCESSIBLE(view), GTK_ACCESSIBLE_STATE_BUSY, FALSE);
+        ready = word && failure == nullptr; g_free(failure);
+    } while (!ready && g_get_monotonic_time() < ready_until);
+    require(ready && first == stock_first && last == stock_last && text_of(word.get()) == stock_word,
+        "Current language WORD differs from stock after cancellation");
+    check_text(editor, source);
+    const auto after = editor_source_selection(editor).value();
+    require(hick_editor_snapshot_matches(revision.get(), editor_snapshot(editor)) && selection.anchor == after.anchor
+        && selection.caret == after.caret, "Language cancellation changed source revision or selection");
+    require(x == gtk_adjustment_get_value(gtk_scrollable_get_hadjustment(GTK_SCROLLABLE(view)))
+        && y == gtk_adjustment_get_value(gtk_scrollable_get_vadjustment(GTK_SCROLLABLE(view))), "Language cancellation moved reading position");
+    capture_ready_frame(window, GTK_WIDGET(view), directory / "after.png");
+    const auto released_until = g_get_monotonic_time() + 10 * G_TIME_SPAN_SECOND;
+    while (!std::filesystem::exists(directory / "release-observed") && g_get_monotonic_time() < released_until) {
+        while (g_main_context_iteration(nullptr, FALSE)) {} g_usleep(1000);
+    }
+    require(std::filesystem::exists(directory / "release-observed"), "No audited language-task release");
+    const std::unique_ptr<GKeyFile, decltype(&g_key_file_unref)> receipt(g_key_file_new(), g_key_file_unref);
+    g_key_file_set_uint64(receipt.get(), "input", "bytes", source.size());
+    char *hash = g_compute_checksum_for_data(G_CHECKSUM_SHA256, reinterpret_cast<const guchar *>(source.data()), source.size());
+    g_key_file_set_string(receipt.get(), "input", "sha256", hash); g_free(hash);
+    g_key_file_set_string(receipt.get(), "language", "original", language.c_str());
+    g_key_file_set_string(receipt.get(), "language", "temporary", alternate);
+    g_key_file_set_int64(receipt.get(), "run", "changedUs", changed);
+    g_key_file_set_int64(receipt.get(), "run", "revertedUs", reverted);
+    g_key_file_set_uint64(receipt.get(), "word", "start", first); g_key_file_set_uint64(receipt.get(), "word", "end", last);
+    g_key_file_set_string(receipt.get(), "word", "text", stock_word.c_str());
+    g_key_file_set_boolean(receipt.get(), "result", "stockWordAndUnchangedSourceSelectionReading", TRUE);
+    require(g_key_file_save_to_file(receipt.get(), (directory / "language.ini").c_str(), nullptr), "Could not save language-cancel result");
+#else
+    throw std::runtime_error("Language cancellation replay needs GTK 4.22");
+#endif
+}
+
 void benchmark_gtk(const char *input, const char *output, bool wheel_replay = false) {
     const auto directory = std::filesystem::path(output);
     require(std::filesystem::create_directory(directory), "Supply a new GTK benchmark directory");
@@ -6566,6 +6675,12 @@ int main(int argc, char **argv) {
     try {
         if (argc == 6 && std::string_view(argv[1]) == "--ime-room-client")
             return service_ime_client(argv[2], argv[3], argv[4], static_cast<uint32_t>(std::stoul(argv[5])));
+        if (argc == 4 && std::string_view(argv[1]) == "--accessibility-language-cancel") {
+            require(gtk_init_check(), "GTK could not open a display");
+            auto *window = GTK_WINDOW(gtk_window_new()); gtk_window_set_default_size(window, 560, 216);
+            check_accessible_language_cancel(window, argv[2], argv[3]);
+            gtk_window_destroy(window); return 0;
+        }
         if (argc == 4 && std::string_view(argv[1]) == "--accessibility-logical-close") {
             require(gtk_init_check(), "GTK could not open a display");
             auto *window = GTK_WINDOW(gtk_window_new()); gtk_window_set_default_size(window, 560, 216);

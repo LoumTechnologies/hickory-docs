@@ -2006,12 +2006,14 @@ void Editor::prepare_accessible_logical() {
         if (auto *editor = static_cast<Editor *>(g_object_get_data(G_OBJECT(widget), owner_key))) {
             const std::unique_ptr<GtkWidget, decltype(&g_object_unref)> keep(GTK_WIDGET(g_object_ref(editor->root)), g_object_unref);
             const bool current_source = hick_editor_snapshot_matches(request.source.get(), editor->published_snapshot());
-            const bool admit = result && !logical_cancelled(*request.cancel) && current_source && editor->accessible_semantics == request.index
-                && request.index->language == accessible_language(editor->view)
+            const bool current_index = editor->accessible_semantics == request.index;
+            const bool current_language = request.index->language == accessible_language(editor->view);
+            const bool cancelled = logical_cancelled(*request.cancel);
+            const bool admit = result && !cancelled && current_source && current_index && current_language
                 && !editor->installing && !editor->grouping && !editor->pending && !editor->preediting && !editor->ime_checkpoint;
             if (g_getenv("HICKORY_A11Y_TRACE_DELTA"))
-                g_printerr("A11Y_LOGICAL job=%p stage=deliver time_us=%" G_GINT64_FORMAT " source=%d admitted=%d\n",
-                    static_cast<const void *>(&request), g_get_monotonic_time(), current_source, admit);
+                g_printerr("A11Y_LOGICAL job=%p stage=deliver time_us=%" G_GINT64_FORMAT " source=%d admitted=%d index=%d language=%d cancelled=%d\n",
+                    static_cast<const void *>(&request), g_get_monotonic_time(), current_source, admit, current_index, current_language, cancelled);
             if (admit) editor->accessible_semantics = std::shared_ptr<const AccessibleSemanticIndex>(std::move(result));
             editor->accessible_logical_pending = false;
             editor->accessible_logical_cancel.reset(); editor->accessible_logical_index.reset();

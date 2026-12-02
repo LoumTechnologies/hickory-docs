@@ -7143,4 +7143,56 @@ then `python3 helpers/hickory-audit-logical-cancel.py NEW_DIRECTORY`.
 Continue the native Mac/Windows plan above. Broad regressions and post-commit
 status monitoring remain with the maintainer: `just checks-status`.
 
+### Keep cancellation final after GTK language reversion — 2026-12-01
+
+The maintained `--accessibility-language-cancel INPUT NEW_DIRECTORY` witness
+changes the Pango context language during an actual oversized Pango call, then
+reverts it without pumping GTK between the two logical queries. It uses the
+15 MB Unicode fixture, keeps committed GetText readable and requires unfinished
+WORD queries to refuse. The callback diagnostics now expose source, index,
+language and cancellation predicates separately; their acceptance conditions
+remain unchanged.
+
+Both full and ffi-only GTK builds pass the C → fr → C round trip on private
+X11/Cairo. At the abandoned job's delivery, source=1, index=1 and language=1 have
+all returned, but cancelled=1 and admitted=0. Its partial-result capacities are
+zero. Fresh work then reports admitted=1/cancelled=0 and matches a mounted stock
+prefix's first WORD: scalar range 0..7, including the trailing space after the
+bee (11 UTF-8 bytes). Native source revision, authored bytes, collapsed head
+selection and reading origin remain unchanged. Both requests are released before
+the external driver acknowledges completion. These are API-level context-language
+checks, not system IME, locale selection, arbitrary languages, nonzero reading
+positions or screen-reader acceptance.
+
+The private noncooperative control ignores the token. Its source/index/language
+also return, and it admits the abandoned request with all three matching.
+Its native first-WORD/source checks still exit zero; the strict cancellation
+audit exits 1 with `Cancelled request admitted after language reversion`, as
+expected. This exposes the specific race that ordinary stale-source checks do
+not exercise. The control driver records the expected audit failure and allows
+the native witness to finish rather than reporting an artificial timeout.
+
+The rebuilt full host also passes the physical-X11-key source-cancellation
+replay and its strict Pango-entry, current-text/LINE, source/selection and balanced
+release audit. The rebuilt plain host passes the existing 100-comparison logical
+profile, including immediate reuse of already-complete cached boundaries after
+language reversion, shared payload/edit/Undo, split/join and retained bytes after
+close. This distinguishes that valid ready cache from the new unfinished,
+cancelled-job case. Every final native process exits zero without timeout and
+its owned X server is reaped. Pango remains noninterruptible; no cancellation-
+latency, CPU, memory-ceiling or other-platform acceptance claim is added.
+
+Transfer ignored `target/editor-handoff/gtk-language-cancellation.tar.gz`
+separately (63 payloads; SHA-256
+`b9706e4fc9950650300d762ec27de507eeae37607cb9225b5d665f40e3300dde`).
+It retains exact final/control source and probes, both Rust libraries, the input,
+raw predicate/state/capture receipts and replay/audit/build helpers. SDK
+dependencies are not bundled. With the recorded Linux paths, run
+`python3 helpers/hickory-run-language-cancel.py BINARY INPUT NEW_DIRECTORY`, then
+`python3 helpers/hickory-audit-language-cancel.py NEW_DIRECTORY`.
+The negative control adds `negative` to its driver command and intentionally
+fails the strict auditor. Continue the native Mac/Windows plan above. The full
+shared-editor goal remains open. Leave broad regressions and post-commit
+monitoring to the maintainer: `just checks-status`.
+
 </book:doc>
