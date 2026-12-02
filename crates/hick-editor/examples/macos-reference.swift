@@ -772,6 +772,10 @@ struct AppKitReference {
             FileHandle.standardOutput.write(Data("\(line)\n".utf8))
         }
         func ms(_ time: Double) -> String { String(format: "%.2f ms", time * 1000) }
+        func record(_ operation: String, _ index: Int, _ elapsed: Double, into times: inout [Double]) {
+            times.append(elapsed)
+            result("\(operation) sample \(index): \(ms(elapsed))")
+        }
         func report(_ operation: String, _ times: [Double]) {
             guard !times.isEmpty else { return }
             let p95 = times.sorted()[Int(ceil(0.95 * Double(times.count))) - 1]
@@ -791,13 +795,13 @@ struct AppKitReference {
         _ = try render(surface)
         let open = ProcessInfo.processInfo.systemUptime - start
         result("mount and render \(ms(open))")
-        var settledWrap: Double?
         #if HICKORY_RUST_HOST
         let measuresSingleLine = wrapping == .prose || wrapping == .code
         if measuresSingleLine {
             let settle = ProcessInfo.processInfo.systemUptime
             try await renderSettledSingleLine(surface)
-            settledWrap = open + (ProcessInfo.processInfo.systemUptime - settle)
+            let settledWrap = open + (ProcessInfo.processInfo.systemUptime - settle)
+            result("mount and settled wrap render \(ms(settledWrap))")
         }
         #endif
 
@@ -805,7 +809,7 @@ struct AppKitReference {
         var edits: [Double] = []
         var settledEdits: [Double] = []
         for index in 1...samples {
-            let (offset, edit) = try autoreleasepool {
+            let (offset, edit, editTime) = try autoreleasepool {
                 var offset = original.length / samples * index
                 if offset < original.length {
                     offset = original.rangeOfComposedCharacterSequence(at: offset).location
@@ -814,24 +818,25 @@ struct AppKitReference {
                 let jump = ProcessInfo.processInfo.systemUptime
                 surface.placeCaret(offset)
                 _ = try render(surface)
-                jumps.append(ProcessInfo.processInfo.systemUptime - jump)
+                record("jump", index, ProcessInfo.processInfo.systemUptime - jump, into: &jumps)
 
                 stage("insert \(index)/\(samples)")
                 let edit = ProcessInfo.processInfo.systemUptime
                 try sendKey(7, "x", [], to: window)
                 _ = try render(surface)
-                edits.append(ProcessInfo.processInfo.systemUptime - edit)
+                let editTime = ProcessInfo.processInfo.systemUptime - edit
                 guard surface.selection() == NSRange(location: offset + 1, length: 0) else {
                     throw CaptureError.benchmarkReplay
                 }
-                return (offset, edit)
+                return (offset, edit, editTime)
             }
             #if HICKORY_RUST_HOST
             if measuresSingleLine {
                 try await renderSettledSingleLine(surface)
-                settledEdits.append(ProcessInfo.processInfo.systemUptime - edit)
+                record("insert and settled wrap", index, ProcessInfo.processInfo.systemUptime - edit, into: &settledEdits)
             }
             #endif
+            record("insert", index, editTime, into: &edits)
             try autoreleasepool {
                 try sendKey(51, "\u{7F}", [], to: window)
                 guard surface.selection() == NSRange(location: offset, length: 0) else {
@@ -844,7 +849,6 @@ struct AppKitReference {
         }
         report("jump", jumps)
         report("insert", edits)
-        if let settledWrap { result("mount and settled wrap render \(ms(settledWrap))") }
         report("insert and settled wrap", settledEdits)
 
         let selection = surface.selection()
@@ -860,6 +864,7 @@ struct AppKitReference {
             let destination = current > lower ? max(lower, current - page / 2) : min(upper, current + page / 2)
             var alternate = viewport.origin
             if verticalPan { alternate.y = destination } else { alternate.x = destination }
+            let operation = verticalPan ? "vertical clip pan" : "horizontal clip pan"
             var pans: [Double] = []
             for sample in 0..<samples {
                 stage("pan \(sample + 1)/\(samples)")
@@ -869,13 +874,14 @@ struct AppKitReference {
                     clip.scroll(to: sample.isMultiple(of: 2) ? alternate : viewport.origin)
                     surface.scroll.reflectScrolledClipView(clip)
                     _ = try render(surface)
-                    pans.append(ProcessInfo.processInfo.systemUptime - start)
+                    let elapsed = ProcessInfo.processInfo.systemUptime - start
                     guard clip.bounds.origin != before, surface.selection() == selection else {
                         throw CaptureError.editBoundary("benchmark clip pan and selection")
                     }
+                    record(operation, sample + 1, elapsed, into: &pans)
                 }
             }
-            report(verticalPan ? "vertical clip pan" : "horizontal clip pan", pans)
+            report(operation, pans)
         }
 
         var resizes: [Double] = []
@@ -884,23 +890,26 @@ struct AppKitReference {
         for sample in 0..<samples {
             stage("resize \(sample + 1)/\(samples)")
             let start = ProcessInfo.processInfo.systemUptime
-            try autoreleasepool {
+            let elapsed = try autoreleasepool {
                 let target = NSSize(width: widths[sample % widths.count], height: 220)
                 window.setContentSize(target)
                 surface.container.layoutSubtreeIfNeeded()
                 _ = try render(surface)
-                resizes.append(ProcessInfo.processInfo.systemUptime - start)
+                let elapsed = ProcessInfo.processInfo.systemUptime - start
                 guard window.contentView?.bounds.size == target, surface.selection() == selection else {
                     throw CaptureError.editBoundary("benchmark resize and selection")
                 }
+                return elapsed
             }
             #if HICKORY_RUST_HOST
             if measuresSingleLine {
                 try await renderSettledSingleLine(surface)
-                settledResizes.append(ProcessInfo.processInfo.systemUptime - start)
+                let settled = ProcessInfo.processInfo.systemUptime - start
                 guard surface.selection() == selection else { throw CaptureError.benchmarkReplay }
+                record("resize and settled wrap", sample + 1, settled, into: &settledResizes)
             }
             #endif
+            record("resize", sample + 1, elapsed, into: &resizes)
         }
         report("resize", resizes)
         report("resize and settled wrap", settledResizes)

@@ -9505,4 +9505,19 @@ matched its original bytes. One test passed with zero failures or skips.
 The result bundle, wire receipt and app binary hash are in
 `target/editor-ios-startup-large/verified/`.
 
+### Keep AppKit timings from interrupted workloads — 2026-12-02
+
+The AppKit comparison now writes each completed timing before the next
+operation. The stock and Rust runs on the 238105-byte Blazor README and
+all five Rust wrapping cases completed with exact source recovery. The
+complete runs kept their per-operation summaries.
+
+An interrupted stock Blazor ×128 run retained six seeks and five inserts
+before the first summary. A second run of the same 30477440-byte input
+ended at the 55-second cutoff during insert 24. Its log retained all 24
+seeks and the first 23 inserts. The seek to EOF took 17519.54 ms, and peak
+RSS reached 1119780864 bytes. The cutoff preceded pan, resize and the
+exact-source verdict. The receipts, raw samples and binary hashes are
+under `target/editor-appkit-streaming/`.
+
 </book:doc>
