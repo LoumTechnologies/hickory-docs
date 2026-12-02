@@ -9108,7 +9108,8 @@ and committing marked text, pasting the emoji, and panning. The Rust source
 snapshot stays unchanged during the provisional marked state. Both editors
 reached the same caret rectangle and the same hit at UTF-16 offset 490
 after panning 240 points. The paired captures both show the same visible
-authored rows. Their PNG files have different hashes.
+authored rows. They have the same width and heights of 1167 and 1166
+physical pixels.
 
 The signed test binary and archive hashes, exact traces, geometry,
 screenshots and launch receipt are under `target/editor-ios-stock.69fEse/`.
@@ -9116,5 +9117,24 @@ The case uses a source small enough to fit in one Rust window. UIKit's
 public selected range describes endpoints. Directional selection, physical
 pointer and keyboard interaction, system IME and external accessibility
 need separate evidence.
+
+### Drive the Rust-backed iOS workspace through accessibility — 2026-12-02
+
+The out-of-process `testViewTogglePreservesEditorAndItsDraft` XCUITest ran
+against a disposable workspace with the 238105-byte Blazor README. The
+Rust-enabled app routes Markdown at this size to its Rust-backed UIKit
+editor. XCTest found the `README.md` text view by accessibility label,
+tapped it and typed `nested-draft`. It read the changed value through
+the accessibility tree and checked that hiding and restoring Files
+changed the editor width and kept the exact draft. The original on-disk
+bytes were identical before and after the run.
+
+One test passed with zero failures or skips. The build log, hashes,
+automation transcript and `UIKitExternalAccessibility.xcresult` are under
+`target/editor-ios-stock.69fEse/`. This run exercised UIKit accessibility
+discovery and simulator typing. Apple assistive-technology behavior and
+system IME composition still need separate evidence. On the Mac,
+the console remained locked and the external accessibility client reported
+that it did not have accessibility trust.
 
 </book:doc>

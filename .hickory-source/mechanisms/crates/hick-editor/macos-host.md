@@ -9061,7 +9061,7 @@ the process high-water RSS after each workload. Build and hash the input
 outside the clocks. Require exact source recovery after the final scroll.
 
 Use `--verify-stock` to mount a stock UITextView above the Rust-backed
-editor. Give both the same source, font and viewport size. Compare snapshots
+editor. Give both the same source, font and viewport width. Compare snapshots
 of the displayed text and UTF-16 selection after identical native inputs,
 then check the Rust snapshot through the marked-text preview and commit.
 Compare caret and hit geometry at the same position after a vertical pan.
