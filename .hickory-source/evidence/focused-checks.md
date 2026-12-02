@@ -9192,4 +9192,35 @@ document indicator endpoints and retained selection after resize.
 Native build output, logs and result bundles are under
 `target/editor-apple-first-mount.tSfP7k/`.
 
+### Replay local UIKit history without reinstalling its text window — 2026-12-02
+
+The disposable 30477440-byte Blazor workspace reproduced 1067.32 ms
+for Undo before the fix. A diagnostic build recorded 1066.43 ms in
+installing and revealing the UIKit window, 0.03 ms for the Rust replay
+plan, 0.003 ms for the guarded Rust replacement and 0.83 ms for
+workspace publication. The diagnostic clocks were removed from product
+code.
+
+Undo and Redo now reuse the mounted window when the verified replacement
+and destination fit. UIKit receives just the changed range through its
+existing text storage. The original path still installs a new window
+for distant history and retains source permission and revision checks.
+
+The first patched arm64 iOS 27.0 simulator run recorded Undo samples
+of 15.85, 6.04, 5.46, 5.77, 5.48 and 6.30 ms and Redo samples of
+5.66, 4.64, 5.66, 4.51 and 5.05 ms. It checked exact source, selection,
+dirty state, editor identity and the mounted window through repeated
+replay. Automatic large-file opening and cross-window clipboard
+history passed in the same hosted group. The measurements use the
+mounted window and end after the source callback. They are simulator
+samples.
+
+The second hosted run also compared the UIKit text against the Rust
+slice after every replay. It passed along with the distant WebKit
+table edit and Undo case. Its first Undo was 86.90 ms, followed by
+11.58, 10.45, 12.57, 12.18 and 9.35 ms. Redo samples were 9.12, 7.90,
+9.08, 9.47 and 10.34 ms. The on-disk fixture stayed byte-identical in
+both runs. Build, profiling and test receipts are under
+`target/editor-ios-undo.UGky3M/`.
+
 </book:doc>

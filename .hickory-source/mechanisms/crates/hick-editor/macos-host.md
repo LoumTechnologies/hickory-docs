@@ -7759,7 +7759,8 @@ public final class RustEditorSurface: NSObject, UITextViewDelegate, UITextPasteD
     }
 
     private func replacementWindow(_ range: Range<Int>, with replacement: String,
-                                   selection: NSRange, keepingViewport: Bool) -> (start: Int, text: String, anchor: ViewportAnchor?)? {
+                                   selection: NSRange, keepingViewport: Bool,
+                                   retainingMountedWindow: Bool = false) -> (start: Int, text: String, anchor: ViewportAnchor?)? {
         guard let preview = base.replacing(range, with: replacement),
               selection.location >= 0, selection.length >= 0, selection.location <= preview.length,
               selection.length <= preview.length - selection.location,
@@ -7775,6 +7776,17 @@ public final class RustEditorSurface: NSObject, UITextViewDelegate, UITextPasteD
         }
         let boundedSelection = selection.length > Self.maximumUnits ? NSRange(location: selection.location, length: 0) : selection
         let target = anchor.map { NSRange(location: $0.offset, length: 0) } ?? boundedSelection
+        if retainingMountedWindow, mountedSourceRange.lowerBound <= range.lowerBound,
+           range.upperBound <= mountedSourceRange.upperBound {
+            let nextUnits = mountedUnits - range.count + replacement.utf16.count
+            if nextUnits <= Self.maximumUnits, target.location >= origin,
+               NSMaxRange(target) <= origin + nextUnits,
+               Self.isWindowBoundary(origin, in: preview),
+               Self.isWindowBoundary(origin + nextUnits, in: preview),
+               let retained = preview.string(in: origin..<(origin + nextUnits)) {
+                return (origin, retained, anchor)
+            }
+        }
         guard let window = Self.window(around: target, in: preview) else { return nil }
         return (window.start, window.text, anchor)
     }
@@ -8003,7 +8015,7 @@ public final class RustEditorSurface: NSObject, UITextViewDelegate, UITextPasteD
     }
 
     private func installText(selection: NSRange, anchor: ViewportAnchor? = nil, explicitSeek: Bool = false,
-                             scrolling: Bool = false) {
+                             scrolling: Bool = false, replacingMounted edit: (range: NSRange, text: String)? = nil) {
         installed = true
         installing = true
         proposedInputEdit = nil
@@ -8016,10 +8028,14 @@ public final class RustEditorSurface: NSObject, UITextViewDelegate, UITextPasteD
             inlineLayout.updateCodeRuns([], in: input.layoutManager)
         }
         if !inlineLayout.slots.isEmpty { inlineLayout.update([:], in: input.layoutManager) }
-        input.text = text
+        if let edit {
+            input.textStorage.replaceCharacters(in: edit.range, with: edit.text)
+        } else {
+            input.text = text
+            paintedStyles = false
+        }
         mountedUnits = text.utf16.count
         sourceSelection = selection
-        paintedStyles = false
         paintMountedStyles()
         selectionIsMounted = selection.location >= origin && NSMaxRange(selection) <= origin + mountedUnits
         if selectionIsMounted {
@@ -8294,6 +8310,11 @@ Keep the changed bytes and selections in a per-document history of up to
 and disables TextKit's local registrations. Replay checks edit permission,
 matches the bytes to replace and prepares the destination window before
 applying the Rust edit. A refusal leaves the history entry available.
+When the replacement and target fit in the mounted window, keep that
+window and replace just the changed text in UIKit. This retains native
+layout outside the edit. Recheck the window boundaries in the candidate
+revision before making the change. A distant edit still installs a new
+window.
 
 Search can replace matches far from the UIKit window. Prepare that batch
 against a temporary document that shares the rope, then admit the current
@@ -8534,13 +8555,22 @@ through the replica as single operations.
         let selection = redo ? edit.after : edit.before
         let range = edit.start..<(edit.start + expected.utf16.count)
         guard current.string(in: range)?.utf8.elementsEqual(expected.utf8) == true,
-              let window = replacementWindow(range, with: replacement, selection: selection, keepingViewport: edit.keepsViewport),
+              let window = replacementWindow(range, with: replacement, selection: selection,
+                                             keepingViewport: edit.keepsViewport, retainingMountedWindow: true),
               document.replace(range, in: current, with: replacement) != nil else { return }
+        let mountedEdit: (range: NSRange, text: String)?
+        if window.start == origin, range.lowerBound >= origin, range.upperBound <= origin + mountedUnits,
+           window.text.utf16.count == mountedUnits - range.count + replacement.utf16.count,
+           input.text?.utf8.elementsEqual(text.utf8) == true {
+            mountedEdit = (NSRange(location: range.lowerBound - origin, length: range.count), replacement)
+        } else {
+            mountedEdit = nil
+        }
         moveHistory(entry, redo: redo)
         base = snapshot
         origin = window.start
         text = window.text
-        installText(selection: selection, anchor: window.anchor)
+        installText(selection: selection, anchor: window.anchor, replacingMounted: mountedEdit)
         if window.anchor == nil, selection.length <= Self.maximumUnits { revealInputSelection(selection) }
         didEdit?(base, selection)
     }

@@ -1875,12 +1875,20 @@ extension UIKitParityAcceptanceTests {
         XCTAssertEqual(buffer.selection.location, target + 1)
         XCTAssertEqual(surface.snapshot.length, snapshot.length + 1)
         XCTAssertEqual(surface.snapshot.string(in: target..<(target + 1)), "!")
+        let edited = surface.snapshot
+        let editedWindow = surface.mountedSourceRange
+        func checkMountedBytes() throws {
+            let visible = try XCTUnwrap(surface.snapshot.string(in: surface.mountedSourceRange))
+            XCTAssertTrue(native.text.utf8.elementsEqual(visible.utf8))
+        }
         let undoStart = clock.now
         XCTAssertTrue(buffer.undoSource?() == true)
         let undone = clock.now
         XCTAssertTrue(surface.snapshot.matchesText(source))
         XCTAssertFalse(buffer.dirty)
         XCTAssertTrue(surface.editor === native && native.window === mounted.window)
+        XCTAssertEqual(surface.mountedSourceRange.lowerBound, editedWindow.lowerBound)
+        try checkMountedBytes()
 
         func milliseconds(_ from: ContinuousClock.Instant, _ to: ContinuousClock.Instant) -> String {
             let duration = from.duration(to: to).components
@@ -1889,6 +1897,28 @@ extension UIKitParityAcceptanceTests {
         let firstReading = try XCTUnwrap(reading)
         print("Hickory iOS startup: file available \(milliseconds(start, firstReading)) ms, file-to-viewport \(milliseconds(firstReading, visible)) ms")
         print("Hickory iOS Blazor \(expectedBytes) bytes, visible \(milliseconds(start, visible)) ms, guarded \(milliseconds(start, guarded)) ms, jump \(milliseconds(jumpStart, jumped)) ms, typing \(milliseconds(inputStart, typed)) ms, undo \(milliseconds(undoStart, undone)) ms")
+        var undoSamples = [milliseconds(undoStart, undone)]
+        var redoSamples: [String] = []
+        for _ in 0..<5 {
+            let redoStart = clock.now
+            XCTAssertTrue(buffer.redoSource?() == true)
+            redoSamples.append(milliseconds(redoStart, clock.now))
+            XCTAssertTrue(surface.snapshot.hasSameText(as: edited))
+            XCTAssertTrue(buffer.dirty)
+            XCTAssertEqual(surface.mountedSourceRange, editedWindow)
+            XCTAssertEqual(surface.sourceSelection, NSRange(location: target + 1, length: 0))
+            try checkMountedBytes()
+            let nextUndo = clock.now
+            XCTAssertTrue(buffer.undoSource?() == true)
+            undoSamples.append(milliseconds(nextUndo, clock.now))
+            XCTAssertTrue(surface.snapshot.hasSameText(as: snapshot))
+            XCTAssertFalse(buffer.dirty)
+            XCTAssertEqual(surface.mountedSourceRange.lowerBound, editedWindow.lowerBound)
+            XCTAssertEqual(surface.sourceSelection, NSRange(location: target, length: 0))
+            XCTAssertTrue(surface.editor === native && native.window === mounted.window)
+            try checkMountedBytes()
+        }
+        print("Hickory iOS Blazor Undo samples in ms \(undoSamples.joined(separator: ", ")), Redo \(redoSamples.joined(separator: ", "))")
     }
 
     func testUIKitRichPreviewIndexStopsAtVisibleBudgetAndKeepsSourceOrder() throws {
