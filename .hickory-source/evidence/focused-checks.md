@@ -8979,7 +8979,25 @@ and captured screenshots for both `--replicas` and `--room URL`.
 The replica run checks visible peer cursors, departure/rejoin, relative
 viewport and selection, local Undo/Redo and marked-text isolation. The
 WebSocket run exercises saved preview, offline edits across reconnect,
-relative presence and departure on a disposable CRLF document. The
-SwiftUI–React room and native Windows checks remain open.
+relative presence and departure on a disposable CRLF document.
+
+The Chromium–SwiftUI room replay exited 0 using bindings generated from the
+current `ffi,collaboration` WebAssembly archive. The disposable workspace host
+requires a same-origin WebSocket, so the fixture's Vite server proxied the
+room path back to that loopback host. React observed the native caret at
+UTF-16 offsets 4 and 1. Both hosts reached
+`xone 😀\r\nsecond lineby\r\n` exactly, with SHA-256
+`95292635efdb011039096da05ce7402fbcd3917b056e82093dcf80aad348f801`. The
+`browser-peer-reuse/` capture includes the Chromium viewport with the native
+peer caret. The room witness supplies cross-host edit and presence evidence.
+The standalone native fault relay supplies frame-drop recovery evidence.
+
+The focused SwiftUI workspace test build attempted the real table/equation,
+inline math, guarded save and large plain-file witnesses with
+`HICKORY_RUST_EDITOR=1 HICKORY_NATIVE_WEBVIEW_TEST=1`. SwiftPM's build database
+reported that the disk was full before any selected test ran. The desktop's
+enabled input sources were U.S. and the character palette. A system
+composition input method, external accessibility and native Windows checks
+remain open.
 
 </book:doc>
