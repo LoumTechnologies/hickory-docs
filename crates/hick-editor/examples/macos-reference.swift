@@ -763,7 +763,25 @@ struct AppKitReference {
 
     @MainActor
     private static func benchmark(text: String, rust: Bool, wrapping: BenchmarkWrapping? = nil) async throws {
+        // Write progress outside the measured operations so a terminated run
+        // preserves the last phase and any finished samples in redirected logs.
+        func stage(_ name: String) {
+            FileHandle.standardError.write(Data("benchmark: \(name)\n".utf8))
+        }
+        func result(_ line: String) {
+            FileHandle.standardOutput.write(Data("\(line)\n".utf8))
+        }
+        func ms(_ time: Double) -> String { String(format: "%.2f ms", time * 1000) }
+        func report(_ operation: String, _ times: [Double]) {
+            guard !times.isEmpty else { return }
+            let p95 = times.sorted()[Int(ceil(0.95 * Double(times.count))) - 1]
+            result("\(operation) and render p95 \(ms(p95))")
+            result("\(operation) samples: \(times.map(ms).joined(separator: ", "))")
+        }
+        let samples = 24
+        result("\(wrapping?.rawValue ?? (rust ? "Rust SwiftUI" : "AppKit")), \(text.utf8.count) bytes, \(samples) samples")
         let original = text as NSString
+        stage("mount and first viewport")
         let start = ProcessInfo.processInfo.systemUptime
         let (window, surface) = try mount(text: text, rust: rust)
         defer { window.orderOut(nil) }
@@ -772,30 +790,33 @@ struct AppKitReference {
         #endif
         _ = try render(surface)
         let open = ProcessInfo.processInfo.systemUptime - start
+        result("mount and render \(ms(open))")
         var settledWrap: Double?
         #if HICKORY_RUST_HOST
         let measuresSingleLine = wrapping == .prose || wrapping == .code
         if measuresSingleLine {
+            let settle = ProcessInfo.processInfo.systemUptime
             try await renderSettledSingleLine(surface)
-            settledWrap = ProcessInfo.processInfo.systemUptime - start
+            settledWrap = open + (ProcessInfo.processInfo.systemUptime - settle)
         }
         #endif
 
         var jumps: [Double] = []
         var edits: [Double] = []
         var settledEdits: [Double] = []
-        let samples = 24
         for index in 1...samples {
             let (offset, edit) = try autoreleasepool {
                 var offset = original.length / samples * index
                 if offset < original.length {
                     offset = original.rangeOfComposedCharacterSequence(at: offset).location
                 }
+                stage("seek \(index)/\(samples)")
                 let jump = ProcessInfo.processInfo.systemUptime
                 surface.placeCaret(offset)
                 _ = try render(surface)
                 jumps.append(ProcessInfo.processInfo.systemUptime - jump)
 
+                stage("insert \(index)/\(samples)")
                 let edit = ProcessInfo.processInfo.systemUptime
                 try sendKey(7, "x", [], to: window)
                 _ = try render(surface)
@@ -821,18 +842,9 @@ struct AppKitReference {
             if measuresSingleLine { try await renderSettledSingleLine(surface) }
             #endif
         }
-        func ms(_ time: Double) -> String { String(format: "%.2f ms", time * 1000) }
-        func p95(_ times: [Double]) -> Double { times.sorted()[Int(ceil(0.95 * Double(times.count))) - 1] }
-        func report(_ operation: String, _ times: [Double]) {
-            guard !times.isEmpty else { return }
-            print("\(operation) and render p95 \(ms(p95(times)))")
-            print("\(operation) samples: \(times.map(ms).joined(separator: ", "))")
-        }
-        print("\(wrapping?.rawValue ?? (rust ? "Rust SwiftUI" : "AppKit")), \(text.utf8.count) bytes, \(samples) samples")
-        print("mount and render \(ms(open))")
         report("jump", jumps)
         report("insert", edits)
-        if let settledWrap { print("mount and settled wrap render \(ms(settledWrap))") }
+        if let settledWrap { result("mount and settled wrap render \(ms(settledWrap))") }
         report("insert and settled wrap", settledEdits)
 
         let selection = surface.selection()
@@ -850,6 +862,7 @@ struct AppKitReference {
             if verticalPan { alternate.y = destination } else { alternate.x = destination }
             var pans: [Double] = []
             for sample in 0..<samples {
+                stage("pan \(sample + 1)/\(samples)")
                 let start = ProcessInfo.processInfo.systemUptime
                 try autoreleasepool {
                     let before = clip.bounds.origin
@@ -869,6 +882,7 @@ struct AppKitReference {
         var settledResizes: [Double] = []
         let widths: [CGFloat] = [320, 480, 720, 560]
         for sample in 0..<samples {
+            stage("resize \(sample + 1)/\(samples)")
             let start = ProcessInfo.processInfo.systemUptime
             try autoreleasepool {
                 let target = NSSize(width: widths[sample % widths.count], height: 220)
@@ -890,9 +904,11 @@ struct AppKitReference {
         }
         report("resize", resizes)
         report("resize and settled wrap", settledResizes)
+        stage("verify exact source")
         guard surface.readState().0.utf8.elementsEqual(text.utf8) else {
             throw CaptureError.editBoundary("benchmark source byte recovery")
         }
+        stage("verified exact source")
     }
 
     @MainActor

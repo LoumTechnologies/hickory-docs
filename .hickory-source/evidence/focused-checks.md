@@ -9298,4 +9298,45 @@ keyboard with working keys.
 The local probe patch, runner, screenshots, hashes and four result bundles
 are under `target/editor-ios-japanese-keyboard/`.
 
+### Identify where large stock AppKit workloads stall — 2026-12-02
+
+On arm64 macOS 26.6, the optimized Swift 6.4 comparison built from
+`f736390d3` plus phase reporting reused the AppKit Rust `ffi` archive.
+Each `--measure` run used a fresh process. The four input hashes match
+the previous AppKit workload receipts. The runner preserved the latest
+phase and collected process peak RSS via `wait4`, including when it
+terminated a stock process at the 120-second wall-clock limit.
+
+| Stock input | Mount and first bitmap ms | Peak RSS bytes | Final recorded phase |
+| --- | ---: | ---: | --- |
+| Original Blazor | 314.25 | 82935808 | Exact source verified |
+| Blazor ×128 | 143.61 | 2757197824 | Final insert started |
+| Million CRLF rows | 95.92 | 2987311104 | Final insert started |
+| Oversized Unicode line | 33107.47 | 2761965568 | First insert started |
+
+Original Blazor completed 24 samples per operation. Its seek, insert,
+vertical pan and resize p95s were 2.70, 2.57, 1.07 and 2.55 ms. The
+three timed-out cases had no final p95s or byte verdicts. A main-thread
+stack sample of Blazor ×128 captured the stock insertion revealing its
+range through TextKit layout. The CRLF sample captured layout at the
+last seek. The Unicode sample captured AppKit drawing the initial
+viewport. Those samples identify work in progress at the observation
+point.
+
+The final build completed all four Rust workloads and verified exact
+source bytes. Its wrapping replay also passed for the authored lines
+and the four synthetic single-line cases. The final build excludes the
+first timing write from the settled wrap clock. The stock runs used the
+preceding build of the phase reporting change.
+
+| Rust input | Mount ms | Seek p95 ms | Insert p95 ms | Pan p95 ms | Resize p95 ms | Peak RSS bytes |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Original Blazor | 235.37 | 0.72 | 0.61 | 0.42 | 1.04 | 53755904 |
+| Blazor ×128 | 75.70 | 0.83 | 0.59 | 0.43 | 1.03 | 153878528 |
+| Million CRLF rows | 67.95 | 0.56 | 0.50 | 0.39 | 1.00 | 102531072 |
+| Oversized Unicode line | 78.03 | 1.40 | 1.20 | 0.38 | 0.93 | 107823104 |
+
+The replay, binaries and input hashes, raw logs and stack samples are
+under `target/editor-appkit-phase-workloads/`.
+
 </book:doc>
