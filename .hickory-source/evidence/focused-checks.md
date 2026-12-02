@@ -9583,4 +9583,25 @@ preserved. The replay restored the enabled input-source list. Captures,
 source and binary hashes, linked module hashes and the replay are under
 `target/editor-mac-workspace-ime/`.
 
+### Measure the initial AppKit viewport independently — 2026-12-02
+
+The `--measure-viewport` profile starts at the first mounted viewport
+and runs pan and resize without a preceding seek or edit. It checks
+scroll movement, selection and exact source. The optimized arm64
+macOS 26.6 run verified 24 pan and 24 resize samples for each complete
+case. The existing full-profile Rust Blazor run also passed.
+
+| Input | AppKit pan / resize p95, ms | Rust pan / resize p95, ms |
+| --- | ---: | ---: |
+| Original Blazor | 0.97 / 2.78 | 0.48 / 1.00 |
+| Blazor ×128 | 0.83 / 2.51 | 0.40 / 0.97 |
+| Million CRLF rows | 1.02 / 2.42 | 0.33 / 0.92 |
+| 16000000-byte Unicode line | First render interrupted | 0.63 horizontal / 1.08 |
+
+Stock AppKit's Unicode run reached 1451950080 bytes of peak RSS
+during first render and exited at the process memory limit before pan,
+resize or a byte verdict. Rust reached 102793216 bytes and recovered
+the exact source. Each input hash, raw timing, peak RSS, and binary
+hash is under `target/editor-appkit-viewport-only/`.
+
 </book:doc>

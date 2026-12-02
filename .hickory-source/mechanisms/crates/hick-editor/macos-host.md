@@ -10467,12 +10467,14 @@ struct AppKitReference {
         #endif
         let rust = arguments.last == "--rust"
         if rust { arguments.removeLast() }
-        let measure = arguments.count == 3 && arguments.first == "--measure"
+        let viewportOnly = arguments.first == "--measure-viewport"
+        let measure = arguments.count == 3 && (arguments.first == "--measure" || viewportOnly)
         let copies = measure ? Int(arguments[2]) ?? 0 : 1
-        guard (measure || arguments.count == 1), copies > 0 else {
+        guard (measure || arguments.count == 1 && !viewportOnly), copies > 0 else {
             let usage = """
                 Usage: appkit-reference NEW_OUTPUT_FOLDER [--rust]
                    or: appkit-reference --measure UTF8_FILE COPIES [--rust]
+                   or: appkit-reference --measure-viewport UTF8_FILE COPIES [--rust]
                    or: appkit-reference --measure-wrap UTF8_FILE COPIES
 
                 """
@@ -10483,7 +10485,7 @@ struct AppKitReference {
         do {
             if measure {
                 let text = try String(contentsOf: target, encoding: .utf8)
-                try await benchmark(text: String(repeating: text, count: copies), rust: rust)
+                try await benchmark(text: String(repeating: text, count: copies), rust: rust, viewportOnly: viewportOnly)
             } else {
                 try capture(in: target, rust: rust)
             }
@@ -10928,6 +10930,10 @@ layout's lexical index. A same-length edit must retire that index.
 Report the cost of returning to a measured width. Write each timing as soon as
 its render and checks finish so an interrupted run retains its completed work.
 Keep the existing end-of-batch summaries for complete runs.
+Use `--measure-viewport UTF8_FILE COPIES [--rust]` to measure pan and
+resize from the initial viewport when a seek or edit blocks the full
+replay. The two modes exercise different starting positions. Compare
+stock and Rust within the same mode and retain the exact-source check.
 
 <host:copy id="editor-appkit-workload">
     private enum BenchmarkWrapping: String {
@@ -11061,7 +11067,9 @@ Keep the existing end-of-batch summaries for complete runs.
     #endif
 
     @MainActor
-    private static func benchmark(text: String, rust: Bool, wrapping: BenchmarkWrapping? = nil) async throws {
+    private static func benchmark(
+        text: String, rust: Bool, wrapping: BenchmarkWrapping? = nil, viewportOnly: Bool = false
+    ) async throws {
         // Write progress outside the measured operations so a terminated run
         // preserves the last phase and any finished samples in redirected logs.
         func stage(_ name: String) {
@@ -11107,7 +11115,9 @@ Keep the existing end-of-batch summaries for complete runs.
         var jumps: [Double] = []
         var edits: [Double] = []
         var settledEdits: [Double] = []
-        for index in 1...samples {
+        let editSamples = viewportOnly ? 0 : samples
+        for sample in 0..<editSamples {
+            let index = sample + 1
             let (offset, edit, editTime) = try autoreleasepool {
                 var offset = original.length / samples * index
                 if offset < original.length {

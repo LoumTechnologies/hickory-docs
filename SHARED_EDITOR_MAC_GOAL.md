@@ -127,6 +127,8 @@ Existing starting points are:
 target/editor-host/swift/release/compare --measure examples/projects/blazor-todos/README.md 1
 target/editor-host/swift/release/compare --measure examples/projects/blazor-todos/README.md 1 --rust
 target/editor-host/swift/release/compare --measure examples/projects/blazor-todos/README.md 128 --rust
+target/editor-host/swift/release/compare --measure-viewport examples/projects/blazor-todos/README.md 128
+target/editor-host/swift/release/compare --measure-viewport examples/projects/blazor-todos/README.md 128 --rust
 target/editor-host/swift/release/compare --measure-wrap examples/projects/blazor-todos/README.md 8
 target/editor-host/swift/release/compare --measure-wrap-start
 target/editor-host/swift/release/compare --measure-wrap-resize
@@ -141,6 +143,8 @@ Inspect its clocks and extend focused witnesses for any missing scroll, resize,
 memory or rich/background-work samples. Retain raw timings, process memory and
 source hashes. Input must remain usable while capabilities are pending; stale
 replies cannot move selection, remount the native editor or claim a save worked.
+Use the viewport-only profile to measure panning and resize from first mount
+when a seek or edit stalls the full replay.
 
 ## iOS simulator pass
 
