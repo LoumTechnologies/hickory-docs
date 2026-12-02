@@ -1898,8 +1898,16 @@ struct AccessibleLogicalRequest {
     std::shared_ptr<const AccessibleSemanticIndex> index;
     GWeakRef view;
     AccessibleLogicalRequest(Snapshot source, std::shared_ptr<const AccessibleSemanticIndex> index, GtkTextView *widget)
-        : source(std::move(source)), index(std::move(index)) { g_weak_ref_init(&view, G_OBJECT(widget)); }
-    ~AccessibleLogicalRequest() { g_weak_ref_clear(&view); }
+        : source(std::move(source)), index(std::move(index)) {
+        g_weak_ref_init(&view, G_OBJECT(widget));
+        if (g_getenv("HICKORY_A11Y_TRACE_DELTA"))
+            g_printerr("A11Y_LOGICAL job=%p stage=queued time_us=%" G_GINT64_FORMAT "\n", static_cast<const void *>(this), g_get_monotonic_time());
+    }
+    ~AccessibleLogicalRequest() {
+        g_weak_ref_clear(&view); index.reset(); source.reset();
+        if (g_getenv("HICKORY_A11Y_TRACE_DELTA"))
+            g_printerr("A11Y_LOGICAL job=%p stage=release time_us=%" G_GINT64_FORMAT "\n", static_cast<const void *>(this), g_get_monotonic_time());
+    }
 };
 void Editor::prepare_accessible_logical() {
     if (!accessible_semantics || accessible_semantics->logical_ready || accessible_logical_pending
@@ -1909,7 +1917,12 @@ void Editor::prepare_accessible_logical() {
         auto &request = *static_cast<AccessibleLogicalRequest *>(g_task_get_task_data(G_TASK(answer)));
         std::unique_ptr<AccessibleSemanticIndex> result(static_cast<AccessibleSemanticIndex *>(g_task_propagate_pointer(G_TASK(answer), nullptr)));
         auto *widget = g_weak_ref_get(&request.view);
-        if (!widget) return;
+        if (!widget) {
+            if (g_getenv("HICKORY_A11Y_TRACE_DELTA"))
+                g_printerr("A11Y_LOGICAL job=%p stage=discard time_us=%" G_GINT64_FORMAT " reason=widget-gone\n",
+                    static_cast<const void *>(&request), g_get_monotonic_time());
+            return;
+        }
         if (auto *editor = static_cast<Editor *>(g_object_get_data(G_OBJECT(widget), owner_key))) {
             const std::unique_ptr<GtkWidget, decltype(&g_object_unref)> keep(GTK_WIDGET(g_object_ref(editor->root)), g_object_unref);
             const bool current_source = hick_editor_snapshot_matches(request.source.get(), editor->published_snapshot());
@@ -1922,7 +1935,9 @@ void Editor::prepare_accessible_logical() {
             if (admit) editor->accessible_semantics = std::shared_ptr<const AccessibleSemanticIndex>(std::move(result));
             editor->accessible_logical_pending = false;
             editor->accessibility_changed();
-        }
+        } else if (g_getenv("HICKORY_A11Y_TRACE_DELTA"))
+            g_printerr("A11Y_LOGICAL job=%p stage=discard time_us=%" G_GINT64_FORMAT " reason=owner-gone\n",
+                static_cast<const void *>(&request), g_get_monotonic_time());
         g_object_unref(widget);
     }, nullptr);
     Snapshot source(hick_editor_preview_replace(published_snapshot(), 0, 0, nullptr, 0), hick_editor_release);

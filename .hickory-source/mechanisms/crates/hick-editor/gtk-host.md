@@ -2538,8 +2538,16 @@ struct AccessibleLogicalRequest {
     std::shared_ptr<const AccessibleSemanticIndex> index;
     GWeakRef view;
     AccessibleLogicalRequest(Snapshot source, std::shared_ptr<const AccessibleSemanticIndex> index, GtkTextView *widget)
-        : source(std::move(source)), index(std::move(index)) { g_weak_ref_init(&view, G_OBJECT(widget)); }
-    ~AccessibleLogicalRequest() { g_weak_ref_clear(&view); }
+        : source(std::move(source)), index(std::move(index)) {
+        g_weak_ref_init(&view, G_OBJECT(widget));
+        if (g_getenv("HICKORY_A11Y_TRACE_DELTA"))
+            g_printerr("A11Y_LOGICAL job=%p stage=queued time_us=%" G_GINT64_FORMAT "\n", static_cast<const void *>(this), g_get_monotonic_time());
+    }
+    ~AccessibleLogicalRequest() {
+        g_weak_ref_clear(&view); index.reset(); source.reset();
+        if (g_getenv("HICKORY_A11Y_TRACE_DELTA"))
+            g_printerr("A11Y_LOGICAL job=%p stage=release time_us=%" G_GINT64_FORMAT "\n", static_cast<const void *>(this), g_get_monotonic_time());
+    }
 };
 void Editor::prepare_accessible_logical() {
     if (!accessible_semantics || accessible_semantics->logical_ready || accessible_logical_pending
@@ -2549,7 +2557,12 @@ void Editor::prepare_accessible_logical() {
         auto &request = *static_cast<AccessibleLogicalRequest *>(g_task_get_task_data(G_TASK(answer)));
         std::unique_ptr<AccessibleSemanticIndex> result(static_cast<AccessibleSemanticIndex *>(g_task_propagate_pointer(G_TASK(answer), nullptr)));
         auto *widget = g_weak_ref_get(&request.view);
-        if (!widget) return;
+        if (!widget) {
+            if (g_getenv("HICKORY_A11Y_TRACE_DELTA"))
+                g_printerr("A11Y_LOGICAL job=%p stage=discard time_us=%" G_GINT64_FORMAT " reason=widget-gone\n",
+                    static_cast<const void *>(&request), g_get_monotonic_time());
+            return;
+        }
         if (auto *editor = static_cast<Editor *>(g_object_get_data(G_OBJECT(widget), owner_key))) {
             const std::unique_ptr<GtkWidget, decltype(&g_object_unref)> keep(GTK_WIDGET(g_object_ref(editor->root)), g_object_unref);
             const bool current_source = hick_editor_snapshot_matches(request.source.get(), editor->published_snapshot());
@@ -2562,7 +2575,9 @@ void Editor::prepare_accessible_logical() {
             if (admit) editor->accessible_semantics = std::shared_ptr<const AccessibleSemanticIndex>(std::move(result));
             editor->accessible_logical_pending = false;
             editor->accessibility_changed();
-        }
+        } else if (g_getenv("HICKORY_A11Y_TRACE_DELTA"))
+            g_printerr("A11Y_LOGICAL job=%p stage=discard time_us=%" G_GINT64_FORMAT " reason=owner-gone\n",
+                static_cast<const void *>(&request), g_get_monotonic_time());
         g_object_unref(widget);
     }, nullptr);
     Snapshot source(hick_editor_preview_replace(published_snapshot(), 0, 0, nullptr, 0), hick_editor_release);
@@ -12064,6 +12079,13 @@ external trace audit must place the observed key, paint and exact current
 GetText result inside the obsolete logical worker's begin/end interval, then
 see its source rejection followed by current logical admission. The exact text
 must be available while logical analysis remains Busy.
+The logical-close profile holds exact current display bytes while analysis is
+Busy. Its driver waits for worker begin before requesting detach, then requires
+both native weak roots to expire before that worker ends. The callback must
+discard delivery and release every queued request. Only then does the driver
+signal the verifier to recheck held bytes. A strong native-view control must
+fail this lifetime check; a fixed pause alone cannot establish task cleanup.
+
 Independent 5 ms heartbeats include the final interval. These are scoped
 single-key observations, not sustained-input or IME latency guarantees.
 
@@ -12591,6 +12613,79 @@ void check_accessible_live_cache(GtkWindow *window, const std::filesystem::path 
     capture_ready_frame(window, GTK_WIDGET(view), directory / "current.png");
 #else
     throw std::runtime_error("Live accessibility input needs GTK 4.22 and X11");
+#endif
+}
+
+void check_accessible_logical_close(GtkWindow *window, const std::filesystem::path &input, const std::filesystem::path &directory) {
+#if GTK_CHECK_VERSION(4, 22, 0)
+    require(std::filesystem::create_directory(directory), "Supply a new logical-close directory");
+    std::ifstream file(input, std::ios::binary); require(bool(file), "Could not read logical-close input");
+    const std::string source((std::istreambuf_iterator<char>(file)), {});
+    require(source.size() >= 1000000, "Logical-close witness needs a large input");
+    std::string expected; expected.reserve(source.size());
+    for (size_t n = 0; n < source.size(); ++n) {
+        if (source[n] == '\r' && n + 1 < source.size() && source[n + 1] == '\n') { expected += '\n'; ++n; }
+        else if (source[n] == '\r') expected += "␍";
+        else if (source[n] == 0) expected += "␀";
+        else expected += source[n];
+    }
+    auto *editor = mount(window, source); auto *view = editor_text_view(editor);
+    const auto selection = editor_source_selection(editor).value();
+    auto *api = GTK_ACCESSIBLE_TEXT_GET_IFACE(GTK_ACCESSIBLE_TEXT(view));
+    await_document_coordinates(editor);
+    std::unique_ptr<GBytes, decltype(&g_bytes_unref)> held(nullptr, g_bytes_unref);
+    const auto text_until = g_get_monotonic_time() + 15 * G_TIME_SPAN_SECOND;
+    do {
+        held.reset(api->get_contents(GTK_ACCESSIBLE_TEXT(view), 0, G_MAXUINT));
+        if (held && g_bytes_get_size(held.get()) == expected.size()) break;
+        while (g_main_context_iteration(nullptr, FALSE)) {} g_usleep(1000);
+    } while (g_get_monotonic_time() < text_until);
+    const auto exact = [&] {
+        if (!held) return false;
+        gsize count = 0; const auto *data = static_cast<const char *>(g_bytes_get_data(held.get(), &count));
+        return count == expected.size() && std::string_view(data, count) == expected;
+    };
+    require(exact(), "Current text did not become available before close");
+    { std::ofstream ready(directory / "ready.json"); ready << "{\"inputBytes\":" << source.size() << "}\n"; }
+    const auto request_until = g_get_monotonic_time() + 15 * G_TIME_SPAN_SECOND;
+    while (!std::filesystem::exists(directory / "close-request") && g_get_monotonic_time() < request_until) {
+        while (g_main_context_iteration(nullptr, FALSE)) {} g_usleep(1000);
+    }
+    require(std::filesystem::exists(directory / "close-request"), "No external close request during logical work");
+    auto *failure = gtk_test_accessible_check_state(GTK_ACCESSIBLE(view), GTK_ACCESSIBLE_STATE_BUSY, TRUE);
+    const bool pending = failure == nullptr; g_free(failure);
+    require(pending, "Logical analysis completed before the close request");
+    check_text(editor, source);
+    const auto before_close = editor_source_selection(editor).value();
+    require(selection.anchor == before_close.anchor && selection.caret == before_close.caret, "Text preparation moved selection");
+    capture_ready_frame(window, GTK_WIDGET(view), directory / "before-close.png");
+    GWeakRef root_weak, view_weak; g_weak_ref_init(&root_weak, G_OBJECT(editor)); g_weak_ref_init(&view_weak, G_OBJECT(view));
+    const auto alive = [](GWeakRef &weak) { auto *value = g_weak_ref_get(&weak); if (value) g_object_unref(value); return value != nullptr; };
+    const auto requested = g_get_monotonic_time(); gtk_window_set_child(window, nullptr);
+    const auto close_until = g_get_monotonic_time() + 500 * G_TIME_SPAN_MILLISECOND;
+    while ((alive(root_weak) || alive(view_weak)) && g_get_monotonic_time() < close_until) {
+        while (g_main_context_iteration(nullptr, FALSE)) {} g_usleep(1000);
+    }
+    const auto closed = g_get_monotonic_time(); const bool released = !alive(root_weak) && !alive(view_weak);
+    g_weak_ref_clear(&root_weak); g_weak_ref_clear(&view_weak);
+    require(released && exact(), "Logical work retained a native widget or invalidated held text");
+    g_printerr("LOGICAL_CLOSE closed_us=%" G_GINT64_FORMAT " request_us=%" G_GINT64_FORMAT "\n", closed, requested);
+    const auto release_until = g_get_monotonic_time() + 15 * G_TIME_SPAN_SECOND;
+    while (!std::filesystem::exists(directory / "release-observed") && g_get_monotonic_time() < release_until) {
+        while (g_main_context_iteration(nullptr, FALSE)) {} g_usleep(1000);
+    }
+    require(std::filesystem::exists(directory / "release-observed") && exact(), "No audited logical-task release or held text changed");
+    const std::unique_ptr<GKeyFile, decltype(&g_key_file_unref)> receipt(g_key_file_new(), g_key_file_unref);
+    g_key_file_set_uint64(receipt.get(), "input", "bytes", source.size());
+    char *hash = g_compute_checksum_for_data(G_CHECKSUM_SHA256, reinterpret_cast<const guchar *>(source.data()), source.size());
+    g_key_file_set_string(receipt.get(), "input", "sha256", hash); g_free(hash);
+    g_key_file_set_int64(receipt.get(), "run", "closeRequestedUs", requested);
+    g_key_file_set_int64(receipt.get(), "run", "nativeReleasedUs", closed);
+    g_key_file_set_boolean(receipt.get(), "result", "nativeRootsReleased", TRUE);
+    g_key_file_set_boolean(receipt.get(), "result", "retainedTextAfterTaskRelease", TRUE);
+    require(g_key_file_save_to_file(receipt.get(), (directory / "close.ini").c_str(), nullptr), "Could not retain logical-close result");
+#else
+    throw std::runtime_error("Logical-close replay needs GTK 4.22");
 #endif
 }
 
@@ -14234,6 +14329,12 @@ int main(int argc, char **argv) {
     try {
         if (argc == 6 && std::string_view(argv[1]) == "--ime-room-client")
             return service_ime_client(argv[2], argv[3], argv[4], static_cast<uint32_t>(std::stoul(argv[5])));
+        if (argc == 4 && std::string_view(argv[1]) == "--accessibility-logical-close") {
+            require(gtk_init_check(), "GTK could not open a display");
+            auto *window = GTK_WINDOW(gtk_window_new()); gtk_window_set_default_size(window, 560, 216);
+            check_accessible_logical_close(window, argv[2], argv[3]);
+            gtk_window_destroy(window); return 0;
+        }
         if (argc == 4 && std::string_view(argv[1]) == "--accessibility-live-cache") {
             require(gtk_init_check(), "GTK could not open a display");
             auto *window = GTK_WINDOW(gtk_window_new()); gtk_window_set_default_size(window, 560, 216);

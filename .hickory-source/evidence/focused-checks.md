@@ -6729,4 +6729,49 @@ traceback and replay/audit/build helpers. Dependencies are not bundled. The
 external interval/rejection audit remains required in addition to native exit 0.
 Monitor post-commit checks with `just checks-status`.
 
+### Release GTK native views before pending paragraph work finishes — 2026-12-01
+
+The maintained `--accessibility-logical-close FILE NEW_DIRECTORY` profile holds
+exact current GetText bytes while logical analysis remains Busy. Its external
+driver requests detach only after observing worker begin. Both root and native
+view weak references must expire before that same worker ends. The callback
+must discard delivery after widget loss and release every queued request; only
+then does the driver signal the verifier to recheck the retained text bytes.
+This handshake replaces a fixed post-close delay as the completion witness.
+
+On the 15,000,000-byte Unicode fixture under GTK 4.22.4 X11/cairo:
+
+| Build | Native weak references expired ms after detach | Worker ms remaining after native release | Requests queued/released |
+| --- | ---: | ---: | ---: |
+| Full | 3.166 | 1207.102 | 1/1 |
+| ffi only | 5.783 | 1206.220 | 1/1 |
+
+Both native verifiers, external audits and owned X servers exit 0 without
+timeout. Each task records `reason=widget-gone` before its release trace. Held
+whole-source display bytes remain exact after native destruction and task
+cleanup. The full-build pre-close image was inspected and shows readable text
+and the source caret. Optional diagnostics now record queue, discard and release;
+metadata/index references are cleared before the release record, preserving
+index-before-source destruction order. Admission behavior is unchanged.
+
+A private control retains the native view strongly in the logical request.
+Its native verifier exits 1 with `Logical work retained a native widget or
+invalidated held text`, and the external audit also exits 1. That control is an
+ignored artifact, not the maintained component. Final positive/control runs are
+concurrent; single lifecycle timings do not establish a performance bound.
+
+This supersedes the unverified logical-close path recorded in the prior
+checkpoint. It establishes the observed detach-before-completion lifecycle,
+not cancellation during Pango, arbitrary shutdown interleavings or peak memory.
+Sustained-input performance, tag/separator models, broader style/geometry and
+native Apple/Windows checks remain open; the full goal is not complete.
+
+Transfer ignored `target/editor-handoff/gtk-logical-close.tar.gz` separately
+(39 payloads; SHA-256 `cf872e38e326a7b32e448250ff796c212f81933c77d752edc319a45cfb19cb01`). It retains exact final/control source and
+probes, both Rust libraries, API/input, captures/results, driver/build helpers
+and the rejected control's traceback. Dependencies are not bundled. Replay with
+a new output directory; the external driver creates and audits the handshake
+files. Native exit 0 without that audit is insufficient. Monitor post-commit
+checks with `just checks-status`.
+
 </book:doc>
