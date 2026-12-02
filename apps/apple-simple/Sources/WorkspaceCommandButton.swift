@@ -70,7 +70,9 @@ struct WorkspaceCommandButton:View {
         case "file.directory":button.keyboardShortcut("o",modifiers:[.command,.shift])
         case "file.new":button.keyboardShortcut("n")
         case "file.window":button.keyboardShortcut("n",modifiers:[.command,.shift])
+        #if os(macOS)
         case "file.save":button.keyboardShortcut("s")
+        #endif
         case "file.saveAs":button.keyboardShortcut("s",modifiers:[.command,.shift])
         case "file.close":button.keyboardShortcut("w")
         case "edit.find":button.keyboardShortcut("f")

@@ -10,6 +10,8 @@ a pointer discover the explanation without giving a disabled button or its
 keyboard shortcut permission to run. macOS uses native help tags. On iOS a
 pointer can rest in a hover region over the disabled control. The explanation
 appears over the existing layout, and leaving the region cancels its delay.
+The iOS scene registers Command-S for its focused workspace. The File popover
+renders the same Save command as a touch action.
 
 <ui:copy id="simple-workspace-command-button-apple">
 import SwiftUI
@@ -84,7 +86,9 @@ struct WorkspaceCommandButton:View {
         case "file.directory":button.keyboardShortcut("o",modifiers:[.command,.shift])
         case "file.new":button.keyboardShortcut("n")
         case "file.window":button.keyboardShortcut("n",modifiers:[.command,.shift])
+        #if os(macOS)
         case "file.save":button.keyboardShortcut("s")
+        #endif
         case "file.saveAs":button.keyboardShortcut("s",modifiers:[.command,.shift])
         case "file.close":button.keyboardShortcut("w")
         case "edit.find":button.keyboardShortcut("f")

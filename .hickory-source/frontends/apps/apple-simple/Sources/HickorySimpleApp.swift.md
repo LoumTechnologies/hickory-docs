@@ -23,6 +23,11 @@ scene that skips the original app’s automatic workspace connection.
 Name the scene Hickory Docs on both platforms so the title is available as soon
 as the workspace opens.
 
+On iOS the File popover exposes Save for touch. Register Command-S with the
+scene so the focused workspace can save while that popover is closed. The
+scene uses the same workspace command and availability checks as the popover,
+including the source guard that holds a draft during composition.
+
 Register scaffold providers with their own menu labels. The project window
 receives the selected provider ID and uses the same form for every provider.
 Open a successful result in a fresh workspace so the original window keeps its
@@ -119,6 +124,15 @@ struct SimpleWindowLaunch: Codable, Hashable, Identifiable {
         #else
         WindowGroup("Hickory Docs", id: "workspace", for: SimpleWindowLaunch.self) { $launch in
             SimpleWindowRoot(launch: launch)
+        }
+        .commands {
+            CommandGroup(replacing: .saveItem) {
+                if let save = focusedWorkspace?.commands().first(where: { $0.id == "file.save" }) {
+                    Button(save.label, action: save.run)
+                        .disabled(reason: save.reason)
+                        .keyboardShortcut("s")
+                }
+            }
         }
         #endif
     }

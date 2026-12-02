@@ -88,6 +88,15 @@ struct SimpleWindowLaunch: Codable, Hashable, Identifiable {
         WindowGroup("Hickory Docs", id: "workspace", for: SimpleWindowLaunch.self) { $launch in
             SimpleWindowRoot(launch: launch)
         }
+        .commands {
+            CommandGroup(replacing: .saveItem) {
+                if let save = focusedWorkspace?.commands().first(where: { $0.id == "file.save" }) {
+                    Button(save.label, action: save.run)
+                        .disabled(reason: save.reason)
+                        .keyboardShortcut("s")
+                }
+            }
+        }
         #endif
     }
 }
