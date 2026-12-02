@@ -230,6 +230,28 @@ struct EditorWitness: App {
         let sampleCount = 24
         guard input.window != nil, input.becomeFirstResponder() else { return "FAIL mount benchmark input" }
 
+        let directory = URL.documentsDirectory
+        let timings = directory.appending(path: "measurement-samples.tsv")
+        let samples: FileHandle
+        do {
+            try Data("workload\toperation\tsample\tmilliseconds\n".utf8).write(to: timings)
+            samples = try FileHandle(forWritingTo: timings)
+            try samples.seekToEnd()
+        } catch { return "FAIL open timing receipt: \(error.localizedDescription)" }
+        defer { try? samples.close() }
+
+        let memory = directory.appending(path: "measurement-rss.txt")
+        let memoryTimer = DispatchSource.makeTimerSource(queue: .global(qos: .utility))
+        memoryTimer.schedule(deadline: .now(), repeating: .seconds(1))
+        memoryTimer.setEventHandler { @Sendable in
+            var usage = rusage()
+            if getrusage(RUSAGE_SELF, &usage) == 0 {
+                try? "\(usage.ru_maxrss)\n".write(to: memory, atomically: true, encoding: .utf8)
+            }
+        }
+        memoryTimer.activate()
+        defer { memoryTimer.cancel() }
+
         func layoutCaret() -> CGRect {
             layout.layoutIfNeeded()
             input.layoutIfNeeded()
@@ -252,7 +274,7 @@ struct EditorWitness: App {
         }
         func stage(_ stage: String, workload: String) {
             try? "\(backend) \(workload): \(stage)\n".write(
-                to: URL.documentsDirectory.appending(path: "measurement-stage.txt"), atomically: true, encoding: .utf8)
+                to: directory.appending(path: "measurement-stage.txt"), atomically: true, encoding: .utf8)
         }
         func milliseconds(_ elapsed: Duration) -> String {
             let parts = elapsed.components
@@ -262,6 +284,12 @@ struct EditorWitness: App {
         func p95(_ values: [Duration]) -> String {
             let rank = Int(ceil(0.95 * Double(values.count))) - 1
             return milliseconds(values.sorted()[rank])
+        }
+        var timingWriteFailed = false
+        func record(_ workload: String, _ operation: String, _ sample: Int, _ elapsed: Duration) {
+            do {
+                try samples.write(contentsOf: Data("\(workload)\t\(operation)\t\(sample)\t\(milliseconds(elapsed))\n".utf8))
+            } catch { timingWriteFailed = true }
         }
 
         var rows: [String] = []
@@ -282,6 +310,7 @@ struct EditorWitness: App {
             let firstCaret = layoutCaret()
             let open = openStart.duration(to: clock.now)
             guard placed(0, at: firstCaret) else { return "FAIL \(name) first caret layout" }
+            record(name, "open", 1, open)
             var largestWindow = input.textStorage.length
             var seeks: [Duration] = []
             var inserts: [Duration] = []
@@ -293,45 +322,47 @@ struct EditorWitness: App {
             }
             for sample in 1...sampleCount {
                 let offset = boundary(near: (reference.length / sampleCount) * sample)
-                stage("seek, insert and resize sample \(sample)", workload: name)
+                stage("seek sample \(sample)", workload: name)
                 let started = clock.now
                 guard reveal(offset) else {
                     return "FAIL \(name) seek \(sample)"
                 }
                 let caret = layoutCaret()
-                seeks.append(started.duration(to: clock.now))
+                let seek = started.duration(to: clock.now)
                 guard placed(offset, at: caret) else { return "FAIL \(name) seek caret \(sample)" }
+                seeks.append(seek)
+                record(name, "seek", sample, seek)
 
+                stage("insert sample \(sample)", workload: name)
                 let editStart = clock.now
                 input.insertText("x")
                 let advanced = layoutCaret()
-                inserts.append(editStart.duration(to: clock.now))
+                let insert = editStart.duration(to: clock.now)
                 largestWindow = max(largestWindow, input.textStorage.length)
                 guard placed(offset + 1, at: advanced) else { return "FAIL \(name) insertion caret \(sample)" }
                 let inserted = useStock
                     ? stock.textStorage.attributedSubstring(from: NSRange(location: offset, length: 1)).string
                     : host.snapshot.string(in: offset..<offset + 1)
                 guard inserted == "x" else { return "FAIL \(name) insertion \(sample)" }
+                inserts.append(insert)
+                record(name, "insert", sample, insert)
+                stage("restore sample \(sample)", workload: name)
                 input.deleteBackward()
                 guard placed(offset, at: layoutCaret()) else { return "FAIL \(name) deletion \(sample)" }
 
+                stage("resize sample \(sample)", workload: name)
                 let resizeStart = clock.now
                 let width = widths[sample % widths.count]
                 layout.bounds.size.width = width
                 layout.setNeedsLayout()
                 let resized = layoutCaret()
-                resizes.append(resizeStart.duration(to: clock.now))
+                let resize = resizeStart.duration(to: clock.now)
                 guard abs(input.bounds.width - width) < 1, placed(offset, at: resized) else {
                     return "FAIL \(name) resize \(sample)"
                 }
+                resizes.append(resize)
+                record(name, "resize", sample, resize)
             }
-            let completed = [("seek", seeks), ("insert", inserts), ("resize", resizes)]
-            let provisional = ["\(backend) \(name), \(text.utf8.count) bytes, open \(milliseconds(open)) ms",
-                               "Source verification follows the scroll phase."] + completed.map { operation, times in
-                "\(operation) p95 \(p95(times)) ms, samples in ms \(times.map(milliseconds).joined(separator: ", "))"
-            }
-            try? provisional.joined(separator: "\n").write(
-                to: URL.documentsDirectory.appending(path: "measurement-partial.txt"), atomically: true, encoding: .utf8)
             let selection = sourceSelection()
             var scrolls: [Duration] = []
             for sample in 0..<sampleCount {
@@ -351,13 +382,15 @@ struct EditorWitness: App {
                 }
                 layout.layoutIfNeeded()
                 input.layoutIfNeeded()
-                scrolls.append(scrollStart.duration(to: clock.now))
+                let scroll = scrollStart.duration(to: clock.now)
                 largestWindow = max(largestWindow, input.textStorage.length)
                 guard useStock ? abs(input.contentOffset.y - previousY) > 1 : host.mountedSourceRange != previous,
                       sourceSelection() == selection,
                       input.contentOffset.y.isFinite else {
                     return "FAIL \(name) scroll window and selection \(sample + 1)"
                 }
+                scrolls.append(scroll)
+                record(name, "scroll", sample + 1, scroll)
             }
             stage("verify exact source", workload: name)
             guard useStock ? stock.text.utf8.elementsEqual(text.utf8) : largestWindow <= 8_193 && host.snapshot.matchesText(text) else {
@@ -373,6 +406,7 @@ struct EditorWitness: App {
                 rows.append("  \(operation) p95 \(p95(times)) ms, samples in ms \(times.map(milliseconds).joined(separator: ", "))")
             }
         }
+        guard !timingWriteFailed else { return "FAIL write timing samples" }
         return (["PASS \(backend) source and caret layout, \(sampleCount) samples per workload"] + rows).joined(separator: "\n")
     }
 

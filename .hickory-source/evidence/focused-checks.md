@@ -9381,4 +9381,32 @@ The launcher now uses the `doc:` room address returned for the fixture.
 The relay transcript, exact source, caret geometry, verified screenshot,
 build command and binary hashes are under `target/editor-ios-live-fault/`.
 
+### Retain UIKit sample timings and memory through a stalled workload — 2026-12-02
+
+The optimized simulator witness built from `da872401c` plus this change
+recorded each completed operation and sampled the process high-water RSS
+every second on a background queue. The runner launched one workload at
+a time on the arm64 iOS 27.0 simulator. The three large stock runs reached
+the 60-second limit. Each final memory observation was less than one
+second before the limit.
+
+| Stock workload | Open ms | Completed scroll samples ms | Last operation | Observed peak RSS bytes |
+| --- | ---: | --- | --- | ---: |
+| Blazor ×128 | 99.00 | 863.02, 6351.52 | Third scroll | 1185071104 |
+| Million CRLF rows | 28.19 | 841.59, 5385.32 | Third scroll | 1328873472 |
+| Oversized Unicode line | 10746.94 | None | Second Backspace | 2322464768 |
+
+The two multiline runs each completed 24 seeks, inserts and resizes.
+The Unicode line completed two seeks, two inserts and one resize. Its
+two inserts took 10107.15 and 11438.68 ms. These partial results have no
+final byte verdict. The memory readings are the process high-water mark
+as of the last successful timer sample.
+
+Stock Blazor and all four Rust workloads each completed 97 timing
+samples, recovered exact source and produced a viewport image. Their
+source hashes match the AppKit receipts. Stock Blazor's final peak RSS
+was 329891840 bytes. The Rust workloads recorded 279691264–401162240 bytes
+at final verification. The receipt table, raw timelines and binary
+hashes are under `target/editor-ios-workload-phases/`.
+
 </book:doc>
