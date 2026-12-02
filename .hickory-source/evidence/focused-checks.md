@@ -9339,4 +9339,19 @@ preceding build of the phase reporting change.
 The replay, binaries and input hashes, raw logs and stack samples are
 under `target/editor-appkit-phase-workloads/`.
 
+### Prepare the four Windows workload comparisons — 2026-12-02
+
+The WinForms verifier now accepts one workload and backend per process.
+Its release build on arm64 macOS using .NET SDK 10.0.401 and the
+`net10.0-windows` target succeeded with zero warnings and errors. A
+headless .NET run of the verifier's input generator produced the same
+four byte lengths and SHA-256 sums as the AppKit workload receipts.
+The build log and source hashes are under
+`target/editor-windows-workloads/`.
+
+The timed profile requires an interactive Windows desktop. Measurements,
+native viewport movement, clipboard verification and screenshot capture
+remain pending there. The commands are in the
+[Windows host reading](../mechanisms/crates/hick-editor/windows-host.md).
+
 </book:doc>

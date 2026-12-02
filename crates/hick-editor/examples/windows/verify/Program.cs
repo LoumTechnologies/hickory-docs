@@ -1,6 +1,7 @@
 using System.Diagnostics;
 using System.Drawing.Imaging;
 using System.Runtime.InteropServices;
+using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using Hickory.Editor;
@@ -15,6 +16,12 @@ internal static class Verify
     {
         try
         {
+            if (args is ["--measure", var fixture, var workload, var backend, var output])
+            {
+                ApplicationConfiguration.Initialize();
+                MeasureWorkload(fixture, workload, backend, output);
+                return 0;
+            }
             if (args is ["--room-preview", var endpoint])
             {
                 ApplicationConfiguration.Initialize();
@@ -999,6 +1006,142 @@ internal static class Verify
         Require(editor.ReadSourceLine(tail) == "xyWindows workload end", "Redo did not restore both tail edits.");
         SaveViewport(editor, field, Path.Combine(output, "large-tail.png"));
         Console.WriteLine($"Edited {data.Length} bytes through a {units}-unit native window. Mounted in {openMs:F2} ms.");
+    }
+
+    private static void MeasureWorkload(string fixture, string workload, string backend, string output)
+    {
+        var encoding = new UTF8Encoding(false, true);
+        var source = workload switch
+        {
+            "blazor" => encoding.GetString(File.ReadAllBytes(fixture)),
+            "blazor128" => string.Concat(Enumerable.Repeat(encoding.GetString(File.ReadAllBytes(fixture)), 128)),
+            "crlf" => string.Concat(Enumerable.Repeat("0123456789abcd\r\n", 1_000_000)),
+            "unicode" => string.Concat(Enumerable.Repeat("café 🐝 next ", 1_000_000)),
+            _ => throw new ArgumentException("Use workload blazor, blazor128, crlf or unicode."),
+        };
+        Require(backend is "stock" or "rust", "Use backend stock or rust.");
+        Require(source.Length > 24, "Use the full Blazor README for the workload replay.");
+        var bytes = encoding.GetBytes(source);
+        PrepareCapture(output);
+        using var trace = new StreamWriter(Path.Combine(output, "measurements.jsonl")) { AutoFlush = true };
+        void Record(object entry) => trace.WriteLine(JsonSerializer.Serialize(entry));
+        Record(new
+        {
+            workload, backend, bytes = bytes.Length, sha256 = Convert.ToHexString(SHA256.HashData(bytes)),
+            os = Environment.OSVersion.VersionString, runtime = RuntimeInformation.FrameworkDescription,
+            architecture = RuntimeInformation.ProcessArchitecture.ToString(),
+        });
+
+        using var font = new Font(FontFamily.GenericMonospace, 10);
+        Record(new { phase = "mount" });
+        var started = Stopwatch.GetTimestamp();
+        using var editor = backend == "rust" ? new HickoryEditor(bytes) : null;
+        using var reference = editor is null ? new RichTextBox
+        {
+            Multiline = true, WordWrap = false, DetectUrls = false, AcceptsTab = true,
+            HideSelection = false, ScrollBars = RichTextBoxScrollBars.Both, Text = source,
+        } : null;
+        var field = editor is null ? reference! : Input(editor);
+        Control surface = editor is null ? field : editor;
+        field.Font = font;
+        field.MaxLength = int.MaxValue;
+        using var form = Mount(surface, field);
+        surface.Refresh();
+        Record(new { phase = "mount", ms = Stopwatch.GetElapsedTime(started).TotalMilliseconds });
+
+        var displayedSource = reference?.Text ?? source;
+        Require(displayedSource == source || (reference is not null && displayedSource == source.Replace("\r\n", "\n")),
+            "The native control changed the opening source beyond its line ending projection.");
+        (long Start, long Length) Selection() =>
+            editor?.SourceSelection ?? (field.SelectionStart, field.SelectionLength);
+        int SourceBoundary(int offset) => offset > 0 && offset < displayedSource.Length &&
+            (char.IsLowSurrogate(displayedSource[offset]) ||
+             (displayedSource[offset - 1] == '\r' && displayedSource[offset] == '\n'))
+                ? offset - 1 : offset;
+        var maxNativeUnits = field.TextLength;
+        void Seek(int offset)
+        {
+            if (editor is not null)
+            {
+                Require(editor.RevealSourceOffset(offset), $"Could not reveal source offset {offset}.");
+            }
+            else
+            {
+                field.Select(offset, 0);
+                field.ScrollToCaret();
+            }
+        }
+        void Measure(string phase, int sample, Action action)
+        {
+            Record(new { phase, sample });
+            var start = Stopwatch.GetTimestamp();
+            action();
+            Application.DoEvents();
+            surface.Refresh();
+            Record(new { phase, sample, ms = Stopwatch.GetElapsedTime(start).TotalMilliseconds });
+            maxNativeUnits = Math.Max(maxNativeUnits, field.TextLength);
+        }
+
+        const int samples = 24;
+        for (var sample = 1; sample <= samples; sample++)
+        {
+            var offset = SourceBoundary(displayedSource.Length / samples * sample);
+            Measure("seek", sample, () => Seek(offset));
+            Require(Selection() == (offset, 0), $"Seek {sample} lost the source caret.");
+            Measure("insert", sample, () => SendKeys.SendWait("x"));
+            Require(Selection() == (offset + 1, 0), $"Insert {sample} missed the source caret.");
+            Record(new { phase = "restore", sample });
+            SendKeys.SendWait("{BACKSPACE}");
+            Application.DoEvents();
+            Require(Selection() == (offset, 0), $"Backspace {sample} missed the inserted text.");
+        }
+
+        const int firstVisibleLine = 0x00ce, scrollLines = 0x00b6, horizontalScroll = 0x0114;
+        var horizontal = workload == "unicode";
+        Seek(horizontal ? 0 : SourceBoundary(displayedSource.Length / 2));
+        Application.DoEvents();
+        var scrollbar = editor?.Controls.OfType<VScrollBar>().Single();
+        var baseLine = scrollbar?.Value ?? 0;
+        long Origin() => horizontal ? field.GetPositionFromCharIndex(0).X :
+            scrollbar?.Value ?? (long)SendMessage(field.Handle, firstVisibleLine, 0, 0);
+        var selection = Selection();
+        for (var sample = 1; sample <= samples; sample++)
+        {
+            var direction = sample % 2 == 1 ? 1 : -1;
+            var origin = Origin();
+            Measure(horizontal ? "pan-horizontal" : "pan-vertical", sample, () =>
+            {
+                if (horizontal) SendMessage(field.Handle, horizontalScroll, direction > 0 ? 1 : 0, 0);
+                else if (editor is not null) editor.ScrollToSourceLine(baseLine + (direction > 0 ? 8 : 0));
+                else SendMessage(field.Handle, scrollLines, 0, direction * 8);
+            });
+            Require(Origin() != origin && Selection() == selection, $"Pan {sample} failed to move or changed selection.");
+        }
+
+        int[] widths = [320, 480, 720, 560];
+        for (var sample = 1; sample <= samples; sample++)
+        {
+            var size = new Size(widths[(sample - 1) % widths.Length], 240);
+            Measure("resize", sample, () => form.ClientSize = size);
+            Require(surface.Size == size && Selection() == selection, $"Resize {sample} changed the target size or selection.");
+        }
+
+        using var process = Process.GetCurrentProcess();
+        Record(new { peakWorkingSetBytes = process.PeakWorkingSet64, maxNativeUnits });
+        Record(new { phase = "verify source" });
+        if (editor is not null)
+        {
+            Require(maxNativeUnits <= 32_768, "The Rust editor exceeded its native window limit.");
+            editor.SelectAllSource();
+            SendMessage(field.Handle, 0x0301, 0, 0);
+            Require(encoding.GetBytes(Clipboard.GetText(TextDataFormat.UnicodeText)).AsSpan().SequenceEqual(bytes),
+                "The Rust editor did not recover the original source bytes.");
+        }
+        else Require(field.Text == displayedSource, "The stock editor changed the opening text projection.");
+        Seek(0);
+        Application.DoEvents();
+        SaveViewport(surface, field, Path.Combine(output, "viewport.png"));
+        Record(new { result = "verified", exactUtf8 = editor is not null || displayedSource == source });
     }
 
     private static Form Mount(Control surface, RichTextBox field)
