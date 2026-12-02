@@ -1060,6 +1060,11 @@ bool Editor::reconcile_native_rows() {
 
 Reconcile completed native rows before normal viewport restoration. Preserve the existing queued reading position and pointer rules; a newly admitted result schedules another idle pass when positioning is already in progress.
 
+A reduced head window must recheck coverage before waiting for replacement global
+row metadata after a font or viewport change. The queued projection uses the existing
+source-bound reading checkpoint and directed selection. Composition and open
+native actions retain their existing projection guards.
+
 <gtkhost:copy id="editor-gtk-native-scroll-follow">
 void Editor::schedule_scroll() {
     if (scroll_idle)
@@ -1077,6 +1082,7 @@ void Editor::synchronize_scroll() {
         return;
     if (prose_scroll_source && !hick_editor_snapshot_matches(prose_scroll_source.get(), snapshot.get())) cancel_prose_scroll();
     if (!grouping && !pending) {
+        if (head_window_recheck) { reproject_prose(); return; }
         if (auto column = std::exchange(deferred_column, std::nullopt)) { pan_horizontal(*column); return; }
         if (auto mode = std::exchange(deferred_wrap, std::nullopt))
             set_native_wrap(mode->native, mode->code, mode->prose);
@@ -1232,6 +1238,10 @@ GskRenderNode *quantize_text_nodes(GskRenderNode *node, float origin, size_t &co
 
 Snapshot the existing native widget first. Apply baseline quantization only when the mounted row, source revision and captured style still match the prepared native result. Resize and CSS changes retain reading position, dirty native geometry and schedule an idle reconciliation; existing primary selection, history and collaboration layers keep their native hooks.
 
+Track height as well as width for reduced windows. Before changing allocation
+or CSS, preserve the source reading checkpoint and queue a coverage check. Re-evaluate the bounded probe with current native
+geometry, retaining a smaller window only when it still has enough space.
+
 <gtkhost:copy id="editor-gtk-native-history-widget">
 void history_text_view_class_init(HistoryTextViewClass *klass) {
     GTK_WIDGET_CLASS(klass)->snapshot = +[](GtkWidget *widget,GtkSnapshot *snapshot) {
@@ -1290,7 +1300,10 @@ void history_text_view_class_init(HistoryTextViewClass *klass) {
     };
     GTK_WIDGET_CLASS(klass)->size_allocate = +[](GtkWidget *widget, int width, int height, int baseline) {
         auto *editor = static_cast<Editor *>(g_object_get_data(G_OBJECT(widget), owner_key));
-        const bool changed = editor && std::exchange(editor->allocated_width, width) != width;
+        const bool width_changed = editor && std::exchange(editor->allocated_width, width) != width;
+        const bool height_changed = editor && std::exchange(editor->allocated_height, height) != height;
+        const bool changed = width_changed || (height_changed && editor->head_window_reduced);
+        if (changed && editor->head_window_reduced) editor->head_window_recheck = true;
         const bool restore = changed && gtk_text_view_get_wrap_mode(GTK_TEXT_VIEW(widget)) != GTK_WRAP_NONE
             && editor->remember_reading_position();
         GTK_WIDGET_CLASS(history_text_view_parent_class)->size_allocate(widget, width, height, baseline);
@@ -1306,6 +1319,7 @@ void history_text_view_class_init(HistoryTextViewClass *klass) {
     GTK_WIDGET_CLASS(klass)->css_changed = +[](GtkWidget *widget, GtkCssStyleChange *change) {
         auto *editor = static_cast<Editor *>(g_object_get_data(G_OBJECT(widget), owner_key));
         const bool native = editor && !editor->code_wrap && !editor->prose_wrap && gtk_text_view_get_wrap_mode(editor->view) != GTK_WRAP_NONE;
+        if (editor && editor->head_window_reduced) editor->head_window_recheck = true;
         if (editor && (editor->prose_wrap || native)) editor->remember_reading_position();
         GTK_WIDGET_CLASS(history_text_view_parent_class)->css_changed(widget, change);
         if (editor && editor->prose_wrap) { editor->wrap_dirty = true; editor->schedule_scroll(); }
@@ -1423,7 +1437,7 @@ public:
         if (hick_editor_line_utf16(snapshot.get(), target_row, &requested) != HICK_EDITOR_OK) return false;
         const bool wide = gtk_text_view_get_wrap_mode(view) == GTK_WRAP_NONE && requested.end - requested.start > initial_units;
         if (wide) { first = target_row; last = first + std::min(window_rows, count - first) - 1; }
-        const auto budget = wide ? horizontal_budget() : initial_units;
+        auto budget = wide ? horizontal_budget() : initial_units;
         if (prose_wrap && prose_current()) {
             if (const auto *paragraph = prose_endings->at(requested.start);
                 paragraph && paragraph->end - paragraph->start <= initial_units) {
@@ -1449,6 +1463,39 @@ public:
         }
 </gtkhost:copy>
 
+At the source head, long wrapped words make GTK repeatedly measure thousands
+of mounted glyphs on the input thread. A fixed smaller window breaks dense fonts.
+For an ordinary WORD_CHAR first paragraph only, probe at most 8,192 UTF-16 units
+with the mapped control's native Pango context, width and tabs. Admit that window
+only for a simple LTR prefix, zero indent, a caret in its first half, and at least
+four visible heights after the caret. Missing geometry or insufficient coverage
+retains the existing 24,576-unit budget. This is a bounded provisional head policy;
+it does not shrink arbitrary middle, code, balanced-prose or bidi windows.
+
+<gtkhost:copy id="editor-gtk-head-window-admission">
+        if (!wide && start == 0 && requested.start == 0 && requested.end > initial_units && !code_wrap && !prose_wrap
+            && gtk_text_view_get_wrap_mode(view) == GTK_WRAP_WORD_CHAR && caret.value_or(0) < 4096) {
+            const auto style = NativeRowsStyle::capture(view);
+            auto head = read(snapshot.get(),0,8192);if(!head)head=read(snapshot.get(),0,8191);
+            const int height = gtk_widget_get_height(GTK_WIDGET(view));
+            if (style && !style->indent && height > 0 && head) {
+                Projection probe(0);probe.append(*head);
+                if (simple_native_ltr_paragraph(probe.text)) {
+                    const std::unique_ptr<PangoLayout,decltype(&g_object_unref)> layout(pango_layout_new(gtk_text_view_get_ltr_context(view)),g_object_unref);
+                    pango_layout_set_text(layout.get(),probe.text.data(),int(probe.text.size()));
+                    pango_layout_set_width(layout.get(),style->width*PANGO_SCALE);pango_layout_set_wrap(layout.get(),PANGO_WRAP_WORD_CHAR);pango_layout_set_tabs(layout.get(),style->tabs.get());
+                    int width=0,total=0;pango_layout_get_pixel_size(layout.get(),&width,&total);
+                    const auto at=std::lower_bound(probe.boundaries.begin(),probe.boundaries.end(),caret.value_or(0));
+                    if (at!=probe.boundaries.end() && *at==caret.value_or(0)) {
+                        const auto byte=g_utf8_offset_to_pointer(probe.text.data(),at-probe.boundaries.begin())-probe.text.data();
+                        PangoRectangle cursor;pango_layout_index_to_pos(layout.get(),int(byte),&cursor);
+                        if (int64_t(total)*PANGO_SCALE-int64_t(cursor.y) >= int64_t(height)*PANGO_SCALE*4) budget=8192;
+                    }
+                }
+            }
+        }
+</gtkhost:copy>
+
 A native row can span more source than the mounted budget, as the oversized RTL
 witness demonstrates. Align only when the requested caret (or provisional start
 for a viewport request) still fits. Otherwise retain the scalar-safe source slice
@@ -1465,7 +1512,8 @@ source merely because its earlier seam is too distant.
 </gtkhost:copy>
 
 Project the admitted slice and attach native context only when alignment was
-accepted. The existing scalar boundary checks remain authoritative for the caret,
+accepted. Remember whether the head window was reduced so style or allocation
+changes can expand it through the same guarded source projection. The existing scalar boundary checks remain authoritative for the caret,
 including surrogate and CRLF boundaries, before replacing native text.
 
 <gtkhost:copy id="editor-gtk-mounted-projection">
@@ -1513,6 +1561,7 @@ including surrogate and CRLF boundaries, before replacing native text.
                                                            : point - next.boundaries.begin();
         const auto keep = viewport && !select_document ? std::optional{retained.value_or(selection())}
                                                        : std::nullopt;
+        head_window_reduced = !wide && budget < initial_units;head_window_recheck = false;
         close_rich_preview();
         installing = true;
         positioning = true;
@@ -1632,7 +1681,8 @@ including surrogate and CRLF boundaries, before replacing native text.
     size_t selection_version = 0;
     guint scroll_idle = 0;
     bool positioning = false;
-    int allocated_width = 0;
+    int allocated_width = 0, allocated_height = 0;
+    bool head_window_reduced = false, head_window_recheck = false;
     double previous_scroll = 0;
     std::optional<Viewport> queued_viewport;
     std::optional<std::pair<size_t, Viewport>> pointer_reading;
@@ -16118,6 +16168,15 @@ void check_native_prefix_edits(GtkWidget *editor, GtkTextView *view, const std::
 }
 </gtkhost:copy>
 
+The stock comparison also accepts `HICKORY_TEST_MIDDLE_PERCENT=0` to check the
+head without requiring synthetic context. `HICKORY_TEST_HEAD_LATE_DENSITY=font4`
+or `height700` starts with a genuinely reduced head window before changing font
+or height in both controls. The font case holds replacement row work at 64 rows
+and requires source coverage to expand while metadata is still pending. Keep the
+same hit-grid, cursor, authored selection and physical-pixel assertions. Head
+edit mode also checks native typing, Backspace, Undo/Redo and whole-source deletion
+restoration; a zero-source context tag is required only in middle-prefix scenes.
+
 <gtkhost:copy id="editor-gtk-middle-mount">
 void check_wrapped_middle(GtkWindow *window, const std::filesystem::path &directory, bool prefix_edits=false) {
     require(std::filesystem::create_directory(directory), "Supply a new middle receipt directory");
@@ -16126,9 +16185,11 @@ void check_wrapped_middle(GtkWindow *window, const std::filesystem::path &direct
         ~ProbeFont() { if(provider) { gtk_style_context_remove_provider_for_display(display,GTK_STYLE_PROVIDER(provider));g_object_unref(provider); } }
     } font;
     const char *font_size=g_getenv("HICKORY_TEST_MIDDLE_FONT_SIZE");
-    if(font_size) {
-        size_t parsed=0;const auto size=std::stoi(font_size,&parsed);
-        require(parsed==std::strlen(font_size) && size>=2 && size<=32,"Middle font size outside focused bounds");
+    const char *late_density=g_getenv("HICKORY_TEST_HEAD_LATE_DENSITY");
+    require(!late_density || std::string_view(late_density)=="font4" || std::string_view(late_density)=="height700","Unknown late head density scenario");
+    if(font_size || late_density) {
+        size_t parsed=0;const auto size=font_size ? std::stoi(font_size,&parsed) : 13;
+        require((!font_size || parsed==std::strlen(font_size)) && size>=2 && size<=32,"Middle font size outside focused bounds");
         font.display=gdk_display_get_default();font.provider=gtk_css_provider_new();
         const auto css="textview { font-size: "+std::to_string(size)+"px; }";
         gtk_css_provider_load_from_data(font.provider,css.c_str(),-1);
@@ -16147,7 +16208,7 @@ void check_wrapped_middle(GtkWindow *window, const std::filesystem::path &direct
     PointerText fixture(source);
     const char *percent_text = g_getenv("HICKORY_TEST_MIDDLE_PERCENT");
     const auto percent = percent_text ? std::stoi(percent_text) : 50;
-    require(percent >= 10 && percent <= 90, "Middle percentage outside focused fixture bounds");
+    require(percent >= 0 && percent <= 90, "Middle percentage outside focused fixture bounds");
     const auto target = fixture.native_source[(fixture.native_source.size()/100)*size_t(percent)];
     const char *align_text = g_getenv("HICKORY_TEST_MIDDLE_YALIGN");
     const double yalign = align_text ? std::stod(align_text) : 0.0;
@@ -16156,10 +16217,27 @@ void check_wrapped_middle(GtkWindow *window, const std::filesystem::path &direct
     std::vector<size_t> stock_hits;
     std::vector<uint8_t> stock_pixels;
     for (bool embedded : {false, true}) {
+        if(late_density) { gtk_css_provider_load_from_data(font.provider,"textview { font-size: 13px; }",-1);gtk_window_set_default_size(window,560,216);settle_viewport(); }
         GtkWidget *editor = embedded ? mount(window, source) : nullptr;
         auto *view = embedded ? editor_text_view(editor) : mount_stock_view(window, fixture.display, GTK_WRAP_WORD_CHAR);
         if (editor) { editor_set_native_wrap(editor, GTK_WRAP_WORD_CHAR); require(editor_reveal(editor, target), "Middle reveal failed"); }
         for (int turn = 0; turn < 8; ++turn) settle_viewport();
+        if(late_density) {
+            require(percent==0,"Late density requires a head scene");
+            if(editor)require(gtk_text_buffer_get_char_count(gtk_text_view_get_buffer(view))==8192,"Late density did not start from a reduced window");
+            const auto barrier=(directory/"density-native-pause").string();
+            if(editor && std::string_view(late_density)=="font4")g_setenv("HICKORY_NATIVE_ROWS_CANCEL_BARRIER",barrier.c_str(),TRUE);
+            if(std::string_view(late_density)=="font4")gtk_css_provider_load_from_data(font.provider,"textview { font-size: 4px; }",-1);
+            else gtk_window_set_default_size(window,560,700);
+            for(int turn=0;turn<8;++turn)settle_viewport();
+            if(editor && std::string_view(late_density)=="font4") {
+                const auto until=g_get_monotonic_time()+3*G_TIME_SPAN_SECOND;
+                while(!std::filesystem::exists(barrier) && g_get_monotonic_time()<until) { while(g_main_context_iteration(nullptr,FALSE)){}g_usleep(1000); }
+                g_unsetenv("HICKORY_NATIVE_ROWS_CANCEL_BARRIER");
+                require(std::filesystem::exists(barrier) && GPOINTER_TO_INT(g_object_get_data(G_OBJECT(view),"hickory-test-native-result"))==1,"Late font did not exercise pending native metadata");
+                require(gtk_text_buffer_get_char_count(gtk_text_view_get_buffer(view))>8192,"Late font waited for full metadata before expanding readable coverage");
+            }
+        }
         const auto deadline = g_get_monotonic_time() + 5 * G_TIME_SPAN_SECOND;
         GtkTextIter point; auto *buffer = gtk_text_view_get_buffer(view); int offset = -1;
         while (g_get_monotonic_time() < deadline) {
@@ -16225,6 +16303,7 @@ native geometry; it is not a responsiveness or physical-pointer-input test.
         receipt << "input=" << (input_path ? input_path : "built-in-rtl") << "\ninputBytes=" << source.size()
             << "\ninputSha256=" << input_sha256 << "\n";
         auto *description=pango_font_description_to_string(pango_context_get_font_description(gtk_text_view_get_ltr_context(view)));
+        receipt << "lateDensity=" << (late_density ? late_density : "none") << "\n";
         receipt << "requestedFontSize=" << (font_size ? font_size : "default") << "\nfont=" << description
             << "\nvisibleWidth=" << visible.width << "\nvisibleHeight=" << visible.height
             << "\nmountedNativeScalars=" << gtk_text_buffer_get_char_count(buffer) << "\n";g_free(description);
@@ -16253,7 +16332,16 @@ style has exact native geometry.
             require(cursors==stock_cursors, "Middle native cursor rectangles differ from stock");
             require(hits==stock_hits, "Middle source hit grid differs from stock");
             require(pixels==stock_pixels, "Middle physical raster differs from stock");
-            if(prefix_edits) check_native_prefix_edits(editor,view,source,directory);
+            if(prefix_edits && percent==0) {
+                g_signal_emit_by_name(view,"insert-at-cursor","Z");check_text(editor,"Z"+source);
+                const auto typed=editor_source_selection(editor).value();require(typed.anchor==1 && typed.caret==1,"Head typing lost its source caret");
+                g_signal_emit_by_name(view,"backspace");check_text(editor,source);
+                require(gtk_widget_activate_action(GTK_WIDGET(view),"text.undo",nullptr),"Could not Undo head backspace");check_text(editor,"Z"+source);
+                require(gtk_widget_activate_action(GTK_WIDGET(view),"text.redo",nullptr),"Could not Redo head backspace");check_text(editor,source);
+                g_signal_emit_by_name(view,"select-all",TRUE);g_signal_emit_by_name(view,"backspace");check_text(editor,"");
+                require(gtk_widget_activate_action(GTK_WIDGET(view),"text.undo",nullptr),"Could not Undo whole-source head deletion");check_text(editor,source);
+                std::ofstream edits(directory/"head-edits.ini");edits<<"[edits]\ntyping=true\nsourceCaret=true\nbackspace=true\nundoRedo=true\nselectAllDeleteUndo=true\n";require(bool(edits),"Could not retain head edit receipt");
+            } else if(prefix_edits) check_native_prefix_edits(editor,view,source,directory);
         }
     }
 }
@@ -17740,7 +17828,7 @@ if __name__ == '__main__':
 <gtkhost:file path="crates/hick-editor/examples/gtk/verify_atspi_events.py"><gtkhost:paste select="#editor-gtk-atspi-event-processes"/><gtkhost:paste select="#editor-gtk-atspi-event-driver"/></gtkhost:file>
 
 <gtkhost:file path="crates/hick-editor/examples/gtk/rust_editor.hpp"><gtkhost:paste select="#editor-gtk-interface"/></gtkhost:file>
-<gtkhost:file path="crates/hick-editor/examples/gtk/rust_editor.cpp"><gtkhost:paste select="#editor-gtk-window"/><gtkhost:paste select="#editor-gtk-native-text"/><gtkhost:paste select="#editor-gtk-editor-state-types"/><gtkhost:paste select="#editor-gtk-native-context-boundaries"/><gtkhost:paste select="#editor-gtk-native-row-boundaries"/><gtkhost:paste select="#editor-gtk-native-row-visitor"/><gtkhost:paste select="#editor-gtk-native-row-chunks"/><gtkhost:paste select="#editor-gtk-native-row-state"/><gtkhost:paste select="#editor-gtk-editor"/><gtkhost:paste select="#editor-gtk-native-row-reachability"/><gtkhost:paste select="#editor-gtk-mounted-projection"/><gtkhost:paste select="#editor-gtk-document-coordinates"/><gtkhost:paste select="#editor-gtk-edits"/><gtkhost:paste select="#editor-gtk-scroll"/><gtkhost:paste select="#editor-gtk-native-row-request"/><gtkhost:paste select="#editor-gtk-native-explicit-context"/><gtkhost:paste select="#editor-gtk-native-bidi-runs"/><gtkhost:paste select="#editor-gtk-native-row-metrics"/><gtkhost:paste select="#editor-gtk-native-prefix-style"/><gtkhost:paste select="#editor-gtk-native-row-reconcile"/><gtkhost:paste select="#editor-gtk-native-scroll-follow"/><gtkhost:paste select="#editor-gtk-paragraph-projection"/><gtkhost:paste select="#editor-gtk-native-wrap"/><gtkhost:paste select="#editor-gtk-balanced-prose"/><gtkhost:paste select="#editor-gtk-prose-measurements"/><gtkhost:paste select="#editor-gtk-prose-restrictions"/><gtkhost:paste select="#editor-gtk-wrap-reading"/><gtkhost:paste select="#editor-gtk-history"/><gtkhost:paste select="#editor-gtk-native-text-quantization"/><gtkhost:paste select="#editor-gtk-native-history-widget"/><gtkhost:paste select="#editor-gtk-accessible-semantics"/><gtkhost:paste select="#editor-gtk-accessible-semantic-edits"/><gtkhost:paste select="#editor-gtk-accessible-logical-worker"/><gtkhost:paste select="#editor-gtk-accessible-visual-rows"/><gtkhost:paste select="#editor-gtk-accessible-semantic-queries"/><gtkhost:paste select="#editor-gtk-accessible-source"/><gtkhost:paste select="#editor-gtk-accessible-queries"/><gtkhost:paste select="#editor-gtk-accessible-attributes"/><gtkhost:paste select="#editor-gtk-accessible-actions"/><gtkhost:paste select="#editor-gtk-ime"/><gtkhost:paste select="#editor-gtk-clipboard"/><gtkhost:paste select="#editor-gtk-find"/><gtkhost:paste select="#editor-gtk-tables"/><gtkhost:paste select="#editor-gtk-equations"/><gtkhost:paste select="#editor-gtk-mathjax"/><gtkhost:paste select="#editor-gtk-collaboration"/><gtkhost:paste select="#editor-gtk-presence"/><gtkhost:paste select="#editor-gtk-mount"/><gtkhost:paste select="#editor-gtk-paragraph-api"/><gtkhost:paste select="#editor-gtk-wrap-api"/></gtkhost:file>
+<gtkhost:file path="crates/hick-editor/examples/gtk/rust_editor.cpp"><gtkhost:paste select="#editor-gtk-window"/><gtkhost:paste select="#editor-gtk-native-text"/><gtkhost:paste select="#editor-gtk-editor-state-types"/><gtkhost:paste select="#editor-gtk-native-context-boundaries"/><gtkhost:paste select="#editor-gtk-native-row-boundaries"/><gtkhost:paste select="#editor-gtk-native-row-visitor"/><gtkhost:paste select="#editor-gtk-native-row-chunks"/><gtkhost:paste select="#editor-gtk-native-row-state"/><gtkhost:paste select="#editor-gtk-editor"/><gtkhost:paste select="#editor-gtk-head-window-admission"/><gtkhost:paste select="#editor-gtk-native-row-reachability"/><gtkhost:paste select="#editor-gtk-mounted-projection"/><gtkhost:paste select="#editor-gtk-document-coordinates"/><gtkhost:paste select="#editor-gtk-edits"/><gtkhost:paste select="#editor-gtk-scroll"/><gtkhost:paste select="#editor-gtk-native-row-request"/><gtkhost:paste select="#editor-gtk-native-explicit-context"/><gtkhost:paste select="#editor-gtk-native-bidi-runs"/><gtkhost:paste select="#editor-gtk-native-row-metrics"/><gtkhost:paste select="#editor-gtk-native-prefix-style"/><gtkhost:paste select="#editor-gtk-native-row-reconcile"/><gtkhost:paste select="#editor-gtk-native-scroll-follow"/><gtkhost:paste select="#editor-gtk-paragraph-projection"/><gtkhost:paste select="#editor-gtk-native-wrap"/><gtkhost:paste select="#editor-gtk-balanced-prose"/><gtkhost:paste select="#editor-gtk-prose-measurements"/><gtkhost:paste select="#editor-gtk-prose-restrictions"/><gtkhost:paste select="#editor-gtk-wrap-reading"/><gtkhost:paste select="#editor-gtk-history"/><gtkhost:paste select="#editor-gtk-native-text-quantization"/><gtkhost:paste select="#editor-gtk-native-history-widget"/><gtkhost:paste select="#editor-gtk-accessible-semantics"/><gtkhost:paste select="#editor-gtk-accessible-semantic-edits"/><gtkhost:paste select="#editor-gtk-accessible-logical-worker"/><gtkhost:paste select="#editor-gtk-accessible-visual-rows"/><gtkhost:paste select="#editor-gtk-accessible-semantic-queries"/><gtkhost:paste select="#editor-gtk-accessible-source"/><gtkhost:paste select="#editor-gtk-accessible-queries"/><gtkhost:paste select="#editor-gtk-accessible-attributes"/><gtkhost:paste select="#editor-gtk-accessible-actions"/><gtkhost:paste select="#editor-gtk-ime"/><gtkhost:paste select="#editor-gtk-clipboard"/><gtkhost:paste select="#editor-gtk-find"/><gtkhost:paste select="#editor-gtk-tables"/><gtkhost:paste select="#editor-gtk-equations"/><gtkhost:paste select="#editor-gtk-mathjax"/><gtkhost:paste select="#editor-gtk-collaboration"/><gtkhost:paste select="#editor-gtk-presence"/><gtkhost:paste select="#editor-gtk-mount"/><gtkhost:paste select="#editor-gtk-paragraph-api"/><gtkhost:paste select="#editor-gtk-wrap-api"/></gtkhost:file>
 <gtkhost:file path="crates/hick-editor/examples/gtk/mathjax_equation.cjs"><gtkhost:paste select="#editor-gtk-mathjax-helper"/></gtkhost:file>
 <gtkhost:file path="crates/hick-editor/examples/gtk/editor_room.hpp"><gtkhost:paste select="#editor-gtk-room-interface"/></gtkhost:file>
 <gtkhost:file path="crates/hick-editor/examples/gtk/editor_room.cpp"><gtkhost:paste select="#editor-gtk-room-transport"/></gtkhost:file>

@@ -6741,9 +6741,11 @@ void check_wrapped_middle(GtkWindow *window, const std::filesystem::path &direct
         ~ProbeFont() { if(provider) { gtk_style_context_remove_provider_for_display(display,GTK_STYLE_PROVIDER(provider));g_object_unref(provider); } }
     } font;
     const char *font_size=g_getenv("HICKORY_TEST_MIDDLE_FONT_SIZE");
-    if(font_size) {
-        size_t parsed=0;const auto size=std::stoi(font_size,&parsed);
-        require(parsed==std::strlen(font_size) && size>=2 && size<=32,"Middle font size outside focused bounds");
+    const char *late_density=g_getenv("HICKORY_TEST_HEAD_LATE_DENSITY");
+    require(!late_density || std::string_view(late_density)=="font4" || std::string_view(late_density)=="height700","Unknown late head density scenario");
+    if(font_size || late_density) {
+        size_t parsed=0;const auto size=font_size ? std::stoi(font_size,&parsed) : 13;
+        require((!font_size || parsed==std::strlen(font_size)) && size>=2 && size<=32,"Middle font size outside focused bounds");
         font.display=gdk_display_get_default();font.provider=gtk_css_provider_new();
         const auto css="textview { font-size: "+std::to_string(size)+"px; }";
         gtk_css_provider_load_from_data(font.provider,css.c_str(),-1);
@@ -6762,7 +6764,7 @@ void check_wrapped_middle(GtkWindow *window, const std::filesystem::path &direct
     PointerText fixture(source);
     const char *percent_text = g_getenv("HICKORY_TEST_MIDDLE_PERCENT");
     const auto percent = percent_text ? std::stoi(percent_text) : 50;
-    require(percent >= 10 && percent <= 90, "Middle percentage outside focused fixture bounds");
+    require(percent >= 0 && percent <= 90, "Middle percentage outside focused fixture bounds");
     const auto target = fixture.native_source[(fixture.native_source.size()/100)*size_t(percent)];
     const char *align_text = g_getenv("HICKORY_TEST_MIDDLE_YALIGN");
     const double yalign = align_text ? std::stod(align_text) : 0.0;
@@ -6771,10 +6773,27 @@ void check_wrapped_middle(GtkWindow *window, const std::filesystem::path &direct
     std::vector<size_t> stock_hits;
     std::vector<uint8_t> stock_pixels;
     for (bool embedded : {false, true}) {
+        if(late_density) { gtk_css_provider_load_from_data(font.provider,"textview { font-size: 13px; }",-1);gtk_window_set_default_size(window,560,216);settle_viewport(); }
         GtkWidget *editor = embedded ? mount(window, source) : nullptr;
         auto *view = embedded ? editor_text_view(editor) : mount_stock_view(window, fixture.display, GTK_WRAP_WORD_CHAR);
         if (editor) { editor_set_native_wrap(editor, GTK_WRAP_WORD_CHAR); require(editor_reveal(editor, target), "Middle reveal failed"); }
         for (int turn = 0; turn < 8; ++turn) settle_viewport();
+        if(late_density) {
+            require(percent==0,"Late density requires a head scene");
+            if(editor)require(gtk_text_buffer_get_char_count(gtk_text_view_get_buffer(view))==8192,"Late density did not start from a reduced window");
+            const auto barrier=(directory/"density-native-pause").string();
+            if(editor && std::string_view(late_density)=="font4")g_setenv("HICKORY_NATIVE_ROWS_CANCEL_BARRIER",barrier.c_str(),TRUE);
+            if(std::string_view(late_density)=="font4")gtk_css_provider_load_from_data(font.provider,"textview { font-size: 4px; }",-1);
+            else gtk_window_set_default_size(window,560,700);
+            for(int turn=0;turn<8;++turn)settle_viewport();
+            if(editor && std::string_view(late_density)=="font4") {
+                const auto until=g_get_monotonic_time()+3*G_TIME_SPAN_SECOND;
+                while(!std::filesystem::exists(barrier) && g_get_monotonic_time()<until) { while(g_main_context_iteration(nullptr,FALSE)){}g_usleep(1000); }
+                g_unsetenv("HICKORY_NATIVE_ROWS_CANCEL_BARRIER");
+                require(std::filesystem::exists(barrier) && GPOINTER_TO_INT(g_object_get_data(G_OBJECT(view),"hickory-test-native-result"))==1,"Late font did not exercise pending native metadata");
+                require(gtk_text_buffer_get_char_count(gtk_text_view_get_buffer(view))>8192,"Late font waited for full metadata before expanding readable coverage");
+            }
+        }
         const auto deadline = g_get_monotonic_time() + 5 * G_TIME_SPAN_SECOND;
         GtkTextIter point; auto *buffer = gtk_text_view_get_buffer(view); int offset = -1;
         while (g_get_monotonic_time() < deadline) {
@@ -6824,6 +6843,7 @@ void check_wrapped_middle(GtkWindow *window, const std::filesystem::path &direct
         receipt << "input=" << (input_path ? input_path : "built-in-rtl") << "\ninputBytes=" << source.size()
             << "\ninputSha256=" << input_sha256 << "\n";
         auto *description=pango_font_description_to_string(pango_context_get_font_description(gtk_text_view_get_ltr_context(view)));
+        receipt << "lateDensity=" << (late_density ? late_density : "none") << "\n";
         receipt << "requestedFontSize=" << (font_size ? font_size : "default") << "\nfont=" << description
             << "\nvisibleWidth=" << visible.width << "\nvisibleHeight=" << visible.height
             << "\nmountedNativeScalars=" << gtk_text_buffer_get_char_count(buffer) << "\n";g_free(description);
@@ -6841,7 +6861,16 @@ void check_wrapped_middle(GtkWindow *window, const std::filesystem::path &direct
             require(cursors==stock_cursors, "Middle native cursor rectangles differ from stock");
             require(hits==stock_hits, "Middle source hit grid differs from stock");
             require(pixels==stock_pixels, "Middle physical raster differs from stock");
-            if(prefix_edits) check_native_prefix_edits(editor,view,source,directory);
+            if(prefix_edits && percent==0) {
+                g_signal_emit_by_name(view,"insert-at-cursor","Z");check_text(editor,"Z"+source);
+                const auto typed=editor_source_selection(editor).value();require(typed.anchor==1 && typed.caret==1,"Head typing lost its source caret");
+                g_signal_emit_by_name(view,"backspace");check_text(editor,source);
+                require(gtk_widget_activate_action(GTK_WIDGET(view),"text.undo",nullptr),"Could not Undo head backspace");check_text(editor,"Z"+source);
+                require(gtk_widget_activate_action(GTK_WIDGET(view),"text.redo",nullptr),"Could not Redo head backspace");check_text(editor,source);
+                g_signal_emit_by_name(view,"select-all",TRUE);g_signal_emit_by_name(view,"backspace");check_text(editor,"");
+                require(gtk_widget_activate_action(GTK_WIDGET(view),"text.undo",nullptr),"Could not Undo whole-source head deletion");check_text(editor,source);
+                std::ofstream edits(directory/"head-edits.ini");edits<<"[edits]\ntyping=true\nsourceCaret=true\nbackspace=true\nundoRedo=true\nselectAllDeleteUndo=true\n";require(bool(edits),"Could not retain head edit receipt");
+            } else if(prefix_edits) check_native_prefix_edits(editor,view,source,directory);
         }
     }
 }

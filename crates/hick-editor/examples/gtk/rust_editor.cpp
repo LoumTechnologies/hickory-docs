@@ -494,7 +494,7 @@ public:
         if (hick_editor_line_utf16(snapshot.get(), target_row, &requested) != HICK_EDITOR_OK) return false;
         const bool wide = gtk_text_view_get_wrap_mode(view) == GTK_WRAP_NONE && requested.end - requested.start > initial_units;
         if (wide) { first = target_row; last = first + std::min(window_rows, count - first) - 1; }
-        const auto budget = wide ? horizontal_budget() : initial_units;
+        auto budget = wide ? horizontal_budget() : initial_units;
         if (prose_wrap && prose_current()) {
             if (const auto *paragraph = prose_endings->at(requested.start);
                 paragraph && paragraph->end - paragraph->start <= initial_units) {
@@ -517,6 +517,27 @@ public:
                 (read(snapshot.get(), start, start + 1) == "\n" &&
                  read(snapshot.get(), start - 1, start) == "\r"))
                 ++start;
+        }
+        if (!wide && start == 0 && requested.start == 0 && requested.end > initial_units && !code_wrap && !prose_wrap
+            && gtk_text_view_get_wrap_mode(view) == GTK_WRAP_WORD_CHAR && caret.value_or(0) < 4096) {
+            const auto style = NativeRowsStyle::capture(view);
+            auto head = read(snapshot.get(),0,8192);if(!head)head=read(snapshot.get(),0,8191);
+            const int height = gtk_widget_get_height(GTK_WIDGET(view));
+            if (style && !style->indent && height > 0 && head) {
+                Projection probe(0);probe.append(*head);
+                if (simple_native_ltr_paragraph(probe.text)) {
+                    const std::unique_ptr<PangoLayout,decltype(&g_object_unref)> layout(pango_layout_new(gtk_text_view_get_ltr_context(view)),g_object_unref);
+                    pango_layout_set_text(layout.get(),probe.text.data(),int(probe.text.size()));
+                    pango_layout_set_width(layout.get(),style->width*PANGO_SCALE);pango_layout_set_wrap(layout.get(),PANGO_WRAP_WORD_CHAR);pango_layout_set_tabs(layout.get(),style->tabs.get());
+                    int width=0,total=0;pango_layout_get_pixel_size(layout.get(),&width,&total);
+                    const auto at=std::lower_bound(probe.boundaries.begin(),probe.boundaries.end(),caret.value_or(0));
+                    if (at!=probe.boundaries.end() && *at==caret.value_or(0)) {
+                        const auto byte=g_utf8_offset_to_pointer(probe.text.data(),at-probe.boundaries.begin())-probe.text.data();
+                        PangoRectangle cursor;pango_layout_index_to_pos(layout.get(),int(byte),&cursor);
+                        if (int64_t(total)*PANGO_SCALE-int64_t(cursor.y) >= int64_t(height)*PANGO_SCALE*4) budget=8192;
+                    }
+                }
+            }
         }
         bool row_aligned = false;
         const auto required = caret.value_or(start);
@@ -568,6 +589,7 @@ public:
                                                            : point - next.boundaries.begin();
         const auto keep = viewport && !select_document ? std::optional{retained.value_or(selection())}
                                                        : std::nullopt;
+        head_window_reduced = !wide && budget < initial_units;head_window_recheck = false;
         close_rich_preview();
         installing = true;
         positioning = true;
@@ -687,7 +709,8 @@ public:
     size_t selection_version = 0;
     guint scroll_idle = 0;
     bool positioning = false;
-    int allocated_width = 0;
+    int allocated_width = 0, allocated_height = 0;
+    bool head_window_reduced = false, head_window_recheck = false;
     double previous_scroll = 0;
     std::optional<Viewport> queued_viewport;
     std::optional<std::pair<size_t, Viewport>> pointer_reading;
@@ -1775,6 +1798,7 @@ void Editor::synchronize_scroll() {
         return;
     if (prose_scroll_source && !hick_editor_snapshot_matches(prose_scroll_source.get(), snapshot.get())) cancel_prose_scroll();
     if (!grouping && !pending) {
+        if (head_window_recheck) { reproject_prose(); return; }
         if (auto column = std::exchange(deferred_column, std::nullopt)) { pan_horizontal(*column); return; }
         if (auto mode = std::exchange(deferred_wrap, std::nullopt))
             set_native_wrap(mode->native, mode->code, mode->prose);
@@ -2471,7 +2495,10 @@ void history_text_view_class_init(HistoryTextViewClass *klass) {
     };
     GTK_WIDGET_CLASS(klass)->size_allocate = +[](GtkWidget *widget, int width, int height, int baseline) {
         auto *editor = static_cast<Editor *>(g_object_get_data(G_OBJECT(widget), owner_key));
-        const bool changed = editor && std::exchange(editor->allocated_width, width) != width;
+        const bool width_changed = editor && std::exchange(editor->allocated_width, width) != width;
+        const bool height_changed = editor && std::exchange(editor->allocated_height, height) != height;
+        const bool changed = width_changed || (height_changed && editor->head_window_reduced);
+        if (changed && editor->head_window_reduced) editor->head_window_recheck = true;
         const bool restore = changed && gtk_text_view_get_wrap_mode(GTK_TEXT_VIEW(widget)) != GTK_WRAP_NONE
             && editor->remember_reading_position();
         GTK_WIDGET_CLASS(history_text_view_parent_class)->size_allocate(widget, width, height, baseline);
@@ -2487,6 +2514,7 @@ void history_text_view_class_init(HistoryTextViewClass *klass) {
     GTK_WIDGET_CLASS(klass)->css_changed = +[](GtkWidget *widget, GtkCssStyleChange *change) {
         auto *editor = static_cast<Editor *>(g_object_get_data(G_OBJECT(widget), owner_key));
         const bool native = editor && !editor->code_wrap && !editor->prose_wrap && gtk_text_view_get_wrap_mode(editor->view) != GTK_WRAP_NONE;
+        if (editor && editor->head_window_reduced) editor->head_window_recheck = true;
         if (editor && (editor->prose_wrap || native)) editor->remember_reading_position();
         GTK_WIDGET_CLASS(history_text_view_parent_class)->css_changed(widget, change);
         if (editor && editor->prose_wrap) { editor->wrap_dirty = true; editor->schedule_scroll(); }

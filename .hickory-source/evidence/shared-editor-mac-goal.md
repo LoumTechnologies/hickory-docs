@@ -386,6 +386,67 @@ Wayland, and other explicitly unverified cases in the record remain visible
 follow-ups. Platform variants such as Android ARM/16 KB pages are additional
 unverified configurations, not evidence that the tested x86_64 emulator failed.
 
+### Bound the provisional GTK head window using native pixel coverage — 2026-12-02
+
+The ordinary WORD_CHAR source-head path now probes at most 8,192 UTF-16 units
+with the mapped control's Pango context, width and tabs. Only a simple LTR
+prefix, zero indent, a caret in the first half and four visible heights beyond
+that caret admit the smaller native window. Missing/insufficient geometry retains
+24,576 units. Arbitrary middle, bidi, code and balanced-prose windows keep their
+existing policy. Source boundaries remain authoritative. Font and allocation
+changes queue a guarded projection using the existing source reading checkpoint
+and directed selection, rechecking current local coverage before waiting for
+replacement global row metadata. Height changes participate for reduced windows.
+
+The native LINE probe on the same 164,004-byte long-word input records cursor
+Right/Left action dispatch falling from 855.048 ms at `e93e87699` to 109.482 ms;
+maximum main-loop gap falls from 859.765 to 110.680 ms. First paint rises from
+21.357 to 47.350 ms because the bounded coverage probe adds work. These are
+individual X11/Cairo observations with animations frozen, not physical-key
+latency or universal latency guarantees. Both runs match all 2,213 independent
+whole-Pango LINE ranges and bytes, preserve source/revision/selection/reading,
+and release the native view. A roughly 111 ms gap remains noticeable.
+
+The final stock comparisons pass hit grids, strong/weak cursor rectangles and
+exact physical pixels at the source head with default and 4 px fonts. Default
+mounts 8,192 source scalars; 4 px retains 24,576. Late changes to 4 px and to a
+700 px viewport height both expand coverage, preserve the source caret and match
+stock. The font witness holds replacement native work at 64 rows and requires
+expansion while metadata is still pending. The same assertion fails against the
+private smaller-head candidate without queued rechecks. Head scenes also verify
+native typing, Backspace, Undo/Redo and whole-source Delete/Undo with exact bytes.
+The existing dense-font RTL middle/prefix-edit scene passes unchanged. The full
+Markdown/collaboration build passes late-font geometry/history and the focused
+composition-signal check; that signal replay does not prove real-service IME.
+Native style-cancellation/recovery still passes with shared accessible wait,
+zero partial publication and native-view release.
+
+The final 15 MB Unicode-line probe matches all 150,000 LINE ranges/bytes, preserves
+source/revision/selection/reading and releases the native view. It records
+62.917 ms first paint, 26.755 ms native cursor dispatch, 43.226 ms maximum
+heartbeat gap, 8.498 s LINE preparation, 401,768 KiB process peak RSS and
+252,388 KiB RSS after close. Memory includes the input/oracle probe; allocator
+retention and full-paragraph preparation remain unresolved performance work.
+These results do not establish smooth 60 Hz editing, giant-cluster movement,
+general large-file wrapping, live-peer/IME arrival, other fonts/scales or native
+Apple/Windows behavior.
+
+Two rejected controls explain the final policy. Waiting for completed global
+rows preserves geometry but leaves the pending-input stall at 853.013 ms.
+Unconditionally expanding a reduced window on startup allocation restores an
+853.457 ms stall. Rechecking current coverage, rather than assuming every style
+notification requires a larger window, avoids that regression. Exploratory and
+failed receipts remain separate from the ten passing final focused processes.
+
+Transfer `target/editor-handoff/gtk-native-head-budget.tar.gz` separately from Git;
+SHA-256 `c4400015c9bc540f378bf6c602330636f2eeb21979c63f735d9bd7eb16dd8a2a`.
+Its manifest includes final source/binary/runtime hashes, successful raw receipts,
+negative controls, private candidate sources/binaries, independent oracles,
+workload inputs and replay helpers. SDK/Rust dependencies and some overwritten
+exploratory executables are not bundled; their run receipts retain measured
+hashes. Source reconstruction and ownership audit pass. The full cross-platform
+goal remains open; monitor broad post-commit checks with `just checks-status`.
+
 ### Preserve source reachability when native GTK rows span the mounted budget — 2026-12-02
 
 Native row alignment previously moved the source window back to a row start even
