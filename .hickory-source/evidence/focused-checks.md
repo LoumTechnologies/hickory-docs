@@ -8814,4 +8814,61 @@ captures, candidate sources and replay helpers are retained. SDK, binaries,
 Rust libraries and fonts are not bundled. Keep the original cross-platform goal
 open; monitor broad post-commit checks with `just checks-status`.
 
+### Bound speculative ASCII word layout and retain native source behavior — 2026-12-02
+
+The LTR row producer no longer grows through an entire unbroken ASCII word in
+CHAR/WORD_CHAR wrapping when no useful earlier space exists. It uses a nominal
+4096-byte speculative piece, keeps the final provisional row plus a complete
+row of shaping lookahead, and resumes at the first withheld actual row boundary.
+One-row/short-piece growth still ensures progress. Printable ASCII with a Latin
+letter can use the LTR producer even with brackets: it has no RTL context.
+Controls/tabs are rejected except a final LF. Unicode qualification and WORD-only
+word-boundary search remain conservative; this is not a universal hard bound.
+
+`HICKORY_TEST_PERIODIC_GLYPHS=latin` supplies 930000 repeated ASCII letters in
+one word, with `ltr` or `ltr-bracket` context. It chooses a deep point equivalent
+to local scalar 1000 after a whole 1024-row displacement, retaining about 5 KB
+of stock reference while preparing the complete large embedded source. The same
+uniform period, predicted full row count, strict pixels/cursor/hits, actual LINE
+bytes, source/selection/viewport and prefix history gates remain active. The
+pre-fix adapter now reaches and fails the intended row-count assertion using
+this smaller reference. Earlier 90-second stock-reference setup timeouts remain
+unaccepted harness evidence, not product-correctness results.
+
+Six final focused processes pass: plain bracketed word/shared LINE, full-feature
+plain word/standalone LINE, a 64014-byte bracket/ffi-pattern/CRLF input against
+complete stock text, the four-position large-word input/Undo benchmark, the Han
+standalone compatibility case, and close during native-row preparation. Four
+reference comparisons have zero differing viewport pixels; source/history checks
+pass. Input at head, quarter, middle and EOF preserves exact source, caret and
+reading through row arrival and releases the native view. The close profile
+pauses after 64 actual native rows, observes cancellation and releases the view.
+All final processes exit 0 without timeout and reap owned Xvfb with exit 0;
+the expected old-adapter control exits 1.
+
+In the final 930012-byte input profile, source-loaded mount through native paint
+is 134.139 ms; input disk read, validation and hashing precede that timer.
+Type/Undo through-paint observations (ms) are 32.506/83.397 at head,
+32.826/134.766 at quarter, 31.715/135.325 at middle and 21.325/47.377 at EOF.
+The largest recorded requested-heartbeat gap is 52.313 ms. Process memory's
+largest reported sample is 169808 KiB, including input/expected strings, history,
+workers, GTK/Pango, captures and allocator effects; it is not isolated editor
+memory or a per-phase peak. These native API/snapshot observations do not establish
+physical-key, system-IME, compositor or percentile latency, or smooth 60 Hz.
+
+A sequential private comparison with the same small reference passes both
+32 KB and 4 KB piece budgets. Its first native row-worker observations are
+9.789 s and 1.831 s. Those private candidates both withheld one provisional row;
+the final code also retains a complete lookahead row and supports printable-ASCII
+brackets. Treat this as scoped diagnostic evidence for the budget choice, not a
+final-binary or universal speedup. The longer 180014-byte ffi/CRLF exploration
+also passes, taking 81.995 s overall with a full large stock reference.
+
+Transfer `target/editor-handoff/gtk-ascii-word-bounds.tar.gz` separately,
+SHA-256 `8047b472c805dfc1951fc430a5b12665f8986a8c99669633de9e17a9c0753536`. The manifest identifies
+final/control/candidate sources, binaries and Rust runtime hashes, input hashes
+checked against actual scenes, raw captures/receipts and replay helpers. SDK,
+binaries and Rust libraries are not bundled. Other scripts/fonts, giant clusters,
+rich-load interference and native Apple/Windows requirements remain open.
+
 </book:doc>

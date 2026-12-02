@@ -6747,17 +6747,20 @@ void check_wrapped_middle(GtkWindow *window, const std::filesystem::path &direct
         gtk_style_context_add_provider_for_display(font.display,GTK_STYLE_PROVIDER(font.provider),GTK_STYLE_PROVIDER_PRIORITY_APPLICATION);
     }
     const auto *context_profile=g_getenv("HICKORY_TEST_PERIODIC_CONTEXT");
-    require(!context_profile || (periodic && std::string_view(context_profile)=="ltr"),"Unknown periodic context profile");
-    const std::string prefix=context_profile ? "hello a " : "مرحبا A(";
-    const std::string suffix=context_profile ? "done" : ") אב";
+    require(!context_profile || (periodic && (std::string_view(context_profile)=="ltr" || std::string_view(context_profile)=="ltr-bracket")),"Unknown periodic context profile");
+    const std::string prefix=!context_profile ? "مرحبا A(" : std::string_view(context_profile)=="ltr-bracket" ? "hello a(" : "hello a ";
+    const std::string suffix=!context_profile ? ") אב" : std::string_view(context_profile)=="ltr-bracket" ? ")end" : "done";
     const auto *glyph_profile=g_getenv("HICKORY_TEST_PERIODIC_GLYPHS");
-    require(!glyph_profile || (periodic && std::string_view(glyph_profile)=="han"),"Unknown periodic glyph profile");
-    const bool han=glyph_profile!=nullptr;
+    require(!glyph_profile || (periodic && (std::string_view(glyph_profile)=="han" || std::string_view(glyph_profile)=="latin")),"Unknown periodic glyph profile");
+    const bool han=glyph_profile && std::string_view(glyph_profile)=="han";
+    const bool latin=glyph_profile && std::string_view(glyph_profile)=="latin";
+    require(!latin || context_profile,"Unbroken Latin fixture requires LTR context");
+    const bool uniform=han || latin;const std::string repeated=han ? "中" : "v";const auto glyph_bytes=repeated.size();
     const auto *space_profile=g_getenv("HICKORY_TEST_PERIODIC_SPACE");
     require(!space_profile || (periodic && (std::string_view(space_profile)=="em" || std::string_view(space_profile)=="ideographic")),"Unknown periodic whitespace profile");
     const std::string gap=!space_profile ? " " : std::string_view(space_profile)=="em" ? "\u2003" : "\u3000";
     std::string unit;for(const char c:std::string_view("alpha beta gamma delta epsilon ")) {if(c==' ')unit+=gap;else unit+=c;}
-    if(han) {require(!space_profile,"Han fixture cannot substitute word spaces");unit.clear();for(int n=0;n<31;++n)unit+="中";}
+    if(uniform) {require(!space_profile,"Uniform glyph fixture cannot substitute word spaces");unit.clear();for(int n=0;n<31;++n)unit+=repeated;}
     const auto *line_profile=g_getenv("HICKORY_TEST_PERIODIC_LINE");
     require(!line_profile || (periodic && (std::string_view(line_profile)=="shared" || std::string_view(line_profile)=="standalone")),"Unknown periodic LINE profile");
     const bool terminated=line_profile && std::string_view(line_profile)=="standalone";
@@ -6776,37 +6779,38 @@ void check_wrapped_middle(GtkWindow *window, const std::filesystem::path &direct
     const char *percent_text = g_getenv("HICKORY_TEST_MIDDLE_PERCENT");
     const auto percent = percent_text ? std::stoi(percent_text) : 50;
     require(percent >= 0 && percent <= 90, "Middle percentage outside focused fixture bounds");
-    const auto target = fixture.native_source[(fixture.native_source.size()/100)*size_t(percent)];
+    auto target = fixture.native_source[(fixture.native_source.size()/100)*size_t(percent)];
     const char *align_text = g_getenv("HICKORY_TEST_MIDDLE_YALIGN");
     const double yalign = align_text ? std::stod(align_text) : 0.0;
     require(yalign >= 0.0 && yalign <= 1.0, "Middle alignment outside native bounds");
     std::string reference_source=prefix;for(int n=0;n<5424;++n)reference_source+=unit;reference_source+=suffix;
     size_t shift=periodic ? 380928 : 0,reference_row_step=62,reference_row_shift=6144,expected_native_rows=size_t(15001+terminated);
     std::optional<int> reference_margin;
-    if(han) {
-        std::string probe_source=prefix;for(int n=0;n<4096;++n)probe_source+="中";probe_source+=suffix;
+    if(uniform) {
+        std::string probe_source=prefix;for(int n=0;n<4096;++n)probe_source+=repeated;probe_source+=suffix;
         auto *probe=mount_stock_view(window,probe_source,GTK_WRAP_WORD_CHAR);settle_viewport();
         const std::unique_ptr<PangoLayout,decltype(&g_object_unref)> layout(pango_layout_new(gtk_text_view_get_ltr_context(probe)),g_object_unref);
         pango_layout_set_text(layout.get(),probe_source.data(),int(probe_source.size()));pango_layout_set_width(layout.get(),545*PANGO_SCALE);pango_layout_set_wrap(layout.get(),PANGO_WRAP_WORD_CHAR);
         const auto *line=pango_layout_get_line_readonly(layout.get(),1);const auto *next=pango_layout_get_line_readonly(layout.get(),2);
-        require(line && next && line->length>0 && line->length==next->length && line->length%3==0,"Han stock reference has no uniform interior rows");
-        reference_row_step=size_t(line->length)/3;
-        reference_row_shift=((target-16000)/reference_row_step/1024)*1024;require(reference_row_shift>0,"Han reference has no baseline-period displacement");
+        require(line && next && line->length>0 && line->length==next->length && size_t(line->length)%glyph_bytes==0,"Uniform stock reference has no uniform interior rows");
+        reference_row_step=size_t(line->length)/glyph_bytes;
+        if(latin)target=(target/reference_row_step/1024)*1024*reference_row_step+1000;
+        reference_row_shift=((target-(latin ? 512 : 16000))/reference_row_step/1024)*1024;require(reference_row_shift>0,"Uniform reference has no baseline-period displacement");
         shift=reference_row_shift*reference_row_step;const auto minimum=target-shift+4096;
-        require(minimum<930000,"Han reference exceeds full fixture");
+        require(minimum<930000,"Uniform reference exceeds full fixture");
         const auto removed_rows=(930000-minimum)/reference_row_step;const auto reference_count=930000-removed_rows*reference_row_step;
-        reference_source=prefix;for(size_t n=0;n<reference_count;++n)reference_source+="中";reference_source+=suffix;
+        reference_source=prefix;for(size_t n=0;n<reference_count;++n)reference_source+=repeated;reference_source+=suffix;
         pango_layout_set_text(layout.get(),reference_source.data(),int(reference_source.size()));
         size_t reference_rows=0;PangoRectangle logical{};
         for(auto *node=pango_layout_get_lines_readonly(layout.get());node;node=node->next,++reference_rows) {
             const auto *row=static_cast<const PangoLayoutLine *>(node->data);
-            if(reference_rows && node->next)require(row->length==int(reference_row_step*3),"Han reference lost its uniform interior period");
+            if(reference_rows && node->next)require(row->length==int(reference_row_step*glyph_bytes),"Uniform reference lost its uniform interior period");
             if(reference_rows==1)pango_layout_line_get_extents(const_cast<PangoLayoutLine *>(row),nullptr,&logical);
         }
-        require(reference_rows>2 && logical.height>0,"Han stock reference did not wrap");
+        require(reference_rows>2 && logical.height>0,"Uniform stock reference did not wrap");
         expected_native_rows=reference_rows+removed_rows+terminated;
         const auto margin=int64_t(reference_row_shift)*logical.height;
-        require(margin%PANGO_SCALE==0 && margin/PANGO_SCALE<=G_MAXINT,"Han reference baseline displacement is invalid");reference_margin=int(margin/PANGO_SCALE);
+        require(margin%PANGO_SCALE==0 && margin/PANGO_SCALE<=G_MAXINT,"Uniform reference baseline displacement is invalid");reference_margin=int(margin/PANGO_SCALE);
     }
     PointerText reference(reference_source);
     std::string expected_periodic=prefix;for(int n=0;n<30000;++n)expected_periodic+=unit;expected_periodic+=suffix;if(terminated)expected_periodic+="\n";
@@ -6823,7 +6827,7 @@ void check_wrapped_middle(GtkWindow *window, const std::filesystem::path &direct
         if(!editor && periodic) {
             auto *layout=pango_layout_new(gtk_text_view_get_ltr_context(view));pango_layout_set_text(layout,reference.display.data(),reference.display.size());pango_layout_set_width(layout,545*PANGO_SCALE);pango_layout_set_wrap(layout,PANGO_WRAP_WORD_CHAR);
             PangoRectangle logical;pango_layout_line_get_extents(pango_layout_get_line_readonly(layout,1),nullptr,&logical);
-            if(!han)require(shift==380928 && shift/62==6144 && (int64_t(shift/62)*logical.height)%PANGO_SCALE==0,"Periodic reference does not preserve native baseline phase");
+            if(!uniform)require(shift==380928 && shift/62==6144 && (int64_t(shift/62)*logical.height)%PANGO_SCALE==0,"Periodic reference does not preserve native baseline phase");
             const auto margin=reference_margin.value_or(int((int64_t(shift/62)*logical.height)/PANGO_SCALE));observed_reference_margin=margin;gtk_text_view_set_top_margin(view,margin);g_object_unref(layout);
         }
         if (editor) { editor_set_native_wrap(editor, GTK_WRAP_WORD_CHAR); require(editor_reveal(editor, target), "Middle reveal failed"); }
@@ -6927,7 +6931,7 @@ void check_wrapped_middle(GtkWindow *window, const std::filesystem::path &direct
             << "\ntail=" << (editor ? editor_source_offset(editor,gtk_text_buffer_get_char_count(buffer)).value() : (periodic ? reference.native_source.back()+shift : fixture.native_source.back()))
             << "\nperiodicReference=" << periodic << "\nreferenceSourceShift=" << shift << "\nreferenceBytes=" << (periodic ? reference_source.size() : source.size())
             << "\nvisibleY=" << visible.y << "\nyalign=" << yalign << "\nreadinessPolls=" << readiness_polls << "\n";
-        if(periodic)receipt << "periodicGlyphs=" << (han ? "han" : "words") << "\nperiodicContext=" << (context_profile ? context_profile : "rtl")
+        if(periodic)receipt << "periodicGlyphs=" << (han ? "han" : latin ? "latin" : "words") << "\nperiodicContext=" << (context_profile ? context_profile : "rtl")
             << "\nreferenceRowStep=" << reference_row_step << "\nreferenceRowShift=" << reference_row_shift << "\nreferenceMargin=" << observed_reference_margin
             << "\nexpectedNativeRows=" << expected_native_rows << "\n";
         receipt << "input=" << (input_path ? input_path : "built-in-rtl") << "\ninputBytes=" << source.size()

@@ -144140,7 +144140,7 @@ The entry below owns this output. Its metadata is separate from semantic verific
       "id": "editor-gtk-han-reference",
       "output": "crates/hick-editor/examples/gtk/verify.cpp",
       "page": ".hickory-source/mechanisms/crates/hick-editor/gtk-host.md",
-      "symbol": "Derive uniform Han row counts and baseline-aligned reference coordinates from a small unmodified stock layout",
+      "symbol": "Derive uniform Han and ASCII-word row counts and baseline-aligned coordinates from a small stock layout",
       "basis": "explained-behavior",
       "original_range": null
     },

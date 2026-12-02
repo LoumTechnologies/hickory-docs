@@ -386,6 +386,31 @@ Wayland, and other explicitly unverified cases in the record remain visible
 follow-ups. Platform variants such as Android ARM/16 KB pages are additional
 unverified configurations, not evidence that the tested x86_64 emulator failed.
 
+### Keep unbroken ASCII word preparation bounded — 2026-12-02
+
+Eligible zero-indent ASCII LTR CHAR/WORD_CHAR layout now uses nominal 4 KB
+speculative word pieces when no earlier word boundary is available. Keep a
+provisional row plus a complete shaping lookahead row; resume at an actual native
+row start. Printable ASCII brackets are eligible with a Latin letter; controls,
+tabs, other Unicode and WORD-only wrapping keep conservative handling.
+
+Six final focused cases pass, including a 930000-letter word in plain/full and
+shared/standalone LINE paths, bracket/ffi/CRLF stock parity, four-position
+input/Undo/reading/view release, Han compatibility and close at 64 partial rows.
+The old adapter fails the full row-count assertion with the same behavior gates.
+Source-loaded mount through paint is 134.139 ms (excluding file read/validation)
+in the final API input probe; the largest
+requested-heartbeat gap is 52.313 ms. These are scoped observations, not a 60 Hz
+or physical-key guarantee. Whole-probe largest reported memory is 169808 KiB.
+
+Use `HICKORY_TEST_PERIODIC_GLYPHS=latin`, `HICKORY_TEST_PERIODIC_CONTEXT=ltr` or
+`ltr-bracket` and the existing shared/standalone LINE switch. The deep stock
+reference is about 5 KB; the embedded source remains complete and large.
+Transfer `target/editor-handoff/gtk-ascii-word-bounds.tar.gz` separately,
+SHA-256 `8047b472c805dfc1951fc430a5b12665f8986a8c99669633de9e17a9c0753536`. It includes rejected large-
+reference timeouts and private budget comparisons with explicit scope. Continue
+the original remaining rich/loading and native-platform verification below.
+
 ### Wrap unspaced Han rows and preserve fallback-font reading geometry — 2026-12-02
 
 The native item helper accepts natural line-break boundaries on both sides of a

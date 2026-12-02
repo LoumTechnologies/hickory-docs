@@ -3833,17 +3833,40 @@ when either path creates a large wrapped layout: nominal LTR chunks can grow
 past their byte budget when their ASCII-space endpoint search finds no boundary.
 Keep the unwrapped path and source/style admission guards unchanged.
 
-Chunk only large, zero-indent LTR paragraphs without mirrored characters, explicit
-bidi context, Arabic-number types or internal paragraph breaks. A strong LTR
-character makes the paragraph direction independent of the piece's first word.
-Other text keeps the complete native paragraph. Choose piece ends at spaces
-followed by a letter or number, and grow past a long word when no such boundary
-is available. This is a nominal glyph budget, not an absolute allocation bound.
+Chunk only large, zero-indent LTR paragraphs. Printable ASCII with a Latin letter
+has no RTL context, so it can use this producer even with ASCII brackets; reject
+controls/tabs and permit only a terminal LF. Other eligible Unicode paragraphs
+still exclude mirrored characters, explicit bidi context, Arabic-number types
+and internal paragraph breaks. A strong LTR character makes the direction
+independent of the piece's first word.
+
+Prefer existing spaces followed by a letter or number. If printable ASCII has
+no useful earlier word boundary, CHAR and WORD_CHAR may end a speculative piece
+within its word, using a nominal 4096-byte limit. The producer withholds the last
+provisional row plus one complete row of shaping lookahead for ASCII pieces,
+then resumes at the first withheld row's actual source start. Accepted lines
+therefore keep context beyond their end near an artificial cut. WORD-only wrapping keeps its
+previous word-boundary search. The one-row growth fallback still guarantees
+progress for unusual metrics; these are nominal budgets, not universal hard
+allocation or latency limits.
 
 <gtkhost:copy id="editor-gtk-native-row-boundaries">
 constexpr size_t native_paragraph_chunk_bytes = 32768;
+constexpr size_t native_ascii_word_chunk_bytes = 4096;
+
+bool ascii_native_ltr_paragraph(std::string_view text) {
+    bool strong=false;
+    for(size_t n=0;n<text.size();++n) {
+        const auto c=static_cast<unsigned char>(text[n]);
+        if(c=='\n' && n+1==text.size())continue;
+        if(c<0x20 || c>0x7e)return false;
+        strong|=(c>='a' && c<='z') || (c>='A' && c<='Z');
+    }
+    return strong;
+}
 
 bool simple_native_ltr_paragraph(std::string_view text) {
+    if(ascii_native_ltr_paragraph(text))return true;
     bool strong = false;
     for (const char *at=text.data(); at<text.data()+text.size(); at=g_utf8_next_char(at)) {
         const auto c=g_utf8_get_char(at);
@@ -3862,7 +3885,7 @@ bool simple_native_ltr_paragraph(std::string_view text) {
     return strong;
 }
 
-size_t native_paragraph_chunk_end(std::string_view text, size_t first, size_t target, size_t minimum) {
+size_t native_paragraph_chunk_end(std::string_view text, size_t first, size_t target, size_t minimum, bool ascii_cut=false) {
     if (target>=text.size()) return text.size();
     auto space=text.rfind(' ',target-1);
     while (space!=std::string_view::npos && space>=first) {
@@ -3871,6 +3894,10 @@ size_t native_paragraph_chunk_end(std::string_view text, size_t first, size_t ta
         if (g_unichar_isalnum(g_utf8_get_char(text.data()+next))) return next;
         if (!space) break;
         space=text.rfind(' ',space-1);
+    }
+    if(ascii_cut) {
+        const auto bounded=first+std::min(native_ascii_word_chunk_bytes,text.size()-first);
+        return bounded>minimum ? std::min(target,bounded) : target;
     }
     space=text.find(' ',target);
     while (space!=std::string_view::npos) {
@@ -3936,6 +3963,7 @@ borrowed worker context's direction on every exit. No GTK view or mutable editor
 state crosses into this producer.
 
 <gtkhost:copy id="editor-gtk-native-row-chunks">
+    const bool ascii_cut=(wrap==GTK_WRAP_CHAR || wrap==GTK_WRAP_WORD_CHAR) && ascii_native_ltr_paragraph(text);
     struct RestoreDirection {
         PangoContext *context; PangoDirection direction;
         ~RestoreDirection() { pango_context_set_base_dir(context,direction); }
@@ -3943,21 +3971,21 @@ state crosses into this producer.
     pango_context_set_base_dir(context,PANGO_DIRECTION_LTR);
     size_t first=0;
     while (first<text.size()) {
-        auto end=native_paragraph_chunk_end(text,first,first+std::min(native_paragraph_chunk_bytes,text.size()-first),first);
+        auto end=native_paragraph_chunk_end(text,first,first+std::min(native_paragraph_chunk_bytes,text.size()-first),first,ascii_cut);
         size_t next=first;
         for (;;) {
             const auto layout=layout_for(text.substr(first,end-first),true);
             if(!layout)return false;
             auto *lines=pango_layout_get_lines_readonly(layout.get());
             const bool final=end==text.size();
-            if (!final && (!lines || !lines->next)) {
+            if (!final && pango_layout_get_line_count(layout.get())<=(ascii_cut ? 2 : 1)) {
                 const auto target=end+std::min(std::max(native_paragraph_chunk_bytes,end-first),text.size()-end);
-                end=native_paragraph_chunk_end(text,first,target,end);
+                end=native_paragraph_chunk_end(text,first,target,end,ascii_cut);
                 continue;
             }
             for (auto *node=lines; node; node=node->next) {
                 const auto *line=static_cast<const PangoLayoutLine *>(node->data);
-                if (!final && !node->next) {
+                if (!final && (!node->next || (ascii_cut && !node->next->next))) {
                     if (line->start_index<0 || size_t(line->start_index)>end-first) return false;
                     next=first+size_t(line->start_index);
                     break;
@@ -16445,17 +16473,20 @@ void check_wrapped_middle(GtkWindow *window, const std::filesystem::path &direct
         gtk_style_context_add_provider_for_display(font.display,GTK_STYLE_PROVIDER(font.provider),GTK_STYLE_PROVIDER_PRIORITY_APPLICATION);
     }
     const auto *context_profile=g_getenv("HICKORY_TEST_PERIODIC_CONTEXT");
-    require(!context_profile || (periodic && std::string_view(context_profile)=="ltr"),"Unknown periodic context profile");
-    const std::string prefix=context_profile ? "hello a " : "مرحبا A(";
-    const std::string suffix=context_profile ? "done" : ") אב";
+    require(!context_profile || (periodic && (std::string_view(context_profile)=="ltr" || std::string_view(context_profile)=="ltr-bracket")),"Unknown periodic context profile");
+    const std::string prefix=!context_profile ? "مرحبا A(" : std::string_view(context_profile)=="ltr-bracket" ? "hello a(" : "hello a ";
+    const std::string suffix=!context_profile ? ") אב" : std::string_view(context_profile)=="ltr-bracket" ? ")end" : "done";
     const auto *glyph_profile=g_getenv("HICKORY_TEST_PERIODIC_GLYPHS");
-    require(!glyph_profile || (periodic && std::string_view(glyph_profile)=="han"),"Unknown periodic glyph profile");
-    const bool han=glyph_profile!=nullptr;
+    require(!glyph_profile || (periodic && (std::string_view(glyph_profile)=="han" || std::string_view(glyph_profile)=="latin")),"Unknown periodic glyph profile");
+    const bool han=glyph_profile && std::string_view(glyph_profile)=="han";
+    const bool latin=glyph_profile && std::string_view(glyph_profile)=="latin";
+    require(!latin || context_profile,"Unbroken Latin fixture requires LTR context");
+    const bool uniform=han || latin;const std::string repeated=han ? "中" : "v";const auto glyph_bytes=repeated.size();
     const auto *space_profile=g_getenv("HICKORY_TEST_PERIODIC_SPACE");
     require(!space_profile || (periodic && (std::string_view(space_profile)=="em" || std::string_view(space_profile)=="ideographic")),"Unknown periodic whitespace profile");
     const std::string gap=!space_profile ? " " : std::string_view(space_profile)=="em" ? "\u2003" : "\u3000";
     std::string unit;for(const char c:std::string_view("alpha beta gamma delta epsilon ")) {if(c==' ')unit+=gap;else unit+=c;}
-    if(han) {require(!space_profile,"Han fixture cannot substitute word spaces");unit.clear();for(int n=0;n<31;++n)unit+="中";}
+    if(uniform) {require(!space_profile,"Uniform glyph fixture cannot substitute word spaces");unit.clear();for(int n=0;n<31;++n)unit+=repeated;}
     const auto *line_profile=g_getenv("HICKORY_TEST_PERIODIC_LINE");
     require(!line_profile || (periodic && (std::string_view(line_profile)=="shared" || std::string_view(line_profile)=="standalone")),"Unknown periodic LINE profile");
     const bool terminated=line_profile && std::string_view(line_profile)=="standalone";
@@ -16474,14 +16505,14 @@ void check_wrapped_middle(GtkWindow *window, const std::filesystem::path &direct
     const char *percent_text = g_getenv("HICKORY_TEST_MIDDLE_PERCENT");
     const auto percent = percent_text ? std::stoi(percent_text) : 50;
     require(percent >= 0 && percent <= 90, "Middle percentage outside focused fixture bounds");
-    const auto target = fixture.native_source[(fixture.native_source.size()/100)*size_t(percent)];
+    auto target = fixture.native_source[(fixture.native_source.size()/100)*size_t(percent)];
     const char *align_text = g_getenv("HICKORY_TEST_MIDDLE_YALIGN");
     const double yalign = align_text ? std::stod(align_text) : 0.0;
     require(yalign >= 0.0 && yalign <= 1.0, "Middle alignment outside native bounds");
     std::string reference_source=prefix;for(int n=0;n<5424;++n)reference_source+=unit;reference_source+=suffix;
 </gtkhost:copy>
 
-## Derive a stock reference for unspaced Han rows
+## Derive stock references for uniform unspaced rows
 
 `HICKORY_TEST_PERIODIC_GLYPHS=han` replaces each word group with 31 copies of
 U+4E2D. Retain 930000 authored Han characters, the selected LTR/RTL prefix and
@@ -16492,35 +16523,42 @@ whole 1024-row baseline period. Require every complete interior reference row
 to have the measured scalar length; derive the full native row count from that
 reference, rather than asking the degenerate large Pango layout for a golden
 count. This is a homogeneous fixture-specific model, not a general oracle for
-arbitrary CJK text or fonts. Existing word references retain their fixed period.
+arbitrary CJK text or fonts. `HICKORY_TEST_PERIODIC_GLYPHS=latin` uses 930000 repeated ASCII letters in a
+single word, with LTR context. It chooses a deep source point sharing a whole
+1024-row displacement with a 1000-scalar local reference position; the complete
+stock reference stays about 5 KB while the embedded source remains large. The
+same predicted full row count and strict pixel/LINE/history gates apply. Use
+`HICKORY_TEST_PERIODIC_CONTEXT=ltr-bracket` for the bracketed ASCII variant.
+Existing spaced-word references retain their fixed period.
 
 <gtkhost:copy id="editor-gtk-han-reference">
     size_t shift=periodic ? 380928 : 0,reference_row_step=62,reference_row_shift=6144,expected_native_rows=size_t(15001+terminated);
     std::optional<int> reference_margin;
-    if(han) {
-        std::string probe_source=prefix;for(int n=0;n<4096;++n)probe_source+="中";probe_source+=suffix;
+    if(uniform) {
+        std::string probe_source=prefix;for(int n=0;n<4096;++n)probe_source+=repeated;probe_source+=suffix;
         auto *probe=mount_stock_view(window,probe_source,GTK_WRAP_WORD_CHAR);settle_viewport();
         const std::unique_ptr<PangoLayout,decltype(&g_object_unref)> layout(pango_layout_new(gtk_text_view_get_ltr_context(probe)),g_object_unref);
         pango_layout_set_text(layout.get(),probe_source.data(),int(probe_source.size()));pango_layout_set_width(layout.get(),545*PANGO_SCALE);pango_layout_set_wrap(layout.get(),PANGO_WRAP_WORD_CHAR);
         const auto *line=pango_layout_get_line_readonly(layout.get(),1);const auto *next=pango_layout_get_line_readonly(layout.get(),2);
-        require(line && next && line->length>0 && line->length==next->length && line->length%3==0,"Han stock reference has no uniform interior rows");
-        reference_row_step=size_t(line->length)/3;
-        reference_row_shift=((target-16000)/reference_row_step/1024)*1024;require(reference_row_shift>0,"Han reference has no baseline-period displacement");
+        require(line && next && line->length>0 && line->length==next->length && size_t(line->length)%glyph_bytes==0,"Uniform stock reference has no uniform interior rows");
+        reference_row_step=size_t(line->length)/glyph_bytes;
+        if(latin)target=(target/reference_row_step/1024)*1024*reference_row_step+1000;
+        reference_row_shift=((target-(latin ? 512 : 16000))/reference_row_step/1024)*1024;require(reference_row_shift>0,"Uniform reference has no baseline-period displacement");
         shift=reference_row_shift*reference_row_step;const auto minimum=target-shift+4096;
-        require(minimum<930000,"Han reference exceeds full fixture");
+        require(minimum<930000,"Uniform reference exceeds full fixture");
         const auto removed_rows=(930000-minimum)/reference_row_step;const auto reference_count=930000-removed_rows*reference_row_step;
-        reference_source=prefix;for(size_t n=0;n<reference_count;++n)reference_source+="中";reference_source+=suffix;
+        reference_source=prefix;for(size_t n=0;n<reference_count;++n)reference_source+=repeated;reference_source+=suffix;
         pango_layout_set_text(layout.get(),reference_source.data(),int(reference_source.size()));
         size_t reference_rows=0;PangoRectangle logical{};
         for(auto *node=pango_layout_get_lines_readonly(layout.get());node;node=node->next,++reference_rows) {
             const auto *row=static_cast<const PangoLayoutLine *>(node->data);
-            if(reference_rows && node->next)require(row->length==int(reference_row_step*3),"Han reference lost its uniform interior period");
+            if(reference_rows && node->next)require(row->length==int(reference_row_step*glyph_bytes),"Uniform reference lost its uniform interior period");
             if(reference_rows==1)pango_layout_line_get_extents(const_cast<PangoLayoutLine *>(row),nullptr,&logical);
         }
-        require(reference_rows>2 && logical.height>0,"Han stock reference did not wrap");
+        require(reference_rows>2 && logical.height>0,"Uniform stock reference did not wrap");
         expected_native_rows=reference_rows+removed_rows+terminated;
         const auto margin=int64_t(reference_row_shift)*logical.height;
-        require(margin%PANGO_SCALE==0 && margin/PANGO_SCALE<=G_MAXINT,"Han reference baseline displacement is invalid");reference_margin=int(margin/PANGO_SCALE);
+        require(margin%PANGO_SCALE==0 && margin/PANGO_SCALE<=G_MAXINT,"Uniform reference baseline displacement is invalid");reference_margin=int(margin/PANGO_SCALE);
     }
 </gtkhost:copy>
 
@@ -16545,7 +16583,7 @@ and every viewport pixel. A fractional phase or cursor mismatch remains a failur
         if(!editor && periodic) {
             auto *layout=pango_layout_new(gtk_text_view_get_ltr_context(view));pango_layout_set_text(layout,reference.display.data(),reference.display.size());pango_layout_set_width(layout,545*PANGO_SCALE);pango_layout_set_wrap(layout,PANGO_WRAP_WORD_CHAR);
             PangoRectangle logical;pango_layout_line_get_extents(pango_layout_get_line_readonly(layout,1),nullptr,&logical);
-            if(!han)require(shift==380928 && shift/62==6144 && (int64_t(shift/62)*logical.height)%PANGO_SCALE==0,"Periodic reference does not preserve native baseline phase");
+            if(!uniform)require(shift==380928 && shift/62==6144 && (int64_t(shift/62)*logical.height)%PANGO_SCALE==0,"Periodic reference does not preserve native baseline phase");
             const auto margin=reference_margin.value_or(int((int64_t(shift/62)*logical.height)/PANGO_SCALE));observed_reference_margin=margin;gtk_text_view_set_top_margin(view,margin);g_object_unref(layout);
         }
         if (editor) { editor_set_native_wrap(editor, GTK_WRAP_WORD_CHAR); require(editor_reveal(editor, target), "Middle reveal failed"); }
@@ -16688,7 +16726,7 @@ same readable editor rather than remounting it or changing its reading position.
             << "\ntail=" << (editor ? editor_source_offset(editor,gtk_text_buffer_get_char_count(buffer)).value() : (periodic ? reference.native_source.back()+shift : fixture.native_source.back()))
             << "\nperiodicReference=" << periodic << "\nreferenceSourceShift=" << shift << "\nreferenceBytes=" << (periodic ? reference_source.size() : source.size())
             << "\nvisibleY=" << visible.y << "\nyalign=" << yalign << "\nreadinessPolls=" << readiness_polls << "\n";
-        if(periodic)receipt << "periodicGlyphs=" << (han ? "han" : "words") << "\nperiodicContext=" << (context_profile ? context_profile : "rtl")
+        if(periodic)receipt << "periodicGlyphs=" << (han ? "han" : latin ? "latin" : "words") << "\nperiodicContext=" << (context_profile ? context_profile : "rtl")
             << "\nreferenceRowStep=" << reference_row_step << "\nreferenceRowShift=" << reference_row_shift << "\nreferenceMargin=" << observed_reference_margin
             << "\nexpectedNativeRows=" << expected_native_rows << "\n";
         receipt << "input=" << (input_path ? input_path : "built-in-rtl") << "\ninputBytes=" << source.size()

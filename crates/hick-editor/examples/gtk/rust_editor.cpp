@@ -238,8 +238,21 @@ bool native_base_tags(GtkTextView *view) {
     return state.same;
 }
 constexpr size_t native_paragraph_chunk_bytes = 32768;
+constexpr size_t native_ascii_word_chunk_bytes = 4096;
+
+bool ascii_native_ltr_paragraph(std::string_view text) {
+    bool strong=false;
+    for(size_t n=0;n<text.size();++n) {
+        const auto c=static_cast<unsigned char>(text[n]);
+        if(c=='\n' && n+1==text.size())continue;
+        if(c<0x20 || c>0x7e)return false;
+        strong|=(c>='a' && c<='z') || (c>='A' && c<='Z');
+    }
+    return strong;
+}
 
 bool simple_native_ltr_paragraph(std::string_view text) {
+    if(ascii_native_ltr_paragraph(text))return true;
     bool strong = false;
     for (const char *at=text.data(); at<text.data()+text.size(); at=g_utf8_next_char(at)) {
         const auto c=g_utf8_get_char(at);
@@ -258,7 +271,7 @@ bool simple_native_ltr_paragraph(std::string_view text) {
     return strong;
 }
 
-size_t native_paragraph_chunk_end(std::string_view text, size_t first, size_t target, size_t minimum) {
+size_t native_paragraph_chunk_end(std::string_view text, size_t first, size_t target, size_t minimum, bool ascii_cut=false) {
     if (target>=text.size()) return text.size();
     auto space=text.rfind(' ',target-1);
     while (space!=std::string_view::npos && space>=first) {
@@ -267,6 +280,10 @@ size_t native_paragraph_chunk_end(std::string_view text, size_t first, size_t ta
         if (g_unichar_isalnum(g_utf8_get_char(text.data()+next))) return next;
         if (!space) break;
         space=text.rfind(' ',space-1);
+    }
+    if(ascii_cut) {
+        const auto bounded=first+std::min(native_ascii_word_chunk_bytes,text.size()-first);
+        return bounded>minimum ? std::min(target,bounded) : target;
     }
     space=text.find(' ',target);
     while (space!=std::string_view::npos) {
@@ -338,6 +355,7 @@ bool visit_native_paragraph_rows(std::string_view text, PangoContext *context, i
             if (!emit_line(0,text.size(),static_cast<const PangoLayoutLine *>(node->data))) return false;
         return true;
     }
+    const bool ascii_cut=(wrap==GTK_WRAP_CHAR || wrap==GTK_WRAP_WORD_CHAR) && ascii_native_ltr_paragraph(text);
     struct RestoreDirection {
         PangoContext *context; PangoDirection direction;
         ~RestoreDirection() { pango_context_set_base_dir(context,direction); }
@@ -345,21 +363,21 @@ bool visit_native_paragraph_rows(std::string_view text, PangoContext *context, i
     pango_context_set_base_dir(context,PANGO_DIRECTION_LTR);
     size_t first=0;
     while (first<text.size()) {
-        auto end=native_paragraph_chunk_end(text,first,first+std::min(native_paragraph_chunk_bytes,text.size()-first),first);
+        auto end=native_paragraph_chunk_end(text,first,first+std::min(native_paragraph_chunk_bytes,text.size()-first),first,ascii_cut);
         size_t next=first;
         for (;;) {
             const auto layout=layout_for(text.substr(first,end-first),true);
             if(!layout)return false;
             auto *lines=pango_layout_get_lines_readonly(layout.get());
             const bool final=end==text.size();
-            if (!final && (!lines || !lines->next)) {
+            if (!final && pango_layout_get_line_count(layout.get())<=(ascii_cut ? 2 : 1)) {
                 const auto target=end+std::min(std::max(native_paragraph_chunk_bytes,end-first),text.size()-end);
-                end=native_paragraph_chunk_end(text,first,target,end);
+                end=native_paragraph_chunk_end(text,first,target,end,ascii_cut);
                 continue;
             }
             for (auto *node=lines; node; node=node->next) {
                 const auto *line=static_cast<const PangoLayoutLine *>(node->data);
-                if (!final && !node->next) {
+                if (!final && (!node->next || (ascii_cut && !node->next->next))) {
                     if (line->start_index<0 || size_t(line->start_index)>end-first) return false;
                     next=first+size_t(line->start_index);
                     break;
