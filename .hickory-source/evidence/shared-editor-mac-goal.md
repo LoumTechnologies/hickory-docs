@@ -386,6 +386,18 @@ Wayland, and other explicitly unverified cases in the record remain visible
 follow-ups. Platform variants such as Android ARM/16 KB pages are additional
 unverified configurations, not evidence that the tested x86_64 emulator failed.
 
+### Use consistent raw GTK process-memory receipts — 2026-12-02
+
+New `--measure-accessible-cache` receipts use the same sampler as wrapped input:
+`rssKiB`, raw `reportedVmHWMKiB`, and accumulated `largestReportedKiB`. The legacy
+`processPeakRssKiB` name remains only in older receipts for this command. Four
+focused workloads pass exact text, source selection/reading and prefix edit/Undo;
+receipt auditing verifies every accumulated maximum against earlier raw reports.
+This is whole-probe sampled memory, not an isolated editor or per-phase peak.
+Transfer `target/editor-handoff/gtk-shared-process-memory.tar.gz` separately,
+SHA-256 `49bc8d2004aead31f6b388b29e0d6f47579a8f20bbf65a5a5702e1754cbb32f5`.
+The original platform and rich/loading verification requirements remain open.
+
 ### Retain current multiline GTK cache evidence — 2026-12-02
 
 Three focused unwrapped cache-and-prefix-edit/Undo runs pass on `05f3e9880`:

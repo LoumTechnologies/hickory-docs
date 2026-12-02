@@ -16044,14 +16044,21 @@ def run(args, bus, until, stop):
 
 Use `--measure-accessible-cache INPUT NEW_DIRECTORY` on Linux GTK 4.22+ to
 measure a supplied workload, independently of the broader interaction benchmark.
-Retain input size/hash, actual process RSS and cumulative process high-water RSS
-from `/proc/self/status`. These are whole-probe observations: source/expected
+Retain input size/hash, raw process RSS and reported VmHWM from
+`/proc/self/status`, plus the largest reported value across samples. Reuse the
+same sampler as wrapped input: raw VmHWM can decrease between observations, so
+keep the report distinct from the accumulated largest sample. These are
+whole-probe observations: source/expected
 strings, GTK/Pango, captures, source checks and allocator retention all contribute.
 They are not net editor allocations or a per-phase peak. The command uses native
 wrap off, admits the requested accessibility work, and never constructs a full
 native reference control for a large workload.
 
 <gtkhost:copy id="editor-gtk-cache-measure-setup">
+#if GTK_CHECK_VERSION(4, 22, 0) && defined(__linux__)
+void record_native_process_memory(GKeyFile *receipt,const char *phase);
+#endif
+
 void measure_accessible_cache(GtkWindow *window, const std::filesystem::path &input,
     const std::filesystem::path &directory) {
 #if GTK_CHECK_VERSION(4, 22, 0) && defined(__linux__)
@@ -16062,17 +16069,7 @@ void measure_accessible_cache(GtkWindow *window, const std::filesystem::path &in
             "Could not save accessible-cache measurements");
     };
     const auto memory = [&](const char *group) {
-        std::ifstream status("/proc/self/status");
-        require(bool(status), "Linux process memory is unavailable");
-        unsigned found = 0;
-        for (std::string row; std::getline(status, row);) {
-            if (row.starts_with("VmRSS:")) {
-                g_key_file_set_uint64(receipt.get(), group, "rssKiB", std::stoull(row.substr(6))); ++found;
-            } else if (row.starts_with("VmHWM:")) {
-                g_key_file_set_uint64(receipt.get(), group, "processPeakRssKiB", std::stoull(row.substr(6))); ++found;
-            }
-        }
-        require(found == 2, "Linux process memory fields are incomplete");
+        record_native_process_memory(receipt.get(),group);
         persist();
     };
     memory("beforeInput");
@@ -16089,7 +16086,7 @@ void measure_accessible_cache(GtkWindow *window, const std::filesystem::path &in
     g_key_file_set_uint64(receipt.get(), "input", "bytes", source.size());
     char *hash = g_compute_checksum_for_data(G_CHECKSUM_SHA256, reinterpret_cast<const guchar *>(source.data()), source.size());
     g_key_file_set_string(receipt.get(), "input", "sha256", hash); g_free(hash);
-    g_key_file_set_string(receipt.get(), "scope", "memory", "whole Linux probe; cumulative process high-water RSS, not per-phase peak or net editor memory");
+    g_key_file_set_string(receipt.get(), "scope", "memory", "whole Linux probe; raw VmRSS/VmHWM and largest reported sample, not per-phase peak or net editor memory");
     g_key_file_set_string(receipt.get(), "scope", "action", "native insert-at-cursor and Undo API dispatch, not physical key latency");
     g_key_file_set_string(receipt.get(), "scope", "wrap", "off");
     memory("inputAndOracle");

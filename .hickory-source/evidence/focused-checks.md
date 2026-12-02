@@ -8537,4 +8537,37 @@ evidence, not editor failures. Transfer
 binary and fixture hashes; SDK/runtime dependencies are not bundled. Native
 Apple/Windows and the full original editor goal remain open.
 
+### Share raw process-memory reporting across GTK workload probes — 2026-12-02
+
+The multiline accessible-cache measurement now calls the wrapped-input memory
+sampler. New receipts replace the misleading `processPeakRssKiB` field with
+`reportedVmHWMKiB` and independently retain `largestReportedKiB` per phase and
+across the receipt. Raw reports remain untouched even if later reports decrease.
+Historical receipts retain their original schema. This changes diagnostic
+reporting, not production editor behavior or action timing boundaries.
+
+Four sequential native X11/Cairo ffi-only runs pass: actual Blazor, its verified
+128-copy fixture, million CRLF rows and oversized Unicode. Every sampled phase
+has RSS/raw VmHWM, its accumulated largest value equals the maximum of all raw
+reports observed up to that phase, and the final receipt total agrees. The legacy
+field is absent. Each run also passes exact accessible bytes, source selection
+and reading for reads, plus authored-source prefix edit/Undo; all exit 0 without
+timeout and reap owned Xvfb with exit 0.
+
+| Input | Initial-ready RSS KiB | Undo RSS KiB | Largest reported KiB |
+| --- | ---: | ---: | ---: |
+| blazor | 149552 | 149932 | 149932 |
+| blazor128 | 336040 | 345812 | 345812 |
+| million | 249488 | 259016 | 259016 |
+| unicode | 257084 | 280432 | 318800 |
+
+These whole-probe samples include input/expected strings, GTK/Pango, captures,
+workers and allocator behavior. They are unwrapped cache-ready observations,
+not per-phase peaks, isolated editor allocations, leak evidence or performance
+improvement. Transfer `target/editor-handoff/gtk-shared-process-memory.tar.gz`
+separately, SHA-256 `49bc8d2004aead31f6b388b29e0d6f47579a8f20bbf65a5a5702e1754cbb32f5`. Source, binary,
+Rust runtime and input hashes, raw captures/receipts and replay/audit helpers are
+included or identified; dependencies are not bundled. The original native
+Apple/Windows and remaining editor requirements stay open.
+
 </book:doc>
