@@ -378,6 +378,48 @@ Wayland, and other explicitly unverified cases in the record remain visible
 follow-ups. Platform variants such as Android ARM/16 KB pages are additional
 unverified configurations, not evidence that the tested x86_64 emulator failed.
 
+### Make GTK visual LINE independent of logical analysis — 2026-12-01
+
+The maintained row worker now reads the current immutable normalized paragraph
+span directly. It no longer waits for word/cursor analysis. Untagged, unwrapped
+text without separator/control characters (tabs allowed) uses its full paragraph
+range without Pango shaping; wrapped text retains isolated worker shaping.
+Source revision, source-line bounds, native style and provisional-edit guards
+remain authoritative. Pending composition refuses LINE while committed GetText
+stays readable. This composition signal replay is not system IME evidence.
+Returned row bytes may retain the whole normalized display allocation.
+
+Final full and ffi-only GTK probes each passed 125 stock comparisons for wrapped
+and unwrapped fixtures (500 total), exact held-byte checks, composition guards,
+and balanced six-request/six-release cleanup per profile. The earlier audit
+incorrectly required widget destruction as the only late outcome. Exact final
+close timestamps show unwrapped delivery after detach but before weak-root
+release: style=0, cached=0. Wrapped delivery sees widget-gone. The revised audit
+requires one rejection in the recorded close interval and balanced cleanup;
+it does not count an unrelated earlier rejection as close evidence.
+
+On the 15 MB Unicode line, real X11 input, paint, current GetText and current
+unwrapped LINE completed during obsolete logical analysis in both final builds.
+LINE was ready 60.114 ms (full) and 58.804 ms (plain) after that worker began;
+the worker ran 1185.021/1176.421 ms. Obsolete source was rejected and latest
+source admitted. A private negative control restoring the logical-ready gate
+exited 1 with `Visual LINE waited for logical paragraph analysis`; it did not
+time out. Final full-build logical (100 comparisons), short corpus (490), and
+pending-logical-worker close profiles also exited zero. Earlier v3 external
+AT-SPI astral/full and Return/plain checks passed; final v4 adds close diagnostics
+and equivalent admission-predicate factoring, and those external runs were not
+repeated. All listed final processes terminated and owned X servers were reaped.
+
+Replay helpers and raw receipts are in ignored
+`target/editor-handoff/gtk-independent-rows.tar.gz` (97 payloads; SHA-256
+`cd3931aaa00ad7096f7e7e94e778f8cdb0df08b5c219ac313dbb6b077d09e607`).
+Transfer separately. It includes final/control source and probes, both Rust
+libraries, input, captures and audit helpers; SDK dependencies are not bundled.
+Tagged/separator geometry, large wrapped shaping cost, cancellation/memory,
+system IME, pixel/hit-test parity and Apple/Windows native checks remain open.
+The overall shared-editor goal remains open. Use `just checks-status` for
+post-commit status; broad regressions were not run or monitored here.
+
 ### Reduce GTK paragraph byte-index memory without changing native ranges — 2026-12-01
 
 Paragraph payloads now share the same sparse immutable text mechanism as GetText:

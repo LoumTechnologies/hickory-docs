@@ -2300,8 +2300,9 @@ normalized paragraph immutable and share its bytes with
 the returned GBytes; a large paragraph result does not copy or scan it on GTK.
 Keep text ownership separate from cursor/word/sentence arrays, so retained byte
 views do not keep those analysis arrays alive after their index is discarded.
-The visual-row cache also owns this text object rather than the logical arrays;
-its source and style admission guards remain unchanged.
+Visual rows use current display spans independently; they do not own the logical
+arrays. Returned row bytes can retain the whole normalized display buffer, just
+like GetText slices. Source and style admission guards remain authoritative.
 
 Keep a worker-prepared normalized display string as well as paragraph analysis.
 Index every 256th scalar so a slice needs at most 255 local character advances
@@ -2368,7 +2369,7 @@ struct AccessibleSemanticIndex {
         HickEditorRange source;
         size_t base;
         std::shared_ptr<const Payload> data;
-        size_t byte_first = 0, byte_last = 0;
+        size_t byte_first = 0, byte_last = 0, scalar_length = 0;
     };
     std::string language;
     std::shared_ptr<const AccessibleDisplayText> display;
@@ -2383,8 +2384,11 @@ bool accessible_paragraph_slot(AccessibleSemanticIndex &index, HickEditorRange l
     if (hick_editor_projection_from_utf16(index.coordinates.get(), line.end, &end) != HICK_EDITOR_OK
         || end < base || end > index.display->length) return false;
     const auto first = index.display->byte_at(base); auto last = index.display->byte_at(end);
-    if (last > first && index.display->text[last - 1] == '\n') --last;
-    index.paragraphs.push_back({line, base, std::move(data), first, last});
+    const bool terminated = last > first && index.display->text[last - 1] == '\n';
+    if (terminated) --last;
+    const auto length = end - base - size_t(terminated);
+    if (data && data->display->length != length) return false;
+    index.paragraphs.push_back({line, base, std::move(data), first, last, length});
     return true;
 }
 std::shared_ptr<const AccessibleSemanticIndex::Payload> accessible_paragraph_data(std::string_view text, const std::string &language) {
@@ -2423,7 +2427,7 @@ std::shared_ptr<const AccessibleSemanticIndex> prepare_accessible_semantics(
                 && hick_editor_line_at(source, first, &row) == HICK_EDITOR_OK
                 && hick_editor_line_utf16(source, row, &line) == HICK_EDITOR_OK
                 && line.start == first && line.end == last && last - first > window_units) {
-                result->paragraphs.push_back({line, base, {}, begin, end}); ++result->rebuilt;
+                result->paragraphs.push_back({line, base, {}, begin, end, length}); ++result->rebuilt;
             }
         }
         base += length + size_t(terminated); begin = end + size_t(terminated);
@@ -2623,8 +2627,12 @@ void Editor::prepare_accessible_logical() {
 ## Prepare native visual ranges independently of logical analysis
 
 A LINE query depends on native width and font settings as well as source.
-Capture copied style on GTK, then shape the immutable paragraph payload with an
-isolated PangoCairo map on a worker. Cache scalar row ranges separately so word
+Capture copied style and an immutable current-text span on GTK, then shape it
+with an isolated PangoCairo map on a worker. No completed word/cursor payload is
+required. The worker reads an owned span of the current normalized display;
+GetTextAt LINE returns a retained current-display slice without copying on GTK. Cache local row ranges by exact source line and style, independently
+of logical-index replacement. Retain current display text only in the request;
+the completed row index needs its source/style/range and row boundaries. Cache scalar row ranges separately so word
 queries and shared paragraph bytes do not depend on layout completion. Admission
 requires the same source and native style; keep only a weak view in flight and
 retain the root during delivery. A stale result refuses and a later query queues
@@ -2632,8 +2640,15 @@ the current request. Neither admission nor querying remounts or scrolls content.
 
 This first native-row path handles untagged paragraphs. Refuse tag-bearing native
 buffers rather than assert that copied base style describes arbitrary tag spans.
-Unicode-separator models remain outside the cached paragraph path. Busy describes
+Unicode-separator models remain outside this cached path. For untagged text
+without wrapping or separators/control breaks (tabs allowed), LINE is the complete source paragraph;
+return that range on the worker without font shaping. Cache unsupported outcomes
+by source and style so repeated queries do not repeatedly launch unusable work. Busy describes
 pending requested layout work while readable text and unrelated input stay live.
+While native edits or composition are provisional, refuse cached rows as well:
+committed source alone does not describe that temporary layout. Verify that
+preedit refusal leaves committed GetText readable and cancellation restores the
+cached row. Signal replay checks this guard; it does not prove system-IME parity.
 
 <gtkhost:copy id="editor-gtk-accessible-visual-rows">
 #if GTK_CHECK_VERSION(4, 22, 0)
@@ -2654,10 +2669,10 @@ struct AccessibleRowsStyle {
         auto *description = pango_context_get_font_description(context);
         if (!PANGO_IS_CAIRO_FONT_MAP(map) || !description) return {};
         GdkRectangle visible; gtk_text_view_get_visible_rect(view, &visible);
-        const auto width = visible.width - 1 - gtk_text_view_get_left_margin(view) - gtk_text_view_get_right_margin(view);
-        if (width <= 0) return {};
+        const auto width = gint64(visible.width) - 1 - gtk_text_view_get_left_margin(view) - gtk_text_view_get_right_margin(view);
+        if (width <= 0 || width > G_MAXINT / PANGO_SCALE) return {};
         auto style = std::make_shared<AccessibleRowsStyle>();
-        style->width = width; style->indent = gtk_text_view_get_indent(view); style->wrap = gtk_text_view_get_wrap_mode(view);
+        style->width = int(width); style->indent = gtk_text_view_get_indent(view); style->wrap = gtk_text_view_get_wrap_mode(view);
         style->serial = pango_context_get_serial(context); style->map_serial = pango_font_map_get_serial(map);
         style->direction = pango_context_get_base_dir(context); style->gravity = pango_context_get_base_gravity(context);
         style->hint = pango_context_get_gravity_hint(context); style->round = pango_context_get_round_glyph_positions(context);
@@ -2685,7 +2700,13 @@ struct AccessibleRowsStyle {
             && equal_matrix() && pango_font_description_equal(font.get(), other.font.get()) && cairo_font_options_equal(options.get(), other.options.get());
     }
 };
-std::vector<std::pair<unsigned,unsigned>> shape_accessible_rows(const std::string &text, const AccessibleRowsStyle &style) {
+std::vector<std::pair<unsigned,unsigned>> shape_accessible_rows(std::string_view text, size_t length, const AccessibleRowsStyle &style) {
+    if (text.size() > G_MAXINT || length >= G_MAXINT || text.find("\xe2\x80\xa8") != std::string_view::npos
+        || text.find("\xe2\x80\xa9") != std::string_view::npos) return {};
+    if (style.wrap == GTK_WRAP_NONE && text.find("\xc2\x85") == std::string_view::npos
+        && std::none_of(text.begin(), text.end(), [](unsigned char byte) { return byte < 0x20 && byte != '\t'; }))
+        return {{0, unsigned(length)}};
+    if (style.indent > G_MAXINT / PANGO_SCALE || style.indent < G_MININT / PANGO_SCALE) return {};
     const std::unique_ptr<PangoFontMap, decltype(&g_object_unref)> map(pango_cairo_font_map_new_for_font_type(style.type), g_object_unref);
     if (!map) return {};
     pango_cairo_font_map_set_resolution(PANGO_CAIRO_FONT_MAP(map.get()), style.dpi);
@@ -2720,26 +2741,35 @@ std::vector<std::pair<unsigned,unsigned>> shape_accessible_rows(const std::strin
 struct AccessibleRowIndex {
     Snapshot source{nullptr, hick_editor_release};
     std::shared_ptr<const AccessibleRowsStyle> style;
-    std::shared_ptr<const AccessibleDisplayText> data;
+    HickEditorRange line;
     std::vector<std::pair<unsigned, unsigned>> rows;
 };
 struct AccessibleRowsRequest {
     GWeakRef view;
     std::shared_ptr<AccessibleRowIndex> result;
-    AccessibleRowsRequest(GtkTextView *widget, std::shared_ptr<AccessibleRowIndex> result)
-        : result(std::move(result)) { g_weak_ref_init(&view, G_OBJECT(widget)); }
+    std::shared_ptr<const AccessibleDisplayText> display;
+    size_t first, last, length;
+    AccessibleRowsRequest(GtkTextView *widget, std::shared_ptr<AccessibleRowIndex> result,
+        std::shared_ptr<const AccessibleDisplayText> display, size_t first, size_t last, size_t length)
+        : result(std::move(result)), display(std::move(display)), first(first), last(last), length(length) { g_weak_ref_init(&view, G_OBJECT(widget)); }
     ~AccessibleRowsRequest() {
-        g_weak_ref_clear(&view); result.reset();
+        g_weak_ref_clear(&view); result.reset(); display.reset();
         if (g_getenv("HICKORY_A11Y_TRACE_DELTA")) g_printerr("A11Y_ROWS request-released\n");
     }
 };
 std::optional<std::pair<unsigned, unsigned>> accessible_visual_range(Editor &editor,
-    const std::shared_ptr<const AccessibleSemanticIndex::Payload> &data, unsigned local) {
+    const std::shared_ptr<const AccessibleSemanticIndex> &index, const AccessibleSemanticIndex::Paragraph &paragraph, unsigned local) {
+    if (editor.installing || editor.grouping || editor.pending || editor.preediting || editor.ime_checkpoint) {
+        gtk_accessible_update_state(GTK_ACCESSIBLE(editor.view), GTK_ACCESSIBLE_STATE_BUSY, TRUE, -1);
+        return {};
+    }
     const auto style = AccessibleRowsStyle::capture(editor.view);
     if (!style) return {};
+    Snapshot source(hick_editor_preview_replace(editor.published_snapshot(), 0, 0, nullptr, 0), hick_editor_release);
+    if (!hick_editor_projection_matches(index->coordinates.get(), source.get())) return {};
     const auto &cached = editor.accessible_rows;
-    if (cached && cached->data == data->display && hick_editor_snapshot_matches(cached->source.get(), editor.published_snapshot())
-        && cached->style->same(*style)) {
+    if (cached && cached->line.start == paragraph.source.start && cached->line.end == paragraph.source.end
+        && hick_editor_snapshot_matches(cached->source.get(), source.get()) && cached->style->same(*style)) {
         auto at = std::upper_bound(cached->rows.begin(), cached->rows.end(), local,
             [](unsigned point, const auto &row) { return point < row.first; });
         if (at == cached->rows.begin()) return {};
@@ -2749,8 +2779,8 @@ std::optional<std::pair<unsigned, unsigned>> accessible_visual_range(Editor &edi
     editor.accessible_rows_pending = true;
     gtk_accessible_update_state(GTK_ACCESSIBLE(editor.view), GTK_ACCESSIBLE_STATE_BUSY, TRUE, -1);
     auto result = std::make_shared<AccessibleRowIndex>();
-    result->source = Snapshot(hick_editor_preview_replace(editor.published_snapshot(), 0, 0, nullptr, 0), hick_editor_release);
-    result->style = style; result->data = data->display;
+    result->source = std::move(source); result->line = paragraph.source;
+    result->style = style;
     auto *task = g_task_new(nullptr, nullptr, +[](GObject *, GAsyncResult *answer, gpointer) {
         auto &request = *static_cast<AccessibleRowsRequest *>(g_task_get_task_data(G_TASK(answer)));
         const auto completed = g_task_propagate_boolean(G_TASK(answer), nullptr);
@@ -2762,21 +2792,30 @@ std::optional<std::pair<unsigned, unsigned>> accessible_visual_range(Editor &edi
         if (auto *editor = static_cast<Editor *>(g_object_get_data(G_OBJECT(widget), owner_key))) {
             const std::unique_ptr<GtkWidget, decltype(&g_object_unref)> keep(GTK_WIDGET(g_object_ref(editor->root)), g_object_unref);
             const auto current = AccessibleRowsStyle::capture(editor->view);
-            if (completed && current && request.result->style->same(*current)
-                && hick_editor_snapshot_matches(request.result->source.get(), editor->published_snapshot())
-                && !editor->installing && !editor->grouping && !editor->pending && !editor->preediting && !editor->ime_checkpoint)
-                editor->accessible_rows = request.result;
+            if (!completed) request.result->rows.clear();
+            const bool current_style = current && request.result->style->same(*current);
+            const bool current_source = hick_editor_snapshot_matches(request.result->source.get(), editor->published_snapshot());
+            const bool cache = current_style && current_source
+                && !editor->installing && !editor->grouping && !editor->pending && !editor->preediting && !editor->ime_checkpoint;
+            if (g_getenv("HICKORY_A11Y_TRACE_DELTA"))
+                g_printerr("A11Y_ROWS delivery time_us=%" G_GINT64_FORMAT " source=%d style=%d cached=%d supported=%d\n",
+                    g_get_monotonic_time(), current_source, current_style, cache, completed);
+            if (cache) editor->accessible_rows = request.result;
             editor->accessible_rows_pending = false;
             editor->accessibility_changed();
         } else if (g_getenv("HICKORY_A11Y_TRACE_DELTA")) g_printerr("A11Y_ROWS discard=owner-gone\n");
         g_object_unref(widget);
     }, nullptr);
     if (g_getenv("HICKORY_A11Y_TRACE_DELTA")) g_printerr("A11Y_ROWS request-queued\n");
-    g_task_set_task_data(task, new AccessibleRowsRequest(editor.view, std::move(result)),
+    g_task_set_task_data(task, new AccessibleRowsRequest(editor.view, std::move(result), index->display,
+        paragraph.byte_first, paragraph.byte_last, paragraph.scalar_length),
         +[](gpointer value) { delete static_cast<AccessibleRowsRequest *>(value); });
     g_task_run_in_thread(task, +[](GTask *task, gpointer, gpointer value, GCancellable *) {
         auto &request = *static_cast<AccessibleRowsRequest *>(value);
-        request.result->rows = shape_accessible_rows(request.result->data->text, *request.result->style);
+        const auto &text = request.display->text;
+        if (request.first <= request.last && request.last <= text.size())
+            request.result->rows = shape_accessible_rows(std::string_view(text).substr(request.first, request.last - request.first),
+                request.length, *request.result->style);
         g_task_return_boolean(task, !request.result->rows.empty());
     });
     g_object_unref(task);
@@ -2792,21 +2831,24 @@ GBytes *Editor::accessible_semantic_contents(HickEditorRange line, size_t offset
     const auto index = accessible_semantics;
     if (!index || !accessible_announced_source
         || !hick_editor_snapshot_matches(accessible_announced_source.get(), published_snapshot())
-        || !hick_editor_projection_matches(index->coordinates.get(), published_snapshot())
-        || index->language != accessible_language(view)) return nullptr;
+        || !hick_editor_projection_matches(index->coordinates.get(), published_snapshot())) return nullptr;
     const auto &paragraphs = index->paragraphs;
     auto at = std::lower_bound(paragraphs.begin(), paragraphs.end(), line.start,
         [](const auto &paragraph, size_t source) { return paragraph.source.start < source; });
-    if (at == paragraphs.end() || at->source.start != line.start || at->source.end != line.end || offset < at->base || !at->data) return nullptr;
-    const auto &data = *at->data;
-    const auto length = data.display->length, local = offset - at->base;
-    if (local > length) return nullptr;
-    size_t first = local, last = local;
+    if (at == paragraphs.end() || at->source.start != line.start || at->source.end != line.end || offset < at->base) return nullptr;
+    const auto local = offset - at->base;
+    if (local > at->scalar_length) return nullptr;
     if (granularity == GTK_ACCESSIBLE_TEXT_GRANULARITY_LINE) {
-        const auto range = accessible_visual_range(*this, at->data, unsigned(local));
+        const auto range = accessible_visual_range(*this, index, *at, unsigned(local));
         if (!range) return nullptr;
-        first = range->first; last = range->second;
-    } else if (granularity == GTK_ACCESSIBLE_TEXT_GRANULARITY_PARAGRAPH) { first = 0; last = length; }
+        if (start) *start = unsigned(at->base + range->first); if (end) *end = unsigned(at->base + range->second);
+        return accessible_display_bytes(index->display, at->base + range->first, at->base + range->second);
+    }
+    if (!at->data || index->language != accessible_language(view)) return nullptr;
+    const auto &data = *at->data;
+    const auto length = data.display->length;
+    size_t first = local, last = local;
+    if (granularity == GTK_ACCESSIBLE_TEXT_GRANULARITY_PARAGRAPH) { first = 0; last = length; }
     else {
         const auto &boundaries = granularity == GTK_ACCESSIBLE_TEXT_GRANULARITY_CHARACTER ? data.cursors
             : granularity == GTK_ACCESSIBLE_TEXT_GRANULARITY_WORD ? data.words : data.sentences;
@@ -12065,8 +12107,8 @@ private prototype; do not add them to product UI or silently skip this gate.
 
 The mixed oversized paragraph contains 1792 repeats, so its scalar length ends
 exactly on a 256-scalar checkpoint. Probe both sides of the 256/512/768 boundaries
-as well as the existing offsets; compare all 125 full-profile or 100 logical
-results against stock. Retain the text index through native state callbacks and
+as well as the existing offsets; compare all 125 wrapped/unwrapped full-profile
+or 100 logical results against stock. Retain the text index through native state callbacks and
 let returned bytes own only their immutable paragraph payload.
 
 The complete granularity profile must retain unsupported results before failing.
@@ -12088,7 +12130,7 @@ source length and selection to reflect that key while analysis is Busy. Wait
 for the next native after-paint and retain its image before the same worker
 finishes. After preparation, require exact current source/text and unchanged selection. The
 external trace audit must place the observed key, paint and exact current
-GetText result inside the obsolete logical worker's begin/end interval, then
+GetText and unwrapped LINE results inside the obsolete logical worker's begin/end interval, then
 see its source rejection followed by current logical admission. The exact text
 must be available while logical analysis remains Busy.
 The logical-close profile holds exact current display bytes while analysis is
@@ -12103,8 +12145,11 @@ single-key observations, not sustained-input or IME latency guarantees.
 
 Finally queue fresh layout without iterating GTK, detach the root, and require
 both native weak roots to expire while held row bytes stay exact. Diagnostic
-traces must independently show discarded delivery and one release per queued
-request; a weak-root check alone does not prove the callback executed.
+traces must independently show one release per queued request and a late result
+that is not cached: either the view/owner is gone, or source/style/state admission
+fails after detach. A fast unwrapped completion can see an unmapped but still
+living owner; require `cached=0` within the recorded close/release interval.
+A weak-root check alone does not prove the callback executed.
 
 <gtkhost:copy id="editor-gtk-accessibility">
 void await_document_coordinates(GtkWidget *editor) {
@@ -12118,7 +12163,7 @@ void await_document_coordinates(GtkWidget *editor) {
     require(index && hick_editor_projection_matches(index.get(), editor_snapshot(editor)), "Accessible source coordinates did not become ready");
 }
 
-void check_accessible_granularity(GtkWindow *window, const std::filesystem::path &directory, bool short_corpus = false, bool logical_only = false) {
+void check_accessible_granularity(GtkWindow *window, const std::filesystem::path &directory, bool short_corpus = false, bool logical_only = false, bool unwrapped = false) {
 #if GTK_CHECK_VERSION(4, 22, 0)
     require(gtk_check_version(4, 22, 0) == nullptr, "Accessible granularity replay needs GTK 4.22");
     std::string source = "lead café 🐝\r\n";
@@ -12142,8 +12187,9 @@ void check_accessible_granularity(GtkWindow *window, const std::filesystem::path
     bool passed = true;
     for (bool embedded : {false, true}) {
         auto *editor = embedded ? mount(window, source) : nullptr;
-        auto *view = editor ? editor_text_view(editor) : mount_stock_view(window, fixture.display, GTK_WRAP_WORD_CHAR);
-        if (editor) editor_set_native_wrap(editor, GTK_WRAP_WORD_CHAR);
+        const auto wrap = unwrapped ? GTK_WRAP_NONE : GTK_WRAP_WORD_CHAR;
+        auto *view = editor ? editor_text_view(editor) : mount_stock_view(window, fixture.display, wrap);
+        if (editor) editor_set_native_wrap(editor, wrap);
         await_document_coordinates(editor);
         auto *accessible = GTK_ACCESSIBLE_TEXT(view); auto *api = GTK_ACCESSIBLE_TEXT_GET_IFACE(accessible);
         require(api->get_contents && api->get_contents_at && api->set_caret_position, "Granularity API is incomplete");
@@ -12283,6 +12329,17 @@ void check_accessible_granularity(GtkWindow *window, const std::filesystem::path
                 require(!tagged, "Tag-bearing buffer claimed base-style visual parity");
                 gtk_text_tag_table_remove(gtk_text_buffer_get_tag_table(native(editor)), tag);
                 check_original();
+                g_signal_emit_by_name(view, "preedit-changed", "候補");
+                const Bytes composing_row(api->get_contents_at(accessible, point, GTK_ACCESSIBLE_TEXT_GRANULARITY_LINE, nullptr, nullptr), g_bytes_unref);
+                require(!composing_row, "Provisional composition reused committed visual rows");
+                const Bytes composing_text(api->get_contents(accessible, 0, G_MAXUINT), g_bytes_unref);
+                gsize composing_count = 0;
+                const auto *composing_data = static_cast<const char *>(g_bytes_get_data(composing_text.get(), &composing_count));
+                require(std::string_view(composing_data, composing_count) == fixture.display,
+                    "Provisional row refusal hid committed readable text");
+                g_signal_emit_by_name(view, "preedit-changed", "");
+                check_text(editor, source); check_original();
+                g_key_file_set_boolean(receipt.get(), "visualCache", "preeditRowRefusedTextReadable", TRUE);
                 const auto line_at = [&](unsigned point, unsigned &begin, unsigned &end) -> Bytes {
                     const auto until = g_get_monotonic_time() + 10 * G_TIME_SPAN_SECOND;
                     do {
@@ -12334,6 +12391,8 @@ void check_accessible_granularity(GtkWindow *window, const std::filesystem::path
                 const std::string retained_text(retained_data, retained_count);
                 GWeakRef root_weak, view_weak;
                 g_weak_ref_init(&root_weak, G_OBJECT(editor)); g_weak_ref_init(&view_weak, G_OBJECT(view));
+                const auto close_requested = g_get_monotonic_time();
+                g_printerr("ROW_CLOSE request_us=%" G_GINT64_FORMAT "\n", close_requested);
                 gtk_window_set_child(window, nullptr);
                 const auto alive = [](GWeakRef &weak) {
                     auto *value = g_weak_ref_get(&weak); if (value) g_object_unref(value); return value != nullptr;
@@ -12343,6 +12402,10 @@ void check_accessible_granularity(GtkWindow *window, const std::filesystem::path
                     while (g_main_context_iteration(nullptr, FALSE)) {} g_usleep(1000);
                 }
                 const bool released = !alive(root_weak) && !alive(view_weak);
+                const auto native_released = g_get_monotonic_time();
+                g_printerr("ROW_CLOSE released_us=%" G_GINT64_FORMAT "\n", native_released);
+                g_key_file_set_int64(receipt.get(), "visualCache", "closeRequestedUs", close_requested);
+                g_key_file_set_int64(receipt.get(), "visualCache", "nativeReleasedUs", native_released);
                 g_weak_ref_clear(&root_weak); g_weak_ref_clear(&view_weak);
                 retained_data = static_cast<const char *>(g_bytes_get_data(held.get(), &retained_count));
                 require(released && std::string(retained_data, retained_count) == retained_text,
@@ -12519,7 +12582,10 @@ void check_accessible_live_cache(GtkWindow *window, const std::filesystem::path 
         else if (source[n] == 0) expected += "␀";
         else expected += source[n];
     }
+    const auto scalar_count = g_utf8_strlen(expected.data(), expected.size());
+    require(scalar_count >= 0 && guint64(scalar_count) + 2 < G_MAXUINT, "Live-cache input exceeds native scalar coordinates");
     auto *editor = mount(window, source); auto *view = editor_text_view(editor);
+    editor_set_native_wrap(editor, GTK_WRAP_NONE);
     require(GDK_IS_X11_DISPLAY(gtk_widget_get_display(GTK_WIDGET(view))), "Live-cache key replay requires X11");
     gtk_widget_grab_focus(GTK_WIDGET(view));
     auto *accessible = GTK_ACCESSIBLE_TEXT(view); auto *api = GTK_ACCESSIBLE_TEXT_GET_IFACE(accessible);
@@ -12600,6 +12666,24 @@ void check_accessible_live_cache(GtkWindow *window, const std::filesystem::path 
     const auto text_ready = g_get_monotonic_time();
     require(text_is("Zx") && !nonbusy(), "Current text waited for logical paragraph analysis");
     g_printerr("REAL_KEY text_ready_us=%" G_GINT64_FORMAT "\n", text_ready);
+    const auto row_until = g_get_monotonic_time() + 15 * G_TIME_SPAN_SECOND;
+    bool row_ready = false;
+    do {
+        unsigned first = 0, last = 0;
+        const std::unique_ptr<GBytes, decltype(&g_bytes_unref)> row(api->get_contents_at(accessible,
+            unsigned(scalar_count / 2 + 2), GTK_ACCESSIBLE_TEXT_GRANULARITY_LINE, &first, &last), g_bytes_unref);
+        if (row) {
+            gsize count = 0; const auto *data = static_cast<const char *>(g_bytes_get_data(row.get(), &count));
+            require(first == 0 && last == unsigned(scalar_count + 2) && count == expected.size() + 2
+                && std::string_view(data, 2) == "Zx" && std::string_view(data + 2, count - 2) == expected,
+                "Independent unwrapped row differed from the current source");
+            row_ready = true;
+        }
+        if (!row_ready) { while (g_main_context_iteration(nullptr, FALSE)) {} g_usleep(1000); }
+    } while (!row_ready && g_get_monotonic_time() < row_until);
+    const auto row_ready_at = g_get_monotonic_time();
+    require(row_ready && !nonbusy(), "Visual LINE waited for logical paragraph analysis");
+    g_printerr("REAL_KEY row_ready_us=%" G_GINT64_FORMAT "\n", row_ready_at);
     const auto final_until = g_get_monotonic_time() + 30 * G_TIME_SPAN_SECOND;
     while (!nonbusy() && g_get_monotonic_time() < final_until) {
         while (g_main_context_iteration(nullptr, FALSE)) {} g_usleep(1000);
@@ -12618,6 +12702,8 @@ void check_accessible_live_cache(GtkWindow *window, const std::filesystem::path 
     g_key_file_set_int64(receipt.get(), "run", "realKeyObservedUs", observed);
     g_key_file_set_int64(receipt.get(), "run", "realKeyCaptureUs", captured);
     g_key_file_set_int64(receipt.get(), "run", "currentTextReadyUs", text_ready);
+    g_key_file_set_int64(receipt.get(), "run", "currentRowReadyUs", row_ready_at);
+    g_key_file_set_boolean(receipt.get(), "result", "independentUnwrappedRowExact", TRUE);
     g_key_file_set_int64(receipt.get(), "run", "throughCurrentTextUs", text_ready - began);
     g_key_file_set_int64(receipt.get(), "run", "afterPaintUs", painted);
     g_key_file_set_int64(receipt.get(), "run", "throughCurrentAdmissionUs", admitted - began);
@@ -14451,13 +14537,14 @@ int main(int argc, char **argv) {
         }
         if (argc == 3 && (std::string_view(argv[1]) == "--accessibility-granularity-only"
             || std::string_view(argv[1]) == "--accessibility-boundary-corpus-only"
-            || std::string_view(argv[1]) == "--accessibility-logical-only")) {
+            || std::string_view(argv[1]) == "--accessibility-logical-only"
+            || std::string_view(argv[1]) == "--accessibility-unwrapped-only")) {
             const auto directory = std::filesystem::path(argv[2]);
             require(std::filesystem::create_directory(directory), "Supply a new granularity directory");
             require(gtk_init_check(), "GTK could not open a display");
             auto *window = GTK_WINDOW(gtk_window_new()); gtk_window_set_default_size(window, 560, 216);
             check_accessible_granularity(window, directory, std::string_view(argv[1]) == "--accessibility-boundary-corpus-only",
-                std::string_view(argv[1]) == "--accessibility-logical-only");
+                std::string_view(argv[1]) == "--accessibility-logical-only", std::string_view(argv[1]) == "--accessibility-unwrapped-only");
             gtk_window_destroy(window); return 0;
         }
         if (argc == 3 && std::string_view(argv[1]) == "--accessibility-attributes-only") {

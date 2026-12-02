@@ -4519,7 +4519,7 @@ void await_document_coordinates(GtkWidget *editor) {
     require(index && hick_editor_projection_matches(index.get(), editor_snapshot(editor)), "Accessible source coordinates did not become ready");
 }
 
-void check_accessible_granularity(GtkWindow *window, const std::filesystem::path &directory, bool short_corpus = false, bool logical_only = false) {
+void check_accessible_granularity(GtkWindow *window, const std::filesystem::path &directory, bool short_corpus = false, bool logical_only = false, bool unwrapped = false) {
 #if GTK_CHECK_VERSION(4, 22, 0)
     require(gtk_check_version(4, 22, 0) == nullptr, "Accessible granularity replay needs GTK 4.22");
     std::string source = "lead café 🐝\r\n";
@@ -4543,8 +4543,9 @@ void check_accessible_granularity(GtkWindow *window, const std::filesystem::path
     bool passed = true;
     for (bool embedded : {false, true}) {
         auto *editor = embedded ? mount(window, source) : nullptr;
-        auto *view = editor ? editor_text_view(editor) : mount_stock_view(window, fixture.display, GTK_WRAP_WORD_CHAR);
-        if (editor) editor_set_native_wrap(editor, GTK_WRAP_WORD_CHAR);
+        const auto wrap = unwrapped ? GTK_WRAP_NONE : GTK_WRAP_WORD_CHAR;
+        auto *view = editor ? editor_text_view(editor) : mount_stock_view(window, fixture.display, wrap);
+        if (editor) editor_set_native_wrap(editor, wrap);
         await_document_coordinates(editor);
         auto *accessible = GTK_ACCESSIBLE_TEXT(view); auto *api = GTK_ACCESSIBLE_TEXT_GET_IFACE(accessible);
         require(api->get_contents && api->get_contents_at && api->set_caret_position, "Granularity API is incomplete");
@@ -4684,6 +4685,17 @@ void check_accessible_granularity(GtkWindow *window, const std::filesystem::path
                 require(!tagged, "Tag-bearing buffer claimed base-style visual parity");
                 gtk_text_tag_table_remove(gtk_text_buffer_get_tag_table(native(editor)), tag);
                 check_original();
+                g_signal_emit_by_name(view, "preedit-changed", "候補");
+                const Bytes composing_row(api->get_contents_at(accessible, point, GTK_ACCESSIBLE_TEXT_GRANULARITY_LINE, nullptr, nullptr), g_bytes_unref);
+                require(!composing_row, "Provisional composition reused committed visual rows");
+                const Bytes composing_text(api->get_contents(accessible, 0, G_MAXUINT), g_bytes_unref);
+                gsize composing_count = 0;
+                const auto *composing_data = static_cast<const char *>(g_bytes_get_data(composing_text.get(), &composing_count));
+                require(std::string_view(composing_data, composing_count) == fixture.display,
+                    "Provisional row refusal hid committed readable text");
+                g_signal_emit_by_name(view, "preedit-changed", "");
+                check_text(editor, source); check_original();
+                g_key_file_set_boolean(receipt.get(), "visualCache", "preeditRowRefusedTextReadable", TRUE);
                 const auto line_at = [&](unsigned point, unsigned &begin, unsigned &end) -> Bytes {
                     const auto until = g_get_monotonic_time() + 10 * G_TIME_SPAN_SECOND;
                     do {
@@ -4735,6 +4747,8 @@ void check_accessible_granularity(GtkWindow *window, const std::filesystem::path
                 const std::string retained_text(retained_data, retained_count);
                 GWeakRef root_weak, view_weak;
                 g_weak_ref_init(&root_weak, G_OBJECT(editor)); g_weak_ref_init(&view_weak, G_OBJECT(view));
+                const auto close_requested = g_get_monotonic_time();
+                g_printerr("ROW_CLOSE request_us=%" G_GINT64_FORMAT "\n", close_requested);
                 gtk_window_set_child(window, nullptr);
                 const auto alive = [](GWeakRef &weak) {
                     auto *value = g_weak_ref_get(&weak); if (value) g_object_unref(value); return value != nullptr;
@@ -4744,6 +4758,10 @@ void check_accessible_granularity(GtkWindow *window, const std::filesystem::path
                     while (g_main_context_iteration(nullptr, FALSE)) {} g_usleep(1000);
                 }
                 const bool released = !alive(root_weak) && !alive(view_weak);
+                const auto native_released = g_get_monotonic_time();
+                g_printerr("ROW_CLOSE released_us=%" G_GINT64_FORMAT "\n", native_released);
+                g_key_file_set_int64(receipt.get(), "visualCache", "closeRequestedUs", close_requested);
+                g_key_file_set_int64(receipt.get(), "visualCache", "nativeReleasedUs", native_released);
                 g_weak_ref_clear(&root_weak); g_weak_ref_clear(&view_weak);
                 retained_data = static_cast<const char *>(g_bytes_get_data(held.get(), &retained_count));
                 require(released && std::string(retained_data, retained_count) == retained_text,
@@ -4920,7 +4938,10 @@ void check_accessible_live_cache(GtkWindow *window, const std::filesystem::path 
         else if (source[n] == 0) expected += "␀";
         else expected += source[n];
     }
+    const auto scalar_count = g_utf8_strlen(expected.data(), expected.size());
+    require(scalar_count >= 0 && guint64(scalar_count) + 2 < G_MAXUINT, "Live-cache input exceeds native scalar coordinates");
     auto *editor = mount(window, source); auto *view = editor_text_view(editor);
+    editor_set_native_wrap(editor, GTK_WRAP_NONE);
     require(GDK_IS_X11_DISPLAY(gtk_widget_get_display(GTK_WIDGET(view))), "Live-cache key replay requires X11");
     gtk_widget_grab_focus(GTK_WIDGET(view));
     auto *accessible = GTK_ACCESSIBLE_TEXT(view); auto *api = GTK_ACCESSIBLE_TEXT_GET_IFACE(accessible);
@@ -5001,6 +5022,24 @@ void check_accessible_live_cache(GtkWindow *window, const std::filesystem::path 
     const auto text_ready = g_get_monotonic_time();
     require(text_is("Zx") && !nonbusy(), "Current text waited for logical paragraph analysis");
     g_printerr("REAL_KEY text_ready_us=%" G_GINT64_FORMAT "\n", text_ready);
+    const auto row_until = g_get_monotonic_time() + 15 * G_TIME_SPAN_SECOND;
+    bool row_ready = false;
+    do {
+        unsigned first = 0, last = 0;
+        const std::unique_ptr<GBytes, decltype(&g_bytes_unref)> row(api->get_contents_at(accessible,
+            unsigned(scalar_count / 2 + 2), GTK_ACCESSIBLE_TEXT_GRANULARITY_LINE, &first, &last), g_bytes_unref);
+        if (row) {
+            gsize count = 0; const auto *data = static_cast<const char *>(g_bytes_get_data(row.get(), &count));
+            require(first == 0 && last == unsigned(scalar_count + 2) && count == expected.size() + 2
+                && std::string_view(data, 2) == "Zx" && std::string_view(data + 2, count - 2) == expected,
+                "Independent unwrapped row differed from the current source");
+            row_ready = true;
+        }
+        if (!row_ready) { while (g_main_context_iteration(nullptr, FALSE)) {} g_usleep(1000); }
+    } while (!row_ready && g_get_monotonic_time() < row_until);
+    const auto row_ready_at = g_get_monotonic_time();
+    require(row_ready && !nonbusy(), "Visual LINE waited for logical paragraph analysis");
+    g_printerr("REAL_KEY row_ready_us=%" G_GINT64_FORMAT "\n", row_ready_at);
     const auto final_until = g_get_monotonic_time() + 30 * G_TIME_SPAN_SECOND;
     while (!nonbusy() && g_get_monotonic_time() < final_until) {
         while (g_main_context_iteration(nullptr, FALSE)) {} g_usleep(1000);
@@ -5019,6 +5058,8 @@ void check_accessible_live_cache(GtkWindow *window, const std::filesystem::path 
     g_key_file_set_int64(receipt.get(), "run", "realKeyObservedUs", observed);
     g_key_file_set_int64(receipt.get(), "run", "realKeyCaptureUs", captured);
     g_key_file_set_int64(receipt.get(), "run", "currentTextReadyUs", text_ready);
+    g_key_file_set_int64(receipt.get(), "run", "currentRowReadyUs", row_ready_at);
+    g_key_file_set_boolean(receipt.get(), "result", "independentUnwrappedRowExact", TRUE);
     g_key_file_set_int64(receipt.get(), "run", "throughCurrentTextUs", text_ready - began);
     g_key_file_set_int64(receipt.get(), "run", "afterPaintUs", painted);
     g_key_file_set_int64(receipt.get(), "run", "throughCurrentAdmissionUs", admitted - began);
@@ -6464,13 +6505,14 @@ int main(int argc, char **argv) {
         }
         if (argc == 3 && (std::string_view(argv[1]) == "--accessibility-granularity-only"
             || std::string_view(argv[1]) == "--accessibility-boundary-corpus-only"
-            || std::string_view(argv[1]) == "--accessibility-logical-only")) {
+            || std::string_view(argv[1]) == "--accessibility-logical-only"
+            || std::string_view(argv[1]) == "--accessibility-unwrapped-only")) {
             const auto directory = std::filesystem::path(argv[2]);
             require(std::filesystem::create_directory(directory), "Supply a new granularity directory");
             require(gtk_init_check(), "GTK could not open a display");
             auto *window = GTK_WINDOW(gtk_window_new()); gtk_window_set_default_size(window, 560, 216);
             check_accessible_granularity(window, directory, std::string_view(argv[1]) == "--accessibility-boundary-corpus-only",
-                std::string_view(argv[1]) == "--accessibility-logical-only");
+                std::string_view(argv[1]) == "--accessibility-logical-only", std::string_view(argv[1]) == "--accessibility-unwrapped-only");
             gtk_window_destroy(window); return 0;
         }
         if (argc == 3 && std::string_view(argv[1]) == "--accessibility-attributes-only") {

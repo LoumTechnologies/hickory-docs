@@ -1765,7 +1765,7 @@ struct AccessibleSemanticIndex {
         HickEditorRange source;
         size_t base;
         std::shared_ptr<const Payload> data;
-        size_t byte_first = 0, byte_last = 0;
+        size_t byte_first = 0, byte_last = 0, scalar_length = 0;
     };
     std::string language;
     std::shared_ptr<const AccessibleDisplayText> display;
@@ -1780,8 +1780,11 @@ bool accessible_paragraph_slot(AccessibleSemanticIndex &index, HickEditorRange l
     if (hick_editor_projection_from_utf16(index.coordinates.get(), line.end, &end) != HICK_EDITOR_OK
         || end < base || end > index.display->length) return false;
     const auto first = index.display->byte_at(base); auto last = index.display->byte_at(end);
-    if (last > first && index.display->text[last - 1] == '\n') --last;
-    index.paragraphs.push_back({line, base, std::move(data), first, last});
+    const bool terminated = last > first && index.display->text[last - 1] == '\n';
+    if (terminated) --last;
+    const auto length = end - base - size_t(terminated);
+    if (data && data->display->length != length) return false;
+    index.paragraphs.push_back({line, base, std::move(data), first, last, length});
     return true;
 }
 std::shared_ptr<const AccessibleSemanticIndex::Payload> accessible_paragraph_data(std::string_view text, const std::string &language) {
@@ -1820,7 +1823,7 @@ std::shared_ptr<const AccessibleSemanticIndex> prepare_accessible_semantics(
                 && hick_editor_line_at(source, first, &row) == HICK_EDITOR_OK
                 && hick_editor_line_utf16(source, row, &line) == HICK_EDITOR_OK
                 && line.start == first && line.end == last && last - first > window_units) {
-                result->paragraphs.push_back({line, base, {}, begin, end}); ++result->rebuilt;
+                result->paragraphs.push_back({line, base, {}, begin, end, length}); ++result->rebuilt;
             }
         }
         base += length + size_t(terminated); begin = end + size_t(terminated);
@@ -1990,10 +1993,10 @@ struct AccessibleRowsStyle {
         auto *description = pango_context_get_font_description(context);
         if (!PANGO_IS_CAIRO_FONT_MAP(map) || !description) return {};
         GdkRectangle visible; gtk_text_view_get_visible_rect(view, &visible);
-        const auto width = visible.width - 1 - gtk_text_view_get_left_margin(view) - gtk_text_view_get_right_margin(view);
-        if (width <= 0) return {};
+        const auto width = gint64(visible.width) - 1 - gtk_text_view_get_left_margin(view) - gtk_text_view_get_right_margin(view);
+        if (width <= 0 || width > G_MAXINT / PANGO_SCALE) return {};
         auto style = std::make_shared<AccessibleRowsStyle>();
-        style->width = width; style->indent = gtk_text_view_get_indent(view); style->wrap = gtk_text_view_get_wrap_mode(view);
+        style->width = int(width); style->indent = gtk_text_view_get_indent(view); style->wrap = gtk_text_view_get_wrap_mode(view);
         style->serial = pango_context_get_serial(context); style->map_serial = pango_font_map_get_serial(map);
         style->direction = pango_context_get_base_dir(context); style->gravity = pango_context_get_base_gravity(context);
         style->hint = pango_context_get_gravity_hint(context); style->round = pango_context_get_round_glyph_positions(context);
@@ -2021,7 +2024,13 @@ struct AccessibleRowsStyle {
             && equal_matrix() && pango_font_description_equal(font.get(), other.font.get()) && cairo_font_options_equal(options.get(), other.options.get());
     }
 };
-std::vector<std::pair<unsigned,unsigned>> shape_accessible_rows(const std::string &text, const AccessibleRowsStyle &style) {
+std::vector<std::pair<unsigned,unsigned>> shape_accessible_rows(std::string_view text, size_t length, const AccessibleRowsStyle &style) {
+    if (text.size() > G_MAXINT || length >= G_MAXINT || text.find("\xe2\x80\xa8") != std::string_view::npos
+        || text.find("\xe2\x80\xa9") != std::string_view::npos) return {};
+    if (style.wrap == GTK_WRAP_NONE && text.find("\xc2\x85") == std::string_view::npos
+        && std::none_of(text.begin(), text.end(), [](unsigned char byte) { return byte < 0x20 && byte != '\t'; }))
+        return {{0, unsigned(length)}};
+    if (style.indent > G_MAXINT / PANGO_SCALE || style.indent < G_MININT / PANGO_SCALE) return {};
     const std::unique_ptr<PangoFontMap, decltype(&g_object_unref)> map(pango_cairo_font_map_new_for_font_type(style.type), g_object_unref);
     if (!map) return {};
     pango_cairo_font_map_set_resolution(PANGO_CAIRO_FONT_MAP(map.get()), style.dpi);
@@ -2056,26 +2065,35 @@ std::vector<std::pair<unsigned,unsigned>> shape_accessible_rows(const std::strin
 struct AccessibleRowIndex {
     Snapshot source{nullptr, hick_editor_release};
     std::shared_ptr<const AccessibleRowsStyle> style;
-    std::shared_ptr<const AccessibleDisplayText> data;
+    HickEditorRange line;
     std::vector<std::pair<unsigned, unsigned>> rows;
 };
 struct AccessibleRowsRequest {
     GWeakRef view;
     std::shared_ptr<AccessibleRowIndex> result;
-    AccessibleRowsRequest(GtkTextView *widget, std::shared_ptr<AccessibleRowIndex> result)
-        : result(std::move(result)) { g_weak_ref_init(&view, G_OBJECT(widget)); }
+    std::shared_ptr<const AccessibleDisplayText> display;
+    size_t first, last, length;
+    AccessibleRowsRequest(GtkTextView *widget, std::shared_ptr<AccessibleRowIndex> result,
+        std::shared_ptr<const AccessibleDisplayText> display, size_t first, size_t last, size_t length)
+        : result(std::move(result)), display(std::move(display)), first(first), last(last), length(length) { g_weak_ref_init(&view, G_OBJECT(widget)); }
     ~AccessibleRowsRequest() {
-        g_weak_ref_clear(&view); result.reset();
+        g_weak_ref_clear(&view); result.reset(); display.reset();
         if (g_getenv("HICKORY_A11Y_TRACE_DELTA")) g_printerr("A11Y_ROWS request-released\n");
     }
 };
 std::optional<std::pair<unsigned, unsigned>> accessible_visual_range(Editor &editor,
-    const std::shared_ptr<const AccessibleSemanticIndex::Payload> &data, unsigned local) {
+    const std::shared_ptr<const AccessibleSemanticIndex> &index, const AccessibleSemanticIndex::Paragraph &paragraph, unsigned local) {
+    if (editor.installing || editor.grouping || editor.pending || editor.preediting || editor.ime_checkpoint) {
+        gtk_accessible_update_state(GTK_ACCESSIBLE(editor.view), GTK_ACCESSIBLE_STATE_BUSY, TRUE, -1);
+        return {};
+    }
     const auto style = AccessibleRowsStyle::capture(editor.view);
     if (!style) return {};
+    Snapshot source(hick_editor_preview_replace(editor.published_snapshot(), 0, 0, nullptr, 0), hick_editor_release);
+    if (!hick_editor_projection_matches(index->coordinates.get(), source.get())) return {};
     const auto &cached = editor.accessible_rows;
-    if (cached && cached->data == data->display && hick_editor_snapshot_matches(cached->source.get(), editor.published_snapshot())
-        && cached->style->same(*style)) {
+    if (cached && cached->line.start == paragraph.source.start && cached->line.end == paragraph.source.end
+        && hick_editor_snapshot_matches(cached->source.get(), source.get()) && cached->style->same(*style)) {
         auto at = std::upper_bound(cached->rows.begin(), cached->rows.end(), local,
             [](unsigned point, const auto &row) { return point < row.first; });
         if (at == cached->rows.begin()) return {};
@@ -2085,8 +2103,8 @@ std::optional<std::pair<unsigned, unsigned>> accessible_visual_range(Editor &edi
     editor.accessible_rows_pending = true;
     gtk_accessible_update_state(GTK_ACCESSIBLE(editor.view), GTK_ACCESSIBLE_STATE_BUSY, TRUE, -1);
     auto result = std::make_shared<AccessibleRowIndex>();
-    result->source = Snapshot(hick_editor_preview_replace(editor.published_snapshot(), 0, 0, nullptr, 0), hick_editor_release);
-    result->style = style; result->data = data->display;
+    result->source = std::move(source); result->line = paragraph.source;
+    result->style = style;
     auto *task = g_task_new(nullptr, nullptr, +[](GObject *, GAsyncResult *answer, gpointer) {
         auto &request = *static_cast<AccessibleRowsRequest *>(g_task_get_task_data(G_TASK(answer)));
         const auto completed = g_task_propagate_boolean(G_TASK(answer), nullptr);
@@ -2098,21 +2116,30 @@ std::optional<std::pair<unsigned, unsigned>> accessible_visual_range(Editor &edi
         if (auto *editor = static_cast<Editor *>(g_object_get_data(G_OBJECT(widget), owner_key))) {
             const std::unique_ptr<GtkWidget, decltype(&g_object_unref)> keep(GTK_WIDGET(g_object_ref(editor->root)), g_object_unref);
             const auto current = AccessibleRowsStyle::capture(editor->view);
-            if (completed && current && request.result->style->same(*current)
-                && hick_editor_snapshot_matches(request.result->source.get(), editor->published_snapshot())
-                && !editor->installing && !editor->grouping && !editor->pending && !editor->preediting && !editor->ime_checkpoint)
-                editor->accessible_rows = request.result;
+            if (!completed) request.result->rows.clear();
+            const bool current_style = current && request.result->style->same(*current);
+            const bool current_source = hick_editor_snapshot_matches(request.result->source.get(), editor->published_snapshot());
+            const bool cache = current_style && current_source
+                && !editor->installing && !editor->grouping && !editor->pending && !editor->preediting && !editor->ime_checkpoint;
+            if (g_getenv("HICKORY_A11Y_TRACE_DELTA"))
+                g_printerr("A11Y_ROWS delivery time_us=%" G_GINT64_FORMAT " source=%d style=%d cached=%d supported=%d\n",
+                    g_get_monotonic_time(), current_source, current_style, cache, completed);
+            if (cache) editor->accessible_rows = request.result;
             editor->accessible_rows_pending = false;
             editor->accessibility_changed();
         } else if (g_getenv("HICKORY_A11Y_TRACE_DELTA")) g_printerr("A11Y_ROWS discard=owner-gone\n");
         g_object_unref(widget);
     }, nullptr);
     if (g_getenv("HICKORY_A11Y_TRACE_DELTA")) g_printerr("A11Y_ROWS request-queued\n");
-    g_task_set_task_data(task, new AccessibleRowsRequest(editor.view, std::move(result)),
+    g_task_set_task_data(task, new AccessibleRowsRequest(editor.view, std::move(result), index->display,
+        paragraph.byte_first, paragraph.byte_last, paragraph.scalar_length),
         +[](gpointer value) { delete static_cast<AccessibleRowsRequest *>(value); });
     g_task_run_in_thread(task, +[](GTask *task, gpointer, gpointer value, GCancellable *) {
         auto &request = *static_cast<AccessibleRowsRequest *>(value);
-        request.result->rows = shape_accessible_rows(request.result->data->text, *request.result->style);
+        const auto &text = request.display->text;
+        if (request.first <= request.last && request.last <= text.size())
+            request.result->rows = shape_accessible_rows(std::string_view(text).substr(request.first, request.last - request.first),
+                request.length, *request.result->style);
         g_task_return_boolean(task, !request.result->rows.empty());
     });
     g_object_unref(task);
@@ -2125,21 +2152,24 @@ GBytes *Editor::accessible_semantic_contents(HickEditorRange line, size_t offset
     const auto index = accessible_semantics;
     if (!index || !accessible_announced_source
         || !hick_editor_snapshot_matches(accessible_announced_source.get(), published_snapshot())
-        || !hick_editor_projection_matches(index->coordinates.get(), published_snapshot())
-        || index->language != accessible_language(view)) return nullptr;
+        || !hick_editor_projection_matches(index->coordinates.get(), published_snapshot())) return nullptr;
     const auto &paragraphs = index->paragraphs;
     auto at = std::lower_bound(paragraphs.begin(), paragraphs.end(), line.start,
         [](const auto &paragraph, size_t source) { return paragraph.source.start < source; });
-    if (at == paragraphs.end() || at->source.start != line.start || at->source.end != line.end || offset < at->base || !at->data) return nullptr;
-    const auto &data = *at->data;
-    const auto length = data.display->length, local = offset - at->base;
-    if (local > length) return nullptr;
-    size_t first = local, last = local;
+    if (at == paragraphs.end() || at->source.start != line.start || at->source.end != line.end || offset < at->base) return nullptr;
+    const auto local = offset - at->base;
+    if (local > at->scalar_length) return nullptr;
     if (granularity == GTK_ACCESSIBLE_TEXT_GRANULARITY_LINE) {
-        const auto range = accessible_visual_range(*this, at->data, unsigned(local));
+        const auto range = accessible_visual_range(*this, index, *at, unsigned(local));
         if (!range) return nullptr;
-        first = range->first; last = range->second;
-    } else if (granularity == GTK_ACCESSIBLE_TEXT_GRANULARITY_PARAGRAPH) { first = 0; last = length; }
+        if (start) *start = unsigned(at->base + range->first); if (end) *end = unsigned(at->base + range->second);
+        return accessible_display_bytes(index->display, at->base + range->first, at->base + range->second);
+    }
+    if (!at->data || index->language != accessible_language(view)) return nullptr;
+    const auto &data = *at->data;
+    const auto length = data.display->length;
+    size_t first = local, last = local;
+    if (granularity == GTK_ACCESSIBLE_TEXT_GRANULARITY_PARAGRAPH) { first = 0; last = length; }
     else {
         const auto &boundaries = granularity == GTK_ACCESSIBLE_TEXT_GRANULARITY_CHARACTER ? data.cursors
             : granularity == GTK_ACCESSIBLE_TEXT_GRANULARITY_WORD ? data.words : data.sentences;
