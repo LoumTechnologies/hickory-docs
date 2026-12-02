@@ -9354,4 +9354,31 @@ native viewport movement, clipboard verification and screenshot capture
 remain pending there. The commands are in the
 [Windows host reading](../mechanisms/crates/hick-editor/windows-host.md).
 
+### Recover a stalled iOS room connection — 2026-12-02
+
+The optimized arm64 iOS 27.0 simulator witness built from `b8f24fadf`
+plus this change used the Rust `ffi,collaboration` archive. Two mounted
+UIKit editors joined a disposable CRLF document served by the loopback
+workspace host. The first used the direct endpoint. The second joined
+through a relay which withheld data and pong replies after the room synced.
+Its old client connection closed about five seconds after the withheld pong.
+The relay observed a fresh upgrade after the witness edited both sources
+independently and released the fault.
+
+The replay verified both sources converged to
+`!one 😀\r\nsecond line?\r\n`, with the escapes denoting CRLF bytes.
+The same editors stayed mounted and the recovering editor retained focus.
+The first editor painted the translated peer caret at UTF-16 offset 21.
+The recovering editor's Undo removed only its question mark from both
+replicas, and Redo restored the exact merge. Closing the second room
+removed its peer caret and blocked its next edit. The disposable file
+matched the merged bytes after Redo.
+
+The direct suspend/resume and packet replica launches also returned fresh
+PASS verdicts. The witness type-checked with collaboration disabled.
+The first attempted launch used a bare document ID and failed to join.
+The launcher now uses the `doc:` room address returned for the fixture.
+The relay transcript, exact source, caret geometry, verified screenshot,
+build command and binary hashes are under `target/editor-ios-live-fault/`.
+
 </book:doc>

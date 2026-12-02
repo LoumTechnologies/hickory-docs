@@ -63,7 +63,14 @@ struct EditorWitness: App {
     @MainActor private func runWitness() async -> String {
         if CommandLine.arguments.contains("--verify-stock") { return await verifyStock() }
         #if HICKORY_EDITOR_COLLABORATION
-        if let endpoint = roomEndpoint { return await verifyRoom(endpoint) }
+        if CommandLine.arguments.contains("--room") {
+            guard let endpoint = roomEndpoint else { return "FAIL supply a WebSocket room URL" }
+            let proxy = roomURL(after: "--room-fault-proxy")
+            if CommandLine.arguments.contains("--room-fault-proxy"), proxy == nil {
+                return "FAIL supply a WebSocket fault proxy URL"
+            }
+            return await verifyRoom(endpoint, faultProxy: proxy)
+        }
         if CommandLine.arguments.contains("--replicas") { return verifyReplicas() }
         #endif
         if CommandLine.arguments.contains("--wrap-resize") { return verifyWrapResize() }
@@ -710,13 +717,17 @@ struct EditorWitness: App {
         return nil
     }
     #if HICKORY_EDITOR_COLLABORATION
-    private var roomEndpoint: URL? {
+    private var roomEndpoint: URL? { roomURL(after: "--room") }
+
+    private func roomURL(after flag: String) -> URL? {
         let args = CommandLine.arguments
-        guard let index = args.firstIndex(of: "--room"), args.indices.contains(index + 1) else { return nil }
-        return URL(string: args[index + 1])
+        guard let index = args.firstIndex(of: flag), args.indices.contains(index + 1),
+              let url = URL(string: args[index + 1]), url.host != nil,
+              url.scheme == "ws" || url.scheme == "wss" else { return nil }
+        return url
     }
 
-    @MainActor private func verifyRoom(_ endpoint: URL) async -> String {
+    @MainActor private func verifyRoom(_ endpoint: URL, faultProxy: URL?) async -> String {
         let seed = "one 😀\r\nsecond line\r\n"
         let combined = "!one 😀\r\nsecond line?\r\n"
         let selection = NSRange(location: 1, length: 2)
@@ -724,10 +735,10 @@ struct EditorWitness: App {
         guard a.window != nil, b.window === a.window, a.becomeFirstResponder(),
               preview.showSelection(selection),
               let roomA = RustEditorRoom(surface: preview, endpoint: endpoint, adoptingSavedSource: preview.snapshot),
-              let roomB = RustEditorRoom(surface: right, endpoint: endpoint) else { return "FAIL live room mount" }
+              let roomB = RustEditorRoom(surface: right, endpoint: faultProxy ?? endpoint) else { return "FAIL live room mount" }
 
         func wait(_ condition: () -> Bool) async -> Bool {
-            let deadline = ContinuousClock.now.advanced(by: .seconds(10))
+            let deadline = ContinuousClock.now.advanced(by: .seconds(faultProxy == nil ? 10 : 25))
             while !condition() {
                 guard ContinuousClock.now < deadline, roomA.state != .failed, roomB.state != .failed else { return false }
                 try? await Task.sleep(for: .milliseconds(20))
@@ -745,22 +756,68 @@ struct EditorWitness: App {
               await wait({ preview.peerCaretOffset(clientID: 2) == seed.utf16.count - 2 }) else {
             return "FAIL live room admission or presence (\(roomA.state), \(roomB.state))"
         }
-        roomB.suspend()
-        guard roomB.state == .offline, a.becomeFirstResponder(), preview.showLine(0) else { return "FAIL live room suspension" }
+        if faultProxy == nil {
+            roomB.suspend()
+        } else {
+            do { try Data().write(to: URL.documentsDirectory.appending(path: "room-stall"), options: .atomic) }
+            catch { return "FAIL signal live room stall: \(error.localizedDescription)" }
+        }
+        guard await wait({ roomB.state == .offline }), roomA.state == .synced,
+              a.becomeFirstResponder(), preview.showLine(0) else {
+            return "FAIL live room fault detection (\(roomA.state), \(roomB.state))"
+        }
         a.insertText("!")
         guard b.becomeFirstResponder() else { return "FAIL offline input focus" }
         b.insertText("?")
         guard preview.snapshot.matchesText("!" + seed),
               right.snapshot.matchesText("one 😀\r\nsecond line?\r\n") else { return "FAIL offline editing" }
-        roomB.resume()
-        guard await wait({ roomB.state == .synced && preview.snapshot.matchesText(combined) && right.snapshot.matchesText(combined) }),
-              await wait({ preview.peerCaretOffset(clientID: 2) == combined.utf16.count - 2 }) else { return "FAIL reconnection or revised presence" }
+        if faultProxy == nil {
+            roomB.resume()
+        } else {
+            do { try Data().write(to: URL.documentsDirectory.appending(path: "room-resume"), options: .atomic) }
+            catch { return "FAIL release live room stall: \(error.localizedDescription)" }
+        }
+        func merged(_ expected: String) -> Bool {
+            roomA.state == .synced && roomB.state == .synced &&
+                preview.snapshot.matchesText(expected) && right.snapshot.matchesText(expected)
+        }
+        guard await wait({ merged(combined) }), preview.editor === a, right.editor === b,
+              b.window === a.window, b.isFirstResponder,
+              await wait({
+                  preview.view.layoutIfNeeded()
+                  return preview.peerCaretOffset(clientID: 2) == combined.utf16.count - 2 &&
+                      (preview.peerCaretFrame(clientID: 2)?.height ?? 0) > 0
+              }) else { return "FAIL reconnection or revised presence (\(roomA.state), \(roomB.state))" }
+        if faultProxy != nil {
+            guard let window = a.window, let frame = preview.peerCaretFrame(clientID: 2),
+                  let source = preview.snapshot.string(in: 0..<preview.snapshot.length) else {
+                return "FAIL recovered room capture state"
+            }
+            let caret = preview.view.convert(frame, to: window)
+            let image = UIGraphicsImageRenderer(bounds: window.bounds).image { _ in
+                window.drawHierarchy(in: window.bounds, afterScreenUpdates: true)
+            }
+            do {
+                guard let png = image.pngData() else { return "FAIL encode recovered room viewport" }
+                try png.write(to: URL.documentsDirectory.appending(path: "room-merged.png"), options: .atomic)
+                let state: [String: Any] = ["source": source, "peerOffset": combined.utf16.count - 2,
+                    "caretInWindow": [caret.minX, caret.minY, caret.width, caret.height]]
+                try JSONSerialization.data(withJSONObject: state).write(
+                    to: URL.documentsDirectory.appending(path: "room-merged.json"), options: .atomic)
+            } catch { return "FAIL save recovered room capture: \(error.localizedDescription)" }
+        }
+        guard let undo = b.undoManager, undo.canUndo else { return "FAIL recovered room Undo registration" }
+        undo.undo()
+        guard await wait({ merged("!" + seed) }), undo.canRedo else { return "FAIL recovered room actor-local Undo" }
+        undo.redo()
+        guard await wait({ merged(combined) }) else { return "FAIL recovered room actor-local Redo" }
         await roomB.close()
         guard await wait({ preview.peerCaretOffset(clientID: 2) == nil }) else { return "FAIL live room presence departure" }
         b.insertText("blocked")
         guard right.snapshot.matchesText(combined), roomB.state == .closed else { return "FAIL live room closed write guard" }
         await roomA.close()
-        return "PASS mounted iOS WebSocket room, saved preview, reconnect with offline edits, relative presence and departure"
+        let recovery = faultProxy == nil ? "suspended transport" : "stalled live transport"
+        return "PASS mounted iOS WebSocket room, \(recovery), offline edits, actor-local Undo/Redo, relative presence and departure"
     }
 
     @MainActor private func verifyReplicas() -> String {
