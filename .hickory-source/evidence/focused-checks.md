@@ -9659,4 +9659,27 @@ bundle and hashes are under
 `target/editor-ios-save-shortcut/full-scene-command-retry/`. The UIKit
 trace is `target/editor-ios-save-shortcut/full-scene-command-retry-events.log`.
 
+### Read workspace source and selection through macOS Accessibility — 2026-12-02
+
+An arm64 macOS 26.6 witness linked the same cached Swift workspace modules
+and Rust archive as the macOS composition witness. It mounted `WorkspaceView`
+against a disposable loopback engine and opened the 224418-byte CRLF fixture
+through the normal workspace route. The witness reported exact source and a
+mounted, editable Rust editor with a save guard. An external Accessibility
+client found the Files tree, the open README tab, the source text area, and
+the Saved status.
+
+The client selected `café` and read the selection back. By the next full
+observation the document-elements view had appeared and the viewport was on
+the last rows. That sequence left the cause of the viewport jump open.
+Setting the editor's accessible scrollbar to zero returned to the first row
+and retained the selection. Selecting `🐝` then kept the first row visible and
+updated the status to line 1, column 6. The external Close Files action
+removed Files while the source and emoji selection remained visible.
+
+The paste attempt left the visible draft unchanged. The fixture's disk hash
+matched its starting hash. The transcript, witness source and hashes are
+under `target/editor-mac-workspace-ax/`. VoiceOver and an external workspace
+edit remain to be exercised.
+
 </book:doc>
