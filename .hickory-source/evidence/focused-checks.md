@@ -6517,4 +6517,46 @@ full/plain probes and Rust libraries, API, runtime captures/receipts and the
 runner/build/trace-audit helpers. GTK/AT-SPI dependencies are not bundled.
 Monitor post-commit checks with `just checks-status`.
 
+### Measure the remaining GTK whole-source text-read stall — 2026-12-01
+
+A private focused probe on `a8da8fe1e` measures the maintained accessible
+`get_contents(0, G_MAXUINT)` callback after source/semantic analysis is ready.
+The `ffi`-only GTK 4.22.4 X11/cairo build makes three direct calls per input.
+The getter still reads source, builds a full Projection and copies its display
+bytes synchronously on GTK. Measured callback durations are:
+
+| Input | Source bytes | Getter ms, min–max | Process peak RSS KiB |
+| --- | ---: | ---: | ---: |
+| Blazor | 238,105 | 3.104–5.056 | 151,492 |
+| Blazor ×128 | 30,477,440 | 471.876–498.189 | 615,472 |
+| Million CRLF lines | 16,000,000 | 195.962–205.321 | 398,276 |
+| Oversized Unicode line | 15,000,000 | 194.490–198.723 | 491,428 |
+
+Each result matches independently normalized expected bytes, and final source,
+directed selection and reading position remain exact. All processes and owned
+X servers exit 0 without timeout. Input hashes match the retained original
+workload provenance. This confirms hundreds of milliseconds of synchronous GTK
+work for large reads; it is not a passing responsiveness result.
+
+Timing covers the callback only, excluding startup, analysis, byte comparison
+and AT-SPI transport. Three warmed samples are not p95 latency evidence. Inputs
+ran in concurrent pairs (Blazor/million, then scaled/Unicode). Peak RSS includes
+the probe's source/expected strings and verification allocations; it is not net
+editor memory. Other platforms and open/seek/typing/scroll/resize coverage retain
+their separately scoped evidence.
+
+The next implementation step is an immutable worker-prepared display-text cache
+with indexed scalar-to-byte slicing. Return retained bytes only for current
+source, retain a small bounded source-read fallback, and keep unavailable large
+reads Busy without presenting stale text as current. Measure whole-cache update
+and memory costs too: moving copies off GTK does not make those costs disappear.
+No production text-getter behavior changed in this checkpoint.
+
+Transfer ignored `target/editor-handoff/gtk-text-materialization-baseline.tar.gz`
+separately (29 payloads; SHA-256 `2637d35d9d55b2aaab0384199bbeaace32bb0552f1494517272039e25856026f`). It retains exact probe/adapter,
+plain Rust library/API, all four input files, raw metrics/hash summary, terminal
+receipts and generation/build/run helpers. GTK/AT-SPI dependencies are omitted.
+The full goal and remaining native-host checks stay open. Monitor post-commit
+checks with `just checks-status`.
+
 </book:doc>
