@@ -9520,4 +9520,22 @@ RSS reached 1119780864 bytes. The cutoff preceded pan, resize and the
 exact-source verdict. The receipts, raw samples and binary hashes are
 under `target/editor-appkit-streaming/`.
 
+### Prepare a mounted WinForms room reconnect witness — 2026-12-02
+
+The `--room-reconnect` verifier cross-built for `net10.0-windows` with
+.NET SDK 10.0.401 on arm64 macOS. A focused probe using its exact relay
+verified bidirectional WebSocket traffic, one-sided disconnect, and
+reopening the same loopback address.
+
+Two managed peers then used that relay and the production room transport
+against a disposable Hickory engine workspace. After the relayed socket
+dropped, the other peer lost its caret and continued editing. Both
+replicas recovered the combined UTF-8 source with exact CRLF and
+preserved actor-local Undo and Redo. The disposable workspace file
+persisted those same converged bytes.
+The build and transport receipts are under `target/editor-winforms-live-room/`.
+A signed-in Windows run is still required for the two mounted RichEdit
+controls, their caret painting, and the native history commands in the
+new verifier.
+
 </book:doc>

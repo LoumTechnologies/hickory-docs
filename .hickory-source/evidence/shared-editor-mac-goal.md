@@ -224,8 +224,12 @@ maintained Windows host reading for the exact native build. Start with
 separate `--katex-only` check. The general `Verify.dll README NEW_DIRECTORY`
 profile includes large-file and oversized-line work. Check what each profile
 actually measures, add missing operation/memory evidence, and verify real
-WinForms workspace integration and live-room recovery. A managed model can run
-on the Mac but cannot replace these native receipts.
+WinForms workspace integration and live-room recovery. Run
+`Verify.exe --room-reconnect ENDPOINT NEW_OUTPUT_DIRECTORY` against a fresh
+loopback Hickory room seeded with `one 😀` and `second café`, both ending
+in CRLF. The WinForms witness cuts one client's WebSocket while the other
+continues, then checks both viewports, exact source and actor-local history
+after reconnect. Keep the native receipt separate from the managed model run.
 
 ## Retain the scoped evidence and remaining limits
 

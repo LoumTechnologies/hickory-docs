@@ -3636,6 +3636,8 @@ same source hash, and uses the same seek, input, scroll and resize sequence.
 <winhost:copy id="editor-windows-replay">
 using System.Diagnostics;
 using System.Drawing.Imaging;
+using System.Net;
+using System.Net.Sockets;
 using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text;
@@ -3662,6 +3664,13 @@ internal static class Verify
             {
                 ApplicationConfiguration.Initialize();
                 SavedRoomPreview(new Uri(endpoint));
+                return 0;
+            }
+            if (args is ["--room-reconnect", var room, var roomCapture])
+            {
+                PrepareCapture(roomCapture);
+                ApplicationConfiguration.Initialize();
+                LiveRoomReconnect(new Uri(room), roomCapture);
                 return 0;
             }
             if (args.SequenceEqual(["--replicas-only"]))
@@ -4839,6 +4848,170 @@ The Rust backend must recover the original UTF-8 through whole-source Copy.
 }
 </winhost:copy>
 
+Mount two RichEdit controls in one foreground window and connect them to the
+same disposable room. One socket goes through a loopback relay so the test can
+cut both directions while keeping the second editor online. Verify that the
+disconnected editor still accepts a draft after admission, that the peer's
+caret disappears, and that both controls converge after transport reconnects.
+Use the native Undo and Redo commands to verify that reconnect preserves actor
+history. Capture both viewports using the same foreground screenshot path as
+the stock-control comparison.
+
+<winhost:copy id="editor-winforms-room-reconnect">
+    private static void LiveRoomReconnect(Uri address, string capture)
+    {
+        Require(address.IsLoopback && address.Scheme == "ws",
+            "The reconnect witness needs a disposable ws:// loopback room.");
+        const string saved = "one 😀\r\nsecond café\r\n";
+        const int localActor = 91, peerActor = 92;
+        using var local = HickoryEditor.CreateReplica(localActor, Encoding.UTF8.GetBytes(saved));
+        using var peer = HickoryEditor.CreateReplica(peerActor);
+        using var form = new Form
+        {
+            Text = "Hickory live room verification", ClientSize = new Size(730, 240),
+            StartPosition = FormStartPosition.CenterScreen
+        };
+        using var panes = new SplitContainer { Dock = DockStyle.Fill };
+        form.Controls.Add(panes);
+        local.Dock = peer.Dock = DockStyle.Fill;
+        panes.Panel1.Controls.Add(local);
+        panes.Panel2.Controls.Add(peer);
+        using var listener = new TcpListener(IPAddress.Loopback, 0);
+        listener.Start();
+        var relayAddress = new UriBuilder(address)
+        {
+            Host = IPAddress.Loopback.ToString(), Port = ((IPEndPoint)listener.LocalEndpoint).Port
+        }.Uri;
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(60));
+        using var initialRelay = CancellationTokenSource.CreateLinkedTokenSource(deadline.Token);
+        Exception? failure = null;
+        var finished = false;
+        form.FormClosing += (_, closing) =>
+        {
+            if (finished) return;
+            closing.Cancel = true;
+            deadline.Cancel();
+        };
+        form.Shown += async (_, _) =>
+        {
+            var left = Input(local);
+            var right = Input(peer);
+            var localState = ReplicaRoomState.Connecting;
+            var peerState = ReplicaRoomState.Connecting;
+            var observedOffline = false;
+            var relay = ForwardRoom(listener, address, initialRelay.Token);
+            var joiningLocal = local.RunReplicaRoomAsync(relayAddress, state =>
+            {
+                localState = state;
+                observedOffline |= state == ReplicaRoomState.Offline;
+            }, deadline.Token);
+            var joiningPeer = peer.RunReplicaRoomAsync(address, state => peerState = state, deadline.Token);
+            static string Source(HickoryEditor editor) => string.Concat(
+                Enumerable.Range(0, checked((int)editor.SourceLineCount)).Select(line => editor.ReadSourceLine(line)));
+            string lastMilestone = "mount";
+            async Task WaitFor(string milestone, Func<bool> reached)
+            {
+                lastMilestone = milestone;
+                while (!reached())
+                {
+                    if (joiningLocal.IsCompleted) await joiningLocal;
+                    if (joiningPeer.IsCompleted) await joiningPeer;
+                    if (relay.IsCompleted) await relay;
+                    await Task.Delay(25, deadline.Token);
+                }
+                File.AppendAllLines(Path.Combine(capture, "milestones.txt"), [milestone]);
+            }
+            Task Converged(string milestone, string expected) => WaitFor(milestone, () =>
+                localState == ReplicaRoomState.Synced && peerState == ReplicaRoomState.Synced &&
+                Source(local) == expected && Source(peer) == expected);
+            try
+            {
+                form.Activate();
+                await Converged("Both controls admitted the saved bytes", saved);
+                Require(!local.ReadOnly && !peer.ReadOnly && !left.CanUndo && !right.CanUndo,
+                    "Initial room admission was not writable and history-free.");
+                Require(right.Focus() && peer.RevealSourceOffset(8), "Could not place the peer caret.");
+                await WaitFor("Peer caret visible to the local editor", () => local.PeerCaretOffset(peerActor) == 8);
+                Require(local.RevealSourceOffset(0) && peer.RevealSourceOffset(saved.Length - 2),
+                    "Could not position both initial edits.");
+                left.SelectedText = "local ";
+                right.SelectedText = " peer";
+                var peerOnly = saved.Insert(saved.Length - 2, " peer");
+                var combined = "local " + peerOnly;
+                await Converged("Concurrent native edits converged", combined);
+                left.Undo();
+                await Converged("Native Undo kept the peer edit", peerOnly);
+                left.Redo();
+                await Converged("Native Redo restored the local edit", combined);
+
+                Require(left.Focus() && local.RevealSourceOffset(0), "Could not publish the local caret.");
+                await WaitFor("Local caret visible to the peer", () => peer.PeerCaretOffset(localActor) == 0);
+                initialRelay.Cancel();
+                await relay;
+                await WaitFor("Lost socket and remote caret removal", () =>
+                    observedOffline && peer.PeerCaretOffset(localActor) is null);
+                Require(!local.ReadOnly && local.RevealSourceOffset(combined.Length),
+                    "The admitted editor could not edit after its connection dropped.");
+                left.SelectedText = "offline\r\n";
+                Require(peer.RevealSourceOffset(0), "Could not place the connected peer edit.");
+                right.SelectedText = "online ";
+                var online = "online " + combined;
+                await WaitFor("Edits accumulated on both sides of the interruption", () =>
+                    Source(local) == combined + "offline\r\n" && Source(peer) == online);
+
+                relay = ForwardRoom(listener, address, deadline.Token);
+                await Converged("Same mounted controls recovered over WebSocket", online + "offline\r\n");
+                Require(right.Focus() && peer.RevealSourceOffset(0), "Could not republish the peer caret.");
+                await WaitFor("Peer caret returned after reconnect", () => local.PeerCaretOffset(peerActor) == 0);
+                left.Undo();
+                await Converged("Undo removed only the offline local edit", online);
+                left.Redo();
+                await Converged("Redo restored the offline edit on both controls", online + "offline\r\n");
+                SaveViewport(local, left, Path.Combine(capture, "local.png"));
+                SaveViewport(peer, right, Path.Combine(capture, "peer.png"));
+                File.WriteAllText(Path.Combine(capture, "converged.md"), Source(local));
+            }
+            catch (Exception error) { failure = new InvalidOperationException(lastMilestone, error); }
+            finally
+            {
+                deadline.Cancel();
+                try { await Task.WhenAll(joiningLocal, joiningPeer, relay); }
+                catch (Exception error) { failure ??= error; }
+                finished = true;
+                form.Close();
+            }
+        };
+        Application.Run(form);
+        if (failure is not null) throw failure;
+        Require(File.Exists(Path.Combine(capture, "converged.md")), "The room witness ended before convergence.");
+    }
+
+    private static async Task ForwardRoom(TcpListener listener, Uri address, CancellationToken token)
+    {
+        try
+        {
+            while (!token.IsCancellationRequested)
+            {
+                using var client = await listener.AcceptTcpClientAsync(token);
+                using var server = new TcpClient();
+                await server.ConnectAsync(address.Host, address.Port, token);
+                using var copy = CancellationTokenSource.CreateLinkedTokenSource(token);
+                using var from = client.GetStream();
+                using var to = server.GetStream();
+                var send = from.CopyToAsync(to, copy.Token);
+                var receive = to.CopyToAsync(from, copy.Token);
+                await Task.WhenAny(send, receive);
+                copy.Cancel();
+                try { await Task.WhenAll(send, receive); }
+                catch (IOException) { } // Socket shutdown ends this relay, then the listener can accept a reconnect.
+                catch (OperationCanceledException) when (copy.IsCancellationRequested) { }
+            }
+        }
+        catch (OperationCanceledException) when (token.IsCancellationRequested) { }
+    }
+
+</winhost:copy>
+
 Run the same C# projection and P/Invoke code without loading WinForms.
 This provides a focused bridge check on a host that has a matching Rust
 shared library and .NET.
@@ -5723,7 +5896,7 @@ sealed class RoomPeer(uint id, byte[]? saved = null) : IDisposable
 <winhost:file path="crates/hick-editor/examples/windows/control/equation-preview.html"><winhost:paste select="#editor-windows-katex-page"/></winhost:file>
 <winhost:file path="crates/hick-editor/examples/windows/control/Hickory.Editor.WinForms.csproj"><winhost:paste select="#editor-windows-library-project"/></winhost:file>
 <winhost:file path="crates/hick-editor/examples/windows/verify/Verify.csproj"><winhost:paste select="#editor-windows-replay-project"/></winhost:file>
-<winhost:file path="crates/hick-editor/examples/windows/verify/Program.cs"><winhost:paste select="#editor-windows-replay"/><winhost:paste select="#editor-windows-large-test"/></winhost:file>
+<winhost:file path="crates/hick-editor/examples/windows/verify/Program.cs"><winhost:paste select="#editor-windows-replay"/><winhost:paste select="#editor-winforms-room-reconnect"/><winhost:paste select="#editor-windows-large-test"/></winhost:file>
 <winhost:file path="crates/hick-editor/examples/windows/model/Model.csproj"><winhost:paste select="#editor-windows-model-project"/></winhost:file>
 <winhost:file path="crates/hick-editor/examples/windows/model/Program.cs"><winhost:paste select="#editor-windows-model-tests"/></winhost:file>
 
@@ -5805,5 +5978,10 @@ and an offline edit. The same replay checks relative peer carets, departure
 and republishing after reconnect.
 Run `Verify.exe --room-preview` with the same endpoint on Windows to check
 that RichEdit keeps its rendered text and caret through the handoff.
+Run `Verify.exe --room-reconnect ENDPOINT NEW_OUTPUT_DIRECTORY` on the signed-in
+Windows desktop against a fresh room with the same CRLF seed. The witness
+appends milestones as they happen and writes the converged source and
+two viewport images after the recovered Undo and Redo. The room also
+persists its edits to the disposable workspace file.
 
 </winhost:doc>
