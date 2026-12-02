@@ -8871,4 +8871,22 @@ checked against actual scenes, raw captures/receipts and replay helpers. SDK,
 binaries and Rust libraries are not bundled. Other scripts/fonts, giant clusters,
 rich-load interference and native Apple/Windows requirements remain open.
 
+### Keep the Mac continuation procedure readable — 2026-12-02
+
+The requested root `SHARED_EDITOR_MAC_GOAL.md` now contains the full original
+goal, preparation, macOS/iOS/Windows and collaboration procedures, current
+implementation pin `7187304ec`, scoped evidence links and result-recording steps
+in 265 lines. Its former Linux section is retained in
+`docs/developers/handoffs/shared-editor-linux-history.md` (4979 lines), owned by
+the same maintained source page and registered as documentation in the behavior
+map. All 112 checkpoint headings and the complete old Linux body are retained;
+only its focused-evidence link is rebased for the new directory. Host command
+blocks are unchanged apart from adding the current-revision ancestry check.
+The full original goal block is byte-identical. Local links resolve, and native
+Swift witness flag spellings occur in the appropriate current Swift source.
+These are structural/source checks; no native Apple/Windows execution or new
+application behavior is claimed. Source construction and ownership checks are
+required before committing this documentation-only reorganization. The full
+cross-platform goal remains open for its remaining native evidence.
+
 </book:doc>

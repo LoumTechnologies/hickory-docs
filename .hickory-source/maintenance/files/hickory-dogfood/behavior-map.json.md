@@ -69781,6 +69781,12 @@ The entry below owns this output. Its metadata is separate from semantic verific
         "simple-desktop-source-selection-test"
       ]
     },
+    "docs/developers/handoffs/shared-editor-linux-history.md": {
+      "source": ".hickory-source/evidence/shared-editor-mac-goal.md",
+      "owner": "shared",
+      "used_by": [],
+      "role": "documentation"
+    },
     "SHARED_EDITOR_MAC_GOAL.md": {
       "source": ".hickory-source/evidence/shared-editor-mac-goal.md",
       "owner": "shared",

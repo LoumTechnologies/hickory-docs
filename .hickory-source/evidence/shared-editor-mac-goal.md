@@ -3,16 +3,21 @@
 
 For the maintainer and the next Mac session. Keep the original goal and its
 scoped evidence intact while making the first native-host actions executable.
-This entry publishes the requested plain Markdown handoff at the repository root.
+Publish the current Markdown runbook at the repository root and the retained
+Linux checkpoints in the developer handoff folder. Keep new per-run details in
+the history entry and focused evidence; update the runbook for changed host
+actions or completion evidence, preserving the original objective.
 
 <handoff:entry path="SHARED_EDITOR_MAC_GOAL.md">
 # Finish shared editor verification on the Mac
 
 For the maintainer or Codex session taking over from the Linux computer.
 The maintainer requested this handoff after the locally runnable checks.
-Start from a checkout containing `dbcc1d688` (KDE native accessibility/rich
-workspace fix) and this document's commit. The original baseline `569b57d4`
-exists in the Linux checkout. Transfer all editor commits, not just this file.
+Use the latest pushed `master` containing `7187304ec` (the latest implementation
+checkpoint before this handoff reorganization) and this document's commit.
+The original baseline `569b57d4` exists in the Linux checkout. Transfer all editor
+commits, not just this file. Detailed Linux receipts and rejected experiments
+are retained in the [Linux history](docs/developers/handoffs/shared-editor-linux-history.md).
 
 ## Goal to give the Mac session
 
@@ -50,6 +55,7 @@ work: the Linux checkout had an untracked `apps/desktop/src-tauri/` directory.
 
 ```sh
 git cat-file -t 569b57d4
+git merge-base --is-ancestor 7187304ec HEAD
 git log -1 --oneline
 git status --short
 just literate-bootstrap
@@ -221,10 +227,77 @@ actually measures, add missing operation/memory evidence, and verify real
 WinForms workspace integration and live-room recovery. A managed model can run
 on the Mac but cannot replace these native receipts.
 
+## Retain the scoped evidence and remaining limits
+
+Run the Apple passes above first. Keep Windows pending until the native WinForms
+checks run on Windows. Existing Linux, browser and Android receipts establish
+their recorded host, revision, features, inputs and actions; they do not complete
+the Apple or Windows requirement.
+
+The [focused evidence](.hickory-source/evidence/focused-checks.md) is the scoped
+record of successes, failures and limits. The [retained Linux history](docs/developers/handoffs/shared-editor-linux-history.md)
+contains every checkpoint and archive reference formerly in this handoff,
+including negative controls and rejected experiments. Use it when investigating
+a specific behavior or transferring captures. Paths in its commands are relative
+to the repository root. Ignored `target/` artifacts stay on the Linux computer
+and require separate transfer; source changes and this runbook travel with Git.
+
+Recent GTK work verifies explicit oversized Unicode-space, Han and ASCII-word
+fixtures, shared/standalone accessible LINE, exact source/selection/reading,
+strict native geometry/pixels, history and cancellation. Its boundaries remain
+important: the first-row metric probe has a 4096-scalar cap; ASCII word pieces
+have a nominal budget and conservative eligibility; the uniform stock references
+are fixture-specific. Other scripts/fonts, giant clusters and untested style,
+IME/peer, touch/Wayland or rich-load combinations retain their recorded open
+status. Preserve those limits when extending platform coverage.
+
+Keep the full goal above open. For each pending host, fill the original behavior,
+workload, rich editing and live collaboration requirements with native evidence.
+Build success, source inspection, packet-only replicas and API-only composition
+must retain their actual scope. The native Swift flag spellings in this runbook
+were checked against current source on Linux; native Apple execution is pending.
+
+## Record each focused host result
+
+For each original requirement, retain its tested revision/features, command and
+terminal status, raw state/source, actual screenshot, relevant source/binary
+hashes and measurement scope. Fix failures in owning literate entries, then run:
+
+```sh
+python3 hickory-dogfood/tools/behavior.py generate
+python3 hickory-dogfood/tools/behavior.py check
+python3 hickory-dogfood/tools/behavior.py audit
+git diff --check
+```
+
+Update focused evidence with what ran and what remains. Commit source and outputs
+together through installed hooks. Do not watch broad post-commit logs: the
+maintainer can use `just checks-status`. Keep the overall shared-editor goal open
+until requirement-by-requirement native evidence supports completion.
+</handoff:entry>
+
+The retained history keeps old results and archive identities available without
+placing thousands of diagnostic lines in the Mac startup procedure. Its links
+resolve from the developer handoff folder; its recorded commands still run from
+the repository root. This is evidence retention, not new runtime verification.
+
+<handoff:entry path="docs/developers/handoffs/shared-editor-linux-history.md">
+# Retained Linux shared-editor history
+
+For maintainers auditing a scoped Linux result or continuing its investigation.
+The current Apple/Windows procedure and full cross-platform goal are in
+[the Mac handoff](../../../SHARED_EDITOR_MAC_GOAL.md). This record retains every
+Linux checkpoint previously embedded there, including failures, obsolete probes,
+limits and separate archive-transfer details. Later results supersede only their
+explicit scope. Commands and artifact paths in this history use the repository
+root as their working directory; match each record's revision and dependencies
+before replay. Append runtime checkpoints here and to the focused evidence;
+keep the main handoff centered on the next host actions.
+
 ## Linux handoff and completion evidence
 
 The authoritative scoped record is
-[focused-checks.md](.hickory-source/evidence/focused-checks.md). Earlier failures
+[focused-checks.md](../../../.hickory-source/evidence/focused-checks.md). Earlier failures
 remain there; later scoped records supersede only their specific behaviors.
 Local ignored `target/` captures are on the Linux computer and do not travel
 with Git. Transfer wanted artifacts separately or rerun focused checks; source
@@ -567,7 +640,7 @@ edited text: Undo rejects that foreign result, rebuilds, and preserves a newer
 cursor move. That fallback remains slow; these results do not finish the overall
 performance or native-host goal.
 
-See the [focused evidence](.hickory-source/evidence/focused-checks.md) and transfer
+See the [focused evidence](../../../.hickory-source/evidence/focused-checks.md) and transfer
 `target/editor-handoff/gtk-active-history-layout.tar.gz` separately; SHA-256
 `c25b47289dc76714338067733c140403808efd220aac327d1e845f40f8196300`.
 The archive includes baseline/current sources and binaries, hashes, raw receipts,
@@ -589,7 +662,7 @@ late middle font/height changes, paragraph-edge coverage, pointer/EOF geometry,
 15 MB Unicode edits and full-feature cursor interruption pass focused checks.
 The unsafe paragraph-only candidate fails stock geometry by 41,830 pixels.
 
-See the [focused evidence](.hickory-source/evidence/focused-checks.md) for precise
+See the [focused evidence](../../../.hickory-source/evidence/focused-checks.md) for precise
 scope and measurements. Transfer `target/editor-handoff/gtk-prepared-window-budget.tar.gz`
 separately; SHA-256
 `febc37024b9f631025373fd85df3f616fdf53cec1ca15390744afb74b5ce6c07`.
@@ -620,7 +693,7 @@ open. Repeat these reading/caret and late-capability checks with the actual Appl
 controls; GTK evidence does not replace those host runs.
 
 Full commands, scope, measurements and rejected controls are in the
-[focused evidence](.hickory-source/evidence/focused-checks.md). Transfer
+[focused evidence](../../../.hickory-source/evidence/focused-checks.md). Transfer
 `target/editor-handoff/gtk-wrapped-checkpoint-restoration.tar.gz` separately;
 SHA-256 `af35f1cf84cb6d91c91be3993b43c01fd1c2ad84e202f55977e3a0c312a7f2a6`.
 The archive includes final/baseline sources and binaries, hashes, raw receipts,
