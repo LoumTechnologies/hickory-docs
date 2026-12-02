@@ -14985,7 +14985,11 @@ matching bracket beyond the mounted tail. `HICKORY_TEST_MIDDLE_PERCENT` selects
 10 through 90 percent; the default is 50. `HICKORY_TEST_MIDDLE_YALIGN` selects
 native vertical alignment from 0 through 1 (default 0, the viewport top).
 Source coordinates come from the
-fixture's independent Unicode/CRLF map. Allow native work to settle before
+fixture's independent Unicode/CRLF map. Set `HICKORY_TEST_MIDDLE_INPUT` to an
+oversized single-paragraph UTF-8 file to replace the built-in fixture; the input
+must satisfy the same no-NUL and paired-CRLF rules. Each native receipt retains
+its path, byte length and SHA-256 so a custom replay identifies the actual input.
+Allow native work to settle before
 finding the requested source position, without requiring a particular hidden
 prefix or layout-cache implementation.
 
@@ -14995,6 +14999,13 @@ void check_wrapped_middle(GtkWindow *window, const std::filesystem::path &direct
     std::string source = "مرحبا A(";
     for (int n = 0; n < 6000; ++n) source += "alpha beta gamma delta epsilon ";
     source += ") אב\r\n";
+    const char *input_path=g_getenv("HICKORY_TEST_MIDDLE_INPUT");
+    if(input_path) {
+        std::ifstream file(input_path,std::ios::binary);require(bool(file),"Could not read middle probe input");
+        source.assign(std::istreambuf_iterator<char>(file),{});require(!source.empty(),"Middle probe input is empty");
+    }
+    auto *hash=g_compute_checksum_for_data(G_CHECKSUM_SHA256,reinterpret_cast<const guchar *>(source.data()),source.size());
+    const std::string input_sha256(hash);g_free(hash);
     PointerText fixture(source);
     const char *percent_text = g_getenv("HICKORY_TEST_MIDDLE_PERCENT");
     const auto percent = percent_text ? std::stoi(percent_text) : 50;
@@ -15073,6 +15084,8 @@ native geometry; it is not a responsiveness or physical-pointer-input test.
         std::ofstream receipt(stem.string()+".txt"); receipt << "target=" << target << "\nhead=" << (editor ? editor_source_offset(editor,0).value() : 0)
             << "\ntail=" << (editor ? editor_source_offset(editor,gtk_text_buffer_get_char_count(buffer)).value() : fixture.native_source.back())
             << "\nvisibleY=" << visible.y << "\nyalign=" << yalign << "\nreadinessPolls=" << readiness_polls << "\n";
+        receipt << "input=" << (input_path ? input_path : "built-in-rtl") << "\ninputBytes=" << source.size()
+            << "\ninputSha256=" << input_sha256 << "\n";
         for (auto hit : hits) receipt << "hit=" << hit << "\n";
         for (auto cursor : cursors) receipt << "cursor=" << cursor << "\n";
 </gtkhost:copy>

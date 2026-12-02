@@ -6701,6 +6701,13 @@ void check_wrapped_middle(GtkWindow *window, const std::filesystem::path &direct
     std::string source = "مرحبا A(";
     for (int n = 0; n < 6000; ++n) source += "alpha beta gamma delta epsilon ";
     source += ") אב\r\n";
+    const char *input_path=g_getenv("HICKORY_TEST_MIDDLE_INPUT");
+    if(input_path) {
+        std::ifstream file(input_path,std::ios::binary);require(bool(file),"Could not read middle probe input");
+        source.assign(std::istreambuf_iterator<char>(file),{});require(!source.empty(),"Middle probe input is empty");
+    }
+    auto *hash=g_compute_checksum_for_data(G_CHECKSUM_SHA256,reinterpret_cast<const guchar *>(source.data()),source.size());
+    const std::string input_sha256(hash);g_free(hash);
     PointerText fixture(source);
     const char *percent_text = g_getenv("HICKORY_TEST_MIDDLE_PERCENT");
     const auto percent = percent_text ? std::stoi(percent_text) : 50;
@@ -6763,6 +6770,8 @@ void check_wrapped_middle(GtkWindow *window, const std::filesystem::path &direct
         std::ofstream receipt(stem.string()+".txt"); receipt << "target=" << target << "\nhead=" << (editor ? editor_source_offset(editor,0).value() : 0)
             << "\ntail=" << (editor ? editor_source_offset(editor,gtk_text_buffer_get_char_count(buffer)).value() : fixture.native_source.back())
             << "\nvisibleY=" << visible.y << "\nyalign=" << yalign << "\nreadinessPolls=" << readiness_polls << "\n";
+        receipt << "input=" << (input_path ? input_path : "built-in-rtl") << "\ninputBytes=" << source.size()
+            << "\ninputSha256=" << input_sha256 << "\n";
         for (auto hit : hits) receipt << "hit=" << hit << "\n";
         for (auto cursor : cursors) receipt << "cursor=" << cursor << "\n";
         if (!embedded) { stock_hits=hits; stock_pixels=pixels; stock_cursors=cursors; }

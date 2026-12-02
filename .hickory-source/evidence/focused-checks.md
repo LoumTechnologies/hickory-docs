@@ -7658,4 +7658,70 @@ runtime dependencies are not bundled. Git carries the maintained traversal fix
 and Mac handoff. Broad regression monitoring stays with the maintainer through
 `just checks-status`.
 
+### Reduce simple-LTR native layout memory with chunked shaping — 2026-12-01
+
+The private v20 experiment skips full bidi bookkeeping only when the paragraph
+is LTR with no explicit/isolate context, RTL/Arabic-number types, paired brackets
+or internal paragraph separators. The general path remains available. On the
+15 MB input, automatic and forced-general runs produce the same host-local
+SHA-256 over all 150,000 source row starts, 64-bit origins, ascents and predecessor
+marks: `2151d4bebdbb8474c7b57e001bc82c8ad6a754ab8cb7a0c28d9ee3e82e23ae91`.
+Observed whole-probe peak RSS falls from 1,609,592 to 1,166,940 KiB, but about
+1 GiB RSS remains after close.
+
+A separate diagnostic verifies the native view is released, records glibc
+allocator state, then trims free pages after closure. RSS falls from 1,029,508
+to 175,812 KiB; the allocator reports about 894 MB of free arena space before
+trimming. The trim takes 88 ms. This identifies substantial freed-page retention
+in this probe; it does not diagnose every allocation or introduce a production
+allocator policy.
+
+V23 avoids the large whole-paragraph glyph allocation for this simple-LTR case.
+It shapes nominal 32 KiB pieces at whitespace/word boundaries, retains completed
+rows and carries the last provisional row into the next piece. A piece grows
+when necessary to make progress without treating a partial word/grapheme as a
+complete paragraph; the nominal size is not an absolute bound for arbitrary
+input. The context precondition requires a strong LTR character and zero indent;
+other cases retain the general path. It also reserves projection storage and
+uses per-line extents with 64-bit accumulation, without the unused global-extent
+or iterator-height calculations.
+
+The exact same 15 MB input still produces the metadata hash above, in 459 pieces.
+Observed peak RSS is now 304,964 KiB (about 298 MiB), with 198,096 KiB after close
+without trimming. Delivery including setup takes 8.49 seconds; first paint is
+56 ms, EOF seek-to-paint 4 ms, and native cursor dispatch 20 ms during pending
+work. The maximum measured event-loop gap is 48 ms. These remain whole Linux
+probe observations, including input and runtime state, not net editor memory or
+physical-key/typing latency.
+
+Two seam controls compare chunked and whole-paragraph metadata: a long-word
+fixture (2,213 rows) and a 40,000-mark grapheme fixture (1,000 rows). Both match
+exactly. Three custom LTR middle views, a long-word middle view and a valid
+combining-mark interior view also match stock in all native hits, strong/weak
+cursor rectangles, source/caret and physical RGBA. EOF LTR, RTL and Arabic-number
+bracket controls pass. The long-word middle replay takes 76.8 seconds overall;
+semantic parity is not latency acceptance and its slow phase remains unassigned.
+The first combining-mark setup reached EOF and was rejected as an invalid
+interior case; its corrected interior replay passes. All successful native
+processes exit zero without timeout and reap their X servers.
+
+The maintained middle probe now accepts `HICKORY_TEST_MIDDLE_INPUT=PATH` and
+retains the actual file path, byte count and SHA-256. The default fixture and
+existing alignment/percentage controls remain available. No production rendering
+or allocation path changes here. The large-memory probe runs without active AT;
+large accessible LINE requests still need the shared chunked producer and their
+own measurement. Before integrating, verify more scripts and
+word-break contexts, font/spacing variations, cancellation and current-source
+invalidation, native editing/IME/peers, and the unexplained long-word delay.
+The complete workload/platform goal remains open.
+
+Transfer ignored `target/editor-handoff/gtk-chunked-ltr-memory.tar.gz` separately
+if needed; SHA-256
+`04d255eab1d395b4276910290f0fdca3428eedab94cb69863534f587b8df3b71`.
+It retains the exact v20/v23 adapters, diagnostic verifiers/binaries, raw results,
+allocator XML, corpus files and build/run helpers. Build the archived v23 source
+directly when continuing; SDK/plain Rust runtime dependencies are not bundled.
+Git carries the diagnostic and Mac handoff. Broad regression monitoring remains
+with the maintainer through `just checks-status`.
+
 </book:doc>
