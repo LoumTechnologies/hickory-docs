@@ -9561,4 +9561,26 @@ hashes, traces and restoration receipts are in
 `target/editor-mac-native-input/`. This run exercised the system
 input service with generated key codes in a standalone window.
 
+### Guard macOS workspace Save during Japanese system composition — 2026-12-02
+
+A signed-in macOS 26.6 witness linked the cached macOS app modules and
+mounted `WorkspaceView`. It opened a disposable 224418-byte CRLF
+Markdown file through the real local workspace engine. The engine
+returned the save guard, and the file size selected the bounded Rust
+editor through the ordinary workspace route.
+
+The witness queued a U.S. `q` and switched the active input context to
+Japanese Romaji. The system marked `日本` at UTF-16 range `{1, 2}`.
+The workspace draft still contained only the initial `q` insertion.
+Invoking File Save through the workspace command catalog displayed the
+composition refusal, preserved the marked candidate, and left the
+fixture file byte-identical.
+
+Return committed the candidate, and the same Save command cleared the
+modified state in the same editor. Disk contained exactly `q日本` at
+the start of the original source, with all original bytes and CRLFs
+preserved. The replay restored the enabled input-source list. Captures,
+source and binary hashes, linked module hashes and the replay are under
+`target/editor-mac-workspace-ime/`.
+
 </book:doc>
