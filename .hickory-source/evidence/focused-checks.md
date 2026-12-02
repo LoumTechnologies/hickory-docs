@@ -8706,4 +8706,53 @@ Rust libraries are not bundled. These are scoped native GTK interface/X11/Cairo
 results; external screen-reader behavior, arbitrary huge spans, fonts/scales,
 IME/peer arrival and Apple/Windows checks remain open with the original goal.
 
+### Retain Unicode word spaces in oversized native layout — 2026-12-02
+
+The item-boundary helper now recognizes Unicode whitespace, excluding controls
+and paragraph/line separators. It still requires cursor boundaries on both sides
+and a legal Pango line break after the character. Advance the next attribute by
+the complete UTF-8 character, rather than one byte. The native-only experiment
+reproduces degenerate large layouts with EM, EN, thin and ideographic spaces;
+only EM and ideographic variants receive embedded-editor acceptance here.
+
+A second path needed the same safeguard: the nominal LTR chunk endpoint search
+uses ASCII spaces and can grow to a complete Unicode-space paragraph. Apply the
+shared helper when either row-visitor path constructs a wrapped layout of at least
+65536 bytes. Small pieces keep their prior layout setup. Propagate cancellation
+as before, including a null layout result; unwrapped layout is unchanged. Full
+bidi context, source bytes and revision/style guards remain authoritative.
+
+`HICKORY_TEST_PERIODIC_SPACE=em|ideographic` extends the existing strict periodic
+stock reference in both controls. Each fixture substitutes real multibyte spaces
+throughout its word groups while retaining scalar coordinates. Add
+`HICKORY_TEST_PERIODIC_CONTEXT=ltr` for equally long ordinary LTR prefix/suffix
+without mirrored punctuation; this must traverse the LTR producer. The existing
+baseline phase, completed row count, exact cursor/hit grid/pixel, accessible LINE,
+source/selection/viewport and prefix edit/history gates remain active.
+
+Seven final focused processes pass: plain EM shared LINE, EM standalone LINE,
+ideographic standalone LINE, full-feature EM standalone LINE, plain LTR EM
+standalone LINE, ASCII shared compatibility, and a 126019-byte NBSP control
+against the complete stock text. Every viewport has zero differing pixels and
+prefix edit/history succeeds. The six LINE profiles preserve exact bytes, source,
+selection and viewport. The LTR trace reports 15002 rendered rows including the
+terminal empty LF row and 15001 accessible paragraph rows. Two negative controls
+fail the expected native-row gate: the pre-fix ASCII-only helper with EM/RTL,
+and the Unicode helper before applying it to oversized LTR pieces with EM/LTR.
+All final positives exit 0, controls exit 1, none time out and owned Xvfb exits
+are 0. These concurrent observations support behavior, not performance claims.
+
+The NBSP control establishes scoped stock parity under native WORD_CHAR behavior;
+it is not universal nonbreaking-space or huge-unbroken-span acceptance. The
+standalone Python probe also forces attributes without logical guards in some
+exploratory NBSP records; those are explicitly not production acceptance.
+
+Transfer `target/editor-handoff/gtk-unicode-item-boundaries.tar.gz` separately,
+SHA-256 `28df3321ec1de58218000b0f3373348b640f6259594e278175f43aed6b7e1d93`. The manifest records final
+source/executable/Rust-runtime hashes, seven fixture hashes checked against actual
+scene receipts, raw positive/control/candidate captures and replay helpers. SDK,
+executables and Rust libraries are not bundled. General spans without eligible
+whitespace, other fonts/scales, system IME/peers, screen-reader usability and
+native Apple/Windows work remain open with the full original goal.
+
 </book:doc>

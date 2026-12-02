@@ -449,10 +449,13 @@ Capture geometry-relevant native font/map/context, width, indent, wrapping and t
 The full paragraph must retain its bidi and bracket context, but a single very
 wide native shaping item can produce degenerate wrapping. Keep the paragraph and
 all source bytes intact. Explicitly enable the existing font-fallback policy on
-ranges separated by an ASCII space after a nominal 8192-byte item budget. This
+ranges separated by Unicode whitespace after a nominal 8192-byte item budget.
+Exclude controls and paragraph/line separators. This
 creates native item boundaries without changing fallback behavior or inserting
 text. Consult whole-paragraph logical attributes first: both sides of the space
-must be cursor boundaries and its following position a legal line break. Thus an
+must be cursor boundaries and its following position a legal line break. Skip
+the whitespace by its full UTF-8 length, so the next attribute begins at a scalar
+boundary even for a multibyte space. Thus an
 attribute edge cannot split a combining cluster or force an otherwise forbidden
 break. Long spans without such a space remain unsplit; this is not an absolute
 item-size guarantee. Cancellation is checked during the scalar scan; native
@@ -479,9 +482,10 @@ NativeItemAttributes native_item_attributes(std::string_view text,size_t charact
     for(const char *at=text.data();at<text.data()+text.size();at=g_utf8_next_char(at),++scalar) {
         if(!(scalar%1024) && cancelled())return NativeItemAttributes(nullptr,pango_attr_list_unref);
         const auto byte=size_t(at-text.data());
-        if(byte-first>=8192 && *at==' ' && positions[scalar].is_cursor_position
+        const auto c=g_utf8_get_char(at);
+        if(byte-first>=8192 && g_unichar_isspace(c) && !g_unichar_iscntrl(c) && c!=0x2028 && c!=0x2029 && positions[scalar].is_cursor_position
             && positions[scalar+1].is_cursor_position && positions[scalar+1].is_line_break) {
-            append(first,byte);first=byte+1;
+            append(first,byte);first=size_t(g_utf8_next_char(at)-text.data());
         }
     }
     if(first<text.size())append(first,text.size());
@@ -3784,8 +3788,10 @@ The standalone accessible LINE worker must use the same item boundaries as the
 renderer. A terminal newline can prevent reuse of the renderer's rows because
 the accessible paragraph excludes that newline. Apply the shared full-paragraph
 item attributes on the visitor's unchunked wrapped path too, and pass the
-standalone worker's cancellation token into its scalar scan. Keep the unwrapped
-path and source/style admission guards unchanged.
+standalone worker's cancellation token into its scalar scan. Apply the helper
+when either path creates a large wrapped layout: nominal LTR chunks can grow
+past their byte budget when their ASCII-space endpoint search finds no boundary.
+Keep the unwrapped path and source/style admission guards unchanged.
 
 Chunk only large, zero-indent LTR paragraphs without mirrored characters, explicit
 bidi context, Arabic-number types or internal paragraph breaks. A strong LTR
@@ -3859,6 +3865,11 @@ bool visit_native_paragraph_rows(std::string_view text, PangoContext *context, i
         pango_layout_set_tabs(layout.get(),tabs);
         pango_layout_set_wrap(layout.get(),wrap==GTK_WRAP_CHAR ? PANGO_WRAP_CHAR : wrap==GTK_WRAP_WORD ? PANGO_WRAP_WORD : PANGO_WRAP_WORD_CHAR);
         pango_layout_set_auto_dir(layout.get(),!fixed_direction);
+        if(wrap!=GTK_WRAP_NONE && part.size()>=65536) {
+            const auto attrs=native_item_attributes(part,size_t(g_utf8_strlen(part.data(),part.size())),pango_context_get_language(context),cancelled);
+            if(!attrs)return decltype(layout)(nullptr,g_object_unref);
+            pango_layout_set_attributes(layout.get(),attrs.get());
+        }
         return layout;
     };
     const auto emit_line = [&](size_t first, size_t size, const PangoLayoutLine *line) {
@@ -3870,11 +3881,7 @@ bool visit_native_paragraph_rows(std::string_view text, PangoContext *context, i
         && simple_native_ltr_paragraph(text);
     if (!chunked) {
         const auto layout=layout_for(text,false);
-        if(wrap!=GTK_WRAP_NONE) {
-            const auto attrs=native_item_attributes(text,size_t(g_utf8_strlen(text.data(),text.size())),pango_context_get_language(context),cancelled);
-            if(!attrs)return false;
-            pango_layout_set_attributes(layout.get(),attrs.get());
-        }
+        if(!layout)return false;
         for (auto *node=pango_layout_get_lines_readonly(layout.get()); node; node=node->next)
             if (!emit_line(0,text.size(),static_cast<const PangoLayoutLine *>(node->data))) return false;
         return true;
@@ -3900,6 +3907,7 @@ state crosses into this producer.
         size_t next=first;
         for (;;) {
             const auto layout=layout_for(text.substr(first,end-first),true);
+            if(!layout)return false;
             auto *lines=pango_layout_get_lines_readonly(layout.get());
             const bool final=end==text.size();
             if (!final && (!lines || !lines->next)) {
@@ -16366,6 +16374,18 @@ existing prefix edit/history actions. This reference is valid only for this
 explicitly checked periodic fixture, midpoint, font and allocation; it is not a
 general replacement for whole-source stock comparisons.
 
+`HICKORY_TEST_PERIODIC_SPACE=em|ideographic` substitutes a real multibyte Unicode
+space throughout each repeated group in both controls, preserving scalar counts
+while changing bytes and possibly glyph advances. The same strict baseline-phase,
+row-count, source, raster and accessible LINE gates still apply. The ordinary
+input-file profile can also compare nonbreaking-space text against the complete
+stock control; the item's whitespace classifier never replaces the independent
+Pango cursor and legal-break checks.
+Set `HICKORY_TEST_PERIODIC_CONTEXT=ltr` to replace both controls' prefix/suffix
+with equally long ordinary LTR text without mirrored punctuation. That fixture
+must exercise the LTR row producer rather than the general bidi producer; its
+same native row count and strict reference gates remain required.
+
 <gtkhost:copy id="editor-gtk-middle-mount">
 void check_wrapped_middle(GtkWindow *window, const std::filesystem::path &directory, bool prefix_edits=false,bool periodic=false) {
     require(std::filesystem::create_directory(directory), "Supply a new middle receipt directory");
@@ -16384,12 +16404,20 @@ void check_wrapped_middle(GtkWindow *window, const std::filesystem::path &direct
         gtk_css_provider_load_from_data(font.provider,css.c_str(),-1);
         gtk_style_context_add_provider_for_display(font.display,GTK_STYLE_PROVIDER(font.provider),GTK_STYLE_PROVIDER_PRIORITY_APPLICATION);
     }
+    const auto *context_profile=g_getenv("HICKORY_TEST_PERIODIC_CONTEXT");
+    require(!context_profile || (periodic && std::string_view(context_profile)=="ltr"),"Unknown periodic context profile");
+    const std::string prefix=context_profile ? "hello a " : "مرحبا A(";
+    const std::string suffix=context_profile ? "done" : ") אב";
+    const auto *space_profile=g_getenv("HICKORY_TEST_PERIODIC_SPACE");
+    require(!space_profile || (periodic && (std::string_view(space_profile)=="em" || std::string_view(space_profile)=="ideographic")),"Unknown periodic whitespace profile");
+    const std::string gap=!space_profile ? " " : std::string_view(space_profile)=="em" ? "\u2003" : "\u3000";
+    std::string unit;for(const char c:std::string_view("alpha beta gamma delta epsilon ")) {if(c==' ')unit+=gap;else unit+=c;}
     const auto *line_profile=g_getenv("HICKORY_TEST_PERIODIC_LINE");
     require(!line_profile || (periodic && (std::string_view(line_profile)=="shared" || std::string_view(line_profile)=="standalone")),"Unknown periodic LINE profile");
     const bool terminated=line_profile && std::string_view(line_profile)=="standalone";
-    std::string source = "مرحبا A(";
-    for (int n = 0; n < (periodic ? 30000 : 6000); ++n) source += "alpha beta gamma delta epsilon ";
-    source += periodic ? ") אב" : ") אב\r\n";
+    std::string source = prefix;
+    for (int n = 0; n < (periodic ? 30000 : 6000); ++n) source += unit;
+    source += periodic ? suffix : suffix+"\r\n";
     if(terminated)source+="\n";
     const char *input_path=g_getenv("HICKORY_TEST_MIDDLE_INPUT");
     if(input_path) {
@@ -16406,10 +16434,10 @@ void check_wrapped_middle(GtkWindow *window, const std::filesystem::path &direct
     const char *align_text = g_getenv("HICKORY_TEST_MIDDLE_YALIGN");
     const double yalign = align_text ? std::stod(align_text) : 0.0;
     require(yalign >= 0.0 && yalign <= 1.0, "Middle alignment outside native bounds");
-    std::string reference_source="مرحبا A(";for(int n=0;n<5424;++n)reference_source+="alpha beta gamma delta epsilon ";reference_source+=") אב";
+    std::string reference_source=prefix;for(int n=0;n<5424;++n)reference_source+=unit;reference_source+=suffix;
     PointerText reference(reference_source);
     const auto reference_target=periodic ? target-380928 : target;
-    std::string expected_periodic="مرحبا A(";for(int n=0;n<30000;++n)expected_periodic+="alpha beta gamma delta epsilon ";expected_periodic+=") אב";if(terminated)expected_periodic+="\n";
+    std::string expected_periodic=prefix;for(int n=0;n<30000;++n)expected_periodic+=unit;expected_periodic+=suffix;if(terminated)expected_periodic+="\n";
     require(!periodic || (percent==50 && yalign==0 && !font_size && !late_density && source==expected_periodic),"Periodic reference requires the exact default-density giant midpoint fixture");
     const auto shift=periodic ? target-reference_target : 0;
     unsigned stock_line_first=0,stock_line_last=0;std::string stock_line;

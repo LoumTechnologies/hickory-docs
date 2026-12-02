@@ -6746,12 +6746,20 @@ void check_wrapped_middle(GtkWindow *window, const std::filesystem::path &direct
         gtk_css_provider_load_from_data(font.provider,css.c_str(),-1);
         gtk_style_context_add_provider_for_display(font.display,GTK_STYLE_PROVIDER(font.provider),GTK_STYLE_PROVIDER_PRIORITY_APPLICATION);
     }
+    const auto *context_profile=g_getenv("HICKORY_TEST_PERIODIC_CONTEXT");
+    require(!context_profile || (periodic && std::string_view(context_profile)=="ltr"),"Unknown periodic context profile");
+    const std::string prefix=context_profile ? "hello a " : "مرحبا A(";
+    const std::string suffix=context_profile ? "done" : ") אב";
+    const auto *space_profile=g_getenv("HICKORY_TEST_PERIODIC_SPACE");
+    require(!space_profile || (periodic && (std::string_view(space_profile)=="em" || std::string_view(space_profile)=="ideographic")),"Unknown periodic whitespace profile");
+    const std::string gap=!space_profile ? " " : std::string_view(space_profile)=="em" ? "\u2003" : "\u3000";
+    std::string unit;for(const char c:std::string_view("alpha beta gamma delta epsilon ")) {if(c==' ')unit+=gap;else unit+=c;}
     const auto *line_profile=g_getenv("HICKORY_TEST_PERIODIC_LINE");
     require(!line_profile || (periodic && (std::string_view(line_profile)=="shared" || std::string_view(line_profile)=="standalone")),"Unknown periodic LINE profile");
     const bool terminated=line_profile && std::string_view(line_profile)=="standalone";
-    std::string source = "مرحبا A(";
-    for (int n = 0; n < (periodic ? 30000 : 6000); ++n) source += "alpha beta gamma delta epsilon ";
-    source += periodic ? ") אב" : ") אב\r\n";
+    std::string source = prefix;
+    for (int n = 0; n < (periodic ? 30000 : 6000); ++n) source += unit;
+    source += periodic ? suffix : suffix+"\r\n";
     if(terminated)source+="\n";
     const char *input_path=g_getenv("HICKORY_TEST_MIDDLE_INPUT");
     if(input_path) {
@@ -6768,10 +6776,10 @@ void check_wrapped_middle(GtkWindow *window, const std::filesystem::path &direct
     const char *align_text = g_getenv("HICKORY_TEST_MIDDLE_YALIGN");
     const double yalign = align_text ? std::stod(align_text) : 0.0;
     require(yalign >= 0.0 && yalign <= 1.0, "Middle alignment outside native bounds");
-    std::string reference_source="مرحبا A(";for(int n=0;n<5424;++n)reference_source+="alpha beta gamma delta epsilon ";reference_source+=") אב";
+    std::string reference_source=prefix;for(int n=0;n<5424;++n)reference_source+=unit;reference_source+=suffix;
     PointerText reference(reference_source);
     const auto reference_target=periodic ? target-380928 : target;
-    std::string expected_periodic="مرحبا A(";for(int n=0;n<30000;++n)expected_periodic+="alpha beta gamma delta epsilon ";expected_periodic+=") אב";if(terminated)expected_periodic+="\n";
+    std::string expected_periodic=prefix;for(int n=0;n<30000;++n)expected_periodic+=unit;expected_periodic+=suffix;if(terminated)expected_periodic+="\n";
     require(!periodic || (percent==50 && yalign==0 && !font_size && !late_density && source==expected_periodic),"Periodic reference requires the exact default-density giant midpoint fixture");
     const auto shift=periodic ? target-reference_target : 0;
     unsigned stock_line_first=0,stock_line_last=0;std::string stock_line;

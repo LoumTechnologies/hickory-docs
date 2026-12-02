@@ -291,9 +291,10 @@ NativeItemAttributes native_item_attributes(std::string_view text,size_t charact
     for(const char *at=text.data();at<text.data()+text.size();at=g_utf8_next_char(at),++scalar) {
         if(!(scalar%1024) && cancelled())return NativeItemAttributes(nullptr,pango_attr_list_unref);
         const auto byte=size_t(at-text.data());
-        if(byte-first>=8192 && *at==' ' && positions[scalar].is_cursor_position
+        const auto c=g_utf8_get_char(at);
+        if(byte-first>=8192 && g_unichar_isspace(c) && !g_unichar_iscntrl(c) && c!=0x2028 && c!=0x2029 && positions[scalar].is_cursor_position
             && positions[scalar+1].is_cursor_position && positions[scalar+1].is_line_break) {
-            append(first,byte);first=byte+1;
+            append(first,byte);first=size_t(g_utf8_next_char(at)-text.data());
         }
     }
     if(first<text.size())append(first,text.size());
@@ -315,6 +316,11 @@ bool visit_native_paragraph_rows(std::string_view text, PangoContext *context, i
         pango_layout_set_tabs(layout.get(),tabs);
         pango_layout_set_wrap(layout.get(),wrap==GTK_WRAP_CHAR ? PANGO_WRAP_CHAR : wrap==GTK_WRAP_WORD ? PANGO_WRAP_WORD : PANGO_WRAP_WORD_CHAR);
         pango_layout_set_auto_dir(layout.get(),!fixed_direction);
+        if(wrap!=GTK_WRAP_NONE && part.size()>=65536) {
+            const auto attrs=native_item_attributes(part,size_t(g_utf8_strlen(part.data(),part.size())),pango_context_get_language(context),cancelled);
+            if(!attrs)return decltype(layout)(nullptr,g_object_unref);
+            pango_layout_set_attributes(layout.get(),attrs.get());
+        }
         return layout;
     };
     const auto emit_line = [&](size_t first, size_t size, const PangoLayoutLine *line) {
@@ -326,11 +332,7 @@ bool visit_native_paragraph_rows(std::string_view text, PangoContext *context, i
         && simple_native_ltr_paragraph(text);
     if (!chunked) {
         const auto layout=layout_for(text,false);
-        if(wrap!=GTK_WRAP_NONE) {
-            const auto attrs=native_item_attributes(text,size_t(g_utf8_strlen(text.data(),text.size())),pango_context_get_language(context),cancelled);
-            if(!attrs)return false;
-            pango_layout_set_attributes(layout.get(),attrs.get());
-        }
+        if(!layout)return false;
         for (auto *node=pango_layout_get_lines_readonly(layout.get()); node; node=node->next)
             if (!emit_line(0,text.size(),static_cast<const PangoLayoutLine *>(node->data))) return false;
         return true;
@@ -346,6 +348,7 @@ bool visit_native_paragraph_rows(std::string_view text, PangoContext *context, i
         size_t next=first;
         for (;;) {
             const auto layout=layout_for(text.substr(first,end-first),true);
+            if(!layout)return false;
             auto *lines=pango_layout_get_lines_readonly(layout.get());
             const bool final=end==text.size();
             if (!final && (!lines || !lines->next)) {

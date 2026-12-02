@@ -378,6 +378,26 @@ Wayland, and other explicitly unverified cases in the record remain visible
 follow-ups. Platform variants such as Android ARM/16 KB pages are additional
 unverified configurations, not evidence that the tested x86_64 emulator failed.
 
+### Preserve Unicode word spaces across both native GTK row paths — 2026-12-02
+
+The native item helper now accepts Unicode whitespace with the same whole-
+paragraph cursor/line-break guards, skips the complete UTF-8 character and
+excludes controls/separators. Both general and nominal LTR row paths use it when
+a wrapped layout grows large. Seven focused cases pass: EM shared/standalone,
+ideographic standalone, full-feature EM standalone, pure LTR EM standalone,
+ASCII compatibility and moderate NBSP stock parity. Exact pixels, geometry,
+authored bytes, accessible LINE, selection/viewport and prefix history pass.
+The two pre-fix controls fail the intended row-count assertion.
+
+Set `HICKORY_TEST_PERIODIC_SPACE=em|ideographic` with the existing periodic
+profile; add `HICKORY_TEST_PERIODIC_CONTEXT=ltr` for the LTR producer. Retain the
+original LINE shared/standalone switch. These are explicit periodic/default-font
+fixtures, not a universal bound or arbitrary Unicode-space acceptance.
+Transfer `target/editor-handoff/gtk-unicode-item-boundaries.tar.gz` separately,
+SHA-256 `28df3321ec1de58218000b0f3373348b640f6259594e278175f43aed6b7e1d93`. Actual fixture hashes,
+source/runtime identities and raw receipts are included or identified. Continue
+the remaining general large-file/rich and native-platform work below.
+
 ### Keep accessible LINE correct when native rows cannot be shared — 2026-12-02
 
 The common paragraph visitor now uses the renderer's full-paragraph item-boundary
