@@ -9719,6 +9719,14 @@ file commands. An independent byte check found exactly one leading `q`
 and every original byte, including all CRLF line endings. The two scene
 builds, fixtures and hashes are under `target/editor-mac-save-menu/`.
 
+The full Rust-enabled `HickorySimpleMac` Xcode target built from
+`ff5b06861` and passed the same save replay on macOS 26.6. A disposable
+app copy used the build's exact debug dylib. The external client inserted
+`q`, observed Modified, and pressed Command-S. The dirty tab cleared,
+the status reported Saved, and a separate check read the leading `q`
+followed by the exact 224418 original bytes. The build log, executable
+hashes and replay are under `target/editor-mac-save-menu/`.
+
 ### Guard iOS Command-S during Japanese system composition — 2026-12-02
 
 An arm64 iOS 27.0 simulator test opened the 224418-byte CRLF fixture in
