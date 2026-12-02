@@ -7314,4 +7314,41 @@ GTK SDK and plain Rust library, which are not bundled. On the Mac, begin with
 the native Apple procedure above; Linux prototype receipts do not establish
 Apple or Windows behavior. The overall cross-platform goal remains open.
 
+### Verify current-host prefix edits and expose the bracket gap — 2026-12-01
+
+A focused private verifier built against the current v2 GTK port exercises the
+synthetic context prefix directly. LTR and RTL runs both pass strict pre-edit
+physical raster parity, then insert Q at the first authored character after the
+prefix. LTR uses source head 91,605, RTL 91,611; each has two zero-source controls
+and moves the source caret by exactly one. Undo restores exact authored bytes.
+Native keyboard Select All/Copy preserves the full Unicode/CRLF source; native
+Backspace empties both source and native buffer. Undo restores the source and
+full directed selection, and Copy remains byte-exact. These native actions prove
+this scoped current-host integration; they do not establish system IME or peer
+editing while the prefix is active. The insertion uses GtkTextView's native
+insert-at-cursor signal; full selection, clipboard and deletion use X11 keys.
+
+A separate `implicit-bracket` physical replay fails as expected from the missing
+paired-bracket context mechanism. General rows, pointer and twelve-point grid
+match, but the dedicated bracket target differs and 546 pixels differ. This is
+an outstanding product requirement. Do not infer correctness from the general
+hit grid or restore the older fixture-specific forced opener. The next layout
+work must preserve omitted paired-bracket context using actual paragraph
+analysis, then verify that mechanism with the independent stock target. Keep
+the pending styles/paragraphs, lifetime, IME, peers and other platform checks
+from the preceding port record. No production adapter changed in this checkpoint.
+
+All three native processes terminate without timeout and reap their X servers;
+LTR/RTL exit zero and the bracket replay exits one. The exact private verifier,
+adapter, binary, raw captures and runner/link helpers are retained separately in
+ignored `target/editor-handoff/gtk-current-host-prefix-checks.tar.gz`, SHA-256
+`2d980446a6390e56d994b7b7eb0eeca32a5917b09725740d48ad052ce50b1e52`.
+Reproduce the edit assertions with `HICKORY_TEST_PREFIX_EDITS=1` and the archived
+context runner, `--wrapped-eof-physical-raster-only`, context `ltr` or `rtl`.
+Run context `implicit-bracket` without that variable for the failing control.
+The archive requires the existing Linux GTK SDK and plain Rust library. Transfer
+it separately if needed; Git contains this record and the Mac goal. The overall
+shared-editor goal remains open. Broad checks stay with the maintainer through
+`just checks-status`.
+
 </book:doc>
