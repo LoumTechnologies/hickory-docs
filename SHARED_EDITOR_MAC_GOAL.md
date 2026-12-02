@@ -378,6 +378,62 @@ Wayland, and other explicitly unverified cases in the record remain visible
 follow-ups. Platform variants such as Android ARM/16 KB pages are additional
 unverified configurations, not evidence that the tested x86_64 emulator failed.
 
+### Use shared chunked GTK rows for accessible LINE — 2026-12-01
+
+The maintained GTK accessibility worker now consumes the shared native Pango row
+visitor. Nominal 32 KiB pieces apply only to eligible zero-indent simple-LTR
+wrapped paragraphs. Completed rows are retained and the provisional tail is
+reshaped with the next piece. Complex direction, mirrored characters, separators,
+indent and unwrapped input retain whole-paragraph shaping. Long words/graphemes
+can grow a piece; 32 KiB is not a universal memory bound. Borrowed native rows
+are consumed synchronously and only numeric ranges escape their layout lifetime.
+
+Two maintained diagnostics separate reference allocation from editor measurement:
+`--accessible-row-oracle INPUT NEW_DIRECTORY` writes whole-paragraph native Pango
+scalar/byte ranges and a style fingerprint in a separate process;
+`--measure-accessible-rows INPUT ORACLE_DIRECTORY NEW_DIRECTORY` compares every
+LINE range and returned byte through the actual GTKAccessibleText API. These
+measurement commands require one normalized UTF-8 paragraph over 65,536 scalars.
+They check current-source reads and native cursor movement while preparation is
+pending, unchanged bytes/revision/selection/scroll, and native view release.
+
+On GTK 4.22.4/Pango 1.57 with X11/Cairo and the AT-SPI backend, the same 15 MB
+Unicode input and independent oracle pass all 150,000 rows before and after the
+change. Whole-probe peak RSS falls from 1,120,704 to 303,708 KiB (about 1,094 to
+297 MiB); after-close RSS falls from 1,035,668 to 221,488 KiB without allocator
+trimming. LINE readiness takes 9.15 seconds before and 8.40 seconds after. The
+new build paints in 56 ms, records native cursor round-trip dispatch of 80 ms
+while waiting, and a maximum event-loop gap of 82 ms. Every-row verification
+takes 487 ms; the slowest cached getter takes 53 microseconds. Memory includes
+the input, reference records, runtime and independent logical worker in the
+measured process; it excludes the separate reference-generating process.
+This is direct API evidence, not external screen-reader or physical-key latency.
+
+The 40,000-mark grapheme fixture passes all 1,000 exact ranges/bytes. The long-word
+fixture passes all 2,213 exact ranges/bytes, but its native cursor dispatch takes
+890 ms and maximum event-loop gap is 894 ms: semantic parity does not establish
+responsiveness for that case. Its LINE readiness takes 1.82 seconds. The final production build also
+passes the 125 stock-range, source edit/Undo, style invalidation, unsupported-tag,
+preedit and pending-close comparisons. Native processes exit zero without
+timeout and release their owned X servers. These focused cases do not establish
+correctness for every script, font, spacing or arbitrary word-break context.
+
+The private rendering experiment also consumes these exact maintained producer
+fragments. Its 15 MB result retains all 150,000 native row metadata entries and
+SHA-256 `2151d4bebdbb8474c7b57e001bc82c8ad6a754ab8cb7a0c28d9ee3e82e23ae91`,
+with complete context and released native view. The built-in RTL middle and LTR
+EOF raster controls pass. Its old verifier ignores the custom middle-input
+environment variable; that run establishes only the built-in RTL case. Production
+rendering integration, cooperative row cancellation, the long-word middle delay,
+more native edit/IME/peer cases and Apple/Windows checks remain pending. Keep the
+full shared-editor goal open.
+
+Raw sources, binaries, input/oracles, receipts and helper scripts are retained in
+`target/editor-handoff/gtk-accessible-shared-rows.tar.gz` (transfer separately;
+SDK and Rust runtime dependencies are not bundled). SHA-256: e65e12174dcc58a91e93da8042fc3a211e609d353be58a08bd2b18749edc75ec.
+Git carries the maintained implementation, diagnostics and this Mac goal. Leave
+broad regressions and post-commit monitoring to the maintainer: `just checks-status`.
+
 ### Reduce simple-LTR native layout memory with chunked shaping — 2026-12-01
 
 The private v20 experiment skips full bidi bookkeeping only when the paragraph

@@ -1,4 +1,5 @@
 #include "rust_editor.hpp"
+#include <pango/pangocairo.h>
 #ifdef GDK_WINDOWING_X11
 #include <gdk/x11/gdkx.h>
 #endif
@@ -8,9 +9,12 @@
 #endif
 
 #include <algorithm>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <future>
+#include <iomanip>
+#include <sstream>
 #include <iostream>
 #include <iterator>
 #include <memory>
@@ -6789,6 +6793,173 @@ void check_wrapped_middle(GtkWindow *window, const std::filesystem::path &direct
         }
     }
 }
+#if GTK_CHECK_VERSION(4, 22, 0) && defined(__linux__)
+struct NativeLineOracleRow { unsigned first, last; size_t byte_first, byte_last; };
+
+std::string native_line_input(const std::filesystem::path &input) {
+    std::ifstream file(input,std::ios::binary);require(bool(file),"Could not read native LINE input");
+    std::string source((std::istreambuf_iterator<char>(file)),{});
+    require(!source.empty() && source.size()<=G_MAXINT && source.find_first_of(std::string("\0\r\n",3))==std::string::npos
+        && g_utf8_validate(source.data(),source.size(),nullptr),"LINE measurement needs one nonempty UTF-8 paragraph without NUL/CR/LF");
+    require(source.find("\xc2\x85")==std::string::npos && source.find("\xe2\x80\xa8")==std::string::npos
+        && source.find("\xe2\x80\xa9")==std::string::npos,"LINE measurement input contains a paragraph/line separator");
+    require(g_utf8_strlen(source.data(),source.size())>65536,"LINE measurement needs an oversized paragraph");
+    return source;
+}
+
+std::string native_line_sha256(std::string_view source) {
+    auto *hash=g_compute_checksum_for_data(G_CHECKSUM_SHA256,reinterpret_cast<const guchar *>(source.data()),source.size());
+    std::string result(hash);g_free(hash);return result;
+}
+
+int native_line_width(GtkTextView *view) {
+    GdkRectangle visible;gtk_text_view_get_visible_rect(view,&visible);
+    return visible.width-1-gtk_text_view_get_left_margin(view)-gtk_text_view_get_right_margin(view);
+}
+
+std::string native_line_style(GtkTextView *view) {
+    auto *context=gtk_text_view_get_ltr_context(view);auto *map=pango_context_get_font_map(context);
+    require(PANGO_IS_CAIRO_FONT_MAP(map),"LINE oracle needs a native PangoCairo map");
+    auto *font=pango_font_description_to_string(pango_context_get_font_description(context));
+    std::ostringstream out;
+    out << native_line_width(view) << ';' << gtk_text_view_get_indent(view) << ';' << gtk_text_view_get_wrap_mode(view)
+        << ';' << std::quoted(font) << ';' << std::quoted(pango_language_to_string(pango_context_get_language(context)))
+        << ';' << pango_context_get_base_dir(context) << ';' << pango_context_get_base_gravity(context)
+        << ';' << pango_context_get_gravity_hint(context) << ';' << pango_context_get_round_glyph_positions(context)
+        << ';' << pango_cairo_font_map_get_font_type(PANGO_CAIRO_FONT_MAP(map)) << ';' << std::hexfloat
+        << pango_cairo_font_map_get_resolution(PANGO_CAIRO_FONT_MAP(map)) << ';' << pango_cairo_context_get_resolution(context);
+    g_free(font);
+    if (const auto *matrix=pango_context_get_matrix(context)) out << ";matrix;" << matrix->xx << ';' << matrix->xy << ';' << matrix->yx << ';' << matrix->yy << ';' << matrix->x0 << ';' << matrix->y0;
+    else out << ";no-matrix";
+    if (const auto *options=pango_cairo_context_get_font_options(context)) out << ";options;" << cairo_font_options_get_antialias(options)
+        << ';' << cairo_font_options_get_subpixel_order(options) << ';' << cairo_font_options_get_hint_style(options) << ';' << cairo_font_options_get_hint_metrics(options);
+    else out << ";no-options";
+    if (auto *tabs=gtk_text_view_get_tabs(view)) { auto *text=pango_tab_array_to_string(tabs);out << ";tabs;" << std::quoted(text);g_free(text);pango_tab_array_free(tabs); }
+    else out << ";no-tabs";
+    return out.str();
+}
+
+void write_native_line_oracle(GtkWindow *window, const std::filesystem::path &input, const std::filesystem::path &directory) {
+    require(std::filesystem::create_directory(directory),"Supply a new native LINE oracle directory");
+    const auto source=native_line_input(input);
+    auto *stock=mount_stock_view(window,"native row oracle",GTK_WRAP_WORD_CHAR);settle_viewport();
+    const auto style=native_line_style(stock);const auto width=native_line_width(stock);
+    require(width>0 && width<=G_MAXINT/PANGO_SCALE,"Native LINE oracle width is invalid");
+    const std::unique_ptr<PangoLayout,decltype(&g_object_unref)> layout(pango_layout_new(gtk_text_view_get_ltr_context(stock)),g_object_unref);
+    pango_layout_set_text(layout.get(),source.data(),int(source.size()));pango_layout_set_width(layout.get(),width*PANGO_SCALE);
+    pango_layout_set_indent(layout.get(),gtk_text_view_get_indent(stock)*PANGO_SCALE);pango_layout_set_wrap(layout.get(),PANGO_WRAP_WORD_CHAR);
+    if (auto *tabs=gtk_text_view_get_tabs(stock)) { pango_layout_set_tabs(layout.get(),tabs);pango_tab_array_free(tabs); }
+    std::ofstream rows(directory/"rows.tsv",std::ios::binary);require(bool(rows),"Could not create native LINE oracle rows");
+    rows << "HICKORY_NATIVE_LINE_RANGES_V1\n";
+    size_t byte=0,count=0;unsigned scalar=0;
+    const auto advance=[&](size_t target) { require(target>=byte && target<=source.size(),"Native LINE oracle byte range is invalid");while(byte<target) { byte=size_t(g_utf8_next_char(source.data()+byte)-source.data());++scalar; }return scalar; };
+    for (auto *node=pango_layout_get_lines_readonly(layout.get());node;node=node->next) {
+        const auto *line=static_cast<const PangoLayoutLine *>(node->data);
+        require(line->start_index>=0 && line->length>=0,"Native LINE oracle returned a negative byte range");
+        const auto first=advance(size_t(line->start_index));const auto last=advance(size_t(line->start_index)+size_t(line->length));
+        rows << first << '\t' << last << '\t' << line->start_index << '\t' << size_t(line->start_index)+size_t(line->length) << '\n';++count;
+    }
+    rows.close();require(bool(rows),"Native LINE oracle row write failed");
+    const std::unique_ptr<GKeyFile,decltype(&g_key_file_unref)> receipt(g_key_file_new(),g_key_file_unref);
+    g_key_file_set_string(receipt.get(),"oracle","kind","whole native Pango paragraph; separate process from measured editor");
+    g_key_file_set_string(receipt.get(),"input","sha256",native_line_sha256(source).c_str());g_key_file_set_uint64(receipt.get(),"input","bytes",source.size());
+    g_key_file_set_string(receipt.get(),"native","style",style.c_str());g_key_file_set_uint64(receipt.get(),"native","rows",count);
+    require(g_key_file_save_to_file(receipt.get(),(directory/"oracle.ini").c_str(),nullptr),"Could not save native LINE oracle metadata");
+}
+
+void measure_accessible_rows(GtkWindow *window, const std::filesystem::path &input,
+    const std::filesystem::path &oracle_directory, const std::filesystem::path &directory) {
+    require(std::filesystem::create_directory(directory),"Supply a new accessible LINE measurement directory");
+    const std::unique_ptr<GKeyFile,decltype(&g_key_file_unref)> receipt(g_key_file_new(),g_key_file_unref),oracle(g_key_file_new(),g_key_file_unref);
+    const auto persist=[&] { require(g_key_file_save_to_file(receipt.get(),(directory/"measure.ini").c_str(),nullptr),"Could not save accessible LINE measurements"); };
+    const auto memory=[&](const char *phase) {
+        std::ifstream status("/proc/self/status");unsigned found=0;
+        for (std::string line;std::getline(status,line);) {
+            if(line.starts_with("VmRSS:")) { g_key_file_set_uint64(receipt.get(),phase,"rssKiB",std::stoull(line.substr(6)));++found; }
+            if(line.starts_with("VmHWM:")) { g_key_file_set_uint64(receipt.get(),phase,"processPeakRssKiB",std::stoull(line.substr(6)));++found; }
+        }
+        require(found==2,"Linux LINE measurement memory fields are incomplete");persist();
+    };
+    memory("beforeInput");const auto source=native_line_input(input);const auto input_hash=native_line_sha256(source);
+    require(g_key_file_load_from_file(oracle.get(),(oracle_directory/"oracle.ini").c_str(),G_KEY_FILE_NONE,nullptr),"Could not read native LINE oracle metadata");
+    auto *expected_hash=g_key_file_get_string(oracle.get(),"input","sha256",nullptr);require(expected_hash,"Native LINE oracle input hash is missing");
+    const bool same_input=input_hash==expected_hash;g_free(expected_hash);require(same_input,"Native LINE oracle input differs from measured source");
+    const auto scalar_count=unsigned(g_utf8_strlen(source.data(),source.size()));
+    const auto row_count=g_key_file_get_uint64(oracle.get(),"native","rows",nullptr);
+    require(row_count && row_count<=size_t(scalar_count)+1,"Native LINE oracle row count is invalid");
+    std::ifstream table(oracle_directory/"rows.tsv",std::ios::binary);std::string header;std::getline(table,header);
+    require(header=="HICKORY_NATIVE_LINE_RANGES_V1","Native LINE oracle format is unsupported");
+    std::vector<NativeLineOracleRow> expected;expected.reserve(row_count);
+    for (size_t n=0;n<row_count;++n) {
+        NativeLineOracleRow row;require(bool(table>>row.first>>row.last>>row.byte_first>>row.byte_last),"Native LINE oracle row is missing");
+        require(row.first<=row.last && row.last<=scalar_count && row.byte_first<=row.byte_last && row.byte_last<=source.size(),"Native LINE oracle range is invalid");expected.push_back(row);
+    }
+    std::string trailing;require(!(table>>trailing),"Native LINE oracle has extra records");
+    g_key_file_set_string(receipt.get(),"input","sha256",input_hash.c_str());g_key_file_set_uint64(receipt.get(),"input","bytes",source.size());
+    g_key_file_set_string(receipt.get(),"scope","memory","whole Linux probe including input and oracle records; excludes the separate native oracle process");
+    g_key_file_set_string(receipt.get(),"scope","query","direct GTKAccessibleText LINE API, not a screen-reader client");memory("inputAndOracle");
+    struct Pulse {
+        gint64 last=g_get_monotonic_time(),maximum=0;size_t count=0;guint timer=0;
+        Pulse() { timer=g_timeout_add(5,+[](gpointer value)->gboolean { auto &p=*static_cast<Pulse *>(value);const auto now=g_get_monotonic_time();p.maximum=std::max(p.maximum,now-p.last);p.last=now;++p.count;return G_SOURCE_CONTINUE; },this); }
+        void stop() { if(timer) g_source_remove(std::exchange(timer,0)); }
+        ~Pulse() { stop(); }
+    } pulse;
+    const auto began=g_get_monotonic_time();auto *editor=mount(window,source);auto *view=editor_text_view(editor);editor_set_native_wrap(editor,GTK_WRAP_WORD_CHAR);
+    capture_ready_frame(window,GTK_WIDGET(view),directory/"initial.png");g_key_file_set_int64(receipt.get(),"timing","openToPaintUs",g_get_monotonic_time()-began);
+    auto *expected_style=g_key_file_get_string(oracle.get(),"native","style",nullptr);require(expected_style,"Native LINE oracle style is missing");
+    const auto style=native_line_style(view);const bool same_style=style==expected_style;g_free(expected_style);
+    g_key_file_set_string(receipt.get(),"native","style",style.c_str());persist();require(same_style,"Native LINE oracle style differs from measured view");
+    const std::unique_ptr<HickEditorSnapshot,decltype(&hick_editor_release)> revision(hick_editor_preview_replace(editor_snapshot(editor),0,0,nullptr,0),hick_editor_release);
+    require(bool(revision),"Could not retain LINE measurement source");const auto selected=editor_source_selection(editor).value();
+    const auto x=gtk_adjustment_get_value(gtk_scrollable_get_hadjustment(GTK_SCROLLABLE(view))),y=gtk_adjustment_get_value(gtk_scrollable_get_vadjustment(GTK_SCROLLABLE(view)));
+    auto *accessible=GTK_ACCESSIBLE_TEXT(view);auto *api=GTK_ACCESSIBLE_TEXT_GET_IFACE(accessible);require(api->get_contents && api->get_contents_at,"Native accessible LINE API is unavailable");
+    memory("firstPaint");
+    if(auto *activate=api->get_contents(accessible,0,0)) g_bytes_unref(activate);
+    const auto requested=g_get_monotonic_time();const auto deadline=requested+60*G_TIME_SPAN_SECOND;
+    const unsigned prefix_length=32;const auto prefix_bytes=size_t(g_utf8_offset_to_pointer(source.data(),prefix_length)-source.data());
+    size_t readable_checks=0;bool moved=false,ready=false;unsigned first=0,last=0;
+    do {
+        while(g_main_context_iteration(nullptr,FALSE)) {}g_usleep(1000);
+        if(auto *bytes=api->get_contents_at(accessible,scalar_count-1,GTK_ACCESSIBLE_TEXT_GRANULARITY_LINE,&first,&last)) { g_bytes_unref(bytes);ready=true;break; }
+        if(auto *bytes=api->get_contents(accessible,0,prefix_length)) {
+            gsize length=0;const auto *text=g_bytes_get_data(bytes,&length);const bool matches=length==prefix_bytes && std::memcmp(text,source.data(),length)==0;g_bytes_unref(bytes);
+            require(matches,"Readable source prefix changed during LINE preparation");++readable_checks;
+            if(!moved) {
+                g_printerr("LINE_WAIT_NATIVE_INPUT time_us=%" G_GINT64_FORMAT "\n",g_get_monotonic_time());
+                const auto action=g_get_monotonic_time();g_signal_emit_by_name(view,"move-cursor",GTK_MOVEMENT_LOGICAL_POSITIONS,1,FALSE);
+                const auto forward=editor_source_selection(editor).value();require(forward.caret>selected.caret,"Native cursor did not move while LINE was pending");
+                g_signal_emit_by_name(view,"move-cursor",GTK_MOVEMENT_LOGICAL_POSITIONS,-1,FALSE);
+                g_key_file_set_int64(receipt.get(),"inputAction","rightLeftDispatchUs",g_get_monotonic_time()-action);moved=true;
+            }
+        }
+    } while(g_get_monotonic_time()<deadline);
+    pulse.stop();g_key_file_set_boolean(receipt.get(),"rows","ready",ready);g_key_file_set_uint64(receipt.get(),"rows","readablePrefixChecks",readable_checks);
+    g_key_file_set_int64(receipt.get(),"timing","lineWaitUs",g_get_monotonic_time()-requested);g_key_file_set_uint64(receipt.get(),"heartbeat","count",pulse.count);g_key_file_set_int64(receipt.get(),"heartbeat","maximumGapUs",pulse.maximum);
+    auto *busy=gtk_test_accessible_check_state(GTK_ACCESSIBLE(view),GTK_ACCESSIBLE_STATE_BUSY,TRUE);g_key_file_set_boolean(receipt.get(),"rows","busyAtReturn",busy==nullptr);g_free(busy);
+    memory("lineReady");require(ready,"Accessible LINE did not become ready within its deadline");require(readable_checks && moved,"No readable source/native input was observed while LINE was pending");
+    const auto verify_began=g_get_monotonic_time();gint64 maximum_getter=0;size_t verified=0;
+    for(const auto &row:expected) {
+        first=last=G_MAXUINT;const auto query=g_get_monotonic_time();auto *bytes=api->get_contents_at(accessible,row.first,GTK_ACCESSIBLE_TEXT_GRANULARITY_LINE,&first,&last);
+        maximum_getter=std::max(maximum_getter,g_get_monotonic_time()-query);
+        gsize size=0;const auto *text=bytes ? g_bytes_get_data(bytes,&size) : nullptr;
+        const bool matches=bytes && first==row.first && last==row.last && size==row.byte_last-row.byte_first && std::memcmp(text,source.data()+row.byte_first,size)==0;
+        if(bytes) g_bytes_unref(bytes);
+        if(!matches) {
+            g_key_file_set_uint64(receipt.get(),"mismatch","row",verified);g_key_file_set_uint64(receipt.get(),"mismatch","expectedFirst",row.first);g_key_file_set_uint64(receipt.get(),"mismatch","expectedLast",row.last);
+            g_key_file_set_uint64(receipt.get(),"mismatch","actualFirst",first);g_key_file_set_uint64(receipt.get(),"mismatch","actualLast",last);persist();require(false,"Accessible LINE differs from whole native oracle");
+        }
+        ++verified;
+    }
+    g_key_file_set_uint64(receipt.get(),"rows","verified",verified);g_key_file_set_int64(receipt.get(),"timing","verifyAllRowsUs",g_get_monotonic_time()-verify_began);g_key_file_set_int64(receipt.get(),"timing","maximumCachedGetterUs",maximum_getter);
+    check_text(editor,source);const auto after=editor_source_selection(editor).value();
+    require(hick_editor_snapshot_matches(revision.get(),editor_snapshot(editor)) && after.anchor==selected.anchor && after.caret==selected.caret,"LINE preparation changed source revision or selection");
+    require(x==gtk_adjustment_get_value(gtk_scrollable_get_hadjustment(GTK_SCROLLABLE(view))) && y==gtk_adjustment_get_value(gtk_scrollable_get_vadjustment(GTK_SCROLLABLE(view))),"LINE preparation moved the reading position");
+    capture_ready_frame(window,GTK_WIDGET(view),directory/"ready.png");memory("verified");
+    GtkWidget *weak=GTK_WIDGET(view);g_object_add_weak_pointer(G_OBJECT(view),reinterpret_cast<gpointer *>(&weak));gtk_window_set_child(window,nullptr);settle_viewport();
+    g_key_file_set_boolean(receipt.get(),"lifetime","nativeViewReleased",weak==nullptr);if(weak) g_object_remove_weak_pointer(G_OBJECT(weak),reinterpret_cast<gpointer *>(&weak));memory("afterClose");
+}
+#endif
+
 int main(int argc, char **argv) {
     g_set_prgname(argv[0]);
     if (argc == 4 && std::string_view(argv[1]) == "--measure-accessible-cache") {
@@ -6800,6 +6971,16 @@ int main(int argc, char **argv) {
         } catch (const std::exception &error) { std::cerr << error.what() << "\n"; return 1; }
     }
     try {
+        if ((argc==4 && std::string_view(argv[1])=="--accessible-row-oracle")
+            || (argc==5 && std::string_view(argv[1])=="--measure-accessible-rows")) {
+#if GTK_CHECK_VERSION(4, 22, 0) && defined(__linux__)
+            require(gtk_init_check(),"GTK could not open a display");auto *window=GTK_WINDOW(gtk_window_new());gtk_window_set_default_size(window,560,216);
+            if(argc==4) write_native_line_oracle(window,argv[2],argv[3]);else measure_accessible_rows(window,argv[2],argv[3],argv[4]);
+            gtk_window_destroy(window);return 0;
+#else
+            throw std::runtime_error("Accessible LINE measurement requires Linux GTK 4.22+");
+#endif
+        }
         if (argc == 3 && std::string_view(argv[1]) == "--wrapped-middle-only") {
             require(gtk_init_check(), "GTK could not open a display");
             g_object_set(gtk_settings_get_default(), "gtk-enable-animations", FALSE, "gtk-cursor-blink", FALSE, nullptr);

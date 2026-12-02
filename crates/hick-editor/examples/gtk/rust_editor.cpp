@@ -7,6 +7,7 @@
 #include <cmath>
 #include <cstring>
 #include <deque>
+#include <functional>
 #include <memory>
 #include <map>
 #include <limits>
@@ -2069,6 +2070,113 @@ void Editor::prepare_accessible_logical() {
 }
 #endif
 #if GTK_CHECK_VERSION(4, 22, 0)
+constexpr size_t native_paragraph_chunk_bytes = 32768;
+
+bool simple_native_ltr_paragraph(std::string_view text) {
+    bool strong = false;
+    for (const char *at=text.data(); at<text.data()+text.size(); at=g_utf8_next_char(at)) {
+        const auto c=g_utf8_get_char(at);
+        if (c=='\n' && g_utf8_next_char(at)==text.data()+text.size()) continue;
+        gunichar mirror;
+        if (c<0x20 || c==0x85 || c==0x2028 || c==0x2029 || g_unichar_get_mirror_char(c,&mirror)) return false;
+        const auto type=pango_bidi_type_for_unichar(c);
+        strong |= type==PANGO_BIDI_TYPE_L;
+        switch(type) {
+        case PANGO_BIDI_TYPE_L: case PANGO_BIDI_TYPE_EN: case PANGO_BIDI_TYPE_ES: case PANGO_BIDI_TYPE_ET:
+        case PANGO_BIDI_TYPE_CS: case PANGO_BIDI_TYPE_NSM: case PANGO_BIDI_TYPE_WS: case PANGO_BIDI_TYPE_ON:
+        case PANGO_BIDI_TYPE_BN: break;
+        default: return false;
+        }
+    }
+    return strong;
+}
+
+size_t native_paragraph_chunk_end(std::string_view text, size_t first, size_t target, size_t minimum) {
+    if (target>=text.size()) return text.size();
+    auto space=text.rfind(' ',target-1);
+    while (space!=std::string_view::npos && space>=first) {
+        const auto next=space+1;
+        if (next<=minimum) break;
+        if (g_unichar_isalnum(g_utf8_get_char(text.data()+next))) return next;
+        if (!space) break;
+        space=text.rfind(' ',space-1);
+    }
+    space=text.find(' ',target);
+    while (space!=std::string_view::npos) {
+        const auto next=space+1;
+        if (next>=text.size() || g_unichar_isalnum(g_utf8_get_char(text.data()+next))) return next;
+        space=text.find(' ',next);
+    }
+    return text.size();
+}
+
+using NativeParagraphRowSink = std::function<bool(size_t, const PangoLayoutLine *)>;
+
+bool visit_native_paragraph_rows(std::string_view text, PangoContext *context, int width, int indent,
+    GtkWrapMode wrap, PangoTabArray *tabs, const NativeParagraphRowSink &emit) {
+    if (!context || text.size()>G_MAXINT || width<=0 || width>G_MAXINT/PANGO_SCALE
+        || indent>G_MAXINT/PANGO_SCALE || indent<G_MININT/PANGO_SCALE) return false;
+    const auto layout_for = [&](std::string_view part, bool fixed_direction) {
+        std::unique_ptr<PangoLayout,decltype(&g_object_unref)> layout(pango_layout_new(context),g_object_unref);
+        pango_layout_set_text(layout.get(),part.empty() ? "" : part.data(),int(part.size()));
+        pango_layout_set_width(layout.get(),wrap==GTK_WRAP_NONE ? -1 : width*PANGO_SCALE);
+        pango_layout_set_indent(layout.get(),indent*PANGO_SCALE);
+        pango_layout_set_tabs(layout.get(),tabs);
+        pango_layout_set_wrap(layout.get(),wrap==GTK_WRAP_CHAR ? PANGO_WRAP_CHAR : wrap==GTK_WRAP_WORD ? PANGO_WRAP_WORD : PANGO_WRAP_WORD_CHAR);
+        pango_layout_set_auto_dir(layout.get(),!fixed_direction);
+        return layout;
+    };
+    const auto emit_line = [&](size_t first, size_t size, const PangoLayoutLine *line) {
+        if (line->start_index<0 || line->length<0 || size_t(line->start_index)>size
+            || size_t(line->length)>size-size_t(line->start_index)) return false;
+        return emit(first,line);
+    };
+    const bool chunked = text.size()>native_paragraph_chunk_bytes && !indent && wrap!=GTK_WRAP_NONE
+        && simple_native_ltr_paragraph(text);
+    if (!chunked) {
+        const auto layout=layout_for(text,false);
+        for (auto *node=pango_layout_get_lines_readonly(layout.get()); node; node=node->next)
+            if (!emit_line(0,text.size(),static_cast<const PangoLayoutLine *>(node->data))) return false;
+        return true;
+    }
+    struct RestoreDirection {
+        PangoContext *context; PangoDirection direction;
+        ~RestoreDirection() { pango_context_set_base_dir(context,direction); }
+    } restore{context,pango_context_get_base_dir(context)};
+    pango_context_set_base_dir(context,PANGO_DIRECTION_LTR);
+    size_t first=0;
+    while (first<text.size()) {
+        auto end=native_paragraph_chunk_end(text,first,first+std::min(native_paragraph_chunk_bytes,text.size()-first),first);
+        size_t next=first;
+        for (;;) {
+            const auto layout=layout_for(text.substr(first,end-first),true);
+            auto *lines=pango_layout_get_lines_readonly(layout.get());
+            const bool final=end==text.size();
+            if (!final && (!lines || !lines->next)) {
+                const auto target=end+std::min(std::max(native_paragraph_chunk_bytes,end-first),text.size()-end);
+                end=native_paragraph_chunk_end(text,first,target,end);
+                continue;
+            }
+            for (auto *node=lines; node; node=node->next) {
+                const auto *line=static_cast<const PangoLayoutLine *>(node->data);
+                if (!final && !node->next) {
+                    if (line->start_index<0 || size_t(line->start_index)>end-first) return false;
+                    next=first+size_t(line->start_index);
+                    break;
+                }
+                if (!emit_line(first,end-first,line)) return false;
+            }
+            if (final) next=text.size();
+            break;
+        }
+        if (next<=first) return false;
+        first=next;
+    }
+    return true;
+}
+#endif
+
+#if GTK_CHECK_VERSION(4, 22, 0)
 struct AccessibleRowsStyle {
     int width, indent; GtkWrapMode wrap; guint serial, map_serial;
     PangoDirection direction; PangoGravity gravity; PangoGravityHint hint;
@@ -2135,24 +2243,19 @@ std::vector<std::pair<unsigned,unsigned>> shape_accessible_rows(std::string_view
     pango_context_set_gravity_hint(context.get(), style.hint); pango_context_set_round_glyph_positions(context.get(), style.round);
     if (style.matrix) pango_context_set_matrix(context.get(), &*style.matrix);
     pango_cairo_context_set_font_options(context.get(), style.options.get());
-    const std::unique_ptr<PangoLayout, decltype(&g_object_unref)> layout(pango_layout_new(context.get()), g_object_unref);
-    pango_layout_set_text(layout.get(), text.data(), text.size());
-    pango_layout_set_width(layout.get(), style.wrap == GTK_WRAP_NONE ? -1 : style.width * PANGO_SCALE);
-    pango_layout_set_indent(layout.get(), style.indent * PANGO_SCALE);
-    pango_layout_set_tabs(layout.get(), style.tabs.get());
-    pango_layout_set_wrap(layout.get(), style.wrap == GTK_WRAP_CHAR ? PANGO_WRAP_CHAR : style.wrap == GTK_WRAP_WORD ? PANGO_WRAP_WORD : PANGO_WRAP_WORD_CHAR);
     std::vector<std::pair<unsigned,unsigned>> rows;
     size_t byte = 0; unsigned scalar = 0;
     const auto advance = [&](size_t target) {
         while (byte < target) { byte = size_t(g_utf8_next_char(text.data() + byte) - text.data()); ++scalar; }
         return scalar;
     };
-    for (auto *lines=pango_layout_get_lines_readonly(layout.get()); lines; lines=lines->next) {
-        const auto *line=static_cast<PangoLayoutLine *>(lines->data);
-        const auto first = advance(size_t(line->start_index));
-        const auto last = advance(size_t(line->start_index + line->length));
-        rows.emplace_back(first, last);
-    }
+    if (!visit_native_paragraph_rows(text,context.get(),style.width,style.indent,style.wrap,style.tabs.get(),
+        [&](size_t base, const PangoLayoutLine *line) {
+            const auto first=advance(base+size_t(line->start_index));
+            const auto last=advance(base+size_t(line->start_index)+size_t(line->length));
+            rows.emplace_back(first,last);
+            return true;
+        })) return {};
     return rows;
 }
 
