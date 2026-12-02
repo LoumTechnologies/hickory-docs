@@ -9520,6 +9520,12 @@ RSS reached 1119780864 bytes. The cutoff preceded pan, resize and the
 exact-source verdict. The receipts, raw samples and binary hashes are
 under `target/editor-appkit-streaming/`.
 
+The final comparison binary later replayed that same input and retained
+24 seeks and 23 inserts. Its EOF seek took 21891.12 ms and peak RSS reached
+1820491776 bytes. The host reached the disk-space cutoff during insert 24,
+before the pan, resize and exact-source checks. The input and binary hashes
+and timing log are under `target/editor-appkit-streaming/stock-blazor-128-roomy/`.
+
 ### Prepare a mounted WinForms room reconnect witness — 2026-12-02
 
 The `--room-reconnect` verifier cross-built for `net10.0-windows` with
