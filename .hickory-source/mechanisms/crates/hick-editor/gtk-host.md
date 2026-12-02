@@ -744,7 +744,8 @@ public:
     bool accessible_active = false, accessible_diff_pending = false;
     std::shared_ptr<const AccessibleSemanticIndex> accessible_semantics;
     std::shared_ptr<const AccessibleRowIndex> accessible_rows;
-    bool accessible_rows_pending = false;
+    bool accessible_rows_pending = false, accessible_logical_pending = false;
+    void prepare_accessible_logical();
     GBytes *accessible_semantic_contents(HickEditorRange line, size_t offset,
         GtkAccessibleTextGranularity granularity, unsigned *first, unsigned *last);
     Snapshot accessible_announced_source{nullptr, hick_editor_release};
@@ -2291,7 +2292,7 @@ boundary probes. It does not measure allocations or total editor work.
 
 A word query must see the complete paragraph, including text outside the mounted
 window, without rescanning that paragraph on GTK. Build native Pango cursor,
-word and sentence boundaries on the source-diff worker. Index UTF-8 byte offsets
+word and sentence boundaries on an independent logical-analysis worker. Index UTF-8 byte offsets
 alongside scalar positions so a query needs only a binary search and direct
 array lookup. Keep the normalized paragraph immutable and share its bytes with
 the returned GBytes; a large paragraph result does not copy or scan it on GTK.
@@ -2360,13 +2361,25 @@ struct AccessibleSemanticIndex {
         HickEditorRange source;
         size_t base;
         std::shared_ptr<const Payload> data;
+        size_t byte_first = 0, byte_last = 0;
     };
     std::string language;
     std::shared_ptr<const AccessibleDisplayText> display;
     DocumentCoordinates coordinates{nullptr, hick_editor_projection_close};
     std::vector<Paragraph> paragraphs;
     size_t source_read_bytes = 0, reused = 0, rebuilt = 0;
+    bool logical_ready = false;
 };
+bool accessible_paragraph_slot(AccessibleSemanticIndex &index, HickEditorRange line, size_t base,
+    std::shared_ptr<const AccessibleSemanticIndex::Payload> data = {}) {
+    size_t end;
+    if (hick_editor_projection_from_utf16(index.coordinates.get(), line.end, &end) != HICK_EDITOR_OK
+        || end < base || end > index.display->length) return false;
+    const auto first = index.display->byte_at(base); auto last = index.display->byte_at(end);
+    if (last > first && index.display->text[last - 1] == '\n') --last;
+    index.paragraphs.push_back({line, base, std::move(data), first, last});
+    return true;
+}
 std::shared_ptr<const AccessibleSemanticIndex::Payload> accessible_paragraph_data(std::string_view text, const std::string &language) {
     const auto length = size_t(g_utf8_strlen(text.data(), text.size()));
     if (text.size() > G_MAXINT || length >= G_MAXINT || text.find("\xe2\x80\xa8") != std::string_view::npos
@@ -2407,12 +2420,12 @@ std::shared_ptr<const AccessibleSemanticIndex> prepare_accessible_semantics(
                 && hick_editor_line_at(source, first, &row) == HICK_EDITOR_OK
                 && hick_editor_line_utf16(source, row, &line) == HICK_EDITOR_OK
                 && line.start == first && line.end == last && last - first > window_units) {
-                auto data = accessible_paragraph_data(text, language);
-                if (data) { result->paragraphs.push_back({line, base, std::move(data)}); ++result->rebuilt; }
+                result->paragraphs.push_back({line, base, {}, begin, end}); ++result->rebuilt;
             }
         }
         base += length + size_t(terminated); begin = end + size_t(terminated);
     }
+    result->logical_ready = result->paragraphs.empty();
     return result;
 }
 
@@ -2479,7 +2492,8 @@ std::shared_ptr<const AccessibleSemanticIndex> update_accessible_semantics(
         size_t base;
         if (accessible_paragraph_range(source, line, result->source_read_bytes)
             && hick_editor_projection_from_utf16(result->coordinates.get(), line.start, &base) == HICK_EDITOR_OK) {
-            result->paragraphs.push_back({line, base, paragraph.data}); ++result->reused;
+            if (!accessible_paragraph_slot(*result, line, base, paragraph.data)) return {};
+            if (paragraph.data) ++result->reused; else ++result->rebuilt;
         }
     }
     size_t first, last;
@@ -2491,17 +2505,97 @@ std::shared_ptr<const AccessibleSemanticIndex> update_accessible_semantics(
         if (line.end - line.start <= window_units || !accessible_paragraph_range(source, line, result->source_read_bytes)) continue;
         if (std::any_of(result->paragraphs.begin(), result->paragraphs.end(), [&](const auto &p) {
             return p.source.start == line.start && p.source.end == line.end; })) continue;
-        const auto text = read(source, line.start, line.end);
-        if (!text || hick_editor_projection_from_utf16(result->coordinates.get(), line.start, &base) != HICK_EDITOR_OK) return {};
-        result->source_read_bytes += text->size();
-        auto display = accessible_plain_text(*text);
-        if (!display.empty() && display.back() == '\n') display.pop_back();
-        auto data = accessible_paragraph_data(display, result->language);
-        if (data) { result->paragraphs.push_back({line, base, std::move(data)}); ++result->rebuilt; }
+        if (hick_editor_projection_from_utf16(result->coordinates.get(), line.start, &base) != HICK_EDITOR_OK
+            || !accessible_paragraph_slot(*result, line, base)) return {};
+        ++result->rebuilt;
     }
     std::sort(result->paragraphs.begin(), result->paragraphs.end(), [](const auto &a, const auto &b) { return a.source.start < b.source.start; });
+    result->logical_ready = std::all_of(result->paragraphs.begin(), result->paragraphs.end(), [](const auto &p) { return bool(p.data); });
     return result;
 }
+</gtkhost:copy>
+
+## Attach paragraph analysis after text admission
+
+Current normalized text must not wait for word or sentence analysis. The text
+worker plans oversized paragraph spans and reuses proven unchanged payloads,
+then admits display bytes and text notifications immediately. A separate worker
+fills missing Pango payloads from those immutable display spans. No second large
+source read or normalization is needed. GetText stays current and available
+while logical analysis is Busy. Missing logical payloads refuse independently.
+
+Admit paragraph analysis only for the exact source, language and index it was
+requested from. A late reply must not overwrite a newer text cache. Retain a
+weak native view and a strong root during delivery, with one logical job in
+flight per editor. An obsolete job can finish, then queue the latest index;
+a valid current cache remains usable even while irrelevant work is pending.
+The text trace counts planned rebuilds; the logical trace counts completed ones.
+
+<gtkhost:copy id="editor-gtk-accessible-logical-worker">
+#if GTK_CHECK_VERSION(4, 22, 0)
+struct AccessibleLogicalRequest {
+    Snapshot source;
+    std::shared_ptr<const AccessibleSemanticIndex> index;
+    GWeakRef view;
+    AccessibleLogicalRequest(Snapshot source, std::shared_ptr<const AccessibleSemanticIndex> index, GtkTextView *widget)
+        : source(std::move(source)), index(std::move(index)) { g_weak_ref_init(&view, G_OBJECT(widget)); }
+    ~AccessibleLogicalRequest() { g_weak_ref_clear(&view); }
+};
+void Editor::prepare_accessible_logical() {
+    if (!accessible_semantics || accessible_semantics->logical_ready || accessible_logical_pending
+        || !hick_editor_projection_matches(accessible_semantics->coordinates.get(), published_snapshot())) return;
+    accessible_logical_pending = true;
+    auto *task = g_task_new(nullptr, nullptr, +[](GObject *, GAsyncResult *answer, gpointer) {
+        auto &request = *static_cast<AccessibleLogicalRequest *>(g_task_get_task_data(G_TASK(answer)));
+        std::unique_ptr<AccessibleSemanticIndex> result(static_cast<AccessibleSemanticIndex *>(g_task_propagate_pointer(G_TASK(answer), nullptr)));
+        auto *widget = g_weak_ref_get(&request.view);
+        if (!widget) return;
+        if (auto *editor = static_cast<Editor *>(g_object_get_data(G_OBJECT(widget), owner_key))) {
+            const std::unique_ptr<GtkWidget, decltype(&g_object_unref)> keep(GTK_WIDGET(g_object_ref(editor->root)), g_object_unref);
+            const bool current_source = hick_editor_snapshot_matches(request.source.get(), editor->published_snapshot());
+            const bool admit = result && current_source && editor->accessible_semantics == request.index
+                && request.index->language == accessible_language(editor->view)
+                && !editor->installing && !editor->grouping && !editor->pending && !editor->preediting && !editor->ime_checkpoint;
+            if (g_getenv("HICKORY_A11Y_TRACE_DELTA"))
+                g_printerr("A11Y_LOGICAL job=%p stage=deliver time_us=%" G_GINT64_FORMAT " source=%d admitted=%d\n",
+                    static_cast<const void *>(&request), g_get_monotonic_time(), current_source, admit);
+            if (admit) editor->accessible_semantics = std::shared_ptr<const AccessibleSemanticIndex>(std::move(result));
+            editor->accessible_logical_pending = false;
+            editor->accessibility_changed();
+        }
+        g_object_unref(widget);
+    }, nullptr);
+    Snapshot source(hick_editor_preview_replace(published_snapshot(), 0, 0, nullptr, 0), hick_editor_release);
+    g_task_set_task_data(task, new AccessibleLogicalRequest(std::move(source), accessible_semantics, view),
+        +[](gpointer value) { delete static_cast<AccessibleLogicalRequest *>(value); });
+    g_task_run_in_thread(task, +[](GTask *task, gpointer, gpointer value, GCancellable *) {
+        const auto &request = *static_cast<AccessibleLogicalRequest *>(value);
+        if (g_getenv("HICKORY_A11Y_TRACE_DELTA"))
+            g_printerr("A11Y_LOGICAL job=%p stage=begin time_us=%" G_GINT64_FORMAT "\n",
+                static_cast<const void *>(&request), g_get_monotonic_time());
+        auto result = std::make_unique<AccessibleSemanticIndex>();
+        result->language = request.index->language; result->display = request.index->display;
+        result->coordinates = DocumentCoordinates(hick_editor_projection_open(request.source.get()), hick_editor_projection_close);
+        result->paragraphs = request.index->paragraphs; result->source_read_bytes = request.index->source_read_bytes;
+        result->reused = request.index->reused;
+        for (auto &paragraph : result->paragraphs) {
+            if (paragraph.data) continue;
+            const auto &text = result->display->text;
+            if (paragraph.byte_first <= paragraph.byte_last && paragraph.byte_last <= text.size()) {
+                paragraph.data = accessible_paragraph_data(std::string_view(text).substr(paragraph.byte_first,
+                    paragraph.byte_last - paragraph.byte_first), result->language);
+                if (paragraph.data) ++result->rebuilt;
+            }
+        }
+        result->logical_ready = true;
+        if (g_getenv("HICKORY_A11Y_TRACE_DELTA"))
+            g_printerr("A11Y_LOGICAL job=%p stage=end time_us=%" G_GINT64_FORMAT " rebuilt=%zu\n",
+                static_cast<const void *>(&request), g_get_monotonic_time(), result->rebuilt);
+        g_task_return_pointer(task, result.release(), +[](gpointer value) { delete static_cast<AccessibleSemanticIndex *>(value); });
+    });
+    g_object_unref(task);
+}
+#endif
 </gtkhost:copy>
 
 ## Prepare native visual ranges independently of logical analysis
@@ -2680,7 +2774,7 @@ GBytes *Editor::accessible_semantic_contents(HickEditorRange line, size_t offset
     const auto &paragraphs = accessible_semantics->paragraphs;
     auto at = std::lower_bound(paragraphs.begin(), paragraphs.end(), line.start,
         [](const auto &paragraph, size_t source) { return paragraph.source.start < source; });
-    if (at == paragraphs.end() || at->source.start != line.start || at->source.end != line.end || offset < at->base) return nullptr;
+    if (at == paragraphs.end() || at->source.start != line.start || at->source.end != line.end || offset < at->base || !at->data) return nullptr;
     const auto &data = *at->data;
     const auto length = data.bytes.size() - 1, local = offset - at->base;
     if (local > length) return nullptr;
@@ -2824,7 +2918,8 @@ void Editor::accessibility_changed() {
     if (accessible_announced_source && hick_editor_snapshot_matches(accessible_announced_source.get(), published_snapshot())
         && accessible_semantics && hick_editor_projection_matches(accessible_semantics->coordinates.get(), published_snapshot())
         && accessible_semantics->language == accessible_language(view)) {
-        gtk_accessible_update_state(GTK_ACCESSIBLE(view), GTK_ACCESSIBLE_STATE_BUSY, accessible_rows_pending, -1);
+        prepare_accessible_logical();
+        gtk_accessible_update_state(GTK_ACCESSIBLE(view), GTK_ACCESSIBLE_STATE_BUSY, accessible_rows_pending || !accessible_semantics->logical_ready, -1);
         return;
     }
     gtk_accessible_update_state(GTK_ACCESSIBLE(view), GTK_ACCESSIBLE_STATE_BUSY, TRUE, -1);
@@ -2852,7 +2947,7 @@ void Editor::accessibility_changed() {
                     static_cast<const void *>(&request), g_get_monotonic_time(), current_source, admit);
             if (admit) {
                 editor->accessible_semantics = delta->semantics;
-                if (g_getenv("HICKORY_A11Y_TRACE_DELTA")) g_printerr("A11Y_DELTA mode=%s payload_source_bytes=%zu semantic_source_bytes=%zu reused=%zu rebuilt=%zu\n",
+                if (g_getenv("HICKORY_A11Y_TRACE_DELTA")) g_printerr("A11Y_DELTA mode=%s payload_source_bytes=%zu semantic_source_bytes=%zu reused=%zu rebuild_pending=%zu\n",
                     delta->bounded ? "receipt" : "full", delta->source_bytes, delta->semantics->source_read_bytes,
                     delta->semantics->reused, delta->semantics->rebuilt);
                 const auto publish = [&](GtkAccessibleTextContentChange kind, unsigned last, const std::string &text) {
@@ -2864,7 +2959,8 @@ void Editor::accessibility_changed() {
                 publish(GTK_ACCESSIBLE_TEXT_CONTENT_CHANGE_REMOVE, delta->old_end, delta->removed);
                 publish(GTK_ACCESSIBLE_TEXT_CONTENT_CHANGE_INSERT, delta->new_end, delta->inserted);
                 editor->accessible_announced_source = Snapshot(hick_editor_preview_replace(request.after.get(), 0, 0, nullptr, 0), hick_editor_release);
-                gtk_accessible_update_state(GTK_ACCESSIBLE(widget), GTK_ACCESSIBLE_STATE_BUSY, FALSE, -1);
+                gtk_accessible_update_state(GTK_ACCESSIBLE(widget), GTK_ACCESSIBLE_STATE_BUSY,
+                    editor->accessible_rows_pending || !editor->accessible_semantics->logical_ready, -1);
                 gtk_accessible_text_update_caret_position(GTK_ACCESSIBLE_TEXT(widget));
                 gtk_accessible_text_update_selection_bound(GTK_ACCESSIBLE_TEXT(widget));
             }
@@ -11959,13 +12055,15 @@ worker can be admitted, conservative tag refusal, and prefix edit/Undo ranges.
 The current cached rows must survive obsolete style delivery; a changed source
 must refuse those rows until current paragraph analysis and layout arrive.
 The live-cache profile accepts a large input file and publishes its X11 window
-before starting a prefix edit. Its external driver waits for the second source
+before starting a prefix edit. Its external driver waits for the second logical
 worker to begin, then sends a real `x` key. Require the native readable prefix,
 source length and selection to reflect that key while analysis is Busy. Wait
 for the next native after-paint and retain its image before the same worker
 finishes. After preparation, require exact current source/text and unchanged selection. The
-external trace audit must place the observed key inside the obsolete worker's
-begin/end interval and see source rejection followed by current admission.
+external trace audit must place the observed key, paint and exact current
+GetText result inside the obsolete logical worker's begin/end interval, then
+see its source rejection followed by current logical admission. The exact text
+must be available while logical analysis remains Busy.
 Independent 5 ms heartbeats include the final interval. These are scoped
 single-key observations, not sustained-input or IME latency guarantees.
 
@@ -12457,6 +12555,13 @@ void check_accessible_live_cache(GtkWindow *window, const std::filesystem::path 
     const auto captured = g_get_monotonic_time();
     require(!nonbusy(), "Native key capture happened after preparation finished");
     g_printerr("REAL_KEY capture_us=%" G_GINT64_FORMAT " after_paint_us=%" G_GINT64_FORMAT "\n", captured, painted);
+    const auto text_until = g_get_monotonic_time() + 15 * G_TIME_SPAN_SECOND;
+    while (!text_is("Zx") && g_get_monotonic_time() < text_until) {
+        while (g_main_context_iteration(nullptr, FALSE)) {} g_usleep(1000);
+    }
+    const auto text_ready = g_get_monotonic_time();
+    require(text_is("Zx") && !nonbusy(), "Current text waited for logical paragraph analysis");
+    g_printerr("REAL_KEY text_ready_us=%" G_GINT64_FORMAT "\n", text_ready);
     const auto final_until = g_get_monotonic_time() + 30 * G_TIME_SPAN_SECOND;
     while (!nonbusy() && g_get_monotonic_time() < final_until) {
         while (g_main_context_iteration(nullptr, FALSE)) {} g_usleep(1000);
@@ -12474,6 +12579,8 @@ void check_accessible_live_cache(GtkWindow *window, const std::filesystem::path 
     g_key_file_set_int64(receipt.get(), "run", "prefixActionUs", action_done - began);
     g_key_file_set_int64(receipt.get(), "run", "realKeyObservedUs", observed);
     g_key_file_set_int64(receipt.get(), "run", "realKeyCaptureUs", captured);
+    g_key_file_set_int64(receipt.get(), "run", "currentTextReadyUs", text_ready);
+    g_key_file_set_int64(receipt.get(), "run", "throughCurrentTextUs", text_ready - began);
     g_key_file_set_int64(receipt.get(), "run", "afterPaintUs", painted);
     g_key_file_set_int64(receipt.get(), "run", "throughCurrentAdmissionUs", admitted - began);
     g_key_file_set_int64(receipt.get(), "run", "heartbeatMaxGapUs", pulse.maximum);
@@ -15067,7 +15174,7 @@ if __name__ == '__main__':
 <gtkhost:file path="crates/hick-editor/examples/gtk/verify_atspi_events.py"><gtkhost:paste select="#editor-gtk-atspi-event-processes"/><gtkhost:paste select="#editor-gtk-atspi-event-driver"/></gtkhost:file>
 
 <gtkhost:file path="crates/hick-editor/examples/gtk/rust_editor.hpp"><gtkhost:paste select="#editor-gtk-interface"/></gtkhost:file>
-<gtkhost:file path="crates/hick-editor/examples/gtk/rust_editor.cpp"><gtkhost:paste select="#editor-gtk-window"/><gtkhost:paste select="#editor-gtk-native-text"/><gtkhost:paste select="#editor-gtk-editor"/><gtkhost:paste select="#editor-gtk-document-coordinates"/><gtkhost:paste select="#editor-gtk-edits"/><gtkhost:paste select="#editor-gtk-scroll"/><gtkhost:paste select="#editor-gtk-paragraph-projection"/><gtkhost:paste select="#editor-gtk-native-wrap"/><gtkhost:paste select="#editor-gtk-balanced-prose"/><gtkhost:paste select="#editor-gtk-prose-measurements"/><gtkhost:paste select="#editor-gtk-prose-restrictions"/><gtkhost:paste select="#editor-gtk-wrap-reading"/><gtkhost:paste select="#editor-gtk-history"/><gtkhost:paste select="#editor-gtk-accessible-semantics"/><gtkhost:paste select="#editor-gtk-accessible-semantic-edits"/><gtkhost:paste select="#editor-gtk-accessible-visual-rows"/><gtkhost:paste select="#editor-gtk-accessible-semantic-queries"/><gtkhost:paste select="#editor-gtk-accessible-source"/><gtkhost:paste select="#editor-gtk-accessible-queries"/><gtkhost:paste select="#editor-gtk-accessible-attributes"/><gtkhost:paste select="#editor-gtk-accessible-actions"/><gtkhost:paste select="#editor-gtk-ime"/><gtkhost:paste select="#editor-gtk-clipboard"/><gtkhost:paste select="#editor-gtk-find"/><gtkhost:paste select="#editor-gtk-tables"/><gtkhost:paste select="#editor-gtk-equations"/><gtkhost:paste select="#editor-gtk-mathjax"/><gtkhost:paste select="#editor-gtk-collaboration"/><gtkhost:paste select="#editor-gtk-presence"/><gtkhost:paste select="#editor-gtk-mount"/><gtkhost:paste select="#editor-gtk-paragraph-api"/><gtkhost:paste select="#editor-gtk-wrap-api"/></gtkhost:file>
+<gtkhost:file path="crates/hick-editor/examples/gtk/rust_editor.cpp"><gtkhost:paste select="#editor-gtk-window"/><gtkhost:paste select="#editor-gtk-native-text"/><gtkhost:paste select="#editor-gtk-editor"/><gtkhost:paste select="#editor-gtk-document-coordinates"/><gtkhost:paste select="#editor-gtk-edits"/><gtkhost:paste select="#editor-gtk-scroll"/><gtkhost:paste select="#editor-gtk-paragraph-projection"/><gtkhost:paste select="#editor-gtk-native-wrap"/><gtkhost:paste select="#editor-gtk-balanced-prose"/><gtkhost:paste select="#editor-gtk-prose-measurements"/><gtkhost:paste select="#editor-gtk-prose-restrictions"/><gtkhost:paste select="#editor-gtk-wrap-reading"/><gtkhost:paste select="#editor-gtk-history"/><gtkhost:paste select="#editor-gtk-accessible-semantics"/><gtkhost:paste select="#editor-gtk-accessible-semantic-edits"/><gtkhost:paste select="#editor-gtk-accessible-logical-worker"/><gtkhost:paste select="#editor-gtk-accessible-visual-rows"/><gtkhost:paste select="#editor-gtk-accessible-semantic-queries"/><gtkhost:paste select="#editor-gtk-accessible-source"/><gtkhost:paste select="#editor-gtk-accessible-queries"/><gtkhost:paste select="#editor-gtk-accessible-attributes"/><gtkhost:paste select="#editor-gtk-accessible-actions"/><gtkhost:paste select="#editor-gtk-ime"/><gtkhost:paste select="#editor-gtk-clipboard"/><gtkhost:paste select="#editor-gtk-find"/><gtkhost:paste select="#editor-gtk-tables"/><gtkhost:paste select="#editor-gtk-equations"/><gtkhost:paste select="#editor-gtk-mathjax"/><gtkhost:paste select="#editor-gtk-collaboration"/><gtkhost:paste select="#editor-gtk-presence"/><gtkhost:paste select="#editor-gtk-mount"/><gtkhost:paste select="#editor-gtk-paragraph-api"/><gtkhost:paste select="#editor-gtk-wrap-api"/></gtkhost:file>
 <gtkhost:file path="crates/hick-editor/examples/gtk/mathjax_equation.cjs"><gtkhost:paste select="#editor-gtk-mathjax-helper"/></gtkhost:file>
 <gtkhost:file path="crates/hick-editor/examples/gtk/editor_room.hpp"><gtkhost:paste select="#editor-gtk-room-interface"/></gtkhost:file>
 <gtkhost:file path="crates/hick-editor/examples/gtk/editor_room.cpp"><gtkhost:paste select="#editor-gtk-room-transport"/></gtkhost:file>

@@ -6673,4 +6673,60 @@ GTK/AT-SPI/xdotool dependencies are not bundled. The driver is required: a nativ
 exit 0 without the interval/rejection audit is insufficient. Monitor post-commit
 checks with `just checks-status`.
 
+### Admit current GTK text before paragraph analysis completes — 2026-12-01
+
+The maintained source worker now prepares normalized text and paragraph span
+plans without waiting for Pango. A separate logical worker fills missing cursor,
+word and sentence payloads from shared immutable display bytes. Exact unchanged
+payloads still reuse their prior analysis. Text notifications and GetText can
+use the current source while logical analysis remains Busy. Changed paragraph
+analysis no longer rereads or normalizes the entire source line a second time.
+
+Logical admission requires current source, language and the exact text index
+requested. A late result cannot replace a newer display cache. One logical task
+per editor can remain in flight; obsolete work may finish before the current
+logical task starts. Logical Busy does not gate valid current text or reused
+paragraph payloads. Source tracing labels pending rebuild plans separately from
+completed logical rebuilds. Cached display copying/index work remains on the
+text worker and still scales with file size.
+
+The live X11 profile now waits for the second logical worker before sending the
+real `x` key. Its audit requires native observation, after-paint capture and an
+exact current GetText result before that same older logical worker finishes.
+On the unchanged 15,000,000-byte Unicode fixture:
+
+| Build | Current text ms from prefix edit | Current text ms into old logical work | Old logical work ms | Through current logical admission ms | Largest 5 ms heartbeat gap, ms |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Full | 81.102 | 47.758 | 1227.428 | 2475.654 | 27.446 |
+| ffi only | 81.068 | 47.792 | 1230.081 | 2469.891 | 17.682 |
+
+Both builds pass exact current source/GetText and caret preservation. The full
+native during-work frame was inspected and shows `Zx` with its caret after `x`.
+The older logical result delivers `source=0 admitted=0`; the final current result
+delivers `source=1 admitted=1`. These live runs execute alongside parity/logical
+checks, so single-sample timings are scoped observations, not p95 or 60 Hz bounds.
+They demonstrate text availability while Pango is still computing, not completion
+of paragraph analysis. Current logical readiness still takes roughly 2.47 s.
+
+Full/plain native profiles pass all 50 stock comparisons, sparse byte slices,
+source-edit/Undo and retained-data checks. Both row-worker audits still see six
+requests queued/released and a discarded close-pending completion. Full logical
+40 and short-corpus 490 comparisons pass. External full astral/selected-emoji
+and plain Return replay pass exact text/events through history. Every accepted
+process terminates without timeout. A private control bypasses the logical
+admission predicate: native final text recovers and exits 0, but the external
+audit exits 1 because obsolete logical work was admitted. That unsafe control
+is an ignored artifact only.
+
+Logical-worker close-pending cleanup, cancellation, sustained input/memory bounds,
+tagged or oversized separator models, broader style/geometry coverage and native
+Apple/Windows checks remain open. The full goal is not complete.
+
+Transfer ignored `target/editor-handoff/gtk-independent-text.tar.gz` separately
+(147 payloads; SHA-256 `50af3c424022d07b812667eb12f6f7752edc60f3d550bcae12297759412fe1d1`). It retains exact final/control source and
+probes, both Rust libraries, API/input, native captures/results, rejected-control
+traceback and replay/audit/build helpers. Dependencies are not bundled. The
+external interval/rejection audit remains required in addition to native exit 0.
+Monitor post-commit checks with `just checks-status`.
+
 </book:doc>

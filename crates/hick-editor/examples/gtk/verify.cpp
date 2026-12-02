@@ -4990,6 +4990,13 @@ void check_accessible_live_cache(GtkWindow *window, const std::filesystem::path 
     const auto captured = g_get_monotonic_time();
     require(!nonbusy(), "Native key capture happened after preparation finished");
     g_printerr("REAL_KEY capture_us=%" G_GINT64_FORMAT " after_paint_us=%" G_GINT64_FORMAT "\n", captured, painted);
+    const auto text_until = g_get_monotonic_time() + 15 * G_TIME_SPAN_SECOND;
+    while (!text_is("Zx") && g_get_monotonic_time() < text_until) {
+        while (g_main_context_iteration(nullptr, FALSE)) {} g_usleep(1000);
+    }
+    const auto text_ready = g_get_monotonic_time();
+    require(text_is("Zx") && !nonbusy(), "Current text waited for logical paragraph analysis");
+    g_printerr("REAL_KEY text_ready_us=%" G_GINT64_FORMAT "\n", text_ready);
     const auto final_until = g_get_monotonic_time() + 30 * G_TIME_SPAN_SECOND;
     while (!nonbusy() && g_get_monotonic_time() < final_until) {
         while (g_main_context_iteration(nullptr, FALSE)) {} g_usleep(1000);
@@ -5007,6 +5014,8 @@ void check_accessible_live_cache(GtkWindow *window, const std::filesystem::path 
     g_key_file_set_int64(receipt.get(), "run", "prefixActionUs", action_done - began);
     g_key_file_set_int64(receipt.get(), "run", "realKeyObservedUs", observed);
     g_key_file_set_int64(receipt.get(), "run", "realKeyCaptureUs", captured);
+    g_key_file_set_int64(receipt.get(), "run", "currentTextReadyUs", text_ready);
+    g_key_file_set_int64(receipt.get(), "run", "throughCurrentTextUs", text_ready - began);
     g_key_file_set_int64(receipt.get(), "run", "afterPaintUs", painted);
     g_key_file_set_int64(receipt.get(), "run", "throughCurrentAdmissionUs", admitted - began);
     g_key_file_set_int64(receipt.get(), "run", "heartbeatMaxGapUs", pulse.maximum);
