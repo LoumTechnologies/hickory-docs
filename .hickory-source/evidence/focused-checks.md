@@ -9638,6 +9638,25 @@ filesystem observer verified exactly one `q` insertion and every
 original byte, including CRLF. The focused test passed with zero
 failures or skips. The observer source, binary hashes, key trace and
 result bundle are under `target/editor-ios-save-shortcut/direct-shortcut/`
-and its parent. The closed-menu keyboard route remains open.
+and its parent. The closed-menu keyboard route failed in this build.
+
+### Save from the focused iOS editor with Command-S — 2026-12-02
+
+At `22671be83`, the workspace's focused SwiftUI scene registers Save.
+The strict keyboard replay passed first in a small SwiftUI scene launcher
+linked to cached workspace code and then in the full Rust-enabled iOS app
+built by Xcode. The full app used a test-only observer for UIKit key events.
+
+XCTest typed `q` into the Rust editor for the 224418-byte CRLF Markdown
+fixture. It observed the dirty tab and confirmed the File menu was closed.
+UIKit reported press and release events for HID usage 22, `s`, with the
+Command modifier. The shortcut cleared the dirty tab. A separate file
+observer verified exactly one `q` insertion and every original byte,
+including the CRLF line endings.
+
+The full app run passed one test with zero failures or skips. The result
+bundle and hashes are under
+`target/editor-ios-save-shortcut/full-scene-command-retry/`. The UIKit
+trace is `target/editor-ios-save-shortcut/full-scene-command-retry-events.log`.
 
 </book:doc>
