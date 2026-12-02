@@ -6729,17 +6729,29 @@ void check_wrapped_middle(GtkWindow *window, const std::filesystem::path &direct
         gtk_text_view_scroll_to_iter(view, &point, 0, TRUE, 0, 0); settle_viewport();
         const auto stem = directory/(embedded ? "middle-rust" : "middle-stock");
         capture_ready_frame(window, GTK_WIDGET(window), stem.string()+"-ready-window.png");
-        GdkRectangle visible; gtk_text_view_get_visible_rect(view, &visible);
-        std::vector<size_t> hits;
-        for (int y : {24, 72, 120, 168}) for (int x : {40, 160, 320, 480}) {
-            GtkTextIter hit; gtk_text_view_get_iter_at_location(view, &hit, visible.x + x, visible.y + y);
-            const auto n = gtk_text_iter_get_offset(&hit);
-            hits.push_back(editor ? editor_source_offset(editor,n).value() : fixture.native_source.at(n));
+        GdkRectangle visible;
+        const auto read_hits = [&] {
+            gtk_text_view_get_visible_rect(view, &visible);
+            std::vector<size_t> hits;
+            for (int y : {24, 72, 120, 168}) for (int x : {40, 160, 320, 480}) {
+                GtkTextIter hit; gtk_text_view_get_iter_at_location(view, &hit, visible.x + x, visible.y + y);
+                const auto n = gtk_text_iter_get_offset(&hit);
+                hits.push_back(editor ? editor_source_offset(editor,n).value() : fixture.native_source.at(n));
+            }
+            return hits;
+        };
+        auto hits = read_hits();
+        const auto ready_deadline = g_get_monotonic_time() + 5 * G_TIME_SPAN_SECOND;
+        size_t readiness_polls = 0;
+        while (editor && hits != stock_hits && g_get_monotonic_time() < ready_deadline) {
+            settle_viewport();
+            capture_ready_frame(window, GTK_WIDGET(window), {});
+            hits = read_hits(); ++readiness_polls;
         }
         const auto pixels = capture_physical_text_view(window, view, stem.string()+".png", stem.string()+".node");
         std::ofstream receipt(stem.string()+".txt"); receipt << "target=" << target << "\nhead=" << (editor ? editor_source_offset(editor,0).value() : 0)
             << "\ntail=" << (editor ? editor_source_offset(editor,gtk_text_buffer_get_char_count(buffer)).value() : fixture.native_source.back())
-            << "\nvisibleY=" << visible.y << "\n";
+            << "\nvisibleY=" << visible.y << "\nreadinessPolls=" << readiness_polls << "\n";
         for (auto hit : hits) receipt << "hit=" << hit << "\n";
         if (!embedded) { stock_hits=hits; stock_pixels=pixels; }
         else {
@@ -6748,6 +6760,8 @@ void check_wrapped_middle(GtkWindow *window, const std::filesystem::path &direct
             size_t different = 0; for (size_t n=0;n<std::min(pixels.size(),stock_pixels.size());n+=4)
                 if (!std::equal(pixels.begin()+n,pixels.begin()+n+4,stock_pixels.begin()+n)) ++different;
             std::ofstream result(directory/"comparison.txt"); result << "hitGridMatches=" << (hits==stock_hits) << "\nrasterDimensionsMatch=" << (pixels.size()==stock_pixels.size()) << "\nrasterDifferentPixels=" << different << "\n"; result.close();
+            const auto selection = editor_source_selection(editor);
+            require(selection && selection->anchor == target && selection->caret == target, "Middle row arrival changed the authored caret");
             require(hits==stock_hits, "Middle source hit grid differs from stock");
             require(pixels==stock_pixels, "Middle physical raster differs from stock");
         }

@@ -386,6 +386,58 @@ Wayland, and other explicitly unverified cases in the record remain visible
 follow-ups. Platform variants such as Android ARM/16 KB pages are additional
 unverified configurations, not evidence that the tested x86_64 emulator failed.
 
+### Preserve the authored top caret when native GTK rows arrive — 2026-12-01
+
+The private v11 port now passes the maintained interior probe at 10/33/50/67/90
+percent. Each run preserves the collapsed authored caret, all sixteen stock
+source hits, source bytes and exact physical RGBA (zero differing pixels).
+The maintained diagnostic now allows up to five seconds for background rows to
+reach the independently observed stock hit grid, records readiness polls, and
+checks that the authored caret is unchanged. It never reissues the scroll or
+moves the caret during this wait. Exact raster remains a separate assertion.
+The old v7 candidate still fails the same updated diagnostic with 35,529 differing
+pixels, so the readiness allowance does not turn that defect into a pass.
+
+Tracing the native adjustment identified the error more precisely than a phase
+constant. Stock finished at adjustment/caret Y 23,281/23,281. The previous port
+finished at 3,088/3,089. A captured native stack resolves the adjustment write to
+Hickory's `apply_viewport` through `synchronize_scroll`, rather than a later stock
+GTK scroll. Row delivery occurred after native caret placement: reprojection
+retained the provisional display-line start with a fifteen-pixel inset, which
+landed on the preceding corrected row. Waiting for an initial painted frame
+alone did not fix it.
+
+The v11 prototype preserves the selected authored character when a collapsed
+native caret is exactly at the viewport top during row reconciliation. Other
+reading anchors remain on the existing path. It also retries native-row
+preparation after width allocation and derives interior text phase from a
+visible source row's global Pango origin and local native rectangle, using
+Pango pixel rounding. Rounded/floored omitted-origin-only and earlier anchor
+experiments remain archived failures; do not substitute them for this behavior.
+
+The five final interior runs use zero or one readiness poll. EOF RTL and
+Arabic-numeral-before-bracket controls also pass strict raster/geometry, and the
+accessible visual profile passes all 125 stock comparisons with six balanced
+worker requests/releases and widget-gone rejection after close. All eight v11
+native processes exit zero without timeout and reap their X servers. The v7
+negative exits one without timeout and also reaps its X server. These are plain
+X11/Cairo, fixed-font scoped results; no production rendering path changed.
+
+Before integrating, verify non-top caret/selection reading anchors, user scrolling
+while the cache arrives, resize/style/source invalidation, general paragraphs,
+font/scale/spacing, IME and peers. The full platform and large-workload goal
+remains open. The diagnostic change is maintained in `gtk-host.md`; private host
+changes still need explained owning fragments and focused integration checks.
+
+Transfer ignored `target/editor-handoff/gtk-interior-caret-anchor.tar.gz`
+separately if needed; SHA-256
+`44b257b3bd89884710c0277770e33b7a68e08c7d5f47273fa27ffcf0e32a782e`.
+It retains v8–v11 sources/binaries, stack and scroll observations, private probes,
+final passing and negative receipts, a v7-to-v11 review diff and build/run/audit
+helpers. Existing GTK SDK/plain Rust dependencies are not bundled. Git carries
+the updated diagnostic and Mac handoff, not this Linux archive. Leave broad
+regression monitoring to the maintainer through `just checks-status`.
+
 ### Reproduce interior GTK geometry after a painted frame — 2026-12-01
 
 The maintained verifier now exposes `--wrapped-middle-only NEW_DIRECTORY`.
