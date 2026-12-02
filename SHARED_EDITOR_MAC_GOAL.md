@@ -378,6 +378,26 @@ Wayland, and other explicitly unverified cases in the record remain visible
 follow-ups. Platform variants such as Android ARM/16 KB pages are additional
 unverified configurations, not evidence that the tested x86_64 emulator failed.
 
+### Verify GTK style rejection and retain memory scope — 2026-12-02
+
+Continue from this checkpoint and `bbf37b048`. Five focused native GTK runs pass,
+including plain/full-feature history restoration after an indent change. An
+independent Pango oracle changes the first row end from 66 to 65; restored source,
+selection and accessible LINE bytes match. Removing only the style guard makes
+the same evaluator fail at the intended reuse assertion.
+
+Wrapped-input receipts include sampled whole-process RSS and raw reported VmHWM,
+plus the largest reported sample (163088 KiB long-word, 322588 KiB Unicode).
+These include fixtures, history, workers and renderer; do not interpret them as
+isolated editor usage, per-phase peaks or proof of leak freedom. Continue the
+original platform, performance and memory requirements below.
+
+Transfer `target/editor-handoff/gtk-style-restore-memory.tar.gz` separately,
+SHA-256 `51e6fca6aef88de272f90ebcce788a79337dff43644627f6600c96645d7091a2`.
+Its manifest records final source/runtime hashes and six terminal receipts.
+Native Apple and Windows verification remains pending; this Linux checkpoint
+adds a safety witness and telemetry, not all-platform completion.
+
 ### Reuse active GTK layout for exact history restoration — 2026-12-02
 
 After successful source-authorized Undo, the editor can reuse complete active

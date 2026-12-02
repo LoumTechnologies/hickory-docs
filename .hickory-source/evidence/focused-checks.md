@@ -8473,4 +8473,36 @@ SDK/Rust dependencies are not bundled. Native Apple/Windows and the full shared
 editor requirements remain open; monitor broad post-commit checks with
 `just checks-status`.
 
+### Verify GTK history style rejection and sample process memory — 2026-12-02
+
+The focused native Undo witness changes GtkTextView indent from 0 to 13 after
+an edit. Independent full Pango layout changes the first row end from scalar
+66 to 65. Plain and full-feature builds reject active-row reuse, restore exact
+source and selection, and expose matching accessible LINE bytes for the new
+style. Both release the native view. A diagnostic reuse counter makes admission
+observable; this checkpoint adds no production layout optimization.
+
+A controlled adapter removes only the native-style equality guard. The same
+final evaluator exits 1 with `Undo reused a layout for a different native style`.
+Five positive processes (long-word, 15 MB Unicode, plain/full style, and completed
+foreign-source fallback) exit 0. All six terminate without timeout and release
+their owned Xvfb process with exit 0.
+
+Wrapped-input receipts now sample raw process VmRSS and reported VmHWM outside
+the action timers, retaining the largest reported value across samples. The
+long-word run reports 139472 KiB RSS before input, 162176 KiB after close and
+163088 KiB largest reported. Unicode reports 138952 KiB before input, 260268 KiB
+after close and 322588 KiB largest reported. Raw reported VmHWM can decrease
+between samples and is preserved as reported. These figures include fixtures,
+expected bytes, history, workers, renderer and allocator retention; they establish
+neither editor-only memory, per-phase peaks, leak freedom nor a memory improvement.
+
+Transfer `target/editor-handoff/gtk-style-restore-memory.tar.gz` separately;
+SHA-256 `51e6fca6aef88de272f90ebcce788a79337dff43644627f6600c96645d7091a2`.
+The manifest identifies final sources, binaries and Rust runtime hashes, and the
+archive contains raw receipts, captures, fixtures, unsafe control source and replay
+helpers. SDK and Rust shared libraries are not bundled. Native Apple/Windows
+checks and the full shared-editor goal remain open. Use `just checks-status`
+to monitor broad post-commit checks.
+
 </book:doc>

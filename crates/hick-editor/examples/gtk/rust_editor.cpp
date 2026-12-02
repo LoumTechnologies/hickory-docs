@@ -2337,6 +2337,7 @@ bool Editor::restore(const Checkpoint &point) {
         g_object_set_data(G_OBJECT(view),"hickory-test-native-complete",GINT_TO_POINTER(2));
         g_object_set_data_full(G_OBJECT(view),"hickory-test-native-hash",g_strdup(native_rows->audit_hash.c_str()),g_free);
         g_object_set_data(G_OBJECT(view),"hickory-test-native-result",GINT_TO_POINTER(2));
+        g_object_set_data(G_OBJECT(view),"hickory-test-native-restore-reuses",GUINT_TO_POINTER(GPOINTER_TO_UINT(g_object_get_data(G_OBJECT(view),"hickory-test-native-restore-reuses"))+1));
         if(g_getenv("HICKORY_EDITOR_TRACE_LAYOUT"))g_printerr("NATIVE_RESTORE_REUSE rows=%zu\n",native_rows->starts.size());
     }
     return show_checkpoint(point);
