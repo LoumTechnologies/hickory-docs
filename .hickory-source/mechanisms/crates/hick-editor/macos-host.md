@@ -10459,6 +10459,12 @@ between samples. The driver reads the selection without exporting the full
 document on the timed path. Measurements include bitmap rendering and exclude
 PNG encoding, Hickory parsing and rich projections.
 
+Measure clip panning through an AppKit bitmap when the document exceeds
+the viewport. Move on the vertical axis when available and use the horizontal
+axis for a single unwrapped row. A pan must move the clip without moving the
+source caret. Alternate window widths for every workload and keep the
+individual samples for comparing variation between runs.
+
 For wrapping, run the same replay on the demo's authored lines and on short
 and long single-line prose and code fixtures. Give the synthetic cases explicit
 prose and code ranges, including after a source edit. Their first bitmap can
@@ -10670,35 +10676,73 @@ Report the cost of returning to a measured width.
         }
         func ms(_ time: Double) -> String { String(format: "%.2f ms", time * 1000) }
         func p95(_ times: [Double]) -> Double { times.sorted()[Int(ceil(0.95 * Double(times.count))) - 1] }
+        func report(_ operation: String, _ times: [Double]) {
+            guard !times.isEmpty else { return }
+            print("\(operation) and render p95 \(ms(p95(times)))")
+            print("\(operation) samples: \(times.map(ms).joined(separator: ", "))")
+        }
         print("\(wrapping?.rawValue ?? (rust ? "Rust SwiftUI" : "AppKit")), \(text.utf8.count) bytes, \(samples) samples")
-        print("mount and render \(ms(open)), jump and render p95 \(ms(p95(jumps))), insert and render p95 \(ms(p95(edits)))")
+        print("mount and render \(ms(open))")
+        report("jump", jumps)
+        report("insert", edits)
         if let settledWrap { print("mount and settled wrap render \(ms(settledWrap))") }
-        if !settledEdits.isEmpty { print("insert and settled wrap render p95 \(ms(p95(settledEdits)))") }
-        if wrapping != nil {
-            let selection = surface.selection()
-            var resizes: [Double] = []
-            var settledResizes: [Double] = []
-            let widths: [CGFloat] = [320, 480, 720, 560]
+        report("insert and settled wrap", settledEdits)
+
+        let selection = surface.selection()
+        let clip = surface.scroll.contentView
+        let viewport = clip.bounds
+        let document = clip.documentRect
+        let verticalPan = document.height > viewport.height
+        if verticalPan || document.width > viewport.width {
+            let current = verticalPan ? viewport.minY : viewport.minX
+            let lower = verticalPan ? document.minY : document.minX
+            let page = verticalPan ? viewport.height : viewport.width
+            let upper = (verticalPan ? document.maxY : document.maxX) - page
+            let destination = current > lower ? max(lower, current - page / 2) : min(upper, current + page / 2)
+            var alternate = viewport.origin
+            if verticalPan { alternate.y = destination } else { alternate.x = destination }
+            var pans: [Double] = []
             for sample in 0..<samples {
                 let start = ProcessInfo.processInfo.systemUptime
                 try autoreleasepool {
-                    window.setContentSize(NSSize(width: widths[sample % widths.count], height: 220))
-                    surface.container.layoutSubtreeIfNeeded()
+                    let before = clip.bounds.origin
+                    clip.scroll(to: sample.isMultiple(of: 2) ? alternate : viewport.origin)
+                    surface.scroll.reflectScrolledClipView(clip)
                     _ = try render(surface)
-                    resizes.append(ProcessInfo.processInfo.systemUptime - start)
-                    guard surface.selection() == selection else { throw CaptureError.benchmarkReplay }
+                    pans.append(ProcessInfo.processInfo.systemUptime - start)
+                    guard clip.bounds.origin != before, surface.selection() == selection else {
+                        throw CaptureError.editBoundary("benchmark clip pan and selection")
+                    }
                 }
-                #if HICKORY_RUST_HOST
-                if measuresSingleLine {
-                    try await renderSettledSingleLine(surface)
-                    settledResizes.append(ProcessInfo.processInfo.systemUptime - start)
-                    guard surface.selection() == selection else { throw CaptureError.benchmarkReplay }
-                }
-                #endif
             }
-            print("resize and render p95 \(ms(p95(resizes)))")
-            if !settledResizes.isEmpty { print("resize and settled wrap render p95 \(ms(p95(settledResizes)))") }
+            report(verticalPan ? "vertical clip pan" : "horizontal clip pan", pans)
         }
+
+        var resizes: [Double] = []
+        var settledResizes: [Double] = []
+        let widths: [CGFloat] = [320, 480, 720, 560]
+        for sample in 0..<samples {
+            let start = ProcessInfo.processInfo.systemUptime
+            try autoreleasepool {
+                let target = NSSize(width: widths[sample % widths.count], height: 220)
+                window.setContentSize(target)
+                surface.container.layoutSubtreeIfNeeded()
+                _ = try render(surface)
+                resizes.append(ProcessInfo.processInfo.systemUptime - start)
+                guard window.contentView?.bounds.size == target, surface.selection() == selection else {
+                    throw CaptureError.editBoundary("benchmark resize and selection")
+                }
+            }
+            #if HICKORY_RUST_HOST
+            if measuresSingleLine {
+                try await renderSettledSingleLine(surface)
+                settledResizes.append(ProcessInfo.processInfo.systemUptime - start)
+                guard surface.selection() == selection else { throw CaptureError.benchmarkReplay }
+            }
+            #endif
+        }
+        report("resize", resizes)
+        report("resize and settled wrap", settledResizes)
         guard surface.readState().0.utf8.elementsEqual(text.utf8) else {
             throw CaptureError.editBoundary("benchmark source byte recovery")
         }

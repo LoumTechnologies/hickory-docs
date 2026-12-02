@@ -9000,4 +9000,47 @@ enabled input sources were U.S. and the character palette. A system
 composition input method, external accessibility and native Windows checks
 remain open.
 
+The focused workspace build later completed with the full Xcode toolchain
+after freeing build space. Three selected macOS XCTest cases passed.
+`testMountedRustWorkspaceEditsAndGuardedSave` exercised edit authority,
+composition, history and source synchronization.
+`testMountedRustWorkspaceFlowsInlineMathThroughProse` and
+`testMountedRustWorkspaceProjectsVisibleTablesAndEquations` exercised the
+mounted WebKit renderer, checked actual KaTeX output, and verified table
+edits, source reveal, stale widget refusal and viewport anchoring.
+The automatic large plain-file case requires the runtime override to be
+unset. It passed in a separate `xcrun xctest` invocation of the same bundle.
+Its initial, readable prefix is explicitly read-only while the engine
+prepares the full source. The test proves exact revision adoption and input
+after promotion. The handoff between those views still leaves a gap in
+immediate editing and view continuity.
+
+### Measure clip panning and resize on the Mac — 2026-12-02
+
+The AppKit comparison now records all 24 samples for navigation, insertion,
+clip panning and resize. It verifies the clip origin actually changes during
+each pan and the window takes the requested width during each resize.
+Both operations preserve the source selection. The final byte check follows
+all operations. Clip panning uses the programmatic scroll-view path and the
+timers end after an AppKit bitmap. They exclude input hardware and compositor
+latency. The memory sample is process peak RSS. These runs overlapped the
+focused workspace build.
+
+The binary and input hashes, commands, statuses and raw samples are under
+`target/editor-host-mac.MzwC8T/workloads-v2/`. The four Rust workloads and
+the stock Blazor run exited 0. The wrapping replay also exited 0 across its
+authored-line, prose and code fixtures, with separate timings for settled
+wrapped rows. In the main workload replay, the Rust Unicode line used
+horizontal panning. The other completed cases used vertical panning.
+Each of the three large stock runs exceeded a 60-second observation window
+and produced no timing. The runner terminated and reaped each process group.
+
+| Workload | Mount ms | Seek p95 ms | Insert p95 ms | Pan p95 ms | Resize p95 ms | Peak RSS bytes |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Stock Blazor | 326.22 | 3.39 | 3.09 | 1.37 | 3.33 | 83001344 |
+| Rust Blazor | 120.39 | 1.12 | 0.89 | 0.54 | 1.45 | 53624832 |
+| Rust Blazor ×128 | 101.08 | 1.17 | 0.78 | 0.55 | 1.54 | 153829376 |
+| Rust million CRLF rows | 91.33 | 0.59 | 0.56 | 0.51 | 1.41 | 102547456 |
+| Rust one Unicode line | 105.32 | 1.72 | 1.57 | 0.53 | 1.21 | 107872256 |
+
 </book:doc>
