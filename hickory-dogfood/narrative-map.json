@@ -144041,6 +144041,30 @@
       "original_range": null
     },
     {
+      "id": "editor-gtk-wrapped-input-prepare",
+      "output": "crates/hick-editor/examples/gtk/verify.cpp",
+      "page": ".hickory-source/mechanisms/crates/hick-editor/gtk-host.md",
+      "symbol": "Prepare a native after-paint and onscreen source-caret measurement for an oversized wrapped paragraph",
+      "basis": "explained-behavior",
+      "original_range": null
+    },
+    {
+      "id": "editor-gtk-wrapped-input-actions",
+      "output": "crates/hick-editor/examples/gtk/verify.cpp",
+      "page": ".hickory-source/mechanisms/crates/hick-editor/gtk-host.md",
+      "symbol": "Measure actual wrapped typing and Undo while checking atomic publication exact bytes selection and native bounds",
+      "basis": "explained-behavior",
+      "original_range": null
+    },
+    {
+      "id": "editor-gtk-wrapped-input-settle",
+      "output": "crates/hick-editor/examples/gtk/verify.cpp",
+      "page": ".hickory-source/mechanisms/crates/hick-editor/gtk-host.md",
+      "symbol": "Preserve restored reading or newer cursor intent through late rows and verify native view release",
+      "basis": "explained-behavior",
+      "original_range": null
+    },
+    {
       "id": "editor-gtk-native-row-reachability",
       "output": "crates/hick-editor/examples/gtk/rust_editor.cpp",
       "page": ".hickory-source/mechanisms/crates/hick-editor/gtk-host.md",

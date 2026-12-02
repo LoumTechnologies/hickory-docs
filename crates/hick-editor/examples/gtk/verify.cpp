@@ -19,6 +19,7 @@
 #include <iterator>
 #include <memory>
 #include <source_location>
+#include <tuple>
 #include <utility>
 #include <stdexcept>
 #include <string>
@@ -7219,8 +7220,133 @@ void check_accessible_prefix_reads(const std::filesystem::path &directory) {
 }
 #endif
 
+#if GTK_CHECK_VERSION(4, 22, 0) && defined(__linux__)
+void measure_wrapped_input(GtkWindow *window, const std::filesystem::path &input, const std::filesystem::path &directory) {
+    require(std::filesystem::create_directory(directory),"Supply a new wrapped input directory");
+    g_object_set(gtk_settings_get_default(),"gtk-enable-animations",FALSE,"gtk-cursor-blink",FALSE,nullptr);
+    const auto source=native_line_input(input);const auto *interruption=g_getenv("HICKORY_TEST_WRAPPED_INTERRUPT");
+    require(!interruption || std::string_view(interruption)=="cursor","Unknown wrapped input interruption");
+    const std::unique_ptr<GKeyFile,decltype(&g_key_file_unref)> receipt(g_key_file_new(),g_key_file_unref);
+    const auto save=[&] { require(g_key_file_save_to_file(receipt.get(),(directory/"input.ini").c_str(),nullptr),"Could not save wrapped input observations"); };
+    g_key_file_set_string(receipt.get(),"scope","input",native_line_sha256(source).c_str());
+    g_key_file_set_string(receipt.get(),"scope","actions","native outer user action with insert-at-cursor and Undo API; not physical keys or system IME");
+    g_key_file_set_string(receipt.get(),"scope","interruption",interruption ? interruption : "none");
+    g_key_file_set_boolean(receipt.get(),"scope","animationsEnabled",FALSE);
+    g_key_file_set_string(receipt.get(),"scope","paint","GTK after-paint plus valid view snapshot and onscreen mapped insertion mark; cursor blink disabled");
+    const auto open=g_get_monotonic_time();auto *editor=mount(window,source);auto *view=editor_text_view(editor);editor_set_native_wrap(editor,GTK_WRAP_WORD_CHAR);
+    auto *buffer=gtk_text_view_get_buffer(view);const auto length=hick_editor_utf16_length(editor_snapshot(editor));
+    const auto target_at=[&](size_t byte) {
+        while((static_cast<unsigned char>(source[byte])&0xc0)==0x80)--byte;
+        size_t target=0;require(hick_editor_byte_to_utf16(editor_snapshot(editor),byte,&target)==HICK_EDITOR_OK,"Could not map wrapped input target");return target;
+    };
+    const auto quarter=target_at(source.size()/4),middle=target_at(source.size()/2);
+    const auto caret_visible=[&](size_t target) {
+        GtkTextIter at;gtk_text_buffer_get_iter_at_mark(buffer,&at,gtk_text_buffer_get_insert(buffer));
+        require(editor_source_offset(editor,gtk_text_iter_get_offset(&at))==std::optional<size_t>(target),"Native insertion mark maps to another source offset");
+        GdkRectangle cursor,weak,visible;gtk_text_view_get_cursor_locations(view,&at,&cursor,&weak);gtk_text_view_get_visible_rect(view,&visible);
+        return cursor.height>0 && cursor.y+cursor.height>visible.y && cursor.y<visible.y+visible.height
+            && cursor.x+std::max(1,cursor.width)>=visible.x && cursor.x<=visible.x+visible.width;
+    };
+    const auto require_visible_caret=[&](size_t target) { require(caret_visible(target),"Wrapped source caret is outside the painted native viewport"); };
+    const auto paint_input=[&](size_t target,const std::filesystem::path &path) {
+        const auto until=g_get_monotonic_time()+500*G_TIME_SPAN_MILLISECOND;
+        auto *clock=gtk_widget_get_frame_clock(GTK_WIDGET(view));require(clock,"Wrapped input has no native frame clock");
+        do {
+            bool painted=false;const auto handler=g_signal_connect(clock,"after-paint",G_CALLBACK(+[](GdkFrameClock *,gpointer data) { *static_cast<bool *>(data)=true; }),&painted);
+            gtk_widget_queue_draw(GTK_WIDGET(view));gdk_frame_clock_request_phase(clock,GDK_FRAME_CLOCK_PHASE_AFTER_PAINT);
+            while(!painted && g_get_monotonic_time()<until) { while(g_main_context_iteration(nullptr,FALSE)){}if(!painted)g_usleep(1000); }
+            g_signal_handler_disconnect(clock,handler);require(painted,"Wrapped native frame did not finish within its deadline");
+            if(!capture_widget(window,GTK_WIDGET(view),path,true).empty() && caret_visible(target))return;
+        }while(g_get_monotonic_time()<until);
+        require(false,"Wrapped caret did not become visible within 500 ms");
+    };
+    const auto ready=[&] {
+        const auto until=g_get_monotonic_time()+60*G_TIME_SPAN_SECOND;
+        while(GPOINTER_TO_INT(g_object_get_data(G_OBJECT(view),"hickory-test-native-result"))!=2 && g_get_monotonic_time()<until) { while(g_main_context_iteration(nullptr,FALSE)){}g_usleep(1000); }
+        require(GPOINTER_TO_INT(g_object_get_data(G_OBJECT(view),"hickory-test-native-result"))==2 && GPOINTER_TO_INT(g_object_get_data(G_OBJECT(view),"hickory-test-native-complete"))==2,"Current native rows did not become complete");
+    };
+    const auto reading=[&] {
+        GdkRectangle visible,glyph;GtkTextIter at;gtk_text_view_get_visible_rect(view,&visible);
+        gtk_text_view_get_iter_at_location(view,&at,visible.x,visible.y);gtk_text_view_get_iter_location(view,&at,&glyph);
+        const auto offset=editor_source_offset(editor,gtk_text_iter_get_offset(&at));require(bool(offset),"Reading glyph has no source mapping");
+        return std::tuple{*offset,visible.x-glyph.x,visible.y-glyph.y};
+    };
+    struct Pulse { gint64 last=g_get_monotonic_time(),maximum=0;guint timer=0;
+        Pulse() { timer=g_timeout_add(5,+[](gpointer value)->gboolean { auto &p=*static_cast<Pulse *>(value);const auto now=g_get_monotonic_time();p.maximum=std::max(p.maximum,now-p.last);p.last=now;return G_SOURCE_CONTINUE; },this); }
+        void stop() { if(timer)g_source_remove(std::exchange(timer,0));maximum=std::max(maximum,g_get_monotonic_time()-last); }
+        ~Pulse() { if(timer)g_source_remove(timer); }
+    };
+    paint_input(0,directory/"opened.png");
+    g_key_file_set_string(receipt.get(),"scope","nativeStyle",native_line_style(view).c_str());
+    g_key_file_set_string(receipt.get(),"scope","pangoVersion",pango_version_string());
+    const auto gtk_version=std::to_string(gtk_get_major_version())+"."+std::to_string(gtk_get_minor_version())+"."+std::to_string(gtk_get_micro_version());
+    g_key_file_set_string(receipt.get(),"scope","gtkVersion",gtk_version.c_str());g_key_file_set_int64(receipt.get(),"timing","openToPaintUs",g_get_monotonic_time()-open);save();
+    for(const auto &[name,target]:std::vector<std::pair<std::string,size_t>>{{"head-pending",0},{"quarter-ready",quarter},{"middle-ready",middle},{"eof-ready",length}}) {
+        if(g_getenv("HICKORY_EDITOR_TRACE_LAYOUT"))g_printerr("WRAPPED_INPUT_STAGE name=%s\n",name.c_str());
+        if(target)ready();
+        const auto seek=g_get_monotonic_time();require(editor_reveal(editor,target),"Could not reveal wrapped input target");
+        paint_input(target,directory/(name+"-before.png"));g_key_file_set_int64(receipt.get(),name.c_str(),"seekToPaintUs",g_get_monotonic_time()-seek);
+        if(!target)require(GPOINTER_TO_INT(g_object_get_data(G_OBJECT(view),"hickory-test-native-result"))==1,"Head input did not exercise pending native rows");
+        require_visible_caret(target);g_key_file_set_uint64(receipt.get(),name.c_str(),"targetUtf16",target);
+        const auto before_reading=reading();const auto selected=editor_source_selection(editor).value();require(selected.anchor==target && selected.caret==target,"Reveal lost wrapped source selection");
+        const std::unique_ptr<HickEditorSnapshot,decltype(&hick_editor_release)> revision(hick_editor_preview_replace(editor_snapshot(editor),0,0,nullptr,0),hick_editor_release);
+        HickEditorRange range;require(hick_editor_utf8_range(revision.get(),target,target,&range)==HICK_EDITOR_OK,"Could not map wrapped insertion byte");auto expected=source;expected.insert(range.start,"Z");
+        for(const bool undo:{false,true}) {
+            const auto group=name+(undo ? "-undo" : "-type");Pulse pulse;const auto began=g_get_monotonic_time();
+            if(undo)require(gtk_widget_activate_action(GTK_WIDGET(view),"text.undo",nullptr),"Wrapped input Undo is unavailable");
+            else {
+                gtk_text_buffer_begin_user_action(buffer);g_signal_emit_by_name(view,"insert-at-cursor","Z");
+                require(hick_editor_snapshot_matches(revision.get(),editor_snapshot(editor)),"Typing published source before its outer native action ended");
+                gtk_text_buffer_end_user_action(buffer);
+            }
+            g_key_file_set_int64(receipt.get(),group.c_str(),"dispatchUs",g_get_monotonic_time()-began);
+            paint_input(target+(!undo),directory/(group+".png"));pulse.stop();
+            g_key_file_set_int64(receipt.get(),group.c_str(),"throughPaintUs",g_get_monotonic_time()-began);
+            g_key_file_set_int64(receipt.get(),group.c_str(),"heartbeatMaxGapUs",pulse.maximum);
+            g_key_file_set_uint64(receipt.get(),group.c_str(),"mountedNativeScalars",gtk_text_buffer_get_char_count(buffer));save();
+            check_text(editor,undo ? source : expected);const auto after=editor_source_selection(editor).value();
+            require(after.anchor==target+(!undo) && after.caret==target+(!undo),"Wrapped input or Undo lost authored source selection");
+            require_visible_caret(target+(!undo));
+            require(gtk_text_buffer_get_char_count(buffer)<32768,"Wrapped input mounted unbounded native text");
+        }
+        const auto caret_y=[&] { GtkTextIter at;GdkRectangle cursor,visible;gtk_text_buffer_get_iter_at_mark(buffer,&at,gtk_text_buffer_get_insert(buffer));gtk_text_view_get_cursor_locations(view,&at,&cursor,nullptr);gtk_text_view_get_visible_rect(view,&visible);return cursor.y-visible.y; };
+        size_t final_target=target;std::optional<int> interrupted_y;
+        if(interruption && name=="quarter-ready") {
+            require(GPOINTER_TO_INT(g_object_get_data(G_OBJECT(view),"hickory-test-native-result"))==1,"Cursor interruption did not exercise pending native rows");
+            g_signal_emit_by_name(view,"move-cursor",GTK_MOVEMENT_LOGICAL_POSITIONS,1,FALSE);
+            const auto moved=editor_source_selection(editor).value();require(moved.anchor==moved.caret && moved.caret>target,"Native cursor interruption did not move forward");final_target=moved.caret;
+            paint_input(final_target,directory/(name+"-interrupted.png"));interrupted_y=caret_y();
+            g_key_file_set_int64(receipt.get(),name.c_str(),"interruptedCaretY",*interrupted_y);
+        }
+        const auto rows_wait=g_get_monotonic_time();ready();g_key_file_set_int64(receipt.get(),name.c_str(),"rowWaitAfterUndoUs",g_get_monotonic_time()-rows_wait);paint_input(final_target,directory/(name+"-settled.png"));const auto after_reading=reading();
+        check_text(editor,source);const auto settled=editor_source_selection(editor).value();require(settled.anchor==final_target && settled.caret==final_target,"Late rows changed the latest source selection");
+        g_key_file_set_uint64(receipt.get(),name.c_str(),"readingBeforeSource",std::get<0>(before_reading));g_key_file_set_uint64(receipt.get(),name.c_str(),"readingAfterSource",std::get<0>(after_reading));
+        g_key_file_set_int64(receipt.get(),name.c_str(),"readingBeforeInsetY",std::get<2>(before_reading));g_key_file_set_int64(receipt.get(),name.c_str(),"readingAfterInsetY",std::get<2>(after_reading));
+        g_key_file_set_int64(receipt.get(),name.c_str(),"readingBeforeInsetX",std::get<1>(before_reading));g_key_file_set_int64(receipt.get(),name.c_str(),"readingAfterInsetX",std::get<1>(after_reading));
+        require_visible_caret(final_target);g_key_file_set_boolean(receipt.get(),name.c_str(),"readingExact",before_reading==after_reading);save();
+        if(interrupted_y) {
+            g_key_file_set_int64(receipt.get(),name.c_str(),"settledCaretY",caret_y());save();
+            require(caret_y()==*interrupted_y,"Late rows restored an obsolete checkpoint over cursor input");
+        } else require(before_reading==after_reading,"Wrapped edit/Undo or row arrival changed the source reading position");
+    }
+    GWeakRef weak;g_weak_ref_init(&weak,view);gtk_window_set_child(window,nullptr);const auto until=g_get_monotonic_time()+G_TIME_SPAN_SECOND;
+    do {while(g_main_context_iteration(nullptr,FALSE)){}g_usleep(1000);}while(g_get_monotonic_time()<until);
+    auto *alive=g_weak_ref_get(&weak);const bool released=alive==nullptr;if(alive)g_object_unref(alive);g_weak_ref_clear(&weak);require(released,"Wrapped input retained the native view");
+    g_key_file_set_boolean(receipt.get(),"result","sourceSelectionReadingAndRelease",TRUE);save();
+}
+#endif
 int main(int argc, char **argv) {
     g_set_prgname(argv[0]);
+    if(argc==4 && std::string_view(argv[1])=="--measure-wrapped-input") {
+        try {
+#if GTK_CHECK_VERSION(4, 22, 0) && defined(__linux__)
+            require(gtk_init_check(),"GTK could not open a display");auto *window=GTK_WINDOW(gtk_window_new());gtk_window_set_default_size(window,560,216);
+            measure_wrapped_input(window,argv[2],argv[3]);gtk_window_destroy(window);return 0;
+#else
+            throw std::runtime_error("Wrapped input replay requires Linux GTK 4.22+");
+#endif
+        } catch(const std::exception &error) { std::cerr<<error.what()<<"\n";return 1; }
+    }
     if (argc == 4 && std::string_view(argv[1]) == "--measure-accessible-cache") {
         try {
             require(gtk_init_check(), "GTK could not open a display");

@@ -205,6 +205,7 @@ struct Viewport {
     bool display_row = false;
     std::optional<size_t> source_column;
     bool reveal_caret = false;
+    bool caret_geometry = false;
 };
 
 struct Checkpoint {
@@ -821,6 +822,11 @@ public:
     std::optional<size_t> native_row_start(size_t start);
     bool reconcile_native_rows();
     Snapshot native_rows_source{nullptr, hick_editor_release};
+    struct NativeCheckpointReading {
+        Snapshot source;std::shared_ptr<NativeRowsStyle> style;size_t version;
+        Selection selected;std::pair<size_t,Viewport> reading;
+    };
+    std::optional<NativeCheckpointReading> native_checkpoint_reading;
     std::unique_ptr<NativeRowsResult> native_rows;
     std::shared_ptr<NativeRowsStyle> native_rows_style;
     HickEditorRange native_rows_line{};
@@ -1159,7 +1165,8 @@ void Editor::apply_viewport(const Viewport &position) {
     int inset = position.inset;
     if (position.display_row) {
         GdkRectangle glyph;
-        gtk_text_view_get_iter_location(view, &iter, &glyph);
+        if (position.caret_geometry) gtk_text_view_get_cursor_locations(view,&iter,&glyph,nullptr);
+        else gtk_text_view_get_iter_location(view, &iter, &glyph);
         top = glyph.y;
         inset = std::min(inset, std::max(0, glyph.height - 1));
     } else {
@@ -1764,16 +1771,23 @@ bool Editor::reconcile_native_rows() {
             return show(row, end, selected.anchor, whole_selection);
     }
     auto [reading, position] = reading_position();
-    {
+    const auto checkpoint=std::move(native_checkpoint_reading);native_checkpoint_reading.reset();
+    const bool restored=checkpoint && hick_editor_snapshot_matches(checkpoint->source.get(),snapshot.get())
+        && checkpoint->version==selection_version && checkpoint->selected.anchor==selected.anchor && checkpoint->selected.caret==selected.caret
+        && native_rows_style && checkpoint->style->same(*native_rows_style);
+    if(restored) {
+        reading=checkpoint->reading.first;position=checkpoint->reading.second;
+        if(g_getenv("HICKORY_EDITOR_TRACE_LAYOUT"))g_printerr("NATIVE_CHECKPOINT restored=1 source=%zu inset=%d\n",reading,position.inset);
+    } else {
         const auto caret = canonical_native_boundary(boundaries, native_context_prefix, selected.caret);
         if (caret != boundaries.end() && *caret == selected.caret) {
             GtkTextIter point; gtk_text_buffer_get_iter_at_offset(buffer, &point, int(caret-boundaries.begin()));
-            GdkRectangle glyph, visible; gtk_text_view_get_iter_location(view, &point, &glyph);
+            GdkRectangle glyph, visible; gtk_text_view_get_cursor_locations(view,&point,&glyph,nullptr);
             gtk_text_view_get_visible_rect(view, &visible);
             // Preserve a visible authored caret at its current pixel inset
             // when global rows replace provisional native wrapping.
             if (glyph.y >= visible.y && glyph.y + glyph.height <= visible.y + visible.height) {
-                reading = selected.caret; position.inset = visible.y - glyph.y; position.display_row = true;
+                reading = selected.caret; position.inset = visible.y - glyph.y; position.display_row = true; position.caret_geometry = true;
             }
         }
     }
@@ -1909,6 +1923,7 @@ void Editor::scroll_to_source_row(size_t row) {
     show(std::min(count - 1, row), std::nullopt, std::nullopt, whole_selection, viewport());
 }
 void Editor::cancel_prose_scroll() {
+    native_checkpoint_reading.reset();
     if (!prose_scroll_source) return;
     prose_scroll_source.reset();
     prose_scroll_pending = false;
@@ -2299,9 +2314,14 @@ bool Editor::show_checkpoint(const Checkpoint &point) {
     if (point.whole_selection_row)
         return show(*point.whole_selection_row, std::nullopt, std::nullopt, true);
     size_t line;
-    if (point.reading && hick_editor_line_at(snapshot.get(), point.reading->first, &line) == HICK_EDITOR_OK)
-        return show(line, point.reading->first, std::nullopt, false,
+    if (point.reading && hick_editor_line_at(snapshot.get(), point.reading->first, &line) == HICK_EDITOR_OK) {
+        const bool shown = show(line, point.reading->first, std::nullopt, false,
                     point.reading->second, point.selection);
+        if (shown && native_rows_pending && !code_wrap && !prose_wrap && gtk_text_view_get_wrap_mode(view)!=GTK_WRAP_NONE) {
+            if(auto style=NativeRowsStyle::capture(view))native_checkpoint_reading=NativeCheckpointReading{retain_source(),std::move(style),selection_version,point.selection,*point.reading};
+        }
+        return shown;
+    }
     const auto [anchor, caret] = point.selection;
     return hick_editor_line_at(snapshot.get(), caret, &line) == HICK_EDITOR_OK &&
            show(line, caret, anchor);

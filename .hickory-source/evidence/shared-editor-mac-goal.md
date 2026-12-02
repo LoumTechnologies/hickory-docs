@@ -386,6 +386,35 @@ Wayland, and other explicitly unverified cases in the record remain visible
 follow-ups. Platform variants such as Android ARM/16 KB pages are additional
 unverified configurations, not evidence that the tested x86_64 emulator failed.
 
+### Preserve wrapped GTK reading through Undo and late row arrival — 2026-12-02
+
+Fixed a reproducible one-pixel reading shift after wrapped edit/Undo inside a
+long word. A single guarded checkpoint reading point survives pending native
+rows; newer input cancels it. Current caret anchoring uses GTK's cursor rectangle
+consistently. Source restoration/write checks remain authoritative.
+
+The new `--measure-wrapped-input INPUT NEW_DIRECTORY` verifies head, quarter,
+middle and EOF typing/Undo through native after-paint, view capture, onscreen
+source-caret admission and current-row completion. Optional
+`HICKORY_TEST_WRAPPED_INTERRUPT=cursor` checks newer cursor intent. Seven focused
+runs pass, including the 15 MB Unicode input, full-feature build, stock RTL geometry
+and wrapped pointer safety. The same final evaluator still fails on `4d0f16598`
+at inset 15→14; the fixed reading inset stays 15.
+
+Long-word quarter typing still takes roughly 180 ms synchronous dispatch and
+Undo roughly 596 ms through paint/capture/caret check. Unicode row preparation
+still takes about 8.5 s. Keep performance work and native Mac/iOS/Windows checks
+open. Repeat these reading/caret and late-capability checks with the actual Apple
+controls; GTK evidence does not replace those host runs.
+
+Full commands, scope, measurements and rejected controls are in the
+[focused evidence](.hickory-source/evidence/focused-checks.md). Transfer
+`target/editor-handoff/gtk-wrapped-checkpoint-restoration.tar.gz` separately;
+SHA-256 `af35f1cf84cb6d91c91be3993b43c01fd1c2ad84e202f55977e3a0c312a7f2a6`.
+The archive includes final/baseline sources and binaries, hashes, raw receipts,
+captures, inputs and replay helpers. SDK/Rust dependencies are separate.
+Monitor broad post-commit checks with `just checks-status`.
+
 ### Bound the provisional GTK head window using native pixel coverage — 2026-12-02
 
 The ordinary WORD_CHAR source-head path now probes at most 8,192 UTF-16 units

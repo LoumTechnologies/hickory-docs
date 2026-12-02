@@ -8269,4 +8269,78 @@ exploratory executables are not bundled; their run receipts retain measured
 hashes. Source reconstruction and ownership audit pass. The full cross-platform
 goal remains open; monitor broad post-commit checks with `just checks-status`.
 
+### Restore wrapped GTK reading checkpoints through late native rows — 2026-12-02
+
+The new `--measure-wrapped-input INPUT NEW_DIRECTORY` profile types and Undoes at
+head, byte-quarter, byte-middle and EOF source positions in one oversized UTF-8
+paragraph. It maps byte targets to scalar-safe source UTF-16 offsets. The head
+must actually observe pending row preparation; other scenes start with current
+complete rows. Typing explicitly uses the native outer user-action boundary and checks
+unpublished source inside it. Both typing and Undo then verify exact bytes, source selection,
+native insertion-mark mapping and bounded native text. It waits for GTK after-paint,
+a valid view capture and an onscreen mapped caret, with animations and cursor blink
+disabled. Receipts distinguish dispatch from paint/capture/caret-check time and
+record heartbeat gaps, native style and actual GTK/Pango versions. This is native
+API replay on X11/Cairo; it does not establish physical-key or real-service IME
+latency, compositor presentation timing, a hard response bound or isolated memory.
+
+The exact final evaluator reproduces a defect on `4d0f16598`: after editing and
+Undo at source offset 41,001 inside the long word, late row admission preserves
+first-visible source 40,892 but changes its vertical inset from 15 to 14 pixels.
+The source/caret are correct; the reading point moves one pixel. The final code
+retains one checkpoint reading point while ordinary native rows are pending,
+then admits it once only when source, copied style, selection and selection version
+still match. New projection/navigation/input cancels it through the existing
+scroll-cancellation path. It retains one source/style/reading record, not row
+arrays per history entry. Existing source restoration and write guards are intact.
+
+Newer cursor intent needs its own geometry. The optional
+`HICKORY_TEST_WRAPPED_INTERRUPT=cursor` moves forward after quarter Undo while
+rows remain pending, then checks that the current source caret and its vertical
+position survive completion. Using a character rectangle for this caret anchor
+produced y=0 before and y=1 after; using GTK's actual cursor rectangle consistently
+when capturing and applying the caret viewport keeps y=0. Uninterrupted checkpoint
+restoration continues to use its saved source-glyph reading point. The final trace
+proves checkpoint admission in the ordinary scene and its absence after the newer
+cursor action, alongside the observed source/caret/reading checks.
+
+Seven final focused processes pass: plain long-word input, cursor interruption,
+15 MB Unicode input, full Markdown/collaboration long-word input, dense-font RTL
+middle geometry/prefix edits, RTL EOF physical-raster comparison, and real X11
+fast wrapped-line pointer selection/Copy/Cut/Undo. The uninterrupted native input profiles require
+exact reading insets at all four positions; the interruption profile checks the
+newer caret anchor while recording both reading insets. All verify typed/undone
+bytes, source selection and weak native-view release. The final baseline process exits one
+at the intended reading assertion. All eight processes have expected terminal
+exit, no timeout, and owned Xvfb exit zero. Current runtime is GTK 4.22.4/Pango 1.57.0.
+
+Observed plain long-word quarter timings remain slow: 180.462 ms typing dispatch,
+187.241 ms through after-paint/capture/caret check; Undo dispatch 185.455 ms,
+596.081 ms through that endpoint, maximum action/capture heartbeat gap 381.362 ms,
+and 1.203 s additional current-row wait. This fixes restoration fidelity rather
+than the remaining long-word responsiveness problem. These are single observations
+including measurement capture work, not percentile or 60 Hz acceptance.
+
+The 15 MB Unicode run restores exact source/selection/reading at all four points
+and releases the view. Head type/Undo dispatch is 6.345/6.379 ms, with
+27.551/39.040 ms through after-paint/capture/caret check. At quarter it is
+19.286/19.368 ms dispatch and 65.248/107.960 ms through that endpoint. Complete
+current rows still take roughly 8.45–8.49 s after each Undo. Existing separate
+memory evidence remains scoped; this profile does not isolate editor memory.
+
+Retained controls rule out the first row-height-clamp hypothesis, show the
+snapshot-before-caret/paint observation issue, and show why checkpoint-only and
+caret-only candidates each missed one intent. The final combined implementation
+passes the unchanged exact reading oracle plus the cursor-interruption oracle.
+Some early private verifier files were overwritten during diagnosis; final
+baseline/current evaluator bytes and named candidate sources/binaries are retained.
+Transfer `target/editor-handoff/gtk-wrapped-checkpoint-restoration.tar.gz`
+separately from Git, SHA-256
+`af35f1cf84cb6d91c91be3993b43c01fd1c2ad84e202f55977e3a0c312a7f2a6`.
+Its manifest records source/binary/runtime hashes, raw passing and failing
+receipts, captures, inputs and replay helpers. SDK/Rust dependencies are not
+bundled. Source reconstruction and ownership audit pass. Native Apple/Windows,
+broader fonts/input methods and the full shared-editor goal remain open; monitor
+broad post-commit checks with `just checks-status`.
+
 </book:doc>

@@ -403,6 +403,7 @@ struct Viewport {
     bool display_row = false;
     std::optional<size_t> source_column;
     bool reveal_caret = false;
+    bool caret_geometry = false;
 };
 
 struct Checkpoint {
@@ -1019,7 +1020,15 @@ void Editor::apply_native_row_direction() {
 
 </gtkhost:copy>
 
-Adopt prepared row starts through the existing guarded projection. Preserve a visible authored caret at its pixel inset when it is the reading anchor, and defer while a pointer gesture or provisional edit is active. Schedule through the existing idle scroll loop so unrelated input remains available.
+Adopt prepared row starts through the existing guarded projection. A restored
+checkpoint can be waiting for native rows after its provisional text is already
+readable. Keep its source reading point until those rows arrive only when source,
+style, selection and selection version still match. Consume it once; new source
+projection or explicit input cancels it through the shared scroll-cancellation
+path. This avoids replacing the saved reading glyph with a different caret anchor
+and shifting Undo by one pixel. Outside checkpoint restoration, preserve a visible
+caret using GTK's cursor rectangle, which can differ from its character rectangle.
+Defer while a pointer gesture or provisional edit is active.
 
 <gtkhost:copy id="editor-gtk-native-row-reconcile">
 bool Editor::reconcile_native_rows() {
@@ -1038,16 +1047,23 @@ bool Editor::reconcile_native_rows() {
             return show(row, end, selected.anchor, whole_selection);
     }
     auto [reading, position] = reading_position();
-    {
+    const auto checkpoint=std::move(native_checkpoint_reading);native_checkpoint_reading.reset();
+    const bool restored=checkpoint && hick_editor_snapshot_matches(checkpoint->source.get(),snapshot.get())
+        && checkpoint->version==selection_version && checkpoint->selected.anchor==selected.anchor && checkpoint->selected.caret==selected.caret
+        && native_rows_style && checkpoint->style->same(*native_rows_style);
+    if(restored) {
+        reading=checkpoint->reading.first;position=checkpoint->reading.second;
+        if(g_getenv("HICKORY_EDITOR_TRACE_LAYOUT"))g_printerr("NATIVE_CHECKPOINT restored=1 source=%zu inset=%d\n",reading,position.inset);
+    } else {
         const auto caret = canonical_native_boundary(boundaries, native_context_prefix, selected.caret);
         if (caret != boundaries.end() && *caret == selected.caret) {
             GtkTextIter point; gtk_text_buffer_get_iter_at_offset(buffer, &point, int(caret-boundaries.begin()));
-            GdkRectangle glyph, visible; gtk_text_view_get_iter_location(view, &point, &glyph);
+            GdkRectangle glyph, visible; gtk_text_view_get_cursor_locations(view,&point,&glyph,nullptr);
             gtk_text_view_get_visible_rect(view, &visible);
             // Preserve a visible authored caret at its current pixel inset
             // when global rows replace provisional native wrapping.
             if (glyph.y >= visible.y && glyph.y + glyph.height <= visible.y + visible.height) {
-                reading = selected.caret; position.inset = visible.y - glyph.y; position.display_row = true;
+                reading = selected.caret; position.inset = visible.y - glyph.y; position.display_row = true; position.caret_geometry = true;
             }
         }
     }
@@ -1516,6 +1532,12 @@ accepted. Remember whether the head window was reduced so style or allocation
 changes can expand it through the same guarded source projection. The existing scalar boundary checks remain authoritative for the caret,
 including surrogate and CRLF boundaries, before replacing native text.
 
+Keep at most one pending checkpoint reading point per editor. Its immutable
+source and copied native style validate late admission; it does not retain a row
+array for every history entry. Source-glyph viewports keep their existing geometry.
+The explicit caret-geometry bit is used only when restoring an insertion caret,
+so a character box cannot substitute for a cursor box during native row arrival.
+
 <gtkhost:copy id="editor-gtk-mounted-projection">
         auto end = start + std::min(budget, high.end - start);
         auto slice = read(snapshot.get(), start, end);
@@ -1793,6 +1815,11 @@ including surrogate and CRLF boundaries, before replacing native text.
     std::optional<size_t> native_row_start(size_t start);
     bool reconcile_native_rows();
     Snapshot native_rows_source{nullptr, hick_editor_release};
+    struct NativeCheckpointReading {
+        Snapshot source;std::shared_ptr<NativeRowsStyle> style;size_t version;
+        Selection selected;std::pair<size_t,Viewport> reading;
+    };
+    std::optional<NativeCheckpointReading> native_checkpoint_reading;
     std::unique_ptr<NativeRowsResult> native_rows;
     std::shared_ptr<NativeRowsStyle> native_rows_style;
     HickEditorRange native_rows_line{};
@@ -2269,7 +2296,8 @@ void Editor::apply_viewport(const Viewport &position) {
     int inset = position.inset;
     if (position.display_row) {
         GdkRectangle glyph;
-        gtk_text_view_get_iter_location(view, &iter, &glyph);
+        if (position.caret_geometry) gtk_text_view_get_cursor_locations(view,&iter,&glyph,nullptr);
+        else gtk_text_view_get_iter_location(view, &iter, &glyph);
         top = glyph.y;
         inset = std::min(inset, std::max(0, glyph.height - 1));
     } else {
@@ -2468,6 +2496,7 @@ retirement or a mode toggle.
 
 <gtkhost:copy id="editor-gtk-paragraph-projection">
 void Editor::cancel_prose_scroll() {
+    native_checkpoint_reading.reset();
     if (!prose_scroll_source) return;
     prose_scroll_source.reset();
     prose_scroll_pending = false;
@@ -2925,6 +2954,12 @@ is refused, discard the preview and reinstall the authoritative source with its
 original directed selection and reading mark. Cancel capabilities prepared for
 the preview revision and let them attach to the final published revision later.
 
+After showing a checkpoint's readable source, retain its reading point only
+while ordinary native row preparation is pending. A subsequent show, input or
+navigation clears it; late admission additionally requires the exact source,
+style, source selection and selection version. Existing source restoration and
+write checks still decide whether Undo itself succeeds.
+
 <gtkhost:copy id="editor-gtk-history">
 Checkpoint Editor::checkpoint() const {
     auto row = whole_selection ? std::optional{static_cast<size_t>(gtk_adjustment_get_value(rows))}
@@ -2964,9 +2999,14 @@ bool Editor::show_checkpoint(const Checkpoint &point) {
     if (point.whole_selection_row)
         return show(*point.whole_selection_row, std::nullopt, std::nullopt, true);
     size_t line;
-    if (point.reading && hick_editor_line_at(snapshot.get(), point.reading->first, &line) == HICK_EDITOR_OK)
-        return show(line, point.reading->first, std::nullopt, false,
+    if (point.reading && hick_editor_line_at(snapshot.get(), point.reading->first, &line) == HICK_EDITOR_OK) {
+        const bool shown = show(line, point.reading->first, std::nullopt, false,
                     point.reading->second, point.selection);
+        if (shown && native_rows_pending && !code_wrap && !prose_wrap && gtk_text_view_get_wrap_mode(view)!=GTK_WRAP_NONE) {
+            if(auto style=NativeRowsStyle::capture(view))native_checkpoint_reading=NativeCheckpointReading{retain_source(),std::move(style),selection_version,point.selection,*point.reading};
+        }
+        return shown;
+    }
     const auto [anchor, caret] = point.selection;
     return hick_editor_line_at(snapshot.get(), caret, &line) == HICK_EDITOR_OK &&
            show(line, caret, anchor);
@@ -8164,6 +8204,7 @@ an editor input-latency measurement.
 #include <iterator>
 #include <memory>
 #include <source_location>
+#include <tuple>
 #include <utility>
 #include <stdexcept>
 #include <string>
@@ -16796,9 +16837,170 @@ void check_accessible_prefix_reads(const std::filesystem::path &directory) {
 
 </gtkhost:copy>
 
+## Measure actual wrapped input through native paint
+
+Extend the unwrapped benchmark with one focused oversized-paragraph profile.
+Validate a single normalized UTF-8 paragraph, map byte-based quarter and middle
+positions to valid source UTF-16 boundaries, and disable animation and cursor
+blink for repeatability. A valid offscreen snapshot alone can precede scrolling:
+request GTK after-paint and require a valid native capture plus an onscreen mapped
+insertion mark. The polling deadline cannot preempt synchronous native layout;
+record actual elapsed time rather than claiming a hard latency guarantee.
+
+<gtkhost:copy id="editor-gtk-wrapped-input-prepare">
+#if GTK_CHECK_VERSION(4, 22, 0) && defined(__linux__)
+void measure_wrapped_input(GtkWindow *window, const std::filesystem::path &input, const std::filesystem::path &directory) {
+    require(std::filesystem::create_directory(directory),"Supply a new wrapped input directory");
+    g_object_set(gtk_settings_get_default(),"gtk-enable-animations",FALSE,"gtk-cursor-blink",FALSE,nullptr);
+    const auto source=native_line_input(input);const auto *interruption=g_getenv("HICKORY_TEST_WRAPPED_INTERRUPT");
+    require(!interruption || std::string_view(interruption)=="cursor","Unknown wrapped input interruption");
+    const std::unique_ptr<GKeyFile,decltype(&g_key_file_unref)> receipt(g_key_file_new(),g_key_file_unref);
+    const auto save=[&] { require(g_key_file_save_to_file(receipt.get(),(directory/"input.ini").c_str(),nullptr),"Could not save wrapped input observations"); };
+    g_key_file_set_string(receipt.get(),"scope","input",native_line_sha256(source).c_str());
+    g_key_file_set_string(receipt.get(),"scope","actions","native outer user action with insert-at-cursor and Undo API; not physical keys or system IME");
+    g_key_file_set_string(receipt.get(),"scope","interruption",interruption ? interruption : "none");
+    g_key_file_set_boolean(receipt.get(),"scope","animationsEnabled",FALSE);
+    g_key_file_set_string(receipt.get(),"scope","paint","GTK after-paint plus valid view snapshot and onscreen mapped insertion mark; cursor blink disabled");
+    const auto open=g_get_monotonic_time();auto *editor=mount(window,source);auto *view=editor_text_view(editor);editor_set_native_wrap(editor,GTK_WRAP_WORD_CHAR);
+    auto *buffer=gtk_text_view_get_buffer(view);const auto length=hick_editor_utf16_length(editor_snapshot(editor));
+    const auto target_at=[&](size_t byte) {
+        while((static_cast<unsigned char>(source[byte])&0xc0)==0x80)--byte;
+        size_t target=0;require(hick_editor_byte_to_utf16(editor_snapshot(editor),byte,&target)==HICK_EDITOR_OK,"Could not map wrapped input target");return target;
+    };
+    const auto quarter=target_at(source.size()/4),middle=target_at(source.size()/2);
+    const auto caret_visible=[&](size_t target) {
+        GtkTextIter at;gtk_text_buffer_get_iter_at_mark(buffer,&at,gtk_text_buffer_get_insert(buffer));
+        require(editor_source_offset(editor,gtk_text_iter_get_offset(&at))==std::optional<size_t>(target),"Native insertion mark maps to another source offset");
+        GdkRectangle cursor,weak,visible;gtk_text_view_get_cursor_locations(view,&at,&cursor,&weak);gtk_text_view_get_visible_rect(view,&visible);
+        return cursor.height>0 && cursor.y+cursor.height>visible.y && cursor.y<visible.y+visible.height
+            && cursor.x+std::max(1,cursor.width)>=visible.x && cursor.x<=visible.x+visible.width;
+    };
+    const auto require_visible_caret=[&](size_t target) { require(caret_visible(target),"Wrapped source caret is outside the painted native viewport"); };
+    const auto paint_input=[&](size_t target,const std::filesystem::path &path) {
+        const auto until=g_get_monotonic_time()+500*G_TIME_SPAN_MILLISECOND;
+        auto *clock=gtk_widget_get_frame_clock(GTK_WIDGET(view));require(clock,"Wrapped input has no native frame clock");
+        do {
+            bool painted=false;const auto handler=g_signal_connect(clock,"after-paint",G_CALLBACK(+[](GdkFrameClock *,gpointer data) { *static_cast<bool *>(data)=true; }),&painted);
+            gtk_widget_queue_draw(GTK_WIDGET(view));gdk_frame_clock_request_phase(clock,GDK_FRAME_CLOCK_PHASE_AFTER_PAINT);
+            while(!painted && g_get_monotonic_time()<until) { while(g_main_context_iteration(nullptr,FALSE)){}if(!painted)g_usleep(1000); }
+            g_signal_handler_disconnect(clock,handler);require(painted,"Wrapped native frame did not finish within its deadline");
+            if(!capture_widget(window,GTK_WIDGET(view),path,true).empty() && caret_visible(target))return;
+        }while(g_get_monotonic_time()<until);
+        require(false,"Wrapped caret did not become visible within 500 ms");
+    };
+</gtkhost:copy>
+
+The head scene must actually observe pending native rows. Quarter, middle and
+EOF scenes begin with complete current metadata. Type `Z` inside an outer native
+user action, prove publication remains private until that action ends, then Undo.
+Check exact source bytes, authored source selection, native caret mapping and the
+bounded mounted buffer after each action. Record dispatch, through-paint/caret
+latency and heartbeat separately; these are native API actions, not physical keys
+or a real system input method.
+
+<gtkhost:copy id="editor-gtk-wrapped-input-actions">
+    const auto ready=[&] {
+        const auto until=g_get_monotonic_time()+60*G_TIME_SPAN_SECOND;
+        while(GPOINTER_TO_INT(g_object_get_data(G_OBJECT(view),"hickory-test-native-result"))!=2 && g_get_monotonic_time()<until) { while(g_main_context_iteration(nullptr,FALSE)){}g_usleep(1000); }
+        require(GPOINTER_TO_INT(g_object_get_data(G_OBJECT(view),"hickory-test-native-result"))==2 && GPOINTER_TO_INT(g_object_get_data(G_OBJECT(view),"hickory-test-native-complete"))==2,"Current native rows did not become complete");
+    };
+    const auto reading=[&] {
+        GdkRectangle visible,glyph;GtkTextIter at;gtk_text_view_get_visible_rect(view,&visible);
+        gtk_text_view_get_iter_at_location(view,&at,visible.x,visible.y);gtk_text_view_get_iter_location(view,&at,&glyph);
+        const auto offset=editor_source_offset(editor,gtk_text_iter_get_offset(&at));require(bool(offset),"Reading glyph has no source mapping");
+        return std::tuple{*offset,visible.x-glyph.x,visible.y-glyph.y};
+    };
+    struct Pulse { gint64 last=g_get_monotonic_time(),maximum=0;guint timer=0;
+        Pulse() { timer=g_timeout_add(5,+[](gpointer value)->gboolean { auto &p=*static_cast<Pulse *>(value);const auto now=g_get_monotonic_time();p.maximum=std::max(p.maximum,now-p.last);p.last=now;return G_SOURCE_CONTINUE; },this); }
+        void stop() { if(timer)g_source_remove(std::exchange(timer,0));maximum=std::max(maximum,g_get_monotonic_time()-last); }
+        ~Pulse() { if(timer)g_source_remove(timer); }
+    };
+    paint_input(0,directory/"opened.png");
+    g_key_file_set_string(receipt.get(),"scope","nativeStyle",native_line_style(view).c_str());
+    g_key_file_set_string(receipt.get(),"scope","pangoVersion",pango_version_string());
+    const auto gtk_version=std::to_string(gtk_get_major_version())+"."+std::to_string(gtk_get_minor_version())+"."+std::to_string(gtk_get_micro_version());
+    g_key_file_set_string(receipt.get(),"scope","gtkVersion",gtk_version.c_str());g_key_file_set_int64(receipt.get(),"timing","openToPaintUs",g_get_monotonic_time()-open);save();
+    for(const auto &[name,target]:std::vector<std::pair<std::string,size_t>>{{"head-pending",0},{"quarter-ready",quarter},{"middle-ready",middle},{"eof-ready",length}}) {
+        if(g_getenv("HICKORY_EDITOR_TRACE_LAYOUT"))g_printerr("WRAPPED_INPUT_STAGE name=%s\n",name.c_str());
+        if(target)ready();
+        const auto seek=g_get_monotonic_time();require(editor_reveal(editor,target),"Could not reveal wrapped input target");
+        paint_input(target,directory/(name+"-before.png"));g_key_file_set_int64(receipt.get(),name.c_str(),"seekToPaintUs",g_get_monotonic_time()-seek);
+        if(!target)require(GPOINTER_TO_INT(g_object_get_data(G_OBJECT(view),"hickory-test-native-result"))==1,"Head input did not exercise pending native rows");
+        require_visible_caret(target);g_key_file_set_uint64(receipt.get(),name.c_str(),"targetUtf16",target);
+        const auto before_reading=reading();const auto selected=editor_source_selection(editor).value();require(selected.anchor==target && selected.caret==target,"Reveal lost wrapped source selection");
+        const std::unique_ptr<HickEditorSnapshot,decltype(&hick_editor_release)> revision(hick_editor_preview_replace(editor_snapshot(editor),0,0,nullptr,0),hick_editor_release);
+        HickEditorRange range;require(hick_editor_utf8_range(revision.get(),target,target,&range)==HICK_EDITOR_OK,"Could not map wrapped insertion byte");auto expected=source;expected.insert(range.start,"Z");
+        for(const bool undo:{false,true}) {
+            const auto group=name+(undo ? "-undo" : "-type");Pulse pulse;const auto began=g_get_monotonic_time();
+            if(undo)require(gtk_widget_activate_action(GTK_WIDGET(view),"text.undo",nullptr),"Wrapped input Undo is unavailable");
+            else {
+                gtk_text_buffer_begin_user_action(buffer);g_signal_emit_by_name(view,"insert-at-cursor","Z");
+                require(hick_editor_snapshot_matches(revision.get(),editor_snapshot(editor)),"Typing published source before its outer native action ended");
+                gtk_text_buffer_end_user_action(buffer);
+            }
+            g_key_file_set_int64(receipt.get(),group.c_str(),"dispatchUs",g_get_monotonic_time()-began);
+            paint_input(target+(!undo),directory/(group+".png"));pulse.stop();
+            g_key_file_set_int64(receipt.get(),group.c_str(),"throughPaintUs",g_get_monotonic_time()-began);
+            g_key_file_set_int64(receipt.get(),group.c_str(),"heartbeatMaxGapUs",pulse.maximum);
+            g_key_file_set_uint64(receipt.get(),group.c_str(),"mountedNativeScalars",gtk_text_buffer_get_char_count(buffer));save();
+            check_text(editor,undo ? source : expected);const auto after=editor_source_selection(editor).value();
+            require(after.anchor==target+(!undo) && after.caret==target+(!undo),"Wrapped input or Undo lost authored source selection");
+            require_visible_caret(target+(!undo));
+            require(gtk_text_buffer_get_char_count(buffer)<32768,"Wrapped input mounted unbounded native text");
+        }
+</gtkhost:copy>
+
+Finish by awaiting complete current native rows and comparing the original
+first-visible source glyph and both pixel insets after Undo. For the optional
+`HICKORY_TEST_WRAPPED_INTERRUPT=cursor` scene, move the cursor after quarter Undo
+while rows are still pending: preserve that newer cursor's vertical position
+instead of reinstating the old reading checkpoint. Retain this intentional anchor
+change in the receipt, validate the latest source selection and release the native
+view through a weak reference. These scoped checks do not establish every font,
+input method or general large-file performance.
+
+<gtkhost:copy id="editor-gtk-wrapped-input-settle">
+        const auto caret_y=[&] { GtkTextIter at;GdkRectangle cursor,visible;gtk_text_buffer_get_iter_at_mark(buffer,&at,gtk_text_buffer_get_insert(buffer));gtk_text_view_get_cursor_locations(view,&at,&cursor,nullptr);gtk_text_view_get_visible_rect(view,&visible);return cursor.y-visible.y; };
+        size_t final_target=target;std::optional<int> interrupted_y;
+        if(interruption && name=="quarter-ready") {
+            require(GPOINTER_TO_INT(g_object_get_data(G_OBJECT(view),"hickory-test-native-result"))==1,"Cursor interruption did not exercise pending native rows");
+            g_signal_emit_by_name(view,"move-cursor",GTK_MOVEMENT_LOGICAL_POSITIONS,1,FALSE);
+            const auto moved=editor_source_selection(editor).value();require(moved.anchor==moved.caret && moved.caret>target,"Native cursor interruption did not move forward");final_target=moved.caret;
+            paint_input(final_target,directory/(name+"-interrupted.png"));interrupted_y=caret_y();
+            g_key_file_set_int64(receipt.get(),name.c_str(),"interruptedCaretY",*interrupted_y);
+        }
+        const auto rows_wait=g_get_monotonic_time();ready();g_key_file_set_int64(receipt.get(),name.c_str(),"rowWaitAfterUndoUs",g_get_monotonic_time()-rows_wait);paint_input(final_target,directory/(name+"-settled.png"));const auto after_reading=reading();
+        check_text(editor,source);const auto settled=editor_source_selection(editor).value();require(settled.anchor==final_target && settled.caret==final_target,"Late rows changed the latest source selection");
+        g_key_file_set_uint64(receipt.get(),name.c_str(),"readingBeforeSource",std::get<0>(before_reading));g_key_file_set_uint64(receipt.get(),name.c_str(),"readingAfterSource",std::get<0>(after_reading));
+        g_key_file_set_int64(receipt.get(),name.c_str(),"readingBeforeInsetY",std::get<2>(before_reading));g_key_file_set_int64(receipt.get(),name.c_str(),"readingAfterInsetY",std::get<2>(after_reading));
+        g_key_file_set_int64(receipt.get(),name.c_str(),"readingBeforeInsetX",std::get<1>(before_reading));g_key_file_set_int64(receipt.get(),name.c_str(),"readingAfterInsetX",std::get<1>(after_reading));
+        require_visible_caret(final_target);g_key_file_set_boolean(receipt.get(),name.c_str(),"readingExact",before_reading==after_reading);save();
+        if(interrupted_y) {
+            g_key_file_set_int64(receipt.get(),name.c_str(),"settledCaretY",caret_y());save();
+            require(caret_y()==*interrupted_y,"Late rows restored an obsolete checkpoint over cursor input");
+        } else require(before_reading==after_reading,"Wrapped edit/Undo or row arrival changed the source reading position");
+    }
+    GWeakRef weak;g_weak_ref_init(&weak,view);gtk_window_set_child(window,nullptr);const auto until=g_get_monotonic_time()+G_TIME_SPAN_SECOND;
+    do {while(g_main_context_iteration(nullptr,FALSE)){}g_usleep(1000);}while(g_get_monotonic_time()<until);
+    auto *alive=g_weak_ref_get(&weak);const bool released=alive==nullptr;if(alive)g_object_unref(alive);g_weak_ref_clear(&weak);require(released,"Wrapped input retained the native view");
+    g_key_file_set_boolean(receipt.get(),"result","sourceSelectionReadingAndRelease",TRUE);save();
+}
+#endif
+</gtkhost:copy>
+
 <gtkhost:copy id="editor-gtk-verifier-main">
 int main(int argc, char **argv) {
     g_set_prgname(argv[0]);
+    if(argc==4 && std::string_view(argv[1])=="--measure-wrapped-input") {
+        try {
+#if GTK_CHECK_VERSION(4, 22, 0) && defined(__linux__)
+            require(gtk_init_check(),"GTK could not open a display");auto *window=GTK_WINDOW(gtk_window_new());gtk_window_set_default_size(window,560,216);
+            measure_wrapped_input(window,argv[2],argv[3]);gtk_window_destroy(window);return 0;
+#else
+            throw std::runtime_error("Wrapped input replay requires Linux GTK 4.22+");
+#endif
+        } catch(const std::exception &error) { std::cerr<<error.what()<<"\n";return 1; }
+    }
     if (argc == 4 && std::string_view(argv[1]) == "--measure-accessible-cache") {
         try {
             require(gtk_init_check(), "GTK could not open a display");
@@ -17836,5 +18038,5 @@ if __name__ == '__main__':
 
 <gtkhost:file path="crates/hick-editor/examples/gtk/verify_room.py"><gtkhost:paste select="#editor-gtk-room-driver"/></gtkhost:file>
 <gtkhost:file path="crates/hick-editor/examples/gtk/CMakeLists.txt"><gtkhost:paste select="#editor-gtk-cmake"/></gtkhost:file>
-<gtkhost:file path="crates/hick-editor/examples/gtk/verify.cpp"><gtkhost:paste select="#editor-gtk-replay"/><gtkhost:paste select="#editor-gtk-pointer-replay"/><gtkhost:paste select="#editor-gtk-pointer-window-replay"/><gtkhost:paste select="#editor-gtk-prose-arrival-replay"/><gtkhost:paste select="#editor-gtk-whole-selection-ime"/><gtkhost:paste select="#editor-gtk-buffer-ends-replay"/><gtkhost:paste select="#editor-gtk-wrapped-eof-geometry"/><gtkhost:paste select="#editor-gtk-pointer-vertical-replay"/><gtkhost:paste select="#editor-gtk-rich-opening-replay"/><gtkhost:paste select="#editor-gtk-plain-replay"/><gtkhost:paste select="#editor-gtk-room-process-replay"/><gtkhost:paste select="#editor-gtk-primary-replay"/><gtkhost:paste select="#editor-gtk-prose-replay"/><gtkhost:paste select="#editor-gtk-prose-replicas"/><gtkhost:paste select="#editor-gtk-paragraph-replay"/><gtkhost:paste select="#editor-gtk-rich-prose-replay"/><gtkhost:paste select="#editor-gtk-accessibility"/><gtkhost:paste select="#editor-gtk-service-ime"/><gtkhost:paste select="#editor-gtk-selection-island-replay"/><gtkhost:paste select="#editor-gtk-horizontal-replay"/><gtkhost:paste select="#editor-gtk-language-cancel-setup"/><gtkhost:paste select="#editor-gtk-language-cancel-roundtrip"/><gtkhost:paste select="#editor-gtk-benchmark"/><gtkhost:paste select="#editor-gtk-cache-measure-setup"/><gtkhost:paste select="#editor-gtk-cache-measure-reads"/><gtkhost:paste select="#editor-gtk-cache-measure-updates"/><gtkhost:paste select="#editor-gtk-prefix-edit-witness"/><gtkhost:paste select="#editor-gtk-middle-mount"/><gtkhost:paste select="#editor-gtk-middle-capture"/><gtkhost:paste select="#editor-gtk-middle-compare"/><gtkhost:paste select="#editor-gtk-line-oracle-input"/><gtkhost:paste select="#editor-gtk-line-oracle-build"/><gtkhost:paste select="#editor-gtk-line-measure-setup"/><gtkhost:paste select="#editor-gtk-line-measure-wait"/><gtkhost:paste select="#editor-gtk-line-measure-verify"/><gtkhost:paste select="#editor-gtk-native-row-cancel-witness"/><gtkhost:paste select="#editor-gtk-accessible-prefix-witness"/><gtkhost:paste select="#editor-gtk-verifier-main"/></gtkhost:file>
+<gtkhost:file path="crates/hick-editor/examples/gtk/verify.cpp"><gtkhost:paste select="#editor-gtk-replay"/><gtkhost:paste select="#editor-gtk-pointer-replay"/><gtkhost:paste select="#editor-gtk-pointer-window-replay"/><gtkhost:paste select="#editor-gtk-prose-arrival-replay"/><gtkhost:paste select="#editor-gtk-whole-selection-ime"/><gtkhost:paste select="#editor-gtk-buffer-ends-replay"/><gtkhost:paste select="#editor-gtk-wrapped-eof-geometry"/><gtkhost:paste select="#editor-gtk-pointer-vertical-replay"/><gtkhost:paste select="#editor-gtk-rich-opening-replay"/><gtkhost:paste select="#editor-gtk-plain-replay"/><gtkhost:paste select="#editor-gtk-room-process-replay"/><gtkhost:paste select="#editor-gtk-primary-replay"/><gtkhost:paste select="#editor-gtk-prose-replay"/><gtkhost:paste select="#editor-gtk-prose-replicas"/><gtkhost:paste select="#editor-gtk-paragraph-replay"/><gtkhost:paste select="#editor-gtk-rich-prose-replay"/><gtkhost:paste select="#editor-gtk-accessibility"/><gtkhost:paste select="#editor-gtk-service-ime"/><gtkhost:paste select="#editor-gtk-selection-island-replay"/><gtkhost:paste select="#editor-gtk-horizontal-replay"/><gtkhost:paste select="#editor-gtk-language-cancel-setup"/><gtkhost:paste select="#editor-gtk-language-cancel-roundtrip"/><gtkhost:paste select="#editor-gtk-benchmark"/><gtkhost:paste select="#editor-gtk-cache-measure-setup"/><gtkhost:paste select="#editor-gtk-cache-measure-reads"/><gtkhost:paste select="#editor-gtk-cache-measure-updates"/><gtkhost:paste select="#editor-gtk-prefix-edit-witness"/><gtkhost:paste select="#editor-gtk-middle-mount"/><gtkhost:paste select="#editor-gtk-middle-capture"/><gtkhost:paste select="#editor-gtk-middle-compare"/><gtkhost:paste select="#editor-gtk-line-oracle-input"/><gtkhost:paste select="#editor-gtk-line-oracle-build"/><gtkhost:paste select="#editor-gtk-line-measure-setup"/><gtkhost:paste select="#editor-gtk-line-measure-wait"/><gtkhost:paste select="#editor-gtk-line-measure-verify"/><gtkhost:paste select="#editor-gtk-native-row-cancel-witness"/><gtkhost:paste select="#editor-gtk-accessible-prefix-witness"/><gtkhost:paste select="#editor-gtk-wrapped-input-prepare"/><gtkhost:paste select="#editor-gtk-wrapped-input-actions"/><gtkhost:paste select="#editor-gtk-wrapped-input-settle"/><gtkhost:paste select="#editor-gtk-verifier-main"/></gtkhost:file>
 </gtkhost:doc>
