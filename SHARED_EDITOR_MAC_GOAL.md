@@ -378,6 +378,53 @@ Wayland, and other explicitly unverified cases in the record remain visible
 follow-ups. Platform variants such as Android ARM/16 KB pages are additional
 unverified configurations, not evidence that the tested x86_64 emulator failed.
 
+### Serve oversized GTK separator rows through the native-style worker — 2026-12-01
+
+The maintained row worker now accepts U+2028 and U+2029. Pango preserves their
+row breaks and excludes the separator scalar from each returned row, including
+empty rows. Keep these separators out of the unwrapped single-paragraph shortcut.
+The change applies to accessible LINE ranges; oversized separator-sensitive
+logical granularities still need a native model. It does not establish pixel,
+hit-test, arbitrary tag, system IME or other-platform parity.
+
+The new `--accessibility-separator-rows-only DIRECTORY` and
+`--accessibility-separator-rows-unwrapped-only DIRECTORY` profiles use 1,792
+repeats with mixed scripts, combining/astral text and adjacent separators.
+The retained raw fixture is 95,002 bytes (SHA-256
+`fb38871943eaa4c04175410b76cc1317b59839f847fa8906fb1cb7ef9808b3d9`).
+Every scalar in leading, middle and tail spans is queried, plus existing sparse
+boundary probes. Final full and ffi-only probes each passed 341 stock LINE
+comparisons in wrapped and unwrapped modes: 1,364 total. Source, directed
+selection, reading position, prefix edit/Undo, style/source invalidation,
+composition refusal and immutable held bytes also passed. A private negative
+control allows the single-row shortcut despite separators; its unwrapped run
+exited 1, with 330/341 mismatches and no timeout. The driver expected this failure.
+
+The first maintained-profile runs exited zero but retained only five releases
+for six queued requests: the old 300 ms close wait was too short. Those runs are
+not cleanup evidence. Final profiles instead keep pumping GTK after native weak
+roots expire until the external driver observes the final completion and all six
+request releases, then atomically acknowledges `DIRECTORY/release-observed`.
+The native verifier requires that acknowledgment within ten seconds. All four
+final audits observe widget-gone for the last request and six queued/six released;
+processes exit zero without timeout and owned X servers are reaped. This is a
+worker-lifetime handshake, not an input-latency or memory benchmark.
+
+The ignored archive `target/editor-handoff/gtk-separator-rows.tar.gz` retains
+110 payloads: final/control source and executables, both Rust libraries, raw
+fixture, results/captures, initial incomplete cleanup receipts and replay/audit
+helpers. SHA-256:
+`da8a451ca3a9604e5a191a82d183e49d96cb87bea88556a59edba38adab56e6b`.
+Transfer it separately; SDK dependencies are not bundled. After extraction,
+run `python3 helpers/hickory-run-separator-rows.py BINARY NEW_DIRECTORY wrapped`
+(or `unwrapped`), followed by
+`python3 helpers/hickory-audit-separator-rows.py NEW_DIRECTORY`.
+The helper uses the Linux SDK path recorded in its source; adapt that dependency
+path explicitly on another Linux host. These are GTK checks, not Mac commands.
+The full shared-editor goal remains open; the Mac/Windows actions above still
+apply. Broad regressions and post-commit monitoring remain with the maintainer:
+`just checks-status`.
+
 ### Make GTK visual LINE independent of logical analysis — 2026-12-01
 
 The maintained row worker now reads the current immutable normalized paragraph

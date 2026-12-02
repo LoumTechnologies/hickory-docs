@@ -4519,12 +4519,17 @@ void await_document_coordinates(GtkWidget *editor) {
     require(index && hick_editor_projection_matches(index.get(), editor_snapshot(editor)), "Accessible source coordinates did not become ready");
 }
 
-void check_accessible_granularity(GtkWindow *window, const std::filesystem::path &directory, bool short_corpus = false, bool logical_only = false, bool unwrapped = false) {
+void check_accessible_granularity(GtkWindow *window, const std::filesystem::path &directory, bool short_corpus = false, bool logical_only = false, bool unwrapped = false, bool separator_rows = false) {
 #if GTK_CHECK_VERSION(4, 22, 0)
     require(gtk_check_version(4, 22, 0) == nullptr, "Accessible granularity replay needs GTK 4.22");
     std::string source = "lead café 🐝\r\n";
     for (int n = 0; n < 1792; ++n) source += "Word e\u0301 🐝. אבג 日本語! ";
     source += "\r\nafter\r\n";
+    if (separator_rows) {
+        source = "lead café 🐝\r\n";
+        for (int n = 0; n < 1792; ++n) source += "Word e\u0301 🐝. אבג 日本語! \u2028next\u2029end \u2028\u2029";
+        source += "\r\nafter\r\n";
+    }
     if (short_corpus) source = "  word,, next. Two!?\r\n"
         "e\u0301 A\u030a 🐝 👩\u200d💻 🇺🇸.\r\n"
         "مرحبا 12-34 (אבג) 日本語 中文。\r\n"
@@ -4536,6 +4541,11 @@ void check_accessible_granularity(GtkWindow *window, const std::filesystem::path
     const auto paragraph_base = unsigned(g_utf8_strlen(fixture.display.data(), fixture.display.find('\n') + 1));
     for (unsigned local : {253, 254, 255, 256, 257, 258, 509, 510, 511, 512, 513, 514, 767, 768, 769})
         probes.push_back(paragraph_base + local);
+    if (separator_rows) {
+        for (unsigned point = paragraph_base; point < paragraph_base + 160; ++point) probes.push_back(point);
+        for (unsigned point = unsigned(length / 2) - 40; point <= unsigned(length / 2) + 40; ++point) probes.push_back(point);
+        for (unsigned point = unsigned(length) - 80; point <= length; ++point) probes.push_back(point);
+    }
     std::sort(probes.begin(), probes.end()); probes.erase(std::unique(probes.begin(), probes.end()), probes.end());
     if (short_corpus) { probes.clear(); for (size_t at = 0; at <= length; ++at) probes.push_back(unsigned(at)); }
     struct Result { bool queried; unsigned int start, end; std::string text; bool operator==(const Result &) const = default; };
@@ -4566,7 +4576,7 @@ void check_accessible_granularity(GtkWindow *window, const std::filesystem::path
             } while (!ready && g_get_monotonic_time() < until);
             require(ready, "Whole-source display cache did not become ready");
         }
-        if (!short_corpus && editor) {
+        if (!short_corpus && !separator_rows && editor) {
             const auto ready_deadline = g_get_monotonic_time() + 10 * G_TIME_SPAN_SECOND;
             bool ready = false;
             do {
@@ -4608,7 +4618,8 @@ void check_accessible_granularity(GtkWindow *window, const std::filesystem::path
             {"character", GTK_ACCESSIBLE_TEXT_GRANULARITY_CHARACTER}, {"word", GTK_ACCESSIBLE_TEXT_GRANULARITY_WORD},
             {"sentence", GTK_ACCESSIBLE_TEXT_GRANULARITY_SENTENCE}, {"line", GTK_ACCESSIBLE_TEXT_GRANULARITY_LINE},
             {"paragraph", GTK_ACCESSIBLE_TEXT_GRANULARITY_PARAGRAPH}})
-            if (!logical_only || granularity != GTK_ACCESSIBLE_TEXT_GRANULARITY_LINE) for (auto probe : probes) {
+            if ((!logical_only || granularity != GTK_ACCESSIBLE_TEXT_GRANULARITY_LINE)
+                && (!separator_rows || granularity == GTK_ACCESSIBLE_TEXT_GRANULARITY_LINE)) for (auto probe : probes) {
             Result result{probe <= advertised, 0, 0, {}};
             const auto began = g_get_monotonic_time();
             if (result.queried) {
@@ -4774,9 +4785,17 @@ void check_accessible_granularity(GtkWindow *window, const std::filesystem::path
                 g_key_file_set_boolean(receipt.get(), "displayCache", "editedCurrentText", TRUE);
                 // Allow the queued completion to run after both native weak roots expire.
                 // The external trace audit must observe discard and balanced task release.
-                const auto deliver_until = g_get_monotonic_time() + 300 * G_TIME_SPAN_MILLISECOND;
-                do { while (g_main_context_iteration(nullptr, FALSE)) {} g_usleep(1000); }
-                while (g_get_monotonic_time() < deliver_until);
+                if (separator_rows) {
+                    const auto deliver_until = g_get_monotonic_time() + 10 * G_TIME_SPAN_SECOND;
+                    do { while (g_main_context_iteration(nullptr, FALSE)) {} g_usleep(1000); }
+                    while (!std::filesystem::exists(directory / "release-observed") && g_get_monotonic_time() < deliver_until);
+                    require(std::filesystem::exists(directory / "release-observed"),
+                        "External driver did not observe close-pending row release");
+                } else {
+                    const auto deliver_until = g_get_monotonic_time() + 300 * G_TIME_SPAN_MILLISECOND;
+                    do { while (g_main_context_iteration(nullptr, FALSE)) {} g_usleep(1000); }
+                    while (g_get_monotonic_time() < deliver_until);
+                }
                 g_key_file_set_boolean(receipt.get(), "visualCache", "closedWhilePending", TRUE);
                 g_key_file_set_boolean(receipt.get(), "visualCache", "heldRowsAfterClose", TRUE);
                 require(g_key_file_save_to_file(receipt.get(), (directory / "embedded.ini").c_str(), nullptr), "Could not save visual cache checks");
@@ -6506,13 +6525,19 @@ int main(int argc, char **argv) {
         if (argc == 3 && (std::string_view(argv[1]) == "--accessibility-granularity-only"
             || std::string_view(argv[1]) == "--accessibility-boundary-corpus-only"
             || std::string_view(argv[1]) == "--accessibility-logical-only"
-            || std::string_view(argv[1]) == "--accessibility-unwrapped-only")) {
+            || std::string_view(argv[1]) == "--accessibility-unwrapped-only"
+            || std::string_view(argv[1]) == "--accessibility-separator-rows-only"
+            || std::string_view(argv[1]) == "--accessibility-separator-rows-unwrapped-only")) {
             const auto directory = std::filesystem::path(argv[2]);
             require(std::filesystem::create_directory(directory), "Supply a new granularity directory");
             require(gtk_init_check(), "GTK could not open a display");
             auto *window = GTK_WINDOW(gtk_window_new()); gtk_window_set_default_size(window, 560, 216);
             check_accessible_granularity(window, directory, std::string_view(argv[1]) == "--accessibility-boundary-corpus-only",
-                std::string_view(argv[1]) == "--accessibility-logical-only", std::string_view(argv[1]) == "--accessibility-unwrapped-only");
+                std::string_view(argv[1]) == "--accessibility-logical-only",
+                std::string_view(argv[1]) == "--accessibility-unwrapped-only"
+                    || std::string_view(argv[1]) == "--accessibility-separator-rows-unwrapped-only",
+                std::string_view(argv[1]) == "--accessibility-separator-rows-only"
+                    || std::string_view(argv[1]) == "--accessibility-separator-rows-unwrapped-only");
             gtk_window_destroy(window); return 0;
         }
         if (argc == 3 && std::string_view(argv[1]) == "--accessibility-attributes-only") {

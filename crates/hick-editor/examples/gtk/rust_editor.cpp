@@ -2025,9 +2025,10 @@ struct AccessibleRowsStyle {
     }
 };
 std::vector<std::pair<unsigned,unsigned>> shape_accessible_rows(std::string_view text, size_t length, const AccessibleRowsStyle &style) {
-    if (text.size() > G_MAXINT || length >= G_MAXINT || text.find("\xe2\x80\xa8") != std::string_view::npos
-        || text.find("\xe2\x80\xa9") != std::string_view::npos) return {};
-    if (style.wrap == GTK_WRAP_NONE && text.find("\xc2\x85") == std::string_view::npos
+    if (text.size() > G_MAXINT || length >= G_MAXINT) return {};
+    const bool separators = text.find("\xe2\x80\xa8") != std::string_view::npos
+        || text.find("\xe2\x80\xa9") != std::string_view::npos;
+    if (style.wrap == GTK_WRAP_NONE && !separators && text.find("\xc2\x85") == std::string_view::npos
         && std::none_of(text.begin(), text.end(), [](unsigned char byte) { return byte < 0x20 && byte != '\t'; }))
         return {{0, unsigned(length)}};
     if (style.indent > G_MAXINT / PANGO_SCALE || style.indent < G_MININT / PANGO_SCALE) return {};
