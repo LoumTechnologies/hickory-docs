@@ -9751,4 +9751,18 @@ The replay restored the uninstrumented app and the three original
 simulator keyboard preference files byte for byte before leaving the
 simulator shut down.
 
+### Check VoiceOver input delivery in the full macOS app — 2026-12-02
+
+The full Rust-enabled macOS build opened the disposable CRLF workspace.
+System Settings and the running VoiceOver process confirmed that the screen
+reader was on. The external client selected `café` in the Rust editor, but
+the app-targeted Control-Option-I arrived as a tab in the source editor.
+The VoiceOver item chooser did not appear. Undo restored the selection's
+original text and Saved. The exact on-disk source matched the initial hash.
+
+System Settings reported VoiceOver off again and its process exited after
+the replay. The observations and hashes are under
+`target/editor-mac-save-menu/full-mac-voiceover/`. Spoken navigation still
+requires input delivered through the desktop's global keyboard path.
+
 </book:doc>
