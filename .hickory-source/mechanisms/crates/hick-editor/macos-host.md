@@ -9053,13 +9053,15 @@ Use `--code-long-line` to seek across a single oversized authored line.
 The protected part of a literal stays recognized when its opener is offscreen,
 and the native delegate allows a break at the next argument.
 
-Measure the same mounted surface with the .NET demo source, a larger copy
-of the demo, and one oversized Unicode line. Include source adoption and
-native caret layout on open, seek, insertion and resize. Keep file reads
-and correctness assertions outside timing. Use the measured caret geometry
-and the source snapshot to prove that the operations reached the editor.
+Measure the mounted UIKit surface with the same four inputs as AppKit. Seek
+and type through native caret geometry, then use the editor's whole-document
+scroll path to move between distant source windows without moving selection.
+Time UIKit layout after each operation. Print the individual samples and
+the process high-water RSS after each workload. Build and hash the input
+outside the clocks. Require exact source recovery after the final scroll.
 
 <host:copy id="editor-swiftui-uikit-witness">
+import CryptoKit
 import Foundation
 import SwiftUI
 import UIKit
@@ -9120,9 +9122,10 @@ struct EditorWitness: App {
         else { return "FAIL bundle the .NET demo as DotnetDemo.md before measuring" }
 
         let workloads = [
-            (".NET demo", demo),
-            (".NET demo ×32", String(repeating: demo, count: 32)),
-            ("Unicode long line", String(repeating: "quoted, 🐝 next ", count: 12_000)),
+            ("Blazor", demo),
+            ("Blazor ×128", String(repeating: demo, count: 128)),
+            ("Million CRLF rows", String(repeating: "0123456789abcd\r\n", count: 1_000_000)),
+            ("Oversized Unicode line", String(repeating: "café 🐝 next ", count: 1_000_000)),
         ]
         let input = host.editor
         let clock = ContinuousClock()
@@ -9197,11 +9200,35 @@ struct EditorWitness: App {
                 resizes.append(resizeStart.duration(to: clock.now))
                 guard placed(offset, at: resized) else { return "FAIL \(name) resize \(sample)" }
             }
+            let selection = host.sourceSelection
+            var scrolls: [Duration] = []
+            for sample in 0..<sampleCount {
+                let previous = host.mountedSourceRange
+                let scrollStart = clock.now
+                guard host.scroll(toDocumentFraction: sample.isMultiple(of: 2) ? 0.125 : 0.875) else {
+                    return "FAIL \(name) scroll \(sample + 1)"
+                }
+                host.view.layoutIfNeeded()
+                input.layoutIfNeeded()
+                scrolls.append(scrollStart.duration(to: clock.now))
+                largestWindow = max(largestWindow, input.textStorage.length)
+                guard host.mountedSourceRange != previous, host.sourceSelection == selection,
+                      input.contentOffset.y.isFinite else {
+                    return "FAIL \(name) scroll window and selection \(sample + 1)"
+                }
+            }
             guard largestWindow <= 8_193, host.snapshot.matchesText(text) else {
                 return "FAIL \(name) native window bound or exact source recovery"
             }
+            var usage = rusage()
+            guard getrusage(RUSAGE_SELF, &usage) == 0 else { return "FAIL \(name) process RSS" }
+            let digest = SHA256.hash(data: Data(text.utf8)).map { String(format: "%02x", $0) }.joined()
             rows.append("\(name), \(text.utf8.count) bytes, max \(largestWindow) mounted UTF-16 units")
-            rows.append("  open \(milliseconds(open)) ms, seek p95 \(p95(seeks)) ms, insert p95 \(p95(inserts)) ms, resize p95 \(p95(resizes)) ms")
+            rows.append("  SHA-256 \(digest), process high-water RSS \(usage.ru_maxrss) bytes")
+            rows.append("  open \(milliseconds(open)) ms")
+            for (operation, times) in [("seek", seeks), ("insert", inserts), ("scroll", scrolls), ("resize", resizes)] {
+                rows.append("  \(operation) p95 \(p95(times)) ms, samples in ms \(times.map(milliseconds).joined(separator: ", "))")
+            }
         }
         return (["PASS native UIKit source and caret layout, \(sampleCount) samples per workload"] + rows).joined(separator: "\n")
     }

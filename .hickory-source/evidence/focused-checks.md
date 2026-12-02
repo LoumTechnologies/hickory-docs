@@ -9043,4 +9043,31 @@ and produced no timing. The runner terminated and reaped each process group.
 | Rust million CRLF rows | 91.33 | 0.59 | 0.56 | 0.51 | 1.41 | 102547456 |
 | Rust one Unicode line | 105.32 | 1.72 | 1.57 | 0.53 | 1.21 | 107872256 |
 
+### Measure the same four workloads in UIKit — 2026-12-02
+
+The arm64 iOS 27.0 simulator ran the optimized Swift witness with the
+`ffi` archive recorded in `target/editor-ios-workloads.ilxLzn/binaries.sha256`.
+The default and `--measure-editor` launches both wrote fresh PASS verdicts
+and captured screenshots. All four full input hashes agree with the AppKit
+receipts. Each workload checks source selection through 24 seeks, inserts,
+resizes and whole-document scrolls. Scroll alternates between distant
+native text windows. The final comparison requires exact UTF-8 source
+recovery and the largest native window across the four runs is 8193 units.
+
+| UIKit workload | Bytes | Open ms | Seek p95 ms | Insert p95 ms | Scroll p95 ms | Resize p95 ms | Peak RSS bytes |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Blazor | 238105 | 48.68 | 22.30 | 4.47 | 16.28 | 5.52 | 344522752 |
+| Blazor ×128 | 30477440 | 31.42 | 18.42 | 2.79 | 0.66 | 9.23 | 390627328 |
+| Million CRLF rows | 16000000 | 32.52 | 19.67 | 4.13 | 0.70 | 15.96 | 421068800 |
+| Oversized Unicode line | 16000000 | 39.27 | 19.38 | 10.05 | 0.99 | 12.60 | 526958592 |
+
+Open measures adopting text in an already mounted surface. The timings
+end at native layout or caret geometry. File reads, rich workspace
+capabilities, touch delivery and compositor presentation are outside these
+clocks. The process high-water RSS includes the four preallocated inputs,
+UIKit, SwiftUI and preceding workloads. It is cumulative and cannot
+isolate memory attributable to each input. The full samples, commands and
+input hashes are in `target/editor-ios-workloads.ilxLzn/`. Stock UITextView
+comparisons and real keyboard composition remain open.
+
 </book:doc>
