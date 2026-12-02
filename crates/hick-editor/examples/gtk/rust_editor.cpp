@@ -2,6 +2,7 @@
 #include <pango/pangocairo.h>
 
 #include <algorithm>
+#include <atomic>
 #include <bit>
 #include <cmath>
 #include <cstring>
@@ -227,6 +228,9 @@ public:
           snapshot(source ? hick_editor_snapshot(source.get()) : nullptr, hick_editor_release) {}
 
     ~Editor() {
+#if GTK_CHECK_VERSION(4, 22, 0)
+        cancel_accessible_logical("owner-closed");
+#endif
         if (primary_clipboard && view && gtk_widget_get_realized(GTK_WIDGET(view)))
             gtk_text_buffer_add_selection_clipboard(buffer, primary_clipboard);
         release_primary();
@@ -560,6 +564,9 @@ public:
     std::shared_ptr<const AccessibleSemanticIndex> accessible_semantics;
     std::shared_ptr<const AccessibleRowIndex> accessible_rows;
     bool accessible_rows_pending = false, accessible_logical_pending = false;
+    std::shared_ptr<std::atomic_bool> accessible_logical_cancel;
+    std::shared_ptr<const AccessibleSemanticIndex> accessible_logical_index;
+    void cancel_accessible_logical(const char *reason);
     void prepare_accessible_logical();
     GBytes *accessible_semantic_contents(HickEditorRange line, size_t offset,
         GtkAccessibleTextGranularity granularity, unsigned *first, unsigned *last);
@@ -1827,21 +1834,32 @@ bool accessible_paragraph_slot(AccessibleSemanticIndex &index, HickEditorRange l
     index.paragraphs.push_back({line, base, std::move(data), first, last, length});
     return true;
 }
-std::shared_ptr<const AccessibleSemanticIndex::Payload> accessible_paragraph_data(std::string_view text, const std::string &language) {
+bool logical_cancelled(const std::atomic_bool &cancel) { return cancel.load(std::memory_order_relaxed); }
+std::shared_ptr<const AccessibleSemanticIndex::Payload> accessible_paragraph_data(std::string_view text,
+    const std::string &language, const std::atomic_bool &cancel) {
+    if (logical_cancelled(cancel)) return {};
     const auto length = size_t(g_utf8_strlen(text.data(), text.size()));
-    if (text.size() > G_MAXINT || length >= G_MAXINT) return {};
+    if (text.size() > G_MAXINT || length >= G_MAXINT || logical_cancelled(cancel)) return {};
     auto data = std::make_shared<AccessibleSemanticIndex::Payload>(std::string(text));
     size_t begin = 0, base = 0;
     for (;;) {
+        if (logical_cancelled(cancel)) return {};
         const auto separator = text.find("\xe2\x80\xa9", begin);
         const auto end = separator == std::string_view::npos ? text.size() : separator;
         const auto part = text.substr(begin, end - begin);
         const auto count = size_t(g_utf8_strlen(part.data(), part.size()));
         data->parts.emplace_back(uint32_t(base), uint32_t(base + count));
         std::vector<PangoLogAttr> attrs(count + 1);
+        const bool trace_pango = count > window_units && g_getenv("HICKORY_A11Y_TRACE_DELTA");
+        if (trace_pango) g_printerr("A11Y_LOGICAL token=%p stage=pango-begin time_us=%" G_GINT64_FORMAT "\n",
+            static_cast<const void *>(&cancel), g_get_monotonic_time());
         pango_get_log_attrs(part.data(), int(part.size()), -1,
             language.empty() ? nullptr : pango_language_from_string(language.c_str()), attrs.data(), int(attrs.size()));
+        if (trace_pango) g_printerr("A11Y_LOGICAL token=%p stage=pango-end time_us=%" G_GINT64_FORMAT "\n",
+            static_cast<const void *>(&cancel), g_get_monotonic_time());
+        if (logical_cancelled(cancel)) return {};
         for (size_t at = 0; at <= count; ++at) {
+            if (!(at % 1024) && logical_cancelled(cancel)) return {};
             if (attrs[at].is_cursor_position) data->add_cursor(base + at);
             if (attrs[at].is_word_start) data->words.push_back(uint32_t(base + at));
             if (attrs[at].is_sentence_start) data->sentences.push_back(uint32_t(base + at));
@@ -1849,8 +1867,9 @@ std::shared_ptr<const AccessibleSemanticIndex::Payload> accessible_paragraph_dat
         if (separator == std::string_view::npos) break;
         begin = end + 3; base += count + 1;
     }
+    if (logical_cancelled(cancel)) return {};
     data->compact_cursors();
-    return data;
+    return logical_cancelled(cancel) ? nullptr : data;
 }
 std::shared_ptr<const AccessibleSemanticIndex> prepare_accessible_semantics(
     const HickEditorSnapshot *source, const std::string &display, const std::string &language, size_t source_read_bytes = 0) {
@@ -1947,11 +1966,14 @@ struct AccessibleLogicalRequest {
     Snapshot source;
     std::shared_ptr<const AccessibleSemanticIndex> index;
     GWeakRef view;
-    AccessibleLogicalRequest(Snapshot source, std::shared_ptr<const AccessibleSemanticIndex> index, GtkTextView *widget)
-        : source(std::move(source)), index(std::move(index)) {
+    std::shared_ptr<std::atomic_bool> cancel;
+    AccessibleLogicalRequest(Snapshot source, std::shared_ptr<const AccessibleSemanticIndex> index, GtkTextView *widget,
+        std::shared_ptr<std::atomic_bool> cancel)
+        : source(std::move(source)), index(std::move(index)), cancel(std::move(cancel)) {
         g_weak_ref_init(&view, G_OBJECT(widget));
         if (g_getenv("HICKORY_A11Y_TRACE_DELTA"))
-            g_printerr("A11Y_LOGICAL job=%p stage=queued time_us=%" G_GINT64_FORMAT "\n", static_cast<const void *>(this), g_get_monotonic_time());
+            g_printerr("A11Y_LOGICAL job=%p stage=queued time_us=%" G_GINT64_FORMAT " token=%p\n",
+                static_cast<const void *>(this), g_get_monotonic_time(), static_cast<const void *>(this->cancel.get()));
     }
     ~AccessibleLogicalRequest() {
         g_weak_ref_clear(&view); index.reset(); source.reset();
@@ -1959,10 +1981,18 @@ struct AccessibleLogicalRequest {
             g_printerr("A11Y_LOGICAL job=%p stage=release time_us=%" G_GINT64_FORMAT "\n", static_cast<const void *>(this), g_get_monotonic_time());
     }
 };
+void Editor::cancel_accessible_logical(const char *reason) {
+    if (accessible_logical_cancel && !accessible_logical_cancel->exchange(true, std::memory_order_relaxed)
+        && g_getenv("HICKORY_A11Y_TRACE_DELTA"))
+        g_printerr("A11Y_LOGICAL cancel_requested token=%p time_us=%" G_GINT64_FORMAT " reason=%s\n",
+            static_cast<const void *>(accessible_logical_cancel.get()), g_get_monotonic_time(), reason);
+}
 void Editor::prepare_accessible_logical() {
     if (!accessible_semantics || accessible_semantics->logical_ready || accessible_logical_pending
         || !hick_editor_projection_matches(accessible_semantics->coordinates.get(), published_snapshot())) return;
     accessible_logical_pending = true;
+    accessible_logical_cancel = std::make_shared<std::atomic_bool>(false);
+    accessible_logical_index = accessible_semantics;
     auto *task = g_task_new(nullptr, nullptr, +[](GObject *, GAsyncResult *answer, gpointer) {
         auto &request = *static_cast<AccessibleLogicalRequest *>(g_task_get_task_data(G_TASK(answer)));
         std::unique_ptr<AccessibleSemanticIndex> result(static_cast<AccessibleSemanticIndex *>(g_task_propagate_pointer(G_TASK(answer), nullptr)));
@@ -1976,7 +2006,7 @@ void Editor::prepare_accessible_logical() {
         if (auto *editor = static_cast<Editor *>(g_object_get_data(G_OBJECT(widget), owner_key))) {
             const std::unique_ptr<GtkWidget, decltype(&g_object_unref)> keep(GTK_WIDGET(g_object_ref(editor->root)), g_object_unref);
             const bool current_source = hick_editor_snapshot_matches(request.source.get(), editor->published_snapshot());
-            const bool admit = result && current_source && editor->accessible_semantics == request.index
+            const bool admit = result && !logical_cancelled(*request.cancel) && current_source && editor->accessible_semantics == request.index
                 && request.index->language == accessible_language(editor->view)
                 && !editor->installing && !editor->grouping && !editor->pending && !editor->preediting && !editor->ime_checkpoint;
             if (g_getenv("HICKORY_A11Y_TRACE_DELTA"))
@@ -1984,6 +2014,7 @@ void Editor::prepare_accessible_logical() {
                     static_cast<const void *>(&request), g_get_monotonic_time(), current_source, admit);
             if (admit) editor->accessible_semantics = std::shared_ptr<const AccessibleSemanticIndex>(std::move(result));
             editor->accessible_logical_pending = false;
+            editor->accessible_logical_cancel.reset(); editor->accessible_logical_index.reset();
             editor->accessibility_changed();
         } else if (g_getenv("HICKORY_A11Y_TRACE_DELTA"))
             g_printerr("A11Y_LOGICAL job=%p stage=discard time_us=%" G_GINT64_FORMAT " reason=owner-gone\n",
@@ -1991,7 +2022,7 @@ void Editor::prepare_accessible_logical() {
         g_object_unref(widget);
     }, nullptr);
     Snapshot source(hick_editor_preview_replace(published_snapshot(), 0, 0, nullptr, 0), hick_editor_release);
-    g_task_set_task_data(task, new AccessibleLogicalRequest(std::move(source), accessible_semantics, view),
+    g_task_set_task_data(task, new AccessibleLogicalRequest(std::move(source), accessible_semantics, view, accessible_logical_cancel),
         +[](gpointer value) { delete static_cast<AccessibleLogicalRequest *>(value); });
     g_task_run_in_thread(task, +[](GTask *task, gpointer, gpointer value, GCancellable *) {
         const auto &request = *static_cast<AccessibleLogicalRequest *>(value);
@@ -2004,29 +2035,31 @@ void Editor::prepare_accessible_logical() {
         result->paragraphs = request.index->paragraphs; result->source_read_bytes = request.index->source_read_bytes;
         result->reused = request.index->reused;
         for (auto &paragraph : result->paragraphs) {
+            if (logical_cancelled(*request.cancel)) break;
             if (paragraph.data) continue;
             const auto &text = result->display->text;
             if (paragraph.byte_first <= paragraph.byte_last && paragraph.byte_last <= text.size()) {
                 paragraph.data = accessible_paragraph_data(std::string_view(text).substr(paragraph.byte_first,
-                    paragraph.byte_last - paragraph.byte_first), result->language);
+                    paragraph.byte_last - paragraph.byte_first), result->language, *request.cancel);
                 if (paragraph.data) ++result->rebuilt;
             }
         }
-        result->logical_ready = true;
+        const bool cancelled = logical_cancelled(*request.cancel);
+        if (cancelled) result.reset(); else result->logical_ready = true;
         if (g_getenv("HICKORY_A11Y_TRACE_DELTA")) {
             size_t byte_index_bytes = 0;
-            for (const auto &paragraph : result->paragraphs)
+            if (result) for (const auto &paragraph : result->paragraphs)
                 if (paragraph.data) byte_index_bytes += paragraph.data->display->checkpoints.capacity() * sizeof(size_t);
             size_t cursor_index_bytes = 0, cursor_sparse_bytes = 0;
-            for (const auto &paragraph : result->paragraphs) {
+            if (result) for (const auto &paragraph : result->paragraphs) {
                 if (!paragraph.data) continue;
                 const auto sparse = paragraph.data->cursor_sparse.capacity() * sizeof(uint32_t);
                 cursor_sparse_bytes += sparse;
                 cursor_index_bytes += paragraph.data->cursor_bits.capacity() * sizeof(uint64_t)
                     + paragraph.data->cursor_blocks.capacity() * sizeof(uint32_t) + sparse;
             }
-            g_printerr("A11Y_LOGICAL job=%p stage=end time_us=%" G_GINT64_FORMAT " rebuilt=%zu byte_index_bytes=%zu cursor_index_bytes=%zu cursor_sparse_bytes=%zu\n",
-                static_cast<const void *>(&request), g_get_monotonic_time(), result->rebuilt, byte_index_bytes, cursor_index_bytes, cursor_sparse_bytes);
+            g_printerr("A11Y_LOGICAL job=%p stage=end time_us=%" G_GINT64_FORMAT " rebuilt=%zu byte_index_bytes=%zu cursor_index_bytes=%zu cursor_sparse_bytes=%zu cancelled=%d\n",
+                static_cast<const void *>(&request), g_get_monotonic_time(), result ? result->rebuilt : 0, byte_index_bytes, cursor_index_bytes, cursor_sparse_bytes, cancelled);
         }
         g_task_return_pointer(task, result.release(), +[](gpointer value) { delete static_cast<AccessibleSemanticIndex *>(value); });
     });
@@ -2361,6 +2394,10 @@ std::unique_ptr<SourceAccessibleDelta> source_accessible_delta(const SourceAcces
 }
 
 void Editor::accessibility_changed() {
+    if (view && accessible_logical_index && (accessible_semantics != accessible_logical_index
+        || !hick_editor_projection_matches(accessible_logical_index->coordinates.get(), published_snapshot())
+        || accessible_logical_index->language != accessible_language(view)))
+        cancel_accessible_logical("source-index-language");
     if (!accessible_active || !view || installing || grouping || pending || preediting || ime_checkpoint) return;
     if (accessible_announced_source && hick_editor_snapshot_matches(accessible_announced_source.get(), published_snapshot())
         && accessible_semantics && hick_editor_projection_matches(accessible_semantics->coordinates.get(), published_snapshot())

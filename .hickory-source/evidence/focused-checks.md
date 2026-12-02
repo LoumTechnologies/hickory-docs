@@ -7085,4 +7085,62 @@ arbitrary native-tag geometry and other explicit gaps remain open. Keep the
 full shared-editor goal active. Use `just checks-status` for post-commit status;
 broad regressions were not run or monitored here.
 
+### Cancel obsolete GTK logical collection without publishing partial results — 2026-12-01
+
+Logical requests now own one-way shared atomic cancellation tokens. GTK requests
+cancellation when the active source/index/language no longer matches, and before
+editor destruction. The worker polls between stages/paragraphs, after Pango and
+every 1,024 collected flags. A cancelled request discards its entire partial
+result; no partial logical index becomes ready. Source/language/index identity
+and provisional-edit admission guards remain authoritative. Keep one logical
+worker in flight; this does not add competing workers or cancel the independent
+current-text/visual-row capabilities.
+
+Cancellation is cooperative. Pango boundary analysis and text/index construction
+are not interrupted. In the focused 15 MB full/plain real-X11-key replays,
+cancellation is requested during the actual Pango call, which continues for
+about one second. Real input, after-paint capture, exact current GetText and
+unwrapped LINE all occur before that call returns. Afterward the worker reports
+zero partial-result capacities, its obsolete source is rejected and the latest
+source is fully admitted. These zero counters describe the discarded result,
+not task-held input allocations or a process-memory/CPU budget.
+
+The final drivers synchronize key dispatch or native close at a traced oversized
+Pango entry. They retain the original requirement that current text/rows become
+available during that in-flight computation. Initial v1 native live runs exited
+zero, but their older external audit failed because cancellation stopped the
+worker before the later current-text read. Those initial wrapper failures are
+retained, not counted as complete passing replays. Synchronizing at actual Pango
+entry tests the noninterruptible case without an artificial worker barrier or
+relaxing the timing assertion.
+
+Final full/plain live audits pair three queued/released requests each. In the
+full close handshake, cancellation occurs during Pango, both native weak roots
+expire before Pango returns, the late task sees widget-gone, and its sole request
+is released. The final full separator-logical profile passes 1,364 stock
+comparisons and edit/language/lifetime guards. Plain bitmap-gap and sparse-cursor
+profiles pass 156 stock comparisons each plus the same guards. All final native
+processes exit zero without timeout and owned X servers are reaped.
+
+A private control ignores the cancellation flag. Its native live replay still
+exits zero because source admission independently rejects the obsolete result;
+the new cancellation audit correctly exits 1 with `Worker ignored its
+cancellation token`. This distinguishes cooperative work abandonment from the
+existing source-safety guarantee. Cancellation of Pango itself, other worker
+kinds, sustained-edit scheduling/memory, arbitrary native tags and broader native
+geometry/IME/platform behavior remain open. The full shared-editor goal is not
+complete.
+
+Transfer ignored `target/editor-handoff/gtk-logical-cancellation.tar.gz`
+separately (114 payloads; SHA-256
+`5b8de49c105f17c12d90dde5e9a0516325ea168716177df5fda57af9d4e9b96a`).
+It retains final/control/prototype source and executables, both Rust libraries,
+input, raw native state/captures, initial wrapper failures and replay/audit/build
+helpers. Dependencies are not bundled. With the recorded Linux GTK/X11 paths,
+run `python3 helpers/hickory-run-logical-cancel-live.py BINARY INPUT NEW_DIRECTORY`
+or `python3 helpers/hickory-run-logical-cancel-close.py BINARY INPUT NEW_DIRECTORY`,
+then `python3 helpers/hickory-audit-logical-cancel.py NEW_DIRECTORY`.
+Continue the native Mac/Windows plan above. Broad regressions and post-commit
+status monitoring remain with the maintainer: `just checks-status`.
+
 </book:doc>
