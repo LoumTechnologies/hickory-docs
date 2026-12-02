@@ -17,6 +17,11 @@ window. The Panes menu uses that same window’s workspace for editor status
 and development build details. A user can switch folders after leaving the welcome screen, and the
 existing workspace guards still protect unsaved changes.
 
+Place the macOS workspace save commands after the File menu's New group.
+The workspace uses a SwiftUI `WindowGroup`, where replacing `.saveItem`
+left these commands absent. The New group provides an insertion point for
+Save, its Command-S shortcut, and the other workspace file commands.
+
 Route New Window through the focused scene so the desktop menu and the iOS
 fallback use the same command. A unique launch value asks SwiftUI for a fresh
 scene that skips the original app’s automatic workspace connection.
@@ -91,7 +96,7 @@ struct SimpleWindowLaunch: Codable, Hashable, Identifiable {
                     WorkspaceCommandButton(command: $0)
                 }
             }
-            CommandGroup(replacing: .saveItem) {
+            CommandGroup(after: .newItem) {
                 ForEach(menuCommands.filter {["file.save","file.saveAs","file.saveAll","file.refresh","file.close"].contains($0.id)}) {WorkspaceCommandButton(command:$0)}
             }
             CommandGroup(after: .textEditing) {

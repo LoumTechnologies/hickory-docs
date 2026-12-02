@@ -54,7 +54,7 @@ struct SimpleWindowLaunch: Codable, Hashable, Identifiable {
                     WorkspaceCommandButton(command: $0)
                 }
             }
-            CommandGroup(replacing: .saveItem) {
+            CommandGroup(after: .newItem) {
                 ForEach(menuCommands.filter {["file.save","file.saveAs","file.saveAll","file.refresh","file.close"].contains($0.id)}) {WorkspaceCommandButton(command:$0)}
             }
             CommandGroup(after: .textEditing) {

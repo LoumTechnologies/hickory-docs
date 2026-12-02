@@ -9702,6 +9702,21 @@ the Saved status. The file hash still matched the initial CRLF fixture.
 
 The transcript, executable hash and direct frame probe are under
 `target/editor-mac-workspace-ax/`. The normal-window run leaves the earlier
-viewport jump unexplained. Native Save needs a check on a current Mac build.
+viewport jump unexplained. A current-scene check follows.
+
+### Register Save in the macOS workspace File menu — 2026-12-02
+
+A focused macOS 26.6 build linked the current SwiftUI `App` declaration
+against the cached workspace modules. In the baseline, the Rust editor
+accepted a `q` insertion into the disposable CRLF document. Command-S left
+the draft modified and File had no Save entry. Undo restored the original
+draft and its exact file bytes.
+
+With the workspace command group placed after `.newItem`, the same input
+and Command-S cleared the dirty tab and showed Saved. The native File menu
+then showed Save, disabled for the clean buffer, and the other workspace
+file commands. An independent byte check found exactly one leading `q`
+and every original byte, including all CRLF line endings. The two scene
+builds, fixtures and hashes are under `target/editor-mac-save-menu/`.
 
 </book:doc>
