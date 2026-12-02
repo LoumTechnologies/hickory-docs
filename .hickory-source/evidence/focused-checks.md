@@ -9604,4 +9604,40 @@ resize or a byte verdict. Rust reached 102793216 bytes and recovered
 the exact source. Each input hash, raw timing, peak RSS, and binary
 hash is under `target/editor-appkit-viewport-only/`.
 
+### Read and edit the macOS editor through external Accessibility — 2026-12-02
+
+An arm64 macOS 26.6 fixture mounted stock NSTextView and the Rust
+AppKit text view side by side. A separate desktop automation process
+found both controls as settable text areas with stable accessibility
+identifiers. Both exposed the two authored rows, including the emoji
+and accented word.
+
+The external client read the selected emoji in stock NSTextView. In
+the Rust control it changed the selection to `café` and read it back.
+An external accessibility value write replaced `café` with `λ` in the
+Rust control. The next tree observation reported the new value in the
+same focused text area, with the emoji and second row still present.
+
+The follow-up observation of the stock write failed under disk
+pressure. The result covers external accessibility discovery, values,
+selection and a write through the Rust control in a standalone
+fixture. VoiceOver navigation and the SwiftUI workspace tree remain
+separate checks. The fixture, binary hashes and observations are under
+`target/editor-mac-external-ax/`.
+
+### Receive Command-S without saving from the iOS editor — 2026-12-02
+
+A focused out-of-process XCTest opened the 224418-byte CRLF Markdown
+fixture in the Rust UIKit workspace and typed `q` into the draft. A
+test-only observer in the simulator app reported the press and release
+of HID usage 22, `s`, with UIKit's Command modifier. The File menu was
+closed. The draft stayed modified and the on-disk file stayed original.
+
+Tapping Save in the File menu then saved the same draft. A separate
+filesystem observer verified exactly one `q` insertion and every
+original byte, including CRLF. The focused test passed with zero
+failures or skips. The observer source, binary hashes, key trace and
+result bundle are under `target/editor-ios-save-shortcut/direct-shortcut/`
+and its parent. The closed-menu keyboard route remains open.
+
 </book:doc>

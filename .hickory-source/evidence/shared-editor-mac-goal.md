@@ -262,8 +262,8 @@ status. Preserve those limits when extending platform coverage.
 Keep the full goal above open. For each pending host, fill the original behavior,
 workload, rich editing and live collaboration requirements with native evidence.
 Build success, source inspection, packet-only replicas and API-only composition
-must retain their actual scope. The native Swift flag spellings in this runbook
-were checked against current source on Linux; native Apple execution is pending.
+must retain their actual scope. The focused evidence records which Apple
+profiles have run, their exact scope, and the Apple checks still pending.
 
 ## Record each focused host result
 
