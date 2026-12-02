@@ -9432,4 +9432,32 @@ with zero failures or skips. Paired selection and scrolled screenshots,
 binary hashes, the test configuration and raw transcript are under
 `target/editor-ios-touch-parity/`.
 
+### Commit a Japanese system keyboard candidate on iOS — 2026-12-02
+
+On `d33b8ce7b`, a standalone simulator witness linked the existing
+Rust UIKit source with the `ffi` archive. Settings added Japanese Romaji
+on the arm64 iOS 27.0 test simulator. Its registered input identifier was
+`ja_JP-Romaji@sw=QWERTY-Japanese;hw=Automatic`. UIKit had continued to
+report English and Emoji with the direct preference value from the
+earlier probe. A simulator-only setup shim exposed the software keyboard
+in the disposable test app.
+
+XCTest switched to Japanese when needed, tapped the six onscreen
+Romaji keys for `nihonn`, and tapped the system's `日本` candidate.
+Stock UITextView and the Rust UIKit editor both displayed marked
+`にほん`. Stock included that marked text in its native text value.
+The Rust editor kept the authored source hash unchanged while the mark
+was visible. On commit both dropped the mark, placed the caret at UTF-16
+offset 2, and produced the exact expected UTF-8 with `日本` inserted
+before the original CRLF fixture.
+
+One focused XCTest passed with zero failures or skips. The standalone
+witness source, keyboard setup, runtime commands, hashes, result bundle
+and paired candidate and commit captures are under
+`target/editor-ios-system-ime/`. The temporary apps were removed.
+After restoring the simulator preferences and rebooting, a fresh probe
+reported English and Emoji as the active keyboards. This receipt covers
+the standalone UIKit controls. Workspace Save during system composition
+and macOS system IME remain unverified.
+
 </book:doc>
