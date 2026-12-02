@@ -9538,4 +9538,27 @@ A signed-in Windows run is still required for the two mounted RichEdit
 controls, their caret painting, and the native history commands in the
 new verifier.
 
+### Commit a real Japanese input candidate in AppKit — 2026-12-02
+
+An arm64 macOS 26.6 app mounted the stock NSTextView and the Rust
+AppKit editor in turn on the signed-in desktop. The probe selected
+`com.apple.inputmethod.Kotoeri.RomajiTyping.Japanese` in the active
+AppKit input context. It constructed keyboard down and up events with
+Core Graphics, then queued them through its own NSApplication event
+loop. The events carried virtual key codes for `nihonn`.
+
+Apple's input method delivered marked `日本` at UTF-16 range `{0, 2}`
+in both controls. While it was marked, the Rust source snapshot
+remained empty. Return ended composition and committed the same
+`日本` bytes in both controls. Earlier attempts with directly
+constructed NSEvents delivered literal Latin text instead.
+
+The probe restored U.S. input. The Japanese service also enabled its
+auxiliary Kana palette. A follow-up Text Input Source command disabled
+that newly registered palette and the enabled-input list matched the
+original byte for byte. The probe source, executable and Rust archive
+hashes, traces and restoration receipts are in
+`target/editor-mac-native-input/`. This run exercised the system
+input service with generated key codes in a standalone window.
+
 </book:doc>
