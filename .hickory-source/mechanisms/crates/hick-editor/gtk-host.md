@@ -517,6 +517,9 @@ struct NativeRowsResult {
     std::vector<size_t> starts;
     std::vector<int64_t> origins;
     std::vector<int> ascents;
+    std::vector<std::pair<unsigned,unsigned>> scalar_rows;
+    unsigned scalar_length=0;
+    bool scalar_rows_complete=false;
     std::string audit_hash;
     PangoDirection direction = PANGO_DIRECTION_LTR;
     std::vector<NativeContextState> contexts;
@@ -528,6 +531,12 @@ struct NativeRowsResult {
 </gtkhost:copy>
 
 Request whole-paragraph native rows without blocking readable mounted text. Reuse a result only for the same source paragraph and captured style; defer first adoption during a pointer selection. Completion retains the root during admission and rejects obsolete source, style, provisional edits and composition. Eligible simple-LTR paragraphs consume the shared chunked producer; other direction contexts retain whole-paragraph Pango shaping.
+
+Copy each borrowed row's local scalar start/end through a separate monotonic UTF-8
+cursor. Validate its base, start and length before advancing. Record scalar range
+completion separately from rendering context support, and reject normalized text
+that exceeds Pango's signed byte limit before native calls. The renderer keeps
+its source UTF-16 coordinates; accessibility consumes only the copied scalar pairs.
 
 A per-request atomic token stops obsolete rendering work independently of
 accessible LINE preparation. Observe source/style/mode and provisional changes
@@ -584,6 +593,8 @@ std::optional<size_t> Editor::native_row_start(size_t start) {
     if (native_rows_pending) return {};
     native_rows_pending = true;
     native_rows_requested_source=retain_source();native_rows_requested_style=style;
+    native_rows_requested_line=line;
+    native_rows_requested_terminated=read(snapshot.get(),line.end-1,line.end)=="\n";
     native_rows_cancel=std::make_shared<std::atomic_bool>(false);
     g_object_set_data(G_OBJECT(view), "hickory-test-native-result", GINT_TO_POINTER(1));
     auto *task = g_task_new(nullptr, nullptr, +[](GObject *, GAsyncResult *answer, gpointer) {
@@ -612,6 +623,12 @@ std::optional<size_t> Editor::native_row_start(size_t start) {
                 g_object_set_data_full(G_OBJECT(editor->view), "hickory-test-native-hash", g_strdup(editor->native_rows->audit_hash.c_str()),g_free);
                 g_object_set_data(G_OBJECT(editor->view), "hickory-test-native-result", GINT_TO_POINTER(2));
             }
+#if GTK_CHECK_VERSION(4, 22, 0)
+            if (editor->accessible_native_rows_waiting) {
+                editor->accessible_native_rows_waiting=false;
+                editor->accessibility_changed();
+            }
+#endif
             editor->schedule_scroll();
         }
         g_object_unref(widget);
@@ -647,7 +664,7 @@ std::optional<size_t> Editor::native_row_start(size_t start) {
             result->audit_hash=g_checksum_get_string(hash);g_checksum_free(hash);
         }
         if (cancelled()) result.reset();
-        if (g_getenv("HICKORY_EDITOR_TRACE_LAYOUT")) g_printerr("NATIVE_ROWS worker-end cancelled=%d rows=%zu capacity=%zu\n",cancelled(),result ? result->starts.size() : 0,result ? result->starts.capacity() : 0);
+        if (g_getenv("HICKORY_EDITOR_TRACE_LAYOUT")) g_printerr("NATIVE_ROWS worker-end cancelled=%d rows=%zu capacity=%zu scalarRows=%zu scalarCapacity=%zu\n",cancelled(),result ? result->starts.size() : 0,result ? result->starts.capacity() : 0,result ? result->scalar_rows.size() : 0,result ? result->scalar_rows.capacity() : 0);
         stage("rows-collected");
         g_task_return_pointer(task, result.release(), +[](gpointer value) { delete static_cast<NativeRowsResult *>(value); });
         };
@@ -661,7 +678,20 @@ std::optional<size_t> Editor::native_row_start(size_t start) {
                 Projection projection(request.line.start);
                 projection.text.reserve(text->size());projection.boundaries.reserve(size_t(g_utf8_strlen(text->data(),text->size()))+1);
                 projection.append(*text); stage("projected");
-                if (cancelled()) { finish({});return; }
+                if (cancelled() || projection.text.size()>G_MAXINT) { finish({});return; }
+                size_t range_byte=0;unsigned range_scalar=0;
+                const auto append_range=[&](size_t base,const PangoLayoutLine *line) {
+                    if (line->start_index<0 || line->length<0 || base>projection.text.size()
+                        || size_t(line->start_index)>projection.text.size()-base) return false;
+                    const auto first=base+size_t(line->start_index);
+                    if (first<range_byte || size_t(line->length)>projection.text.size()-first) return false;
+                    const auto advance=[&](size_t target) {
+                        while(range_byte<target) { range_byte=size_t(g_utf8_next_char(projection.text.data()+range_byte)-projection.text.data());++range_scalar; }
+                        return range_scalar;
+                    };
+                    const auto begin=advance(first);const auto end=advance(first+size_t(line->length));
+                    result->scalar_rows.emplace_back(begin,end);return true;
+                };
                 const std::unique_ptr<PangoFontMap, decltype(&g_object_unref)> map(pango_cairo_font_map_new_for_font_type(style.type), g_object_unref);
                 if (map) {
                     pango_cairo_font_map_set_resolution(PANGO_CAIRO_FONT_MAP(map.get()), style.dpi);
@@ -674,10 +704,11 @@ std::optional<size_t> Editor::native_row_start(size_t start) {
                     pango_cairo_context_set_font_options(context.get(), style.options.get());
                     if (!style.indent && !g_getenv("HICKORY_NATIVE_FORCE_GENERAL") && simple_native_ltr_paragraph(projection.text)) {
                         result=std::make_unique<NativeRowsResult>();result->direction=PANGO_DIRECTION_LTR;
+                        result->scalar_length=unsigned(projection.boundaries.size()-1);
                         size_t byte=0,scalar=0;int64_t origin=0;
                         const bool complete=visit_native_paragraph_rows(projection.text,context.get(),style.width,style.indent,style.wrap,style.tabs.get(),
                             [&](size_t base,const PangoLayoutLine *line) {
-                                if (cancelled()) return false;
+                                if (cancelled() || !append_range(base,line)) return false;
                                 const auto target=base+size_t(line->start_index);
                                 while(byte<target) { byte=size_t(g_utf8_next_char(projection.text.data()+byte)-projection.text.data());++scalar; }
                                 PangoRectangle logical;pango_layout_line_get_extents(const_cast<PangoLayoutLine *>(line),nullptr,&logical);
@@ -688,7 +719,7 @@ std::optional<size_t> Editor::native_row_start(size_t start) {
                                 result->weak_marks.emplace_back(projection.boundaries.at(scalar),0x200e);
                                 return valid && checkpoint(result->starts.size());
                             });
-                        result->context_complete=complete;
+                        result->context_complete=complete;result->scalar_rows_complete=complete;
                         if(g_getenv("HICKORY_EDITOR_TRACE_LAYOUT")) g_printerr("NATIVE_SHARED_ROWS count=%zu complete=%d\n",result->starts.size(),complete);
                         finish(std::move(result));return;
                     }
@@ -698,6 +729,7 @@ std::optional<size_t> Editor::native_row_start(size_t start) {
                     pango_layout_set_tabs(layout.get(), style.tabs.get());
                     pango_layout_set_wrap(layout.get(), style.wrap == GTK_WRAP_CHAR ? PANGO_WRAP_CHAR : style.wrap == GTK_WRAP_WORD ? PANGO_WRAP_WORD : PANGO_WRAP_WORD_CHAR);
                     result = std::make_unique<NativeRowsResult>();
+                    result->scalar_length=unsigned(projection.boundaries.size()-1);
                     result->direction = pango_layout_get_direction(layout.get(), 0); stage("pango-shaped");
 </gtkhost:copy>
 
@@ -902,6 +934,7 @@ Read each opener's resolved direction from native Pango runs, then carry only br
                     size_t byte = 0, scalar = 0;
                     for (auto *lines = pango_layout_get_lines_readonly(layout.get()); lines; lines = lines->next) {
                         const auto *line = static_cast<PangoLayoutLine *>(lines->data);
+                        if (!append_range(0,line)) { finish({});return; }
                         while (byte < size_t(line->start_index)) { const auto *at = projection.text.data() + byte; byte += g_utf8_next_char(at) - at; ++scalar; }
                         while (next_pair < bracket_pairs.size() && bracket_pairs[next_pair].first < scalar) {
                             const auto [opened, closed] = bracket_pairs[next_pair];
@@ -936,7 +969,9 @@ Read each opener's resolved direction from native Pango runs, then carry only br
                         result->weak_marks.emplace_back(projection.boundaries.at(scalar), strong == PANGO_BIDI_TYPE_AL ? 0x061c
                             : strong == PANGO_BIDI_TYPE_L ? 0x200e : 0x200f);
                         if (!checkpoint(result->starts.size())) { finish({});return; }
-                    }                }
+                    }
+                    result->scalar_rows_complete=true;
+                }
             }
         }
         finish(std::move(result));
@@ -1694,6 +1729,8 @@ public:
     bool native_rows_pending = false, native_rows_dirty = false, native_rows_used = false;
     Snapshot native_rows_requested_source{nullptr,hick_editor_release};
     std::shared_ptr<NativeRowsStyle> native_rows_requested_style;
+    HickEditorRange native_rows_requested_line{};
+    bool native_rows_requested_terminated=false;
     std::shared_ptr<std::atomic_bool> native_rows_cancel;
     void cancel_native_rows(const char *reason);
     void cancel_obsolete_native_rows();
@@ -1710,6 +1747,7 @@ public:
     void cancel_accessible_rows(const char *reason);
     void cancel_obsolete_accessible_rows();
     bool accessible_rows_pending = false, accessible_logical_pending = false;
+    bool accessible_native_rows_waiting=false;
     std::shared_ptr<std::atomic_bool> accessible_logical_cancel;
     std::shared_ptr<const AccessibleSemanticIndex> accessible_logical_index;
     void cancel_accessible_logical(const char *reason);
@@ -3704,6 +3742,23 @@ The focused visual-range replay changes indent and source while work is pending,
 returns to the old style, checks current ranges after Undo, then closes a pending
 request and checks retained text and native weak-root release.
 
+Native rendering also copies complete local scalar ranges from its borrowed
+Pango rows. For the same immutable source paragraph and captured style, an
+unterminated accessible paragraph can reuse those ranges directly or wait for
+that matching live request. Keep Busy true for an explicit wait while source
+GetText remains available; native completion clears the wait and re-evaluates
+accessibility. Require complete range collection and matching normalized scalar
+length before reuse. Native geometry/context support and scalar range completion
+are separate: neither partial rows nor cancelled results are exposed.
+
+A final LF belongs to rendering but is excluded by the accessible paragraph slot,
+so terminated paragraphs retain the independent LINE worker. Other paragraphs,
+styles and absent/cancelled native jobs retain that fallback too. The explicit
+accessible-row cancellation barrier selects the standalone worker so its existing
+lifecycle witness continues to test that worker; the native cancellation witness
+separately exercises the shared consumer path. These are per-view current-result
+checks, not a global cache or a promise to deduplicate every request.
+
 <gtkhost:copy id="editor-gtk-accessible-visual-rows">
 #if GTK_CHECK_VERSION(4, 22, 0)
 using AccessibleRowsStyle = NativeRowsStyle;
@@ -3807,9 +3862,43 @@ std::optional<std::pair<unsigned, unsigned>> accessible_visual_range(Editor &edi
         && hick_editor_snapshot_matches(cached->source.get(), source.get()) && cached->style->same(*style)) {
         auto at = std::upper_bound(cached->rows.begin(), cached->rows.end(), local,
             [](unsigned point, const auto &row) { return point < row.first; });
+        editor.accessible_native_rows_waiting=false;
         if (at == cached->rows.begin()) return {};
+        gtk_accessible_update_state(GTK_ACCESSIBLE(editor.view),GTK_ACCESSIBLE_STATE_BUSY,
+            editor.accessible_rows_pending || !index->logical_ready,-1);
         return *std::prev(at);
     }
+    // The explicit barrier exercises the standalone LINE worker itself.
+    if (!g_getenv("HICKORY_A11Y_ROWS_CANCEL_BARRIER")) {
+        const auto &native=editor.native_rows;
+        if (native && native->scalar_rows_complete && !native->scalar_rows.empty()
+            && native->scalar_length==paragraph.scalar_length
+            && editor.native_rows_line.start==paragraph.source.start && editor.native_rows_line.end==paragraph.source.end
+            && editor.native_rows_style->same(*style)
+            && hick_editor_snapshot_matches(editor.native_rows_source.get(),source.get())) {
+            auto at=std::upper_bound(native->scalar_rows.begin(),native->scalar_rows.end(),local,
+                [](unsigned point,const auto &row) { return point<row.first; });
+            editor.accessible_native_rows_waiting=false;
+            gtk_accessible_update_state(GTK_ACCESSIBLE(editor.view),GTK_ACCESSIBLE_STATE_BUSY,
+                editor.accessible_rows_pending || !index->logical_ready,-1);
+            if (g_getenv("HICKORY_A11Y_TRACE_DELTA") && GPOINTER_TO_INT(g_object_get_data(G_OBJECT(editor.view),"hickory-test-native-a11y-wait"))!=3)
+                g_printerr("A11Y_SHARED_ROWS stage=ready rows=%zu\n",native->scalar_rows.size());
+            g_object_set_data(G_OBJECT(editor.view),"hickory-test-native-a11y-wait",GINT_TO_POINTER(3));
+            return at==native->scalar_rows.begin() ? std::optional<std::pair<unsigned,unsigned>>{} : *std::prev(at);
+        }
+        if (editor.native_rows_pending && !editor.native_rows_requested_terminated
+            && editor.native_rows_requested_line.start==paragraph.source.start && editor.native_rows_requested_line.end==paragraph.source.end
+            && editor.native_rows_requested_style->same(*style)
+            && !editor.native_rows_cancel->load(std::memory_order_relaxed)
+            && hick_editor_snapshot_matches(editor.native_rows_requested_source.get(),source.get())) {
+            if (!editor.accessible_native_rows_waiting && g_getenv("HICKORY_A11Y_TRACE_DELTA")) g_printerr("A11Y_SHARED_ROWS stage=wait\n");
+            editor.accessible_native_rows_waiting=true;
+            g_object_set_data(G_OBJECT(editor.view),"hickory-test-native-a11y-wait",GINT_TO_POINTER(2));
+            gtk_accessible_update_state(GTK_ACCESSIBLE(editor.view),GTK_ACCESSIBLE_STATE_BUSY,TRUE,-1);
+            return {};
+        }
+    }
+    editor.accessible_native_rows_waiting=false;
     if (editor.accessible_rows_pending) return {};
     editor.accessible_rows_pending = true;
     gtk_accessible_update_state(GTK_ACCESSIBLE(editor.view), GTK_ACCESSIBLE_STATE_BUSY, TRUE, -1);
@@ -4039,7 +4128,7 @@ void Editor::accessibility_changed() {
         && accessible_semantics && hick_editor_projection_matches(accessible_semantics->coordinates.get(), published_snapshot())
         && accessible_semantics->language == accessible_language(view)) {
         prepare_accessible_logical();
-        gtk_accessible_update_state(GTK_ACCESSIBLE(view), GTK_ACCESSIBLE_STATE_BUSY, accessible_rows_pending || !accessible_semantics->logical_ready, -1);
+        gtk_accessible_update_state(GTK_ACCESSIBLE(view), GTK_ACCESSIBLE_STATE_BUSY, accessible_rows_pending || accessible_native_rows_waiting || !accessible_semantics->logical_ready, -1);
         return;
     }
     gtk_accessible_update_state(GTK_ACCESSIBLE(view), GTK_ACCESSIBLE_STATE_BUSY, TRUE, -1);
@@ -4080,7 +4169,7 @@ void Editor::accessibility_changed() {
                 publish(GTK_ACCESSIBLE_TEXT_CONTENT_CHANGE_INSERT, delta->new_end, delta->inserted);
                 editor->accessible_announced_source = Snapshot(hick_editor_preview_replace(request.after.get(), 0, 0, nullptr, 0), hick_editor_release);
                 gtk_accessible_update_state(GTK_ACCESSIBLE(widget), GTK_ACCESSIBLE_STATE_BUSY,
-                    editor->accessible_rows_pending || !editor->accessible_semantics->logical_ready, -1);
+                    editor->accessible_rows_pending || editor->accessible_native_rows_waiting || !editor->accessible_semantics->logical_ready, -1);
                 gtk_accessible_text_update_caret_position(GTK_ACCESSIBLE_TEXT(widget));
                 gtk_accessible_text_update_selection_bound(GTK_ACCESSIBLE_TEXT(widget));
             }
@@ -4123,6 +4212,16 @@ and refuse until a current result is admitted. Unsupported model queries refuse
 rather than shape the paragraph synchronously. Hit tests and extents translate
 only exact mounted endpoints; off-window geometry remains unavailable.
 
+A known-head GetText request can be answered before global coordinates arrive.
+Read at most `window_units` UTF-16 units from the authoritative published source,
+normalize that bounded prefix and select its scalar range. Two source units per
+requested scalar plus a two-unit lookahead cover surrogate/CRLF pairs; trim one
+split surrogate boundary if necessary. Do not use provisional native buffer maps.
+This supplies small current-source reads without scanning the whole document;
+large/unmapped requests retain the existing Busy/index path. A pre-mount witness
+checks RTL, astral characters, combining marks, CRLF and literal control pictures
+without allowing the pending coordinate callback to run between reads.
+
 <gtkhost:copy id="editor-gtk-accessible-queries">
 GtkAccessibleTextInterface *native_accessible_text = nullptr;
 using AccessibleModel = std::unique_ptr<GtkTextView, decltype(&g_object_unref)>;
@@ -4159,7 +4258,22 @@ void source_accessible_text_init(GtkAccessibleTextInterface *api) {
         if (editor->accessible_payload && editor->accessible_payload->first == start && editor->accessible_payload->last == end)
             return g_bytes_new(editor->accessible_payload->text.data(), editor->accessible_payload->text.size());
 
-        const auto length = hick_editor_projection_length(editor->accessible_projection());
+        auto *coordinates=editor->accessible_projection();
+        if (!coordinates && start<=end && end<=(window_units-2)/2) {
+            // A bounded known-head read does not require a whole-file index.
+            const auto *source=editor->published_snapshot();
+            auto units=std::min(hick_editor_utf16_length(source),size_t(end)*2+2);
+            auto text=read(source,0,units);if(!text && units) text=read(source,0,--units);
+            if(text) {
+                Projection prefix(0);prefix.append(*text);
+                const auto count=prefix.boundaries.size()-1;
+                const auto *first=g_utf8_offset_to_pointer(prefix.text.data(),std::min<size_t>(start,count));
+                const auto *last=g_utf8_offset_to_pointer(prefix.text.data(),std::min<size_t>(end,count));
+                g_object_set_data(G_OBJECT(self),"hickory-test-prefix-read",GINT_TO_POINTER(1));
+                return g_bytes_new(first,size_t(last-first));
+            }
+        }
+        const auto length = hick_editor_projection_length(coordinates);
         const auto &prepared = editor->accessible_semantics;
         if (prepared && prepared->display && prepared->display->length == length
             && hick_editor_projection_matches(prepared->coordinates.get(), editor->published_snapshot()))
@@ -16132,6 +16246,12 @@ whole native layout does not inflate the measured editor's peak memory. These
 focused commands accept one nonempty normalized UTF-8 paragraph without NUL or
 paragraph/line separators. Record its SHA-256 and the geometry-relevant stock
 style; object serial numbers are not comparable between processes.
+The measured process disables GTK animations for repeatable first-frame and
+reading-position assertions. Otherwise the RTL initial scroll can still be in
+flight when native input and row preparation are sampled, conflating animation
+with metadata arrival. Keep before/after adjustment values and the strict source,
+selection and reading-position checks. This is diagnostic setup, not a production
+animation preference or acceptance of real-service/animated interaction feel.
 
 <gtkhost:copy id="editor-gtk-line-oracle-input">
 #if GTK_CHECK_VERSION(4, 22, 0) && defined(__linux__)
@@ -16229,6 +16349,7 @@ loop that follows.
 <gtkhost:copy id="editor-gtk-line-measure-setup">
 void measure_accessible_rows(GtkWindow *window, const std::filesystem::path &input,
     const std::filesystem::path &oracle_directory, const std::filesystem::path &directory) {
+    g_object_set(gtk_settings_get_default(),"gtk-enable-animations",FALSE,nullptr);
     require(std::filesystem::create_directory(directory),"Supply a new accessible LINE measurement directory");
     const std::unique_ptr<GKeyFile,decltype(&g_key_file_unref)> receipt(g_key_file_new(),g_key_file_unref),oracle(g_key_file_new(),g_key_file_unref);
     const auto persist=[&] { require(g_key_file_save_to_file(receipt.get(),(directory/"measure.ini").c_str(),nullptr),"Could not save accessible LINE measurements"); };
@@ -16257,7 +16378,8 @@ void measure_accessible_rows(GtkWindow *window, const std::filesystem::path &inp
     std::string trailing;require(!(table>>trailing),"Native LINE oracle has extra records");
     g_key_file_set_string(receipt.get(),"input","sha256",input_hash.c_str());g_key_file_set_uint64(receipt.get(),"input","bytes",source.size());
     g_key_file_set_string(receipt.get(),"scope","memory","whole Linux probe including input and oracle records; excludes the separate native oracle process");
-    g_key_file_set_string(receipt.get(),"scope","query","direct GTKAccessibleText LINE API, not a screen-reader client");memory("inputAndOracle");
+    g_key_file_set_string(receipt.get(),"scope","query","direct GTKAccessibleText LINE API, not a screen-reader client");
+    g_key_file_set_boolean(receipt.get(),"scope","animationsEnabled",FALSE);memory("inputAndOracle");
     struct Pulse {
         gint64 last=g_get_monotonic_time(),maximum=0;size_t count=0;guint timer=0;
         Pulse() { timer=g_timeout_add(5,+[](gpointer value)->gboolean { auto &p=*static_cast<Pulse *>(value);const auto now=g_get_monotonic_time();p.maximum=std::max(p.maximum,now-p.last);p.last=now;++p.count;return G_SOURCE_CONTINUE; },this); }
@@ -16332,6 +16454,9 @@ the measured application path.
     g_key_file_set_uint64(receipt.get(),"rows","verified",verified);g_key_file_set_int64(receipt.get(),"timing","verifyAllRowsUs",g_get_monotonic_time()-verify_began);g_key_file_set_int64(receipt.get(),"timing","maximumCachedGetterUs",maximum_getter);
     check_text(editor,source);const auto after=editor_source_selection(editor).value();
     require(hick_editor_snapshot_matches(revision.get(),editor_snapshot(editor)) && after.anchor==selected.anchor && after.caret==selected.caret,"LINE preparation changed source revision or selection");
+    g_key_file_set_double(receipt.get(),"reading","beforeX",x);g_key_file_set_double(receipt.get(),"reading","beforeY",y);
+    g_key_file_set_double(receipt.get(),"reading","afterX",gtk_adjustment_get_value(gtk_scrollable_get_hadjustment(GTK_SCROLLABLE(view))));
+    g_key_file_set_double(receipt.get(),"reading","afterY",gtk_adjustment_get_value(gtk_scrollable_get_vadjustment(GTK_SCROLLABLE(view))));persist();
     require(x==gtk_adjustment_get_value(gtk_scrollable_get_hadjustment(GTK_SCROLLABLE(view))) && y==gtk_adjustment_get_value(gtk_scrollable_get_vadjustment(GTK_SCROLLABLE(view))),"LINE preparation moved the reading position");
     capture_ready_frame(window,GTK_WIDGET(view),directory/"ready.png");memory("verified");
     GtkWidget *weak=GTK_WIDGET(view);g_object_add_weak_pointer(G_OBJECT(view),reinterpret_cast<gpointer *>(&weak));gtk_window_set_child(window,nullptr);settle_viewport();
@@ -16400,10 +16525,17 @@ request. Style restoration must not revive it. For a live view, wait for a fresh
 complete native result and verify current source bytes; for every case, check
 native weak-view release. Inspect worker/request traces as well: the cancelled
 result must contain no partial vectors, cannot be admitted, and releases must
-balance queued jobs. The file marker alone proves only that the worker observed
-the token. This is an opt-in lifecycle witness with native rendering alone; it
-does not assert screen-reader or real-service IME behavior or a universal latency
-bound. The input uses the normalized oversized paragraph requirements above.
+balance queued jobs. While the native worker is held, request actual accessible
+LINE and require delegation to the matching native job, Busy state, no partial
+row and readable current source. For the live view, verify the recovered final
+LINE bounds and bytes against independent current-source UTF-8 offsets. No
+standalone LINE job should appear in these native lifecycle traces. The file
+marker alone proves only that the worker observed the token. This is an opt-in
+shared-consumer lifecycle witness; run it with an active accessibility backend
+(for example `GTK_A11Y=atspi`) so Busy can be checked. It does not establish
+external screen-reader or real-service IME
+behavior or a universal latency bound. The input uses the normalized oversized
+paragraph requirements above.
 
 <gtkhost:copy id="editor-gtk-native-row-cancel-witness">
 #if GTK_CHECK_VERSION(4, 22, 0) && defined(__linux__)
@@ -16423,6 +16555,22 @@ void check_native_row_cancellation(GtkWindow *window, const std::filesystem::pat
     wait([&] { return std::filesystem::exists(barrier); },"Native row worker did not pause after partial output");
     std::ifstream partial(barrier);unsigned collected=0;partial>>collected;
     require(collected==64,"Native cancellation did not exercise actual partial collection");
+    auto *accessible=GTK_ACCESSIBLE_TEXT(view);auto *api=GTK_ACCESSIBLE_TEXT_GET_IFACE(accessible);
+    auto *context=gtk_accessible_get_at_context(GTK_ACCESSIBLE(view));
+    require(context,"Shared native cancellation replay needs an active accessibility backend");g_object_unref(context);
+    const auto count=unsigned(g_utf8_strlen(source.data(),source.size()));
+    wait([&] {
+        if(auto *bytes=api->get_contents(accessible,0,1))g_bytes_unref(bytes);
+        auto *line=api->get_contents_at(accessible,count-1,GTK_ACCESSIBLE_TEXT_GRANULARITY_LINE,nullptr,nullptr);
+        if(line)g_bytes_unref(line);require(!line,"Partial native rows escaped through accessible LINE");
+        return GPOINTER_TO_INT(g_object_get_data(G_OBJECT(view),"hickory-test-native-a11y-wait"))==2;
+    },"Accessible LINE did not wait for matching native rows");
+    auto *busy=gtk_test_accessible_check_state(GTK_ACCESSIBLE(view),GTK_ACCESSIBLE_STATE_BUSY,TRUE);
+    const bool waiting_busy=busy==nullptr;g_free(busy);require(waiting_busy,"Shared native row wait was not Busy");
+    auto *prefix=api->get_contents(accessible,0,1);require(prefix,"Shared row wait hid readable current source");
+    gsize prefix_bytes=0;const auto *prefix_data=g_bytes_get_data(prefix,&prefix_bytes);
+    const bool readable=prefix_bytes==size_t(g_utf8_next_char(source.data())-source.data()) && std::memcmp(prefix_data,source.data(),prefix_bytes)==0;
+    g_bytes_unref(prefix);require(readable,"Shared row wait returned obsolete source prefix");
     check_text(editor,source);GWeakRef weak;g_weak_ref_init(&weak,view);
     const auto began=g_get_monotonic_time();
     if(scenario=="stale") {
@@ -16437,15 +16585,68 @@ void check_native_row_cancellation(GtkWindow *window, const std::filesystem::pat
     if(scenario!="closed") {
         wait([&] { return GPOINTER_TO_INT(g_object_get_data(G_OBJECT(view),"hickory-test-native-result"))==2; },"Current native rows did not recover after cancellation");
         require(GPOINTER_TO_INT(g_object_get_data(G_OBJECT(view),"hickory-test-native-complete"))==2,"Recovered native context is incomplete");
-        check_text(editor,scenario=="stale" ? "Q"+source : source);
+        const auto expected=scenario=="stale" ? "Q"+source : source;check_text(editor,expected);
+        const auto expected_count=unsigned(g_utf8_strlen(expected.data(),expected.size()));
+        wait([&] {
+            unsigned first=0,last=0;auto *bytes=api->get_contents_at(accessible,expected_count-1,GTK_ACCESSIBLE_TEXT_GRANULARITY_LINE,&first,&last);
+            if(!bytes)return false;gsize size=0;const auto *text=g_bytes_get_data(bytes,&size);
+            bool matches=first<last && last==expected_count;
+            if(matches) { const auto *begin=g_utf8_offset_to_pointer(expected.data(),first);const auto *end=expected.data()+expected.size();matches=size==size_t(end-begin) && std::memcmp(text,begin,size)==0; }
+            g_bytes_unref(bytes);require(matches,"Shared LINE recovery returned obsolete bounds or bytes");return true;
+        },"Shared LINE did not recover for current native rows");
         capture_ready_frame(window,GTK_WIDGET(view),directory/"current.png");gtk_window_set_child(window,nullptr);
     }
     wait([&] { auto *value=g_weak_ref_get(&weak);if(value)g_object_unref(value);return value==nullptr; },"Cancelled native row request retained the view");
     g_weak_ref_clear(&weak);
     const auto drain=g_get_monotonic_time()+100*G_TIME_SPAN_MILLISECOND;
     do { while(g_main_context_iteration(nullptr,FALSE)){}g_usleep(1000); } while(g_get_monotonic_time()<drain);
-    std::ofstream receipt(directory/"verified.ini");receipt<<"[cancellation]\nscenario="<<scenario<<"\npartialRows="<<collected<<"\nobserved=true\nnativeViewReleased=true\ncancellationUs="<<cancellation_us<<"\n";
+    std::ofstream receipt(directory/"verified.ini");receipt<<"[cancellation]\nscenario="<<scenario<<"\npartialRows="<<collected<<"\nobserved=true\nsharedConsumerWait=true\nnativeViewReleased=true\ncancellationUs="<<cancellation_us<<"\n";
     require(bool(receipt),"Could not save native cancellation receipt");
+}
+#endif
+
+</gtkhost:copy>
+
+## Read current source before coordinate preparation completes
+
+Create the editor without mounting it and issue scalar-range GetText requests
+without iterating the main context between them. Every query must use the bounded
+known-head path, checked through diagnostic state, and match independently
+constructed normalized bytes. Include RTL, an astral boundary, combining marks,
+CRLF, NUL and bare CR, plus a distant bounded-prefix range. Source revision and
+selection stay unchanged; releasing the widget must release the native view even
+though coordinate work was queued. This checks immediate small source reads,
+not arbitrary offscreen ranges or screen-reader usability.
+
+<gtkhost:copy id="editor-gtk-accessible-prefix-witness">
+#if GTK_CHECK_VERSION(4, 22, 0) && defined(__linux__)
+void check_accessible_prefix_reads(const std::filesystem::path &directory) {
+    require(std::filesystem::create_directory(directory),"Supply a new prefix-read directory");
+    std::string source="مرحبا A🐝 é\r\n";source.push_back('\0');source+="\rX";
+    std::string expected="مرحبا A🐝 é\n␀␍X";
+    for(int n=0;n<10000;++n){source+="line café\r\n";expected+="line café\n";}
+    auto *editor=create_editor(source);require(editor,"Could not create prefix-read editor");g_object_ref_sink(editor);
+    auto *view=editor_text_view(editor);auto *accessible=GTK_ACCESSIBLE_TEXT(view);auto *api=GTK_ACCESSIBLE_TEXT_GET_IFACE(accessible);
+    const std::unique_ptr<HickEditorSnapshot,decltype(&hick_editor_release)> revision(hick_editor_preview_replace(editor_snapshot(editor),0,0,nullptr,0),hick_editor_release);
+    const auto selected=editor_source_selection(editor).value();
+    GWeakRef weak;g_weak_ref_init(&weak,view);size_t verified=0;
+    for(const auto [first,last]:std::vector<std::pair<unsigned,unsigned>>{{0,0},{0,1},{0,3},{0,32},{3,17},{16000,16300}}) {
+        g_object_set_data(G_OBJECT(view),"hickory-test-prefix-read",nullptr);
+        auto *bytes=api->get_contents(accessible,first,last);require(bytes,"Pre-coordinate prefix read returned no bytes");
+        gsize size=0;const auto *actual=g_bytes_get_data(bytes,&size);
+        const auto *begin=g_utf8_offset_to_pointer(expected.data(),first),*end=g_utf8_offset_to_pointer(expected.data(),last);
+        const bool matches=size==size_t(end-begin) && (!size || std::memcmp(actual,begin,size)==0);g_bytes_unref(bytes);
+        require(matches,"Pre-coordinate prefix normalized bounds or bytes differ");
+        require(GPOINTER_TO_INT(g_object_get_data(G_OBJECT(view),"hickory-test-prefix-read"))==1,"Prefix witness did not exercise the bounded path");++verified;
+    }
+    check_text(editor,source);const auto after=editor_source_selection(editor).value();
+    require(hick_editor_snapshot_matches(revision.get(),editor_snapshot(editor)) && selected.anchor==after.anchor && selected.caret==after.caret,"Prefix reads changed source or selection");
+    g_object_unref(editor);const auto until=g_get_monotonic_time()+G_TIME_SPAN_SECOND;
+    do {while(g_main_context_iteration(nullptr,FALSE)){}g_usleep(1000);}while(g_get_monotonic_time()<until);
+    auto *alive=g_weak_ref_get(&weak);const bool released=alive==nullptr;if(alive)g_object_unref(alive);g_weak_ref_clear(&weak);
+    require(released,"Prefix read retained the native view");
+    std::ofstream receipt(directory/"prefix.ini");receipt<<"[prefix]\nverified="<<verified<<"\nbounded=true\nsourceSelectionUnchanged=true\nnativeViewReleased=true\n";
+    require(bool(receipt),"Could not save bounded prefix receipt");
 }
 #endif
 
@@ -16463,6 +16664,13 @@ int main(int argc, char **argv) {
         } catch (const std::exception &error) { std::cerr << error.what() << "\n"; return 1; }
     }
     try {
+        if (argc==3 && std::string_view(argv[1])=="--accessible-prefix-only") {
+#if GTK_CHECK_VERSION(4, 22, 0) && defined(__linux__)
+            require(gtk_init_check(),"GTK could not open a display");check_accessible_prefix_reads(argv[2]);return 0;
+#else
+            throw std::runtime_error("Prefix read replay requires Linux GTK 4.22+");
+#endif
+        }
         if (argc==5 && std::string_view(argv[1])=="--cancel-native-rows") {
 #if GTK_CHECK_VERSION(4, 22, 0) && defined(__linux__)
             require(gtk_init_check(),"GTK could not open a display");auto *window=GTK_WINDOW(gtk_window_new());gtk_window_set_default_size(window,560,216);
@@ -17476,5 +17684,5 @@ if __name__ == '__main__':
 
 <gtkhost:file path="crates/hick-editor/examples/gtk/verify_room.py"><gtkhost:paste select="#editor-gtk-room-driver"/></gtkhost:file>
 <gtkhost:file path="crates/hick-editor/examples/gtk/CMakeLists.txt"><gtkhost:paste select="#editor-gtk-cmake"/></gtkhost:file>
-<gtkhost:file path="crates/hick-editor/examples/gtk/verify.cpp"><gtkhost:paste select="#editor-gtk-replay"/><gtkhost:paste select="#editor-gtk-pointer-replay"/><gtkhost:paste select="#editor-gtk-pointer-window-replay"/><gtkhost:paste select="#editor-gtk-prose-arrival-replay"/><gtkhost:paste select="#editor-gtk-whole-selection-ime"/><gtkhost:paste select="#editor-gtk-buffer-ends-replay"/><gtkhost:paste select="#editor-gtk-wrapped-eof-geometry"/><gtkhost:paste select="#editor-gtk-pointer-vertical-replay"/><gtkhost:paste select="#editor-gtk-rich-opening-replay"/><gtkhost:paste select="#editor-gtk-plain-replay"/><gtkhost:paste select="#editor-gtk-room-process-replay"/><gtkhost:paste select="#editor-gtk-primary-replay"/><gtkhost:paste select="#editor-gtk-prose-replay"/><gtkhost:paste select="#editor-gtk-prose-replicas"/><gtkhost:paste select="#editor-gtk-paragraph-replay"/><gtkhost:paste select="#editor-gtk-rich-prose-replay"/><gtkhost:paste select="#editor-gtk-accessibility"/><gtkhost:paste select="#editor-gtk-service-ime"/><gtkhost:paste select="#editor-gtk-selection-island-replay"/><gtkhost:paste select="#editor-gtk-horizontal-replay"/><gtkhost:paste select="#editor-gtk-language-cancel-setup"/><gtkhost:paste select="#editor-gtk-language-cancel-roundtrip"/><gtkhost:paste select="#editor-gtk-benchmark"/><gtkhost:paste select="#editor-gtk-cache-measure-setup"/><gtkhost:paste select="#editor-gtk-cache-measure-reads"/><gtkhost:paste select="#editor-gtk-cache-measure-updates"/><gtkhost:paste select="#editor-gtk-prefix-edit-witness"/><gtkhost:paste select="#editor-gtk-middle-mount"/><gtkhost:paste select="#editor-gtk-middle-capture"/><gtkhost:paste select="#editor-gtk-middle-compare"/><gtkhost:paste select="#editor-gtk-line-oracle-input"/><gtkhost:paste select="#editor-gtk-line-oracle-build"/><gtkhost:paste select="#editor-gtk-line-measure-setup"/><gtkhost:paste select="#editor-gtk-line-measure-wait"/><gtkhost:paste select="#editor-gtk-line-measure-verify"/><gtkhost:paste select="#editor-gtk-native-row-cancel-witness"/><gtkhost:paste select="#editor-gtk-verifier-main"/></gtkhost:file>
+<gtkhost:file path="crates/hick-editor/examples/gtk/verify.cpp"><gtkhost:paste select="#editor-gtk-replay"/><gtkhost:paste select="#editor-gtk-pointer-replay"/><gtkhost:paste select="#editor-gtk-pointer-window-replay"/><gtkhost:paste select="#editor-gtk-prose-arrival-replay"/><gtkhost:paste select="#editor-gtk-whole-selection-ime"/><gtkhost:paste select="#editor-gtk-buffer-ends-replay"/><gtkhost:paste select="#editor-gtk-wrapped-eof-geometry"/><gtkhost:paste select="#editor-gtk-pointer-vertical-replay"/><gtkhost:paste select="#editor-gtk-rich-opening-replay"/><gtkhost:paste select="#editor-gtk-plain-replay"/><gtkhost:paste select="#editor-gtk-room-process-replay"/><gtkhost:paste select="#editor-gtk-primary-replay"/><gtkhost:paste select="#editor-gtk-prose-replay"/><gtkhost:paste select="#editor-gtk-prose-replicas"/><gtkhost:paste select="#editor-gtk-paragraph-replay"/><gtkhost:paste select="#editor-gtk-rich-prose-replay"/><gtkhost:paste select="#editor-gtk-accessibility"/><gtkhost:paste select="#editor-gtk-service-ime"/><gtkhost:paste select="#editor-gtk-selection-island-replay"/><gtkhost:paste select="#editor-gtk-horizontal-replay"/><gtkhost:paste select="#editor-gtk-language-cancel-setup"/><gtkhost:paste select="#editor-gtk-language-cancel-roundtrip"/><gtkhost:paste select="#editor-gtk-benchmark"/><gtkhost:paste select="#editor-gtk-cache-measure-setup"/><gtkhost:paste select="#editor-gtk-cache-measure-reads"/><gtkhost:paste select="#editor-gtk-cache-measure-updates"/><gtkhost:paste select="#editor-gtk-prefix-edit-witness"/><gtkhost:paste select="#editor-gtk-middle-mount"/><gtkhost:paste select="#editor-gtk-middle-capture"/><gtkhost:paste select="#editor-gtk-middle-compare"/><gtkhost:paste select="#editor-gtk-line-oracle-input"/><gtkhost:paste select="#editor-gtk-line-oracle-build"/><gtkhost:paste select="#editor-gtk-line-measure-setup"/><gtkhost:paste select="#editor-gtk-line-measure-wait"/><gtkhost:paste select="#editor-gtk-line-measure-verify"/><gtkhost:paste select="#editor-gtk-native-row-cancel-witness"/><gtkhost:paste select="#editor-gtk-accessible-prefix-witness"/><gtkhost:paste select="#editor-gtk-verifier-main"/></gtkhost:file>
 </gtkhost:doc>

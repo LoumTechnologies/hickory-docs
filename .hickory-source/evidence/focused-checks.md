@@ -8100,4 +8100,82 @@ was recovered from the previous cancellation archive and its SHA-256 matches the
 original run receipt. SDK/Rust runtime dependencies are not bundled. Leave broad
 post-commit monitoring to the maintainer through `just checks-status`.
 
+### Share completed native GTK rows with accessible LINE and serve early prefixes — 2026-12-02
+
+The maintained native worker now copies complete local scalar start/end ranges
+beside its source UTF-16 rendering metadata. Accessible LINE reuses those ranges
+or waits for the same live native request only when source revision, paragraph,
+style and normalized scalar length match. Partial/cancelled results never enter
+that path. Busy includes an explicit shared wait while current GetText stays
+readable; completion clears the wait and re-evaluates accessibility. Final LF
+normalization differs between the two consumers, so terminated paragraphs and
+other unmatched/absent/cancelled jobs retain the independent LINE worker. The
+explicit standalone cancellation barrier continues to test that separate worker.
+This is guarded per-view reuse, not universal job deduplication.
+
+Current small known-head GetText requests can also run before global coordinates
+arrive. A bounded read from the authoritative published source normalizes at most
+32,768 UTF-16 units, with surrogate/CRLF lookahead, then selects scalar bounds.
+It does not trust provisional native buffer maps or scan the whole document.
+The new `--accessible-prefix-only NEW_DIRECTORY` witness makes six pre-mount
+requests without delivering coordinate callbacks, including RTL, astral/combining
+text, CRLF, literal NUL/bare CR and a distant bounded prefix. Exact independently
+constructed bytes, unchanged revision/selection and native release pass. An older
+binary's RTL startup failure at a prefix read is retained in the archive.
+
+The final plain build returns all 150,000 LINE ranges and exact UTF-8 bytes for
+the 15 MB Unicode paragraph with one native row job and zero standalone LINE
+jobs. Source revision, selection and reading position stay unchanged; the native
+view is released. Observed first paint is 57 ms, LINE readiness 8.47 seconds,
+whole-probe peak RSS 412,296 KiB (402.6 MiB) and after-close RSS 230,868 KiB without
+trimming. The earlier animation-enabled shared run took 8.63 seconds versus
+9.89 seconds with separate jobs; the job-count trace is the direct evidence of
+removed duplicate shaping. Memory includes input/oracle records, runtime and
+background jobs, excluding the separate reference-generating process.
+
+Independent native oracles also match all 2,213 long-word, 1,000 long-grapheme
+and 4,001 RTL LINE ranges/bytes through the shared path, with no standalone LINE
+job. The native lifecycle witness now activates an accessible consumer while
+held after 64 rows. Source change, style restoration and close pass: Busy/readable
+source/no partial LINE are observed, cancelled rendering and scalar vectors have
+zero size/capacity, requests release in balance, current-source final bounds/bytes
+recover for live views, and native views release. These traces contain no
+standalone LINE job. The separate LINE-worker close witness still passes under
+its explicit barrier. All 125 terminated-paragraph stock/invalidation/edit/Undo/
+preedit/close checks pass with six independent tasks queued/released. The final
+Markdown/Yrs build passes strict dense-font RTL raster/prefix edits and focused
+native replica marks/PRIMARY checks.
+
+The expanded lifecycle probe requires an active accessibility backend to inspect
+Busy. Its first run inherited the old runner's `GTK_A11Y=none` and hit a GTK test
+assertion; final AT-SPI runs pass, and the command now refuses an absent context
+clearly. The returned AT-context reference is released before weak-view checks.
+
+RTL investigation also exposed a measurement setup issue: the original probe
+sampled an in-flight animated scroll, then compared it with a later native cursor
+round trip. Stock controls confirmed the offscreen caret itself causes scrolling.
+The final LINE measurement freezes GTK animations, records that setting and
+retains the strict before/after adjustment assertion; the 4,001-row RTL run
+passes at 0,0 throughout. No private viewport/keyboard policy experiment was
+promoted. Animation-enabled interaction feel remains separate evidence, and
+old failed receipts remain unaccepted. A 930,019-byte RTL experiment produced
+only one row even in the whole native oracle; do not count it as a successful
+many-row wrapping witness or infer its root cause from that observation.
+
+Final successful processes exit zero without timeout and reap their X servers.
+These are GTK 4.22.4/Pango 1.57 X11/Cairo direct-interface checks, not external
+screen-reader usability or real-service IME acceptance. More scripts/fonts/
+backends, animated/prefix/peer/clipboard arrival, the long-word cursor stall,
+terminated-paragraph coalescing and original Apple/Windows/editor checks remain
+open. Preserve the complete original goal.
+
+Transfer ignored `target/editor-handoff/gtk-shared-native-accessible-rows.tar.gz`
+separately if needed; SHA-256
+`6c4d0d3499be3c753afbb57887631964e5d5ebf40fbc5cd20a66d60d120de7a3`.
+It retains maintained source/binaries, runtime hashes, input/oracles, successful
+and failed receipts, private controls and runners. Not every overwritten earlier
+exploratory binary is retained; the manifest distinguishes exploratory failures.
+SDK/Rust runtime dependencies are not bundled. Leave broad post-commit monitoring
+to the maintainer through `just checks-status`.
+
 </book:doc>

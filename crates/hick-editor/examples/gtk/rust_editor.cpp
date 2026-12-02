@@ -413,6 +413,9 @@ struct NativeRowsResult {
     std::vector<size_t> starts;
     std::vector<int64_t> origins;
     std::vector<int> ascents;
+    std::vector<std::pair<unsigned,unsigned>> scalar_rows;
+    unsigned scalar_length=0;
+    bool scalar_rows_complete=false;
     std::string audit_hash;
     PangoDirection direction = PANGO_DIRECTION_LTR;
     std::vector<NativeContextState> contexts;
@@ -797,6 +800,8 @@ public:
     bool native_rows_pending = false, native_rows_dirty = false, native_rows_used = false;
     Snapshot native_rows_requested_source{nullptr,hick_editor_release};
     std::shared_ptr<NativeRowsStyle> native_rows_requested_style;
+    HickEditorRange native_rows_requested_line{};
+    bool native_rows_requested_terminated=false;
     std::shared_ptr<std::atomic_bool> native_rows_cancel;
     void cancel_native_rows(const char *reason);
     void cancel_obsolete_native_rows();
@@ -813,6 +818,7 @@ public:
     void cancel_accessible_rows(const char *reason);
     void cancel_obsolete_accessible_rows();
     bool accessible_rows_pending = false, accessible_logical_pending = false;
+    bool accessible_native_rows_waiting=false;
     std::shared_ptr<std::atomic_bool> accessible_logical_cancel;
     std::shared_ptr<const AccessibleSemanticIndex> accessible_logical_index;
     void cancel_accessible_logical(const char *reason);
@@ -1311,6 +1317,8 @@ std::optional<size_t> Editor::native_row_start(size_t start) {
     if (native_rows_pending) return {};
     native_rows_pending = true;
     native_rows_requested_source=retain_source();native_rows_requested_style=style;
+    native_rows_requested_line=line;
+    native_rows_requested_terminated=read(snapshot.get(),line.end-1,line.end)=="\n";
     native_rows_cancel=std::make_shared<std::atomic_bool>(false);
     g_object_set_data(G_OBJECT(view), "hickory-test-native-result", GINT_TO_POINTER(1));
     auto *task = g_task_new(nullptr, nullptr, +[](GObject *, GAsyncResult *answer, gpointer) {
@@ -1339,6 +1347,12 @@ std::optional<size_t> Editor::native_row_start(size_t start) {
                 g_object_set_data_full(G_OBJECT(editor->view), "hickory-test-native-hash", g_strdup(editor->native_rows->audit_hash.c_str()),g_free);
                 g_object_set_data(G_OBJECT(editor->view), "hickory-test-native-result", GINT_TO_POINTER(2));
             }
+#if GTK_CHECK_VERSION(4, 22, 0)
+            if (editor->accessible_native_rows_waiting) {
+                editor->accessible_native_rows_waiting=false;
+                editor->accessibility_changed();
+            }
+#endif
             editor->schedule_scroll();
         }
         g_object_unref(widget);
@@ -1374,7 +1388,7 @@ std::optional<size_t> Editor::native_row_start(size_t start) {
             result->audit_hash=g_checksum_get_string(hash);g_checksum_free(hash);
         }
         if (cancelled()) result.reset();
-        if (g_getenv("HICKORY_EDITOR_TRACE_LAYOUT")) g_printerr("NATIVE_ROWS worker-end cancelled=%d rows=%zu capacity=%zu\n",cancelled(),result ? result->starts.size() : 0,result ? result->starts.capacity() : 0);
+        if (g_getenv("HICKORY_EDITOR_TRACE_LAYOUT")) g_printerr("NATIVE_ROWS worker-end cancelled=%d rows=%zu capacity=%zu scalarRows=%zu scalarCapacity=%zu\n",cancelled(),result ? result->starts.size() : 0,result ? result->starts.capacity() : 0,result ? result->scalar_rows.size() : 0,result ? result->scalar_rows.capacity() : 0);
         stage("rows-collected");
         g_task_return_pointer(task, result.release(), +[](gpointer value) { delete static_cast<NativeRowsResult *>(value); });
         };
@@ -1388,7 +1402,20 @@ std::optional<size_t> Editor::native_row_start(size_t start) {
                 Projection projection(request.line.start);
                 projection.text.reserve(text->size());projection.boundaries.reserve(size_t(g_utf8_strlen(text->data(),text->size()))+1);
                 projection.append(*text); stage("projected");
-                if (cancelled()) { finish({});return; }
+                if (cancelled() || projection.text.size()>G_MAXINT) { finish({});return; }
+                size_t range_byte=0;unsigned range_scalar=0;
+                const auto append_range=[&](size_t base,const PangoLayoutLine *line) {
+                    if (line->start_index<0 || line->length<0 || base>projection.text.size()
+                        || size_t(line->start_index)>projection.text.size()-base) return false;
+                    const auto first=base+size_t(line->start_index);
+                    if (first<range_byte || size_t(line->length)>projection.text.size()-first) return false;
+                    const auto advance=[&](size_t target) {
+                        while(range_byte<target) { range_byte=size_t(g_utf8_next_char(projection.text.data()+range_byte)-projection.text.data());++range_scalar; }
+                        return range_scalar;
+                    };
+                    const auto begin=advance(first);const auto end=advance(first+size_t(line->length));
+                    result->scalar_rows.emplace_back(begin,end);return true;
+                };
                 const std::unique_ptr<PangoFontMap, decltype(&g_object_unref)> map(pango_cairo_font_map_new_for_font_type(style.type), g_object_unref);
                 if (map) {
                     pango_cairo_font_map_set_resolution(PANGO_CAIRO_FONT_MAP(map.get()), style.dpi);
@@ -1401,10 +1428,11 @@ std::optional<size_t> Editor::native_row_start(size_t start) {
                     pango_cairo_context_set_font_options(context.get(), style.options.get());
                     if (!style.indent && !g_getenv("HICKORY_NATIVE_FORCE_GENERAL") && simple_native_ltr_paragraph(projection.text)) {
                         result=std::make_unique<NativeRowsResult>();result->direction=PANGO_DIRECTION_LTR;
+                        result->scalar_length=unsigned(projection.boundaries.size()-1);
                         size_t byte=0,scalar=0;int64_t origin=0;
                         const bool complete=visit_native_paragraph_rows(projection.text,context.get(),style.width,style.indent,style.wrap,style.tabs.get(),
                             [&](size_t base,const PangoLayoutLine *line) {
-                                if (cancelled()) return false;
+                                if (cancelled() || !append_range(base,line)) return false;
                                 const auto target=base+size_t(line->start_index);
                                 while(byte<target) { byte=size_t(g_utf8_next_char(projection.text.data()+byte)-projection.text.data());++scalar; }
                                 PangoRectangle logical;pango_layout_line_get_extents(const_cast<PangoLayoutLine *>(line),nullptr,&logical);
@@ -1415,7 +1443,7 @@ std::optional<size_t> Editor::native_row_start(size_t start) {
                                 result->weak_marks.emplace_back(projection.boundaries.at(scalar),0x200e);
                                 return valid && checkpoint(result->starts.size());
                             });
-                        result->context_complete=complete;
+                        result->context_complete=complete;result->scalar_rows_complete=complete;
                         if(g_getenv("HICKORY_EDITOR_TRACE_LAYOUT")) g_printerr("NATIVE_SHARED_ROWS count=%zu complete=%d\n",result->starts.size(),complete);
                         finish(std::move(result));return;
                     }
@@ -1425,6 +1453,7 @@ std::optional<size_t> Editor::native_row_start(size_t start) {
                     pango_layout_set_tabs(layout.get(), style.tabs.get());
                     pango_layout_set_wrap(layout.get(), style.wrap == GTK_WRAP_CHAR ? PANGO_WRAP_CHAR : style.wrap == GTK_WRAP_WORD ? PANGO_WRAP_WORD : PANGO_WRAP_WORD_CHAR);
                     result = std::make_unique<NativeRowsResult>();
+                    result->scalar_length=unsigned(projection.boundaries.size()-1);
                     result->direction = pango_layout_get_direction(layout.get(), 0); stage("pango-shaped");
                     if (cancelled()) { finish({});return; }
                     // Resolve FSI direction from direct contents only: nested
@@ -1614,6 +1643,7 @@ std::optional<size_t> Editor::native_row_start(size_t start) {
                     size_t byte = 0, scalar = 0;
                     for (auto *lines = pango_layout_get_lines_readonly(layout.get()); lines; lines = lines->next) {
                         const auto *line = static_cast<PangoLayoutLine *>(lines->data);
+                        if (!append_range(0,line)) { finish({});return; }
                         while (byte < size_t(line->start_index)) { const auto *at = projection.text.data() + byte; byte += g_utf8_next_char(at) - at; ++scalar; }
                         while (next_pair < bracket_pairs.size() && bracket_pairs[next_pair].first < scalar) {
                             const auto [opened, closed] = bracket_pairs[next_pair];
@@ -1648,7 +1678,9 @@ std::optional<size_t> Editor::native_row_start(size_t start) {
                         result->weak_marks.emplace_back(projection.boundaries.at(scalar), strong == PANGO_BIDI_TYPE_AL ? 0x061c
                             : strong == PANGO_BIDI_TYPE_L ? 0x200e : 0x200f);
                         if (!checkpoint(result->starts.size())) { finish({});return; }
-                    }                }
+                    }
+                    result->scalar_rows_complete=true;
+                }
             }
         }
         finish(std::move(result));
@@ -2933,9 +2965,43 @@ std::optional<std::pair<unsigned, unsigned>> accessible_visual_range(Editor &edi
         && hick_editor_snapshot_matches(cached->source.get(), source.get()) && cached->style->same(*style)) {
         auto at = std::upper_bound(cached->rows.begin(), cached->rows.end(), local,
             [](unsigned point, const auto &row) { return point < row.first; });
+        editor.accessible_native_rows_waiting=false;
         if (at == cached->rows.begin()) return {};
+        gtk_accessible_update_state(GTK_ACCESSIBLE(editor.view),GTK_ACCESSIBLE_STATE_BUSY,
+            editor.accessible_rows_pending || !index->logical_ready,-1);
         return *std::prev(at);
     }
+    // The explicit barrier exercises the standalone LINE worker itself.
+    if (!g_getenv("HICKORY_A11Y_ROWS_CANCEL_BARRIER")) {
+        const auto &native=editor.native_rows;
+        if (native && native->scalar_rows_complete && !native->scalar_rows.empty()
+            && native->scalar_length==paragraph.scalar_length
+            && editor.native_rows_line.start==paragraph.source.start && editor.native_rows_line.end==paragraph.source.end
+            && editor.native_rows_style->same(*style)
+            && hick_editor_snapshot_matches(editor.native_rows_source.get(),source.get())) {
+            auto at=std::upper_bound(native->scalar_rows.begin(),native->scalar_rows.end(),local,
+                [](unsigned point,const auto &row) { return point<row.first; });
+            editor.accessible_native_rows_waiting=false;
+            gtk_accessible_update_state(GTK_ACCESSIBLE(editor.view),GTK_ACCESSIBLE_STATE_BUSY,
+                editor.accessible_rows_pending || !index->logical_ready,-1);
+            if (g_getenv("HICKORY_A11Y_TRACE_DELTA") && GPOINTER_TO_INT(g_object_get_data(G_OBJECT(editor.view),"hickory-test-native-a11y-wait"))!=3)
+                g_printerr("A11Y_SHARED_ROWS stage=ready rows=%zu\n",native->scalar_rows.size());
+            g_object_set_data(G_OBJECT(editor.view),"hickory-test-native-a11y-wait",GINT_TO_POINTER(3));
+            return at==native->scalar_rows.begin() ? std::optional<std::pair<unsigned,unsigned>>{} : *std::prev(at);
+        }
+        if (editor.native_rows_pending && !editor.native_rows_requested_terminated
+            && editor.native_rows_requested_line.start==paragraph.source.start && editor.native_rows_requested_line.end==paragraph.source.end
+            && editor.native_rows_requested_style->same(*style)
+            && !editor.native_rows_cancel->load(std::memory_order_relaxed)
+            && hick_editor_snapshot_matches(editor.native_rows_requested_source.get(),source.get())) {
+            if (!editor.accessible_native_rows_waiting && g_getenv("HICKORY_A11Y_TRACE_DELTA")) g_printerr("A11Y_SHARED_ROWS stage=wait\n");
+            editor.accessible_native_rows_waiting=true;
+            g_object_set_data(G_OBJECT(editor.view),"hickory-test-native-a11y-wait",GINT_TO_POINTER(2));
+            gtk_accessible_update_state(GTK_ACCESSIBLE(editor.view),GTK_ACCESSIBLE_STATE_BUSY,TRUE,-1);
+            return {};
+        }
+    }
+    editor.accessible_native_rows_waiting=false;
     if (editor.accessible_rows_pending) return {};
     editor.accessible_rows_pending = true;
     gtk_accessible_update_state(GTK_ACCESSIBLE(editor.view), GTK_ACCESSIBLE_STATE_BUSY, TRUE, -1);
@@ -3159,7 +3225,7 @@ void Editor::accessibility_changed() {
         && accessible_semantics && hick_editor_projection_matches(accessible_semantics->coordinates.get(), published_snapshot())
         && accessible_semantics->language == accessible_language(view)) {
         prepare_accessible_logical();
-        gtk_accessible_update_state(GTK_ACCESSIBLE(view), GTK_ACCESSIBLE_STATE_BUSY, accessible_rows_pending || !accessible_semantics->logical_ready, -1);
+        gtk_accessible_update_state(GTK_ACCESSIBLE(view), GTK_ACCESSIBLE_STATE_BUSY, accessible_rows_pending || accessible_native_rows_waiting || !accessible_semantics->logical_ready, -1);
         return;
     }
     gtk_accessible_update_state(GTK_ACCESSIBLE(view), GTK_ACCESSIBLE_STATE_BUSY, TRUE, -1);
@@ -3200,7 +3266,7 @@ void Editor::accessibility_changed() {
                 publish(GTK_ACCESSIBLE_TEXT_CONTENT_CHANGE_INSERT, delta->new_end, delta->inserted);
                 editor->accessible_announced_source = Snapshot(hick_editor_preview_replace(request.after.get(), 0, 0, nullptr, 0), hick_editor_release);
                 gtk_accessible_update_state(GTK_ACCESSIBLE(widget), GTK_ACCESSIBLE_STATE_BUSY,
-                    editor->accessible_rows_pending || !editor->accessible_semantics->logical_ready, -1);
+                    editor->accessible_rows_pending || editor->accessible_native_rows_waiting || !editor->accessible_semantics->logical_ready, -1);
                 gtk_accessible_text_update_caret_position(GTK_ACCESSIBLE_TEXT(widget));
                 gtk_accessible_text_update_selection_bound(GTK_ACCESSIBLE_TEXT(widget));
             }
@@ -3264,7 +3330,22 @@ void source_accessible_text_init(GtkAccessibleTextInterface *api) {
         if (editor->accessible_payload && editor->accessible_payload->first == start && editor->accessible_payload->last == end)
             return g_bytes_new(editor->accessible_payload->text.data(), editor->accessible_payload->text.size());
 
-        const auto length = hick_editor_projection_length(editor->accessible_projection());
+        auto *coordinates=editor->accessible_projection();
+        if (!coordinates && start<=end && end<=(window_units-2)/2) {
+            // A bounded known-head read does not require a whole-file index.
+            const auto *source=editor->published_snapshot();
+            auto units=std::min(hick_editor_utf16_length(source),size_t(end)*2+2);
+            auto text=read(source,0,units);if(!text && units) text=read(source,0,--units);
+            if(text) {
+                Projection prefix(0);prefix.append(*text);
+                const auto count=prefix.boundaries.size()-1;
+                const auto *first=g_utf8_offset_to_pointer(prefix.text.data(),std::min<size_t>(start,count));
+                const auto *last=g_utf8_offset_to_pointer(prefix.text.data(),std::min<size_t>(end,count));
+                g_object_set_data(G_OBJECT(self),"hickory-test-prefix-read",GINT_TO_POINTER(1));
+                return g_bytes_new(first,size_t(last-first));
+            }
+        }
+        const auto length = hick_editor_projection_length(coordinates);
         const auto &prepared = editor->accessible_semantics;
         if (prepared && prepared->display && prepared->display->length == length
             && hick_editor_projection_matches(prepared->coordinates.get(), editor->published_snapshot()))

@@ -6921,6 +6921,7 @@ void write_native_line_oracle(GtkWindow *window, const std::filesystem::path &in
 
 void measure_accessible_rows(GtkWindow *window, const std::filesystem::path &input,
     const std::filesystem::path &oracle_directory, const std::filesystem::path &directory) {
+    g_object_set(gtk_settings_get_default(),"gtk-enable-animations",FALSE,nullptr);
     require(std::filesystem::create_directory(directory),"Supply a new accessible LINE measurement directory");
     const std::unique_ptr<GKeyFile,decltype(&g_key_file_unref)> receipt(g_key_file_new(),g_key_file_unref),oracle(g_key_file_new(),g_key_file_unref);
     const auto persist=[&] { require(g_key_file_save_to_file(receipt.get(),(directory/"measure.ini").c_str(),nullptr),"Could not save accessible LINE measurements"); };
@@ -6949,7 +6950,8 @@ void measure_accessible_rows(GtkWindow *window, const std::filesystem::path &inp
     std::string trailing;require(!(table>>trailing),"Native LINE oracle has extra records");
     g_key_file_set_string(receipt.get(),"input","sha256",input_hash.c_str());g_key_file_set_uint64(receipt.get(),"input","bytes",source.size());
     g_key_file_set_string(receipt.get(),"scope","memory","whole Linux probe including input and oracle records; excludes the separate native oracle process");
-    g_key_file_set_string(receipt.get(),"scope","query","direct GTKAccessibleText LINE API, not a screen-reader client");memory("inputAndOracle");
+    g_key_file_set_string(receipt.get(),"scope","query","direct GTKAccessibleText LINE API, not a screen-reader client");
+    g_key_file_set_boolean(receipt.get(),"scope","animationsEnabled",FALSE);memory("inputAndOracle");
     struct Pulse {
         gint64 last=g_get_monotonic_time(),maximum=0;size_t count=0;guint timer=0;
         Pulse() { timer=g_timeout_add(5,+[](gpointer value)->gboolean { auto &p=*static_cast<Pulse *>(value);const auto now=g_get_monotonic_time();p.maximum=std::max(p.maximum,now-p.last);p.last=now;++p.count;return G_SOURCE_CONTINUE; },this); }
@@ -7005,6 +7007,9 @@ void measure_accessible_rows(GtkWindow *window, const std::filesystem::path &inp
     g_key_file_set_uint64(receipt.get(),"rows","verified",verified);g_key_file_set_int64(receipt.get(),"timing","verifyAllRowsUs",g_get_monotonic_time()-verify_began);g_key_file_set_int64(receipt.get(),"timing","maximumCachedGetterUs",maximum_getter);
     check_text(editor,source);const auto after=editor_source_selection(editor).value();
     require(hick_editor_snapshot_matches(revision.get(),editor_snapshot(editor)) && after.anchor==selected.anchor && after.caret==selected.caret,"LINE preparation changed source revision or selection");
+    g_key_file_set_double(receipt.get(),"reading","beforeX",x);g_key_file_set_double(receipt.get(),"reading","beforeY",y);
+    g_key_file_set_double(receipt.get(),"reading","afterX",gtk_adjustment_get_value(gtk_scrollable_get_hadjustment(GTK_SCROLLABLE(view))));
+    g_key_file_set_double(receipt.get(),"reading","afterY",gtk_adjustment_get_value(gtk_scrollable_get_vadjustment(GTK_SCROLLABLE(view))));persist();
     require(x==gtk_adjustment_get_value(gtk_scrollable_get_hadjustment(GTK_SCROLLABLE(view))) && y==gtk_adjustment_get_value(gtk_scrollable_get_vadjustment(GTK_SCROLLABLE(view))),"LINE preparation moved the reading position");
     capture_ready_frame(window,GTK_WIDGET(view),directory/"ready.png");memory("verified");
     GtkWidget *weak=GTK_WIDGET(view);g_object_add_weak_pointer(G_OBJECT(view),reinterpret_cast<gpointer *>(&weak));gtk_window_set_child(window,nullptr);settle_viewport();
@@ -7075,6 +7080,22 @@ void check_native_row_cancellation(GtkWindow *window, const std::filesystem::pat
     wait([&] { return std::filesystem::exists(barrier); },"Native row worker did not pause after partial output");
     std::ifstream partial(barrier);unsigned collected=0;partial>>collected;
     require(collected==64,"Native cancellation did not exercise actual partial collection");
+    auto *accessible=GTK_ACCESSIBLE_TEXT(view);auto *api=GTK_ACCESSIBLE_TEXT_GET_IFACE(accessible);
+    auto *context=gtk_accessible_get_at_context(GTK_ACCESSIBLE(view));
+    require(context,"Shared native cancellation replay needs an active accessibility backend");g_object_unref(context);
+    const auto count=unsigned(g_utf8_strlen(source.data(),source.size()));
+    wait([&] {
+        if(auto *bytes=api->get_contents(accessible,0,1))g_bytes_unref(bytes);
+        auto *line=api->get_contents_at(accessible,count-1,GTK_ACCESSIBLE_TEXT_GRANULARITY_LINE,nullptr,nullptr);
+        if(line)g_bytes_unref(line);require(!line,"Partial native rows escaped through accessible LINE");
+        return GPOINTER_TO_INT(g_object_get_data(G_OBJECT(view),"hickory-test-native-a11y-wait"))==2;
+    },"Accessible LINE did not wait for matching native rows");
+    auto *busy=gtk_test_accessible_check_state(GTK_ACCESSIBLE(view),GTK_ACCESSIBLE_STATE_BUSY,TRUE);
+    const bool waiting_busy=busy==nullptr;g_free(busy);require(waiting_busy,"Shared native row wait was not Busy");
+    auto *prefix=api->get_contents(accessible,0,1);require(prefix,"Shared row wait hid readable current source");
+    gsize prefix_bytes=0;const auto *prefix_data=g_bytes_get_data(prefix,&prefix_bytes);
+    const bool readable=prefix_bytes==size_t(g_utf8_next_char(source.data())-source.data()) && std::memcmp(prefix_data,source.data(),prefix_bytes)==0;
+    g_bytes_unref(prefix);require(readable,"Shared row wait returned obsolete source prefix");
     check_text(editor,source);GWeakRef weak;g_weak_ref_init(&weak,view);
     const auto began=g_get_monotonic_time();
     if(scenario=="stale") {
@@ -7089,15 +7110,54 @@ void check_native_row_cancellation(GtkWindow *window, const std::filesystem::pat
     if(scenario!="closed") {
         wait([&] { return GPOINTER_TO_INT(g_object_get_data(G_OBJECT(view),"hickory-test-native-result"))==2; },"Current native rows did not recover after cancellation");
         require(GPOINTER_TO_INT(g_object_get_data(G_OBJECT(view),"hickory-test-native-complete"))==2,"Recovered native context is incomplete");
-        check_text(editor,scenario=="stale" ? "Q"+source : source);
+        const auto expected=scenario=="stale" ? "Q"+source : source;check_text(editor,expected);
+        const auto expected_count=unsigned(g_utf8_strlen(expected.data(),expected.size()));
+        wait([&] {
+            unsigned first=0,last=0;auto *bytes=api->get_contents_at(accessible,expected_count-1,GTK_ACCESSIBLE_TEXT_GRANULARITY_LINE,&first,&last);
+            if(!bytes)return false;gsize size=0;const auto *text=g_bytes_get_data(bytes,&size);
+            bool matches=first<last && last==expected_count;
+            if(matches) { const auto *begin=g_utf8_offset_to_pointer(expected.data(),first);const auto *end=expected.data()+expected.size();matches=size==size_t(end-begin) && std::memcmp(text,begin,size)==0; }
+            g_bytes_unref(bytes);require(matches,"Shared LINE recovery returned obsolete bounds or bytes");return true;
+        },"Shared LINE did not recover for current native rows");
         capture_ready_frame(window,GTK_WIDGET(view),directory/"current.png");gtk_window_set_child(window,nullptr);
     }
     wait([&] { auto *value=g_weak_ref_get(&weak);if(value)g_object_unref(value);return value==nullptr; },"Cancelled native row request retained the view");
     g_weak_ref_clear(&weak);
     const auto drain=g_get_monotonic_time()+100*G_TIME_SPAN_MILLISECOND;
     do { while(g_main_context_iteration(nullptr,FALSE)){}g_usleep(1000); } while(g_get_monotonic_time()<drain);
-    std::ofstream receipt(directory/"verified.ini");receipt<<"[cancellation]\nscenario="<<scenario<<"\npartialRows="<<collected<<"\nobserved=true\nnativeViewReleased=true\ncancellationUs="<<cancellation_us<<"\n";
+    std::ofstream receipt(directory/"verified.ini");receipt<<"[cancellation]\nscenario="<<scenario<<"\npartialRows="<<collected<<"\nobserved=true\nsharedConsumerWait=true\nnativeViewReleased=true\ncancellationUs="<<cancellation_us<<"\n";
     require(bool(receipt),"Could not save native cancellation receipt");
+}
+#endif
+
+#if GTK_CHECK_VERSION(4, 22, 0) && defined(__linux__)
+void check_accessible_prefix_reads(const std::filesystem::path &directory) {
+    require(std::filesystem::create_directory(directory),"Supply a new prefix-read directory");
+    std::string source="مرحبا A🐝 é\r\n";source.push_back('\0');source+="\rX";
+    std::string expected="مرحبا A🐝 é\n␀␍X";
+    for(int n=0;n<10000;++n){source+="line café\r\n";expected+="line café\n";}
+    auto *editor=create_editor(source);require(editor,"Could not create prefix-read editor");g_object_ref_sink(editor);
+    auto *view=editor_text_view(editor);auto *accessible=GTK_ACCESSIBLE_TEXT(view);auto *api=GTK_ACCESSIBLE_TEXT_GET_IFACE(accessible);
+    const std::unique_ptr<HickEditorSnapshot,decltype(&hick_editor_release)> revision(hick_editor_preview_replace(editor_snapshot(editor),0,0,nullptr,0),hick_editor_release);
+    const auto selected=editor_source_selection(editor).value();
+    GWeakRef weak;g_weak_ref_init(&weak,view);size_t verified=0;
+    for(const auto [first,last]:std::vector<std::pair<unsigned,unsigned>>{{0,0},{0,1},{0,3},{0,32},{3,17},{16000,16300}}) {
+        g_object_set_data(G_OBJECT(view),"hickory-test-prefix-read",nullptr);
+        auto *bytes=api->get_contents(accessible,first,last);require(bytes,"Pre-coordinate prefix read returned no bytes");
+        gsize size=0;const auto *actual=g_bytes_get_data(bytes,&size);
+        const auto *begin=g_utf8_offset_to_pointer(expected.data(),first),*end=g_utf8_offset_to_pointer(expected.data(),last);
+        const bool matches=size==size_t(end-begin) && (!size || std::memcmp(actual,begin,size)==0);g_bytes_unref(bytes);
+        require(matches,"Pre-coordinate prefix normalized bounds or bytes differ");
+        require(GPOINTER_TO_INT(g_object_get_data(G_OBJECT(view),"hickory-test-prefix-read"))==1,"Prefix witness did not exercise the bounded path");++verified;
+    }
+    check_text(editor,source);const auto after=editor_source_selection(editor).value();
+    require(hick_editor_snapshot_matches(revision.get(),editor_snapshot(editor)) && selected.anchor==after.anchor && selected.caret==after.caret,"Prefix reads changed source or selection");
+    g_object_unref(editor);const auto until=g_get_monotonic_time()+G_TIME_SPAN_SECOND;
+    do {while(g_main_context_iteration(nullptr,FALSE)){}g_usleep(1000);}while(g_get_monotonic_time()<until);
+    auto *alive=g_weak_ref_get(&weak);const bool released=alive==nullptr;if(alive)g_object_unref(alive);g_weak_ref_clear(&weak);
+    require(released,"Prefix read retained the native view");
+    std::ofstream receipt(directory/"prefix.ini");receipt<<"[prefix]\nverified="<<verified<<"\nbounded=true\nsourceSelectionUnchanged=true\nnativeViewReleased=true\n";
+    require(bool(receipt),"Could not save bounded prefix receipt");
 }
 #endif
 
@@ -7112,6 +7172,13 @@ int main(int argc, char **argv) {
         } catch (const std::exception &error) { std::cerr << error.what() << "\n"; return 1; }
     }
     try {
+        if (argc==3 && std::string_view(argv[1])=="--accessible-prefix-only") {
+#if GTK_CHECK_VERSION(4, 22, 0) && defined(__linux__)
+            require(gtk_init_check(),"GTK could not open a display");check_accessible_prefix_reads(argv[2]);return 0;
+#else
+            throw std::runtime_error("Prefix read replay requires Linux GTK 4.22+");
+#endif
+        }
         if (argc==5 && std::string_view(argv[1])=="--cancel-native-rows") {
 #if GTK_CHECK_VERSION(4, 22, 0) && defined(__linux__)
             require(gtk_init_check(),"GTK could not open a display");auto *window=GTK_WINDOW(gtk_window_new());gtk_window_set_default_size(window,560,216);

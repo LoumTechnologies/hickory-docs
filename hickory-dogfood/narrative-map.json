@@ -144031,6 +144031,14 @@
       "symbol": "Cancel partially collected native rows on source style reversion and close while recovering current metadata",
       "basis": "explained-behavior",
       "original_range": null
+    },
+    {
+      "id": "editor-gtk-accessible-prefix-witness",
+      "output": "crates/hick-editor/examples/gtk/verify.cpp",
+      "page": ".hickory-source/mechanisms/crates/hick-editor/gtk-host.md",
+      "symbol": "Read normalized source prefixes before coordinate callbacks without changing revision selection or lifetime",
+      "basis": "explained-behavior",
+      "original_range": null
     }
   ],
   "explanation_gaps": {
