@@ -378,6 +378,62 @@ Wayland, and other explicitly unverified cases in the record remain visible
 follow-ups. Platform variants such as Android ARM/16 KB pages are additional
 unverified configurations, not evidence that the tested x86_64 emulator failed.
 
+### Match GTK logical paragraph boundaries at U+2029 — 2026-12-01
+
+Oversized logical queries now partition source-line payloads at U+2029, matching
+GTK's native paragraph construction. U+2028 stays inside its paragraph. Analyze
+cursor/word/sentence boundaries per partition on the worker, rebase them into
+the immutable source-line payload and constrain returned ranges to the selected
+partition. A separator belongs to the preceding paragraph's terminal position;
+leading, adjacent and trailing separators preserve empty partitions. Source and
+language admission, shared payload reuse and independently prepared visual rows
+retain their existing guards. No whole-document GTK model is constructed.
+
+The new `--accessibility-separator-logical-only DIRECTORY` native profile uses
+a leading U+2029 plus the earlier repeated mixed-script/adjacent-separator corpus.
+The raw fixture has 95,005 bytes, SHA-256
+`9e1c532cc7b5974a4d87110b8ab9c65920f762297f095d3f7e857d5817c8a77f`.
+Full and ffi-only builds each match stock for 341 positions in each of four
+logical granularities: 2,728 comparisons total. Audits independently compare
+stock/embedded text and both endpoints, source-selection/reading invariants,
+prefix shared payload/Undo, internal edits, split/join Undo and language-cache
+reversion. Seven retained bytes from a semantic paragraph survive native close;
+the owning source line has 59,139 UTF-16 units. Requiring a returned semantic
+paragraph itself to exceed 32 KB would incorrectly require crossing U+2029.
+The verifier now requires the oversized owning source line and retains the
+partition result, while keeping the original large-result assertion for the
+ordinary non-separator corpus.
+
+Simply removing the old separator refusal is unsafe: the first diagnostic had
+609 mismatches. The partition prototype matched all 1,364 boundaries but its
+old large-result lifetime assertion failed as described above. With the final
+verifier and leading separator, the naive negative control exits 1 with 615
+mismatches (25 character, 130 word, 130 sentence, 330 paragraph), without timeout.
+Final profiles exit zero. The ordinary ffi-only logical corpus also passes 100
+comparisons and its edit/language/lifetime checks. Full wrapped and plain
+unwrapped separator-LINE profiles pass another 341 each and their exact six
+queued/six released close handshakes. These are focused integration checks.
+
+On the final full build, the 15 MB real-X11-key live profile still observes input,
+paint, current text and current unwrapped LINE during obsolete logical work:
+LINE is ready 58.406 ms after that worker begins, versus 1,206.971 ms until its
+completion. Obsolete source is rejected and latest source admitted. The separate
+pending-logical-worker close handshake passes. All final processes terminate
+without timeout and their owned X servers are reaped. These runs do not establish
+p95 latency, memory bounds, tagged-language behavior, system IME, Wayland or
+Apple/Windows parity. Overall shared-editor verification remains open.
+
+Transfer ignored `target/editor-handoff/gtk-separator-logical.tar.gz` separately
+(104 payloads; SHA-256
+`754581bba94fb45af95578792151e1a8efb1ad975caf6691154b452104018130`).
+It retains final/control/prototype source and probes, both Rust libraries,
+fixtures, raw results/captures, replay/audit helpers and inspected GTK source.
+SDK dependencies are not bundled. With dependencies at the recorded paths, run
+`python3 helpers/hickory-run-separator-logical.py BINARY NEW_DIRECTORY logical`
+and `python3 helpers/hickory-audit-separator-logical.py NEW_DIRECTORY` after
+extraction. These are Linux GTK commands. Continue the native Mac/Windows plan
+above; monitor post-commit checks with `just checks-status`.
+
 ### Serve oversized GTK separator rows through the native-style worker — 2026-12-01
 
 The maintained row worker now accepts U+2028 and U+2029. Pango preserves their

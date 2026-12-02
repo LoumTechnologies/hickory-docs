@@ -4526,7 +4526,7 @@ void check_accessible_granularity(GtkWindow *window, const std::filesystem::path
     for (int n = 0; n < 1792; ++n) source += "Word e\u0301 🐝. אבג 日本語! ";
     source += "\r\nafter\r\n";
     if (separator_rows) {
-        source = "lead café 🐝\r\n";
+        source = logical_only ? "lead café 🐝\r\n\u2029" : "lead café 🐝\r\n";
         for (int n = 0; n < 1792; ++n) source += "Word e\u0301 🐝. אבג 日本語! \u2028next\u2029end \u2028\u2029";
         source += "\r\nafter\r\n";
     }
@@ -4619,7 +4619,7 @@ void check_accessible_granularity(GtkWindow *window, const std::filesystem::path
             {"sentence", GTK_ACCESSIBLE_TEXT_GRANULARITY_SENTENCE}, {"line", GTK_ACCESSIBLE_TEXT_GRANULARITY_LINE},
             {"paragraph", GTK_ACCESSIBLE_TEXT_GRANULARITY_PARAGRAPH}})
             if ((!logical_only || granularity != GTK_ACCESSIBLE_TEXT_GRANULARITY_LINE)
-                && (!separator_rows || granularity == GTK_ACCESSIBLE_TEXT_GRANULARITY_LINE)) for (auto probe : probes) {
+                && (!separator_rows || logical_only || granularity == GTK_ACCESSIBLE_TEXT_GRANULARITY_LINE)) for (auto probe : probes) {
             Result result{probe <= advertised, 0, 0, {}};
             const auto began = g_get_monotonic_time();
             if (result.queried) {
@@ -4843,7 +4843,7 @@ void check_accessible_granularity(GtkWindow *window, const std::filesystem::path
                 const auto head_text = text_of(head.get());
                 require(editor_reveal(editor, paragraph.start), "Could not place edit inside cached paragraph");
                 g_signal_emit_by_name(view, "insert-at-cursor", "Q");
-                auto edited = source; edited.insert(edited.find("Word"), "Q"); check_text(editor, edited);
+                auto edited = source; edited.insert(edited.find('\n') + 1, "Q"); check_text(editor, edited);
                 auto changed = word_at(unsigned(paragraph_base), next_first, next_last);
                 require(next_first == head_first && next_last == head_last + 1 && text_of(changed.get()) == "Q" + head_text
                     && g_bytes_get_data(changed.get(), nullptr) != g_bytes_get_data(head.get(), nullptr),
@@ -4922,7 +4922,10 @@ void check_accessible_granularity(GtkWindow *window, const std::filesystem::path
                 gsize count = 0;
                 const auto *data = static_cast<const char *>(g_bytes_get_data(held.get(), &count));
                 const std::string expected(data, count);
-                require(count > 32768, "Retained paragraph did not exercise the oversized cache");
+                require(paragraph.end - paragraph.start > 32768 && (separator_rows || count > 32768),
+                    "Retained paragraph did not exercise an oversized source-line payload");
+                g_key_file_set_uint64(receipt.get(), "lifetime", "retainedBytes", count);
+                g_key_file_set_uint64(receipt.get(), "lifetime", "sourceLineUtf16", paragraph.end - paragraph.start);
                 GWeakRef weak; g_weak_ref_init(&weak, G_OBJECT(editor));
                 gtk_window_set_child(window, nullptr);
                 const auto alive = [&] { auto *value = g_weak_ref_get(&weak); if (value) g_object_unref(value); return value != nullptr; };
@@ -6526,6 +6529,7 @@ int main(int argc, char **argv) {
             || std::string_view(argv[1]) == "--accessibility-boundary-corpus-only"
             || std::string_view(argv[1]) == "--accessibility-logical-only"
             || std::string_view(argv[1]) == "--accessibility-unwrapped-only"
+            || std::string_view(argv[1]) == "--accessibility-separator-logical-only"
             || std::string_view(argv[1]) == "--accessibility-separator-rows-only"
             || std::string_view(argv[1]) == "--accessibility-separator-rows-unwrapped-only")) {
             const auto directory = std::filesystem::path(argv[2]);
@@ -6533,10 +6537,12 @@ int main(int argc, char **argv) {
             require(gtk_init_check(), "GTK could not open a display");
             auto *window = GTK_WINDOW(gtk_window_new()); gtk_window_set_default_size(window, 560, 216);
             check_accessible_granularity(window, directory, std::string_view(argv[1]) == "--accessibility-boundary-corpus-only",
-                std::string_view(argv[1]) == "--accessibility-logical-only",
+                std::string_view(argv[1]) == "--accessibility-logical-only"
+                    || std::string_view(argv[1]) == "--accessibility-separator-logical-only",
                 std::string_view(argv[1]) == "--accessibility-unwrapped-only"
                     || std::string_view(argv[1]) == "--accessibility-separator-rows-unwrapped-only",
-                std::string_view(argv[1]) == "--accessibility-separator-rows-only"
+                std::string_view(argv[1]) == "--accessibility-separator-logical-only"
+                    || std::string_view(argv[1]) == "--accessibility-separator-rows-only"
                     || std::string_view(argv[1]) == "--accessibility-separator-rows-unwrapped-only");
             gtk_window_destroy(window); return 0;
         }

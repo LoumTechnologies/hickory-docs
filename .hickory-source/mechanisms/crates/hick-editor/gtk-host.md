@@ -2265,7 +2265,7 @@ queries do not scan source to build that index. Keep native hit testing and exte
 characters, translated back to source; unavailable off-window geometry refuses
 instead of constructing a whole-document native layout on GTK. Logical boundaries for oversized paragraphs are prepared on the worker;
 visual-line queries, including Unicode separators, use a separate native-style
-worker below; separator-sensitive logical models still need background support. Older GTK retains its original interface.
+worker below. Logical queries partition oversized source lines at U+2029 as GTK does. Older GTK retains its original interface.
 
 Block the native view's window-relative insertion/deletion notifications. Once
 accessibility is requested, normalize and diff immutable source on a worker;
@@ -2322,8 +2322,17 @@ Capture the context language on GTK. Admit source and language together, and
 refresh after either changes. If the language reverts while obsolete work is
 pending, serve the already-valid cache and clear Busy immediately; an irrelevant
 worker must not keep a valid capability unavailable. Verify each normalized paragraph against its exact
-source line before caching it. Unicode separator cases that require GTK's native
-model remain unavailable for oversized logical queries. Logical paragraph analysis alone
+source line before caching it. GTK's native text buffer starts a new paragraph
+at U+2029 and strips that delimiter from its Pango text; U+2028 remains inside
+the paragraph. Preserve these logical partitions inside the immutable source-line
+payload. Run Pango boundary analysis separately for each partition, then rebase
+its scalar boundaries into the owning payload. Constrain every logical answer to
+the selected partition so a delimiter returns the preceding paragraph's terminal
+position instead of leaking into the next paragraph. Adjacent and trailing
+U+2029 delimiters retain empty partitions. A non-separator line has one partition
+and keeps the existing behavior. This follows the GTK 4.22.4
+[paragraph-layout implementation](https://github.com/GNOME/gtk/blob/4.22.4/gtk/gtktextlayout.c)
+and is checked against a live stock control below. Logical paragraph analysis alone
 does not establish native visual-row context; the next cache prepares that
 independently for untagged paragraphs.
 
@@ -2363,6 +2372,7 @@ struct AccessibleSemanticIndex {
     struct Payload {
         std::shared_ptr<const AccessibleDisplayText> display;
         std::vector<uint32_t> cursors, words, sentences;
+        std::vector<std::pair<uint32_t, uint32_t>> parts;
         explicit Payload(std::string text) : display(std::make_shared<AccessibleDisplayText>(std::move(text))) {}
     };
     struct Paragraph {
@@ -2393,16 +2403,25 @@ bool accessible_paragraph_slot(AccessibleSemanticIndex &index, HickEditorRange l
 }
 std::shared_ptr<const AccessibleSemanticIndex::Payload> accessible_paragraph_data(std::string_view text, const std::string &language) {
     const auto length = size_t(g_utf8_strlen(text.data(), text.size()));
-    if (text.size() > G_MAXINT || length >= G_MAXINT || text.find("\xe2\x80\xa8") != std::string_view::npos
-        || text.find("\xe2\x80\xa9") != std::string_view::npos) return {};
+    if (text.size() > G_MAXINT || length >= G_MAXINT) return {};
     auto data = std::make_shared<AccessibleSemanticIndex::Payload>(std::string(text));
-    std::vector<PangoLogAttr> attrs(length + 1);
-    pango_get_log_attrs(text.data(), int(text.size()), -1,
-        language.empty() ? nullptr : pango_language_from_string(language.c_str()), attrs.data(), int(attrs.size()));
-    for (size_t at = 0; at <= length; ++at) {
-        if (attrs[at].is_cursor_position) data->cursors.push_back(uint32_t(at));
-        if (attrs[at].is_word_start) data->words.push_back(uint32_t(at));
-        if (attrs[at].is_sentence_start) data->sentences.push_back(uint32_t(at));
+    size_t begin = 0, base = 0;
+    for (;;) {
+        const auto separator = text.find("\xe2\x80\xa9", begin);
+        const auto end = separator == std::string_view::npos ? text.size() : separator;
+        const auto part = text.substr(begin, end - begin);
+        const auto count = size_t(g_utf8_strlen(part.data(), part.size()));
+        data->parts.emplace_back(uint32_t(base), uint32_t(base + count));
+        std::vector<PangoLogAttr> attrs(count + 1);
+        pango_get_log_attrs(part.data(), int(part.size()), -1,
+            language.empty() ? nullptr : pango_language_from_string(language.c_str()), attrs.data(), int(attrs.size()));
+        for (size_t at = 0; at <= count; ++at) {
+            if (attrs[at].is_cursor_position) data->cursors.push_back(uint32_t(base + at));
+            if (attrs[at].is_word_start) data->words.push_back(uint32_t(base + at));
+            if (attrs[at].is_sentence_start) data->sentences.push_back(uint32_t(base + at));
+        }
+        if (separator == std::string_view::npos) break;
+        begin = end + 3; base += count + 1;
     }
     return data;
 }
@@ -2642,7 +2661,7 @@ This first native-row path handles untagged paragraphs. Refuse tag-bearing nativ
 buffers rather than assert that copied base style describes arbitrary tag spans.
 Let Pango retain Unicode line/paragraph separator breaks even without wrapping;
 its row lengths exclude the separator scalar, matching stock LINE ranges.
-Separator-sensitive logical granularities still need their own native model. For untagged text
+Logical granularities use the separately prepared U+2029 partitions above. For untagged text
 without wrapping or separators/control breaks (tabs allowed), LINE is the complete source paragraph;
 return that range on the worker without font shaping. Cache unsupported outcomes
 by source and style so repeated queries do not repeatedly launch unusable work. Busy describes
@@ -2850,8 +2869,12 @@ GBytes *Editor::accessible_semantic_contents(HickEditorRange line, size_t offset
     if (!at->data || index->language != accessible_language(view)) return nullptr;
     const auto &data = *at->data;
     const auto length = data.display->length;
+    auto part = std::upper_bound(data.parts.begin(), data.parts.end(), local,
+        [](size_t point, const auto &range) { return point < range.first; });
+    if (part == data.parts.begin()) return nullptr;
+    const auto [part_first, part_last] = *std::prev(part);
     size_t first = local, last = local;
-    if (granularity == GTK_ACCESSIBLE_TEXT_GRANULARITY_PARAGRAPH) { first = 0; last = length; }
+    if (granularity == GTK_ACCESSIBLE_TEXT_GRANULARITY_PARAGRAPH) { first = part_first; last = part_last; }
     else {
         const auto &boundaries = granularity == GTK_ACCESSIBLE_TEXT_GRANULARITY_CHARACTER ? data.cursors
             : granularity == GTK_ACCESSIBLE_TEXT_GRANULARITY_WORD ? data.words : data.sentences;
@@ -2859,6 +2882,8 @@ GBytes *Editor::accessible_semantic_contents(HickEditorRange line, size_t offset
         if (granularity != GTK_ACCESSIBLE_TEXT_GRANULARITY_CHARACTER)
             first = next == boundaries.begin() ? 0 : *std::prev(next);
         last = next == boundaries.end() ? length : *next;
+        first = std::clamp<size_t>(first, part_first, part_last);
+        last = std::clamp<size_t>(last, part_first, part_last);
     }
     if (start) *start = unsigned(at->base + first); if (end) *end = unsigned(at->base + last);
     return accessible_display_bytes(at->data->display, first, last);
@@ -12104,7 +12129,14 @@ external driver observes the final row-task release and atomically creates
 `DIRECTORY/release-observed`, with a ten-second bound. A fixed sleep alone does
 not prove cleanup of this slower separator fixture.
 These profiles establish accessible row ranges, not native pixel or hit-test
-parity, and do not imply oversized separator-sensitive WORD support.
+parity.
+The `--accessibility-separator-logical-only DIRECTORY` companion compares all four
+logical granularities at the same spans, with an additional leading U+2029 to
+exercise an empty first partition. Its edit/Undo, split/join, language-reversion
+and retained-byte checks use the same oversized source-line payload. A semantic
+paragraph can be short within that payload: require an oversized owning source
+line and retain the returned partition bytes across native teardown; do not
+require the result to cross the very paragraph delimiter being tested.
 
 The optional `--accessibility-index-lifecycle DIRECTORY current|stale|closed|detached`
 replay targets a prototype that implements a worker barrier. It fails if that
@@ -12186,7 +12218,7 @@ void check_accessible_granularity(GtkWindow *window, const std::filesystem::path
     for (int n = 0; n < 1792; ++n) source += "Word e\u0301 🐝. אבג 日本語! ";
     source += "\r\nafter\r\n";
     if (separator_rows) {
-        source = "lead café 🐝\r\n";
+        source = logical_only ? "lead café 🐝\r\n\u2029" : "lead café 🐝\r\n";
         for (int n = 0; n < 1792; ++n) source += "Word e\u0301 🐝. אבג 日本語! \u2028next\u2029end \u2028\u2029";
         source += "\r\nafter\r\n";
     }
@@ -12279,7 +12311,7 @@ void check_accessible_granularity(GtkWindow *window, const std::filesystem::path
             {"sentence", GTK_ACCESSIBLE_TEXT_GRANULARITY_SENTENCE}, {"line", GTK_ACCESSIBLE_TEXT_GRANULARITY_LINE},
             {"paragraph", GTK_ACCESSIBLE_TEXT_GRANULARITY_PARAGRAPH}})
             if ((!logical_only || granularity != GTK_ACCESSIBLE_TEXT_GRANULARITY_LINE)
-                && (!separator_rows || granularity == GTK_ACCESSIBLE_TEXT_GRANULARITY_LINE)) for (auto probe : probes) {
+                && (!separator_rows || logical_only || granularity == GTK_ACCESSIBLE_TEXT_GRANULARITY_LINE)) for (auto probe : probes) {
             Result result{probe <= advertised, 0, 0, {}};
             const auto began = g_get_monotonic_time();
             if (result.queried) {
@@ -12503,7 +12535,7 @@ void check_accessible_granularity(GtkWindow *window, const std::filesystem::path
                 const auto head_text = text_of(head.get());
                 require(editor_reveal(editor, paragraph.start), "Could not place edit inside cached paragraph");
                 g_signal_emit_by_name(view, "insert-at-cursor", "Q");
-                auto edited = source; edited.insert(edited.find("Word"), "Q"); check_text(editor, edited);
+                auto edited = source; edited.insert(edited.find('\n') + 1, "Q"); check_text(editor, edited);
                 auto changed = word_at(unsigned(paragraph_base), next_first, next_last);
                 require(next_first == head_first && next_last == head_last + 1 && text_of(changed.get()) == "Q" + head_text
                     && g_bytes_get_data(changed.get(), nullptr) != g_bytes_get_data(head.get(), nullptr),
@@ -12582,7 +12614,10 @@ void check_accessible_granularity(GtkWindow *window, const std::filesystem::path
                 gsize count = 0;
                 const auto *data = static_cast<const char *>(g_bytes_get_data(held.get(), &count));
                 const std::string expected(data, count);
-                require(count > 32768, "Retained paragraph did not exercise the oversized cache");
+                require(paragraph.end - paragraph.start > 32768 && (separator_rows || count > 32768),
+                    "Retained paragraph did not exercise an oversized source-line payload");
+                g_key_file_set_uint64(receipt.get(), "lifetime", "retainedBytes", count);
+                g_key_file_set_uint64(receipt.get(), "lifetime", "sourceLineUtf16", paragraph.end - paragraph.start);
                 GWeakRef weak; g_weak_ref_init(&weak, G_OBJECT(editor));
                 gtk_window_set_child(window, nullptr);
                 const auto alive = [&] { auto *value = g_weak_ref_get(&weak); if (value) g_object_unref(value); return value != nullptr; };
@@ -14574,6 +14609,7 @@ int main(int argc, char **argv) {
             || std::string_view(argv[1]) == "--accessibility-boundary-corpus-only"
             || std::string_view(argv[1]) == "--accessibility-logical-only"
             || std::string_view(argv[1]) == "--accessibility-unwrapped-only"
+            || std::string_view(argv[1]) == "--accessibility-separator-logical-only"
             || std::string_view(argv[1]) == "--accessibility-separator-rows-only"
             || std::string_view(argv[1]) == "--accessibility-separator-rows-unwrapped-only")) {
             const auto directory = std::filesystem::path(argv[2]);
@@ -14581,10 +14617,12 @@ int main(int argc, char **argv) {
             require(gtk_init_check(), "GTK could not open a display");
             auto *window = GTK_WINDOW(gtk_window_new()); gtk_window_set_default_size(window, 560, 216);
             check_accessible_granularity(window, directory, std::string_view(argv[1]) == "--accessibility-boundary-corpus-only",
-                std::string_view(argv[1]) == "--accessibility-logical-only",
+                std::string_view(argv[1]) == "--accessibility-logical-only"
+                    || std::string_view(argv[1]) == "--accessibility-separator-logical-only",
                 std::string_view(argv[1]) == "--accessibility-unwrapped-only"
                     || std::string_view(argv[1]) == "--accessibility-separator-rows-unwrapped-only",
-                std::string_view(argv[1]) == "--accessibility-separator-rows-only"
+                std::string_view(argv[1]) == "--accessibility-separator-logical-only"
+                    || std::string_view(argv[1]) == "--accessibility-separator-rows-only"
                     || std::string_view(argv[1]) == "--accessibility-separator-rows-unwrapped-only");
             gtk_window_destroy(window); return 0;
         }

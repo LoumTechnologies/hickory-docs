@@ -1759,6 +1759,7 @@ struct AccessibleSemanticIndex {
     struct Payload {
         std::shared_ptr<const AccessibleDisplayText> display;
         std::vector<uint32_t> cursors, words, sentences;
+        std::vector<std::pair<uint32_t, uint32_t>> parts;
         explicit Payload(std::string text) : display(std::make_shared<AccessibleDisplayText>(std::move(text))) {}
     };
     struct Paragraph {
@@ -1789,16 +1790,25 @@ bool accessible_paragraph_slot(AccessibleSemanticIndex &index, HickEditorRange l
 }
 std::shared_ptr<const AccessibleSemanticIndex::Payload> accessible_paragraph_data(std::string_view text, const std::string &language) {
     const auto length = size_t(g_utf8_strlen(text.data(), text.size()));
-    if (text.size() > G_MAXINT || length >= G_MAXINT || text.find("\xe2\x80\xa8") != std::string_view::npos
-        || text.find("\xe2\x80\xa9") != std::string_view::npos) return {};
+    if (text.size() > G_MAXINT || length >= G_MAXINT) return {};
     auto data = std::make_shared<AccessibleSemanticIndex::Payload>(std::string(text));
-    std::vector<PangoLogAttr> attrs(length + 1);
-    pango_get_log_attrs(text.data(), int(text.size()), -1,
-        language.empty() ? nullptr : pango_language_from_string(language.c_str()), attrs.data(), int(attrs.size()));
-    for (size_t at = 0; at <= length; ++at) {
-        if (attrs[at].is_cursor_position) data->cursors.push_back(uint32_t(at));
-        if (attrs[at].is_word_start) data->words.push_back(uint32_t(at));
-        if (attrs[at].is_sentence_start) data->sentences.push_back(uint32_t(at));
+    size_t begin = 0, base = 0;
+    for (;;) {
+        const auto separator = text.find("\xe2\x80\xa9", begin);
+        const auto end = separator == std::string_view::npos ? text.size() : separator;
+        const auto part = text.substr(begin, end - begin);
+        const auto count = size_t(g_utf8_strlen(part.data(), part.size()));
+        data->parts.emplace_back(uint32_t(base), uint32_t(base + count));
+        std::vector<PangoLogAttr> attrs(count + 1);
+        pango_get_log_attrs(part.data(), int(part.size()), -1,
+            language.empty() ? nullptr : pango_language_from_string(language.c_str()), attrs.data(), int(attrs.size()));
+        for (size_t at = 0; at <= count; ++at) {
+            if (attrs[at].is_cursor_position) data->cursors.push_back(uint32_t(base + at));
+            if (attrs[at].is_word_start) data->words.push_back(uint32_t(base + at));
+            if (attrs[at].is_sentence_start) data->sentences.push_back(uint32_t(base + at));
+        }
+        if (separator == std::string_view::npos) break;
+        begin = end + 3; base += count + 1;
     }
     return data;
 }
@@ -2169,8 +2179,12 @@ GBytes *Editor::accessible_semantic_contents(HickEditorRange line, size_t offset
     if (!at->data || index->language != accessible_language(view)) return nullptr;
     const auto &data = *at->data;
     const auto length = data.display->length;
+    auto part = std::upper_bound(data.parts.begin(), data.parts.end(), local,
+        [](size_t point, const auto &range) { return point < range.first; });
+    if (part == data.parts.begin()) return nullptr;
+    const auto [part_first, part_last] = *std::prev(part);
     size_t first = local, last = local;
-    if (granularity == GTK_ACCESSIBLE_TEXT_GRANULARITY_PARAGRAPH) { first = 0; last = length; }
+    if (granularity == GTK_ACCESSIBLE_TEXT_GRANULARITY_PARAGRAPH) { first = part_first; last = part_last; }
     else {
         const auto &boundaries = granularity == GTK_ACCESSIBLE_TEXT_GRANULARITY_CHARACTER ? data.cursors
             : granularity == GTK_ACCESSIBLE_TEXT_GRANULARITY_WORD ? data.words : data.sentences;
@@ -2178,6 +2192,8 @@ GBytes *Editor::accessible_semantic_contents(HickEditorRange line, size_t offset
         if (granularity != GTK_ACCESSIBLE_TEXT_GRANULARITY_CHARACTER)
             first = next == boundaries.begin() ? 0 : *std::prev(next);
         last = next == boundaries.end() ? length : *next;
+        first = std::clamp<size_t>(first, part_first, part_last);
+        last = std::clamp<size_t>(last, part_first, part_last);
     }
     if (start) *start = unsigned(at->base + first); if (end) *end = unsigned(at->base + last);
     return accessible_display_bytes(at->data->display, first, last);
