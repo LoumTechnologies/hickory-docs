@@ -5490,12 +5490,16 @@ public final class RustEditorSurface: NSObject, UITextViewDelegate, UITextPasteD
     private func restoreViewport(_ anchor: ViewportAnchor, explicitSeek: Bool = false) {
         input.layoutIfNeeded()
         guard let position = input.position(from: input.beginningOfDocument, offset: anchor.offset - origin) else { return }
-        let y = input.caretRect(for: position).minY - anchor.displacement
+        let caret = input.caretRect(for: position)
+        let y = caret.minY - anchor.displacement
         let top = -input.adjustedContentInset.top
         let bottom = maximumViewportY
         if explicitSeek {
             viewportSeek = anchor
             keepsDocumentEndVisible = mountedSourceRange.upperBound == base.length && y >= bottom && bottom > top
+        }
+        if keepsDocumentEndVisible, viewportSeek != nil, anchor.offset < base.length, caret.maxY <= bottom {
+            keepsDocumentEndVisible = false
         }
         let offset = keepsDocumentEndVisible ? bottom : min(bottom, max(top, y))
         if abs(input.contentOffset.y - offset) > 0.5 {

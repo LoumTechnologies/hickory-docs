@@ -3392,27 +3392,33 @@ extension ParityTests {
         defer { window.orderOut(nil); window.contentView = nil }
         host.layoutSubtreeIfNeeded()
         host.displayIfNeeded()
-        XCTAssertNil(buffer.rustEditor, "Drawing the first frame must not synchronously index the file")
-        func preview(in view: NSView) -> NSTextView? {
-            if let text = view as? NSTextView, text.accessibilityIdentifier() == "rust-source-opening-preview" {
-                return text
-            }
-            return view.subviews.lazy.compactMap { preview(in: $0) }.first
-        }
-        let openingView = try XCTUnwrap(preview(in: host))
-        let editorHost = try XCTUnwrap(openingView.superview)
-        XCTAssertTrue(openingView.string.hasPrefix("Old opening revision"))
-        XCTAssertFalse(openingView.isEditable)
-        buffer.base = source
-        buffer.text = source
-        for _ in 0..<500 where buffer.visibleDebugLines.isEmpty { try await Task.sleep(for: .milliseconds(2)) }
         let editor = try XCTUnwrap(buffer.rustEditor?.surface.editor)
         XCTAssertTrue(editor.window === window)
-        XCTAssertTrue(buffer.rustEditor?.surface.scroll.superview === editorHost)
-        XCTAssertNil(openingView.superview)
-        XCTAssertEqual(buffer.visibleDebugLines.first?.line, 0)
+        let opening = editor.document.snapshot()
+        XCTAssertTrue(opening.matchesText("Old opening revision\r\n" + source))
+        XCTAssertTrue(window.makeFirstResponder(editor))
+        let firstHistory = try XCTUnwrap(editor.undoManager)
+        firstHistory.groupsByEvent = false
+        editor.setCaret(0)
+        firstHistory.beginUndoGrouping()
+        editor.insertText("!")
+        firstHistory.endUndoGrouping()
+        XCTAssertTrue(buffer.dirty)
+        XCTAssertEqual(editor.document.snapshot().string(in: 0..<1), "!")
+        XCTAssertTrue(buffer.undoSource?() == true)
+        XCTAssertTrue(editor.document.snapshot().hasSameText(as: opening))
+        XCTAssertFalse(buffer.dirty)
+
+        buffer.base = source
+        buffer.text = source
+        for _ in 0..<500 {
+            if editor.document.snapshot().string(in: 0..<4) == "2026", !buffer.visibleDebugLines.isEmpty { break }
+            try await Task.sleep(for: .milliseconds(2))
+        }
+        XCTAssertTrue(buffer.rustEditor?.surface.editor === editor && editor.window === window)
+        XCTAssertFalse(editor.replace(0..<0, in: opening, with: "obsolete"))
         let saved = editor.document.snapshot()
-        XCTAssertTrue(saved.matchesText(source), "The mounted editor must adopt the current opening revision")
+        XCTAssertTrue(saved.matchesText(source), "The first mounted editor must adopt the current source")
         let line = saved.lineCount - 2
         let tail = try XCTUnwrap(saved.line(line)).lowerBound
         XCTAssertTrue(buffer.revealDebugLine?(line) == true)
@@ -3489,12 +3495,11 @@ extension ParityTests {
             host.layoutSubtreeIfNeeded()
             host.displayIfNeeded()
             let firstPaint = start.duration(to: clock.now)
-            if source.utf8.count >= 1_000_000 {
-                XCTAssertNil(buffer.rustEditor, "The source preview paints before the full opening index")
-            }
+            let editor = try XCTUnwrap(buffer.rustEditor?.surface.editor)
+            XCTAssertTrue(editor.window === window, "The first visible source belongs to the editable surface")
             for _ in 0..<500 where buffer.visibleDebugLines.isEmpty { try await Task.sleep(for: .milliseconds(2)) }
             let mounted = start.duration(to: clock.now)
-            let editor = try XCTUnwrap(buffer.rustEditor?.surface.editor)
+            XCTAssertTrue(buffer.rustEditor?.surface.editor === editor)
             XCTAssertEqual(buffer.visibleDebugLines.first?.line, 0)
             let snapshot = editor.document.snapshot()
             XCTAssertTrue(editor.window === window)

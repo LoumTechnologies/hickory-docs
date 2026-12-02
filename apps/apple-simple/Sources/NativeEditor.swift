@@ -3119,11 +3119,11 @@ private struct RustMarkupProjection: Sendable {
     private var roomRead = UUID()
     #endif
 
-    init?(_ buffer: DocumentBuffer, prepared: RustEditorSnapshot? = nil) {
+    init?(_ buffer: DocumentBuffer) {
         let font = NSFont.monospacedSystemFont(ofSize: 13, weight: .regular)
         let current = buffer.sourceRevision
         let mounted: RustEditorSurface?
-        if let snapshot = prepared ?? current.retainedSnapshot {
+        if let snapshot = current.retainedSnapshot {
             mounted = RustEditorSurface(snapshot: snapshot, font: font)
         } else {
             mounted = RustEditorSurface(text: current.text, font: font)
@@ -3929,73 +3929,14 @@ private struct RustWorkspaceSource: NSViewRepresentable {
         context.coordinator.update(buffer: buffer, revision: revision, host: host, showSnapshot: showSnapshot)
     }
 
-    static func dismantleNSView(_ host: MacEditorHost, coordinator: Coordinator) {
-        coordinator.cancelOpening()
-    }
-
     @MainActor final class Coordinator {
-        private var openingRevision: UUID?
-        private var opening: Task<Void, Never>?
-        private var showSnapshot: ((UUID, RustEditorSnapshot) -> Void)?
-
         func update(buffer: DocumentBuffer, revision: UUID, host: MacEditorHost,
                     showSnapshot: @escaping (UUID, RustEditorSnapshot) -> Void) {
-            self.showSnapshot = showSnapshot
-            if let editor = buffer.rustEditor {
-                mount(editor, buffer: buffer, in: host)
-                return
-            }
-            guard openingRevision != revision else { return }
-            cancelOpening()
-            openingRevision = revision
-            let draft = buffer.sourceRevision
-            if draft.isRetained || draft.text.utf8.count < 1_000_000 {
-                finish(buffer: buffer, prepared: nil, in: host)
-                return
-            }
-
-            let source = draft.text
-            let job = Task.detached(priority: .userInitiated) { () -> RustEditorSnapshot? in
-                guard !Task.isCancelled else { return nil }
-                return RustEditorSnapshot.prepare(text: source)
-            }
-            opening = Task(priority: .userInitiated) { [weak self, weak buffer, weak host] in
-                let prepared = await withTaskCancellationHandler(operation: { await job.value }, onCancel: { job.cancel() })
-                guard !Task.isCancelled, let self, let buffer, let host,
-                      buffer.sourceEditIdentity == revision, self.openingRevision == revision else { return }
-                self.opening = nil
-                self.finish(buffer: buffer, prepared: prepared, in: host, requiresPrepared: true)
-            }
-
-            let preview = NSTextView()
-            preview.isEditable = false
-            preview.drawsBackground = false
-            preview.font = .monospacedSystemFont(ofSize: 13, weight: .regular)
-            preview.textContainer?.widthTracksTextView = false
-            preview.textContainer?.containerSize.width = .greatestFiniteMagnitude
-            preview.string = String(source.unicodeScalars.prefix(4_096))
-            preview.setAccessibilityIdentifier("rust-source-opening-preview")
-            host.present(preview)
-        }
-
-        func cancelOpening() {
-            opening?.cancel()
-            opening = nil
-            openingRevision = nil
-        }
-
-        private func finish(buffer: DocumentBuffer, prepared: RustEditorSnapshot?, in host: MacEditorHost,
-                            requiresPrepared: Bool = false) {
-            if let editor = buffer.rustEditor ?? ((prepared != nil || !requiresPrepared)
-                ? RustWorkspaceEditor(buffer, prepared: prepared) : nil) {
-                mount(editor, buffer: buffer, in: host)
-            } else {
+            guard buffer.sourceEditIdentity == revision else { return }
+            guard let editor = buffer.rustEditor ?? RustWorkspaceEditor(buffer) else {
                 host.present(NSHostingView(rootView: NativeEditor(buffer: buffer)))
+                return
             }
-        }
-
-        private func mount(_ editor: RustWorkspaceEditor, buffer: DocumentBuffer, in host: MacEditorHost) {
-            cancelOpening()
             editor.showSnapshot = showSnapshot
             if host.content !== editor.surface.scroll {
                 buffer.rustEditor = editor
@@ -4191,10 +4132,10 @@ private enum MobileRustInlineStyle: Int, CaseIterable {
         usesBoundedRustEditor(path: buffer.file.path, byteCount: buffer.base.utf8.count)
     }
 
-    init?(_ buffer: DocumentBuffer, prepared: RustEditorSnapshot? = nil) {
+    init?(_ buffer: DocumentBuffer) {
         let font = UIFont.monospacedSystemFont(ofSize: 13, weight: .regular)
         let source = buffer.sourceRevision
-        let mounted = (prepared ?? source.retainedSnapshot).map { RustEditorSurface(snapshot: $0, font: font) }
+        let mounted = source.retainedSnapshot.map { RustEditorSurface(snapshot: $0, font: font) }
             ?? RustEditorSurface(text: source.text, font: font)
         guard let mounted else { return nil }
         self.surface = mounted
@@ -4702,74 +4643,14 @@ private struct MobileRustWorkspaceSource: UIViewRepresentable {
 
     @MainActor final class Coordinator {
         private weak var mounted: MobileRustWorkspaceEditor?
-        private var openingRevision: UUID?
-        private var opening: Task<Void, Never>?
-        private var showSnapshot: ((UUID, RustEditorSnapshot) -> Void)?
-
         func update(buffer: DocumentBuffer, revision: UUID, host: MobileEditorHost,
                     showSnapshot: @escaping (UUID, RustEditorSnapshot) -> Void) {
-            self.showSnapshot = showSnapshot
-            if let editor = buffer.mobileRustEditor {
-                mount(editor, buffer: buffer, in: host)
-                return
-            }
-            guard openingRevision != revision else { return }
-            cancelOpening()
-            openingRevision = revision
-            let draft = buffer.sourceRevision
-            if draft.isRetained || draft.text.utf8.count < 1_000_000 {
-                finish(MobileRustWorkspaceEditor(buffer), buffer: buffer, in: host)
-                return
-            }
-
-            let source = draft.text
-            let job = Task.detached(priority: .userInitiated) { () -> RustEditorSnapshot? in
-                guard !Task.isCancelled else { return nil }
-                return RustEditorSnapshot.prepare(text: source)
-            }
-            opening = Task(priority: .userInitiated) { [weak self, weak buffer, weak host] in
-                let prepared = await withTaskCancellationHandler(operation: { await job.value }, onCancel: { job.cancel() })
-                guard !Task.isCancelled, let self, let buffer, let host,
-                      buffer.sourceEditIdentity == revision, self.openingRevision == revision else { return }
-                self.opening = nil
-                let editor = buffer.mobileRustEditor ?? prepared.flatMap { MobileRustWorkspaceEditor(buffer, prepared: $0) }
-                self.finish(editor, buffer: buffer, in: host)
-            }
-
-            let preview = UITextView()
-            preview.isEditable = false
-            preview.isSelectable = false
-            preview.isScrollEnabled = false
-            preview.backgroundColor = .clear
-            preview.font = .monospacedSystemFont(ofSize: 13, weight: .regular)
-            preview.textColor = .label
-            preview.text = String(source.unicodeScalars.prefix(4_096))
-            preview.accessibilityIdentifier = "rust-source-opening-preview"
-            host.present(preview)
-        }
-
-        private func cancelOpening() {
-            opening?.cancel()
-            opening = nil
-            openingRevision = nil
-        }
-
-        func dismantle(_ host: MobileEditorHost) {
-            cancelOpening()
-            if let mounted, mounted.surface.view.superview === host { mounted.detachPreviews() }
-        }
-
-        private func finish(_ editor: MobileRustWorkspaceEditor?, buffer: DocumentBuffer, in host: MobileEditorHost) {
-            if let editor {
-                mount(editor, buffer: buffer, in: host)
-            } else {
+            guard buffer.sourceEditIdentity == revision else { return }
+            guard let editor = buffer.mobileRustEditor ?? MobileRustWorkspaceEditor(buffer) else {
                 let fallback = UIHostingConfiguration { NativeEditor(buffer: buffer) }.margins(.all, 0)
                 host.present(fallback.makeContentView())
+                return
             }
-        }
-
-        private func mount(_ editor: MobileRustWorkspaceEditor, buffer: DocumentBuffer, in host: MobileEditorHost) {
-            cancelOpening()
             editor.showSnapshot = showSnapshot
             if host.content !== editor.surface.view {
                 mounted = editor
@@ -4778,6 +4659,10 @@ private struct MobileRustWorkspaceSource: UIViewRepresentable {
                 host.present(editor.surface.view) { [weak editor] in editor?.measure() }
             }
             editor.update()
+        }
+
+        func dismantle(_ host: MobileEditorHost) {
+            if let mounted, mounted.surface.view.superview === host { mounted.detachPreviews() }
         }
     }
 }

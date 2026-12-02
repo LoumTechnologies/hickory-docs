@@ -9137,4 +9137,59 @@ system IME composition still need separate evidence. On the Mac,
 the console remained locked and the external accessibility client reported
 that it did not have accessibility trust.
 
+### Open large files in one editable Apple workspace view — 2026-12-02
+
+The macOS and iOS workspace coordinators now mount the bounded Rust source
+view directly. Rich markup and layout workers attach to that view. Opening
+still needs a Rust source buffer, so creation of a rope from an ordinary
+string is part of first-mount latency. Retained snapshots can be mounted
+without rebuilding that rope. Permission checks still gate edits while
+workspace authority is unconfirmed.
+
+The macOS and UIKit automatic large-plain-file cases typed and undid a
+change in the first mounted view. Each then delivered a different
+authoritative source revision and checked same-view adoption, stale
+revision refusal, a distant edit, and exact bytes after Undo. The
+AppKit guarded-save and table/equation cases passed. UIKit's opening grid
+promotion and viewport-scoped KaTeX cases passed in the same group as
+the automatic plain-file case.
+
+The AppKit workspace workload starts with available source and times its
+construction through `displayIfNeeded`. The 238105-byte Blazor case
+recorded 451.99 ms on its first mount in the run. The later 30477440-byte
+case recorded 51.87 ms to first paint and 124.96 ms through gutter
+attachment. The companion 2741248-byte rich CRLF source painted in
+22.00 ms, attached its first grid in 115.75 ms and finished the full scan
+in 3523.08 ms. These single measurements include the environment's
+startup and scheduling effects. Isolated rope timings and a first-frame
+latency bound remain open.
+
+The iOS workspace run fetched the same 30477440-byte README from a
+disposable loopback workspace. Its first run mounted and reached edit
+authority, then timed out while waiting for line 815054 in the visible
+rows. The instrumented replay reported that line and its caret at the
+viewport edge, completed a distant edit and Undo, and left the fixture
+file unchanged. It recorded 92.46 ms from the availability observation
+to the mounted viewport and 2505.55 ms from launch to save authority.
+The next run logged the target caret at y=3286.33 while the viewport
+was pinned at y=5382.67. The requested line stayed mounted above the
+visible rows after late layout grew the content. UIKit now gives up
+bottom pinning when it would hide the explicit source target. The
+focused rich workspace case checks that a shorter late block keeps the
+real end visible and a taller block keeps the requested line visible.
+
+The patched build passed both that rich case and the 128-copy Blazor
+run. The hosted benchmark recorded 763.11 ms from launch to the visible
+editor, 816.50 ms to save authority, 12.55 ms for the distant seek,
+5.57 ms for typing and 1085.82 ms for Undo. These are individual samples
+that include hosted polling and startup effects. The Undo latency
+remains open for investigation.
+
+The rebuilt standalone UIKit witness also passed its default and
+`--wrap-resize` launches with fresh verdicts and captures, including the
+document indicator endpoints and retained selection after resize.
+
+Native build output, logs and result bundles are under
+`target/editor-apple-first-mount.tSfP7k/`.
+
 </book:doc>

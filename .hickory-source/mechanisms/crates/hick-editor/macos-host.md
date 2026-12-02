@@ -8048,8 +8048,10 @@ Typing reveals it before editing, and a native selection within
 the window can set a new caret. An active IME mark defers window replacement.
 Retain the authored target of an explicit seek through UIKit's layout passes.
 Native wrapping or late rich content can move the requested row after the
-initial scroll. When the seek reaches the real end, preserve that edge through
-later height changes. A new selection, edit, drag or window supersedes the seek.
+initial scroll. When a seek clamps at the document end, keep the end visible
+while the requested row still fits there. If late layout would hide that row
+above the bottom viewport, restore the requested source anchor. A new
+selection, edit, drag or window supersedes the seek.
 During an ordinary width change, capture the current reading position before
 assigning the new UIKit frame. Restore its vertical inset using the reflowed
 row while leaving the native text, source window and selection in place.
@@ -8173,12 +8175,16 @@ An explicit seek retains its own anchor, and marked input stays with UIKit.
     private func restoreViewport(_ anchor: ViewportAnchor, explicitSeek: Bool = false) {
         input.layoutIfNeeded()
         guard let position = input.position(from: input.beginningOfDocument, offset: anchor.offset - origin) else { return }
-        let y = input.caretRect(for: position).minY - anchor.displacement
+        let caret = input.caretRect(for: position)
+        let y = caret.minY - anchor.displacement
         let top = -input.adjustedContentInset.top
         let bottom = maximumViewportY
         if explicitSeek {
             viewportSeek = anchor
             keepsDocumentEndVisible = mountedSourceRange.upperBound == base.length && y >= bottom && bottom > top
+        }
+        if keepsDocumentEndVisible, viewportSeek != nil, anchor.offset < base.length, caret.maxY <= bottom {
+            keepsDocumentEndVisible = false
         }
         let offset = keepsDocumentEndVisible ? bottom : min(bottom, max(top, y))
         if abs(input.contentOffset.y - offset) > 0.5 {

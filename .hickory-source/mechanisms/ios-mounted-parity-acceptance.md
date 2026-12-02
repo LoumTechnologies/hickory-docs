@@ -1989,13 +1989,9 @@ extension UIKitParityAcceptanceTests {
         let mounted = try MountedIOSWorkspace(workspace: workspace, launchFile: "README.md")
         defer { mounted.close() }
         var reading: ContinuousClock.Instant?
-        var preview: ContinuousClock.Instant?
         try await mounted.wait("The requested README should be visible") {
             guard let buffer = workspace.currentBuffer, buffer.file.path == "README.md" else { return false }
             if reading == nil { reading = clock.now }
-            if preview == nil, mounted.view(UITextView.self, matching: {
-                $0.accessibilityIdentifier == "rust-source-opening-preview" && !$0.text.isEmpty
-            }) != nil { preview = clock.now }
             guard let surface = buffer.mobileRustEditor?.surface else { return false }
             return surface.editor.window === mounted.window && !surface.editor.text.isEmpty && !buffer.visibleDebugLines.isEmpty
         }
@@ -2019,8 +2015,21 @@ extension UIKitParityAcceptanceTests {
         let jumpStart = clock.now
         XCTAssertTrue(surface.scroll(toLine: line))
         mounted.host.view.layoutIfNeeded()
-        try await mounted.wait("Jump to source line \(line) should remain visible after native layout") {
-            surface.visibleSourceRows().contains { $0.line == line }
+        func jumpState() -> String {
+            let range = surface.mountedSourceRange
+            let targetCaret = range.contains(target)
+                ? native.position(from: native.beginningOfDocument, offset: target - range.lowerBound)
+                    .map { native.caretRect(for: $0) }
+                : nil
+            return "target \(target) caret \(String(describing: targetCaret)), mounted \(range), viewport \(native.bounds), rows \(surface.visibleSourceRows().map(\.line))"
+        }
+        do {
+            try await mounted.wait("Jump to source line \(line) should remain visible after native layout") {
+                surface.visibleSourceRows().contains { $0.line == line }
+            }
+        } catch {
+            print("Hickory iOS Blazor jump failure: \(jumpState())")
+            throw error
         }
         let jumped = clock.now
         XCTAssertTrue(surface.showSelection(NSRange(location: target, length: 0)))
@@ -2044,8 +2053,7 @@ extension UIKitParityAcceptanceTests {
             return String(format: "%.2f", Double(duration.seconds) * 1_000 + Double(duration.attoseconds) / 1e15)
         }
         let firstReading = try XCTUnwrap(reading)
-        let observedPreview = preview.map { "\(milliseconds(start, $0)) ms" } ?? "between observations"
-        print("Hickory iOS startup: file available \(milliseconds(start, firstReading)) ms, preview \(observedPreview), file-to-viewport \(milliseconds(firstReading, visible)) ms")
+        print("Hickory iOS startup: file available \(milliseconds(start, firstReading)) ms, file-to-viewport \(milliseconds(firstReading, visible)) ms")
         print("Hickory iOS Blazor \(expectedBytes) bytes, visible \(milliseconds(start, visible)) ms, guarded \(milliseconds(start, guarded)) ms, jump \(milliseconds(jumpStart, jumped)) ms, typing \(milliseconds(inputStart, typed)) ms, undo \(milliseconds(undoStart, undone)) ms")
     }
 
@@ -2521,6 +2529,10 @@ extension UIKitParityAcceptanceTests {
         surface.view.layoutIfNeeded()
         XCTAssertGreaterThan(editor.contentSize.height, originalContentHeight)
         XCTAssertEqual(editor.bounds.maxY, editor.contentSize.height + editor.adjustedContentInset.bottom, accuracy: 1)
+        surface.presentBlockGaps([farBlock: previewHeight + 2 * editor.bounds.height], in: snapshot)
+        surface.view.layoutIfNeeded()
+        XCTAssertTrue(surface.visibleSourceRows().contains { $0.line == farBlockLine },
+                      "A late block must not pin the viewport below the explicitly requested line")
         surface.presentBlockGaps([farBlock: previewHeight], in: snapshot)
         XCTAssertNil(firstPreview.superview)
         XCTAssertEqual(surface.sourceSelection, selection)
@@ -2599,27 +2611,33 @@ extension UIKitParityAcceptanceTests {
             window.rootViewController = nil
             previous?.makeKey()
         }
-        var openingView: UITextView?
-        var editorHost: UIView?
+        var openingEditor: UITextView?
+        var opening: RustEditorSnapshot?
         if checkOpening {
             window.layoutIfNeeded()
             host.view.layoutIfNeeded()
-            func preview(in view: UIView) -> UITextView? {
-                if let text = view as? UITextView, text.accessibilityIdentifier == "rust-source-opening-preview" {
-                    return text
-                }
-                return view.subviews.lazy.compactMap { preview(in: $0) }.first
-            }
-            openingView = try XCTUnwrap(preview(in: host.view))
-            editorHost = try XCTUnwrap(openingView?.superview)
-            XCTAssertTrue(openingView?.text.hasPrefix("Superseded opening revision") == true)
-            XCTAssertEqual(openingView?.isEditable, false)
-            XCTAssertNil(buffer.mobileRustEditor)
+            let surface = try XCTUnwrap(buffer.mobileRustEditor?.surface)
+            let editor = surface.editor
+            openingEditor = editor
+            opening = surface.snapshot
+            XCTAssertTrue(editor.window === window)
+            XCTAssertTrue(editor.isEditable)
+            XCTAssertTrue(surface.snapshot.matchesText(firstSource))
+            XCTAssertTrue(editor.becomeFirstResponder())
+            XCTAssertTrue(surface.showSelection(NSRange(location: 0, length: 0)))
+            editor.insertText("!")
+            XCTAssertTrue(buffer.dirty)
+            XCTAssertEqual(surface.snapshot.string(in: 0..<1), "!")
+            XCTAssertTrue(buffer.undoSource?() == true)
+            XCTAssertTrue(surface.snapshot.matchesText(firstSource))
+            XCTAssertFalse(buffer.dirty)
             buffer.base = original
             buffer.text = original
         }
         for _ in 0..<150 {
-            if buffer.sourceEditorState?()?.attached == true, !buffer.visibleDebugLines.isEmpty { break }
+            if let surface = buffer.mobileRustEditor?.surface,
+               buffer.sourceEditorState?()?.attached == true, !buffer.visibleDebugLines.isEmpty,
+               !checkOpening || surface.snapshot.string(in: 0..<5) == "Build" { break }
             try await Task.sleep(for: .milliseconds(10))
         }
         let coordinator = try XCTUnwrap(buffer.mobileRustEditor)
@@ -2628,9 +2646,10 @@ extension UIKitParityAcceptanceTests {
         XCTAssertFalse(buffer.visibleDebugLines.isEmpty)
         XCTAssertTrue(view.becomeFirstResponder())
         let snapshot = coordinator.surface.snapshot
-        if let editorHost {
-            XCTAssertTrue(coordinator.surface.view.superview === editorHost)
-            XCTAssertNil(openingView?.superview)
+        if let openingEditor, let opening {
+            XCTAssertTrue(view === openingEditor)
+            XCTAssertFalse(coordinator.surface.replaceFromWidget(0..<0, in: opening, with: "obsolete",
+                                                                  selection: NSRange(location: 0, length: 0)))
             XCTAssertTrue(snapshot.matchesText(original))
         }
         if let revealLine {
