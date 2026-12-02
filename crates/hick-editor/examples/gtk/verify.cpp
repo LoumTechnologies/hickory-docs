@@ -6696,6 +6696,63 @@ void measure_accessible_cache(GtkWindow *window, const std::filesystem::path &in
 #endif
 }
 
+void check_wrapped_middle(GtkWindow *window, const std::filesystem::path &directory) {
+    require(std::filesystem::create_directory(directory), "Supply a new middle receipt directory");
+    std::string source = "مرحبا A(";
+    for (int n = 0; n < 6000; ++n) source += "alpha beta gamma delta epsilon ";
+    source += ") אב\r\n";
+    PointerText fixture(source);
+    const char *percent_text = g_getenv("HICKORY_TEST_MIDDLE_PERCENT");
+    const auto percent = percent_text ? std::stoi(percent_text) : 50;
+    require(percent >= 10 && percent <= 90, "Middle percentage outside focused fixture bounds");
+    const auto target = fixture.native_source[(fixture.native_source.size()/100)*size_t(percent)];
+    std::vector<size_t> stock_hits;
+    std::vector<uint8_t> stock_pixels;
+    for (bool embedded : {false, true}) {
+        GtkWidget *editor = embedded ? mount(window, source) : nullptr;
+        auto *view = embedded ? editor_text_view(editor) : mount_stock_view(window, fixture.display, GTK_WRAP_WORD_CHAR);
+        if (editor) { editor_set_native_wrap(editor, GTK_WRAP_WORD_CHAR); require(editor_reveal(editor, target), "Middle reveal failed"); }
+        for (int turn = 0; turn < 8; ++turn) settle_viewport();
+        const auto deadline = g_get_monotonic_time() + 5 * G_TIME_SPAN_SECOND;
+        GtkTextIter point; auto *buffer = gtk_text_view_get_buffer(view); int offset = -1;
+        while (g_get_monotonic_time() < deadline) {
+            settle_viewport();
+            if (editor) {
+                for (int n = 0; n <= gtk_text_buffer_get_char_count(buffer); ++n)
+                    if (editor_source_offset(editor, n) == std::optional<size_t>(target)) { offset = n; break; }
+            } else offset = int(std::lower_bound(fixture.native_source.begin(), fixture.native_source.end(), target) - fixture.native_source.begin());
+            if (offset >= 0) break;
+        }
+        require(offset >= 0, "Middle caret was not admitted");
+        gtk_text_buffer_get_iter_at_offset(buffer, &point, offset); gtk_text_buffer_place_cursor(buffer, &point);
+        gtk_widget_grab_focus(GTK_WIDGET(view));
+        gtk_text_view_scroll_to_iter(view, &point, 0, TRUE, 0, 0); settle_viewport();
+        const auto stem = directory/(embedded ? "middle-rust" : "middle-stock");
+        capture_ready_frame(window, GTK_WIDGET(window), stem.string()+"-ready-window.png");
+        GdkRectangle visible; gtk_text_view_get_visible_rect(view, &visible);
+        std::vector<size_t> hits;
+        for (int y : {24, 72, 120, 168}) for (int x : {40, 160, 320, 480}) {
+            GtkTextIter hit; gtk_text_view_get_iter_at_location(view, &hit, visible.x + x, visible.y + y);
+            const auto n = gtk_text_iter_get_offset(&hit);
+            hits.push_back(editor ? editor_source_offset(editor,n).value() : fixture.native_source.at(n));
+        }
+        const auto pixels = capture_physical_text_view(window, view, stem.string()+".png", stem.string()+".node");
+        std::ofstream receipt(stem.string()+".txt"); receipt << "target=" << target << "\nhead=" << (editor ? editor_source_offset(editor,0).value() : 0)
+            << "\ntail=" << (editor ? editor_source_offset(editor,gtk_text_buffer_get_char_count(buffer)).value() : fixture.native_source.back())
+            << "\nvisibleY=" << visible.y << "\n";
+        for (auto hit : hits) receipt << "hit=" << hit << "\n";
+        if (!embedded) { stock_hits=hits; stock_pixels=pixels; }
+        else {
+            check_text(editor, source);
+            require(editor_source_offset(editor,gtk_text_buffer_get_char_count(buffer)).value() < fixture.native_source.back(), "Middle test retained whole-source EOF");
+            size_t different = 0; for (size_t n=0;n<std::min(pixels.size(),stock_pixels.size());n+=4)
+                if (!std::equal(pixels.begin()+n,pixels.begin()+n+4,stock_pixels.begin()+n)) ++different;
+            std::ofstream result(directory/"comparison.txt"); result << "hitGridMatches=" << (hits==stock_hits) << "\nrasterDimensionsMatch=" << (pixels.size()==stock_pixels.size()) << "\nrasterDifferentPixels=" << different << "\n"; result.close();
+            require(hits==stock_hits, "Middle source hit grid differs from stock");
+            require(pixels==stock_pixels, "Middle physical raster differs from stock");
+        }
+    }
+}
 int main(int argc, char **argv) {
     g_set_prgname(argv[0]);
     if (argc == 4 && std::string_view(argv[1]) == "--measure-accessible-cache") {
@@ -6707,6 +6764,12 @@ int main(int argc, char **argv) {
         } catch (const std::exception &error) { std::cerr << error.what() << "\n"; return 1; }
     }
     try {
+        if (argc == 3 && std::string_view(argv[1]) == "--wrapped-middle-only") {
+            require(gtk_init_check(), "GTK could not open a display");
+            g_object_set(gtk_settings_get_default(), "gtk-enable-animations", FALSE, "gtk-cursor-blink", FALSE, nullptr);
+            auto *window = GTK_WINDOW(gtk_window_new()); gtk_window_set_default_size(window, 560, 216);
+            check_wrapped_middle(window, argv[2]); gtk_window_destroy(window); return 0;
+        }
         if (argc == 6 && std::string_view(argv[1]) == "--ime-room-client")
             return service_ime_client(argv[2], argv[3], argv[4], static_cast<uint32_t>(std::stoul(argv[5])));
         if (argc == 4 && std::string_view(argv[1]) == "--accessibility-language-cancel") {

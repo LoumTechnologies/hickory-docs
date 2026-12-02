@@ -143839,6 +143839,30 @@ The entry below owns this output. Its metadata is separate from semantic verific
       "symbol": "Keep native typing ahead of a local KaTeX page",
       "basis": "explained-behavior",
       "original_range": null
+    },
+    {
+      "id": "editor-gtk-middle-mount",
+      "output": "crates/hick-editor/examples/gtk/verify.cpp",
+      "page": ".hickory-source/mechanisms/crates/hick-editor/gtk-host.md",
+      "symbol": "Reveal matching interior source positions in stock GTK and the embedded window",
+      "basis": "explained-behavior",
+      "original_range": null
+    },
+    {
+      "id": "editor-gtk-middle-capture",
+      "output": "crates/hick-editor/examples/gtk/verify.cpp",
+      "page": ".hickory-source/mechanisms/crates/hick-editor/gtk-host.md",
+      "symbol": "Capture interior source hits and the physical native viewport",
+      "basis": "explained-behavior",
+      "original_range": null
+    },
+    {
+      "id": "editor-gtk-middle-compare",
+      "output": "crates/hick-editor/examples/gtk/verify.cpp",
+      "page": ".hickory-source/mechanisms/crates/hick-editor/gtk-host.md",
+      "symbol": "Retain strict interior raster and source-coordinate comparisons",
+      "basis": "explained-behavior",
+      "original_range": null
     }
   ],
   "explanation_gaps": {

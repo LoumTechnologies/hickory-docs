@@ -378,6 +378,52 @@ Wayland, and other explicitly unverified cases in the record remain visible
 follow-ups. Platform variants such as Android ARM/16 KB pages are additional
 unverified configurations, not evidence that the tested x86_64 emulator failed.
 
+### Reproduce interior GTK geometry after a painted frame — 2026-12-01
+
+The maintained verifier now exposes `--wrapped-middle-only NEW_DIRECTORY`.
+It gives stock GTK the complete 186,014-unit Unicode/CRLF paragraph and reveals
+an interior source position in Hickory. A matching bracket remains beyond the
+mounted tail. It samples sixteen native source hits and captures the physical
+parent viewport, full scene, actual source bounds and comparison before asserting.
+`HICKORY_TEST_MIDDLE_PERCENT=10..90` selects the position (default 50). This
+opt-in diagnostic does not require the prototype's hidden prefix or cache;
+it leaves broad regression selection unchanged.
+
+At the default position the unchanged shipping adapter fails the hit grid and
+has 52,948 differing pixels. The current private v7 port matches the hit grid but
+still has 35,529 differing pixels after settling and waiting for a painted window
+frame. The 10-percent control, whose mounted window starts at source zero,
+passes both with zero differing pixels. All three final native processes exit
+without timeout and reap their X servers; the default shipping/port cases exit
+one and the source-zero control exits zero. A diagnostic that exposes an actual
+product gap must retain its failing result.
+
+Keep earlier experiments scoped. The v5 midpoint's hit grid matched but 21,827
+pixels differed. A v6 candidate extended text-phase adjustment beyond EOF using
+the rounded omitted row origin; it passed one midpoint replay but failed other
+positions. A v7 candidate used the floored origin and passed five shorter private
+replays (10/33/50/67/90 percent) and EOF RTL/bracket controls. Adding independent
+settling and painted-frame readiness then exposed the retained interior failure.
+Those earlier passes do not establish stable interior parity. Early attempts to
+capture an unavailable window scene were driver failures, not raster results.
+The final maintained probe samples geometry after frame readiness.
+
+The next rendering change must reconcile the native reading/scroll position
+with the whole-paragraph fractional row origin through asynchronous settling.
+Do not replace the EOF phase formula solely on the earlier one-point evidence.
+Keep the bracket-context, style, general paragraph, lifetime, IME, peer and
+native-platform requirements open. Only the diagnostic is maintained here;
+no production rendering path changed and the full goal remains active.
+
+Exact sources, final verifier copies, private v5/v6/v7 binaries, passing and
+failing controls, physical scenes/images and helpers are retained separately in
+ignored `target/editor-handoff/gtk-middle-window-phase.tar.gz`, SHA-256
+`369f948e226635d530f3ea0006b658fff22ee50164355b6ed75d396628af161c`.
+Use the final maintained verifier on a prepared X11/Cairo host with the existing
+SDK/plain Rust library; those dependencies are not bundled. Transfer this archive
+separately if needed. Git carries the diagnostic and Mac goal. Broad regression
+monitoring stays with the maintainer: `just checks-status`.
+
 ### Sweep active brackets and reuse Pango direction — 2026-12-01
 
 The v5 private GTK port removes the v4 per-row scan of every matched bracket.

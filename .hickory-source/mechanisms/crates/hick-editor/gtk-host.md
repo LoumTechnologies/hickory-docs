@@ -14970,6 +14970,96 @@ heartbeat does not prove a frame budget or real-key/IME responsiveness.
 
 </gtkhost:copy>
 
+## Compare a wrapped window before the paragraph ends
+
+EOF agreement can hide a phase error caused by slicing an oversized paragraph.
+This focused diagnostic gives stock GTK the complete authored paragraph and
+Hickory an independently revealed interior source position. The fixture keeps a
+matching bracket beyond the mounted tail. `HICKORY_TEST_MIDDLE_PERCENT` selects
+10 through 90 percent; the default is 50. Source coordinates come from the
+fixture's independent Unicode/CRLF map. Allow native work to settle before
+finding the requested source position, without requiring a particular hidden
+prefix or layout-cache implementation.
+
+<gtkhost:copy id="editor-gtk-middle-mount">
+void check_wrapped_middle(GtkWindow *window, const std::filesystem::path &directory) {
+    require(std::filesystem::create_directory(directory), "Supply a new middle receipt directory");
+    std::string source = "مرحبا A(";
+    for (int n = 0; n < 6000; ++n) source += "alpha beta gamma delta epsilon ";
+    source += ") אב\r\n";
+    PointerText fixture(source);
+    const char *percent_text = g_getenv("HICKORY_TEST_MIDDLE_PERCENT");
+    const auto percent = percent_text ? std::stoi(percent_text) : 50;
+    require(percent >= 10 && percent <= 90, "Middle percentage outside focused fixture bounds");
+    const auto target = fixture.native_source[(fixture.native_source.size()/100)*size_t(percent)];
+    std::vector<size_t> stock_hits;
+    std::vector<uint8_t> stock_pixels;
+    for (bool embedded : {false, true}) {
+        GtkWidget *editor = embedded ? mount(window, source) : nullptr;
+        auto *view = embedded ? editor_text_view(editor) : mount_stock_view(window, fixture.display, GTK_WRAP_WORD_CHAR);
+        if (editor) { editor_set_native_wrap(editor, GTK_WRAP_WORD_CHAR); require(editor_reveal(editor, target), "Middle reveal failed"); }
+        for (int turn = 0; turn < 8; ++turn) settle_viewport();
+        const auto deadline = g_get_monotonic_time() + 5 * G_TIME_SPAN_SECOND;
+        GtkTextIter point; auto *buffer = gtk_text_view_get_buffer(view); int offset = -1;
+        while (g_get_monotonic_time() < deadline) {
+            settle_viewport();
+            if (editor) {
+                for (int n = 0; n <= gtk_text_buffer_get_char_count(buffer); ++n)
+                    if (editor_source_offset(editor, n) == std::optional<size_t>(target)) { offset = n; break; }
+            } else offset = int(std::lower_bound(fixture.native_source.begin(), fixture.native_source.end(), target) - fixture.native_source.begin());
+            if (offset >= 0) break;
+        }
+        require(offset >= 0, "Middle caret was not admitted");
+</gtkhost:copy>
+
+Place the same authored caret at the top of each native viewport, then collect
+sixteen widget-local source hits and a physical parent-viewport raster. Wait for a painted window frame before taking the crop. Keep the
+full window scene and source bounds so an incorrect crop or an accidentally
+mounted EOF cannot masquerade as interior parity. This setup measures settled
+native geometry; it is not a responsiveness or physical-pointer-input test.
+
+<gtkhost:copy id="editor-gtk-middle-capture">
+        gtk_text_buffer_get_iter_at_offset(buffer, &point, offset); gtk_text_buffer_place_cursor(buffer, &point);
+        gtk_widget_grab_focus(GTK_WIDGET(view));
+        gtk_text_view_scroll_to_iter(view, &point, 0, TRUE, 0, 0); settle_viewport();
+        const auto stem = directory/(embedded ? "middle-rust" : "middle-stock");
+        capture_ready_frame(window, GTK_WIDGET(window), stem.string()+"-ready-window.png");
+        GdkRectangle visible; gtk_text_view_get_visible_rect(view, &visible);
+        std::vector<size_t> hits;
+        for (int y : {24, 72, 120, 168}) for (int x : {40, 160, 320, 480}) {
+            GtkTextIter hit; gtk_text_view_get_iter_at_location(view, &hit, visible.x + x, visible.y + y);
+            const auto n = gtk_text_iter_get_offset(&hit);
+            hits.push_back(editor ? editor_source_offset(editor,n).value() : fixture.native_source.at(n));
+        }
+        const auto pixels = capture_physical_text_view(window, view, stem.string()+".png", stem.string()+".node");
+        std::ofstream receipt(stem.string()+".txt"); receipt << "target=" << target << "\nhead=" << (editor ? editor_source_offset(editor,0).value() : 0)
+            << "\ntail=" << (editor ? editor_source_offset(editor,gtk_text_buffer_get_char_count(buffer)).value() : fixture.native_source.back())
+            << "\nvisibleY=" << visible.y << "\n";
+        for (auto hit : hits) receipt << "hit=" << hit << "\n";
+</gtkhost:copy>
+
+Write the comparison before asserting it so a failing diagnostic leaves useful
+evidence. Exact source bytes must survive the reveal, and the embedded window
+must end before whole-source EOF. Check hit mapping and every RGBA byte
+independently: equal hit tests cannot establish equal text placement. This is an
+opt-in diagnostic and currently exposes a shipping GTK layout gap; it is not a
+claim that the private rendering candidate is integrated.
+
+<gtkhost:copy id="editor-gtk-middle-compare">
+        if (!embedded) { stock_hits=hits; stock_pixels=pixels; }
+        else {
+            check_text(editor, source);
+            require(editor_source_offset(editor,gtk_text_buffer_get_char_count(buffer)).value() < fixture.native_source.back(), "Middle test retained whole-source EOF");
+            size_t different = 0; for (size_t n=0;n<std::min(pixels.size(),stock_pixels.size());n+=4)
+                if (!std::equal(pixels.begin()+n,pixels.begin()+n+4,stock_pixels.begin()+n)) ++different;
+            std::ofstream result(directory/"comparison.txt"); result << "hitGridMatches=" << (hits==stock_hits) << "\nrasterDimensionsMatch=" << (pixels.size()==stock_pixels.size()) << "\nrasterDifferentPixels=" << different << "\n"; result.close();
+            require(hits==stock_hits, "Middle source hit grid differs from stock");
+            require(pixels==stock_pixels, "Middle physical raster differs from stock");
+        }
+    }
+}
+</gtkhost:copy>
+
 ## Select one focused GTK replay
 
 Keep benchmark dispatch explicit so normal behavior checks do not accidentally
@@ -14987,6 +15077,12 @@ int main(int argc, char **argv) {
         } catch (const std::exception &error) { std::cerr << error.what() << "\n"; return 1; }
     }
     try {
+        if (argc == 3 && std::string_view(argv[1]) == "--wrapped-middle-only") {
+            require(gtk_init_check(), "GTK could not open a display");
+            g_object_set(gtk_settings_get_default(), "gtk-enable-animations", FALSE, "gtk-cursor-blink", FALSE, nullptr);
+            auto *window = GTK_WINDOW(gtk_window_new()); gtk_window_set_default_size(window, 560, 216);
+            check_wrapped_middle(window, argv[2]); gtk_window_destroy(window); return 0;
+        }
         if (argc == 6 && std::string_view(argv[1]) == "--ime-room-client")
             return service_ime_client(argv[2], argv[3], argv[4], static_cast<uint32_t>(std::stoul(argv[5])));
         if (argc == 4 && std::string_view(argv[1]) == "--accessibility-language-cancel") {
@@ -15967,5 +16063,5 @@ if __name__ == '__main__':
 
 <gtkhost:file path="crates/hick-editor/examples/gtk/verify_room.py"><gtkhost:paste select="#editor-gtk-room-driver"/></gtkhost:file>
 <gtkhost:file path="crates/hick-editor/examples/gtk/CMakeLists.txt"><gtkhost:paste select="#editor-gtk-cmake"/></gtkhost:file>
-<gtkhost:file path="crates/hick-editor/examples/gtk/verify.cpp"><gtkhost:paste select="#editor-gtk-replay"/><gtkhost:paste select="#editor-gtk-pointer-replay"/><gtkhost:paste select="#editor-gtk-pointer-window-replay"/><gtkhost:paste select="#editor-gtk-prose-arrival-replay"/><gtkhost:paste select="#editor-gtk-whole-selection-ime"/><gtkhost:paste select="#editor-gtk-buffer-ends-replay"/><gtkhost:paste select="#editor-gtk-wrapped-eof-geometry"/><gtkhost:paste select="#editor-gtk-pointer-vertical-replay"/><gtkhost:paste select="#editor-gtk-rich-opening-replay"/><gtkhost:paste select="#editor-gtk-plain-replay"/><gtkhost:paste select="#editor-gtk-room-process-replay"/><gtkhost:paste select="#editor-gtk-primary-replay"/><gtkhost:paste select="#editor-gtk-prose-replay"/><gtkhost:paste select="#editor-gtk-prose-replicas"/><gtkhost:paste select="#editor-gtk-paragraph-replay"/><gtkhost:paste select="#editor-gtk-rich-prose-replay"/><gtkhost:paste select="#editor-gtk-accessibility"/><gtkhost:paste select="#editor-gtk-service-ime"/><gtkhost:paste select="#editor-gtk-selection-island-replay"/><gtkhost:paste select="#editor-gtk-horizontal-replay"/><gtkhost:paste select="#editor-gtk-language-cancel-setup"/><gtkhost:paste select="#editor-gtk-language-cancel-roundtrip"/><gtkhost:paste select="#editor-gtk-benchmark"/><gtkhost:paste select="#editor-gtk-cache-measure-setup"/><gtkhost:paste select="#editor-gtk-cache-measure-reads"/><gtkhost:paste select="#editor-gtk-cache-measure-updates"/><gtkhost:paste select="#editor-gtk-verifier-main"/></gtkhost:file>
+<gtkhost:file path="crates/hick-editor/examples/gtk/verify.cpp"><gtkhost:paste select="#editor-gtk-replay"/><gtkhost:paste select="#editor-gtk-pointer-replay"/><gtkhost:paste select="#editor-gtk-pointer-window-replay"/><gtkhost:paste select="#editor-gtk-prose-arrival-replay"/><gtkhost:paste select="#editor-gtk-whole-selection-ime"/><gtkhost:paste select="#editor-gtk-buffer-ends-replay"/><gtkhost:paste select="#editor-gtk-wrapped-eof-geometry"/><gtkhost:paste select="#editor-gtk-pointer-vertical-replay"/><gtkhost:paste select="#editor-gtk-rich-opening-replay"/><gtkhost:paste select="#editor-gtk-plain-replay"/><gtkhost:paste select="#editor-gtk-room-process-replay"/><gtkhost:paste select="#editor-gtk-primary-replay"/><gtkhost:paste select="#editor-gtk-prose-replay"/><gtkhost:paste select="#editor-gtk-prose-replicas"/><gtkhost:paste select="#editor-gtk-paragraph-replay"/><gtkhost:paste select="#editor-gtk-rich-prose-replay"/><gtkhost:paste select="#editor-gtk-accessibility"/><gtkhost:paste select="#editor-gtk-service-ime"/><gtkhost:paste select="#editor-gtk-selection-island-replay"/><gtkhost:paste select="#editor-gtk-horizontal-replay"/><gtkhost:paste select="#editor-gtk-language-cancel-setup"/><gtkhost:paste select="#editor-gtk-language-cancel-roundtrip"/><gtkhost:paste select="#editor-gtk-benchmark"/><gtkhost:paste select="#editor-gtk-cache-measure-setup"/><gtkhost:paste select="#editor-gtk-cache-measure-reads"/><gtkhost:paste select="#editor-gtk-cache-measure-updates"/><gtkhost:paste select="#editor-gtk-middle-mount"/><gtkhost:paste select="#editor-gtk-middle-capture"/><gtkhost:paste select="#editor-gtk-middle-compare"/><gtkhost:paste select="#editor-gtk-verifier-main"/></gtkhost:file>
 </gtkhost:doc>
