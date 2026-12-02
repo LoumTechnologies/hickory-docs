@@ -121,6 +121,7 @@ const HickEditorSnapshot *editor_snapshot(GtkWidget *editor);
 #include <pango/pangocairo.h>
 
 #include <algorithm>
+#include <bit>
 #include <cmath>
 #include <cstring>
 #include <deque>
@@ -2332,7 +2333,22 @@ position instead of leaking into the next paragraph. Adjacent and trailing
 U+2029 delimiters retain empty partitions. A non-separator line has one partition
 and keeps the existing behavior. This follows the GTK 4.22.4
 [paragraph-layout implementation](https://github.com/GNOME/gtk/blob/4.22.4/gtk/gtktextlayout.c)
-and is checked against a live stock control below. Logical paragraph analysis alone
+and is checked against a live stock control below.
+
+Most scalar positions are cursor boundaries, so storing a 32-bit offset for each
+one wastes retained memory on large paragraphs. Keep one bit per scalar position,
+including the terminal position, plus a sorted index of nonempty 64-bit blocks.
+A successor query masks the rest of its current block, then binary-searches the
+nonempty index if needed. It never scans an arbitrarily long combining run on
+GTK. Once all flags are known, compare retained bitmap capacity with a sparse
+32-bit offset list. If the list is cheaper, convert on the worker and release
+both bitmap allocations. Sparse cursor queries use binary search. This avoids
+retaining a whole bitmap for a line dominated by combining marks. Pango still
+computes the same cursor flags on the worker; word/sentence
+indexes and partition clamps remain unchanged. Trace actual vector capacities
+for the cursor index separately from sparse byte checkpoints. These counters
+exclude temporary Pango attributes, text/source storage and process RSS.
+Logical paragraph analysis alone
 does not establish native visual-row context; the next cache prepares that
 independently for untagged paragraphs.
 
@@ -2371,9 +2387,47 @@ GBytes *accessible_display_bytes(const std::shared_ptr<const AccessibleDisplayTe
 struct AccessibleSemanticIndex {
     struct Payload {
         std::shared_ptr<const AccessibleDisplayText> display;
-        std::vector<uint32_t> cursors, words, sentences;
+        std::vector<uint32_t> words, sentences;
+        std::vector<uint64_t> cursor_bits;
+        std::vector<uint32_t> cursor_blocks, cursor_sparse;
         std::vector<std::pair<uint32_t, uint32_t>> parts;
-        explicit Payload(std::string text) : display(std::make_shared<AccessibleDisplayText>(std::move(text))) {}
+        explicit Payload(std::string text) : display(std::make_shared<AccessibleDisplayText>(std::move(text))),
+            cursor_bits((display->length + 64) / 64, 0) {}
+        void add_cursor(size_t point) {
+            const auto index = point / 64;
+            auto &block = cursor_bits.at(index);
+            if (!block) cursor_blocks.push_back(uint32_t(index));
+            block |= uint64_t{1} << (point % 64);
+        }
+        void compact_cursors() {
+            size_t count = 0;
+            for (auto index : cursor_blocks) count += std::popcount(cursor_bits[index]);
+            const auto bitmap_bytes = cursor_bits.capacity() * sizeof(uint64_t) + cursor_blocks.capacity() * sizeof(uint32_t);
+            if (count * sizeof(uint32_t) >= bitmap_bytes) return;
+            cursor_sparse.reserve(count);
+            for (auto index : cursor_blocks) {
+                auto bits = cursor_bits[index];
+                while (bits) {
+                    cursor_sparse.push_back(uint32_t(size_t(index) * 64 + std::countr_zero(bits)));
+                    bits &= bits - 1;
+                }
+            }
+            std::vector<uint64_t>().swap(cursor_bits);
+            std::vector<uint32_t>().swap(cursor_blocks);
+        }
+        size_t cursor_after(size_t point) const {
+            if (cursor_bits.empty()) {
+                const auto next = std::upper_bound(cursor_sparse.begin(), cursor_sparse.end(), point);
+                return next == cursor_sparse.end() ? display->length : *next;
+            }
+            const auto next = point + 1, index = next / 64;
+            if (index >= cursor_bits.size()) return display->length;
+            const auto rest = cursor_bits[index] & (~uint64_t{0} << (next % 64));
+            if (rest) return index * 64 + std::countr_zero(rest);
+            const auto block = std::upper_bound(cursor_blocks.begin(), cursor_blocks.end(), index);
+            return block == cursor_blocks.end() ? display->length
+                : size_t(*block) * 64 + std::countr_zero(cursor_bits[*block]);
+        }
     };
     struct Paragraph {
         HickEditorRange source;
@@ -2416,13 +2470,14 @@ std::shared_ptr<const AccessibleSemanticIndex::Payload> accessible_paragraph_dat
         pango_get_log_attrs(part.data(), int(part.size()), -1,
             language.empty() ? nullptr : pango_language_from_string(language.c_str()), attrs.data(), int(attrs.size()));
         for (size_t at = 0; at <= count; ++at) {
-            if (attrs[at].is_cursor_position) data->cursors.push_back(uint32_t(base + at));
+            if (attrs[at].is_cursor_position) data->add_cursor(base + at);
             if (attrs[at].is_word_start) data->words.push_back(uint32_t(base + at));
             if (attrs[at].is_sentence_start) data->sentences.push_back(uint32_t(base + at));
         }
         if (separator == std::string_view::npos) break;
         begin = end + 3; base += count + 1;
     }
+    data->compact_cursors();
     return data;
 }
 std::shared_ptr<const AccessibleSemanticIndex> prepare_accessible_semantics(
@@ -2633,8 +2688,16 @@ void Editor::prepare_accessible_logical() {
             size_t byte_index_bytes = 0;
             for (const auto &paragraph : result->paragraphs)
                 if (paragraph.data) byte_index_bytes += paragraph.data->display->checkpoints.capacity() * sizeof(size_t);
-            g_printerr("A11Y_LOGICAL job=%p stage=end time_us=%" G_GINT64_FORMAT " rebuilt=%zu byte_index_bytes=%zu\n",
-                static_cast<const void *>(&request), g_get_monotonic_time(), result->rebuilt, byte_index_bytes);
+            size_t cursor_index_bytes = 0, cursor_sparse_bytes = 0;
+            for (const auto &paragraph : result->paragraphs) {
+                if (!paragraph.data) continue;
+                const auto sparse = paragraph.data->cursor_sparse.capacity() * sizeof(uint32_t);
+                cursor_sparse_bytes += sparse;
+                cursor_index_bytes += paragraph.data->cursor_bits.capacity() * sizeof(uint64_t)
+                    + paragraph.data->cursor_blocks.capacity() * sizeof(uint32_t) + sparse;
+            }
+            g_printerr("A11Y_LOGICAL job=%p stage=end time_us=%" G_GINT64_FORMAT " rebuilt=%zu byte_index_bytes=%zu cursor_index_bytes=%zu cursor_sparse_bytes=%zu\n",
+                static_cast<const void *>(&request), g_get_monotonic_time(), result->rebuilt, byte_index_bytes, cursor_index_bytes, cursor_sparse_bytes);
         }
         g_task_return_pointer(task, result.release(), +[](gpointer value) { delete static_cast<AccessibleSemanticIndex *>(value); });
     });
@@ -2876,12 +2939,13 @@ GBytes *Editor::accessible_semantic_contents(HickEditorRange line, size_t offset
     size_t first = local, last = local;
     if (granularity == GTK_ACCESSIBLE_TEXT_GRANULARITY_PARAGRAPH) { first = part_first; last = part_last; }
     else {
-        const auto &boundaries = granularity == GTK_ACCESSIBLE_TEXT_GRANULARITY_CHARACTER ? data.cursors
-            : granularity == GTK_ACCESSIBLE_TEXT_GRANULARITY_WORD ? data.words : data.sentences;
-        auto next = std::upper_bound(boundaries.begin(), boundaries.end(), local);
-        if (granularity != GTK_ACCESSIBLE_TEXT_GRANULARITY_CHARACTER)
+        if (granularity == GTK_ACCESSIBLE_TEXT_GRANULARITY_CHARACTER) last = data.cursor_after(local);
+        else {
+            const auto &boundaries = granularity == GTK_ACCESSIBLE_TEXT_GRANULARITY_WORD ? data.words : data.sentences;
+            const auto next = std::upper_bound(boundaries.begin(), boundaries.end(), local);
             first = next == boundaries.begin() ? 0 : *std::prev(next);
-        last = next == boundaries.end() ? length : *next;
+            last = next == boundaries.end() ? length : *next;
+        }
         first = std::clamp<size_t>(first, part_first, part_last);
         last = std::clamp<size_t>(last, part_first, part_last);
     }
@@ -12138,6 +12202,16 @@ paragraph can be short within that payload: require an oversized owning source
 line and retain the returned partition bytes across native teardown; do not
 require the result to cross the very paragraph delimiter being tested.
 
+`--accessibility-cursor-gaps-only DIRECTORY` checks the four logical granularities
+on an oversized line of 64 runs, each containing 128 ASCII letters and a
+grapheme with 1,025 combining marks. Its density retains the bitmap while its
+combining spans require jumping over empty blocks. The companion
+`--accessibility-cursor-sparse-only DIRECTORY` omits the ASCII padding to exercise
+the sparse representation.
+Probe within empty cursor-bit blocks, on both sides of 64-bit boundaries, at
+grapheme endings and EOF. Keep the existing stock range/text comparison and
+edit/language/lifetime guards; a compact representation must preserve outcomes.
+
 The optional `--accessibility-index-lifecycle DIRECTORY current|stale|closed|detached`
 replay targets a prototype that implements a worker barrier. It fails if that
 worker is absent; the shipping adapter does not gain a capability by compiling
@@ -12211,7 +12285,7 @@ void await_document_coordinates(GtkWidget *editor) {
     require(index && hick_editor_projection_matches(index.get(), editor_snapshot(editor)), "Accessible source coordinates did not become ready");
 }
 
-void check_accessible_granularity(GtkWindow *window, const std::filesystem::path &directory, bool short_corpus = false, bool logical_only = false, bool unwrapped = false, bool separator_rows = false) {
+void check_accessible_granularity(GtkWindow *window, const std::filesystem::path &directory, bool short_corpus = false, bool logical_only = false, bool unwrapped = false, bool separator_rows = false, int cursor_gaps = 0) {
 #if GTK_CHECK_VERSION(4, 22, 0)
     require(gtk_check_version(4, 22, 0) == nullptr, "Accessible granularity replay needs GTK 4.22");
     std::string source = "lead café 🐝\r\n";
@@ -12220,6 +12294,16 @@ void check_accessible_granularity(GtkWindow *window, const std::filesystem::path
     if (separator_rows) {
         source = logical_only ? "lead café 🐝\r\n\u2029" : "lead café 🐝\r\n";
         for (int n = 0; n < 1792; ++n) source += "Word e\u0301 🐝. אבג 日本語! \u2028next\u2029end \u2028\u2029";
+        source += "\r\nafter\r\n";
+    }
+    if (cursor_gaps) {
+        source = "lead café 🐝\r\n";
+        for (int n = 0; n < 64; ++n) {
+            if (cursor_gaps == 1) source += std::string(128, 'x') + " ";
+            source += "A";
+            for (int mark = 0; mark < 1025; ++mark) source += "\u0301";
+            source += " ";
+        }
         source += "\r\nafter\r\n";
     }
     if (short_corpus) source = "  word,, next. Two!?\r\n"
@@ -12233,6 +12317,10 @@ void check_accessible_granularity(GtkWindow *window, const std::filesystem::path
     const auto paragraph_base = unsigned(g_utf8_strlen(fixture.display.data(), fixture.display.find('\n') + 1));
     for (unsigned local : {253, 254, 255, 256, 257, 258, 509, 510, 511, 512, 513, 514, 767, 768, 769})
         probes.push_back(paragraph_base + local);
+    if (cursor_gaps) {
+        for (unsigned local : {0, 1, 62, 63, 64, 65, 126, 127, 128, 129, 510, 511, 512, 513, 1023, 1024, 1025, 1026, 1027})
+            probes.push_back(paragraph_base + local);
+    }
     if (separator_rows) {
         for (unsigned point = paragraph_base; point < paragraph_base + 160; ++point) probes.push_back(point);
         for (unsigned point = unsigned(length / 2) - 40; point <= unsigned(length / 2) + 40; ++point) probes.push_back(point);
@@ -12548,7 +12636,7 @@ void check_accessible_granularity(GtkWindow *window, const std::filesystem::path
                 g_key_file_set_boolean(receipt.get(), "edits", "prefixSharedPayload", TRUE);
                 g_key_file_set_boolean(receipt.get(), "edits", "prefixUndoSharedPayload", TRUE);
                 g_key_file_set_boolean(receipt.get(), "edits", "insideEditRebuiltPayload", TRUE);
-                const auto split_byte = source.find("Word", source.size() / 2);
+                const auto split_byte = source.find(cursor_gaps ? "A" : "Word", source.size() / 2);
                 size_t split_source = 0, split_scalar = 0;
                 require(split_byte != std::string::npos
                     && hick_editor_byte_to_utf16(editor_snapshot(editor), split_byte, &split_source) == HICK_EDITOR_OK,
@@ -14609,6 +14697,8 @@ int main(int argc, char **argv) {
             || std::string_view(argv[1]) == "--accessibility-boundary-corpus-only"
             || std::string_view(argv[1]) == "--accessibility-logical-only"
             || std::string_view(argv[1]) == "--accessibility-unwrapped-only"
+            || std::string_view(argv[1]) == "--accessibility-cursor-gaps-only"
+            || std::string_view(argv[1]) == "--accessibility-cursor-sparse-only"
             || std::string_view(argv[1]) == "--accessibility-separator-logical-only"
             || std::string_view(argv[1]) == "--accessibility-separator-rows-only"
             || std::string_view(argv[1]) == "--accessibility-separator-rows-unwrapped-only")) {
@@ -14618,12 +14708,16 @@ int main(int argc, char **argv) {
             auto *window = GTK_WINDOW(gtk_window_new()); gtk_window_set_default_size(window, 560, 216);
             check_accessible_granularity(window, directory, std::string_view(argv[1]) == "--accessibility-boundary-corpus-only",
                 std::string_view(argv[1]) == "--accessibility-logical-only"
+                    || std::string_view(argv[1]) == "--accessibility-cursor-gaps-only"
+                    || std::string_view(argv[1]) == "--accessibility-cursor-sparse-only"
                     || std::string_view(argv[1]) == "--accessibility-separator-logical-only",
                 std::string_view(argv[1]) == "--accessibility-unwrapped-only"
                     || std::string_view(argv[1]) == "--accessibility-separator-rows-unwrapped-only",
                 std::string_view(argv[1]) == "--accessibility-separator-logical-only"
                     || std::string_view(argv[1]) == "--accessibility-separator-rows-only"
-                    || std::string_view(argv[1]) == "--accessibility-separator-rows-unwrapped-only");
+                    || std::string_view(argv[1]) == "--accessibility-separator-rows-unwrapped-only",
+                std::string_view(argv[1]) == "--accessibility-cursor-sparse-only" ? 2
+                    : std::string_view(argv[1]) == "--accessibility-cursor-gaps-only" ? 1 : 0);
             gtk_window_destroy(window); return 0;
         }
         if (argc == 3 && std::string_view(argv[1]) == "--accessibility-attributes-only") {

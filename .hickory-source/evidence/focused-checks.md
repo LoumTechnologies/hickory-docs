@@ -6965,4 +6965,64 @@ and `python3 helpers/hickory-audit-separator-logical.py NEW_DIRECTORY` after
 extraction. These are Linux GTK commands. Continue the native Mac/Windows plan
 above; monitor post-commit checks with `just checks-status`.
 
+### Compact GTK logical cursor indexes without scanning combining runs — 2026-12-01
+
+The maintained logical payload now stores dense cursor boundaries as one bit per
+scalar position plus a sorted index of nonempty 64-bit blocks. A CHARACTER query
+checks the remaining bits in its current block, then binary-searches the nonempty
+block index. It does not linearly scan a long combining span on GTK. On the
+worker, switch to a sorted 32-bit offset list when that retained representation
+is cheaper, releasing both bitmap allocations. Word/sentence indexes and U+2029
+partition clamps retain their existing behavior. Preparation and temporary Pango
+attribute storage remain background work, not a claimed memory ceiling.
+
+A trace-only instrumented baseline from `dd95c4393` retains 67,108,864 bytes of
+cursor-vector capacity on the 15 MB Unicode fixture. Final full and ffi-only
+probes retain 2,298,584 bytes each: a 96.57% reduction in this cursor index.
+These counters measure vector capacities, excluding source/display allocations,
+word/sentence indexes, sparse byte checkpoints, temporary Pango attributes,
+allocator overhead and whole-process RSS. Do not present this reduction as a
+process-memory or peak-memory result. The baseline's only adapter change is the
+matching diagnostic counter; it uses the same live replay and input hash.
+
+The new `--accessibility-cursor-gaps-only DIRECTORY` profile mixes ASCII padding
+with 1,025-mark graphemes, retaining a bitmap with empty blocks to jump over.
+`--accessibility-cursor-sparse-only DIRECTORY` omits that padding to select the
+sparse list. Final full/plain builds pass 156 stock text/range comparisons per
+profile (624 total), plus prefix shared-payload/Undo, internal edit, split/join,
+language-cache reversion, retained bytes after native close and fixed reading
+position. The initial cursor-index capacities are 10,280 bytes for the mixed
+bitmap case and 516 bytes for the sparse case. A missing-block-successor negative
+control exits 1 with 21 CHARACTER mismatches, without timeout. The first v1
+combining-only profiles matched all 156 ranges but failed a later test setup
+that searched for the absent word `Word`; the final split setup selects `A` for
+these corpora. Those initial runs are not complete passing profiles.
+
+The mixed fixture is 139,610 bytes, SHA-256
+`ad88178a3c405490f8dc1fef7cd890fd3829581652f46c985eb47755dd31255f`;
+the sparse fixture is 131,354 bytes, SHA-256
+`f59911668b3bd151f568fa1e89a1db577cbfbb9c790eca56dff0a43dda6ea716`.
+The final full separator-logical profile also passes all 1,364 stock comparisons
+and its source/language/edit/lifetime guards. Final full/plain real-X11-key
+profiles keep input, native paint, current text and unwrapped LINE available
+during obsolete logical analysis; LINE is ready at 56.258/56.131 ms versus
+1,172.163/1,157.611 ms until worker completion. Stale source is rejected and latest
+source admitted. These are individual observations, not p95 or speedup claims.
+The final full pending-logical-worker close handshake passes. All final native
+processes terminate without timeout and owned X servers are reaped.
+
+Ignored `target/editor-handoff/gtk-cursor-bitmap.tar.gz` retains 129 payloads:
+final/baseline/control/prototype source and probes, both Rust libraries, inputs,
+raw results/captures, summary and replay/audit/build helpers. SHA-256:
+`ce67340fd83bbd0fcf9a705ace52d442b4af7a36adfba9c8df12cccf857d64df`.
+Transfer it separately; SDK dependencies are not bundled. After extraction with
+the recorded Linux dependency paths, use
+`python3 helpers/hickory-run-cursor-gaps.py BINARY NEW_DIRECTORY gaps` or
+`python3 helpers/hickory-run-cursor-sparse.py BINARY NEW_DIRECTORY sparse`.
+`python3 helpers/hickory-audit-cursor-bitmap.py` audits the archived named runs
+from the extraction root. This is GTK evidence. Cancellation, total/peak memory,
+arbitrary native-tag geometry, system IME, Wayland and native Apple/Windows
+checks remain separate work. The full shared-editor goal remains open. Monitor
+post-commit checks with `just checks-status`; broad regressions were not run here.
+
 </book:doc>

@@ -2,6 +2,7 @@
 #include <pango/pangocairo.h>
 
 #include <algorithm>
+#include <bit>
 #include <cmath>
 #include <cstring>
 #include <deque>
@@ -1758,9 +1759,47 @@ GBytes *accessible_display_bytes(const std::shared_ptr<const AccessibleDisplayTe
 struct AccessibleSemanticIndex {
     struct Payload {
         std::shared_ptr<const AccessibleDisplayText> display;
-        std::vector<uint32_t> cursors, words, sentences;
+        std::vector<uint32_t> words, sentences;
+        std::vector<uint64_t> cursor_bits;
+        std::vector<uint32_t> cursor_blocks, cursor_sparse;
         std::vector<std::pair<uint32_t, uint32_t>> parts;
-        explicit Payload(std::string text) : display(std::make_shared<AccessibleDisplayText>(std::move(text))) {}
+        explicit Payload(std::string text) : display(std::make_shared<AccessibleDisplayText>(std::move(text))),
+            cursor_bits((display->length + 64) / 64, 0) {}
+        void add_cursor(size_t point) {
+            const auto index = point / 64;
+            auto &block = cursor_bits.at(index);
+            if (!block) cursor_blocks.push_back(uint32_t(index));
+            block |= uint64_t{1} << (point % 64);
+        }
+        void compact_cursors() {
+            size_t count = 0;
+            for (auto index : cursor_blocks) count += std::popcount(cursor_bits[index]);
+            const auto bitmap_bytes = cursor_bits.capacity() * sizeof(uint64_t) + cursor_blocks.capacity() * sizeof(uint32_t);
+            if (count * sizeof(uint32_t) >= bitmap_bytes) return;
+            cursor_sparse.reserve(count);
+            for (auto index : cursor_blocks) {
+                auto bits = cursor_bits[index];
+                while (bits) {
+                    cursor_sparse.push_back(uint32_t(size_t(index) * 64 + std::countr_zero(bits)));
+                    bits &= bits - 1;
+                }
+            }
+            std::vector<uint64_t>().swap(cursor_bits);
+            std::vector<uint32_t>().swap(cursor_blocks);
+        }
+        size_t cursor_after(size_t point) const {
+            if (cursor_bits.empty()) {
+                const auto next = std::upper_bound(cursor_sparse.begin(), cursor_sparse.end(), point);
+                return next == cursor_sparse.end() ? display->length : *next;
+            }
+            const auto next = point + 1, index = next / 64;
+            if (index >= cursor_bits.size()) return display->length;
+            const auto rest = cursor_bits[index] & (~uint64_t{0} << (next % 64));
+            if (rest) return index * 64 + std::countr_zero(rest);
+            const auto block = std::upper_bound(cursor_blocks.begin(), cursor_blocks.end(), index);
+            return block == cursor_blocks.end() ? display->length
+                : size_t(*block) * 64 + std::countr_zero(cursor_bits[*block]);
+        }
     };
     struct Paragraph {
         HickEditorRange source;
@@ -1803,13 +1842,14 @@ std::shared_ptr<const AccessibleSemanticIndex::Payload> accessible_paragraph_dat
         pango_get_log_attrs(part.data(), int(part.size()), -1,
             language.empty() ? nullptr : pango_language_from_string(language.c_str()), attrs.data(), int(attrs.size()));
         for (size_t at = 0; at <= count; ++at) {
-            if (attrs[at].is_cursor_position) data->cursors.push_back(uint32_t(base + at));
+            if (attrs[at].is_cursor_position) data->add_cursor(base + at);
             if (attrs[at].is_word_start) data->words.push_back(uint32_t(base + at));
             if (attrs[at].is_sentence_start) data->sentences.push_back(uint32_t(base + at));
         }
         if (separator == std::string_view::npos) break;
         begin = end + 3; base += count + 1;
     }
+    data->compact_cursors();
     return data;
 }
 std::shared_ptr<const AccessibleSemanticIndex> prepare_accessible_semantics(
@@ -1977,8 +2017,16 @@ void Editor::prepare_accessible_logical() {
             size_t byte_index_bytes = 0;
             for (const auto &paragraph : result->paragraphs)
                 if (paragraph.data) byte_index_bytes += paragraph.data->display->checkpoints.capacity() * sizeof(size_t);
-            g_printerr("A11Y_LOGICAL job=%p stage=end time_us=%" G_GINT64_FORMAT " rebuilt=%zu byte_index_bytes=%zu\n",
-                static_cast<const void *>(&request), g_get_monotonic_time(), result->rebuilt, byte_index_bytes);
+            size_t cursor_index_bytes = 0, cursor_sparse_bytes = 0;
+            for (const auto &paragraph : result->paragraphs) {
+                if (!paragraph.data) continue;
+                const auto sparse = paragraph.data->cursor_sparse.capacity() * sizeof(uint32_t);
+                cursor_sparse_bytes += sparse;
+                cursor_index_bytes += paragraph.data->cursor_bits.capacity() * sizeof(uint64_t)
+                    + paragraph.data->cursor_blocks.capacity() * sizeof(uint32_t) + sparse;
+            }
+            g_printerr("A11Y_LOGICAL job=%p stage=end time_us=%" G_GINT64_FORMAT " rebuilt=%zu byte_index_bytes=%zu cursor_index_bytes=%zu cursor_sparse_bytes=%zu\n",
+                static_cast<const void *>(&request), g_get_monotonic_time(), result->rebuilt, byte_index_bytes, cursor_index_bytes, cursor_sparse_bytes);
         }
         g_task_return_pointer(task, result.release(), +[](gpointer value) { delete static_cast<AccessibleSemanticIndex *>(value); });
     });
@@ -2186,12 +2234,13 @@ GBytes *Editor::accessible_semantic_contents(HickEditorRange line, size_t offset
     size_t first = local, last = local;
     if (granularity == GTK_ACCESSIBLE_TEXT_GRANULARITY_PARAGRAPH) { first = part_first; last = part_last; }
     else {
-        const auto &boundaries = granularity == GTK_ACCESSIBLE_TEXT_GRANULARITY_CHARACTER ? data.cursors
-            : granularity == GTK_ACCESSIBLE_TEXT_GRANULARITY_WORD ? data.words : data.sentences;
-        auto next = std::upper_bound(boundaries.begin(), boundaries.end(), local);
-        if (granularity != GTK_ACCESSIBLE_TEXT_GRANULARITY_CHARACTER)
+        if (granularity == GTK_ACCESSIBLE_TEXT_GRANULARITY_CHARACTER) last = data.cursor_after(local);
+        else {
+            const auto &boundaries = granularity == GTK_ACCESSIBLE_TEXT_GRANULARITY_WORD ? data.words : data.sentences;
+            const auto next = std::upper_bound(boundaries.begin(), boundaries.end(), local);
             first = next == boundaries.begin() ? 0 : *std::prev(next);
-        last = next == boundaries.end() ? length : *next;
+            last = next == boundaries.end() ? length : *next;
+        }
         first = std::clamp<size_t>(first, part_first, part_last);
         last = std::clamp<size_t>(last, part_first, part_last);
     }

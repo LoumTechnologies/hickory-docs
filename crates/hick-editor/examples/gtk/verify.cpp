@@ -4519,7 +4519,7 @@ void await_document_coordinates(GtkWidget *editor) {
     require(index && hick_editor_projection_matches(index.get(), editor_snapshot(editor)), "Accessible source coordinates did not become ready");
 }
 
-void check_accessible_granularity(GtkWindow *window, const std::filesystem::path &directory, bool short_corpus = false, bool logical_only = false, bool unwrapped = false, bool separator_rows = false) {
+void check_accessible_granularity(GtkWindow *window, const std::filesystem::path &directory, bool short_corpus = false, bool logical_only = false, bool unwrapped = false, bool separator_rows = false, int cursor_gaps = 0) {
 #if GTK_CHECK_VERSION(4, 22, 0)
     require(gtk_check_version(4, 22, 0) == nullptr, "Accessible granularity replay needs GTK 4.22");
     std::string source = "lead café 🐝\r\n";
@@ -4528,6 +4528,16 @@ void check_accessible_granularity(GtkWindow *window, const std::filesystem::path
     if (separator_rows) {
         source = logical_only ? "lead café 🐝\r\n\u2029" : "lead café 🐝\r\n";
         for (int n = 0; n < 1792; ++n) source += "Word e\u0301 🐝. אבג 日本語! \u2028next\u2029end \u2028\u2029";
+        source += "\r\nafter\r\n";
+    }
+    if (cursor_gaps) {
+        source = "lead café 🐝\r\n";
+        for (int n = 0; n < 64; ++n) {
+            if (cursor_gaps == 1) source += std::string(128, 'x') + " ";
+            source += "A";
+            for (int mark = 0; mark < 1025; ++mark) source += "\u0301";
+            source += " ";
+        }
         source += "\r\nafter\r\n";
     }
     if (short_corpus) source = "  word,, next. Two!?\r\n"
@@ -4541,6 +4551,10 @@ void check_accessible_granularity(GtkWindow *window, const std::filesystem::path
     const auto paragraph_base = unsigned(g_utf8_strlen(fixture.display.data(), fixture.display.find('\n') + 1));
     for (unsigned local : {253, 254, 255, 256, 257, 258, 509, 510, 511, 512, 513, 514, 767, 768, 769})
         probes.push_back(paragraph_base + local);
+    if (cursor_gaps) {
+        for (unsigned local : {0, 1, 62, 63, 64, 65, 126, 127, 128, 129, 510, 511, 512, 513, 1023, 1024, 1025, 1026, 1027})
+            probes.push_back(paragraph_base + local);
+    }
     if (separator_rows) {
         for (unsigned point = paragraph_base; point < paragraph_base + 160; ++point) probes.push_back(point);
         for (unsigned point = unsigned(length / 2) - 40; point <= unsigned(length / 2) + 40; ++point) probes.push_back(point);
@@ -4856,7 +4870,7 @@ void check_accessible_granularity(GtkWindow *window, const std::filesystem::path
                 g_key_file_set_boolean(receipt.get(), "edits", "prefixSharedPayload", TRUE);
                 g_key_file_set_boolean(receipt.get(), "edits", "prefixUndoSharedPayload", TRUE);
                 g_key_file_set_boolean(receipt.get(), "edits", "insideEditRebuiltPayload", TRUE);
-                const auto split_byte = source.find("Word", source.size() / 2);
+                const auto split_byte = source.find(cursor_gaps ? "A" : "Word", source.size() / 2);
                 size_t split_source = 0, split_scalar = 0;
                 require(split_byte != std::string::npos
                     && hick_editor_byte_to_utf16(editor_snapshot(editor), split_byte, &split_source) == HICK_EDITOR_OK,
@@ -6529,6 +6543,8 @@ int main(int argc, char **argv) {
             || std::string_view(argv[1]) == "--accessibility-boundary-corpus-only"
             || std::string_view(argv[1]) == "--accessibility-logical-only"
             || std::string_view(argv[1]) == "--accessibility-unwrapped-only"
+            || std::string_view(argv[1]) == "--accessibility-cursor-gaps-only"
+            || std::string_view(argv[1]) == "--accessibility-cursor-sparse-only"
             || std::string_view(argv[1]) == "--accessibility-separator-logical-only"
             || std::string_view(argv[1]) == "--accessibility-separator-rows-only"
             || std::string_view(argv[1]) == "--accessibility-separator-rows-unwrapped-only")) {
@@ -6538,12 +6554,16 @@ int main(int argc, char **argv) {
             auto *window = GTK_WINDOW(gtk_window_new()); gtk_window_set_default_size(window, 560, 216);
             check_accessible_granularity(window, directory, std::string_view(argv[1]) == "--accessibility-boundary-corpus-only",
                 std::string_view(argv[1]) == "--accessibility-logical-only"
+                    || std::string_view(argv[1]) == "--accessibility-cursor-gaps-only"
+                    || std::string_view(argv[1]) == "--accessibility-cursor-sparse-only"
                     || std::string_view(argv[1]) == "--accessibility-separator-logical-only",
                 std::string_view(argv[1]) == "--accessibility-unwrapped-only"
                     || std::string_view(argv[1]) == "--accessibility-separator-rows-unwrapped-only",
                 std::string_view(argv[1]) == "--accessibility-separator-logical-only"
                     || std::string_view(argv[1]) == "--accessibility-separator-rows-only"
-                    || std::string_view(argv[1]) == "--accessibility-separator-rows-unwrapped-only");
+                    || std::string_view(argv[1]) == "--accessibility-separator-rows-unwrapped-only",
+                std::string_view(argv[1]) == "--accessibility-cursor-sparse-only" ? 2
+                    : std::string_view(argv[1]) == "--accessibility-cursor-gaps-only" ? 1 : 0);
             gtk_window_destroy(window); return 0;
         }
         if (argc == 3 && std::string_view(argv[1]) == "--accessibility-attributes-only") {
