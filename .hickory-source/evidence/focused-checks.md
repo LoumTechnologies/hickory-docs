@@ -8889,4 +8889,97 @@ application behavior is claimed. Source construction and ownership checks are
 required before committing this documentation-only reorganization. The full
 cross-platform goal remains open for its remaining native evidence.
 
+### Run the transferred Apple witnesses — 2026-12-02
+
+Tested `0e12abba1d95efe675f281364511898d4ddd749e` on arm64 macOS 26.6
+(25G72), with Apple Swift 6.4, SDK 27.0, Rust 1.96.1 and a signed-in desktop.
+The UIKit build used Xcode 27.0 (27A266a), the arm64 simulator target and the
+existing Hickory parity device on iOS 27.0. The initial profiles built the Rust
+archive with `ffi`. Local receipts, hashes, commands, screenshots and traces
+are under `target/editor-host-mac.MzwC8T/`. That directory is outside Git.
+
+The standalone `compare` stock and Rust captures both exited 0.
+`diff -rq native rust` exited 0 across the six PNGs and the text, UTF-16
+selection and scroll trace. The word, vertical, three wrapped pointer,
+composition parity, wrapped composition, edit, edit-action, context menu,
+hover geometry, accessibility, prose edit, code context, wrap cache/reuse,
+wrap scroll reuse, horizontal metric/tab and caret flags also exited 0.
+The accessibility result covers the AppKit interface. The marked-text
+results cover native API replay. VoiceOver and a system input method remain
+open, as does the full Apple workspace integration.
+
+The original `--verify-long-line` exited 1 after its oversized-row and
+horizontal comparisons reached the wrapped-token assertion. A diagnostic
+compared Command–Right from both the first and last visual rows of that
+token. Stock NSTextView and the Rust view both stopped at UTF-16 offset 63
+from the start and 180 from the last glyph. The offset-180 caret was visible
+and hit-tested to 180 with horizontal scroll at zero. The corrected witness
+checks both stock stops and still types at the visible tail and checks exact
+CRLF bytes. It exited 0 using the same editor implementation, reported the
+900013-unit row and horizontal hit 249, and saved a wrapped-tail bitmap.
+
+`rich-preview` exited 0 and captured a projected table and an equation
+drawn by its supplied renderer, then checked source reveal, refusal of stale
+geometry, exact adjacent input and retained reading position. This fixture
+supplies the typeset equation label itself. The production equation renderer
+and input during delayed rich analysis still need separate live evidence.
+
+All seven simulator commands launched successfully, saved a screenshot and
+wrote a fresh PASS result after archiving the preceding launch's verdict.
+The default covers a bounded SwiftUI source window, scroll anchoring, the
+whole-document indicator, cross-window Undo/Redo, marked-text calls and the
+edit guard. `--wrap-resize` and `--wrap-window` preserve selection and native
+rows during reflow and window shifts. `--code-wrap`, `--code-context` and
+`--code-long-line` cover TextKit wrapping and source preservation. The
+`--measure-editor` clock reaches caret geometry with 24 samples and ends
+before compositor presentation. It covers 238105-byte Blazor, 7619360-byte
+Blazor ×32 and a 216000-byte Unicode line. It leaves the larger workloads,
+scroll timing, memory and the missing stock-control comparisons open.
+
+The macOS `--measure` clock starts after input loading and stops at AppKit
+bitmap rendering. The 24-point navigation and edit replay checks selection
+and exact source recovery. `/usr/bin/time -l` reports the peak RSS for the
+whole process. The first runs overlapped setup and other checks, so the
+numbers describe these samples. Each input hash is in `workloads.jsonl`.
+
+| Workload | Bytes | Mount ms | Seek p95 ms | Insert p95 ms | Peak RSS bytes |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Stock Blazor | 238105 | 682.89 | 7.58 | 6.80 | 76627968 |
+| Rust Blazor | 238105 | 542.98 | 3.74 | 2.17 | 45432832 |
+| Rust Blazor ×128 | 30477440 | 1503.19 | 6.08 | 8.67 | 150126592 |
+| Rust million CRLF rows | 16000000 | 256.12 | 0.46 | 0.44 | 98156544 |
+| Rust one Unicode line | 16000000 | 80.84 | 1.16 | 1.08 | 103317504 |
+
+The 128-copy stock process exceeded the 180-second observation bound and
+produced no timing. The launcher timed out its timing wrapper and its child
+was explicitly terminated. The stock million-row process was stopped during
+this cleanup and the stock oversized-line process was deferred. Wrapped
+resize and first-visible-row measurements passed in their separate fixtures.
+The main workload profile leaves scroll, resize and phase-specific memory open.
+
+The macOS `ffi,collaboration` archive and Swift build ran
+`--verify-collaboration` and `--verify-room` with exit 0. The first runs two
+mounted replicas with explicit packet delivery and checks exact convergence,
+peer caret painting, and actor-local Undo and Redo. The second used a
+disposable CRLF document on the existing loopback Simple workspace host. It
+exercised in-place admission, stale preview refusal, suspended-socket
+offline edits, catch-up with translated peer carets, text-move Undo and
+presence departure. Its exact merged source is `!one 😀\r\nsecond line?\r\n`
+(the escapes denote the retained line endings). This run used explicit
+suspend/resume. A subsequent `--verify-room` run with a local WebSocket
+relay also exited 0. The relay held the first upgrade open, then dropped
+frames and withheld pong responses on the next established connection.
+The witness detected both stalls and reconnected. An earlier relay variant
+answered pings during the frame drop and timed out waiting for the offline
+transition. The successful run retained both transition markers and the
+exact merged CRLF source.
+
+The separate UIKit `ffi,collaboration` build wrote fresh PASS verdicts
+and captured screenshots for both `--replicas` and `--room URL`.
+The replica run checks visible peer cursors, departure/rejoin, relative
+viewport and selection, local Undo/Redo and marked-text isolation. The
+WebSocket run exercises saved preview, offline edits across reconnect,
+relative presence and departure on a disposable CRLF document. The
+SwiftUI–React room and native Windows checks remain open.
+
 </book:doc>

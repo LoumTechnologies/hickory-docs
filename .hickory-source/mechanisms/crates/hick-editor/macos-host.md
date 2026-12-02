@@ -11272,6 +11272,9 @@ extension AppKitReference {
 Compare line-edge keys and horizontal hit testing against mounted AppKit.
 Then pan a long Rust row without moving its selection, click a source position
 far from both ends, and jump to the visible tail to edit before CRLF.
+In the wrapped profile, Command–Right stops at the end of the current visual
+row. Compare the first stop with NSTextView, then start inside the final
+fragment to exercise the token tail and its source hit.
 
 <host:copy id="editor-appkit-long-line-witness">
 #if HICKORY_RUST_HOST
@@ -11405,12 +11408,31 @@ extension AppKitReference {
             throw CaptureError.editBoundary("wrap profile removes the horizontal axis (x \(clip.bounds.minX), scrollbar \(surface.scroll.hasHorizontalScroller))")
         }
 
-        // A single token can overflow even when it fits in one shaping window.
-        // Test this separately from the oversized row that shifts the source window.
         let token = String(repeating: "w", count: 180)
-        editor.synchronize(source: token + "\r\nnext\r\n", selection: NSRange(location: 0, length: 0))
-        try sendKey(124, "\u{F703}", .command, to: window, throughApplication: true)
+        let tokenSource = token + "\r\nnext\r\n"
         let tokenEnd = NSRange(location: token.utf16.count, length: 0)
+        func nativeTokenStops() throws -> (first: NSRange, last: NSRange) {
+            let (stockWindow, stock) = try mount(text: tokenSource, rust: false)
+            defer { stockWindow.orderOut(nil) }
+            stock.placeCaret(0)
+            try sendKey(124, "\u{F703}", .command, to: stockWindow)
+            let first = stock.selection()
+            stock.placeCaret(tokenEnd.location - 1)
+            try sendKey(124, "\u{F703}", .command, to: stockWindow)
+            return (first, stock.selection())
+        }
+        let stops = try nativeTokenStops()
+        guard stops.first.location > 0, stops.first.location < tokenEnd.location, stops.last == tokenEnd else {
+            throw CaptureError.editBoundary("AppKit reference has distinct visual row and token ends: \(stops)")
+        }
+        window.makeKeyAndOrderFront(nil)
+        editor.synchronize(source: tokenSource, selection: NSRange(location: 0, length: 0))
+        try sendKey(124, "\u{F703}", .command, to: window, throughApplication: true)
+        guard editor.sourceSelection == stops.first else {
+            throw CaptureError.editBoundary("wrapped Command–Right: AppKit \(stops.first), Rust \(editor.sourceSelection)")
+        }
+        editor.setCaret(tokenEnd.location - 1)
+        try sendKey(124, "\u{F703}", .command, to: window, throughApplication: true)
         let tokenCaret = editor.firstRect(forCharacterRange: tokenEnd, actualRange: nil)
         let tailPoint = NSPoint(x: tokenCaret.minX - 0.1, y: tokenCaret.midY)
         let localTail = editor.convert(window.convertPoint(fromScreen: tailPoint), from: nil)
@@ -11418,12 +11440,13 @@ extension AppKitReference {
               editor.characterIndex(for: tailPoint) == tokenEnd.location, clip.bounds.minX == 0 else {
             throw CaptureError.editBoundary("wrapped profile did not reveal and hit the end of an unbreakable token")
         }
+        _ = try record("wrapped-token-tail", surface: surface, in: folder)
         try sendKey(7, "x", [], to: window)
         guard surface.readState().0.utf8.elementsEqual((token + "x\r\nnext\r\n").utf8) else {
             throw CaptureError.editBoundary("edit the visible token tail in the wrapped profile")
         }
         print("Matched AppKit line-edge shortcuts and horizontal hit \(rustHit), and edited a \(row.utf16.count)-unit row at its visible tail.")
-        print("Revealed, hit-tested and edited an unbreakable token in the wrapped profile.")
+        print("Matched AppKit's wrapped stops at \(stops.first.location) and \(stops.last.location), then hit-tested and edited the token tail.")
     }
 
     @MainActor fileprivate static func verifyHorizontalMetrics(in folder: URL) async throws {
