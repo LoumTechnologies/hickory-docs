@@ -7867,4 +7867,52 @@ failure and build/run helpers; SDK and Rust runtime dependencies are not bundled
 The original shared-editor goal remains open. Leave broad regressions and
 post-commit monitoring to the maintainer through `just checks-status`.
 
+### Verify native GTK context-prefix editing before integration — 2026-12-02
+
+The maintained verifier now provides
+`--wrapped-middle-prefix-edits-only NEW_DIRECTORY`. It first runs the strict
+stock middle hit-grid, strong/weak cursor and physical-RGBA comparison, then
+requires an actual zero-source prefix and the rendering candidate's owned context
+tag. At the first authored position it inserts `Z`, checks exact source bytes and
+source caret, Backspaces, traverses Undo/Redo, then Selects All, deletes and
+Undoes. After each action, every source-bearing mounted native character must
+remain editable and free of the context tag. Ordinary middle comparisons retain
+their prior scope. This opt-in implementation-specific witness guards the
+candidate's hidden, zero-size/noneditable controls; it is not a new product API.
+
+The exact maintained verifier passes on the private shared-row rendering adapter
+for the built-in RTL/bracket fixture (four synthetic controls), the custom LTR
+fixture (two controls), and the 40,000-mark grapheme input at the valid 75-percent
+interior (two controls). Each input retains exact stock hit grid/cursor geometry
+and physical raster before editing, unchanged initial authored caret, exact edit
+bytes through history, and no owned-tag inheritance. Input paths/bytes/SHA-256
+are recorded by the maintained middle probe, so these custom-input runs do not
+have the older private verifier's ignored-environment ambiguity.
+
+A deliberate private negative control applies the owned context tag to inserted
+native text. The new witness exits one with
+`Context made authored text noneditable`, after the original geometry comparison
+passes. This proves the added safety check detects that injected failure rather
+than relying on source text alone. The production adapter with the same verifier
+still exits one at the earlier middle cursor comparison: its hit grid differs
+and 52,948 physical pixels differ. Rendering integration remains an actual gap.
+The rebuilt production host nevertheless passes all 125 existing accessibility
+stock-range/invalidation/edit/Undo/preedit/close comparisons, with six row tasks
+queued and released and expired native weak roots. All final native processes
+have their expected terminal exit, no timeout and an owned X server exit zero.
+
+These are fixed X11/Cairo plain-feature checks using native action signals.
+They do not establish real-service IME, clipboard/peer arrival during editing,
+late reflow after every action, arbitrary tags/fonts, Wayland or Apple/Windows
+behavior. The long-word cursor stall and production native rendering port remain
+open. The original full shared-editor goal remains intact.
+
+Transfer ignored `target/editor-handoff/gtk-native-prefix-edit-safety.tar.gz`
+separately if needed; SHA-256
+`fa3a73cada2993294464d40be875512de2d1a29deaebd801190340f6ce54198b`.
+It contains exact candidate/negative/production adapter and verifier sources,
+binaries, input fixtures, raw captures/results and build/run helpers. SDK and
+Rust runtime dependencies are not bundled. Leave broad post-commit monitoring
+to the maintainer through `just checks-status`.
+
 </book:doc>

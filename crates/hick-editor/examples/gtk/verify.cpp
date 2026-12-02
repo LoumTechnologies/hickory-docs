@@ -6700,7 +6700,41 @@ void measure_accessible_cache(GtkWindow *window, const std::filesystem::path &in
 #endif
 }
 
-void check_wrapped_middle(GtkWindow *window, const std::filesystem::path &directory) {
+void check_native_prefix_edits(GtkWidget *editor, GtkTextView *view, const std::string &source, const std::filesystem::path &directory) {
+    auto *buffer=gtk_text_view_get_buffer(view);
+    auto *tag=static_cast<GtkTextTag *>(g_object_get_data(G_OBJECT(view),"hickory-native-context-tag"));
+    require(tag,"Prefix edit witness requires an actual context tag");
+    const auto head=editor_source_offset(editor,0).value();
+    int prefix=0;
+    while(prefix<gtk_text_buffer_get_char_count(buffer) && editor_source_offset(editor,prefix+1)==std::optional<size_t>(head))++prefix;
+    require(prefix>0,"Prefix edit witness did not find zero-source context");
+    const auto require_tags=[&] {
+        const auto count=gtk_text_buffer_get_char_count(buffer);
+        for(int n=0;n<count;++n) {
+            const auto here=editor_source_offset(editor,n),next=editor_source_offset(editor,n+1);
+            require(here && next,"Prefix edit lost source mappings");
+            if(*next>*here) { GtkTextIter at;gtk_text_buffer_get_iter_at_offset(buffer,&at,n);
+                require(gtk_text_iter_editable(&at,TRUE),"Context made authored text noneditable");
+                require(!gtk_text_iter_has_tag(&at,tag),"Hidden context tag escaped onto authored text"); }
+        }
+    };
+    require_tags();
+    GtkTextIter seam;gtk_text_buffer_get_iter_at_offset(buffer,&seam,prefix);gtk_text_buffer_place_cursor(buffer,&seam);
+    HickEditorRange range;require(hick_editor_utf8_range(editor_snapshot(editor),head,head,&range)==HICK_EDITOR_OK,"Prefix seam byte conversion failed");const auto byte=range.start;
+    auto inserted=source;inserted.insert(byte,"Z");
+    g_signal_emit_by_name(view,"insert-at-cursor","Z");check_text(editor,inserted);require_tags();
+    auto selected=editor_source_selection(editor).value();require(selected.anchor==head+1 && selected.caret==head+1,"Prefix typing lost source caret");
+    g_signal_emit_by_name(view,"backspace");check_text(editor,source);require_tags();
+    require(gtk_widget_activate_action(GTK_WIDGET(view),"text.undo",nullptr),"Could not Undo prefix backspace");check_text(editor,inserted);require_tags();
+    require(gtk_widget_activate_action(GTK_WIDGET(view),"text.redo",nullptr),"Could not Redo prefix backspace");check_text(editor,source);require_tags();
+    require(gtk_widget_activate_action(GTK_WIDGET(view),"text.undo",nullptr),"Could not restore prefix edit");check_text(editor,inserted);require_tags();
+    require(gtk_widget_activate_action(GTK_WIDGET(view),"text.undo",nullptr),"Could not Undo prefix insertion");check_text(editor,source);require_tags();
+    g_signal_emit_by_name(view,"select-all",TRUE);g_signal_emit_by_name(view,"backspace");check_text(editor,"");
+    require(gtk_widget_activate_action(GTK_WIDGET(view),"text.undo",nullptr),"Could not Undo whole-source delete");check_text(editor,source);require_tags();
+    std::ofstream edits(directory/"prefix-edits.ini");edits<<"[edits]\nzeroSourcePrefix="<<prefix<<"\nsourceHead="<<head<<"\ntyping=true\nbackspace=true\nundoRedo=true\nselectAllDeleteUndo=true\nauthoredTextUntagged=true\n";
+    require(bool(edits),"Could not retain prefix edit receipt");
+}
+void check_wrapped_middle(GtkWindow *window, const std::filesystem::path &directory, bool prefix_edits=false) {
     require(std::filesystem::create_directory(directory), "Supply a new middle receipt directory");
     std::string source = "مرحبا A(";
     for (int n = 0; n < 6000; ++n) source += "alpha beta gamma delta epsilon ";
@@ -6790,6 +6824,7 @@ void check_wrapped_middle(GtkWindow *window, const std::filesystem::path &direct
             require(cursors==stock_cursors, "Middle native cursor rectangles differ from stock");
             require(hits==stock_hits, "Middle source hit grid differs from stock");
             require(pixels==stock_pixels, "Middle physical raster differs from stock");
+            if(prefix_edits) check_native_prefix_edits(editor,view,source,directory);
         }
     }
 }
@@ -7035,11 +7070,12 @@ int main(int argc, char **argv) {
             throw std::runtime_error("Accessible LINE measurement requires Linux GTK 4.22+");
 #endif
         }
-        if (argc == 3 && std::string_view(argv[1]) == "--wrapped-middle-only") {
+        if (argc == 3 && (std::string_view(argv[1]) == "--wrapped-middle-only"
+            || std::string_view(argv[1]) == "--wrapped-middle-prefix-edits-only")) {
             require(gtk_init_check(), "GTK could not open a display");
             g_object_set(gtk_settings_get_default(), "gtk-enable-animations", FALSE, "gtk-cursor-blink", FALSE, nullptr);
             auto *window = GTK_WINDOW(gtk_window_new()); gtk_window_set_default_size(window, 560, 216);
-            check_wrapped_middle(window, argv[2]); gtk_window_destroy(window); return 0;
+            check_wrapped_middle(window, argv[2], std::string_view(argv[1]) == "--wrapped-middle-prefix-edits-only"); gtk_window_destroy(window); return 0;
         }
         if (argc == 6 && std::string_view(argv[1]) == "--ime-room-client")
             return service_ime_client(argv[2], argv[3], argv[4], static_cast<uint32_t>(std::stoul(argv[5])));

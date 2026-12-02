@@ -143919,6 +143919,14 @@
       "symbol": "Compare every accessible row and retain source selection reading and lifetime evidence",
       "basis": "explained-behavior",
       "original_range": null
+    },
+    {
+      "id": "editor-gtk-prefix-edit-witness",
+      "output": "crates/hick-editor/examples/gtk/verify.cpp",
+      "page": ".hickory-source/mechanisms/crates/hick-editor/gtk-host.md",
+      "symbol": "Verify native context seam editing and owned-tag isolation through Undo and whole-source deletion",
+      "basis": "explained-behavior",
+      "original_range": null
     }
   ],
   "explanation_gaps": {
