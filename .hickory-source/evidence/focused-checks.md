@@ -7276,4 +7276,42 @@ from the extraction root with `python3 helpers/hickory-audit-text-phase.py`.
 The overall goal remains open. Broad regressions and post-commit monitoring stay
 with the maintainer: `just checks-status`.
 
+### Resume the current-host GTK layout port — 2026-12-01
+
+The private port now applies the earlier row/context/text-phase mechanism to
+`dc242c69a` while retaining its transactional edits and accessibility workers.
+Canonical source-to-native lookups skip the zero-source prefix; native-to-source
+lookups keep its repeated source offsets. An owned editable-only context tag is
+accepted by the row-style guards without admitting arbitrary user tags.
+
+The first port passes strict LTR and RTL physical viewport raster comparisons
+with zero differing pixels. The revised v2 port passes strict RTL raster and
+all 125 accessible granularity comparisons, including row-cache invalidation and
+close-pending rejection. Its independent audit reports balanced worker requests
+and releases. The oversized backward word-drag profile passes stock/embedded
+selection, Copy/Cut/Undo and raw range restoration in 66.97 seconds, exit zero,
+without timeout. A first attempt used a 30-second wrapper for two 30-second
+gestures and terminated during the stock phase; retain that incomplete receipt.
+These are plain X11/Cairo prototype results, not a shipped rendering fix.
+
+Before maintaining this port, add a current-host native witness for insertion at
+the synthetic prefix, Select All/delete, history restoration and raw clipboard
+bytes. Exercise accessibility geometry with the prefix, stale/source/close
+workers, IME and optional peers. Resolve nonzero indentation/paragraph spacing,
+CSS margins, general positions and paragraphs, paired brackets across omitted
+text, arbitrary render wrappers, fonts/scales and selection painting. The
+current automatic text-phase calculation is limited to an EOF slice of a cache
+covering the whole source. Do not declare the GTK requirement complete or copy
+the older adapter over the newer draft/commit implementation.
+
+Private sources, exact v1/v2 receipts, the v2 binary and port/build/run helpers
+are preserved separately in ignored
+`target/editor-handoff/gtk-current-host-port-v2.tar.gz` (SHA-256
+`0bb42abe20e127c402edd9cd0d39bc076b49a8510d2362c8070f64b14cd06394`).
+Git push transfers this handoff and maintained code; transfer this Linux-only
+archive separately if continuing the prototype elsewhere. It uses the existing
+GTK SDK and plain Rust library, which are not bundled. On the Mac, begin with
+the native Apple procedure above; Linux prototype receipts do not establish
+Apple or Windows behavior. The overall cross-platform goal remains open.
+
 </book:doc>
