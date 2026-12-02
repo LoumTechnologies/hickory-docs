@@ -519,7 +519,11 @@ public:
                 ++start;
         }
         bool row_aligned = false;
-        if (const auto aligned = native_row_start(start); aligned && *aligned >= low.start) { start = *aligned; row_aligned = true; }
+        const auto required = caret.value_or(start);
+        if (const auto aligned = native_row_start(start); aligned && *aligned >= low.start
+            && required >= *aligned && required - *aligned < budget) {
+            start = *aligned; row_aligned = true;
+        }
         auto end = start + std::min(budget, high.end - start);
         auto slice = read(snapshot.get(), start, end);
         if (!slice && end > start)

@@ -7131,6 +7131,35 @@ void check_native_row_cancellation(GtkWindow *window, const std::filesystem::pat
 #endif
 
 #if GTK_CHECK_VERSION(4, 22, 0) && defined(__linux__)
+void check_native_row_reveal(GtkWindow *window, const std::filesystem::path &directory) {
+    require(std::filesystem::create_directory(directory),"Supply a new native reveal directory");
+    std::string source="مرحبا A(";for(int n=0;n<30000;++n)source+="alpha beta gamma delta epsilon ";source+=") אב";
+    auto *editor=mount(window,source);auto *view=editor_text_view(editor);editor_set_native_wrap(editor,GTK_WRAP_WORD_CHAR);
+    const std::unique_ptr<HickEditorSnapshot,decltype(&hick_editor_release)> revision(hick_editor_preview_replace(editor_snapshot(editor),0,0,nullptr,0),hick_editor_release);
+    const auto deadline=g_get_monotonic_time()+60*G_TIME_SPAN_SECOND;
+    while(GPOINTER_TO_INT(g_object_get_data(G_OBJECT(view),"hickory-test-native-result"))!=2 && g_get_monotonic_time()<deadline) {
+        while(g_main_context_iteration(nullptr,FALSE)){}g_usleep(1000);
+    }
+    require(GPOINTER_TO_INT(g_object_get_data(G_OBJECT(view),"hickory-test-native-result"))==2,"Native metadata did not become ready");
+    const auto length=hick_editor_utf16_length(editor_snapshot(editor));size_t verified=0;
+    for(const auto target:{length/4,length/2,length*3/4,length}) {
+        require(editor_reveal(editor,target),"Completed native rows made requested source unreachable");
+        const auto selected=editor_source_selection(editor).value();
+        require(selected.anchor==target && selected.caret==target,"Native reveal selected another source offset");
+        auto *buffer=gtk_text_view_get_buffer(view);GtkTextIter caret;
+        gtk_text_buffer_get_iter_at_mark(buffer,&caret,gtk_text_buffer_get_insert(buffer));
+        require(editor_source_offset(editor,gtk_text_iter_get_offset(&caret))==std::optional<size_t>(target),"Native caret did not map to requested source");
+        ++verified;
+    }
+    check_text(editor,source);require(hick_editor_snapshot_matches(revision.get(),editor_snapshot(editor)),"Reveal changed source revision");
+    GWeakRef weak;g_weak_ref_init(&weak,view);gtk_window_set_child(window,nullptr);
+    const auto until=g_get_monotonic_time()+G_TIME_SPAN_SECOND;
+    do {while(g_main_context_iteration(nullptr,FALSE)){}g_usleep(1000);}while(g_get_monotonic_time()<until);
+    auto *alive=g_weak_ref_get(&weak);const bool released=alive==nullptr;if(alive)g_object_unref(alive);g_weak_ref_clear(&weak);
+    require(released,"Source reveal retained the native view");
+    std::ofstream receipt(directory/"reveal.ini");receipt<<"[reveal]\nverified="<<verified<<"\nsourceRevisionUnchanged=true\nnativeViewReleased=true\n";
+    require(bool(receipt),"Could not save source reveal receipt");
+}
 void check_accessible_prefix_reads(const std::filesystem::path &directory) {
     require(std::filesystem::create_directory(directory),"Supply a new prefix-read directory");
     std::string source="مرحبا A🐝 é\r\n";source.push_back('\0');source+="\rX";
@@ -7172,6 +7201,14 @@ int main(int argc, char **argv) {
         } catch (const std::exception &error) { std::cerr << error.what() << "\n"; return 1; }
     }
     try {
+        if (argc==3 && std::string_view(argv[1])=="--native-row-reveal-only") {
+#if GTK_CHECK_VERSION(4, 22, 0) && defined(__linux__)
+            require(gtk_init_check(),"GTK could not open a display");auto *window=GTK_WINDOW(gtk_window_new());gtk_window_set_default_size(window,560,216);
+            check_native_row_reveal(window,argv[2]);gtk_window_destroy(window);return 0;
+#else
+            throw std::runtime_error("Native reveal replay requires Linux GTK 4.22+");
+#endif
+        }
         if (argc==3 && std::string_view(argv[1])=="--accessible-prefix-only") {
 #if GTK_CHECK_VERSION(4, 22, 0) && defined(__linux__)
             require(gtk_init_check(),"GTK could not open a display");check_accessible_prefix_reads(argv[2]);return 0;

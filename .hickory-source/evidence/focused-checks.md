@@ -8178,4 +8178,34 @@ exploratory binary is retained; the manifest distinguishes exploratory failures.
 SDK/Rust runtime dependencies are not bundled. Leave broad post-commit monitoring
 to the maintainer through `just checks-status`.
 
+### Preserve source reachability when native GTK rows span the mounted budget — 2026-12-02
+
+Native row alignment previously moved the source window back to a row start even
+when that excluded the requested caret. The 930,019-byte RTL paragraph whose
+independent whole-Pango oracle reports one row reproduced `editor_reveal` returning
+false after current native metadata completed. The maintained guard now accepts
+alignment only when the requested caret (or provisional start for viewport
+requests) remains within the mounted budget. Otherwise it retains the earlier
+scalar-safe slice. Source boundaries and write checks remain authoritative.
+
+Focused `--native-row-reveal-only` now passes quarter, middle, three-quarter and
+EOF navigation after metadata completion, verifies each native caret's source
+mapping, unchanged source bytes/revision, and native-view release. The existing
+`--wrapped-middle-prefix-edits-only` also passes its stock geometry/pixel checks
+and real prefix typing, Backspace, Undo/Redo and Select All deletion/restoration.
+Runs used GTK 4.22.4/Pango 1.57 on X11/Cairo with the plain Rust FFI library.
+This establishes source reachability; exact whole-paragraph wrapping for the
+oversized RTL input and animated platform feel remain unverified.
+
+Raw before/failure, after/pass and wrapped-middle/pass receipts are under
+`target/editor-linux/gtk-native-reveal-{before,after,middle}`. Transfer separately
+with `target/editor-handoff/gtk-native-source-reveal.tar.gz`, SHA-256
+`434e766c4ea8e6b2e0f053dabce00b87864c537c205cab6abdbcb144c48d9f43`.
+The archive includes the final verifier, adapter/verifier sources, runtime hash
+manifest and replay helper. SDK/Rust dependencies are not bundled; the baseline
+executable was overwritten by the normal build, with its failure receipt kept.
+Source reconstruction and ownership audit pass. Broad regression checks and
+post-commit monitoring remain the maintainer's responsibility: `just checks-status`.
+The original Mac/Windows checks and full shared-editor goal remain open.
+
 </book:doc>

@@ -1447,8 +1447,28 @@ public:
                  read(snapshot.get(), start - 1, start) == "\r"))
                 ++start;
         }
+</gtkhost:copy>
+
+A native row can span more source than the mounted budget, as the oversized RTL
+witness demonstrates. Align only when the requested caret (or provisional start
+for a viewport request) still fits. Otherwise retain the scalar-safe source slice
+chosen above. Row metadata improves presentation but cannot refuse readable
+source merely because its earlier seam is too distant.
+
+<gtkhost:copy id="editor-gtk-native-row-reachability">
         bool row_aligned = false;
-        if (const auto aligned = native_row_start(start); aligned && *aligned >= low.start) { start = *aligned; row_aligned = true; }
+        const auto required = caret.value_or(start);
+        if (const auto aligned = native_row_start(start); aligned && *aligned >= low.start
+            && required >= *aligned && required - *aligned < budget) {
+            start = *aligned; row_aligned = true;
+        }
+</gtkhost:copy>
+
+Project the admitted slice and attach native context only when alignment was
+accepted. The existing scalar boundary checks remain authoritative for the caret,
+including surrogate and CRLF boundaries, before replacing native text.
+
+<gtkhost:copy id="editor-gtk-mounted-projection">
         auto end = start + std::min(budget, high.end - start);
         auto slice = read(snapshot.get(), start, end);
         if (!slice && end > start)
@@ -16618,8 +16638,44 @@ selection stay unchanged; releasing the widget must release the native view even
 though coordinate work was queued. This checks immediate small source reads,
 not arbitrary offscreen ranges or screen-reader usability.
 
+Native row metadata must also preserve source navigation. The oversized RTL
+fixture below produces one whole-paragraph native row on the current SDK. Wait
+for that metadata, then reveal four distant source offsets and check the native
+caret mapping, unchanged source revision and view release. This establishes
+source reachability even when row geometry cannot supply useful window seams;
+it does not establish exact whole-paragraph rendering for this fixture.
+
 <gtkhost:copy id="editor-gtk-accessible-prefix-witness">
 #if GTK_CHECK_VERSION(4, 22, 0) && defined(__linux__)
+void check_native_row_reveal(GtkWindow *window, const std::filesystem::path &directory) {
+    require(std::filesystem::create_directory(directory),"Supply a new native reveal directory");
+    std::string source="مرحبا A(";for(int n=0;n<30000;++n)source+="alpha beta gamma delta epsilon ";source+=") אב";
+    auto *editor=mount(window,source);auto *view=editor_text_view(editor);editor_set_native_wrap(editor,GTK_WRAP_WORD_CHAR);
+    const std::unique_ptr<HickEditorSnapshot,decltype(&hick_editor_release)> revision(hick_editor_preview_replace(editor_snapshot(editor),0,0,nullptr,0),hick_editor_release);
+    const auto deadline=g_get_monotonic_time()+60*G_TIME_SPAN_SECOND;
+    while(GPOINTER_TO_INT(g_object_get_data(G_OBJECT(view),"hickory-test-native-result"))!=2 && g_get_monotonic_time()<deadline) {
+        while(g_main_context_iteration(nullptr,FALSE)){}g_usleep(1000);
+    }
+    require(GPOINTER_TO_INT(g_object_get_data(G_OBJECT(view),"hickory-test-native-result"))==2,"Native metadata did not become ready");
+    const auto length=hick_editor_utf16_length(editor_snapshot(editor));size_t verified=0;
+    for(const auto target:{length/4,length/2,length*3/4,length}) {
+        require(editor_reveal(editor,target),"Completed native rows made requested source unreachable");
+        const auto selected=editor_source_selection(editor).value();
+        require(selected.anchor==target && selected.caret==target,"Native reveal selected another source offset");
+        auto *buffer=gtk_text_view_get_buffer(view);GtkTextIter caret;
+        gtk_text_buffer_get_iter_at_mark(buffer,&caret,gtk_text_buffer_get_insert(buffer));
+        require(editor_source_offset(editor,gtk_text_iter_get_offset(&caret))==std::optional<size_t>(target),"Native caret did not map to requested source");
+        ++verified;
+    }
+    check_text(editor,source);require(hick_editor_snapshot_matches(revision.get(),editor_snapshot(editor)),"Reveal changed source revision");
+    GWeakRef weak;g_weak_ref_init(&weak,view);gtk_window_set_child(window,nullptr);
+    const auto until=g_get_monotonic_time()+G_TIME_SPAN_SECOND;
+    do {while(g_main_context_iteration(nullptr,FALSE)){}g_usleep(1000);}while(g_get_monotonic_time()<until);
+    auto *alive=g_weak_ref_get(&weak);const bool released=alive==nullptr;if(alive)g_object_unref(alive);g_weak_ref_clear(&weak);
+    require(released,"Source reveal retained the native view");
+    std::ofstream receipt(directory/"reveal.ini");receipt<<"[reveal]\nverified="<<verified<<"\nsourceRevisionUnchanged=true\nnativeViewReleased=true\n";
+    require(bool(receipt),"Could not save source reveal receipt");
+}
 void check_accessible_prefix_reads(const std::filesystem::path &directory) {
     require(std::filesystem::create_directory(directory),"Supply a new prefix-read directory");
     std::string source="مرحبا A🐝 é\r\n";source.push_back('\0');source+="\rX";
@@ -16664,6 +16720,14 @@ int main(int argc, char **argv) {
         } catch (const std::exception &error) { std::cerr << error.what() << "\n"; return 1; }
     }
     try {
+        if (argc==3 && std::string_view(argv[1])=="--native-row-reveal-only") {
+#if GTK_CHECK_VERSION(4, 22, 0) && defined(__linux__)
+            require(gtk_init_check(),"GTK could not open a display");auto *window=GTK_WINDOW(gtk_window_new());gtk_window_set_default_size(window,560,216);
+            check_native_row_reveal(window,argv[2]);gtk_window_destroy(window);return 0;
+#else
+            throw std::runtime_error("Native reveal replay requires Linux GTK 4.22+");
+#endif
+        }
         if (argc==3 && std::string_view(argv[1])=="--accessible-prefix-only") {
 #if GTK_CHECK_VERSION(4, 22, 0) && defined(__linux__)
             require(gtk_init_check(),"GTK could not open a display");check_accessible_prefix_reads(argv[2]);return 0;
@@ -17676,7 +17740,7 @@ if __name__ == '__main__':
 <gtkhost:file path="crates/hick-editor/examples/gtk/verify_atspi_events.py"><gtkhost:paste select="#editor-gtk-atspi-event-processes"/><gtkhost:paste select="#editor-gtk-atspi-event-driver"/></gtkhost:file>
 
 <gtkhost:file path="crates/hick-editor/examples/gtk/rust_editor.hpp"><gtkhost:paste select="#editor-gtk-interface"/></gtkhost:file>
-<gtkhost:file path="crates/hick-editor/examples/gtk/rust_editor.cpp"><gtkhost:paste select="#editor-gtk-window"/><gtkhost:paste select="#editor-gtk-native-text"/><gtkhost:paste select="#editor-gtk-editor-state-types"/><gtkhost:paste select="#editor-gtk-native-context-boundaries"/><gtkhost:paste select="#editor-gtk-native-row-boundaries"/><gtkhost:paste select="#editor-gtk-native-row-visitor"/><gtkhost:paste select="#editor-gtk-native-row-chunks"/><gtkhost:paste select="#editor-gtk-native-row-state"/><gtkhost:paste select="#editor-gtk-editor"/><gtkhost:paste select="#editor-gtk-document-coordinates"/><gtkhost:paste select="#editor-gtk-edits"/><gtkhost:paste select="#editor-gtk-scroll"/><gtkhost:paste select="#editor-gtk-native-row-request"/><gtkhost:paste select="#editor-gtk-native-explicit-context"/><gtkhost:paste select="#editor-gtk-native-bidi-runs"/><gtkhost:paste select="#editor-gtk-native-row-metrics"/><gtkhost:paste select="#editor-gtk-native-prefix-style"/><gtkhost:paste select="#editor-gtk-native-row-reconcile"/><gtkhost:paste select="#editor-gtk-native-scroll-follow"/><gtkhost:paste select="#editor-gtk-paragraph-projection"/><gtkhost:paste select="#editor-gtk-native-wrap"/><gtkhost:paste select="#editor-gtk-balanced-prose"/><gtkhost:paste select="#editor-gtk-prose-measurements"/><gtkhost:paste select="#editor-gtk-prose-restrictions"/><gtkhost:paste select="#editor-gtk-wrap-reading"/><gtkhost:paste select="#editor-gtk-history"/><gtkhost:paste select="#editor-gtk-native-text-quantization"/><gtkhost:paste select="#editor-gtk-native-history-widget"/><gtkhost:paste select="#editor-gtk-accessible-semantics"/><gtkhost:paste select="#editor-gtk-accessible-semantic-edits"/><gtkhost:paste select="#editor-gtk-accessible-logical-worker"/><gtkhost:paste select="#editor-gtk-accessible-visual-rows"/><gtkhost:paste select="#editor-gtk-accessible-semantic-queries"/><gtkhost:paste select="#editor-gtk-accessible-source"/><gtkhost:paste select="#editor-gtk-accessible-queries"/><gtkhost:paste select="#editor-gtk-accessible-attributes"/><gtkhost:paste select="#editor-gtk-accessible-actions"/><gtkhost:paste select="#editor-gtk-ime"/><gtkhost:paste select="#editor-gtk-clipboard"/><gtkhost:paste select="#editor-gtk-find"/><gtkhost:paste select="#editor-gtk-tables"/><gtkhost:paste select="#editor-gtk-equations"/><gtkhost:paste select="#editor-gtk-mathjax"/><gtkhost:paste select="#editor-gtk-collaboration"/><gtkhost:paste select="#editor-gtk-presence"/><gtkhost:paste select="#editor-gtk-mount"/><gtkhost:paste select="#editor-gtk-paragraph-api"/><gtkhost:paste select="#editor-gtk-wrap-api"/></gtkhost:file>
+<gtkhost:file path="crates/hick-editor/examples/gtk/rust_editor.cpp"><gtkhost:paste select="#editor-gtk-window"/><gtkhost:paste select="#editor-gtk-native-text"/><gtkhost:paste select="#editor-gtk-editor-state-types"/><gtkhost:paste select="#editor-gtk-native-context-boundaries"/><gtkhost:paste select="#editor-gtk-native-row-boundaries"/><gtkhost:paste select="#editor-gtk-native-row-visitor"/><gtkhost:paste select="#editor-gtk-native-row-chunks"/><gtkhost:paste select="#editor-gtk-native-row-state"/><gtkhost:paste select="#editor-gtk-editor"/><gtkhost:paste select="#editor-gtk-native-row-reachability"/><gtkhost:paste select="#editor-gtk-mounted-projection"/><gtkhost:paste select="#editor-gtk-document-coordinates"/><gtkhost:paste select="#editor-gtk-edits"/><gtkhost:paste select="#editor-gtk-scroll"/><gtkhost:paste select="#editor-gtk-native-row-request"/><gtkhost:paste select="#editor-gtk-native-explicit-context"/><gtkhost:paste select="#editor-gtk-native-bidi-runs"/><gtkhost:paste select="#editor-gtk-native-row-metrics"/><gtkhost:paste select="#editor-gtk-native-prefix-style"/><gtkhost:paste select="#editor-gtk-native-row-reconcile"/><gtkhost:paste select="#editor-gtk-native-scroll-follow"/><gtkhost:paste select="#editor-gtk-paragraph-projection"/><gtkhost:paste select="#editor-gtk-native-wrap"/><gtkhost:paste select="#editor-gtk-balanced-prose"/><gtkhost:paste select="#editor-gtk-prose-measurements"/><gtkhost:paste select="#editor-gtk-prose-restrictions"/><gtkhost:paste select="#editor-gtk-wrap-reading"/><gtkhost:paste select="#editor-gtk-history"/><gtkhost:paste select="#editor-gtk-native-text-quantization"/><gtkhost:paste select="#editor-gtk-native-history-widget"/><gtkhost:paste select="#editor-gtk-accessible-semantics"/><gtkhost:paste select="#editor-gtk-accessible-semantic-edits"/><gtkhost:paste select="#editor-gtk-accessible-logical-worker"/><gtkhost:paste select="#editor-gtk-accessible-visual-rows"/><gtkhost:paste select="#editor-gtk-accessible-semantic-queries"/><gtkhost:paste select="#editor-gtk-accessible-source"/><gtkhost:paste select="#editor-gtk-accessible-queries"/><gtkhost:paste select="#editor-gtk-accessible-attributes"/><gtkhost:paste select="#editor-gtk-accessible-actions"/><gtkhost:paste select="#editor-gtk-ime"/><gtkhost:paste select="#editor-gtk-clipboard"/><gtkhost:paste select="#editor-gtk-find"/><gtkhost:paste select="#editor-gtk-tables"/><gtkhost:paste select="#editor-gtk-equations"/><gtkhost:paste select="#editor-gtk-mathjax"/><gtkhost:paste select="#editor-gtk-collaboration"/><gtkhost:paste select="#editor-gtk-presence"/><gtkhost:paste select="#editor-gtk-mount"/><gtkhost:paste select="#editor-gtk-paragraph-api"/><gtkhost:paste select="#editor-gtk-wrap-api"/></gtkhost:file>
 <gtkhost:file path="crates/hick-editor/examples/gtk/mathjax_equation.cjs"><gtkhost:paste select="#editor-gtk-mathjax-helper"/></gtkhost:file>
 <gtkhost:file path="crates/hick-editor/examples/gtk/editor_room.hpp"><gtkhost:paste select="#editor-gtk-room-interface"/></gtkhost:file>
 <gtkhost:file path="crates/hick-editor/examples/gtk/editor_room.cpp"><gtkhost:paste select="#editor-gtk-room-transport"/></gtkhost:file>
