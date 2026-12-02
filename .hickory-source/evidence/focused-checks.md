@@ -9483,4 +9483,26 @@ state-update warning after the successful Save. The executable and
 fixture hashes, refusal and Save captures, runner and raw artifacts are
 under `target/editor-ios-workspace-ime/`.
 
+### Read a large iOS startup file while permission is pending — 2026-12-02
+
+The Rust-enabled iOS 27.0 simulator app opened a 224437-byte UTF-8 Markdown
+file with CRLF line endings and a path containing spaces, `#` and `%`. The
+loopback relay forwarded window admission and the startup-source request to
+the real engine. It held the file-tree response until the first screenshot
+showed the requested text and the Read-only status.
+
+After release, the engine returned the tree and the guarded source. The
+second screenshot shows the Files entries and the Saved status. The same
+source rows and `Ln 1, Col 1` remained visible. The fixture's on-disk bytes
+were identical at the end. The screenshots, response order and source hash
+are under `target/editor-ios-startup-large/capture/`.
+
+An out-of-process XCTest found the editor and read its visible value before
+releasing the gate. It checked that the accessibility value and editor frame
+were identical once the status became Saved. A tap and typed `startup-probe`
+then changed the editor value and status to Modified. The fixture file still
+matched its original bytes. One test passed with zero failures or skips.
+The result bundle, wire receipt and app binary hash are in
+`target/editor-ios-startup-large/verified/`.
+
 </book:doc>
