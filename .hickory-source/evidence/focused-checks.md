@@ -7915,4 +7915,79 @@ binaries, input fixtures, raw captures/results and build/run helpers. SDK and
 Rust runtime dependencies are not bundled. Leave broad post-commit monitoring
 to the maintainer through `just checks-status`.
 
+### Integrate native GTK row/context rendering into maintained source — 2026-12-02
+
+The measured renderer is now constructed by the maintained GTK adapter. It opens
+readable source immediately, prepares native whole-paragraph row/context metadata
+on a worker, and admits it only for matching source/style outside provisional
+edits, composition or an active initial pointer selection. Mounted source windows
+align to native rows and carry explicit/isolate, weak predecessor and active
+bracket context in zero-source controls. Canonical source-to-native lookups skip
+those controls; native-to-source mapping repeats the source head. The owned
+zero-size/noneditable tag is confined to the prefix, including whole-source
+Delete/Undo cleanup. Code/prose wrapping keep their existing specialized paths.
+
+Native ascents and 64-bit accumulated row origins preserve fractional Pango
+phase without relying on an overflowing global extent. The widget snapshot
+reproduces stock global-origin float quantization for text baselines; it does
+not translate widget coordinates or hit testing. Copied GSK glyph cluster storage
+is initialized. Rendering and accessible LINE share captured native style and the
+chunked simple-LTR producer, including the existing whole-paragraph fallback and
+context/geometry refusal boundaries. Accessibility cancellation remains intact.
+CMake explicitly imports/links FriBidi for native bracket identities. The twelve
+new source fragments explain state, requests, explicit context, bidi sequences,
+metrics, prefix styling, reconciliation, snapshots and scrolling independently.
+
+Fresh CMake plain and Markdown/Yrs builds succeed against GTK 4.22.4/Pango 1.57.
+The maintained build now passes the strict RTL/bracket and LTR middle hit grid,
+strong/weak cursor and physical-RGBA comparison (zero differing pixels), plus
+typing, Backspace, Undo/Redo and whole-source Delete/Undo at the actual prefix
+seam. The 40,000-mark grapheme fixture at its valid 75-percent interior also
+passes. The CMake-built plain and full hosts independently pass the RTL seam
+witness. EOF physical-raster controls pass for LTR, Arabic-number/bracket and FSI
+RTL contexts. This closes the recorded shipping middle-rendering gap for these
+fixtures; earlier failing receipts remain historical evidence.
+
+The production plain build passes all 125 accessibility stock-range,
+style/invalidation/source-edit/Undo/preedit/close comparisons. Controlled partial
+row cancellation still passes for source change and close, with 64 rows collected,
+zero cancelled output/capacity, no obsolete cache admission, current-source
+recovery and balanced request release. The full build passes focused multiline
+code wrapping, actual prose pointer mapping/Copy/Cut/Undo, and two-component
+replica native mark/PRIMARY checks across disjoint packets. Plain composition
+signal replay passes. These do not establish real-service IME, independent-process
+reconnect or every peer/prefix interaction.
+
+With native rendering preparation and the AT-SPI backend both active, the actual
+15 MB API probe still matches all 150,000 LINE ranges and exact UTF-8 bytes against
+the separate whole-paragraph native oracle. First paint is 60 ms, native cursor
+round-trip dispatch during preparation 84 ms, maximum event-loop gap 85 ms, LINE
+readiness 9.91 seconds, and whole-probe peak RSS 415,036 KiB (about 405 MiB).
+After-close RSS is 267,320 KiB without trimming; the native view is released.
+Source bytes/revision, selection and reading position checks pass. This exceeds
+the earlier accessibility-only 303,420 KiB/8.40-second measurement: rendering adds
+a separate metadata job even though the producer/style mechanisms are shared.
+Coalescing that work and cancelling obsolete native-render requests remain
+follow-ups; accessible-row cancellation alone does not cancel that other worker.
+Every recorded final native process exits zero without timeout and reaps its X
+server. The measurements include input, oracle records, runtime and background
+jobs in the measured process, excluding the separate oracle process.
+
+These are fixed X11/Cairo host/font checks. Other scripts, fonts/spacing/scales,
+backend/GTK versions, native prefix IME/peer/clipboard/late-reflow cases and the
+long-word cursor stall remain unverified or unresolved. No older GTK SDK is
+configured here; a system-header compile attempt could not find gtk4 and supplies
+no older-version evidence. The Apple/Windows checks and the complete original
+shared-editor goal remain open. Do not reinterpret this port as all-platform
+completion.
+
+Transfer ignored `target/editor-handoff/gtk-maintained-native-renderer.tar.gz`
+separately if needed; SHA-256
+`dce7766fe83e3fa52a22e38ef121092c6cdfc22056f1109b1637940a673d4d96`.
+It retains maintained adapter/verifier/CMake sources, fresh plain/full binaries,
+file hashes, CMake flags/link receipts, input/oracle, raw captures/results and
+runners. SDK/Rust runtime dependencies are not bundled. Use the normal CMake
+build with the matching Rust feature library when continuing. Leave broad
+post-commit monitoring to the maintainer through `just checks-status`.
+
 </book:doc>

@@ -1,5 +1,6 @@
 #include "rust_editor.hpp"
 #include <pango/pangocairo.h>
+#include <fribidi/fribidi.h>
 
 #include <algorithm>
 #include <atomic>
@@ -14,6 +15,7 @@
 #include <optional>
 #include <string>
 #include <utility>
+#include <tuple>
 #include <vector>
 
 namespace hick_editor::gtk4 {
@@ -218,6 +220,197 @@ struct Action {
 };
 
 
+template<class Map> auto canonical_native_boundary(Map &map, size_t prefix, size_t offset) {
+    auto at = std::lower_bound(map.begin(), map.end(), offset);
+    if (at == map.begin() && prefix < map.size()) at += prefix;
+    return at;
+}
+bool native_base_tags(GtkTextView *view) {
+    auto *table = gtk_text_buffer_get_tag_table(gtk_text_view_get_buffer(view));
+    if (!gtk_text_tag_table_get_size(table)) return true;
+    auto *owned = static_cast<GtkTextTag *>(g_object_get_data(G_OBJECT(view), "hickory-native-context-tag"));
+    if (!owned || gtk_text_tag_table_get_size(table) != 1) return false;
+    struct State { GtkTextTag *owned; bool same = true; } state{owned};
+    gtk_text_tag_table_foreach(table, +[](GtkTextTag *tag, gpointer value) {
+        auto &state = *static_cast<State *>(value); state.same &= tag == state.owned;
+    }, &state);
+    return state.same;
+}
+constexpr size_t native_paragraph_chunk_bytes = 32768;
+
+bool simple_native_ltr_paragraph(std::string_view text) {
+    bool strong = false;
+    for (const char *at=text.data(); at<text.data()+text.size(); at=g_utf8_next_char(at)) {
+        const auto c=g_utf8_get_char(at);
+        if (c=='\n' && g_utf8_next_char(at)==text.data()+text.size()) continue;
+        gunichar mirror;
+        if (c<0x20 || c==0x85 || c==0x2028 || c==0x2029 || g_unichar_get_mirror_char(c,&mirror)) return false;
+        const auto type=pango_bidi_type_for_unichar(c);
+        strong |= type==PANGO_BIDI_TYPE_L;
+        switch(type) {
+        case PANGO_BIDI_TYPE_L: case PANGO_BIDI_TYPE_EN: case PANGO_BIDI_TYPE_ES: case PANGO_BIDI_TYPE_ET:
+        case PANGO_BIDI_TYPE_CS: case PANGO_BIDI_TYPE_NSM: case PANGO_BIDI_TYPE_WS: case PANGO_BIDI_TYPE_ON:
+        case PANGO_BIDI_TYPE_BN: break;
+        default: return false;
+        }
+    }
+    return strong;
+}
+
+size_t native_paragraph_chunk_end(std::string_view text, size_t first, size_t target, size_t minimum) {
+    if (target>=text.size()) return text.size();
+    auto space=text.rfind(' ',target-1);
+    while (space!=std::string_view::npos && space>=first) {
+        const auto next=space+1;
+        if (next<=minimum) break;
+        if (g_unichar_isalnum(g_utf8_get_char(text.data()+next))) return next;
+        if (!space) break;
+        space=text.rfind(' ',space-1);
+    }
+    space=text.find(' ',target);
+    while (space!=std::string_view::npos) {
+        const auto next=space+1;
+        if (next>=text.size() || g_unichar_isalnum(g_utf8_get_char(text.data()+next))) return next;
+        space=text.find(' ',next);
+    }
+    return text.size();
+}
+
+using NativeParagraphRowSink = std::function<bool(size_t, const PangoLayoutLine *)>;
+
+bool visit_native_paragraph_rows(std::string_view text, PangoContext *context, int width, int indent,
+    GtkWrapMode wrap, PangoTabArray *tabs, const NativeParagraphRowSink &emit) {
+    if (!context || text.size()>G_MAXINT || width<=0 || width>G_MAXINT/PANGO_SCALE
+        || indent>G_MAXINT/PANGO_SCALE || indent<G_MININT/PANGO_SCALE) return false;
+    const auto layout_for = [&](std::string_view part, bool fixed_direction) {
+        std::unique_ptr<PangoLayout,decltype(&g_object_unref)> layout(pango_layout_new(context),g_object_unref);
+        pango_layout_set_text(layout.get(),part.empty() ? "" : part.data(),int(part.size()));
+        pango_layout_set_width(layout.get(),wrap==GTK_WRAP_NONE ? -1 : width*PANGO_SCALE);
+        pango_layout_set_indent(layout.get(),indent*PANGO_SCALE);
+        pango_layout_set_tabs(layout.get(),tabs);
+        pango_layout_set_wrap(layout.get(),wrap==GTK_WRAP_CHAR ? PANGO_WRAP_CHAR : wrap==GTK_WRAP_WORD ? PANGO_WRAP_WORD : PANGO_WRAP_WORD_CHAR);
+        pango_layout_set_auto_dir(layout.get(),!fixed_direction);
+        return layout;
+    };
+    const auto emit_line = [&](size_t first, size_t size, const PangoLayoutLine *line) {
+        if (line->start_index<0 || line->length<0 || size_t(line->start_index)>size
+            || size_t(line->length)>size-size_t(line->start_index)) return false;
+        return emit(first,line);
+    };
+    const bool chunked = text.size()>native_paragraph_chunk_bytes && !indent && wrap!=GTK_WRAP_NONE
+        && simple_native_ltr_paragraph(text);
+    if (!chunked) {
+        const auto layout=layout_for(text,false);
+        for (auto *node=pango_layout_get_lines_readonly(layout.get()); node; node=node->next)
+            if (!emit_line(0,text.size(),static_cast<const PangoLayoutLine *>(node->data))) return false;
+        return true;
+    }
+    struct RestoreDirection {
+        PangoContext *context; PangoDirection direction;
+        ~RestoreDirection() { pango_context_set_base_dir(context,direction); }
+    } restore{context,pango_context_get_base_dir(context)};
+    pango_context_set_base_dir(context,PANGO_DIRECTION_LTR);
+    size_t first=0;
+    while (first<text.size()) {
+        auto end=native_paragraph_chunk_end(text,first,first+std::min(native_paragraph_chunk_bytes,text.size()-first),first);
+        size_t next=first;
+        for (;;) {
+            const auto layout=layout_for(text.substr(first,end-first),true);
+            auto *lines=pango_layout_get_lines_readonly(layout.get());
+            const bool final=end==text.size();
+            if (!final && (!lines || !lines->next)) {
+                const auto target=end+std::min(std::max(native_paragraph_chunk_bytes,end-first),text.size()-end);
+                end=native_paragraph_chunk_end(text,first,target,end);
+                continue;
+            }
+            for (auto *node=lines; node; node=node->next) {
+                const auto *line=static_cast<const PangoLayoutLine *>(node->data);
+                if (!final && !node->next) {
+                    if (line->start_index<0 || size_t(line->start_index)>end-first) return false;
+                    next=first+size_t(line->start_index);
+                    break;
+                }
+                if (!emit_line(first,end-first,line)) return false;
+            }
+            if (final) next=text.size();
+            break;
+        }
+        if (next<=first) return false;
+        first=next;
+    }
+    return true;
+}
+struct NativeRowsStyle {
+    int width, indent; GtkWrapMode wrap; guint serial, map_serial;
+    PangoDirection direction; PangoGravity gravity; PangoGravityHint hint;
+    bool round; double dpi; cairo_font_type_t type;
+    std::string language, tab_key;
+    std::optional<PangoMatrix> matrix;
+    std::unique_ptr<PangoFontDescription, decltype(&pango_font_description_free)> font{nullptr, pango_font_description_free};
+    std::unique_ptr<cairo_font_options_t, decltype(&cairo_font_options_destroy)> options{nullptr, cairo_font_options_destroy};
+    std::unique_ptr<PangoTabArray, decltype(&pango_tab_array_free)> tabs{nullptr, pango_tab_array_free};
+    static std::shared_ptr<NativeRowsStyle> capture(GtkTextView *view) {
+        if (!gtk_widget_get_mapped(GTK_WIDGET(view)) || !native_base_tags(view)) return {};
+        auto *context = gtk_text_view_get_ltr_context(view);
+        auto *map = pango_context_get_font_map(context);
+        auto *description = pango_context_get_font_description(context);
+        if (!PANGO_IS_CAIRO_FONT_MAP(map) || !description) return {};
+        GdkRectangle visible; gtk_text_view_get_visible_rect(view, &visible);
+        const auto width = gint64(visible.width) - 1 - gtk_text_view_get_left_margin(view) - gtk_text_view_get_right_margin(view);
+        if (width <= 0 || width > G_MAXINT / PANGO_SCALE
+            || gtk_text_view_get_indent(view) > G_MAXINT / PANGO_SCALE || gtk_text_view_get_indent(view) < G_MININT / PANGO_SCALE) return {};
+        auto style = std::make_shared<NativeRowsStyle>();
+        style->width = width; style->indent = gtk_text_view_get_indent(view); style->wrap = gtk_text_view_get_wrap_mode(view);
+        style->serial = pango_context_get_serial(context); style->map_serial = pango_font_map_get_serial(map);
+        style->direction = pango_context_get_base_dir(context); style->gravity = pango_context_get_base_gravity(context);
+        style->hint = pango_context_get_gravity_hint(context); style->round = pango_context_get_round_glyph_positions(context);
+        style->dpi = pango_cairo_font_map_get_resolution(PANGO_CAIRO_FONT_MAP(map));
+        style->type = pango_cairo_font_map_get_font_type(PANGO_CAIRO_FONT_MAP(map));
+        style->language = pango_language_to_string(pango_context_get_language(context));
+        if (const auto *matrix = pango_context_get_matrix(context)) style->matrix = *matrix;
+        style->font.reset(pango_font_description_copy(description));
+        const auto *options = pango_cairo_context_get_font_options(context);
+        style->options.reset(options ? cairo_font_options_copy(options) : cairo_font_options_create());
+        style->tabs.reset(gtk_text_view_get_tabs(view));
+        if (style->tabs) { char *text = pango_tab_array_to_string(style->tabs.get()); style->tab_key = text; g_free(text); }
+        return style;
+    }
+    bool same(const NativeRowsStyle &other) const {
+        const auto equal_matrix = [&] {
+            if (bool(matrix) != bool(other.matrix)) return false;
+            if (!matrix) return true;
+            const auto &a = *matrix, &b = *other.matrix;
+            return a.xx == b.xx && a.xy == b.xy && a.yx == b.yx && a.yy == b.yy && a.x0 == b.x0 && a.y0 == b.y0;
+        };
+        return width == other.width && indent == other.indent && wrap == other.wrap && serial == other.serial && map_serial == other.map_serial
+            && direction == other.direction && gravity == other.gravity && hint == other.hint && round == other.round
+            && dpi == other.dpi && type == other.type && language == other.language && tab_key == other.tab_key
+            && equal_matrix() && pango_font_description_equal(font.get(), other.font.get()) && cairo_font_options_equal(options.get(), other.options.get());
+    }
+};
+struct NativeRowsRequest {
+    Snapshot source; GWeakRef view; HickEditorRange line; std::shared_ptr<NativeRowsStyle> style;
+    NativeRowsRequest(Snapshot source, GtkTextView *view, HickEditorRange line, std::shared_ptr<NativeRowsStyle> style)
+        : source(std::move(source)), line(line), style(std::move(style)) { g_weak_ref_init(&this->view, G_OBJECT(view)); }
+    ~NativeRowsRequest() { g_weak_ref_clear(&view); }
+};
+struct NativeContextState {
+    size_t source;
+    std::string controls;
+    bool supported;
+};
+struct NativeRowsResult {
+    std::vector<size_t> starts;
+    std::vector<int64_t> origins;
+    std::vector<int> ascents;
+    std::string audit_hash;
+    PangoDirection direction = PANGO_DIRECTION_LTR;
+    std::vector<NativeContextState> contexts;
+    bool context_complete = true;
+    std::vector<std::pair<size_t, gunichar>> weak_marks;
+    std::vector<std::string> bracket_prefixes;
+};
+
 #if GTK_CHECK_VERSION(4, 22, 0)
 struct AccessibleSemanticIndex;
 struct AccessibleRowIndex;
@@ -310,6 +503,8 @@ public:
                  read(snapshot.get(), start - 1, start) == "\r"))
                 ++start;
         }
+        bool row_aligned = false;
+        if (const auto aligned = native_row_start(start); aligned && *aligned >= low.start) { start = *aligned; row_aligned = true; }
         auto end = start + std::min(budget, high.end - start);
         auto slice = read(snapshot.get(), start, end);
         if (!slice && end > start)
@@ -322,13 +517,32 @@ public:
 
         Projection next(start);
         next.append(*slice, prose_wrap && prose_current() ? std::span<const size_t>(prose_endings->starts) : std::span<const size_t>{});
+        size_t context_prefix = 0;
+        if (row_aligned && native_rows && native_rows_source && native_rows->context_complete && !code_wrap && !prose_wrap && gtk_text_view_get_wrap_mode(view) != GTK_WRAP_NONE
+            && hick_editor_snapshot_matches(native_rows_source.get(), snapshot.get()) && start > native_rows_line.start && start < native_rows_line.end) {
+            const auto state = std::upper_bound(native_rows->contexts.begin(), native_rows->contexts.end(), start,
+                [](size_t offset, const NativeContextState &entry) { return offset < entry.source; });
+            const auto *at = state == native_rows->contexts.begin() ? nullptr : &*std::prev(state);
+            const auto weak = std::lower_bound(native_rows->weak_marks.begin(), native_rows->weak_marks.end(), start,
+                [](const auto &entry, size_t offset) { return entry.first < offset; });
+            if ((!at || at->supported) && weak != native_rows->weak_marks.end() && weak->first == start) {
+                auto controls = std::string(native_rows->direction == PANGO_DIRECTION_RTL ? "\xE2\x80\x8F" : "\xE2\x80\x8E");
+                if (at) controls += at->controls;
+                const auto row = size_t(weak - native_rows->weak_marks.begin());
+                if (row < native_rows->bracket_prefixes.size()) controls += native_rows->bracket_prefixes[row];
+                char mark[7] = {}; const auto mark_bytes = g_unichar_to_utf8(weak->second, mark); controls.append(mark, mark_bytes);
+                context_prefix = size_t(g_utf8_strlen(controls.c_str(), controls.size()));
+                next.text.insert(0, controls); next.boundaries.insert(next.boundaries.begin(), context_prefix, start);
+            }
+        }
         HickEditorRange target;
         if (hick_editor_line_utf16(snapshot.get(), target_row, &target) != HICK_EDITOR_OK)
             return false;
         if (!caret && target.start > next.boundaries.back())
             return show(target_row, target.start, std::nullopt, select_document, viewport, retained);
         const auto position = caret.value_or(target.start);
-        const auto point = std::lower_bound(next.boundaries.begin(), next.boundaries.end(), position);
+        auto point = std::lower_bound(next.boundaries.begin(), next.boundaries.end(), position);
+        if (context_prefix && point == next.boundaries.begin()) point += context_prefix;
         if (caret && (point == next.boundaries.end() || *point != position))
             return false;
         const auto display = point == next.boundaries.end() ? next.boundaries.size() - 1
@@ -342,6 +556,7 @@ public:
         ++selection_version;
         const bool changed_paragraphs = projected_soft != next.folded;
         boundaries = std::move(next.boundaries);
+        native_context_prefix = context_prefix;
         projected_soft = next.folded;
         projection_dirty = false;
         std::optional<std::pair<int, int>> preserved;
@@ -349,14 +564,15 @@ public:
         if (select_document && boundaries.size() > 1) {
             preserved = std::pair{0, static_cast<int>(boundaries.size() - 1)};
         } else if (selected.anchor != selected.caret) {
-            const auto a = std::lower_bound(boundaries.begin(), boundaries.end(), selected.anchor);
-            const auto c = std::lower_bound(boundaries.begin(), boundaries.end(), selected.caret);
+            const auto a = canonical_native_boundary(boundaries, native_context_prefix, selected.anchor);
+            const auto c = canonical_native_boundary(boundaries, native_context_prefix, selected.caret);
             const auto clipped_a = std::min(a, boundaries.end() - 1) - boundaries.begin();
             const auto clipped_c = std::min(c, boundaries.end() - 1) - boundaries.begin();
             if (clipped_a != clipped_c)
                 preserved = std::minmax(static_cast<int>(clipped_a), static_cast<int>(clipped_c));
         }
         install_native_text(buffer, next.text, preserved);
+        apply_native_row_direction();
         wrap_dirty = code_wrap || prose_wrap;
         GtkTextIter iter;
         gtk_text_buffer_get_iter_at_offset(buffer, &iter, static_cast<int>(display));
@@ -365,7 +581,7 @@ public:
         auto insert = iter;
         parked.reset();
         const auto project = [&](size_t offset, GtkTextIter &mark) {
-            const auto found = std::lower_bound(boundaries.begin(), boundaries.end(), offset);
+            auto found = canonical_native_boundary(boundaries, native_context_prefix, offset);
             gtk_text_buffer_get_iter_at_offset(buffer, &mark,
                 static_cast<int>(std::min(found, boundaries.end() - 1) - boundaries.begin()));
             return found != boundaries.end() && *found == offset;
@@ -375,6 +591,7 @@ public:
             // Collapsing it before select_all releases PRIMARY asynchronously;
             // that old release can later clear the newly restored selection.
             gtk_text_buffer_get_bounds(buffer, &insert, &bound);
+            if (native_context_prefix) gtk_text_buffer_get_iter_at_offset(buffer, &insert, int(native_context_prefix));
         } else if (keep) {
             const bool anchor_mounted = project(keep->anchor, bound);
             const bool caret_mounted = project(keep->caret, insert);
@@ -556,6 +773,16 @@ public:
     bool finish_plain_action(const Checkpoint &before, bool failed);
     Snapshot retain_source() const;
     const HickEditorSnapshot *published_snapshot() const;
+    void apply_native_row_direction();
+    GtkTextTag *native_rows_direction = nullptr;
+    size_t native_context_prefix = 0; bool clear_context_after_delete = false;
+    std::optional<size_t> native_row_start(size_t start);
+    bool reconcile_native_rows();
+    Snapshot native_rows_source{nullptr, hick_editor_release};
+    std::unique_ptr<NativeRowsResult> native_rows;
+    std::shared_ptr<NativeRowsStyle> native_rows_style;
+    HickEditorRange native_rows_line{};
+    bool native_rows_pending = false, native_rows_dirty = false, native_rows_used = false;
     DocumentCoordinates document_coordinates{nullptr, hick_editor_projection_close};
     bool document_coordinates_pending = false;
     DocumentCoordinatesReady document_coordinates_ready;
@@ -733,7 +960,9 @@ bool Editor::replace(int first, int end, std::string_view text) {
         text.find('\r') != std::string_view::npos || text.find('\0') != std::string_view::npos ||
         (!text.empty() && !g_utf8_validate(text.data(), text.size(), nullptr)))
         return false;
-    const bool replaces_document = whole_selection && first == 0 && end != 0 &&
+    const size_t retain_context = first == int(native_context_prefix) ? native_context_prefix : 0;
+    if (first < int(native_context_prefix) && !whole_selection) return false;
+    const bool replaces_document = whole_selection && (first == 0 || retain_context) && end != 0 &&
                                    static_cast<size_t>(end) == boundaries.size() - 1 && text.empty();
     if (whole_selection && !replaces_document)
         return false;
@@ -749,7 +978,7 @@ bool Editor::replace(int first, int end, std::string_view text) {
     Projection projected(start);
     projected.append(*inserted);
     const auto length = projected.boundaries.back() - start;
-    if (!replaces_document && boundaries.back() - boundaries.front() - (stop - start) + length > window_units)
+    if (!replaces_document && boundaries.back() - boundaries.front() - (stop - start) + length + native_context_prefix > window_units)
         return false;
 
     auto before = pending ? std::nullopt : std::optional{checkpoint()};
@@ -763,6 +992,9 @@ bool Editor::replace(int first, int end, std::string_view text) {
     if (replaces_document) {
         whole_selection = false;
         boundaries = std::move(projected.boundaries);
+        native_context_prefix = retain_context;
+        clear_context_after_delete = retain_context;
+        if (retain_context) boundaries.insert(boundaries.begin(), retain_context, 0);
         installing = true;
         gtk_adjustment_set_value(rows, 0);
         installing = false;
@@ -814,7 +1046,7 @@ void Editor::restore_pointer_extent() {
         || grouping || pending || !pointer_reading || !gtk_widget_get_mapped(GTK_WIDGET(view))
         || !hick_editor_snapshot_matches(pointer_reading_source.get(), snapshot.get())) return;
     const auto [offset, position] = *pointer_reading;
-    const auto at = std::lower_bound(boundaries.begin(), boundaries.end(), offset);
+    const auto at = canonical_native_boundary(boundaries, native_context_prefix, offset);
     if (at == boundaries.end() || *at != offset) return;
     pointer_extent_pending = true;
     const bool guarded = std::exchange(installing, true);
@@ -887,7 +1119,7 @@ void Editor::apply_viewport(const Viewport &position) {
     gtk_adjustment_set_value(vertical, top + inset);
     double horizontal = position.horizontal;
     if (position.source_column) {
-        const auto at = std::lower_bound(boundaries.begin(), boundaries.end(), *position.source_column);
+        const auto at = canonical_native_boundary(boundaries, native_context_prefix, *position.source_column);
         if (at != boundaries.end() && *at == *position.source_column) {
             GtkTextIter origin;
             gtk_text_buffer_get_iter_at_offset(buffer, &origin, int(at - boundaries.begin()));
@@ -1013,7 +1245,7 @@ void Editor::pan_horizontal(size_t column, double inset) {
         show(*horizontal_row, origin, std::nullopt, whole_selection, Viewport{0, inset, false, origin}, selection(), start);
         return;
     }
-    const auto point = std::lower_bound(boundaries.begin(), boundaries.end(), origin);
+    const auto point = canonical_native_boundary(boundaries, native_context_prefix, origin);
     if (point == boundaries.end() || *point != origin) return;
     GtkTextIter mark;
     gtk_text_buffer_get_iter_at_offset(buffer, &mark, int(point - boundaries.begin()));
@@ -1022,6 +1254,414 @@ void Editor::pan_horizontal(size_t column, double inset) {
     queued_viewport = Viewport{0, inset, false, origin};
     finish_pointer_viewport();
     schedule_scroll();
+}
+
+std::optional<size_t> Editor::native_row_start(size_t start) {
+    if (code_wrap || prose_wrap || gtk_text_view_get_wrap_mode(view) == GTK_WRAP_NONE || preediting || ime_checkpoint || pending || grouping) return {};
+    if (native_rows_source && !hick_editor_snapshot_matches(native_rows_source.get(), snapshot.get())) {
+        native_rows.reset(); native_rows_source.reset(); native_rows_used = false;
+    }
+    size_t row; HickEditorRange line;
+    if (hick_editor_line_at(snapshot.get(), start, &row) != HICK_EDITOR_OK
+        || hick_editor_line_utf16(snapshot.get(), row, &line) != HICK_EDITOR_OK || line.end - line.start <= initial_units) return {};
+    auto style = NativeRowsStyle::capture(view);
+    if (!style) return {};
+    if (native_rows && native_rows_source && hick_editor_snapshot_matches(native_rows_source.get(), snapshot.get())
+        && native_rows_line.start == line.start && native_rows_line.end == line.end && native_rows_style->same(*style)) {
+        if (!native_rows->context_complete) return {};
+        const auto context = std::upper_bound(native_rows->contexts.begin(), native_rows->contexts.end(), start,
+            [](size_t offset, const NativeContextState &entry) { return offset < entry.source; });
+        if (context != native_rows->contexts.begin() && !std::prev(context)->supported) return {};
+        if (primary_selecting && !native_rows_used) return {};
+        const auto after = std::upper_bound(native_rows->starts.begin(), native_rows->starts.end(), start);
+        if (after != native_rows->starts.begin()) { native_rows_used = true; return *std::prev(after); }
+        return {};
+    }
+    if (native_rows_pending) return {};
+    native_rows_pending = true;
+    g_object_set_data(G_OBJECT(view), "hickory-test-native-result", GINT_TO_POINTER(1));
+    auto *task = g_task_new(nullptr, nullptr, +[](GObject *, GAsyncResult *answer, gpointer) {
+        auto *task = G_TASK(answer); auto &request = *static_cast<NativeRowsRequest *>(g_task_get_task_data(task));
+        std::unique_ptr<NativeRowsResult> result(static_cast<NativeRowsResult *>(g_task_propagate_pointer(task, nullptr)));
+        auto *widget = g_weak_ref_get(&request.view);
+        if (!widget) { if (g_getenv("HICKORY_EDITOR_TRACE_LAYOUT") || g_getenv("HICKORY_A11Y_TRACE_DELTA")) g_printerr("NATIVE_ROWS widget-gone\n"); return; }
+        auto *editor = static_cast<Editor *>(g_object_get_data(G_OBJECT(widget), owner_key));
+        if (editor) {
+            const std::unique_ptr<GtkWidget, decltype(&g_object_unref)> keep(GTK_WIDGET(g_object_ref(editor->root)), g_object_unref);
+            editor->native_rows_pending = false;
+            auto current = NativeRowsStyle::capture(editor->view);
+            const bool source_matches = hick_editor_snapshot_matches(request.source.get(), editor->published_snapshot());
+            const bool style_matches = current && request.style->same(*current);
+            if (g_getenv("HICKORY_EDITOR_TRACE_LAYOUT") || g_getenv("HICKORY_A11Y_TRACE_DELTA")) g_printerr("NATIVE_ROWS result=%d source=%d style=%d\n", bool(result), source_matches, style_matches);
+            if (result && current && !editor->code_wrap && !editor->prose_wrap
+                && style_matches && source_matches && !editor->installing && !editor->grouping && !editor->pending
+                && !editor->preediting && !editor->ime_checkpoint) {
+                editor->native_rows_source = std::move(request.source); editor->native_rows_style = request.style;
+                editor->native_rows_line = request.line; editor->native_rows = std::move(result);
+                editor->native_rows_used = false; editor->native_rows_dirty = true;
+                g_object_set_data(G_OBJECT(editor->view), "hickory-test-native-rows", GSIZE_TO_POINTER(editor->native_rows->starts.size()+1));
+                g_object_set_data(G_OBJECT(editor->view), "hickory-test-native-complete", GINT_TO_POINTER(editor->native_rows->context_complete ? 2 : 1));
+                g_object_set_data_full(G_OBJECT(editor->view), "hickory-test-native-hash", g_strdup(editor->native_rows->audit_hash.c_str()),g_free);
+                g_object_set_data(G_OBJECT(editor->view), "hickory-test-native-result", GINT_TO_POINTER(2));
+            }
+            editor->schedule_scroll();
+        }
+        g_object_unref(widget);
+    }, nullptr);
+    g_task_set_task_data(task, new NativeRowsRequest(retain_source(), view, line, std::move(style)), +[](gpointer value) { delete static_cast<NativeRowsRequest *>(value); });
+    g_task_run_in_thread(task, +[](GTask *task, gpointer, gpointer data, GCancellable *) {
+        const auto &request = *static_cast<NativeRowsRequest *>(data); const auto &style = *request.style;
+        const auto began=g_get_monotonic_time();
+        const auto stage=[&](const char *name) { if(g_getenv("HICKORY_EDITOR_TRACE_LAYOUT")) g_printerr("NATIVE_STAGE name=%s elapsed_us=%" G_GINT64_FORMAT "\n",name,g_get_monotonic_time()-began); };
+        stage("begin");
+        const auto finish=[&](std::unique_ptr<NativeRowsResult> result) {
+            if (result) {
+            auto *hash=g_checksum_new(G_CHECKSUM_SHA256);
+            for(size_t n=0;n<result->starts.size();++n) {
+                g_checksum_update(hash,reinterpret_cast<const guchar *>(&result->starts[n]),sizeof(result->starts[n]));
+                g_checksum_update(hash,reinterpret_cast<const guchar *>(&result->origins[n]),sizeof(result->origins[n]));
+                g_checksum_update(hash,reinterpret_cast<const guchar *>(&result->ascents[n]),sizeof(result->ascents[n]));
+                const auto mark=result->weak_marks[n].second;g_checksum_update(hash,reinterpret_cast<const guchar *>(&mark),sizeof(mark));
+            }
+            result->audit_hash=g_checksum_get_string(hash);g_checksum_free(hash);
+        }
+        stage("rows-collected");
+        g_task_return_pointer(task, result.release(), +[](gpointer value) { delete static_cast<NativeRowsResult *>(value); });
+        };
+        std::unique_ptr<NativeRowsResult> result;
+        HickEditorRange byte_range;
+        if (hick_editor_utf8_range(request.source.get(), request.line.start, request.line.end, &byte_range) == HICK_EDITOR_OK
+            && byte_range.end - byte_range.start <= G_MAXINT) {
+            const auto text = read(request.source.get(), request.line.start, request.line.end);
+            if (text) {
+                Projection projection(request.line.start);
+                projection.text.reserve(text->size());projection.boundaries.reserve(size_t(g_utf8_strlen(text->data(),text->size()))+1);
+                projection.append(*text); stage("projected");
+                const std::unique_ptr<PangoFontMap, decltype(&g_object_unref)> map(pango_cairo_font_map_new_for_font_type(style.type), g_object_unref);
+                if (map) {
+                    pango_cairo_font_map_set_resolution(PANGO_CAIRO_FONT_MAP(map.get()), style.dpi);
+                    const std::unique_ptr<PangoContext, decltype(&g_object_unref)> context(pango_font_map_create_context(map.get()), g_object_unref);
+                    pango_context_set_font_description(context.get(), style.font.get());
+                    pango_context_set_language(context.get(), pango_language_from_string(style.language.c_str()));
+                    pango_context_set_base_dir(context.get(), style.direction); pango_context_set_base_gravity(context.get(), style.gravity);
+                    pango_context_set_gravity_hint(context.get(), style.hint); pango_context_set_round_glyph_positions(context.get(), style.round);
+                    if (style.matrix) pango_context_set_matrix(context.get(), &*style.matrix);
+                    pango_cairo_context_set_font_options(context.get(), style.options.get());
+                    if (!style.indent && !g_getenv("HICKORY_NATIVE_FORCE_GENERAL") && simple_native_ltr_paragraph(projection.text)) {
+                        result=std::make_unique<NativeRowsResult>();result->direction=PANGO_DIRECTION_LTR;
+                        size_t byte=0,scalar=0;int64_t origin=0;
+                        const bool complete=visit_native_paragraph_rows(projection.text,context.get(),style.width,style.indent,style.wrap,style.tabs.get(),
+                            [&](size_t base,const PangoLayoutLine *line) {
+                                const auto target=base+size_t(line->start_index);
+                                while(byte<target) { byte=size_t(g_utf8_next_char(projection.text.data()+byte)-projection.text.data());++scalar; }
+                                PangoRectangle logical;pango_layout_line_get_extents(const_cast<PangoLayoutLine *>(line),nullptr,&logical);
+                                const int64_t ascent=-int64_t(logical.y);
+                                const bool valid=logical.height>0 && ascent>=0 && ascent<=G_MAXINT && origin<=INT64_MAX-logical.height;
+                                result->starts.push_back(projection.boundaries.at(scalar));result->origins.push_back(origin);
+                                result->ascents.push_back(valid ? int(ascent) : 0);if(valid) origin+=logical.height;
+                                result->weak_marks.emplace_back(projection.boundaries.at(scalar),0x200e);
+                                return valid;
+                            });
+                        result->context_complete=complete;
+                        if(g_getenv("HICKORY_EDITOR_TRACE_LAYOUT")) g_printerr("NATIVE_SHARED_ROWS count=%zu complete=%d\n",result->starts.size(),complete);
+                        finish(std::move(result));return;
+                    }
+                    const std::unique_ptr<PangoLayout, decltype(&g_object_unref)> layout(pango_layout_new(context.get()), g_object_unref);
+                    pango_layout_set_text(layout.get(), projection.text.c_str(), projection.text.size());
+                    pango_layout_set_width(layout.get(), style.width * PANGO_SCALE); pango_layout_set_indent(layout.get(), style.indent * PANGO_SCALE);
+                    pango_layout_set_tabs(layout.get(), style.tabs.get());
+                    pango_layout_set_wrap(layout.get(), style.wrap == GTK_WRAP_CHAR ? PANGO_WRAP_CHAR : style.wrap == GTK_WRAP_WORD ? PANGO_WRAP_WORD : PANGO_WRAP_WORD_CHAR);
+                    result = std::make_unique<NativeRowsResult>();
+                    result->direction = pango_layout_get_direction(layout.get(), 0); stage("pango-shaped");
+                    // Resolve FSI direction from direct contents only: nested
+                    // isolates cannot supply its first strong character (P2/P3).
+                    struct IsolateScan { size_t fsi; bool decided; size_t start; };
+                    std::vector<std::pair<size_t, gunichar>> fsi;
+                    std::vector<IsolateScan> scans; size_t index = 0;
+                    std::vector<gunichar> characters;
+                    std::vector<PangoBidiType> original;
+                    std::vector<size_t> matching;
+                    for (const char *at = projection.text.data(); at < projection.text.data() + projection.text.size(); at = g_utf8_next_char(at), ++index) {
+                        const auto c = g_utf8_get_char(at);
+                        characters.push_back(c); original.push_back(pango_bidi_type_for_unichar(c)); matching.push_back(size_t(-1));
+                        if (c == 0x2066 || c == 0x2067 || c == 0x2068) {
+                            const auto slot = c == 0x2068 ? fsi.size() : size_t(-1);
+                            if (c == 0x2068) fsi.emplace_back(index, 0x2066);
+                            scans.push_back({slot, false, index});
+                        } else if (c == 0x2069) {
+                            if (!scans.empty()) { matching[scans.back().start] = index; scans.pop_back(); }
+                        }
+                        else if (!scans.empty() && scans.back().fsi != size_t(-1) && !scans.back().decided) {
+                            const auto type = pango_bidi_type_for_unichar(c);
+                            if (type == PANGO_BIDI_TYPE_L || type == PANGO_BIDI_TYPE_R || type == PANGO_BIDI_TYPE_AL) {
+                                fsi[scans.back().fsi].second = type == PANGO_BIDI_TYPE_L ? 0x2066 : 0x2067;
+                                scans.back().decided = true;
+                            }
+                        }
+                    }
+                    struct Status { unsigned level; gunichar control; bool isolate; };
+                    std::vector<Status> stack{{result->direction == PANGO_DIRECTION_RTL ? 1u : 0u, 0, false}};
+                    size_t overflow_isolates = 0, overflow_embeddings = 0, valid_isolates = 0, fsi_index = 0, context_bytes = 0;
+                    std::vector<unsigned> levels(characters.size(), stack.front().level);
+                    auto types = original;
+                    const auto overridden = [](PangoBidiType type, gunichar control) {
+                        return control == 0x202d ? PANGO_BIDI_TYPE_L : control == 0x202e ? PANGO_BIDI_TYPE_R : type;
+                    };
+                    index = 0;
+                    for (const char *at = projection.text.data(); at < projection.text.data() + projection.text.size(); at = g_utf8_next_char(at), ++index) {
+                        const auto authored = g_utf8_get_char(at);
+                        const auto c = authored == 0x2068 ? fsi.at(fsi_index++).second : authored;
+                        bool changed = false;
+                        levels[index] = stack.back().level;
+                        types[index] = overridden(original[index], stack.back().control);
+                        const bool embedding = c == 0x202a || c == 0x202b || c == 0x202d || c == 0x202e;
+                        const bool isolate = c == 0x2066 || c == 0x2067;
+                        if (embedding || isolate) {
+                            const bool right = c == 0x202b || c == 0x202e || c == 0x2067;
+                            const auto level = right ? (stack.back().level + 1) | 1u : (stack.back().level + 2) & ~1u;
+                            if (level <= 125 && !overflow_isolates && !overflow_embeddings) {
+                                stack.push_back({level, c, isolate}); if (isolate) ++valid_isolates;
+                            } else if (isolate) ++overflow_isolates;
+                            else if (!overflow_isolates) ++overflow_embeddings;
+                            changed = true;
+                        } else if (c == 0x2069) {
+                            if (overflow_isolates) --overflow_isolates;
+                            else if (valid_isolates) {
+                                overflow_embeddings = 0;
+                                while (!stack.back().isolate) stack.pop_back();
+                                stack.pop_back(); --valid_isolates;
+                            }
+                            levels[index] = stack.back().level;
+                            types[index] = overridden(original[index], stack.back().control);
+                            changed = true;
+                        } else if (c == 0x202c) {
+                            if (!overflow_isolates) {
+                                if (overflow_embeddings) --overflow_embeddings;
+                                else if (stack.size() > 1 && !stack.back().isolate) stack.pop_back();
+                            }
+                            changed = true;
+                        }
+                        if (original[index] == PANGO_BIDI_TYPE_B) { levels[index] = stack.front().level; types[index] = original[index]; }
+                        if (changed) {
+                            std::string controls;
+                            for (size_t n = 1; n < stack.size(); ++n) {
+                                char encoded[7] = {}; const auto length = g_unichar_to_utf8(stack[n].control, encoded); controls.append(encoded, length);
+                            }
+                            context_bytes += controls.size();
+                            if (context_bytes > 1024 * 1024 || result->contexts.size() >= 16384) {
+                                result->contexts.clear(); result->context_complete = false;
+                            } else if (result->context_complete) {
+                                result->contexts.push_back({projection.boundaries.at(index + 1), std::move(controls), !overflow_isolates && !overflow_embeddings});
+                            }
+                        }
+                    }
+                    stage("explicit-context");
+                    // X9 level runs, joined only across a matching isolate/PDI.
+                    // W1 is evaluated in that sequence order before recording
+                    // the strong predecessor used by W2 (AL differs from R).
+                    const auto removed = [](PangoBidiType type) {
+                        return type == PANGO_BIDI_TYPE_RLE || type == PANGO_BIDI_TYPE_LRE || type == PANGO_BIDI_TYPE_RLO
+                            || type == PANGO_BIDI_TYPE_LRO || type == PANGO_BIDI_TYPE_PDF || type == PANGO_BIDI_TYPE_BN;
+                    };
+                    std::vector<size_t> retained;
+                    std::vector<size_t> run_of(characters.size(), size_t(-1));
+                    struct Run { size_t begin; size_t end; size_t next = size_t(-1); bool incoming = false; };
+                    std::vector<Run> runs;
+                    for (size_t n = 0; n < characters.size(); ++n) if (!removed(original[n])) {
+                        if (retained.empty() || levels[retained.back()] != levels[n]) runs.push_back({retained.size(), retained.size()});
+                        run_of[n] = runs.size() - 1; retained.push_back(n); runs.back().end = retained.size();
+                    }
+                    const auto initiator = [](gunichar c) { return c == 0x2066 || c == 0x2067 || c == 0x2068; };
+                    for (size_t n = 0; n < runs.size(); ++n) {
+                        const auto last = retained[runs[n].end - 1];
+                        if (initiator(characters[last]) && matching[last] != size_t(-1)) {
+                            const auto next = run_of[matching[last]];
+                            if (next != n && next != size_t(-1) && retained[runs[next].begin] == matching[last]) {
+                                runs[n].next = next; runs[next].incoming = true;
+                            }
+                        }
+                    }
+                    std::vector<std::pair<size_t, size_t>> bracket_pairs;
+                    for (size_t first = 0; first < runs.size(); ++first) if (!runs[first].incoming) {
+                        std::vector<std::pair<size_t, FriBidiBracketType>> open;
+                        bool overflow = false;
+                        for (auto run = first; run != size_t(-1); run = runs[run].next) {
+                            for (size_t p = runs[run].begin; p < runs[run].end; ++p) {
+                                const auto n = retained[p];
+                                if (types[n] != PANGO_BIDI_TYPE_ON || overflow) continue;
+                                const auto bracket = fribidi_get_bracket(characters[n]);
+                                if (!bracket) continue;
+                                if (FRIBIDI_IS_BRACKET_OPEN(bracket)) {
+                                    if (open.size() == FRIBIDI_BIDI_MAX_NESTED_BRACKET_PAIRS) { overflow = true; continue; }
+                                    open.emplace_back(n, bracket);
+                                } else {
+                                    for (size_t k = open.size(); k > 0; --k) {
+                                        if (FRIBIDI_BRACKET_ID(open[k-1].second) == FRIBIDI_BRACKET_ID(bracket)
+                                            && levels[open[k-1].first] == levels[n]) {
+                                            bracket_pairs.emplace_back(open[k-1].first, n); open.resize(k-1); break;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    std::sort(bracket_pairs.begin(), bracket_pairs.end());
+                    const auto direction = [](unsigned level) { return level % 2 ? PANGO_BIDI_TYPE_R : PANGO_BIDI_TYPE_L; };
+                    std::vector<PangoBidiType> preceding(characters.size(), direction(stack.front().level));
+                    std::vector<bool> assigned(characters.size(), false);
+                    for (size_t first = 0; first < runs.size(); ++first) if (!runs[first].incoming) {
+                        const auto begin = runs[first].begin;
+                        const auto sos = direction(std::max(levels[retained[begin]], begin ? levels[retained[begin - 1]] : stack.front().level));
+                        auto previous = sos; auto strong = sos;
+                        for (auto run = first; run != size_t(-1); run = runs[run].next) {
+                            for (size_t p = runs[run].begin; p < runs[run].end; ++p) {
+                                const auto n = retained[p]; auto type = types[n];
+                                if (type == PANGO_BIDI_TYPE_NSM) {
+                                    type = previous == PANGO_BIDI_TYPE_LRI || previous == PANGO_BIDI_TYPE_RLI
+                                        || previous == PANGO_BIDI_TYPE_FSI || previous == PANGO_BIDI_TYPE_PDI ? PANGO_BIDI_TYPE_ON : previous;
+                                }
+                                previous = type; preceding[n] = strong; assigned[n] = true;
+                                if (type == PANGO_BIDI_TYPE_L || type == PANGO_BIDI_TYPE_R || type == PANGO_BIDI_TYPE_AL) strong = type;
+                            }
+                        }
+                    }
+                    auto nearest = direction(stack.front().level);
+                    for (size_t n = characters.size(); n-- > 0;) {
+                        if (assigned[n]) nearest = preceding[n]; else preceding[n] = nearest;
+                    }
+                    // Ask the whole native layout for each opener's resolved
+                    // direction; this includes N0's numeric and bracket context.
+                    std::vector<std::tuple<size_t, size_t, unsigned>> resolved_runs;
+                    if (!bracket_pairs.empty()) for (auto *lines = pango_layout_get_lines_readonly(layout.get()); lines; lines = lines->next) {
+                        const auto *line = static_cast<PangoLayoutLine *>(lines->data);
+                        for (auto *run = line->runs; run; run = run->next) {
+                            const auto *item = static_cast<PangoGlyphItem *>(run->data)->item;
+                            resolved_runs.emplace_back(size_t(item->offset), size_t(item->offset + item->length), unsigned(item->analysis.level));
+                        }
+                    }
+                    std::sort(resolved_runs.begin(), resolved_runs.end());
+                    std::vector<gunichar> bracket_marks; size_t run_index = 0, bracket_byte = 0, bracket_scalar = 0;
+                    for (const auto &[opened, closed] : bracket_pairs) {
+                        while (bracket_scalar < opened) { bracket_byte += g_utf8_next_char(projection.text.data() + bracket_byte) - (projection.text.data() + bracket_byte); ++bracket_scalar; }
+                        while (run_index < resolved_runs.size() && std::get<1>(resolved_runs[run_index]) <= bracket_byte) ++run_index;
+                        if (run_index == resolved_runs.size() || std::get<0>(resolved_runs[run_index]) > bracket_byte) {
+                            result->context_complete = false; bracket_marks.push_back(0x200e);
+                        } else bracket_marks.push_back(std::get<2>(resolved_runs[run_index]) % 2 ? 0x200f : 0x200e);
+                    }
+                    size_t next_pair = 0, prefix_bytes = 0;
+                    std::map<size_t, size_t> active_brackets;
+                    std::multimap<size_t, size_t> closing_brackets;
+                    stage("bidi-prepared");
+                    int64_t global_origin = 0;
+                    size_t byte = 0, scalar = 0;
+                    for (auto *lines = pango_layout_get_lines_readonly(layout.get()); lines; lines = lines->next) {
+                        const auto *line = static_cast<PangoLayoutLine *>(lines->data);
+                        while (byte < size_t(line->start_index)) { const auto *at = projection.text.data() + byte; byte += g_utf8_next_char(at) - at; ++scalar; }
+                        while (next_pair < bracket_pairs.size() && bracket_pairs[next_pair].first < scalar) {
+                            const auto [opened, closed] = bracket_pairs[next_pair];
+                            if (closed >= scalar) {
+                                active_brackets.emplace(opened, next_pair);
+                                closing_brackets.emplace(closed, opened);
+                            }
+                            ++next_pair;
+                        }
+                        while (!closing_brackets.empty() && closing_brackets.begin()->first < scalar) {
+                            active_brackets.erase(closing_brackets.begin()->second);
+                            closing_brackets.erase(closing_brackets.begin());
+                        }
+                        std::string brackets;
+                        if (result->context_complete) for (const auto &[opened, pair] : active_brackets) {
+                            char encoded[7] = {};
+                            auto length = g_unichar_to_utf8(bracket_marks[pair], encoded); brackets.append(encoded, length);
+                            length = g_unichar_to_utf8(characters[opened], encoded); brackets.append(encoded, length);
+                        }
+                        prefix_bytes += brackets.size();
+                        if (prefix_bytes > 1024 * 1024) { result->context_complete = false; brackets.clear(); }
+                        result->bracket_prefixes.push_back(std::move(brackets));
+                        result->starts.push_back(projection.boundaries.at(scalar));
+                        PangoRectangle logical; pango_layout_line_get_extents(const_cast<PangoLayoutLine *>(line), nullptr, &logical);
+                        const int64_t ascent=-int64_t(logical.y);
+                        const bool valid=logical.height>0 && ascent>=0 && ascent<=G_MAXINT && global_origin<=INT64_MAX-logical.height;
+                        if (!valid) result->context_complete=false;
+                        result->origins.push_back(global_origin);
+                        result->ascents.push_back(valid ? int(ascent) : 0);
+                        if (valid) global_origin+=logical.height;
+                        const auto strong = scalar < preceding.size() ? preceding[scalar] : direction(stack.front().level);
+                        result->weak_marks.emplace_back(projection.boundaries.at(scalar), strong == PANGO_BIDI_TYPE_AL ? 0x061c
+                            : strong == PANGO_BIDI_TYPE_L ? 0x200e : 0x200f);
+                    }                }
+            }
+        }
+        finish(std::move(result));
+    });
+    g_object_unref(task);
+    return {};
+}
+
+void Editor::apply_native_row_direction() {
+    GtkTextIter first, last; gtk_text_buffer_get_bounds(buffer, &first, &last);
+    if (native_rows_direction) {
+        bool found = false;
+        struct Search { GtkTextTag *tag; bool &found; } search{native_rows_direction, found};
+        auto *table = gtk_text_buffer_get_tag_table(buffer);
+        gtk_text_tag_table_foreach(table, +[](GtkTextTag *tag, gpointer value) {
+            auto &search = *static_cast<Search *>(value); search.found |= tag == search.tag;
+        }, &search);
+        if (!found) gtk_text_tag_table_add(table, native_rows_direction);
+        gtk_text_buffer_remove_tag(buffer, native_rows_direction, &first, &last);
+    }
+    if (!native_context_prefix) return;
+    if (!native_rows_direction) {
+        native_rows_direction = gtk_text_buffer_create_tag(buffer, nullptr, "editable", FALSE, "size", 0, nullptr);
+        g_object_set_data_full(G_OBJECT(view), "hickory-native-context-tag", g_object_ref(native_rows_direction), g_object_unref);
+    }
+    int rise = 0;
+    if (native_rows && native_rows_source && hick_editor_snapshot_matches(native_rows_source.get(), snapshot.get())) {
+        const auto row = std::lower_bound(native_rows->starts.begin(), native_rows->starts.end(), boundaries.front());
+        if (row != native_rows->starts.end() && *row == boundaries.front()) {
+            const auto index = size_t(row-native_rows->starts.begin());
+            const int phase = int(native_rows->origins.at(index) % PANGO_SCALE);
+            if (phase) rise = native_rows->ascents.at(index) + phase;
+            if (g_getenv("HICKORY_EDITOR_TRACE_LAYOUT")) g_printerr("NATIVE_PHASE source=%zu phase=%d ascent=%d rise=%d\n",boundaries.front(),phase,native_rows->ascents.at(index),rise);
+        }
+    }
+    g_object_set(native_rows_direction, "rise", rise, nullptr);
+    gtk_text_buffer_get_iter_at_offset(buffer, &last, int(native_context_prefix));
+    gtk_text_buffer_apply_tag(buffer, native_rows_direction, &first, &last);
+}
+
+bool Editor::reconcile_native_rows() {
+    if (preediting || ime_checkpoint || pending || grouping || installing || positioning || primary_selecting || boundaries.empty()) return false;
+    const auto aligned = native_row_start(boundaries.front());
+    if (!native_rows_dirty) return false;
+    native_rows_dirty = false;
+    if (!aligned) return false;
+    if (g_getenv("HICKORY_EDITOR_TRACE_LAYOUT") || g_getenv("HICKORY_A11Y_TRACE_DELTA")) g_printerr("WEAK_CONTEXT reproject old=%zu aligned=%zu\n", boundaries.front(), *aligned);
+    const auto selected = selection();
+    const auto end = hick_editor_utf16_length(snapshot.get());
+    if (selected.caret == end && boundaries.back() == end
+        && gtk_adjustment_get_value(vertical) >= gtk_adjustment_get_upper(vertical) - gtk_adjustment_get_page_size(vertical) - 1) {
+        size_t row;
+        if (hick_editor_line_at(snapshot.get(), end, &row) == HICK_EDITOR_OK)
+            return show(row, end, selected.anchor, whole_selection);
+    }
+    auto [reading, position] = reading_position();
+    {
+        const auto caret = canonical_native_boundary(boundaries, native_context_prefix, selected.caret);
+        if (caret != boundaries.end() && *caret == selected.caret) {
+            GtkTextIter point; gtk_text_buffer_get_iter_at_offset(buffer, &point, int(caret-boundaries.begin()));
+            GdkRectangle glyph, visible; gtk_text_view_get_iter_location(view, &point, &glyph);
+            gtk_text_view_get_visible_rect(view, &visible);
+            // Preserve a visible authored caret at its current pixel inset
+            // when global rows replace provisional native wrapping.
+            if (glyph.y >= visible.y && glyph.y + glyph.height <= visible.y + visible.height) {
+                reading = selected.caret; position.inset = visible.y - glyph.y; position.display_row = true;
+            }
+        }
+    }
+    size_t row;
+    if (hick_editor_line_at(snapshot.get(), reading, &row) != HICK_EDITOR_OK) return false;
+    return show(row, reading, std::nullopt, whole_selection, position, selected, *aligned);
 }
 
 void Editor::schedule_scroll() {
@@ -1054,6 +1694,7 @@ void Editor::synchronize_scroll() {
             return;
         }
     }
+    if (reconcile_native_rows()) return;
     if (positioning) {
         if (finish_pointer_viewport()) return;
         // GTK's pending mark scroll validates changed paragraph heights. Let it
@@ -1063,6 +1704,7 @@ void Editor::synchronize_scroll() {
         previous_scroll = gtk_adjustment_get_value(vertical);
         positioning = false;
         prose_scroll_source.reset();
+        if (native_rows_dirty) schedule_scroll();
         return;
     }
     if (installing || grouping || !gtk_widget_get_mapped(GTK_WIDGET(view)))
@@ -1354,7 +1996,7 @@ void Editor::refresh_wrap() {
         +[](void *data, size_t start, size_t end) {
             auto &tagging = *static_cast<Tagging *>(data);
             auto &editor = tagging.editor;
-            const auto lower = std::lower_bound(editor.boundaries.begin(), editor.boundaries.end(), start);
+            const auto lower = canonical_native_boundary(editor.boundaries, editor.native_context_prefix, start);
             const auto upper = std::lower_bound(lower, editor.boundaries.end(), end);
             if (upper == editor.boundaries.end() || *lower != start || *upper != end)
                 return true;
@@ -1640,7 +2282,60 @@ G_DEFINE_TYPE(HistoryTextView, history_text_view, GTK_TYPE_TEXT_VIEW)
 
 void history_text_view_init(HistoryTextView *) {}
 
+GskRenderNode *quantize_text_nodes(GskRenderNode *node, float origin, size_t &count) {
+    switch (gsk_render_node_get_node_type(node)) {
+    case GSK_TEXT_NODE: {
+        auto offset = *gsk_text_node_get_offset(node);
+        const float global_y = float(double(offset.y) + double(origin));
+        const float local_y = float(double(global_y) - double(origin));
+        if (local_y == offset.y) return gsk_render_node_ref(node);
+        offset.y = local_y;
+        guint length = 0; const auto *data = gsk_text_node_get_glyphs(node, &length);
+        auto *glyphs = pango_glyph_string_new(); pango_glyph_string_set_size(glyphs, int(length));
+        std::copy(data, data+length, glyphs->glyphs);
+        std::fill(glyphs->log_clusters,glyphs->log_clusters+length,0);
+        auto *next = gsk_text_node_new(gsk_text_node_get_font(node),glyphs,gsk_text_node_get_color(node),&offset);
+        pango_glyph_string_free(glyphs); ++count; return next;
+    }
+    case GSK_CONTAINER_NODE: {
+        std::vector<GskRenderNode *> children;
+        for (guint n=0;n<gsk_container_node_get_n_children(node);++n)
+            children.push_back(quantize_text_nodes(gsk_container_node_get_child(node,n),origin,count));
+        auto *next=gsk_container_node_new(children.data(),children.size());
+        for(auto *child:children)gsk_render_node_unref(child);return next;
+    }
+    case GSK_TRANSFORM_NODE: {
+        auto *child=quantize_text_nodes(gsk_transform_node_get_child(node),origin,count);
+        auto *next=gsk_transform_node_new(child,gsk_transform_node_get_transform(node));gsk_render_node_unref(child);return next;
+    }
+    case GSK_CLIP_NODE: {
+        auto *child=quantize_text_nodes(gsk_clip_node_get_child(node),origin,count);
+        auto *next=gsk_clip_node_new(child,gsk_clip_node_get_clip(node));gsk_render_node_unref(child);return next;
+    }
+    case GSK_ROUNDED_CLIP_NODE: {
+        auto *child=quantize_text_nodes(gsk_rounded_clip_node_get_child(node),origin,count);
+        auto *next=gsk_rounded_clip_node_new(child,gsk_rounded_clip_node_get_clip(node));gsk_render_node_unref(child);return next;
+    }
+    default:return gsk_render_node_ref(node);
+    }
+}
 void history_text_view_class_init(HistoryTextViewClass *klass) {
+    GTK_WIDGET_CLASS(klass)->snapshot = +[](GtkWidget *widget,GtkSnapshot *snapshot) {
+        auto *parent = GTK_WIDGET_CLASS(history_text_view_parent_class);
+        auto *editor = static_cast<Editor *>(g_object_get_data(G_OBJECT(widget),owner_key));
+        if (!editor || !editor->native_context_prefix || !editor->native_rows || !editor->native_rows_source
+            || !hick_editor_snapshot_matches(editor->native_rows_source.get(),editor->published_snapshot())) { parent->snapshot(widget,snapshot); return; }
+        const auto style = NativeRowsStyle::capture(editor->view);
+        const auto row = std::lower_bound(editor->native_rows->starts.begin(),editor->native_rows->starts.end(),editor->boundaries.front());
+        if (!style || !editor->native_rows_style->same(*style) || row==editor->native_rows->starts.end() || *row!=editor->boundaries.front()) { parent->snapshot(widget,snapshot); return; }
+        const auto index = size_t(row-editor->native_rows->starts.begin());
+        const float origin = float(editor->native_rows->origins.at(index)/PANGO_SCALE);
+        auto *temporary = gtk_snapshot_new(); parent->snapshot(widget,temporary);
+        auto *original = gtk_snapshot_free_to_node(temporary); if (!original) return;
+        size_t changed = 0; auto *next = quantize_text_nodes(original,origin,changed);
+        gtk_snapshot_append_node(snapshot,next);gsk_render_node_unref(next);gsk_render_node_unref(original);
+        if (g_getenv("HICKORY_EDITOR_TRACE_LAYOUT")) g_printerr("TEXT_QUANTIZATION origin=%.17g changed=%zu\n",double(origin),changed);
+    };
     GTK_WIDGET_CLASS(klass)->realize = +[](GtkWidget *widget) {
         GTK_WIDGET_CLASS(history_text_view_parent_class)->realize(widget);
         auto *editor = static_cast<Editor *>(g_object_get_data(G_OBJECT(widget), owner_key));
@@ -1690,13 +2385,17 @@ void history_text_view_class_init(HistoryTextViewClass *klass) {
             editor->deferred_column = size_t(gtk_adjustment_get_value(editor->columns));
         }
         if (changed && editor->prose_wrap) editor->wrap_dirty = true;
-        if (restore || (changed && (editor->prose_wrap || editor->horizontal_row))) editor->schedule_scroll();
+        const bool native = editor && !editor->code_wrap && !editor->prose_wrap && gtk_text_view_get_wrap_mode(editor->view) != GTK_WRAP_NONE;
+        if (changed && native) editor->native_rows_dirty = true;
+        if (restore || (changed && (editor->prose_wrap || editor->horizontal_row || native))) editor->schedule_scroll();
     };
     GTK_WIDGET_CLASS(klass)->css_changed = +[](GtkWidget *widget, GtkCssStyleChange *change) {
         auto *editor = static_cast<Editor *>(g_object_get_data(G_OBJECT(widget), owner_key));
-        if (editor && editor->prose_wrap) editor->remember_reading_position();
+        const bool native = editor && !editor->code_wrap && !editor->prose_wrap && gtk_text_view_get_wrap_mode(editor->view) != GTK_WRAP_NONE;
+        if (editor && (editor->prose_wrap || native)) editor->remember_reading_position();
         GTK_WIDGET_CLASS(history_text_view_parent_class)->css_changed(widget, change);
         if (editor && editor->prose_wrap) { editor->wrap_dirty = true; editor->schedule_scroll(); }
+        if (native) { editor->native_rows_dirty = true; editor->schedule_scroll(); }
     };
 #ifdef HICK_EDITOR_GTK_COLLABORATION
     klass->snapshot_layer = +[](GtkTextView *view, GtkTextViewLayer layer, GtkSnapshot *snapshot) {
@@ -2074,161 +2773,7 @@ void Editor::prepare_accessible_logical() {
 }
 #endif
 #if GTK_CHECK_VERSION(4, 22, 0)
-constexpr size_t native_paragraph_chunk_bytes = 32768;
-
-bool simple_native_ltr_paragraph(std::string_view text) {
-    bool strong = false;
-    for (const char *at=text.data(); at<text.data()+text.size(); at=g_utf8_next_char(at)) {
-        const auto c=g_utf8_get_char(at);
-        if (c=='\n' && g_utf8_next_char(at)==text.data()+text.size()) continue;
-        gunichar mirror;
-        if (c<0x20 || c==0x85 || c==0x2028 || c==0x2029 || g_unichar_get_mirror_char(c,&mirror)) return false;
-        const auto type=pango_bidi_type_for_unichar(c);
-        strong |= type==PANGO_BIDI_TYPE_L;
-        switch(type) {
-        case PANGO_BIDI_TYPE_L: case PANGO_BIDI_TYPE_EN: case PANGO_BIDI_TYPE_ES: case PANGO_BIDI_TYPE_ET:
-        case PANGO_BIDI_TYPE_CS: case PANGO_BIDI_TYPE_NSM: case PANGO_BIDI_TYPE_WS: case PANGO_BIDI_TYPE_ON:
-        case PANGO_BIDI_TYPE_BN: break;
-        default: return false;
-        }
-    }
-    return strong;
-}
-
-size_t native_paragraph_chunk_end(std::string_view text, size_t first, size_t target, size_t minimum) {
-    if (target>=text.size()) return text.size();
-    auto space=text.rfind(' ',target-1);
-    while (space!=std::string_view::npos && space>=first) {
-        const auto next=space+1;
-        if (next<=minimum) break;
-        if (g_unichar_isalnum(g_utf8_get_char(text.data()+next))) return next;
-        if (!space) break;
-        space=text.rfind(' ',space-1);
-    }
-    space=text.find(' ',target);
-    while (space!=std::string_view::npos) {
-        const auto next=space+1;
-        if (next>=text.size() || g_unichar_isalnum(g_utf8_get_char(text.data()+next))) return next;
-        space=text.find(' ',next);
-    }
-    return text.size();
-}
-
-using NativeParagraphRowSink = std::function<bool(size_t, const PangoLayoutLine *)>;
-
-bool visit_native_paragraph_rows(std::string_view text, PangoContext *context, int width, int indent,
-    GtkWrapMode wrap, PangoTabArray *tabs, const NativeParagraphRowSink &emit) {
-    if (!context || text.size()>G_MAXINT || width<=0 || width>G_MAXINT/PANGO_SCALE
-        || indent>G_MAXINT/PANGO_SCALE || indent<G_MININT/PANGO_SCALE) return false;
-    const auto layout_for = [&](std::string_view part, bool fixed_direction) {
-        std::unique_ptr<PangoLayout,decltype(&g_object_unref)> layout(pango_layout_new(context),g_object_unref);
-        pango_layout_set_text(layout.get(),part.empty() ? "" : part.data(),int(part.size()));
-        pango_layout_set_width(layout.get(),wrap==GTK_WRAP_NONE ? -1 : width*PANGO_SCALE);
-        pango_layout_set_indent(layout.get(),indent*PANGO_SCALE);
-        pango_layout_set_tabs(layout.get(),tabs);
-        pango_layout_set_wrap(layout.get(),wrap==GTK_WRAP_CHAR ? PANGO_WRAP_CHAR : wrap==GTK_WRAP_WORD ? PANGO_WRAP_WORD : PANGO_WRAP_WORD_CHAR);
-        pango_layout_set_auto_dir(layout.get(),!fixed_direction);
-        return layout;
-    };
-    const auto emit_line = [&](size_t first, size_t size, const PangoLayoutLine *line) {
-        if (line->start_index<0 || line->length<0 || size_t(line->start_index)>size
-            || size_t(line->length)>size-size_t(line->start_index)) return false;
-        return emit(first,line);
-    };
-    const bool chunked = text.size()>native_paragraph_chunk_bytes && !indent && wrap!=GTK_WRAP_NONE
-        && simple_native_ltr_paragraph(text);
-    if (!chunked) {
-        const auto layout=layout_for(text,false);
-        for (auto *node=pango_layout_get_lines_readonly(layout.get()); node; node=node->next)
-            if (!emit_line(0,text.size(),static_cast<const PangoLayoutLine *>(node->data))) return false;
-        return true;
-    }
-    struct RestoreDirection {
-        PangoContext *context; PangoDirection direction;
-        ~RestoreDirection() { pango_context_set_base_dir(context,direction); }
-    } restore{context,pango_context_get_base_dir(context)};
-    pango_context_set_base_dir(context,PANGO_DIRECTION_LTR);
-    size_t first=0;
-    while (first<text.size()) {
-        auto end=native_paragraph_chunk_end(text,first,first+std::min(native_paragraph_chunk_bytes,text.size()-first),first);
-        size_t next=first;
-        for (;;) {
-            const auto layout=layout_for(text.substr(first,end-first),true);
-            auto *lines=pango_layout_get_lines_readonly(layout.get());
-            const bool final=end==text.size();
-            if (!final && (!lines || !lines->next)) {
-                const auto target=end+std::min(std::max(native_paragraph_chunk_bytes,end-first),text.size()-end);
-                end=native_paragraph_chunk_end(text,first,target,end);
-                continue;
-            }
-            for (auto *node=lines; node; node=node->next) {
-                const auto *line=static_cast<const PangoLayoutLine *>(node->data);
-                if (!final && !node->next) {
-                    if (line->start_index<0 || size_t(line->start_index)>end-first) return false;
-                    next=first+size_t(line->start_index);
-                    break;
-                }
-                if (!emit_line(first,end-first,line)) return false;
-            }
-            if (final) next=text.size();
-            break;
-        }
-        if (next<=first) return false;
-        first=next;
-    }
-    return true;
-}
-#endif
-
-#if GTK_CHECK_VERSION(4, 22, 0)
-struct AccessibleRowsStyle {
-    int width, indent; GtkWrapMode wrap; guint serial, map_serial;
-    PangoDirection direction; PangoGravity gravity; PangoGravityHint hint;
-    bool round; double dpi; cairo_font_type_t type;
-    std::string language, tab_key;
-    std::optional<PangoMatrix> matrix;
-    std::unique_ptr<PangoFontDescription, decltype(&pango_font_description_free)> font{nullptr, pango_font_description_free};
-    std::unique_ptr<cairo_font_options_t, decltype(&cairo_font_options_destroy)> options{nullptr, cairo_font_options_destroy};
-    std::unique_ptr<PangoTabArray, decltype(&pango_tab_array_free)> tabs{nullptr, pango_tab_array_free};
-    static std::shared_ptr<AccessibleRowsStyle> capture(GtkTextView *view) {
-        if (!gtk_widget_get_mapped(GTK_WIDGET(view))
-            || gtk_text_tag_table_get_size(gtk_text_buffer_get_tag_table(gtk_text_view_get_buffer(view))) != 0) return {};
-        auto *context = gtk_text_view_get_ltr_context(view);
-        auto *map = pango_context_get_font_map(context);
-        auto *description = pango_context_get_font_description(context);
-        if (!PANGO_IS_CAIRO_FONT_MAP(map) || !description) return {};
-        GdkRectangle visible; gtk_text_view_get_visible_rect(view, &visible);
-        const auto width = gint64(visible.width) - 1 - gtk_text_view_get_left_margin(view) - gtk_text_view_get_right_margin(view);
-        if (width <= 0 || width > G_MAXINT / PANGO_SCALE) return {};
-        auto style = std::make_shared<AccessibleRowsStyle>();
-        style->width = int(width); style->indent = gtk_text_view_get_indent(view); style->wrap = gtk_text_view_get_wrap_mode(view);
-        style->serial = pango_context_get_serial(context); style->map_serial = pango_font_map_get_serial(map);
-        style->direction = pango_context_get_base_dir(context); style->gravity = pango_context_get_base_gravity(context);
-        style->hint = pango_context_get_gravity_hint(context); style->round = pango_context_get_round_glyph_positions(context);
-        style->dpi = pango_cairo_font_map_get_resolution(PANGO_CAIRO_FONT_MAP(map));
-        style->type = pango_cairo_font_map_get_font_type(PANGO_CAIRO_FONT_MAP(map));
-        style->language = pango_language_to_string(pango_context_get_language(context));
-        if (const auto *matrix = pango_context_get_matrix(context)) style->matrix = *matrix;
-        style->font.reset(pango_font_description_copy(description));
-        const auto *options = pango_cairo_context_get_font_options(context);
-        style->options.reset(options ? cairo_font_options_copy(options) : cairo_font_options_create());
-        style->tabs.reset(gtk_text_view_get_tabs(view));
-        if (style->tabs) { char *text = pango_tab_array_to_string(style->tabs.get()); style->tab_key = text; g_free(text); }
-        return style;
-    }
-    bool same(const AccessibleRowsStyle &other) const {
-        const auto equal_matrix = [&] {
-            if (bool(matrix) != bool(other.matrix)) return false;
-            if (!matrix) return true;
-            const auto &a = *matrix, &b = *other.matrix;
-            return a.xx == b.xx && a.xy == b.xy && a.yx == b.yx && a.yy == b.yy && a.x0 == b.x0 && a.y0 == b.y0;
-        };
-        return width == other.width && indent == other.indent && wrap == other.wrap && serial == other.serial && map_serial == other.map_serial
-            && direction == other.direction && gravity == other.gravity && hint == other.hint && round == other.round
-            && dpi == other.dpi && type == other.type && language == other.language && tab_key == other.tab_key
-            && equal_matrix() && pango_font_description_equal(font.get(), other.font.get()) && cairo_font_options_equal(options.get(), other.options.get());
-    }
-};
+using AccessibleRowsStyle = NativeRowsStyle;
 std::vector<std::pair<unsigned,unsigned>> shape_accessible_rows(std::string_view text, size_t length, const AccessibleRowsStyle &style, const std::atomic_bool &cancel) {
     if (cancel.load(std::memory_order_relaxed)) return {};
     if (text.size() > G_MAXINT || length >= G_MAXINT) return {};
@@ -2752,7 +3297,7 @@ void source_accessible_text_init(GtkAccessibleTextInterface *api) {
         const auto first = editor->accessible_source(start), last = editor->accessible_source(end);
         if (!first || !last) return FALSE;
         const auto native = [&](size_t source) -> std::optional<unsigned int> {
-            auto at = std::lower_bound(editor->boundaries.begin(), editor->boundaries.end(), source);
+            auto at = canonical_native_boundary(editor->boundaries, editor->native_context_prefix, source);
             if (at == editor->boundaries.end() || *at != source) return {};
             return unsigned(at - editor->boundaries.begin());
         };
@@ -2769,7 +3314,7 @@ void source_accessible_text_init(GtkAccessibleTextInterface *api) {
         if (editor->installing || editor->grouping || editor->pending || editor->preediting || editor->ime_checkpoint) return FALSE;
         const auto position = editor->accessible_source(offset);
         if (!position) return FALSE;
-        auto at = std::lower_bound(editor->boundaries.begin(), editor->boundaries.end(), *position);
+        auto at = canonical_native_boundary(editor->boundaries, editor->native_context_prefix, *position);
         GtkAccessibleText *query = self;
         std::unique_ptr<GtkTextView, decltype(&g_object_unref)> model(nullptr, g_object_unref);
         size_t base = 0, local = 0, model_length = 0;
@@ -3065,6 +3610,7 @@ void Editor::select_all() {
         return;
     GtkTextIter first, last;
     gtk_text_buffer_get_bounds(buffer, &first, &last);
+    if (native_context_prefix) gtk_text_buffer_get_iter_at_offset(buffer, &first, int(native_context_prefix));
     const bool was_installing = std::exchange(installing, true);
     gtk_text_buffer_select_range(buffer, &first, &last);
     parked.reset();
@@ -4370,7 +4916,7 @@ void Editor::refresh_peer_highlight(PeerCaret &peer) {
     const auto high = std::min(boundaries.back(), std::max(*peer.anchor, *peer.caret));
     if (low >= high)
         return;
-    const auto first = std::lower_bound(boundaries.begin(), boundaries.end(), low);
+    const auto first = canonical_native_boundary(boundaries, native_context_prefix, low);
     const auto last = std::lower_bound(first, boundaries.end(), high);
     if (first == last)
         return;
@@ -4406,7 +4952,7 @@ void Editor::snapshot_peer_carets(GtkSnapshot *layer) {
     for (const auto &[actor, peer] : peers) {
         if (!peer.caret || *peer.caret < boundaries.front() || *peer.caret > boundaries.back())
             continue;
-        const auto found = std::lower_bound(boundaries.begin(), boundaries.end(), *peer.caret);
+        const auto found = canonical_native_boundary(boundaries, native_context_prefix, *peer.caret);
         if (found == boundaries.end())
             continue;
         GtkTextIter iter;
@@ -4709,12 +5255,20 @@ void Editor::mount(GtkWidget *root) {
         auto &editor = *static_cast<Editor *>(data);
         if (!editor.installing && !editor.ime_checkpoint &&
             (mark == gtk_text_buffer_get_insert(native) || mark == gtk_text_buffer_get_selection_bound(native))) {
+            if (editor.native_context_prefix) {
+                GtkTextIter actual; gtk_text_buffer_get_iter_at_mark(native, &actual, mark);
+                if (gtk_text_iter_get_offset(&actual) < int(editor.native_context_prefix)) {
+                    gtk_text_buffer_get_iter_at_offset(native, &actual, int(editor.native_context_prefix));
+                    const bool guarded = std::exchange(editor.installing, true);
+                    gtk_text_buffer_move_mark(native, mark, &actual); editor.installing = guarded;
+                }
+            }
             ++editor.selection_version;
             if (editor.primary_selecting && editor.parked) {
                 GtkTextIter caret; GtkTextIter clipped;
                 gtk_text_buffer_get_iter_at_mark(native, &caret, gtk_text_buffer_get_insert(native));
                 editor.parked->caret = editor.boundaries.at(gtk_text_iter_get_offset(&caret));
-                const auto anchor = std::lower_bound(editor.boundaries.begin(), editor.boundaries.end(), editor.parked->anchor);
+                const auto anchor = canonical_native_boundary(editor.boundaries, editor.native_context_prefix, editor.parked->anchor);
                 gtk_text_buffer_get_iter_at_offset(native, &clipped,
                     int(std::min(anchor, editor.boundaries.end() - 1) - editor.boundaries.begin()));
                 const bool guarded = std::exchange(editor.installing, true);
@@ -4808,6 +5362,18 @@ void Editor::mount(GtkWidget *root) {
             editor.refused = editor.grouping;
             g_signal_stop_emission_by_name(native, "delete-range");
         }
+    }), this);
+    g_signal_connect_after(buffer, "delete-range", G_CALLBACK(+[](GtkTextBuffer *native, GtkTextIter *first, GtkTextIter *end, gpointer data) {
+        auto &editor = *static_cast<Editor *>(data);
+        if (editor.installing || !editor.clear_context_after_delete || !editor.native_context_prefix
+            || editor.boundaries.size() != editor.native_context_prefix + 1 || editor.boundaries.back() != 0
+            || gtk_text_buffer_get_char_count(native) != int(editor.native_context_prefix)) return;
+        editor.clear_context_after_delete = false; editor.native_context_prefix = false;
+        const bool guarded = std::exchange(editor.installing, true);
+        editor.boundaries.assign(1, 0);
+        GtkTextIter a; GtkTextIter b; gtk_text_buffer_get_bounds(native, &a, &b); gtk_text_buffer_delete(native, &a, &b);
+        gtk_text_buffer_get_start_iter(native, first); *end = *first;
+        editor.installing = guarded;
     }), this);
 }
 
