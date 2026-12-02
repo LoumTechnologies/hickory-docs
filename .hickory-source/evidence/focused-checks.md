@@ -9460,4 +9460,27 @@ reported English and Emoji as the active keyboards. This receipt covers
 the standalone UIKit controls. Workspace Save during system composition
 and macOS system IME remain unverified.
 
+### Guard iOS workspace Save during Japanese system composition — 2026-12-02
+
+An out-of-process XCTest ran the Rust-enabled iOS workspace on the arm64
+iOS 27.0 simulator. The copied app used its original workspace executable.
+A simulator-only shim exposed the software keyboard when the text view
+gained focus. The test opened a disposable 224418-byte CRLF Markdown file
+from a loopback workspace and tapped an English `q` to create a draft.
+It then switched to Japanese Romaji and tapped `nihonn` to produce the
+system's `日本` candidate.
+
+File → Save displayed the composition refusal while the candidate remained
+available and the workspace stayed modified. A separate observer read
+the exact original file bytes on disk at that point. After XCTest tapped
+`日本`, the same Save action cleared the dirty indicator. The file
+contained one `q日本` insertion and preserved every other byte, including
+the CRLF line endings. The earlier Command-S attempt left the file
+unchanged without showing the refusal.
+
+One focused test passed with zero failures or skips. SwiftUI logged a
+state-update warning after the successful Save. The executable and
+fixture hashes, refusal and Save captures, runner and raw artifacts are
+under `target/editor-ios-workspace-ime/`.
+
 </book:doc>
