@@ -7780,4 +7780,42 @@ SDK and Rust runtime dependencies are not bundled). SHA-256: e65e12174dcc58a91e9
 Git carries the maintained implementation, diagnostics and this Mac goal. Leave
 broad regressions and post-commit monitoring to the maintainer: `just checks-status`.
 
+### Locate the long-word GTK cursor stall — 2026-12-02
+
+A focused timing interceptor now separates the native cursor stall from the
+accessible row worker on the existing long-word input (SHA-256
+`e196e91c06655e6cc10c52aaf05184f4fde58cdd53d96c389b23ab9b379a69be`).
+Linux performance counters were unavailable (`perf_event_paranoid=4`), so the
+private diagnostic wraps public Pango calls, records monotonic durations and
+retains native call stacks for calls over 20 ms. It changes no editor source.
+Treat its timing as instrumented evidence, not an uninstrumented acceptance run.
+
+The main-thread stacks identify repeated `pango_layout_get_extents` calls for
+logical extents from GTK cursor-location and move-cursor paths. Each operates on
+a 24,576-byte, 373-row layout at width 558080 Pango units; observed individual
+calls take roughly 195–263 ms. The accessible row calls run on a different
+thread. The complete timed control still verifies all 2,213 LINE ranges/bytes,
+unchanged source/revision/selection/reading position and native view release,
+but its cursor round-trip takes 866.772 ms with an 871.226 ms event-loop gap.
+
+A second private experiment caches requested extents per layout object and
+Pango layout serial. It records zero cache hits and leaves cursor dispatch at
+876.062 ms (maximum gap 880.501 ms). Both runs exit zero without timeout and
+reap their X servers. Repeated serial values alone do not establish reusable
+layout identity: this experiment does not support adding that cache to the
+editor or globally interposing Pango in production. The narrow next investigation
+is native layout construction/reuse and the size/context of the mounted
+viewport. Preserve stock geometry and text behavior while testing that path;
+do not change word wrapping merely to make this input cheaper. Production
+rendering integration and the complete native-platform goal remain open.
+
+Transfer ignored `target/editor-handoff/gtk-long-word-native-extents.tar.gz`
+separately if needed; SHA-256
+`5af8d31761f7eb95eec38ab177084faae2a6bf7ef14a59513d969745a7208148`.
+It contains timing/cache diagnostic sources and libraries, exact measured binary,
+input/oracle, runner, raw call stacks and terminal receipts. SDK and Rust runtime
+dependencies are not bundled. The earlier shared-row archive retains the matching
+maintained adapter/verifier source. Broad checks remain with the maintainer:
+`just checks-status`.
+
 </book:doc>
