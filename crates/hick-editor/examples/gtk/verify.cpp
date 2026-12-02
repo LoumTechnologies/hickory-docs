@@ -134,6 +134,30 @@ std::vector<uint8_t> capture_widget(GtkWindow *window, GtkWidget *widget,
     return pixels;
 }
 
+// Capture the fixed parent viewport from the window scene, retaining child transforms.
+std::vector<uint8_t> capture_physical_text_view(GtkWindow *window, GtkTextView *view,
+    const std::filesystem::path &path, const std::filesystem::path &scene_path) {
+    auto *parent = gtk_widget_get_parent(GTK_WIDGET(view));
+    graphene_point_t origin{0, 0}, position{};
+    require(GTK_IS_SCROLLED_WINDOW(parent) && gtk_widget_compute_point(parent, GTK_WIDGET(window), &origin, &position),
+        "Physical capture needs a direct scrolled-window viewport");
+    const auto width = gtk_widget_get_width(GTK_WIDGET(view)), height = gtk_widget_get_height(GTK_WIDGET(view));
+    const std::unique_ptr<GdkPaintable, decltype(&g_object_unref)> paintable(gtk_widget_paintable_new(GTK_WIDGET(window)), g_object_unref);
+    auto *snapshot = gtk_snapshot_new();
+    gdk_paintable_snapshot(paintable.get(), GDK_SNAPSHOT(snapshot), gtk_widget_get_width(GTK_WIDGET(window)), gtk_widget_get_height(GTK_WIDGET(window)));
+    const std::unique_ptr<GskRenderNode, decltype(&gsk_render_node_unref)> scene(gtk_snapshot_free_to_node(snapshot), gsk_render_node_unref);
+    require(bool(scene), "Could not capture the physical window scene");
+    if (!scene_path.empty()) require(gsk_render_node_write_to_file(scene.get(), scene_path.c_str(), nullptr), "Could not retain physical render nodes");
+    graphene_rect_t bounds; graphene_rect_init(&bounds, position.x, position.y, width, height);
+    const std::unique_ptr<GdkTexture, decltype(&g_object_unref)> texture(
+        gsk_renderer_render_texture(gtk_native_get_renderer(GTK_NATIVE(window)), scene.get(), &bounds), g_object_unref);
+    require(bool(texture), "Could not render the physical viewport");
+    if (!path.empty()) require(gdk_texture_save_to_png(texture.get(), path.c_str()), "Could not save the physical viewport");
+    const auto stride = size_t(gdk_texture_get_width(texture.get())) * 4;
+    std::vector<uint8_t> pixels(stride * gdk_texture_get_height(texture.get()));
+    gdk_texture_download(texture.get(), pixels.data(), stride); return pixels;
+}
+
 std::vector<uint8_t> capture_text_view(GtkWindow *window, GtkTextView *view,
                                      const std::filesystem::path &path = {}, const std::filesystem::path &scene_path = {}) {
     return capture_widget(window, GTK_WIDGET(view), path, false, scene_path);
@@ -2232,7 +2256,7 @@ void check_buffer_ends(GtkWindow *window, const std::filesystem::path &directory
 }
 
 void capture_wrapped_eof_geometry(GtkWindow *window, GtkTextView *view, GtkWidget *editor,
-                                  const PointerText &fixture, const std::filesystem::path &prefix, std::optional<size_t> source_probe = {}, std::optional<size_t> overflow_transition = {}, bool transition_before_head = false) {
+                                  const PointerText &fixture, const std::filesystem::path &prefix, std::optional<size_t> source_probe = {}, std::optional<size_t> overflow_transition = {}, bool transition_before_head = false, bool physical_raster = false) {
     settle_viewport();
     auto *buffer = gtk_text_view_get_buffer(view); GtkTextIter first, last;
     gtk_text_buffer_get_bounds(buffer, &first, &last);
@@ -2338,8 +2362,18 @@ void capture_wrapped_eof_geometry(GtkWindow *window, GtkTextView *view, GtkWidge
         }
         if (!widths.empty()) g_key_file_set_integer_list(result.get(), "geometry", "inferredPrefixWidths", widths.data(), widths.size());
     }
+    g_key_file_set_string(result.get(), "geometry", "rasterSpace", physical_raster ? "window-parent-viewport" : "widget-local");
+    g_key_file_set_string(result.get(), "geometry", "hitTestSpace", "native-widget-local");
+    if (physical_raster) {
+        graphene_point_t origin{0, 0}, position{};
+        require(gtk_widget_compute_point(gtk_widget_get_parent(GTK_WIDGET(view)), GTK_WIDGET(window), &origin, &position),
+            "Could not map the physical viewport origin");
+        g_key_file_set_double(result.get(), "geometry", "captureWindowX", position.x);
+        g_key_file_set_double(result.get(), "geometry", "captureWindowY", position.y);
+    }
     require(g_key_file_save_to_file(result.get(), (prefix.string() + ".ini").c_str(), nullptr), "Could not retain EOF geometry");
-    capture_text_view(window, view, prefix.string() + ".png", prefix.string() + ".node");
+    if (physical_raster) capture_physical_text_view(window, view, prefix.string() + ".png", prefix.string() + ".node");
+    else capture_text_view(window, view, prefix.string() + ".png", prefix.string() + ".node");
     if (editor) {
         check_text(editor, fixture.source);
         require(editor_source_offset(editor, 0).value() == head, "EOF geometry changed its source window");
@@ -2398,7 +2432,7 @@ void require_wrapped_eof_context(const std::filesystem::path &directory, std::st
     require(!raster_required || (same_size && raster_difference == 0), "Native EOF viewport raster differs from stock; inspect comparison.ini and native scenes");
 }
 
-void check_pointer_vertical(GtkWindow *window, const std::filesystem::path &directory, bool partial_only, bool fast = false, bool code = false, bool prose = false, bool late = false, bool continuous = false, bool word = false, bool geometry_only = false, std::string_view layout_context = {}, bool raster_required = false) {
+void check_pointer_vertical(GtkWindow *window, const std::filesystem::path &directory, bool partial_only, bool fast = false, bool code = false, bool prose = false, bool late = false, bool continuous = false, bool word = false, bool geometry_only = false, std::string_view layout_context = {}, bool raster_required = false, bool physical_raster = false) {
 #ifdef GDK_WINDOWING_X11
     require(GDK_IS_X11_DISPLAY(gdk_display_get_default()), "Run vertical pointer replay on an owned X11 display");
     std::string rows;
@@ -2617,7 +2651,7 @@ void check_pointer_vertical(GtkWindow *window, const std::filesystem::path &dire
                         source_probe = fixture.native_source.at(size_t(g_utf8_pointer_to_offset(fixture.display.c_str(), fixture.display.c_str() + footer)));
                         overflow_transition = fixture.native_source.at(size_t(g_utf8_pointer_to_offset(fixture.display.c_str(), fixture.display.c_str() + before + marker.size())));
                     }
-                    capture_wrapped_eof_geometry(window, view, editor, fixture, directory / (std::string("eof-") + profile), source_probe, overflow_transition, layout_context == "overflow-isolate-post" || layout_context == "implicit-bracket-numbers");
+                    capture_wrapped_eof_geometry(window, view, editor, fixture, directory / (std::string("eof-") + profile), source_probe, overflow_transition, layout_context == "overflow-isolate-post" || layout_context == "implicit-bracket-numbers", physical_raster);
                     if (editor && !layout_context.empty()) require_wrapped_eof_context(directory, layout_context, raster_required);
                     return;
                 }
@@ -6893,8 +6927,10 @@ int main(int argc, char **argv) {
             return 0;
         }
         if (argc == 4 && (std::string_view(argv[1]) == "--wrapped-eof-context-only"
-            || std::string_view(argv[1]) == "--wrapped-eof-raster-only")) {
-            const bool raster_required = std::string_view(argv[1]) == "--wrapped-eof-raster-only";
+            || std::string_view(argv[1]) == "--wrapped-eof-raster-only"
+            || std::string_view(argv[1]) == "--wrapped-eof-physical-raster-only")) {
+            const bool physical_raster = std::string_view(argv[1]) == "--wrapped-eof-physical-raster-only";
+            const bool raster_required = physical_raster || std::string_view(argv[1]) == "--wrapped-eof-raster-only";
             const std::string_view context = argv[2];
             require(context == "ltr" || context == "rtl" || context == "override" || context == "override-pop"
                 || context == "override-nested" || context == "override-rtl" || context == "override-isolate"
@@ -6907,7 +6943,7 @@ int main(int argc, char **argv) {
             require(gtk_init_check(), "GTK could not open a display");
             g_object_set(gtk_settings_get_default(), "gtk-enable-animations", FALSE, "gtk-cursor-blink", FALSE, nullptr);
             auto *window = GTK_WINDOW(gtk_window_new()); gtk_window_set_default_size(window, 560, 216);
-            check_pointer_vertical(window, directory, true, true, false, false, false, false, true, true, context, raster_required);
+            check_pointer_vertical(window, directory, true, true, false, false, false, false, true, true, context, raster_required, physical_raster);
             gtk_window_destroy(window); return 0;
         }
         if (argc == 3 && std::string_view(argv[1]) == "--wrapped-eof-geometry-only") {

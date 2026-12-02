@@ -378,6 +378,87 @@ Wayland, and other explicitly unverified cases in the record remain visible
 follow-ups. Platform variants such as Android ARM/16 KB pages are additional
 unverified configurations, not evidence that the tested x86_64 emulator failed.
 
+### Separate native wrapped-row raster correction from widget movement — 2026-12-01
+
+Full-goal review confirms an important remaining Linux requirement: native
+oversized wrapped-paragraph layout is still not integrated in the shipping GTK
+adapter. Accessible LINE parity does not establish rendered-row or hit-test
+parity. A current `4c6659303` adapter replay of the LTR EOF case fails global
+rows, pointer source and the 12-point native hit grid, with 50,137 different
+pixels in the new physical capture. This is an unfixed product requirement,
+not an intentional difference or a passing negative product test.
+
+The maintained verifier adds
+`--wrapped-eof-physical-raster-only CONTEXT NEW_DIRECTORY`. It snapshots the
+owning window and clips the fixed scrolled-window viewport rather than relying
+on a widget-local paintable that can normalize allocation transforms. It retains
+native scenes, exact crop origin and separate raster/hit-test coordinate-space
+metadata. Existing context/range and strict RGBA gates remain active. A private
+stock-versus-stock control passes all gates and has zero different pixels;
+its second capture is explicitly a stock control, not Hickory acceptance.
+
+A separate, older native-row-cache/prefix-context candidate was relinked with
+the current ffi-only Rust library for a focused rendering experiment. No such
+layout code was copied into the shipping adapter. Whole-widget fractional
+translation aligns text but moves the native caret/background too: the corrected
+RTL offset leaves 547 different pixels, comprising the bottom edge and caret.
+A private GSK snapshot walker instead translates text nodes while retaining the
+native background, caret, clip and widget allocations. With a manual RTL offset
+it matches the whole viewport exactly. Its handled scene shapes are limited;
+this is not an arbitrary GSK-scene or style solution.
+
+The final private variant derives the offset from the omitted-row Pango origin
+and the difference between full/native-slice integer heights. GTK rounds each
+paragraph's height separately: rounding one combined Pango layout gave the wrong
+full height, 25,826 pixels, and failed with 37,777 differing pixels. Separately
+measuring/rounding the oversized paragraph and terminal empty paragraph gives
+25,827 and the correct correction. No reference screenshot or fixture offset
+constant is used in the final automatic calculation.
+
+| Candidate case | Omitted origin px | Full / slice height px | Derived text offset px | Different pixels |
+| --- | ---: | ---: | ---: | ---: |
+| LTR | 22,768.6953125 | 25,827 / 3,058 | -0.3046875 | 0 |
+| Strong RTL with Latin suffix | 22,768.6953125 | 25,827 / 3,058 | -0.3046875 | 0 |
+| RTL numeric body | 16,420.697265625 | 19,417 / 2,996 | -0.302734375 | 0 |
+
+All three candidate runs pass the global row, native pointer-source, 12-point hit
+grid, zero-advance prefix and strict physical RGBA gates, including the native
+caret. The zero-text-offset control still passes geometry but fails raster with
+31,724 different pixels. All eleven archived principal runs terminate without
+timeout and reap their X servers: scoped candidates/stock control exit zero;
+shipping and deliberately incorrect rendering candidates exit one as recorded.
+Images and native scenes were inspected, and an independent PNG-byte audit
+reproduces every recorded pixel count.
+
+Keep the distinction between this prototype and a product fix. It is a plain
+X11/Cairo, fixed-font, single oversized paragraph at EOF experiment. The automatic
+calculation currently requires a cache covering source zero through EOF and a
+slice ending at EOF; these are not a complete general-paragraph admission policy.
+The walker handles observed container/transform/clip/text nodes and does not
+cover arbitrary wrappers. The
+old prefix-context candidate is not the current transaction/accessibility host.
+Port and verify the layout cache/context/rendering mechanism in current owning
+source before calling the GTK gap fixed. Extend to general document positions,
+paragraphs, brackets, native tags/fonts/scales, selection painting, geometry,
+editing/IME/peers and capability-arrival/lifetime checks. Existing hit grids are
+native widget-local queries, not a new transformed physical-pointer acceptance
+claim. Other required platforms remain in the full goal above.
+
+Transfer ignored `target/editor-handoff/gtk-text-only-row-phase.tar.gz`
+separately (167 payloads; SHA-256
+`3aa70e1e57823dce5e3a1589af31e85bd41acfd39b977805330a4901347d5ed8`).
+It retains current oracle/source and its stock-only control, exact private
+candidates, both Rust libraries, raw scenes/PNGs/state, failed derivations,
+summary/auditor, source-generation/link/runner helpers and inspected GTK source.
+Dependencies are not bundled. The current oracle uses its flag above with
+`CONTEXT=ltr` on a prepared Linux X11 host. The private final candidate uses
+`HICKORY_NATIVE_TEXT_PHASE=auto HICKORY_NATIVE_PREFIX_RISE=0` with the archived
+`hickory-gtk-context-receipt.py` helper and `--wrapped-eof-raster-only`; these
+prototype settings are not application preferences. Audit archived named runs
+from the extraction root with `python3 helpers/hickory-audit-text-phase.py`.
+The overall goal remains open. Broad regressions and post-commit monitoring stay
+with the maintainer: `just checks-status`.
+
 ### Keep cancellation final after GTK language reversion — 2026-12-01
 
 The maintained `--accessibility-language-cancel INPUT NEW_DIRECTORY` witness
