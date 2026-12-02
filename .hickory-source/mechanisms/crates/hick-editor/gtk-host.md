@@ -15915,6 +15915,14 @@ fixture's independent Unicode/CRLF map. Set `HICKORY_TEST_MIDDLE_INPUT` to an
 oversized single-paragraph UTF-8 file to replace the built-in fixture; the input
 must satisfy the same no-NUL and paired-CRLF rules. Each native receipt retains
 its path, byte length and SHA-256 so a custom replay identifies the actual input.
+Set `HICKORY_TEST_MIDDLE_FONT_SIZE` to an integer from 2 through 32 to exercise
+viewport density in native CSS pixels. Apply the same temporary provider to both
+stock and embedded views, remove it on scope exit, and record requested/effective
+font, actual viewport dimensions and mounted character count. A small font can
+expose a source window that has insufficient trailing text to align the requested
+caret or fill the viewport. Keep exact hit/cursor/raster comparisons and source
+checks intact; a latency improvement cannot justify a smaller window that fails
+those comparisons.
 Allow native work to settle before
 finding the requested source position, without requiring a particular hidden
 prefix or layout-cache implementation.
@@ -15979,6 +15987,19 @@ void check_native_prefix_edits(GtkWidget *editor, GtkTextView *view, const std::
 <gtkhost:copy id="editor-gtk-middle-mount">
 void check_wrapped_middle(GtkWindow *window, const std::filesystem::path &directory, bool prefix_edits=false) {
     require(std::filesystem::create_directory(directory), "Supply a new middle receipt directory");
+    struct ProbeFont {
+        GdkDisplay *display=nullptr;GtkCssProvider *provider=nullptr;
+        ~ProbeFont() { if(provider) { gtk_style_context_remove_provider_for_display(display,GTK_STYLE_PROVIDER(provider));g_object_unref(provider); } }
+    } font;
+    const char *font_size=g_getenv("HICKORY_TEST_MIDDLE_FONT_SIZE");
+    if(font_size) {
+        size_t parsed=0;const auto size=std::stoi(font_size,&parsed);
+        require(parsed==std::strlen(font_size) && size>=2 && size<=32,"Middle font size outside focused bounds");
+        font.display=gdk_display_get_default();font.provider=gtk_css_provider_new();
+        const auto css="textview { font-size: "+std::to_string(size)+"px; }";
+        gtk_css_provider_load_from_data(font.provider,css.c_str(),-1);
+        gtk_style_context_add_provider_for_display(font.display,GTK_STYLE_PROVIDER(font.provider),GTK_STYLE_PROVIDER_PRIORITY_APPLICATION);
+    }
     std::string source = "مرحبا A(";
     for (int n = 0; n < 6000; ++n) source += "alpha beta gamma delta epsilon ";
     source += ") אב\r\n";
@@ -16069,6 +16090,10 @@ native geometry; it is not a responsiveness or physical-pointer-input test.
             << "\nvisibleY=" << visible.y << "\nyalign=" << yalign << "\nreadinessPolls=" << readiness_polls << "\n";
         receipt << "input=" << (input_path ? input_path : "built-in-rtl") << "\ninputBytes=" << source.size()
             << "\ninputSha256=" << input_sha256 << "\n";
+        auto *description=pango_font_description_to_string(pango_context_get_font_description(gtk_text_view_get_ltr_context(view)));
+        receipt << "requestedFontSize=" << (font_size ? font_size : "default") << "\nfont=" << description
+            << "\nvisibleWidth=" << visible.width << "\nvisibleHeight=" << visible.height
+            << "\nmountedNativeScalars=" << gtk_text_buffer_get_char_count(buffer) << "\n";g_free(description);
         for (auto hit : hits) receipt << "hit=" << hit << "\n";
         for (auto cursor : cursors) receipt << "cursor=" << cursor << "\n";
 </gtkhost:copy>

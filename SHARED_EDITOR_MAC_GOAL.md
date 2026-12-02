@@ -378,6 +378,58 @@ Wayland, and other explicitly unverified cases in the record remain visible
 follow-ups. Platform variants such as Android ARM/16 KB pages are additional
 unverified configurations, not evidence that the tested x86_64 emulator failed.
 
+### Guard native GTK viewport density before shrinking mounted text — 2026-12-02
+
+The maintained middle witness now accepts `HICKORY_TEST_MIDDLE_FONT_SIZE` as an
+integer from 2 through 32 CSS pixels. It applies one scoped font provider to stock
+and Hickory and removes it on scope exit. Receipts retain requested/effective
+font, actual visible width/height and mounted native character count alongside
+the independent input hash, hit grid, strong/weak cursor and physical raster.
+This exercises native viewport density without weakening geometry assertions.
+The 2–32 input range is a diagnostic facility, not evidence that every size passes.
+
+A matched long-word API experiment tests the unresolved main-thread stall. With
+the maintained 24,576-unit ordinary wrapped window, native cursor round-trip
+dispatch takes 853.459 ms and the maximum event-loop gap is 857.832 ms. A private
+one-line change caps ordinary oversized WORD_CHAR windows at 8,192 units;
+dispatch drops to 114.275 ms and the gap to 118.058 ms. Both processes still match
+all 2,213 LINE ranges and exact UTF-8 bytes against the separate native oracle,
+with exact source/revision/selection/reading and native release checks. The small
+window also passes the default-font RTL middle/prefix-edit witness. These timings
+use native action signals with the AT-SPI backend, not physical-key latency.
+
+The dense-font control rejects that shortcut. At `monospace 4px` in the same
+546×216 viewport, the maintained build matches stock hit grid, cursor rectangles
+and physical RGBA exactly, then passes prefix typing/deletion/history checks.
+It mounts 24,580 native characters including the four zero-source controls. The
+8,192-unit candidate mounts 8,196 characters and fails the strict cursor test:
+hit grid differs, the caret shifts from y=0 to y=84, and 78,646 physical pixels
+differ. Its trailing source window cannot represent the same requested viewport.
+Both the final default and 4px maintained controls pass; the final smaller-window
+negative control exits one as expected. All final processes have their expected
+terminal exit, no timeout and an owned X server exit zero. The exact maintained
+evaluator is used for both final production and candidate comparisons.
+
+The fixed smaller-window change is not promoted. Only the font-scale witness and
+its receipts enter maintained source. A responsive replacement must account for
+actual viewport/font density and preserve trailing source coverage, caret/reading
+position, selection and native row context; include resize/style-arrival and
+scrolling controls before adopting it. Combining clusters, nonuniform glyph
+width and unknown pre-allocation geometry also need explicit treatment. The
+long-word stall therefore remains unresolved despite the private latency gain.
+These are fixed X11/Cairo GTK 4.22.4/Pango 1.57 results; more scripts/fonts/backends,
+real-service IME/peer arrival and the original Apple/Windows/full-editor goal
+remain open.
+
+Transfer ignored `target/editor-handoff/gtk-dense-window-budget-control.tar.gz`
+separately if needed; SHA-256
+`b8172b101afb66592fa8f54c1cf437edaf9d18bebbbdcd124bd6b01d0271df80`.
+It retains source/binaries, input/oracle, latency and font-scale receipts/images,
+run/build helpers and a hash manifest. The overwritten measured baseline binary
+was recovered from the previous cancellation archive and its SHA-256 matches the
+original run receipt. SDK/Rust runtime dependencies are not bundled. Leave broad
+post-commit monitoring to the maintainer through `just checks-status`.
+
 ### Cancel obsolete native GTK rendering rows and recover after style restoration — 2026-12-02
 
 The maintained native rendering worker now owns a per-request atomic cancellation
