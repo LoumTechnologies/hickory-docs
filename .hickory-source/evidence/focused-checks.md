@@ -9070,4 +9070,32 @@ isolate memory attributable to each input. The full samples, commands and
 input hashes are in `target/editor-ios-workloads.ilxLzn/`. Stock UITextView
 comparisons and real keyboard composition remain open.
 
+### Verify UIKit workspace previews and late capabilities — 2026-12-02
+
+The Rust-enabled iOS workspace ran four hosted XCTest cases on the arm64
+iOS 27.0 simulator. The first group exposed a timing flaw in the opening
+grid test. The grid subview could exist before UIKit reported a source
+anchor. The test passed alone. After laying out the mounted editor and
+requiring a concrete source anchor before comparing it, the group passed.
+
+The final four-case group passed with zero skips or failures. It checked
+reuse of the opening grid after the complete parse, edit and Undo in a
+distant table through the WebKit spreadsheet, retention of the mounted
+editor and exact draft, and viewport-scoped inline equations. The
+equation test now waits for rendered KaTeX HTML and checks the original
+TeX annotation for each of the two visible equations. Its selection,
+window, detachment and exact source assertions remain active. The result
+bundle is `target/editor-ios-workloads.ilxLzn/UIKitWorkspaceKaTeX.xcresult`.
+
+Two additional gated startup workflows passed in the hosted app. The
+requested Python source was editable before the language provider
+released diagnostics. Native Paste, view identity, selection, scroll,
+dirty state and Undo/Redo survived the arrival of current diagnostics.
+The second workflow held file-tree authority while the requested source
+was already mounted and checked the late permission state on the same
+view. Both cases used the regular UIKit route for the small source.
+Their result bundles and receipts are under
+`target/editor-ios-workloads.ilxLzn/startup/`. The read-only first preview
+of files that need a bounded Rust source window remains a separate gap.
+
 </book:doc>

@@ -2136,8 +2136,13 @@ extension UIKitParityAcceptanceTests {
         for _ in 0..<500 where grid() == nil { try await Task.sleep(for: .milliseconds(10)) }
         let opening = try XCTUnwrap(grid())
         let surface = try XCTUnwrap(buffer.mobileRustEditor?.surface)
+        // The opening grid can be attached before UIKit lays out its editor.
+        // Establish a real source position before comparing the two views.
+        window.layoutIfNeeded()
+        surface.view.layoutIfNeeded()
+        surface.editor.layoutIfNeeded()
         let selection = surface.sourceSelection
-        let top = surface.topVisibleSourceOffset
+        let top = try XCTUnwrap(surface.topVisibleSourceOffset)
         XCTAssertFalse(exactUTF8(buffer.inlineMarkup.source, source))
         XCTAssertNil(spreadsheet(opening))
         for _ in 0..<1_000 {
@@ -2401,15 +2406,27 @@ extension UIKitParityAcceptanceTests {
         func renderer(at offset: Int) -> UIView? {
             editor.subviews.first { $0.accessibilityIdentifier == "rust-inline-equation:\(offset + 1)" }
         }
-        func waitForRenderer(at offset: Int) async throws -> UIView {
+        func webView(in view: UIView) -> WKWebView? {
+            if let web = view as? WKWebView { return web }
+            return view.subviews.lazy.compactMap { webView(in: $0) }.first
+        }
+        func waitForRenderer(at offset: Int, formula: String) async throws -> UIView {
             for _ in 0..<500 {
-                if let view = renderer(at: offset), view.alpha == 1, view.frame.intersects(editor.bounds) { return view }
+                if let view = renderer(at: offset), view.alpha == 1, view.frame.intersects(editor.bounds),
+                   let web = webView(in: view),
+                   let rendered = try? await web.evaluateJavaScript("""
+                     document.querySelector('.katex .katex-html') &&
+                       document.querySelector('.katex annotation[encoding="application/x-tex"]')?.textContent
+                     """),
+                   rendered as? String == formula {
+                    return view
+                }
                 try await Task.sleep(for: .milliseconds(25))
             }
-            XCTFail("No visible equation at \(offset). Viewport \(editor.bounds), source \(String(describing: surface.visibleInlineSourceRange())), renderer \(String(describing: renderer(at: offset)?.frame)).")
+            XCTFail("No visible KaTeX output for \(formula) at \(offset). Viewport \(editor.bounds), source \(String(describing: surface.visibleInlineSourceRange())), renderer \(String(describing: renderer(at: offset)?.frame)).")
             return try XCTUnwrap(renderer(at: offset))
         }
-        let first = try await waitForRenderer(at: nearOffset)
+        let first = try await waitForRenderer(at: nearOffset, formula: "a^2")
         XCTAssertTrue(first.frame.intersects(editor.bounds))
         XCTAssertFalse(try XCTUnwrap(surface.visibleInlineSourceRange()).contains(farOffset))
         XCTAssertNil(renderer(at: farOffset))
@@ -2417,7 +2434,7 @@ extension UIKitParityAcceptanceTests {
         let selection = surface.sourceSelection
         let fraction = (Double(farOffset) + 0.5) / Double(snapshot.length)
         XCTAssertTrue(surface.scroll(toDocumentFraction: fraction))
-        let second = try await waitForRenderer(at: farOffset)
+        let second = try await waitForRenderer(at: farOffset, formula: "b^2")
         XCTAssertTrue(second.frame.intersects(editor.bounds))
         XCTAssertNil(first.superview)
         XCTAssertEqual(surface.mountedSourceRange, mounted)
