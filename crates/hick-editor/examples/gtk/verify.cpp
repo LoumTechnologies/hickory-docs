@@ -7304,6 +7304,11 @@ void measure_wrapped_input(GtkWindow *window, const std::filesystem::path &input
         const std::unique_ptr<HickEditorSnapshot,decltype(&hick_editor_release)> revision(hick_editor_preview_replace(editor_snapshot(editor),0,0,nullptr,0),hick_editor_release);
         HickEditorRange range;require(hick_editor_utf8_range(revision.get(),target,target,&range)==HICK_EDITOR_OK,"Could not map wrapped insertion byte");auto expected=source;expected.insert(range.start,"Z");
         for(const bool undo:{false,true}) {
+            if(undo && interruption && name=="quarter-ready") {
+                require(editor_reveal(editor,target+1),"Could not refresh edited source before fallback Undo");
+                ready();paint_input(target+1,directory/(name+"-edited-refresh.png"));
+                g_key_file_set_boolean(receipt.get(),name.c_str(),"editedRowsCompleteBeforeUndo",TRUE);save();
+            }
             const auto group=name+(undo ? "-undo" : "-type");Pulse pulse;const auto began=g_get_monotonic_time();
             if(undo)require(gtk_widget_activate_action(GTK_WIDGET(view),"text.undo",nullptr),"Wrapped input Undo is unavailable");
             else {

@@ -3026,6 +3026,39 @@ bool Editor::restore(const Checkpoint &point) {
         return false;
     snapshot.reset(hick_editor_snapshot(source.get()));
     rich_changed();
+</gtkhost:copy>
+
+A successful history restore proves that the current document has exactly the
+checkpoint's source. The editor may still hold complete native rows for that
+same immutable checkpoint: typing changed the published revision, but did not
+necessarily discard this active layout. Rebind those existing rows to the new
+restored revision only when source identity, native style and both rendering and
+scalar-row completeness match. This shortcut happens after the authoritative
+restore succeeds; ordinary edits never gain permission to reuse stale rows.
+Cancel an obsolete worker and retain the existing token/source checks on its
+completion. No row arrays or source snapshots are added to history or a new cache.
+
+<gtkhost:copy id="editor-gtk-native-history-reuse">
+    const auto style=NativeRowsStyle::capture(view);
+    if(style && !code_wrap && !prose_wrap && gtk_text_view_get_wrap_mode(view)!=GTK_WRAP_NONE
+        && native_rows && native_rows_source && native_rows_style && native_rows->context_complete && native_rows->scalar_rows_complete
+        && hick_editor_snapshot_matches(native_rows_source.get(),point.source.get()) && native_rows_style->same(*style)) {
+        cancel_native_rows("trusted-history-restore");
+        native_rows_source=retain_source();native_rows_used=false;native_rows_dirty=true;
+        g_object_set_data(G_OBJECT(view),"hickory-test-native-rows",GSIZE_TO_POINTER(native_rows->starts.size()+1));
+        g_object_set_data(G_OBJECT(view),"hickory-test-native-complete",GINT_TO_POINTER(2));
+        g_object_set_data_full(G_OBJECT(view),"hickory-test-native-hash",g_strdup(native_rows->audit_hash.c_str()),g_free);
+        g_object_set_data(G_OBJECT(view),"hickory-test-native-result",GINT_TO_POINTER(2));
+        if(g_getenv("HICKORY_EDITOR_TRACE_LAYOUT"))g_printerr("NATIVE_RESTORE_REUSE rows=%zu\n",native_rows->starts.size());
+    }
+</gtkhost:copy>
+
+Project the restored checkpoint through the same guarded source window, selection
+and reading path. Missing, incomplete, differently styled or foreign-source
+metadata follows normal background preparation. Keep the existing failure path,
+action boundaries and actor-local history rules.
+
+<gtkhost:copy id="editor-gtk-history-actions">
     return show_checkpoint(point);
 }
 
@@ -16986,6 +17019,11 @@ or a real system input method.
         const std::unique_ptr<HickEditorSnapshot,decltype(&hick_editor_release)> revision(hick_editor_preview_replace(editor_snapshot(editor),0,0,nullptr,0),hick_editor_release);
         HickEditorRange range;require(hick_editor_utf8_range(revision.get(),target,target,&range)==HICK_EDITOR_OK,"Could not map wrapped insertion byte");auto expected=source;expected.insert(range.start,"Z");
         for(const bool undo:{false,true}) {
+            if(undo && interruption && name=="quarter-ready") {
+                require(editor_reveal(editor,target+1),"Could not refresh edited source before fallback Undo");
+                ready();paint_input(target+1,directory/(name+"-edited-refresh.png"));
+                g_key_file_set_boolean(receipt.get(),name.c_str(),"editedRowsCompleteBeforeUndo",TRUE);save();
+            }
             const auto group=name+(undo ? "-undo" : "-type");Pulse pulse;const auto began=g_get_monotonic_time();
             if(undo)require(gtk_widget_activate_action(GTK_WIDGET(view),"text.undo",nullptr),"Wrapped input Undo is unavailable");
             else {
@@ -17008,7 +17046,8 @@ or a real system input method.
 Finish by awaiting complete current native rows and comparing the original
 first-visible source glyph and both pixel insets after Undo. For the optional
 `HICKORY_TEST_WRAPPED_INTERRUPT=cursor` scene, move the cursor after quarter Undo
-while rows are still pending: preserve that newer cursor's vertical position
+after first completing a projection of the edited source. Undo must reject that
+foreign layout; while replacement rows are pending, preserve the newer cursor's vertical position
 instead of reinstating the old reading checkpoint. Retain this intentional anchor
 change in the receipt, validate the latest source selection and release the native
 view through a weak reference. These scoped checks do not establish every font,
@@ -18085,7 +18124,7 @@ if __name__ == '__main__':
 <gtkhost:file path="crates/hick-editor/examples/gtk/verify_atspi_events.py"><gtkhost:paste select="#editor-gtk-atspi-event-processes"/><gtkhost:paste select="#editor-gtk-atspi-event-driver"/></gtkhost:file>
 
 <gtkhost:file path="crates/hick-editor/examples/gtk/rust_editor.hpp"><gtkhost:paste select="#editor-gtk-interface"/></gtkhost:file>
-<gtkhost:file path="crates/hick-editor/examples/gtk/rust_editor.cpp"><gtkhost:paste select="#editor-gtk-window"/><gtkhost:paste select="#editor-gtk-native-text"/><gtkhost:paste select="#editor-gtk-editor-state-types"/><gtkhost:paste select="#editor-gtk-native-context-boundaries"/><gtkhost:paste select="#editor-gtk-native-row-boundaries"/><gtkhost:paste select="#editor-gtk-native-row-visitor"/><gtkhost:paste select="#editor-gtk-native-row-chunks"/><gtkhost:paste select="#editor-gtk-native-row-state"/><gtkhost:paste select="#editor-gtk-editor"/><gtkhost:paste select="#editor-gtk-head-window-admission"/><gtkhost:paste select="#editor-gtk-prepared-window-admission"/><gtkhost:paste select="#editor-gtk-native-row-reachability"/><gtkhost:paste select="#editor-gtk-mounted-projection"/><gtkhost:paste select="#editor-gtk-document-coordinates"/><gtkhost:paste select="#editor-gtk-edits"/><gtkhost:paste select="#editor-gtk-scroll"/><gtkhost:paste select="#editor-gtk-native-row-request"/><gtkhost:paste select="#editor-gtk-native-explicit-context"/><gtkhost:paste select="#editor-gtk-native-bidi-runs"/><gtkhost:paste select="#editor-gtk-native-row-metrics"/><gtkhost:paste select="#editor-gtk-native-prefix-style"/><gtkhost:paste select="#editor-gtk-native-row-reconcile"/><gtkhost:paste select="#editor-gtk-native-scroll-follow"/><gtkhost:paste select="#editor-gtk-paragraph-projection"/><gtkhost:paste select="#editor-gtk-native-wrap"/><gtkhost:paste select="#editor-gtk-balanced-prose"/><gtkhost:paste select="#editor-gtk-prose-measurements"/><gtkhost:paste select="#editor-gtk-prose-restrictions"/><gtkhost:paste select="#editor-gtk-wrap-reading"/><gtkhost:paste select="#editor-gtk-history"/><gtkhost:paste select="#editor-gtk-native-text-quantization"/><gtkhost:paste select="#editor-gtk-native-history-widget"/><gtkhost:paste select="#editor-gtk-accessible-semantics"/><gtkhost:paste select="#editor-gtk-accessible-semantic-edits"/><gtkhost:paste select="#editor-gtk-accessible-logical-worker"/><gtkhost:paste select="#editor-gtk-accessible-visual-rows"/><gtkhost:paste select="#editor-gtk-accessible-semantic-queries"/><gtkhost:paste select="#editor-gtk-accessible-source"/><gtkhost:paste select="#editor-gtk-accessible-queries"/><gtkhost:paste select="#editor-gtk-accessible-attributes"/><gtkhost:paste select="#editor-gtk-accessible-actions"/><gtkhost:paste select="#editor-gtk-ime"/><gtkhost:paste select="#editor-gtk-clipboard"/><gtkhost:paste select="#editor-gtk-find"/><gtkhost:paste select="#editor-gtk-tables"/><gtkhost:paste select="#editor-gtk-equations"/><gtkhost:paste select="#editor-gtk-mathjax"/><gtkhost:paste select="#editor-gtk-collaboration"/><gtkhost:paste select="#editor-gtk-presence"/><gtkhost:paste select="#editor-gtk-mount"/><gtkhost:paste select="#editor-gtk-paragraph-api"/><gtkhost:paste select="#editor-gtk-wrap-api"/></gtkhost:file>
+<gtkhost:file path="crates/hick-editor/examples/gtk/rust_editor.cpp"><gtkhost:paste select="#editor-gtk-window"/><gtkhost:paste select="#editor-gtk-native-text"/><gtkhost:paste select="#editor-gtk-editor-state-types"/><gtkhost:paste select="#editor-gtk-native-context-boundaries"/><gtkhost:paste select="#editor-gtk-native-row-boundaries"/><gtkhost:paste select="#editor-gtk-native-row-visitor"/><gtkhost:paste select="#editor-gtk-native-row-chunks"/><gtkhost:paste select="#editor-gtk-native-row-state"/><gtkhost:paste select="#editor-gtk-editor"/><gtkhost:paste select="#editor-gtk-head-window-admission"/><gtkhost:paste select="#editor-gtk-prepared-window-admission"/><gtkhost:paste select="#editor-gtk-native-row-reachability"/><gtkhost:paste select="#editor-gtk-mounted-projection"/><gtkhost:paste select="#editor-gtk-document-coordinates"/><gtkhost:paste select="#editor-gtk-edits"/><gtkhost:paste select="#editor-gtk-scroll"/><gtkhost:paste select="#editor-gtk-native-row-request"/><gtkhost:paste select="#editor-gtk-native-explicit-context"/><gtkhost:paste select="#editor-gtk-native-bidi-runs"/><gtkhost:paste select="#editor-gtk-native-row-metrics"/><gtkhost:paste select="#editor-gtk-native-prefix-style"/><gtkhost:paste select="#editor-gtk-native-row-reconcile"/><gtkhost:paste select="#editor-gtk-native-scroll-follow"/><gtkhost:paste select="#editor-gtk-paragraph-projection"/><gtkhost:paste select="#editor-gtk-native-wrap"/><gtkhost:paste select="#editor-gtk-balanced-prose"/><gtkhost:paste select="#editor-gtk-prose-measurements"/><gtkhost:paste select="#editor-gtk-prose-restrictions"/><gtkhost:paste select="#editor-gtk-wrap-reading"/><gtkhost:paste select="#editor-gtk-history"/><gtkhost:paste select="#editor-gtk-native-history-reuse"/><gtkhost:paste select="#editor-gtk-history-actions"/><gtkhost:paste select="#editor-gtk-native-text-quantization"/><gtkhost:paste select="#editor-gtk-native-history-widget"/><gtkhost:paste select="#editor-gtk-accessible-semantics"/><gtkhost:paste select="#editor-gtk-accessible-semantic-edits"/><gtkhost:paste select="#editor-gtk-accessible-logical-worker"/><gtkhost:paste select="#editor-gtk-accessible-visual-rows"/><gtkhost:paste select="#editor-gtk-accessible-semantic-queries"/><gtkhost:paste select="#editor-gtk-accessible-source"/><gtkhost:paste select="#editor-gtk-accessible-queries"/><gtkhost:paste select="#editor-gtk-accessible-attributes"/><gtkhost:paste select="#editor-gtk-accessible-actions"/><gtkhost:paste select="#editor-gtk-ime"/><gtkhost:paste select="#editor-gtk-clipboard"/><gtkhost:paste select="#editor-gtk-find"/><gtkhost:paste select="#editor-gtk-tables"/><gtkhost:paste select="#editor-gtk-equations"/><gtkhost:paste select="#editor-gtk-mathjax"/><gtkhost:paste select="#editor-gtk-collaboration"/><gtkhost:paste select="#editor-gtk-presence"/><gtkhost:paste select="#editor-gtk-mount"/><gtkhost:paste select="#editor-gtk-paragraph-api"/><gtkhost:paste select="#editor-gtk-wrap-api"/></gtkhost:file>
 <gtkhost:file path="crates/hick-editor/examples/gtk/mathjax_equation.cjs"><gtkhost:paste select="#editor-gtk-mathjax-helper"/></gtkhost:file>
 <gtkhost:file path="crates/hick-editor/examples/gtk/editor_room.hpp"><gtkhost:paste select="#editor-gtk-room-interface"/></gtkhost:file>
 <gtkhost:file path="crates/hick-editor/examples/gtk/editor_room.cpp"><gtkhost:paste select="#editor-gtk-room-transport"/></gtkhost:file>

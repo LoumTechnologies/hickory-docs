@@ -386,6 +386,29 @@ Wayland, and other explicitly unverified cases in the record remain visible
 follow-ups. Platform variants such as Android ARM/16 KB pages are additional
 unverified configurations, not evidence that the tested x86_64 emulator failed.
 
+### Reuse active GTK layout for exact history restoration — 2026-12-02
+
+After successful source-authorized Undo, the editor can reuse complete active
+native rows when checkpoint source identity and current native style match.
+No new cache or per-history layout retention is introduced. Foreign, incomplete
+or differently styled rows retain normal preparation and completion guards.
+
+The serial long-word sample reduces Undo dispatch from 185 to 25 ms and the
+paint/capture/caret endpoint from 590 to 134 ms. The 15 MB four-position profile
+finishes in about 11 s instead of the prior 36 s, preserving bytes, selection,
+reading and native-view release. The fallback probe first completes layout for
+edited text: Undo rejects that foreign result, rebuilds, and preserves a newer
+cursor move. That fallback remains slow; these results do not finish the overall
+performance or native-host goal.
+
+See the [focused evidence](.hickory-source/evidence/focused-checks.md) and transfer
+`target/editor-handoff/gtk-active-history-layout.tar.gz` separately; SHA-256
+`c25b47289dc76714338067733c140403808efd220aac327d1e845f40f8196300`.
+The archive includes baseline/current sources and binaries, hashes, raw receipts,
+captures, inputs and helpers. SDK/Rust dependencies remain separate. Native
+Mac/iOS/Windows checks still need their appropriate hosts. Monitor broad checks
+with `just checks-status`.
+
 ### Reduce prepared GTK middle-window input cost — 2026-12-02
 
 The native WORD_CHAR renderer now admits a smaller middle window only when

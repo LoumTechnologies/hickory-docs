@@ -2327,6 +2327,18 @@ bool Editor::restore(const Checkpoint &point) {
         return false;
     snapshot.reset(hick_editor_snapshot(source.get()));
     rich_changed();
+    const auto style=NativeRowsStyle::capture(view);
+    if(style && !code_wrap && !prose_wrap && gtk_text_view_get_wrap_mode(view)!=GTK_WRAP_NONE
+        && native_rows && native_rows_source && native_rows_style && native_rows->context_complete && native_rows->scalar_rows_complete
+        && hick_editor_snapshot_matches(native_rows_source.get(),point.source.get()) && native_rows_style->same(*style)) {
+        cancel_native_rows("trusted-history-restore");
+        native_rows_source=retain_source();native_rows_used=false;native_rows_dirty=true;
+        g_object_set_data(G_OBJECT(view),"hickory-test-native-rows",GSIZE_TO_POINTER(native_rows->starts.size()+1));
+        g_object_set_data(G_OBJECT(view),"hickory-test-native-complete",GINT_TO_POINTER(2));
+        g_object_set_data_full(G_OBJECT(view),"hickory-test-native-hash",g_strdup(native_rows->audit_hash.c_str()),g_free);
+        g_object_set_data(G_OBJECT(view),"hickory-test-native-result",GINT_TO_POINTER(2));
+        if(g_getenv("HICKORY_EDITOR_TRACE_LAYOUT"))g_printerr("NATIVE_RESTORE_REUSE rows=%zu\n",native_rows->starts.size());
+    }
     return show_checkpoint(point);
 }
 

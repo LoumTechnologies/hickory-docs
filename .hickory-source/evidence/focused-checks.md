@@ -8413,4 +8413,64 @@ and ownership audit pass. Undo, full-paragraph preparation, memory, broader inpu
 and native Apple/Windows checks remain part of the open goal. Monitor broad
 post-commit checks with `just checks-status`.
 
+### Reuse already active GTK layout after trusted history restoration — 2026-12-02
+
+A successful ordinary history restore can return to the exact immutable source
+whose complete native rows the editor still holds. The adapter now rebinds those
+existing rows to the newly restored revision only after `hick_editor_restore`
+succeeds, both rendering/scalar completeness flags hold, the active source matches
+the checkpoint source, and copied native style matches the current control.
+Obsolete workers are cancelled and their existing completion guards remain in
+force. Missing, foreign, incomplete or differently styled data follows normal
+background preparation. This reuses existing ownership; it adds no cache or row
+arrays/source snapshots to history. Ordinary edits cannot rebind stale metadata.
+
+The first exploratory candidate included a bounded extra cache. Its traces showed
+only active-layout hits and no cache storage. The final implementation removes
+that unused machinery and uses only the already-held result. Active metadata can
+therefore be reused even for the large Unicode case without adding a retained
+copy. This is conditional reuse, not an all-Undo latency guarantee or isolated
+memory measurement.
+
+Serial focused long-word observations compare the preserved `20ea677e5` binary
+with current code. At source offset 41,001, Undo dispatch falls from 184.537 to
+25.250 ms; through GTK after-paint, offscreen capture and onscreen caret checking
+falls from 590.150 to 134.474 ms. The maximum action/capture heartbeat gap falls
+from 374.092 to 52.349 ms. Native text remains at 8,194 scalars instead of rebuilding
+24,576. Additional current-row wait falls from 1.104 s to 2 microseconds. Source
+bytes, authored selection, first-visible source glyph and both pixel insets stay
+exact. These are individual native API/capture observations with animation/blink
+disabled, not physical-key, system-IME, percentile or compositor timing evidence.
+
+The 15 MB Unicode profile finishes in 10.701 s versus the prior recorded 36.223 s
+full profile. Head still waits for initial preparation; quarter, middle and EOF
+can reuse complete active rows. Quarter Undo dispatch is 6.623 ms, through the
+paint/capture/caret endpoint 92.950 ms, and subsequent current-row wait 1 microsecond.
+All four positions preserve exact bytes, selection and reading and release the
+native view. Remaining parse/rich-loading, memory and unsupported reuse cases
+retain their existing scoped evidence and open work.
+
+The fallback probe now explicitly projects the edited source and waits until
+those foreign rows are complete before Undo. This setup is outside the Undo
+timer. It proves that the shortcut rejects a complete layout for the wrong source,
+then moves the cursor while replacement rows are pending. The trace has no reuse
+in that quarter scene; source/selection/reading remain correct and the newer
+cursor stays at y=0 through completion. Its normal fallback remains slow, with
+604.813 ms through Undo paint/capture/caret checking. Reuse is observed in the
+uninterrupted long-word and Unicode scenes rather than inferred from timing alone.
+
+Eight current focused processes pass: ordinary long-word input, completed foreign
+source/future-cursor fallback, Unicode input, full-feature long-word input, prepared
+RTL default/dense physical geometry and prefix history, real wrapped pointer
+selection/history, and RTL EOF physical raster. Baseline and all current processes
+have terminal exit zero, no timeout and owned Xvfb exit zero. Source reconstruction
+and ownership audit pass. Transfer `target/editor-handoff/gtk-active-history-layout.tar.gz`
+separately, SHA-256
+`c25b47289dc76714338067733c140403808efd220aac327d1e845f40f8196300`.
+Its manifest records actual source, binary and runtime hashes, the baseline,
+exploratory cache candidate, raw receipts, captures, inputs and replay helpers.
+SDK/Rust dependencies are not bundled. Native Apple/Windows and the full shared
+editor requirements remain open; monitor broad post-commit checks with
+`just checks-status`.
+
 </book:doc>
