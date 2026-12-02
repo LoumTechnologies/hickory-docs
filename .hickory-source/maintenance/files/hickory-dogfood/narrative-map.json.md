@@ -144073,6 +144073,14 @@ The entry below owns this output. Its metadata is separate from semantic verific
       "original_range": null
     },
     {
+      "id": "editor-gtk-prepared-window-admission",
+      "output": "crates/hick-editor/examples/gtk/rust_editor.cpp",
+      "page": ".hickory-source/mechanisms/crates/hick-editor/gtk-host.md",
+      "symbol": "Use complete source-bound native row origins to prove smaller window coverage around a source target",
+      "basis": "explained-behavior",
+      "original_range": null
+    },
+    {
       "id": "editor-gtk-native-row-reachability",
       "output": "crates/hick-editor/examples/gtk/rust_editor.cpp",
       "page": ".hickory-source/mechanisms/crates/hick-editor/gtk-host.md",

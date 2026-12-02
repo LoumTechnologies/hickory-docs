@@ -8343,4 +8343,74 @@ bundled. Source reconstruction and ownership audit pass. Native Apple/Windows,
 broader fonts/input methods and the full shared-editor goal remain open; monitor
 broad post-commit checks with `just checks-status`.
 
+### Budget prepared GTK middle windows from actual native row coverage — 2026-12-02
+
+Ordinary WORD_CHAR projection can now use an 8,192-unit middle window when current
+complete native metadata proves coverage. A row seam near the requested source
+point must keep that point in range and supply two viewport heights before and
+after it, measured from the existing 64-bit native row origins. Only a real edge
+of the considered source span supplies missing coverage; a paragraph boundary
+alone is insufficient. Unknown/insufficient metadata, a distant seam, nonzero
+paragraph indent, a retained caret outside the range, or a held pointer gesture
+retains the existing policy. Source/style matching, scalar-boundary validation,
+context restoration and source/write authority are unchanged. Height/CSS coverage
+rechecks now apply to reduced native windows at the middle as well as the head.
+
+The stock evaluator's `HICKORY_TEST_MIDDLE_PREPARED=1` waits for current complete
+rows and explicitly reveals the target again. This makes admission observable,
+rather than passing on the previous 24,576-unit window. At the default font the
+RTL fixture mounts 8,196 native scalars including four zero-source controls and
+matches stock hit grid, strong/weak cursor rectangles and exact physical pixels.
+At 4 px it retains 24,580 native scalars and also matches exactly. Both retain
+source mapping and real prefix typing, Backspace, Undo/Redo and whole-source
+Delete/Undo. Late font and height cases begin from an observed 8,192-unit middle
+source span, expand coverage, and pass the same stock comparisons and editing
+checks. The full-feature build also passes the taller middle case.
+
+A new 122,001-byte paragraph-edge fixture follows ordinary prose with 6,000
+zero-width spaces and visible tail text. The paragraph-only candidate trims too
+soon, rebases toward EOF, and fails stock hit/cursor comparisons with 41,830
+physical pixels different. The source-span guard keeps enough source mounted
+and matches stock exactly. The evaluator now records comparison diagnostics and
+checks geometry before its existing EOF-scope assertion; no assertion was removed.
+The final negative control uses the same evaluator and exits one at the cursor
+comparison, without timeout and with owned Xvfb exit zero.
+
+Serial focused native action/capture observations on the same long-word input,
+using the preserved `5ed50b24d` binary and current build:
+
+| Quarter scene | Before ms | Current ms |
+| --- | ---: | ---: |
+| Seek through paint/capture/caret check | 560.302 | 104.399 |
+| Typing dispatch | 179.210 | 25.457 |
+| Typing through paint/capture/caret check | 186.164 | 31.893 |
+| Typing heartbeat maximum gap | 179.236 | 25.476 |
+| Undo dispatch | 194.064 | 186.961 |
+| Undo through paint/capture/caret check | 592.992 | 573.106 |
+
+The typed native buffer falls from 24,579 to 8,195 scalars. Source bytes, selection,
+reading glyph and both insets remain exact after current rows return. Undo still
+reconstructs the larger window while its metadata is pending, so its approximately
+369 ms maximum action/capture heartbeat gap remains unresolved. These are single
+native API/capture observations on X11/Cairo with animation/blink disabled; they
+do not establish percentile, physical-key, system-IME or universal responsiveness.
+
+Twelve current-source focused runs pass across two verifier revisions: prepared
+RTL default/dense geometry, paragraph-edge geometry, two long-word input runs,
+15 MB Unicode input, late middle font/height changes, full-feature middle height
+and cursor interruption, wrapped pointer safety and RTL EOF physical pixels.
+The 15 MB run retains exact source/selection/reading and native-view release at
+head, quarter, middle and EOF. Full-feature newer cursor input also retains its
+anchor through late rows. The test-only late-density extension has its measured
+verifier and plain/full measurement binaries preserved separately; the adapter
+bytes are identical. Baseline and candidate sources/binaries, all raw receipts,
+geometry captures, inputs and helpers are retained in
+`target/editor-handoff/gtk-prepared-window-budget.tar.gz`, SHA-256
+`febc37024b9f631025373fd85df3f616fdf53cec1ca15390744afb74b5ce6c07`.
+The manifest distinguishes these binaries and source revisions. Transfer the
+archive separately; SDK/Rust dependencies are not bundled. Source reconstruction
+and ownership audit pass. Undo, full-paragraph preparation, memory, broader input
+and native Apple/Windows checks remain part of the open goal. Monitor broad
+post-commit checks with `just checks-status`.
+
 </book:doc>

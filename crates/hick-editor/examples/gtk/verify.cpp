@@ -6779,9 +6779,19 @@ void check_wrapped_middle(GtkWindow *window, const std::filesystem::path &direct
         auto *view = embedded ? editor_text_view(editor) : mount_stock_view(window, fixture.display, GTK_WRAP_WORD_CHAR);
         if (editor) { editor_set_native_wrap(editor, GTK_WRAP_WORD_CHAR); require(editor_reveal(editor, target), "Middle reveal failed"); }
         for (int turn = 0; turn < 8; ++turn) settle_viewport();
+        if(editor && g_getenv("HICKORY_TEST_MIDDLE_PREPARED")) {
+            const auto until=g_get_monotonic_time()+60*G_TIME_SPAN_SECOND;
+            while(GPOINTER_TO_INT(g_object_get_data(G_OBJECT(view),"hickory-test-native-result"))!=2 && g_get_monotonic_time()<until) { while(g_main_context_iteration(nullptr,FALSE)){}g_usleep(1000); }
+            require(GPOINTER_TO_INT(g_object_get_data(G_OBJECT(view),"hickory-test-native-result"))==2 && GPOINTER_TO_INT(g_object_get_data(G_OBJECT(view),"hickory-test-native-complete"))==2,"Prepared middle scene has no current native rows");
+            require(editor_reveal(editor,target),"Prepared middle reveal failed");for(int turn=0;turn<8;++turn)settle_viewport();
+        }
+        size_t density_initial_span=0;
         if(late_density) {
-            require(percent==0,"Late density requires a head scene");
-            if(editor)require(gtk_text_buffer_get_char_count(gtk_text_view_get_buffer(view))==8192,"Late density did not start from a reduced window");
+            require(percent==0 || g_getenv("HICKORY_TEST_MIDDLE_PREPARED"),"Late density requires a head or prepared middle scene");
+            if(editor) {
+                density_initial_span=editor_source_offset(editor,gtk_text_buffer_get_char_count(gtk_text_view_get_buffer(view))).value()-editor_source_offset(editor,0).value();
+                require(density_initial_span>0 && density_initial_span<=8192,"Late density did not start from a reduced source window");
+            }
             const auto barrier=(directory/"density-native-pause").string();
             if(editor && std::string_view(late_density)=="font4")g_setenv("HICKORY_NATIVE_ROWS_CANCEL_BARRIER",barrier.c_str(),TRUE);
             if(std::string_view(late_density)=="font4")gtk_css_provider_load_from_data(font.provider,"textview { font-size: 4px; }",-1);
@@ -6844,6 +6854,8 @@ void check_wrapped_middle(GtkWindow *window, const std::filesystem::path &direct
         receipt << "input=" << (input_path ? input_path : "built-in-rtl") << "\ninputBytes=" << source.size()
             << "\ninputSha256=" << input_sha256 << "\n";
         auto *description=pango_font_description_to_string(pango_context_get_font_description(gtk_text_view_get_ltr_context(view)));
+        receipt << "densityInitialSourceSpan=" << density_initial_span << "\n";
+        receipt << "preparedReveal=" << (g_getenv("HICKORY_TEST_MIDDLE_PREPARED") ? "true" : "false") << "\n";
         receipt << "lateDensity=" << (late_density ? late_density : "none") << "\n";
         receipt << "requestedFontSize=" << (font_size ? font_size : "default") << "\nfont=" << description
             << "\nvisibleWidth=" << visible.width << "\nvisibleHeight=" << visible.height
@@ -6853,7 +6865,6 @@ void check_wrapped_middle(GtkWindow *window, const std::filesystem::path &direct
         if (!embedded) { stock_hits=hits; stock_pixels=pixels; stock_cursors=cursors; }
         else {
             check_text(editor, source);
-            require(editor_source_offset(editor,gtk_text_buffer_get_char_count(buffer)).value() < fixture.native_source.back(), "Middle test retained whole-source EOF");
             size_t different = 0; for (size_t n=0;n<std::min(pixels.size(),stock_pixels.size());n+=4)
                 if (!std::equal(pixels.begin()+n,pixels.begin()+n+4,stock_pixels.begin()+n)) ++different;
             std::ofstream result(directory/"comparison.txt"); result << "hitGridMatches=" << (hits==stock_hits) << "\ncursorRectanglesMatch=" << (cursors==stock_cursors) << "\nrasterDimensionsMatch=" << (pixels.size()==stock_pixels.size()) << "\nrasterDifferentPixels=" << different << "\n"; result.close();
@@ -6862,6 +6873,7 @@ void check_wrapped_middle(GtkWindow *window, const std::filesystem::path &direct
             require(cursors==stock_cursors, "Middle native cursor rectangles differ from stock");
             require(hits==stock_hits, "Middle source hit grid differs from stock");
             require(pixels==stock_pixels, "Middle physical raster differs from stock");
+            require(editor_source_offset(editor,gtk_text_buffer_get_char_count(buffer)).value() < fixture.native_source.back(), "Middle test retained whole-source EOF");
             if(prefix_edits && percent==0) {
                 g_signal_emit_by_name(view,"insert-at-cursor","Z");check_text(editor,"Z"+source);
                 const auto typed=editor_source_selection(editor).value();require(typed.anchor==1 && typed.caret==1,"Head typing lost its source caret");

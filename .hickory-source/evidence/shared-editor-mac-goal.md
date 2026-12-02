@@ -386,6 +386,29 @@ Wayland, and other explicitly unverified cases in the record remain visible
 follow-ups. Platform variants such as Android ARM/16 KB pages are additional
 unverified configurations, not evidence that the tested x86_64 emulator failed.
 
+### Reduce prepared GTK middle-window input cost — 2026-12-02
+
+The native WORD_CHAR renderer now admits a smaller middle window only when
+current row geometry proves two viewport heights on either side of its source
+point. Uncertain coverage keeps the existing window; paragraph ends do not stand
+in for source-span edges. Reduced middle windows also recheck font/height changes.
+
+Serial long-word observations improve seek-to-paint/capture from 560 to 104 ms
+and typing dispatch from 179 to 25 ms. Undo still takes about 573 ms through that
+endpoint and remains open performance work. Default and 4 px prepared RTL scenes,
+late middle font/height changes, paragraph-edge coverage, pointer/EOF geometry,
+15 MB Unicode edits and full-feature cursor interruption pass focused checks.
+The unsafe paragraph-only candidate fails stock geometry by 41,830 pixels.
+
+See the [focused evidence](.hickory-source/evidence/focused-checks.md) for precise
+scope and measurements. Transfer `target/editor-handoff/gtk-prepared-window-budget.tar.gz`
+separately; SHA-256
+`febc37024b9f631025373fd85df3f616fdf53cec1ca15390744afb74b5ce6c07`.
+The manifest distinguishes the final verifier from saved measurement binaries
+built before a test-only extension. SDK/Rust dependencies remain separate.
+The full Mac/iOS/Windows and performance goal stays open. Monitor broad checks
+with `just checks-status`.
+
 ### Preserve wrapped GTK reading through Undo and late row arrival — 2026-12-02
 
 Fixed a reproducible one-pixel reading shift after wrapped edit/Undo inside a

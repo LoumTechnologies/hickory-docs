@@ -540,6 +540,26 @@ public:
                 }
             }
         }
+        if (!wide && !primary_selecting && budget == initial_units && !code_wrap && !prose_wrap && gtk_text_view_get_wrap_mode(view) == GTK_WRAP_WORD_CHAR) {
+            constexpr size_t smaller = 8192;
+            const auto required = caret.value_or(start);
+            const auto candidate = !slice_start && caret ? required - std::min(required - std::min(required,requested.start), smaller/2) : start;
+            const auto aligned = native_row_start(candidate);
+            const int height = gtk_widget_get_height(GTK_WIDGET(view));
+            if (aligned && *aligned >= low.start && *aligned <= high.end && native_rows && native_rows_style && !native_rows_style->indent && required >= native_rows_line.start && required <= native_rows_line.end && height > 0 && required >= *aligned && required - *aligned < smaller
+                && native_rows->starts.size() == native_rows->origins.size() && !native_rows->starts.empty()) {
+                const auto end = *aligned + std::min(smaller, native_rows_line.end - *aligned);
+                const auto &starts = native_rows->starts;const auto &origins = native_rows->origins;
+                const auto row = [&](size_t source) { return size_t(std::upper_bound(starts.begin(),starts.end(),source)-starts.begin()-1); };
+                const auto first = row(*aligned), at = row(required), last = row(end);
+                const auto margin = int64_t(height)*PANGO_SCALE*2;
+                if ((*aligned == low.start || origins[at]-origins[first] >= margin)
+                    && (end == high.end || origins[last]-origins[at] >= margin)
+                    && (!retained || (retained->caret >= *aligned && retained->caret <= end))) {
+                    start = *aligned;budget = smaller;
+                }
+            }
+        }
         bool row_aligned = false;
         const auto required = caret.value_or(start);
         if (const auto aligned = native_row_start(start); aligned && *aligned >= low.start
@@ -590,7 +610,7 @@ public:
                                                            : point - next.boundaries.begin();
         const auto keep = viewport && !select_document ? std::optional{retained.value_or(selection())}
                                                        : std::nullopt;
-        head_window_reduced = !wide && budget < initial_units;head_window_recheck = false;
+        native_window_reduced = !wide && budget < initial_units;native_window_recheck = false;
         close_rich_preview();
         installing = true;
         positioning = true;
@@ -711,7 +731,7 @@ public:
     guint scroll_idle = 0;
     bool positioning = false;
     int allocated_width = 0, allocated_height = 0;
-    bool head_window_reduced = false, head_window_recheck = false;
+    bool native_window_reduced = false, native_window_recheck = false;
     double previous_scroll = 0;
     std::optional<Viewport> queued_viewport;
     std::optional<std::pair<size_t, Viewport>> pointer_reading;
@@ -1812,7 +1832,7 @@ void Editor::synchronize_scroll() {
         return;
     if (prose_scroll_source && !hick_editor_snapshot_matches(prose_scroll_source.get(), snapshot.get())) cancel_prose_scroll();
     if (!grouping && !pending) {
-        if (head_window_recheck) { reproject_prose(); return; }
+        if (native_window_recheck) { reproject_prose(); return; }
         if (auto column = std::exchange(deferred_column, std::nullopt)) { pan_horizontal(*column); return; }
         if (auto mode = std::exchange(deferred_wrap, std::nullopt))
             set_native_wrap(mode->native, mode->code, mode->prose);
@@ -2517,8 +2537,8 @@ void history_text_view_class_init(HistoryTextViewClass *klass) {
         auto *editor = static_cast<Editor *>(g_object_get_data(G_OBJECT(widget), owner_key));
         const bool width_changed = editor && std::exchange(editor->allocated_width, width) != width;
         const bool height_changed = editor && std::exchange(editor->allocated_height, height) != height;
-        const bool changed = width_changed || (height_changed && editor->head_window_reduced);
-        if (changed && editor->head_window_reduced) editor->head_window_recheck = true;
+        const bool changed = width_changed || (height_changed && editor->native_window_reduced);
+        if (changed && editor->native_window_reduced) editor->native_window_recheck = true;
         const bool restore = changed && gtk_text_view_get_wrap_mode(GTK_TEXT_VIEW(widget)) != GTK_WRAP_NONE
             && editor->remember_reading_position();
         GTK_WIDGET_CLASS(history_text_view_parent_class)->size_allocate(widget, width, height, baseline);
@@ -2534,7 +2554,7 @@ void history_text_view_class_init(HistoryTextViewClass *klass) {
     GTK_WIDGET_CLASS(klass)->css_changed = +[](GtkWidget *widget, GtkCssStyleChange *change) {
         auto *editor = static_cast<Editor *>(g_object_get_data(G_OBJECT(widget), owner_key));
         const bool native = editor && !editor->code_wrap && !editor->prose_wrap && gtk_text_view_get_wrap_mode(editor->view) != GTK_WRAP_NONE;
-        if (editor && editor->head_window_reduced) editor->head_window_recheck = true;
+        if (editor && editor->native_window_reduced) editor->native_window_recheck = true;
         if (editor && (editor->prose_wrap || native)) editor->remember_reading_position();
         GTK_WIDGET_CLASS(history_text_view_parent_class)->css_changed(widget, change);
         if (editor && editor->prose_wrap) { editor->wrap_dirty = true; editor->schedule_scroll(); }
