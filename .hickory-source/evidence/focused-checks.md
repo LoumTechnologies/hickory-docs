@@ -8505,4 +8505,36 @@ helpers. SDK and Rust shared libraries are not bundled. Native Apple/Windows
 checks and the full shared-editor goal remain open. Use `just checks-status`
 to monitor broad post-commit checks.
 
+### Recheck current GTK multiline cache workloads — 2026-12-02
+
+The final verifier from `05f3e9880` passes three sequential native X11/Cairo
+`--measure-accessible-cache` runs: the actual 238105-byte Blazor README,
+30477440-byte fixture verified byte-for-byte as 128 repetitions, and 16000000-byte
+million-CRLF-row fixture. All require exact accessible normalized bytes and
+unchanged source selection/reading for reads, plus exact authored source after
+prefix edit and Undo. Each process exits 0 without timeout and reaps Xvfb with
+exit 0. Ready and undone screenshots are retained.
+
+| Input | Prefix edit through ready (ms) | Undo through ready (ms) | Initial RSS (KiB) | Undo RSS (KiB) |
+| --- | ---: | ---: | ---: | ---: |
+| Actual Blazor | 4.343 | 4.469 | 149800 | 150176 |
+| Blazor ×128 | 107.892 | 114.931 | 335936 | 345712 |
+| Million CRLF rows | 48.825 | 44.469 | 249312 | 258892 |
+
+These are unwrapped native API/cache-ready observations, not wrapped paint,
+system-IME or rich-loading measurements. The legacy `processPeakRssKiB` field
+stores raw `/proc/self/status` VmHWM; do not infer a per-phase peak or guaranteed
+monotonic sequence from its name. Whole-probe RSS includes inputs, expected
+strings, GTK/Pango, workers and allocator effects. The small Blazor edit has zero
+heartbeat callbacks: its 4.343 ms maximum interval is the entire phase. No
+production change or memory/speed improvement is claimed from these reruns.
+
+Three initial `--measure-wrapped-input` attempts rejected multiline fixtures at
+the single-paragraph input precondition. They are retained as harness mismatch
+evidence, not editor failures. Transfer
+`target/editor-handoff/gtk-current-multiline-cache.tar.gz` separately, SHA-256
+`86e541038fbfa68b9a99222ba270534406fe16277ef5d6e9f88c139de832d7f0`. Its manifest records current source, runtime,
+binary and fixture hashes; SDK/runtime dependencies are not bundled. Native
+Apple/Windows and the full original editor goal remain open.
+
 </book:doc>

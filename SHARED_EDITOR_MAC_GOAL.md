@@ -378,6 +378,19 @@ Wayland, and other explicitly unverified cases in the record remain visible
 follow-ups. Platform variants such as Android ARM/16 KB pages are additional
 unverified configurations, not evidence that the tested x86_64 emulator failed.
 
+### Retain current multiline GTK cache evidence — 2026-12-02
+
+Three focused unwrapped cache-and-prefix-edit/Undo runs pass on `05f3e9880`:
+actual Blazor, byte-verified ×128 and million CRLF rows. Exact normalized reads,
+authored bytes, selection and reading checks pass; edit through-ready times are
+4.343, 107.892 and 48.825 ms respectively. These do not establish wrapped paint
+or rich-loading behavior. Legacy `processPeakRssKiB` is raw reported VmHWM;
+whole-process memory includes fixtures and probe work. See focused evidence for
+RSS values, raw receipts and the rejected single-paragraph harness attempts.
+Transfer `target/editor-handoff/gtk-current-multiline-cache.tar.gz` separately,
+SHA-256 `86e541038fbfa68b9a99222ba270534406fe16277ef5d6e9f88c139de832d7f0`.
+Continue the original native platform and behavior checks below.
+
 ### Verify GTK style rejection and retain memory scope — 2026-12-02
 
 Continue from this checkpoint and `bbf37b048`. Five focused native GTK runs pass,
