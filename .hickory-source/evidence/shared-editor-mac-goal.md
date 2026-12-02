@@ -386,6 +386,49 @@ Wayland, and other explicitly unverified cases in the record remain visible
 follow-ups. Platform variants such as Android ARM/16 KB pages are additional
 unverified configurations, not evidence that the tested x86_64 emulator failed.
 
+### Sweep active brackets and reuse Pango direction — 2026-12-01
+
+The v5 private GTK port removes the v4 per-row scan of every matched bracket.
+Sorted opener events enter an active map once, closer events remove them once,
+and each row serializes its active context in authored order. Retained bracket
+prefix payload has a one-MiB admission budget; exceeding it marks the context
+incomplete instead of publishing partial context. This budget is a safe refusal,
+not proof that all required large documents are supported.
+
+The candidate also removes its separate hand-derived numeric predecessor for
+bracket resolution. It reads the opener's resolved embedding-level parity from
+the actual whole-paragraph Pango glyph items and carries that direction beside
+the zero-size opener. The existing boundary weak-character predecessor remains
+separate. This uses the same native paragraph analysis that supplies row starts;
+it avoids treating the last strong letter as sufficient N0 context.
+
+All six prior bracket cases pass strict physical RGBA with zero differing pixels,
+whole rows, native pointer source, twelve-point grid and dedicated bracket target.
+Three additional private fixtures pass the same gates: 6,001 matched pairs, depth
+63 and depth 64. All nine replays then pass prefix insertion/caret, exact Undo,
+raw Unicode/CRLF Copy, full deletion with no residual native controls, and
+full-selection Undo/Copy. Every native process exits zero without timeout and
+reaps its X server. This is scoped plain X11/Cairo evidence; it does not measure
+worker latency or whole-process memory and is not a general complexity proof.
+
+No production adapter changed. Next verify retained prefix cost and cancellation
+on adversarial input, incomplete mounted slices, resolved preceding brackets,
+embedding/isolate crossings, native style changes and accessibility geometry
+with bracket metadata active. The paragraph phase, font/scale, IME, peer and
+platform requirements remain open. Integrate only through the owning literate
+mechanisms, preserving the current transactional source and accessibility paths.
+
+Exact v5 adapter, verifier variants, binaries, nine receipts and sweep/link/run
+helpers are preserved in ignored
+`target/editor-handoff/gtk-native-bracket-sweep.tar.gz`, SHA-256
+`6775c2de6e30b50aa93e1c63cd9a55b3f2874251494a458f1830d8100b10610e`.
+It requires the existing Linux GTK SDK and plain Rust library. The load verifier
+uses `HICKORY_TEST_BRACKET_LOAD=pairs`, `depth63` or `depth64`, with
+`HICKORY_TEST_PREFIX_EDITS=1`, context `implicit-bracket` and the physical-raster
+flag. Standard contexts use the prefix verifier. Transfer the archive separately
+if needed; Git carries this evidence and the Mac continuation goal. Broad checks
+remain with the maintainer through `just checks-status`.
+
 ### Carry inferred omitted brackets in the GTK prototype — 2026-12-01
 
 The current-host private prototype now discovers paired brackets from the actual
