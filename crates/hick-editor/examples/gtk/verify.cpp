@@ -6746,9 +6746,13 @@ void check_wrapped_middle(GtkWindow *window, const std::filesystem::path &direct
         gtk_css_provider_load_from_data(font.provider,css.c_str(),-1);
         gtk_style_context_add_provider_for_display(font.display,GTK_STYLE_PROVIDER(font.provider),GTK_STYLE_PROVIDER_PRIORITY_APPLICATION);
     }
+    const auto *line_profile=g_getenv("HICKORY_TEST_PERIODIC_LINE");
+    require(!line_profile || (periodic && (std::string_view(line_profile)=="shared" || std::string_view(line_profile)=="standalone")),"Unknown periodic LINE profile");
+    const bool terminated=line_profile && std::string_view(line_profile)=="standalone";
     std::string source = "مرحبا A(";
     for (int n = 0; n < (periodic ? 30000 : 6000); ++n) source += "alpha beta gamma delta epsilon ";
     source += periodic ? ") אב" : ") אב\r\n";
+    if(terminated)source+="\n";
     const char *input_path=g_getenv("HICKORY_TEST_MIDDLE_INPUT");
     if(input_path) {
         std::ifstream file(input_path,std::ios::binary);require(bool(file),"Could not read middle probe input");
@@ -6767,9 +6771,10 @@ void check_wrapped_middle(GtkWindow *window, const std::filesystem::path &direct
     std::string reference_source="مرحبا A(";for(int n=0;n<5424;++n)reference_source+="alpha beta gamma delta epsilon ";reference_source+=") אב";
     PointerText reference(reference_source);
     const auto reference_target=periodic ? target-380928 : target;
-    std::string expected_periodic="مرحبا A(";for(int n=0;n<30000;++n)expected_periodic+="alpha beta gamma delta epsilon ";expected_periodic+=") אב";
+    std::string expected_periodic="مرحبا A(";for(int n=0;n<30000;++n)expected_periodic+="alpha beta gamma delta epsilon ";expected_periodic+=") אב";if(terminated)expected_periodic+="\n";
     require(!periodic || (percent==50 && yalign==0 && !font_size && !late_density && source==expected_periodic),"Periodic reference requires the exact default-density giant midpoint fixture");
     const auto shift=periodic ? target-reference_target : 0;
+    unsigned stock_line_first=0,stock_line_last=0;std::string stock_line;
     std::vector<int> stock_cursors;
     std::vector<size_t> stock_hits;
     std::vector<uint8_t> stock_pixels;
@@ -6789,7 +6794,7 @@ void check_wrapped_middle(GtkWindow *window, const std::filesystem::path &direct
             const auto until=g_get_monotonic_time()+60*G_TIME_SPAN_SECOND;
             while(GPOINTER_TO_INT(g_object_get_data(G_OBJECT(view),"hickory-test-native-result"))!=2 && g_get_monotonic_time()<until) { while(g_main_context_iteration(nullptr,FALSE)){}g_usleep(1000); }
             require(GPOINTER_TO_INT(g_object_get_data(G_OBJECT(view),"hickory-test-native-result"))==2 && GPOINTER_TO_INT(g_object_get_data(G_OBJECT(view),"hickory-test-native-complete"))==2,"Prepared middle scene has no current native rows");
-            if(periodic)require(GPOINTER_TO_SIZE(g_object_get_data(G_OBJECT(view),"hickory-test-native-rows"))==15002,"Giant paragraph did not produce 15001 native rows");
+            if(periodic)require(GPOINTER_TO_SIZE(g_object_get_data(G_OBJECT(view),"hickory-test-native-rows"))==size_t(15002+terminated),"Giant paragraph did not produce 15001 native rows");
             require(editor_reveal(editor,target),"Prepared middle reveal failed");for(int turn=0;turn<8;++turn)settle_viewport();
         }
         size_t density_initial_span=0;
@@ -6853,6 +6858,31 @@ void check_wrapped_middle(GtkWindow *window, const std::filesystem::path &direct
         for (const auto &cursor : {strong, weak}) {
             cursors.push_back(cursor.x-visible.x); cursors.push_back(cursor.y-visible.y);
             cursors.push_back(cursor.width); cursors.push_back(cursor.height);
+        }
+        if(line_profile) {
+#if GTK_CHECK_VERSION(4, 22, 0)
+            auto *accessible=GTK_ACCESSIBLE_TEXT(view);auto *api=GTK_ACCESSIBLE_TEXT_GET_IFACE(accessible);
+            require(api->get_contents_at,"Periodic reference LINE getter is unavailable");
+            const auto selected=editor ? editor_source_selection(editor) : std::optional<SourceSelection>{};
+            const std::unique_ptr<HickEditorSnapshot,decltype(&hick_editor_release)> revision(editor ? hick_editor_preview_replace(editor_snapshot(editor),0,0,nullptr,0) : nullptr,hick_editor_release);
+            const auto before=visible;GBytes *bytes=nullptr;unsigned first=0,last=0;
+            const auto until=g_get_monotonic_time()+60*G_TIME_SPAN_SECOND;
+            do {bytes=api->get_contents_at(accessible,unsigned(target-(editor ? 0 : shift)),GTK_ACCESSIBLE_TEXT_GRANULARITY_LINE,&first,&last);
+                if(bytes)break;while(g_main_context_iteration(nullptr,FALSE)){}g_usleep(1000);
+            }while(g_get_monotonic_time()<until);
+            require(bytes,"Periodic accessible LINE did not become ready");gsize size=0;const auto *data=static_cast<const char *>(g_bytes_get_data(bytes,&size));std::string text(data,size);g_bytes_unref(bytes);
+            if(!editor) {stock_line_first=first+unsigned(shift);stock_line_last=last+unsigned(shift);stock_line=std::move(text);}
+            else {
+                std::ofstream result(directory/"line.ini");result<<"[line]\nprofile="<<line_profile<<"\nexpectedFirst="<<stock_line_first<<"\nexpectedLast="<<stock_line_last<<"\nactualFirst="<<first<<"\nactualLast="<<last<<"\nbytesExact="<<(text==stock_line)<<"\n";
+                require(first==stock_line_first && last==stock_line_last && text==stock_line,"Periodic accessible LINE differs from the independent stock reference");
+                const auto after=editor_source_selection(editor);gtk_text_view_get_visible_rect(view,&visible);
+                require(selected && after && selected->anchor==after->anchor && selected->caret==after->caret && hick_editor_snapshot_matches(revision.get(),editor_snapshot(editor)),"Periodic LINE query changed source or selection");
+                require(before.x==visible.x && before.y==visible.y && before.width==visible.width && before.height==visible.height,"Periodic LINE query changed the native viewport");
+                result<<"sourceSelectionViewportExact=true\n";require(bool(result),"Could not save periodic LINE receipt");
+            }
+#else
+            require(false,"Periodic LINE profile requires GTK 4.22+");
+#endif
         }
         const auto pixels = capture_physical_text_view(window, view, stem.string()+".png", stem.string()+".node");
         std::ofstream receipt(stem.string()+".txt"); receipt << "target=" << target << "\nhead=" << (editor ? editor_source_offset(editor,0).value() : shift)

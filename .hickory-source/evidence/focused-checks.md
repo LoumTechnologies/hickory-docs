@@ -8661,4 +8661,49 @@ private candidate sources, native-only probe results, fixtures and replay helper
 SDK/runtime libraries are not bundled. The original cross-platform goal and
 remaining general large-file/rich/native-platform work remain open.
 
+### Keep standalone accessible LINE consistent with native item boundaries — 2026-12-02
+
+The prior native-item fix corrected rendering, but the standalone accessible
+LINE visitor still shaped one unrestricted native item. A terminal LF prevents
+sharing: renderer paragraph/scalar bounds include it and the accessible paragraph
+omits it. The pre-fix `ffeb30e54` adapter passes the periodic shared-row profile
+but returns range 0..930012 for the LF fallback, instead of the independent stock
+reference's 465000..465062. That available incorrect result fails immediately;
+it is not a readiness timeout or an accepted native difference.
+
+The common paragraph-row visitor now applies the existing full-paragraph item
+attributes on its unchunked wrapped path. Its standalone caller supplies the
+actual cancellation token for the helper's scalar scan. The helper has one
+maintained definition, assembled before both consumers. Unwrapped behavior,
+source/style/revision admission and the simple-LTR chunk strategy are unchanged.
+Spans without eligible spaces remain unsplit; no universal size bound is claimed.
+
+`HICKORY_TEST_PERIODIC_LINE=shared|standalone` extends the existing strict
+`--wrapped-periodic-middle-only NEW_DIRECTORY` witness. The standalone variant
+appends a real LF and requires its corresponding native row count before asking
+the actual stock/embedded accessible interfaces for LINE. Scalar endpoints and
+bytes must agree with the phase-aligned stock interior reference. Queries retain
+exact source revision, directed selection and native viewport. Pixel, cursor,
+source hit-grid and prefix edit/history gates remain active in both variants.
+
+Five final focused processes pass: plain shared LINE, plain standalone LINE,
+full-feature standalone LINE, and standalone worker stale-source/closed-view
+cancellation on the 930019-byte RTL source. The first three match 465000..465062
+and exact bytes, with zero differing viewport pixels and successful prefix
+editing/history. Traces identify `A11Y_SHARED_ROWS ... rows=15001` for reuse and
+`A11Y_ROWS outcome cancelled=0 rows=15001` for each standalone case. Both lifecycle
+cases pause after 64 actual output rows, observe cancellation and release the
+native view; stale-source testing rejects old rows and recovers current rows.
+All final processes exit 0 without timeout and reap owned Xvfb with exit 0.
+The exact same final evaluator with the pre-fix adapter retains its expected LF
+failure. Private candidate shared/standalone passes are retained separately.
+
+Transfer `target/editor-handoff/gtk-accessible-native-items.tar.gz` separately,
+SHA-256 `00c113299a37b254493e4efefa516d7afda5cd813d7e2fc0db60d2553c9083fb`. The manifest identifies final
+source, executable and Rust-runtime hashes, raw final/control receipts and captures,
+actual no-LF/LF fixtures, private source candidates and replay helpers. SDK and
+Rust libraries are not bundled. These are scoped native GTK interface/X11/Cairo
+results; external screen-reader behavior, arbitrary huge spans, fonts/scales,
+IME/peer arrival and Apple/Windows checks remain open with the original goal.
+
 </book:doc>

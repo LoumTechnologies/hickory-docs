@@ -277,10 +277,34 @@ size_t native_paragraph_chunk_end(std::string_view text, size_t first, size_t ta
     return text.size();
 }
 
+using NativeItemAttributes=std::unique_ptr<PangoAttrList,decltype(&pango_attr_list_unref)>;
+NativeItemAttributes native_item_attributes(std::string_view text,size_t characters,PangoLanguage *language,const std::function<bool()> &cancelled) {
+    NativeItemAttributes attrs(pango_attr_list_new(),pango_attr_list_unref);
+    if(text.size()<65536)return attrs;
+    if(characters>=G_MAXINT)return NativeItemAttributes(nullptr,pango_attr_list_unref);
+    std::vector<PangoLogAttr> positions(characters+1);
+    pango_get_log_attrs(text.data(),int(text.size()),-1,language,positions.data(),int(positions.size()));
+    const auto append=[&](size_t first,size_t last) {
+        auto *attr=pango_attr_fallback_new(TRUE);attr->start_index=unsigned(first);attr->end_index=unsigned(last);pango_attr_list_insert(attrs.get(),attr);
+    };
+    size_t first=0,scalar=0;
+    for(const char *at=text.data();at<text.data()+text.size();at=g_utf8_next_char(at),++scalar) {
+        if(!(scalar%1024) && cancelled())return NativeItemAttributes(nullptr,pango_attr_list_unref);
+        const auto byte=size_t(at-text.data());
+        if(byte-first>=8192 && *at==' ' && positions[scalar].is_cursor_position
+            && positions[scalar+1].is_cursor_position && positions[scalar+1].is_line_break) {
+            append(first,byte);first=byte+1;
+        }
+    }
+    if(first<text.size())append(first,text.size());
+    return attrs;
+}
+
 using NativeParagraphRowSink = std::function<bool(size_t, const PangoLayoutLine *)>;
 
 bool visit_native_paragraph_rows(std::string_view text, PangoContext *context, int width, int indent,
-    GtkWrapMode wrap, PangoTabArray *tabs, const NativeParagraphRowSink &emit) {
+    GtkWrapMode wrap, PangoTabArray *tabs, const NativeParagraphRowSink &emit,
+    const std::function<bool()> &cancelled=[] {return false;}) {
     if (!context || text.size()>G_MAXINT || width<=0 || width>G_MAXINT/PANGO_SCALE
         || indent>G_MAXINT/PANGO_SCALE || indent<G_MININT/PANGO_SCALE) return false;
     const auto layout_for = [&](std::string_view part, bool fixed_direction) {
@@ -302,6 +326,11 @@ bool visit_native_paragraph_rows(std::string_view text, PangoContext *context, i
         && simple_native_ltr_paragraph(text);
     if (!chunked) {
         const auto layout=layout_for(text,false);
+        if(wrap!=GTK_WRAP_NONE) {
+            const auto attrs=native_item_attributes(text,size_t(g_utf8_strlen(text.data(),text.size())),pango_context_get_language(context),cancelled);
+            if(!attrs)return false;
+            pango_layout_set_attributes(layout.get(),attrs.get());
+        }
         for (auto *node=pango_layout_get_lines_readonly(layout.get()); node; node=node->next)
             if (!emit_line(0,text.size(),static_cast<const PangoLayoutLine *>(node->data))) return false;
         return true;
@@ -341,29 +370,6 @@ bool visit_native_paragraph_rows(std::string_view text, PangoContext *context, i
     }
     return true;
 }
-using NativeItemAttributes=std::unique_ptr<PangoAttrList,decltype(&pango_attr_list_unref)>;
-NativeItemAttributes native_item_attributes(std::string_view text,size_t characters,PangoLanguage *language,const std::function<bool()> &cancelled) {
-    NativeItemAttributes attrs(pango_attr_list_new(),pango_attr_list_unref);
-    if(text.size()<65536)return attrs;
-    if(characters>=G_MAXINT)return NativeItemAttributes(nullptr,pango_attr_list_unref);
-    std::vector<PangoLogAttr> positions(characters+1);
-    pango_get_log_attrs(text.data(),int(text.size()),-1,language,positions.data(),int(positions.size()));
-    const auto append=[&](size_t first,size_t last) {
-        auto *attr=pango_attr_fallback_new(TRUE);attr->start_index=unsigned(first);attr->end_index=unsigned(last);pango_attr_list_insert(attrs.get(),attr);
-    };
-    size_t first=0,scalar=0;
-    for(const char *at=text.data();at<text.data()+text.size();at=g_utf8_next_char(at),++scalar) {
-        if(!(scalar%1024) && cancelled())return NativeItemAttributes(nullptr,pango_attr_list_unref);
-        const auto byte=size_t(at-text.data());
-        if(byte-first>=8192 && *at==' ' && positions[scalar].is_cursor_position
-            && positions[scalar+1].is_cursor_position && positions[scalar+1].is_line_break) {
-            append(first,byte);first=byte+1;
-        }
-    }
-    if(first<text.size())append(first,text.size());
-    return attrs;
-}
-
 struct NativeRowsStyle {
     int width, indent; GtkWrapMode wrap; guint serial, map_serial;
     PangoDirection direction; PangoGravity gravity; PangoGravityHint hint;
@@ -3022,7 +3028,7 @@ std::vector<std::pair<unsigned,unsigned>> shape_accessible_rows(std::string_view
                 }
             }
             return true;
-        })) return {};
+        },[&] {return cancel.load(std::memory_order_relaxed);})) return {};
     return rows;
 }
 

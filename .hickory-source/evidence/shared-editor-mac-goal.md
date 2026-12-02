@@ -386,6 +386,24 @@ Wayland, and other explicitly unverified cases in the record remain visible
 follow-ups. Platform variants such as Android ARM/16 KB pages are additional
 unverified configurations, not evidence that the tested x86_64 emulator failed.
 
+### Keep accessible LINE correct when native rows cannot be shared — 2026-12-02
+
+The common paragraph visitor now uses the renderer's full-paragraph item-boundary
+helper for standalone wrapped accessible rows too, with its cancellation token.
+A trailing LF previously made the 930 KB periodic fixture return one accessible
+line (0..930012) despite correctly wrapped rendering. It now matches the stock
+interior reference's 465000..465062 range and exact bytes. Plain shared/standalone
+and full standalone profiles pass pixels, geometry, source/selection/viewport
+preservation and prefix edits/history. Stale-source and closed-view lifecycle
+checks pass after 64 actual standalone rows; the old adapter fails the LF profile.
+
+Replay with `HICKORY_A11Y_TRACE_DELTA=1 HICKORY_TEST_PERIODIC_LINE=shared` or
+`standalone` and `--wrapped-periodic-middle-only NEW_DIRECTORY`. This is scoped
+native interface evidence, not a screen-reader or arbitrary-large-paragraph claim.
+Transfer `target/editor-handoff/gtk-accessible-native-items.tar.gz` separately,
+SHA-256 `00c113299a37b254493e4efefa516d7afda5cd813d7e2fc0db60d2553c9083fb`. Continue the original
+platform, rich/loading and remaining general behavior checks below.
+
 ### Recover oversized GTK paragraph wrapping without dropping bidi context — 2026-12-02
 
 The general native-row worker now keeps the whole paragraph and adds explicit
