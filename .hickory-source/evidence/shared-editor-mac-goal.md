@@ -386,6 +386,54 @@ Wayland, and other explicitly unverified cases in the record remain visible
 follow-ups. Platform variants such as Android ARM/16 KB pages are additional
 unverified configurations, not evidence that the tested x86_64 emulator failed.
 
+### Keep real GTK input and paint live during large cache replacement — 2026-12-01
+
+The maintained `--accessibility-live-cache FILE NEW_DIRECTORY` profile warms a
+large source, publishes its X11 window and starts a prefix edit. Its external
+driver waits for the edited-source worker to begin, then sends a real `x` key
+with xdotool. The native readable prefix, authoritative source length and caret
+must become `Zx`/2 while analysis remains Busy. After the next actual after-paint,
+the profile saves `during.png`; the trace audit requires both key observation
+and capture to precede that same worker's end. Final raw source, current
+accessible text and selection must remain exact after current admission.
+
+On the 15,000,000-byte oversized Unicode fixture, both full and `ffi`-only builds
+pass under GTK 4.22.4 X11/cairo with the simple input module:
+
+| Build | Key observed ms after worker begin | Native capture ms after begin | Obsolete worker ms | Through current admission ms | Largest 5 ms heartbeat gap, ms |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Full | 11.419 | 24.707 | 1302.247 | 2743.489 | 15.734 |
+| ffi only | 10.798 | 25.546 | 1303.927 | 2773.288 | 28.492 |
+
+The exact older job delivers with `source=0 admitted=0`, and the final job with
+`source=1 admitted=1`. Both native processes, trace audits and owned X servers
+exit 0 without timeout. Both during-work images were inspected and show `Zx`
+with the caret after `x`. These observations establish actual source input and
+native rendering during the tested cache replacement, not just a Busy flag.
+The production change adds optional worker/admission timing diagnostics and
+factors the existing identical guard into a Boolean; it does not relax admission.
+
+A private negative control forces that source Boolean true. Its native process
+still reaches the final exact text and exits 0, but the same external audit exits
+1 with `Obsolete source was not refused`. This demonstrates that final state
+alone cannot satisfy this check. The unsafe adapter is only an ignored control
+artifact, not the maintained implementation.
+
+The final three runs execute concurrently. These single-key samples do not prove
+sustained typing, real IME behavior, Wayland, p95 latency, a 60 Hz guarantee or a
+memory/cancellation bound. Replacement still takes roughly 2.75 s because the
+older computation completes before current source is prepared. The key/capture
+numbers are relative to worker begin, not physical key latency. Other native
+platform checks and the full goal's remaining requirements stay open.
+
+Transfer ignored `target/editor-handoff/gtk-live-display.tar.gz` separately
+(38 payloads; SHA-256 `0dd709253db1740c73bda067165344dc4dc2692108b3ef23f9a6229213c47c8e`). It retains final/control source pairs and
+binaries, both Rust libraries, input/API, native captures and receipts, summary,
+external trace-audit driver, build helpers and the rejected-control traceback.
+GTK/AT-SPI/xdotool dependencies are not bundled. The driver is required: a native
+exit 0 without the interval/rejection audit is insufficient. Monitor post-commit
+checks with `just checks-status`.
+
 ### Serve current GTK accessible text from a worker-prepared cache — 2026-12-01
 
 The maintained component now keeps immutable normalized display bytes with one

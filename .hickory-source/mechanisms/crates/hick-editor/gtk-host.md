@@ -2273,7 +2273,11 @@ provide exact removed/inserted payloads while notifying, then retain the announc
 revision. Keep the in-flight guard through notification callbacks, which may
 query the same interface; they must not queue a duplicate diff before the
 announced revision advances. A late result is discarded and retried against
-the latest source.
+the latest source. The optional diagnostic trace pairs worker begin/end with
+source admission using a request identity and monotonic timestamps. A Busy flag
+alone cannot prove real input happened during computation; require an observed
+native key result between the same worker's begin and end, then verify that its
+obsolete source is refused before the current result is admitted.
 Exact single-edit receipts bound the notification diff to a local source window.
 Include neighboring scalars and expand both ends to valid CRLF projection
 boundaries before normalizing, so edits that form or break CRLF still report
@@ -2840,9 +2844,13 @@ void Editor::accessibility_changed() {
         auto *editor = static_cast<Editor *>(g_object_get_data(G_OBJECT(widget), owner_key));
         if (editor) {
             const std::unique_ptr<GtkWidget, decltype(&g_object_unref)> keep(GTK_WIDGET(g_object_ref(editor->root)), g_object_unref);
-            if (delta && hick_editor_snapshot_matches(request.after.get(), editor->published_snapshot())
-                && request.language == accessible_language(editor->view)
-                && !editor->installing && !editor->grouping && !editor->pending && !editor->ime_checkpoint) {
+            const bool current_source = hick_editor_snapshot_matches(request.after.get(), editor->published_snapshot());
+            const bool admit = delta && current_source && request.language == accessible_language(editor->view)
+                && !editor->installing && !editor->grouping && !editor->pending && !editor->ime_checkpoint;
+            if (g_getenv("HICKORY_A11Y_TRACE_DELTA"))
+                g_printerr("A11Y_SOURCE job=%p stage=deliver time_us=%" G_GINT64_FORMAT " source=%d admitted=%d\n",
+                    static_cast<const void *>(&request), g_get_monotonic_time(), current_source, admit);
+            if (admit) {
                 editor->accessible_semantics = delta->semantics;
                 if (g_getenv("HICKORY_A11Y_TRACE_DELTA")) g_printerr("A11Y_DELTA mode=%s payload_source_bytes=%zu semantic_source_bytes=%zu reused=%zu rebuilt=%zu\n",
                     delta->bounded ? "receipt" : "full", delta->source_bytes, delta->semantics->source_read_bytes,
@@ -2873,7 +2881,13 @@ void Editor::accessibility_changed() {
         +[](gpointer data) { delete static_cast<SourceAccessibleRequest *>(data); });
     g_task_run_in_thread(task, +[](GTask *task, gpointer, gpointer data, GCancellable *) {
         const auto &request = *static_cast<SourceAccessibleRequest *>(data);
+        if (g_getenv("HICKORY_A11Y_TRACE_DELTA"))
+            g_printerr("A11Y_SOURCE job=%p stage=begin time_us=%" G_GINT64_FORMAT "\n",
+                static_cast<const void *>(&request), g_get_monotonic_time());
         auto delta = source_accessible_delta(request);
+        if (g_getenv("HICKORY_A11Y_TRACE_DELTA"))
+            g_printerr("A11Y_SOURCE job=%p stage=end time_us=%" G_GINT64_FORMAT "\n",
+                static_cast<const void *>(&request), g_get_monotonic_time());
         g_task_return_pointer(task, delta.release(), +[](gpointer data) { delete static_cast<SourceAccessibleDelta *>(data); });
     });
     g_object_unref(task);
@@ -11944,6 +11958,17 @@ intentional edits. Then verify indent invalidation, reversion before the obsolet
 worker can be admitted, conservative tag refusal, and prefix edit/Undo ranges.
 The current cached rows must survive obsolete style delivery; a changed source
 must refuse those rows until current paragraph analysis and layout arrive.
+The live-cache profile accepts a large input file and publishes its X11 window
+before starting a prefix edit. Its external driver waits for the second source
+worker to begin, then sends a real `x` key. Require the native readable prefix,
+source length and selection to reflect that key while analysis is Busy. Wait
+for the next native after-paint and retain its image before the same worker
+finishes. After preparation, require exact current source/text and unchanged selection. The
+external trace audit must place the observed key inside the obsolete worker's
+begin/end interval and see source rejection followed by current admission.
+Independent 5 ms heartbeats include the final interval. These are scoped
+single-key observations, not sustained-input or IME latency guarantees.
+
 Finally queue fresh layout without iterating GTK, detach the root, and require
 both native weak roots to expire while held row bytes stay exact. Diagnostic
 traces must independently show discarded delivery and one release per queued
@@ -12342,6 +12367,123 @@ void check_accessible_granularity(GtkWindow *window, const std::filesystem::path
     require(passed, "GTK source character/word/sentence/line/paragraph queries differ from stock");
 #else
     throw std::runtime_error("Accessible granularity replay requires GTK 4.22");
+#endif
+}
+
+void check_accessible_live_cache(GtkWindow *window, const std::filesystem::path &input, const std::filesystem::path &directory) {
+#if GTK_CHECK_VERSION(4, 22, 0) && defined(GDK_WINDOWING_X11)
+    require(std::filesystem::create_directory(directory), "Supply a new live-cache directory");
+    std::ifstream file(input, std::ios::binary); require(bool(file), "Could not read live-cache input");
+    const std::string source((std::istreambuf_iterator<char>(file)), {});
+    require(source.size() >= 1000000, "Live-cache witness needs a large input");
+    std::string expected; expected.reserve(source.size());
+    for (size_t n = 0; n < source.size(); ++n) {
+        if (source[n] == '\r' && n + 1 < source.size() && source[n + 1] == '\n') { expected += '\n'; ++n; }
+        else if (source[n] == '\r') expected += "␍";
+        else if (source[n] == 0) expected += "␀";
+        else expected += source[n];
+    }
+    auto *editor = mount(window, source); auto *view = editor_text_view(editor);
+    require(GDK_IS_X11_DISPLAY(gtk_widget_get_display(GTK_WIDGET(view))), "Live-cache key replay requires X11");
+    gtk_widget_grab_focus(GTK_WIDGET(view));
+    auto *accessible = GTK_ACCESSIBLE_TEXT(view); auto *api = GTK_ACCESSIBLE_TEXT_GET_IFACE(accessible);
+    await_document_coordinates(editor);
+    if (auto *activate = api->get_contents(accessible, 0, 0)) g_bytes_unref(activate);
+    const auto nonbusy = [&] {
+        auto *failure = gtk_test_accessible_check_state(GTK_ACCESSIBLE(view), GTK_ACCESSIBLE_STATE_BUSY, FALSE);
+        const bool ready = failure == nullptr; g_free(failure); return ready;
+    };
+    const auto warm_until = g_get_monotonic_time() + 30 * G_TIME_SPAN_SECOND;
+    while (!nonbusy() && g_get_monotonic_time() < warm_until) {
+        while (g_main_context_iteration(nullptr, FALSE)) {} g_usleep(1000);
+    }
+    require(nonbusy(), "Initial accessibility preparation did not finish");
+    const auto text_is = [&](const std::string &prefix) {
+        const std::unique_ptr<GBytes, decltype(&g_bytes_unref)> bytes(api->get_contents(accessible, 0, G_MAXUINT), g_bytes_unref);
+        if (!bytes) return false;
+        gsize count = 0; const auto *data = static_cast<const char *>(g_bytes_get_data(bytes.get(), &count));
+        return count == prefix.size() + expected.size() && std::string_view(data, prefix.size()) == prefix
+            && std::string_view(data + prefix.size(), count - prefix.size()) == expected;
+    };
+    require(text_is(""), "Initial whole-source cache was not exact");
+    require(editor_reveal(editor, 0), "Could not reveal live-cache input position");
+    const auto original_units = hick_editor_utf16_length(editor_snapshot(editor));
+    {
+        auto *surface = gtk_native_get_surface(GTK_NATIVE(window));
+        require(GDK_IS_X11_SURFACE(surface), "No native X11 surface");
+        std::ofstream ready(directory / "ready.json");
+        ready << "{\"window\":" << gdk_x11_surface_get_xid(surface) << ",\"inputBytes\":" << source.size() << "}\n";
+        require(bool(ready), "Could not announce live-cache window");
+    }
+    struct Pulse { gint64 last, maximum = 0; size_t count = 0; } pulse{g_get_monotonic_time()};
+    const auto timer = g_timeout_add(5, +[](gpointer value) -> gboolean {
+        auto &pulse = *static_cast<Pulse *>(value); const auto now = g_get_monotonic_time();
+        pulse.maximum = std::max(pulse.maximum, now - pulse.last); pulse.last = now; ++pulse.count;
+        return G_SOURCE_CONTINUE;
+    }, &pulse);
+    const auto began = g_get_monotonic_time();
+    g_signal_emit_by_name(view, "insert-at-cursor", "Z");
+    const auto action_done = g_get_monotonic_time();
+    const std::unique_ptr<GBytes, decltype(&g_bytes_unref)> cold(api->get_contents(accessible, 0, G_MAXUINT), g_bytes_unref);
+    require(cold && g_bytes_get_size(cold.get()) == 0, "Pending input exposed obsolete whole-source text");
+    const auto key_until = g_get_monotonic_time() + 15 * G_TIME_SPAN_SECOND;
+    while (hick_editor_utf16_length(editor_snapshot(editor)) == original_units + 1 && g_get_monotonic_time() < key_until) {
+        while (g_main_context_iteration(nullptr, FALSE)) {} g_usleep(1000);
+    }
+    const auto observed = g_get_monotonic_time();
+    require(hick_editor_utf16_length(editor_snapshot(editor)) == original_units + 2, "Real key did not update source exactly once");
+    const auto selected = editor_source_selection(editor).value();
+    require(selected.anchor == 2 && selected.caret == 2, "Real key left unexpected source selection");
+    require(!nonbusy(), "Real key was observed after accessibility preparation finished");
+    GtkTextIter first, last; gtk_text_buffer_get_start_iter(native(editor), &first); last = first;
+    gtk_text_iter_forward_chars(&last, 2);
+    const std::unique_ptr<char, decltype(&g_free)> visible(gtk_text_buffer_get_text(native(editor), &first, &last, TRUE), g_free);
+    require(visible && std::string_view(visible.get()) == "Zx", "Native readable content did not show the real key");
+    g_printerr("REAL_KEY observed_us=%" G_GINT64_FORMAT " source_units=%zu caret=%zu\n", observed,
+        hick_editor_utf16_length(editor_snapshot(editor)), selected.caret);
+    auto *clock = gtk_widget_get_frame_clock(GTK_WIDGET(view)); require(clock, "No native frame clock");
+    gint64 painted = 0;
+    const auto paint_handler = g_signal_connect_after(clock, "after-paint", G_CALLBACK(+[](GdkFrameClock *, gpointer value) {
+        *static_cast<gint64 *>(value) = g_get_monotonic_time();
+    }), &painted);
+    gtk_widget_queue_draw(GTK_WIDGET(view));
+    const auto paint_until = g_get_monotonic_time() + 500 * G_TIME_SPAN_MILLISECOND;
+    while (!painted && g_get_monotonic_time() < paint_until) {
+        while (g_main_context_iteration(nullptr, FALSE)) {} g_usleep(1000);
+    }
+    g_signal_handler_disconnect(clock, paint_handler);
+    require(painted > observed, "No native paint followed the real key");
+    capture_ready_frame(window, GTK_WIDGET(view), directory / "during.png");
+    const auto captured = g_get_monotonic_time();
+    require(!nonbusy(), "Native key capture happened after preparation finished");
+    g_printerr("REAL_KEY capture_us=%" G_GINT64_FORMAT " after_paint_us=%" G_GINT64_FORMAT "\n", captured, painted);
+    const auto final_until = g_get_monotonic_time() + 30 * G_TIME_SPAN_SECOND;
+    while (!nonbusy() && g_get_monotonic_time() < final_until) {
+        while (g_main_context_iteration(nullptr, FALSE)) {} g_usleep(1000);
+    }
+    const auto admitted = g_get_monotonic_time(); pulse.maximum = std::max(pulse.maximum, admitted - pulse.last);
+    g_source_remove(timer);
+    require(nonbusy() && text_is("Zx"), "Latest accessible text was not admitted exactly");
+    check_text(editor, "Zx" + source);
+    const auto after = editor_source_selection(editor).value();
+    require(after.anchor == 2 && after.caret == 2, "Capability admission moved the real-key selection");
+    const std::unique_ptr<GKeyFile, decltype(&g_key_file_unref)> receipt(g_key_file_new(), g_key_file_unref);
+    g_key_file_set_uint64(receipt.get(), "input", "bytes", source.size());
+    char *hash = g_compute_checksum_for_data(G_CHECKSUM_SHA256, reinterpret_cast<const guchar *>(source.data()), source.size());
+    g_key_file_set_string(receipt.get(), "input", "sha256", hash); g_free(hash);
+    g_key_file_set_int64(receipt.get(), "run", "prefixActionUs", action_done - began);
+    g_key_file_set_int64(receipt.get(), "run", "realKeyObservedUs", observed);
+    g_key_file_set_int64(receipt.get(), "run", "realKeyCaptureUs", captured);
+    g_key_file_set_int64(receipt.get(), "run", "afterPaintUs", painted);
+    g_key_file_set_int64(receipt.get(), "run", "throughCurrentAdmissionUs", admitted - began);
+    g_key_file_set_int64(receipt.get(), "run", "heartbeatMaxGapUs", pulse.maximum);
+    g_key_file_set_uint64(receipt.get(), "run", "heartbeatCount", pulse.count);
+    g_key_file_set_boolean(receipt.get(), "result", "nativeAndSourceExact", TRUE);
+    g_key_file_set_boolean(receipt.get(), "result", "currentCacheAndSelectionExact", TRUE);
+    require(g_key_file_save_to_file(receipt.get(), (directory / "live.ini").c_str(), nullptr), "Could not retain real-key result");
+    capture_ready_frame(window, GTK_WIDGET(view), directory / "current.png");
+#else
+    throw std::runtime_error("Live accessibility input needs GTK 4.22 and X11");
 #endif
 }
 
@@ -13985,6 +14127,12 @@ int main(int argc, char **argv) {
     try {
         if (argc == 6 && std::string_view(argv[1]) == "--ime-room-client")
             return service_ime_client(argv[2], argv[3], argv[4], static_cast<uint32_t>(std::stoul(argv[5])));
+        if (argc == 4 && std::string_view(argv[1]) == "--accessibility-live-cache") {
+            require(gtk_init_check(), "GTK could not open a display");
+            auto *window = GTK_WINDOW(gtk_window_new()); gtk_window_set_default_size(window, 560, 216);
+            check_accessible_live_cache(window, argv[2], argv[3]);
+            gtk_window_destroy(window); return 0;
+        }
         if (argc == 4 && std::string_view(argv[1]) == "--ime-client")
             return service_ime_client(argv[2], argv[3]);
         if (argc == 4 && std::string_view(argv[1]) == "--accessibility-index-lifecycle") {

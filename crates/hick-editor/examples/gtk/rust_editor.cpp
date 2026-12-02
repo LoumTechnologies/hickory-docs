@@ -2199,9 +2199,13 @@ void Editor::accessibility_changed() {
         auto *editor = static_cast<Editor *>(g_object_get_data(G_OBJECT(widget), owner_key));
         if (editor) {
             const std::unique_ptr<GtkWidget, decltype(&g_object_unref)> keep(GTK_WIDGET(g_object_ref(editor->root)), g_object_unref);
-            if (delta && hick_editor_snapshot_matches(request.after.get(), editor->published_snapshot())
-                && request.language == accessible_language(editor->view)
-                && !editor->installing && !editor->grouping && !editor->pending && !editor->ime_checkpoint) {
+            const bool current_source = hick_editor_snapshot_matches(request.after.get(), editor->published_snapshot());
+            const bool admit = delta && current_source && request.language == accessible_language(editor->view)
+                && !editor->installing && !editor->grouping && !editor->pending && !editor->ime_checkpoint;
+            if (g_getenv("HICKORY_A11Y_TRACE_DELTA"))
+                g_printerr("A11Y_SOURCE job=%p stage=deliver time_us=%" G_GINT64_FORMAT " source=%d admitted=%d\n",
+                    static_cast<const void *>(&request), g_get_monotonic_time(), current_source, admit);
+            if (admit) {
                 editor->accessible_semantics = delta->semantics;
                 if (g_getenv("HICKORY_A11Y_TRACE_DELTA")) g_printerr("A11Y_DELTA mode=%s payload_source_bytes=%zu semantic_source_bytes=%zu reused=%zu rebuilt=%zu\n",
                     delta->bounded ? "receipt" : "full", delta->source_bytes, delta->semantics->source_read_bytes,
@@ -2232,7 +2236,13 @@ void Editor::accessibility_changed() {
         +[](gpointer data) { delete static_cast<SourceAccessibleRequest *>(data); });
     g_task_run_in_thread(task, +[](GTask *task, gpointer, gpointer data, GCancellable *) {
         const auto &request = *static_cast<SourceAccessibleRequest *>(data);
+        if (g_getenv("HICKORY_A11Y_TRACE_DELTA"))
+            g_printerr("A11Y_SOURCE job=%p stage=begin time_us=%" G_GINT64_FORMAT "\n",
+                static_cast<const void *>(&request), g_get_monotonic_time());
         auto delta = source_accessible_delta(request);
+        if (g_getenv("HICKORY_A11Y_TRACE_DELTA"))
+            g_printerr("A11Y_SOURCE job=%p stage=end time_us=%" G_GINT64_FORMAT "\n",
+                static_cast<const void *>(&request), g_get_monotonic_time());
         g_task_return_pointer(task, delta.release(), +[](gpointer data) { delete static_cast<SourceAccessibleDelta *>(data); });
     });
     g_object_unref(task);
