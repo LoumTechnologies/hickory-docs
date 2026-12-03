@@ -298,6 +298,10 @@ struct StartupSourceObservation {
         }
     }
     var visibleDebugLines: [DebugLine] = []
+    var presentsTableNumberGutter = false
+    // The mounted coordinators convert into the current scroll viewport on
+    // demand. A weak capture avoids extending a detached grid's lifetime.
+    var tableNumberGutters: [UUID: () -> NativeTableNumberPlacement?] = [:]
     @ObservationIgnored var focusSource: (() -> Void)?
     #if os(iOS)
     @ObservationIgnored var releaseSourceFocus: (() -> Void)?

@@ -434,8 +434,10 @@ without moving the grid or its neighboring text.
 Use either a contextual right-gutter action or focus-revealed edge controls
 for embedded elements. When a spreadsheet is hosted inside clipped bounds,
 such as a native WebView or the Rust browser preview, use the inner edges of
-that view. Its row labels stay in the local grid. Native cell-only previews
-use their own row-number band and existing source-editing routes.
+that view. On Apple, the spreadsheet projects its visible rows into the
+source gutter and omits the source numbers for its mounted range. Revealing
+table source restores ordinary line numbers. Cell-only previews use their
+own row-number band.
 
 The [focused browser witness](scripts/test-simple-browser.py.md) checks
 both placements, grid and gutter geometry, and a formula-field commit on

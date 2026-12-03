@@ -21,7 +21,7 @@ html[data-appearance="dark"] { color-scheme: dark; }
   color: GrayText; -webkit-text-fill-color: currentColor; opacity: 1;
 }
 .table-mode .table-panel--fit-prose .table-panel__grid {
-  min-width: calc(2.25rem + var(--native-table-columns, 1) * 5.5rem);
+  min-width: calc(var(--table-row-gutter-width, 2.25rem) + var(--native-table-columns, 1) * 5.5rem);
 }
 body.terminal-mode:not(.interactive-terminal) { color-scheme: inherit; background: light-dark(#f6f7f8, #1c1c1e); color: CanvasText; }
 body.terminal-mode:not(.interactive-terminal) #formula { height: var(--output-terminal-height, 100%); }

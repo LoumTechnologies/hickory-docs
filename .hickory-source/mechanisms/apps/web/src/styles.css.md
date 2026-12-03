@@ -8047,6 +8047,11 @@ button.status-bar__item:hover { background: var(--bg-sunken); color: var(--fg); 
   border-block-end: 1px solid var(--border);
 }
 
+/* Apple mounts the row labels in its native source gutter. Keep the DOM
+   headers available to their native selection bridge while removing width. */
+.native-table-external-rows { --table-row-gutter-width: 0px; }
+.native-table-external-rows :is(.table-panel__gutter-col, .table-panel__gutter, .table-panel__corner) { display: none; }
+
 .table-panel[data-embedded-table="adjacent"] .table-panel__scroll {
   margin-inline-start: calc(-1 * var(--table-gutter-offset, 0px));
 }

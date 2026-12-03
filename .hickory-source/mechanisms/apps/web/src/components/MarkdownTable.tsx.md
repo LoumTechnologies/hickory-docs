@@ -73,6 +73,7 @@ export interface NativeTableSnapshot {
   scope?: import("../api/types").FormulaScope;
   calculationRevision?: string;
   hasFormulaEngine?: boolean;
+  externalRowGutter?: boolean;
 }
 type NativeTableMessage = { kind: string; revision?: string; [key: string]: unknown };
 /** The native page has no network capability. Only formula RPC and guarded edits leave it. */
@@ -121,7 +122,52 @@ export function mountNativeTable(host: HTMLElement, post: (message: NativeTableM
   }
   const root = createRoot(host);
   let lastHeight = 0;
+  let rowsPending = false;
+  let lastGutter = "";
+  // Measure in WebView viewport coordinates. The sticky letter header clips
+  // scrolled rows, and a partly clipped row keeps its original label center.
+  const reportRows = () => {
+    rowsPending = false;
+    const snapshot = current;
+    if (!snapshot?.externalRowGutter) return;
+    const grid = host.querySelector<HTMLTableElement>(".table-panel__grid");
+    const scroll = grid?.closest(".table-panel__scroll");
+    const body = grid?.tBodies[0];
+    const head = grid?.querySelector(".table-panel__head")?.getBoundingClientRect();
+    if (!scroll || !body || !head) return;
+    const viewport = scroll.getBoundingClientRect();
+    const bottom = Math.max(0, Math.min(window.innerHeight, viewport.bottom));
+    const top = Math.min(bottom, Math.max(0, viewport.top, head.bottom));
+    // Only visit visible rows even when the grid holds thousands of records.
+    let lo = 0, hi = body.rows.length;
+    while (lo < hi) {
+      const mid = (lo + hi) >>> 1;
+      if (body.rows[mid].getBoundingClientRect().bottom <= top) lo = mid + 1;
+      else hi = mid;
+    }
+    const rows: number[][] = [];
+    for (let i = lo; i < body.rows.length && rows.length < 256; i++) {
+      const row = body.rows[i], rect = row.getBoundingClientRect();
+      if (rect.top >= bottom) break;
+      rows.push([i + 1, rect.top, rect.height, row.cells[0]?.classList.contains("table-panel__gutter--active") ? 1 : 0]);
+    }
+    const event = { kind: "row-gutter", revision: snapshot.revision, top, bottom, rows };
+    const key = JSON.stringify(event);
+    if (key !== lastGutter) { lastGutter = key; post(event); }
+  };
+  const scheduleRows = () => {
+    if (!current?.externalRowGutter || rowsPending) return;
+    rowsPending = true;
+    // A mounted WebView can defer animation frames while the window is
+    // inactive. Coalesce DOM mutations without waiting for a paint.
+    queueMicrotask(reportRows);
+  };
+  const changes = new MutationObserver(scheduleRows);
+  changes.observe(host, { childList: true, subtree: true, attributes: true, attributeFilter: ["class", "style"] });
+  window.addEventListener("scroll", scheduleRows, true);
+  window.addEventListener("resize", scheduleRows);
   const observer = new ResizeObserver(() => {
+    scheduleRows();
     const height = Math.max(30, Math.min(1200, Math.ceil(host.getBoundingClientRect().height)));
     if (current && height !== lastHeight) { lastHeight = height; post({ kind: "height", revision: current.revision, height }); }
   });
@@ -129,18 +175,32 @@ export function mountNativeTable(host: HTMLElement, post: (message: NativeTableM
   const bridge = {
     update(snapshot: NativeTableSnapshot) {
       current = snapshot; writing = false;
+      host.classList.toggle("native-table-external-rows", snapshot.externalRowGutter === true);
+      if (!snapshot.externalRowGutter) lastGutter = "";
       const columns = snapshot.format === "markdown"
         ? markdownRows(splitFormatComment(snapshot.source).body).reduce((width, row) => Math.max(width, row.length), 1)
         : 1;
       host.style.setProperty("--native-table-columns", String(columns));
       root.render(<Boundary><Surface snapshot={snapshot} /></Boundary>);
+      scheduleRows();
+    },
+    selectRow({ revision, row, extend }: { revision: string; row: number; extend: boolean }) {
+      if (!current?.externalRowGutter || current.revision !== revision || writing || !Number.isSafeInteger(row) || row < 1) return;
+      const header = host.querySelector<HTMLTableElement>(".table-panel__grid")?.tBodies[0]?.rows[row - 1]
+        ?.querySelector(".table-panel__gutter");
+      header?.dispatchEvent(new MouseEvent("click", { bubbles: true, shiftKey: extend }));
     },
     reply(id: number, value: unknown, error?: string) {
       const request = pending.get(id); if (!request) return;
       pending.delete(id); clearTimeout(request.timer);
       if (error) request.reject(Error(error)); else request.resolve(value);
     },
-    dispose() { observer.disconnect(); root.unmount(); for (const request of pending.values()) { clearTimeout(request.timer); request.reject(Error("Table closed")); } pending.clear(); },
+    dispose() {
+      observer.disconnect(); changes.disconnect();
+      current = null;
+      window.removeEventListener("scroll", scheduleRows, true);
+      window.removeEventListener("resize", scheduleRows);
+      root.unmount(); for (const request of pending.values()) { clearTimeout(request.timer); request.reject(Error("Table closed")); } pending.clear(); },
   };
   post({ kind: "ready" });
   return bridge;

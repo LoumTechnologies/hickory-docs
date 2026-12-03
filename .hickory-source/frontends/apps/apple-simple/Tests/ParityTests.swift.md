@@ -533,6 +533,81 @@ final class ParityTests: XCTestCase {
         XCTAssertEqual((request["rows"] as? [[String]])?.last, ["4", "=sum(A2:A3)"])
         XCTAssertTrue(buffer.text.contains("| 4 | =sum(A2:A3) |"))
     }
+    @MainActor func testMountedTableSharesSourceNumberGutter() throws {
+        let source = "Before\n\n| A | B |\n| --- | --- |\n| One | 1 |\n| Two | 2 |\n| Three | 3 |\n\nAfter"
+        let file = FileNode(name: "grid.md", path: "grid.md", dir: false)
+        let buffer = DocumentBuffer(file: file, text: FileText(path: file.path, content: source, hash: "base"))
+        buffer.inlineMarkup = computeInlineMarkup(source, path: file.path)
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 640, height: 420),
+                              styleMask: [.titled], backing: .buffered, defer: false)
+        let host = NSHostingView(rootView: LanguageEditor(buffer: buffer, debugger: nil))
+        window.contentView = host
+        window.orderFront(nil)
+        defer { window.orderOut(nil) }
+
+        func findWebView(_ view: NSView) -> WKWebView? {
+            (view as? WKWebView) ?? view.subviews.lazy.compactMap(findWebView).first
+        }
+        func placement() -> NativeTableNumberPlacement? {
+            buffer.tableNumberGutters.values.compactMap { $0() }.first
+        }
+        func wait(_ condition: () -> Bool) {
+            let deadline = Date().addingTimeInterval(8)
+            while !condition() && Date() < deadline { RunLoop.current.run(until: Date().addingTimeInterval(0.02)) }
+        }
+        func evaluate(_ view: WKWebView, _ script: String) throws -> Any? {
+            var result: Result<Any?, Error>?
+            view.evaluateJavaScript(script) { value, error in result = error.map(Result.failure) ?? .success(value) }
+            wait { result != nil }
+            return try XCTUnwrap(result).get()
+        }
+
+        buffer.renderMarkup?()
+        wait { placement()?.rows.count == 4 && buffer.visibleDebugLines.contains { $0.line == 7 } }
+        let web = try XCTUnwrap(findWebView(host), "No spreadsheet mounted in the language editor")
+        let diagnostic = try evaluate(web, """
+            JSON.stringify({external: document.querySelector('#formula').className,
+              rowCount: document.querySelectorAll('tbody tr').length,
+              grid: document.querySelector('.table-panel__scroll')?.getBoundingClientRect(),
+              innerHeight, attached: !!globalThis.hickoryTable})
+            """)
+        let grid = try XCTUnwrap(placement(),
+                                 "Gutter enabled \(buffer.presentsTableNumberGutter), registered \(buffer.tableNumberGutters.count), JS \(String(describing: diagnostic))")
+        XCTAssertEqual(grid.rows.map(\.id), [1, 2, 3, 4])
+        XCTAssertEqual(grid.sourceLines, 2...6)
+        let visibleNumbers = buffer.visibleDebugLines.filter { !grid.replaces($0) }.map(\.line)
+        XCTAssertTrue(visibleNumbers.contains(1) && visibleNumbers.contains(7))
+        XCTAssertFalse(visibleNumbers.contains(2))
+        let css = "getComputedStyle(document.querySelector('.table-panel__gutter')).display"
+        XCTAssertEqual(try evaluate(web, css) as? String, "none")
+        let firstRow = try XCTUnwrap(
+            try evaluate(web, "document.querySelector('.table-panel__grid tbody tr').getBoundingClientRect().top") as? Double)
+        XCTAssertEqual(grid.rows[0].top, firstRow, accuracy: 0.5)
+        grid.selectRow(3)
+        wait { placement()?.rows.contains { $0.id == 3 && $0.selected } == true }
+        XCTAssertTrue(placement()?.rows.contains { $0.id == 3 && $0.selected } == true)
+        XCTAssertEqual(buffer.text, source)
+
+        _ = try evaluate(web, """
+            const scroll = document.querySelector('.table-panel__scroll');
+            scroll.style.height = '68px';
+            scroll.scrollTop = 30;
+            null;
+            """)
+        wait { placement()?.rows.first?.id == 2 }
+        let scrolled = try XCTUnwrap(placement())
+        XCTAssertEqual(scrolled.rows.first?.id, 2)
+        let stickyHeaderBottom = try XCTUnwrap(
+            try evaluate(web, "document.querySelector('.table-panel__head').getBoundingClientRect().bottom") as? Double)
+        XCTAssertEqual(scrolled.band.lowerBound, stickyHeaderBottom, accuracy: 0.5)
+
+        buffer.sourceTable = (source as NSString).range(of: "| A").location
+        buffer.renderMarkup?()
+        wait { placement() == nil && buffer.visibleDebugLines.contains { $0.line == 2 } }
+        XCTAssertNil(placement())
+        XCTAssertTrue(buffer.visibleDebugLines.contains { $0.line == 2 })
+    }
+
     @MainActor func testEnterAndBackgroundPresentationKeepTableAndViewport() throws {
         // Contract: .hickory-source/frontends/contract.md
         for hasTable in [false, true] {

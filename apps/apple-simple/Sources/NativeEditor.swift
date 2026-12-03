@@ -17,7 +17,8 @@ struct NativeTableGrid: View {
             legacyBody.opacity(showShared ? 0 : 1).allowsHitTesting(!showShared).accessibilityHidden(showShared)
             if !previewOnly {
                 VStack(spacing: 0) {
-                    NativeSpreadsheet(table: table, source: source, buffer: buffer, onReady: { sharedReady = true }, onUnavailable: { sharedReady = false })
+                    NativeSpreadsheet(table: table, source: source, buffer: buffer,
+                                      externalRowGutter: showShared && buffer.presentsTableNumberGutter, onReady: { sharedReady = true }, onUnavailable: { sharedReady = false })
                 }.opacity(showShared ? 1 : 0).allowsHitTesting(showShared).accessibilityHidden(!showShared)
             }
         }
@@ -283,7 +284,29 @@ struct GridCellField: UIViewRepresentable {
 }
 #endif
 
-// Local shared spreadsheet: only exact-source edits and formula RPC cross this boundary.
+struct NativeTableNumberRow: Equatable, Identifiable {
+    var id: Int
+    var top: CGFloat
+    var height: CGFloat
+    var selected: Bool
+}
+
+struct NativeTableNumberPlacement: Identifiable {
+    var id: UUID
+    var viewport: CGRect
+    var band: Range<CGFloat>
+    var rows: [NativeTableNumberRow]
+    var sourceLines: ClosedRange<Int>?
+    var selectRow: (Int) -> Void
+
+    func replaces(_ line: DebugLine) -> Bool {
+        sourceLines?.contains(line.line) ?? (viewport.minY..<viewport.maxY).contains(line.y + line.height / 2)
+    }
+}
+
+// Local shared spreadsheet: only guarded edits, formula RPC and viewport
+// geometry cross this boundary. Geometry is scoped to the displayed revision.
+
 @MainActor final class NativeTableCoordinator: NSObject, WKNavigationDelegate, WKScriptMessageHandler {
     var table: InlineTable; var source: String; var buffer: DocumentBuffer
     weak var view: WKWebView?
@@ -296,10 +319,22 @@ struct GridCellField: UIViewRepresentable {
     private var identity: [ExactSourceText?] = []
     private var displayedRevision: String?
     private var displayedCalculationRevision: String?
+    private let gutterID = UUID()
+    private var externalRowGutter = false
+    private struct RowGutter: Equatable {
+        var sourceIdentity: UUID
+        var revision: String
+        var band: Range<CGFloat>
+        var rows: [NativeTableNumberRow]
+        var sourceLines: ClosedRange<Int>?
+    }
+    private var rowGutter: RowGutter?
     private var acceptedSource: String?
     private var acceptedRange: NSRange?
     private var writable: Bool { !buffer.readOnly && (exactUTF8(buffer.inlineMarkup.source,source) || exactUTF8(acceptedSource,source)) }
-    func update(table: InlineTable, source: String) {
+    func update(table: InlineTable, source: String, externalRowGutter: Bool = false) {
+        self.externalRowGutter = externalRowGutter
+        if !externalRowGutter { retireRowGutter() }
         // A SwiftUI render can arrive with the old model before parsing has
         // caught up with a write this grid already acknowledged.
         if let acceptedSource, !exactUTF8(acceptedSource, source),
@@ -321,7 +356,7 @@ struct GridCellField: UIViewRepresentable {
         let hasFormulaEngine = buffer.receiptEngine != nil
         let documentPath = buffer.openDiagramFile == nil ? nil : buffer.file.path
         let key = [source, String(readOnly), String(hasFormulaEngine), NSStringFromRange(table.range), format, delimiter, documentPath,
-                   String(header), language, tableID, document].map { $0.map(ExactSourceText.init) }
+                   String(header), language, tableID, document, String(externalRowGutter)].map { $0.map(ExactSourceText.init) }
         if key != identity { identity = key; revision = UUID().uuidString }
         // Geometry refreshes share this same source snapshot. Replacing it
         // during a gesture would retire the grid's current selection handlers.
@@ -333,6 +368,7 @@ struct GridCellField: UIViewRepresentable {
             "revision": revision, "source": (source as NSString).substring(with: table.range),
             "format": format, "delimiter": delimiter, "readonly": readOnly, "header": header,
         ]
+        snapshot["externalRowGutter"] = externalRowGutter
         snapshot["calculationRevision"] = calculationRevision
         snapshot["hasFormulaEngine"] = hasFormulaEngine
         snapshot["language"] = language
@@ -344,6 +380,71 @@ struct GridCellField: UIViewRepresentable {
         }
         send("update", snapshot)
     }
+    fileprivate func retireRowGutter() {
+        guard rowGutter != nil else { return }
+        rowGutter = nil
+        // Representable updates and dismantles can run during a SwiftUI pass.
+        let id = gutterID
+        Task { @MainActor [weak self, weak buffer] in
+            if self?.rowGutter == nil { buffer?.tableNumberGutters.removeValue(forKey: id) }
+        }
+    }
+
+    private func receiveRowGutter(_ event: [String: Any]) {
+        guard externalRowGutter, let top = event["top"] as? Double, let bottom = event["bottom"] as? Double,
+              top.isFinite, bottom.isFinite, top >= 0, bottom >= top, bottom <= 10_000,
+              let values = event["rows"] as? [[Double]], values.count <= 256 else { return }
+        var rows: [NativeTableNumberRow] = []
+        for value in values {
+            guard value.count == 4, let row = Int(exactly: value[0]), row > (rows.last?.id ?? 0),
+                  value[1].isFinite, value[2].isFinite, value[2] > 0,
+                  value[1] < bottom, value[1] + value[2] > top else { return }
+            rows.append(NativeTableNumberRow(id: row, top: value[1], height: value[2], selected: value[3] == 1))
+        }
+        let starts = buffer.inlineMarkup.lineStarts
+        let lines: ClosedRange<Int>? = exactUTF8(buffer.inlineMarkup.source, source) && table.range.length > 0
+            ? inlineLineAt(table.range.location, starts: starts)...inlineLineAt(NSMaxRange(table.range) - 1, starts: starts)
+            : nil
+        let measured = RowGutter(sourceIdentity: buffer.sourceEditIdentity, revision: revision,
+                                 band: top..<bottom, rows: rows, sourceLines: lines)
+        if measured != rowGutter {
+            rowGutter = measured
+            buffer.tableNumberGutters[gutterID] = { [weak self] in self?.numberPlacement() }
+        }
+    }
+
+    private func numberPlacement() -> NativeTableNumberPlacement? {
+        guard mounted, ready, externalRowGutter, let view, view.window != nil,
+              let gutter = rowGutter, gutter.sourceIdentity == buffer.sourceEditIdentity,
+              gutter.revision == revision else { return nil }
+        #if os(macOS)
+        var ancestor = view.superview
+        while let node = ancestor, !(node is NSClipView) { ancestor = node.superview }
+        guard let clip = ancestor as? NSClipView, !view.isHiddenOrHasHiddenAncestor else { return nil }
+        let projected = view.convert(view.bounds, to: clip)
+        let top = clip.isFlipped ? projected.minY - clip.bounds.minY : clip.bounds.maxY - projected.maxY
+        #else
+        var ancestor = view.superview
+        while let node = ancestor, !(node is UIScrollView) { ancestor = node.superview }
+        guard let scroll = ancestor as? UIScrollView, !view.isHidden else { return nil }
+        let projected = view.convert(view.bounds, to: scroll)
+        let top = projected.minY - scroll.bounds.minY
+        #endif
+        guard !projected.isEmpty else { return nil }
+        let viewport = CGRect(x: 0, y: top, width: projected.width, height: projected.height)
+        return NativeTableNumberPlacement(id: gutterID, viewport: viewport, band: gutter.band, rows: gutter.rows,
+                                          sourceLines: gutter.sourceLines, selectRow: { [weak self] row in
+            guard let self, self.numberPlacement() != nil else { return }
+            #if os(macOS)
+            let extend = NSApp.currentEvent?.modifierFlags.contains(.shift) == true
+            view.window?.makeFirstResponder(view)
+            #else
+            let extend = false
+            #endif
+            self.send("selectRow", ["revision": self.revision, "row": row, "extend": extend])
+        })
+    }
+
     private func send(_ method: String, _ value: Any) {
         guard let data = try? JSONSerialization.data(withJSONObject: value, options: [.fragmentsAllowed]), let json = String(data: data, encoding: .utf8) else { return }
         view?.evaluateJavaScript("globalThis.hickoryTable?." + method + "(" + json + ")", completionHandler: nil)
@@ -368,6 +469,7 @@ struct GridCellField: UIViewRepresentable {
             return
         }
         guard event["revision"] as? String == revision, buffer.sourceRevision.matches(source) else { display(force: kind == "change"); return }
+        if kind == "row-gutter" { receiveRowGutter(event); return }
         if kind == "link", table.rows.first?.first?.format == "markdown", let href = event["href"] as? String {
             buffer.openDiagramFile?(href)
             return
@@ -429,30 +531,31 @@ indirect enum NativeTableJSON: Decodable {
     return view
 }
 struct NativeSpreadsheet: View {
-    var table: InlineTable; var source: String; var buffer: DocumentBuffer; var onReady: () -> Void; var onUnavailable: () -> Void = {}
-    var body: some View { NativeSpreadsheetView(calculationRevision: buffer.receiptRevision, permissionsReadOnly: buffer.readOnly, document: buffer.file.doc_id, table: table, source: source, buffer: buffer, onReady: onReady, onUnavailable: onUnavailable) }
+    var table: InlineTable; var source: String; var buffer: DocumentBuffer; var externalRowGutter: Bool
+    var onReady: () -> Void; var onUnavailable: () -> Void = {}
+    var body: some View { NativeSpreadsheetView(calculationRevision: buffer.receiptRevision, permissionsReadOnly: buffer.readOnly, document: buffer.file.doc_id, table: table, source: source, buffer: buffer, externalRowGutter: externalRowGutter, onReady: onReady, onUnavailable: onUnavailable) }
 }
 #if os(macOS)
 struct NativeSpreadsheetView: NSViewRepresentable {
     var calculationRevision: String
     var permissionsReadOnly: Bool
     var document: String?
-    var table: InlineTable; var source: String; var buffer: DocumentBuffer; var onReady: () -> Void; var onUnavailable: () -> Void = {}
+    var table: InlineTable; var source: String; var buffer: DocumentBuffer; var externalRowGutter: Bool; var onReady: () -> Void; var onUnavailable: () -> Void = {}
     func makeCoordinator() -> NativeTableCoordinator { NativeTableCoordinator(table: table, source: source, buffer: buffer, onReady: onReady) }
     func makeNSView(context: Context) -> WKWebView { makeNativeTableView(context.coordinator) }
-    func updateNSView(_ view: WKWebView, context: Context) { context.coordinator.onReady = onReady; context.coordinator.onUnavailable = onUnavailable; context.coordinator.update(table: table, source: source) }
-    static func dismantleNSView(_ view: WKWebView, coordinator: NativeTableCoordinator) { coordinator.mounted = false; view.stopLoading(); view.configuration.userContentController.removeScriptMessageHandler(forName: "table"); view.navigationDelegate = nil }
+    func updateNSView(_ view: WKWebView, context: Context) { context.coordinator.onReady = onReady; context.coordinator.onUnavailable = onUnavailable; context.coordinator.update(table: table, source: source, externalRowGutter: externalRowGutter) }
+    static func dismantleNSView(_ view: WKWebView, coordinator: NativeTableCoordinator) { coordinator.mounted = false; coordinator.retireRowGutter(); view.stopLoading(); view.configuration.userContentController.removeScriptMessageHandler(forName: "table"); view.navigationDelegate = nil }
 }
 #else
 struct NativeSpreadsheetView: UIViewRepresentable {
     var calculationRevision: String
     var permissionsReadOnly: Bool
     var document: String?
-    var table: InlineTable; var source: String; var buffer: DocumentBuffer; var onReady: () -> Void; var onUnavailable: () -> Void = {}
+    var table: InlineTable; var source: String; var buffer: DocumentBuffer; var externalRowGutter: Bool; var onReady: () -> Void; var onUnavailable: () -> Void = {}
     func makeCoordinator() -> NativeTableCoordinator { NativeTableCoordinator(table: table, source: source, buffer: buffer, onReady: onReady) }
     func makeUIView(context: Context) -> WKWebView { makeNativeTableView(context.coordinator) }
-    func updateUIView(_ view: WKWebView, context: Context) { context.coordinator.onReady = onReady; context.coordinator.onUnavailable = onUnavailable; context.coordinator.update(table: table, source: source) }
-    static func dismantleUIView(_ view: WKWebView, coordinator: NativeTableCoordinator) { coordinator.mounted = false; view.stopLoading(); view.configuration.userContentController.removeScriptMessageHandler(forName: "table"); view.navigationDelegate = nil }
+    func updateUIView(_ view: WKWebView, context: Context) { context.coordinator.onReady = onReady; context.coordinator.onUnavailable = onUnavailable; context.coordinator.update(table: table, source: source, externalRowGutter: externalRowGutter) }
+    static func dismantleUIView(_ view: WKWebView, coordinator: NativeTableCoordinator) { coordinator.mounted = false; coordinator.retireRowGutter(); view.stopLoading(); view.configuration.userContentController.removeScriptMessageHandler(forName: "table"); view.navigationDelegate = nil }
 }
 #endif
 
@@ -5105,8 +5208,37 @@ struct LanguageEditor: View {
         GeometryReader { geometry in
             let breakpoints = debugger?.breakpointMarkers(buffer) ?? []
             let markup = breakpointMarkup
-            let rows = buffer.visibleDebugLines.filter { $0.y + $0.height > 0 && $0.y < geometry.size.height }
+            let placements = buffer.tableNumberGutters.values.compactMap { $0() }
+            let rows = buffer.visibleDebugLines.filter { row in
+                row.y + row.height > 0 && row.y < geometry.size.height &&
+                    !placements.contains { $0.replaces(row) }
+            }
             ZStack(alignment: .topLeading) {
+                ForEach(placements) { placement in
+                    let height = placement.band.upperBound - placement.band.lowerBound
+                    if height > 0 {
+                        ZStack(alignment: .topLeading) {
+                            Rectangle().fill(Color.accentColor.opacity(0.12))
+                                .overlay(Rectangle().strokeBorder(.quaternary))
+                                .allowsHitTesting(false)
+                            ForEach(placement.rows) { row in
+                                Button { placement.selectRow(row.id) } label: {
+                                    Text(String(row.id)).font(.system(size: 13, weight: row.selected ? .semibold : .regular, design: .monospaced))
+                                        .foregroundStyle(row.selected ? Color.accentColor : .secondary)
+                                        .padding(.trailing, 6).frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .trailing)
+                                        .contentShape(Rectangle())
+                                }
+                                .buttonStyle(SimpleChromeButtonStyle())
+                                .frame(width: geometry.size.width, height: row.height)
+                                .position(x: geometry.size.width / 2, y: row.top + row.height / 2 - placement.band.lowerBound)
+                                .accessibilityLabel("Select table row \(row.id)")
+                            }
+                        }
+                        .frame(width: geometry.size.width, height: height)
+                        .clipped()
+                        .position(x: geometry.size.width / 2, y: placement.viewport.minY + placement.band.lowerBound + height / 2)
+                    }
+                }
                 ForEach(rows, id: \.line) { row in
                     let marker = breakpoints.first { $0["line"] as? Int == row.line }?["state"] as? String
                     Group {
@@ -5131,6 +5263,8 @@ struct LanguageEditor: View {
         .frame(width: CGFloat(max(3, String(gutterLineCount).count)) * 8 + 12)
         .accessibilityElement(children: .contain)
         .accessibilityLabel("Line numbers; click code to toggle breakpoint")
+        .onAppear { buffer.presentsTableNumberGutter = true }
+        .onDisappear { buffer.presentsTableNumberGutter = false }
     }
     var body: some View {
         HStack(spacing: 0) {
