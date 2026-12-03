@@ -266,7 +266,7 @@ fn accepted_attributes(element: &str) -> Option<&'static [&'static str]> {
         "sample" => &["path", "from", "to", "caption"],
         "ingested" => &["key", "from", "hash", "sha256", "at", "files", "skipped"],
         "output" => &["output-for", "hash", "input-hash", "exit", "skipped"],
-        "diagram" => &["renderer", "asserts"],
+        "diagram" => &["renderer", "asserts", "verify-topology"],
         "table" => &[
             "path",
             "delimiter",

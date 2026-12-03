@@ -19,6 +19,18 @@ is untouched by construction.
 
 The existing requirement is retained. Its original detail is below; implementation evidence has not been renewed merely by reorganizing it.
 
+## Approve the topology of a code-model diagram
+
+Given a live code-model diagram with `verify-topology="#id"`, `hick test`
+evaluates the same script and provider used by the preview. The named local
+`copy` holds an approved graph of node IDs and directed endpoint pairs.
+Reordering either collection or changing positions, labels, links or styling
+leaves the check unchanged. Added or removed nodes and relationships fail
+with exit 3. An absent or invalid approval or a failed evaluation gives exit 2.
+The report offers the current topology for review when the analysis succeeds.
+Approval is an explicit source edit. Testing, running and previewing never
+write the baseline. Diagrams without the attribute retain their live behavior.
+
 ## Read the detailed requirements
 
 - [Requirements 1](requirements/01.md)
@@ -77,7 +89,7 @@ the same derived diagram consumes either.
 //! `hick:exec` cell is the precise version of this — same output shape, so
 //! the same derived diagram consumes either.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use hick_literate::scene::{Scene, SceneEdge, SceneNode, Topology, to_mermaid};
@@ -297,25 +309,9 @@ pub(crate) async fn workspace_model_diagram(
         let scene = if target.revision.as_deref() == Some(revision.as_str()) {
             None
         } else {
-            let request: ModelQuery = diagram_javascript(&target.script, "codeModelQuery()", None)
+            let scene = handle
+                .block_on(evaluate_model_diagram(&workspace, folder, &target.script))
                 .map_err(|error| ApiError::unprocessable(error.to_string()))?;
-            let model = handle
-                .block_on(query_diagram_model(&workspace, folder, request))
-                .map_err(|error| ApiError::unprocessable(error.to_string()))?;
-            let scene: serde_json::Value = diagram_javascript(
-                &target.script,
-                "buildDiagram(JSON.parse(modelJson))",
-                Some(&model),
-            )
-            .map_err(|error| ApiError::unprocessable(error.to_string()))?;
-            let scene = hick_literate::scene::parse_scene(&scene.to_string())
-                .map_err(ApiError::unprocessable)?;
-            let (nodes, edges) = scene.topology();
-            if nodes.len() > 300 || edges.len() > 2_000 {
-                return Err(ApiError::unprocessable(
-                    "The diagram exceeds 300 nodes or 2,000 edges.",
-                ));
-            }
             if model_diagram_revision(folder, &target.script)
                 .ok()
                 .as_deref()
@@ -342,6 +338,212 @@ pub(crate) async fn workspace_model_diagram(
     .await
     .map_err(|error| ApiError::internal(error.to_string()))?;
     reply
+}
+
+</storycode:copy>
+
+### Share scene evaluation between preview and verification
+
+Fetch the same compiler facts and run the same graph builder in both entry
+points. The preview can reuse an unchanged revision. Verification always
+evaluates the saved source and checks that the analyzed folder stayed stable.
+
+<storycode:copy id="model-diagram-evaluation">
+async fn evaluate_model_diagram(
+    workspace: &Path,
+    folder: &Path,
+    script: &str,
+) -> anyhow::Result<Scene> {
+    anyhow::ensure!(
+        script.len() <= 32 * 1024,
+        "The diagram script exceeds 32 KiB."
+    );
+    let request: ModelQuery = diagram_javascript(script, "codeModelQuery()", None)?;
+    let model = query_diagram_model(workspace, folder, request).await?;
+    let scene: serde_json::Value =
+        diagram_javascript(script, "buildDiagram(JSON.parse(modelJson))", Some(&model))?;
+    let scene =
+        hick_literate::scene::parse_scene(&scene.to_string()).map_err(anyhow::Error::msg)?;
+    let (nodes, edges) = scene.topology();
+    anyhow::ensure!(
+        nodes.len() <= 300 && edges.len() <= 2_000,
+        "The diagram exceeds 300 nodes or 2,000 edges."
+    );
+    Ok(scene)
+}
+
+</storycode:copy>
+
+### Compare the relationships the graph builder chose
+
+A node ID names an architectural component. A directed pair names a
+relationship between components. Use sorted sets so the diff and the proposed
+approval read the same way even when the provider returns facts in a different
+order. Require both JSON arrays so a malformed baseline cannot look like an
+intentional empty graph.
+
+<storycode:copy id="model-diagram-approved-topology">
+#[derive(Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ApprovedTopology {
+    nodes: BTreeSet<String>,
+    edges: BTreeSet<[String; 2]>,
+}
+
+impl ApprovedTopology {
+    fn from_scene(scene: &Scene) -> anyhow::Result<Self> {
+        let (nodes, edges) = scene.topology();
+        let topology = Self {
+            nodes: nodes.iter().map(|node| node.id.clone()).collect(),
+            edges: edges
+                .iter()
+                .map(|edge| [edge.from.clone(), edge.to.clone()])
+                .collect(),
+        };
+        anyhow::ensure!(
+            topology.nodes.len() == nodes.len(),
+            "The diagram has duplicate node IDs."
+        );
+        topology.validate()?;
+        Ok(topology)
+    }
+
+    fn validate(&self) -> anyhow::Result<()> {
+        for [from, to] in &self.edges {
+            anyhow::ensure!(
+                self.nodes.contains(from) && self.nodes.contains(to),
+                "Relationship {from:?} -> {to:?} must name two declared nodes."
+            );
+        }
+        Ok(())
+    }
+
+    fn changes_from(&self, approved: &Self) -> String {
+        let mut changes = Vec::new();
+        for node in self.nodes.difference(&approved.nodes) {
+            changes.push(format!("Added node {node:?}"));
+        }
+        for node in approved.nodes.difference(&self.nodes) {
+            changes.push(format!("Removed node {node:?}"));
+        }
+        for [from, to] in self.edges.difference(&approved.edges) {
+            changes.push(format!("Added relationship {from:?} -> {to:?}"));
+        }
+        for [from, to] in approved.edges.difference(&self.edges) {
+            changes.push(format!("Removed relationship {from:?} -> {to:?}"));
+        }
+        changes.join("\n  ")
+    }
+}
+
+</storycode:copy>
+
+### Report the result without writing an approval
+
+Compare against one explicit local fragment. When the graph differs, print the
+changes and the current graph so the author can correct the code or edit the
+approval in source. A missing fragment cannot prove anything, but a successful
+analysis can still propose the first approval.
+
+<storycode:copy id="model-diagram-verification">
+pub async fn verify_model_topologies(run: &crate::DocRun) -> Vec<crate::CheckFailure> {
+    use crate::{CheckFailure, CheckOutcome};
+
+    let mut failures = Vec::new();
+    for tag in run.doc.find_tags("diagram") {
+        let Some(selector) = tag.get_attribute("verify-topology") else {
+            continue;
+        };
+        let (outcome, detail) = match verify_model_topology(run, tag, selector).await {
+            Ok(None) => continue,
+            Ok(Some(diff)) => diff,
+            Err(error) => (
+                CheckOutcome::Unverifiable,
+                format!(
+                    "Could not verify diagram topology: {error:#}\n  Fix the analysis and run hick test again."
+                ),
+            ),
+        };
+        failures.push(CheckFailure::DiagramTopology {
+            doc: run.doc_path.clone(),
+            line: tag.source_line,
+            outcome,
+            detail,
+        });
+    }
+    failures
+}
+
+async fn verify_model_topology(
+    run: &crate::DocRun,
+    tag: &hick_lang::HickTag,
+    selector: &str,
+) -> anyhow::Result<Option<(crate::CheckOutcome, String)>> {
+    use crate::CheckOutcome;
+
+    anyhow::ensure!(
+        tag.get_attribute("renderer") == Some("code-model"),
+        "Use verify-topology with renderer=\"code-model\"."
+    );
+    let id = selector
+        .strip_prefix('#')
+        .filter(|id| !id.is_empty() && !id.contains(char::is_whitespace))
+        .ok_or_else(|| {
+            anyhow::anyhow!("Use verify-topology=\"#id\" to name a local copy fragment.")
+        })?;
+    let path = run.doc_path.canonicalize()?;
+    let folder = path.parent().expect("a document has a containing folder");
+    let workspace = crate::replay::git_root(folder)
+        .map(|root| root.canonicalize())
+        .transpose()?;
+    let script = tag.text_content();
+    let revision = model_diagram_revision(folder, &script)?;
+    let scene =
+        evaluate_model_diagram(workspace.as_deref().unwrap_or(folder), folder, &script).await?;
+    anyhow::ensure!(
+        model_diagram_revision(folder, &script)? == revision,
+        "Files changed during code-model analysis."
+    );
+    let actual = ApprovedTopology::from_scene(&scene)?;
+
+    let mut fragments = run
+        .doc
+        .tags()
+        .filter(|fragment| fragment.get_attribute("id") == Some(id));
+    let baseline = match (fragments.next(), fragments.next()) {
+        (Some(fragment), None) if fragment.name == "copy" => {
+            serde_json::from_str::<ApprovedTopology>(&fragment.text_content())
+                .map_err(anyhow::Error::from)
+                .and_then(|approved| {
+                    approved.validate()?;
+                    Ok(approved)
+                })
+        }
+        _ => Err(anyhow::anyhow!(
+            "Expected one local copy fragment named {selector}."
+        )),
+    };
+    let (outcome, detail) = match baseline {
+        Ok(approved) if approved == actual => return Ok(None),
+        Ok(approved) => (
+            CheckOutcome::ExpectationFailed,
+            format!(
+                "Diagram topology differs from {selector}.\n  {}",
+                actual.changes_from(&approved)
+            ),
+        ),
+        Err(error) => (
+            CheckOutcome::Unverifiable,
+            format!("No usable approved diagram topology at {selector}: {error}"),
+        ),
+    };
+    let candidate = serde_json::to_string(&actual)?.replace('<', "\\u003c");
+    Ok(Some((
+        outcome,
+        format!(
+            "{detail}\n  Correct the code or explicitly approve the current topology in {selector}:\n  {candidate}"
+        ),
+    )))
 }
 
 </storycode:copy>
@@ -496,8 +698,9 @@ fn diagram_model_provider(workspace: &Path, language: &str) -> anyhow::Result<st
             .ok()
             .filter(|file| file.is_file() && !file.starts_with(workspace))
     });
-    provider
-        .ok_or_else(|| anyhow::anyhow!("Install {name} on Hickory's PATH to render this diagram."))
+    provider.ok_or_else(|| {
+        anyhow::anyhow!("Install {name} on Hickory's PATH to evaluate this diagram.")
+    })
 }
 
 async fn query_diagram_model(
@@ -556,6 +759,7 @@ async fn query_diagram_model(
     }
     let data = value
         .get_mut("data")
+        .filter(|data| data.is_object())
         .map(serde_json::Value::take)
         .ok_or_else(|| anyhow::anyhow!("The code model returned no query data."))?;
     Ok(serde_json::to_string(&data)?)
@@ -700,7 +904,7 @@ mod tests {
 
 The selections below preserve the original byte order. Narrative reading order does not change the output.
 
-<storycode:file path="crates/hickory-cli/src/diagram.rs"><storycode:paste select="#f-882b777229b8-Grouping"/><storycode:paste select="#f-882b777229b8-MAX_FILE_BYTES"/><storycode:paste select="#f-882b777229b8-generate_topology"/><storycode:paste select="#f-882b777229b8-render"/><storycode:paste select="#f-882b777229b8-model-diagram"/><storycode:paste select="#f-882b777229b8-model-diagram-revision"/><storycode:paste select="#f-882b777229b8-model-diagram-javascript"/><storycode:paste select="#f-882b777229b8-model-diagram-provider"/><storycode:paste select="#f-882b777229b8-refresh_fragment"/><storycode:paste select="#f-882b777229b8-tests"/></storycode:file>
+<storycode:file path="crates/hickory-cli/src/diagram.rs"><storycode:paste select="#f-882b777229b8-Grouping"/><storycode:paste select="#f-882b777229b8-MAX_FILE_BYTES"/><storycode:paste select="#f-882b777229b8-generate_topology"/><storycode:paste select="#f-882b777229b8-render"/><storycode:paste select="#f-882b777229b8-model-diagram"/><storycode:paste select="#model-diagram-evaluation"/><storycode:paste select="#model-diagram-approved-topology"/><storycode:paste select="#model-diagram-verification"/><storycode:paste select="#f-882b777229b8-model-diagram-revision"/><storycode:paste select="#f-882b777229b8-model-diagram-javascript"/><storycode:paste select="#f-882b777229b8-model-diagram-provider"/><storycode:paste select="#f-882b777229b8-refresh_fragment"/><storycode:paste select="#f-882b777229b8-tests"/></storycode:file>
 
 <a id="output-856fa0835344"></a>
 ## `crates/hickory-cli/tests/diagram_cli.rs`
@@ -867,11 +1071,161 @@ fn a_folder_with_nothing_to_draw_says_so_and_fails() {
 }
 </storycode:copy>
 
+### Exercise the approval workflow with the real CLI
+
+The test supplies a small provider outside the project and runs `hick test`
+as a subprocess. It checks the public exit codes, the graph differences and
+the explicit approval edit. The shipped TypeScript example is also checked in
+CI with the compiler provider.
+
+<storycode:copy id="model-diagram-cli-test">
+
+// Guarantee: .hickory-source/guarantees/authoring/a-diagram-the-code-can-regenerate/contract.md
+#[cfg(unix)]
+#[test]
+fn code_model_topology_requires_explicit_approval() {
+    use serde_json::json;
+    use std::os::unix::fs::PermissionsExt;
+
+    let project = tempfile::tempdir().unwrap();
+    let tools = tempfile::tempdir().unwrap();
+    let provider = tools.path().join("hick-model-topology-test");
+    std::fs::write(
+        &provider,
+        "#!/bin/sh\nread -r query\nexec /bin/cat \"$1/model.json\"\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&provider, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let path = std::env::join_paths(std::iter::once(tools.path().to_path_buf()).chain(
+        std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()),
+    ))
+    .unwrap();
+    let doc = project.path().join("architecture.md");
+    let source = r##"<h:doc xmlns:h="http://www.hickorydocs.com/1.0">
+<h:copy id="approved">{"nodes":["app","data","lib"],"edges":[["app","lib"],["lib","data"]]}</h:copy>
+<h:diagram renderer="code-model" verify-topology="#approved">
+function codeModelQuery() { return { language: "topology-test", query: "{ scene }" }; }
+function buildDiagram({ scene }) {
+    return { topology: scene.implementation.graph, layout: scene.layout };
+}
+</h:diagram>
+</h:doc>
+"##;
+    std::fs::write(&doc, source).unwrap();
+    let check = |code| {
+        let out = hick()
+            .args(["test"])
+            .arg(&doc)
+            .env("HICKORY_EXECUTOR", "local")
+            .env("PATH", &path)
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8(out.stderr).unwrap();
+        assert_eq!(out.status.code(), Some(code), "{stderr}");
+        stderr
+    };
+    let model = project.path().join("model.json");
+    let set_response = |response| std::fs::write(&model, format!("{response}\n")).unwrap();
+    let set_graph = |nodes: &[&str], edges: &[[&str; 2]], implementation_version| {
+        set_response(json!({
+            "data": {"scene": {
+                "implementation": {
+                    "version": implementation_version,
+                    "graph": {
+                        "nodes": nodes.iter().map(|id| json!({"id": id, "label": format!("{id} {implementation_version}"), "fill": "blue"})).collect::<Vec<_>>(),
+                        "edges": edges.iter().map(|[from, to]| json!({"from": from, "to": to, "style": "dashed"})).collect::<Vec<_>>()
+                    }
+                },
+                "layout": {"app": {"x": implementation_version, "y": 0}}
+            }}
+        }));
+    };
+
+    set_graph(
+        &["app", "data", "lib"],
+        &[["app", "lib"], ["lib", "data"]],
+        1,
+    );
+    check(0);
+    set_graph(
+        &["lib", "data", "app"],
+        &[["lib", "data"], ["app", "lib"]],
+        2,
+    );
+    check(0);
+
+    set_graph(
+        &["app", "data", "lib"],
+        &[["app", "lib"], ["lib", "data"], ["data", "app"]],
+        2,
+    );
+    let report = check(3);
+    assert!(
+        report.contains(r#"Added relationship "data" -> "app""#),
+        "{report}"
+    );
+    assert_eq!(std::fs::read_to_string(&doc).unwrap(), source);
+    let candidate = report
+        .lines()
+        .map(str::trim)
+        .find(|line| line.starts_with(r#"{"nodes":"#))
+        .unwrap();
+    let edited = source.replace(
+        r#"{"nodes":["app","data","lib"],"edges":[["app","lib"],["lib","data"]]}"#,
+        candidate,
+    );
+    std::fs::write(&doc, edited).unwrap();
+    check(0);
+
+    std::fs::write(&doc, source).unwrap();
+    set_graph(&["app", "data", "lib"], &[["app", "lib"]], 1);
+    let report = check(3);
+    assert!(
+        report.contains(r#"Removed relationship "lib" -> "data""#),
+        "{report}"
+    );
+    set_graph(&["app", "lib", "extra"], &[["app", "lib"]], 1);
+    let report = check(3);
+    assert!(report.contains(r#"Added node "extra""#), "{report}");
+    assert!(report.contains(r#"Removed node "data""#), "{report}");
+
+    std::fs::write(
+        &doc,
+        source.replace(
+            r##"verify-topology="#approved""##,
+            r##"verify-topology="#missing""##,
+        ),
+    )
+    .unwrap();
+    let report = check(2);
+    assert!(
+        report.contains("No usable approved diagram topology at #missing"),
+        "{report}"
+    );
+
+    std::fs::write(&doc, source).unwrap();
+    set_response(json!({"errors": [{"message": "compiler unavailable"}]}));
+    let report = check(2);
+    assert!(report.contains("compiler unavailable"), "{report}");
+    set_response(json!({"data": null}));
+    let report = check(2);
+    assert!(report.contains("no query data"), "{report}");
+
+    // A live diagram without an approval opts out of headless analysis.
+    std::fs::write(
+        &doc,
+        source.replace(r##" verify-topology="#approved""##, ""),
+    )
+    .unwrap();
+    check(0);
+}
+</storycode:copy>
+
 ### Assemble `crates/hickory-cli/tests/diagram_cli.rs`
 
 The selections below preserve the original byte order. Narrative reading order does not change the output.
 
-<storycode:file path="crates/hickory-cli/tests/diagram_cli.rs"><storycode:paste select="#f-856fa0835344-hick"/><storycode:paste select="#f-856fa0835344-fixture"/><storycode:paste select="#f-856fa0835344-emits_a_scene_topology_with_no_layout"/><storycode:paste select="#f-856fa0835344-mermaid_output_is_the_same_downgrade_the_weave_uses"/><storycode:paste select="#f-856fa0835344-refresh_rewrites_the_fragment_and_leaves_the_layout_alone"/><storycode:paste select="#f-856fa0835344-a_folder_with_nothing_to_draw_says_so_and_fails"/></storycode:file>
+<storycode:file path="crates/hickory-cli/tests/diagram_cli.rs"><storycode:paste select="#f-856fa0835344-hick"/><storycode:paste select="#f-856fa0835344-fixture"/><storycode:paste select="#f-856fa0835344-emits_a_scene_topology_with_no_layout"/><storycode:paste select="#f-856fa0835344-mermaid_output_is_the_same_downgrade_the_weave_uses"/><storycode:paste select="#f-856fa0835344-refresh_rewrites_the_fragment_and_leaves_the_layout_alone"/><storycode:paste select="#f-856fa0835344-a_folder_with_nothing_to_draw_says_so_and_fails"/><storycode:paste select="#model-diagram-cli-test"/></storycode:file>
 
 ## Implementation review
 

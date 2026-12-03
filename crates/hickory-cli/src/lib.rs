@@ -187,20 +187,9 @@ impl RunMode {
     }
 }
 
-/// What `check` concluded about a document.
-///
-/// The four are deliberately distinct, because the fix for each is
-/// different: drift means someone forgot to regenerate, a failed expectation
-/// means a claim the document makes is false, unverifiable means nothing was
-/// ever established. CI has to be able to respond differently to those — most
-/// concretely, a job may auto-regenerate drift and must never auto-anything a
-/// false claim — so each gets its own exit code. See
-/// `docs/guarantees/verification/test-separates-unverifiable-from-drifted.md`.
-///
-/// The **`Ord` order is the precedence order**, not the exit-code order:
-/// [`check_outcome`] takes the maximum of the outcomes present, and the
-/// numbers attached by [`CheckOutcome::exit_code`] are frozen where issue #3
-/// left them so existing CI keeps working.
+/// The outcome of checking a document. Declaration order is precedence.
+/// CI can regenerate drift, while failed expectations need human review.
+/// The stable process codes are defined by [`Self::exit_code`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum CheckOutcome {
     /// Re-derivation matches what is committed.
@@ -208,11 +197,9 @@ pub enum CheckOutcome {
     /// A committed output no longer reproduces, or a `hick:transform` passage
     /// is stale. The document did derive; what is on disk is out of date.
     Drifted,
-    /// At least one cell has no baseline at all, so there is nothing for
-    /// re-derivation to be compared against.
+    /// A check could not be completed or has no baseline.
     Unverifiable,
-    /// A `hick:expect` did not hold: the document states something that is
-    /// not true of what its own cells produced.
+    /// A declared expectation differs from the current result.
     ExpectationFailed,
 }
 
@@ -249,6 +236,13 @@ pub struct DocRun {
 #[derive(Debug)]
 pub enum CheckFailure {
     Expectation(hick_literate::expect::ExpectationOutcome),
+    /// A code-model diagram differs from its approval or could not be checked.
+    DiagramTopology {
+        doc: PathBuf,
+        line: usize,
+        outcome: CheckOutcome,
+        detail: String,
+    },
     /// A produced output file differs from (or is missing on) disk.
     Drift {
         doc: PathBuf,
@@ -327,6 +321,7 @@ impl CheckFailure {
     pub fn outcome(&self) -> CheckOutcome {
         match self {
             CheckFailure::Expectation(_) => CheckOutcome::ExpectationFailed,
+            CheckFailure::DiagramTopology { outcome, .. } => *outcome,
             CheckFailure::Unverifiable { .. } => CheckOutcome::Unverifiable,
             // Not drift: there is nothing to regenerate, and no re-run
             // fixes it. The document points at something that is not there,

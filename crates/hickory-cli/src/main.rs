@@ -37,34 +37,16 @@ enum Command {
     Run(RunArgs),
     /// Check hick element spelling and structure without executing anything.
     Lint(LintArgs),
-    /// Verification mode: re-execute and report drift or missing baselines.
+    /// Re-execute documents and verify their outputs and expectations.
     ///
-    /// This is `test` and not `check` on purpose: `cargo check` promises
-    /// "don't build, don't run", while this re-executes every cell in the
-    /// document — the slowest, most side-effecting verb here. It is the
-    /// same verb as `cargo test` / `npm test`: run it all, tell me what
-    /// broke.
+    /// Exit codes (the strongest outcome wins):
+    ///   0  verified     matches the committed outputs and expectations
+    ///   1  drifted      regenerate stale output or refresh a stale transform
+    ///   2  unverifiable supply a baseline or fix the analysis, then retry
+    ///   3  failed       correct the code or explicitly revise the expectation
     ///
-    /// Four outcomes, each with its own exit code — a user-facing contract
-    /// CI scripts branch on:
-    ///
-    ///   0  verified      re-derivation matches what is committed; nothing to do
-    ///   1  drifted       a committed output or <hick:transform> passage is out
-    ///                    of date — re-run `hick run` (or `hick refresh`)
-    ///                    and commit the result; safe for CI to auto-fix
-    ///   2  unverifiable  a cell has no baseline at all — it neither executed
-    ///                    nor was answered from a recording — so nothing was
-    ///                    checked; give it a baseline or stop freezing it
-    ///   3  expectation   a <hick:expect> did not hold: the document claims
-    ///      failed        something untrue of its own output. A human decides
-    ///                    whether the claim or the code is wrong; never auto-fix
-    ///
-    /// When more than one is present the strongest wins, in the order
-    /// verified < drifted < unverifiable < expectation-failed. Unverifiable
-    /// beats drift because drift computed from a document that could not
-    /// fully derive is not trustworthy; a failed expectation beats both
-    /// because it is the only one that says something is definitely wrong,
-    /// and the only one no automation may act on by itself.
+    /// A topology mismatch is a failed expectation. Review the difference
+    /// before approving any new topology.
     #[command(verbatim_doc_comment)]
     Test(TestArgs),
     /// Weave a folder and keep it woven: write every document's output files,
@@ -1232,6 +1214,7 @@ async fn cmd_test(args: TestArgs) -> Result<ExitCode> {
         )
         .await?;
         let mut failures = check_failures(&run, args.out.as_deref())?;
+        failures.extend(hickory_cli::diagram::verify_model_topologies(&run).await);
         // Transform passages are checked from the SOURCE, not from a re-run:
         // no model is called, so this stays free and deterministic in CI.
         failures.extend(hickory_cli::stale_transforms(&run.doc_path, &run.source)?);
@@ -1262,6 +1245,11 @@ async fn cmd_test(args: TestArgs) -> Result<ExitCode> {
                         indent(&o.expected),
                         indent(&o.actual),
                     );
+                }
+                CheckFailure::DiagramTopology {
+                    doc, line, detail, ..
+                } => {
+                    eprintln!("FAIL {}:{line}: {detail}", doc.display());
                 }
                 CheckFailure::Drift {
                     doc,
@@ -1370,13 +1358,12 @@ async fn cmd_test(args: TestArgs) -> Result<ExitCode> {
              for a stale hick:transform) and commit the result."
         ),
         CheckOutcome::Unverifiable => eprintln!(
-            "hick test: NOT VERIFIED (exit 2) — at least one cell has no baseline, so this \
-             document was not actually checked against anything"
+            "hick test: NOT VERIFIED (exit 2) — at least one check could not be verified. \
+             See the report above for what is missing."
         ),
         CheckOutcome::ExpectationFailed => eprintln!(
-            "hick test: EXPECTATION FAILED (exit 3) — a hick:expect did not hold, so the \
-             document claims something untrue of its own output. This is not drift and must \
-             not be regenerated away: decide whether the claim or the code is wrong."
+            "hick test: EXPECTATION FAILED (exit 3) — decide whether to correct the code \
+             or explicitly revise the expectation. See the report above."
         ),
     }
     Ok(ExitCode::from(worst.exit_code()))

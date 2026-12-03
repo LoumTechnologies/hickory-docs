@@ -58,7 +58,8 @@ This literal construction preserves embedded document syntax and exact file byte
 #
 # The archive holds both binaries — `hick` and the editor language server
 # `hick-lsp` — plus README, LICENCE, and examples/, so a stranger who
-# downloads it can run `hick test examples/` immediately and point an editor
+# downloads it can install the example dependencies, run `hick test examples/`,
+# and point an editor
 # at `hick-lsp` without a Rust toolchain. That is the acceptance test for this
 # whole path (see
 # docs/guarantees/release/a-download-runs-without-a-rust-toolchain.md).
@@ -138,6 +139,10 @@ npm ci --prefix apps/web
 node scripts/build-static-highlights.mjs "$STAGE/hick-export/static-highlights.mjs"
 cp README.md LICENSE "$STAGE/"
 cp -R examples "$STAGE/examples"
+# The architecture example verifies its graph with the TypeScript compiler.
+# Package the provider and its lockfile so the reader can install its dependencies.
+mkdir -p "$STAGE/code-models/typescript"
+cp code-models/typescript/{hick-model-typescript,*.js,package*.json} "$STAGE/code-models/typescript/"
 # .hick-cache is a local execution artifact, never part of a download.
 rm -rf "$STAGE/examples/.hick-cache"
 

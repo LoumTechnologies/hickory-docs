@@ -3660,7 +3660,12 @@ The entry below owns this output. Its metadata is separate from semantic verific
       ],
       "unresolved_references": [],
       "flags": [],
-      "tests": [],
+      "tests": [
+        {
+          "file": "crates/hickory-cli/tests/diagram_cli.rs",
+          "name": "code_model_topology_requires_explicit_approval"
+        }
+      ],
       "decision": "Retain the existing requirement without inferring new intent. Separate evidence history and retain follow-up paragraphs for review; no new implementation verification is claimed.",
       "reason": null,
       "owned": [

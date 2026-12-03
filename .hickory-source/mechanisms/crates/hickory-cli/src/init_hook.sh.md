@@ -54,9 +54,9 @@ if [ -n "$(git ls-files -- '*.md')" ]; then
             0) ;;
             1) echo "pre-commit: \`hick test\` found DRIFT (exit 1) — a committed output is out of date with what the document produces. Re-run \`hick run <doc>\` (or \`hick refresh <doc>\` for a stale hick:transform) and commit the result. Commit blocked." >&2
                exit 1 ;;
-            2) echo "pre-commit: \`hick test\` could NOT VERIFY (exit 2) — a cell has no baseline, so nothing was actually checked. Record one by running \`hick run <doc>\` — a cell declaring freeze=true runs once and records itself — or stop freezing that cell. Commit blocked." >&2
+            2) echo "pre-commit: \`hick test\` could NOT VERIFY (exit 2) — at least one check lacks evidence. Follow the diagnostic above to supply it. Commit blocked." >&2
                exit 1 ;;
-            3) echo "pre-commit: \`hick test\` found a FAILED EXPECTATION (exit 3) — a hick:expect did not hold, so the document claims something untrue of its own output. Do not regenerate this away: decide whether the claim or the code is wrong. Commit blocked." >&2
+            3) echo "pre-commit: \`hick test\` found a FAILED EXPECTATION (exit 3) — review the failure above and decide whether to correct the code or explicitly revise the expectation. Commit blocked." >&2
                exit 1 ;;
             *) echo "pre-commit: \`hick test\` exited $hick_worst — see the output above. Commit blocked." >&2
                exit 1 ;;

@@ -176,6 +176,13 @@ jobs:
           mkdir -p "$HOME/.local/bin"
           install -m 0755 target/debug/hick "$HOME/.local/bin/hick"
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+      - name: Install the compiler provider for the architecture example
+        run: |
+          provider_dir="$RUNNER_TEMP/hickory-typescript"
+          mkdir -p "$provider_dir"
+          cp code-models/typescript/{hick-model-typescript,*.js,package*.json} "$provider_dir/"
+          npm --prefix "$provider_dir" ci
+          echo "$provider_dir" >> "$GITHUB_PATH"
       - name: Verify the shipped example documents (docs drift is a build failure)
         run: cargo run -p hickory-cli -- test examples/
       - name: Verify the documentation chain (meeting -> domain -> requirements -> code)

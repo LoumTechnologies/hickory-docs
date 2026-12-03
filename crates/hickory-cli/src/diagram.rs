@@ -14,7 +14,7 @@
 //! `hick:exec` cell is the precise version of this — same output shape, so
 //! the same derived diagram consumes either.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use hick_literate::scene::{Scene, SceneEdge, SceneNode, Topology, to_mermaid};
@@ -194,25 +194,9 @@ pub(crate) async fn workspace_model_diagram(
         let scene = if target.revision.as_deref() == Some(revision.as_str()) {
             None
         } else {
-            let request: ModelQuery = diagram_javascript(&target.script, "codeModelQuery()", None)
+            let scene = handle
+                .block_on(evaluate_model_diagram(&workspace, folder, &target.script))
                 .map_err(|error| ApiError::unprocessable(error.to_string()))?;
-            let model = handle
-                .block_on(query_diagram_model(&workspace, folder, request))
-                .map_err(|error| ApiError::unprocessable(error.to_string()))?;
-            let scene: serde_json::Value = diagram_javascript(
-                &target.script,
-                "buildDiagram(JSON.parse(modelJson))",
-                Some(&model),
-            )
-            .map_err(|error| ApiError::unprocessable(error.to_string()))?;
-            let scene = hick_literate::scene::parse_scene(&scene.to_string())
-                .map_err(ApiError::unprocessable)?;
-            let (nodes, edges) = scene.topology();
-            if nodes.len() > 300 || edges.len() > 2_000 {
-                return Err(ApiError::unprocessable(
-                    "The diagram exceeds 300 nodes or 2,000 edges.",
-                ));
-            }
             if model_diagram_revision(folder, &target.script)
                 .ok()
                 .as_deref()
@@ -239,6 +223,182 @@ pub(crate) async fn workspace_model_diagram(
     .await
     .map_err(|error| ApiError::internal(error.to_string()))?;
     reply
+}
+
+async fn evaluate_model_diagram(
+    workspace: &Path,
+    folder: &Path,
+    script: &str,
+) -> anyhow::Result<Scene> {
+    anyhow::ensure!(
+        script.len() <= 32 * 1024,
+        "The diagram script exceeds 32 KiB."
+    );
+    let request: ModelQuery = diagram_javascript(script, "codeModelQuery()", None)?;
+    let model = query_diagram_model(workspace, folder, request).await?;
+    let scene: serde_json::Value =
+        diagram_javascript(script, "buildDiagram(JSON.parse(modelJson))", Some(&model))?;
+    let scene =
+        hick_literate::scene::parse_scene(&scene.to_string()).map_err(anyhow::Error::msg)?;
+    let (nodes, edges) = scene.topology();
+    anyhow::ensure!(
+        nodes.len() <= 300 && edges.len() <= 2_000,
+        "The diagram exceeds 300 nodes or 2,000 edges."
+    );
+    Ok(scene)
+}
+
+#[derive(Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ApprovedTopology {
+    nodes: BTreeSet<String>,
+    edges: BTreeSet<[String; 2]>,
+}
+
+impl ApprovedTopology {
+    fn from_scene(scene: &Scene) -> anyhow::Result<Self> {
+        let (nodes, edges) = scene.topology();
+        let topology = Self {
+            nodes: nodes.iter().map(|node| node.id.clone()).collect(),
+            edges: edges
+                .iter()
+                .map(|edge| [edge.from.clone(), edge.to.clone()])
+                .collect(),
+        };
+        anyhow::ensure!(
+            topology.nodes.len() == nodes.len(),
+            "The diagram has duplicate node IDs."
+        );
+        topology.validate()?;
+        Ok(topology)
+    }
+
+    fn validate(&self) -> anyhow::Result<()> {
+        for [from, to] in &self.edges {
+            anyhow::ensure!(
+                self.nodes.contains(from) && self.nodes.contains(to),
+                "Relationship {from:?} -> {to:?} must name two declared nodes."
+            );
+        }
+        Ok(())
+    }
+
+    fn changes_from(&self, approved: &Self) -> String {
+        let mut changes = Vec::new();
+        for node in self.nodes.difference(&approved.nodes) {
+            changes.push(format!("Added node {node:?}"));
+        }
+        for node in approved.nodes.difference(&self.nodes) {
+            changes.push(format!("Removed node {node:?}"));
+        }
+        for [from, to] in self.edges.difference(&approved.edges) {
+            changes.push(format!("Added relationship {from:?} -> {to:?}"));
+        }
+        for [from, to] in approved.edges.difference(&self.edges) {
+            changes.push(format!("Removed relationship {from:?} -> {to:?}"));
+        }
+        changes.join("\n  ")
+    }
+}
+
+pub async fn verify_model_topologies(run: &crate::DocRun) -> Vec<crate::CheckFailure> {
+    use crate::{CheckFailure, CheckOutcome};
+
+    let mut failures = Vec::new();
+    for tag in run.doc.find_tags("diagram") {
+        let Some(selector) = tag.get_attribute("verify-topology") else {
+            continue;
+        };
+        let (outcome, detail) = match verify_model_topology(run, tag, selector).await {
+            Ok(None) => continue,
+            Ok(Some(diff)) => diff,
+            Err(error) => (
+                CheckOutcome::Unverifiable,
+                format!(
+                    "Could not verify diagram topology: {error:#}\n  Fix the analysis and run hick test again."
+                ),
+            ),
+        };
+        failures.push(CheckFailure::DiagramTopology {
+            doc: run.doc_path.clone(),
+            line: tag.source_line,
+            outcome,
+            detail,
+        });
+    }
+    failures
+}
+
+async fn verify_model_topology(
+    run: &crate::DocRun,
+    tag: &hick_lang::HickTag,
+    selector: &str,
+) -> anyhow::Result<Option<(crate::CheckOutcome, String)>> {
+    use crate::CheckOutcome;
+
+    anyhow::ensure!(
+        tag.get_attribute("renderer") == Some("code-model"),
+        "Use verify-topology with renderer=\"code-model\"."
+    );
+    let id = selector
+        .strip_prefix('#')
+        .filter(|id| !id.is_empty() && !id.contains(char::is_whitespace))
+        .ok_or_else(|| {
+            anyhow::anyhow!("Use verify-topology=\"#id\" to name a local copy fragment.")
+        })?;
+    let path = run.doc_path.canonicalize()?;
+    let folder = path.parent().expect("a document has a containing folder");
+    let workspace = crate::replay::git_root(folder)
+        .map(|root| root.canonicalize())
+        .transpose()?;
+    let script = tag.text_content();
+    let revision = model_diagram_revision(folder, &script)?;
+    let scene =
+        evaluate_model_diagram(workspace.as_deref().unwrap_or(folder), folder, &script).await?;
+    anyhow::ensure!(
+        model_diagram_revision(folder, &script)? == revision,
+        "Files changed during code-model analysis."
+    );
+    let actual = ApprovedTopology::from_scene(&scene)?;
+
+    let mut fragments = run
+        .doc
+        .tags()
+        .filter(|fragment| fragment.get_attribute("id") == Some(id));
+    let baseline = match (fragments.next(), fragments.next()) {
+        (Some(fragment), None) if fragment.name == "copy" => {
+            serde_json::from_str::<ApprovedTopology>(&fragment.text_content())
+                .map_err(anyhow::Error::from)
+                .and_then(|approved| {
+                    approved.validate()?;
+                    Ok(approved)
+                })
+        }
+        _ => Err(anyhow::anyhow!(
+            "Expected one local copy fragment named {selector}."
+        )),
+    };
+    let (outcome, detail) = match baseline {
+        Ok(approved) if approved == actual => return Ok(None),
+        Ok(approved) => (
+            CheckOutcome::ExpectationFailed,
+            format!(
+                "Diagram topology differs from {selector}.\n  {}",
+                actual.changes_from(&approved)
+            ),
+        ),
+        Err(error) => (
+            CheckOutcome::Unverifiable,
+            format!("No usable approved diagram topology at {selector}: {error}"),
+        ),
+    };
+    let candidate = serde_json::to_string(&actual)?.replace('<', "\\u003c");
+    Ok(Some((
+        outcome,
+        format!(
+            "{detail}\n  Correct the code or explicitly approve the current topology in {selector}:\n  {candidate}"
+        ),
+    )))
 }
 
 fn model_diagram_revision(folder: &Path, script: &str) -> anyhow::Result<String> {
@@ -363,8 +523,9 @@ fn diagram_model_provider(workspace: &Path, language: &str) -> anyhow::Result<st
             .ok()
             .filter(|file| file.is_file() && !file.starts_with(workspace))
     });
-    provider
-        .ok_or_else(|| anyhow::anyhow!("Install {name} on Hickory's PATH to render this diagram."))
+    provider.ok_or_else(|| {
+        anyhow::anyhow!("Install {name} on Hickory's PATH to evaluate this diagram.")
+    })
 }
 
 async fn query_diagram_model(
@@ -423,6 +584,7 @@ async fn query_diagram_model(
     }
     let data = value
         .get_mut("data")
+        .filter(|data| data.is_object())
         .map(serde_json::Value::take)
         .ok_or_else(|| anyhow::anyhow!("The code model returned no query data."))?;
     Ok(serde_json::to_string(&data)?)

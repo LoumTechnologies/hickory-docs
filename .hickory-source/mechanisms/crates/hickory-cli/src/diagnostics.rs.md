@@ -155,6 +155,11 @@ pub fn diagram_assertion_warnings(doc: &hick_lang::HickDocument) -> Vec<String> 
             }
         }
         let Some(asserts) = tag.get_attribute("asserts") else {
+            if tag.get_attribute("renderer") == Some("code-model")
+                && tag.get_attribute("verify-topology").is_some()
+            {
+                continue;
+            }
             out.push(format!(
                 "line {line}: this diagram asserts nothing, so nothing will \
                  fail when it stops being true. Add `asserts=\"#id\"` naming \

@@ -14,6 +14,38 @@ The entry below owns this output. Its metadata is separate from semantic verific
   "relocated_annotated_tests": 184,
   "fragments": [
     {
+      "id": "model-diagram-evaluation",
+      "output": "crates/hickory-cli/src/diagram.rs",
+      "page": ".hickory-source/guarantees/authoring/a-diagram-the-code-can-regenerate/contract.md",
+      "symbol": "evaluate_model_diagram",
+      "basis": "authored-explanation",
+      "original_range": null
+    },
+    {
+      "id": "model-diagram-approved-topology",
+      "output": "crates/hickory-cli/src/diagram.rs",
+      "page": ".hickory-source/guarantees/authoring/a-diagram-the-code-can-regenerate/contract.md",
+      "symbol": "ApprovedTopology",
+      "basis": "authored-explanation",
+      "original_range": null
+    },
+    {
+      "id": "model-diagram-verification",
+      "output": "crates/hickory-cli/src/diagram.rs",
+      "page": ".hickory-source/guarantees/authoring/a-diagram-the-code-can-regenerate/contract.md",
+      "symbol": "verify_model_topologies",
+      "basis": "authored-explanation",
+      "original_range": null
+    },
+    {
+      "id": "model-diagram-cli-test",
+      "output": "crates/hickory-cli/tests/diagram_cli.rs",
+      "page": ".hickory-source/guarantees/authoring/a-diagram-the-code-can-regenerate/contract.md",
+      "symbol": "code_model_topology_requires_explicit_approval",
+      "basis": "authored-explanation",
+      "original_range": null
+    },
+    {
       "id": "editor-windows-snapshot",
       "output": "crates/hick-editor/examples/windows/control/NativeBuffer.cs",
       "page": ".hickory-source/mechanisms/crates/hick-editor/windows-host.md",

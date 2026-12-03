@@ -447,6 +447,9 @@ jobs:
           mkdir -p "$HOME/.local/bin"
           install -m 0755 ./hick "$HOME/.local/bin/hick"
           export PATH="$HOME/.local/bin:$PATH"
+          provider_dir="$PWD/code-models/typescript"
+          npm --prefix "$provider_dir" ci
+          export PATH="$provider_dir:$PATH"
           ./hick test examples/
 </book:entry>
 

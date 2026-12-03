@@ -9,6 +9,10 @@ CI must distinguish a stale recording that needs regeneration from a cell with n
 
 Verification reports verified, drifted, unverifiable or expectation-failed with their distinct public exit codes. A stale recording counts as drift; a wholly missing baseline counts as unverifiable. A frozen valid recording is a baseline. Unverifiable cells do not evaluate expectations or supply trustworthy drift comparisons. When several outcomes occur, expectation-failed outranks unverifiable, which outranks drifted, which outranks verified; all findings remain visible.
 
+An [approved code-model diagram](../../authoring/a-diagram-the-code-can-regenerate/contract.md)
+uses these outcomes in `hick test`. A topology mismatch is a failed expectation.
+Missing approval or analysis leaves the check unverifiable.
+
 ## Limits of the evidence
 
 Exit status summarizes evidence, not application correctness. A failed expectation needs a requirement/code decision rather than automatic baseline regeneration.
