@@ -703,7 +703,7 @@ private data class GridCaretRequest(val row: Int, val column: Int, val x: Float,
     val list = rememberLazyListState()
     val scope = rememberCoroutineScope()
     val focus = remember(table.rows.map { it.size }) { table.rows.map { row -> row.map { FocusRequester() } } }
-    Column(modifier.background(MaterialTheme.colorScheme.surface).border(1.dp, MaterialTheme.colorScheme.outlineVariant).semantics { contentDescription = "Inline table grid" }) {
+    Column(modifier.background(LocalIDEEditorPalette.current.background).border(1.dp, MaterialTheme.colorScheme.outlineVariant).semantics { contentDescription = "Inline table grid" }) {
         Row(Modifier.fillMaxWidth().height(28.dp), verticalAlignment = Alignment.CenterVertically) {
             Text("Table", fontSize = 12.sp, modifier = Modifier.weight(1f).padding(start = 6.dp))
             OutlinedButton(onClick = { if (buffer.text == source && buffer.inlineMarkup.source == source) buffer.sourceTable = table.from }) { Text("Edit source text", fontSize = 12.sp) }
@@ -861,7 +861,7 @@ private class NativeTableController(val buffer: DocumentBuffer, val scope: kotli
     var ready by remember { mutableStateOf(false) }
     var legacyFocused by remember { mutableStateOf(false) }
     val showShared = ready && !legacyFocused
-    val dark = LocalWorkspaceDark.current
+    val appearance = previewAppearanceScript(LocalWorkspaceDark.current, LocalIDEEditorPalette.current.background.toArgb())
     val scope = rememberCoroutineScope()
     val controller = remember(buffer) { NativeTableController(buffer, scope, onReady = { ready = true }, onUnavailable = { ready = false }) }
     Box(modifier) {
@@ -884,7 +884,7 @@ private class NativeTableController(val buffer: DocumentBuffer, val scope: kotli
                 }
             }, update = { view ->
                 view.visibility = if (showShared) android.view.View.VISIBLE else android.view.View.INVISIBLE
-                if (ready) view.evaluateJavascript("globalThis.setPreviewAppearance?.($dark)", null)
+                if (ready) view.evaluateJavascript(appearance, null)
                 controller.update(table, source)
             }, onRelease = { controller.view = null; it.removeJavascriptInterface("HickoryTable"); it.stopLoading(); it.destroy() })
         }

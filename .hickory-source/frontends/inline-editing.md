@@ -1659,6 +1659,10 @@ can start with a zero-height layout viewport and later receive a nonzero
 `innerHeight`. Using that measured height before fitting the rows keeps the
 first recorded line visible when the Run popover opens.
 
+Native math and table pages receive the mounted editor's background as an
+appearance value. Update it separately from equation rendering and table
+snapshots so a palette switch can repaint a mounted preview in place.
+
 <ui:copy id="simple-inline-math-0">
 <!doctype html>
 <html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
@@ -1669,9 +1673,9 @@ first recorded line visible when the Run popover opens.
 .diagram-mode #status:not(:empty) { inset-inline: 0; top: 0; bottom: auto; max-height: 100%; box-sizing: border-box; padding: 4px 8px; font-size: inherit; overflow: auto; overflow-wrap: anywhere; }
 html:root {
   color-scheme: light dark;
-  color: CanvasText; background: Canvas;
-  --bg: Canvas; --fg: CanvasText; --fg-muted: GrayText; --muted: GrayText;
-  --bg-raised: Canvas; --bg-sunken: color-mix(in srgb, CanvasText 5%, Canvas);
+  color: CanvasText; background: var(--bg);
+  --bg: var(--editor-preview-background, Canvas); --fg: CanvasText; --fg-muted: GrayText; --muted: GrayText;
+  --bg-raised: var(--bg); --bg-sunken: var(--editor-preview-background, color-mix(in srgb, CanvasText 5%, Canvas));
   --border: color-mix(in srgb, CanvasText 22%, Canvas);
   --accent: Highlight; --accent-2: light-dark(#176b73, #71d1d9);
   --select-bg: color-mix(in srgb, Highlight 22%, Canvas);
@@ -1681,6 +1685,7 @@ html[data-appearance="dark"] { color-scheme: dark; }
 html:has(#formula.native-table-document-controls),
 body:has(#formula.native-table-document-controls) { background: transparent; overflow: hidden; }
 #formula.native-table-document-controls { padding-block-start: var(--native-table-leading) !important; }
+.table-mode .table-panel__scroll { background: var(--bg); }
 .table-mode .table-panel__formula:disabled { opacity: 1; }
 .table-mode .table-panel__formula::placeholder {
   color: GrayText; -webkit-text-fill-color: currentColor; opacity: 1;
@@ -1755,7 +1760,13 @@ function updateAppearance() {
 preferredAppearance.addEventListener('change', () => {
   if (!document.documentElement.dataset.appearance) updateAppearance();
 });
-globalThis.setPreviewAppearance = dark => {
+globalThis.setPreviewAppearance = (dark, editorBackground) => {
+  const style = document.documentElement.style;
+  if (typeof editorBackground === 'string' && /^#[0-9a-f]{6}$/i.test(editorBackground)) {
+    style.setProperty('--editor-preview-background', editorBackground);
+  } else {
+    style.removeProperty('--editor-preview-background');
+  }
   const appearance = dark ? 'dark' : 'light';
   if (document.documentElement.dataset.appearance === appearance) return;
   document.documentElement.dataset.appearance = appearance;
@@ -2085,13 +2096,15 @@ import WebKit
     private var revision = 0
     private var displayed: String?
     var darkAppearance = false
-    private var appliedAppearance: Bool?
+    var previewTheme: IDEEditorTheme?
+    private var appliedAppearance: String?
     var ready = false
     func display(_ view: WKWebView) {
         guard ready else { return }
-        if appliedAppearance != darkAppearance {
-            appliedAppearance = darkAppearance
-            view.evaluateJavaScript("globalThis.setPreviewAppearance?.(\(darkAppearance))", completionHandler: nil)
+        let appearance = previewTheme?.previewAppearanceScript ?? "globalThis.setPreviewAppearance?.(\(darkAppearance))"
+        if appliedAppearance != appearance {
+            appliedAppearance = appearance
+            view.evaluateJavaScript(appearance, completionHandler: nil)
         }
         guard let bytes = try? JSONSerialization.data(withJSONObject: source, options: .fragmentsAllowed), let json = String(data: bytes, encoding: .utf8) else { return }
         let key = (diagramRenderer.map { "diagram:" + $0 } ?? "math") + "\0" + String(inline) + "\0" + source
@@ -2169,6 +2182,7 @@ func nativeMathResource(roots: [URL], bundles: [Bundle] = [.main, Bundle(for: Ma
 }
 #if os(macOS)
 struct NativeMathView: NSViewRepresentable {
+    @WorkspaceEditorPalette private var previewPalette: IDEEditorTheme
     var source: String
     var diagramRenderer: String? = nil
     var inline = false
@@ -2177,11 +2191,12 @@ struct NativeMathView: NSViewRepresentable {
     @Environment(\.colorScheme) private var colorScheme
 
     func makeCoordinator() -> MathCoordinator { MathCoordinator() }
-    func makeNSView(context: Context) -> WKWebView { context.coordinator.source = source; context.coordinator.diagramRenderer = diagramRenderer; context.coordinator.inline = inline; context.coordinator.darkAppearance = colorScheme == .dark; context.coordinator.onSize = onSize; context.coordinator.onLink = onLink; return makeMathView(context.coordinator) }
-    func updateNSView(_ view: WKWebView, context: Context) { context.coordinator.source = source; context.coordinator.diagramRenderer = diagramRenderer; context.coordinator.inline = inline; context.coordinator.darkAppearance = colorScheme == .dark; context.coordinator.onSize = onSize; context.coordinator.onLink = onLink; context.coordinator.display(view) }
+    func makeNSView(context: Context) -> WKWebView { context.coordinator.source = source; context.coordinator.diagramRenderer = diagramRenderer; context.coordinator.inline = inline; context.coordinator.darkAppearance = colorScheme == .dark; context.coordinator.previewTheme = diagramRenderer == nil ? previewPalette : nil; context.coordinator.onSize = onSize; context.coordinator.onLink = onLink; return makeMathView(context.coordinator) }
+    func updateNSView(_ view: WKWebView, context: Context) { context.coordinator.source = source; context.coordinator.diagramRenderer = diagramRenderer; context.coordinator.inline = inline; context.coordinator.darkAppearance = colorScheme == .dark; context.coordinator.previewTheme = diagramRenderer == nil ? previewPalette : nil; context.coordinator.onSize = onSize; context.coordinator.onLink = onLink; context.coordinator.display(view) }
 }
 #else
 struct NativeMathView: UIViewRepresentable {
+    @WorkspaceEditorPalette private var previewPalette: IDEEditorTheme
     var source: String
     var diagramRenderer: String? = nil
     var inline = false
@@ -2190,8 +2205,8 @@ struct NativeMathView: UIViewRepresentable {
     @Environment(\.colorScheme) private var colorScheme
 
     func makeCoordinator() -> MathCoordinator { MathCoordinator() }
-    func makeUIView(context: Context) -> WKWebView { context.coordinator.source = source; context.coordinator.diagramRenderer = diagramRenderer; context.coordinator.inline = inline; context.coordinator.darkAppearance = colorScheme == .dark; context.coordinator.onSize = onSize; context.coordinator.onLink = onLink; return makeMathView(context.coordinator) }
-    func updateUIView(_ view: WKWebView, context: Context) { context.coordinator.source = source; context.coordinator.diagramRenderer = diagramRenderer; context.coordinator.inline = inline; context.coordinator.darkAppearance = colorScheme == .dark; context.coordinator.onSize = onSize; context.coordinator.onLink = onLink; context.coordinator.display(view) }
+    func makeUIView(context: Context) -> WKWebView { context.coordinator.source = source; context.coordinator.diagramRenderer = diagramRenderer; context.coordinator.inline = inline; context.coordinator.darkAppearance = colorScheme == .dark; context.coordinator.previewTheme = diagramRenderer == nil ? previewPalette : nil; context.coordinator.onSize = onSize; context.coordinator.onLink = onLink; return makeMathView(context.coordinator) }
+    func updateUIView(_ view: WKWebView, context: Context) { context.coordinator.source = source; context.coordinator.diagramRenderer = diagramRenderer; context.coordinator.inline = inline; context.coordinator.darkAppearance = colorScheme == .dark; context.coordinator.previewTheme = diagramRenderer == nil ? previewPalette : nil; context.coordinator.onSize = onSize; context.coordinator.onLink = onLink; context.coordinator.display(view) }
 }
 #endif
 // One read-only terminal surface for captured bytes and expect bodies.
@@ -2314,18 +2329,20 @@ import android.webkit.RenderProcessGoneDetail
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.viewinterop.AndroidView
 import org.json.JSONObject
+
+internal fun previewAppearanceScript(dark: Boolean, background: Int?): String {
+    val hex = background?.let { "'#" + (it and 0xffffff).toString(16).padStart(6, '0') + "'" } ?: "null"
+    return "globalThis.setPreviewAppearance?.($dark,$hex)"
+}
 
 private data class MathPreview(val revision: Int, val script: String)
 
 private fun mathPreviewScript(source: String, renderer: String?, revision: Int, inlineBackground: Int?): String {
     val escaped = JSONObject.quote(source)
-    if (inlineBackground != null) {
-        val color = (inlineBackground and 0xffffff).toString(16).padStart(6, '0')
-        return "document.documentElement.style.backgroundColor='#$color';" +
-            "document.body.style.backgroundColor='#$color';globalThis.renderMath($escaped,true,$revision)"
-    }
+    if (inlineBackground != null) return "globalThis.renderMath($escaped,true,$revision)"
     return when (renderer) {
         "notebook" -> "globalThis.renderNotebookOutput($escaped)"
         "terminal" -> "globalThis.renderTerminal($escaped)"
@@ -2343,7 +2360,8 @@ private fun mathPreviewScript(source: String, renderer: String?, revision: Int, 
     val ready = rememberUpdatedState(onReady)
     val activateLink = rememberUpdatedState(onLink)
     val unavailable = rememberUpdatedState(onUnavailable)
-    val dark = rememberUpdatedState(LocalWorkspaceDark.current)
+    val background = inlineBackground ?: LocalIDEEditorPalette.current.background.toArgb().takeIf { diagramRenderer == null }
+    val appearance = rememberUpdatedState(previewAppearanceScript(LocalWorkspaceDark.current, background))
     val readiness = if (inlineBackground == null) "!!document.querySelector('.katex')" else
         "!!document.querySelector('.katex') && new DOMMatrix(getComputedStyle(document.getElementById('formula')).transform).a >= .75"
     AndroidView(modifier = modifier, factory = { context ->
@@ -2387,7 +2405,7 @@ private fun mathPreviewScript(source: String, renderer: String?, revision: Int, 
                 override fun onPageFinished(view: WebView, url: String) {
                     if (url == "file:///android_asset/math.html") {
                         val preview = view.tag as? MathPreview ?: return
-                        view.evaluateJavascript("globalThis.hickoryAndroidDiagram=true;globalThis.setPreviewAppearance(${dark.value});" + preview.script + ";" + readiness) {
+                        view.evaluateJavascript("globalThis.hickoryAndroidDiagram=true;${appearance.value};" + preview.script + ";" + readiness) {
                             if (it == "true" && view.tag === preview) ready.value?.invoke()
                         }
                     }
@@ -2397,7 +2415,7 @@ private fun mathPreviewScript(source: String, renderer: String?, revision: Int, 
             loadUrl("file:///android_asset/math.html")
         }
     }, update = { view ->
-        view.evaluateJavascript("globalThis.setPreviewAppearance?.(${dark.value})", null)
+        view.evaluateJavascript(appearance.value, null)
         val current = view.tag as? MathPreview ?: return@AndroidView
         if (current.script != mathPreviewScript(source, diagramRenderer, current.revision, inlineBackground)) {
             val revision = current.revision + 1
@@ -2485,7 +2503,7 @@ function SlotPortal({ slot, children, css }: { slot: RenderedSlot; children: Rea
   const [root] = useState(() => slot.el.shadowRoot ?? slot.el.attachShadow({ mode: "open" }));
   return createPortal(<><style>{css.replaceAll(":root", ":host") + `
 :host {
-  color-scheme: inherit; color: CanvasText;
+  color-scheme: inherit; color: var(--fg);
   --bg: Canvas; --fg: CanvasText; --fg-muted: color-mix(in srgb, CanvasText 65%, Canvas); --muted: var(--fg-muted);
   --bg-raised: Canvas; --bg-sunken: color-mix(in srgb, CanvasText 5%, Canvas);
   --border: color-mix(in srgb, CanvasText 22%, Canvas);
@@ -2512,6 +2530,10 @@ function SlotPortal({ slot, children, css }: { slot: RenderedSlot; children: Rea
   --tok-property: var(--tok-function); --tok-tag: var(--tok-keyword);
   --tok-meta: GrayText; --tok-operator: GrayText;
   --tok-parameter: var(--tok-type); --tok-invalid: var(--fail);
+}
+:host(:is(.cm-rendered-table, .cm-rendered-math)) {
+  --bg: var(--editor-background, Canvas); --fg: var(--editor-foreground, CanvasText);
+  --bg-raised: var(--bg); --bg-sunken: var(--bg);
 }
 `}</style>{children}</>, root);
 }

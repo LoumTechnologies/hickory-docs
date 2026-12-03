@@ -7,9 +7,9 @@
 .diagram-mode #status:not(:empty) { inset-inline: 0; top: 0; bottom: auto; max-height: 100%; box-sizing: border-box; padding: 4px 8px; font-size: inherit; overflow: auto; overflow-wrap: anywhere; }
 html:root {
   color-scheme: light dark;
-  color: CanvasText; background: Canvas;
-  --bg: Canvas; --fg: CanvasText; --fg-muted: GrayText; --muted: GrayText;
-  --bg-raised: Canvas; --bg-sunken: color-mix(in srgb, CanvasText 5%, Canvas);
+  color: CanvasText; background: var(--bg);
+  --bg: var(--editor-preview-background, Canvas); --fg: CanvasText; --fg-muted: GrayText; --muted: GrayText;
+  --bg-raised: var(--bg); --bg-sunken: var(--editor-preview-background, color-mix(in srgb, CanvasText 5%, Canvas));
   --border: color-mix(in srgb, CanvasText 22%, Canvas);
   --accent: Highlight; --accent-2: light-dark(#176b73, #71d1d9);
   --select-bg: color-mix(in srgb, Highlight 22%, Canvas);
@@ -19,6 +19,7 @@ html[data-appearance="dark"] { color-scheme: dark; }
 html:has(#formula.native-table-document-controls),
 body:has(#formula.native-table-document-controls) { background: transparent; overflow: hidden; }
 #formula.native-table-document-controls { padding-block-start: var(--native-table-leading) !important; }
+.table-mode .table-panel__scroll { background: var(--bg); }
 .table-mode .table-panel__formula:disabled { opacity: 1; }
 .table-mode .table-panel__formula::placeholder {
   color: GrayText; -webkit-text-fill-color: currentColor; opacity: 1;
@@ -93,7 +94,13 @@ function updateAppearance() {
 preferredAppearance.addEventListener('change', () => {
   if (!document.documentElement.dataset.appearance) updateAppearance();
 });
-globalThis.setPreviewAppearance = dark => {
+globalThis.setPreviewAppearance = (dark, editorBackground) => {
+  const style = document.documentElement.style;
+  if (typeof editorBackground === 'string' && /^#[0-9a-f]{6}$/i.test(editorBackground)) {
+    style.setProperty('--editor-preview-background', editorBackground);
+  } else {
+    style.removeProperty('--editor-preview-background');
+  }
   const appearance = dark ? 'dark' : 'light';
   if (document.documentElement.dataset.appearance === appearance) return;
   document.documentElement.dataset.appearance = appearance;

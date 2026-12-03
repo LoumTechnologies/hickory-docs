@@ -9,13 +9,15 @@ import WebKit
     private var revision = 0
     private var displayed: String?
     var darkAppearance = false
-    private var appliedAppearance: Bool?
+    var previewTheme: IDEEditorTheme?
+    private var appliedAppearance: String?
     var ready = false
     func display(_ view: WKWebView) {
         guard ready else { return }
-        if appliedAppearance != darkAppearance {
-            appliedAppearance = darkAppearance
-            view.evaluateJavaScript("globalThis.setPreviewAppearance?.(\(darkAppearance))", completionHandler: nil)
+        let appearance = previewTheme?.previewAppearanceScript ?? "globalThis.setPreviewAppearance?.(\(darkAppearance))"
+        if appliedAppearance != appearance {
+            appliedAppearance = appearance
+            view.evaluateJavaScript(appearance, completionHandler: nil)
         }
         guard let bytes = try? JSONSerialization.data(withJSONObject: source, options: .fragmentsAllowed), let json = String(data: bytes, encoding: .utf8) else { return }
         let key = (diagramRenderer.map { "diagram:" + $0 } ?? "math") + "\0" + String(inline) + "\0" + source
@@ -93,6 +95,7 @@ func nativeMathResource(roots: [URL], bundles: [Bundle] = [.main, Bundle(for: Ma
 }
 #if os(macOS)
 struct NativeMathView: NSViewRepresentable {
+    @WorkspaceEditorPalette private var previewPalette: IDEEditorTheme
     var source: String
     var diagramRenderer: String? = nil
     var inline = false
@@ -101,11 +104,12 @@ struct NativeMathView: NSViewRepresentable {
     @Environment(\.colorScheme) private var colorScheme
 
     func makeCoordinator() -> MathCoordinator { MathCoordinator() }
-    func makeNSView(context: Context) -> WKWebView { context.coordinator.source = source; context.coordinator.diagramRenderer = diagramRenderer; context.coordinator.inline = inline; context.coordinator.darkAppearance = colorScheme == .dark; context.coordinator.onSize = onSize; context.coordinator.onLink = onLink; return makeMathView(context.coordinator) }
-    func updateNSView(_ view: WKWebView, context: Context) { context.coordinator.source = source; context.coordinator.diagramRenderer = diagramRenderer; context.coordinator.inline = inline; context.coordinator.darkAppearance = colorScheme == .dark; context.coordinator.onSize = onSize; context.coordinator.onLink = onLink; context.coordinator.display(view) }
+    func makeNSView(context: Context) -> WKWebView { context.coordinator.source = source; context.coordinator.diagramRenderer = diagramRenderer; context.coordinator.inline = inline; context.coordinator.darkAppearance = colorScheme == .dark; context.coordinator.previewTheme = diagramRenderer == nil ? previewPalette : nil; context.coordinator.onSize = onSize; context.coordinator.onLink = onLink; return makeMathView(context.coordinator) }
+    func updateNSView(_ view: WKWebView, context: Context) { context.coordinator.source = source; context.coordinator.diagramRenderer = diagramRenderer; context.coordinator.inline = inline; context.coordinator.darkAppearance = colorScheme == .dark; context.coordinator.previewTheme = diagramRenderer == nil ? previewPalette : nil; context.coordinator.onSize = onSize; context.coordinator.onLink = onLink; context.coordinator.display(view) }
 }
 #else
 struct NativeMathView: UIViewRepresentable {
+    @WorkspaceEditorPalette private var previewPalette: IDEEditorTheme
     var source: String
     var diagramRenderer: String? = nil
     var inline = false
@@ -114,8 +118,8 @@ struct NativeMathView: UIViewRepresentable {
     @Environment(\.colorScheme) private var colorScheme
 
     func makeCoordinator() -> MathCoordinator { MathCoordinator() }
-    func makeUIView(context: Context) -> WKWebView { context.coordinator.source = source; context.coordinator.diagramRenderer = diagramRenderer; context.coordinator.inline = inline; context.coordinator.darkAppearance = colorScheme == .dark; context.coordinator.onSize = onSize; context.coordinator.onLink = onLink; return makeMathView(context.coordinator) }
-    func updateUIView(_ view: WKWebView, context: Context) { context.coordinator.source = source; context.coordinator.diagramRenderer = diagramRenderer; context.coordinator.inline = inline; context.coordinator.darkAppearance = colorScheme == .dark; context.coordinator.onSize = onSize; context.coordinator.onLink = onLink; context.coordinator.display(view) }
+    func makeUIView(context: Context) -> WKWebView { context.coordinator.source = source; context.coordinator.diagramRenderer = diagramRenderer; context.coordinator.inline = inline; context.coordinator.darkAppearance = colorScheme == .dark; context.coordinator.previewTheme = diagramRenderer == nil ? previewPalette : nil; context.coordinator.onSize = onSize; context.coordinator.onLink = onLink; return makeMathView(context.coordinator) }
+    func updateUIView(_ view: WKWebView, context: Context) { context.coordinator.source = source; context.coordinator.diagramRenderer = diagramRenderer; context.coordinator.inline = inline; context.coordinator.darkAppearance = colorScheme == .dark; context.coordinator.previewTheme = diagramRenderer == nil ? previewPalette : nil; context.coordinator.onSize = onSize; context.coordinator.onLink = onLink; context.coordinator.display(view) }
 }
 #endif
 // One read-only terminal surface for captured bytes and expect bodies.

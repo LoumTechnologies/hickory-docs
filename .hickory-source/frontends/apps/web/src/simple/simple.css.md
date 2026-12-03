@@ -125,6 +125,8 @@ nav summary { list-style: none; cursor: pointer; padding: 3px; }
 .simple-semantic-results > p { margin: 4px; }
 .editor-host { flex: 1; }
 .editor-cm-host .cm-editor { background: var(--editor-background); color: var(--editor-foreground); }
+.editor-cm-host .cm-math { color: var(--editor-foreground); }
+.editor-cm-host .cm-rendered-math { background: var(--editor-background); }
 .editor-cm-host .cm-editor .cm-scroller { font: 13px/18px var(--editor-font); }
 .editor-cm-host .cm-content { padding-left: 0; padding-right: 0; caret-color: var(--editor-foreground); }
 .editor-cm-host .cm-editor .cm-gutters { background: var(--editor-background); color: var(--editor-gutter); border-right: 1px solid color-mix(in srgb, var(--editor-gutter) 24%, transparent); }
@@ -332,7 +334,7 @@ nav summary { list-style: none; cursor: pointer; padding: 3px; }
 .simple-rust-block-equation {
   position: absolute; display: grid; place-items: center;
   overflow: hidden; pointer-events: none;
-  background: Field; color: FieldText; font: 12px/1 monospace;
+  background: var(--editor-background); color: var(--editor-foreground); font: 12px/1 monospace;
 }
 .simple-rust-inline-equation > span,
 .simple-rust-block-equation > span { width: max-content; height: max-content; }

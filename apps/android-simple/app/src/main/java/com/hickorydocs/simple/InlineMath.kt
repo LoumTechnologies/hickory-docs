@@ -10,18 +10,20 @@ import android.webkit.RenderProcessGoneDetail
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.viewinterop.AndroidView
 import org.json.JSONObject
+
+internal fun previewAppearanceScript(dark: Boolean, background: Int?): String {
+    val hex = background?.let { "'#" + (it and 0xffffff).toString(16).padStart(6, '0') + "'" } ?: "null"
+    return "globalThis.setPreviewAppearance?.($dark,$hex)"
+}
 
 private data class MathPreview(val revision: Int, val script: String)
 
 private fun mathPreviewScript(source: String, renderer: String?, revision: Int, inlineBackground: Int?): String {
     val escaped = JSONObject.quote(source)
-    if (inlineBackground != null) {
-        val color = (inlineBackground and 0xffffff).toString(16).padStart(6, '0')
-        return "document.documentElement.style.backgroundColor='#$color';" +
-            "document.body.style.backgroundColor='#$color';globalThis.renderMath($escaped,true,$revision)"
-    }
+    if (inlineBackground != null) return "globalThis.renderMath($escaped,true,$revision)"
     return when (renderer) {
         "notebook" -> "globalThis.renderNotebookOutput($escaped)"
         "terminal" -> "globalThis.renderTerminal($escaped)"
@@ -39,7 +41,8 @@ private fun mathPreviewScript(source: String, renderer: String?, revision: Int, 
     val ready = rememberUpdatedState(onReady)
     val activateLink = rememberUpdatedState(onLink)
     val unavailable = rememberUpdatedState(onUnavailable)
-    val dark = rememberUpdatedState(LocalWorkspaceDark.current)
+    val background = inlineBackground ?: LocalIDEEditorPalette.current.background.toArgb().takeIf { diagramRenderer == null }
+    val appearance = rememberUpdatedState(previewAppearanceScript(LocalWorkspaceDark.current, background))
     val readiness = if (inlineBackground == null) "!!document.querySelector('.katex')" else
         "!!document.querySelector('.katex') && new DOMMatrix(getComputedStyle(document.getElementById('formula')).transform).a >= .75"
     AndroidView(modifier = modifier, factory = { context ->
@@ -83,7 +86,7 @@ private fun mathPreviewScript(source: String, renderer: String?, revision: Int, 
                 override fun onPageFinished(view: WebView, url: String) {
                     if (url == "file:///android_asset/math.html") {
                         val preview = view.tag as? MathPreview ?: return
-                        view.evaluateJavascript("globalThis.hickoryAndroidDiagram=true;globalThis.setPreviewAppearance(${dark.value});" + preview.script + ";" + readiness) {
+                        view.evaluateJavascript("globalThis.hickoryAndroidDiagram=true;${appearance.value};" + preview.script + ";" + readiness) {
                             if (it == "true" && view.tag === preview) ready.value?.invoke()
                         }
                     }
@@ -93,7 +96,7 @@ private fun mathPreviewScript(source: String, renderer: String?, revision: Int, 
             loadUrl("file:///android_asset/math.html")
         }
     }, update = { view ->
-        view.evaluateJavascript("globalThis.setPreviewAppearance?.(${dark.value})", null)
+        view.evaluateJavascript(appearance.value, null)
         val current = view.tag as? MathPreview ?: return@AndroidView
         if (current.script != mathPreviewScript(source, diagramRenderer, current.revision, inlineBackground)) {
             val revision = current.revision + 1

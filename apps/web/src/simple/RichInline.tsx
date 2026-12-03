@@ -41,7 +41,7 @@ function SlotPortal({ slot, children, css }: { slot: RenderedSlot; children: Rea
   const [root] = useState(() => slot.el.shadowRoot ?? slot.el.attachShadow({ mode: "open" }));
   return createPortal(<><style>{css.replaceAll(":root", ":host") + `
 :host {
-  color-scheme: inherit; color: CanvasText;
+  color-scheme: inherit; color: var(--fg);
   --bg: Canvas; --fg: CanvasText; --fg-muted: color-mix(in srgb, CanvasText 65%, Canvas); --muted: var(--fg-muted);
   --bg-raised: Canvas; --bg-sunken: color-mix(in srgb, CanvasText 5%, Canvas);
   --border: color-mix(in srgb, CanvasText 22%, Canvas);
@@ -68,6 +68,10 @@ function SlotPortal({ slot, children, css }: { slot: RenderedSlot; children: Rea
   --tok-property: var(--tok-function); --tok-tag: var(--tok-keyword);
   --tok-meta: GrayText; --tok-operator: GrayText;
   --tok-parameter: var(--tok-type); --tok-invalid: var(--fail);
+}
+:host(:is(.cm-rendered-table, .cm-rendered-math)) {
+  --bg: var(--editor-background, Canvas); --fg: var(--editor-foreground, CanvasText);
+  --bg-raised: var(--bg); --bg-sunken: var(--bg);
 }
 `}</style>{children}</>, root);
 }

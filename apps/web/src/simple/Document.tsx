@@ -1699,7 +1699,15 @@ async function loadCsvGridStyles() {
   // The selection handle must stay absolutely positioned inside the shadow
   // tree. Otherwise focusing a cell inserts an extra row of button height.
   const [base, fill] = await Promise.all([import("../styles.css?inline"), import("../components/TableFillHandle.css?inline")]);
-  return base.default.replaceAll(":root", ":host") + fill.default;
+  return base.default.replaceAll(":root", ":host") + fill.default + `
+:host {
+  --bg: var(--editor-background, Canvas);
+  --bg-raised: var(--bg);
+  --bg-sunken: var(--bg);
+  --fg: var(--editor-foreground, CanvasText);
+  color: var(--fg);
+  background: var(--bg);
+}`;
 }
 type CsvGridModules = Awaited<ReturnType<typeof loadCsvGrid>>;
 async function loadRustTableGrid(markdown: boolean): Promise<CsvGridModules> {

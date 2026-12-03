@@ -366,6 +366,7 @@ import WebKit
 // The grid is hosted inside the text view at a source-backed layout anchor.
 // Cell commits go through the editor's snapshot/permission guard and native undo.
 struct NativeTableGrid: View {
+    @WorkspaceEditorPalette private var previewPalette: IDEEditorTheme
     var table: InlineTable; var source: String; var buffer: DocumentBuffer
     var previewOnly = false
     @State private var caretTarget: Int?
@@ -413,7 +414,7 @@ struct NativeTableGrid: View {
                     }
                 }
             }
-        }.background(.background).border(.secondary.opacity(0.4)).accessibilityElement(children: .contain).accessibilityLabel("Inline table grid")
+        }.background(previewPalette.surface).border(.secondary.opacity(0.4)).accessibilityElement(children: .contain).accessibilityLabel("Inline table grid")
     }
 
     private func rowNumber(_ label: String) -> some View {
@@ -731,6 +732,15 @@ struct NativeTableNumberPlacement: Identifiable {
         #endif
     }
     init(table: InlineTable, source: String, buffer: DocumentBuffer, onReady: @escaping () -> Void) { self.table = table; self.source = source; self.buffer = buffer; self.onReady = onReady }
+    var previewTheme: IDEEditorTheme? { didSet { updatePreviewAppearance() } }
+    private var appliedPreviewTheme: IDEEditorTheme?
+
+    private func updatePreviewAppearance() {
+        guard ready, let theme = previewTheme, appliedPreviewTheme != theme, let view else { return }
+        appliedPreviewTheme = theme
+        view.evaluateJavaScript(theme.previewAppearanceScript, completionHandler: nil)
+    }
+
     func display(force: Bool = false) {
         guard ready, NSMaxRange(table.range) <= (source as NSString).length else { return }
         let format = table.rows.first?.first?.format ?? "csv"
@@ -912,7 +922,14 @@ struct NativeTableNumberPlacement: Identifiable {
     func userContentController(_ controller: WKUserContentController, didReceive message: WKScriptMessage) {
         guard mounted, view != nil, message.frameInfo.isMainFrame, message.frameInfo.request.url?.isFileURL == true,
               message.frameInfo.request.url == allowedURL, let event = message.body as? [String: Any], let kind = event["kind"] as? String else { return }
-        if kind == "ready" { ready = true; display(force: true); onReady(); return }
+        if kind == "ready" {
+            ready = true
+            appliedPreviewTheme = nil
+            updatePreviewAppearance()
+            display(force: true)
+            onReady()
+            return
+        }
         if kind == "unavailable" { ready = false; onUnavailable(); return }
         if kind == "formula" {
             guard let id = event["id"] as? Int, let operation = event["operation"] as? String, ["languages", "evaluate", "trace"].contains(operation) else { return }
@@ -1115,6 +1132,7 @@ private final class NativeTablePortalWebView: WKWebView {
 }
 
 struct NativeSpreadsheetView: NSViewRepresentable {
+    @WorkspaceEditorPalette private var previewPalette: IDEEditorTheme
     var calculationRevision: String
     var permissionsReadOnly: Bool
     var document: String?
@@ -1128,6 +1146,7 @@ struct NativeSpreadsheetView: NSViewRepresentable {
         return anchor
     }
     func updateNSView(_ anchor: NativeTableScrollAnchor, context: Context) {
+        context.coordinator.previewTheme = previewPalette
         anchor.numberedRows = numberedRows
         context.coordinator.onReady = onReady
         context.coordinator.onUnavailable = onUnavailable
@@ -1144,13 +1163,14 @@ struct NativeSpreadsheetView: NSViewRepresentable {
 }
 #else
 struct NativeSpreadsheetView: UIViewRepresentable {
+    @WorkspaceEditorPalette private var previewPalette: IDEEditorTheme
     var calculationRevision: String
     var permissionsReadOnly: Bool
     var document: String?
     var table: InlineTable; var source: String; var buffer: DocumentBuffer; var externalRowGutter: Bool; var reserveControlSpace: Bool; var onReady: () -> Void; var onUnavailable: () -> Void = {}
     func makeCoordinator() -> NativeTableCoordinator { NativeTableCoordinator(table: table, source: source, buffer: buffer, onReady: onReady) }
     func makeUIView(context: Context) -> WKWebView { makeNativeTableView(context.coordinator) }
-    func updateUIView(_ view: WKWebView, context: Context) { context.coordinator.onReady = onReady; context.coordinator.onUnavailable = onUnavailable; context.coordinator.update(table: table, source: source, externalRowGutter: externalRowGutter, reserveControlSpace: reserveControlSpace) }
+    func updateUIView(_ view: WKWebView, context: Context) { context.coordinator.previewTheme = previewPalette; context.coordinator.onReady = onReady; context.coordinator.onUnavailable = onUnavailable; context.coordinator.update(table: table, source: source, externalRowGutter: externalRowGutter, reserveControlSpace: reserveControlSpace) }
     static func dismantleUIView(_ view: WKWebView, coordinator: NativeTableCoordinator) { coordinator.mounted = false; coordinator.retireRowGutter(); view.stopLoading(); view.configuration.userContentController.removeScriptMessageHandler(forName: "table"); view.navigationDelegate = nil }
 }
 #endif
@@ -1249,12 +1269,37 @@ struct IDEEditorTheme: Equatable {
         NativeFont(name: "Menlo-Regular", size: 13) ?? .monospacedSystemFont(ofSize: 13, weight: .regular)
     }
 
-    func color(_ role: Role) -> NativeColor {
+    private func rgb(_ role: Role) -> Int {
         let palette = studio ? (dark ? Self.studioDark : Self.studioLight) : (dark ? Self.classicDark : Self.classicLight)
-        let rgb = palette[role.rawValue]
+        return palette[role.rawValue]
+    }
+
+    var surface: Color {
+        #if os(macOS)
+        Color(nsColor: color(.background))
+        #else
+        Color(uiColor: color(.background))
+        #endif
+    }
+
+    var previewAppearanceScript: String {
+        let hex = String(format: "#%06x", rgb(.background))
+        return "globalThis.setPreviewAppearance?.(\(dark), '\(hex)')"
+    }
+
+    func color(_ role: Role) -> NativeColor {
+        let rgb = rgb(role)
         return NativeColor(red: CGFloat(rgb >> 16) / 255, green: CGFloat((rgb >> 8) & 255) / 255,
                            blue: CGFloat(rgb & 255) / 255, alpha: 1)
     }
+}
+
+// Mounted prose and WebKit previews resolve the same palette without
+// treating appearance changes as new source or grid revisions.
+@propertyWrapper struct WorkspaceEditorPalette: DynamicProperty {
+    @AppStorage(IDEEditorTheme.preference) private var studio = false
+    @Environment(\.colorScheme) private var colorScheme
+    var wrappedValue: IDEEditorTheme { IDEEditorTheme(studio: studio, dark: colorScheme == .dark) }
 }
 
 struct EditorNavigationSettings: View {
@@ -3490,7 +3535,7 @@ import UIKit
             for (id, host) in tableViews where !visible.contains(id) { host.view.isHidden = true }
             for table in availableTables where visible.contains(table.id) || tableViews[table.id] != nil {
                 let grid = NativeTableGrid(table: table, source: source, buffer: buffer)
-                if let host = tableViews[table.id] { host.rootView = grid } else { let host = UIHostingController(rootView: grid); host.view.backgroundColor = .systemBackground; tableViews[table.id] = host; text.addSubview(host.view) }
+                if let host = tableViews[table.id] { host.rootView = grid } else { let host = UIHostingController(rootView: grid); host.view.backgroundColor = .clear; tableViews[table.id] = host; text.addSubview(host.view) }
             }
         }
         let manager = text.layoutManager, container = text.textContainer
