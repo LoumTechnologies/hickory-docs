@@ -1885,7 +1885,8 @@ try {
           const formula = table.getByRole("textbox", { name: "Cell contents", includeHidden: true });
           const actions = table.getByRole("toolbar", { name: "Table", includeHidden: true });
           const scroll = table.getByTestId("table-panel-scroll");
-          const cell = table.locator('.table-panel__cell[data-row="1"][data-column="1"]');
+          const cell = table.locator(`.table-panel__cell[data-row="${request.overlay ? 0 : 1}"][data-column="1"]`);
+          const anchor = table.locator(".table-panel__grid-anchor");
           await cell.waitFor();
           await formula.waitFor({ state: "hidden" });
           await actions.waitFor({ state: "hidden" });
@@ -1895,6 +1896,15 @@ try {
           await actions.waitFor();
           const focusedGeometry = await scroll.boundingBox();
           const above = await formula.boundingBox(), below = await actions.boundingBox();
+          const bounds = await anchor.boundingBox();
+          let lastCellReachable;
+          if (request.overlay) {
+            const last = table.locator(".table-panel__cell").last();
+            await scroll.evaluate(element => { element.scrollTop = element.scrollHeight; });
+            const cellBounds = await last.boundingBox();
+            lastCellReachable = cellBounds.y + cellBounds.height / 2 < below.y;
+            await scroll.evaluate(element => { element.scrollTop = 0; });
+          }
           let rowGutter, lineGutter, neighboringLines;
           if (request.adjacent) {
             rowGutter = await table.locator(".table-panel__gutter").first().boundingBox();
@@ -1915,7 +1925,7 @@ try {
           await formula.waitFor({ state: "hidden" });
           await actions.waitFor({ state: "hidden" });
           await cell.filter({ hasText: "Updated cell" }).waitFor();
-          value = { geometry, focusedGeometry, above, below, rowGutter, lineGutter, neighboringLines };
+          value = { geometry, focusedGeometry, bounds, above, below, rowGutter, lineGutter, neighboringLines, lastCellReachable };
           break;
         }
         case "table-dataflow-state": {
@@ -1941,7 +1951,7 @@ try {
         }
         case "native-table": {
           await page.close(); page = await browser.newPage({ viewport: { width: 900, height: 700 } });
-          nativeTable = { revision: "native:0", source: request.source, format: request.format, readonly: false, language: request.language, header: request.header ?? false, scope: request.scope };
+          nativeTable = { revision: "native:0", source: request.source, format: request.format, readonly: false, language: request.language, header: request.header ?? false, scope: request.scope, reserveControlSpace: request.reserveControlSpace };
           let revision = 0;
           await page.exposeBinding("tableHostMessage", async (_, json) => {
             const message = JSON.parse(json);

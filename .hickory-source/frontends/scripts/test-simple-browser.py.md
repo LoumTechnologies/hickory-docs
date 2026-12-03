@@ -1000,7 +1000,7 @@ def spreadsheet_acceptance(driver, folder, backend):
     driver.act("open", path="spreadsheet.csv")
     for native in [False, True]:
         if native:
-            driver.act("native-table", url=(ROOT / "apps/apple-simple/Sources/Resources/math.html").as_uri() + "?table", backend=backend, source=source, format="csv")
+            driver.act("native-table", url=(ROOT / "apps/apple-simple/Sources/Resources/math.html").as_uri() + "?table", backend=backend, source=source, format="csv", reserveControlSpace=True)
         assert driver.act("spreadsheet-select", row=0, column=0) == "A1"
         assert driver.act("spreadsheet-select-header", axis="row", index=1) == "2:2"
         assert driver.act("spreadsheet-select-header", axis="column", index=1) == "B:B"
@@ -1520,8 +1520,16 @@ def table_focus_controls_acceptance(driver, folder, backend):
     assert above["y"] < previous[1] and above["y"] + above["height"] > previous[0], inline
     assert below["y"] < following[1] and below["y"] + below["height"] > following[0], inline
 
-    driver.act("native-table", url=(ROOT / "apps/apple-simple/Sources/Resources/math.html").as_uri() + "?table",
-               backend=backend, source="A,B\none,two\n", format="csv")
+    native_url = (ROOT / "apps/apple-simple/Sources/Resources/math.html").as_uri() + "?table"
+    driver.act("native-table", url=native_url, backend=backend, source="A,B\none,two\n", format="csv",
+               reserveControlSpace=False)
+    compact = driver.act("table-focus-controls", overlay=True)
+    assert compact["geometry"] == compact["focusedGeometry"], compact
+    assert compact["bounds"]["y"] == compact["geometry"]["y"], compact
+    assert compact["lastCellReachable"], compact
+
+    driver.act("native-table", url=native_url, backend=backend, source="A,B\none,two\n", format="csv",
+               reserveControlSpace=True)
     bounded = driver.act("table-focus-controls")
     assert bounded["geometry"] == bounded["focusedGeometry"], bounded
     assert bounded["above"]["y"] + bounded["above"]["height"] <= bounded["geometry"]["y"], bounded

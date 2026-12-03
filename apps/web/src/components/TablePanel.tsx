@@ -124,7 +124,7 @@ export interface TablePanelProps {
   /** Row numbers alongside both the first column and the document rail. */
   laneRight?: boolean;
   /** Presentation bounds for a grid mounted in another editing surface. */
-  embeddedControls?: "adjacent" | "bounded";
+  embeddedControls?: "adjacent" | "bounded" | "overlay";
   /** Markdown tables default to fitting the prose measure; CSV does not. */
   fitProseDefault?: boolean;
   renderCellText?: (value: string) => React.ReactNode;
@@ -851,6 +851,16 @@ export function TablePanel({
   /** Keys handled by a selected-but-not-editing cell: the spreadsheet ones. */
   const onSelectedKeyDown = (event: React.KeyboardEvent, at: CellAt) => {
     const key = event.key;
+    if (embeddedControls === "overlay" && key === "Escape") {
+      // Keep the selection while exposing the headers beneath the controls.
+      if (event.currentTarget instanceof HTMLElement) event.currentTarget.blur();
+      return;
+    }
+    if (embeddedControls === "overlay" && key === " " && event.ctrlKey) {
+      event.preventDefault();
+      takeColumn(at.column, false);
+      return;
+    }
     if (
       key === "ArrowUp" ||
       key === "ArrowDown" ||

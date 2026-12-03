@@ -49,6 +49,8 @@ export interface NativeTableSnapshot {
   calculationRevision?: string;
   hasFormulaEngine?: boolean;
   externalRowGutter?: boolean;
+  reserveControlSpace?: boolean;
+  writeAllowed?: boolean;
 }
 type NativeTableMessage = { kind: string; revision?: string; [key: string]: unknown };
 /** The native page has no network capability. Only formula RPC and guarded edits leave it. */
@@ -74,17 +76,17 @@ export function mountNativeTable(host: HTMLElement, post: (message: NativeTableM
     const [layout, setLayout] = useState<TableLayout>({});
     const Panel = snapshot.format === "markdown" ? MarkdownTable : TablePanel;
     const documentPath = snapshot.documentPath;
-    return <Panel embeddedControls="bounded" source={snapshot.source} delimiter={snapshot.delimiter} language={snapshot.language} header={snapshot.header} chooseFormulaLanguage formulaApi={scopedApi}
+    return <Panel embeddedControls={snapshot.reserveControlSpace === false ? "overlay" : "bounded"} readOnlyMessage={null} source={snapshot.source} delimiter={snapshot.delimiter} language={snapshot.language} header={snapshot.header} chooseFormulaLanguage formulaApi={scopedApi}
       linkFor={documentPath ? (href: string) => {
         if (!workspaceLinkTarget(href, documentPath)) return undefined;
         return () => {
           if (current === snapshot && !writing) post({ kind: "link", revision: snapshot.revision, href });
         };
       } : undefined}
-      sourceIdentity="native-inline-table" sourceCurrent={() => current === snapshot && !writing && !current.readonly}
+      sourceIdentity="native-inline-table" sourceCurrent={() => current === snapshot && !writing && !snapshot.readonly && snapshot.writeAllowed !== false}
       layout={layout} onLayout={next => { if (next.height !== undefined) host.classList.remove("native-table-fill"); setLayout(next); }}
       onChange={snapshot.readonly ? undefined : source => {
-        if (current !== snapshot || writing) return;
+        if (current !== snapshot || writing || snapshot.writeAllowed === false) return;
         writing = true;
         post({ kind: "change", revision: snapshot.revision, source });
       }} />;
@@ -143,6 +145,10 @@ export function mountNativeTable(host: HTMLElement, post: (message: NativeTableM
   window.addEventListener("resize", scheduleRows);
   const observer = new ResizeObserver(() => {
     scheduleRows();
+    // The document may receive its snapshot before React and the local CSS
+    // have painted a grid. An empty or unstyled host has no table height.
+    const scroll = host.querySelector(".table-panel__scroll");
+    if (!scroll || getComputedStyle(scroll).overflowY !== "auto" || !scroll.clientWidth) return;
     const height = Math.max(30, Math.min(1200, Math.ceil(host.getBoundingClientRect().height)));
     if (current && height !== lastHeight) { lastHeight = height; post({ kind: "height", revision: current.revision, height }); }
   });

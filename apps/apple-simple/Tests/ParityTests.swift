@@ -550,11 +550,39 @@ final class ParityTests: XCTestCase {
             try evaluate(web, "document.querySelector('.table-panel__head').getBoundingClientRect().bottom") as? Double)
         XCTAssertEqual(scrolled.band.lowerBound, stickyHeaderBottom, accuracy: 0.5)
 
-        buffer.sourceTable = (source as NSString).range(of: "| A").location
+        let draft = source + "!"
+        let end = NSRange(location: source.utf16.count, length: 0)
+        XCTAssertTrue(buffer.applySourceEdits?([NativeSourceEdit(range: end, text: "!")], source) == true)
+        XCTAssertEqual(buffer.text, draft)
+        // Simulate a background scan that has not published the new source.
+        buffer.refreshInline(using: { _, _, _ in InlineSnapshot(source: source) })
+        XCTAssertNotNil(placement(), "Ready numbers must survive an unrelated edit before the next parse")
+        XCTAssertTrue(try evaluate(web, "!document.querySelector('.table-panel__readonly')") as? Bool == true)
+        XCTAssertTrue(findWebView(host) === web)
+        buffer.inlineMarkup = computeInlineMarkup(draft, path: file.path)
+
+        buffer.sourceTable = (draft as NSString).range(of: "| A").location
         buffer.renderMarkup?()
         wait { placement() == nil && buffer.visibleDebugLines.contains { $0.line == 2 } }
         XCTAssertNil(placement())
         XCTAssertTrue(buffer.visibleDebugLines.contains { $0.line == 2 })
+    }
+
+    func testGutterProjectionKeepsIntactRowsDuringAnEdit() throws {
+        let source = "Before\nOriginal\nKeep\nAfter"
+        let starts = try XCTUnwrap(inlineSourceCoordinates(source)).starts
+        let split = NativeGutterLineProjection(previous: source, starts: starts,
+                                               current: "Before\nChanged\nNew\nKeep\nAfter")
+        XCTAssertEqual(split.line(0), 0)
+        XCTAssertNil(split.line(1))
+        XCTAssertEqual(split.line(2), 3)
+        XCTAssertEqual(split.line(3), 4)
+
+        let merged = NativeGutterLineProjection(previous: source, starts: starts,
+                                                current: "Before\nOriginalKeep\nAfter")
+        XCTAssertNil(merged.line(1))
+        XCTAssertNil(merged.line(2))
+        XCTAssertEqual(merged.line(3), 2)
     }
 
     @MainActor func testEnterAndBackgroundPresentationKeepTableAndViewport() throws {

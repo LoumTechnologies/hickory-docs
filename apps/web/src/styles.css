@@ -7984,6 +7984,25 @@ button.status-bar__item:hover { background: var(--bg-sunken); color: var(--fg); 
 [data-block-controls="adjacent"] > [data-block-control-edge="after"] { inset-block-start: 100%; }
 [data-block-controls="bounded"] > [data-block-control-edge="before"] { inset-block-start: 0; }
 [data-block-controls="bounded"] > [data-block-control-edge="after"] { inset-block-end: 0; }
+[data-block-controls="overlay"] > [data-block-control-edge="before"] {
+  inset-block-start: 0;
+  max-block-size: var(--table-head-height);
+  box-sizing: border-box;
+}
+[data-block-controls="overlay"] > [data-block-control-edge="after"] { inset-block-end: 0; }
+/* Let the last row scroll past the lower overlay. This overflow contributes
+   to scroll range only. It leaves the grid and surrounding document in place. */
+[data-block-controls="overlay"] .table-panel__scroll { scroll-padding-block-end: 1.65rem; }
+[data-block-controls="overlay"] .table-panel__grid { position: relative; }
+.table-panel:focus-within > [data-block-controls="overlay"] .table-panel__grid::after {
+  content: "";
+  position: absolute;
+  inset-block-start: 100%;
+  inset-inline-start: 0;
+  block-size: 1.65rem;
+  inline-size: 1px;
+  pointer-events: none;
+}
 .table-panel__actions[data-block-control-edge] {
   flex-wrap: nowrap;
   overflow-x: auto;

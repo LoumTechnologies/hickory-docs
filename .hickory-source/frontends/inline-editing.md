@@ -768,7 +768,7 @@ private extension String.UTF8View {
     }
 }
 
-private func inlineSourceCoordinates(_ source: String) -> (length: Int, starts: [Int])? {
+func inlineSourceCoordinates(_ source: String) -> (length: Int, starts: [Int])? {
     var source = source
     return source.withUTF8 { bytes in
         var starts = [0], length = 0

@@ -321,6 +321,7 @@ struct NativeTableNumberPlacement: Identifiable {
     private var displayedCalculationRevision: String?
     private let gutterID = UUID()
     private var externalRowGutter = false
+    private var reserveControlSpace = false
     private struct RowGutter: Equatable {
         var sourceIdentity: UUID
         var revision: String
@@ -332,8 +333,9 @@ struct NativeTableNumberPlacement: Identifiable {
     private var acceptedSource: String?
     private var acceptedRange: NSRange?
     private var writable: Bool { !buffer.readOnly && (exactUTF8(buffer.inlineMarkup.source,source) || exactUTF8(acceptedSource,source)) }
-    func update(table: InlineTable, source: String, externalRowGutter: Bool = false) {
+    func update(table: InlineTable, source: String, externalRowGutter: Bool = false, reserveControlSpace: Bool = false) {
         self.externalRowGutter = externalRowGutter
+        self.reserveControlSpace = reserveControlSpace
         if !externalRowGutter { retireRowGutter() }
         // A SwiftUI render can arrive with the old model before parsing has
         // caught up with a write this grid already acknowledged.
@@ -352,11 +354,13 @@ struct NativeTableNumberPlacement: Identifiable {
         let language = inlineTableAttribute("language", table: table, source: source)
         let tableID = inlineTableAttribute("id", table: table, source: source)
         let document = buffer.file.doc_id
-        let readOnly = !writable
+        let readOnly = buffer.readOnly
+        let writeAllowed = writable && buffer.sourceRevision.matches(source)
         let hasFormulaEngine = buffer.receiptEngine != nil
         let documentPath = buffer.openDiagramFile == nil ? nil : buffer.file.path
         let key = [source, String(readOnly), String(hasFormulaEngine), NSStringFromRange(table.range), format, delimiter, documentPath,
-                   String(header), language, tableID, document, String(externalRowGutter)].map { $0.map(ExactSourceText.init) }
+                   String(header), language, tableID, document, String(externalRowGutter),
+                   String(writeAllowed), String(reserveControlSpace)].map { $0.map(ExactSourceText.init) }
         if key != identity { identity = key; revision = UUID().uuidString }
         // Geometry refreshes share this same source snapshot. Replacing it
         // during a gesture would retire the grid's current selection handlers.
@@ -369,6 +373,8 @@ struct NativeTableNumberPlacement: Identifiable {
             "format": format, "delimiter": delimiter, "readonly": readOnly, "header": header,
         ]
         snapshot["externalRowGutter"] = externalRowGutter
+        snapshot["reserveControlSpace"] = reserveControlSpace
+        snapshot["writeAllowed"] = writeAllowed
         snapshot["calculationRevision"] = calculationRevision
         snapshot["hasFormulaEngine"] = hasFormulaEngine
         snapshot["language"] = language
@@ -415,8 +421,7 @@ struct NativeTableNumberPlacement: Identifiable {
 
     private func numberPlacement() -> NativeTableNumberPlacement? {
         guard mounted, ready, externalRowGutter, let view, view.window != nil,
-              let gutter = rowGutter, gutter.sourceIdentity == buffer.sourceEditIdentity,
-              gutter.revision == revision else { return nil }
+              let gutter = rowGutter else { return nil }
         #if os(macOS)
         var ancestor = view.superview
         while let node = ancestor, !(node is NSClipView) { ancestor = node.superview }
@@ -432,9 +437,12 @@ struct NativeTableNumberPlacement: Identifiable {
         #endif
         guard !projected.isEmpty else { return nil }
         let viewport = CGRect(x: 0, y: top, width: projected.width, height: projected.height)
+        // The grid stays mounted while a parse or new measurement is in
+        // flight. Its physical viewport still replaces the source line.
+        let current = gutter.sourceIdentity == buffer.sourceEditIdentity && gutter.revision == revision
         return NativeTableNumberPlacement(id: gutterID, viewport: viewport, band: gutter.band, rows: gutter.rows,
-                                          sourceLines: gutter.sourceLines, selectRow: { [weak self] row in
-            guard let self, self.numberPlacement() != nil else { return }
+                                          sourceLines: current ? gutter.sourceLines : nil, selectRow: { [weak self] row in
+            guard let self, gutter.revision == self.revision, self.numberPlacement() != nil else { return }
             #if os(macOS)
             let extend = NSApp.currentEvent?.modifierFlags.contains(.shift) == true
             view.window?.makeFirstResponder(view)
@@ -475,7 +483,12 @@ struct NativeTableNumberPlacement: Identifiable {
             return
         }
         if kind == "height", let height = event["height"] as? Double, height.isFinite {
-            buffer.tableHeights[table.id] = min(1200, max(30, height)); buffer.renderMarkup?(); return
+            let measured = min(1200, max(30, height))
+            if buffer.tableHeights[table.id] != measured {
+                buffer.tableHeights[table.id] = measured
+                buffer.renderMarkup?()
+            }
+            return
         }
         if kind == "change" {
             guard writable, let value = event["source"] as? String, value.utf16.count <= 1_000_000 else {
@@ -530,20 +543,23 @@ indirect enum NativeTableJSON: Decodable {
     }
     return view
 }
+private let reserveTableControlSpaceKey = "editor.reserveTableControlSpace"
+
 struct NativeSpreadsheet: View {
+    @AppStorage(reserveTableControlSpaceKey) private var reserveControlSpace = false
     var table: InlineTable; var source: String; var buffer: DocumentBuffer; var externalRowGutter: Bool
     var onReady: () -> Void; var onUnavailable: () -> Void = {}
-    var body: some View { NativeSpreadsheetView(calculationRevision: buffer.receiptRevision, permissionsReadOnly: buffer.readOnly, document: buffer.file.doc_id, table: table, source: source, buffer: buffer, externalRowGutter: externalRowGutter, onReady: onReady, onUnavailable: onUnavailable) }
+    var body: some View { NativeSpreadsheetView(calculationRevision: buffer.receiptRevision, permissionsReadOnly: buffer.readOnly, document: buffer.file.doc_id, table: table, source: source, buffer: buffer, externalRowGutter: externalRowGutter, reserveControlSpace: reserveControlSpace, onReady: onReady, onUnavailable: onUnavailable) }
 }
 #if os(macOS)
 struct NativeSpreadsheetView: NSViewRepresentable {
     var calculationRevision: String
     var permissionsReadOnly: Bool
     var document: String?
-    var table: InlineTable; var source: String; var buffer: DocumentBuffer; var externalRowGutter: Bool; var onReady: () -> Void; var onUnavailable: () -> Void = {}
+    var table: InlineTable; var source: String; var buffer: DocumentBuffer; var externalRowGutter: Bool; var reserveControlSpace: Bool; var onReady: () -> Void; var onUnavailable: () -> Void = {}
     func makeCoordinator() -> NativeTableCoordinator { NativeTableCoordinator(table: table, source: source, buffer: buffer, onReady: onReady) }
     func makeNSView(context: Context) -> WKWebView { makeNativeTableView(context.coordinator) }
-    func updateNSView(_ view: WKWebView, context: Context) { context.coordinator.onReady = onReady; context.coordinator.onUnavailable = onUnavailable; context.coordinator.update(table: table, source: source, externalRowGutter: externalRowGutter) }
+    func updateNSView(_ view: WKWebView, context: Context) { context.coordinator.onReady = onReady; context.coordinator.onUnavailable = onUnavailable; context.coordinator.update(table: table, source: source, externalRowGutter: externalRowGutter, reserveControlSpace: reserveControlSpace) }
     static func dismantleNSView(_ view: WKWebView, coordinator: NativeTableCoordinator) { coordinator.mounted = false; coordinator.retireRowGutter(); view.stopLoading(); view.configuration.userContentController.removeScriptMessageHandler(forName: "table"); view.navigationDelegate = nil }
 }
 #else
@@ -551,10 +567,10 @@ struct NativeSpreadsheetView: UIViewRepresentable {
     var calculationRevision: String
     var permissionsReadOnly: Bool
     var document: String?
-    var table: InlineTable; var source: String; var buffer: DocumentBuffer; var externalRowGutter: Bool; var onReady: () -> Void; var onUnavailable: () -> Void = {}
+    var table: InlineTable; var source: String; var buffer: DocumentBuffer; var externalRowGutter: Bool; var reserveControlSpace: Bool; var onReady: () -> Void; var onUnavailable: () -> Void = {}
     func makeCoordinator() -> NativeTableCoordinator { NativeTableCoordinator(table: table, source: source, buffer: buffer, onReady: onReady) }
     func makeUIView(context: Context) -> WKWebView { makeNativeTableView(context.coordinator) }
-    func updateUIView(_ view: WKWebView, context: Context) { context.coordinator.onReady = onReady; context.coordinator.onUnavailable = onUnavailable; context.coordinator.update(table: table, source: source, externalRowGutter: externalRowGutter) }
+    func updateUIView(_ view: WKWebView, context: Context) { context.coordinator.onReady = onReady; context.coordinator.onUnavailable = onUnavailable; context.coordinator.update(table: table, source: source, externalRowGutter: externalRowGutter, reserveControlSpace: reserveControlSpace) }
     static func dismantleUIView(_ view: WKWebView, coordinator: NativeTableCoordinator) { coordinator.mounted = false; coordinator.retireRowGutter(); view.stopLoading(); view.configuration.userContentController.removeScriptMessageHandler(forName: "table"); view.navigationDelegate = nil }
 }
 #endif
@@ -571,12 +587,14 @@ func simpleWordOffset(_ source: String, at offset: Int, forward: Bool, pieces: B
     return matches.map { line.location + $0.range.location }.last { $0 < offset } ?? line.location
 }
 struct EditorNavigationSettings: View {
+    @AppStorage(reserveTableControlSpaceKey) private var reserveTableControlSpace = false
     @AppStorage("editor.controlArrow") private var control = "native"
     @AppStorage("editor.altArrow") private var alt = "native"
     @AppStorage("editor.enterIndent") private var enter = "smart"
     @AppStorage(inlineFormattingLimitKey) private var formattingLimit = 0
     var body: some View {
         Menu("Editor settings") {
+            Toggle("Reserve space for table controls", isOn: $reserveTableControlSpace)
             Picker("Enter indentation", selection: $enter) {
                 Text("Smart (language rules)").tag("smart")
                 Text("Match current line").tag("copy")
@@ -5458,6 +5476,84 @@ struct InlineCellControl: View {
     return buffer.inlineMarkup.debug.recorded
 }
 
+// Paint cached inline actions on intact source rows during a background
+// refresh. Mapping a whole line keeps a changed declaration from lending
+// its icon to unrelated text. Action handlers still require current facts.
+struct NativeGutterLineProjection {
+    private let change: InlinePresentationChange
+    private let old: NSString
+    private let new: NSString
+    private let starts: [Int]
+    private let lineDelta: Int
+
+    init(previous: String, starts: [Int], current: String) {
+        let old = previous as NSString, new = current as NSString
+        let change = InlinePresentationChange(from: old, to: new)
+        self.old = old
+        self.new = new
+        self.starts = starts
+        self.change = change
+        let removed = old.substring(with: NSRange(location: change.prefix, length: change.end - change.prefix))
+        let added = new.substring(with: NSRange(location: change.prefix, length: change.end + change.delta - change.prefix))
+        lineDelta = added.utf16.filter { $0 == 10 }.count - removed.utf16.filter { $0 == 10 }.count
+    }
+
+    func line(_ line: Int) -> Int? {
+        guard starts.indices.contains(line) else { return nil }
+        let start = starts[line], next = line + 1
+        let end = starts.indices.contains(next) ? starts[next] : old.length
+        guard let mapped = change.map(NSRange(location: start, length: end - start)),
+              mapped.location == 0 || new.character(at: mapped.location - 1) == 10 else { return nil }
+        // An insertion into a final line without a terminator changes it.
+        guard end < old.length || end == start || old.character(at: end - 1) == 10 || NSMaxRange(mapped) == new.length else { return nil }
+        return end <= change.prefix ? line : line + lineDelta
+    }
+}
+
+private struct NativeInlineGutterReading {
+    var anchors: [Int: [Int]] = [:]
+    var equations: Set<Int> = []
+    var launches: Set<Int> = []
+    var elements: Set<Int> = []
+
+    @MainActor init(_ buffer: DocumentBuffer) {
+        let snapshot = buffer.inlineMarkup
+        let tables = inlineTables(snapshot)
+        let element = buffer.elementLines
+        let hasInlineActions = !tables.isEmpty || !snapshot.diagrams.isEmpty ||
+            !snapshot.equations.isEmpty || !snapshot.debug.launch.isEmpty
+        guard hasInlineActions || element != nil else { return }
+        let current = buffer.sourceRevision.matches(snapshot.source)
+        let elementCurrent = element?.revision == buffer.sourceEditIdentity
+        let source = (current && (element == nil || elementCurrent)) ? snapshot.source : buffer.text
+        let projection = !current && hasInlineActions
+            ? NativeGutterLineProjection(previous: snapshot.source, starts: snapshot.lineStarts, current: source) : nil
+        func line(_ old: Int) -> Int? { current ? old : projection?.line(old) }
+        for diagram in snapshot.diagrams {
+            if let row = line(diagram.line) { anchors[row, default: []].append(diagram.id) }
+        }
+        for equation in snapshot.equations {
+            if let row = line(equation.line) {
+                anchors[row, default: []].append(equation.id)
+                equations.insert(row)
+            }
+        }
+        for table in tables {
+            if let row = line(inlineLineAt(table.range.location, starts: snapshot.lineStarts)) {
+                anchors[row, default: []].append(table.id)
+            }
+        }
+        launches = Set(snapshot.debug.launch.keys.compactMap(line))
+        if let element {
+            if elementCurrent { elements = element.lines }
+            else {
+                let projection = NativeGutterLineProjection(previous: element.source, starts: element.starts, current: source)
+                elements = Set(element.lines.compactMap(projection.line))
+            }
+        }
+    }
+}
+
 struct NativeDebugRail: View {
     var buffer: DocumentBuffer
     var debug: NativeDebugger
@@ -5509,8 +5605,8 @@ struct NativeDebugRail: View {
         recordedRunEngine != nil && recordedDebug?.workspaceID?.isEmpty == false && recordedDebug?.current() == true
             && buffer.sourceRevision.matches(buffer.inlineMarkup.source) && buffer.inlineMarkup.debug.recordedConstructions.contains(line)
     }
-    private func embeddedAnchors(_ line: Int, inlineCurrent: Bool) -> [Int] {
-        guard inlineCurrent else { return [] }
+    private func currentEmbeddedAnchors(_ line: Int) -> [Int] {
+        guard buffer.sourceRevision.matches(buffer.inlineMarkup.source) else { return [] }
         return buffer.inlineMarkup.diagrams.filter { $0.line == line }.map(\.id)
             + buffer.inlineMarkup.equations.filter { $0.line == line }.map(\.id)
             + inlineTables(buffer.inlineMarkup).filter { table in buffer.inlineMarkup.lineStarts.lastIndex(where: { $0 <= table.range.location }) == line }.map(\.id)
@@ -5533,16 +5629,15 @@ struct NativeDebugRail: View {
         }
     }
 
-    private func actions(_ line: Int,testLines:Set<Int>,coverageLines:[Int:CoverageProjectedLine],inlineCurrent:Bool) -> [String] {
+    private func actions(_ line: Int,testLines:Set<Int>,coverageLines:[Int:CoverageProjectedLine],inline:NativeInlineGutterReading) -> [String] {
         var result: [String] = []
-        if recordedDebug == nil, buffer.canAuthorElements, let reading = buffer.elementLines,
-           reading.revision == buffer.sourceEditIdentity, reading.lines.contains(line) { result.append("edit-element") }
+        if recordedDebug == nil, buffer.canAuthorElements, inline.elements.contains(line) { result.append("edit-element") }
         if let row=coverageLines[line]{result.append("coverage:"+row.state)}
         if testLines.contains(line){result.append("tests")}
         if let comparison = buffer.gitComparison, exactUTF8(comparison.path, buffer.file.path),
            line == 0 || buffer.gitChanges?[line] != nil { result.append("git-change") }
-        result += embeddedAnchors(line, inlineCurrent: inlineCurrent).map { "source:\($0)" }
-        let fileLaunch = recordedDebug == nil && inlineCurrent && buffer.inlineMarkup.debug.launch[line] != nil
+        result += (inline.anchors[line] ?? []).map { "source:\($0)" }
+        let fileLaunch = recordedDebug == nil && inline.launches.contains(line)
         if (showsSession && line == 0) || fileLaunch { result.append("debug") }
         if recordedFences[line] != nil {
             if recordedRunEngine != nil, recordedDebug?.workspace?.isEmpty == false { result.append("recorded-run") }
@@ -5551,7 +5646,7 @@ struct NativeDebugRail: View {
         if canReviewRecordedPatch(line) { result.append("recorded-review") }
         if canCommentOnPatch(line) { result.append("patch-comment") }
         if canInspectRecordedConstruction(line) { result.append("recorded-construction") }
-        if inlineCurrent && buffer.inlineMarkup.equations.contains(where: { $0.line == line }) { result.append("equation") }
+        if inline.equations.contains(line) { result.append("equation") }
         if !buffer.receipts(on: line).isEmpty { result.append("output") }
         if paused == line { result += ["continue", "over", "in", "out", "stop", "inspect"] }
         return result
@@ -5595,16 +5690,28 @@ struct NativeDebugRail: View {
                 return
             }
             if action != "recorded-run" && action != "recorded-construction" { opened = nil }
-            if action.hasPrefix("source:"), let anchor = Int(action.dropFirst(7)) { buffer.sourceTable = buffer.sourceTable == anchor ? nil : anchor; return }
+            if action.hasPrefix("source:"), let anchor = Int(action.dropFirst(7)) {
+                guard currentEmbeddedAnchors(line).contains(anchor) else { return }
+                buffer.sourceTable = buffer.sourceTable == anchor ? nil : anchor
+                return
+            }
             switch action {
-            case "edit-element": buffer.openElementForm(line: line)
+            case "edit-element":
+                guard let reading = buffer.elementLines, reading.revision == buffer.sourceEditIdentity,
+                      reading.lines.contains(line) else { return }
+                buffer.openElementForm(line: line)
+            case "equation":
+                guard buffer.sourceRevision.matches(buffer.inlineMarkup.source),
+                      buffer.inlineMarkup.equations.contains(where: { $0.line == line }) else { return }
+                inspect(line)
             case "git-change":
                 gitLine = line
             case "patch-comment":
                 if canCommentOnPatch(line) { commentLine = line }
             case "debug":
-                if showsSession {inspect(line)}
-                else { inspect(line) }
+                guard showsSession || (buffer.sourceRevision.matches(buffer.inlineMarkup.source) &&
+                                       buffer.inlineMarkup.debug.launch[line] != nil) else { return }
+                inspect(line)
             case "recorded-run":
                 guard let recordedRunEngine, let recordedDebug, let fence = recordedFences[line] else { return }
                 recordedConstruction.close()
@@ -5715,12 +5822,12 @@ struct NativeDebugRail: View {
         GeometryReader { geometry in
             let coverageLines=Dictionary(uniqueKeysWithValues:buffer.coverageRows().map {($0.line,$0)})
             let testLines=Set(buffer.sourceTestRows().map(\.line))
-            let inlineCurrent = buffer.sourceRevision.matches(buffer.inlineMarkup.source)
-            let rows = buffer.visibleDebugLines.filter { $0.y >= 0 && $0.y < geometry.size.height && !actions($0.line,testLines:testLines,coverageLines:coverageLines,inlineCurrent:inlineCurrent).isEmpty }
+            let inline = NativeInlineGutterReading(buffer)
+            let rows = buffer.visibleDebugLines.filter { $0.y >= 0 && $0.y < geometry.size.height && !actions($0.line,testLines:testLines,coverageLines:coverageLines,inline:inline).isEmpty }
             let columns = 1
             ZStack(alignment: .topLeading) {
                 ForEach(Array(rows.enumerated()), id: \.element.line) { index, row in
-                    let items = actions(row.line,testLines:testLines,coverageLines:coverageLines,inlineCurrent:inlineCurrent)
+                    let items = actions(row.line,testLines:testLines,coverageLines:coverageLines,inline:inline)
                     let room = (index + 1 < rows.count ? rows[index + 1].y : geometry.size.height) - row.y
                     let capacity = max(1, Int(room / 20)) * columns
                     let visible = items.count <= capacity ? items.count : max(0, capacity - 1)

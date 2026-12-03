@@ -119,7 +119,8 @@ struct NativeElementIntent {
             let revision = buffer.sourceEditIdentity
             guard value["revision"] as? String == revision.uuidString, let lines = value["lines"] as? [Int] else { return }
             loadedRevision = revision
-            buffer.elementLines = (revision, Set(lines))
+            let source = buffer.text
+            buffer.elementLines = (revision, Set(lines), source, inlineSourceCoordinates(source)?.starts ?? [])
             update()
         case "error":
             buffer.elementFormError = value["message"] as? String ?? "Close the form and reopen the document to retry."

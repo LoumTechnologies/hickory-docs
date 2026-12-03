@@ -31,7 +31,7 @@ struct StartupSourceObservation {
     #if os(macOS)
     @ObservationIgnored weak var elementFormSurface: NSView?
     #endif
-    var elementLines: (revision: UUID, lines: Set<Int>)?
+    var elementLines: (revision: UUID, lines: Set<Int>, source: String, starts: [Int])?
     var elementFormError = ""
     @ObservationIgnored var applyElementDraft: ((NativeSourceEdit, String, NSRange) -> Bool)?
     var showSnippetTools=false

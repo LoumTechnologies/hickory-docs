@@ -434,8 +434,12 @@ without moving the grid or its neighboring text.
 Use either a contextual right-gutter action or focus-revealed edge controls
 for embedded elements. When a spreadsheet is hosted inside clipped bounds,
 such as a native WebView or the Rust browser preview, use the inner edges of
-that view. On Apple, the spreadsheet projects its visible rows into the
-source gutter and omits the source numbers for its mounted range. Revealing
+that view. Apple overlays the controls by default. **Reserve space for table
+controls** in **Editor settings** enables fixed slots instead. The spreadsheet
+projects its visible rows into the source gutter and omits the source numbers
+for its mounted range. A delayed parse preserves the rendered grid and its
+numbers while exact source checks still govern writes. Inline right-gutter
+icons on intact source lines also survive that refresh. Revealing
 table source restores ordinary line numbers. Cell-only previews use their
 own row-number band.
 
