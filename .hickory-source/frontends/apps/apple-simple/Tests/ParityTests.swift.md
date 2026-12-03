@@ -1890,6 +1890,63 @@ final class ParityTests: XCTestCase {
         XCTAssertFalse(editor.textView(editor.text, shouldChangeTextIn: NSRange(location: source.utf16.count / 2, length: 1), replacementString: ""))
         XCTAssertTrue(buffer.foldedLines.isEmpty); XCTAssertEqual(editor.text.string, source)
     }
+    @MainActor func testHeadingFoldHidesHostedPreviewsAndRetainsTheirViews() throws {
+        let source = """
+        # Fold this section
+
+        | A | B |
+        | --- | --- |
+        | One | Two |
+
+        <h:diagram>
+        graph TD; A-->B
+        </h:diagram>
+
+        Output anchor
+
+        # Next section
+
+        | Outside | Number |
+        | --- | --- |
+        | Visible | 1 |
+        """
+        let sourceLines = source.components(separatedBy: "\n")
+        let nextHeading = try XCTUnwrap(sourceLines.firstIndex(of: "# Next section"))
+        let outputLine = try XCTUnwrap(sourceLines.firstIndex(of: "Output anchor"))
+        let file = FileNode(name: "fold.md", path: "fold.md", dir: false)
+        let buffer = DocumentBuffer(file: file, text: FileText(path: file.path, content: source, hash: "base"))
+        let editor = MacEditor(buffer)
+        editor.scroll.frame = CGRect(x: 0, y: 0, width: 620, height: 1100)
+        buffer.inlineMarkup = computeInlineMarkup(source, path: file.path)
+        buffer.terminalOutputRevision = buffer.sourceEditIdentity
+        buffer.terminalOutput[outputLine] = "Recorded result"
+        buffer.renderMarkup?()
+        let grids = editor.text.subviews.compactMap { $0 as? NSHostingView<NativeTableGrid> }
+            .sorted { $0.rootView.table.range.location < $1.rootView.table.range.location }
+        XCTAssertEqual(grids.count, 2)
+        guard grids.count == 2 else { return }
+        let diagram = try XCTUnwrap(editor.text.subviews.first { $0 is NSHostingView<NativeDiagramPreview> })
+        let output = try XCTUnwrap(editor.text.subviews.first { $0 is NSHostingView<AnyView> })
+        let inside: [NSView] = [grids[0], diagram, output]
+        XCTAssertTrue(inside.allSatisfy { !$0.isHidden })
+        let before = try XCTUnwrap(buffer.visibleDebugLines.first { $0.line == nextHeading }).y
+
+        editor.toggleFold(0)
+        XCTAssertTrue(inside.allSatisfy { $0.isHidden && $0.superview === editor.text })
+        let accessible = editor.text.accessibilityChildren() ?? []
+        XCTAssertFalse(accessible.contains { ($0 as? NSView) === grids[0] })
+        XCTAssertFalse(grids[1].isHidden)
+        let folded = try XCTUnwrap(buffer.visibleDebugLines.first { $0.line == nextHeading }).y
+        XCTAssertLessThan(folded, before - grids[0].frame.height)
+        XCTAssertEqual(editor.text.string, source)
+        XCTAssertFalse(buffer.dirty)
+
+        editor.toggleFold(0)
+        XCTAssertTrue(inside.allSatisfy { !$0.isHidden && $0.superview === editor.text })
+        XCTAssertFalse(grids[1].isHidden)
+        XCTAssertEqual(try XCTUnwrap(buffer.visibleDebugLines.first { $0.line == nextHeading }).y, before, accuracy: 0.5)
+        XCTAssertEqual(buffer.text, source)
+    }
     func testIndentationFoldOffsets() {
         let source = "😀 header\n\tchild\n        nested\n\nnext\n"
         let ranges = simpleFoldRanges(source)

@@ -422,6 +422,13 @@ old gap reproduced the missed center tap. See
 `target/apple-git-working-tree-uikit-native-buttons-compact/receipt.json`
 and `target/apple-git-working-tree-uikit-native-buttons-compact-both-rows/receipt.json`.
 
+### Folds include hosted previews
+
+Collapsing a section in the Apple text editor hides tables, diagrams and
+output anchored inside the fold. The preview heights collapse with their
+source lines. Expanding the section restores retained previews, and content
+outside the fold stays visible.
+
 ### Focused controls for embedded tables
 
 In the browser document editor, table row numbers occupy the left line-number

@@ -572,6 +572,7 @@ import { EditorView } from "@codemirror/view";
 import { RenderedRegistry, renderedBlocks, setRenderedBlocks } from "./rendered";
 import { EnvRegistry, wysiwyg } from "./wysiwyg";
 import { renderedMath } from "./mathRender";
+import { codeFolding, foldEffect, unfoldEffect } from "@codemirror/language";
 
 const TABLE = '<hick:table delimiter="," header="true">\nregion,units\nnorth,120\n</hick:table>\n';
 
@@ -595,6 +596,27 @@ function open(doc: string) {
 
 <storycode:copy id="f-1e1e27143ad4-expression_statement">
 describe("a rendered block's slot", () => {
+  it("hides a rendered table when its enclosing heading is folded", () => {
+    const source = `# Section\n\n${TABLE}\n# Next\n`;
+    const registry = new RenderedRegistry();
+    const view = new EditorView({
+      state: EditorState.create({ doc: source, extensions: [codeFolding(), renderedBlocks(registry)] }),
+      parent: document.body,
+    });
+    try {
+      view.dispatch({ effects: setRenderedBlocks.of([source.indexOf(TABLE)]) });
+      expect(view.dom.querySelector(".cm-rendered-table")).not.toBeNull();
+      const range = { from: "# Section".length, to: source.indexOf("# Next") - 1 };
+      view.dispatch({ effects: foldEffect.of(range) });
+      expect(view.dom.querySelector(".cm-rendered-table")).toBeNull();
+      expect(view.state.doc.toString()).toBe(source);
+      view.dispatch({ effects: unfoldEffect.of(range) });
+      expect(view.dom.querySelector(".cm-rendered-table")).not.toBeNull();
+    } finally {
+      view.destroy();
+    }
+  });
+
   it("moves rendered tables, diagrams and math without replacing their DOM", () => {
     const diagram = "<hick:diagram>\ngraph TD; A-->B\n</hick:diagram>";
     const source = `Intro.\n\n${TABLE}\n${diagram}\n\n$x^2$\n`;

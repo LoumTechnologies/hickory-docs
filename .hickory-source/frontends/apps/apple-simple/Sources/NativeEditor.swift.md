@@ -323,6 +323,11 @@ func validSourceEdits(_ edits: [NativeSourceEdit], length: Int) -> Bool {
 
 ## Apply proposals through the retained native views
 
+A folded section can cover hosted content. Apply its source ranges before
+assigning a replacement height or mounting a preview. Hide retained tables,
+diagrams and output views so their native state can return when the section
+opens. Math already uses the same fold test to retire its projected glyphs.
+
 The controllers below own composition, selection, permission and undo checks. Search and completion use the same callback, so neither gains a separate bypass around native editing policy.
 
 ## Replace table source with a source-backed grid
@@ -784,8 +789,11 @@ struct NativeTableNumberPlacement: Identifiable {
         let top = clip.isFlipped ? projected.minY - clip.bounds.minY : clip.bounds.maxY - projected.maxY
         #else
         var ancestor = view.superview
-        while let node = ancestor, !(node is UIScrollView) { ancestor = node.superview }
-        guard let scroll = ancestor as? UIScrollView, !view.isHidden else { return nil }
+        while let node = ancestor, !(node is UIScrollView) {
+            guard !node.isHidden else { return nil }
+            ancestor = node.superview
+        }
+        guard let scroll = ancestor as? UIScrollView, !scroll.isHidden, !view.isHidden else { return nil }
         let projected = view.convert(view.bounds, to: scroll)
         let top = projected.minY - scroll.bounds.minY
         #endif
@@ -1095,7 +1103,7 @@ final class SimpleMacTextView: NSTextView {
     }
 
     override func accessibilityChildren() -> [Any]? {
-        (super.accessibilityChildren() ?? []) + subviews.filter { $0 is NSHostingView<NativeTableGrid> }
+        (super.accessibilityChildren() ?? []) + subviews.filter { !$0.isHidden && $0 is NSHostingView<NativeTableGrid> }
     }
     var beginSnippetComposition: ((NSRange) -> Bool)?
     var reportSnippetComposition: ((_ finished: Bool) -> Void)?
@@ -1471,6 +1479,11 @@ private struct EquationLayout: Equatable {
     var tables: [InlineTable] = []
     var diagrams: [InlineDiagram] = []
     var equations: [EquationLayout] = []
+
+    func hides(_ range: NSRange) -> Bool {
+        ranges.contains { NSIntersectionRange($0, range).length > 0 }
+    }
+
     private var markdownGlyphs: [Int: UInt16] = [:]
     private let checkboxFallback: [UInt16: UInt16] = [0x2610: 0x25A1, 0x2611: 0x2713]
 
@@ -1969,7 +1982,7 @@ private struct EquationLayout: Equatable {
         let previous = folding.equations
         let equations = tableSnapshot.equations.filter { equation in
             equation.id != buffer.sourceTable && NSMaxRange(equation.renderedRange) <= storage.length &&
-                !folding.ranges.contains(where: { NSIntersectionRange($0, equation.renderedRange).length > 0 })
+                !folding.hides(equation.renderedRange)
         }
         let current = Dictionary(uniqueKeysWithValues: equations.map { ($0.id, $0) })
         let change = exactUTF8(mathSource, source) ? nil
@@ -2074,8 +2087,18 @@ private struct EquationLayout: Equatable {
         }
         for (line, values) in grouped {
             guard let first = values.first, first.range.location < storage.length else { continue }
-            let paragraph = (source as NSString).paragraphRange(for: NSRange(location: first.range.location, length: 0))
+            let anchor = NSRange(location: first.range.location, length: 1)
+            let paragraph = (source as NSString).paragraphRange(for: anchor)
             let height: CGFloat = outputs[line] == nil ? 80 : 180
+            let retainedView = equationViews[line]
+            if folding.hides(anchor) {
+                retainedView?.isHidden = true
+                if (storage.attribute(.paragraphStyle, at: anchor.location, effectiveRange: nil) as? NSParagraphStyle)?.paragraphSpacing == height + 8 {
+                    storage.removeAttribute(.paragraphStyle, range: paragraph)
+                }
+                continue
+            }
+            retainedView?.isHidden = false
             let style = NSMutableParagraphStyle(); style.paragraphSpacing = height + 8
             if (storage.attribute(.paragraphStyle, at: first.range.location, effectiveRange: nil) as? NSParagraphStyle)?.paragraphSpacing != height + 8 { storage.addAttribute(.paragraphStyle, value: style, range: paragraph) }
             let preview: AnyView
@@ -2100,16 +2123,17 @@ private struct EquationLayout: Equatable {
         presentEquations()
         let source = text.string
         let storage = text.textStorage!
-        let diagrams = !buffer.tableSourceVisible ? tableSnapshot.diagrams.filter { $0.id != buffer.sourceTable } : []
+        let availableDiagrams = !buffer.tableSourceVisible ? tableSnapshot.diagrams.filter { $0.id != buffer.sourceTable } : []
+        let diagrams = availableDiagrams.filter { !folding.hides($0.range) }
         let changed = diagrams.map(\.range) != folding.diagrams.map(\.range)
         if !exactUTF8(diagramSource,source) || diagramAnchor != buffer.sourceTable || changed {
             if !exactUTF8(diagramSource, source) {
                 let change = InlinePresentationChange(from: diagramSource as NSString, to: source as NSString)
                 let previous = diagramViews, previousSizes = buffer.diagramSizes
-                let current = Set(diagrams.map(\.range))
+                let current = Set(availableDiagrams.map(\.range))
                 diagramViews = [:]
-                for old in folding.diagrams {
-                    guard let host = previous[old.id] else { continue }
+                for host in previous.values {
+                    let old = host.rootView.diagram
                     if let range = change.map(old.range), current.contains(range) {
                         diagramViews[range.location] = host
                         buffer.diagramSizes[range.location] = previousSizes[old.id]
@@ -2124,9 +2148,11 @@ private struct EquationLayout: Equatable {
                 if range.length > 0 { storage.addAttribute(.paragraphStyle, value: tabs, range: range); storage.addAttribute(.foregroundColor, value: NSColor.textColor, range: range); text.layoutManager!.invalidateGlyphs(forCharacterRange: range, changeInLength: 0, actualCharacterRange: nil) }
             }
             folding.diagrams = diagrams
-            let live = Set(diagrams.map(\.id))
+            let live = Set(availableDiagrams.map(\.id))
             for id in Array(diagramViews.keys) where !live.contains(id) { diagramViews[id]?.removeFromSuperview(); diagramViews.removeValue(forKey: id) }
-            for diagram in diagrams {
+            let visible = Set(diagrams.map(\.id))
+            for (id, host) in diagramViews where !visible.contains(id) { host.isHidden = true }
+            for diagram in availableDiagrams where visible.contains(diagram.id) || diagramViews[diagram.id] != nil {
                 let preview = NativeDiagramPreview(diagram: diagram, buffer: buffer)
                 if let host = diagramViews[diagram.id] { host.rootView = preview }
                 else { let host = DiagramHost(rootView: preview); diagramViews[diagram.id] = host; text.addSubview(host) }
@@ -2149,6 +2175,7 @@ private struct EquationLayout: Equatable {
             let manager = text.layoutManager!, container = text.textContainer!
             let glyph = manager.glyphRange(forCharacterRange: NSRange(location: diagram.range.location, length: 1), actualCharacterRange: nil)
             let rect = manager.boundingRect(forGlyphRange: glyph, in: container)
+            diagramViews[diagram.id]?.isHidden = false
             diagramViews[diagram.id]?.frame = NSRect(x: text.textContainerOrigin.x, y: rect.minY + text.textContainerOrigin.y, width: max(100, text.bounds.width - 16), height: height)
         }
     }
@@ -2193,8 +2220,8 @@ private struct EquationLayout: Equatable {
             let currentTables = inlineTables(tableSnapshot)
             let current = Set(currentTables.map(\.range))
             let currentIDs = Set(currentTables.map(\.id))
-            for old in folding.tables {
-                guard let host = previous[old.id] else { continue }
+            for host in previous.values {
+                let old = host.rootView.table
                 if let range = change.map(old.range), current.contains(range) {
                     tableViews[range.location] = host
                     if let height = previousHeights[old.id] { buffer.tableHeights[range.location] = height }
@@ -2204,7 +2231,8 @@ private struct EquationLayout: Equatable {
                 } else { host.removeFromSuperview() }
             }
         }
-        let tables: [InlineTable] = !buffer.tableSourceVisible ? inlineTables(tableSnapshot).filter { $0.id != buffer.sourceTable }.map { value in var value = value; value.preferredHeight = buffer.tableHeights[value.id]; return value } : []
+        let availableTables: [InlineTable] = !buffer.tableSourceVisible ? inlineTables(tableSnapshot).filter { $0.id != buffer.sourceTable }.map { value in var value = value; value.preferredHeight = buffer.tableHeights[value.id]; return value } : []
+        let tables = availableTables.filter { !folding.hides($0.range) }
         let geometryChanged = folding.tables.map { [$0.range.location, $0.range.length, Int($0.height)] } != tables.map { [$0.range.location, $0.range.length, Int($0.height)] }
         if !exactUTF8(tableSource,source) || tableSourceVisible != buffer.tableSourceVisible || sourceTable != buffer.sourceTable || geometryChanged || tableParseCurrent != parseCurrent {
             tableParseCurrent = parseCurrent
@@ -2233,9 +2261,11 @@ private struct EquationLayout: Equatable {
             if geometryChanged {
                 for table in tables { text.layoutManager!.invalidateGlyphs(forCharacterRange: table.range, changeInLength: 0, actualCharacterRange: nil) }
             }
-            let live = Set(folding.tables.map(\.id))
+            let live = Set(availableTables.map(\.id))
             for id in Array(tableViews.keys) where !live.contains(id) { tableViews[id]?.removeFromSuperview(); tableViews.removeValue(forKey: id) }
-            for table in folding.tables {
+            let visible = Set(tables.map(\.id))
+            for (id, host) in tableViews where !visible.contains(id) { host.isHidden = true }
+            for table in availableTables where visible.contains(table.id) || tableViews[table.id] != nil {
                 let grid = NativeTableGrid(table: table, source: source, buffer: buffer)
                 if let host = tableViews[table.id] { host.rootView = grid } else { let host = NSHostingView(rootView: grid); tableViews[table.id] = host; text.addSubview(host) }
             }
@@ -2245,6 +2275,7 @@ private struct EquationLayout: Equatable {
             if table.range.length > 0 && storage.attribute(.foregroundColor, at: table.range.location, effectiveRange: nil) as? NSColor != .clear { storage.addAttribute(.foregroundColor, value: NSColor.clear, range: table.range) }
             let glyph = manager.glyphRange(forCharacterRange: NSRange(location: table.range.location, length: min(1, table.range.length)), actualCharacterRange: nil)
             let rect = table.range.length == 0 ? CGRect.zero : manager.boundingRect(forGlyphRange: glyph, in: container)
+            tableViews[table.id]?.isHidden = false
             tableViews[table.id]?.frame = NSRect(x: text.textContainerOrigin.x, y: rect.minY + text.textContainerOrigin.y, width: max(100, text.bounds.width - 16), height: table.height)
         }
         presentDiagrams()
@@ -2878,7 +2909,7 @@ import UIKit
         let previous = folding.equations
         let equations = tableSnapshot.equations.filter { equation in
             equation.id != buffer.sourceTable && NSMaxRange(equation.renderedRange) <= storage.length &&
-                !folding.ranges.contains(where: { NSIntersectionRange($0, equation.renderedRange).length > 0 })
+                !folding.hides(equation.renderedRange)
         }
         let current = Dictionary(uniqueKeysWithValues: equations.map { ($0.id, $0) })
         let change = exactUTF8(mathSource, source) ? nil
@@ -2982,8 +3013,18 @@ import UIKit
         }
         for (line, values) in grouped {
             guard let first = values.first, first.range.location < storage.length else { continue }
-            let paragraph = (source as NSString).paragraphRange(for: NSRange(location: first.range.location, length: 0))
+            let anchor = NSRange(location: first.range.location, length: 1)
+            let paragraph = (source as NSString).paragraphRange(for: anchor)
             let height: CGFloat = outputs[line] == nil ? 80 : 180
+            let retainedView = equationViews[line]?.view
+            if folding.hides(anchor) {
+                retainedView?.isHidden = true
+                if (storage.attribute(.paragraphStyle, at: anchor.location, effectiveRange: nil) as? NSParagraphStyle)?.paragraphSpacing == height + 8 {
+                    storage.removeAttribute(.paragraphStyle, range: paragraph)
+                }
+                continue
+            }
+            retainedView?.isHidden = false
             let style = NSMutableParagraphStyle(); style.paragraphSpacing = height + 8
             if (storage.attribute(.paragraphStyle, at: first.range.location, effectiveRange: nil) as? NSParagraphStyle)?.paragraphSpacing != height + 8 { storage.addAttribute(.paragraphStyle, value: style, range: paragraph) }
             let preview: AnyView
@@ -3008,16 +3049,17 @@ import UIKit
         presentEquations()
         let source = text.text ?? ""
         let storage = text.textStorage
-        let diagrams = !buffer.tableSourceVisible ? tableSnapshot.diagrams.filter { $0.id != buffer.sourceTable } : []
+        let availableDiagrams = !buffer.tableSourceVisible ? tableSnapshot.diagrams.filter { $0.id != buffer.sourceTable } : []
+        let diagrams = availableDiagrams.filter { !folding.hides($0.range) }
         let changed = diagrams.map(\.range) != folding.diagrams.map(\.range)
         if !exactUTF8(diagramSource,source) || diagramAnchor != buffer.sourceTable || changed {
             if !exactUTF8(diagramSource, source) {
                 let change = InlinePresentationChange(from: diagramSource as NSString, to: source as NSString)
                 let previous = diagramViews, previousSizes = buffer.diagramSizes
-                let current = Set(diagrams.map(\.range))
+                let current = Set(availableDiagrams.map(\.range))
                 diagramViews = [:]
-                for old in folding.diagrams {
-                    guard let host = previous[old.id] else { continue }
+                for host in previous.values {
+                    let old = host.rootView.diagram
                     if let range = change.map(old.range), current.contains(range) {
                         diagramViews[range.location] = host
                         buffer.diagramSizes[range.location] = previousSizes[old.id]
@@ -3032,9 +3074,11 @@ import UIKit
                 if range.length > 0 { storage.addAttribute(.paragraphStyle, value: tabs, range: range); storage.addAttribute(.foregroundColor, value: UIColor.label, range: range); text.layoutManager.invalidateGlyphs(forCharacterRange: range, changeInLength: 0, actualCharacterRange: nil) }
             }
             folding.diagrams = diagrams
-            let live = Set(diagrams.map(\.id))
+            let live = Set(availableDiagrams.map(\.id))
             for id in Array(diagramViews.keys) where !live.contains(id) { diagramViews[id]?.view.removeFromSuperview(); diagramViews.removeValue(forKey: id) }
-            for diagram in diagrams {
+            let visible = Set(diagrams.map(\.id))
+            for (id, host) in diagramViews where !visible.contains(id) { host.view.isHidden = true }
+            for diagram in availableDiagrams where visible.contains(diagram.id) || diagramViews[diagram.id] != nil {
                 let preview = NativeDiagramPreview(diagram: diagram, buffer: buffer)
                 if let host = diagramViews[diagram.id] { host.rootView = preview }
                 else { let host = DiagramHost(rootView: preview); diagramViews[diagram.id] = host; text.addSubview(host.view) }
@@ -3057,6 +3101,7 @@ import UIKit
             let manager = text.layoutManager, container = text.textContainer
             let glyph = manager.glyphRange(forCharacterRange: NSRange(location: diagram.range.location, length: 1), actualCharacterRange: nil)
             let rect = manager.boundingRect(forGlyphRange: glyph, in: container)
+            diagramViews[diagram.id]?.view.isHidden = false
             diagramViews[diagram.id]?.view.frame = CGRect(x: text.textContainerInset.left, y: rect.minY + text.textContainerInset.top, width: max(100, text.bounds.width - text.textContainerInset.left - text.textContainerInset.right), height: height)
         }
     }
@@ -3092,8 +3137,8 @@ import UIKit
             let currentTables = inlineTables(tableSnapshot)
             let current = Set(currentTables.map(\.range))
             let currentIDs = Set(currentTables.map(\.id))
-            for old in folding.tables {
-                guard let host = previous[old.id] else { continue }
+            for host in previous.values {
+                let old = host.rootView.table
                 if let range = change.map(old.range), current.contains(range) {
                     tableViews[range.location] = host
                     if let height = previousHeights[old.id] { buffer.tableHeights[range.location] = height }
@@ -3103,7 +3148,8 @@ import UIKit
                 } else { host.view.removeFromSuperview() }
             }
         }
-        let tables: [InlineTable] = !buffer.tableSourceVisible ? inlineTables(tableSnapshot).filter { $0.id != buffer.sourceTable }.map { value in var value = value; value.preferredHeight = buffer.tableHeights[value.id]; return value } : []
+        let availableTables: [InlineTable] = !buffer.tableSourceVisible ? inlineTables(tableSnapshot).filter { $0.id != buffer.sourceTable }.map { value in var value = value; value.preferredHeight = buffer.tableHeights[value.id]; return value } : []
+        let tables = availableTables.filter { !folding.hides($0.range) }
         let geometryChanged = folding.tables.map { [$0.range.location, $0.range.length, Int($0.height)] } != tables.map { [$0.range.location, $0.range.length, Int($0.height)] }
         if !exactUTF8(tableSource,source) || tableSourceVisible != buffer.tableSourceVisible || sourceTable != buffer.sourceTable || geometryChanged || tableParseCurrent != parseCurrent {
             tableParseCurrent = parseCurrent
@@ -3133,9 +3179,11 @@ import UIKit
             if geometryChanged {
                 for table in tables { text.layoutManager.invalidateGlyphs(forCharacterRange: table.range, changeInLength: 0, actualCharacterRange: nil) }
             }
-            let live = Set(folding.tables.map(\.id))
+            let live = Set(availableTables.map(\.id))
             for id in Array(tableViews.keys) where !live.contains(id) { tableViews[id]?.view.removeFromSuperview(); tableViews.removeValue(forKey: id) }
-            for table in folding.tables {
+            let visible = Set(tables.map(\.id))
+            for (id, host) in tableViews where !visible.contains(id) { host.view.isHidden = true }
+            for table in availableTables where visible.contains(table.id) || tableViews[table.id] != nil {
                 let grid = NativeTableGrid(table: table, source: source, buffer: buffer)
                 if let host = tableViews[table.id] { host.rootView = grid } else { let host = UIHostingController(rootView: grid); host.view.backgroundColor = .systemBackground; tableViews[table.id] = host; text.addSubview(host.view) }
             }
@@ -3145,6 +3193,7 @@ import UIKit
             if table.range.length > 0 && storage.attribute(.foregroundColor, at: table.range.location, effectiveRange: nil) as? UIColor != .clear { storage.addAttribute(.foregroundColor, value: UIColor.clear, range: table.range) }
             let glyph = manager.glyphRange(forCharacterRange: NSRange(location: table.range.location, length: min(1, table.range.length)), actualCharacterRange: nil)
             let rect = table.range.length == 0 ? CGRect.zero : manager.boundingRect(forGlyphRange: glyph, in: container)
+            tableViews[table.id]?.view.isHidden = false
             tableViews[table.id]?.view.frame = CGRect(x: text.textContainerInset.left, y: rect.minY + text.textContainerInset.top, width: max(100, text.bounds.width - text.textContainerInset.left - text.textContainerInset.right), height: table.height)
         }
         presentDiagrams()
