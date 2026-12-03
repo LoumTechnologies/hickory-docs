@@ -592,7 +592,9 @@ export function Agent({ session, reviewProposals, reviewRecordedPatch, newConver
     {session.selection?.fork && <p className="message-label" role="status">New branch from {session.selection.fork === "user" ? "user" : "assistant"} message. {session.branchEdit?.side === "assistant" ? "Save the edited answer to create it." : "Send to start it."}</p>}
     {(error || session.reviewReadError) && <div role="alert" className="notice">{error || session.reviewReadError}</div>}
     <form className="agent-composer" onKeyDownCapture={event => {
-      if (event.key === 'Enter' && event.shiftKey && !event.ctrlKey && !event.metaKey && !event.altKey && !event.nativeEvent.isComposing) {
+      if (event.key === 'Enter' && !event.shiftKey && !event.ctrlKey && !event.metaKey && !event.altKey
+        && !event.nativeEvent.isComposing && event.target instanceof Element
+        && event.target.closest('.cm-content[contenteditable="true"]')) {
         event.preventDefault(); event.stopPropagation(); void session.send();
       }
     }} onSubmit={event => { event.preventDefault(); void session.send(); }}>

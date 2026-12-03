@@ -25,7 +25,8 @@ a direct pane action beside the composer. Conversation history opens an
 existing tab for an already-open conversation, allocating a new tab otherwise; message branch actions appear below the
 message they retain. A tab keeps its draft and selected ancestry while another
 conversation runs. Its bottom status strip owns provider, model, effort and
-reported usage for that ancestry. Enter adds a newline; Shift+Enter sends.
+reported usage for that ancestry. Enter sends and Shift+Enter adds a newline.
+While composing text with an input method, Enter stays with the input method.
 Ordinary response Markdown needs no document wrapper or empty project element.
 
 Hickory Python uses the selected model to summarize the first user message

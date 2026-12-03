@@ -35,7 +35,8 @@ tip; durable history can grow without moving that tip. Workspace run exclusion
 remains authoritative, while Stop and usage belong only to the selected ancestry.
 Usage sums recorded turns and provisional running usage once; unknown usage is
 left unknown rather than borrowing the workspace total. Branch controls follow
-the message they retain. Shift+Enter sends; Enter remains the editor's newline.
+the message they retain. Plain Enter sends from the draft editor. Shift+Enter
+and active input-method composition use the editor's normal input handling.
 
 Format tool payloads only for reading: preserve raw input/result and JSON lexemes, including duplicate keys and large integers. Invalid or over-budget text stays literal. A branch draft lives only in the composer; its recorded source never becomes editable. Assistant drafts use an explicit idempotent save with the original source hash, then return to a user-message composer. Empty conversations have known zero usage; missing usage for an actual model turn stays unknown.
 
@@ -705,7 +706,9 @@ actions.
     {session.selection?.fork && <p className="message-label" role="status">New branch from {session.selection.fork === "user" ? "user" : "assistant"} message. {session.branchEdit?.side === "assistant" ? "Save the edited answer to create it." : "Send to start it."}</p>}
     {(error || session.reviewReadError) && <div role="alert" className="notice">{error || session.reviewReadError}</div>}
     <form className="agent-composer" onKeyDownCapture={event => {
-      if (event.key === 'Enter' && event.shiftKey && !event.ctrlKey && !event.metaKey && !event.altKey && !event.nativeEvent.isComposing) {
+      if (event.key === 'Enter' && !event.shiftKey && !event.ctrlKey && !event.metaKey && !event.altKey
+        && !event.nativeEvent.isComposing && event.target instanceof Element
+        && event.target.closest('.cm-content[contenteditable="true"]')) {
         event.preventDefault(); event.stopPropagation(); void session.send();
       }
     }} onSubmit={event => { event.preventDefault(); void session.send(); }}>

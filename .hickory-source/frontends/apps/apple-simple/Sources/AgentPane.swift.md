@@ -329,7 +329,7 @@ Use the same gutter for ordinary recorded code fences, with their immutable
 Agent turn and message-side identity supplied separately from the buffer path.
 Running assistant text and error text have no recorded answer authority. The
 composer keeps its own buffer and editing history across capability changes.
-The composer owns Shift+Enter so marked text stays with the input method.
+The composer sends on Return and leaves marked text with the input method.
 Send also checks the native composition state because a button can invoke
 the same operation. A late acknowledgment leaves an active composition alone.
 On iPhone, the keyboard can consume the conversation viewport. Once Send is

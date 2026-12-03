@@ -867,7 +867,7 @@ final class SimpleMacTextView: NSTextView {
     private var wordSelection = SimpleWordSelection()
     override func keyDown(with event: NSEvent) {
         let modifiers = event.modifierFlags.intersection(.deviceIndependentFlagsMask).subtracting(.capsLock)
-        if event.charactersIgnoringModifiers == "\r", modifiers == [.shift], !hasMarkedText(), let submitMessage {
+        if event.charactersIgnoringModifiers == "\r", modifiers.isEmpty, !hasMarkedText(), let submitMessage {
             submitMessage(); return
         }
         if event.charactersIgnoringModifiers == "\r", modifiers == [.command, .shift],
@@ -984,10 +984,10 @@ private final class SimpleTextView: UITextView {
         guard markedTextRange == nil else { return super.keyCommands }
         var commands = super.keyCommands ?? []
         if submitMessage != nil {
-            let newline = UIKeyCommand(input: "\r", modifierFlags: [], action: #selector(insertComposerNewline))
+            let newline = UIKeyCommand(input: "\r", modifierFlags: .shift, action: #selector(insertComposerNewline))
             newline.wantsPriorityOverSystemBehavior = true
             commands.append(newline)
-            let command = UIKeyCommand(input: "\r", modifierFlags: .shift, action: #selector(sendMessage))
+            let command = UIKeyCommand(input: "\r", modifierFlags: [], action: #selector(sendMessage))
             command.discoverabilityTitle = "Send message"
             command.wantsPriorityOverSystemBehavior = true
             commands.append(command)

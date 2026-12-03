@@ -747,7 +747,7 @@ private fun decodeConversationFlags(result: JSONObject): Map<String, Conversatio
             ) {
                 Text(session.branchEdit?.let { "Edit ${if (it.user) "user" else "assistant"} message · The original stays unchanged." } ?: "Your message · Paste any source excerpts you want the model to read.", style = MaterialTheme.typography.labelMedium)
                 LanguageEditor(session.draft, null, Modifier.fillMaxWidth().height(140.dp).onPreviewKeyEvent { event ->
-                    if (event.key == Key.Enter && event.isShiftPressed && !event.isCtrlPressed && !event.isAltPressed && !event.isMetaPressed && session.draft.state.composition == null) {
+                    if (event.key == Key.Enter && !event.isShiftPressed && !event.isCtrlPressed && !event.isAltPressed && !event.isMetaPressed && session.draft.state.composition == null) {
                         if (event.type == KeyEventType.KeyDown && engine != null && session.draft.state.composition == null) scope.launch(start = CoroutineStart.UNDISPATCHED) {
                             session.send(engine, current = { workspace.engine === engine }) { simpleAgentContext(workspace) }
                         }

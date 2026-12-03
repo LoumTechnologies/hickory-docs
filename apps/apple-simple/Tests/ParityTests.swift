@@ -2027,10 +2027,10 @@ final class ParityTests: XCTestCase {
                 context: nil, characters: "\r", charactersIgnoringModifiers: "\r", isARepeat: false, keyCode: 36))
             composer.keyDown(with: event)
         }
-        try returnKey()
+        try returnKey(.shift)
         XCTAssertEqual(session.prompt, "# Draft\n")
         XCTAssertTrue(submissions.isEmpty)
-        try returnKey(.shift)
+        try returnKey()
         XCTAssertEqual(submissions, ["# Draft\n"])
         XCTAssertEqual(session.prompt, "# Draft\n")
         XCTAssertTrue(composer.undoManager?.canUndo == true)
@@ -2058,7 +2058,7 @@ final class ParityTests: XCTestCase {
         composer.setMarkedText("未", selectedRange: NSRange(location: 1, length: 0),
                                replacementRange: NSRange(location: NSNotFound, length: 0))
         XCTAssertTrue(composer.hasMarkedText())
-        try returnKey(.shift)
+        try returnKey()
         XCTAssertEqual(submissions, ["# Draft\n"])
     }
     #endif

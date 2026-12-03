@@ -2592,7 +2592,7 @@ try {
           const closed = await dialog.count() === 0;
           const stable = await draft.evaluate(node => { window.agentDraft = node; return node.isConnected; });
           const sent = page.waitForRequest(req => req.method() === "POST" && req.url().endsWith("/api/docs/workspace/agent"));
-          await draft.press("Shift+Enter");
+          await draft.press("Enter");
           const payload = (await sent).postDataJSON();
           await page.getByRole("alert").filter({ hasText: "not retried" }).waitFor();
           const retained = await draft.locator(".cm-line").allTextContents().then(lines => lines.join("\n"));

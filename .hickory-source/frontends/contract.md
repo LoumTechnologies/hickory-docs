@@ -65,7 +65,8 @@ History and tab headers show Working or Waiting for input activity icons.
 Every tab-opening/activation path reveals the selected tab horizontally within
 its own tab strip, including an already-active tab that was scrolled out of view.
 This reveal never scrolls editor content or changes file-deduplication policy.
-Enter inserts a newline; Shift+Enter sends without consuming IME composition.
+In the Agent composer, Enter sends and Shift+Enter inserts a newline.
+An active input method keeps control of Enter.
 Keep recorded messages immutable, with source-bound code and patch tools.
 New response constructions use ordinary Markdown without redundant doc/project
 wrappers. The jump-to-latest control is anchored to its conversation scroll view.

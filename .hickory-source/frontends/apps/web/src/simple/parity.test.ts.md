@@ -1906,7 +1906,7 @@ describe("simple literate subscription agent", () => {
       expect(session.prompt).toBe('Keep my draft');
     } finally { screen.unmount(); status.mockRestore(); }
   });
-  it("sends with Shift Enter, leaves Enter as a newline and reports only conversation usage", async () => {
+  it("sends with Enter, inserts a newline with Shift Enter and reports only conversation usage", async () => {
     const session = new AgentSession();
     const usage = {input_tokens: 7, output_tokens: 3, cache_read_input_tokens: 0, cache_creation_input_tokens: 0};
     session.setTurns([
@@ -1921,14 +1921,17 @@ describe("simple literate subscription agent", () => {
     try {
       expect(screen.getByText(/10 tokens/)).toBeTruthy();
       expect(screen.queryByText(/153/)).toBeNull();
-      const composer = screen.container.querySelector('.agent-composer')!;
-      fireEvent.keyDown(composer, {key:'Enter'});
-      expect(send).not.toHaveBeenCalled();
-      fireEvent.keyDown(composer, {key:'Enter', shiftKey:true, isComposing:true});
-      expect(send).not.toHaveBeenCalled();
+      const composer = screen.container.querySelector('.agent-composer .cm-content')!;
+      const view = EditorView.findFromDOM(composer)!;
+      view.dispatch({selection: {anchor: view.state.doc.length}});
       fireEvent.keyDown(composer, {key:'Enter', shiftKey:true});
+      expect(session.prompt).toBe('Send this\n');
+      expect(send).not.toHaveBeenCalled();
+      fireEvent.keyDown(composer, {key:'Enter'});
       expect(send).toHaveBeenCalledTimes(1);
-      expect(session.prompt).toBe('Send this');
+      expect(session.prompt).toBe('Send this\n');
+      fireEvent.keyDown(composer, {key:'Enter', isComposing:true});
+      expect(send).toHaveBeenCalledTimes(1);
     } finally { screen.unmount(); }
   });
   it("sends a message fork exactly once and retains the branch point after a refused send", async () => {

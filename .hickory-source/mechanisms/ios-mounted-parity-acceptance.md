@@ -1649,7 +1649,8 @@ applying, checks the generated consequence of the authored change, and undoes
 the resulting draft batch. The host separately compares every fixture file
 against its original bytes.
 
-Dispatch Shift+Return through UIKit with an isolated submit closure. The
+Dispatch Shift+Return to insert a newline in the mounted composer. Dispatch
+Return with an isolated submit closure to check the exact submitted draft. The
 shortcut invokes the same composer callback used by the Agent pane. A marked
 candidate stays with the input method and leaves the callback untouched.
 
@@ -1690,13 +1691,15 @@ extension UIKitParityAcceptanceTests {
         let composer = try await mounted.editor(agent.draft)
         XCTAssertTrue(composer.isEditable)
         XCTAssertTrue(composer.becomeFirstResponder())
+        let returnCommands = composer.keyCommands?.filter { $0.input == "\r" } ?? []
+        let newline = try XCTUnwrap(returnCommands.first {
+            $0.modifierFlags == .shift && $0.action == NSSelectorFromString("insertComposerNewline")
+        })
+        XCTAssertTrue(returnCommands.contains { $0.modifierFlags.isEmpty && $0.action == NSSelectorFromString("sendMessage") })
         composer.insertText("First line")
-        composer.insertText("\n")
+        XCTAssertTrue(UIApplication.shared.sendAction(try XCTUnwrap(newline.action), to: composer, from: newline, for: nil))
         composer.insertText("Second line")
         XCTAssertEqual(agent.prompt, "First line\nSecond line")
-        let returnCommands = composer.keyCommands?.filter { $0.input == "\r" } ?? []
-        XCTAssertTrue(returnCommands.contains { $0.modifierFlags.isEmpty && $0.action == NSSelectorFromString("insertComposerNewline") })
-        XCTAssertTrue(returnCommands.contains { $0.modifierFlags == .shift && $0.action == NSSelectorFromString("sendMessage") })
         XCTAssertTrue(composer.resignFirstResponder())
         do {
             let path = "conversation/keyboard-witness.md"
@@ -1717,7 +1720,7 @@ extension UIKitParityAcceptanceTests {
             let control = try await mounted.editor(draft)
             XCTAssertTrue(control.becomeFirstResponder())
             let shortcut = try XCTUnwrap(control.keyCommands?.first {
-                $0.input == "\r" && $0.modifierFlags == .shift && $0.action == NSSelectorFromString("sendMessage")
+                $0.input == "\r" && $0.modifierFlags.isEmpty && $0.action == NSSelectorFromString("sendMessage")
             })
             let action = try XCTUnwrap(shortcut.action)
             XCTAssertTrue(UIApplication.shared.sendAction(action, to: control, from: shortcut, for: nil))

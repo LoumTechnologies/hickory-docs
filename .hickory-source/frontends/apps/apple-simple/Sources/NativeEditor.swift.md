@@ -157,10 +157,10 @@ mode affects open editors; the platform retains its own undo transaction.
 Source revisions below use the [exact UTF-8 mechanism](../../../../mechanisms/native-source-revisions.md). Swift linguistic equality does not establish identical program bytes. The buffer and language snapshots retain their String-facing renderer API, while exact revision values drive observation and source-derived work.
 
 Only the message composer supplies a submit callback to the native editor.
-AppKit intercepts Shift+Return before ordinary newline handling; UIKit registers
-the same hardware chord. Both defer to marked-text composition and leave Enter
-and editors without a callback on their normal native path. Refresh the callback
-when reattaching a cached editor so a key cannot send through an obsolete pane.
+AppKit intercepts Return before native newline handling. UIKit registers Return
+for Send and Shift+Return for newline insertion. Both platforms defer to
+marked-text composition. Refresh the callback when reattaching a cached editor
+so a key cannot send through an obsolete pane.
 
 Find captures the source revision before starting background work. A large
 clean file uses the retained saved snapshot before its first edit. Both literal
@@ -1272,7 +1272,7 @@ final class SimpleMacTextView: NSTextView {
     private var wordSelection = SimpleWordSelection()
     override func keyDown(with event: NSEvent) {
         let modifiers = event.modifierFlags.intersection(.deviceIndependentFlagsMask).subtracting(.capsLock)
-        if event.charactersIgnoringModifiers == "\r", modifiers == [.shift], !hasMarkedText(), let submitMessage {
+        if event.charactersIgnoringModifiers == "\r", modifiers.isEmpty, !hasMarkedText(), let submitMessage {
             submitMessage(); return
         }
         if event.charactersIgnoringModifiers == "\r", modifiers == [.command, .shift],
@@ -1389,10 +1389,10 @@ private final class SimpleTextView: UITextView {
         guard markedTextRange == nil else { return super.keyCommands }
         var commands = super.keyCommands ?? []
         if submitMessage != nil {
-            let newline = UIKeyCommand(input: "\r", modifierFlags: [], action: #selector(insertComposerNewline))
+            let newline = UIKeyCommand(input: "\r", modifierFlags: .shift, action: #selector(insertComposerNewline))
             newline.wantsPriorityOverSystemBehavior = true
             commands.append(newline)
-            let command = UIKeyCommand(input: "\r", modifierFlags: .shift, action: #selector(sendMessage))
+            let command = UIKeyCommand(input: "\r", modifierFlags: [], action: #selector(sendMessage))
             command.discoverabilityTitle = "Send message"
             command.wantsPriorityOverSystemBehavior = true
             commands.append(command)

@@ -18,7 +18,9 @@ Polling and prompt state are confined to the agent pane. Cancelling its composit
 
 Initial Send and edit refresh carry exact editor bytes for guarded work on the host.
 The explicit empty reading projection excludes those bytes from model input. The
-composer points to the message as the place to include excerpts.
+composer points to the message as the place to include excerpts. Plain Enter
+reuses Send when no input-method composition is active. Compose handles
+Shift+Enter as an ordinary newline.
 
 <ui:copy id="simple-716e739687-0">
 package com.hickorydocs.simple
@@ -851,7 +853,7 @@ Branch copies are composer drafts, never editable recorded cards. An assistant-a
             ) {
                 Text(session.branchEdit?.let { "Edit ${if (it.user) "user" else "assistant"} message · The original stays unchanged." } ?: "Your message · Paste any source excerpts you want the model to read.", style = MaterialTheme.typography.labelMedium)
                 LanguageEditor(session.draft, null, Modifier.fillMaxWidth().height(140.dp).onPreviewKeyEvent { event ->
-                    if (event.key == Key.Enter && event.isShiftPressed && !event.isCtrlPressed && !event.isAltPressed && !event.isMetaPressed && session.draft.state.composition == null) {
+                    if (event.key == Key.Enter && !event.isShiftPressed && !event.isCtrlPressed && !event.isAltPressed && !event.isMetaPressed && session.draft.state.composition == null) {
                         if (event.type == KeyEventType.KeyDown && engine != null && session.draft.state.composition == null) scope.launch(start = CoroutineStart.UNDISPATCHED) {
                             session.send(engine, current = { workspace.engine === engine }) { simpleAgentContext(workspace) }
                         }
