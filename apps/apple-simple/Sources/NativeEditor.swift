@@ -5534,7 +5534,6 @@ struct NativeFindPanel: View {
 struct LanguageEditor: View {
     var showRunTerminal: ((String) -> Void)? = nil
     @State private var railWidth: CGFloat = 24
-    @State private var resizeStart: CGFloat?
     var buffer: DocumentBuffer
     var debugger: NativeDebugger?
     var recordedDebug: NativeRecordedMessageSource? = nil
@@ -5744,10 +5743,9 @@ struct LanguageEditor: View {
             }.frame(width: 40)
             if let debugger {
                 Rectangle().fill(.secondary.opacity(0.35)).frame(width: 4).contentShape(Rectangle())
-                    .gesture(DragGesture(minimumDistance: 0).onChanged { value in
-                        if resizeStart == nil { resizeStart = railWidth }
-                        railWidth = min(220, max(24, (resizeStart ?? 24) - value.translation.width))
-                    }.onEnded { _ in resizeStart = nil })
+                    .modifier(StableResizeDrag(value: railWidth, horizontal: true, scale: -1, limits: 24...220) {
+                        railWidth = $0
+                    })
                     .accessibilityLabel("Resize right gutter").accessibilityAdjustableAction { direction in railWidth = min(220, max(24, railWidth + (direction == .increment ? 22 : -22))) }
                 NativeDebugRail(buffer: buffer, debug: debugger, showRunTerminal: showRunTerminal, recordedDebug: recordedDebug, recordedRunEngine: recordedRunEngine, recordedPatchReview: recordedPatchReview, presentRecordedInspection: presentRecordedInspection).frame(width: railWidth)
             } else if buffer.startupObservation != nil {

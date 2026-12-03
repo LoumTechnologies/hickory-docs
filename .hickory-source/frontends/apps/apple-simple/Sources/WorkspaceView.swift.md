@@ -659,6 +659,14 @@ extension Notification.Name { static let simpleConnect = Notification.Name("hick
 
 A split reserves five points for its resize handle. A leaf owns a fixed-height tab strip and an expanding content rectangle. Menus and popovers do not change neighboring content geometry.
 
+The split and editor gutter share a resize gesture. Measure its translation in
+the window's global coordinate space, not the moving handle's local space:
+otherwise moving the handle changes the next reported displacement and can
+make the layout snap back and forth. Apply each sample to the original size,
+including when the pointer travels beyond a limit. An unchanged clamped value
+does not invalidate the editor, and dragging does not animate its geometry.
+The gesture state also resets the baseline when the system cancels a drag.
+
 Size the status strip inside each SwiftUI pane and share its surface with
 the conversation and terminal strips. Files follows the displayed folder
 and leaves its tree on screen while retrying. Use the same position and save
@@ -680,11 +688,49 @@ struct PaneStatusBar<Content: View>: View {
     }
 }
 
+struct StableResizeDrag: ViewModifier {
+    let value: Double
+    let horizontal: Bool
+    let scale: Double
+    let limits: ClosedRange<Double>
+    let resize: (Double) -> Void
+    @State private var start: Double?
+    @GestureState private var dragging = false
+
+    init(value: Double, horizontal: Bool, scale: Double, limits: ClosedRange<Double>, resize: @escaping (Double) -> Void) {
+        self.value = value
+        self.horizontal = horizontal
+        self.scale = scale
+        self.limits = limits
+        self.resize = resize
+    }
+
+    static func target(start: Double, translation: Double, scale: Double, limits: ClosedRange<Double>) -> Double {
+        min(limits.upperBound, max(limits.lowerBound, start + translation * scale))
+    }
+
+    func body(content: Content) -> some View {
+        content.gesture(DragGesture(minimumDistance: 0, coordinateSpace: .global)
+            .updating($dragging) { _, active, _ in active = true }
+            .onChanged { sample in
+                let baseline = start ?? value
+                start = baseline
+                let translation = horizontal ? sample.translation.width : sample.translation.height
+                let next = Self.target(start: baseline, translation: translation, scale: scale, limits: limits)
+                guard next != value else { return }
+                var transaction = Transaction(animation: nil)
+                transaction.disablesAnimations = true
+                withTransaction(transaction) { resize(next) }
+            }
+            .onEnded { _ in start = nil })
+            .onChange(of: dragging) { _, active in if !active { start = nil } }
+    }
+}
+
 struct PaneView: View {
     var workspace: Workspace
     let id: String
     @Environment(\.accessibilityReduceMotion) private var reducedMotion
-    @State private var initialRatio: Double?
     @State private var dropBefore: NativeSourceKey?
     @State private var paneEdge: String?
     @State private var tabFrames: [NativeSourceKey: CGRect] = [:]
@@ -823,11 +869,9 @@ struct PaneView: View {
     }
     private func handle(_ node: PaneNode, length: Double, horizontal: Bool) -> some View {
         Rectangle().fill(.quaternary)
-            .gesture(DragGesture(minimumDistance: 0).onChanged { value in
-                if initialRatio == nil { initialRatio = node.ratio }
-                let displacement = horizontal ? value.translation.width : value.translation.height
-                workspace.layout.resize(id, ratio: (initialRatio ?? node.ratio) + displacement / max(1, length))
-            }.onEnded { _ in initialRatio = nil })
+            .modifier(StableResizeDrag(value: node.ratio, horizontal: horizontal, scale: 1 / max(1, length), limits: 0.1...0.9) {
+                workspace.layout.resize(id, ratio: $0)
+            })
             .accessibilityLabel("Resize panes")
             .accessibilityAdjustableAction { direction in
                 workspace.layout.resize(id, ratio: node.ratio + (direction == .increment ? 0.05 : -0.05))

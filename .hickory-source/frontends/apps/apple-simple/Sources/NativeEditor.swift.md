@@ -5874,6 +5874,10 @@ private struct MobileRustWorkspaceSource: UIViewRepresentable {
 #endif
 </ui:copy>
 
+The editor gutter uses the same global-coordinate resize gesture as the split
+pane. Its width grows to the left, so its translation scale is negative.
+Keep the native editor mounted rather than replacing it as the gutter moves.
+
 <ui:copy id="simple-apple-language-preview">
 struct NativeFindPanel: View {
     @Bindable var buffer: DocumentBuffer
@@ -6017,7 +6021,6 @@ struct NativeFindPanel: View {
 struct LanguageEditor: View {
     var showRunTerminal: ((String) -> Void)? = nil
     @State private var railWidth: CGFloat = 24
-    @State private var resizeStart: CGFloat?
     var buffer: DocumentBuffer
     var debugger: NativeDebugger?
     var recordedDebug: NativeRecordedMessageSource? = nil
@@ -6227,10 +6230,9 @@ struct LanguageEditor: View {
             }.frame(width: 40)
             if let debugger {
                 Rectangle().fill(.secondary.opacity(0.35)).frame(width: 4).contentShape(Rectangle())
-                    .gesture(DragGesture(minimumDistance: 0).onChanged { value in
-                        if resizeStart == nil { resizeStart = railWidth }
-                        railWidth = min(220, max(24, (resizeStart ?? 24) - value.translation.width))
-                    }.onEnded { _ in resizeStart = nil })
+                    .modifier(StableResizeDrag(value: railWidth, horizontal: true, scale: -1, limits: 24...220) {
+                        railWidth = $0
+                    })
                     .accessibilityLabel("Resize right gutter").accessibilityAdjustableAction { direction in railWidth = min(220, max(24, railWidth + (direction == .increment ? 22 : -22))) }
                 NativeDebugRail(buffer: buffer, debug: debugger, showRunTerminal: showRunTerminal, recordedDebug: recordedDebug, recordedRunEngine: recordedRunEngine, recordedPatchReview: recordedPatchReview, presentRecordedInspection: presentRecordedInspection).frame(width: railWidth)
             } else if buffer.startupObservation != nil {

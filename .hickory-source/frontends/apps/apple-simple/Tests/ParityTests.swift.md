@@ -18,6 +18,11 @@ AppKit editor. The original source and selection survive both repaint directions
 
 The gutter witness lays out real AppKit text, including wrapped text and empty final fragments, and checks the logical rows used to draw numbers. It does not verify UIKit or Compose rendering.
 
+The resize arithmetic witness applies repeated samples relative to the same
+start value, exercises both signs of movement and reverses after clamping.
+This checks the sizing policy, not the platform's delivery of pointer events
+or visual smoothness during a real drag.
+
 These cases consume the same JSON as the browser tests. They check user-visible tab membership and active-tab validity independently of view framework and internal split identifiers.
 
 The table replacement witnesses admit only prose cells, retain CRLF and Unicode source ranges, and inspect AppKit’s actual grid frame and following text geometry. The scanner callback must also refresh the measured line rail without a scroll event. Source reveal and native undo keep the same text storage. The anchor witness drives native backward/forward Delete at the table’s boundaries and in its cells, then checks that source mode and ordinary prose deletion still work. These are in-process geometry checks; they do not establish device gestures or screen-reader acceptance.
@@ -2288,6 +2293,24 @@ final class ParityTests: XCTestCase {
         var layout = PaneLayout(); layout.activate("notes.md", in: "document-group")
         layout.move("notes.md", to: "missing")
         XCTAssertEqual(layout.nodes["document-group"]?.tabs, ["notes.md"])
+    }
+    func testStableResizeDrag() {
+        func split(_ displacement: Double) -> Double {
+            StableResizeDrag.target(start: 0.5, translation: displacement, scale: 1 / 400, limits: 0.1...0.9)
+        }
+        XCTAssertEqual(split(40), 0.6, accuracy: 0.0001)
+        XCTAssertEqual(split(60), 0.65, accuracy: 0.0001)
+        XCTAssertEqual(split(400), 0.9)
+        XCTAssertEqual(split(40), 0.6, accuracy: 0.0001)
+        XCTAssertEqual(split(-40), 0.4, accuracy: 0.0001)
+        func gutter(_ displacement: Double) -> Double {
+            StableResizeDrag.target(start: 100, translation: displacement, scale: -1, limits: 24...220)
+        }
+        XCTAssertEqual(gutter(-40), 140)
+        XCTAssertEqual(gutter(-300), 220)
+        XCTAssertEqual(gutter(-40), 140)
+        XCTAssertEqual(gutter(300), 24)
+        XCTAssertEqual(gutter(0), 100)
     }
     func testResizeBounds() {
         var layout = PaneLayout(); layout.resize("root", ratio: 10); XCTAssertEqual(layout.nodes["root"]?.ratio, 0.9)

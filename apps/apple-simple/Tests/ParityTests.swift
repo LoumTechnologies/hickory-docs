@@ -2235,6 +2235,24 @@ final class ParityTests: XCTestCase {
         layout.move("notes.md", to: "missing")
         XCTAssertEqual(layout.nodes["document-group"]?.tabs, ["notes.md"])
     }
+    func testStableResizeDrag() {
+        func split(_ displacement: Double) -> Double {
+            StableResizeDrag.target(start: 0.5, translation: displacement, scale: 1 / 400, limits: 0.1...0.9)
+        }
+        XCTAssertEqual(split(40), 0.6, accuracy: 0.0001)
+        XCTAssertEqual(split(60), 0.65, accuracy: 0.0001)
+        XCTAssertEqual(split(400), 0.9)
+        XCTAssertEqual(split(40), 0.6, accuracy: 0.0001)
+        XCTAssertEqual(split(-40), 0.4, accuracy: 0.0001)
+        func gutter(_ displacement: Double) -> Double {
+            StableResizeDrag.target(start: 100, translation: displacement, scale: -1, limits: 24...220)
+        }
+        XCTAssertEqual(gutter(-40), 140)
+        XCTAssertEqual(gutter(-300), 220)
+        XCTAssertEqual(gutter(-40), 140)
+        XCTAssertEqual(gutter(300), 24)
+        XCTAssertEqual(gutter(0), 100)
+    }
     func testResizeBounds() {
         var layout = PaneLayout(); layout.resize("root", ratio: 10); XCTAssertEqual(layout.nodes["root"]?.ratio, 0.9)
         layout.resize("root", ratio: -10); XCTAssertEqual(layout.nodes["root"]?.ratio, 0.1)
