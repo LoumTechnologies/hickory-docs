@@ -708,6 +708,7 @@ internal sealed class NativeSourceBridge
     private readonly Func<string, bool> isWorkspacePage;
     private readonly Dictionary<Guid, Pane> panes = [];
     private readonly Dictionary<Guid, Request> pendingOpens = [];
+    private (Guid Page, bool Studio, bool Dark) editorPalette;
     private readonly bool collaboration = Environment.GetEnvironmentVariable("HICKORY_RUST_ROOM") == "1";
 
     private sealed class Pane(Guid page, HickoryEditor editor)
@@ -743,7 +744,15 @@ internal sealed class NativeSourceBridge
         Request? message;
         try { message = JsonSerializer.Deserialize<Request>(args.WebMessageAsJson, Json); }
         catch (JsonException) { return; }
-        if (message is not { Channel: Channel } || message.Id == Guid.Empty || message.Page == Guid.Empty) return;
+        if (message is not { Channel: Channel } || message.Page == Guid.Empty) return;
+        if (message.Operation == "palette" && message.Text is ("classic" or "studio"))
+        {
+            editorPalette = (message.Page, message.Text == "studio", message.Allow);
+            foreach (var current in panes.Values)
+                if (current.Page == message.Page) ApplyEditorPalette(current.Editor, current.Page);
+            return;
+        }
+        if (message.Id == Guid.Empty) return;
 
         if (message.Operation is "open" or "openRoom")
         {
@@ -833,9 +842,26 @@ internal sealed class NativeSourceBridge
         }
     }
 
+    private void ApplyEditorPalette(HickoryEditor editor, Guid page)
+    {
+        var studio = editorPalette.Page == page && editorPalette.Studio;
+        var dark = editorPalette.Page == page && editorPalette.Dark;
+        if (SystemInformation.HighContrast)
+        {
+            editor.SetSourceColors(SystemColors.Window, SystemColors.WindowText);
+            return;
+        }
+        var background = studio ? (dark ? 0x202632 : 0xf6f8fa) : (dark ? 0x1e1e1e : 0xffffff);
+        var foreground = studio ? (dark ? 0xe2e8f0 : 0x24292f) : (dark ? 0xd4d4d4 : 0x202020);
+        editor.SetSourceColors(Color.FromArgb(background | unchecked((int)0xff000000)),
+            Color.FromArgb(foreground | unchecked((int)0xff000000)));
+    }
+
     private bool Mount(Request message, bool live, HickoryEditor editor)
     {
         editor.Visible = false;
+        editor.Font = new Font("Consolas", 10f);
+        ApplyEditorPalette(editor, message.Page);
         if (!live) editor.ReadOnly = true;
         owner.Controls.Add(editor);
         if (!editor.RevealSourceOffset(message.Caret)) return false;
@@ -938,6 +964,7 @@ internal sealed class NativeSourceBridge
 
     public void Clear()
     {
+        editorPalette = default;
         pendingOpens.Clear();
         foreach (var pane in panes.Values) Close(pane);
         panes.Clear();
@@ -992,6 +1019,7 @@ internal sealed class NativeSourceBridge
           }
           window.hickoryWinFormsSource = Promise.resolve({ sourceEdited, sourceBatchEdited, saveRequested, roomEdited, roomAdmission, roomState,
             collaboration: __HICKORY_ROOM__,
+            setEditorPalette: (text, dark) => send('palette', page, {text, allow: dark}),
             openPane: (id, text, caret, readOnly, markdown, done) => send('open', id, {text, caret, readOnly, markdown}, done),
             openRoomPane: (id, document, text, caret, done) => send('openRoom', id, {document, text, caret, markdown: true}, done),
             decideRoomAdmission: (id, admission, allow) => send('admitRoom', id, {admission, allow}),

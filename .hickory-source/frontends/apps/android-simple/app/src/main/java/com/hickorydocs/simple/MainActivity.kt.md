@@ -144,6 +144,15 @@ class MainActivity : ComponentActivity() {
     LaunchedEffect(workspace.engine) {
         if (workspace.engine != null) connection = false
     }
+    val editorPreferences = remember(context) { context.getSharedPreferences("editor", android.content.Context.MODE_PRIVATE) }
+    var studio by remember(editorPreferences) { mutableStateOf(editorPreferences.getBoolean("studioPalette", false)) }
+    DisposableEffect(editorPreferences) {
+        val listener = android.content.SharedPreferences.OnSharedPreferenceChangeListener { prefs, key ->
+            if (key == "studioPalette") studio = prefs.getBoolean(key, false)
+        }
+        editorPreferences.registerOnSharedPreferenceChangeListener(listener)
+        onDispose { editorPreferences.unregisterOnSharedPreferenceChangeListener(listener) }
+    }
     BackHandler(workspace.hasUnsavedChanges) { workspace.status = "Save your documents before leaving this workspace." }
     Column(Modifier.fillMaxSize().safeDrawingPadding().imePadding().onPreviewKeyEvent {
         if (workspace.windowConnectionLost) false
@@ -175,7 +184,10 @@ class MainActivity : ComponentActivity() {
                     if (elementBuffer?.canAuthorElements == true) null else "Open an editable Markdown document.") {
                     if (elementBuffer?.openElementForm() == false) workspace.status = "Finish typing and choose a single selection before inserting."
                 }
-                CommandMenu("Edit", editCommands + insertElement + multipleSelectionCommands(workspace), overlays = {
+                CommandMenu("Edit", editCommands + insertElement + multipleSelectionCommands(workspace), extraItems = {
+                    DropdownMenuItem(text = { Text(if (studio) "Use Classic editor theme" else "Use Studio editor theme") },
+                        onClick = { editorPreferences.edit().putBoolean("studioPalette", !studio).apply() })
+                }, overlays = {
                     DropdownMenu(expanded = workspace.showAnalysis, onDismissRequest = { workspace.showAnalysis = false }) {
                         WorkspaceAnalysisView(workspace)
                     }
@@ -208,7 +220,9 @@ class MainActivity : ComponentActivity() {
                     Button(onClick = showServerConnection) { Text("Connect to a Workspace Server…") }
                 }
             } else if (workspace.engine != null || workspace.currentBuffer != null) {
-                Pane(workspace, workspace.layout.rootID)
+                CompositionLocalProvider(LocalIDEEditorPalette provides ideEditorPalette(studio)) {
+                    Pane(workspace, workspace.layout.rootID)
+                }
             } else {
                 Column(Modifier.padding(24.dp), verticalArrangement = Arrangement.spacedBy(14.dp)) {
                     if (workspace.connecting) {

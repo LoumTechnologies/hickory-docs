@@ -60,7 +60,7 @@ describe("shared frontend layout contract", () => {
     const buffer = new Buffer({ path: "patch.md", name: "patch.md", dir: false }, source, "hash", () => {});
     const screen = render(createElement(Document, { buffer }));
     try {
-      const view = EditorView.findFromDOM(screen.container.querySelector(".cm-editor")!)!;
+      const view = EditorView.findFromDOM(screen.container.querySelector<HTMLElement>(".cm-editor")!)!;
       expect(patchDebugTargets(view.state).map(target => target.path)).toEqual(["x.py"]);
       expect(breakpointLine(view.state, 9)).toBe(9);
       expect(breakpointLine(view.state, 8)).toBeNull();
@@ -679,6 +679,40 @@ describe("simple Markdown formatting", () => {
     finally { screen.unmount(); }
   });
 });
+
+it("switches workspace editor themes without remounting the draft or clearing undo", async () => {
+  const key = "editor.palette";
+  const saved = localStorage.getItem(key);
+  vi.mocked(api.files).mockResolvedValue({ root: "workspace", tree: [{ name: "theme.txt", path: "theme.txt", dir: false }] });
+  vi.mocked(api.file).mockResolvedValue({ path: "theme.txt", content: "draft", hash: "base", language: "text" });
+  const screen = render(createElement(App));
+  try {
+    fireEvent.click(await screen.findByRole("button", { name: "theme.txt" }, { timeout: 10000 }));
+    const view = await waitFor(() => {
+      const editor = screen.container.querySelector<HTMLElement>(".cm-editor");
+      expect(editor).not.toBeNull();
+      return EditorView.findFromDOM(editor!)!;
+    }, { timeout: 10000 });
+    act(() => view.dispatch({ changes: { from: 5, insert: " edit" }, selection: { anchor: 6, head: 8 } }));
+    fireEvent.click(screen.getByText("Edit", { selector: "summary" }));
+    const select = screen.getByRole("combobox", { name: "Color theme" }) as HTMLSelectElement;
+    const original = select.value;
+    const next = original === "classic" ? "studio" : "classic";
+    fireEvent.change(select, { target: { value: next } });
+    expect(document.documentElement.dataset.editorPalette).toBe(next);
+    expect(localStorage.getItem(key)).toBe(next);
+    expect(EditorView.findFromDOM(screen.container.querySelector<HTMLElement>(".cm-editor")!)).toBe(view);
+    expect(view.state.doc.toString()).toBe("draft edit");
+    expect(view.state.selection.main).toMatchObject({ anchor: 6, head: 8 });
+    act(() => { expect(undo(view)).toBe(true); });
+    expect(view.state.doc.toString()).toBe("draft");
+    fireEvent.change(select, { target: { value: original } });
+  } finally {
+    screen.unmount();
+    if (saved === null) localStorage.removeItem(key);
+    else localStorage.setItem(key, saved);
+  }
+}, 25000);
 
 describe("pane edge docking", () => {
   it.each(["left", "right", "top", "bottom", "center"] as const)("routes %s drops and retains document selection and undo", async edge => {
@@ -1878,7 +1912,7 @@ describe("simple literate subscription agent", () => {
     try {
       expect(screen.getByText(/10 tokens/)).toBeTruthy();
       expect(screen.queryByText(/153/)).toBeNull();
-      const composer = screen.container.querySelector('.agent-composer .cm-content')!;
+      const composer = screen.container.querySelector<HTMLElement>('.agent-composer .cm-content')!;
       const view = EditorView.findFromDOM(composer)!;
       view.dispatch({selection: {anchor: view.state.doc.length}});
       fireEvent.keyDown(composer, {key:'Enter', shiftKey:true});

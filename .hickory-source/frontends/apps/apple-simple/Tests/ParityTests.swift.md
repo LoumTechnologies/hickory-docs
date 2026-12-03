@@ -1233,9 +1233,9 @@ final class ParityTests: XCTestCase {
         editor.text.setSelectedRange(selection)
         let storage = try XCTUnwrap(editor.text.textStorage)
         let keyword = (source as NSString).range(of: "return").location
-        for (limit, size, color) in [(0, CGFloat(23), NSColor.systemPurple),
-                                    (length - 1, CGFloat(13), NSColor.textColor),
-                                    (0, CGFloat(23), NSColor.systemPurple)] {
+        for (limit, size, color) in [(0, CGFloat(23), IDEEditorTheme().color(.keyword)),
+                                    (length - 1, CGFloat(13), IDEEditorTheme().color(.foreground)),
+                                    (0, CGFloat(23), IDEEditorTheme().color(.keyword))] {
             buffer.setInlineFormattingLimit(limit)
             for _ in 0..<100 {
                 if (storage.attribute(.font, at: 2, effectiveRange: nil) as? NSFont)?.pointSize == size { break }
@@ -1659,16 +1659,22 @@ final class ParityTests: XCTestCase {
         let selection = editor.text.selectedRange()
         buffer.renderMarkup?()
         XCTAssertEqual(editor.text.selectedRange(), selection)
-        XCTAssertEqual(editor.text.textStorage?.attribute(.foregroundColor, at: 5, effectiveRange: nil) as? NSColor, NSColor.systemPurple)
+        XCTAssertEqual(editor.text.textStorage?.attribute(.foregroundColor, at: 5, effectiveRange: nil) as? NSColor, IDEEditorTheme().color(.keyword))
+        let darkStudio = IDEEditorTheme(studio: true, dark: true)
+        editor.applyTheme(darkStudio)
+        XCTAssertEqual(editor.text.selectedRange(), selection)
+        XCTAssertEqual(editor.text.string, "# 😀\n" + original)
+        XCTAssertEqual(editor.text.backgroundColor, darkStudio.color(.background))
+        XCTAssertEqual(editor.text.textStorage?.attribute(.foregroundColor, at: 5, effectiveRange: nil) as? NSColor, darkStudio.color(.keyword))
         editor.text.undoManager?.undo()
         XCTAssertEqual(editor.text.string, original)
-        XCTAssertEqual(editor.text.textStorage?.attribute(.foregroundColor, at: 0, effectiveRange: nil) as? NSColor, NSColor.systemPurple)
+        XCTAssertEqual(editor.text.textStorage?.attribute(.foregroundColor, at: 0, effectiveRange: nil) as? NSColor, darkStudio.color(.keyword))
         buffer.inlineMarkup = computeInlineMarkup(original, path: file.path)
         buffer.renderMarkup?()
         buffer.renderLanguage?([], original)
-        XCTAssertEqual(editor.text.textStorage?.attribute(.foregroundColor, at: 0, effectiveRange: nil) as? NSColor, NSColor.systemPurple)
+        XCTAssertEqual(editor.text.textStorage?.attribute(.foregroundColor, at: 0, effectiveRange: nil) as? NSColor, darkStudio.color(.keyword))
         let returnOffset = (original as NSString).range(of: "return").location
-        XCTAssertEqual(editor.text.textStorage?.attribute(.foregroundColor, at: returnOffset, effectiveRange: nil) as? NSColor, NSColor.systemPurple)
+        XCTAssertEqual(editor.text.textStorage?.attribute(.foregroundColor, at: returnOffset, effectiveRange: nil) as? NSColor, darkStudio.color(.keyword))
     }
     // Cached display is provisional; writes still require the exact snapshot.
     @MainActor func testLanguageCacheSurvivesEditsAndRejectsStaleCompletion() async throws {

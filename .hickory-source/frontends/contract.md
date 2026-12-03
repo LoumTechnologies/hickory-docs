@@ -15,6 +15,13 @@ sibling. Use SwiftUI decoration on Apple platforms, Compose drawing on Android,
 and themed CSS in browser-based hosts, including KDE/Linux and Windows. Lines
 must preserve filename text, disclosure controls, wrapping and hit targets.
 
+Hickory workspace source editors use an IDE appearance with monospace text,
+consistent line spacing and a palette for syntax and semantic tokens. Classic is
+the initial theme. Editor settings offer Classic and Studio, each with a light
+and dark palette selected by the system appearance. A theme change keeps the
+mounted editor, draft and undo history. Reusable editor controls retain their
+platform appearance when the host supplies no style.
+
 A launch without a selected workspace offers a welcome screen. On macOS with a
 bundled host, **Open or Create Directory…** opens the native picker. Its
 **New Folder** button creates a directory, and **Open Directory** starts a local

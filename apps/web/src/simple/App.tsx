@@ -51,11 +51,49 @@ import { Agent, AgentHistory, AgentHistoryPane, AgentSession, AgentTabTitle } fr
 import {AgentProposalReview} from "./AgentProposalView";
 import {prepareRecordedPatch,proposalEditorContext,type ProposalSelection,type ReviewRecordedPatch} from "./AgentProposalAdapter";
 import { sourceTab, tabIdentity, activate, groups, initialLayout, isGroup, move, remove, split, update, dock, dropEdge, type Edge, type Axis, type Layout } from "./layout";
+const editorPaletteKey = "editor.palette";
+type EditorPaletteFamily = "classic" | "studio";
+type NativePaletteBridge = { setEditorPalette?: (palette: EditorPaletteFamily, dark: boolean) => void };
+const host = window as Window & {
+  hickoryQtSource?: Promise<NativePaletteBridge | null>;
+  hickoryWinFormsSource?: Promise<NativePaletteBridge | null>;
+};
+const systemDark = window.matchMedia?.("(prefers-color-scheme: dark)");
+let editorPalette: EditorPaletteFamily = "classic";
+
+function applyEditorPalette(palette: EditorPaletteFamily) {
+  editorPalette = palette;
+  document.documentElement.dataset.editorPalette = palette;
+  const bridge = host.hickoryQtSource ?? host.hickoryWinFormsSource;
+  void bridge?.then(native => native?.setEditorPalette?.(editorPalette, systemDark?.matches ?? false))
+    .catch(() => { /* CSS still styles the browser fallback. */ });
+}
+
+try {
+  editorPalette = localStorage.getItem(editorPaletteKey) === "studio" ? "studio" : "classic";
+} catch {
+  // A browser with disabled storage can still use the default palette.
+}
+applyEditorPalette(editorPalette);
+systemDark?.addEventListener("change", () => applyEditorPalette(editorPalette));
+
 function EditorSettings() {
   const [error, setError] = useState("");
+  const [palette, setPalette] = useState(() => editorPalette);
   const [enter, setEnter] = useState(enterMode);
   const [modes, setModes] = useState(() => ({ control: wordNavigationMode("control"), alt: wordNavigationMode("alt") }));
   return <fieldset><legend>Editor settings</legend>
+    <label>Color theme<select value={palette} onChange={event => {
+      const value = event.target.value === "studio" ? "studio" : "classic";
+      try {
+        localStorage.setItem(editorPaletteKey, value);
+        applyEditorPalette(value);
+        setPalette(value);
+        setError("");
+      } catch {
+        setError("Cannot save editor settings. Allow local storage in this browser, then try again.");
+      }
+    }}><option value="classic">Classic</option><option value="studio">Studio</option></select></label>
     <label>Enter indentation<select aria-label="Enter indentation" value={enter} onChange={event => {
       const value = event.target.value as EnterMode;
       try { localStorage.setItem("editor.enterIndent", value); setEnter(value); setError(""); }

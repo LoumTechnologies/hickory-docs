@@ -124,6 +124,44 @@ import androidx.lifecycle.viewModelScope
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.ensureActive
 
+// The workspace chooses the palette. Compose and the bounded Android view
+// share the same preference and follow the system mode independently of it.
+internal class IDEEditorPalette(private val colors: List<androidx.compose.ui.graphics.Color>) {
+    val background get() = colors[0]
+    val foreground get() = colors[1]
+    val gutter get() = colors[2]
+    val selection get() = colors[3]
+
+    fun token(kind: String) = colors[when (kind.removePrefix("syntax-")) {
+        "keyword", "modifier" -> 4
+        "string", "regexp" -> 5
+        "number", "enumMember" -> 6
+        "comment" -> 7
+        "function", "method" -> 8
+        "type", "class", "struct", "interface", "enum" -> 9
+        else -> 10
+    }]
+}
+
+private val classicLight = ideEditorPalette(0xffffff, 0x202020, 0x666666, 0xadd6ff, 0x0000b8, 0xa31515, 0x08785b, 0x387033, 0x795e26, 0x267269, 0x005a88)
+private val classicDark = ideEditorPalette(0x1e1e1e, 0xd4d4d4, 0xa0a0a0, 0x264f78, 0x569cd6, 0xce9178, 0xb5cea8, 0x83a672, 0xdcdcaa, 0x4ec9b0, 0x9cdcfe)
+private val studioLight = ideEditorPalette(0xf6f8fa, 0x24292f, 0x57606a, 0xc7dbf4, 0x8125a1, 0x174c8c, 0x15613b, 0x57606a, 0x634390, 0x185f79, 0x0757a1)
+private val studioDark = ideEditorPalette(0x202632, 0xe2e8f0, 0xa5b1c2, 0x3d4d70, 0xd8a8fc, 0xa5d6ff, 0x8bdab0, 0xa5b1c2, 0xc4b5fd, 0x7dd3fc, 0xa3befa)
+
+private fun ideEditorPalette(vararg rgb: Int) =
+    IDEEditorPalette(rgb.map { androidx.compose.ui.graphics.Color(it or 0xff000000.toInt()) })
+
+internal val LocalIDEEditorPalette = compositionLocalOf { classicLight }
+
+@Composable internal fun ideEditorPalette(studio: Boolean): IDEEditorPalette {
+    val dark = isSystemInDarkTheme()
+    return if (studio) {
+        if (dark) studioDark else studioLight
+    } else {
+        if (dark) classicDark else classicLight
+    }
+}
+
 private const val TAB_MIME = "application/vnd.hickorydocs.tab"
 
 @Composable private fun tabDropTarget(workspace: Workspace, group: String, before: String?, targeted: (Boolean) -> Unit): DragAndDropTarget {
@@ -1041,8 +1079,9 @@ private fun TextLayoutResult.previewBounds(at: Int, length: Int): Pair<Float, Fl
     val scope = rememberCoroutineScope()
     var menu by remember { mutableStateOf(false) }
     LaunchedEffect(buffer.showSnippetTools){if(buffer.showSnippetTools){menu=true;buffer.showSnippetTools=false}}
-    val syntaxPalette = MaterialTheme.colorScheme
-    val color = syntaxPalette.primary
+    val editorPalette = LocalIDEEditorPalette.current
+    val editorOutline = MaterialTheme.colorScheme.outline
+    val color = MaterialTheme.colorScheme.primary
     val source = buffer.text
     val service = buffer.language
     // Compose can observe typing before the service watcher runs. Rebase here too
@@ -1142,7 +1181,7 @@ private fun TextLayoutResult.previewBounds(at: Int, length: Int): Pair<Float, Fl
         val last = layout.getLineForOffset(editorDisplayOffset(to, replacements).coerceAtMost(display.length))
         (layout.getLineTop(first) - scroll.value) to (layout.getLineBottom(last) - scroll.value)
     })
-    Box(modifier) {
+    Box(modifier.background(editorPalette.background)) {
         // Keep the editor's wheel recipient across gestures at the same
         // pointer position. Floating forms are siblings of this row, so
         // their WebView gets the wheel without the editor consuming it.
@@ -1188,7 +1227,7 @@ private fun TextLayoutResult.previewBounds(at: Int, length: Int): Pair<Float, Fl
                     }
                 }
             }
-            val numberColor = MaterialTheme.colorScheme.onSurfaceVariant
+            val numberColor = editorPalette.gutter
             val numberPaint = remember { Paint(Paint.ANTI_ALIAS_FLAG).apply {
                 typeface = Typeface.MONOSPACE; textAlign = Paint.Align.RIGHT
             } }
@@ -1233,9 +1272,12 @@ private fun TextLayoutResult.previewBounds(at: Int, length: Int): Pair<Float, Fl
                 }
             }
             Box(Modifier.weight(1f).fillMaxHeight().clipToBounds()) {
+            val selectionColors = androidx.compose.foundation.text.selection.TextSelectionColors(editorPalette.foreground, editorPalette.selection)
+            CompositionLocalProvider(androidx.compose.foundation.text.selection.LocalTextSelectionColors provides selectionColors) {
             SourceSnippetInputSession(buffer) {
             BasicTextField(state = buffer.state, readOnly = buffer.readOnly,
                 scrollState = scroll,
+                cursorBrush = androidx.compose.ui.graphics.SolidColor(editorPalette.foreground),
                 inputTransformation = InputTransformation {
                     val snippetBefore=buffer.snippets.captureBefore(originalText,originalSelection)
                     val hiddenEquation = renderedEquations.firstOrNull { equation ->
@@ -1330,18 +1372,16 @@ private fun TextLayoutResult.previewBounds(at: Int, length: Int): Pair<Float, Fl
                         if (start != null) displaySpan(SpanStyle(background = pauseColor), start, source.indexOf('\n', start).let { if (it < 0) source.length else it })
                     }
                     lexical.forEach { token ->
-                        displaySpan(SpanStyle(color = color), token.from, token.to)
+                        displaySpan(SpanStyle(color = editorPalette.token(token.kind)), token.from, token.to)
                     }
-                    semantic.forEach { token -> displaySpan(SpanStyle(color = color), token.from, token.to) }
+                    semantic.forEach { token -> displaySpan(SpanStyle(color = editorPalette.token(token.kind)), token.from, token.to) }
                     presentation.marks.forEach { mark ->
                         if (mark.kind.startsWith("syntax-") && semantic.any { it.from < mark.to && it.to > mark.from }) return@forEach
                         val style = when (mark.kind) {
-                            "link" -> SpanStyle(color = syntaxPalette.primary, textDecoration = androidx.compose.ui.text.style.TextDecoration.Underline)
+                            "link" -> SpanStyle(color = editorPalette.token("link"), textDecoration = androidx.compose.ui.text.style.TextDecoration.Underline)
                             "heading" -> SpanStyle(fontSize = maxOf(14, 25 - mark.level * 2).sp, fontWeight = FontWeight.SemiBold)
-                            "syntax-keyword" -> SpanStyle(color = syntaxPalette.primary)
-                            "syntax-string" -> SpanStyle(color = syntaxPalette.tertiary)
-                            "syntax-number" -> SpanStyle(color = syntaxPalette.secondary)
-                            "syntax-comment" -> SpanStyle(color = syntaxPalette.onSurfaceVariant)
+                            "syntax-keyword", "syntax-string", "syntax-number", "syntax-comment" ->
+                                SpanStyle(color = editorPalette.token(mark.kind))
                             "strong" -> SpanStyle(fontWeight = FontWeight.Bold)
                             "diff-add" -> SpanStyle(background = androidx.compose.ui.graphics.Color(0x2233aa55))
                             "diff-remove" -> SpanStyle(background = androidx.compose.ui.graphics.Color(0x22dd3344))
@@ -1449,7 +1489,7 @@ private fun TextLayoutResult.previewBounds(at: Int, length: Int): Pair<Float, Fl
                             if (bottom <= 0f || top >= size.height) continue
                             for (index in 0 until line.quoteDepth.coerceAtMost(3)) {
                                 val x = (4 + index * 8).sp.toPx()
-                                drawLine(syntaxPalette.outline, Offset(x, top), Offset(x, bottom), 2.dp.toPx())
+                                drawLine(editorOutline, Offset(x, top), Offset(x, bottom), 2.dp.toPx())
                             }
                         }
                     }
@@ -1464,8 +1504,9 @@ private fun TextLayoutResult.previewBounds(at: Int, length: Int): Pair<Float, Fl
                         CustomAccessibilityAction("Open Link") { followCaretLink(caretLink) },
                     )
                 },
-                textStyle = TextStyle(fontFamily = FontFamily.Monospace, fontSize = 13.sp, color = MaterialTheme.colorScheme.onSurface),
+                textStyle = TextStyle(fontFamily = FontFamily.Monospace, fontSize = 13.sp, lineHeight = 18.sp, color = editorPalette.foreground),
                 keyboardOptions = KeyboardOptions(capitalization = KeyboardCapitalization.None, autoCorrectEnabled = false))
+            }
             }
             val density = LocalDensity.current
             val layout = textLayout

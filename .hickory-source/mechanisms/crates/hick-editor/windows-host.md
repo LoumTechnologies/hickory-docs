@@ -1132,6 +1132,13 @@ public sealed class HickoryEditor : UserControl
     private long workspaceEpoch;
     private FindPanel? findPanel;
 
+    // The host can supply workspace chrome while RichEdit still owns input.
+    public void SetSourceColors(Color background, Color foreground)
+    {
+        input.BackColor = background;
+        input.ForeColor = foreground;
+    }
+
     public HickoryEditor(byte[] utf8) : this(new EditorBuffer(utf8)) { }
 
     /// <summary>Index source off the UI thread, then mount it on the owning WinForms thread.</summary>

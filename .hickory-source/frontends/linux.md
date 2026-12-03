@@ -181,6 +181,8 @@ tree and drives the actual native table rather than substituting a web preview.
 #include "rust_editor.hpp"
 #include <QFile>
 #include <QFuture>
+#include <QFontDatabase>
+#include <QPalette>
 #include <QHash>
 #include <QKeyEvent>
 #include <QPromise>
@@ -192,6 +194,7 @@ tree and drives the actual native table rather than substituting a web preview.
 #endif
 
 #include <memory>
+#include <utility>
 
 namespace {
 constexpr int defaultPort = 38174;
@@ -251,6 +254,14 @@ public:
     }
 
 public slots:
+    void setEditorPalette(const QString &family, bool dark)
+    {
+        if (family != QStringLiteral("classic") && family != QStringLiteral("studio")) return;
+        studioPalette = family == QStringLiteral("studio");
+        darkPalette = dark;
+        for (const auto &pane : std::as_const(panes)) applyEditorPalette(pane.editor);
+    }
+
     QFuture<bool> openPane(const QString &id, const QString &source, int caret, bool readOnly, bool markdown)
     {
         return prepare(id, source, 0, [this, id, caret, readOnly, markdown](auto prepared) {
@@ -502,9 +513,27 @@ private:
         observe();
     }
 
+    void applyEditorPalette(hick_editor::Editor *editor)
+    {
+        auto palette = QApplication::palette();
+        palette.setColor(QPalette::Base, QColor(studioPalette
+            ? (darkPalette ? 0xff202632 : 0xfff6f8fa) : (darkPalette ? 0xff1e1e1e : 0xffffffff)));
+        const QColor text(studioPalette
+            ? (darkPalette ? 0xffe2e8f0 : 0xff24292f) : (darkPalette ? 0xffd4d4d4 : 0xff202020));
+        palette.setColor(QPalette::Text, text);
+        palette.setColor(QPalette::HighlightedText, text);
+        palette.setColor(QPalette::Highlight, QColor(studioPalette
+            ? (darkPalette ? 0xff3d4d70 : 0xffc7dbf4) : (darkPalette ? 0xff264f78 : 0xffadd6ff)));
+        editor->textControl()->setPalette(palette);
+    }
+
     void prepareEditor(hick_editor::Editor *editor, int caret, bool markdown)
     {
         editor->hide();
+        auto font = QFontDatabase::systemFont(QFontDatabase::FixedFont);
+        font.setPixelSize(13);
+        editor->textControl()->setFont(font);
+        applyEditorPalette(editor);
         const auto wrap = qEnvironmentVariable("HICKORY_RUST_WRAP");
         if (wrap == QStringLiteral("prose")) editor->setSoftWrap(hick_editor::Editor::SoftWrap::Prose);
         if (wrap == QStringLiteral("code")) editor->setSoftWrap(hick_editor::Editor::SoftWrap::Code);
@@ -534,6 +563,8 @@ private:
     };
     QWebEngineView *view;
     QHash<QString, Pane> panes;
+    bool studioPalette = false;
+    bool darkPalette = false;
     QHash<QString, std::shared_ptr<QPromise<bool>>> pending;
 };
 

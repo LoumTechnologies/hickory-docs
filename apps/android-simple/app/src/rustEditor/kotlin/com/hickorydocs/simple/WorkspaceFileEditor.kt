@@ -4,6 +4,7 @@ import android.graphics.Rect
 import android.view.KeyEvent
 import android.view.View
 import android.view.ViewTreeObserver
+import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.rememberScrollState
@@ -47,6 +48,7 @@ import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Popup
 import androidx.compose.ui.window.PopupProperties
 import kotlinx.coroutines.Dispatchers
@@ -91,7 +93,7 @@ internal fun WorkspaceFileEditor(
     var failed by remember(buffer) { mutableStateOf(false) }
     var document by remember(buffer) { mutableStateOf<EditorBuffer?>(null) }
     var view by remember(buffer) { mutableStateOf<RustEditorView?>(null) }
-    val color = MaterialTheme.colorScheme.onSurface.toArgb()
+    val palette = LocalIDEEditorPalette.current
 
     LaunchedEffect(binding) {
         val existing = buffer.liveSource as? RustWorkspaceRoom
@@ -152,7 +154,8 @@ internal fun WorkspaceFileEditor(
     val cursorVisible = !buffer.readOnly && !buffer.saving
     if (mounted != null && !failed) {
         androidx.compose.runtime.SideEffect {
-            mounted.setTextColor(color)
+            mounted.setTextColor(palette.foreground.toArgb())
+            mounted.setHighlightColor(palette.selection.toArgb())
             mounted.isCursorVisible = cursorVisible
             mounted.showSoftInputOnFocus = cursorVisible
         }
@@ -178,15 +181,18 @@ internal fun WorkspaceFileEditor(
         failed -> standard()
         opened == null -> Text(
             buffer.state.text.take(2048).toString().trimEnd { it.isHighSurrogate() },
-            modifier = modifier.fillMaxSize().padding(8.dp), fontFamily = FontFamily.Monospace,
+            modifier = modifier.fillMaxSize().background(palette.background).padding(8.dp),
+            fontFamily = FontFamily.Monospace, color = palette.foreground, fontSize = 13.sp, lineHeight = 18.sp,
         )
-        else -> Box(modifier.fillMaxSize()) {
+        else -> Box(modifier.fillMaxSize().background(palette.background)) {
             val wrap = when (BuildConfig.EDITOR_SOFT_WRAP) {
                 "prose" -> SoftWrap.PROSE
                 "code" -> SoftWrap.CODE
                 else -> SoftWrap.OFF
             }
             RustEditor(opened, Modifier.fillMaxSize(), binding::admit, binding::changed, softWrap = wrap) { editor ->
+                editor.textSize = 13f
+                editor.setLineSpacing(2f * editor.resources.displayMetrics.density, 1f)
                 view = editor
                 binding.mount(editor)
                 editor.onSourceSelectionChange = binding::selectionChanged
@@ -379,7 +385,7 @@ private class MarkdownViewportIndex(blocks: List<EditorMarkdownBlock>) {
         }
     }
     val density = LocalDensity.current
-    val background = MaterialTheme.colorScheme.surface.toArgb()
+    val background = LocalIDEEditorPalette.current.background.toArgb()
     fun current() = view.isAttachedToWindow && buffer.file.path == path &&
         view.sourceSnapshot().use { it.matches(index.base) }
     val admitsMeasurement by rememberUpdatedState { current() }

@@ -2029,7 +2029,7 @@ function WorkspaceDocument({ buffer, current, renderTools }: {
           }
           if (update.docChanged||authoredSource(update.startState)!==authoredSource(update.state)) buffer.edit(authoredSource(update.state));
         }),
-        EditorView.theme({ "&": { height: "100%" }, ".cm-scroller": { overflow: "auto", fontFamily: "ui-monospace, monospace", fontSize: "13px" } }),
+        EditorView.theme({ "&": { height: "100%" }, ".cm-scroller": { overflow: "auto" } }),
       ] }) });
       buffer.caretOffset = authoredOffset(view.state, view.state.selection.main.head); buffer.publish();
       cached = { view, language, prose, completion, address,permission,interaction:0 }; editors.set(buffer, cached);view.scrollDOM.addEventListener("scroll",()=>{const held=editors.get(buffer);if(held)held.interaction++;}); window.dispatchEvent(new Event(SIMPLE_EDITOR_ATTACHED));

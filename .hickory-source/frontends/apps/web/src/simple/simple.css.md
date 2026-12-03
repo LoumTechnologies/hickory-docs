@@ -8,8 +8,8 @@ to the browser’s smaller default font. Menu and status separators use a quiet
 system-color blend so they remain visible without drawing a dark frame around
 a light workspace.
 
-The welcome screen takes the disconnected window and uses the same system
-colors as the editor. Keep its controls sized for narrow browser windows.
+The welcome screen uses the disconnected window and system colors. Keep its
+controls sized for narrow browser windows.
 
 Use one fixed menu row and let the workspace fill the remaining height. The Agent pane sizes its own status row. Tabs and gutter widths remain stable when actions appear. Narrow screens retain all commands and allow scrolling the workspace rather than dropping capabilities.
 
@@ -29,10 +29,9 @@ Reserve a small blank slot at the end of the strip even when tabs overflow, so a
 
 The document rail owns its width even after shared rendering styles load lazily. Scope its width rule to the editor row so a late generic debugger stylesheet cannot shrink the gutter or invalidate overflow placement.
 
-CodeMirror’s default gutter and floating panels assume a light background.
-Bind their surfaces, cursor and selection to system colors explicitly; otherwise
-a dark workspace retains a white line-number strip and an invisible black caret.
-These CSS updates preserve the existing editor across system-theme changes.
+Bind the gutter, caret, selection and token colors to the workspace palette.
+Native-colored menus and floating panels continue to follow the system.
+The CSS repaint preserves the mounted editor across appearance changes.
 
 Recorded messages keep a compact action column from first render. The draft
 composer has no recorded fence actions and keeps the whole row for text.
@@ -42,6 +41,35 @@ Shared surface and border styles align adjacent strips. Labels can truncate
 before compact actions, so resizing a pane does not wrap the strip.
 
 <ui:copy id="simple-35d92a1eac-0">
+/* Each family has an OS-selected light and dark palette. Changing families
+   updates the retained editors through CSS without a document transaction. */
+:root {
+  --editor-font: Menlo, Consolas, "Liberation Mono", monospace;
+  --editor-background: light-dark(#ffffff, #1e1e1e);
+  --editor-foreground: light-dark(#202020, #d4d4d4);
+  --editor-gutter: light-dark(#666666, #a0a0a0);
+  --editor-selection: light-dark(#add6ff, #264f78);
+  --editor-keyword: light-dark(#0000b8, #569cd6);
+  --editor-string: light-dark(#a31515, #ce9178);
+  --editor-number: light-dark(#08785b, #b5cea8);
+  --editor-comment: light-dark(#387033, #83a672);
+  --editor-function: light-dark(#795e26, #dcdcaa);
+  --editor-type: light-dark(#267269, #4ec9b0);
+  --editor-property: light-dark(#005a88, #9cdcfe);
+}
+:root[data-editor-palette="studio"] {
+  --editor-background: light-dark(#f6f8fa, #202632);
+  --editor-foreground: light-dark(#24292f, #e2e8f0);
+  --editor-gutter: light-dark(#57606a, #a5b1c2);
+  --editor-selection: light-dark(#c7dbf4, #3d4d70);
+  --editor-keyword: light-dark(#8125a1, #d8a8fc);
+  --editor-string: light-dark(#174c8c, #a5d6ff);
+  --editor-number: light-dark(#15613b, #8bdab0);
+  --editor-comment: light-dark(#57606a, #a5b1c2);
+  --editor-function: light-dark(#634390, #c4b5fd);
+  --editor-type: light-dark(#185f79, #7dd3fc);
+  --editor-property: light-dark(#0757a1, #a3befa);
+}
 * { box-sizing: border-box; }
 :root { color-scheme: light dark; font: 13px system-ui, sans-serif; background: Canvas; color: CanvasText; }
 body { margin: 0; }
@@ -87,10 +115,12 @@ nav summary { list-style: none; cursor: pointer; padding: 3px; }
 .simple-semantic-results > button { display: block; overflow-wrap: anywhere; }
 .simple-semantic-results > p { margin: 4px; }
 .editor-host { flex: 1; }
-.editor-cm-host .cm-content { padding-left: 0; padding-right: 0; caret-color: CanvasText; }
-.editor-cm-host .cm-editor .cm-gutters { background: color-mix(in srgb, CanvasText 4%, Canvas); color: GrayText; border-right: 1px solid color-mix(in srgb, CanvasText 15%, Canvas); }
-.editor-cm-host .cm-editor .cm-cursor { border-left-color: CanvasText; }
-.editor-cm-host .cm-editor .cm-selectionBackground, .editor-cm-host .cm-editor.cm-focused > .cm-scroller > .cm-selectionLayer .cm-selectionBackground { background: color-mix(in srgb, Highlight 25%, Canvas); }
+.editor-cm-host .cm-editor { background: var(--editor-background); color: var(--editor-foreground); }
+.editor-cm-host .cm-editor .cm-scroller { font: 13px/18px var(--editor-font); }
+.editor-cm-host .cm-content { padding-left: 0; padding-right: 0; caret-color: var(--editor-foreground); }
+.editor-cm-host .cm-editor .cm-gutters { background: var(--editor-background); color: var(--editor-gutter); border-right: 1px solid color-mix(in srgb, var(--editor-gutter) 24%, transparent); }
+.editor-cm-host .cm-editor .cm-cursor { border-left-color: var(--editor-foreground); }
+.editor-cm-host .cm-editor .cm-selectionBackground, .editor-cm-host .cm-editor.cm-focused > .cm-scroller > .cm-selectionLayer .cm-selectionBackground { background: var(--editor-selection); }
 .editor-cm-host .cm-editor .cm-tooltip, .editor-cm-host .cm-editor .cm-panels { background: Canvas; color: CanvasText; border-color: color-mix(in srgb, CanvasText 22%, Canvas); }
 .editor-cm-host .cm-editor .cm-tooltip-autocomplete > ul > li[aria-selected="true"] { background: Highlight; color: HighlightText; }
 .editor-cm-host .cm-editor .cm-searchMatch { background: color-mix(in srgb, Highlight 20%, Canvas); }
@@ -171,11 +201,6 @@ nav summary { list-style: none; cursor: pointer; padding: 3px; }
 .editor-row { flex: 1; min-height: 0; display: flex; overflow: hidden; }
 .editor-row .editor-host { min-width: 0; }
 .minimap { flex: 0 0 40px; width: 40px; height: 100%; color: GrayText; cursor: pointer; touch-action: none; border-left: 1px solid color-mix(in srgb, CanvasText 12%, Canvas); }
-.cm-st-keyword, .cm-st-type, .cm-st-class { color: light-dark(#7637a0, #d4a5ff); }
-.cm-st-function, .cm-st-method { color: light-dark(#145e9c, #83c7ff); }
-.cm-st-string { color: light-dark(#267341, #8cdaa2); }
-.cm-st-number { color: light-dark(#945c13, #ecc07c); }
-.cm-st-comment { color: GrayText; font-style: italic; }
 .cm-lsp-signature, .cm-lsp-hover { background: Canvas; color: CanvasText; padding: 6px; border: 1px solid GrayText; max-width: min(400px, 80vw); }
 :root { --text-muted: GrayText; --lsp-highlight: #8090b02d; }
 .tab[data-drop-before=true]::before { content: ""; position: absolute; inset: 0 auto 0 0; width: 2px; background: Highlight; pointer-events: none; z-index: 2; }
@@ -210,14 +235,13 @@ nav summary { list-style: none; cursor: pointer; padding: 3px; }
 .cm-lsp-warn { text-decoration-color: light-dark(#9a6700, #d29922); }
 .cm-lsp-info { text-decoration-color: GrayText; }
 /* Semantic token categories arrive asynchronously from the workspace server. */
-.cm-st-keyword, .cm-st-modifier { color: light-dark(#8250df, #d2a8ff); }
-.cm-st-type, .cm-st-class, .cm-st-interface, .cm-st-enum, .cm-st-typeParameter { color: light-dark(#953800, #ffa657); }
-.cm-st-function, .cm-st-method { color: light-dark(#6639ba, #d2a8ff); }
-.cm-st-variable, .cm-st-property { color: light-dark(#0550ae, #79c0ff); }
-.cm-st-parameter { color: light-dark(#953800, #ffa657); }
-.cm-st-string { color: light-dark(#0a3069, #a5d6ff); }
-.cm-st-number, .cm-st-enumMember { color: light-dark(#116329, #7ee787); }
-.cm-st-comment { color: GrayText; font-style: italic; }
+.cm-st-keyword, .cm-st-modifier { color: var(--editor-keyword); }
+.cm-st-type, .cm-st-class, .cm-st-interface, .cm-st-enum, .cm-st-typeParameter { color: var(--editor-type); }
+.cm-st-function, .cm-st-method { color: var(--editor-function); }
+.cm-st-variable, .cm-st-property, .cm-st-parameter { color: var(--editor-property); }
+.cm-st-string { color: var(--editor-string); }
+.cm-st-number, .cm-st-enumMember { color: var(--editor-number); }
+.cm-st-comment { color: var(--editor-comment); }
 /* A fixed right column keeps debugger controls out of the text layout. */
 .editor-row > .cm-debug-rail { position: relative; flex: 0 0 var(--simple-rail-width, 24px); width: var(--simple-rail-width, 24px); z-index: 8; border-left: 1px solid GrayText; background: Canvas; }
 .simple-source-toggle { border: 1px solid GrayText; border-radius: 4px; margin: 3px; align-self: flex-start; background: color-mix(in srgb, CanvasText 5%, Canvas); }
@@ -276,18 +300,21 @@ nav summary { list-style: none; cursor: pointer; padding: 3px; }
 .editor-cm-host .cm-search .cm-button:hover:not(:disabled) { background: color-mix(in srgb, CanvasText 12%, Canvas); }
 .editor-cm-host .cm-search .cm-button:disabled { color: GrayText; opacity: 1; }
 .editor-cm-host .cm-search input::placeholder { color: GrayText; }
-.simple-rust-source-host { flex: 1; min-height: 0; min-width: 0; }
+.simple-rust-source-host :is(.rust-editor, .rust-editor-field) { background: var(--editor-background); color: var(--editor-foreground); }
+.simple-rust-source-host :is(.rust-editor-field, .rust-editor-caret-measure) { font-family: var(--editor-font); }
+.simple-rust-source-host .rust-editor-field::selection { background: var(--editor-selection); }
+.simple-rust-source-host { flex: 1; min-height: 0; min-width: 0; background: var(--editor-background); --rust-editor-font-size: 13px; }
 .simple-rust-source-host:has(> .simple-rust-opening-preview) { position: relative; }
 .simple-rust-opening-preview {
   position: absolute; inset: 0; margin: 0; padding: 2px 8px; overflow: hidden;
-  font: 14px/18px monospace; color: FieldText; background: Field;
+  font: 13px/18px var(--editor-font); color: var(--editor-foreground); background: var(--editor-background);
 }
 .simple-rust-equation-rail {
   position: absolute; inset: 0; z-index: 10; pointer-events: none;
 }
 .simple-rust-mark {
   position: absolute; overflow: hidden; pointer-events: none; white-space: pre;
-  color: FieldText; background: Field; font: 14px/18px monospace;
+  color: var(--editor-foreground); background: var(--editor-background); font: 13px/18px var(--editor-font);
 }
 .simple-rust-mark[data-style="strong"] { font-weight: bold; }
 .simple-rust-mark[data-style="em"] { font-style: italic; }
@@ -331,25 +358,24 @@ nav summary { list-style: none; cursor: pointer; padding: 3px; }
 .simple-rust-find label { display: inline-flex; align-items: center; gap: 4px; }
 .simple-rust-find :is(input, button) { font: inherit; color-scheme: light dark; }
 /* Local grammar tokens remain visible before an LSP connects. */
-.tok-keyword, .tok-typeName, .tok-className { color: light-dark(#7942a8, #cb9ef5); }
-.tok-string, .tok-regexp { color: light-dark(#287447, #8bcf9b); }
-.tok-number, .tok-bool, .tok-null { color: light-dark(#986020, #e5b56c); }
-.tok-comment { color: GrayText; font-style: italic; }
-.tok-function, .tok-propertyName { color: light-dark(#2863a8, #91bdfa); }
+.tok-keyword, .tok-tag { color: var(--editor-keyword); }
+.tok-type, .tok-typeName, .tok-className { color: var(--editor-type); }
+.tok-string, .tok-regexp { color: var(--editor-string); }
+.tok-number, .tok-literal, .tok-bool, .tok-null { color: var(--editor-number); }
+.tok-comment { color: var(--editor-comment); }
+.tok-function { color: var(--editor-function); }
+.tok-property, .tok-propertyName { color: var(--editor-property); }
 </ui:copy>
 
-Semantic classes need their own compact palette because this frontend does not load the primary workspace stylesheet. Use system light/dark colors so a server token becomes visibly colored without delaying text opening.
+The workspace family controls both lexical and semantic colors. CSS resolves the
+operating system mode on the mounted editor, so the editor can repaint without
+replacing its text state or dispatching a document change.
 
 ## Add motion without moving the editor
 
-Use the same 80 ms feedback, 100 ms tab emphasis, 120 ms reveal and
-`(0, 0, .2, 1)` curve as the native chrome. Animate only paint: menus,
-search and gutter overflow stay anchored, and drag geometry follows the pointer
-immediately. Dismissal removes custom panels immediately, so stale controls
-cannot intercept input during an exit animation. Native menus keep system motion.
-Reduced motion sets these durations to zero, including when the preference
-changes while a panel is visible. Do not apply transitions to editor text,
-syntax colors, pane dimensions or incoming output.
+Use the same 80 ms feedback, 100 ms tab emphasis and 120 ms reveal as native
+chrome. Keep editor text, pane dimensions and gutter anchors steady. Reduced
+motion sets the timings to zero.
 
 <ui:copy id="simple-browser-motion">
 /* Motion affects paint only: content, anchors and hit targets stay stationary. */

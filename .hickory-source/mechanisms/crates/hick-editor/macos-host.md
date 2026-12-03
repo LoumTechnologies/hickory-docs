@@ -3085,15 +3085,15 @@ public final class RustEditorSurface {
     public let editor: RustEditorView
     public let scroll = NSScrollView()
 
-    public convenience init?(text: String, font: NSFont) {
+    public convenience init?(text: String, font: NSFont, minimumLineHeight: CGFloat = 0) {
         guard let document = RustEditorDocument(text) else { return nil }
-        self.init(document: document, font: font)
+        self.init(document: document, font: font, minimumLineHeight: minimumLineHeight)
     }
 
     /// Mount an independently editable view sharing the saved rope nodes.
-    public convenience init?(snapshot: RustEditorSnapshot, font: NSFont) {
+    public convenience init?(snapshot: RustEditorSnapshot, font: NSFont, minimumLineHeight: CGFloat = 0) {
         guard let document = RustEditorDocument(snapshot: snapshot) else { return nil }
-        self.init(document: document, font: font)
+        self.init(document: document, font: font, minimumLineHeight: minimumLineHeight)
     }
 
     #if HICKORY_EDITOR_COLLABORATION
@@ -3109,8 +3109,8 @@ public final class RustEditorSurface {
     }
     #endif
 
-    private init(document: RustEditorDocument, font: NSFont) {
-        editor = RustEditorView(document: document, font: font)
+    private init(document: RustEditorDocument, font: NSFont, minimumLineHeight: CGFloat = 0) {
+        editor = RustEditorView(document: document, font: font, minimumLineHeight: minimumLineHeight)
         scroll.documentView = editor
         scroll.hasVerticalScroller = true
         scroll.autohidesScrollers = true
@@ -3245,6 +3245,14 @@ public final class RustEditorView: NSView, NSUserInterfaceValidations, NSDraggin
             refreshWrap(invalidating: true)
         }
     }
+    public var sourceBackgroundColor: NSColor? { didSet { needsDisplay = true } }
+    public var sourceForegroundColor: NSColor? { didSet { needsDisplay = true } }
+
+    public func recolorForeground(_ palette: [NSColor]) {
+        guard let foreground else { return }
+        _ = presentForeground(foreground.styles, palette: palette)
+    }
+
     private var foreground: (styles: EditorStyleIndex, palette: [NSColor])?
     private var blockViews: [String: NSView] = [:]
     private var inlineSizes: [String: CGSize] = [:]
@@ -3287,12 +3295,13 @@ public final class RustEditorView: NSView, NSUserInterfaceValidations, NSDraggin
     public var didRevealProjectedSource: (() -> Void)?
     public var documentUndoManager: UndoManager?
 
-    init(document: RustEditorDocument, font: NSFont) {
+    init(document: RustEditorDocument, font: NSFont, minimumLineHeight: CGFloat = 0) {
         self.document = document
         self.font = font
         let layout = NSLayoutManager()
-        rowHeight = layout.defaultLineHeight(for: font)
-        baseline = layout.defaultBaselineOffset(for: font)
+        let nativeLineHeight = layout.defaultLineHeight(for: font)
+        rowHeight = max(nativeLineHeight, minimumLineHeight)
+        baseline = layout.defaultBaselineOffset(for: font) + (rowHeight - nativeLineHeight) / 2
         super.init(frame: .zero)
         registerForDraggedTypes([.string])
     }
@@ -4142,7 +4151,7 @@ flip the next source row.
     public override func draw(_ dirtyRect: NSRect) {
         let paint = dirtyRect.intersection(visibleRect)
         guard !paint.isEmpty else { return }
-        NSColor.textBackgroundColor.setFill()
+        (sourceBackgroundColor ?? NSColor.textBackgroundColor).setFill()
         paint.fill()
         guard let context = NSGraphicsContext.current?.cgContext else { return }
         let snapshot = document.snapshot()
@@ -4275,7 +4284,7 @@ flip the next source row.
         }
         var text = fragment == nil ? source.prefix(of: range, limit: columnBudget) : (source.string(in: range) ?? "")
         if text.last?.isNewline == true { text.removeLast() }
-        let attributes: [NSAttributedString.Key: Any] = [.font: font, .foregroundColor: NSColor.textColor]
+        let attributes: [NSAttributedString.Key: Any] = [.font: font, .foregroundColor: sourceForegroundColor ?? NSColor.textColor]
         let styled = NSMutableAttributedString(string: text, attributes: attributes)
         if !wrapsSourceLines, fragment == nil, text.contains("\t") {
             let style = Self.unwrappedTabStyle(interval: horizontalFont.tabInterval, origin: xOrigin - lineInset,
@@ -5581,7 +5590,7 @@ client can read the displayed draft. The draft remains outside shared source.
     public override func accessibilityAttributedString(for range: NSRange) -> NSAttributedString? {
         let source = inputSnapshot
         guard let offsets = inputRange(range, in: source), let value = source.string(in: offsets) else { return nil }
-        let attributed = NSMutableAttributedString(string: value, attributes: [.font: font, .foregroundColor: NSColor.textColor])
+        let attributed = NSMutableAttributedString(string: value, attributes: [.font: font, .foregroundColor: sourceForegroundColor ?? NSColor.textColor])
         styleText(attributed, start: offsets.lowerBound, source: source, draft: composition, presentation: presentation)
         return attributed
     }
@@ -7494,6 +7503,9 @@ public final class RustEditorSurface: NSObject, UITextViewDelegate, UITextPasteD
     private var pendingCodeRuns: [Range<Int>]?
     private var stylePaintPending = false
 
+    public var sourceForegroundColor: UIColor? { didSet { refreshStyles() } }
+    public var sourceParagraphStyle: NSParagraphStyle? { didSet { refreshStyles() } }
+
     public var editor: UITextView { input }
     public var view: UIView { container }
     public var snapshot: RustEditorSnapshot { document.snapshot() }
@@ -7907,7 +7919,7 @@ public final class RustEditorSurface: NSObject, UITextViewDelegate, UITextPasteD
     private func refreshStyles() {
         stylePaintPending = input.hasMarkedInput
         guard !stylePaintPending, !installing,
-              paintedStyles || styles != nil || blockGaps != nil || inlinePreviews != nil else { return }
+              paintedStyles || sourceForegroundColor != nil || sourceParagraphStyle != nil || styles != nil || blockGaps != nil || inlinePreviews != nil else { return }
         previousScrollWindows.removeAll()
         let anchor = viewportSeek ?? viewportAnchor()
         // Late block measurements can increase the height after a seek has
@@ -7935,9 +7947,10 @@ public final class RustEditorSurface: NSObject, UITextViewDelegate, UITextPasteD
         if !slots.isEmpty || !inlineLayout.slots.isEmpty {
             inlineLayout.update(slots, in: input.layoutManager)
         }
-        guard paintedStyles || styles != nil || blockGaps != nil || inlinePreviews != nil else { return }
+        guard paintedStyles || sourceForegroundColor != nil || sourceParagraphStyle != nil || styles != nil || blockGaps != nil || inlinePreviews != nil else { return }
         let storage = input.textStorage
-        let plain: [NSAttributedString.Key: Any] = [.font: font, .foregroundColor: UIColor.label]
+        var plain: [NSAttributedString.Key: Any] = [.font: font, .foregroundColor: sourceForegroundColor ?? UIColor.label]
+        if let sourceParagraphStyle { plain[.paragraphStyle] = sourceParagraphStyle }
         storage.beginEditing()
         storage.setAttributes(plain, range: NSRange(location: 0, length: storage.length))
         if let styles {
@@ -7947,14 +7960,14 @@ public final class RustEditorSurface: NSObject, UITextViewDelegate, UITextPasteD
         }
         for (range, height) in blockGaps?.heights ?? [:] where height.isFinite && height > 0 {
             guard let paragraph = blockParagraph(after: range) else { continue }
-            let style = NSMutableParagraphStyle()
+            let style = sourceParagraphStyle?.mutableCopy() as? NSMutableParagraphStyle ?? NSMutableParagraphStyle()
             style.paragraphSpacing = height + 8
             storage.addAttribute(.paragraphStyle, value: style, range: paragraph)
         }
         for range in slots.keys { storage.addAttribute(.foregroundColor, value: UIColor.clear, range: range) }
         storage.endEditing()
         input.typingAttributes = plain
-        paintedStyles = styles != nil || blockGaps != nil || inlinePreviews != nil
+        paintedStyles = sourceForegroundColor != nil || sourceParagraphStyle != nil || styles != nil || blockGaps != nil || inlinePreviews != nil
         stylePaintPending = false
     }
 
