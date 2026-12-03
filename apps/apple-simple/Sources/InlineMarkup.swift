@@ -144,13 +144,20 @@ func tablePresentation(_ snapshot: InlineSnapshot, source: String) -> InlineSnap
     let prefix = change.prefix, end = change.end, delta = change.delta
     let new = source.utf16
     var result = InlineSnapshot(source: source)
+    let old = snapshot.source as NSString
+    let removed = old.substring(with: NSRange(location: prefix, length: end - prefix))
+    let inserted = text.substring(with: NSRange(location: prefix, length: end + delta - prefix))
+    let changesGridStructure = (removed + inserted).contains { "\n,|".contains($0) }
+    let insertsBlankLine = prefix == end && inserted.utf16.last == 10 &&
+        inserted.utf16.allSatisfy { [9, 10, 13, 32].contains($0) }
     // Preserve a changed grid's anchor until the background scanner supplies new cells.
     // These old rows grant no write authority; the host edits the exact new range.
     result.gridOverrides = inlineTables(snapshot).compactMap { table in
+        if insertsBlankLine, prefix == table.range.location, table.rows.first?.first?.format == "markdown" { return nil }
         let tail = NSMaxRange(table.range)
-        let insertionAfterNewline = prefix == end && prefix >= tail && prefix - tail <= 2 && (snapshot.source as NSString).substring(with: NSRange(location: tail, length: prefix - tail)).allSatisfy { $0 == "\r" || $0 == "\n" }
+        let insertionAfterNewline = prefix == end && prefix >= tail && prefix - tail <= 2 && old.substring(with: NSRange(location: tail, length: prefix - tail)).allSatisfy { $0 == "\r" || $0 == "\n" }
         guard prefix >= table.range.location, (end <= tail || insertionAfterNewline), end >= table.range.location,
-              ((snapshot.source as NSString).substring(with: NSRange(location: prefix, length: end - prefix)) + (source as NSString).substring(with: NSRange(location: prefix, length: end + delta - prefix))).contains(where: { "\n,|".contains($0) }) else { return nil }
+              changesGridStructure else { return nil }
         var table = table; table.range.length += delta
         return table.range.length > 0 ? table : nil
     }
@@ -160,7 +167,7 @@ func tablePresentation(_ snapshot: InlineSnapshot, source: String) -> InlineSnap
         if NSMaxRange(cell.range) <= prefix { }
         else if cell.range.location >= end { cell.range.location += delta }
         else if cell.range.location <= prefix, NSMaxRange(cell.range) >= end,
-                !text.substring(with: NSRange(location: prefix, length: end + delta - prefix)).utf16.contains(10) { cell.range.length += delta }
+                !inserted.utf16.contains(10) { cell.range.length += delta }
         else { return nil }
         guard cell.range.location >= 0, cell.range.length >= 0, NSMaxRange(cell.range) <= text.length else { return nil }
         cell.line = inlineLineAt(cell.range.location, starts: result.lineStarts)

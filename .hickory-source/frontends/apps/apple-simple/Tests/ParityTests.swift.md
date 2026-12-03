@@ -37,12 +37,16 @@ The indentation witness checks four spaces, two spaces, literal tabs, whitespace
 
 The mounted spreadsheet witness loads the app's packaged grid in a read-only
 preview, attaches workspace permissions and verifies that languages appear.
-It edits nearby prose without changing the table bounds and waits for the
-current parse.
+It presses Enter above the table and checks that its source range moves
+immediately. After parsing, the same WebView still owns the grid.
 A formula typed into that same WebView must reach the host as Python and
 display its result while the Markdown bytes still carry the expression.
 The test double supplies the HTTP response. The browser spreadsheet witness
 runs the same range sum through the real evaluator.
+
+The pending-parse witness also inserts a blank line between a heading and its
+table. It checks the grid's exact source slice before the scanner can correct
+its range, since the right row count alone can hide a stray leading newline.
 
 The Agent reading witness checks the request shared by Send and edit refresh. The
 host still receives exact buffer text with an explicit empty model reading scope.
@@ -363,7 +367,7 @@ final class ParityTests: XCTestCase {
 
     func testTablePresentationSurvivesPendingParse() throws {
         // Contract: .hickory-source/frontends/contract.md
-        let source = "Before\n\n| A | B |\n| --- | --- |\n| café 😀 | 2 |\n\nAfter"
+        let source = "# Before\n\n| A | B |\n| --- | --- |\n| café 😀 | 2 |\n\nAfter"
         let parsed = computeInlineMarkup(source, path: "table.md")
         let table = try XCTUnwrap(inlineTables(parsed).first)
         for changed in ["\n" + source, source + "\n", source.replacingOccurrences(of: "| 2 |", with: "| 300 |"), source.replacingOccurrences(of: "| 2 |", with: "|  |") ] {
@@ -374,6 +378,18 @@ final class ParityTests: XCTestCase {
             XCTAssertEqual(grid.rows[1][0].value, "café 😀")
             XCTAssertTrue(pending.debug.code.isEmpty, "Presentation cannot invent fresh debugger ownership")
             XCTAssertTrue(pending.equations.isEmpty)
+        }
+        for newline in ["\n", "\r\n"] {
+            let original = source.replacingOccurrences(of: "\n", with: newline)
+            let parsed = computeInlineMarkup(original, path: "table.md")
+            let before = try XCTUnwrap(inlineTables(parsed).first)
+            let caret = before.range.location - newline.utf16.count
+            let changed = (original as NSString).replacingCharacters(in: NSRange(location: caret, length: 0), with: newline)
+            let pending = tablePresentation(parsed, source: changed)
+            let grid = try XCTUnwrap(inlineTables(pending).first)
+            XCTAssertEqual(grid.range, NSRange(location: before.range.location + newline.utf16.count, length: before.range.length))
+            XCTAssertEqual((changed as NSString).substring(with: grid.range), (original as NSString).substring(with: before.range))
+            XCTAssertEqual(grid.rows.first?.first?.line, (before.rows.first?.first?.line ?? 0) + 1)
         }
     }
     #if os(macOS)
@@ -443,7 +459,7 @@ final class ParityTests: XCTestCase {
         XCTAssertEqual(buffer.text, source)
     }
     @MainActor func testMountedSpreadsheetRestoresWritesAndCalculatesFirstFormula() throws {
-        let source = "Before\n\n| A | B |\n| --- | --- |\n| 2 | 3 |\n| 4 | total |\n\nAfter"
+        let source = "# Before\n\n| A | B |\n| --- | --- |\n| 2 | 3 |\n| 4 | total |\n\nAfter"
         let file = FileNode(name: "grid.md", path: "grid.md", dir: false)
         let buffer = DocumentBuffer(file: file, text: FileText(path: file.path, content: source, hash: "base"))
         let configuration = URLSessionConfiguration.ephemeral
@@ -507,10 +523,14 @@ final class ParityTests: XCTestCase {
               waitFor(view, "!!document.querySelector('option[value=javascript]')") else { return }
         _ = try evaluate(view, selectCell)
 
-        // Changing prose below the grid keeps the same table geometry. The
-        // parser still needs to return write permission to this WebView.
-        let end = NSRange(location: source.utf16.count, length: 0)
-        XCTAssertTrue(editor.applySourceEdits([NativeSourceEdit(range: end, text: "!")], source: source))
+        // Enter above the table moves its anchor immediately and keeps its
+        // bytes and WebView through the pending parse.
+        let tableRange = try XCTUnwrap(editor.text.tableRanges.first)
+        let caret = NSRange(location: tableRange.location - 1, length: 0)
+        editor.text.setSelectedRange(caret)
+        XCTAssertTrue(editor.textView(editor.text, doCommandBy: #selector(NSResponder.insertNewline(_:))))
+        XCTAssertEqual(buffer.text, (source as NSString).replacingCharacters(in: caret, with: "\n"))
+        XCTAssertEqual(editor.text.tableRanges, [NSRange(location: tableRange.location + 1, length: tableRange.length)])
         pump { exactUTF8(buffer.inlineMarkup.source, buffer.text) }
         XCTAssertTrue(exactUTF8(buffer.inlineMarkup.source, buffer.text))
         XCTAssertTrue(findWebView(editor.text) === view)

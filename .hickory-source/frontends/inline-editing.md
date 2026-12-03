@@ -121,6 +121,12 @@ an equation or quote retires that presentation until parsing completes. Keep thi
 provisional result out of source actions, links, debugger bindings and saved
 receipts, which still require the exact parse.
 
+When Enter adds a blank line immediately above a Markdown table, a text diff
+can place the insertion at the start of the table. Keep that line in the
+document and shift the table's cells. Including the newline in the provisional
+grid range would give the spreadsheet a different header until parsing catches
+up. Apple and Android apply the same boundary rule.
+
 <ui:copy id="simple-inline-model-0">
 import Foundation
 // Diagram links are paths relative to the document, bounded by the workspace root.
@@ -268,13 +274,20 @@ func tablePresentation(_ snapshot: InlineSnapshot, source: String) -> InlineSnap
     let prefix = change.prefix, end = change.end, delta = change.delta
     let new = source.utf16
     var result = InlineSnapshot(source: source)
+    let old = snapshot.source as NSString
+    let removed = old.substring(with: NSRange(location: prefix, length: end - prefix))
+    let inserted = text.substring(with: NSRange(location: prefix, length: end + delta - prefix))
+    let changesGridStructure = (removed + inserted).contains { "\n,|".contains($0) }
+    let insertsBlankLine = prefix == end && inserted.utf16.last == 10 &&
+        inserted.utf16.allSatisfy { [9, 10, 13, 32].contains($0) }
     // Preserve a changed grid's anchor until the background scanner supplies new cells.
     // These old rows grant no write authority; the host edits the exact new range.
     result.gridOverrides = inlineTables(snapshot).compactMap { table in
+        if insertsBlankLine, prefix == table.range.location, table.rows.first?.first?.format == "markdown" { return nil }
         let tail = NSMaxRange(table.range)
-        let insertionAfterNewline = prefix == end && prefix >= tail && prefix - tail <= 2 && (snapshot.source as NSString).substring(with: NSRange(location: tail, length: prefix - tail)).allSatisfy { $0 == "\r" || $0 == "\n" }
+        let insertionAfterNewline = prefix == end && prefix >= tail && prefix - tail <= 2 && old.substring(with: NSRange(location: tail, length: prefix - tail)).allSatisfy { $0 == "\r" || $0 == "\n" }
         guard prefix >= table.range.location, (end <= tail || insertionAfterNewline), end >= table.range.location,
-              ((snapshot.source as NSString).substring(with: NSRange(location: prefix, length: end - prefix)) + (source as NSString).substring(with: NSRange(location: prefix, length: end + delta - prefix))).contains(where: { "\n,|".contains($0) }) else { return nil }
+              changesGridStructure else { return nil }
         var table = table; table.range.length += delta
         return table.range.length > 0 ? table : nil
     }
@@ -284,7 +297,7 @@ func tablePresentation(_ snapshot: InlineSnapshot, source: String) -> InlineSnap
         if NSMaxRange(cell.range) <= prefix { }
         else if cell.range.location >= end { cell.range.location += delta }
         else if cell.range.location <= prefix, NSMaxRange(cell.range) >= end,
-                !text.substring(with: NSRange(location: prefix, length: end + delta - prefix)).utf16.contains(10) { cell.range.length += delta }
+                !inserted.utf16.contains(10) { cell.range.length += delta }
         else { return nil }
         guard cell.range.location >= 0, cell.range.length >= 0, NSMaxRange(cell.range) <= text.length else { return nil }
         cell.line = inlineLineAt(cell.range.location, starts: result.lineStarts)
@@ -1106,8 +1119,11 @@ fun tablePresentation(snapshot: InlineSnapshot, source: String): InlineSnapshot 
         val mapped = when { diagram.to <= prefix -> diagram; diagram.from >= end -> diagram.copy(from = diagram.from + delta, to = diagram.to + delta); else -> null }
         mapped?.copy(line = inlineLineAt(mapped.from, starts))
     }
-    val changed = old.substring(prefix, end) + source.substring(prefix, source.length - suffix)
+    val inserted = source.substring(prefix, source.length - suffix)
+    val changed = old.substring(prefix, end) + inserted
+    val insertsBlankLine = prefix == end && inserted.endsWith('\n') && inserted.all { it in " \t\r\n" }
     val grids = inlineTables(snapshot).filter { table ->
+        if (insertsBlankLine && prefix == table.from && table.rows.firstOrNull()?.firstOrNull()?.format == "markdown") return@filter false
         val afterNewline = prefix == end && prefix >= table.to && prefix - table.to <= 2 && old.substring(table.to, prefix).all { it == '\r' || it == '\n' }
         prefix >= table.from && (end <= table.to || afterNewline) && end >= table.from && changed.any { char -> char in "\n,|" }
     }

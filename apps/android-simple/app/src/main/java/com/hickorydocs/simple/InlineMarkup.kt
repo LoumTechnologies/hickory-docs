@@ -69,8 +69,11 @@ fun tablePresentation(snapshot: InlineSnapshot, source: String): InlineSnapshot 
         val mapped = when { diagram.to <= prefix -> diagram; diagram.from >= end -> diagram.copy(from = diagram.from + delta, to = diagram.to + delta); else -> null }
         mapped?.copy(line = inlineLineAt(mapped.from, starts))
     }
-    val changed = old.substring(prefix, end) + source.substring(prefix, source.length - suffix)
+    val inserted = source.substring(prefix, source.length - suffix)
+    val changed = old.substring(prefix, end) + inserted
+    val insertsBlankLine = prefix == end && inserted.endsWith('\n') && inserted.all { it in " \t\r\n" }
     val grids = inlineTables(snapshot).filter { table ->
+        if (insertsBlankLine && prefix == table.from && table.rows.firstOrNull()?.firstOrNull()?.format == "markdown") return@filter false
         val afterNewline = prefix == end && prefix >= table.to && prefix - table.to <= 2 && old.substring(table.to, prefix).all { it == '\r' || it == '\n' }
         prefix >= table.from && (end <= table.to || afterNewline) && end >= table.from && changed.any { char -> char in "\n,|" }
     }

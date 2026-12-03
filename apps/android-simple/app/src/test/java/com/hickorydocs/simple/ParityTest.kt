@@ -1375,7 +1375,7 @@ class ParityTest {
 
     @org.junit.Test fun tablePresentationSurvivesPendingParse() {
         // Contract: .hickory-source/frontends/contract.md
-        val source = "Before\n\n| A | B |\n| --- | --- |\n| café 😀 | 2 |\n\nAfter"
+        val source = "# Before\n\n| A | B |\n| --- | --- |\n| café 😀 | 2 |\n\nAfter"
         val parsed = computeInlineMarkup(source, "table.md")
         val table = inlineTables(parsed).single()
         for (changed in listOf("\n" + source, source + "\n", source.replace("| 2 |", "| 300 |"), source.replace("| 2 |", "|  |"))) {
@@ -1385,6 +1385,17 @@ class ParityTest {
             assertEquals(table.rows.size, grid.rows.size)
             assertEquals("café 😀", grid.rows[1][0].value)
             assertTrue(pending.debug.code.isEmpty())
+        }
+        for (newline in listOf("\n", "\r\n")) {
+            val original = source.replace("\n", newline)
+            val parsedOriginal = computeInlineMarkup(original, "table.md")
+            val before = inlineTables(parsedOriginal).single()
+            val caret = before.from - newline.length
+            val changed = original.replaceRange(caret, caret, newline)
+            val grid = inlineTables(tablePresentation(parsedOriginal, changed)).single()
+            assertEquals(before.from + newline.length, grid.from)
+            assertEquals(original.substring(before.from, before.to), changed.substring(grid.from, grid.to))
+            assertEquals(before.rows.first().first().line + 1, grid.rows.first().first().line)
         }
     }
 
