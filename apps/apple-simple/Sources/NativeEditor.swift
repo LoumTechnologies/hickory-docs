@@ -322,6 +322,26 @@ struct NativeTableNumberPlacement: Identifiable {
     private let gutterID = UUID()
     private var externalRowGutter = false
     private var reserveControlSpace = false
+    #if os(macOS)
+    weak var scrollAnchor: NativeTableScrollAnchor?
+    private var controlPlacement: NativeTableControlPlacement?
+    private var controlVisibility = (before: false, after: false)
+    #endif
+    private var documentControls: Bool {
+        #if os(macOS)
+        return scrollAnchor != nil && externalRowGutter && !reserveControlSpace &&
+            table.range.location > 0 && NSMaxRange(table.range) < source.utf16.count
+        #else
+        return false
+        #endif
+    }
+    private var scrollAnchorAvailable: Bool {
+        #if os(macOS)
+        return scrollAnchor != nil
+        #else
+        return false
+        #endif
+    }
     private struct RowGutter: Equatable {
         var sourceIdentity: UUID
         var revision: String
@@ -344,6 +364,9 @@ struct NativeTableNumberPlacement: Identifiable {
         self.table = table; self.source = source
         if exactUTF8(acceptedSource,source), let range = acceptedRange { self.table.range = range }
         display()
+        #if os(macOS)
+        layoutDocumentControls()
+        #endif
     }
     init(table: InlineTable, source: String, buffer: DocumentBuffer, onReady: @escaping () -> Void) { self.table = table; self.source = source; self.buffer = buffer; self.onReady = onReady }
     func display(force: Bool = false) {
@@ -360,7 +383,7 @@ struct NativeTableNumberPlacement: Identifiable {
         let documentPath = buffer.openDiagramFile == nil ? nil : buffer.file.path
         let key = [source, String(readOnly), String(hasFormulaEngine), NSStringFromRange(table.range), format, delimiter, documentPath,
                    String(header), language, tableID, document, String(externalRowGutter),
-                   String(writeAllowed), String(reserveControlSpace)].map { $0.map(ExactSourceText.init) }
+                   String(writeAllowed), String(reserveControlSpace), String(documentControls)].map { $0.map(ExactSourceText.init) }
         if key != identity { identity = key; revision = UUID().uuidString }
         // Geometry refreshes share this same source snapshot. Replacing it
         // during a gesture would retire the grid's current selection handlers.
@@ -373,7 +396,8 @@ struct NativeTableNumberPlacement: Identifiable {
             "format": format, "delimiter": delimiter, "readonly": readOnly, "header": header,
         ]
         snapshot["externalRowGutter"] = externalRowGutter
-        snapshot["reserveControlSpace"] = reserveControlSpace
+        snapshot["reserveControlSpace"] = reserveControlSpace || (!documentControls && externalRowGutter && scrollAnchorAvailable)
+        snapshot["documentControls"] = documentControls
         snapshot["writeAllowed"] = writeAllowed
         snapshot["calculationRevision"] = calculationRevision
         snapshot["hasFormulaEngine"] = hasFormulaEngine
@@ -423,10 +447,10 @@ struct NativeTableNumberPlacement: Identifiable {
         guard mounted, ready, externalRowGutter, let view, view.window != nil,
               let gutter = rowGutter else { return nil }
         #if os(macOS)
-        var ancestor = view.superview
-        while let node = ancestor, !(node is NSClipView) { ancestor = node.superview }
-        guard let clip = ancestor as? NSClipView, !view.isHiddenOrHasHiddenAncestor else { return nil }
-        let projected = view.convert(view.bounds, to: clip)
+        let grid = (scrollAnchor as NSView?) ?? view
+        guard let clip = grid.enclosingScrollView?.contentView,
+              !grid.isHiddenOrHasHiddenAncestor, !view.isHidden else { return nil }
+        let projected = grid.convert(grid.bounds, to: clip)
         let top = clip.isFlipped ? projected.minY - clip.bounds.minY : clip.bounds.maxY - projected.maxY
         #else
         var ancestor = view.superview
@@ -448,13 +472,76 @@ struct NativeTableNumberPlacement: Identifiable {
             guard let self, gutter.revision == self.revision, self.numberPlacement() != nil else { return }
             #if os(macOS)
             let extend = NSApp.currentEvent?.modifierFlags.contains(.shift) == true
-            view.window?.makeFirstResponder(view)
+            if let window = view.window {
+                let responder = window.firstResponder as? NSView
+                if responder !== view && responder?.isDescendant(of: view) != true {
+                    window.makeFirstResponder(view)
+                }
+            }
             #else
             let extend = false
             #endif
             self.send("selectRow", ["revision": self.revision, "row": row, "extend": extend])
         })
     }
+
+    #if os(macOS)
+    fileprivate func layoutDocumentControls() {
+        guard mounted, let anchor = scrollAnchor, let web = view as? NativeTablePortalWebView else { return }
+        guard anchor.window != nil, !anchor.bounds.isEmpty,
+              let clip = anchor.enclosingScrollView?.contentView, let editor = clip.documentView else {
+            if web.superview !== anchor { web.removeFromSuperview() }
+            return
+        }
+        web.isHidden = anchor.isHiddenOrHasHiddenAncestor
+        if !documentControls || web.isHidden {
+            if web.superview !== anchor { anchor.addSubview(web) }
+            if web.frame != anchor.bounds { web.frame = anchor.bounds }
+            web.updateHitAreas(nil)
+            if controlPlacement != nil {
+                controlPlacement = nil
+                controlVisibility = (false, false)
+                send("placeControls", NSNull())
+            }
+            return
+        }
+
+        let rect = anchor.convert(anchor.bounds, to: clip)
+        let top = clip.isFlipped ? rect.minY - clip.bounds.minY : clip.bounds.maxY - rect.maxY
+        let excluded = buffer.tableNumberGutters.values.compactMap { $0() }
+        let lines = anchor.numberedRows.filter { row in
+            row.height > 0 && !excluded.contains { $0.replaces(row) }
+        }
+        let tableLines: ClosedRange<Int>?
+        if buffer.sourceRevision.matches(source), let markup = buffer.currentInlineMarkup, table.range.length > 0 {
+            let first = inlineLineAt(table.range.location, starts: markup.lineStarts)
+            let last = inlineLineAt(NSMaxRange(table.range) - 1, starts: markup.lineStarts)
+            tableLines = first...last
+        } else {
+            tableLines = nil
+        }
+        let placement = NativeTableControlPlacement(tableTop: top, height: rect.height,
+                                                    lines: lines, tableLines: tableLines)
+        let editorRect = anchor.convert(anchor.bounds, to: editor)
+        let frame = CGRect(x: editorRect.minX,
+                           y: editorRect.minY - (editor.isFlipped ? placement.leading : placement.trailing),
+                           width: editorRect.width, height: rect.height + placement.leading + placement.trailing)
+        if web.superview !== editor { editor.addSubview(web, positioned: .above, relativeTo: nil) }
+        if web.frame != frame { web.frame = frame }
+        if placement != controlPlacement {
+            controlPlacement = placement
+            send("placeControls", placement.message)
+        }
+        let grid = CGRect(x: 0, y: placement.leading, width: frame.width, height: rect.height)
+        let strips = [(controlVisibility.before, placement.before), (controlVisibility.after, placement.after)]
+        let active = strips.compactMap { visible, line -> CGRect? in
+            guard visible, let line else { return nil }
+            return CGRect(x: 0, y: placement.leading + line.offset, width: frame.width, height: line.height)
+        }
+        web.updateHitAreas([grid] + active)
+    }
+
+    #endif
 
     private func send(_ method: String, _ value: Any) {
         guard let data = try? JSONSerialization.data(withJSONObject: value, options: [.fragmentsAllowed]), let json = String(data: data, encoding: .utf8) else { return }
@@ -479,6 +566,13 @@ struct NativeTableNumberPlacement: Identifiable {
             }
             return
         }
+        #if os(macOS)
+        if kind == "controls", event["revision"] as? String == revision {
+            controlVisibility = (event["before"] as? Bool == true, event["after"] as? Bool == true)
+            layoutDocumentControls()
+            return
+        }
+        #endif
         guard event["revision"] as? String == revision, buffer.sourceRevision.matches(source) else { display(force: kind == "change"); return }
         if kind == "row-gutter" { receiveRowGutter(event); return }
         if kind == "link", table.rows.first?.first?.format == "markdown", let href = event["href"] as? String {
@@ -536,7 +630,13 @@ indirect enum NativeTableJSON: Decodable {
     let configuration = WKWebViewConfiguration(); configuration.websiteDataStore = .nonPersistent()
     configuration.userContentController.add(coordinator, name: "table")
     configuration.userContentController.addUserScript(WKUserScript(source: "globalThis.hickoryTableMode = true", injectionTime: .atDocumentStart, forMainFrameOnly: true))
-    let view = WKWebView(frame: .zero, configuration: configuration); coordinator.view = view; view.navigationDelegate = coordinator
+    #if os(macOS)
+    let view = NativeTablePortalWebView(frame: .zero, configuration: configuration)
+    view.underPageBackgroundColor = .clear
+    #else
+    let view = WKWebView(frame: .zero, configuration: configuration)
+    #endif
+    coordinator.view = view; view.navigationDelegate = coordinator
     let owner = Bundle(for: MathCoordinator.self)
     let roots = [Bundle.main.resourceURL, Bundle.main.bundleURL, owner.resourceURL, owner.bundleURL, URL(fileURLWithPath: CommandLine.arguments[0]).deletingLastPathComponent()].compactMap { $0 }
     if let file = resource ?? nativeMathResource(roots: roots, requireSpreadsheet: true) {
@@ -552,18 +652,133 @@ struct NativeSpreadsheet: View {
     @AppStorage(reserveTableControlSpaceKey) private var reserveControlSpace = false
     var table: InlineTable; var source: String; var buffer: DocumentBuffer; var externalRowGutter: Bool
     var onReady: () -> Void; var onUnavailable: () -> Void = {}
-    var body: some View { NativeSpreadsheetView(calculationRevision: buffer.receiptRevision, permissionsReadOnly: buffer.readOnly, document: buffer.file.doc_id, table: table, source: source, buffer: buffer, externalRowGutter: externalRowGutter, reserveControlSpace: reserveControlSpace, onReady: onReady, onUnavailable: onUnavailable) }
+    var body: some View {
+        #if os(macOS)
+        NativeSpreadsheetView(calculationRevision: buffer.receiptRevision, permissionsReadOnly: buffer.readOnly,
+                              document: buffer.file.doc_id, table: table, source: source, buffer: buffer,
+                              externalRowGutter: externalRowGutter, reserveControlSpace: reserveControlSpace,
+                              onReady: onReady, onUnavailable: onUnavailable,
+                              numberedRows: reserveControlSpace ? [] : buffer.visibleDebugLines)
+        #else
+        NativeSpreadsheetView(calculationRevision: buffer.receiptRevision, permissionsReadOnly: buffer.readOnly,
+                              document: buffer.file.doc_id, table: table, source: source, buffer: buffer,
+                              externalRowGutter: externalRowGutter, reserveControlSpace: reserveControlSpace,
+                              onReady: onReady, onUnavailable: onUnavailable)
+        #endif
+    }
 }
 #if os(macOS)
+struct NativeTableControlPlacement: Equatable {
+    struct Line: Equatable {
+        var offset: CGFloat
+        var height: CGFloat
+        var message: [String: CGFloat] { ["offset": offset, "height": height] }
+    }
+
+    var before: Line?
+    var after: Line?
+    var leading: CGFloat { max(0, -(before?.offset ?? 0)) }
+    var trailing: CGFloat
+
+    init(tableTop: CGFloat, height: CGFloat, lines: [DebugLine], tableLines: ClosedRange<Int>?) {
+        let bottom = tableTop + height
+        // While the source scan is pending, TextKit's view and line bounds
+        // still locate neighbors. Their independent rounding can differ.
+        let tolerance = 0.75
+        let previous = lines.last { row in
+            tableLines.map { row.line < $0.lowerBound } ?? (row.y + row.height <= tableTop + tolerance)
+        }
+        let next = lines.first { row in
+            tableLines.map { row.line > $0.upperBound } ?? (row.y >= bottom - tolerance)
+        }
+        before = previous.map { Line(offset: $0.y - tableTop, height: $0.height) }
+        after = next.map { Line(offset: $0.y - tableTop, height: $0.height) }
+        trailing = max(0, after.map { $0.offset + $0.height - height } ?? 0)
+    }
+
+    var message: [String: Any] {
+        ["leading": leading, "before": before.map { $0.message as Any } ?? NSNull(),
+         "after": after.map { $0.message as Any } ?? NSNull()]
+    }
+}
+
+// The anchor occupies just the grid's source-backed layout. Its one WKWebView
+// can extend into the neighboring lines as a sibling of the other previews.
+final class NativeTableScrollAnchor: NSView {
+    let browser: WKWebView
+    weak var coordinator: NativeTableCoordinator?
+    var numberedRows: [DebugLine] = []
+    override var isFlipped: Bool { true }
+
+    init(browser: WKWebView, coordinator: NativeTableCoordinator) {
+        self.browser = browser
+        self.coordinator = coordinator
+        super.init(frame: .zero)
+        addSubview(browser)
+    }
+
+    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+    override func layout() { super.layout(); coordinator?.layoutDocumentControls() }
+    override func viewDidMoveToWindow() { super.viewDidMoveToWindow(); coordinator?.layoutDocumentControls() }
+    override func viewDidHide() { super.viewDidHide(); coordinator?.layoutDocumentControls() }
+    override func viewDidUnhide() { super.viewDidUnhide(); coordinator?.layoutDocumentControls() }
+}
+
+private final class NativeTablePortalWebView: WKWebView {
+    private var activeRects: [CGRect]?
+    private let visibleMask = CAShapeLayer()
+
+    func updateHitAreas(_ topDownRects: [CGRect]?) {
+        let localRects = topDownRects?.map { rect in
+            isFlipped ? rect : CGRect(x: rect.minX, y: bounds.height - rect.maxY, width: rect.width, height: rect.height)
+        }
+        guard activeRects != localRects || visibleMask.frame != bounds else { return }
+        activeRects = localRects
+        guard let localRects else { layer?.mask = nil; return }
+        wantsLayer = true
+        let path = CGMutablePath()
+        localRects.forEach { path.addRect($0) }
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        visibleMask.frame = bounds
+        visibleMask.path = path
+        layer?.mask = visibleMask
+        CATransaction.commit()
+    }
+
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        if let activeRects, !activeRects.contains(where: { $0.contains(convert(point, from: superview)) }) { return nil }
+        return super.hitTest(point)
+    }
+}
+
 struct NativeSpreadsheetView: NSViewRepresentable {
     var calculationRevision: String
     var permissionsReadOnly: Bool
     var document: String?
     var table: InlineTable; var source: String; var buffer: DocumentBuffer; var externalRowGutter: Bool; var reserveControlSpace: Bool; var onReady: () -> Void; var onUnavailable: () -> Void = {}
+    var numberedRows: [DebugLine]
     func makeCoordinator() -> NativeTableCoordinator { NativeTableCoordinator(table: table, source: source, buffer: buffer, onReady: onReady) }
-    func makeNSView(context: Context) -> WKWebView { makeNativeTableView(context.coordinator) }
-    func updateNSView(_ view: WKWebView, context: Context) { context.coordinator.onReady = onReady; context.coordinator.onUnavailable = onUnavailable; context.coordinator.update(table: table, source: source, externalRowGutter: externalRowGutter, reserveControlSpace: reserveControlSpace) }
-    static func dismantleNSView(_ view: WKWebView, coordinator: NativeTableCoordinator) { coordinator.mounted = false; coordinator.retireRowGutter(); view.stopLoading(); view.configuration.userContentController.removeScriptMessageHandler(forName: "table"); view.navigationDelegate = nil }
+    func makeNSView(context: Context) -> NativeTableScrollAnchor {
+        let coordinator = context.coordinator
+        let anchor = NativeTableScrollAnchor(browser: makeNativeTableView(coordinator), coordinator: coordinator)
+        coordinator.scrollAnchor = anchor
+        return anchor
+    }
+    func updateNSView(_ anchor: NativeTableScrollAnchor, context: Context) {
+        anchor.numberedRows = numberedRows
+        context.coordinator.onReady = onReady
+        context.coordinator.onUnavailable = onUnavailable
+        context.coordinator.update(table: table, source: source, externalRowGutter: externalRowGutter, reserveControlSpace: reserveControlSpace)
+    }
+    static func dismantleNSView(_ anchor: NativeTableScrollAnchor, coordinator: NativeTableCoordinator) {
+        coordinator.mounted = false
+        coordinator.retireRowGutter()
+        anchor.browser.removeFromSuperview()
+        anchor.browser.stopLoading()
+        anchor.browser.configuration.userContentController.removeScriptMessageHandler(forName: "table")
+        anchor.browser.navigationDelegate = nil
+    }
 }
 #else
 struct NativeSpreadsheetView: UIViewRepresentable {
@@ -701,7 +916,9 @@ final class SimpleMacTextView: NSTextView {
     }
 
     override func accessibilityChildren() -> [Any]? {
-        (super.accessibilityChildren() ?? []) + subviews.filter { !$0.isHidden && $0 is NSHostingView<NativeTableGrid> }
+        (super.accessibilityChildren() ?? []) + subviews.filter {
+            !$0.isHidden && ($0 is NSHostingView<NativeTableGrid> || $0 is NativeTablePortalWebView)
+        }
     }
     var beginSnippetComposition: ((NSRange) -> Bool)?
     var reportSnippetComposition: ((_ finished: Bool) -> Void)?

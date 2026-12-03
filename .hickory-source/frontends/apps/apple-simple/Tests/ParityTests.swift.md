@@ -542,7 +542,7 @@ final class ParityTests: XCTestCase {
                               styleMask: [.titled], backing: .buffered, defer: false)
         let host = NSHostingView(rootView: LanguageEditor(buffer: buffer, debugger: nil))
         window.contentView = host
-        window.orderFront(nil)
+        window.makeKeyAndOrderFront(nil)
         defer { window.orderOut(nil) }
 
         func findWebView(_ view: NSView) -> WKWebView? {
@@ -581,12 +581,55 @@ final class ParityTests: XCTestCase {
         let css = "getComputedStyle(document.querySelector('.table-panel__gutter')).display"
         XCTAssertEqual(try evaluate(web, css) as? String, "none")
         let firstRow = try XCTUnwrap(
-            try evaluate(web, "document.querySelector('.table-panel__grid tbody tr').getBoundingClientRect().top") as? Double)
+            try evaluate(web, "document.querySelector('.table-panel__grid tbody tr').getBoundingClientRect().top - document.querySelector('.table-panel__grid-anchor').getBoundingClientRect().top") as? Double)
         XCTAssertEqual(grid.rows[0].top, firstRow, accuracy: 0.5)
+        let before = try XCTUnwrap(buffer.visibleDebugLines.first { $0.line == 1 })
+        let after = try XCTUnwrap(buffer.visibleDebugLines.first { $0.line == 7 })
+        let clip = try XCTUnwrap(web.enclosingScrollView?.contentView)
+        func topInViewport() -> CGFloat {
+            let bounds = web.convert(web.bounds, to: clip)
+            return clip.isFlipped ? bounds.minY - clip.bounds.minY : clip.bounds.maxY - bounds.maxY
+        }
+        func hitsTable(_ y: CGFloat) -> Bool {
+            guard let editor = web.superview else { return false }
+            let point = CGPoint(x: web.bounds.midX, y: web.isFlipped ? y : web.bounds.height - y)
+            let target = editor.hitTest(web.convert(point, to: editor.superview))
+            return target === web || target?.isDescendant(of: web) == true
+        }
+        XCTAssertFalse(hitsTable(before.y + before.height / 2 - topInViewport()))
+
         grid.selectRow(3)
         wait { placement()?.rows.contains { $0.id == 3 && $0.selected } == true }
         XCTAssertTrue(placement()?.rows.contains { $0.id == 3 && $0.selected } == true)
+        let geometry = try XCTUnwrap(try evaluate(web, """
+            ['.table-panel__bar', '.table-panel__head', '.table-panel__actions'].flatMap(selector => {
+              const element = document.querySelector(selector);
+              const bounds = element.getBoundingClientRect();
+              return [bounds.top, bounds.bottom];
+            })
+            """) as? [Double])
+        XCTAssertEqual(geometry.count, 6)
+        let visible = try evaluate(web, """
+            ['.table-panel__bar', '.table-panel__actions'].map(s => getComputedStyle(document.querySelector(s)).visibility)
+            """)
+        XCTAssertEqual(visible as? [String], ["visible", "visible"])
+        XCTAssertEqual(topInViewport() + geometry[0], before.y, accuracy: 0.75)
+        XCTAssertEqual(topInViewport() + geometry[1], before.y + before.height, accuracy: 0.75)
+        XCTAssertLessThanOrEqual(geometry[1], geometry[2] + 0.75)
+        XCTAssertEqual(topInViewport() + geometry[4], after.y, accuracy: 0.75)
+        XCTAssertEqual(topInViewport() + geometry[5], after.y + after.height, accuracy: 0.75)
+        let formulaY = (geometry[0] + geometry[1]) / 2
+        let actionsY = (geometry[4] + geometry[5]) / 2
+        wait { hitsTable(formulaY) && hitsTable(actionsY) }
+        XCTAssertTrue(hitsTable(formulaY))
+        XCTAssertTrue(hitsTable(actionsY))
+        XCTAssertEqual(buffer.visibleDebugLines.first { $0.line == 1 }, before)
+        XCTAssertEqual(buffer.visibleDebugLines.first { $0.line == 7 }, after)
         XCTAssertEqual(buffer.text, source)
+        _ = try evaluate(web, "document.activeElement.blur(); null;")
+        wait { !hitsTable(formulaY) && !hitsTable(actionsY) }
+        XCTAssertFalse(hitsTable(formulaY))
+        XCTAssertFalse(hitsTable(actionsY))
 
         _ = try evaluate(web, """
             const scroll = document.querySelector('.table-panel__scroll');
@@ -598,7 +641,7 @@ final class ParityTests: XCTestCase {
         let scrolled = try XCTUnwrap(placement())
         XCTAssertEqual(scrolled.rows.first?.id, 2)
         let stickyHeaderBottom = try XCTUnwrap(
-            try evaluate(web, "document.querySelector('.table-panel__head').getBoundingClientRect().bottom") as? Double)
+            try evaluate(web, "document.querySelector('.table-panel__head').getBoundingClientRect().bottom - document.querySelector('.table-panel__grid-anchor').getBoundingClientRect().top") as? Double)
         XCTAssertEqual(scrolled.band.lowerBound, stickyHeaderBottom, accuracy: 0.5)
 
         let draft = source + "!"

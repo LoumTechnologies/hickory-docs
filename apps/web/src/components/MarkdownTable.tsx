@@ -50,6 +50,7 @@ export interface NativeTableSnapshot {
   hasFormulaEngine?: boolean;
   externalRowGutter?: boolean;
   reserveControlSpace?: boolean;
+  documentControls?: boolean;
   writeAllowed?: boolean;
 }
 type NativeTableMessage = { kind: string; revision?: string; [key: string]: unknown };
@@ -76,7 +77,7 @@ export function mountNativeTable(host: HTMLElement, post: (message: NativeTableM
     const [layout, setLayout] = useState<TableLayout>({});
     const Panel = snapshot.format === "markdown" ? MarkdownTable : TablePanel;
     const documentPath = snapshot.documentPath;
-    return <Panel embeddedControls={snapshot.reserveControlSpace === false ? "overlay" : "bounded"} readOnlyMessage={null} source={snapshot.source} delimiter={snapshot.delimiter} language={snapshot.language} header={snapshot.header} chooseFormulaLanguage formulaApi={scopedApi}
+    return <Panel embeddedControls={snapshot.documentControls ? "document" : snapshot.reserveControlSpace === false ? "overlay" : "bounded"} readOnlyMessage={null} source={snapshot.source} delimiter={snapshot.delimiter} language={snapshot.language} header={snapshot.header} chooseFormulaLanguage formulaApi={scopedApi}
       linkFor={documentPath ? (href: string) => {
         if (!workspaceLinkTarget(href, documentPath)) return undefined;
         return () => {
@@ -101,18 +102,36 @@ export function mountNativeTable(host: HTMLElement, post: (message: NativeTableM
   let lastHeight = 0;
   let rowsPending = false;
   let lastGutter = "";
+  let lastControlVisibility = "";
+  let windowBlurred = false;
+  type ControlLine = { offset: number; height: number };
+  type Placement = { leading: number; before: ControlLine | null; after: ControlLine | null };
   // Measure in WebView viewport coordinates. The sticky letter header clips
   // scrolled rows, and a partly clipped row keeps its original label center.
   const reportRows = () => {
     rowsPending = false;
     const snapshot = current;
     if (!snapshot?.externalRowGutter) return;
+    if (snapshot.documentControls) {
+      // The native gutter can focus the grid programmatically. Use the DOM
+      // focus owner to keep paint and the native hit areas in sync.
+      host.toggleAttribute("data-table-focused", !windowBlurred && host.contains(document.activeElement));
+      const visible = (edge: string) => {
+        const strip = host.querySelector(`[data-block-control-edge="${edge}"]`);
+        return !!strip && getComputedStyle(strip).visibility === "visible";
+      };
+      const controls = { kind: "controls", revision: snapshot.revision, before: visible("before"), after: visible("after") };
+      const key = JSON.stringify(controls);
+      if (key !== lastControlVisibility) { lastControlVisibility = key; post(controls); }
+    }
     const grid = host.querySelector<HTMLTableElement>(".table-panel__grid");
     const scroll = grid?.closest(".table-panel__scroll");
     const body = grid?.tBodies[0];
     const head = grid?.querySelector(".table-panel__head")?.getBoundingClientRect();
     if (!scroll || !body || !head) return;
     const viewport = scroll.getBoundingClientRect();
+    const origin = snapshot.documentControls
+      ? scroll.closest(".table-panel__grid-anchor")?.getBoundingClientRect().top ?? 0 : 0;
     const bottom = Math.max(0, Math.min(window.innerHeight, viewport.bottom));
     const top = Math.min(bottom, Math.max(0, viewport.top, head.bottom));
     // Only visit visible rows even when the grid holds thousands of records.
@@ -126,9 +145,9 @@ export function mountNativeTable(host: HTMLElement, post: (message: NativeTableM
     for (let i = lo; i < body.rows.length && rows.length < 256; i++) {
       const row = body.rows[i], rect = row.getBoundingClientRect();
       if (rect.top >= bottom) break;
-      rows.push([i + 1, rect.top, rect.height, row.cells[0]?.classList.contains("table-panel__gutter--active") ? 1 : 0]);
+      rows.push([i + 1, rect.top - origin, rect.height, row.cells[0]?.classList.contains("table-panel__gutter--active") ? 1 : 0]);
     }
-    const event = { kind: "row-gutter", revision: snapshot.revision, top, bottom, rows };
+    const event = { kind: "row-gutter", revision: snapshot.revision, top: Math.max(0, top - origin), bottom: Math.max(0, bottom - origin), rows };
     const key = JSON.stringify(event);
     if (key !== lastGutter) { lastGutter = key; post(event); }
   };
@@ -141,6 +160,12 @@ export function mountNativeTable(host: HTMLElement, post: (message: NativeTableM
   };
   const changes = new MutationObserver(scheduleRows);
   changes.observe(host, { childList: true, subtree: true, attributes: true, attributeFilter: ["class", "style"] });
+  host.addEventListener("focusin", scheduleRows);
+  host.addEventListener("focusout", scheduleRows);
+  const onWindowFocus = () => { windowBlurred = false; scheduleRows(); };
+  const onWindowBlur = () => { windowBlurred = true; scheduleRows(); };
+  window.addEventListener("focus", onWindowFocus);
+  window.addEventListener("blur", onWindowBlur);
   window.addEventListener("scroll", scheduleRows, true);
   window.addEventListener("resize", scheduleRows);
   const observer = new ResizeObserver(() => {
@@ -149,7 +174,10 @@ export function mountNativeTable(host: HTMLElement, post: (message: NativeTableM
     // have painted a grid. An empty or unstyled host has no table height.
     const scroll = host.querySelector(".table-panel__scroll");
     if (!scroll || getComputedStyle(scroll).overflowY !== "auto" || !scroll.clientWidth) return;
-    const height = Math.max(30, Math.min(1200, Math.ceil(host.getBoundingClientRect().height)));
+    const panel = scroll.closest(".table-panel");
+    if (!panel) return;
+    // The protruding native viewport inset is outside the measured panel.
+    const height = Math.max(30, Math.min(1200, Math.ceil(panel.getBoundingClientRect().height)));
     if (current && height !== lastHeight) { lastHeight = height; post({ kind: "height", revision: current.revision, height }); }
   });
   observer.observe(host);
@@ -158,6 +186,7 @@ export function mountNativeTable(host: HTMLElement, post: (message: NativeTableM
       current = snapshot; writing = false;
       host.classList.toggle("native-table-external-rows", snapshot.externalRowGutter === true);
       if (!snapshot.externalRowGutter) lastGutter = "";
+      if (!snapshot.documentControls) lastControlVisibility = "";
       const columns = snapshot.format === "markdown"
         ? markdownRows(splitFormatComment(snapshot.source).body).reduce((width, row) => Math.max(width, row.length), 1)
         : 1;
@@ -165,11 +194,27 @@ export function mountNativeTable(host: HTMLElement, post: (message: NativeTableM
       root.render(<Boundary><Surface snapshot={snapshot} /></Boundary>);
       scheduleRows();
     },
+    placeControls(placement: Placement | null) {
+      host.classList.toggle("native-table-document-controls", placement !== null);
+      host.style.setProperty("--native-table-leading", `${placement?.leading ?? 0}px`);
+      for (const edge of ["before", "after"] as const) {
+        const line = placement?.[edge];
+        host.toggleAttribute(`data-no-${edge}`, !line);
+        if (!line) continue;
+        host.style.setProperty(`--native-table-${edge}-offset`, `${line.offset}px`);
+        host.style.setProperty(`--native-table-${edge}-height`, `${line.height}px`);
+      }
+      scheduleRows();
+    },
     selectRow({ revision, row, extend }: { revision: string; row: number; extend: boolean }) {
       if (!current?.externalRowGutter || current.revision !== revision || writing || !Number.isSafeInteger(row) || row < 1) return;
       const header = host.querySelector<HTMLTableElement>(".table-panel__grid")?.tBodies[0]?.rows[row - 1]
         ?.querySelector(".table-panel__gutter");
-      header?.dispatchEvent(new MouseEvent("click", { bubbles: true, shiftKey: extend }));
+      if (!header) return;
+      // A gutter button lives outside WebKit. Give focus to the grid as
+      // part of selecting its row, as a click inside the grid would.
+      host.querySelector<HTMLElement>(".table-panel")?.focus({ preventScroll: true });
+      header.dispatchEvent(new MouseEvent("click", { bubbles: true, shiftKey: extend }));
     },
     reply(id: number, value: unknown, error?: string) {
       const request = pending.get(id); if (!request) return;
@@ -179,6 +224,10 @@ export function mountNativeTable(host: HTMLElement, post: (message: NativeTableM
     dispose() {
       observer.disconnect(); changes.disconnect();
       current = null;
+      host.removeEventListener("focusin", scheduleRows);
+      host.removeEventListener("focusout", scheduleRows);
+      window.removeEventListener("focus", onWindowFocus);
+      window.removeEventListener("blur", onWindowBlur);
       window.removeEventListener("scroll", scheduleRows, true);
       window.removeEventListener("resize", scheduleRows);
       root.unmount(); for (const request of pending.values()) { clearTimeout(request.timer); request.reject(Error("Table closed")); } pending.clear(); },

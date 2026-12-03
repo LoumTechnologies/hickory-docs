@@ -8013,9 +8013,33 @@ button.status-bar__item:hover { background: var(--bg-sunken); color: var(--fg); 
   background: var(--bg-raised);
 }
 .rendered-table:focus > .table-panel > [data-block-controls] > [data-block-control-edge],
-.table-panel:focus-within > [data-block-controls] > [data-block-control-edge] { visibility: visible; }
+.table-panel:focus-within > [data-block-controls]:not([data-block-controls="document"]) > [data-block-control-edge],
+[data-table-focused] [data-block-controls="document"] > [data-block-control-edge] { visibility: visible; }
 [data-block-controls="adjacent"] > [data-block-control-edge="before"] { inset-block-end: 100%; }
 [data-block-controls="adjacent"] > [data-block-control-edge="after"] { inset-block-start: 100%; }
+/* The native host supplies numbered line positions relative to the
+   grid. These strips cover only those lines and consume no grid height. */
+.native-table-document-controls .table-panel__scroll { background: var(--bg); }
+[data-block-controls="document"] > [data-block-control-edge="before"] {
+  inset-block-start: var(--native-table-before-offset);
+  block-size: var(--native-table-before-height);
+  box-sizing: border-box;
+}
+[data-block-controls="document"] > [data-block-control-edge="after"] {
+  inset-block-start: var(--native-table-after-offset);
+  block-size: var(--native-table-after-height);
+  box-sizing: border-box;
+}
+[data-block-controls="document"] > [data-block-control-edge] :is(button, input, select) {
+  padding-block: 0;
+  min-block-size: 0;
+  block-size: 100%;
+  box-sizing: border-box;
+}
+.native-table-document-controls[data-no-before] [data-block-controls="document"] > [data-block-control-edge="before"],
+.native-table-document-controls[data-no-after] [data-block-controls="document"] > [data-block-control-edge="after"] {
+  display: none;
+}
 [data-block-controls="bounded"] > [data-block-control-edge="before"] { inset-block-start: 0; }
 [data-block-controls="bounded"] > [data-block-control-edge="after"] { inset-block-end: 0; }
 [data-block-controls="overlay"] > [data-block-control-edge="before"] {

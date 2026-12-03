@@ -152,7 +152,7 @@ export interface TablePanelProps {
   /** Row numbers alongside both the first column and the document rail. */
   laneRight?: boolean;
   /** Presentation bounds for a grid mounted in another editing surface. */
-  embeddedControls?: "adjacent" | "bounded" | "overlay";
+  embeddedControls?: "adjacent" | "bounded" | "overlay" | "document";
   /** Markdown tables default to fitting the prose measure; CSV does not. */
   fitProseDefault?: boolean;
   renderCellText?: (value: string) => React.ReactNode;

@@ -16,6 +16,9 @@ html:root {
 }
 html[data-appearance="light"] { color-scheme: light; }
 html[data-appearance="dark"] { color-scheme: dark; }
+html:has(#formula.native-table-document-controls),
+body:has(#formula.native-table-document-controls) { background: transparent; overflow: hidden; }
+#formula.native-table-document-controls { padding-block-start: var(--native-table-leading) !important; }
 .table-mode .table-panel__formula:disabled { opacity: 1; }
 .table-mode .table-panel__formula::placeholder {
   color: GrayText; -webkit-text-fill-color: currentColor; opacity: 1;
