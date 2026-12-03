@@ -1167,6 +1167,11 @@ public:
         setProperty("hickorySourceHeightForWidth", true);
         horizontalHeader()->setFixedHeight(horizontalHeader()->fontMetrics().height() + 6);
         verticalHeader()->setMinimumSectionSize(fontMetrics().height() + 2);
+        verticalHeader()->setDefaultAlignment(Qt::AlignRight | Qt::AlignVCenter);
+        verticalHeader()->setStyleSheet(QStringLiteral(
+            "QHeaderView { background: palette(alternate-base); border: 1px solid palette(mid); }"
+            "QHeaderView::section { background: palette(alternate-base); border: none; padding-right: 4px; }"
+            "QHeaderView::section:checked { color: palette(highlight); font-weight: bold; }"));
         verticalHeader()->setSectionResizeMode(QHeaderView::Stretch);
         setVerticalScrollMode(QAbstractItemView::ScrollPerPixel);
         connect(horizontalHeader(), &QHeaderView::sectionResized, this, changed);
@@ -1386,6 +1391,9 @@ void Editor::startMarkdownReading(bool opening) {
                 QStringList headings;
                 for (const auto& cell : header) headings.push_back(cell.toObject().value(QStringLiteral("text")).toString());
                 grid->setHorizontalHeaderLabels(headings);
+                QStringList rowNumbers;
+                for (int i = 1; i < rows.size(); ++i) rowNumbers.push_back(QString::number(i + 1));
+                grid->setVerticalHeaderLabels(rowNumbers);
                 for (int i = 1; i < rows.size(); ++i) {
                     const auto row = rows.at(i).toArray();
                     for (int j = 0; j < row.size(); ++j) {

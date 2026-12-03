@@ -2105,6 +2105,10 @@ keep an edit from introducing cell separators or inline markup. Commit after
 the native grid ends editing so clearing a stale preview cannot interrupt its
 event dispatch.
 
+In the native Markdown preview, the column titles represent the first table
+row. Start the numbered body at two and let the native header rail paint it
+as a single band sized for the largest label.
+
 <winhost:copy id="editor-windows-markdown">
     private bool markdownEnabled, markdownUnavailable, markdownOpeningUnavailable;
     private bool markdownOpeningRequested, markdownExactRequested, markdownOpeningPending, markdownExactPending;
@@ -2298,7 +2302,19 @@ event dispatch.
             var grid = new DataGridView
             {
                 AllowUserToAddRows = false, AllowUserToDeleteRows = false,
-                AllowUserToResizeRows = false, RowHeadersVisible = false,
+                AllowUserToResizeRows = false, RowHeadersVisible = true,
+                RowHeadersWidthSizeMode = DataGridViewRowHeadersWidthSizeMode.DisableResizing,
+                RowHeadersWidth = TextRenderer.MeasureText(rows.Length.ToString(), input.Font).Width + 12,
+                RowHeadersBorderStyle = DataGridViewHeaderBorderStyle.None,
+                EnableHeadersVisualStyles = false,
+                RowHeadersDefaultCellStyle = new DataGridViewCellStyle
+                {
+                    Alignment = DataGridViewContentAlignment.MiddleRight,
+                    BackColor = SystemColors.Control,
+                    ForeColor = SystemColors.ControlText,
+                    Font = input.Font,
+                    Padding = new Padding(0, 0, 4, 0),
+                },
                 AutoSizeColumnsMode = DataGridViewAutoSizeColumnsMode.Fill,
                 BackgroundColor = input.BackColor, BorderStyle = BorderStyle.None,
                 ColumnHeadersHeightSizeMode = DataGridViewColumnHeadersHeightSizeMode.DisableResizing,
@@ -2310,6 +2326,7 @@ event dispatch.
             foreach (var row in rows.Skip(1))
             {
                 var index = grid.Rows.Add(row.Take(grid.Columns.Count).Select(cell => (object)cell.Text).ToArray());
+                grid.Rows[index].HeaderCell.Value = (index + 2).ToString();
                 for (var column = 0; column < grid.Columns.Count; column++)
                     grid.Rows[index].Cells[column].ReadOnly = column >= row.Length || row[column].Span is null;
             }

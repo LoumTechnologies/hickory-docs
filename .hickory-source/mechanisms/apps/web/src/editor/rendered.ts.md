@@ -323,9 +323,8 @@ class RenderedWidget extends WidgetType {
     // A chart is drawn to its own aspect ratio inside a capped box; this is
     // the cap, so the scrollbar is right for everything but a very wide one.
     if (this.slot.kind === "picture") return 260;
-    // A grid is as tall as its rows, plus the formula bar and the row of
-    // column letters above them; this is only the first guess, before
-    // anything is measured.
+    // The grid and column headings determine its height. Focus controls
+    // float outside the measured rows.
     return this.slot.kind === "table" ? 190 : 90;
   }
 
@@ -497,6 +496,18 @@ height map in the same update for field-provided decorations.
 export function renderedBlocks(registry: RenderedRegistry): Extension {
   return [
     renderedField,
+    // The frame lives outside Simple Browser's shadow-based widget portal.
+    // Clear its clipping here and let the replacement cover the source
+    // number rail (z-index 200). A focused table also clears adjacent grids.
+    EditorView.baseTheme({
+      ".cm-rendered-frame:has(> .cm-rendered-table)": {
+        position: "relative", zIndex: 201, paddingBlock: 0,
+      },
+      ".cm-rendered-frame:focus-within:has(> .cm-rendered-table)": { zIndex: 202 },
+      ".cm-rendered.cm-rendered-table": {
+        border: 0, borderRadius: 0, overflow: "visible", background: "transparent",
+      },
+    }),
     // A key pressed inside a rendered widget belongs to the widget: the
     // canvas's Delete removes a node, the grid's Backspace edits a cell.
     // CodeMirror already skips keys TARGETED inside an ignoreEvent widget,

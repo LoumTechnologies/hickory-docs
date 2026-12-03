@@ -7955,51 +7955,68 @@ button.status-bar__item:hover { background: var(--bg-sunken); color: var(--fg); 
 .table-panel__actions { display: flex; gap: 0.3rem; align-items: center; flex-wrap: wrap; }
 .table-panel__note--bad { color: var(--fail); font-size: 0.72rem; margin: 0; }
 .table-panel__readonly { margin: 0; font-size: 0.74rem; }
-/* The row lane sits where the editor's line numbers are — which in this
-   editor is the RIGHT-hand rail. It is drawn AS WELL AS the numbers beside
-   the first column, never instead of them: those are where a spreadsheet puts
-   them and where a hand goes to grab a row, and this lane is about lining up
-   with the editor's rail. Two jobs, two lanes.
-   A table is a block REPLACEMENT — a fold — so that rail has exactly one
-   number for the whole thing and cannot label the rows (see
-   docs/guarantees/authoring/the-gutters-never-skip-a-number.md). The grid
-   therefore draws its own lane at its far right, and takes the full measure so
-   that lane lands against the rail's edge rather than wherever the columns
-   happen to end. A spacer column absorbs the slack, so the declared column
-   widths are still the widths. */
+/* Standalone output grids can retain the secondary lane. Its spacer
+   absorbs any remaining width without changing column widths. */
 .rendered-table { position: relative; }
-.rendered-table--laned .table-panel__grid--laned { width: 100%; }
 .table-panel__spacer-col { width: auto; }
-.table-panel__grid .table-panel__spacer {
-  border: 0;
-  background: none;
-}
-.rendered-table--laned .table-panel__grid .table-panel__gutter--lane,
-.rendered-table--laned .table-panel__grid .table-panel__corner--lane {
-  /* The rail's own look: no box, muted mono digits hugging the text they
-     number from the left, exactly as `.cm-right-rail__line` does. */
-  background: none;
-  border: 0;
-  border-left: 1px solid var(--border);
-  text-align: left;
-  font-family: ui-monospace, Menlo, monospace;
-  font-size: 0.72rem;
-  padding-left: 0.6ch;
-}
+.table-panel__grid .table-panel__spacer { border: 0; background: none; }
 .table-panel__lane-col { width: 3.2rem; }
-/* The lane is at the far right and scrolls with the grid; only the numbers
-   beside the first column are pinned there. */
 .table-panel__gutter--lane { position: static; }
-/* The selected row's number, in a lane that has no background to invert
-   against: the highlight has to be the INK here, not the box. Without this it
-   is dark-on-dark and the one row you are looking at is the one with no
-   number. */
-.rendered-table--laned .table-panel__grid .table-panel__gutter--lane.table-panel__gutter--active {
-  background: none;
+.cm-rendered .table-panel { margin: 0; }
+
+/* Embedded blocks can put controls over their neighboring lines. A host
+   with a clipped viewport keeps the same controls inside its own edges. */
+.table-panel__grid-anchor { display: flex; flex-direction: column; gap: inherit; }
+[data-block-controls] { position: relative; }
+/* Fixed WebView and popover bounds give the overlays two usable edges.
+   Keeping this space stable also keeps the last grid row reachable. */
+[data-block-controls="bounded"] { padding-block: 1.65rem; }
+[data-block-controls] > [data-block-control-edge] {
+  position: absolute;
+  inset-inline: 0;
+  z-index: 5;
+  visibility: hidden;
+  background: var(--bg-raised);
+}
+.rendered-table:focus > .table-panel > [data-block-controls] > [data-block-control-edge],
+.table-panel:focus-within > [data-block-controls] > [data-block-control-edge] { visibility: visible; }
+[data-block-controls="adjacent"] > [data-block-control-edge="before"] { inset-block-end: 100%; }
+[data-block-controls="adjacent"] > [data-block-control-edge="after"] { inset-block-start: 100%; }
+[data-block-controls="bounded"] > [data-block-control-edge="before"] { inset-block-start: 0; }
+[data-block-controls="bounded"] > [data-block-control-edge="after"] { inset-block-end: 0; }
+.table-panel__actions[data-block-control-edge] {
+  flex-wrap: nowrap;
+  overflow-x: auto;
+  gap: 0.15rem;
+  padding-inline: 0.25rem;
+  border: 1px solid var(--border);
+  border-radius: 4px;
+}
+.table-panel__actions[data-block-control-edge] > * { flex: none; white-space: nowrap; }
+
+/* The table has one contiguous number band. Row selection changes the ink
+   inside the band; cell boundaries do not divide it into boxes. */
+.table-panel[data-embedded-table] .table-panel__gutter-col { width: var(--table-row-gutter-width, 2.6rem); }
+.table-panel[data-embedded-table] .table-panel__grid :is(.table-panel__gutter, .table-panel__corner) {
+  background: color-mix(in srgb, var(--accent) 12%, var(--bg));
+  border-inline: 1px solid var(--border);
+  border-block-end: 0;
+  font-family: ui-monospace, Menlo, monospace;
+  text-align: right;
+  padding-inline: 0 1px;
+}
+.table-panel[data-embedded-table] .table-panel__grid .table-panel__gutter--active {
   color: var(--accent);
   font-weight: 700;
 }
-.cm-rendered .table-panel { margin: 0; }
+.table-panel[data-embedded-table] .table-panel__grid tbody tr:last-child .table-panel__gutter {
+  border-block-end: 1px solid var(--border);
+}
+
+.table-panel[data-embedded-table="adjacent"] .table-panel__scroll {
+  margin-inline-start: calc(-1 * var(--table-gutter-offset, 0px));
+}
+
 
 /* A ```csv fence: the grid, and the step from "a table I pasted into my
    notes" to "the dataset this document owns". */

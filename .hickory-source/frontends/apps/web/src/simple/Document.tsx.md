@@ -133,14 +133,20 @@ import { api, request } from "../api/client";
 import { launchWithProfiles } from "../debug/launchProfiles";
 import { claimRevealPosition, onRevealLine, openProviderLocation, openCapturedLocation, openDiagramLocation, workspaceLinkTarget } from "../lib/revealLine";
 async function loadCsvGrid() {
-  const [{ TablePanel }, css] = await Promise.all([import("../components/TablePanel"), import("../styles.css?inline")]);
-  return { TablePanel, css: css.default.replaceAll(":root", ":host") };
+  const [{ TablePanel }, css] = await Promise.all([import("../components/TablePanel"), loadCsvGridStyles()]);
+  return { TablePanel, css };
+}
+async function loadCsvGridStyles() {
+  // The selection handle must stay absolutely positioned inside the shadow
+  // tree. Otherwise focusing a cell inserts an extra row of button height.
+  const [base, fill] = await Promise.all([import("../styles.css?inline"), import("../components/TableFillHandle.css?inline")]);
+  return base.default.replaceAll(":root", ":host") + fill.default;
 }
 type CsvGridModules = Awaited<ReturnType<typeof loadCsvGrid>>;
 async function loadRustTableGrid(markdown: boolean): Promise<CsvGridModules> {
   if (!markdown) return loadCsvGrid();
-  const [{ MarkdownTable }, css] = await Promise.all([import("../components/MarkdownTable"), import("../styles.css?inline")]);
-  return { TablePanel: MarkdownTable, css: css.default.replaceAll(":root", ":host") };
+  const [{ MarkdownTable }, css] = await Promise.all([import("../components/MarkdownTable"), loadCsvGridStyles()]);
+  return { TablePanel: MarkdownTable, css };
 }
 function CsvGrid({ modules: { TablePanel, css }, ...props }: TablePanelProps & { modules: CsvGridModules }) {
   const host = useRef<HTMLDivElement>(null);
@@ -655,7 +661,7 @@ function WorkspaceDocument({ buffer, current, renderTools }: {
       }}>{location.name ? `${location.name} · ` : ""}{path ?? location.uri}:{location.range.start.line + 1}:{location.range.start.character + 1}{!path ? " (unsupported target)" : ""}</button>; })}
     </div>}
     {csv && <button type="button" className="simple-source-toggle" disabled={!csvGrid || !view} title={!csvGrid ? (csvFailed ? "The table grid is unavailable. Reload to retry it." : "The table grid is loading.") : !view ? "Wait for the source editor to open." : csvFailed ? "Table grid unavailable. Keep editing source or reload to retry the grid." : !csvGrid ? "Loading the table grid" : undefined} onClick={() => setCsvGridSelected(value => !value)}>{showingCsvGrid ? "Edit source text" : "Edit table as grid"}</button>}
-    {showingCsvGrid && csvGrid && view && <CsvGrid modules={csvGrid} source={buffer.text} chooseFormulaLanguage header delimiter="," sourceCurrent={() => !buffer.readonly && authoredSource(view.state) === tableSource && buffer.text === tableSource}
+    {showingCsvGrid && csvGrid && view && <CsvGrid modules={csvGrid} embeddedControls="bounded" source={buffer.text} chooseFormulaLanguage header delimiter="," sourceCurrent={() => !buffer.readonly && authoredSource(view.state) === tableSource && buffer.text === tableSource}
       onChange={buffer.readonly ? undefined : text => { if (!buffer.readonly && buffer.text === tableSource && authoredSource(view.state) === tableSource) view.dispatch({ ...authoredChanges(view.state,[{from:0,to:authoredSource(view.state).length,insert:text}]), userEvent: "input.table" }); }} />}
     <div className="editor-row" style={{ ...(showingCsvGrid ? { display: "none" } : {}), "--simple-rail-width": `${railWidth}px` } as React.CSSProperties}><div ref={host} className="editor-host editor-cm-host" />{!buffer.transient && <Minimap buffer={buffer} />}
       <div className="simple-rail-resize" role="separator" aria-label="Resize right gutter" tabIndex={0}
@@ -1695,7 +1701,7 @@ function RustTablePopover({ buffer, surface, table, mode, update, close }: {
     {(!current() || mode === "changed") && <p role="status">Table source changed. Reopen the current table to edit.</p>}
     {current() && mode === "opening" && <p role="status">Read-only preview while the full document is scanned.</p>}
     {notice && <p role="status">{notice}</p>}
-    {modules && <CsvGrid modules={modules} source={body.slice(prefix.length)} sourceCurrent={sourceCurrent}
+    {modules && <CsvGrid modules={modules} embeddedControls="bounded" source={body.slice(prefix.length)} sourceCurrent={sourceCurrent}
       sourceIdentity={`${buffer.file.path}#table:${item.from}`}
       header={item.attrs.header !== "false"} delimiter={item.attrs.delimiter === "tab" ? "\t" : item.attrs.delimiter}
       language={mode === "exact" ? item.attrs.language : undefined} formulaApi={formulaApi}

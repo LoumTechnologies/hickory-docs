@@ -1504,6 +1504,30 @@ def inline_features_acceptance(driver, folder):
         assert (folder / path).read_text() == original, "Presentation must not save source"
 
 
+def table_focus_controls_acceptance(driver, folder, backend):
+    """Focus reveals both bars without changing the grid or neighboring lines."""
+    (folder / "table-focus.md").write_text(
+        "Before the table.\n\n| A | B |\n| --- | --- |\n| one | two |\n\nAfter the table.\n"
+    )
+    driver.act("open", path="table-focus.md")
+    inline = driver.act("table-focus-controls", adjacent=True)
+    assert inline["geometry"] == inline["focusedGeometry"], inline
+    gutter = inline["lineGutter"]
+    rows = inline["rowGutter"]
+    assert abs(gutter["x"] - rows["x"]) < 1 and abs(gutter["width"] - rows["width"]) < 1, inline
+    previous, following = inline["neighboringLines"]
+    above, below = inline["above"], inline["below"]
+    assert above["y"] < previous[1] and above["y"] + above["height"] > previous[0], inline
+    assert below["y"] < following[1] and below["y"] + below["height"] > following[0], inline
+
+    driver.act("native-table", url=(ROOT / "apps/apple-simple/Sources/Resources/math.html").as_uri() + "?table",
+               backend=backend, source="A,B\none,two\n", format="csv")
+    bounded = driver.act("table-focus-controls")
+    assert bounded["geometry"] == bounded["focusedGeometry"], bounded
+    assert bounded["above"]["y"] + bounded["above"]["height"] <= bounded["geometry"]["y"], bounded
+    assert bounded["below"]["y"] >= bounded["geometry"]["y"] + bounded["geometry"]["height"], bounded
+
+
 def table_dataflow_acceptance(driver, folder, backend):
     """One real dataflow exercised through browser and native shared surfaces."""
     driver.act("browser-surface", url=driver.url)
@@ -1850,6 +1874,9 @@ raise RuntimeError('wrong assistant fence')
             elif "--terminal-only" in sys.argv:
                 terminal_acceptance(driver)
                 print("Browser: direct PTY input, cursor editing, raw/alternate screen, resize, pane reattachment, interrupt, EOF and native renderer protocol passed")
+            elif "--table-focus-controls-only" in sys.argv:
+                table_focus_controls_acceptance(driver, folder, backend)
+                print("Browser and native spreadsheet bundle: focused controls, stationary grid, and inline row gutter passed")
             elif "--table-dataflow-only" in sys.argv:
                 table_dataflow_acceptance(driver, folder, backend)
                 print("Browser and native bundle: named formulas, explicit Python inputs, published read-only tables and receipt refresh passed")

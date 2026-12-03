@@ -1833,6 +1833,44 @@ try {
           value = await content.locator('[class*="cm-st-"]').allTextContents();
           break;
         }
+        case "table-focus-controls": {
+          const table = page.getByTestId("table-panel");
+          const formula = table.getByRole("textbox", { name: "Cell contents", includeHidden: true });
+          const actions = table.getByRole("toolbar", { name: "Table", includeHidden: true });
+          const scroll = table.getByTestId("table-panel-scroll");
+          const cell = table.locator('.table-panel__cell[data-row="1"][data-column="1"]');
+          await cell.waitFor();
+          await formula.waitFor({ state: "hidden" });
+          await actions.waitFor({ state: "hidden" });
+          const geometry = await scroll.boundingBox();
+          await cell.click();
+          await formula.waitFor();
+          await actions.waitFor();
+          const focusedGeometry = await scroll.boundingBox();
+          const above = await formula.boundingBox(), below = await actions.boundingBox();
+          let rowGutter, lineGutter, neighboringLines;
+          if (request.adjacent) {
+            rowGutter = await table.locator(".table-panel__gutter").first().boundingBox();
+            lineGutter = await page.locator(".cm-gutters-before .cm-lineNumbers").boundingBox();
+            neighboringLines = await table.evaluate(element => {
+              const host = element.getRootNode() instanceof ShadowRoot ? element.getRootNode().host : element;
+              const frame = host.closest(".cm-rendered-frame");
+              const bounds = line => {
+                const { top, bottom } = line.getBoundingClientRect();
+                return [top, bottom];
+              };
+              return [bounds(frame.previousElementSibling), bounds(frame.nextElementSibling)];
+            });
+          }
+          await formula.fill("Updated cell");
+          if (request.adjacent) await page.locator(".cm-line").filter({ hasText: "After the table." }).click();
+          else await formula.evaluate(input => input.blur());
+          await formula.waitFor({ state: "hidden" });
+          await actions.waitFor({ state: "hidden" });
+          await cell.filter({ hasText: "Updated cell" }).waitFor();
+          value = { geometry, focusedGeometry, above, below, rowGutter, lineGutter, neighboringLines };
+          break;
+        }
         case "table-dataflow-state": {
           const tables = page.locator('[data-testid="table-panel"]:not(.notebook-table *)');
           await tables.nth(2).waitFor();

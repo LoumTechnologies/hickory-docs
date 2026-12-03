@@ -98,7 +98,7 @@ export function mountNativeTable(host: HTMLElement, post: (message: NativeTableM
     const [layout, setLayout] = useState<TableLayout>({});
     const Panel = snapshot.format === "markdown" ? MarkdownTable : TablePanel;
     const documentPath = snapshot.documentPath;
-    return <Panel source={snapshot.source} delimiter={snapshot.delimiter} language={snapshot.language} header={snapshot.header} chooseFormulaLanguage formulaApi={scopedApi}
+    return <Panel embeddedControls="bounded" source={snapshot.source} delimiter={snapshot.delimiter} language={snapshot.language} header={snapshot.header} chooseFormulaLanguage formulaApi={scopedApi}
       linkFor={documentPath ? (href: string) => {
         if (!workspaceLinkTarget(href, documentPath)) return undefined;
         return () => {

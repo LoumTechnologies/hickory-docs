@@ -448,6 +448,7 @@ private class MarkdownViewportIndex(blocks: List<EditorMarkdownBlock>) {
         LazyColumn(Modifier.heightIn(max = 180.dp)) {
             items(block.rows.size) { row ->
                 Row {
+                    TableRowLabel("${row + 1}")
                     block.rows[row].forEach { cell ->
                         val width = Modifier.width(100.dp)
                         if (row == 0 || readOnly || cell.start == null) Text(cell.text, width.padding(8.dp))

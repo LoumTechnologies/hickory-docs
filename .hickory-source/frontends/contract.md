@@ -422,6 +422,25 @@ old gap reproduced the missed center tap. See
 `target/apple-git-working-tree-uikit-native-buttons-compact/receipt.json`
 and `target/apple-git-working-tree-uikit-native-buttons-compact-both-rows/receipt.json`.
 
+### Focused controls for embedded tables
+
+In the browser document editor, table row numbers occupy the left line-number
+column as a single tinted band. Adjacent prose retains its source line
+numbers. While focus is within the table, the formula editor sits over the
+line above and table actions sit over the line below. Moving focus into a
+control preserves the grid selection. Leaving the table hides both controls
+without moving the grid or its neighboring text.
+
+Use either a contextual right-gutter action or focus-revealed edge controls
+for embedded elements. When a spreadsheet is hosted inside clipped bounds,
+such as a native WebView or the Rust browser preview, use the inner edges of
+that view. Its row labels stay in the local grid. Native cell-only previews
+use their own row-number band and existing source-editing routes.
+
+The [focused browser witness](scripts/test-simple-browser.py.md) checks
+both placements, grid and gutter geometry, and a formula-field commit on
+blur. It drives the shared native bundle through its host protocol.
+
 ### Files gutter overflow
 
 The Main browser Files tree now keeps each recipe rail inside the row's

@@ -663,6 +663,10 @@ CSV uses its delimiter-aware serializer so quoting survives an edit.
 
 ## Give a table one spreadsheet-shaped place in the editor
 
+The bundled spreadsheet uses the WebView's two inner edges for focused
+controls. The native grids can still paint a continuous number band when the
+bundle is unavailable or the document editor opens its compact table preview.
+
 The output transformation replaces only displayed bytes with a bounded set of placeholder rows. The original TextFieldState remains the save and undo authority. One ordered replacement list drives both directions of offset mapping, line numbers, folds, debugger icons and widget placement; placeholder continuations never acquire extra line actions. The [projection witness](../../../../../test/java/com/hickorydocs/simple/ParityTest.kt.md) checks Unicode, CRLF, literal code and the following prose's source position.
 
 The grid scrolls inside its reserved viewport, labels rows and columns, and applies a cell on Return/Done or focus loss. A stale snapshot or read-only owner cannot authorize a write. Source reveal removes the presentation transformation; it does not recreate the field or its undo stack.
@@ -767,6 +771,16 @@ class GridVerticalCaretGoal {
     fun reset() { x = null }
 }
 private data class GridCaretRequest(val row: Int, val column: Int, val x: Float, val edge: Int, val serial: Int)
+@Composable internal fun TableRowLabel(label: String) {
+    Box(
+        Modifier.width(32.dp).height(28.dp)
+            .background(MaterialTheme.colorScheme.primary.copy(alpha = .12f)).padding(end = 5.dp),
+        contentAlignment = Alignment.CenterEnd,
+    ) {
+        Text(label, fontFamily = FontFamily.Monospace, fontSize = 12.sp)
+    }
+}
+
 @Composable private fun NativeFallbackTableGrid(table: InlineTable, source: String, buffer: DocumentBuffer, modifier: Modifier = Modifier, onEditing: (Boolean) -> Unit = {}) {
     var navigation by remember { mutableStateOf<GridCaretRequest?>(null) }
     var navigationSerial by remember { mutableStateOf(0) }
@@ -783,12 +797,12 @@ private data class GridCaretRequest(val row: Int, val column: Int, val x: Float,
         Box(Modifier.weight(1f).horizontalScroll(rememberScrollState())) {
           LazyColumn(Modifier.width((32 + 140 * table.rows.maxOf { it.size }).dp).fillMaxHeight(), state = list) {
             item { Row {
-                Text("#", modifier = Modifier.width(32.dp).height(28.dp))
+                TableRowLabel("#")
                 repeat(table.rows.maxOf { it.size }) { column -> Text(tableColumnName(column), fontSize = 12.sp, modifier = Modifier.width(140.dp).height(28.dp).border(0.5.dp, MaterialTheme.colorScheme.outlineVariant).padding(4.dp)) }
             } }
             itemsIndexed(table.rows) { row, cells ->
                 Row {
-                    Text("${row + 1}", fontSize = 12.sp, modifier = Modifier.width(32.dp).height(28.dp).padding(4.dp))
+                    TableRowLabel("${row + 1}")
                     cells.forEach { cell -> key(cell.column) {
                         var draft by remember { mutableStateOf(TextFieldValue(cell.value)) }
                         var layout by remember { mutableStateOf<TextLayoutResult?>(null) }

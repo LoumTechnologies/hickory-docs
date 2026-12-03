@@ -1,4 +1,4 @@
-import { useMemo } from "react";
+import { useLayoutEffect, useMemo } from "react";
 import { api } from "../../api/client";
 import type { FormulaScope } from "../../api/types";
 import type { TablePanelProps } from "../../components/TablePanel";
@@ -11,6 +11,8 @@ import { openLocation, workspaceLinkTarget } from "../../lib/revealLine";
 import { Engaged } from "../../components/Engaged";
 import { TablePanel } from "../../components/TablePanel";
 import { tableKey } from "../../lib/uiState";
+import type { EditorView } from "@codemirror/view";
+import type { RenderedSlot } from "../../editor/rendered";
 import type { ElementView } from "../types";
 
 function DocumentTable({ scope, markdown, revision, ...props }: TablePanelProps & { scope?: FormulaScope; markdown: boolean; revision?: string; linkFor?: TableLinkResolver }) {
@@ -21,6 +23,37 @@ function DocumentTable({ scope, markdown, revision, ...props }: TablePanelProps 
   }), [scope?.source, scope?.table, scope?.document, revision]);
   const Panel = markdown ? MarkdownTable : TablePanel;
   return <Panel {...props} formulaApi={formulaApi} />;
+}
+
+// The rendered block starts in the content column. Measure the real
+// CodeMirror rail so font changes and wider source line numbers keep the
+// table's row labels aligned with the surrounding line numbers.
+function InlineTableRail({ slot, view, children }: {
+  slot: RenderedSlot; view: EditorView | null;
+  children: React.ReactNode;
+}) {
+  const host = slot.el;
+  useLayoutEffect(() => {
+    const numbers = view?.dom.querySelector<HTMLElement>(".cm-gutters-before .cm-lineNumbers");
+    if (!view || !numbers) return;
+    const measure = () => {
+      const gutter = numbers.getBoundingClientRect();
+      if (!gutter.width) return;
+      const offset = host.getBoundingClientRect().left + view.scrollDOM.scrollLeft - gutter.left;
+      host.style.setProperty("--table-gutter-offset", `${Math.max(0, offset)}px`);
+      host.style.setProperty("--table-row-gutter-width", `${gutter.width}px`);
+    };
+    const observer = new ResizeObserver(measure);
+    observer.observe(numbers);
+    observer.observe(view.contentDOM);
+    measure();
+    return () => {
+      observer.disconnect();
+      host.style.removeProperty("--table-gutter-offset");
+      host.style.removeProperty("--table-row-gutter-width");
+    };
+  }, [host, view]);
+  return <Engaged className="rendered-table">{children}</Engaged>;
 }
 
 /** `<hick:table>`: CSV in the document, drawn and edited as a grid. */
@@ -41,7 +74,7 @@ export const tableView: ElementView = {
       // Behind the engage gate: at rest the wheel scrolls the DOCUMENT
       // through the grid; clicking into the table is what buys its own
       // scrolling (styles.css hides the internal overflow until then).
-      <Engaged className="rendered-table rendered-table--laned">
+      <InlineTableRail slot={slot} view={cx.view}>
         <DocumentTable
           markdown={slot.table?.format === "markdown"}
           revision={JSON.stringify(cx.execBlocks ?? [])}
@@ -54,7 +87,7 @@ export const tableView: ElementView = {
             return () => { if (readingCurrent()) openLocation(target.path, target.line); };
           } : undefined}
           sourceIdentity={`${cx.path ?? "unnamed document"}#table:${slot.index}@${slot.at}`}
-          laneRight
+          embeddedControls="adjacent"
           layout={cx.tableLayouts?.[key]}
           onLayout={(size) => cx.onTableLayout?.(key, size)}
           source={slot.table?.format === "markdown" ? slot.text : slot.text.replace(/^\r?\n/, "")}
@@ -69,7 +102,7 @@ export const tableView: ElementView = {
           onChange={cx.view && !cx.view.state.readOnly ? (csv, formats = "", actor) => slot.table?.format === "markdown"
             ? cx.replaceBlockContent(slot, csv, actor?.kind === "agent" ? "input.uiAgentTable" : "input.table") : replaceTable(slot, cx, csv, formats, actor?.kind === "agent") : undefined}
         />
-      </Engaged>
+      </InlineTableRail>
     );
   },
 };

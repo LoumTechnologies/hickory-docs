@@ -743,7 +743,19 @@ public sealed class HickoryEditor : UserControl
             var grid = new DataGridView
             {
                 AllowUserToAddRows = false, AllowUserToDeleteRows = false,
-                AllowUserToResizeRows = false, RowHeadersVisible = false,
+                AllowUserToResizeRows = false, RowHeadersVisible = true,
+                RowHeadersWidthSizeMode = DataGridViewRowHeadersWidthSizeMode.DisableResizing,
+                RowHeadersWidth = TextRenderer.MeasureText(rows.Length.ToString(), input.Font).Width + 12,
+                RowHeadersBorderStyle = DataGridViewHeaderBorderStyle.None,
+                EnableHeadersVisualStyles = false,
+                RowHeadersDefaultCellStyle = new DataGridViewCellStyle
+                {
+                    Alignment = DataGridViewContentAlignment.MiddleRight,
+                    BackColor = SystemColors.Control,
+                    ForeColor = SystemColors.ControlText,
+                    Font = input.Font,
+                    Padding = new Padding(0, 0, 4, 0),
+                },
                 AutoSizeColumnsMode = DataGridViewAutoSizeColumnsMode.Fill,
                 BackgroundColor = input.BackColor, BorderStyle = BorderStyle.None,
                 ColumnHeadersHeightSizeMode = DataGridViewColumnHeadersHeightSizeMode.DisableResizing,
@@ -755,6 +767,7 @@ public sealed class HickoryEditor : UserControl
             foreach (var row in rows.Skip(1))
             {
                 var index = grid.Rows.Add(row.Take(grid.Columns.Count).Select(cell => (object)cell.Text).ToArray());
+                grid.Rows[index].HeaderCell.Value = (index + 2).ToString();
                 for (var column = 0; column < grid.Columns.Count; column++)
                     grid.Rows[index].Cells[column].ReadOnly = column >= row.Length || row[column].Span is null;
             }

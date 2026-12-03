@@ -151,6 +151,8 @@ export interface TablePanelProps {
   onLayout?: (next: TableLayout) => void;
   /** Row numbers alongside both the first column and the document rail. */
   laneRight?: boolean;
+  /** Presentation bounds for a grid mounted in another editing surface. */
+  embeddedControls?: "adjacent" | "bounded";
   /** Markdown tables default to fitting the prose measure; CSV does not. */
   fitProseDefault?: boolean;
   renderCellText?: (value: string) => React.ReactNode;
@@ -321,6 +323,12 @@ A declared language and the session's Formulas off choice still control the grid
 The source retains the expression and receives no language declaration from a
 session choice. Formula reference picking uses the same rule during the draft.
 
+For an embedded grid, put the formula and structure controls on opposite
+edges of the measured grid. Keep the inputs and command registrations mounted
+so moving focus between a cell and its controls preserves the current
+selection and formula draft. When a field loses focus, commit through the
+same source guard and let the receiving control keep focus.
+
 <storycode:copy id="f-38d5395d7736-TablePanel">
 export function TablePanel({
   source,
@@ -337,6 +345,7 @@ export function TablePanel({
   layout,
   onLayout,
   laneRight = false,
+  embeddedControls,
   fitProseDefault = false,
   renderCellText,
 }: TablePanelProps) {
@@ -469,17 +478,22 @@ export function TablePanel({
     null,
   );
 
+  // A field blur already has a focus destination. Restoring the selected
+  // cell in that case would take focus back from prose or a table control.
+  const skipCellFocus = useRef(false);
   const activeInput = () =>
     entryFrom === "bar" ? barRef.current : inputRef.current;
 
   useEffect(() => {
-    if (!selection) return;
+    const skip = skipCellFocus.current;
+    skipCellFocus.current = false;
+    if (!selection || skip) return;
     if (editing) {
       if (entryFrom === "grid") inputRef.current?.focus();
     } else {
       selectedRef.current?.focus();
     }
-  }, [selection, editing, entryFrom]);
+  }, [selection, editing, entryFrom, embeddedControls]);
 
   useEffect(() => {
     if (caretWanted === null) return;
@@ -575,6 +589,11 @@ export function TablePanel({
     if (editing && active) commit(active, draft);
     setEditing(false);
     setReference(null);
+  };
+
+  const leaveField = () => {
+    skipCellFocus.current = editing;
+    stopEditing();
   };
 
   /** Make a cell active without typing into it — a click, an arrow, a header. */
@@ -1239,6 +1258,8 @@ export function TablePanel({
     <div
       className={`table-panel${fitProse ? " table-panel--fit-prose" : ""}`}
       data-testid="table-panel"
+      data-embedded-table={embeddedControls}
+      tabIndex={embeddedControls ? 0 : undefined}
       style={
         {
           "--table-row-height": `${ROW_HEIGHT}px`,
@@ -1275,12 +1296,13 @@ export function TablePanel({
         if (pasteIn(event.clipboardData)) event.preventDefault();
       }}
     >
+      <div className="table-panel__grid-anchor" data-block-controls={embeddedControls}>
       {/* The name box and the formula bar. The name box is where A1 stops
           being a convention somebody has to be told about, and the bar is
           where a cell's TEXT is always visible even when the grid is showing
           what it came to. Its placeholder is also the only place that says a
           formula begins with `=`. */}
-      <div className="table-panel__bar">
+      <div className="table-panel__bar" data-block-control-edge={embeddedControls && "before"}>
         <span
           className="table-panel__name mono"
           data-testid="table-panel-name"
@@ -1317,7 +1339,7 @@ export function TablePanel({
             if (editing && entryFrom === "bar") typed(event.target.value);
             else edit(active.row, active.column, event.target.value, "bar");
           }}
-          onBlur={stopEditing}
+          onBlur={embeddedControls ? leaveField : stopEditing}
           onKeyDown={(event) => {
             if (!active) return;
             if (event.key.startsWith("Arrow") && pointKey(event)) {
@@ -1373,7 +1395,7 @@ export function TablePanel({
         <table
           ref={gridRef}
           style={laneRight || fitProse ? undefined : {
-            width: `calc(${Array.from({ length: width }, (_, column) => columnWidth(column)).reduce((a, b) => a + b, 0)}px + 2.6rem)`,
+            width: `calc(${Array.from({ length: width }, (_, column) => columnWidth(column)).reduce((a, b) => a + b, 0)}px + var(--table-row-gutter-width, 2.6rem))`,
           }}
           className={`table-panel__grid${laneRight ? " table-panel__grid--laned" : ""}`}
         >
@@ -1556,7 +1578,7 @@ export function TablePanel({
                             commitAndMove({ row, column }, dRow, dColumn)
                           }
                           onArrow={(dRow, dColumn, input) => arrowAndMove({ row, column }, dRow, dColumn, input)}
-                          onDone={stopEditing}
+                          onDone={embeddedControls ? leaveField : stopEditing}
                           onCancel={() => setEditing(false)}
                         />
                         {editable && !editing && fill.at(row, column) && <TableFillHandle onStart={fill.start} onPointerStart={fill.startPointer} range={fill.preview ? selectionLabel(fill.preview) : undefined} />}
@@ -1627,7 +1649,7 @@ export function TablePanel({
       />
 
       {editable ? (
-        <div className="table-panel__actions" role="toolbar" aria-label="Table">
+        <div className="table-panel__actions" role="toolbar" aria-label="Table" data-block-control-edge={embeddedControls && "after"}>
           <button
             type="button"
             className="btn btn-small"
@@ -1759,6 +1781,8 @@ export function TablePanel({
           </button>
         </div>
       ) : readOnlyMessage && <p className="table-panel__readonly muted">{readOnlyMessage}</p>}
+
+      </div>
 
       {sizing && editable && (
         <TableSizeDialog

@@ -27,14 +27,14 @@ struct NativeTableGrid: View {
             ScrollView([.horizontal, .vertical]) {
                 LazyVStack(alignment: .leading, spacing: 0) {
                     HStack(spacing: 0) {
-                        Text("#").frame(width: 32, height: 28)
+                        rowNumber("#")
                         ForEach(0..<(table.rows.map(\.count).max() ?? 0), id: \.self) { column in
                             Text(tableColumnName(column)).font(.system(size: 12, weight: .semibold)).frame(width: 140, height: 28).border(.secondary.opacity(0.3))
                         }
                     }
                     ForEach(table.rows.indices, id: \.self) { row in
                         HStack(spacing: 0) {
-                            Text(String(row + 1)).font(.caption).frame(width: 32, height: 28)
+                            rowNumber(String(row + 1))
                             ForEach(table.rows[row].indices, id: \.self) { column in
                                 NativeGridCell(cell: table.rows[row][column], row: row, source: source, buffer: buffer, previewOnly: previewOnly, request: caretTarget == row * 10000 + column ? caretRequest : nil, onFocus: { if caretTarget != row * 10000 + column { caretTarget = nil; preferredX = nil } }, move: { dr, dc, x in
                                     let nextRow = min(max(0, row + dr), table.rows.count - 1)
@@ -51,6 +51,15 @@ struct NativeTableGrid: View {
                 }
             }
         }.background(.background).border(.secondary.opacity(0.4)).accessibilityElement(children: .contain).accessibilityLabel("Inline table grid")
+    }
+
+    private func rowNumber(_ label: String) -> some View {
+        Text(label)
+            .font(.system(.caption, design: .monospaced))
+            .foregroundStyle(.secondary)
+            .padding(.trailing, 5)
+            .frame(width: 32, height: 28, alignment: .trailing)
+            .background(Color.accentColor.opacity(0.12))
     }
 }
 // The retained table bytes are a layout anchor, not a source insertion target.
