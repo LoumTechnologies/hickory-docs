@@ -31,6 +31,13 @@ These measurements cover those text pairs, not every inherited syntax token or
 translucent overlay. The botanical tree uses HTML buttons for keyboard selection;
 its leaf shapes are decorative and current-turn text supplements its border.
 
+The [embedded-table controls](../../../../frontends/contract.md#focused-controls-for-embedded-tables)
+share a single editor line. The lower strip uses compact, inset controls so a
+button's label and focus ring fit inside the native clip. Narrow strips scroll
+horizontally without spending line height on a scrollbar. The
+[mounted Apple witness](../../../../frontends/apps/apple-simple/Tests/ParityTests.swift.md)
+checks the control bounds and keyboard access within that strip.
+
 <storycode:entry path="apps/web/src/styles.css">
 /* Hickory Docs — restrained, tool-grade UI. System fonts, no framework. */
 
@@ -8030,7 +8037,7 @@ button.status-bar__item:hover { background: var(--bg-sunken); color: var(--fg); 
   block-size: var(--native-table-after-height);
   box-sizing: border-box;
 }
-[data-block-controls="document"] > [data-block-control-edge] :is(button, input, select) {
+[data-block-controls="document"] > [data-block-control-edge="before"] :is(button, input, select) {
   padding-block: 0;
   min-block-size: 0;
   block-size: 100%;
@@ -8064,12 +8071,58 @@ button.status-bar__item:hover { background: var(--bg-sunken); color: var(--fg); 
 .table-panel__actions[data-block-control-edge] {
   flex-wrap: nowrap;
   overflow-x: auto;
-  gap: 0.15rem;
+  overflow-y: hidden;
+  /* Horizontal overflow must leave the whole numbered line usable. */
+  scrollbar-width: none;
+  block-size: var(--native-table-after-height, 1.65rem);
+  box-sizing: border-box;
+  gap: 0.125rem;
   padding-inline: 0.25rem;
   border: 1px solid var(--border);
   border-radius: 4px;
 }
+.table-panel__actions[data-block-control-edge]::-webkit-scrollbar { display: none; }
 .table-panel__actions[data-block-control-edge] > * { flex: none; white-space: nowrap; }
+.table-panel__actions[data-block-control-edge] .table-number-format {
+  block-size: 100%;
+  gap: 0.2rem;
+  font-size: 0.7rem;
+}
+.table-panel__actions[data-block-control-edge] :is(button, select) {
+  box-sizing: border-box;
+  block-size: 1.35rem;
+  min-block-size: 0;
+  max-block-size: 100%;
+  padding: 0 0.32rem;
+  border: 1px solid transparent;
+  border-radius: 3px;
+  background: transparent;
+  font-family: inherit;
+  font-size: 0.72rem;
+  line-height: 1;
+}
+.table-panel__actions[data-block-control-edge] select {
+  /* WebKit's native select skin has a minimum height above a source line.
+     Keep the native picker and size its closed face with the other controls. */
+  appearance: none;
+  padding-inline-end: 1rem;
+  border-color: var(--border);
+  background:
+    linear-gradient(45deg, transparent 50%, var(--fg-muted) 50%) right 0.55rem center / 0.25rem 0.25rem no-repeat,
+    linear-gradient(135deg, var(--fg-muted) 50%, transparent 50%) right 0.3rem center / 0.25rem 0.25rem no-repeat,
+    var(--bg);
+  color: var(--fg);
+}
+.table-panel__actions[data-block-control-edge] :is(button, select):hover:not(:disabled),
+.table-panel__actions[data-block-control-edge] [aria-pressed="true"],
+.table-panel__actions[data-block-control-edge] [aria-expanded="true"] {
+  border-color: var(--border);
+  background-color: var(--bg-sunken);
+}
+.table-panel__actions[data-block-control-edge] :is(button, select):focus-visible {
+  outline: 1px solid var(--accent);
+  outline-offset: -1px;
+}
 
 /* The table has one contiguous number band. Row selection changes the ink
    inside the band; cell boundaries do not divide it into boxes. */

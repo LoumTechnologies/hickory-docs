@@ -625,6 +625,27 @@ final class ParityTests: XCTestCase {
         XCTAssertEqual(buffer.visibleDebugLines.first { $0.line == 1 }, before)
         XCTAssertEqual(buffer.visibleDebugLines.first { $0.line == 7 }, after)
         XCTAssertEqual(buffer.text, source)
+
+        // An overflow scrollbar would consume almost the entire source line.
+        // Constrain the strip and check that focus can reach its far edge.
+        let actionFit = try evaluate(web, """
+            const toolbar = document.querySelector('.table-panel__actions');
+            toolbar.style.maxWidth = '140px';
+            const bounds = toolbar.getBoundingClientRect();
+            const contentTop = bounds.top + toolbar.clientTop;
+            const contentBottom = contentTop + toolbar.clientHeight;
+            const buttons = Array.from(toolbar.querySelectorAll('button, select'));
+            const fit = buttons.every(control => {
+              const rect = control.getBoundingClientRect();
+              return rect.top >= contentTop - 0.5 && rect.bottom <= contentBottom + 0.5;
+            });
+            [fit, toolbar.clientHeight >= bounds.height - 2.5, toolbar.scrollWidth > toolbar.clientWidth];
+            """)
+        XCTAssertEqual(actionFit as? [Bool], [true, true, true])
+        _ = try evaluate(web, "document.querySelector('.table-panel__size').focus(); null;")
+        let actionScroll = "document.querySelector('.table-panel__actions').scrollLeft > 0"
+        wait { (try? evaluate(web, actionScroll)) as? Bool == true }
+        XCTAssertEqual(try evaluate(web, actionScroll) as? Bool, true)
         _ = try evaluate(web, "document.activeElement.blur(); null;")
         wait { !hitsTable(formulaY) && !hitsTable(actionsY) }
         XCTAssertFalse(hitsTable(formulaY))

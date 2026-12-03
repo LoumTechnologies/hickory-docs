@@ -437,7 +437,8 @@ column as a single tinted band. Adjacent prose retains its source line
 numbers. While focus is within the table, the formula editor sits over the
 line above and table actions sit over the line below. Moving focus into a
 control preserves the grid selection. Leaving the table hides both controls
-without moving the grid or its neighboring text.
+without moving the grid or its neighboring text. The lower strip keeps its
+controls legible inside one line and scrolls horizontally in narrow panes.
 
 Use either a contextual right-gutter action or focus-revealed edge controls
 for embedded elements. When a spreadsheet is hosted inside clipped bounds,
