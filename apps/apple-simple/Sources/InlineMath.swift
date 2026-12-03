@@ -151,14 +151,14 @@ struct NativeDiagramPreview: View {
     }
     var body: some View {
         if diagram.renderer == "terminal" {
-            NativeInlineTerminal(text: diagram.body, editSource: editSource ?? { buffer.sourceTable = diagram.id })
+            NativeInlineTerminal(text: diagram.body, editSource: editSource ?? { if current { buffer.sourceTable = diagram.id } })
         }
         else if diagram.renderer == "code-model" {
             ZStack(alignment: .topTrailing) {
                 if let architecture { preview(architecture, renderer: "graph") }
                 else { Text(architectureNotice).font(.caption).frame(maxWidth: .infinity, maxHeight: .infinity) }
                 Button("Refresh diagram", systemImage: "arrow.clockwise") { architectureRefresh += 1 }.labelStyle(.iconOnly)
-            }.task(id: "\(architectureRefresh):\(diagram.body)") {
+            }.task(id: [buffer.file.path, String(architectureRefresh), diagram.body]) {
                 let path = buffer.file.path
                 var revision: String?
                 architecture = nil
@@ -172,19 +172,19 @@ struct NativeDiagramPreview: View {
                         var body: [String: Any] = ["uri": nativeDebugURI(path), "script": diagram.body]
                         if let revision { body["revision"] = revision }
                         let result: NativeTableJSON = try await engine.request("POST", "/api/diagram/model", body: body)
-                        guard !Task.isCancelled, current, exactUTF8(path, buffer.file.path) else { return }
+                        guard !Task.isCancelled, exactUTF8(path, buffer.file.path) else { return }
                         if let update = result.object as? [String: Any], let scene = update["scene"] as? [String: Any] {
                             architecture = String(decoding: try JSONSerialization.data(withJSONObject: scene, options: [.sortedKeys]), as: UTF8.self)
                             revision = update["revision"] as? String
                         }
                     } catch {
-                        guard !Task.isCancelled, current else { return }
+                        guard !Task.isCancelled, exactUTF8(path, buffer.file.path) else { return }
                         architectureNotice = error.localizedDescription
                         architecture = nil
                         revision = nil
                     }
                     try? await Task.sleep(for: .milliseconds(2500))
-                } while !Task.isCancelled && current
+                } while !Task.isCancelled && exactUTF8(path, buffer.file.path)
             }
         } else { preview(diagram.body, renderer: diagram.renderer) }
     }

@@ -752,7 +752,7 @@ function ProjectedRustEquation({ span, rect }: { span: RustEquation; rect: Equat
     observer.observe(node);
     void renderRustEquation(node, span).then(measure);
     return () => { live = false; observer.disconnect(); };
-  }, [span]);
+  }, [span.source, span.display]);
   const scale = rect && size && size.width > 0 && size.height > 0
     ? Math.min(1, rect.width / size.width, (rect.height - 1) / size.height) : 0;
   return <span className={span.display ? "simple-rust-block-equation" : "simple-rust-inline-equation"} aria-hidden="true" data-equation={span.source}
@@ -838,18 +838,55 @@ function decodeRustEntry<T>(entries: RustRichEntries, at: number): T {
   return JSON.parse(richDecoder.decode(entries.bytes.subarray(entries.offsets[at], entries.offsets[at + 1]))) as T;
 }
 
-function visibleRustItems<T>(rows: RustVisibleRow[], entries: RustRichEntries | undefined, clip?: Span) {
+// The worker index stays packed. Look up visible entries in the unchanged
+// prefix and the shifted suffix without copying the complete index on input.
+function richSourceChange(before: string, after: string) {
+  let prefix = 0;
+  let oldEnd = before.length, newEnd = after.length;
+  const limit = Math.min(oldEnd, newEnd);
+  const chunk = 4096;
+  while (prefix + chunk <= limit && before.slice(prefix, prefix + chunk) === after.slice(prefix, prefix + chunk)) prefix += chunk;
+  while (prefix < limit && before.charCodeAt(prefix) === after.charCodeAt(prefix)) prefix++;
+  while (oldEnd - chunk >= prefix && newEnd - chunk >= prefix
+    && before.slice(oldEnd - chunk, oldEnd) === after.slice(newEnd - chunk, newEnd)) {
+    oldEnd -= chunk;
+    newEnd -= chunk;
+  }
+  while (oldEnd > prefix && newEnd > prefix && before.charCodeAt(oldEnd - 1) === after.charCodeAt(newEnd - 1)) {
+    oldEnd--;
+    newEnd--;
+  }
+  return { prefix, oldEnd, delta: newEnd - oldEnd };
+}
+
+function visibleRustItems<T extends RustMark | RustRichItem>(
+  rows: RustVisibleRow[], entries: RustRichEntries | undefined, clip?: Span,
+  change?: ReturnType<typeof richSourceChange>,
+) {
   if (!rows.length || !entries?.starts.length) return [];
-  let at = firstRustEntry(entries.starts, Math.max(rows[0].start, clip?.start ?? 0));
   return rows.flatMap(row => {
     const start = Math.max(row.start, clip?.start ?? row.start);
     const end = Math.min(row.end, clip?.end ?? row.end);
     if (start >= end) return [];
-    if (entries.starts[at] < start) at = firstRustEntry(entries.starts, start);
     const items: T[] = [];
-    while (at < entries.starts.length && entries.starts[at] < end) {
-      items.push(decodeRustEntry<T>(entries, at++));
-    }
+    const collect = (from: number, to: number, delta: number, bound: number) => {
+      if (from >= to) return;
+      for (let at = firstRustEntry(entries.starts, from); entries.starts[at] < to; at++) {
+        const item = decodeRustEntry<T>(entries, at);
+        if (item.to > bound) continue;
+        if (delta) {
+          item.from += delta;
+          item.to += delta;
+          if ("contentFrom" in item) item.contentFrom += delta;
+          if ("contentTo" in item) item.contentTo += delta;
+        }
+        items.push(item);
+      }
+    };
+    if (change) {
+      collect(start, Math.min(end, change.prefix), 0, change.prefix);
+      collect(Math.max(start - change.delta, change.oldEnd), end - change.delta, change.delta, Infinity);
+    } else collect(start, end, 0, Infinity);
     return items.length === 0 ? [] : [{ ...row, items }];
   });
 }
@@ -866,7 +903,7 @@ function hasExactRustTable(entries: RustRichEntries, expected: RustTable) {
 function RustRichRail({ buffer, surface }: { buffer: Buffer; surface: RustSurface }) {
   const { text, sourceRevision } = buffer;
   const { path } = buffer.file;
-  const [reading, setReading] = useState<RustRichIndex & { revision: number; path: string; opening: boolean; paragraphs?: Span[] }>();
+  const [reading, setReading] = useState<RustRichIndex & { revision: number; path: string; source: string; opening: boolean; paragraphs?: Span[] }>();
   const [viewportRows, setViewportRows] = useState<{ revision: number; path: string; opening: boolean; rows: RustVisibleRow[];
     visible: ReturnType<typeof visibleRustItems<RustRichItem>>;
     equations: { span: RustEquation; rect: EquationRect }[];
@@ -889,7 +926,8 @@ function RustRichRail({ buffer, surface }: { buffer: Buffer; surface: RustSurfac
           return;
         }
         if (data.kind === "opening" || data.kind === "index") {
-          setReading({ ...data.index, revision: sourceRevision, path, opening: data.kind === "opening" });
+          setReading(previous => data.kind === "opening" && previous?.path === path
+            ? previous : { ...data.index, revision: sourceRevision, path, source: text, opening: data.kind === "opening" });
           if (data.kind === "index" && !prose) finish();
         } else {
           finish();
@@ -905,16 +943,18 @@ function RustRichRail({ buffer, surface }: { buffer: Buffer; surface: RustSurfac
     return () => { retired = true; clearTimeout(timer); worker?.terminate(); };
   }, [buffer, path, text, sourceRevision]);
   useLayoutEffect(() => {
-    const current = reading?.revision === sourceRevision && reading.path === path ? reading : undefined;
+    const current = reading?.path === path ? reading : undefined;
+    const stale = current != null && current.revision !== sourceRevision;
+    const change = stale ? richSourceChange(current.source, text) : undefined;
     if (!table && !current?.items.starts.length && !current?.inlines.starts.length && !current?.marks.starts.length) return;
     const viewport = surface.viewport;
     let pending = 0;
     const measure = () => {
       pending = 0;
       const rows = surface.visibleRows();
-      const authored = visibleRustItems<RustRichItem>(rows, current?.items);
+      const authored = visibleRustItems<RustRichItem>(rows, current?.items, undefined, change);
       const offsets = surface.visiblePreviewOffsets();
-      if (offsets) authored.push(...visibleRustItems<RustEquation>(rows, current?.inlines, offsets));
+      if (offsets) authored.push(...visibleRustItems<RustEquation>(rows, current?.inlines, offsets, change));
       const byVisualRow = new Map<number, typeof authored[number]>();
       for (const { items, ...row } of authored) {
         for (const item of items) {
@@ -933,11 +973,11 @@ function RustRichRail({ buffer, surface }: { buffer: Buffer; surface: RustSurfac
         const rect = span.display ? surface.blockRect(range) : surface.inlineRect(range);
         return rect ? [{ span, rect }] : [];
       }));
-      const marks = (offsets ? visibleRustItems<RustMark>(rows, current?.marks, offsets) : []).flatMap(({ items }) => items.flatMap(span => {
+      const marks = (offsets ? visibleRustItems<RustMark>(rows, current?.marks, offsets, change) : []).flatMap(({ items }) => items.flatMap(span => {
         const rect = surface.inlineRect({ start: span.from, end: span.to });
         return rect ? [{ span, rect }] : [];
       }));
-      setViewportRows({ revision: sourceRevision, path, opening: current?.opening === true, rows, visible, equations, marks });
+      setViewportRows({ revision: sourceRevision, path, opening: stale || current?.opening === true, rows, visible, equations, marks });
     };
     const onViewport = () => { if (!pending) pending = requestAnimationFrame(measure); };
     const observer = new ResizeObserver(onViewport);
@@ -946,7 +986,7 @@ function RustRichRail({ buffer, surface }: { buffer: Buffer; surface: RustSurfac
     const events = ["select", "selectionchange", "keyup", "pointerup", "focus", "blur", "scroll", "compositionstart", "compositionend"];
     for (const event of events) surface.input.addEventListener(event, onViewport);
     const forgetPresence = surface.observePresence(onViewport);
-    onViewport();
+    measure();
     return () => {
       cancelAnimationFrame(pending);
       observer.disconnect();
@@ -974,8 +1014,8 @@ function RustRichRail({ buffer, surface }: { buffer: Buffer; surface: RustSurfac
     {layout?.marks.map(({ span, rect }) =>
       <span key={span.from} aria-hidden="true" className="simple-rust-mark" data-style={span.style}
         style={{ left: rect.x, top: rect.y, width: rect.width, height: rect.height }}>{text.slice(span.contentFrom, span.contentTo)}</span>)}
-    {layout?.equations.map(({ span, rect }) =>
-      <ProjectedRustEquation key={`${sourceRevision}:${span.from}`} span={span} rect={rect} />)}
+    {layout?.equations.map(({ span, rect }, index) =>
+      <ProjectedRustEquation key={JSON.stringify([index, span.source, span.display])} span={span} rect={rect} />)}
     {layout?.visible.map(row => {
       const first = row.items[0];
       const open = panel?.anchor === first.from && panel.revision === sourceRevision ? panel : undefined;

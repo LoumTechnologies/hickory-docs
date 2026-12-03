@@ -427,6 +427,12 @@ public struct EditorStyleIndex: Sendable {
         self.lastPaletteIndex = lastPaletteIndex
     }
 
+    public func retaining(in source: RustEditorSnapshot, map: (Range<Int>) -> Range<Int>?) -> EditorStyleIndex? {
+        EditorStyleIndex(source: source, spans: spans.compactMap { span in
+            map(span.range).map { Span(range: $0, paletteIndex: span.paletteIndex) }
+        })
+    }
+
     fileprivate func firstStyle(endingAfter offset: Int) -> Int {
         var left = 0
         var right = spans.count
@@ -729,7 +735,7 @@ public struct EditorProseIndex: Sendable {
     fileprivate static let wrapUnitLimit = 8192
     private static let paragraphLineLimit = 64
     fileprivate let source: RustEditorSnapshot
-    private let paragraphs: [(authored: Range<Int>, groups: Range<Int>)]
+    fileprivate let paragraphs: [(authored: Range<Int>, groups: Range<Int>)]
     private let groups: [Range<Int>]
     fileprivate let ordered: Bool
 
@@ -986,6 +992,55 @@ private final class EditorPresentation {
         hick_editor_layout_matches(handle, source.handle) == 1
     }
 
+    // The editor has the committed ranges before the parser sees the new
+    // revision. Retain only spans with unchanged bytes and whole-row bounds.
+    func rebased(after edits: [EditorReplacement], onto source: RustEditorSnapshot,
+                 rowHeight: CGFloat, selection: NSRange,
+                 visibleProse: [Range<Int>] = []) -> EditorPresentation? {
+        func map(_ range: Range<Int>) -> Range<Int>? {
+            var delta = 0
+            for edit in edits {
+                if range.upperBound <= edit.range.lowerBound { break }
+                guard range.lowerBound >= edit.range.upperBound else { return nil }
+                delta += edit.text.utf16.count - edit.range.count
+            }
+            return (range.lowerBound + delta)..<(range.upperBound + delta)
+        }
+        func rows(_ lines: Range<Int>) -> Range<Int>? {
+            guard let first = styles.source.line(lines.lowerBound),
+                  let last = styles.source.line(lines.upperBound - 1),
+                  let range = map(first.lowerBound..<last.upperBound),
+                  let start = source.line(at: range.lowerBound),
+                  let end = source.line(at: max(range.lowerBound, range.upperBound - 1)),
+                  source.line(start)?.lowerBound == range.lowerBound,
+                  source.line(end)?.upperBound == range.upperBound else { return nil }
+            return start..<(end + 1)
+        }
+
+        let blocks = blocks.compactMap { block -> EditorBlock? in
+            guard let lines = rows(block.lines),
+                  let start = source.line(at: selection.location),
+                  let end = source.line(at: NSMaxRange(selection)),
+                  !lines.overlaps(start..<(end + 1)) else { return nil }
+            if let id = block.viewID, let makeView = block.makeView {
+                return EditorBlock(lines: lines, height: block.height, viewID: id, makeView: makeView)
+            }
+            return block.draw.map { EditorBlock(lines: lines, height: block.height, draw: $0) }
+        }
+        let inline = inlineViews.values.flatMap { $0 }.compactMap { view -> EditorInlineView? in
+            guard let range = map(view.range), let line = source.line(at: range.lowerBound) else { return nil }
+            return EditorInlineView(line: line, range: range, id: view.id, makeView: view.makeView)
+        }.sorted { $0.range.lowerBound < $1.range.lowerBound }
+        var code = IndexSet()
+        for line in codeLines { if let mapped = rows(line..<(line + 1)) { code.insert(integersIn: mapped) } }
+        let paragraphs = Array(Set(proseIndex.paragraphs.compactMap { rows($0.authored) } + visibleProse))
+            .sorted { $0.lowerBound < $1.lowerBound }
+        guard let styles = styles.retaining(in: source, map: map),
+              let prose = EditorProseIndex(source: source, paragraphs: paragraphs) else { return nil }
+        return EditorPresentation(rowHeight: rowHeight, blocks: blocks, styles: styles, palette: palette,
+                                  inlineViews: inline, codeLines: code, proseIndex: prose)
+    }
+
     func codeWrapRegion(at line: Int, source: RustEditorSnapshot) -> CodeWrapRegion? {
         guard codeLines.contains(line), matches(source) else { return nil }
         if let recentCodeRegion, recentCodeRegion.lines.contains(line) { return recentCodeRegion }
@@ -1202,12 +1257,13 @@ public final class RustEditorView: NSView, NSUserInterfaceValidations, NSDraggin
     }
     /// Changes when the surface installs or retires a full presentation.
     public private(set) var presentationGeneration: UInt64 = 0
+    public var hasPresentation: Bool { presentation != nil }
     private var presentation: EditorPresentation? {
         didSet {
             presentationGeneration &+= 1
             resetLargeCodeScope()
             if presentation != nil { provisionalProse = nil }
-            if let presentation, oldValue?.matches(document.snapshot()) == true {
+            if let presentation {
                 inlineSizes = inlineSizes.filter { presentation.inlineIDs.contains($0.key) }
             } else {
                 let hadViews = !blockViews.isEmpty
@@ -1521,6 +1577,21 @@ public final class RustEditorView: NSView, NSUserInterfaceValidations, NSDraggin
         return true
     }
 
+    /// A reconciled projection may reuse the current mounted attachment,
+    /// after its host checks the content against the new parse.
+    public func mountedBlock(at line: Int) -> (id: String, view: NSView)? {
+        guard let presentation, let row = presentation.row(forLine: line), row.is_block == 1,
+              row.first_line == line, let id = presentation.blocks[row.block_index].viewID,
+              let view = blockViews[id] else { return nil }
+        return (id, view)
+    }
+
+    public func mountedInline(line: Int, range: Range<Int>) -> (id: String, view: NSView)? {
+        guard let id = presentation?.inlineViews[line]?.first(where: { $0.range == range })?.id,
+              let view = blockViews[id] else { return nil }
+        return (id, view)
+    }
+
     /// Install colors for an exact source snapshot without changing row layout.
     @discardableResult
     public func presentForeground(_ styles: EditorStyleIndex?, palette: [NSColor] = []) -> Bool {
@@ -1597,7 +1668,7 @@ public final class RustEditorView: NSView, NSUserInterfaceValidations, NSDraggin
                     let mount = UUID()
                     self?.inlineMounts[attachment.id] = mount
                     return attachment.makeView { size in
-                        Task { @MainActor [weak self] in self?.measureInlineView(attachment, mount: mount, size: size, source: snapshot) }
+                        Task { @MainActor [weak self] in self?.measureInlineView(attachment.id, mount: mount, size: size) }
                     }
                 }, inlineSizes[attachment.id] != nil)
             }
@@ -1653,9 +1724,9 @@ public final class RustEditorView: NSView, NSUserInterfaceValidations, NSDraggin
         }
     }
 
-    private func measureInlineView(_ attachment: EditorInlineView, mount: UUID, size: CGSize, source: RustEditorSnapshot) {
-        let id = attachment.id
-        guard inlineMounts[id] == mount, let presentation, presentation.matches(source), presentation.inlineIDs.contains(id),
+    private func measureInlineView(_ id: String, mount: UUID, size: CGSize) {
+        guard inlineMounts[id] == mount, let presentation, presentation.matches(document.snapshot()),
+              let attachment = presentation.inlineViews.values.lazy.flatMap({ $0 }).first(where: { $0.id == id }),
               size.width.isFinite, size.height.isFinite, size.width > 0, size.height > 0 else { return }
         let width = ceil(size.width * min(1, rowHeight / size.height))
         let measured = CGSize(width: max(1, width), height: min(rowHeight, size.height))
@@ -3986,18 +4057,23 @@ public final class RustEditorView: NSView, NSUserInterfaceValidations, NSDraggin
                 }
             }
         }
-        if let presentation, !presentation.matches(current) {
-            self.presentation = nil
+        let nextSelection = selection ?? NSRange(location: inserted.upperBound, length: 0)
+        updateSelection(nextSelection, in: current)
+        if let presentation {
+            self.presentation = presentation.rebased(after: [EditorReplacement(range: range, text: text)],
+                                                      onto: current, rowHeight: rowHeight, selection: nextSelection,
+                                                      visibleProse: retainedProse)
         }
         foreground = nil
-        updateSelection(selection ?? NSRange(location: inserted.upperBound, length: 0), in: current)
         resizeDocument()
         if let clip, let firstOffset {
             let moved = firstOffset < range.lowerBound ? firstOffset
                 : firstOffset < range.upperBound ? range.lowerBound : firstOffset + inserted.count - range.count
             if let first = current.line(at: moved) {
-                let top = CGFloat(first) * rowHeight
-                let within = min(rowHeight - 1, max(0, origin.y - firstTop))
+                let row = displayRow(line: first)
+                let top = row.map { EditorPresentation.points($0.top) } ?? CGFloat(first) * rowHeight
+                let height = row.map { EditorPresentation.points($0.height) } ?? rowHeight
+                let within = min(height - 1, max(0, origin.y - firstTop))
                 clip.scroll(to: NSPoint(x: origin.x, y: min(top + within, max(0, frame.height - clip.bounds.height))))
                 enclosingScrollView?.reflectScrolledClipView(clip)
             }
@@ -4078,9 +4154,9 @@ public final class RustEditorView: NSView, NSUserInterfaceValidations, NSDraggin
 
         guard let update = document.replace(edits, in: base) else { return false }
         let current = document.snapshot()
-        presentation = nil
-        foreground = nil
         updateSelection(selection, in: current)
+        presentation = presentation?.rebased(after: edits, onto: current, rowHeight: rowHeight, selection: selection)
+        foreground = nil
         resizeDocument()
         if let clip, let anchorOffset {
             var delta = 0

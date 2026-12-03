@@ -111,13 +111,38 @@ struct InlineTable: Identifiable, Sendable {
     var preferredHeight: CGFloat? = nil
     var height: CGFloat { preferredHeight ?? min(420, CGFloat(rows.count + 1) * 30 + 2) }
 }
+struct InlinePresentationChange {
+    let prefix: Int
+    let end: Int
+    let delta: Int
+
+    init(from old: NSString, to new: NSString) {
+        var prefix = 0, suffix = 0
+        while prefix < min(old.length, new.length), old.character(at: prefix) == new.character(at: prefix) { prefix += 1 }
+        while suffix < min(old.length, new.length) - prefix,
+              old.character(at: old.length - suffix - 1) == new.character(at: new.length - suffix - 1) { suffix += 1 }
+        self.prefix = prefix
+        end = old.length - suffix
+        delta = new.length - old.length
+    }
+
+    func map(_ range: NSRange) -> NSRange? {
+        if NSMaxRange(range) <= prefix { return range }
+        if range.location >= end { return NSRange(location: range.location + delta, length: range.length) }
+        return nil
+    }
+}
+
 func tablePresentation(_ snapshot: InlineSnapshot, source: String) -> InlineSnapshot {
     if exactUTF8(snapshot.source,source) { return snapshot }
-    let old = Array(snapshot.source.utf16), new = Array(source.utf16)
-    var prefix = 0, suffix = 0
-    while prefix < min(old.count, new.count), old[prefix] == new[prefix] { prefix += 1 }
-    while suffix < min(old.count, new.count) - prefix, old[old.count - suffix - 1] == new[new.count - suffix - 1] { suffix += 1 }
-    let end = old.count - suffix, delta = new.count - old.count, text = source as NSString
+    guard !snapshot.cells.isEmpty || !snapshot.gridOverrides.isEmpty || !snapshot.diagrams.isEmpty ||
+          !snapshot.equations.isEmpty || !snapshot.marks.isEmpty || !snapshot.blockLines.isEmpty else {
+        return InlineSnapshot(source: source)
+    }
+    let text = source as NSString
+    let change = InlinePresentationChange(from: snapshot.source as NSString, to: text)
+    let prefix = change.prefix, end = change.end, delta = change.delta
+    let new = source.utf16
     var result = InlineSnapshot(source: source)
     // Preserve a changed grid's anchor until the background scanner supplies new cells.
     // These old rows grant no write authority; the host edits the exact new range.
@@ -125,7 +150,7 @@ func tablePresentation(_ snapshot: InlineSnapshot, source: String) -> InlineSnap
         let tail = NSMaxRange(table.range)
         let insertionAfterNewline = prefix == end && prefix >= tail && prefix - tail <= 2 && (snapshot.source as NSString).substring(with: NSRange(location: tail, length: prefix - tail)).allSatisfy { $0 == "\r" || $0 == "\n" }
         guard prefix >= table.range.location, (end <= tail || insertionAfterNewline), end >= table.range.location,
-              ((snapshot.source as NSString).substring(with: NSRange(location: prefix, length: end - prefix)) + (source as NSString).substring(with: NSRange(location: prefix, length: new.count - suffix - prefix))).contains(where: { "\n,|".contains($0) }) else { return nil }
+              ((snapshot.source as NSString).substring(with: NSRange(location: prefix, length: end - prefix)) + (source as NSString).substring(with: NSRange(location: prefix, length: end + delta - prefix))).contains(where: { "\n,|".contains($0) }) else { return nil }
         var table = table; table.range.length += delta
         return table.range.length > 0 ? table : nil
     }
@@ -135,7 +160,7 @@ func tablePresentation(_ snapshot: InlineSnapshot, source: String) -> InlineSnap
         if NSMaxRange(cell.range) <= prefix { }
         else if cell.range.location >= end { cell.range.location += delta }
         else if cell.range.location <= prefix, NSMaxRange(cell.range) >= end,
-                !new[prefix..<(new.count - suffix)].contains(10) { cell.range.length += delta }
+                !text.substring(with: NSRange(location: prefix, length: end + delta - prefix)).utf16.contains(10) { cell.range.length += delta }
         else { return nil }
         guard cell.range.location >= 0, cell.range.length >= 0, NSMaxRange(cell.range) <= text.length else { return nil }
         cell.line = inlineLineAt(cell.range.location, starts: result.lineStarts)
@@ -146,12 +171,44 @@ func tablePresentation(_ snapshot: InlineSnapshot, source: String) -> InlineSnap
         return cell
     }
     result.diagrams = snapshot.diagrams.compactMap { diagram in
+        guard let range = change.map(diagram.range) else { return nil }
         var diagram = diagram
-        if NSMaxRange(diagram.range) <= prefix { }
-        else if diagram.range.location >= end { diagram.range.location += delta }
-        else { return nil }
-        diagram.line = inlineLineAt(diagram.range.location, starts: result.lineStarts)
+        diagram.range = range
+        diagram.line = inlineLineAt(range.location, starts: result.lineStarts)
         return diagram
+    }
+    result.equations = snapshot.equations.compactMap { equation in
+        guard let rendered = change.map(equation.renderedRange) else { return nil }
+        var equation = equation
+        let delta = rendered.location - equation.renderedRange.location
+        equation.range.location += delta
+        equation.presentationRange = rendered
+        equation.line = inlineLineAt(rendered.location, starts: result.lineStarts)
+        return equation
+    }
+    result.marks = snapshot.marks.compactMap { mark in
+        change.map(mark.range).map { InlineMark(kind: mark.kind, range: $0, level: mark.level) }
+    }
+    let quotes = Dictionary(grouping: snapshot.blockLines.compactMap { line in
+        line.quoteStart.map { ($0, line.range) }
+    }, by: { $0.0 })
+    let retainedQuotes = quotes.compactMapValues { lines -> Int? in
+        guard let first = lines.first?.1, let last = lines.last?.1,
+              let mapped = change.map(NSUnionRange(first, last)) else { return nil }
+        return mapped.location + lines[0].0 - first.location
+    }
+    result.blockLines = snapshot.blockLines.compactMap { line in
+        guard let range = change.map(line.range) else { return nil }
+        let quote = line.quoteStart.flatMap { retainedQuotes[$0] }
+        guard line.quoteStart == nil || quote != nil else { return nil }
+        var line = line
+        line.range = range
+        line.quoteStart = quote
+        line.quotePrefix = line.quotePrefix.flatMap(change.map)
+        line.markers = line.markers.compactMap { marker in
+            change.map(marker.range).map { MarkdownMarker(range: $0, label: marker.label) }
+        }
+        return line
     }
     return result
 }

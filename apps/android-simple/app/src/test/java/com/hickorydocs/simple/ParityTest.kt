@@ -1342,6 +1342,37 @@ class ParityTest {
         assertEquals("Before \$x^2\$",text.lineSequence().first())
     }
 
+    @org.junit.Test fun richMarkupFollowsLineShiftsBeforeParsing() {
+        val source = listOf(
+            "Before 😀", "", "> First", "> Second", "", "| A | B |", "| --- | --- |", "| x | 2 |", "",
+            "An equation \$x^2\$.", "", "<h:diagram>", "graph TD; A-->B", "</h:diagram>", "",
+            "```python", "return 42", "```", "", "```diff", "+new", "```"
+        ).joinToString("\n")
+        val parsed = computeInlineMarkup(source, "blocks.md")
+        assertEquals(1, parsed.equations.size)
+        assertEquals(1, parsed.diagrams.size)
+        assertEquals(1, inlineTables(parsed).size)
+        assertEquals(2, parsed.blockLines.count { it.quoteStart != null })
+        assertTrue(parsed.marks.any { it.kind == "syntax-keyword" })
+        assertTrue(parsed.marks.any { it.kind == "diff-add" })
+
+        val moved = tablePresentation(parsed, "\r\n" + source)
+        assertEquals(parsed.equations.map { it.from + 2 }, moved.equations.map { it.from })
+        assertEquals(parsed.diagrams.map { it.line + 1 }, moved.diagrams.map { it.line })
+        assertEquals(inlineTables(parsed).map { it.from + 2 }, inlineTables(moved).map { it.from })
+        assertEquals(parsed.blockLines.mapNotNull { it.quoteStart?.plus(2) }, moved.blockLines.mapNotNull { it.quoteStart })
+        assertEquals(parsed.marks, moved.marks.map { it.copy(from = it.from - 2, to = it.to - 2) })
+        val restored = tablePresentation(moved, source)
+        assertEquals(parsed.equations, restored.equations)
+        assertEquals(parsed.marks, restored.marks)
+
+        val changed = tablePresentation(parsed, source.replace("x^2", "z^3"))
+        assertTrue(changed.equations.isEmpty())
+        assertEquals(1, changed.diagrams.size)
+        assertTrue(changed.debug.code.isEmpty())
+        assertTrue(changed.links.isEmpty())
+    }
+
     @org.junit.Test fun tablePresentationSurvivesPendingParse() {
         // Contract: .hickory-source/frontends/contract.md
         val source = "Before\n\n| A | B |\n| --- | --- |\n| café 😀 | 2 |\n\nAfter"

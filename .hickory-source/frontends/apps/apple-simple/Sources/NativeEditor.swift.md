@@ -1411,6 +1411,7 @@ private struct EquationLayout: Equatable {
     private var equationViews: [Int: EquationHost] = [:]
     private var equationSource = ""
     private var mathSource = ""
+    private var mathEquations: [Int: InlineEquation] = [:]
     private var mathViews: [Int: EquationHost] = [:]
     private var mathMeasurements: [Int: CGSize] = [:]
     private var mathRequests: [Int: UUID] = [:]
@@ -1425,7 +1426,6 @@ private struct EquationLayout: Equatable {
     #else
     private var tableViews: [Int: UIHostingController<NativeTableGrid>] = [:]
     #endif
-    private var paintedInlineSource = ""
     private var hadInlineFonts = false
     private var wheelMonitor: Any?
     private weak var wheelOwner: NSScrollView?
@@ -1690,7 +1690,7 @@ private struct EquationLayout: Equatable {
         if !hidden,!text.hasMarkedText(),text.selectedRanges.count==1,let replacementString,buffer.snippets.active != nil,buffer.snippets.input(source:text.string,range:affectedCharRange,text:replacementString) != nil{return false}
         unfoldAll(); return !hidden
     }
-    func textDidChange(_ notification: Notification) { if !buffer.applyingMulti { buffer.clearMulti() }; unfoldAll(); buffer.selection = text.selectedRange(); buffer.text = text.string; presentMarkdown(); measureDebugLines() }
+    func textDidChange(_ notification: Notification) { if !buffer.applyingMulti { buffer.clearMulti() }; unfoldAll(); buffer.selection = text.selectedRange(); buffer.text = text.string; paint(buffer.language.map { rebaseNativeTokens($0.tokens, from: $0.tokenSource, to: text.string) } ?? [], source: text.string); measureDebugLines() }
     func textViewDidChangeSelection(_ notification: Notification) {
         if let equation = folding.equations.first(where: { text.selectedRange().location > $0.range.location && NSLocationInRange(text.selectedRange().location, $0.range) }) {
             buffer.sourceTable = buffer.inlineMarkup.equations.first { $0.renderedRange == equation.range }?.id
@@ -1703,7 +1703,8 @@ private struct EquationLayout: Equatable {
         presentMarkdown()
     }
     func presentMarkdown() {
-        let snapshot = buffer.inlineMarkup
+        refreshPresentation(source: text.string)
+        let snapshot = tableSnapshot
         let carets = text.selectedRanges.map(\.rangeValue).filter { $0.length == 0 }.map(\.location)
         let glyphs = exactUTF8(snapshot.source, text.string) ? snapshot.markdownGlyphs(carets: carets) : [:]
         if let manager = text.layoutManager { folding.presentMarkdown(glyphs, in: manager) }
@@ -1823,34 +1824,43 @@ private struct EquationLayout: Equatable {
         buffer.centerEquationSource(storage, previous: &centeredMath, baseStyle: style)
         let manager = text.layoutManager!, container = text.textContainer!
         let previous = folding.equations
-        if !exactUTF8(mathSource,source) {
-            for host in mathViews.values { host.removeFromSuperview() }
-            mathViews = [:]; mathMeasurements = [:]; mathRequests = [:]; mathSource = source
-        }
-        let equations = exactUTF8(buffer.inlineMarkup.source,source) ? buffer.inlineMarkup.equations.filter { equation in
+        let equations = tableSnapshot.equations.filter { equation in
             equation.id != buffer.sourceTable && NSMaxRange(equation.renderedRange) <= storage.length &&
                 !folding.ranges.contains(where: { NSIntersectionRange($0, equation.renderedRange).length > 0 })
-        } : []
-        let live = Set(equations.map(\.id))
-        for id in Array(mathViews.keys) where !live.contains(id) {
-            mathMeasurements.removeValue(forKey: id); mathRequests.removeValue(forKey: id)
-            if let host = mathViews.removeValue(forKey: id) { host.removeFromSuperview() }
         }
+        let current = Dictionary(uniqueKeysWithValues: equations.map { ($0.id, $0) })
+        let change = exactUTF8(mathSource, source) ? nil
+            : InlinePresentationChange(from: mathSource as NSString, to: source as NSString)
+        let previousViews = mathViews, previousSizes = mathMeasurements, previousRequests = mathRequests
+        mathViews = [:]; mathMeasurements = [:]; mathRequests = [:]
+        for (id, host) in previousViews {
+            if let old = mathEquations[id],
+               let moved = change == nil ? old.renderedRange : change?.map(old.renderedRange),
+               let next = current[old.id + moved.location - old.renderedRange.location],
+               moved == next.renderedRange, exactUTF8(old.body, next.body), old.displayBlock == next.displayBlock {
+                mathViews[next.id] = host
+                mathMeasurements[next.id] = previousSizes[id]
+                mathRequests[next.id] = previousRequests[id]
+            } else { host.removeFromSuperview() }
+        }
+        mathEquations = current
+        mathSource = source
         for equation in equations where mathViews[equation.id] == nil {
             let request = UUID(); mathRequests[equation.id] = request
             let preview = AnyView(NativeMathView(source: equation.body, inline: !equation.displayBlock, onSize: { [weak self] size in
-                guard let self, exactUTF8(self.mathSource,source), exactUTF8(self.buffer.text,source),
-                      self.buffer.sourceTable != equation.id, self.mathRequests[equation.id] == request else { return }
-                if self.mathMeasurements[equation.id] != size {
-                    self.mathMeasurements[equation.id] = size
+                guard let self, let id = self.mathRequests.first(where: { $0.value == request })?.key,
+                      exactUTF8(self.mathSource, self.buffer.text), self.buffer.sourceTable != id else { return }
+                if self.mathMeasurements[id] != size {
+                    self.mathMeasurements[id] = size
                     self.measureDebugLines()
                 }
             }).overlay {
                 Rectangle().fill(.clear).contentShape(Rectangle())
                     .onTapGesture(count: 2, coordinateSpace: .local) { [weak self] point in
-                        guard let self, self.mathRequests[equation.id] == request else { return }
-                        let width = self.mathViews[equation.id]?.frame.width ?? 1
-                        guard self.buffer.toggleEquationSource(equation.id, in: source) else { return }
+                        guard let self, let id = self.mathRequests.first(where: { $0.value == request })?.key,
+                              let equation = self.mathEquations[id] else { return }
+                        let width = self.mathViews[id]?.frame.width ?? 1
+                        guard self.buffer.toggleEquationSource(id, in: self.mathSource) else { return }
                         let offset = equationSourceCaret(equation, fraction: point.x / max(1, width))
                         _ = self.text.window?.makeFirstResponder(self.text)
                         self.text.setSelectedRange(NSRange(location: offset, length: 0))
@@ -1858,8 +1868,8 @@ private struct EquationLayout: Equatable {
                     .accessibilityLabel("Equation")
                     .accessibilityAddTraits(.isButton)
                     .accessibilityAction { [weak self] in
-                        guard let self, self.mathRequests[equation.id] == request else { return }
-                        _ = self.buffer.toggleEquationSource(equation.id, in: source)
+                        guard let self, let id = self.mathRequests.first(where: { $0.value == request })?.key else { return }
+                        _ = self.buffer.toggleEquationSource(id, in: self.mathSource)
                     }
             })
             let host = EquationHost(rootView: preview); host.identifier = NSUserInterfaceItemIdentifier("equation:\(equation.id)")
@@ -1950,6 +1960,19 @@ private struct EquationLayout: Equatable {
         let diagrams = !buffer.tableSourceVisible ? tableSnapshot.diagrams.filter { $0.id != buffer.sourceTable } : []
         let changed = diagrams.map(\.range) != folding.diagrams.map(\.range)
         if !exactUTF8(diagramSource,source) || diagramAnchor != buffer.sourceTable || changed {
+            if !exactUTF8(diagramSource, source) {
+                let change = InlinePresentationChange(from: diagramSource as NSString, to: source as NSString)
+                let previous = diagramViews, previousSizes = buffer.diagramSizes
+                let current = Set(diagrams.map(\.range))
+                diagramViews = [:]
+                for old in folding.diagrams {
+                    guard let host = previous[old.id] else { continue }
+                    if let range = change.map(old.range), current.contains(range) {
+                        diagramViews[range.location] = host
+                        buffer.diagramSizes[range.location] = previousSizes[old.id]
+                    } else { host.removeFromSuperview() }
+                }
+            }
             diagramSource = source; diagramAnchor = buffer.sourceTable
             storage.beginEditing()
             let tabs = NSMutableParagraphStyle()
@@ -2009,15 +2032,35 @@ private struct EquationLayout: Equatable {
             scroll.reflectScrolledClipView(scroll.contentView)
         }
     }
+    private func refreshPresentation(source: String) {
+        if exactUTF8(buffer.inlineMarkup.source, source) { tableSnapshot = buffer.inlineMarkup }
+        else if !exactUTF8(tableSnapshot.source, source) { tableSnapshot = tablePresentation(tableSnapshot, source: source) }
+    }
+
     private func presentTables() {
         let restore = preserveViewport(); defer { restore() }
         let source = text.string
         let storage = text.textStorage!
         let parseCurrent = exactUTF8(buffer.inlineMarkup.source,source)
-        if parseCurrent { tableSnapshot = buffer.inlineMarkup }
-        else if tableSnapshot.cells.isEmpty && tableSnapshot.gridOverrides.isEmpty && tableSnapshot.diagrams.isEmpty {
-            tableSnapshot = InlineSnapshot(source: source)
-        } else { tableSnapshot = tablePresentation(tableSnapshot, source: source) }
+        refreshPresentation(source: source)
+        if !exactUTF8(tableSource, source) {
+            let change = InlinePresentationChange(from: tableSource as NSString, to: source as NSString)
+            let previous = tableViews, previousHeights = buffer.tableHeights
+            tableViews = [:]
+            let currentTables = inlineTables(tableSnapshot)
+            let current = Set(currentTables.map(\.range))
+            let currentIDs = Set(currentTables.map(\.id))
+            for old in folding.tables {
+                guard let host = previous[old.id] else { continue }
+                if let range = change.map(old.range), current.contains(range) {
+                    tableViews[range.location] = host
+                    if let height = previousHeights[old.id] { buffer.tableHeights[range.location] = height }
+                } else if currentIDs.contains(old.id), tableViews[old.id] == nil {
+                    // An in-grid edit already has a guarded transaction and may retain its editor.
+                    tableViews[old.id] = host
+                } else { host.removeFromSuperview() }
+            }
+        }
         let tables: [InlineTable] = !buffer.tableSourceVisible ? inlineTables(tableSnapshot).filter { $0.id != buffer.sourceTable }.map { value in var value = value; value.preferredHeight = buffer.tableHeights[value.id]; return value } : []
         let geometryChanged = folding.tables.map { [$0.range.location, $0.range.length, Int($0.height)] } != tables.map { [$0.range.location, $0.range.length, Int($0.height)] }
         if !exactUTF8(tableSource,source) || tableSourceVisible != buffer.tableSourceVisible || sourceTable != buffer.sourceTable || geometryChanged || tableParseCurrent != parseCurrent {
@@ -2074,29 +2117,25 @@ private struct EquationLayout: Equatable {
         storage.beginEditing()
         storage.addAttribute(.foregroundColor, value: NSColor.textColor, range: NSRange(location: 0, length: storage.length))
         // Foreground colors reset on every paint, including provider-only refreshes.
-        let currentMarkup = exactUTF8(buffer.inlineMarkup.source, source)
-        let hasInlineMarks = !buffer.inlineMarkup.marks.isEmpty
-        if currentMarkup {
-            for mark in buffer.inlineMarkup.marks where mark.kind.hasPrefix("syntax-") && NSMaxRange(mark.range) <= storage.length {
-                let color: NSColor
-                switch mark.kind {
-                case "syntax-keyword": color = .systemPurple
-                case "syntax-string": color = .systemGreen
-                case "syntax-number": color = .systemOrange
-                default: color = .secondaryLabelColor
-                }
-                storage.addAttribute(.foregroundColor, value: color, range: mark.range)
+        let hasInlineMarks = !tableSnapshot.marks.isEmpty
+        for mark in tableSnapshot.marks where mark.kind.hasPrefix("syntax-") && NSMaxRange(mark.range) <= storage.length {
+            let color: NSColor
+            switch mark.kind {
+            case "syntax-keyword": color = .systemPurple
+            case "syntax-string": color = .systemGreen
+            case "syntax-number": color = .systemOrange
+            default: color = .secondaryLabelColor
             }
+            storage.addAttribute(.foregroundColor, value: color, range: mark.range)
         }
         for token in tokens where NSMaxRange(token.range) <= storage.length {
             storage.addAttribute(.foregroundColor, value: NativeSemanticColor(token.kind).color, range: token.range)
         }
-        if currentMarkup, hasInlineMarks || hadInlineFonts,
-           !exactUTF8(paintedInlineSource, source) || hasInlineMarks != hadInlineFonts {
+        if hasInlineMarks || hadInlineFonts {
             storage.addAttribute(.font, value: NSFont.monospacedSystemFont(ofSize: 13, weight: .regular), range: NSRange(location: 0, length: storage.length))
             storage.removeAttribute(.backgroundColor, range: NSRange(location: 0, length: storage.length))
             if hasInlineMarks {
-                for mark in buffer.inlineMarkup.marks where NSMaxRange(mark.range) <= storage.length {
+                for mark in tableSnapshot.marks where NSMaxRange(mark.range) <= storage.length {
                     let font: NSFont
                     switch mark.kind {
                     case "heading": font = .systemFont(ofSize: CGFloat(max(14, 25 - mark.level * 2)), weight: .semibold)
@@ -2110,7 +2149,7 @@ private struct EquationLayout: Equatable {
                     if mark.kind == "diff-add" || mark.kind == "diff-remove" { storage.addAttribute(.backgroundColor, value: (mark.kind == "diff-add" ? NSColor.systemGreen : NSColor.systemRed).withAlphaComponent(0.15), range: mark.range) }
                 }
             }
-            paintedInlineSource = source; hadInlineFonts = hasInlineMarks
+            hadInlineFonts = hasInlineMarks
         }
         storage.endEditing(); text.typingAttributes[.foregroundColor] = NSColor.textColor
         presentTables()
@@ -2215,6 +2254,7 @@ import UIKit
     private var equationViews: [Int: EquationHost] = [:]
     private var equationSource = ""
     private var mathSource = ""
+    private var mathEquations: [Int: InlineEquation] = [:]
     private var mathViews: [Int: EquationHost] = [:]
     private var mathMeasurements: [Int: CGSize] = [:]
     private var mathRequests: [Int: UUID] = [:]
@@ -2229,7 +2269,6 @@ import UIKit
     #else
     private var tableViews: [Int: UIHostingController<NativeTableGrid>] = [:]
     #endif
-    private var paintedInlineSource = ""
     private var hadInlineFonts = false
     let buffer: DocumentBuffer
     init(_ buffer: DocumentBuffer) {
@@ -2630,7 +2669,7 @@ import UIKit
         }
         return UIMenu(children: [open] + suggestedActions)
     }
-    func textViewDidChange(_ textView: UITextView) { if !buffer.applyingMulti { buffer.clearMulti() }; unfoldAll(); buffer.selection = textView.selectedRange; buffer.text = textView.text; presentMarkdown(); measureDebugLines() }
+    func textViewDidChange(_ textView: UITextView) { if !buffer.applyingMulti { buffer.clearMulti() }; unfoldAll(); buffer.selection = textView.selectedRange; buffer.text = textView.text; paint(buffer.language.map { rebaseNativeTokens($0.tokens, from: $0.tokenSource, to: textView.text) } ?? [], source: textView.text); measureDebugLines() }
     func textViewDidChangeSelection(_ textView: UITextView) {
         if let equation = folding.equations.first(where: { textView.selectedRange.location > $0.range.location && NSLocationInRange(textView.selectedRange.location, $0.range) }) {
             buffer.sourceTable = buffer.inlineMarkup.equations.first { $0.renderedRange == equation.range }?.id
@@ -2643,7 +2682,8 @@ import UIKit
         presentMarkdown()
     }
     func presentMarkdown() {
-        let snapshot = buffer.inlineMarkup, selection = text.selectedRange
+        refreshPresentation(source: text.text ?? "")
+        let snapshot = tableSnapshot, selection = text.selectedRange
         let carets = selection.length == 0 ? [selection.location] : []
         let glyphs = exactUTF8(snapshot.source, text.text ?? "") ? snapshot.markdownGlyphs(carets: carets) : [:]
         folding.presentMarkdown(glyphs, in: sourceLayoutManager)
@@ -2693,34 +2733,43 @@ import UIKit
         buffer.centerEquationSource(storage, previous: &centeredMath, baseStyle: style)
         let manager = text.layoutManager, container = text.textContainer
         let previous = folding.equations
-        if !exactUTF8(mathSource,source) {
-            for host in mathViews.values { host.view.removeFromSuperview() }
-            mathViews = [:]; mathMeasurements = [:]; mathRequests = [:]; mathSource = source
-        }
-        let equations = exactUTF8(buffer.inlineMarkup.source,source) ? buffer.inlineMarkup.equations.filter { equation in
+        let equations = tableSnapshot.equations.filter { equation in
             equation.id != buffer.sourceTable && NSMaxRange(equation.renderedRange) <= storage.length &&
                 !folding.ranges.contains(where: { NSIntersectionRange($0, equation.renderedRange).length > 0 })
-        } : []
-        let live = Set(equations.map(\.id))
-        for id in Array(mathViews.keys) where !live.contains(id) {
-            mathMeasurements.removeValue(forKey: id); mathRequests.removeValue(forKey: id)
-            if let host = mathViews.removeValue(forKey: id) { host.view.removeFromSuperview() }
         }
+        let current = Dictionary(uniqueKeysWithValues: equations.map { ($0.id, $0) })
+        let change = exactUTF8(mathSource, source) ? nil
+            : InlinePresentationChange(from: mathSource as NSString, to: source as NSString)
+        let previousViews = mathViews, previousSizes = mathMeasurements, previousRequests = mathRequests
+        mathViews = [:]; mathMeasurements = [:]; mathRequests = [:]
+        for (id, host) in previousViews {
+            if let old = mathEquations[id],
+               let moved = change == nil ? old.renderedRange : change?.map(old.renderedRange),
+               let next = current[old.id + moved.location - old.renderedRange.location],
+               moved == next.renderedRange, exactUTF8(old.body, next.body), old.displayBlock == next.displayBlock {
+                mathViews[next.id] = host
+                mathMeasurements[next.id] = previousSizes[id]
+                mathRequests[next.id] = previousRequests[id]
+            } else { host.view.removeFromSuperview() }
+        }
+        mathEquations = current
+        mathSource = source
         for equation in equations where mathViews[equation.id] == nil {
             let request = UUID(); mathRequests[equation.id] = request
             let preview = AnyView(NativeMathView(source: equation.body, inline: !equation.displayBlock, onSize: { [weak self] size in
-                guard let self, exactUTF8(self.mathSource,source), exactUTF8(self.buffer.text,source),
-                      self.buffer.sourceTable != equation.id, self.mathRequests[equation.id] == request else { return }
-                if self.mathMeasurements[equation.id] != size {
-                    self.mathMeasurements[equation.id] = size
+                guard let self, let id = self.mathRequests.first(where: { $0.value == request })?.key,
+                      exactUTF8(self.mathSource, self.buffer.text), self.buffer.sourceTable != id else { return }
+                if self.mathMeasurements[id] != size {
+                    self.mathMeasurements[id] = size
                     self.measureDebugLines()
                 }
             }).overlay {
                 Rectangle().fill(.clear).contentShape(Rectangle())
                     .onTapGesture(count: 2, coordinateSpace: .local) { [weak self] point in
-                        guard let self, self.mathRequests[equation.id] == request else { return }
-                        let width = self.mathViews[equation.id]?.view.frame.width ?? 1
-                        guard self.buffer.toggleEquationSource(equation.id, in: source) else { return }
+                        guard let self, let id = self.mathRequests.first(where: { $0.value == request })?.key,
+                              let equation = self.mathEquations[id] else { return }
+                        let width = self.mathViews[id]?.view.frame.width ?? 1
+                        guard self.buffer.toggleEquationSource(id, in: self.mathSource) else { return }
                         let offset = equationSourceCaret(equation, fraction: point.x / max(1, width))
                         _ = self.text.becomeFirstResponder()
                         self.text.selectedRange = NSRange(location: offset, length: 0)
@@ -2728,8 +2777,8 @@ import UIKit
                     .accessibilityLabel("Equation")
                     .accessibilityAddTraits(.isButton)
                     .accessibilityAction { [weak self] in
-                        guard let self, self.mathRequests[equation.id] == request else { return }
-                        _ = self.buffer.toggleEquationSource(equation.id, in: source)
+                        guard let self, let id = self.mathRequests.first(where: { $0.value == request })?.key else { return }
+                        _ = self.buffer.toggleEquationSource(id, in: self.mathSource)
                     }
             })
             let host = EquationHost(rootView: preview); host.view.accessibilityIdentifier = "equation:\(equation.id)"
@@ -2819,6 +2868,19 @@ import UIKit
         let diagrams = !buffer.tableSourceVisible ? tableSnapshot.diagrams.filter { $0.id != buffer.sourceTable } : []
         let changed = diagrams.map(\.range) != folding.diagrams.map(\.range)
         if !exactUTF8(diagramSource,source) || diagramAnchor != buffer.sourceTable || changed {
+            if !exactUTF8(diagramSource, source) {
+                let change = InlinePresentationChange(from: diagramSource as NSString, to: source as NSString)
+                let previous = diagramViews, previousSizes = buffer.diagramSizes
+                let current = Set(diagrams.map(\.range))
+                diagramViews = [:]
+                for old in folding.diagrams {
+                    guard let host = previous[old.id] else { continue }
+                    if let range = change.map(old.range), current.contains(range) {
+                        diagramViews[range.location] = host
+                        buffer.diagramSizes[range.location] = previousSizes[old.id]
+                    } else { host.view.removeFromSuperview() }
+                }
+            }
             diagramSource = source; diagramAnchor = buffer.sourceTable
             storage.beginEditing()
             let tabs = NSMutableParagraphStyle()
@@ -2869,13 +2931,35 @@ import UIKit
             text.setContentOffset(CGPoint(x: viewport.x, y: max(-text.adjustedContentInset.top, viewport.y + after - before)), animated: false)
         }
     }
+    private func refreshPresentation(source: String) {
+        if exactUTF8(buffer.inlineMarkup.source, source) { tableSnapshot = buffer.inlineMarkup }
+        else if !exactUTF8(tableSnapshot.source, source) { tableSnapshot = tablePresentation(tableSnapshot, source: source) }
+    }
+
     private func presentTables() {
         let restore = preserveViewport(); defer { restore() }
         let source = text.text ?? ""
         let storage = text.textStorage
         let parseCurrent = exactUTF8(buffer.inlineMarkup.source,source)
-        if parseCurrent { tableSnapshot = buffer.inlineMarkup }
-        else { tableSnapshot = tablePresentation(tableSnapshot, source: source) }
+        refreshPresentation(source: source)
+        if !exactUTF8(tableSource, source) {
+            let change = InlinePresentationChange(from: tableSource as NSString, to: source as NSString)
+            let previous = tableViews, previousHeights = buffer.tableHeights
+            tableViews = [:]
+            let currentTables = inlineTables(tableSnapshot)
+            let current = Set(currentTables.map(\.range))
+            let currentIDs = Set(currentTables.map(\.id))
+            for old in folding.tables {
+                guard let host = previous[old.id] else { continue }
+                if let range = change.map(old.range), current.contains(range) {
+                    tableViews[range.location] = host
+                    if let height = previousHeights[old.id] { buffer.tableHeights[range.location] = height }
+                } else if currentIDs.contains(old.id), tableViews[old.id] == nil {
+                    // An in-grid edit already has a guarded transaction and may retain its editor.
+                    tableViews[old.id] = host
+                } else { host.view.removeFromSuperview() }
+            }
+        }
         let tables: [InlineTable] = !buffer.tableSourceVisible ? inlineTables(tableSnapshot).filter { $0.id != buffer.sourceTable }.map { value in var value = value; value.preferredHeight = buffer.tableHeights[value.id]; return value } : []
         let geometryChanged = folding.tables.map { [$0.range.location, $0.range.length, Int($0.height)] } != tables.map { [$0.range.location, $0.range.length, Int($0.height)] }
         if !exactUTF8(tableSource,source) || tableSourceVisible != buffer.tableSourceVisible || sourceTable != buffer.sourceTable || geometryChanged || tableParseCurrent != parseCurrent {
@@ -2933,19 +3017,16 @@ import UIKit
         storage.beginEditing()
         storage.addAttribute(.foregroundColor, value: UIColor.label, range: NSRange(location: 0, length: storage.length))
         // Foreground colors reset on every paint, including provider-only refreshes.
-        let currentMarkup = exactUTF8(buffer.inlineMarkup.source, source)
-        let hasInlineMarks = !buffer.inlineMarkup.marks.isEmpty
-        if currentMarkup {
-            for mark in buffer.inlineMarkup.marks where mark.kind.hasPrefix("syntax-") && NSMaxRange(mark.range) <= storage.length {
-                let color: UIColor
-                switch mark.kind {
-                case "syntax-keyword": color = .systemPurple
-                case "syntax-string": color = .systemGreen
-                case "syntax-number": color = .systemOrange
-                default: color = .secondaryLabel
-                }
-                storage.addAttribute(.foregroundColor, value: color, range: mark.range)
+        let hasInlineMarks = !tableSnapshot.marks.isEmpty
+        for mark in tableSnapshot.marks where mark.kind.hasPrefix("syntax-") && NSMaxRange(mark.range) <= storage.length {
+            let color: UIColor
+            switch mark.kind {
+            case "syntax-keyword": color = .systemPurple
+            case "syntax-string": color = .systemGreen
+            case "syntax-number": color = .systemOrange
+            default: color = .secondaryLabel
             }
+            storage.addAttribute(.foregroundColor, value: color, range: mark.range)
         }
         for token in tokens where NSMaxRange(token.range) <= storage.length {
             let color: UIColor
@@ -2959,12 +3040,11 @@ import UIKit
             }
             storage.addAttribute(.foregroundColor, value: color, range: token.range)
         }
-        if currentMarkup, hasInlineMarks || hadInlineFonts,
-           !exactUTF8(paintedInlineSource, source) || hasInlineMarks != hadInlineFonts {
+        if hasInlineMarks || hadInlineFonts {
             storage.addAttribute(.font, value: UIFont.monospacedSystemFont(ofSize: 13, weight: .regular), range: NSRange(location: 0, length: storage.length))
             storage.removeAttribute(.backgroundColor, range: NSRange(location: 0, length: storage.length))
             if hasInlineMarks {
-                for mark in buffer.inlineMarkup.marks where NSMaxRange(mark.range) <= storage.length {
+                for mark in tableSnapshot.marks where NSMaxRange(mark.range) <= storage.length {
                     let font: UIFont
                     switch mark.kind {
                     case "heading": font = .systemFont(ofSize: CGFloat(max(14, 25 - mark.level * 2)), weight: .semibold)
@@ -2978,7 +3058,7 @@ import UIKit
                     if mark.kind == "diff-add" || mark.kind == "diff-remove" { storage.addAttribute(.backgroundColor, value: (mark.kind == "diff-add" ? UIColor.systemGreen : UIColor.systemRed).withAlphaComponent(0.15), range: mark.range) }
                 }
             }
-            paintedInlineSource = source; hadInlineFonts = hasInlineMarks
+            hadInlineFonts = hasInlineMarks
         }
         storage.endEditing(); text.typingAttributes[.foregroundColor] = UIColor.label
         presentTables()
@@ -3431,7 +3511,10 @@ for typing. Local snippet context is scoped to the source revision.
 
 The first AppKit source surface owns the editable Rust buffer. Later layout
 and markup work updates that same surface. A source revision change
-synchronizes the existing editor through its guarded update path.
+synchronizes the existing editor through its guarded update path. When a
+committed edit shifts an untouched attachment, AppKit keeps its mounted view
+and measured size. The exact parse matches the new position and the rendered
+content before updating the same view's source action.
 
 <ui:copy id="simple-mac-rust-workspace-coordinator">
 @MainActor final class RustWorkspaceEditor {
@@ -4025,7 +4108,7 @@ synchronizes the existing editor through its guarded update path.
         // Rebuild the readable head after each revision. The full projection
         // cancels this work when it has an exact parse to prepare.
         guard let buffer, revision == buffer.sourceEditIdentity, openingTask == nil, openingProjection == nil,
-              pendingMarkup == nil, preparedMarkup == nil,
+              pendingMarkup == nil, preparedMarkup == nil, !surface.editor.hasPresentation,
               ["md", "markdown"].contains((buffer.file.path as NSString).pathExtension.lowercased()) else { return }
         let snapshot = surface.editor.document.snapshot()
         guard snapshot.length > openingMarkupLimit, buffer.permitsInlineFormatting(length: snapshot.length) else { return }
@@ -4130,12 +4213,7 @@ synchronizes the existing editor through its guarded update path.
             return
         }
         let parsedSource = projection.parsedSource
-        let openingTables = Dictionary(uniqueKeysWithValues: editor.subviews.compactMap { view -> (String, NSHostingView<RustTableProjection>)? in
-            guard !opening, let host = view as? NSHostingView<RustTableProjection>,
-                  host.rootView.previewOnly, let id = host.identifier else { return nil }
-            return (id.rawValue, host)
-        })
-        var tableUpgrades: [(NSHostingView<RustTableProjection>, RustTableProjection)] = []
+        var updateMountedViews: [() -> Void] = []
         let expected = inputs.revision
         var widestDiagram: CGFloat = 0
         var blocks: [EditorBlock] = []
@@ -4147,44 +4225,84 @@ synchronizes the existing editor through its guarded update path.
             switch candidate.content {
             case .table(var table):
                 guard !inputs.tableSourceVisible, table.id != inputs.sourceTable else { continue }
+                let mounted = editor.mountedBlock(at: rows.lowerBound)
+                let host = mounted?.view as? NSHostingView<RustTableProjection>
                 table.preferredHeight = inputs.tableHeights[table.id]
-                let viewID = "rust-table:\(table.id)"
                 let reveal: () -> Void = { [weak self] in self?.reveal(table.range, id: table.id, revision: expected) }
-                if let mounted = openingTables[viewID] {
-                    tableUpgrades.append((mounted, RustTableProjection(table: table, source: parsedSource, buffer: buffer,
-                                                                      previewOnly: false, reveal: reveal)))
+                let reusable = host.flatMap { current -> String? in
+                    let old = current.rootView
+                    let before = (old.source as NSString).substring(with: old.table.range)
+                    let after = (parsedSource as NSString).substring(with: table.range)
+                    return exactUTF8(before, after) ? mounted?.id : nil
                 }
-                block = EditorBlock(lines: rows, height: table.height, viewID: viewID, makeView: { [weak buffer] in
-                    guard let buffer else { return NSView() }
-                    let host = NSHostingView(rootView: RustTableProjection(table: table, source: parsedSource, buffer: buffer,
-                                                                          previewOnly: opening, reveal: reveal))
-                    host.identifier = NSUserInterfaceItemIdentifier(viewID)
+                let id = reusable ?? UUID().uuidString
+                if reusable != nil, let host {
+                    let previous = host.rootView.table.id
+                    table.preferredHeight = inputs.tableHeights[previous] ?? table.preferredHeight
+                }
+                let root = RustTableProjection(table: table, source: parsedSource, buffer: buffer,
+                                               previewOnly: opening, reveal: reveal)
+                if reusable != nil, let host {
+                    updateMountedViews.append {
+                        if let height = root.table.preferredHeight, buffer.tableHeights[root.table.id] != height {
+                            buffer.tableHeights[root.table.id] = height
+                        }
+                        host.identifier = NSUserInterfaceItemIdentifier("rust-table:\(root.table.id)")
+                        host.rootView = root
+                    }
+                }
+                block = EditorBlock(lines: rows, height: table.height, viewID: id, makeView: {
+                    let host = NSHostingView(rootView: root)
+                    host.identifier = NSUserInterfaceItemIdentifier("rust-table:\(table.id)")
                     host.sizingOptions = []
                     return host
                 })
             case .equation(let equation, let range):
                 guard equation.id != inputs.sourceTable else { continue }
-                let viewID = "rust-equation:\(equation.id)"
-                block = EditorBlock(lines: rows, height: 84, viewID: viewID, makeView: { [weak self] in
-                    let host = NSHostingView(rootView: RustEquationBlock(equation: equation, raw: snapshot.string(in: range) ?? equation.body) {
-                        self?.reveal(NSRange(location: equation.range.location, length: 0), id: equation.id, revision: expected)
-                    })
-                    host.identifier = NSUserInterfaceItemIdentifier(viewID)
+                let root = RustEquationBlock(equation: equation, raw: snapshot.string(in: range) ?? equation.body) { [weak self] in
+                    self?.reveal(NSRange(location: equation.range.location, length: 0), id: equation.id, revision: expected)
+                }
+                let mounted = editor.mountedBlock(at: rows.lowerBound)
+                let host = mounted?.view as? NSHostingView<RustEquationBlock>
+                let reusable = host.map { exactUTF8($0.rootView.equation.body, equation.body) } ?? false
+                let id = (reusable ? mounted?.id : nil) ?? UUID().uuidString
+                if reusable, let host {
+                    updateMountedViews.append {
+                        host.identifier = NSUserInterfaceItemIdentifier("rust-equation:\(equation.id)")
+                        host.rootView = root
+                    }
+                }
+                block = EditorBlock(lines: rows, height: 84, viewID: id, makeView: {
+                    let host = NSHostingView(rootView: root)
+                    host.identifier = NSUserInterfaceItemIdentifier("rust-equation:\(equation.id)")
                     host.sizingOptions = []
                     return host
                 })
             case .diagram(let diagram):
                 guard !opening, !inputs.tableSourceVisible, diagram.id != inputs.sourceTable else { continue }
-                let size = inputs.diagramSizes[diagram.id] ?? CGSize(width: 200, height: 80)
+                let mounted = editor.mountedBlock(at: rows.lowerBound)
+                let host = mounted?.view as? NSHostingView<RustDiagramProjection>
+                let reusable = host.map {
+                    exactUTF8($0.rootView.diagram.body, diagram.body) && $0.rootView.diagram.renderer == diagram.renderer
+                } ?? false
+                let id = (reusable ? mounted?.id : nil) ?? UUID().uuidString
+                let size = (reusable ? host.flatMap { inputs.diagramSizes[$0.rootView.diagram.id] } : nil)
+                    ?? inputs.diagramSizes[diagram.id] ?? CGSize(width: 200, height: 80)
                 if diagram.renderer != "terminal" { widestDiagram = max(widestDiagram, size.width) }
                 let height: CGFloat = diagram.renderer == "terminal" ? 180 : max(24, ceil(size.height * min(1, blockWidth / max(1, size.width))))
-                let viewID = "rust-diagram:\(diagram.id)"
-                block = EditorBlock(lines: rows, height: height, viewID: viewID, makeView: { [weak self, weak buffer] in
-                    guard let buffer else { return NSView() }
-                    let reveal: () -> Void = { [weak self] in self?.reveal(diagram.range, id: diagram.id, revision: expected) }
-                    let host = NSHostingView(rootView: NativeDiagramPreview(diagram: diagram, buffer: buffer, editSource: reveal)
-                        .contextMenu { Button("Show source", action: reveal) })
-                    host.identifier = NSUserInterfaceItemIdentifier(viewID)
+                let root = RustDiagramProjection(diagram: diagram, buffer: buffer) { [weak self] in
+                    self?.reveal(diagram.range, id: diagram.id, revision: expected)
+                }
+                if reusable, let host {
+                    updateMountedViews.append {
+                        if buffer.diagramSizes[diagram.id] != size { buffer.diagramSizes[diagram.id] = size }
+                        host.identifier = NSUserInterfaceItemIdentifier("rust-diagram:\(diagram.id)")
+                        host.rootView = root
+                    }
+                }
+                block = EditorBlock(lines: rows, height: height, viewID: id, makeView: {
+                    let host = NSHostingView(rootView: root)
+                    host.identifier = NSUserInterfaceItemIdentifier("rust-diagram:\(diagram.id)")
                     host.sizingOptions = []
                     return host
                 })
@@ -4195,12 +4313,22 @@ synchronizes the existing editor through its guarded update path.
         let inline = projection.inline.compactMap { item -> EditorInlineView? in
             let equation = item.equation
             guard equation.id != inputs.sourceTable else { return nil }
-            let id = "rust-inline-equation:\(equation.id)"
-            return EditorInlineView(line: item.line, range: item.range, id: id) { [weak self] measure in
-                let view = NSHostingView(rootView: RustEquationBlock(equation: equation, raw: "", onSize: measure) {
-                    self?.reveal(NSRange(location: equation.range.location, length: 0), id: equation.id, revision: expected)
-                })
-                view.identifier = NSUserInterfaceItemIdentifier(id)
+            let reveal: () -> Void = { [weak self] in
+                self?.reveal(NSRange(location: equation.range.location, length: 0), id: equation.id, revision: expected)
+            }
+            let mounted = editor.mountedInline(line: item.line, range: item.range)
+            let host = mounted?.view as? NSHostingView<RustEquationBlock>
+            let reusable = host.map { exactUTF8($0.rootView.equation.body, equation.body) } ?? false
+            let id = (reusable ? mounted?.id : nil) ?? UUID().uuidString
+            if reusable, let host {
+                updateMountedViews.append {
+                    host.identifier = NSUserInterfaceItemIdentifier("rust-inline-equation:\(equation.id)")
+                    host.rootView = RustEquationBlock(equation: equation, raw: "", onSize: host.rootView.onSize, reveal: reveal)
+                }
+            }
+            return EditorInlineView(line: item.line, range: item.range, id: id) { measure in
+                let view = NSHostingView(rootView: RustEquationBlock(equation: equation, raw: "", onSize: measure, reveal: reveal))
+                view.identifier = NSUserInterfaceItemIdentifier("rust-inline-equation:\(equation.id)")
                 view.sizingOptions = []
                 return view
             }
@@ -4209,9 +4337,7 @@ synchronizes the existing editor through its guarded update path.
                           inlineViews: inline, codeLines: projection.codeLines,
                           proseIndex: projection.proseIndex) {
             appliedMarkupLayout = (inputs, editor.presentationGeneration)
-            for (mounted, root) in tableUpgrades where mounted.superview === editor {
-                mounted.rootView = root
-            }
+            updateMountedViews.forEach { $0() }
             diagramLayout = widestDiagram > 0 ? (blockWidth, widestDiagram) : nil
             scheduleMeasurement()
         }
@@ -4265,6 +4391,17 @@ synchronizes the existing editor through its guarded update path.
             }
         }
         if selections != buffer.multiRects { buffer.multiRects = selections }
+    }
+}
+
+private struct RustDiagramProjection: View {
+    let diagram: InlineDiagram
+    let buffer: DocumentBuffer
+    let reveal: () -> Void
+
+    var body: some View {
+        NativeDiagramPreview(diagram: diagram, buffer: buffer, editSource: reveal)
+            .contextMenu { Button("Show source", action: reveal) }
     }
 }
 
@@ -4367,8 +4504,9 @@ Rust document, keeping the source selection and viewport in source coordinates.
 Keep the submitting grid in its mapped range until the next parse confirms
 the same table. A subsequent write from that same grid can use the exact
 Rust revision acknowledged by the previous write. Its authority covers
-only the mapped table range. A different edit or an unmatched range
-retires the grid. Unmounting releases its buffer references.
+only the mapped table range. An edit outside the grid keeps its presentation
+and suspends its write authority until the full parse confirms the new range.
+A change through a preview retires its previously parsed presentation. Unmounting releases its buffer references.
 
 While the full parse is pending, the iOS workspace can mount read-only
 tables from the same bounded opening scan used on macOS. A full parse
@@ -4462,6 +4600,27 @@ private enum MobileRustInlineStyle: Int, CaseIterable {
             }
         }
 
+        func retaining(_ change: InlinePresentationChange) -> RichBlock? {
+            guard let range = change.map(self.range) else { return nil }
+            let delta = range.location - self.range.location
+            switch self {
+            case .equation(var equation):
+                equation.range.location += delta
+                equation.presentationRange = range
+                return .equation(equation)
+            case .table(var table):
+                table.range = range
+                table.rows = table.rows.map { row in
+                    row.map { cell in
+                        var cell = cell
+                        cell.range.location += delta
+                        return cell
+                    }
+                }
+                return .table(table)
+            }
+        }
+
         var isInline: Bool {
             if case .equation(let equation) = self { return !equation.displayBlock }
             return false
@@ -4485,6 +4644,10 @@ private enum MobileRustInlineStyle: Int, CaseIterable {
                 else { upper = middle }
             }
             return lower
+        }
+
+        func retaining(_ change: InlinePresentationChange) -> RichBlockIndex {
+            RichBlockIndex((standalone + inline).compactMap { $0.retaining(change) })
         }
 
         func matching(_ block: RichBlock) -> RichBlock? {
@@ -4545,7 +4708,8 @@ private enum MobileRustInlineStyle: Int, CaseIterable {
             return visible
         }
     }
-    private var richMarkup: (snapshot: RustEditorSnapshot, identity: UUID?, source: String, blocks: RichBlockIndex)?
+    private var richMarkup: (snapshot: RustEditorSnapshot, identity: UUID?, source: String,
+                             blocks: RichBlockIndex, styles: EditorStyleIndex, codeLines: IndexSet)?
     private struct MountedPreview {
         let host: EquationHost
         var block: RichBlock
@@ -4648,7 +4812,9 @@ private enum MobileRustInlineStyle: Int, CaseIterable {
         if room != nil { buffer.liveRoomPending = true }
         #endif
         buffer.publishNativeSource(ExactSourceText(snapshot))
-        retireInlineStyles(keeping: submittingTable?.key)
+        if submittingTable != nil || !retainPresentation(in: snapshot) {
+            retireInlineStyles(keeping: submittingTable?.key)
+        }
         if let submission = submittingTable, previews[submission.key] != nil {
             previews[submission.key]?.block = .table(submission.table)
             awaitingTableParse = (submission.key, snapshot)
@@ -4660,6 +4826,42 @@ private enum MobileRustInlineStyle: Int, CaseIterable {
         #if HICKORY_EDITOR_COLLABORATION
         if room != nil { queueRoomConfirmation() }
         #endif
+    }
+
+    private func retainPresentation(in snapshot: RustEditorSnapshot) -> Bool {
+        guard let buffer, buffer.permitsInlineFormatting(length: snapshot.length), let markup = richMarkup,
+              markup.snapshot.length == markup.source.utf16.count,
+              let source = snapshot.string(in: 0..<snapshot.length) else { return false }
+        let change = InlinePresentationChange(from: markup.source as NSString, to: source as NSString)
+        guard let styles = markup.styles.retaining(in: snapshot, map: { range in
+            change.map(NSRange(location: range.lowerBound, length: range.count))
+                .map { $0.location..<NSMaxRange($0) }
+        }) else { return false }
+        let codeLines = markup.codeLines.reduce(into: IndexSet()) { lines, old in
+            guard let bounds = markup.snapshot.line(old),
+                  let range = change.map(NSRange(location: bounds.lowerBound, length: bounds.count)),
+                  let line = snapshot.line(at: range.location), snapshot.line(line)?.lowerBound == range.location,
+                  snapshot.line(line)?.upperBound == NSMaxRange(range) else { return }
+            lines.insert(line)
+        }
+        let blocks = markup.blocks.retaining(change)
+        let previous = previews
+        previews = [:]
+        for (key, var preview) in previous {
+            if let current = preview.block.retaining(change) {
+                preview.block = current
+                preview.host.view.accessibilityIdentifier = current.key
+                previews[current.key] = preview
+            } else {
+                previous[key]?.host.view.removeFromSuperview()
+            }
+        }
+        richMarkup = (snapshot, nil, source, blocks, styles, codeLines)
+        markupTask?.cancel()
+        requestedMarkup = nil
+        _ = surface.presentStyles(styles, palette: Self.inlinePalette)
+        surface.presentCodeLines(codeLines, in: snapshot)
+        return true
     }
 
     private func retireInlineStyles(keeping key: String? = nil) {
@@ -4711,7 +4913,7 @@ private enum MobileRustInlineStyle: Int, CaseIterable {
         let identity = buffer.inlineMarkupIdentity, expected = revision
         requestedMarkup = identity
         let snapshot = surface.snapshot, exact = buffer.currentInlineMarkup, path = buffer.file.path
-        let canPreview = awaitingTableParse == nil && snapshot.length > openingMarkupLimit
+        let canPreview = richMarkup == nil && awaitingTableParse == nil && snapshot.length > openingMarkupLimit
             && buffer.permitsInlineFormatting(length: snapshot.length)
             && ["md", "markdown"].contains((path as NSString).pathExtension.lowercased())
         markupTask = Task { [weak self] in
@@ -4743,7 +4945,7 @@ private enum MobileRustInlineStyle: Int, CaseIterable {
             guard self.surface.presentStyles(styles, palette: Self.inlinePalette) else { return }
             self.surface.presentCodeLines(codeLines, in: snapshot)
             if !previewOnly { self.reconcilePreviews(blocks, source: source, snapshot: snapshot) }
-            self.richMarkup = (snapshot, previewOnly ? nil : identity, source, blocks)
+            self.richMarkup = (snapshot, previewOnly ? nil : identity, source, blocks, styles, codeLines)
             self.measure()
         }
     }
@@ -4805,7 +5007,7 @@ private enum MobileRustInlineStyle: Int, CaseIterable {
         for block in visible {
             let key = block.key
             if previews[key] == nil, let markup = richMarkup {
-                previews[key] = makePreview(block, source: markup.source, snapshot: snapshot,
+                previews[key] = makePreview(block, source: markup.source,
                                             buffer: buffer, previewOnly: markup.identity == nil)
             }
             if case .table(let table) = block {
@@ -4829,15 +5031,15 @@ private enum MobileRustInlineStyle: Int, CaseIterable {
         }
     }
 
-    private func makePreview(_ block: RichBlock, source: String, snapshot: RustEditorSnapshot,
+    private func makePreview(_ block: RichBlock, source: String,
                              buffer: DocumentBuffer, previewOnly: Bool) -> MountedPreview {
         let key = block.key, request = UUID()
         let content: AnyView
         switch block {
         case .equation(let equation):
             content = AnyView(NativeMathView(source: equation.body, inline: block.isInline, onSize: { [weak self] size in
-                guard let self, self.previews[key]?.request == request,
-                      self.surface.snapshot.matches(snapshot) else { return }
+                guard let self, let key = self.previews.first(where: { $0.value.request == request })?.key,
+                      self.richMarkup?.snapshot.matches(self.surface.snapshot) == true else { return }
                 if block.isInline {
                     guard self.previews[key]?.inlineSize != size else { return }
                     self.previews[key]?.inlineSize = size
@@ -4851,14 +5053,13 @@ private enum MobileRustInlineStyle: Int, CaseIterable {
                 if block.isInline {
                     Rectangle().fill(.clear).contentShape(Rectangle())
                         .onTapGesture(count: 2, coordinateSpace: .local) { [weak self] point in
-                            guard let self, let view = self.previews[key]?.host.view else { return }
-                            self.revealInlineEquation(equation, fraction: point.x / max(1, view.bounds.width),
-                                                      request: request, key: key, snapshot: snapshot)
+                            guard let self, let view = self.previews.values.first(where: { $0.request == request })?.host.view else { return }
+                            self.revealInlineEquation(fraction: point.x / max(1, view.bounds.width), request: request)
                         }
                         .accessibilityLabel("Equation")
                         .accessibilityAddTraits(.isButton)
                         .accessibilityAction { [weak self] in
-                            self?.revealInlineEquation(equation, fraction: 0, request: request, key: key, snapshot: snapshot)
+                            self?.revealInlineEquation(fraction: 0, request: request)
                         }
                 }
             })
@@ -4875,9 +5076,11 @@ private enum MobileRustInlineStyle: Int, CaseIterable {
         return MountedPreview(host: host, block: block, request: request)
     }
 
-    private func revealInlineEquation(_ equation: InlineEquation, fraction: CGFloat, request: UUID,
-                                      key: String, snapshot: RustEditorSnapshot) {
-        guard previews[key]?.request == request, surface.snapshot.matches(snapshot) else { return }
+    private func revealInlineEquation(fraction: CGFloat, request: UUID) {
+        guard let buffer, let markup = richMarkup, markup.identity == buffer.inlineMarkupIdentity,
+              markup.snapshot.matches(surface.snapshot),
+              let preview = previews.values.first(where: { $0.request == request }),
+              case .equation(let equation) = preview.block else { return }
         let offset = equationSourceCaret(equation, fraction: fraction)
         guard surface.showSelection(NSRange(location: offset, length: 0)) else { return }
         _ = surface.editor.becomeFirstResponder()

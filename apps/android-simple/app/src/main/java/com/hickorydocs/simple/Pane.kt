@@ -658,7 +658,7 @@ private data class GridCaretRequest(val row: Int, val column: Int, val x: Float,
     Column(modifier.background(MaterialTheme.colorScheme.surface).border(1.dp, MaterialTheme.colorScheme.outlineVariant).semantics { contentDescription = "Inline table grid" }) {
         Row(Modifier.fillMaxWidth().height(28.dp), verticalAlignment = Alignment.CenterVertically) {
             Text("Table", fontSize = 12.sp, modifier = Modifier.weight(1f).padding(start = 6.dp))
-            OutlinedButton(onClick = { buffer.sourceTable = table.from }) { Text("Edit source text", fontSize = 12.sp) }
+            OutlinedButton(onClick = { if (buffer.text == source && buffer.inlineMarkup.source == source) buffer.sourceTable = table.from }) { Text("Edit source text", fontSize = 12.sp) }
         }
         Box(Modifier.weight(1f).horizontalScroll(rememberScrollState())) {
           LazyColumn(Modifier.width((32 + 140 * table.rows.maxOf { it.size }).dp).fillMaxHeight(), state = list) {
@@ -821,7 +821,7 @@ private class NativeTableController(val buffer: DocumentBuffer, val scope: kotli
         Column(Modifier.fillMaxSize().then(if (showShared) Modifier else Modifier.clearAndSetSemantics { hideFromAccessibility() })) {
             if (showShared) Row(Modifier.fillMaxWidth().height(28.dp), verticalAlignment = Alignment.CenterVertically) {
                 Text("Table", fontSize = 12.sp, modifier = Modifier.weight(1f).padding(start = 6.dp))
-                Text("Edit source text", fontSize = 12.sp, modifier = Modifier.clickable { buffer.sourceTable = table.from }.padding(horizontal = 6.dp))
+                Text("Edit source text", fontSize = 12.sp, modifier = Modifier.clickable { if (buffer.text == source && buffer.inlineMarkup.source == source) buffer.sourceTable = table.from }.padding(horizontal = 6.dp))
             }
             androidx.compose.ui.viewinterop.AndroidView(modifier = Modifier.fillMaxWidth().weight(1f), factory = { context ->
                 android.webkit.WebView(context).apply {
@@ -841,6 +841,23 @@ private class NativeTableController(val buffer: DocumentBuffer, val scope: kotli
             }, onRelease = { controller.view = null; it.removeJavascriptInterface("HickoryTable"); it.stopLoading(); it.destroy() })
         }
     }
+}
+
+// Compose reports the new field layout after the source changes. Keep the
+// mounted preview at its last measured bounds through that layout pass.
+private class PreviewBounds<T> { var measured: T? = null }
+
+@Composable private fun <T> retainPreviewBounds(current: T?): T? {
+    val bounds = remember { PreviewBounds<T>() }
+    if (current != null) SideEffect { bounds.measured = current }
+    return current ?: bounds.measured
+}
+
+private fun TextLayoutResult.previewBounds(at: Int, length: Int): Pair<Float, Float> {
+    val first = getLineForOffset(at)
+    val last = getLineForOffset(at + length - 1)
+    val top = getLineTop(first)
+    return top to (getLineBottom(last) - top)
 }
 
 @OptIn(ExperimentalFoundationApi::class)
@@ -906,27 +923,29 @@ private class NativeTableController(val buffer: DocumentBuffer, val scope: kotli
     }
     val caretLink = currentCaretLink()
     val folds = buffer.activeFolds()
-    val presentation = tablePresentation(inline, source)
+    val presentation = remember(inline, source) { tablePresentation(inline, source) }
     val tables = if (!buffer.tableSourceVisible) inlineTables(presentation).filter { it.from != buffer.sourceTable }.map { table -> buffer.tableHeights[table.from]?.let { height -> table.copy(visibleRows = kotlin.math.ceil(height / (13f * LocalDensity.current.fontScale.coerceAtLeast(.1f))).toInt()) } ?: table } else emptyList()
     val diagrams = if (!buffer.tableSourceVisible) presentation.diagrams.filter { it.from != buffer.sourceTable } else emptyList()
-    val equations = inline.takeIf { it.source == source }?.equations.orEmpty()
+    val equations = presentation.equations
+    // Offsets belong to the current projection. A typesetter is mounted for
+    // a formula and its occurrence, so a shift keeps the measured view alive.
+    val equationKeys = remember(equations) {
+        val counts = mutableMapOf<Pair<String, Boolean>, Int>()
+        equations.associate { equation ->
+            val content = equation.body to equation.displayBlock
+            equation.from to (content to counts.merge(content, 1, Int::plus))
+        }
+    }
     val previews = equations.filter { equation ->
         equation.from != buffer.exposedEquation && folds.none { it.from < equation.renderedTo && it.to > equation.renderedFrom }
     }
-    val readyMath = remember(buffer) { mutableStateMapOf<Int, String>() }
-    LaunchedEffect(buffer, inline) {
-        if (inline.source == source) {
-            val known = equations.associate { it.from to it.body }
-            readyMath.keys.toList().filter { readyMath[it] != known[it] }.forEach { readyMath.remove(it) }
-        }
-    }
-    val renderedEquations = previews.filter { readyMath[it.from] == it.body }
+    val readyMath = remember(buffer) { mutableStateMapOf<Pair<Pair<String, Boolean>, Int?>, Boolean>() }
+    val renderedEquations = previews.filter { readyMath[equationKeys.getValue(it.from)] == true }
     val hiddenRanges = editorReplacements(folds, tables, diagrams = diagrams, renderedEquations = renderedEquations)
     val runOutputs = debug?.outputPlacements(buffer).orEmpty()
     val outputs = buffer.recordedOutputPlacements() +
         buffer.terminalOutput.takeIf { buffer.terminalOutputRevision == buffer.sourceRevision }.orEmpty() + runOutputs
-    val blockLines = inline.takeIf { it.source == source }
-        ?.renderedBlockLines(selection.start.takeIf { selection.collapsed }).orEmpty()
+    val blockLines = presentation.renderedBlockLines(selection.start.takeIf { selection.collapsed })
     val replacements = editorReplacements(folds, tables, source, diagrams, previews, outputs,
         fontScale = LocalDensity.current.fontScale, renderedEquations = renderedEquations,
         markdown = blockLines.flatMap { it.markers })
@@ -1166,7 +1185,7 @@ private class NativeTableController(val buffer: DocumentBuffer, val scope: kotli
                         displaySpan(SpanStyle(color = color), token.from, token.to)
                     }
                     semantic.forEach { token -> displaySpan(SpanStyle(color = color), token.from, token.to) }
-                    if (inline.source == source) inline.marks.forEach { mark ->
+                    presentation.marks.forEach { mark ->
                         if (mark.kind.startsWith("syntax-") && semantic.any { it.from < mark.to && it.to > mark.from }) return@forEach
                         val style = when (mark.kind) {
                             "link" -> SpanStyle(color = syntaxPalette.primary, textDecoration = androidx.compose.ui.text.style.TextDecoration.Underline)
@@ -1314,14 +1333,16 @@ private class NativeTableController(val buffer: DocumentBuffer, val scope: kotli
                         modifier = Modifier.offset { IntOffset(rect.right.toInt() + 12, rect.top.toInt() - scroll.value + with(density) { 8.dp.roundToPx() }) }.semantics { contentDescription = "Watched expressions at evaluation line" })
                 }
             }
-            if (layout != null && layout.layoutInput.text.text == display) tables.forEach { table ->
-                val replacement = replacements.firstOrNull { it.from == table.from && it.to == table.to } ?: return@forEach
-                val anchor = editorDisplayOffset(table.from, replacements)
-                val first = layout.getLineForOffset(anchor)
-                val last = layout.getLineForOffset(anchor + replacement.text.length - 1)
-                val top = layout.getLineTop(first) - scroll.value
-                val height = layout.getLineBottom(last) - layout.getLineTop(first)
-                InlineTableGrid(table, source, buffer, Modifier.offset { IntOffset(0, top.toInt() + with(density) { 8.dp.roundToPx() }) }.padding(horizontal = 8.dp).fillMaxWidth().height(with(density) { height.toDp() }))
+            val previewLayout = layout?.takeIf { it.layoutInput.text.text == display }
+            tables.forEachIndexed { index, table ->
+                val replacement = replacements.firstOrNull { it.from == table.from && it.to == table.to } ?: return@forEachIndexed
+                key(index) {
+                    val bounds = retainPreviewBounds(previewLayout?.previewBounds(
+                        editorDisplayOffset(table.from, replacements), replacement.text.length))
+                    if (bounds != null) InlineTableGrid(table, source, buffer, Modifier
+                        .offset { IntOffset(0, bounds.first.toInt() - scroll.value + 8.dp.roundToPx()) }
+                        .padding(horizontal = 8.dp).fillMaxWidth().height(with(density) { bounds.second.toDp() }))
+                }
             }
             if (layout?.layoutInput?.text?.text == display) outputs.forEach { (line, output) ->
                 val start = debugLineOffset(source, line) ?: return@forEach
@@ -1335,91 +1356,96 @@ private class NativeTableController(val buffer: DocumentBuffer, val scope: kotli
                             buffer.selectSourceRange(offset, offset, source)) buffer.focusSource?.invoke()
                     })
             }
-            if (layout != null && layout.layoutInput.text.text == display) previews.groupBy { it.line }.values.forEach { group ->
-                val end = source.indexOf('\n', group.maxOf { it.renderedTo }).let { if (it < 0) source.length else it }
-                val anchor = editorDisplayOffset(end, replacements)
-                val row = layout.getLineForOffset(anchor)
-                val top = layout.getLineBottom(row) - scroll.value
-                Row(Modifier.offset { IntOffset(0, top.toInt() + with(density) { 8.dp.roundToPx() }) }.padding(horizontal = 8.dp).fillMaxWidth().height(80.dp)) {
-                    group.forEach { equation ->
-                        key(equation.from) {
-                            Box(Modifier.weight(1f).fillMaxHeight()) {
-                                NativeMathView(equation.body, Modifier.fillMaxSize(), onReady = {
-                                    if (buffer.text == source && buffer.inlineMarkup.source == source) readyMath[equation.from] = equation.body
-                                })
-                                Box(Modifier.fillMaxSize().pointerInput(buffer, equation, source) {
-                                    detectTapGestures(onDoubleTap = {
-                                        if (buffer.text == source && buffer.inlineMarkup.source == source && buffer.state.composition == null) {
-                                            val body = equation.body.trim()
-                                            val leading = equation.body.length - equation.body.trimStart().length
-                                            val fraction = (it.x / size.width.coerceAtLeast(1)).coerceIn(0f, 1f)
-                                            val position = java.text.BreakIterator.getCharacterInstance().apply { setText(body) }
-                                            val raw = (fraction * body.length).toInt()
-                                            val offset = if (position.isBoundary(raw)) raw else position.following(raw)
-                                            buffer.exposedEquation = equation.from
-                                            val caret = equation.from + leading + offset
-                                            buffer.state.edit { this.selection = TextRange(caret) }
-                                            editorFocus.requestFocus()
+            previews.groupBy { it.line }.values.forEach { group ->
+                key(group.map { equationKeys.getValue(it.from) }) {
+                    val end = source.indexOf('\n', group.maxOf { it.renderedTo }).let { if (it < 0) source.length else it }
+                    val anchor = editorDisplayOffset(end, replacements)
+                    val top = retainPreviewBounds(previewLayout?.let { it.getLineBottom(it.getLineForOffset(anchor)) })
+                    if (top != null) Row(Modifier.offset { IntOffset(0, top.toInt() - scroll.value + 8.dp.roundToPx()) }.padding(horizontal = 8.dp).fillMaxWidth().height(80.dp)) {
+                        group.forEach { equation ->
+                            key(equationKeys.getValue(equation.from)) {
+                                Box(Modifier.weight(1f).fillMaxHeight()) {
+                                    val key = equationKeys.getValue(equation.from)
+                                    DisposableEffect(key) { onDispose { readyMath.remove(key) } }
+                                    NativeMathView(equation.body, Modifier.fillMaxSize(), onReady = {
+                                        readyMath[key] = true
+                                    })
+                                    Box(Modifier.fillMaxSize().pointerInput(buffer, equation, source) {
+                                        detectTapGestures(onDoubleTap = {
+                                            if (buffer.text == source && buffer.inlineMarkup.source == source && buffer.state.composition == null) {
+                                                val body = equation.body.trim()
+                                                val leading = equation.body.length - equation.body.trimStart().length
+                                                val fraction = (it.x / size.width.coerceAtLeast(1)).coerceIn(0f, 1f)
+                                                val position = java.text.BreakIterator.getCharacterInstance().apply { setText(body) }
+                                                val raw = (fraction * body.length).toInt()
+                                                val offset = if (position.isBoundary(raw)) raw else position.following(raw)
+                                                buffer.exposedEquation = equation.from
+                                                val caret = equation.from + leading + offset
+                                                buffer.state.edit { this.selection = TextRange(caret) }
+                                                editorFocus.requestFocus()
+                                            }
+                                        })
+                                    }.semantics {
+                                        contentDescription = "Rendered equation"
+                                        onClick(label = "Edit equation source") {
+                                            if (buffer.text != source || buffer.inlineMarkup.source != source) false
+                                            else { buffer.exposedEquation = equation.from; true }
                                         }
                                     })
-                                }.semantics {
-                                    contentDescription = "Rendered equation"
-                                    onClick(label = "Edit equation source") {
-                                        if (buffer.text != source || buffer.inlineMarkup.source != source) false
-                                        else { buffer.exposedEquation = equation.from; true }
-                                    }
-                                })
+                                }
                             }
                         }
                     }
                 }
             }
-            if (layout != null && layout.layoutInput.text.text == display) diagrams.forEach { diagram ->
-                val replacement = replacements.firstOrNull { it.from == diagram.from && it.to == diagram.to } ?: return@forEach
-                val anchor = editorDisplayOffset(diagram.from, replacements)
-                val first = layout.getLineForOffset(anchor)
-                val last = layout.getLineForOffset(anchor + replacement.text.length - 1)
-                val top = layout.getLineTop(first) - scroll.value
-                val height = layout.getLineBottom(last) - layout.getLineTop(first)
-                if (diagram.renderer == "terminal") NativeInlineTerminal(diagram.body, Modifier.offset { IntOffset(0, top.toInt() + with(density) { 8.dp.roundToPx() }) }.padding(horizontal = 8.dp).fillMaxWidth().height(with(density) { height.toDp() }), editSource = { buffer.sourceTable = diagram.from })
-                else Column(Modifier.offset { IntOffset(0, top.toInt() + with(density) { 8.dp.roundToPx() }) }.padding(horizontal = 8.dp).fillMaxWidth().height(with(density) { height.toDp() }).background(MaterialTheme.colorScheme.surface)) {
-                    OutlinedButton(onClick = { buffer.sourceTable = diagram.from }) { Text("Edit source text", fontSize = 12.sp) }
-                    val follow: (String) -> Unit = { href ->
-                        if (buffer.text == source && buffer.inlineMarkup.source == source) buffer.followWorkspaceLink?.invoke(href)
-                    }
-                    if (diagram.renderer == "code-model") {
-                        var refresh by remember(buffer, diagram.from) { mutableStateOf(0) }
-                        val path = buffer.file.path
-                        val architecture by produceState<Pair<String?, String>>(null to "Reading the code model…", buffer, path, refresh, diagram.body) {
-                            var revision: String? = null
-                            value = null to "Reading the code model…"
-                            do {
-                                try {
-                                    val engine = buffer.receiptEngine ?: error("Reconnect to the workspace and refresh.")
-                                    val body = org.json.JSONObject().put("uri", languageURI(path))
-                                        .put("script", diagram.body).put("revision", revision)
-                                    val result = engine.request("POST", "/api/diagram/model", body)
-                                    if (buffer.file.path != path || buffer.text != source) return@produceState
-                                    val scene = result.optJSONObject("scene")
-                                    if (scene != null) {
-                                        revision = result.getString("revision")
-                                        value = scene.toString() to ""
-                                    }
-                                } catch (cancelled: kotlinx.coroutines.CancellationException) { throw cancelled }
-                                catch (failure: Exception) {
-                                    revision = null
-                                    value = null to (failure.message ?: "Architecture unavailable.")
+            diagrams.forEachIndexed { index, diagram ->
+                val replacement = replacements.firstOrNull { it.from == diagram.from && it.to == diagram.to } ?: return@forEachIndexed
+                key(index, diagram.renderer, diagram.body) {
+                    val bounds = retainPreviewBounds(previewLayout?.previewBounds(
+                        editorDisplayOffset(diagram.from, replacements), replacement.text.length))
+                    if (bounds != null) {
+                        val (top, height) = bounds
+                        if (diagram.renderer == "terminal") NativeInlineTerminal(diagram.body, Modifier.offset { IntOffset(0, top.toInt() - scroll.value + 8.dp.roundToPx()) }.padding(horizontal = 8.dp).fillMaxWidth().height(with(density) { height.toDp() }), editSource = { if (buffer.text == source && buffer.inlineMarkup.source == source) buffer.sourceTable = diagram.from })
+                        else Column(Modifier.offset { IntOffset(0, top.toInt() - scroll.value + 8.dp.roundToPx()) }.padding(horizontal = 8.dp).fillMaxWidth().height(with(density) { height.toDp() }).background(MaterialTheme.colorScheme.surface)) {
+                            OutlinedButton(onClick = { if (buffer.text == source && buffer.inlineMarkup.source == source) buffer.sourceTable = diagram.from }) { Text("Edit source text", fontSize = 12.sp) }
+                            val follow: (String) -> Unit = { href ->
+                                if (buffer.text == source && buffer.inlineMarkup.source == source) buffer.followWorkspaceLink?.invoke(href)
+                            }
+                            if (diagram.renderer == "code-model") {
+                                var refresh by remember(buffer) { mutableStateOf(0) }
+                                val path = buffer.file.path
+                                val architecture by produceState<Pair<String?, String>>(null to "Reading the code model…", buffer, path, refresh, diagram.body) {
+                                    var revision: String? = null
+                                    value = null to "Reading the code model…"
+                                    do {
+                                        try {
+                                            val engine = buffer.receiptEngine ?: error("Reconnect to the workspace and refresh.")
+                                            val body = org.json.JSONObject().put("uri", languageURI(path))
+                                                .put("script", diagram.body).put("revision", revision)
+                                            val result = engine.request("POST", "/api/diagram/model", body)
+                                            if (buffer.file.path != path) return@produceState
+                                            val scene = result.optJSONObject("scene")
+                                            if (scene != null) {
+                                                revision = result.getString("revision")
+                                                value = scene.toString() to ""
+                                            }
+                                        } catch (cancelled: kotlinx.coroutines.CancellationException) { throw cancelled }
+                                        catch (failure: Exception) {
+                                            revision = null
+                                            value = null to (failure.message ?: "Architecture unavailable.")
+                                        }
+                                        kotlinx.coroutines.delay(2500)
+                                    } while (buffer.file.path == path)
                                 }
-                                kotlinx.coroutines.delay(2500)
-                            } while (buffer.file.path == path && buffer.text == source)
+                                Box(Modifier.fillMaxWidth().weight(1f)) {
+                                    val scene = architecture.first
+                                    if (scene == null) Text(architecture.second)
+                                    else NativeMathView(scene, Modifier.fillMaxSize(), diagramRenderer = "graph", onLink = follow)
+                                    TextButton(onClick = { refresh++ }, modifier = Modifier.align(Alignment.TopEnd)) { Text("↻", Modifier.semantics { contentDescription = "Refresh diagram" }) }
+                                }
+                            } else NativeMathView(diagram.body, Modifier.fillMaxWidth().weight(1f), diagramRenderer = diagram.renderer, onLink = follow)
                         }
-                        Box(Modifier.fillMaxWidth().weight(1f)) {
-                            val scene = architecture.first
-                            if (scene == null) Text(architecture.second)
-                            else NativeMathView(scene, Modifier.fillMaxSize(), diagramRenderer = "graph", onLink = follow)
-                            TextButton(onClick = { refresh++ }, modifier = Modifier.align(Alignment.TopEnd)) { Text("↻", Modifier.semantics { contentDescription = "Refresh diagram" }) }
-                        }
-                    } else NativeMathView(diagram.body, Modifier.fillMaxWidth().weight(1f), diagramRenderer = diagram.renderer, onLink = follow)
+                    }
                 }
             }
             if (inline.diagrams.any { it.from == buffer.sourceTable }) OutlinedButton(onClick = { buffer.sourceTable = null }) { Text(if (inline.diagrams.firstOrNull { it.from == buffer.sourceTable }?.renderer == "terminal") "Render terminal" else "Render diagram", fontSize = 12.sp) }

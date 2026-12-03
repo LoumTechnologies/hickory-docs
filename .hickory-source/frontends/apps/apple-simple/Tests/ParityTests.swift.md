@@ -328,6 +328,40 @@ final class ParityTests: XCTestCase {
         XCTAssertNil(inlineTableAttribute("language", table: standalone, source: csv))
     }
 
+    func testRichMarkupFollowsLineShiftsBeforeParsing() throws {
+        let source = [
+            "Before 😀", "", "> First", "> Second", "", "| A | B |", "| --- | --- |", "| x | 2 |", "",
+            "An equation $x^2$.", "", "<h:diagram>", "graph TD; A-->B", "</h:diagram>", "",
+            "```python", "return 42", "```", "", "```diff", "+new", "```"
+        ].joined(separator: "\n")
+        let parsed = computeInlineMarkup(source, path: "blocks.md")
+        let before = source as NSString
+        XCTAssertEqual(parsed.equations.count, 1)
+        XCTAssertEqual(parsed.diagrams.count, 1)
+        XCTAssertEqual(inlineTables(parsed).count, 1)
+        XCTAssertEqual(parsed.blockLines.filter { $0.quoteStart != nil }.count, 2)
+        XCTAssertTrue(parsed.marks.contains { $0.kind == "syntax-keyword" })
+        XCTAssertTrue(parsed.marks.contains { $0.kind == "diff-add" })
+
+        let insertion = "\r\n"
+        let moved = tablePresentation(parsed, source: insertion + source)
+        let shift = insertion.utf16.count
+        XCTAssertEqual(moved.equations.map(\.id), parsed.equations.map { $0.id + shift })
+        XCTAssertEqual(moved.diagrams.map(\.line), parsed.diagrams.map { $0.line + 1 })
+        XCTAssertEqual(inlineTables(moved).map(\.id), inlineTables(parsed).map { $0.id + shift })
+        XCTAssertEqual(moved.blockLines.compactMap(\.quoteStart), parsed.blockLines.compactMap(\.quoteStart).map { $0 + shift })
+        XCTAssertEqual(moved.marks.map { ($0.range.location - shift) }, parsed.marks.map { $0.range.location })
+        let restored = tablePresentation(moved, source: source)
+        XCTAssertEqual(restored.equations.map(\.renderedRange), parsed.equations.map(\.renderedRange))
+        XCTAssertEqual(restored.marks.map { before.substring(with: $0.range) }, parsed.marks.map { before.substring(with: $0.range) })
+
+        let changed = tablePresentation(parsed, source: source.replacingOccurrences(of: "x^2", with: "z^3"))
+        XCTAssertTrue(changed.equations.isEmpty)
+        XCTAssertEqual(changed.diagrams.count, 1)
+        XCTAssertTrue(changed.debug.code.isEmpty)
+        XCTAssertTrue(changed.links.isEmpty)
+    }
+
     func testTablePresentationSurvivesPendingParse() throws {
         // Contract: .hickory-source/frontends/contract.md
         let source = "Before\n\n| A | B |\n| --- | --- |\n| café 😀 | 2 |\n\nAfter"
@@ -2782,6 +2816,16 @@ extension ParityTests {
         try await waitFor { grid() != nil }
         XCTAssertTrue(editor.document.snapshot().matchesText(source))
         XCTAssertEqual(editor.sourceSelection.location, secondLine)
+
+        // Observe the frame before the background worker can deliver new markup.
+        let retained = try XCTUnwrap(grid())
+        let firstRow = (source as NSString).substring(to: tableStart).filter { $0 == "\n" }.count
+        editor.insertText("\n", replacementRange: NSRange(location: 0, length: 0))
+        XCTAssertTrue(editor.mountedBlock(at: firstRow + 1)?.view === retained)
+        try await waitFor { retained.identifier?.rawValue == "rust-table:\(tableStart + 1)" }
+        XCTAssertTrue(editor.mountedBlock(at: firstRow + 1)?.view === retained)
+        editor.deleteBackward(nil)
+        XCTAssertTrue(editor.mountedBlock(at: firstRow)?.view === retained)
     }
 
     @MainActor func testMountedRustWorkspaceProjectsVisibleTablesAndEquations() async throws {

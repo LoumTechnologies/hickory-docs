@@ -115,6 +115,12 @@ body can then use its authored range without preparing another copy of the
 document. Check cancellation between passes so a superseded draft can give up
 the worker before syntax and diagram discovery.
 
+Keep the last presentation usable during a background scan. The unchanged
+prefix and suffix carry visual ranges into the current buffer. A change through
+an equation or quote retires that presentation until parsing completes. Keep this
+provisional result out of source actions, links, debugger bindings and saved
+receipts, which still require the exact parse.
+
 <ui:copy id="simple-inline-model-0">
 import Foundation
 // Diagram links are paths relative to the document, bounded by the workspace root.
@@ -229,13 +235,38 @@ struct InlineTable: Identifiable, Sendable {
     var preferredHeight: CGFloat? = nil
     var height: CGFloat { preferredHeight ?? min(420, CGFloat(rows.count + 1) * 30 + 2) }
 }
+struct InlinePresentationChange {
+    let prefix: Int
+    let end: Int
+    let delta: Int
+
+    init(from old: NSString, to new: NSString) {
+        var prefix = 0, suffix = 0
+        while prefix < min(old.length, new.length), old.character(at: prefix) == new.character(at: prefix) { prefix += 1 }
+        while suffix < min(old.length, new.length) - prefix,
+              old.character(at: old.length - suffix - 1) == new.character(at: new.length - suffix - 1) { suffix += 1 }
+        self.prefix = prefix
+        end = old.length - suffix
+        delta = new.length - old.length
+    }
+
+    func map(_ range: NSRange) -> NSRange? {
+        if NSMaxRange(range) <= prefix { return range }
+        if range.location >= end { return NSRange(location: range.location + delta, length: range.length) }
+        return nil
+    }
+}
+
 func tablePresentation(_ snapshot: InlineSnapshot, source: String) -> InlineSnapshot {
     if exactUTF8(snapshot.source,source) { return snapshot }
-    let old = Array(snapshot.source.utf16), new = Array(source.utf16)
-    var prefix = 0, suffix = 0
-    while prefix < min(old.count, new.count), old[prefix] == new[prefix] { prefix += 1 }
-    while suffix < min(old.count, new.count) - prefix, old[old.count - suffix - 1] == new[new.count - suffix - 1] { suffix += 1 }
-    let end = old.count - suffix, delta = new.count - old.count, text = source as NSString
+    guard !snapshot.cells.isEmpty || !snapshot.gridOverrides.isEmpty || !snapshot.diagrams.isEmpty ||
+          !snapshot.equations.isEmpty || !snapshot.marks.isEmpty || !snapshot.blockLines.isEmpty else {
+        return InlineSnapshot(source: source)
+    }
+    let text = source as NSString
+    let change = InlinePresentationChange(from: snapshot.source as NSString, to: text)
+    let prefix = change.prefix, end = change.end, delta = change.delta
+    let new = source.utf16
     var result = InlineSnapshot(source: source)
     // Preserve a changed grid's anchor until the background scanner supplies new cells.
     // These old rows grant no write authority; the host edits the exact new range.
@@ -243,7 +274,7 @@ func tablePresentation(_ snapshot: InlineSnapshot, source: String) -> InlineSnap
         let tail = NSMaxRange(table.range)
         let insertionAfterNewline = prefix == end && prefix >= tail && prefix - tail <= 2 && (snapshot.source as NSString).substring(with: NSRange(location: tail, length: prefix - tail)).allSatisfy { $0 == "\r" || $0 == "\n" }
         guard prefix >= table.range.location, (end <= tail || insertionAfterNewline), end >= table.range.location,
-              ((snapshot.source as NSString).substring(with: NSRange(location: prefix, length: end - prefix)) + (source as NSString).substring(with: NSRange(location: prefix, length: new.count - suffix - prefix))).contains(where: { "\n,|".contains($0) }) else { return nil }
+              ((snapshot.source as NSString).substring(with: NSRange(location: prefix, length: end - prefix)) + (source as NSString).substring(with: NSRange(location: prefix, length: end + delta - prefix))).contains(where: { "\n,|".contains($0) }) else { return nil }
         var table = table; table.range.length += delta
         return table.range.length > 0 ? table : nil
     }
@@ -253,7 +284,7 @@ func tablePresentation(_ snapshot: InlineSnapshot, source: String) -> InlineSnap
         if NSMaxRange(cell.range) <= prefix { }
         else if cell.range.location >= end { cell.range.location += delta }
         else if cell.range.location <= prefix, NSMaxRange(cell.range) >= end,
-                !new[prefix..<(new.count - suffix)].contains(10) { cell.range.length += delta }
+                !text.substring(with: NSRange(location: prefix, length: end + delta - prefix)).utf16.contains(10) { cell.range.length += delta }
         else { return nil }
         guard cell.range.location >= 0, cell.range.length >= 0, NSMaxRange(cell.range) <= text.length else { return nil }
         cell.line = inlineLineAt(cell.range.location, starts: result.lineStarts)
@@ -264,12 +295,44 @@ func tablePresentation(_ snapshot: InlineSnapshot, source: String) -> InlineSnap
         return cell
     }
     result.diagrams = snapshot.diagrams.compactMap { diagram in
+        guard let range = change.map(diagram.range) else { return nil }
         var diagram = diagram
-        if NSMaxRange(diagram.range) <= prefix { }
-        else if diagram.range.location >= end { diagram.range.location += delta }
-        else { return nil }
-        diagram.line = inlineLineAt(diagram.range.location, starts: result.lineStarts)
+        diagram.range = range
+        diagram.line = inlineLineAt(range.location, starts: result.lineStarts)
         return diagram
+    }
+    result.equations = snapshot.equations.compactMap { equation in
+        guard let rendered = change.map(equation.renderedRange) else { return nil }
+        var equation = equation
+        let delta = rendered.location - equation.renderedRange.location
+        equation.range.location += delta
+        equation.presentationRange = rendered
+        equation.line = inlineLineAt(rendered.location, starts: result.lineStarts)
+        return equation
+    }
+    result.marks = snapshot.marks.compactMap { mark in
+        change.map(mark.range).map { InlineMark(kind: mark.kind, range: $0, level: mark.level) }
+    }
+    let quotes = Dictionary(grouping: snapshot.blockLines.compactMap { line in
+        line.quoteStart.map { ($0, line.range) }
+    }, by: { $0.0 })
+    let retainedQuotes = quotes.compactMapValues { lines -> Int? in
+        guard let first = lines.first?.1, let last = lines.last?.1,
+              let mapped = change.map(NSUnionRange(first, last)) else { return nil }
+        return mapped.location + lines[0].0 - first.location
+    }
+    result.blockLines = snapshot.blockLines.compactMap { line in
+        guard let range = change.map(line.range) else { return nil }
+        let quote = line.quoteStart.flatMap { retainedQuotes[$0] }
+        guard line.quoteStart == nil || quote != nil else { return nil }
+        var line = line
+        line.range = range
+        line.quoteStart = quote
+        line.quotePrefix = line.quotePrefix.flatMap(change.map)
+        line.markers = line.markers.compactMap { marker in
+            change.map(marker.range).map { MarkdownMarker(range: $0, label: marker.label) }
+        }
+        return line
     }
     return result
 }
@@ -965,6 +1028,12 @@ Android also records quote and list prefixes in the source snapshot. Compose
 uses its output transformation for the markers and copies from that visual
 text. Quote rules are drawn separately so they contribute no clipboard text.
 
+Keep the last presentation usable during a background scan. The unchanged
+prefix and suffix carry visual ranges into the current buffer. A change through
+an equation or quote retires that presentation until parsing completes. Keep this
+provisional result out of source actions, links, debugger bindings and saved
+receipts, which still require the exact parse.
+
 <ui:copy id="simple-inline-model-1">
 package com.hickorydocs.simple
 
@@ -1013,6 +1082,8 @@ data class InlineTable(val from: Int, val to: Int, val rows: List<List<InlineCel
 }
 fun tablePresentation(snapshot: InlineSnapshot, source: String): InlineSnapshot {
     if (snapshot.source == source) return snapshot
+    if (snapshot.cells.isEmpty() && snapshot.gridOverrides.isEmpty() && snapshot.diagrams.isEmpty() &&
+        snapshot.equations.isEmpty() && snapshot.marks.isEmpty() && snapshot.blockLines.isEmpty()) return InlineSnapshot(source)
     val old = snapshot.source
     var prefix = 0; var suffix = 0
     while (prefix < minOf(old.length, source.length) && old[prefix] == source[prefix]) prefix++
@@ -1041,7 +1112,31 @@ fun tablePresentation(snapshot: InlineSnapshot, source: String): InlineSnapshot 
         prefix >= table.from && (end <= table.to || afterNewline) && end >= table.from && changed.any { char -> char in "\n,|" }
     }
         .map { it.copy(to = it.to + delta) }.filter { it.to > it.from }
-    return InlineSnapshot(source, lineStarts = starts, cells = cells, diagrams = diagrams, gridOverrides = grids)
+    fun shift(from: Int, to: Int): Int? = when {
+        to <= prefix -> 0
+        from >= end -> delta
+        else -> null
+    }
+    val equations = snapshot.equations.mapNotNull { equation ->
+        shift(equation.renderedFrom, equation.renderedTo)?.let { offset ->
+            equation.copy(from = equation.from + offset, to = equation.to + offset,
+                renderedFrom = equation.renderedFrom + offset, renderedTo = equation.renderedTo + offset,
+                line = inlineLineAt(equation.renderedFrom + offset, starts))
+        }
+    }
+    val marks = snapshot.marks.mapNotNull { mark ->
+        shift(mark.from, mark.to)?.let { mark.copy(from = mark.from + it, to = mark.to + it) }
+    }
+    val quotes = snapshot.blockLines.filter { it.quoteStart != null }.groupBy { it.quoteStart }
+    val blocks = snapshot.blockLines.mapNotNull { line ->
+        val group = quotes[line.quoteStart]
+        val offset = (if (group == null) shift(line.from, line.to)
+            else shift(group.first().from, group.last().to)) ?: return@mapNotNull null
+        line.copy(from = line.from + offset, to = line.to + offset, quoteStart = line.quoteStart?.plus(offset),
+            markers = line.markers.map { it.copy(from = it.from + offset, to = it.to + offset) })
+    }
+    return InlineSnapshot(source, lineStarts = starts, cells = cells, diagrams = diagrams,
+        gridOverrides = grids, equations = equations, marks = marks, blockLines = blocks)
 }
 fun inlineTables(snapshot: InlineSnapshot): List<InlineTable> {
     val lines = snapshot.cells.filter { it.format == "markdown" }.groupBy { it.line }
@@ -2113,14 +2208,14 @@ struct NativeDiagramPreview: View {
     }
     var body: some View {
         if diagram.renderer == "terminal" {
-            NativeInlineTerminal(text: diagram.body, editSource: editSource ?? { buffer.sourceTable = diagram.id })
+            NativeInlineTerminal(text: diagram.body, editSource: editSource ?? { if current { buffer.sourceTable = diagram.id } })
         }
         else if diagram.renderer == "code-model" {
             ZStack(alignment: .topTrailing) {
                 if let architecture { preview(architecture, renderer: "graph") }
                 else { Text(architectureNotice).font(.caption).frame(maxWidth: .infinity, maxHeight: .infinity) }
                 Button("Refresh diagram", systemImage: "arrow.clockwise") { architectureRefresh += 1 }.labelStyle(.iconOnly)
-            }.task(id: "\(architectureRefresh):\(diagram.body)") {
+            }.task(id: [buffer.file.path, String(architectureRefresh), diagram.body]) {
                 let path = buffer.file.path
                 var revision: String?
                 architecture = nil
@@ -2134,19 +2229,19 @@ struct NativeDiagramPreview: View {
                         var body: [String: Any] = ["uri": nativeDebugURI(path), "script": diagram.body]
                         if let revision { body["revision"] = revision }
                         let result: NativeTableJSON = try await engine.request("POST", "/api/diagram/model", body: body)
-                        guard !Task.isCancelled, current, exactUTF8(path, buffer.file.path) else { return }
+                        guard !Task.isCancelled, exactUTF8(path, buffer.file.path) else { return }
                         if let update = result.object as? [String: Any], let scene = update["scene"] as? [String: Any] {
                             architecture = String(decoding: try JSONSerialization.data(withJSONObject: scene, options: [.sortedKeys]), as: UTF8.self)
                             revision = update["revision"] as? String
                         }
                     } catch {
-                        guard !Task.isCancelled, current else { return }
+                        guard !Task.isCancelled, exactUTF8(path, buffer.file.path) else { return }
                         architectureNotice = error.localizedDescription
                         architecture = nil
                         revision = nil
                     }
                     try? await Task.sleep(for: .milliseconds(2500))
-                } while !Task.isCancelled && current
+                } while !Task.isCancelled && exactUTF8(path, buffer.file.path)
             }
         } else { preview(diagram.body, renderer: diagram.renderer) }
     }

@@ -5,6 +5,8 @@ import { describe, expect, it } from "vitest";
 import { EditorState } from "@codemirror/state";
 import { EditorView } from "@codemirror/view";
 import { RenderedRegistry, renderedBlocks, setRenderedBlocks } from "./rendered";
+import { EnvRegistry, wysiwyg } from "./wysiwyg";
+import { renderedMath } from "./mathRender";
 
 const TABLE = '<hick:table delimiter="," header="true">\nregion,units\nnorth,120\n</hick:table>\n';
 
@@ -18,6 +20,35 @@ function open(doc: string) {
 }
 
 describe("a rendered block's slot", () => {
+  it("moves rendered tables, diagrams and math without replacing their DOM", () => {
+    const diagram = "<hick:diagram>\ngraph TD; A-->B\n</hick:diagram>";
+    const source = `Intro.\n\n${TABLE}\n${diagram}\n\n$x^2$\n`;
+    const registry = new RenderedRegistry();
+    const view = new EditorView({
+      state: EditorState.create({ doc: source, extensions: [
+        wysiwyg(new EnvRegistry()), renderedBlocks(registry), renderedMath(),
+      ] }),
+      parent: document.body,
+    });
+    try {
+      view.dispatch({ effects: setRenderedBlocks.of([source.indexOf(TABLE), source.indexOf(diagram)]) });
+      const selector = ".cm-rendered-table, .cm-rendered-diagram, .cm-math";
+      const mounted = Array.from(view.dom.querySelectorAll(selector));
+      expect(mounted).toHaveLength(3);
+      const assertMounted = () => {
+        const visible = Array.from(view.dom.querySelectorAll(selector));
+        expect(visible).toHaveLength(mounted.length);
+        visible.forEach((node, index) => expect(node).toBe(mounted[index]));
+      };
+      view.dispatch({ changes: { from: 0, insert: "😀\n" } });
+      assertMounted();
+      view.dispatch({ changes: { from: 0, to: "😀\n".length } });
+      assertMounted();
+    } finally {
+      view.destroy();
+    }
+  });
+
   it("follows its block when text is inserted above it", async () => {
     const { registry, view } = open(`Intro.\n\n${TABLE}`);
     const at = view.state.doc.toString().indexOf("<hick:table");

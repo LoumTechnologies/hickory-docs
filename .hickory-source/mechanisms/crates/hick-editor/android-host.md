@@ -678,6 +678,9 @@ class EditorSnapshot internal constructor(private val owner: EditorBuffer, handl
     fun utf16Boundary(offset: Int): Int =
         if (lineAt(offset.toLong()) != null) offset else offset - 1
 
+    /** The authored UTF-16 extent, including the line terminator. */
+    fun lineOffsets(index: Long): LongRange? = line(index)?.let { it.start until it.end }
+
     fun readLine(index: Long): String? = line(index)?.let(::read)
 
     /** Read only complete opening rows. The resulting blocks grant no write authority. */

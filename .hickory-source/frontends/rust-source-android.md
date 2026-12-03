@@ -76,7 +76,10 @@ to the visible continuation before measuring individual equations.
 Pass `-PeditorSoftWrap=prose` or `-PeditorSoftWrap=code` in the opt-in Rust
 build to use shared balanced wrapping. The native source window still owns
 touch, selection and input method events. Gutter previews resolve their
-authored source positions after the visual rows are laid out.
+authored source positions after the visual rows are laid out. Committed local
+changes carry untouched preview rows to the new source revision while the
+scan is pending. Keep those carried previews read-only until the scan returns
+an index for that revision.
 
 <ui:copy id="android-rust-source-mount">
 package com.hickorydocs.simple
@@ -301,11 +304,36 @@ private data class RustMarkdownReading(
     val base: EditorSnapshot,
     val previews: MarkdownViewportIndex,
     val opening: Boolean,
+    val revision: Long,
 )
 
 private class MarkdownViewportIndex(blocks: List<EditorMarkdownBlock>) {
     private val rail = blocks.filter { it.inline == null }.sortedBy { it.firstLine }
     private val inline = blocks.filter { it.inline != null }.sortedBy { it.inline!!.first }
+
+    fun retaining(base: EditorSnapshot, changes: List<SourceChange>, current: RustEditorView): MarkdownViewportIndex {
+        val ordered = changes.sortedBy { it.start }
+        val retained = (rail + inline).mapNotNull { block ->
+            val before = base.lineOffsets(block.firstLine) ?: return@mapNotNull null
+            val last = base.lineOffsets(block.endLine - 1) ?: return@mapNotNull null
+            val start = before.first
+            val end = last.last + 1
+            var shift = 0L
+            for (change in ordered) {
+                if (end <= change.start) break
+                if (start < change.start + change.removed.length) return@mapNotNull null
+                shift += change.inserted.length - change.removed.length
+            }
+            val (firstLine, firstColumn) = current.sourcePosition(start + shift) ?: return@mapNotNull null
+            if (firstColumn != 0L) return@mapNotNull null
+            val inline = block.inline?.let { (it.first + shift)..(it.last + shift) }
+            val rows = block.rows.map { row -> row.map { cell ->
+                cell.copy(start = cell.start?.plus(shift), end = cell.end?.plus(shift))
+            } }
+            block.copy(firstLine = firstLine, endLine = firstLine + block.endLine - block.firstLine, inline = inline, rows = rows)
+        }
+        return MarkdownViewportIndex(retained)
+    }
 
     fun railIn(lines: LongRange) = rail.startingIn(lines) { it.firstLine }
 
@@ -329,14 +357,31 @@ private class MarkdownViewportIndex(blocks: List<EditorMarkdownBlock>) {
     val revision = binding.contentRevision
     var exact by remember(buffer, view, path) { mutableStateOf<RustMarkdownReading?>(null) }
     var opening by remember(buffer, view, path) { mutableStateOf<RustMarkdownReading?>(null) }
+    var carried by remember(buffer, view, path) { mutableStateOf<RustMarkdownReading?>(null) }
+    DisposableEffect(binding, view, path) {
+        binding.projectMarkdown = { changes ->
+            val next = binding.contentRevision
+            val previous = listOfNotNull(exact, carried, opening).firstOrNull { it.revision == next - 1 }
+            val retained = previous?.previews?.retaining(previous.base, changes, view)
+            val obsolete = carried
+            carried = retained?.let { RustMarkdownReading(view.sourceSnapshot(), it, opening = true, revision = next) }
+            obsolete?.base?.close()
+        }
+        onDispose {
+            binding.projectMarkdown = null
+            carried?.base?.close()
+            carried = null
+        }
+    }
     LaunchedEffect(view, path) {
         if (path.substringAfterLast('.').lowercase() !in setOf("md", "markdown")) return@LaunchedEffect
         launch {
             try {
-                snapshotFlow { binding.contentRevision }.collectLatest {
+                snapshotFlow { binding.contentRevision }.collectLatest { revision ->
                     val previous = opening
                     opening = null
                     previous?.base?.close()
+                    if (carried?.revision == revision) return@collectLatest
                     val base = view.sourceSnapshot()
                     try {
                         val previews = withContext(Dispatchers.Default) {
@@ -345,7 +390,7 @@ private class MarkdownViewportIndex(blocks: List<EditorMarkdownBlock>) {
                         if (previews != null && buffer.file.path == path && view.sourceSnapshot().use { mounted ->
                             mounted.matches(base) && exact?.let { mounted.matches(it.base) } != true
                         }) {
-                            opening = RustMarkdownReading(base, previews, opening = true)
+                            opening = RustMarkdownReading(base, previews, opening = true, revision = revision)
                         }
                     } finally {
                         if (opening?.base !== base) base.close()
@@ -357,7 +402,7 @@ private class MarkdownViewportIndex(blocks: List<EditorMarkdownBlock>) {
             }
         }
         try {
-            snapshotFlow { binding.contentRevision }.collectLatest {
+            snapshotFlow { binding.contentRevision }.collectLatest { revision ->
                 val previous = exact
                 if (previous != null && view.sourceSnapshot().use { it.matches(previous.base) }) return@collectLatest
                 exact = null
@@ -367,7 +412,10 @@ private class MarkdownViewportIndex(blocks: List<EditorMarkdownBlock>) {
                 try {
                     val previews = withContext(Dispatchers.Default) { MarkdownViewportIndex(base.markdownBlocks()) }
                     if (buffer.file.path == path && view.sourceSnapshot().use { it.matches(base) }) {
-                        exact = RustMarkdownReading(base, previews, opening = false)
+                        exact = RustMarkdownReading(base, previews, opening = false, revision = revision)
+                        val previousCarried = carried
+                        carried = null
+                        previousCarried?.base?.close()
                         val previousOpening = opening
                         opening = null
                         previousOpening?.base?.close()
@@ -381,13 +429,13 @@ private class MarkdownViewportIndex(blocks: List<EditorMarkdownBlock>) {
             exact = null
         }
     }
-    val index = remember(view, exact, opening, revision) {
+    val index = remember(view, exact, opening, carried, revision) {
         view.sourceSnapshot().use { current ->
-            exact?.takeIf { current.matches(it.base) } ?: opening?.takeIf { current.matches(it.base) }
+            listOfNotNull(exact, carried, opening).firstOrNull { current.matches(it.base) }
         }
     } ?: return
-    var visible by remember(view, index) { mutableStateOf<List<Pair<EditorMarkdownBlock, Int>>>(emptyList()) }
-    var inline by remember(view, index) { mutableStateOf<List<Pair<EditorMarkdownBlock, Rect>>>(emptyList()) }
+    var visible by remember(view) { mutableStateOf<List<Pair<EditorMarkdownBlock, Int>>>(emptyList()) }
+    var inline by remember(view) { mutableStateOf<List<Pair<EditorMarkdownBlock, Rect>>>(emptyList()) }
     var opened by remember(view, revision) { mutableStateOf<EditorMarkdownBlock?>(null) }
     DisposableEffect(view, index, revision) {
         fun measure() {
@@ -418,8 +466,10 @@ private class MarkdownViewportIndex(blocks: List<EditorMarkdownBlock>) {
     val background = MaterialTheme.colorScheme.surface.toArgb()
     fun current() = view.isAttachedToWindow && buffer.file.path == path &&
         view.sourceSnapshot().use { it.matches(index.base) }
+    val admitsMeasurement by rememberUpdatedState { current() }
     Box(Modifier.fillMaxSize()) {
-        for ((block, bounds) in inline) key(block) {
+        for ((occurrence, preview) in inline.withIndex()) key(occurrence, preview.first.equation) {
+            val (block, bounds) = preview
             val equation = block.equation
             var typeset by remember { mutableStateOf(false) }
             var unavailable by remember { mutableStateOf(false) }
@@ -429,7 +479,7 @@ private class MarkdownViewportIndex(blocks: List<EditorMarkdownBlock>) {
                     .absoluteOffset { IntOffset(bounds.left, bounds.top) }
                     .width(with(density) { bounds.width().toDp() }).height(with(density) { bounds.height().toDp() })
                     .alpha(if (typeset && !revealed) 1f else 0f),
-                    onReady = { if (current()) typeset = true }, inlineBackground = background, inlineEditor = view,
+                    onReady = { if (admitsMeasurement()) typeset = true }, inlineBackground = background, inlineEditor = view,
                     onUnavailable = { unavailable = true })
             }
         }
@@ -735,6 +785,7 @@ private class RustFileBinding(private val buffer: DocumentBuffer, private var aw
     private var workspaceText: CharSequence? = null
     private var workspaceSelection = TextRange.Zero
     private var synchronizing = false
+    var projectMarkdown: ((List<SourceChange>) -> Unit)? = null
     var contentRevision by mutableStateOf(0L)
         private set
     var previewSelection by mutableStateOf(SourceSelection(0, 0))
@@ -867,6 +918,7 @@ private class RustFileBinding(private val buffer: DocumentBuffer, private var aw
     fun changedMany(changes: List<SourceChange>) {
         if (synchronizing) return
         contentRevision++
+        projectMarkdown?.invoke(changes)
         val mounted = checkNotNull(view)
         val selection = mounted.sourceSelection().asTextRange()
         if (retained != null || mirror.length > 8 * 1024 * 1024) {
@@ -912,6 +964,9 @@ private class RustFileBinding(private val buffer: DocumentBuffer, private var aw
             val target = selection.asSourceSelection()
             if (!editor.sourceSnapshot().use { editor.replaceSourceMany(it, replacements, target) }) return
             contentRevision++
+            projectMarkdown?.invoke(edits.map { edit ->
+                SourceChange(edit.from.toLong(), source.substring(edit.from, edit.to), edit.text)
+            }.sortedBy { it.start })
             rememberWorkspaceState()
             live?.sourceChanged()
             workspaceSelection = editor.sourceSelection().asTextRange()

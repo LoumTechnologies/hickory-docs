@@ -45,6 +45,8 @@ data class InlineTable(val from: Int, val to: Int, val rows: List<List<InlineCel
 }
 fun tablePresentation(snapshot: InlineSnapshot, source: String): InlineSnapshot {
     if (snapshot.source == source) return snapshot
+    if (snapshot.cells.isEmpty() && snapshot.gridOverrides.isEmpty() && snapshot.diagrams.isEmpty() &&
+        snapshot.equations.isEmpty() && snapshot.marks.isEmpty() && snapshot.blockLines.isEmpty()) return InlineSnapshot(source)
     val old = snapshot.source
     var prefix = 0; var suffix = 0
     while (prefix < minOf(old.length, source.length) && old[prefix] == source[prefix]) prefix++
@@ -73,7 +75,31 @@ fun tablePresentation(snapshot: InlineSnapshot, source: String): InlineSnapshot 
         prefix >= table.from && (end <= table.to || afterNewline) && end >= table.from && changed.any { char -> char in "\n,|" }
     }
         .map { it.copy(to = it.to + delta) }.filter { it.to > it.from }
-    return InlineSnapshot(source, lineStarts = starts, cells = cells, diagrams = diagrams, gridOverrides = grids)
+    fun shift(from: Int, to: Int): Int? = when {
+        to <= prefix -> 0
+        from >= end -> delta
+        else -> null
+    }
+    val equations = snapshot.equations.mapNotNull { equation ->
+        shift(equation.renderedFrom, equation.renderedTo)?.let { offset ->
+            equation.copy(from = equation.from + offset, to = equation.to + offset,
+                renderedFrom = equation.renderedFrom + offset, renderedTo = equation.renderedTo + offset,
+                line = inlineLineAt(equation.renderedFrom + offset, starts))
+        }
+    }
+    val marks = snapshot.marks.mapNotNull { mark ->
+        shift(mark.from, mark.to)?.let { mark.copy(from = mark.from + it, to = mark.to + it) }
+    }
+    val quotes = snapshot.blockLines.filter { it.quoteStart != null }.groupBy { it.quoteStart }
+    val blocks = snapshot.blockLines.mapNotNull { line ->
+        val group = quotes[line.quoteStart]
+        val offset = (if (group == null) shift(line.from, line.to)
+            else shift(group.first().from, group.last().to)) ?: return@mapNotNull null
+        line.copy(from = line.from + offset, to = line.to + offset, quoteStart = line.quoteStart?.plus(offset),
+            markers = line.markers.map { it.copy(from = it.from + offset, to = it.to + offset) })
+    }
+    return InlineSnapshot(source, lineStarts = starts, cells = cells, diagrams = diagrams,
+        gridOverrides = grids, equations = equations, marks = marks, blockLines = blocks)
 }
 fun inlineTables(snapshot: InlineSnapshot): List<InlineTable> {
     val lines = snapshot.cells.filter { it.format == "markdown" }.groupBy { it.line }
