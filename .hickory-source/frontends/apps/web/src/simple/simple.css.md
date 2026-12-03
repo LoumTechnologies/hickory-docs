@@ -72,6 +72,8 @@ before compact actions, so resizing a pane does not wrap the strip.
 }
 * { box-sizing: border-box; }
 :root { color-scheme: light dark; font: 13px system-ui, sans-serif; background: Canvas; color: CanvasText; }
+:root[data-appearance="light"] { color-scheme: light; }
+:root[data-appearance="dark"] { color-scheme: dark; }
 body { margin: 0; }
 button, input, select, textarea { font: inherit; color: inherit; }
 input, select, textarea { accent-color: Highlight; }
@@ -99,6 +101,13 @@ nav details { position: relative; }
 nav summary { list-style: none; cursor: pointer; padding: 3px; }
 .menu { max-height: calc(100dvh - 32px); overflow: auto; position: absolute; z-index: 20; top: 23px; left: 0; min-width: 190px; padding: 4px; background: Canvas; border: 1px solid GrayText; box-shadow: 0 4px 12px #0003; }
 .menu button { display: block; width: 100%; white-space: nowrap; }
+.appearance-menu { position: relative; }
+.appearance-menu summary { list-style: none; cursor: pointer; font-size: 19px; line-height: 22px; padding: 0 6px; }
+.appearance-menu summary::-webkit-details-marker { display: none; }
+.appearance-menu summary:focus-visible { outline: 2px solid Highlight; outline-offset: -2px; }
+.appearance-menu .menu { inset-inline-end: 0; inset-block-start: 100%; min-width: 106px; }
+.appearance-menu .menu button { display: flex; justify-content: space-between; gap: 12px; }
+.workspace-welcome > .appearance-menu { position: absolute; inset-block-start: 6px; inset-inline-end: 8px; }
 .app-name { margin-left: auto; color: GrayText; font-size: 11px; }
 .workspace { min-height: 0; overflow: auto; }
 .split { display: grid; width: 100%; height: 100%; min-width: 0; min-height: 0; }
@@ -356,7 +365,7 @@ nav summary { list-style: none; cursor: pointer; padding: 3px; }
 .simple-rust-find > div { display: flex; flex-wrap: wrap; align-items: center; gap: 4px; }
 .simple-rust-find input:not([type="checkbox"]) { width: min(10em, 100%); min-width: 0; }
 .simple-rust-find label { display: inline-flex; align-items: center; gap: 4px; }
-.simple-rust-find :is(input, button) { font: inherit; color-scheme: light dark; }
+.simple-rust-find :is(input, button) { font: inherit; }
 /* Local grammar tokens remain visible before an LSP connects. */
 .tok-keyword, .tok-tag { color: var(--editor-keyword); }
 .tok-type, .tok-typeName, .tok-className { color: var(--editor-type); }

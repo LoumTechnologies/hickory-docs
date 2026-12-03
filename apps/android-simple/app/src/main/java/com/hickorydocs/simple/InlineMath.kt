@@ -7,7 +7,6 @@ import android.webkit.WebView
 import android.webkit.WebViewClient
 import android.webkit.WebResourceRequest
 import android.webkit.RenderProcessGoneDetail
-import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.ui.Modifier
@@ -40,7 +39,7 @@ private fun mathPreviewScript(source: String, renderer: String?, revision: Int, 
     val ready = rememberUpdatedState(onReady)
     val activateLink = rememberUpdatedState(onLink)
     val unavailable = rememberUpdatedState(onUnavailable)
-    val dark = rememberUpdatedState(isSystemInDarkTheme())
+    val dark = rememberUpdatedState(LocalWorkspaceDark.current)
     val readiness = if (inlineBackground == null) "!!document.querySelector('.katex')" else
         "!!document.querySelector('.katex') && new DOMMatrix(getComputedStyle(document.getElementById('formula')).transform).a >= .75"
     AndroidView(modifier = modifier, factory = { context ->

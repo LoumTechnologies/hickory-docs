@@ -51,6 +51,7 @@ bundle of a page that shows no diagrams.
 // bundle of a page that shows no diagrams.
 
 import { openDiagramLocation } from "../lib/revealLine";
+import { observeWorkspaceAppearance } from "../lib/theme";
 import { useUiReading } from "../lib/uiReading";
 import { useEffect, useRef, useState } from "react";
 
@@ -124,8 +125,7 @@ export function DiagramPanel({
     const trimmed = source.trim();
     let cancelled = false;
 
-    const appearance = systemAppearance ? window.matchMedia?.("(prefers-color-scheme: dark)") : undefined;
-    const draw = async () => {
+    const draw = async (dark: boolean) => {
       const generation = ++latest.current;
       try {
         const mermaid = (await import("mermaid")).default;
@@ -134,7 +134,7 @@ export function DiagramPanel({
           startOnLoad: false,
           // The editor is themed by the app; a diagram that ignored that
           // would be a bright rectangle in a dark document.
-          theme: appearance?.matches ? "dark" : "base",
+          theme: dark ? "dark" : "base",
           securityLevel: "strict",
         });
         const { svg } = await mermaid.render(domId, trimmed);
@@ -153,11 +153,11 @@ export function DiagramPanel({
         }
       }
     };
-    appearance?.addEventListener("change", draw);
-    void draw();
+    const stop = systemAppearance ? observeWorkspaceAppearance(dark => void draw(dark)) : undefined;
+    if (!systemAppearance) void draw(false);
     return () => {
       cancelled = true;
-      appearance?.removeEventListener("change", draw);
+      stop?.();
     };
   }, [renderer, source, domId, systemAppearance, unavailable]);
 

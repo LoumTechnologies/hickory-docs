@@ -500,6 +500,7 @@ import "@xterm/xterm/css/xterm.css";
 
 import type { TranscriptEvent } from "../api/types";
 import { showsCommands, watchBytes } from "../lib/watchStream";
+import { observeWorkspaceAppearance } from "../lib/theme";
 
 /** Rows a watching terminal grows to before it starts scrolling instead.
  * A cell sits inside a document someone is reading, so it may not take the
@@ -562,7 +563,6 @@ export function WatchingTerminal({
     const mount = host.current;
     if (!mount) return;
 
-    const appearance = inline ? window.matchMedia?.("(prefers-color-scheme: dark)") : undefined;
     const theme = () => {
       if (!inline) return { background: "rgba(0,0,0,0)" };
       const style = getComputedStyle(mount);
@@ -603,10 +603,10 @@ export function WatchingTerminal({
     const observer = new ResizeObserver(() => resize(emulator, fit, mount));
     observer.observe(mount);
     const updateTheme = () => { emulator.options.theme = theme(); };
-    appearance?.addEventListener("change", updateTheme);
+    const stopAppearance = inline ? observeWorkspaceAppearance(updateTheme) : undefined;
 
     return () => {
-      appearance?.removeEventListener("change", updateTheme);
+      stopAppearance?.();
       observer.disconnect();
       emulatorRef.current = null;
       fitRef.current = null;

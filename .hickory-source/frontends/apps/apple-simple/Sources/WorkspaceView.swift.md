@@ -35,6 +35,11 @@ engine. Give each connection its own view state so a delayed reply from an
 old address cannot spill into the current status menu. The popover leaves
 the editor in place and exposes the full hashes.
 
+The appearance control sits in the existing mobile menu row and the macOS
+title bar. Apply the preference to the presentation so native controls, previews
+and the editor all receive the same color scheme. System delegates the choice
+back to SwiftUI.
+
 <ui:copy id="dev-apple-status-view">
 extension Workspace {
     func menuPresentation(_ command: WorkspaceCommand) -> WorkspaceCommand {
@@ -166,7 +171,37 @@ private struct TabDrag: Codable, Transferable {
     static var transferRepresentation: some TransferRepresentation { CodableRepresentation(contentType: .hickoryTab) }
 }
 
+private enum WorkspaceAppearance: String, CaseIterable {
+    case system, light, dark
+
+    var label: String { rawValue.capitalized }
+    var colorScheme: ColorScheme? {
+        switch self {
+        case .system: nil
+        case .light: .light
+        case .dark: .dark
+        }
+    }
+}
+
 struct WorkspaceView: View {
+    @AppStorage("workspace.appearance") private var appearance = WorkspaceAppearance.system
+
+    private var appearanceMenu: some View {
+        Menu {
+            Picker("Appearance", selection: $appearance) {
+                ForEach(WorkspaceAppearance.allCases, id: \.self) { mode in
+                    Text(mode.label).tag(mode)
+                }
+            }.pickerStyle(.inline)
+        } label: {
+            Image(systemName: "circle.lefthalf.filled")
+        }
+        .accessibilityLabel("Appearance")
+        .accessibilityValue(appearance.label)
+        .help("Appearance")
+    }
+
     @Environment(\.openWindow) private var openWindow
     @Environment(\.scenePhase) private var scenePhase
     @Bindable var workspace: Workspace
@@ -247,6 +282,7 @@ struct WorkspaceView: View {
                 }
                     .disabled(workspace.windowConnectionLost)
                 Spacer()
+                appearanceMenu
             }.padding(.horizontal, 8).frame(height: 32)
             Divider()
             #endif
@@ -261,6 +297,12 @@ struct WorkspaceView: View {
                 welcome
             }
         }
+        .preferredColorScheme(appearance.colorScheme)
+        #if os(macOS)
+        .toolbar {
+            ToolbarItem(placement: .primaryAction) { appearanceMenu }
+        }
+        #endif
         #if os(iOS)
         .fullScreenCover(item: $presentedWindow) { launch in
             SimpleWindowRoot(launch: launch, closeWindow: { presentedWindow = nil })

@@ -47,6 +47,10 @@ explicit confirmation changes the displayed Files scope. A new window may
 offer its originating server in Welcome, while connection and ownership still
 require an explicit action and a successful server claim.
 
+Resolve appearance above the workspace so Material chrome, system bar icons and
+the source editor use the same mode. Keep the preference in the activity
+composition and update it from shared preferences in all open windows.
+
 <ui:copy id="simple-d8c991adb6-0">
 package com.hickorydocs.simple
 
@@ -67,6 +71,9 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.input.key.*
 import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.stateDescription
+import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
@@ -74,6 +81,16 @@ import androidx.compose.ui.unit.sp
 import androidx.core.view.WindowCompat
 import androidx.lifecycle.lifecycleScope
 import kotlinx.coroutines.launch
+
+private enum class WorkspaceAppearance(val label: String) {
+    SYSTEM("System"), LIGHT("Light"), DARK("Dark");
+
+    companion object {
+        fun fromPreference(value: String?) = entries.firstOrNull { it.name == value } ?: SYSTEM
+    }
+}
+
+internal val LocalWorkspaceDark = compositionLocalOf { false }
 
 class MainActivity : ComponentActivity() {
     private val workspace: Workspace by viewModels()
@@ -91,21 +108,47 @@ class MainActivity : ComponentActivity() {
             intent.getStringExtra("hickory_api_origin"),
             intent.getStringExtra("hickory_open_file"),
         )
+        val appearancePreferences = getSharedPreferences("workspace", MODE_PRIVATE)
         setContent {
-            val dark = isSystemInDarkTheme()
+            var appearance by remember {
+                mutableStateOf(WorkspaceAppearance.fromPreference(appearancePreferences.getString("appearance", null)))
+            }
+            DisposableEffect(appearancePreferences) {
+                val listener = android.content.SharedPreferences.OnSharedPreferenceChangeListener { prefs, key ->
+                    if (key == "appearance") appearance = WorkspaceAppearance.fromPreference(prefs.getString(key, null))
+                }
+                appearancePreferences.registerOnSharedPreferenceChangeListener(listener)
+                onDispose { appearancePreferences.unregisterOnSharedPreferenceChangeListener(listener) }
+            }
+            val dark = when (appearance) {
+                WorkspaceAppearance.SYSTEM -> isSystemInDarkTheme()
+                WorkspaceAppearance.LIGHT -> false
+                WorkspaceAppearance.DARK -> true
+            }
             SideEffect {
                 val insets = WindowCompat.getInsetsController(window, window.decorView)
                 insets.isAppearanceLightStatusBars = !dark
                 insets.isAppearanceLightNavigationBars = !dark
             }
             MaterialTheme(colorScheme = if (dark) darkColorScheme() else lightColorScheme()) {
-                Surface { SimpleWorkspace(workspace, intent.getStringExtra("hickory_suggested_origin")) }
+                CompositionLocalProvider(LocalWorkspaceDark provides dark) {
+                    Surface {
+                        SimpleWorkspace(workspace, intent.getStringExtra("hickory_suggested_origin"), appearance) { value ->
+                            appearancePreferences.edit().putString("appearance", value.name).apply()
+                        }
+                    }
+                }
             }
         }
     }
 }
 @OptIn(androidx.compose.foundation.ExperimentalFoundationApi::class)
-@Composable fun SimpleWorkspace(workspace: Workspace, suggestedServer: String? = null) {
+@Composable private fun SimpleWorkspace(
+    workspace: Workspace,
+    suggestedServer: String?,
+    appearance: WorkspaceAppearance,
+    onAppearance: (WorkspaceAppearance) -> Unit,
+) {
     ObserveSimpleAgent(workspace)
     var connection by remember { mutableStateOf(false) }
     var connectionError by remember { mutableStateOf("") }
@@ -211,6 +254,8 @@ class MainActivity : ComponentActivity() {
                     }
                 })
             }
+            Spacer(Modifier.weight(1f))
+            AppearanceMenu(appearance, onAppearance)
         }
         HorizontalDivider()
         Box(Modifier.weight(1f).fillMaxWidth(), contentAlignment = androidx.compose.ui.Alignment.Center) {
@@ -321,6 +366,29 @@ class MainActivity : ComponentActivity() {
         )
     }
 }
+@Composable private fun AppearanceMenu(
+    appearance: WorkspaceAppearance,
+    onAppearance: (WorkspaceAppearance) -> Unit,
+) {
+    var expanded by remember { mutableStateOf(false) }
+    Box {
+        IconButton(onClick = { expanded = true }, modifier = Modifier.semantics {
+            contentDescription = "Appearance"
+            stateDescription = appearance.label
+        }) { Text("◐", fontSize = 19.sp) }
+        DropdownMenu(expanded, onDismissRequest = { expanded = false }) {
+            WorkspaceAppearance.entries.forEach { mode ->
+                DropdownMenuItem(
+                    text = { Text(mode.label) },
+                    trailingIcon = if (mode == appearance) { { Text("✓") } } else null,
+                    modifier = Modifier.semantics { selected = mode == appearance },
+                    onClick = { expanded = false; onAppearance(mode) },
+                )
+            }
+        }
+    }
+}
+
 @Composable private fun CommandMenu(
     label: String,
     commands: List<WorkspaceCommand>,

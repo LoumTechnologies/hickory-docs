@@ -147,7 +147,34 @@ export function applyStoredTheme(doc: Document = document): Theme {
 
 The selections below preserve the original byte order. Narrative reading order does not change the output.
 
-<storycode:file path="apps/web/src/lib/theme.ts"><storycode:paste select="#f-952a43adabdb-Theme"/><storycode:paste select="#f-952a43adabdb-THEME_KEY"/><storycode:paste select="#f-952a43adabdb-THEMES"/><storycode:paste select="#f-952a43adabdb-isTheme"/><storycode:paste select="#f-952a43adabdb-loadTheme"/><storycode:paste select="#f-952a43adabdb-saveTheme"/><storycode:paste select="#f-952a43adabdb-applyTheme"/><storycode:paste select="#f-952a43adabdb-applyStoredTheme"/></storycode:file>
+Workspace previews that paint outside CSS need the same effective color scheme.
+Observe the explicit override and the system preference, and repaint only when
+the resolved value changes. The caller owns the preview and the subscription.
+
+<storycode:copy id="observe-workspace-appearance">
+export function observeWorkspaceAppearance(onChange: (dark: boolean) => void): () => void {
+  const preference = window.matchMedia?.("(prefers-color-scheme: dark)");
+  const root = document.documentElement;
+  let previous: boolean | undefined;
+  const update = () => {
+    const mode = root.dataset.appearance;
+    const dark = mode === "dark" || (mode !== "light" && (preference?.matches ?? false));
+    if (dark === previous) return;
+    previous = dark;
+    onChange(dark);
+  };
+  const observer = new MutationObserver(update);
+  observer.observe(root, { attributes: true, attributeFilter: ["data-appearance"] });
+  preference?.addEventListener("change", update);
+  update();
+  return () => {
+    observer.disconnect();
+    preference?.removeEventListener("change", update);
+  };
+}
+</storycode:copy>
+
+<storycode:file path="apps/web/src/lib/theme.ts"><storycode:paste select="#f-952a43adabdb-Theme"/><storycode:paste select="#f-952a43adabdb-THEME_KEY"/><storycode:paste select="#f-952a43adabdb-THEMES"/><storycode:paste select="#f-952a43adabdb-isTheme"/><storycode:paste select="#f-952a43adabdb-loadTheme"/><storycode:paste select="#f-952a43adabdb-saveTheme"/><storycode:paste select="#f-952a43adabdb-applyTheme"/><storycode:paste select="#f-952a43adabdb-applyStoredTheme"/><storycode:paste select="#observe-workspace-appearance"/></storycode:file>
 
 
 ## Exercise this mechanism

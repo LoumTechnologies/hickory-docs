@@ -66,3 +66,23 @@ export function applyStoredTheme(doc: Document = document): Theme {
   }
   return theme;
 }
+export function observeWorkspaceAppearance(onChange: (dark: boolean) => void): () => void {
+  const preference = window.matchMedia?.("(prefers-color-scheme: dark)");
+  const root = document.documentElement;
+  let previous: boolean | undefined;
+  const update = () => {
+    const mode = root.dataset.appearance;
+    const dark = mode === "dark" || (mode !== "light" && (preference?.matches ?? false));
+    if (dark === previous) return;
+    previous = dark;
+    onChange(dark);
+  };
+  const observer = new MutationObserver(update);
+  observer.observe(root, { attributes: true, attributeFilter: ["data-appearance"] });
+  preference?.addEventListener("change", update);
+  update();
+  return () => {
+    observer.disconnect();
+    preference?.removeEventListener("change", update);
+  };
+}

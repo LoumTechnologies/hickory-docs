@@ -680,9 +680,11 @@ describe("simple Markdown formatting", () => {
   });
 });
 
-it("switches workspace editor themes without remounting the draft or clearing undo", async () => {
+it("switches appearance and editor themes without remounting the draft or clearing undo", async () => {
   const key = "editor.palette";
   const saved = localStorage.getItem(key);
+  const appearanceKey = "workspace.appearance";
+  const savedAppearance = localStorage.getItem(appearanceKey);
   vi.mocked(api.files).mockResolvedValue({ root: "workspace", tree: [{ name: "theme.txt", path: "theme.txt", dir: false }] });
   vi.mocked(api.file).mockResolvedValue({ path: "theme.txt", content: "draft", hash: "base", language: "text" });
   const screen = render(createElement(App));
@@ -694,6 +696,13 @@ it("switches workspace editor themes without remounting the draft or clearing un
       return EditorView.findFromDOM(editor!)!;
     }, { timeout: 10000 });
     act(() => view.dispatch({ changes: { from: 5, insert: " edit" }, selection: { anchor: 6, head: 8 } }));
+    const appearance = screen.getByLabelText("Appearance");
+    for (const [label, value] of [["Dark", "dark"], ["Light", "light"], ["System", "system"]]) {
+      fireEvent.click(appearance);
+      fireEvent.click(within(screen.getByRole("group", { name: "Appearance mode" })).getByRole("button", { name: label }));
+      expect(document.documentElement.dataset.appearance).toBe(value);
+      expect(localStorage.getItem(appearanceKey)).toBe(value);
+    }
     fireEvent.click(screen.getByText("Edit", { selector: "summary" }));
     const select = screen.getByRole("combobox", { name: "Color theme" }) as HTMLSelectElement;
     const original = select.value;
@@ -709,6 +718,8 @@ it("switches workspace editor themes without remounting the draft or clearing un
     fireEvent.change(select, { target: { value: original } });
   } finally {
     screen.unmount();
+    if (savedAppearance === null) localStorage.removeItem(appearanceKey);
+    else localStorage.setItem(appearanceKey, savedAppearance);
     if (saved === null) localStorage.removeItem(key);
     else localStorage.setItem(key, saved);
   }

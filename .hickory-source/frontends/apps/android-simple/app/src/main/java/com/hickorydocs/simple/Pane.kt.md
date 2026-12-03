@@ -154,7 +154,7 @@ private fun ideEditorPalette(vararg rgb: Int) =
 internal val LocalIDEEditorPalette = compositionLocalOf { classicLight }
 
 @Composable internal fun ideEditorPalette(studio: Boolean): IDEEditorPalette {
-    val dark = isSystemInDarkTheme()
+    val dark = LocalWorkspaceDark.current
     return if (studio) {
         if (dark) studioDark else studioLight
     } else {
@@ -985,7 +985,7 @@ private class NativeTableController(val buffer: DocumentBuffer, val scope: kotli
     var ready by remember { mutableStateOf(false) }
     var legacyFocused by remember { mutableStateOf(false) }
     val showShared = ready && !legacyFocused
-    val dark = androidx.compose.foundation.isSystemInDarkTheme()
+    val dark = LocalWorkspaceDark.current
     val scope = rememberCoroutineScope()
     val controller = remember(buffer) { NativeTableController(buffer, scope, onReady = { ready = true }, onUnavailable = { ready = false }) }
     Box(modifier) {

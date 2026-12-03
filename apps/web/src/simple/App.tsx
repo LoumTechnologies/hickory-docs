@@ -59,23 +59,80 @@ const host = window as Window & {
   hickoryWinFormsSource?: Promise<NativePaletteBridge | null>;
 };
 const systemDark = window.matchMedia?.("(prefers-color-scheme: dark)");
+const appearanceKey = "workspace.appearance";
+const appearanceModes = ["system", "light", "dark"] as const;
+type WorkspaceAppearance = typeof appearanceModes[number];
+const appearanceLabels = { system: "System", light: "Light", dark: "Dark" };
+const appearanceListeners = new Set<() => void>();
 let editorPalette: EditorPaletteFamily = "classic";
+let appearance: WorkspaceAppearance = "system";
+
+function effectiveDark() {
+  return appearance === "system" ? systemDark?.matches ?? false : appearance === "dark";
+}
 
 function applyEditorPalette(palette: EditorPaletteFamily) {
   editorPalette = palette;
   document.documentElement.dataset.editorPalette = palette;
   const bridge = host.hickoryQtSource ?? host.hickoryWinFormsSource;
-  void bridge?.then(native => native?.setEditorPalette?.(editorPalette, systemDark?.matches ?? false))
+  void bridge?.then(native => native?.setEditorPalette?.(editorPalette, effectiveDark()))
     .catch(() => { /* CSS still styles the browser fallback. */ });
+}
+
+function applyAppearance(value: string | null) {
+  appearance = value === "light" || value === "dark" ? value : "system";
+  document.documentElement.dataset.appearance = appearance;
+  applyEditorPalette(editorPalette);
+  for (const listener of appearanceListeners) listener();
 }
 
 try {
   editorPalette = localStorage.getItem(editorPaletteKey) === "studio" ? "studio" : "classic";
+  applyAppearance(localStorage.getItem(appearanceKey));
 } catch {
-  // A browser with disabled storage can still use the default palette.
+  // The workspace can still use the system mode if storage is disabled.
+  applyAppearance(null);
 }
-applyEditorPalette(editorPalette);
-systemDark?.addEventListener("change", () => applyEditorPalette(editorPalette));
+systemDark?.addEventListener("change", () => {
+  if (appearance === "system") applyEditorPalette(editorPalette);
+});
+window.addEventListener("storage", event => {
+  if (event.storageArea === localStorage && (event.key === appearanceKey || event.key === null)) {
+    applyAppearance(event.key === null ? null : event.newValue);
+  }
+});
+
+function subscribeAppearance(listener: () => void) {
+  appearanceListeners.add(listener);
+  return () => { appearanceListeners.delete(listener); };
+}
+
+function AppearanceMenu() {
+  const current = useSyncExternalStore(subscribeAppearance, () => appearance);
+  const menu = useRef<HTMLDetailsElement>(null);
+  return <details ref={menu} className="appearance-menu" onKeyDown={event => {
+    if (event.key === "Escape" && event.currentTarget.open) {
+      event.currentTarget.open = false;
+      event.currentTarget.querySelector("summary")?.focus();
+      event.stopPropagation();
+    }
+  }}>
+    <summary title={`Appearance · ${appearanceLabels[current]}`} aria-label="Appearance">
+      <span aria-hidden="true">◐</span>
+    </summary>
+    <div className="menu" role="group" aria-label="Appearance mode">
+      {appearanceModes.map(mode => <button key={mode} type="button" aria-pressed={current === mode} onClick={() => {
+        applyAppearance(mode);
+        try { localStorage.setItem(appearanceKey, mode); }
+        catch { /* Retain the choice for the current browser session. */ }
+        if (menu.current) {
+          menu.current.open = false;
+          menu.current.querySelector("summary")?.focus();
+        }
+      }}>{appearanceLabels[mode]}{current === mode && <span aria-hidden="true">✓</span>}</button>)}
+    </div>
+  </details>;
+}
 
 function EditorSettings() {
   const [error, setError] = useState("");
@@ -839,7 +896,7 @@ export function WorkspaceApp({ connected = true }: { connected?: boolean }) {
         {buffer ? <EditorStatus buffer={buffer} notice={notice} /> : [notice, status].filter(Boolean).join(" · ")}
       </div>
       {buildStamp && <DevBuildStatus ui={buildStamp} />}
-    </div></details><span className="app-name">Hickory Simple</span></nav>
+    </div></details><span className="app-name">Hickory Simple</span><AppearanceMenu /></nav>
     <div className="workspace"><LayoutView node={layout} collapsedFilesPane={collapsedFilesPane} focused={focused} focus={setFocused} label={label} title={tab => isAgentTab(tab) ? <AgentTabTitle session={conversations.get(tab) ?? agent} history={agent} /> : <><span aria-hidden="true">{tabIdentity(tab).kind === "source" ? "▤ " : ""}</span>{label(tab)}</>} content={content} close={close}
       drop={(tab, target, before) => { retireTabMove(tab, target); setLayout(current => move(current, tab, target, before)); setFocused(target); }}
       activate={activateTab}
@@ -982,7 +1039,7 @@ function WorkspaceWelcome({ retry, initialError = "" }: { retry: () => Promise<s
   }
   const pendingReason = busy ? "A connection attempt is in progress." : undefined;
   const connectReason = pendingReason ?? (!address.trim() ? "Enter the workspace server address." : undefined);
-  return <main className="workspace-welcome"><TooltipLayer /><section aria-labelledby="workspace-welcome-title">
+  return <main className="workspace-welcome"><AppearanceMenu /><TooltipLayer /><section aria-labelledby="workspace-welcome-title">
     <h1 id="workspace-welcome-title">Welcome to Hickory Docs</h1>
     {connecting ? <form onSubmit={event => { event.preventDefault(); connect(); }}>
       <label htmlFor="workspace-server-address">Workspace server address</label>

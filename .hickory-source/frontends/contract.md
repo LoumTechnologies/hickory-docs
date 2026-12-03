@@ -18,8 +18,10 @@ must preserve filename text, disclosure controls, wrapping and hit targets.
 Hickory workspace source editors use an IDE appearance with monospace text,
 consistent line spacing and a palette for syntax and semantic tokens. Classic is
 the initial theme. Editor settings offer Classic and Studio, each with a light
-and dark palette selected by the system appearance. A theme change keeps the
-mounted editor, draft and undo history. Reusable editor controls retain their
+and dark palette. The upper-right appearance control offers System, Light and
+Dark. System is the default and follows changes to the operating system.
+Light and Dark persist as workspace application preferences. Appearance and
+theme changes keep the mounted editor, draft and undo history. Reusable editor controls retain their
 platform appearance when the host supplies no style.
 
 A launch without a selected workspace offers a welcome screen. On macOS with a
