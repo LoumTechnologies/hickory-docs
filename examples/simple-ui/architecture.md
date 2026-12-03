@@ -86,7 +86,7 @@ provider as an installed tool.
 ```sh
 provider_dir=$(mktemp -d)
 cp code-models/typescript/{hick-model-typescript,*.js,package*.json} "$provider_dir/"
-npm --prefix "$provider_dir" ci
+(cd "$provider_dir" && npm ci)
 export PATH="$provider_dir:$PATH"
 ```
 

@@ -31,6 +31,16 @@ The report offers the current topology for review when the analysis succeeds.
 Approval is an explicit source edit. Testing, running and previewing never
 write the baseline. Diagrams without the attribute retain their live behavior.
 
+### Focused verification
+
+On December 3, 2026, the CLI approval test passed using an isolated build.
+With the TypeScript compiler provider installed from its lockfile, the
+headless directory check found the demo, reported the reverse dependency as
+a failed expectation, accepted an explicit approval edit, and accepted the
+pricing refactor within the catalog component. A loopback request to the
+live diagram endpoint returned the new relationship after the source edit
+and reused the revision when the inputs agreed.
+
 ## Read the detailed requirements
 
 - [Requirements 1](requirements/01.md)

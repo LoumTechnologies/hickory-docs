@@ -49,10 +49,10 @@ fi
 if matches "crates/hickory-cli/examples/python_agent_ui_fixture.rs" || matches "apps/web/src/api/acp.ts" || matches "apps/agent/*" || matches "scripts/check-python-agent.sh" || matches "crates/hickory-cli/src/python_agent*" || matches "crates/hickory-cli/src/agent_command.rs" || matches "crates/hickory-cli/tests/python_agent.rs" || matches "crates/hickory-cli/tests/serve_python_agent.rs" || matches "crates/hickory-cli/src/serve/python_agent.rs" || matches "crates/hickory-cli/src/serve/agent*" || matches "crates/hickory-cli/src/serve/acp/*" || matches "crates/hickory-cli/src/serve/mod.rs" || matches "crates/hickory-cli/src/mcp*" || matches "crates/hickory-agent/*" || matches "crates/hickory-executor-sandbox/*"; then
   checks+=(python-agent)
 fi
-# Not a docs-lint row: this repo's "rust" job also verifies docs/examples
-# drift (`hickory-cli check docs/`, `check examples/`) — a docs-only change
-# genuinely needs that, unlike a typical markdown-lint-only repo.
-if matches "docs/*" || matches "examples/*"; then
+# The Rust CI job runs `hick test` on the shipped examples. A change to the
+# TypeScript provider can change the architecture example's topology, just as
+# a change to the example's code or diagram can.
+if matches "docs/*" || matches "examples/*" || matches "code-models/typescript/*"; then
   checks+=(rust)
 fi
 # Expensive on purpose: the dev environment itself is only re-verified when

@@ -189,7 +189,7 @@ jobs:
           provider_dir="$RUNNER_TEMP/hickory-typescript"
           mkdir -p "$provider_dir"
           cp code-models/typescript/{hick-model-typescript,*.js,package*.json} "$provider_dir/"
-          npm --prefix "$provider_dir" ci
+          (cd "$provider_dir" && npm ci)
           echo "$provider_dir" >> "$GITHUB_PATH"
       - name: Verify the shipped example documents (docs drift is a build failure)
         run: cargo run -p hickory-cli -- test examples/
