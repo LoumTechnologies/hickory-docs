@@ -436,4 +436,8 @@ is included with that control; opening a document is not generation authority.
 
 <storycode:include file="python-code-model.md" />
 
+
+- [Reuse explicitly requested previews](preview-artifacts.md)
+<storycode:include file="preview-artifacts.md" />
+
 </storycode:doc>

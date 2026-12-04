@@ -69798,6 +69798,28 @@ The entry below owns this output. Its metadata is separate from semantic verific
       "owner": "shared",
       "used_by": [],
       "role": "documentation"
+    },
+    "scripts/preview-artifact.py": {
+      "source": ".hickory-source/mechanisms/preview-artifacts.md",
+      "owner": "preview-artifacts",
+      "used_by": [],
+      "role": "implementation",
+      "construction": "fragments",
+      "fragments": [
+        "preview-inputs",
+        "preview-integrity",
+        "preview-transaction"
+      ]
+    },
+    "scripts/tests/test_preview_artifact.py": {
+      "source": ".hickory-source/mechanisms/preview-artifacts.md",
+      "owner": "preview-artifacts",
+      "used_by": [],
+      "role": "test",
+      "construction": "fragments",
+      "fragments": [
+        "preview-witnesses"
+      ]
     }
   },
   "evidence_records": [

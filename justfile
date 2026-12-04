@@ -887,3 +887,19 @@ simple-reload-test platform:
 _dev-supervisor:
     @mkdir -p target
     @if [ ! -x target/dev-supervisor ] || [ scripts/dev-supervisor.rs -nt target/dev-supervisor ]; then rustc --edition 2024 scripts/dev-supervisor.rs -o target/dev-supervisor; fi
+
+# Explicitly build and cache a native preview archive for the clean current commit.
+preview-build:
+    python3 scripts/preview-artifact.py build
+
+# Retrieve an existing Unstable Release run for the clean current commit.
+preview-fetch run:
+    python3 scripts/preview-artifact.py fetch --run {{quote(run)}}
+
+# Explicitly import a copied preview with the producer's independently supplied digest.
+preview-import directory sha256:
+    python3 scripts/preview-artifact.py import --from {{quote(directory)}} --sha256 {{quote(sha256)}}
+
+# Focused offline artifact identity and cache integrity witnesses.
+preview-test:
+    python3 scripts/tests/test_preview_artifact.py
