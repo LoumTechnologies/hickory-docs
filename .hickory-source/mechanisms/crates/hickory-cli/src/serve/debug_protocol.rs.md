@@ -297,6 +297,8 @@ pub enum Response {
         breakpoints: Vec<hick_dap::BreakpointStatus>,
         source_hash: Option<String>,
         #[serde(skip_serializing_if = "Option::is_none")]
+        terminal_id: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
         source_test: Option<crate::serve::test_debug::Binding>,
     },
     /// Where execution is now — the paused line the gutter marks, and the

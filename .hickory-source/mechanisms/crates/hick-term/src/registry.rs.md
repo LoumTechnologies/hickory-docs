@@ -110,19 +110,29 @@ impl Terminals {
                 spec.cwd.display()
             );
         }
+        let session = Session::spawn(Self::allocate_id()?, spec, &self.config)?;
+        self.retain(session.clone());
+        Ok(session)
+    }
+
+    /// Reserve a terminal before DAP startup. Publish it after the adapter
+    /// accepts configuration, so a failed launch leaves no dead tab.
+    pub fn reserve_debug(&self, title: String, cwd: std::path::PathBuf) -> Result<Arc<Session>> {
+        Session::reserve_debug(Self::allocate_id()?, SessionSpec { title, cwd, argv: Vec::new(), monitor: true }, &self.config)
+    }
+
+    pub fn retain(&self, session: Arc<Session>) {
+        self.sessions.lock().expect("sessions lock").push(session);
+    }
+
+    fn allocate_id() -> Result<String> {
         // Persisted Run/verification links outlive a registry restart. A
         // fresh term-1 must never acquire an older process's identity.
         // Allocate independently for each session and fail before spawning
         // if entropy is unavailable; there is no reusable fallback.
         let mut nonce = [0u8; 16];
         getrandom::fill(&mut nonce).map_err(|error| anyhow::anyhow!("Cannot allocate an independent terminal identity: {error}"))?;
-        let id = format!("term-{}", nonce.iter().map(|byte| format!("{byte:02x}")).collect::<String>());
-        let session = Session::spawn(id, spec, &self.config)?;
-        self.sessions
-            .lock()
-            .expect("sessions lock")
-            .push(session.clone());
-        Ok(session)
+        Ok(format!("term-{}", nonce.iter().map(|byte| format!("{byte:02x}")).collect::<String>()))
     }
 
     /// Start a session in a fresh git worktree off `repo`, on its own branch.

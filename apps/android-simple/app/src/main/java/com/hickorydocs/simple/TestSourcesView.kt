@@ -25,7 +25,7 @@ class TestSourcesModel {
         return { pointNavigation == intent }
     }
     var debugging by mutableStateOf(false);private set
-    data class DebugRun(val id:String,val name:String,val candidateID:String,val inputPath:String,val inputHash:String,val framework:String,val selection:String,val fingerprint:String,val contributors:Map<String,String>,val state:String="running",val exit:Int?=null,val output:String="")
+    data class DebugRun(val id:String,val name:String,val candidateID:String,val inputPath:String,val inputHash:String,val framework:String,val selection:String,val fingerprint:String,val contributors:Map<String,String>,val state:String="running",val exit:Int?=null,val terminalID:String?=null)
     var debugRuns by mutableStateOf<List<DebugRun>>(emptyList());private set
     fun closeDebugPreparation(){debugTicket=UUID.randomUUID();debugChoices.cancel();debugging=false}
     private var ticket=UUID.randomUUID();private val outputTickets=mutableMapOf<String,UUID>()
@@ -76,7 +76,7 @@ class TestSourcesModel {
             debugger.launchSourceTest(buffer,body,plan,facts,::current,
                 admitted={session->debugging=false;notice="Saved test debug admitted. Process outcomes are retained separately from case verdicts.";debugRuns=listOf(DebugRun(session,candidate.name,candidate.id,facts.inputPath,facts.inputHash,plan.framework,selection.wire,facts.fingerprint,LinkedHashMap(facts.sourceHashes)))+debugRuns},
                 rejected={detail->if(debugTicket==id){debugging=false;notice=detail}},
-                outcome={session,state,exit->debugRuns=debugRuns.map{if(it.id==session)it.copy(state=state,exit=exit,output=debugger.output.joinToString(""){event->event.text})else it}})
+                outcome={session,state,exit->debugRuns=debugRuns.map{if(it.id==session)it.copy(state=state,exit=exit,terminalID=debugger.terminalID)else it}})
         }catch(cancelled:kotlinx.coroutines.CancellationException){throw cancelled}
         catch(error:Exception){if(debugTicket==id)notice=error.message.orEmpty()}
         finally{if(debugTicket==id&&debugger.status!="starting")debugging=false}
@@ -165,10 +165,14 @@ internal fun Workspace.testPointNavigation(point: TestSourcePoint): suspend () -
         model.debugRuns.forEach {run->
             Text("${run.name} · ${run.selection} · debugger ${run.state}${run.exit?.let {" · process exit $it"} ?: ""}",fontSize=12.sp)
             var revisions by remember(run.id){mutableStateOf(false)}
-            TextButton(onClick={revisions=!revisions}){Text("Saved test debug identity and output")}
+            TextButton(onClick={revisions=!revisions}){Text("Saved test debug identity")}
             if(revisions){
                 Text("${run.framework} · ${run.inputPath} · ${run.inputHash}\nCandidate ${run.candidateID}\nProcess outcome only; no collected case verdict.\n${run.fingerprint}\n"+run.contributors.entries.joinToString("\n"){"${it.key}: ${it.value}"},fontSize=12.sp)
-                androidx.compose.foundation.text.selection.SelectionContainer{Text(run.output.ifEmpty{"No retained debugger process output."},fontSize=12.sp)}
+            }
+            run.terminalID?.let { id ->
+                TextButton(onClick = { workspace.showTests = false; workspace.engine?.let { workspace.showDebugTerminal(it, id) } }) {
+                    Text("Open debug terminal")
+                }
             }
             TextButton(onClick={workspace.showTests=false}){Text("Return to editor debugger controls")}
         }

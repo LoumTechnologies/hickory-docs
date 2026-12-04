@@ -219,7 +219,7 @@ fn forward_debug(
         std::sync::Arc::new(crate::debug_sessions::Registry::with_projects(
             state.lsp.projects(),
             state.index.root().to_path_buf(),
-        ))
+        ).with_terminals(state.terminals.clone()))
     });
     match super::debug_bridge::request_of(data) {
         Ok(request) => {

@@ -1151,27 +1151,27 @@ final class NativeDebugTests: XCTestCase {
         XCTAssertEqual(debug.status,"paused");XCTAssertEqual(debug.frames.first?["id"] as? Int,11);XCTAssertEqual(debug.threads.count,201);XCTAssertFalse(debug.threadBusy);debug.close()
     }
 
-    @MainActor func testOutputIsReadOnlySourceAnchoredAndRevisionBound() throws {
-        // Contract: .hickory-source/frontends/contract.md
+    @MainActor func testDebugTerminalRequiresAnAdmittedLaunch() throws {
         let source = "value = 1\nprint(value)\n"
         let buffer = DocumentBuffer(file: FileNode(name: "main.py", path: "main.py", dir: false), text: FileText(path: "main.py", content: source, hash: "base"))
         let debug = NativeDebugger(engine: try Engine(address: "http://fixture.invalid"))
-        debug.owner = "main.py"; debug.launchSource = source; debug.sourceBuffers={ [buffer] }; _ = debug.beginLaunchRequest()
-        debug.receive(["event": "started", "source_hash":nativeSourceHash(debug.launchSource), "request_id":debug.launchRequestID ?? "missing", "doc": "hick:///main.py", "session": "ours", "breakpoints": []])
-        debug.receive(["event": "run_output", "session": "old", "events": [["text": "wrong"]]])
-        XCTAssertTrue(debug.output.isEmpty)
-        debug.receive(["event": "run_output", "session": "ours", "events": [["category": "stdout", "text": "1\n"], ["category": "stderr", "text": "warning\n", "source": "main.py", "line": 1]]])
-        XCTAssertEqual(debug.outputPlacements(buffer)[1], "1\nwarning\n")
-        XCTAssertEqual(debug.output.last?.source, "main.py"); XCTAssertEqual(debug.output.last?.line, 1)
-        XCTAssertEqual(buffer.text, source); XCTAssertFalse(buffer.dirty)
-        buffer.text += "# edited"
-        XCTAssertTrue(debug.outputPlacements(buffer).isEmpty)
-        let document = "<h:file path=\"main.py\">\nprint(1)\n\nprint(2)\n</h:file>\n"
-        let book = DocumentBuffer(file: FileNode(name: "workbook.md", path: "workbook.md", dir: false), text: FileText(path: "workbook.md", content: document, hash: "base"))
-        debug.owner = "workbook.md"; debug.launchSource = document; debug.sourceBuffers={ [book] }; _ = debug.beginLaunchRequest()
-        debug.receive(["event": "started", "source_hash":nativeSourceHash(debug.launchSource), "request_id":debug.launchRequestID ?? "missing", "doc": "hick:///workbook.md", "session": "document", "breakpoints": []])
-        debug.receive(["event": "run_output", "session": "document", "events": [["category": "stdout", "text": "1\n", "source": "workbook.md", "line": 1]]])
-        XCTAssertNotNil(debug.outputPlacements(book)[4], "A blank line must not split the producing file block")
+        defer { debug.close() }
+        debug.owner = "main.py"; debug.launchSource = source; debug.sourceBuffers = { [buffer] }
+        _ = debug.beginLaunchRequest()
+        let terminal = "term-" + String(repeating: "a", count: 32)
+        var revealed: [String] = []
+        debug.onTerminal = { revealed.append($0) }
+        var receipt: [String: Any] = ["event": "started", "source_hash": nativeSourceHash(source), "doc": "hick:///main.py",
+                                     "session": "ours", "breakpoints": [], "terminal_id": terminal]
+        receipt["request_id"] = "unrelated"
+        debug.receive(receipt)
+        XCTAssertTrue(revealed.isEmpty)
+        receipt["request_id"] = debug.launchRequestID
+        debug.receive(receipt)
+        XCTAssertEqual(revealed, [terminal])
+        XCTAssertEqual(debug.terminalID, terminal)
+        XCTAssertEqual(buffer.text, source)
+        XCTAssertFalse(buffer.dirty)
     }
     @MainActor func testRecordedOutputUsesByteSpanAfterUnicodeBlock() {
         let source = "<h:exec>\necho café\n</h:exec>\n"

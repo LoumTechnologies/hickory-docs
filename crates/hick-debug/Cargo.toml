@@ -13,6 +13,7 @@ hick-lang = { workspace = true, features = ["serde"] }
 hick-lsp = { path = "../hick-lsp" }
 hick-observe = { path = "../hick-observe" }
 hick-plugins = { path = "../hick-plugins" }
+hick-term = { path = "../hick-term" }
 hick-project-env = { path = "../hick-project-env" }
 ignore = "0.4"
 regex = "1"

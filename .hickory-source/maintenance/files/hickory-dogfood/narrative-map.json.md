@@ -140222,6 +140222,13 @@ The entry below owns this output. Its metadata is separate from semantic verific
       "basis": "explained-behavior"
     },
     {
+      "id": "f-7cb62902a4d7-debug-terminal-interactive",
+      "output": "crates/hick-dap/tests/live_session.rs",
+      "page": ".hickory-source/mechanisms/crates/hick-dap/tests/live_session.rs.md",
+      "symbol": "Exercise the interactive terminal with debugpy",
+      "basis": "explained-behavior"
+    },
+    {
       "id": "debug-launch-source-admission",
       "output": "crates/hick-dap/src/session.rs",
       "page": ".hickory-source/mechanisms/crates/hick-dap/src/session.rs.md",

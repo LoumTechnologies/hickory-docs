@@ -600,6 +600,7 @@ async fn handle_inner(
                 doc,
                 capabilities: live.session.capabilities().clone(),
                 source_hash: live.session.primary_source_hash(),
+                terminal_id: live.session.terminal_id().map(str::to_owned),
                 source_test: test_binding,
                 breakpoints: statuses,
             });

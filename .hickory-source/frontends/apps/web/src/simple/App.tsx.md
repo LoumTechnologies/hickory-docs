@@ -350,6 +350,7 @@ export function WorkspaceApp({ connected = true }: { connected?: boolean }) {
   const liveLayout=useRef(layout);liveLayout.current=layout;
   const [focused, updateFocused] = useState("document-group");
   const [terminal] = useState(() => new TerminalSession());
+  const [debugTerminal] = useState(() => new TerminalSession());
   const [filesFolder, setFilesFolder] = useState("");
   const [directoryPicker, setDirectoryPicker] = useState<string | null>(null);
   const [workspaceFiles, setWorkspaceFiles] = useState<FileNode[]>([]);
@@ -665,13 +666,20 @@ export function WorkspaceApp({ connected = true }: { connected?: boolean }) {
       : isAgentTab(tab) && sidebar(currentGroup) ? panes.find(group => !sidebar(group)) : undefined;
     activateTab(owner?.id ?? fallback?.id ?? currentGroup.id, tab);
   }
-  useEffect(() => onShowTerminal(({ id }) => {
+  useEffect(() => onShowTerminal(({ id, kind }) => {
     if (!/^term-[0-9a-f]{32}$/.test(id)) return;
-    terminal.id = id;
-    terminal.error = "";
-    terminal.publish();
-    openTab("terminal");
-  }), [terminal, currentGroup.id]);
+    const debug = kind === "debug";
+    const session = debug ? debugTerminal : terminal;
+    const tab = debug ? "debug-terminal" : "terminal";
+    session.id = id;
+    session.error = "";
+    session.publish();
+    const panes = groups(liveLayout.current);
+    const existing = panes.find(group => group.tabs.includes(tab));
+    const beside = debug && !existing && panes.find(group => group.id !== currentGroup.id && group.id !== hiddenFilesPane);
+    if (beside) activateTab(beside.id, tab);
+    else openTab(tab);
+  }), [terminal, debugTerminal, currentGroup.id, hiddenFilesPane]);
   async function open(file: FileNode, {current: isCurrent = () => true, originCurrent = () => true, foregroundOnly = false, observed, verify, startup}: OpenFileOptions = {}): Promise<OpenedFile | null> {
     if (!isCurrent() || !originCurrent()) return null;
     const path = file.path, tab = sourceTab(path), panes = groups(liveLayout.current);
@@ -879,7 +887,7 @@ subscribes to that document’s buffer so focus in another pane cannot replace
 its cursor position or save state.
 
 <ui:copy id="simple-e8a50a27b2-1">
-  const label = (tab: string) => tab === "files" ? "Files" : isAgentTab(tab) ? "Conversation" : tab === "agent-history" ? "Agent History" : tab === "terminal" ? "Terminal" : `${bufferForTab(tab)?.file.name ?? tab.split("/").at(-1)}${bufferForTab(tab)?.resourceDeleted?" (deleted source)":""}${bufferForTab(tab)?.dirty ? " •" : ""}`;
+  const label = (tab: string) => tab === "files" ? "Files" : isAgentTab(tab) ? "Conversation" : tab === "agent-history" ? "Agent History" : tab === "terminal" ? "Terminal" : tab === "debug-terminal" ? "Debug Terminal" : `${bufferForTab(tab)?.file.name ?? tab.split("/").at(-1)}${bufferForTab(tab)?.resourceDeleted?" (deleted source)":""}${bufferForTab(tab)?.dirty ? " •" : ""}`;
   function content(tab: string) {
     if (tab === "files") {
       const root = filesFolder || workspaceRoot || "Workspace";
@@ -895,6 +903,7 @@ its cursor position or save state.
     }
     if (tab === "agent-history") return <AgentHistoryPane key={overlayScope} session={agent} open={openConversation} />;
     if (tab === "terminal") return <Terminal session={terminal} />;
+    if (tab === "debug-terminal") return <Terminal session={debugTerminal} />;
     if (isAgentTab(tab)) {
       const session = conversations.get(tab) ?? agent;
       return <Agent key={tab} session={session} newConversation={(id = null, fork) => openConversation(id, fork, session)} reviewProposals={() => openAgentProposals()} reviewRecordedPatch={reviewRecordedPatch} />;

@@ -18,6 +18,7 @@ license.workspace = true
 
 [dependencies]
 hick-plugins = { path = "../hick-plugins" }
+hick-term = { path = "../hick-term" }
 hick-observe = { path = "../hick-observe" }
 hick-lang.workspace = true
 anyhow = "1"

@@ -27,7 +27,6 @@ private fun mathPreviewScript(source: String, renderer: String?, revision: Int, 
     return when (renderer) {
         "notebook" -> "globalThis.renderNotebookOutput($escaped)"
         "terminal" -> "globalThis.renderTerminal($escaped)"
-        "source-output" -> "globalThis.renderSourceOutput($escaped,$revision)"
         null -> "globalThis.renderMath($escaped)"
         else -> "globalThis.renderDiagram($escaped,${JSONObject.quote(renderer)},$revision)"
     }

@@ -399,7 +399,7 @@ impl Registry {
             context.fingerprint()
         )));
         let mapping = context.mapping(&root)?;
-        let (session, statuses) = Self::start_discovered_session(
+        let (session, statuses) = self.start_discovered_session(
             Launch {
                 transport: adapter.transport,
                 multi_session: adapter.multi_session,

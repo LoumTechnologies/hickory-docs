@@ -7,6 +7,7 @@ const fixtureSource=Array.from({length:100},(_,i)=>`line ${i}`).join('\n');
 beforeAll(async()=>{const name='node:'+'crypto';const {webcrypto}=await import(name);Object.defineProperty(globalThis,'crypto',{value:webcrypto,configurable:true});vi.spyOn(savedDebugSources,'read').mockImplementation(uri=>({uri,workspace:'fixture-root',namespace:'fixture-root',identity:uri,text:fixtureSource,saved:true,current:()=>true}));});
 async function settle(action:()=>void){await act(async()=>{action();await new Promise(resolve=>setTimeout(resolve,10));});}
 import type { Realtime } from "../api/realtime";
+import { onShowTerminal } from "../lib/revealLine";
 import { DebugClient,DebugThreads,DebugLaunches,debugAdapterId } from "./client";
 import { eventIsOurs, useDebugger, useDebuggerOver } from "./useDebugger";
 
@@ -507,9 +508,22 @@ describe("two panes on one socket", () => {
 
     await settle(() => a.result.current.start());
     expect(sent[0]).toMatchObject({ op: "start", doc: "hick:///tools/a.py" });
-    await settle(() => {
-      client.handleFrame(frame({ ...STARTED, doc: "hick:///tools/a.py",request_id:(sent[0] as {request_id:string}).request_id }));
-    });
+    const terminal = "term-" + "a".repeat(32);
+    const show = vi.fn();
+    const unsubscribe = onShowTerminal(show);
+    try {
+      await settle(() => {
+        client.handleFrame(frame({ ...STARTED, doc: "hick:///tools/a.py", request_id: "unowned", terminal_id: terminal }));
+      });
+      expect(show).not.toHaveBeenCalled();
+      await settle(() => {
+        client.handleFrame(frame({ ...STARTED, doc: "hick:///tools/a.py",
+          request_id: (sent[0] as { request_id: string }).request_id, terminal_id: terminal }));
+      });
+      expect(show).toHaveBeenCalledExactlyOnceWith({ id: terminal, title: "Debug Terminal", kind: "debug" });
+    } finally {
+      unsubscribe();
+    }
     await waitFor(() => expect(a.result.current.status).toBe("running"));
     expect(b.result.current.status).toBe("idle");
 

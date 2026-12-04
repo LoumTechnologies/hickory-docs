@@ -9,6 +9,19 @@ Open the launch picker while reading generated code. Choosing a target should no
 
 Debug controls preserve the mounted editor and its available reading space. Launch profiles use the current floating picker and exact displayed-source selection. Source identity is rechecked by the host; a stale or unavailable mapping remains unavailable. Ordinary language-service scope is independent of the selected debugger launch.
 
+An admitted Debug launch opens a **Debug Terminal** tab. The engine gives
+owned launches a PTY so the launched program can read input while its output
+arrives live. Stdout and stderr share that stream. The debugger stays tied to
+the saved launch source, even when the terminal is open or its tab is switched.
+Adapters that only emit DAP output still have a terminal transcript. Attached
+processes keep their existing I/O.
+
+Follow [DAP startup](../../../mechanisms/crates/hick-dap/src/session.rs.md#f-3c41c22e0551-impl-Session)
+to see when the launch gets a terminal. The [debugpy witness](../../../mechanisms/crates/hick-dap/tests/live_session.rs.md#exercise-the-interactive-terminal-with-debugpy)
+waits for a prompt, writes through the terminal, and reads ordered output after
+disconnect. The [adapter witness](../../../mechanisms/crates/hick-dap/src/adapter.rs.md#f-2b5d1652c2d2-tests)
+checks that an unbound connection cannot start terminal commands.
+
 ## Limits of the evidence
 
 A controller test does not establish native visual layout across every viewport.

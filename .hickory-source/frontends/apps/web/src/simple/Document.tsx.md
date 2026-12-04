@@ -124,7 +124,7 @@ import { languageFromPath } from "../editor/languages";
 import { isDebuggable } from "../debug/languages";
 import { useFollowingDebugSession } from "../debug/plainDebugHosts";
 import { IDLE_SESSION } from "../debug/useDebugger";
-import { debugEditor, debugStateEffects, revealLine, breakpointLine, setDebuggerOutput } from "../debug/cmDebug";
+import { debugEditor, debugStateEffects, revealLine, breakpointLine, setRunOutput } from "../debug/cmDebug";
 import { useGitEditorComparison } from "./GitHistory";
 import { simplePatchHunks } from "../lib/diff";
 import { DebugLaunchRail } from "../debug/DebugRail";
@@ -406,7 +406,6 @@ function WorkspaceDocument({ buffer, current, renderTools, authorship }: {
   const debug = useFollowingDebugSession(buffer.file.path,undefined,buffer,()=>!buffer.resourceDeleted&&(current?.()??true),{
     read:()=>{const file=buffer.file,text=buffer.text,namespace=buffer.namespace,revision=buffer.sourceRevision;return {uri:documentUri(file.path),workspace:namespace,namespace,identity:buffer,text,saved:!buffer.dirty&&!buffer.saving&&!buffer.resourceDeleted,current:()=>buffer.file===file&&buffer.sourceRevision===revision&&buffer.text===text&&buffer.namespace===namespace&&!buffer.resourceDeleted&&(current?.()??true)};},subscribe:buffer.subscribe
   }) ?? IDLE_SESSION;
-  const launchPosition = useRef<{ at?: number; revision: typeof buffer.sourceRevision } | null>(null);
   const debugRef = useRef(debug); debugRef.current = debug;
   const changed = buffer.dirty || observationSourceChanged(debug.reading, buffer.text);
   const frame=debug.frames.find(item=>item.id===debug.selectedFrame),frameHash=frame?.in_document&&debug.positionSourceBound!==false&&!(frame.source_reference&&frame.source_reference>0)?frame.source_hash:null;
@@ -597,11 +596,7 @@ function WorkspaceDocument({ buffer, current, renderTools, authorship }: {
     if (!view || !debuggable || literate && !parserReady) return;
     const reading = terminalReadings.get(buffer);
     if (reading?.revision === buffer.sourceRevision) {
-      view.dispatch({ effects: setDebuggerOutput.of({ events: reading.text ? [{ category: "console", text: reading.text }] : [],
-        program: reading.program, literate, path: buffer.file.path, launchAt: reading.at }) });
-    } else {
-      view.dispatch({ effects: setDebuggerOutput.of({ events: changed ? [] : debug.output ?? [], program: debug.program, literate, path: buffer.file.path,
-        launchAt: launchPosition.current?.revision === buffer.sourceRevision ? launchPosition.current?.at : undefined }) });
+      view.dispatch({ effects: setRunOutput.of({ text: reading.text, program: reading.program, launchAt: reading.at }) });
     }
     view.dispatch({ effects: debugStateEffects(!positionCurrent ? { ...debug, pausedLine: null, variables: [], frames: [], watches: [] } : {...debug,pausedLine:positionLine}) });
     if(debug.status==="starting"||debug.status==="running")debugPositions.delete(buffer);
@@ -629,7 +624,7 @@ function WorkspaceDocument({ buffer, current, renderTools, authorship }: {
     await launchWithProfiles({ uri: documentUri(buffer.file.path), program: target, ...(literate ? { expected_document: source } : { expected_source: source }) },
       profile => {
         terminalReadings.delete(buffer);
-        launchPosition.current = { at, revision };
+        view?.dispatch({ effects: setRunOutput.of(null) });
         debugRef.current.start(target, {}, undefined, profile);
       },
       { choose, preferProgram: true, isCurrent: () => !!view?.dom.isConnected && buffer.sourceRevision === revision && buffer.text === source && !buffer.resourceDeleted && !buffer.dirty && !buffer.saving,
@@ -648,8 +643,7 @@ function WorkspaceDocument({ buffer, current, renderTools, authorship }: {
                 if (reading.text !== text) {
                   reading.text = text;
                   const editor = editors.get(buffer)?.view;
-                  editor?.dispatch({ effects: setDebuggerOutput.of({ events: text ? [{ category: "console", text }] : [],
-                    program: target, literate, path: buffer.file.path, launchAt: at }) });
+                  editor?.dispatch({ effects: setRunOutput.of({ text, program: reading.program, launchAt: reading.at }) });
                 }
                 if (page.output_done === true) return;
               } catch { return; }

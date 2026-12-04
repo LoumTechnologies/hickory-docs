@@ -228,6 +228,7 @@ pub struct Registry {
     session_namespace: std::sync::OnceLock<Result<String, String>>,
     projects: Arc<hick_lsp::ProjectContexts>,
     host_root: Option<PathBuf>,
+    terminals: Option<Arc<hick_term::Terminals>>,
 }
 </storycode:copy>
 <a id="debug-session-identity"></a>
@@ -295,6 +296,13 @@ impl Registry {
             ..Self::default()
         }
     }
+    /// The UI shares its ordinary workspace terminals with owned Debug
+    /// launches. MCP, capture and attach keep their existing adapter transport.
+    pub fn with_terminals(mut self, terminals: Arc<hick_term::Terminals>) -> Self {
+        self.terminals = Some(terminals);
+        self
+    }
+
     pub async fn start_captured(
         &self,
         uri: &tower_lsp::lsp_types::Url,
@@ -340,7 +348,7 @@ impl Registry {
         let install_root = self.host_root.as_deref().unwrap_or(scratch.path());
         let adapter = hick_dap::adapter_for(&entry, install_root)?;
         let program = hick_dap::build(&entry, scratch.path(), scratch.path(), on_build).await?;
-        let (session, statuses) = Self::start_discovered_session(
+        let (session, statuses) = self.start_discovered_session(
             Launch {
                 transport: adapter.transport,
                 multi_session: adapter.multi_session,
@@ -471,7 +479,7 @@ impl Registry {
         // of "build failed" is the thing this exists to prevent.
         let program = hick_dap::build(&entry, scratch.path(), project, on_build).await?;
 
-        let (session, statuses) = Self::start_discovered_session(
+        let (session, statuses) = self.start_discovered_session(
             Launch {
                 transport: adapter.transport,
                 multi_session: adapter.multi_session,
@@ -545,7 +553,7 @@ impl Registry {
         } else {
             serde_json::json!({})
         };
-        let (session, statuses) = Self::start_discovered_session(
+        let (session, statuses) = self.start_discovered_session(
             Launch {
                 transport: adapter.transport,
                 multi_session: adapter.multi_session,
@@ -566,6 +574,7 @@ impl Registry {
     }
 
     async fn start_discovered_session(
+        &self,
         launch: Launch,
         java_roots: Option<(&Path, &Path)>,
         mapping: Mapping,
@@ -576,10 +585,20 @@ impl Registry {
         let mapping = Arc::new(mapping);
         if let Some((project_root, install_root)) = java_roots {
             return Session::start_java_with_sources(
-                launch, project_root, install_root, mapping, breakpoints, sources, on_build,
+                launch, project_root, install_root, mapping, breakpoints, sources, on_build, self.terminals.clone(),
             ).await;
         }
-        Session::start_with_sources(launch, mapping, breakpoints, sources).await
+        self.start_runtime(launch, mapping, breakpoints, sources).await
+    }
+
+    pub async fn start_runtime(
+        &self,
+        launch: Launch,
+        mapping: Arc<Mapping>,
+        breakpoints: &[Breakpoint],
+        sources: &[hick_dap::SourceBreakpoints],
+    ) -> Result<(Session, Vec<BreakpointStatus>)> {
+        Session::start_with_terminal(launch, mapping, breakpoints, sources, self.terminals.clone()).await
     }
 
     /// Retain an adapter session and the scratch directory owned by its launch.
@@ -1014,6 +1033,7 @@ hick-lang = { workspace = true, features = ["serde"] }
 hick-lsp = { path = "../hick-lsp" }
 hick-observe = { path = "../hick-observe" }
 hick-plugins = { path = "../hick-plugins" }
+hick-term = { path = "../hick-term" }
 hick-project-env = { path = "../hick-project-env" }
 ignore = "0.4"
 regex = "1"

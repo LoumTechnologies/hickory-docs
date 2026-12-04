@@ -1777,9 +1777,11 @@ extension UIKitParityAcceptanceTests {
             debug.evaluate("value + 1", watch: true)
             try await mounted.wait("Watch did not read the selected stopped frame") { debug.values["value + 1"] == expected }
             debug.step("continue")
-            try await mounted.wait("Continue did not finish the selected fence with its output") {
-                debug.status == "finished" && debug.output.map(\.text).joined().contains(expected)
-            }
+            try await mounted.wait("Continue did not finish the selected fence") { debug.status == "finished" }
+            let debugTerminal = try XCTUnwrap(debug.terminalID)
+            let engine = try XCTUnwrap(workspace.engine)
+            let screen = try await engine.terminalScreen(debugTerminal)
+            XCTAssertTrue(screen.contains(expected))
             XCTAssertTrue(exactUTF8(editor.text, text))
             XCTAssertEqual(buffer.sourceEditorState?()?.identity, identity)
             XCTAssertFalse(buffer.dirty)

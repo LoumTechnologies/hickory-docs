@@ -759,10 +759,62 @@ async fn a_program_that_runs_to_completion_reports_its_exit() {
 }
 </storycode:copy>
 
+### Exercise the interactive terminal with debugpy
+
+The program flushes both output streams, then blocks in Python's `input`.
+The same retained terminal must show the prompt before execution finishes,
+deliver the typed line, and still show program output after disconnect.
+
+<storycode:copy id="f-7cb62902a4d7-debug-terminal-interactive">
+
+#[tokio::test(flavor = "multi_thread")]
+async fn debug_terminal_interleaves_output_and_delivers_input() {
+    let Some(mut fixture) = fixture() else {
+        skip("no Python debug adapter on this machine");
+        return;
+    };
+    std::fs::write(&fixture.launch.program, r#"import sys
+print('stdout-before', flush=True)
+print('stderr-before', file=sys.stderr, flush=True)
+value = input('input> ')
+print('stderr-after:' + value, file=sys.stderr, flush=True)
+print('stdout-after', flush=True)
+"#).unwrap();
+    fixture.mapping = Arc::new(Mapping::identity(&fixture.launch.program));
+
+    let terminals = Arc::new(hick_term::Terminals::new(hick_term::TermConfig::default()));
+    let (session, _) = tokio::time::timeout(Duration::from_secs(25), Session::start_with_terminal(
+        fixture.launch, fixture.mapping, &[], &[], Some(terminals.clone()),
+    )).await.unwrap().unwrap();
+    let terminal = terminals.get(session.terminal_id().unwrap()).unwrap();
+
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !terminal.screen_text().contains("input>") {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }).await.expect("stdout/stderr and the prompt must arrive while the program waits for stdin");
+    terminal.write(b"hello debugger\n").unwrap();
+    assert!(session.wait_for_stop(Duration::from_secs(10)).await.unwrap().is_none());
+    session.shutdown().await;
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while !terminal.output_done() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }).await.unwrap();
+
+    let screen = terminal.screen_text();
+    let mut end = 0;
+    for expected in ["stdout-before", "stderr-before", "input> hello debugger", "stderr-after:hello debugger", "stdout-after"] {
+        end += screen[end..].find(expected).unwrap_or_else(|| panic!("missing or out-of-order {expected:?} in {screen:?}"))
+            + expected.len();
+    }
+}
+</storycode:copy>
+
 ### Assemble `crates/hick-dap/tests/live_session.rs`
 
 The selections below preserve the original byte order. Narrative reading order does not change the output.
 
-<storycode:file path="crates/hick-dap/tests/live_session.rs"><storycode:paste select="#f-7cb62902a4d7-DOC"/><storycode:paste select="#f-7cb62902a4d7-SUBTOTAL_LINE"/><storycode:paste select="#f-7cb62902a4d7-CART_TOTAL_LINE"/><storycode:paste select="#f-7cb62902a4d7-PROSE_LINE"/><storycode:paste select="#f-7cb62902a4d7-Fixture"/><storycode:paste select="#f-7cb62902a4d7-fixture"/><storycode:paste select="#f-7cb62902a4d7-borrow_this_repos_adapters"/><storycode:paste select="#f-7cb62902a4d7-borrow_this_repos_adapters-2"/><storycode:paste select="#f-7cb62902a4d7-skip"/><storycode:paste select="#f-7cb62902a4d7-a_breakpoint_on_a_document_line_stops_the_program_there"/><storycode:paste select="#f-7cb62902a4d7-evaluating_in_a_frame_sees_that_frames_values"/><storycode:paste select="#f-7cb62902a4d7-stepping_moves_and_dropping_a_frame_goes_back_to_its_first_line"/><storycode:paste select="#f-7cb62902a4d7-jumping_to_an_earlier_line_runs_it_again"/><storycode:paste select="#f-7cb62902a4d7-a_conditional_breakpoint_stops_only_when_it_should"/><storycode:paste select="#f-7cb62902a4d7-a_breakpoint_on_prose_is_refused_with_a_reason"/><storycode:paste select="#f-7cb62902a4d7-the_adapters_own_capabilities_decide_what_is_offered"/><storycode:paste select="#f-7cb62902a4d7-a_stack_shows_where_the_program_is_beyond_the_document"/><storycode:paste select="#f-7cb62902a4d7-running_to_a_line_keeps_the_breakpoints_a_person_set"/><storycode:paste select="#f-7cb62902a4d7-a_program_that_runs_to_completion_reports_its_exit"/></storycode:file>
+<storycode:file path="crates/hick-dap/tests/live_session.rs"><storycode:paste select="#f-7cb62902a4d7-DOC"/><storycode:paste select="#f-7cb62902a4d7-SUBTOTAL_LINE"/><storycode:paste select="#f-7cb62902a4d7-CART_TOTAL_LINE"/><storycode:paste select="#f-7cb62902a4d7-PROSE_LINE"/><storycode:paste select="#f-7cb62902a4d7-Fixture"/><storycode:paste select="#f-7cb62902a4d7-fixture"/><storycode:paste select="#f-7cb62902a4d7-borrow_this_repos_adapters"/><storycode:paste select="#f-7cb62902a4d7-borrow_this_repos_adapters-2"/><storycode:paste select="#f-7cb62902a4d7-skip"/><storycode:paste select="#f-7cb62902a4d7-a_breakpoint_on_a_document_line_stops_the_program_there"/><storycode:paste select="#f-7cb62902a4d7-evaluating_in_a_frame_sees_that_frames_values"/><storycode:paste select="#f-7cb62902a4d7-stepping_moves_and_dropping_a_frame_goes_back_to_its_first_line"/><storycode:paste select="#f-7cb62902a4d7-jumping_to_an_earlier_line_runs_it_again"/><storycode:paste select="#f-7cb62902a4d7-a_conditional_breakpoint_stops_only_when_it_should"/><storycode:paste select="#f-7cb62902a4d7-a_breakpoint_on_prose_is_refused_with_a_reason"/><storycode:paste select="#f-7cb62902a4d7-the_adapters_own_capabilities_decide_what_is_offered"/><storycode:paste select="#f-7cb62902a4d7-a_stack_shows_where_the_program_is_beyond_the_document"/><storycode:paste select="#f-7cb62902a4d7-running_to_a_line_keeps_the_breakpoints_a_person_set"/><storycode:paste select="#f-7cb62902a4d7-a_program_that_runs_to_completion_reports_its_exit"/><storycode:paste select="#f-7cb62902a4d7-debug-terminal-interactive"/></storycode:file>
 
 </storycode:doc>

@@ -192,9 +192,6 @@ struct StartupSourceObservation {
     var terminalOutputRevision: UUID?
     var terminalOutput: [Int: String] = [:] { didSet { renderMarkup?() } }
     // Retain the exact source behind a placed transcript, even for a large draft.
-    var runOutputSource: ExactSourceText?
-    var runOutputLinks: [String: Int] = [:]
-    var runOutputs: [Int: String] = [:] { didSet { renderMarkup?() } }
     var receipts: [InlineReceipt] = []
     var receiptRevision = ""
     var receiptNotice = ""
@@ -818,6 +815,7 @@ preserve the native editor and its view state.
     }
     func configureAgentContext(){agent.captureContext={ [weak self] in guard let self else{throw EngineError(message:"Original agent workspace closed.")};return try nativeAgentContext(self)}}
     let terminal = TerminalSession()
+    let debugTerminal = TerminalSession()
     private var generation = UUID()
     var sourceNavigationEpoch:UUID {generation}
     var activeTab:String? {layout.nodes[focused]?.active}
@@ -949,12 +947,22 @@ preserve the native editor and its view state.
             let preview = requestedPath.flatMap { buffers[$0] }.flatMap { $0.startupObservation?.origin == next.origin ? $0 : nil }
             // The terminal renderer owns screen contents; reconnect by clearing the session ID.
             for session in conversations.values { session.resetHistory() }; conversations.removeAll()
-            agent.resetHistory(); agent.totals = nil; agent.activity = [:]; agent.stopPending = false; agent.error = ""; terminal.id = nil; terminal.error = ""
+            agent.resetHistory(); agent.totals = nil; agent.activity = [:]; agent.stopPending = false; agent.error = ""; terminal.id = nil; terminal.error = ""; debugTerminal.id = nil; debugTerminal.error = ""
             debugger?.close()
             for buffer in buffers.values { buffer.language?.close() }
             languageConnection?.close();languageConnection=nil
             sourceHistory.close();sourceRootAddress=nil;sourceWorkspaceID=nil;sourceTemplates.close();analysis.stop(); analysis=WorkspaceAnalysis(); showAnalysis=false; showEverywhere=false;showTests=false;showReview=false;showHistory=false;showAttribution=false;showConstruction=false;showRecovery=false;gitAttribution.close();gitAttribution=GitAttributionModel(path:"");gitHistory.close();gitHistory=GitHistoryModel();gitReview.close();gitReview=GitReviewModel();gitResolution.reset();showCoverage=false;coverage.stop();coverage=SimpleCoverageState();testSources=TestSourcesModel();sourceTestIndex?.stop();sourceTestIndex=nil
             generation = UUID(); changes.reset(); search.invalidate(); showWorkspaceSearch = false; engine = next; debugger = NativeDebugger(engine: next)
+            debugger?.onTerminal = { [weak self] id in
+                guard let self, self.engine?.session === next.session else { return }
+                self.debugTerminal.id = id
+                self.debugTerminal.error = ""
+                let tab = NativeUtilityTab.debugTerminal.rawValue
+                let panes = self.layout.groups()
+                let target = panes.first { $0.tabs.containsTab(tab) }
+                    ?? panes.first { $0.id != self.focused && $0.id != self.hiddenFilesPane }
+                self.show(tab, in: target?.id)
+            }
             if let debug=debugger {debug.sourceBuffers={ [weak self] in guard let self else{return []};return Array(self.buffers.values)+Array(self.retainedResourceEditors.values)};debug.onLocation={ [weak self,weak debug] location in guard let self,let debug else{return};let scope=self.generation;Task {[weak self,weak debug] in guard let self,let debug,self.generation==scope else{return};await self.revealDebug(location,debug:debug)}}}; sourceRootAddress=tree.root_path;sourceWorkspaceID=tree.workspace_id;rootFiles = tree.tree; navigationTrail = NavigationTrail(); retainedResourceEditors = [:]; loading.values.forEach { $0.cancel() }; loading = [:]
             if preview == nil { buffers = [:]; layout = PaneLayout.workspaceDefault(); focused = "document-group" }
             if requestedTabIsCurrent { requestedScope = generation; requestedInteraction = paneInteraction }
@@ -1488,13 +1496,13 @@ exercise these decisions.
         switch NativeTabIdentity(address: tab).utility {
         case .files: return "folder"
         case .agentHistory: return "clock.arrow.circlepath"
-        case .terminal: return "terminal"
+        case .terminal, .debugTerminal: return "terminal"
         default: return "doc.text"
         }
     }
     func label(_ tab: String) -> String {
         if let session = agentSession(tab) { return session.title }
-        switch NativeTabIdentity(address:tab).utility{case .files:return "Files";case .agent:return "Agent";case .agentHistory:return "Agent History";case .terminal:return "Terminal";case nil:break}
+        switch NativeTabIdentity(address:tab).utility{case .files:return "Files";case .agent:return "Agent";case .agentHistory:return "Agent History";case .terminal:return "Terminal";case .debugTerminal:return "Debug Terminal";case nil:break}
         return (bufferForTab(tab)?.file.name ?? (tab as NSString).lastPathComponent) + (bufferForTab(tab)?.resourceDeleted == true ? " (retained)" : "") + (bufferForTab(tab)?.dirty == true ? " •" : "")
     }
     var savingAll = false

@@ -46,8 +46,8 @@ private val terminalHTTP = OkHttpClient()
 // The page has no network permissions. Its bridge is installed only for our
 // bundled file, and is removed before destroying the detached renderer.
 @SuppressLint("SetJavaScriptEnabled")
-@Composable fun TerminalPane(workspace: Workspace) {
-    val session = workspace.terminal; val engine = workspace.engine
+@Composable fun TerminalPane(workspace: Workspace, session: TerminalSession) {
+    val engine = workspace.engine
     val scope = workspace.viewModelScope
     Column(Modifier.fillMaxSize()) {
         val id = session.id

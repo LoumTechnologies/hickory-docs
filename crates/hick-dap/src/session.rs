@@ -359,6 +359,7 @@ impl Step {
 /// One cell, being debugged.
 pub struct Session {
     attached: bool,
+    terminal: Option<Arc<LaunchTerminal>>,
     // Retain ordinary adapter output before configurationDone can start the
     // program. A late UI subscriber must not lose the first print statement.
     output: Arc<std::sync::Mutex<Vec<Value>>>,
@@ -534,6 +535,13 @@ impl Session {
         self.mapping.document()
     }
 }
+// Keep the slave alive through configuration and every pause. A failed or
+// canceled startup releases it even when no Session reached the registry.
+struct LaunchTerminal(Arc<hick_term::Session>);
+impl Drop for LaunchTerminal {
+    fn drop(&mut self) { self.0.finish_debug(None); }
+}
+
 impl Session {
     pub async fn start_with_sources(
         launch: Launch,
@@ -541,10 +549,29 @@ impl Session {
         breakpoints: &[Breakpoint],
         sources: &[SourceBreakpoints],
     ) -> Result<(Self, Vec<BreakpointStatus>)> {
+        Self::start_with_terminal(launch, mapping, breakpoints, sources, None).await
+    }
+
+    pub async fn start_with_terminal(
+        launch: Launch,
+        mapping: Arc<Mapping>,
+        breakpoints: &[Breakpoint],
+        sources: &[SourceBreakpoints],
+        terminals: Option<Arc<hick_term::Terminals>>,
+    ) -> Result<(Self, Vec<BreakpointStatus>)> {
         let mapping = Self::checked_mapping(mapping, sources)?;
+        let terminal = terminals.as_ref().map(|registry| {
+            registry.reserve_debug(format!("Debug · {}", launch.program.file_name().unwrap_or_default().to_string_lossy()), launch.cwd.clone())
+                .map(|session| Arc::new(LaunchTerminal(session)))
+        }).transpose()?;
         let adapter = Adapter::start(&launch.adapter, launch.transport).await?;
         let extra = launch.extra.clone();
-        Self::start_on(adapter, None, &launch, extra, mapping, breakpoints, sources, false).await
+        let result = Self::start_on(adapter, None, &launch, extra, mapping, breakpoints, sources, false,
+            terminal.clone()).await?;
+        if let (Some(registry), Some(terminal)) = (terminals, terminal) {
+            registry.retain(terminal.0.clone());
+        }
+        Ok(result)
     }
 
     pub async fn start_java_with_sources(
@@ -555,6 +582,7 @@ impl Session {
         breakpoints: &[Breakpoint],
         sources: &[SourceBreakpoints],
         on_build: &mut (dyn FnMut(crate::BuildOutput) + Send),
+        terminals: Option<Arc<hick_term::Terminals>>,
     ) -> Result<(Self, Vec<BreakpointStatus>)> {
         let mapping = Self::checked_mapping(mapping, sources)?;
         let prepared = hick_plugins::java_debug::prepare(
@@ -563,7 +591,7 @@ impl Session {
         launch.transport = crate::adapter::Transport::Attached(prepared.port);
         launch.adapter_extra = prepared.launch.clone();
         launch.adapter_extra["cwd"] = json!(launch.cwd);
-        let (session, statuses) = Self::start_with_sources(launch, mapping, breakpoints, sources).await?;
+        let (session, statuses) = Self::start_with_terminal(launch, mapping, breakpoints, sources, terminals).await?;
         *session.java_host.lock().await = Some(prepared);
         Ok((session, statuses))
     }
@@ -585,7 +613,7 @@ impl Session {
             program: PathBuf::new(), cwd: PathBuf::new(), extra: json!({}),
         };
         let (session, _) = Self::start_on(adapter, None, &launch, arguments,
-            mapping, &[], &[], true).await?;
+            mapping, &[], &[], true, None).await?;
         Ok(session)
     }
 
@@ -606,7 +634,12 @@ impl Session {
         breakpoints: &[Breakpoint],
         source_breakpoints: &[SourceBreakpoints],
         attached: bool,
+        terminal: Option<Arc<LaunchTerminal>>,
     ) -> Result<(Self, Vec<BreakpointStatus>)> {
+        if let Some(terminal) = &terminal {
+            adapter.bind_terminal(&terminal.0, &launch.cwd);
+        }
+        let mut watch = adapter.events();
         // Subscribed BEFORE initialize: `initialized` arrives as an event and
         // routinely beats the response to the request that caused it.
         let mut events = adapter.events();
@@ -626,7 +659,7 @@ impl Session {
                     "columnsStartAt1": true,
                     "pathFormat": "path",
                     "supportsVariableType": true,
-                    "supportsRunInTerminalRequest": false,
+                    "supportsRunInTerminalRequest": terminal.is_some(),
                     // Declared, because it is now true: a `startDebugging`
                     // request is answered and followed. An adapter that
                     // multiplexes decides what to send from this.
@@ -652,6 +685,24 @@ impl Session {
         // connection is for.
         merge(&mut launch_args, &extra);
         omit_cleared_module_program(&mut launch_args);
+        if let Some(terminal) = &terminal {
+            launch_args["console"] = json!("integratedTerminal");
+            if let Some(program) = launch.adapter.first().and_then(|path| std::path::Path::new(path).file_stem()).and_then(|name| name.to_str()) {
+                match program {
+                    "codelldb" => launch_args["terminal"] = json!("integrated"),
+                    "lldb-dap" | "lldb-vscode" => launch_args["runInTerminal"] = json!(true),
+                    #[cfg(any(target_os = "macos", target_os = "linux"))]
+                    "dlv" => {
+                        let device = terminal.0.debug_device()?;
+                        launch_args["outputMode"] = json!("local");
+                        launch_args["stdinFrom"] = json!(device);
+                        launch_args["stdoutTo"] = json!(device);
+                        launch_args["stderrTo"] = json!(device);
+                    }
+                    _ => {}
+                }
+            }
+        }
 
         // SENT, NOT AWAITED, and this is the one ordering that must be right.
         //
@@ -690,34 +741,45 @@ impl Session {
         let ended = exit.clone();
         let output = Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));
         let captured_output = output.clone();
-        let mut watch = adapter.events();
+        let terminal_output = terminal.as_ref().map(|terminal| Arc::downgrade(&terminal.0));
         tokio::spawn(async move {
-            while let Ok(event) = watch.recv().await {
+            loop {
+                let event = match watch.recv().await {
+                    Ok(event) => event,
+                    Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(broadcast::error::RecvError::Closed) => break,
+                };
                 match event.event.as_str() {
                     "output" => {
                         if matches!(
                             event.body.get("category").and_then(Value::as_str),
                             Some("stdout" | "stderr")
                         ) {
-                            let mut held = captured_output.lock().unwrap();
-                            // Bound adapter-controlled memory. Keep the latest chunks.
-                            if held.len() == 256 {
-                                held.remove(0);
+                            let terminal = terminal_output.as_ref().and_then(std::sync::Weak::upgrade);
+                            // Bytes from the real PTY already contain both streams.
+                            if terminal.as_ref().is_some_and(|terminal| terminal.debug_interactive()) {
+                                continue;
                             }
-                            let mut body = event.body.clone();
+
+                            let mut body = event.body;
                             if let Some(text) = body.get("output").and_then(Value::as_str) {
-                                let end = text
-                                    .char_indices()
-                                    .map(|(at, _)| at)
-                                    .take_while(|at| *at <= 16384)
-                                    .last()
-                                    .unwrap_or(0);
                                 if text.len() > 16384 {
+                                    let end = text.floor_char_boundary(16384);
                                     body["output"] = json!(format!(
                                         "{}\n[output chunk truncated]\n",
                                         &text[..end]
                                     ));
                                 }
+                            }
+                            if let Some(terminal) = terminal {
+                                if let Some(text) = body["output"].as_str() {
+                                    terminal.inject(text.replace("\r\n", "\n").replace('\n', "\r\n").as_bytes());
+                                }
+                                continue;
+                            }
+                            let mut held = captured_output.lock().unwrap();
+                            if held.len() == 256 {
+                                held.remove(0);
                             }
                             held.push(body);
                         }
@@ -788,6 +850,7 @@ impl Session {
         let observation_source = if attached { None } else { mapping.observation_source() };
         let session = Self {
             attached,
+            terminal: terminal.clone(),
             output,
             observation_source,
             parent,
@@ -840,6 +903,7 @@ impl Session {
                 breakpoints,
                 source_breakpoints,
                 attached,
+                terminal,
             ))
             .await;
         }
@@ -850,6 +914,10 @@ impl Session {
     /// Give up everything but the connection, so it can be held open.
     fn into_parent(self) -> Adapter {
         self.adapter
+    }
+
+    pub fn terminal_id(&self) -> Option<&str> {
+        self.terminal.as_ref().map(|terminal| terminal.0.id.as_str())
     }
 
     pub fn capabilities(&self) -> &Capabilities {
@@ -1358,14 +1426,16 @@ impl Session {
                 "disconnect", json!({"terminateDebuggee": true}),
             )).await;
             host.shutdown().await;
-            return;
+        } else {
+            // Stop the child before the connection that owns its server.
+            self.adapter.disconnect(!self.attached).await;
+            if let Some(parent) = &self.parent {
+                parent.disconnect(!self.attached).await;
+            }
         }
-        // The child first, then the connection that owns the server process.
-        // The other order kills the server while the session it is running
-        // is still being told to stop.
-        self.adapter.disconnect(!self.attached).await;
-        if let Some(parent) = &self.parent {
-            parent.disconnect(!self.attached).await;
+        if let Some(terminal) = &self.terminal {
+            let code = self.exit().and_then(|exit| exit.code).and_then(|code| code.try_into().ok());
+            terminal.0.finish_debug(code);
         }
     }
 }

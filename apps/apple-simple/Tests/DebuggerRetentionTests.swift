@@ -406,9 +406,11 @@ import WebKit
    XCTAssertTrue(nativeEditor(host, source: content) === editor)
    XCTAssertFalse(buffer.dirty)
    debug.step("continue")
-   try await wait("\(side.rawValue) Debug did not finish with its own output") {
-    debug.status == "finished" && debug.output.map(\.text).joined().contains(result)
-   }
+   try await wait("\(side.rawValue) Debug did not finish") { debug.status == "finished" }
+   let debugTerminal = try XCTUnwrap(debug.terminalID)
+   let engine = try XCTUnwrap(workspace.engine)
+   let screen = try await engine.terminalScreen(debugTerminal)
+   XCTAssertTrue(screen.contains(result))
    XCTAssertTrue(exactUTF8(buffer.text, content))
   }
   XCTAssertEqual(sent.filter { $0["op"] as? String == "start" }.count, 2)

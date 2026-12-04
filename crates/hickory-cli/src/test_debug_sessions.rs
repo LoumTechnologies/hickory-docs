@@ -1,5 +1,5 @@
 use crate::debug_sessions::{Live, Registry};
-use hick_dap::{BreakpointStatus, BuildOutput, Launch, Mapping, Session};
+use hick_dap::{BreakpointStatus, BuildOutput, Launch, Mapping};
 use std::{collections::BTreeMap, sync::Arc};
 
 /// Saved compiler inputs and target, selected by engine admission rather than UI argv.
@@ -175,7 +175,7 @@ pub(crate) async fn start_test_with_sources(
         "{} · {} provider · saved contributors checked; process outcome only",
         plan.title, plan.framework
     )));
-    let (session, statuses) = Session::start_with_sources(
+    let (session, statuses) = registry.start_runtime(
         Launch {
             adapter: adapter.command,
             transport: adapter.transport,

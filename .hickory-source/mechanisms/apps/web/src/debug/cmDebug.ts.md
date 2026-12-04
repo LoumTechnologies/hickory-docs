@@ -1180,47 +1180,19 @@ function lineAtEvent(view: EditorView, block: { from: number }, event: Event): n
 
 <storycode:copy id="f-9df55a31763b-debugEditor">
 /** Output is presentation, never document text or a guessed execution trace. */
-export const setDebuggerOutput = StateEffect.define<{ events: { category: string; text: string; source?: string | null; line?: number | null }[]; program?: string | null; literate: boolean; path?: string; launchAt?: number }>();
+export const setRunOutput = StateEffect.define<{ text: string; program: string; launchAt: number } | null>();
 class RunOutput extends WidgetType {
-  private mounts = new Map<HTMLElement, { cancelled: boolean; root?: import("react-dom/client").Root; observer?: ResizeObserver }>();
-  constructor(readonly chunks: { text: string; line?: number }[]) { super(); }
-  get text() { return this.chunks.map(chunk => chunk.text).join(""); }
-  eq(other: RunOutput) {
-    return other.chunks.length === this.chunks.length &&
-      other.chunks.every((chunk, index) => chunk.text === this.chunks[index].text && chunk.line === this.chunks[index].line);
-  }
+  private mounts = new WeakMap<HTMLElement, { cancelled: boolean; root?: import("react-dom/client").Root; observer?: ResizeObserver }>();
+  constructor(readonly text: string) { super(); }
+  eq(other: RunOutput) { return other.text === this.text; }
   toDOM(view: EditorView) {
     const block = document.createElement("div"); block.className = "cm-run-output";
     block.setAttribute("aria-label", "Output terminal"); block.setAttribute("role", "region");
     block.setAttribute("contenteditable", "false");
     const heading = document.createElement("div"); heading.className = "inline-terminal-heading"; heading.textContent = "›_  Terminal";
     const fallback = document.createElement("pre");
-    const complete = this.chunks.every((chunk, index) => index === this.chunks.length - 1 || /\n$/.test(chunk.text));
-    const hasSource = complete && this.chunks.some(chunk => chunk.line !== undefined) &&
-      !/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]|\r(?!\n)/.test(this.text);
-    if (hasSource) {
-      const source = view.state.doc;
-      for (const chunk of this.chunks) {
-        if (chunk.line === undefined) { fallback.append(chunk.text); continue; }
-        const line = chunk.line;
-        for (const row of chunk.text.split(/(?<=\n)/)) {
-          if (!row) continue;
-          const button = document.createElement("button");
-          button.type = "button"; button.textContent = row.replace(/\r?\n$/, "");
-          button.title = `Go to source line ${line + 1}`;
-          button.style.cssText = "font:inherit;color:inherit;background:none;border:0;padding:0;text-decoration:underline;cursor:pointer";
-          button.onclick = () => {
-            if (view.state.doc !== source || !block.isConnected) return;
-            const anchor = source.line(line + 1).from;
-            view.dispatch({ selection: { anchor }, effects: EditorView.scrollIntoView(anchor, { y: "center" }) });
-            view.focus();
-          };
-          fallback.append(button, row.endsWith("\n") ? "\n" : "");
-        }
-      }
-    } else fallback.textContent = this.text;
+    fallback.textContent = this.text;
     block.append(heading, fallback);
-    if (hasSource) return block;
     const mount = { cancelled: false } as { cancelled: boolean; root?: import("react-dom/client").Root; observer?: ResizeObserver };
     this.mounts.set(block, mount);
     mount.observer = new ResizeObserver(() => view.requestMeasure()); mount.observer.observe(block);
@@ -1244,24 +1216,16 @@ const runOutputField = StateField.define<DecorationSet>({
   create: () => Decoration.none,
   update(value, tr) {
     if (tr.docChanged) value = Decoration.none;
-    for (const effect of tr.effects) if (effect.is(setDebuggerOutput)) {
-      const { events, program, literate, path, launchAt } = effect.value;
-      const blocks = literate ? structureOf(tr.state).blocks.filter(block => block.name === "file" || block.name === "exec") : [];
-      const fence = literate ? fenceDebugTargets(tr.state).find(target => target.path === program) : undefined;
-      const patch = literate && !fence ? patchDebugTargets(tr.state) : [];
-      const clickedEnd = patch.find(target => target.at === launchAt && target.path === program)?.end
-        ?? blocks.find(block => block.from === launchAt && block.attrs.path === program)?.to;
-      const groups = new Map<number, { text: string; line?: number }[]>();
-      for (const event of events) {
-        const line = event.line == null || literate && event.source !== path ? null : tr.state.doc.line(Math.max(1, Math.min(tr.state.doc.lines, event.line + 1)));
-        const owner = blocks.find(block => line && line.from >= block.contentFrom && line.from <= block.contentTo) ?? blocks.find(block => block.attrs.path === program);
-        const patchOwner = line && patch.find(target => target.lines.includes(line.number - 1));
-        const end = fence?.end ?? clickedEnd ?? (patchOwner ? patchOwner.end : owner?.to);
-        const at = end === undefined ? tr.state.doc.length : tr.state.doc.lineAt(Math.max(0, end - 1)).to;
-        if (!groups.has(at)) groups.set(at, []);
-        groups.get(at)!.push({ text: event.text, line: path && event.source === path && event.line != null && event.line >= 0 && event.line < tr.state.doc.lines ? event.line : undefined });
-      }
-      value = Decoration.set([...groups].sort(([a], [b]) => a - b).map(([at, chunks]) => Decoration.widget({ widget: new RunOutput(chunks), block: true, side: 1 }).range(at)));
+    for (const effect of tr.effects) if (effect.is(setRunOutput)) {
+      if (!effect.value) { value = Decoration.none; continue; }
+      const { text, program, launchAt } = effect.value;
+      const blocks = structureOf(tr.state).blocks.filter(block => block.name === "file" || block.name === "exec");
+      const end = fenceDebugTargets(tr.state).find(target => target.path === program)?.end
+        ?? patchDebugTargets(tr.state).find(target => target.at === launchAt && target.path === program)?.end
+        ?? blocks.find(block => block.from === launchAt && block.attrs.path === program)?.to
+        ?? blocks.find(block => block.attrs.path === program)?.to;
+      const at = end === undefined ? tr.state.doc.length : tr.state.doc.lineAt(Math.max(0, end - 1)).to;
+      value = text ? Decoration.set([Decoration.widget({ widget: new RunOutput(text), block: true, side: 1 }).range(at)]) : Decoration.none;
     }
     return value;
   },
@@ -1447,7 +1411,7 @@ import {
   setWatchValues,
   stackMarksOf,
   watchPlacements,
-  setDebuggerOutput,
+  setRunOutput,
 } from "./cmDebug";
 import { backwardsControl, type DebugCapabilities } from "./client";
 import { identifierAt } from "../lsp/cmLsp";
@@ -1860,24 +1824,17 @@ describe("which frames become gutter marks", () => {
 ### `expression_statement`
 
 <storycode:copy id="f-8d12c7278102-expression_statement-9">
-describe("read-only output next to program source", () => {
-  it("retains output labels without changing source and retires it after edits", () => {
+describe("Run terminal mirrors", () => {
+  it("retains the read-only mirror without changing source and retires it after edits", () => {
     const source = "print('hi')\n";
     const view = new EditorView({ parent: document.body, state: EditorState.create({ doc: source, extensions: debugEditor({ language: "python", onToggleBreakpoint: () => {} }) }) });
-    view.dispatch({ selection: { anchor: source.length }, effects: setDebuggerOutput.of({ literate: false, path: "main.py", events: [
-      { category: "stdout", text: "hi\n", source: "main.py", line: 0 },
-      { category: "stderr", text: "warning\n" },
-    ] }) });
+    view.dispatch({ selection: { anchor: source.length }, effects: setRunOutput.of({
+      text: "hi\nwarning\n", program: "main.py", launchAt: 0,
+    }) });
     const output = view.dom.querySelector(".cm-run-output")!;
     expect(output.textContent).toContain("hi\nwarning\n");
-    expect(output.textContent).not.toContain("[stdout");
-    expect(output.textContent).not.toContain("[stderr");
     expect(output.getAttribute("contenteditable")).toBe("false");
-    const links = output.querySelectorAll("button");
-    expect(links).toHaveLength(1);
-    expect(links[0].textContent).toBe("hi");
-    links[0].click();
-    expect(view.state.selection.main.head).toBe(0);
+    expect(view.state.selection.main.head).toBe(source.length);
     expect(view.state.doc.toString()).toBe(source);
     view.dispatch({ changes: { from: 0, insert: "# changed\n" } });
     expect(view.dom.querySelector(".cm-run-output")).toBeNull();

@@ -621,3 +621,46 @@ async fn a_program_that_runs_to_completion_reports_its_exit() {
     session.shutdown().await;
     session.shutdown().await;
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn debug_terminal_interleaves_output_and_delivers_input() {
+    let Some(mut fixture) = fixture() else {
+        skip("no Python debug adapter on this machine");
+        return;
+    };
+    std::fs::write(&fixture.launch.program, r#"import sys
+print('stdout-before', flush=True)
+print('stderr-before', file=sys.stderr, flush=True)
+value = input('input> ')
+print('stderr-after:' + value, file=sys.stderr, flush=True)
+print('stdout-after', flush=True)
+"#).unwrap();
+    fixture.mapping = Arc::new(Mapping::identity(&fixture.launch.program));
+
+    let terminals = Arc::new(hick_term::Terminals::new(hick_term::TermConfig::default()));
+    let (session, _) = tokio::time::timeout(Duration::from_secs(25), Session::start_with_terminal(
+        fixture.launch, fixture.mapping, &[], &[], Some(terminals.clone()),
+    )).await.unwrap().unwrap();
+    let terminal = terminals.get(session.terminal_id().unwrap()).unwrap();
+
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !terminal.screen_text().contains("input>") {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }).await.expect("stdout/stderr and the prompt must arrive while the program waits for stdin");
+    terminal.write(b"hello debugger\n").unwrap();
+    assert!(session.wait_for_stop(Duration::from_secs(10)).await.unwrap().is_none());
+    session.shutdown().await;
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while !terminal.output_done() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }).await.unwrap();
+
+    let screen = terminal.screen_text();
+    let mut end = 0;
+    for expected in ["stdout-before", "stderr-before", "input> hello debugger", "stderr-after:hello debugger", "stdout-after"] {
+        end += screen[end..].find(expected).unwrap_or_else(|| panic!("missing or out-of-order {expected:?} in {screen:?}"))
+            + expected.len();
+    }
+}

@@ -35909,7 +35909,8 @@ The entry below owns this output. Its metadata is separate from semantic verific
         "f-7cb62902a4d7-the_adapters_own_capabilities_decide_what_is_offered",
         "f-7cb62902a4d7-a_stack_shows_where_the_program_is_beyond_the_document",
         "f-7cb62902a4d7-running_to_a_line_keeps_the_breakpoints_a_person_set",
-        "f-7cb62902a4d7-a_program_that_runs_to_completion_reports_its_exit"
+        "f-7cb62902a4d7-a_program_that_runs_to_completion_reports_its_exit",
+        "f-7cb62902a4d7-debug-terminal-interactive"
       ],
       "anchor": "output-7cb62902a4d7",
       "narrative_owner": "mechanism:crates/hick-dap"

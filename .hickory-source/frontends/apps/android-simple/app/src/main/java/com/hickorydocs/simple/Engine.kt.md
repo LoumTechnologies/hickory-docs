@@ -393,7 +393,6 @@ class SimpleWindowClaim(val origin: URI) {
 }
 
 private val debugHTTP = OkHttpClient.Builder().retryOnConnectionFailure(false).build()
-data class NativeRunOutput(val category: String, val text: String, val source: String?, val line: Int?)
 class NativeDebugger(private val engine: Engine, private val scope: CoroutineScope, private val recordedMessages: Boolean = false) {
     var status by mutableStateOf("idle"); private set
     var message by mutableStateOf(""); private set
@@ -440,7 +439,7 @@ class NativeDebugger(private val engine: Engine, private val scope: CoroutineSco
     private var runSourceHashes by mutableStateOf<Map<String,String>>(emptyMap())
     private var launchSourceBindings=emptyMap<String,Pair<NativeSourceSnapshot,String>>()
     val breakpoints get()=breakpointModel.intents.values.associate{intent->val buffer=breakpointBuffers[intent.source.identity]?.get();intent.source.path to (buffer?.let{breakpointRows(it)} ?: if(active)emptyList() else breakpointModel.rows(intent.source,null,null))}
-    var output by mutableStateOf<List<NativeRunOutput>>(emptyList()); private set
+    var terminalID by mutableStateOf<String?>(null); private set
     var values by mutableStateOf<Map<String, String>>(emptyMap()); private set
     var watches by mutableStateOf<List<String>>(emptyList()); private set
     var profiles by mutableStateOf<List<JSONObject>>(emptyList()); private set
@@ -465,10 +464,11 @@ class NativeDebugger(private val engine: Engine, private val scope: CoroutineSco
     private var epoch = UUID.randomUUID()
     private var socket: WebSocket? = null
     var onLocation: ((String, Int) -> Unit)? = null
+    var onTerminal: ((String) -> Unit)? = null
     var emitForTest: ((JSONObject) -> Unit)? = null
     var observeRequestForTest: ((JSONObject) -> Unit)? = null
     val active get() = status in listOf("starting", "running", "paused", "stopping")
-    val hasInspection get()=active||owner.isNotEmpty()&&(status!="idle"||message.isNotBlank()||profiles.isNotEmpty()||offer!=null||output.isNotEmpty())
+    val hasInspection get()=active||owner.isNotEmpty()&&(status!="idle"||message.isNotBlank()||profiles.isNotEmpty()||offer!=null)
         ||breakpointModel.intents.isNotEmpty()||adapterSources.reading!=null
     private fun isRecordedSource(buffer: DocumentBuffer): Boolean = recordedMessages && buffer.file.generatedBy == "conversation"
     private fun sourceSnapshot(buffer:DocumentBuffer)=NativeSourceSnapshot(buffer.debugIdentity,buffer.file.path,buffer.text,!buffer.dirty&&!buffer.saving,(!buffer.readOnly||isRecordedSource(buffer))&&!buffer.saving)
@@ -500,56 +500,6 @@ class NativeDebugger(private val engine: Engine, private val scope: CoroutineSco
         if (path == owner && frame?.optBoolean("in_document") == true) return if (frame.isNull("line")) null else frame.getInt("line")
         if (frame?.optString("source") == path) return if (frame.isNull("source_line")) null else frame.getInt("source_line")
         return if (path == owner && selectedFrame == frames.firstOrNull()?.optLong("id")) pausedLine else null
-    }
-    fun outputLinks(buffer: DocumentBuffer): Map<String, Int> {
-        if (!sourceMatches(buffer) || owner != buffer.file.path || !output.dropLast(1).all { it.text.endsWith('\n') }) return emptyMap()
-        val total = buffer.text.count { it == '\n' } + 1
-        val locations = mutableMapOf<String, Int>()
-        val seen = mutableSetOf<String>()
-        val ambiguous = mutableSetOf<String>()
-        for (event in output) for (row in event.text.split('\n')) {
-            val key = row.removeSuffix("\r")
-            if (key.isEmpty()) continue
-            if (!seen.add(key)) ambiguous.add(key)
-            val line = event.line
-            if (event.source == owner && line != null && line in 0 until total) locations[key] = line
-        }
-        return locations.filterKeys { it !in ambiguous }
-    }
-    fun outputPlacements(buffer: DocumentBuffer): Map<Int, String> {
-        if (!sourceMatches(buffer)) return emptyMap()
-        if (recordedMessages) return recordedLaunch?.takeIf { it.current() && output.isNotEmpty() }
-            ?.let { mapOf(it.closingLine to output.joinToString("") { event -> event.text }) }.orEmpty()
-        val context = inlineDebugContext(buffer.text, buffer.file.path)
-        val anchor = launchAnchor
-        if (anchor != null && owner == buffer.file.path && output.isNotEmpty()) {
-            return mapOf(inlineLaunchEnd(buffer.text, anchor) to output.joinToString("") { it.text })
-        }
-        val last = (buffer.text.count { it == '\n' } - if (buffer.text.endsWith('\n')) 1 else 0).coerceAtLeast(0)
-        val rows = buffer.text.split('\n')
-        fun blockEnd(line: Int): Int {
-            val header = context.launch.keys.filter { it <= line }.maxOrNull() ?: return line.coerceAtMost(last)
-            val declaration = rows.getOrNull(header)?.trim().orEmpty()
-            val patch = declaration.startsWith("+++ ")
-            val fence = if (declaration.startsWith("```")) '`' else if (declaration.startsWith("~~~")) '~' else null
-            for (candidate in line + 1..last) {
-                val row = rows[candidate].trim()
-                if (fence != null && row.length >= 3 && row.all { it == fence }) return candidate
-                if (fence == null && row.startsWith("</") && row.contains(if (patch) ":patch>" else ":file>")) return candidate
-                if (patch && row.length >= 3 && (row.all { it == '`' } || row.all { it == '~' })) return candidate
-            }
-            return last
-        }
-        val result = mutableMapOf<Int, String>()
-        for (chunk in output) {
-            var anchor = last
-            if (chunk.source == buffer.file.path && chunk.line != null) {
-                anchor = chunk.line
-                if (context.code[anchor] != null) anchor = blockEnd(anchor)
-            } else context.code.filterValues { it == launchProgram }.keys.maxOrNull()?.let { anchor = blockEnd(it) }
-            result[anchor] = result[anchor].orEmpty() + chunk.text
-        }
-        return result
     }
     fun sourceEditor(runtime:String):DocumentBuffer?=sourceLineage.sources[runtime]?.identity?.let{breakpointBuffers[it]?.get()}
     fun sourceMatches(buffer: DocumentBuffer) = !attaching&&!buffer.resourceDeleted&&
@@ -871,9 +821,11 @@ class NativeDebugger(private val engine: Engine, private val scope: CoroutineSco
                 }
                 if((!attaching&&event.optString("source_hash")!=launchHash)||(attaching&&!event.isNull("source_hash")&&event.optString("source_hash")!=launchHash)){fail("Debugger source receipt does not match this launch. Its owned session was not adopted; review source and launch again.");cleanupRetiredLaunch(event);return}
                 releaseRecordedContext()
-                retireThreads(true);message="";output = emptyList(); sessionID = event.getString("session");capabilities = event.optJSONObject("capabilities") ?: JSONObject();status = "running"
+                retireThreads(true);message=""; sessionID = event.getString("session");capabilities = event.optJSONObject("capabilities") ?: JSONObject();status = "running"
                 runSourceHashes=launchSourceBindings.values.associate{it.first.path to it.second};sourceSnapshots=launchSourceBindings.values.associate{it.first.path to it.first.text};breakpointModel.adoptStart(launchRequest!!,sessionID!!);bind(event,owner)
                 if(test!=null){sourceTestDeadline?.cancel();sourceTestDeadline=null;sourceTestPreparing=false;sourceTestLaunch=null;sourceTestOutcome=test.outcome;test.admitted(sessionID!!)}
+                terminalID = event.optional("terminal_id")?.takeIf { it.matches(Regex("term-[0-9a-f]{32}")) }
+                if (!stopPending) terminalID?.let { onTerminal?.invoke(it) }
                 if(stopPending){stopPending=false;stop()}
             }
             "stopped" -> {
@@ -921,7 +873,6 @@ class NativeDebugger(private val engine: Engine, private val scope: CoroutineSco
             "children" -> variableTree.admit(event)
             "breakpoints" -> bind(event,owner)
             "source_breakpoints" -> event.optional("source")?.let{SemanticLocation(it,0,0).path}?.let{bind(event,it)}
-            "run_output" -> output = (output + event.optJSONArray("events")?.objects().orEmpty().map { item -> NativeRunOutput(item.optString("category", "stdout"), item.optString("text"), item.optional("source"), if (item.has("line") && !item.isNull("line")) item.optInt("line") else null) }).takeLast(256)
             "value" -> if (status == "paused") {
                 val expression=event.optString("expression")
                 if(pendingValues[expression]==null||debugStop(event.opt("stop"))!=stoppedGeneration||debugInteger(event.opt("thread"))!=stoppedThread||debugInteger(event.opt("frame"))!=selectedFrame||event.optional("request_id")!=pendingValues[expression])return

@@ -5,6 +5,7 @@
 // adapter could actually bind. Everything arrives as an event, because a
 // `continue` takes as long as the program does.
 
+import { showTerminalRequest } from "../lib/revealLine";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useDebugActions } from "./uiDebugActions";
 import { retainDebugReading } from "./readingCapture";
@@ -62,7 +63,6 @@ export interface DebugSession {
   closeValues?:()=>void;
   refreshState?:()=>void;
   positionSourceBound?:boolean;
-  output?: { category: string; text: string; source?: string | null; line?: number | null }[];
   reading?: import("./observations").ObservationReading | null;
   /** A tool this machine can fetch, when a missing one is why the last
    * attempt failed. Null the rest of the time. */
@@ -390,7 +390,6 @@ export function useDebuggerOver(client: DebugClient | null, docPath: string, ini
   exceptionFiltersRef.current = exceptionFilters;
   const [exitCode, setExitCode] = useState<number | null>(null);
   const [buildOutput, setBuildOutput] = useState<TranscriptEvent[]>([]);
-  const [output, setOutput] = useState<NonNullable<DebugSession["output"]>>([]);
 
   const sessionRef = useRef<string | null>(null);
   // The status as of right now, for callbacks that must not close over a
@@ -470,9 +469,6 @@ export function useDebuggerOver(client: DebugClient | null, docPath: string, ini
       eventEpoch.current++;
       renderEventEpoch(eventEpoch.current);
       switch (event.event) {
-        case "run_output":
-          setOutput(current => [...current, ...event.events].slice(-256));
-          break;
         case "reading": {
           const key=observationKey(event.reading.scope);pendingReadings.current.set(key,event.reading);while(pendingReadings.current.size>16)pendingReadings.current.delete(pendingReadings.current.keys().next().value!);
           if(!scopeRef.current||observationKey(scopeRef.current)===key)setReading(event.reading);
@@ -487,7 +483,9 @@ export function useDebuggerOver(client: DebugClient | null, docPath: string, ini
           setReading(null);
           sessionRef.current = event.session;lastOwnedSession.current=event.session;
           const test=pendingTest.current;if(test&&test.request===event.request_id){const record:SourceTestDebugProcess={session:event.session,choice:retainedSourceTestDebugChoice(test.prepared.choice),binding:sourceTestDebugBinding(test.prepared),phase:'running',exitCode:null,message:null};testHistory.current.set(event.session,record);while(testHistory.current.size>32)testHistory.current.delete(testHistory.current.keys().next().value!);testContext.current=event.session;pendingTest.current=null;setMessage(null);test.resolve(record);paintTest(value=>value+1);}
-          setOutput([]);
+          if (event.terminal_id && /^term-[0-9a-f]{32}$/.test(event.terminal_id)) {
+            showTerminalRequest(event.terminal_id, "Debug Terminal", { kind: "debug" });
+          }
           capabilitiesRef.current=event.capabilities;setCapabilities(event.capabilities);
           const prepared=preparedStart.current;runProofs.current=prepared&&prepared.request===event.request_id?new Map(prepared.proofs):new Map();runHashes.current.clear();
           if(typeof event.source_hash==='string')runHashes.current.set(uri,event.source_hash);
@@ -930,7 +928,6 @@ export function useDebuggerOver(client: DebugClient | null, docPath: string, ini
       replaceBreakpoints,
       exitCode,
       buildOutput,
-      output,
       lastValue,
       watches,
       exceptionFilters,
@@ -967,7 +964,6 @@ export function useDebuggerOver(client: DebugClient | null, docPath: string, ini
       sourceBreakpoints, setSourceBreakpoints,replaceBreakpoints,
       exitCode,
       buildOutput,
-      output,
       lastValue,
       watches,
       exceptionFilters,

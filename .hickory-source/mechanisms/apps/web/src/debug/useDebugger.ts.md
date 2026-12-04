@@ -29,6 +29,7 @@ adapter could actually bind. Everything arrives as an event, because a
 // adapter could actually bind. Everything arrives as an event, because a
 // `continue` takes as long as the program does.
 
+import { showTerminalRequest } from "../lib/revealLine";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useDebugActions } from "./uiDebugActions";
 import { retainDebugReading } from "./readingCapture";
@@ -98,7 +99,6 @@ export interface DebugSession {
   closeValues?:()=>void;
   refreshState?:()=>void;
   positionSourceBound?:boolean;
-  output?: { category: string; text: string; source?: string | null; line?: number | null }[];
   reading?: import("./observations").ObservationReading | null;
   /** A tool this machine can fetch, when a missing one is why the last
    * attempt failed. Null the rest of the time. */
@@ -533,7 +533,6 @@ export function useDebuggerOver(client: DebugClient | null, docPath: string, ini
   exceptionFiltersRef.current = exceptionFilters;
   const [exitCode, setExitCode] = useState<number | null>(null);
   const [buildOutput, setBuildOutput] = useState<TranscriptEvent[]>([]);
-  const [output, setOutput] = useState<NonNullable<DebugSession["output"]>>([]);
 
   const sessionRef = useRef<string | null>(null);
   // The status as of right now, for callbacks that must not close over a
@@ -613,9 +612,6 @@ export function useDebuggerOver(client: DebugClient | null, docPath: string, ini
       eventEpoch.current++;
       renderEventEpoch(eventEpoch.current);
       switch (event.event) {
-        case "run_output":
-          setOutput(current => [...current, ...event.events].slice(-256));
-          break;
         case "reading": {
           const key=observationKey(event.reading.scope);pendingReadings.current.set(key,event.reading);while(pendingReadings.current.size>16)pendingReadings.current.delete(pendingReadings.current.keys().next().value!);
           if(!scopeRef.current||observationKey(scopeRef.current)===key)setReading(event.reading);
@@ -630,7 +626,9 @@ export function useDebuggerOver(client: DebugClient | null, docPath: string, ini
           setReading(null);
           sessionRef.current = event.session;lastOwnedSession.current=event.session;
           const test=pendingTest.current;if(test&&test.request===event.request_id){const record:SourceTestDebugProcess={session:event.session,choice:retainedSourceTestDebugChoice(test.prepared.choice),binding:sourceTestDebugBinding(test.prepared),phase:'running',exitCode:null,message:null};testHistory.current.set(event.session,record);while(testHistory.current.size>32)testHistory.current.delete(testHistory.current.keys().next().value!);testContext.current=event.session;pendingTest.current=null;setMessage(null);test.resolve(record);paintTest(value=>value+1);}
-          setOutput([]);
+          if (event.terminal_id && /^term-[0-9a-f]{32}$/.test(event.terminal_id)) {
+            showTerminalRequest(event.terminal_id, "Debug Terminal", { kind: "debug" });
+          }
           capabilitiesRef.current=event.capabilities;setCapabilities(event.capabilities);
           const prepared=preparedStart.current;runProofs.current=prepared&&prepared.request===event.request_id?new Map(prepared.proofs):new Map();runHashes.current.clear();
           if(typeof event.source_hash==='string')runHashes.current.set(uri,event.source_hash);
@@ -1073,7 +1071,6 @@ export function useDebuggerOver(client: DebugClient | null, docPath: string, ini
       replaceBreakpoints,
       exitCode,
       buildOutput,
-      output,
       lastValue,
       watches,
       exceptionFilters,
@@ -1110,7 +1107,6 @@ export function useDebuggerOver(client: DebugClient | null, docPath: string, ini
       sourceBreakpoints, setSourceBreakpoints,replaceBreakpoints,
       exitCode,
       buildOutput,
-      output,
       lastValue,
       watches,
       exceptionFilters,
@@ -1166,6 +1162,7 @@ const fixtureSource=Array.from({length:100},(_,i)=>`line ${i}`).join('\n');
 beforeAll(async()=>{const name='node:'+'crypto';const {webcrypto}=await import(name);Object.defineProperty(globalThis,'crypto',{value:webcrypto,configurable:true});vi.spyOn(savedDebugSources,'read').mockImplementation(uri=>({uri,workspace:'fixture-root',namespace:'fixture-root',identity:uri,text:fixtureSource,saved:true,current:()=>true}));});
 async function settle(action:()=>void){await act(async()=>{action();await new Promise(resolve=>setTimeout(resolve,10));});}
 import type { Realtime } from "../api/realtime";
+import { onShowTerminal } from "../lib/revealLine";
 import { DebugClient,DebugThreads,DebugLaunches,debugAdapterId } from "./client";
 import { eventIsOurs, useDebugger, useDebuggerOver } from "./useDebugger";
 
@@ -1693,9 +1690,22 @@ describe("two panes on one socket", () => {
 
     await settle(() => a.result.current.start());
     expect(sent[0]).toMatchObject({ op: "start", doc: "hick:///tools/a.py" });
-    await settle(() => {
-      client.handleFrame(frame({ ...STARTED, doc: "hick:///tools/a.py",request_id:(sent[0] as {request_id:string}).request_id }));
-    });
+    const terminal = "term-" + "a".repeat(32);
+    const show = vi.fn();
+    const unsubscribe = onShowTerminal(show);
+    try {
+      await settle(() => {
+        client.handleFrame(frame({ ...STARTED, doc: "hick:///tools/a.py", request_id: "unowned", terminal_id: terminal }));
+      });
+      expect(show).not.toHaveBeenCalled();
+      await settle(() => {
+        client.handleFrame(frame({ ...STARTED, doc: "hick:///tools/a.py",
+          request_id: (sent[0] as { request_id: string }).request_id, terminal_id: terminal }));
+      });
+      expect(show).toHaveBeenCalledExactlyOnceWith({ id: terminal, title: "Debug Terminal", kind: "debug" });
+    } finally {
+      unsubscribe();
+    }
     await waitFor(() => expect(a.result.current.status).toBe("running"));
     expect(b.result.current.status).toBe("idle");
 

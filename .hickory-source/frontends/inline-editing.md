@@ -1821,37 +1821,6 @@ globalThis.renderNotebookOutput = function (source) {
   const script = document.createElement('script'); script.src = 'node_modules/table.js'; script.nonce = 'hickory-math';
   script.onerror = () => { document.getElementById('status').textContent = 'Table renderer unavailable; output is shown as text.'; }; document.head.append(script);
 };
-// Source positions are host metadata. A process can only supply text.
-globalThis.renderSourceOutput = (source, revision) => {
-  const { text, links } = JSON.parse(source);
-  if (/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]|\r(?!\n)/.test(text)) {
-    globalThis.renderTerminal(text);
-    return;
-  }
-  document.body.className = 'terminal-mode';
-  const root = document.getElementById('formula');
-  outputResize?.disconnect();
-  outputTerminal?.dispose();
-  outputTerminal = outputFit = undefined;
-  outputBytes = '';
-  fitOutputViewport();
-  root.style.overflow = 'auto';
-  const lines = document.createElement('pre');
-  lines.style.cssText = 'margin:0;font:12px ui-monospace,monospace;white-space:pre-wrap';
-  const rows = text.split(/\r?\n/);
-  for (const [i, row] of rows.entries()) {
-    if (row && Object.hasOwn(links, row)) {
-      const line = links[row];
-      const button = document.createElement('button');
-      button.type = 'button'; button.textContent = row; button.title = 'Go to source line ' + (line + 1);
-      button.style.cssText = 'font:inherit;color:inherit;background:none;border:0;padding:0;text-decoration:underline;cursor:pointer;white-space:inherit;text-align:left';
-      button.addEventListener('click', () => followDiagramLink(String(line), revision));
-      lines.append(button);
-    } else lines.append(row);
-    if (i < rows.length - 1) lines.append('\n');
-  }
-  root.replaceChildren(lines);
-};
 // Interactive panes share xterm with output previews, but only this explicit
 // binding enables stdin. The host owns transport, session lifetime and errors.
 let interactiveTerminal;
@@ -2139,7 +2108,6 @@ import WebKit
         displayed = key; revision += 1
         if diagramRenderer == "notebook" { view.evaluateJavaScript("globalThis.renderNotebookOutput(" + json + ")", completionHandler: nil) }
         else if diagramRenderer == "terminal" { view.evaluateJavaScript("globalThis.renderTerminal(" + json + ")", completionHandler: nil) }
-        else if diagramRenderer == "source-output" { view.evaluateJavaScript("globalThis.renderSourceOutput(" + json + "," + String(revision) + ")", completionHandler: nil) }
         else if let renderer = diagramRenderer, let data = try? JSONSerialization.data(withJSONObject: renderer, options: .fragmentsAllowed), let engine = String(data: data, encoding: .utf8) {
             view.evaluateJavaScript("globalThis.renderDiagram(" + json + "," + engine + "," + String(revision) + ")", completionHandler: nil)
         } else { view.evaluateJavaScript("globalThis.renderMath(" + json + "," + String(inline) + "," + String(revision) + ")", completionHandler: nil) }
@@ -2240,17 +2208,11 @@ struct NativeMathView: UIViewRepresentable {
 struct NativeInlineTerminal: View {
     var text: String
     var editSource: (() -> Void)? = nil
-    var sourceLinks: [String: Int] = [:]
-    var onSource: ((Int) -> Void)? = nil
     var body: some View {
         VStack(spacing: 0) {
             HStack { Image(systemName: "terminal"); Text(text.contains("\u{1e}HICKORY_DISPLAY ") ? "Output" : "Terminal"); Spacer(); if let editSource { Button("Edit source text", action: editSource).buttonStyle(.plain) } }
                 .font(.system(size: 11, design: .monospaced)).padding(6).background(.primary.opacity(0.06))
-            if !sourceLinks.isEmpty, let json = try? JSONSerialization.data(withJSONObject: ["text": text, "links": sourceLinks]) {
-                NativeMathView(source: String(decoding: json, as: UTF8.self), diagramRenderer: "source-output", onLink: { href in
-                    if let line = Int(href), sourceLinks.values.contains(line) { onSource?(line) }
-                })
-            } else { NativeMathView(source: text, diagramRenderer: text.contains("\u{1e}HICKORY_DISPLAY ") ? "notebook" : "terminal") }
+            NativeMathView(source: text, diagramRenderer: text.contains("\u{1e}HICKORY_DISPLAY ") ? "notebook" : "terminal")
         }.foregroundStyle(.primary).background(.background)
             .clipShape(RoundedRectangle(cornerRadius: 6)).overlay(RoundedRectangle(cornerRadius: 6).stroke(.secondary.opacity(0.35)))
             .accessibilityElement(children: .contain).accessibilityLabel("Output terminal")
@@ -2373,7 +2335,6 @@ private fun mathPreviewScript(source: String, renderer: String?, revision: Int, 
     return when (renderer) {
         "notebook" -> "globalThis.renderNotebookOutput($escaped)"
         "terminal" -> "globalThis.renderTerminal($escaped)"
-        "source-output" -> "globalThis.renderSourceOutput($escaped,$revision)"
         null -> "globalThis.renderMath($escaped)"
         else -> "globalThis.renderDiagram($escaped,${JSONObject.quote(renderer)},$revision)"
     }

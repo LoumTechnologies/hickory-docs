@@ -757,6 +757,8 @@ struct PaneView: View {
             }
         } else if tab.flatMap({NativeTabIdentity(address:$0).utility}) == .terminal {
             TerminalPane(engine: workspace.engine, session: workspace.terminal)
+        } else if tab.flatMap({NativeTabIdentity(address:$0).utility}) == .debugTerminal {
+            TerminalPane(engine: workspace.engine, session: workspace.debugTerminal)
         } else if tab.flatMap({NativeTabIdentity(address:$0).utility}) == .agentHistory {
             let epoch = workspace.sourceNavigationEpoch
             let root = workspace.sourceRootAddress, id = workspace.sourceWorkspaceID

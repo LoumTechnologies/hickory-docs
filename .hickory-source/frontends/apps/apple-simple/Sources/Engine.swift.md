@@ -1152,10 +1152,6 @@ private struct NativeRecordedDebugLaunch {
     var current: @MainActor () -> Bool
     var holdsCapture = true
 }
-struct NativeRunOutput: Equatable {
-    var category: String; var text: String; var source: String?; var line: Int?
-}
-import CoreFoundation
 private struct NativeDebugID:Decodable,Equatable {var value:Int32;init(from decoder:Decoder)throws{value=try decoder.singleValueContainer().decode(Int32.self)}}
 private func nativeDebugID(_ raw:Any?)->Int? {
     guard let number=raw as? NSNumber,CFGetTypeID(number) != CFBooleanGetTypeID() else{return nil}
@@ -1283,7 +1279,7 @@ Keep renderer handles out of the runtime model. It retains exact source relation
     private var movementRequest:(id:String,stackNotice:String)?
     private(set) var pauseUnconfirmed=false
     var visibleVariableRows:[NativeDebugVariableRow] {var result:[NativeDebugVariableRow]=[];func visit(_ id:UUID){guard let node=variableNodes[id] else{return};result.append(node);if node.expanded {for child in node.children{visit(child)}}};for id in variableRoots{visit(id)};return result}
-    var output: [NativeRunOutput] = []
+    private(set) var terminalID: String?
     var values=NativeDebugValues()
     var watches: [String] = []
     var profiles: [NativeDebugProfile] = []
@@ -1317,6 +1313,7 @@ Keep renderer handles out of the runtime model. It retains exact source relation
     var selectedFrame: Int?
     var offer: [String: String]?
     @ObservationIgnored var onLocation: ((NativeDebugLocation) -> Void)?
+    @ObservationIgnored var onTerminal: ((String) -> Void)?
     @ObservationIgnored var observeRequestForTest: (([String:Any])->Void)?
     @ObservationIgnored var observeEventForTest: (([String:Any])->Void)?
     @ObservationIgnored var emitForTest: (([String: Any]) -> Void)?
@@ -1365,7 +1362,7 @@ Keep renderer handles out of the runtime model. It retains exact source relation
     }
     init(engine: Engine) { self.engine = engine }
     var active: Bool { ["starting", "running", "unconfirmed", "paused", "stopping"].contains(status) }
-    var hasSessionReading:Bool {active || sessionID != nil || status=="finished" || status=="failed" || status=="unavailable" || !output.isEmpty || adapterSources.reading != nil}
+    var hasSessionReading:Bool {active || sessionID != nil || status=="finished" || status=="failed" || status=="unavailable" || adapterSources.reading != nil}
     func line(in path: String) -> Int? {
         guard status == "paused",stackNotice.isEmpty,let reference=selectedSourceReference,reference<=0 else { return nil }
         let frame = frames.first(where: { nativeDebugID($0["id"]) == selectedFrame }) ?? frames.first
@@ -1376,63 +1373,6 @@ Keep renderer handles out of the runtime model. It retains exact source relation
         if exactUTF8(path,owner), frame?["in_document"] as? Bool == true { return nativeDebugLine(frame?["line"]) }
         if exactUTF8(frame?["source"] as? String,path) { return nativeDebugLine(frame?["source_line"]) }
         return exactUTF8(path,owner) && selectedFrame == nativeDebugID(frames.first?["id"]) ? pausedLine : nil
-    }
-    // Only complete, individually addressed output rows can offer a source link.
-    // Terminal control sequences and ambiguous repeated text retain emulator rendering.
-    func outputLinks(_ buffer: DocumentBuffer) -> [String: Int] {
-        guard sourceMatches(buffer), exactUTF8(owner, buffer.file.path),
-              output.dropLast().allSatisfy({ $0.text.utf8.last == 10 }) else { return [:] }
-        let total = buffer.text.utf16.filter { $0 == 10 }.count + 1
-        var locations: [String: Int] = [:], seen = Set<String>(), ambiguous = Set<String>()
-        for event in output {
-            for row in event.text.components(separatedBy: "\n") where !row.isEmpty {
-                let key = row.hasSuffix("\r") ? String(row.dropLast()) : row
-                if !seen.insert(key).inserted { ambiguous.insert(key) }
-                if let line = event.line, exactUTF8(event.source, buffer.file.path), (0..<total).contains(line) { locations[key] = line }
-            }
-        }
-        return locations.filter { !ambiguous.contains($0.key) }
-    }
-    func outputPlacements(_ buffer: DocumentBuffer) -> [Int: String] {
-        guard sourceMatches(buffer) else { return [:] }
-        if let recordedLaunch, exactUTF8(buffer.file.path, owner), !output.isEmpty {
-            return [recordedLaunch.fence.closing: output.map(\.text).joined()]
-        }
-        let context = inlineDebugContext(buffer.text, path: buffer.file.path)
-        if let header = launchAnchor, exactUTF8(owner, buffer.file.path), !output.isEmpty {
-            return [inlineLaunchEnd(buffer.text, header: header): output.map(\.text).joined()]
-        }
-        if let program = launchProgram, program.hasPrefix("fence:"), let opening = Int(program.dropFirst(6)),
-           let fence = context.recorded[opening], !output.isEmpty {
-            return [fence.closing: output.map(\.text).joined()]
-        }
-        let last = max(0, buffer.text.components(separatedBy: "\n").count - 1 - (buffer.text.hasSuffix("\n") ? 1 : 0))
-        let rows = buffer.text.components(separatedBy: "\n")
-        func blockEnd(_ line: Int) -> Int {
-            guard let header = context.launch.keys.filter({ $0 <= line }).max(), rows.indices.contains(header) else { return min(last, line) }
-            let declaration = rows[header].trimmingCharacters(in: .whitespaces)
-            let patch = declaration.hasPrefix("+++ ")
-            let fence = declaration.hasPrefix("```") ? "`" : declaration.hasPrefix("~~~") ? "~" : ""
-            if line < last {
-                for candidate in (line + 1)...last {
-                    let row = rows[candidate].trimmingCharacters(in: .whitespaces)
-                    if !fence.isEmpty && row.count >= 3 && row.allSatisfy({ String($0) == fence }) { return candidate }
-                    if fence.isEmpty && row.hasPrefix("</") && row.contains(patch ? ":patch>" : ":file>") { return candidate }
-                    if patch && row.count >= 3 && (row.allSatisfy { $0 == "`" } || row.allSatisfy { $0 == "~" }) { return candidate }
-                }
-            }
-            return last
-        }
-        var result: [Int: String] = [:]
-        for chunk in output {
-            var anchor = last
-            if let line = chunk.line, exactUTF8(chunk.source,buffer.file.path) {
-                anchor = line
-                if context.code[line] != nil { anchor = blockEnd(line) }
-            } else if let program = launchProgram, let end = context.code.filter({ $0.value == program }).keys.max() { anchor = blockEnd(end) }
-            result[anchor, default: ""] += chunk.text
-        }
-        return result
     }
     private func sourceReference(_ frame:[String:Any])->Int? {guard let raw=frame["source_reference"],!(raw is NSNull) else{return 0};return nativeDebugID(raw)}
     private var selectedSourceReference:Int? {guard let frame=frames.first(where:{nativeDebugID($0["id"])==selectedFrame}) else{return 0};return sourceReference(frame)}
@@ -1838,9 +1778,13 @@ Session, launch, stopped generation, thread, selected frame and latest request i
             launchBoundHash=(event["source_hash"] as? String)==nativeSourceHash(launchSource) ? event["source_hash"] as? String:nil
             if launchBoundHash==nil {message="The engine did not confirm the captured primary source hash. Runtime controls remain available; primary source positions, Jump and Run to caret are unbound."}
             pauseUnconfirmed=false;movementRequest=nil;activeLaunch=pendingLaunch;pendingLaunch=nil
-            resetThreads();output = []
+            resetThreads()
+            terminalID = (event["terminal_id"] as? String).flatMap {
+                $0.range(of: "^term-[0-9a-f]{32}$", options: .regularExpression) == nil ? nil : $0
+            }
             sessionID = event["session"] as? String; capabilities = event["capabilities"] as? [String: Any] ?? [:]; status = "running"
             retainedSessionID=sessionID
+            if let terminalID, !stopPending { onTerminal?(terminalID) }
             if let pending=pendingSourceTest,let session=sessionID {pendingSourceTest=nil;testOutcomes[session]=pending.outcome;pending.admitted(session)}
             receiveBreakpointReceipt(event,path:owner)
             if stopPending { stopPending = false; stop() }
@@ -1878,11 +1822,6 @@ Session, launch, stopped generation, thread, selected frame and latest request i
         case "source_breakpoints":
             guard let source=event["source"] as? String,let ticket=event["request_id"] as? String,let key=breakpointRequests.first(where:{entry in entry.value.id==ticket && String(data:entry.key,encoding:.utf8).map{exactUTF8(nativeDebugURI($0),source)}==true})?.key,let path=String(data:key,encoding:.utf8) else{return}
             receiveBreakpointReceipt(event,path:path)
-        case "run_output":
-            output = Array((output + (event["events"] as? [[String: Any]] ?? []).compactMap { item in
-                guard let text = item["text"] as? String else { return nil }
-                return NativeRunOutput(category: item["category"] as? String ?? "stdout", text: text, source: item["source"] as? String, line: item["line"] as? Int)
-            }).suffix(256))
         case "value":
             guard status=="paused",let bytes=try? JSONSerialization.data(withJSONObject:event),let value=try? JSONDecoder().decode(NativeDebugValue.self,from:bytes),let request=evaluations[Data(value.expression.utf8)]?.request,value.request_id==request.id,value.stop==request.stop,value.stop==latestThreadStop,value.thread==request.thread,value.thread==selectedThread,value.frame==request.frame,value.frame==selectedFrame else{return}
             evaluations.removeValue(forKey:Data(value.expression.utf8));values[value.expression]=value.value

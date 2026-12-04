@@ -58,7 +58,8 @@ fn free_port() -> Result<u16> {
 
 pub struct Adapter {
     writer: Arc<Mutex<Box<dyn AsyncWrite + Send + Unpin>>>,
-    next_seq: AtomicI64,
+    next_seq: Arc<AtomicI64>,
+    terminal: Arc<std::sync::Mutex<Option<TerminalRequest>>>,
     pending: Arc<Mutex<HashMap<i64, oneshot::Sender<Response>>>>,
     events: broadcast::Sender<Event>,
     /// The adapter process, when hick started one. Always `Some` today;
@@ -246,6 +247,12 @@ impl Adapter {
         let pending: Arc<Mutex<HashMap<i64, oneshot::Sender<Response>>>> =
             Arc::new(Mutex::new(HashMap::new()));
 
+        let writer = Arc::new(Mutex::new(writer));
+        let next_seq = Arc::new(AtomicI64::new(1));
+        let terminal = Arc::new(std::sync::Mutex::new(None::<TerminalRequest>));
+        let reader_writer = Arc::downgrade(&writer);
+        let reader_seq = next_seq.clone();
+        let reader_terminal = terminal.clone();
         let reader_pending = pending.clone();
         let reader_events = events.clone();
         tokio::spawn(async move {
@@ -267,6 +274,31 @@ impl Adapter {
                         let _ = reader_events.send(event);
                     }
                     Ok(Incoming::Request(request)) => {
+                        if request.command == "runInTerminal" {
+                            let target = reader_terminal.lock().unwrap().clone();
+                            let result = match target {
+                                Some(target) => tokio::task::spawn_blocking({
+                                    let arguments = request.arguments.clone();
+                                    move || target.run(arguments)
+                                }).await.unwrap_or_else(|error| Err(error.into())),
+                                None => Err(anyhow::anyhow!("This debug connection has no launch terminal")),
+                            };
+                            let mut reply = json!({
+                                "seq": reader_seq.fetch_add(1, Ordering::SeqCst),
+                                "type": "response", "command": request.command, "request_seq": request.seq,
+                                "success": result.is_ok(),
+                            });
+                            match result {
+                                Ok(pid) => reply["body"] = json!({"processId":pid}),
+                                Err(error) => reply["message"] = json!(error.to_string()),
+                            }
+                            let Some(writer) = reader_writer.upgrade() else { break };
+                            let mut writer = writer.lock().await;
+                            if writer.write_all(&frame(&reply)).await.is_err() || writer.flush().await.is_err() {
+                                break;
+                            }
+                            continue;
+                        }
                         if !private {
                             tracing::debug!(command = %request.command, "adapter asked the client for something");
                         }
@@ -287,12 +319,19 @@ impl Adapter {
 
         Self {
             port: None,
-            writer: Arc::new(Mutex::new(writer)),
-            next_seq: AtomicI64::new(1),
+            writer,
+            next_seq,
+            terminal,
             pending,
             events,
             process: Arc::new(Mutex::new(child)),
         }
+    }
+
+    pub fn bind_terminal(&self, terminal: &Arc<hick_term::Session>, cwd: &std::path::Path) {
+        *self.terminal.lock().unwrap() = Some(TerminalRequest {
+            terminal: Arc::downgrade(terminal), cwd: cwd.to_path_buf(),
+        });
     }
 
     /// Subscribe to the event stream. Do this BEFORE the request that causes
@@ -329,9 +368,8 @@ impl Adapter {
     ///
     /// DAP is bidirectional, and an adapter that asks something and is never
     /// answered may simply stop. Until this existed every reverse request was
-    /// turned into an event and dropped, which is fine for the advisory ones
-    /// (`runInTerminal` is declined by capability) and not fine for
-    /// `startDebugging`, which is a question js-debug waits on.
+    /// turned into an event and dropped. js-debug waits for the response to
+    /// `startDebugging` before the client starts its child session.
     pub async fn respond(&self, request_seq: i64, command: &str, body: Value) -> Result<()> {
         let seq = self.next_seq.fetch_add(1, Ordering::SeqCst);
         self.send(&json!({
@@ -399,16 +437,41 @@ impl Adapter {
     }
 }
 
-/// A reverse request, re-published as an event so subscribers see it.
-///
-/// The client does not implement `runInTerminal` — the executor already owns
-/// how a cell is launched — so this exists to make the refusal visible rather
-/// than silent.
+/// A reverse request handled by the session, such as `startDebugging`.
 fn reverse_as_event(request: &ReverseRequest) -> Event {
     Event {
         seq: request.seq,
         event: format!("hick/reverseRequest/{}", request.command),
         body: request.arguments.clone(),
+    }
+}
+
+/// The launch grants this connection a single PTY. An independently attached
+/// adapter and a private capture cannot start commands through this grant.
+#[derive(Clone)]
+struct TerminalRequest {
+    terminal: std::sync::Weak<hick_term::Session>,
+    cwd: std::path::PathBuf,
+}
+
+impl TerminalRequest {
+    fn run(&self, arguments: Value) -> Result<u32> {
+        #[derive(serde::Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Arguments {
+            args: Vec<String>,
+            #[serde(default)]
+            cwd: std::path::PathBuf,
+            #[serde(default)]
+            env: std::collections::BTreeMap<String, Option<String>>,
+            #[serde(default)]
+            args_can_be_interpreted_by_shell: bool,
+        }
+        let args: Arguments = serde_json::from_value(arguments)?;
+        anyhow::ensure!(!args.args_can_be_interpreted_by_shell, "Debug terminal requires a direct argument vector");
+        let terminal = self.terminal.upgrade().context("The debug launch terminal has ended")?;
+        let cwd = if args.cwd.as_os_str().is_empty() { &self.cwd } else { &args.cwd };
+        terminal.start_debug_command(&args.args, cwd, &args.env)
     }
 }
 
@@ -437,6 +500,24 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn run_in_terminal_requires_an_owned_terminal() {
+        let (client, mock) = tokio::io::duplex(4096);
+        let (client_reader, client_writer) = tokio::io::split(client);
+        let (mock_reader, mut mock_writer) = tokio::io::split(mock);
+        let _adapter = Adapter::wire(Box::new(client_writer), client_reader, None);
+        mock_writer.write_all(&frame(&json!({
+            "type": "request", "seq": 41, "command": "runInTerminal",
+            "arguments": {"args": ["no-command-may-start"], "cwd": "."},
+        }))).await.unwrap();
+        let mut reader = BufReader::new(mock_reader);
+        let reply = tokio::time::timeout(std::time::Duration::from_secs(2), read_message(&mut reader))
+            .await.unwrap().unwrap();
+        assert_eq!(reply["request_seq"], 41);
+        assert_eq!(reply["success"], false);
+        assert_eq!(reply["message"], "This debug connection has no launch terminal");
+    }
 
     #[tokio::test]
     async fn a_command_with_no_program_is_refused_before_spawning() {

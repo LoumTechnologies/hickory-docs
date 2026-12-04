@@ -2282,12 +2282,21 @@ try {
           if (await profiles.isVisible()) await profiles.click();
           else await selectGutterAction(profiles);
           await page.getByRole("button", { name: "Run fence", exact: true }).click();
-          await page.getByRole("tab", { name: /Terminal/ }).waitFor();
+          await page.getByRole("tab", { name: "Terminal", exact: true }).waitFor();
           await page.getByRole("tab", { name: "workbook.md", exact: true }).click();
           await editor(request.path).waitFor();
           break;
         case "workbook-output":
-          await page.locator(".cm-run-output").filter({ hasText: request.text }).last().waitFor();
+          if (request.debug) {
+            const tab = page.getByRole("tab", { name: "Debug Terminal", exact: true });
+            if (await tab.getAttribute("aria-selected") !== "true") await tab.click();
+            const pane = page.locator(".group").filter({ has: tab });
+            await expect(pane.getByLabel("Terminal screen").locator(".xterm-rows")).toContainText(request.text);
+            await page.getByRole("tab", { name: "workbook.md", exact: true }).click();
+            await expect(page.locator(".cm-run-output")).toHaveCount(0);
+          } else {
+            await page.locator(".cm-run-output").filter({ hasText: request.text }).last().waitFor();
+          }
           break;
         case "workbook-debug": {
           const rail = debugRail();

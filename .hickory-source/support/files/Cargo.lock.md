@@ -3192,6 +3192,7 @@ dependencies = [
  "hick-lsp",
  "hick-observe",
  "hick-plugins",
+ "hick-term",
  "serde",
  "serde_json",
  "tempfile",
@@ -3211,6 +3212,7 @@ dependencies = [
  "hick-observe",
  "hick-plugins",
  "hick-project-env",
+ "hick-term",
  "ignore",
  "regex",
  "serde",
@@ -3556,6 +3558,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "getrandom 0.3.4",
+ "libc",
  "portable-pty",
  "serde",
  "tempfile",

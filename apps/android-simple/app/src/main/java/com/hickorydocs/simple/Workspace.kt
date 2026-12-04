@@ -655,13 +655,14 @@ class Workspace(private val backgroundScope: kotlinx.coroutines.CoroutineScope? 
             if (fork) session.selection = AgentSession.Selection(turn.parentID, if (turn.parentID == null) null else if (turn.parentIsUser) true else if (origin.turns.firstOrNull { it.id == turn.parentID }?.answer != null) false else null)
         }
         session.provider = origin.provider; session.model = origin.model; session.effort = origin.effort
-        engine?.let { session.debugger = NativeDebugger(it, workspaceScope, recordedMessages = true) }
+        engine?.let { session.debugger = NativeDebugger(it, workspaceScope, recordedMessages = true).apply { onTerminal = { id -> showDebugTerminal(it, id) } } }
         val tab = "\u0000agent:" + UUID.randomUUID()
         conversations[tab] = session
         show(tab)
     }
     val agentProposals = AgentProposalModel()
     val terminal = TerminalSession()
+    val debugTerminal = TerminalSession()
     val active get() = layout.nodes[focused]?.active
     val currentBuffer get() = bufferForTab(active)
     val hasUnsavedChanges get() = allAgentSessions.any { it.prompt.isNotEmpty() || it.running } || resourceChanges.busy || resourceChanges.hasPending || gitResolution.hasPending || (buffers.values+retainedResourceEditors.values).any { it.dirty || it.saving } || debugger?.active == true || agent.debugger?.active == true
@@ -779,10 +780,12 @@ class Workspace(private val backgroundScope: kotlinx.coroutines.CoroutineScope? 
             retiredEditors.filter { it !== preview?.editor }.forEach { it.closeRetainedDraft() }
             resourceChanges.reset();gitResolution.reset();sourceHistory.close();behaviorReading.close();retainedResourceTabs.clear()
             conversations.values.forEach { it.debugger?.close(); it.resetHistory() }; conversations.clear()
-            agent.resetHistory(); agent.totals = null; agent.activity.clear(); agent.stopPending = false; agent.error = ""; terminal.id = null; terminal.error = ""
+            agent.resetHistory(); agent.totals = null; agent.activity.clear(); agent.stopPending = false; agent.error = ""; terminal.id = null; terminal.error = ""; debugTerminal.id = null; debugTerminal.error = ""
             agent.debugger?.close()
             agent.debugger = NativeDebugger(next, workspaceScope, recordedMessages = true)
             debugger?.close(); debugger = NativeDebugger(next, workspaceScope)
+            agent.debugger?.onTerminal = { id -> showDebugTerminal(next, id) }
+            debugger?.onTerminal = { id -> showDebugTerminal(next, id) }
             debugger?.onLocation = { path, line -> workspaceScope.launch { revealDebug(path, line) } }
             buffers.values.forEach { it.language?.close() }; languageConnection?.close();languageConnection=null; analysis.stop();analysis=WorkspaceAnalysis();showAnalysis=false;showEverywhere=false;showTests=false;showTemplates=false;sourceTemplates.close();sourceTemplates=SourceTemplatesModel();showReview=false;showHistory=false;showAttribution=false;showConstruction=false;showRecovery=false;gitAttribution.close();gitAttribution=GitAttributionModel("");gitHistory.close();gitHistory=GitHistoryModel();gitReview.close();gitReview=GitReviewModel();showCoverage=false;coverage.stop();coverage=SimpleCoverageState();testSources=TestSourcesModel();sourceTestIndex?.stop();sourceTestIndex=null;generation = UUID.randomUUID(); changes.reset(); search.invalidate(); showWorkspaceSearch = false; engine = next; files = tree; rootFiles = tree; navigationTrail = NavigationTrail(); retainedResourceEditors.clear(); buffers.clear(); loading.values.forEach {it.cancel()}; loading.clear()
             if (preview == null) { layout = PaneLayout.workspaceDefault(); focused = "document-group" }
@@ -1078,6 +1081,16 @@ class Workspace(private val backgroundScope: kotlinx.coroutines.CoroutineScope? 
     override fun onCleared() {
         (buffers.values + retainedResourceEditors.values + retainedResourceTabs.values).toSet().forEach { it.closeRetainedDraft() }
         windowClaim?.close(); sourceTestIndex?.stop(); buffers.values.forEach { it.language?.close() }; languageConnection?.close(); debugger?.close(); allAgentSessions.forEach { it.debugger?.close() }; super.onCleared() }
+    internal fun showDebugTerminal(server: Engine, id: String) {
+        if (engine !== server) return
+        debugTerminal.id = id
+        debugTerminal.error = ""
+        val tab = "debug-terminal"
+        val panes = layout.groups()
+        val group = panes.firstOrNull { tab in it.tabs }
+            ?: panes.firstOrNull { it.id != focused && it.id != hiddenFilesPane }
+        show(tab, group?.id)
+    }
     suspend fun openTerminal() {
         val server = engine ?: run { status = "Connect to a workspace server before opening Terminal."; return }
         show("terminal"); terminal.open(server)
@@ -1130,7 +1143,7 @@ class Workspace(private val backgroundScope: kotlinx.coroutines.CoroutineScope? 
     fun label(tab: String): String = agentSession(tab)?.let { session ->
         (if (session.working()) "✦ ● " else "✦ ○ ") + session.title
     } ?: when (tab) {
-        "files" -> "Files"; "agent" -> "Agent"; "agent-history" -> "Agent History"; "terminal" -> "Terminal"
+        "files" -> "Files"; "agent" -> "Agent"; "agent-history" -> "Agent History"; "terminal" -> "Terminal"; "debug-terminal" -> "Debug Terminal"
         else -> "▤ " + (bufferForTab(tab)?.file?.name ?: tab.substringAfterLast('/')) + (if(bufferForTab(tab)?.resourceDeleted==true) " (deleted)" else "") + if (bufferForTab(tab)?.dirty == true) " •" else ""
     }
     var savingAll = false

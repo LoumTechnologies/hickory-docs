@@ -2447,7 +2447,6 @@ private struct EquationLayout: Equatable {
         var grouped: [Int: [InlineEquation]] = [:]
         let outputs = buffer.recordedOutputPlacements()
             .merging(buffer.terminalOutputRevision == buffer.sourceEditIdentity ? buffer.terminalOutput : [:]) { _, live in live }
-            .merging(buffer.runOutputSource?.matches(source) == true ? buffer.runOutputs : [:]) { _, live in live }
         guard !outputs.isEmpty || !equationViews.isEmpty else { return }
         var starts = [0]
         for (index, unit) in source.utf16.enumerated() where unit == 10 { starts.append(index + 1) }
@@ -2483,11 +2482,7 @@ private struct EquationLayout: Equatable {
             if (storage.attribute(.paragraphStyle, at: first.range.location, effectiveRange: nil) as? NSParagraphStyle)?.paragraphSpacing != height + 8 { storage.addAttribute(.paragraphStyle, value: style, range: paragraph) }
             let preview: AnyView
             if let output = outputs[line] {
-                preview = AnyView(NativeInlineTerminal(text: output, sourceLinks: buffer.runOutputs[line] == output ? buffer.runOutputLinks : [:], onSource: { [weak buffer = self.buffer] offset in
-                    guard let buffer, buffer.sourceRevision.matches(source), buffer.runOutputSource?.matches(source) == true,
-                          buffer.runOutputs[line] == output, starts.indices.contains(offset) else { return }
-                    if buffer.selectSourceRange?(NSRange(location: starts[offset], length: 0), source) == true { buffer.focusSource?() }
-                }))
+                preview = AnyView(NativeInlineTerminal(text: output))
             } else { preview = AnyView(NativeMathView(source: values.map(\.body).joined(separator: " \\qquad "))) }
             let host: EquationHost
             if let existing = equationViews[line] { existing.rootView = preview; host = existing }
@@ -3409,7 +3404,6 @@ import UIKit
         var grouped: [Int: [InlineEquation]] = [:]
         let outputs = buffer.recordedOutputPlacements()
             .merging(buffer.terminalOutputRevision == buffer.sourceEditIdentity ? buffer.terminalOutput : [:]) { _, live in live }
-            .merging(buffer.runOutputSource?.matches(source) == true ? buffer.runOutputs : [:]) { _, live in live }
         var starts = [0]
         for (index, unit) in source.utf16.enumerated() where unit == 10 { starts.append(index + 1) }
         for (line, output) in outputs where starts.indices.contains(line) && starts[line] < storage.length {
@@ -3444,11 +3438,7 @@ import UIKit
             if (storage.attribute(.paragraphStyle, at: first.range.location, effectiveRange: nil) as? NSParagraphStyle)?.paragraphSpacing != height + 8 { storage.addAttribute(.paragraphStyle, value: style, range: paragraph) }
             let preview: AnyView
             if let output = outputs[line] {
-                preview = AnyView(NativeInlineTerminal(text: output, sourceLinks: buffer.runOutputs[line] == output ? buffer.runOutputLinks : [:], onSource: { [weak buffer = self.buffer] offset in
-                    guard let buffer, buffer.sourceRevision.matches(source), buffer.runOutputSource?.matches(source) == true,
-                          buffer.runOutputs[line] == output, starts.indices.contains(offset) else { return }
-                    if buffer.selectSourceRange?(NSRange(location: starts[offset], length: 0), source) == true { buffer.focusSource?() }
-                }))
+                preview = AnyView(NativeInlineTerminal(text: output))
             } else { preview = AnyView(NativeMathView(source: values.map(\.body).joined(separator: " \\qquad "))) }
             let host: EquationHost
             if let existing = equationViews[line] { existing.rootView = preview; host = existing }
@@ -6326,15 +6316,7 @@ struct LanguageEditor: View {
             }
         }.overlay {
             if recordedDebug == nil && buffer.canAuthorElements { NativeElementForm(buffer: buffer).id(buffer.id) }
-        }.onChange(of:buffer.sourceRevision,initial:true){_,_ in debugger?.sourceChanged(buffer);buffer.readTestSources();buffer.readCoverageSource()}
-        .onChange(of: debugger?.output ?? [], initial: true) { _, output in
-            // Opening a file with an empty transcript needs no source read.
-            let placements = output.isEmpty ? [:] : debugger?.outputPlacements(buffer) ?? [:]
-            if placements.isEmpty, buffer.runOutputSource == nil { return }
-            buffer.runOutputSource = placements.isEmpty ? nil : buffer.sourceRevision
-            buffer.runOutputLinks = placements.isEmpty ? [:] : debugger?.outputLinks(buffer) ?? [:]
-            buffer.runOutputs = placements
-        }.overlay(alignment: .topTrailing) {
+        }.onChange(of:buffer.sourceRevision,initial:true){_,_ in debugger?.sourceChanged(buffer);buffer.readTestSources();buffer.readCoverageSource()}.overlay(alignment: .topTrailing) {
             if recordedDebug == nil || buffer.language != nil {
             Button("⌁") {
                 #if os(macOS)

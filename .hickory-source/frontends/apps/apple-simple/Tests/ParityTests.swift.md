@@ -821,7 +821,8 @@ final class ParityTests: XCTestCase {
         let rows = source.components(separatedBy: "\n")
         let buffer = DocumentBuffer(file: FileNode(name: "workbook.md", path: relativePath, dir: false),
                                     text: FileText(path: relativePath, content: source, hash: nativeSourceHash(source)))
-        let debugger = NativeDebugger(engine: try Engine(address: origin))
+        let engine = try Engine(address: origin)
+        let debugger = NativeDebugger(engine: engine)
         defer { debugger.close() }
 
         func waitFor(_ condition: () -> Bool) async throws {
@@ -839,7 +840,9 @@ final class ParityTests: XCTestCase {
         try await waitFor { debugger.status == "paused" }
         debugger.step("continue")
         try await waitFor { debugger.status == "finished" }
-        XCTAssertTrue(debugger.outputPlacements(buffer)[inlineLaunchEnd(source, header: patch)]?.contains("Coupon receipt: 1880 cents") == true)
+        let patchTerminal = try XCTUnwrap(debugger.terminalID)
+        let patchScreen = try await engine.terminalScreen(patchTerminal)
+        XCTAssertTrue(patchScreen.contains("Coupon receipt: 1880 cents"))
 
         let print = try XCTUnwrap(rows.firstIndex { $0.contains("literal text</script>") })
         let fence = try XCTUnwrap(inlineDebugContext(source, path: "workbook.md").recorded.values.first { $0.contains(print) })
@@ -848,7 +851,9 @@ final class ParityTests: XCTestCase {
         try await waitFor { debugger.status == "paused" }
         debugger.step("continue")
         try await waitFor { debugger.status == "finished" }
-        let output = debugger.outputPlacements(buffer)[fence.closing] ?? ""
+        let fenceTerminal = try XCTUnwrap(debugger.terminalID)
+        XCTAssertNotEqual(fenceTerminal, patchTerminal)
+        let output = try await engine.terminalScreen(fenceTerminal)
         XCTAssertTrue(output.contains("literal text</script>"))
         XCTAssertTrue(output.contains("This line is stderr."))
 

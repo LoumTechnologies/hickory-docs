@@ -744,8 +744,7 @@ The local shared spreadsheet sends typed messages through a narrow Android bridg
 <ui:copy id="simple-android-table-grid">
 // A terminal screen has no stdin path. Expectations and captured bytes use
 // the same renderer; editing an expectation goes back to its guarded source.
-@Composable private fun NativeInlineTerminal(text: String, modifier: Modifier = Modifier, editSource: (() -> Unit)? = null,
-    sourceLinks: Map<String, Int> = emptyMap(), onSource: ((Int) -> Unit)? = null) {
+@Composable private fun NativeInlineTerminal(text: String, modifier: Modifier = Modifier, editSource: (() -> Unit)? = null) {
     val palette = MaterialTheme.colorScheme
     val output = text.contains("\u001eHICKORY_DISPLAY ")
     Column(modifier.background(palette.surface, androidx.compose.foundation.shape.RoundedCornerShape(6.dp)).border(1.dp, palette.outlineVariant, androidx.compose.foundation.shape.RoundedCornerShape(6.dp)).clip(androidx.compose.foundation.shape.RoundedCornerShape(6.dp)).semantics { contentDescription = "Output terminal" }) {
@@ -754,11 +753,7 @@ The local shared spreadsheet sends typed messages through a narrow Android bridg
             Spacer(Modifier.weight(1f))
             if (editSource != null) Text("Edit source text", color = palette.onSurface, fontSize = 11.sp, modifier = Modifier.clickable(onClick = editSource))
         }
-        if (sourceLinks.isEmpty()) NativeMathView(text, Modifier.fillMaxWidth().weight(1f), diagramRenderer = if (output) "notebook" else "terminal")
-        else NativeMathView(org.json.JSONObject().put("text", text).put("links", org.json.JSONObject(sourceLinks)).toString(),
-            Modifier.fillMaxWidth().weight(1f), diagramRenderer = "source-output", onLink = { href ->
-                href.toIntOrNull()?.takeIf { it in sourceLinks.values }?.let { onSource?.invoke(it) }
-            })
+        NativeMathView(text, Modifier.fillMaxWidth().weight(1f), diagramRenderer = if (output) "notebook" else "terminal")
     }
 }
 
@@ -1162,9 +1157,8 @@ private fun TextLayoutResult.previewBounds(at: Int, length: Int): Pair<Float, Fl
     val readyMath = remember(buffer) { mutableStateMapOf<Pair<Pair<String, Boolean>, Int?>, Boolean>() }
     val renderedEquations = previews.filter { readyMath[equationKeys.getValue(it.from)] == true }
     val hiddenRanges = editorReplacements(folds, tables, diagrams = diagrams, renderedEquations = renderedEquations)
-    val runOutputs = debug?.outputPlacements(buffer).orEmpty()
     val outputs = buffer.recordedOutputPlacements() +
-        buffer.terminalOutput.takeIf { buffer.terminalOutputRevision == buffer.sourceRevision }.orEmpty() + runOutputs
+        buffer.terminalOutput.takeIf { buffer.terminalOutputRevision == buffer.sourceRevision }.orEmpty()
     val blockLines = presentation.renderedBlockLines(selection.start.takeIf { selection.collapsed })
     val replacements = editorReplacements(folds, tables, source, diagrams, previews, outputs,
         fontScale = LocalDensity.current.fontScale, renderedEquations = renderedEquations,
@@ -1604,13 +1598,8 @@ private fun TextLayoutResult.previewBounds(at: Int, length: Int): Pair<Float, Fl
                 val start = debugLineOffset(source, line) ?: return@forEach
                 val end = source.indexOf('\n', start).let { if (it < 0) source.length else it }
                 val top = layout.getLineBottom(layout.getLineForOffset(editorDisplayOffset(end, replacements))) - scroll.value
-                NativeInlineTerminal(output, Modifier.offset { IntOffset(0, top.toInt() + with(density) { 8.dp.roundToPx() }) }.padding(horizontal = 8.dp).fillMaxWidth().height(180.dp),
-                    sourceLinks = debug?.takeIf { runOutputs[line] == output }?.outputLinks(buffer).orEmpty(),
-                    onSource = { target ->
-                        val offset = debugLineOffset(source, target)
-                        if (offset != null && debug?.sourceMatches(buffer) == true && buffer.text == source &&
-                            buffer.selectSourceRange(offset, offset, source)) buffer.focusSource?.invoke()
-                    })
+                NativeInlineTerminal(output, Modifier.offset { IntOffset(0, top.toInt() + with(density) { 8.dp.roundToPx() }) }
+                    .padding(horizontal = 8.dp).fillMaxWidth().height(180.dp))
             }
             previews.groupBy { it.line }.values.forEach { group ->
                 key(group.map { equationKeys.getValue(it.from) }) {
@@ -1882,7 +1871,8 @@ private inline fun List<IntRange>.partitionPoint(before: (IntRange) -> Boolean):
                 }
             }
         }
-        "terminal" -> TerminalPane(workspace)
+        "terminal" -> TerminalPane(workspace, workspace.terminal)
+        "debug-terminal" -> TerminalPane(workspace, workspace.debugTerminal)
         "agent-history" -> {
             val epoch = workspace.sourceNavigationEpoch
             val engine = workspace.engine

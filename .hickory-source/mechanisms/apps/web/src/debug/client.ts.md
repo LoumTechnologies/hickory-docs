@@ -178,6 +178,7 @@ export type DebugEvent =
       source_test: import("../simple/TestSources").SourceTestDebugBinding }
   | {
       event: "started";
+      terminal_id?: string;
       source_test?:import("../simple/TestSources").SourceTestDebugBinding|null;
       source_hash?:string|null;
       request_id?:string|null;

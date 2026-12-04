@@ -30,10 +30,11 @@ on the server, and a client attaches to a session rather than owning one.
 use std::io::{Read, Write};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context as _, Result};
-use portable_pty::{Child, CommandBuilder, MasterPty, PtySize, native_pty_system};
+use portable_pty::{Child, CommandBuilder, MasterPty, PtyPair, PtySize, SlavePty, native_pty_system};
 use serde::{Deserialize, Serialize};
 use tokio::sync::broadcast;
 
@@ -154,7 +155,10 @@ pub struct Session {
     typed: broadcast::Sender<crate::command::TypedCommand>,
     writer: Mutex<Box<dyn Write + Send>>,
     master: Mutex<Box<dyn MasterPty + Send>>,
-    child: Mutex<Box<dyn Child + Send + Sync>>,
+    child: Mutex<Option<Box<dyn Child + Send + Sync>>>,
+    // A debug launch reserves the slave before the adapter asks to use it.
+    debug_slave: Option<Mutex<Option<Box<dyn SlavePty + Send>>>>,
+    debug_interactive: AtomicBool,
     /// Read only by `foreground_child`, which is Unix-only — a ConPTY has no
     /// process group to compare this against. Kept rather than `cfg`-ed away
     /// because it is the child's identity, not a Unix detail, and the next
@@ -191,6 +195,8 @@ fn now_ms() -> u64 {
 </storycode:copy>
 <a id="f-5705d2b8acc0-impl-Session"></a>
 ### `impl-Session`
+
+A debug launch reserves a PTY with its slave held open. The adapter can spawn its exact argument vector into the slave or open the device for all three standard streams. Both routes put stdout and stderr on a single kernel stream, so the terminal needs no source coordinates or message reordering. Closing the launch releases the slave and any child it spawned. The registry can keep the scrollback after the runtime ends.
 
 <storycode:copy id="f-5705d2b8acc0-impl-Session">
 impl Session {
@@ -279,17 +285,30 @@ impl Session {
                 spec.cwd.display()
             )
         })?;
-        let child_pid = child.process_id();
-        // The slave side must be dropped or the PTY never reports EOF.
+        let master = pair.master;
         drop(pair.slave);
+        Self::from_pty(id, spec, config, master, Some(child), None, integration)
+    }
 
-        let reader = pair
-            .master
+    pub(crate) fn reserve_debug(id: String, spec: SessionSpec, config: &TermConfig) -> Result<Arc<Self>> {
+        let PtyPair { master, slave } = native_pty_system().openpty(PtySize::default())?;
+        Self::from_pty(id, spec, config, master, None, Some(slave), None)
+    }
+
+    fn from_pty(
+        id: String,
+        spec: SessionSpec,
+        config: &TermConfig,
+        master: Box<dyn MasterPty + Send>,
+        child: Option<Box<dyn Child + Send + Sync>>,
+        debug_slave: Option<Box<dyn SlavePty + Send>>,
+        integration: Option<crate::shell_integration::Integration>,
+    ) -> Result<Arc<Self>> {
+        let child_pid = child.as_ref().and_then(|child| child.process_id());
+        let reader = master
             .try_clone_reader()
             .context("failed to read from the pseudo-terminal")?;
-        let writer = pair
-            .master
-            .take_writer()
+        let writer = master.take_writer()
             .context("failed to write to the pseudo-terminal")?;
 
         let (output, _) = broadcast::channel(1024);
@@ -300,14 +319,16 @@ impl Session {
         let session = Arc::new(Session {
             id,
             _integration: integration,
-            git: Mutex::new(git::facts(&spec.cwd)),
+            git: Mutex::new(if debug_slave.is_some() { None } else { git::facts(&spec.cwd) }),
             screen: Mutex::new(Screen::new(24, 80, config.scrollback_lines)),
             output,
             output_done: std::sync::atomic::AtomicBool::new(false),
             typed,
             writer: Mutex::new(writer),
-            master: Mutex::new(pair.master),
+            master: Mutex::new(master),
             child: Mutex::new(child),
+            debug_slave: debug_slave.map(|slave| Mutex::new(Some(slave))),
+            debug_interactive: AtomicBool::new(false),
             child_pid,
             last_output: Mutex::new(Instant::now()),
             exit: Mutex::new(None),
@@ -318,6 +339,70 @@ impl Session {
 
         session.clone().read_forever(reader);
         Ok(session)
+    }
+
+    /// Give the adapter's exact argv a controlling terminal. The reserved
+    /// slave can be assigned once, even if two DAP connections ask.
+    pub fn start_debug_command(
+        &self,
+        argv: &[String],
+        cwd: &std::path::Path,
+        env: &std::collections::BTreeMap<String, Option<String>>,
+    ) -> Result<u32> {
+        let (program, args) = argv.split_first().context("Debug terminal command is empty")?;
+        anyhow::ensure!(!program.is_empty(), "Debug terminal executable is empty");
+        let mut command = CommandBuilder::new(program);
+        command.args(args);
+        command.cwd(cwd);
+        command.env("TERM", "xterm-256color");
+        command.env("TERM_PROGRAM", "HickoryDocs");
+        for (key, value) in env {
+            if let Some(value) = value { command.env(key, value); }
+            else { command.env_remove(key); }
+        }
+
+        let mut reserved = self.debug_slave.as_ref().context("Expected a debug terminal")?.lock().unwrap();
+        anyhow::ensure!(!self.debug_interactive(), "This debugger terminal already has a program");
+        let child = reserved.as_ref().context("The debugger terminal has ended")?.spawn_command(command)?;
+        let pid = child.process_id().context("The debugger terminal did not report a process ID")?;
+        *self.child.lock().unwrap() = Some(child);
+        reserved.take();
+        self.debug_interactive.store(true, Ordering::Release);
+        Ok(pid)
+    }
+
+    /// Delve opens the slave itself for stdin, stdout and stderr. Keep the
+    /// server's copy until disconnect so the reader cannot observe early EOF.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    pub fn debug_device(&self) -> Result<String> {
+        let reserved = self.debug_slave.as_ref().context("Expected a debug terminal")?.lock().unwrap();
+        anyhow::ensure!(reserved.is_some() && !self.debug_interactive(), "Debug terminal is already assigned or ended");
+        let master = self.master.lock().unwrap();
+        let fd = master.as_raw_fd().context("The debug terminal has no device descriptor")?;
+        let mut name = [0 as libc::c_char; 128];
+        // The master lock keeps fd open. Both OS calls fill the bounded path buffer.
+        #[cfg(target_os = "macos")]
+        anyhow::ensure!(unsafe { libc::ioctl(fd, libc::TIOCPTYGNAME.into(), name.as_mut_ptr()) } == 0,
+            "Finding debug terminal device: {}", std::io::Error::last_os_error());
+        #[cfg(target_os = "linux")]
+        {
+            let result = unsafe { libc::ptsname_r(fd, name.as_mut_ptr(), name.len()) };
+            anyhow::ensure!(result == 0, "Finding debug terminal device: {}", std::io::Error::from_raw_os_error(result));
+        }
+        let end = name.iter().position(|byte| *byte == 0).context("Debug terminal device path is unterminated")?;
+        let path = String::from_utf8(name[..end].iter().map(|byte| *byte as u8).collect())?;
+        self.debug_interactive.store(true, Ordering::Release);
+        Ok(path)
+    }
+
+    pub fn debug_interactive(&self) -> bool {
+        self.debug_interactive.load(Ordering::Acquire)
+    }
+
+    pub fn finish_debug(&self, code: Option<i32>) {
+        if self.debug_slave.is_none() { return; }
+        let _ = self.kill();
+        if let Some(code) = code { *self.exit.lock().unwrap() = Some(code); }
     }
 
     /// Pump the PTY into the scrollback and out to whoever is attached.
@@ -337,6 +422,8 @@ impl Session {
                         if let Ok(mut screen) = self.screen.lock() {
                             screen.feed(&bytes[..]);
                             typed = screen.take_typed();
+                            // Replay and live delivery share the attach lock.
+                            let _ = self.output.send(bytes);
                         }
                         // Outside the screen lock: a subscriber that is slow
                         // must not hold up the PTY reader, and a session
@@ -347,10 +434,6 @@ impl Session {
                         if let Ok(mut last) = self.last_output.lock() {
                             *last = Instant::now();
                         }
-                        // No receivers is the normal case: a session nobody is
-                        // watching still runs, and its output still lands in
-                        // the scrollback above.
-                        let _ = self.output.send(bytes);
                     }
                 }
             }
@@ -453,16 +536,23 @@ impl Session {
             // Whatever this painted is ours, and must never be mistaken for
             // something the shell reported.
             let _ = screen.take_typed();
+            let _ = self.output.send(bytes);
         }
-        let _ = self.output.send(bytes);
     }
 
     /// Type into the session.
     pub fn write(&self, bytes: &[u8]) -> Result<()> {
+        // A transcript-only adapter has no stdin destination. Keeping the
+        // socket open still lets its output arrive while keys are pressed.
+        if self.debug_slave.is_some() && (!self.debug_interactive() || self.output_done()) {
+            return Ok(());
+        }
         let mut writer = self.writer.lock().expect("writer lock");
-        writer.write_all(bytes).context("the terminal is gone")?;
-        writer.flush().context("the terminal is gone")?;
-        Ok(())
+        let result = writer.write_all(bytes).and_then(|()| writer.flush());
+        if self.debug_slave.is_some() && result.is_err() && (!self.debug_interactive() || self.output_done()) {
+            return Ok(());
+        }
+        result.context("the terminal is gone")
     }
 
     /// Follow the pane's size. Both halves matter: the child needs the
@@ -492,10 +582,19 @@ impl Session {
 
     /// End the session for good.
     pub fn kill(&self) -> Result<()> {
-        let mut child = self.child.lock().expect("child lock");
-        child
-            .kill()
-            .context("failed to stop the terminal's process")?;
+        if let Some(slave) = &self.debug_slave {
+            let mut reserved = slave.lock().unwrap();
+            self.debug_interactive.store(false, Ordering::Release);
+            reserved.take();
+            if let Some(mut child) = self.child.lock().unwrap().take() {
+                if child.try_wait()?.is_none() {
+                    child.kill()?;
+                    std::thread::spawn(move || { let _ = child.wait(); });
+                }
+            }
+        } else if let Some(child) = self.child.lock().unwrap().as_mut() {
+            child.kill().context("failed to stop the terminal's process")?;
+        }
         Ok(())
     }
 
@@ -542,7 +641,7 @@ impl Session {
         if let Some(code) = *self.exit.lock().expect("exit lock") {
             return Some(code);
         }
-        let status = self.child.lock().expect("child lock").try_wait().ok()?;
+        let status = self.child.lock().expect("child lock").as_mut()?.try_wait().ok()?;
         let code = status.map(|s| s.exit_code() as i32)?;
         *self.exit.lock().expect("exit lock") = Some(code);
         Some(code)

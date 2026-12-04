@@ -36,6 +36,9 @@ tokio = { version = "1", features = ["sync"] }
 # somewhere that cleans itself up.
 tempfile = "3"
 
+[target.'cfg(any(target_os = "macos", target_os = "linux"))'.dependencies]
+libc = "0.2"
+
 [dev-dependencies]
 </book:entry>
 
