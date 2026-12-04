@@ -2091,11 +2091,54 @@ try {
         case "table-grid":
           await page.getByRole("button", { name: /Render embedded content|Edit tables? as grids?/ }).click();
           await page.getByTestId("table-panel").waitFor(); break;
+        case "resize-pane": {
+          const grip = page.getByRole("separator", { name: "Resize panes" }).and(page.locator(`[aria-orientation="${request.orientation}"]`));
+          const position = async () => Number(await grip.getAttribute("aria-valuenow"));
+          await grip.hover();
+          const cursor = await grip.evaluate(node => getComputedStyle(node).cursor);
+          const before = await position();
+          const box = await grip.boundingBox();
+          const x = box.x + box.width / 2, y = box.y + box.height / 2;
+          await page.mouse.move(x, y);
+          await page.mouse.down();
+          const pressed = await position();
+          await page.mouse.move(x + (request.orientation === "vertical" ? 40 : 0), y + (request.orientation === "horizontal" ? 40 : 0));
+          const color = await grip.evaluate(node => getComputedStyle(node).backgroundColor);
+          await page.mouse.up();
+          value = { cursor, color, before, pressed, after: await position(), released: await grip.getAttribute("data-resizing") === null };
+          break;
+        }
+        case "resize-table-viewport": {
+          const grip = page.getByRole("separator", { name: "Table height" });
+          const grid = page.locator(".table-panel__grid");
+          const scroll = page.getByTestId("table-panel-scroll");
+          await grip.hover();
+          const box = await grip.boundingBox();
+          await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
+          await page.mouse.down();
+          await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2 + 600);
+          await page.mouse.up();
+          value = { viewport: await scroll.evaluate(node => node.clientHeight), rows: await grid.evaluate(node => node.offsetHeight) };
+          break;
+        }
         case "resize-gutter": {
           const grip = page.getByRole("separator", { name: "Resize right gutter" });
-          await grip.click(); await grip.press("ArrowLeft"); await grip.press("ArrowLeft");
-          await page.waitForFunction(() => document.querySelector(".cm-debug-rail")?.clientWidth >= 64);
-          value = await page.locator(".cm-debug-rail").evaluate(node => node.clientWidth); break;
+          const rail = page.locator(".editor-row > .cm-debug-rail");
+          const maximum = async () => rail.evaluate(node => Number.parseFloat(getComputedStyle(node).getPropertyValue("--simple-rail-maximum")));
+          await page.waitForFunction(() => !!document.querySelector(".editor-row > .cm-debug-rail")?.style.getPropertyValue("--simple-rail-maximum"));
+          await grip.hover();
+          const cursor = await grip.evaluate(node => getComputedStyle(node).cursor);
+          const box = await grip.boundingBox();
+          await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
+          await page.mouse.down();
+          await page.mouse.move(box.x - 300, box.y + box.height / 2);
+          const dragging = await grip.evaluate(node => getComputedStyle(node).backgroundColor);
+          await page.mouse.up();
+          const pointerWidth = await rail.evaluate(node => node.getBoundingClientRect().width);
+          await grip.press("ArrowLeft");
+          const keyboardWidth = await rail.evaluate(node => node.getBoundingClientRect().width);
+          value = { cursor, dragging, pointerWidth, keyboardWidth, maximum: await maximum(), released: await grip.getAttribute("data-resizing") === null };
+          break;
         }
         case "table-source":
           await page.getByRole("button", { name: /Edit source( text)?$/, exact: true }).click();

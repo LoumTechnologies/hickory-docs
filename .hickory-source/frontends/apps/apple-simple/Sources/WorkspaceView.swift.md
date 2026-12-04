@@ -735,6 +735,11 @@ readings in the document pane and Workspace Status menu.
 
 The document status bar gives the recorded human and agent counts beside the existing position and save state. At narrow widths the labels shorten while accessibility retains the full counts. A source edit or workspace switch retires the reading.
 
+Pane and gutter dividers attach the same resize grip to a fixed layout slot.
+The drag uses global translation from its starting value so moving the divider
+under the pointer does not compound the delta. The macOS cursor rectangle
+gives the native resize cursor without taking pointer events away from SwiftUI.
+
 <ui:copy id="simple-80f4e5a1a0-1">
 struct PaneStatusBar<Content: View>: View {
     @ViewBuilder var content: () -> Content
@@ -751,6 +756,8 @@ struct PaneStatusBar<Content: View>: View {
     }
 }
 
+// The grip paints inside the separator. Its interaction area and layout
+// stay fixed while hover or an active drag changes the paint.
 struct StableResizeDrag: ViewModifier {
     let value: Double
     let horizontal: Bool
@@ -773,7 +780,27 @@ struct StableResizeDrag: ViewModifier {
     }
 
     func body(content: Content) -> some View {
-        content.gesture(DragGesture(minimumDistance: 0, coordinateSpace: .global)
+        content
+            .overlay {
+                ZStack {
+                    Rectangle().fill(dragging ? Color(red: 0.086, green: 0.53, blue: 1) : .clear)
+                    HStack(spacing: 2) {
+                        ForEach(0..<3) { _ in
+                            Circle().frame(width: 2, height: 2)
+                        }
+                    }
+                    .fixedSize()
+                    .foregroundStyle(dragging ? Color.white : Color.secondary)
+                    .rotationEffect(.degrees(horizontal ? 90 : 0))
+                }
+                .allowsHitTesting(false)
+                .accessibilityHidden(true)
+            }
+            #if os(macOS)
+            .background { ResizeCursor(horizontal: horizontal).accessibilityHidden(true) }
+            #endif
+            .contentShape(Rectangle())
+            .gesture(DragGesture(minimumDistance: 0, coordinateSpace: .global)
             .updating($dragging) { _, active, _ in active = true }
             .onChanged { sample in
                 let baseline = start ?? value
@@ -790,6 +817,25 @@ struct StableResizeDrag: ViewModifier {
     }
 }
 
+#if os(macOS)
+private struct ResizeCursor: NSViewRepresentable {
+    let horizontal: Bool
+
+    func makeNSView(context: Context) -> CursorView { CursorView() }
+
+    func updateNSView(_ view: CursorView, context: Context) {
+        view.cursor = horizontal ? .resizeLeftRight : .resizeUpDown
+        view.window?.invalidateCursorRects(for: view)
+    }
+
+    final class CursorView: NSView {
+        var cursor = NSCursor.resizeLeftRight
+        override func resetCursorRects() { addCursorRect(visibleRect, cursor: cursor) }
+        override func hitTest(_ point: NSPoint) -> NSView? { nil }
+    }
+}
+#endif
+
 struct PaneView: View {
     var workspace: Workspace
     let id: String
@@ -805,7 +851,7 @@ struct PaneView: View {
                     let hidden = workspace.collapsedFilesPane
                     let firstHidden = hidden == first
                     let secondHidden = hidden == second
-                    let separator: CGFloat = firstHidden || secondHidden ? 0 : 5
+                    let separator: CGFloat = firstHidden || secondHidden ? 0 : 6
                     let length = max(0, (horizontal ? geometry.size.width : geometry.size.height) - separator)
                     let firstSize = firstHidden ? 0 : secondHidden ? length : length * node.ratio
                     if horizontal {

@@ -1073,6 +1073,7 @@ interface LayoutProps {
 function LayoutView(props: LayoutProps) {
   const { node } = props;
   const host = useRef<HTMLDivElement>(null);
+  const splitDrag = useRef<{ pointer: number; position: number; ratio: number; length: number } | null>(null);
   const [edge, setEdge] = useState<Edge | null>(null);
   const [overPane, setOverPane] = useState(false);
   const [dropBefore, setDropBefore] = useState<string | null>(null);
@@ -1138,22 +1139,40 @@ function LayoutView(props: LayoutProps) {
     </div>
   </section>;
   const horizontal = node.axis === "horizontal";
-  function resize(event: React.PointerEvent<HTMLDivElement>) {
+  const ratio = node.ratio;
+  const at = (event: React.PointerEvent) => horizontal ? event.clientX : event.clientY;
+  // Capture a baseline so pressing anywhere on the grip keeps the split still
+  // until the pointer moves. Pointer capture follows the drag across panes.
+  function beginSplitResize(event: React.PointerEvent<HTMLDivElement>) {
+    if (event.button !== 0 || splitDrag.current || !host.current) return;
+    const rect = host.current.getBoundingClientRect();
+    const length = (horizontal ? rect.width : rect.height) - 6;
+    if (length <= 0) return;
+    event.preventDefault();
+    splitDrag.current = { pointer: event.pointerId, position: at(event), ratio, length };
     event.currentTarget.setPointerCapture(event.pointerId);
-    const rect = host.current!.getBoundingClientRect();
-    const track = (move: PointerEvent) => props.resize(node.id, Math.max(.1, Math.min(.9, horizontal ? (move.clientX - rect.left) / rect.width : (move.clientY - rect.top) / rect.height)));
-    const end = () => { window.removeEventListener("pointermove", track); window.removeEventListener("pointerup", end); window.removeEventListener("pointercancel", end); };
-    window.addEventListener("pointermove", track); window.addEventListener("pointerup", end); window.addEventListener("pointercancel", end);
+    event.currentTarget.dataset.resizing = "true";
+  }
+  function moveSplitResize(event: React.PointerEvent<HTMLDivElement>) {
+    const drag = splitDrag.current;
+    if (drag?.pointer !== event.pointerId) return;
+    props.resize(node.id, Math.max(.1, Math.min(.9, drag.ratio + (at(event) - drag.position) / drag.length)));
+  }
+  function endSplitResize(event: React.PointerEvent<HTMLDivElement>) {
+    if (splitDrag.current?.pointer !== event.pointerId) return;
+    splitDrag.current = null;
+    delete event.currentTarget.dataset.resizing;
   }
   const firstHidden = props.collapsedFilesPane === node.first.id;
   const secondHidden = props.collapsedFilesPane === node.second.id;
   const collapsed = firstHidden || secondHidden;
   const tracks = firstHidden ? "0px 0px minmax(0,1fr)" : secondHidden ? "minmax(0,1fr) 0px 0px"
-    : `${node.ratio}fr 5px ${1 - node.ratio}fr`;
+    : `minmax(0,${node.ratio}fr) 6px minmax(0,${1 - node.ratio}fr)`;
   return <div ref={host} className={`split ${node.axis}`} style={{ gridTemplateColumns: horizontal ? tracks : undefined, gridTemplateRows: horizontal ? undefined : tracks }}>
     <LayoutView {...props} node={node.first} />
-    <div className="resize" role="separator" style={collapsed ? {visibility: "hidden"} : undefined} tabIndex={collapsed ? -1 : 0} aria-label="Resize panes" aria-orientation={horizontal ? "vertical" : "horizontal"} aria-valuenow={Math.round(node.ratio * 100)}
-      onPointerDown={resize} onKeyDown={event => { const delta = ["ArrowRight", "ArrowDown"].includes(event.key) ? .05 : ["ArrowLeft", "ArrowUp"].includes(event.key) ? -.05 : 0; if (delta) { event.preventDefault(); props.resize(node.id, Math.max(.1, Math.min(.9, node.ratio + delta))); } }} />
+    <div className="resize workspace-resize-grip" role="separator" style={collapsed ? {visibility: "hidden"} : undefined} tabIndex={collapsed ? -1 : 0} aria-label="Resize panes" aria-orientation={horizontal ? "vertical" : "horizontal"} aria-valuenow={Math.round(node.ratio * 100)}
+      onPointerDown={beginSplitResize} onPointerMove={moveSplitResize}
+      onLostPointerCapture={endSplitResize} onPointerUp={endSplitResize} onPointerCancel={endSplitResize} onKeyDown={event => { const delta = ["ArrowRight", "ArrowDown"].includes(event.key) ? .05 : ["ArrowLeft", "ArrowUp"].includes(event.key) ? -.05 : 0; if (delta) { event.preventDefault(); props.resize(node.id, Math.max(.1, Math.min(.9, node.ratio + delta))); } }} />
     <LayoutView {...props} node={node.second} />
   </div>;
 }

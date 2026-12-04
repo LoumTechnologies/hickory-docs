@@ -6101,6 +6101,7 @@ struct NativeFindPanel: View {
 struct LanguageEditor: View {
     var showRunTerminal: ((String) -> Void)? = nil
     @State private var railWidth: CGFloat = 24
+    @State private var railMaximum: CGFloat = 24
     var buffer: DocumentBuffer
     var debugger: NativeDebugger?
     var recordedDebug: NativeRecordedMessageSource? = nil
@@ -6309,14 +6310,19 @@ struct LanguageEditor: View {
                     .accessibilityAdjustableAction { direction in buffer.navigate?(direction == .increment ? 1 : 0) }
             }.frame(width: 40)
             if let debugger {
-                Rectangle().fill(.secondary.opacity(0.35)).frame(width: 4).contentShape(Rectangle())
-                    .modifier(StableResizeDrag(value: railWidth, horizontal: true, scale: -1, limits: 24...220) {
+                Rectangle().fill(.secondary.opacity(0.35)).frame(width: 6)
+                    .modifier(StableResizeDrag(value: min(railWidth, railMaximum), horizontal: true, scale: -1, limits: 24...railMaximum) {
                         railWidth = $0
                     })
-                    .accessibilityLabel("Resize right gutter").accessibilityAdjustableAction { direction in railWidth = min(220, max(24, railWidth + (direction == .increment ? 22 : -22))) }
-                NativeDebugRail(buffer: buffer, debug: debugger, showRunTerminal: showRunTerminal, recordedDebug: recordedDebug, recordedRunEngine: recordedRunEngine, recordedPatchReview: recordedPatchReview, presentRecordedInspection: presentRecordedInspection).frame(width: railWidth)
+                    .accessibilityLabel("Resize right gutter")
+                    .accessibilityAdjustableAction { direction in
+                        railWidth = min(railMaximum, max(24, min(railWidth, railMaximum) + (direction == .increment ? 22 : -22)))
+                    }
+                NativeDebugRail(buffer: buffer, debug: debugger, showRunTerminal: showRunTerminal, recordedDebug: recordedDebug, recordedRunEngine: recordedRunEngine, recordedPatchReview: recordedPatchReview, presentRecordedInspection: presentRecordedInspection)
+                    .frame(width: min(railWidth, railMaximum))
+                    .onPreferenceChange(NativeRailMaximum.self) { railMaximum = $0 }
             } else if buffer.startupObservation != nil {
-                Color.clear.frame(width: railWidth + 4)
+                Color.clear.frame(width: 30)
             }
         }.overlay {
             if recordedDebug == nil && buffer.canAuthorElements { NativeElementForm(buffer: buffer).id(buffer.id) }
@@ -6430,6 +6436,10 @@ Reported threads are paged inside the existing paused-line detail popover. Row c
 
 The stepping buttons share the paused line’s slot and overflow grid. A down arrow follows the source, while arrows toward and away from a vertical bar show whether the step enters or leaves a call frame.
 
+Derive the width limit from the visible rows and their full action lists. Pass
+that measurement back to the divider. The divider uses the same limit for
+mouse drags and accessibility adjustments, including when actions disappear.
+
 <ui:copy id="simple-apple-debug-rail">
 struct InlineCellControl: View {
     var cell: InlineCell
@@ -6530,6 +6540,11 @@ private struct NativeInlineGutterReading {
             }
         }
     }
+}
+
+private struct NativeRailMaximum: PreferenceKey {
+    static let defaultValue: CGFloat = 24
+    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) { value = max(value, nextValue()) }
 }
 
 struct NativeDebugRail: View {
@@ -6801,12 +6816,16 @@ struct NativeDebugRail: View {
             let coverageLines=Dictionary(uniqueKeysWithValues:buffer.coverageRows().map {($0.line,$0)})
             let testLines=Set(buffer.sourceTestRows().map(\.line))
             let inline = NativeInlineGutterReading(buffer)
-            let rows = buffer.visibleDebugLines.filter { $0.y >= 0 && $0.y < geometry.size.height && !actions($0.line,testLines:testLines,coverageLines:coverageLines,inline:inline).isEmpty }
+            let rows: [(row: DebugLine, items: [String])] = buffer.visibleDebugLines.filter { $0.y >= 0 && $0.y < geometry.size.height }.compactMap { row in
+                let items = actions(row.line, testLines: testLines, coverageLines: coverageLines, inline: inline)
+                return items.isEmpty ? nil : (row: row, items: items)
+            }
+            let maximum = min(220, 24 + CGFloat((rows.map { $0.items.count }.max() ?? 1) - 1) * 22)
             let columns = 1
             ZStack(alignment: .topLeading) {
-                ForEach(Array(rows.enumerated()), id: \.element.line) { index, row in
-                    let items = actions(row.line,testLines:testLines,coverageLines:coverageLines,inline:inline)
-                    let room = (index + 1 < rows.count ? rows[index + 1].y : geometry.size.height) - row.y
+                ForEach(Array(rows.enumerated()), id: \.element.row.line) { index, entry in
+                    let (row, items) = entry
+                    let room = (index + 1 < rows.count ? rows[index + 1].row.y : geometry.size.height) - row.y
                     let capacity = max(1, Int(room / 20)) * columns
                     let visible = items.count <= capacity ? items.count : max(0, capacity - 1)
                     ForEach(0..<visible, id: \.self) { slot in
@@ -6863,6 +6882,7 @@ struct NativeDebugRail: View {
                         .position(x: 11, y: row.y + 9 + CGFloat(overflowSlot) * 20)
                 }
             }
+            .preference(key: NativeRailMaximum.self, value: maximum)
         }.background(.quaternary.opacity(0.2))
         .popover(isPresented: Binding(get: { details != nil }, set: { if !$0 { details = nil } })) {
             if let details {

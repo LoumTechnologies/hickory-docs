@@ -97,9 +97,28 @@ nav summary { list-style: none; cursor: pointer; padding: 3px; }
 .editor-cm-host .cm-lineNumbers .cm-gutterElement { min-width: 0; padding: 0 2px; }
 .editor-cm-host .cm-foldGutter .cm-gutterElement { padding: 0 1px; }
 .editor-cm-host .cm-breakpoint-gutter { width: 11px; }
-.resize { background: color-mix(in srgb, CanvasText 13%, Canvas); touch-action: none; }
-.horizontal > .resize { cursor: col-resize; }
-.vertical > .resize { cursor: row-resize; }
+.workspace-resize-grip {
+  position: relative;
+  background: color-mix(in srgb, CanvasText 13%, Canvas);
+  color: color-mix(in srgb, CanvasText 66%, Canvas);
+  touch-action: none;
+}
+.workspace-resize-grip::after {
+  content: "";
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  translate: -50% -50%;
+  width: 3px;
+  height: 15px;
+  background: radial-gradient(circle, currentColor 1px, transparent 1.5px) center / 3px 5px repeat-y;
+  pointer-events: none;
+}
+.horizontal > .resize, .simple-rail-resize { cursor: ew-resize; }
+.vertical > .resize { cursor: ns-resize; }
+.vertical > .resize::after { rotate: 90deg; }
+.workspace-resize-grip:hover { background: color-mix(in srgb, #1687ff 27%, Canvas); }
+.workspace-resize-grip[data-resizing="true"] { background: #1687ff; color: white; }
 .file-tree { height: 100%; overflow: auto; padding: 5px; }
 .file-tree ul { list-style: none; padding-left: 12px; margin: 0; }
 .file-tree > ul { padding-left: 0; }
@@ -219,9 +238,10 @@ nav summary { list-style: none; cursor: pointer; padding: 3px; }
 .cm-st-number, .cm-st-enumMember { color: var(--editor-number); }
 .cm-st-comment { color: var(--editor-comment); }
 /* A fixed right column keeps debugger controls out of the text layout. */
-.editor-row > .cm-debug-rail { position: relative; flex: 0 0 var(--simple-rail-width, 24px); width: var(--simple-rail-width, 24px); z-index: 8; border-left: 1px solid GrayText; background: Canvas; }
+.editor-row > .cm-debug-rail { position: relative; flex: 0 0 min(var(--simple-rail-width, 24px), var(--simple-rail-maximum, 24px)); z-index: 8; border-left: 1px solid GrayText; background: Canvas; }
 .simple-source-toggle { border: 1px solid GrayText; border-radius: 4px; margin: 3px; align-self: flex-start; background: color-mix(in srgb, CanvasText 5%, Canvas); }
-.simple-rail-resize { flex: 0 0 4px; cursor: col-resize; touch-action: none; background: color-mix(in srgb, CanvasText 15%, Canvas); }
+.simple-rail-resize { flex: 0 0 6px; z-index: 9; }
+.simple-rail-resize:focus-visible { outline: 2px solid Highlight; outline-offset: -2px; }
 .editor-cm-host { position: relative; }
 .simple-render-tables { position: absolute; right: 4px; top: 0; z-index: 10; border: 1px solid GrayText; border-radius: 3px; background: Canvas; color: CanvasText; cursor: pointer; }
 .cm-debug-rail__group { position: absolute; left: 0; width: 24px; }

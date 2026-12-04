@@ -1,7 +1,7 @@
 import { useRef } from "react";
 
 const DRAG_THRESHOLD = 3;
-const MIN_GRID_HEIGHT = 64;
+export const MIN_GRID_HEIGHT = 64;
 
 /** The box above the row numbers: click it for the whole table, as every
  * spreadsheet's corner does. */
@@ -133,33 +133,37 @@ export function Resizer({
  */
 export function HeightResizer({
   height,
+  minimum,
+  maximum,
   onResize,
 }: {
   height?: number;
+  minimum: number;
+  maximum: number;
   onResize: (height: number) => void;
 }) {
   const bar = useRef<HTMLDivElement | null>(null);
 
   const touch = useRef<{ id: number; y: number; height: number } | null>(null);
-  const currentHeight = () => height ?? (bar.current?.previousElementSibling as HTMLElement | null)?.getBoundingClientRect().height ?? MIN_GRID_HEIGHT;
+  const resize = useRef(onResize);
+  resize.current = onResize;
+  const currentHeight = () => bar.current?.previousElementSibling?.getBoundingClientRect().height || height || maximum;
   // Retain mouse behavior; touch and pen use captured pointer movement.
-  const onMouseDown = (event: React.MouseEvent) => {
+  const onMouseDown = (event: React.MouseEvent<HTMLDivElement>) => {
     event.preventDefault();
-    const scroller = bar.current?.previousElementSibling as HTMLElement | null;
-    const startHeight =
-      height ?? scroller?.getBoundingClientRect().height ?? MIN_GRID_HEIGHT;
+    if (event.button !== 0) return;
+    const grip = event.currentTarget;
+    const startHeight = currentHeight();
     const startY = event.clientY;
-    const move = (e: MouseEvent) =>
-      onResize(
-        Math.max(
-          MIN_GRID_HEIGHT,
-          Math.round(startHeight + (e.clientY - startY)),
-        ),
-      );
+    grip.dataset.resizing = "true";
+    const move = (e: MouseEvent) => resize.current(Math.round(startHeight + e.clientY - startY));
     const up = () => {
+      delete grip.dataset.resizing;
       window.removeEventListener("mousemove", move);
       window.removeEventListener("mouseup", up);
+      window.removeEventListener("blur", up);
     };
+    window.addEventListener("blur", up);
     window.addEventListener("mousemove", move);
     window.addEventListener("mouseup", up);
   };
@@ -172,23 +176,27 @@ export function HeightResizer({
       aria-label="Table height"
       aria-orientation="horizontal"
       tabIndex={0}
-      aria-valuemin={MIN_GRID_HEIGHT}
-      aria-valuenow={height}
+      aria-valuemin={minimum}
+      aria-valuemax={maximum}
+      aria-valuenow={height ?? maximum}
       style={{ touchAction: "none" }}
       onKeyDown={event => {
         if (!["ArrowUp", "ArrowDown", "Home"].includes(event.key)) return;
         event.preventDefault();
-        onResize(event.key === "Home" ? MIN_GRID_HEIGHT : Math.max(MIN_GRID_HEIGHT, currentHeight() + (event.key === "ArrowUp" ? -24 : 24)));
+        onResize(event.key === "Home" ? minimum : currentHeight() + (event.key === "ArrowUp" ? -24 : 24));
       }}
       onPointerDown={event => {
-        if (event.pointerType === "mouse") return;
+        if (event.pointerType === "mouse" || event.button !== 0 || touch.current) return;
         event.preventDefault(); touch.current = { id: event.pointerId, y: event.clientY, height: currentHeight() };
         event.currentTarget.setPointerCapture(event.pointerId);
+        event.currentTarget.dataset.resizing = "true";
       }}
-      onPointerMove={event => { const start = touch.current; if (start?.id === event.pointerId) onResize(Math.max(MIN_GRID_HEIGHT, Math.round(start.height + event.clientY - start.y))); }}
-      onPointerUp={() => { touch.current = null; }}
-      onPointerCancel={() => { touch.current = null; }}
-      onLostPointerCapture={() => { touch.current = null; }}
+      onPointerMove={event => { const start = touch.current; if (start?.id === event.pointerId) onResize(Math.round(start.height + event.clientY - start.y)); }}
+      onLostPointerCapture={event => {
+        if (touch.current?.id !== event.pointerId) return;
+        touch.current = null;
+        delete event.currentTarget.dataset.resizing;
+      }}
       data-testid="height-resizer"
       data-tip="Drag to see more rows at a time, or fewer"
       onMouseDown={onMouseDown}

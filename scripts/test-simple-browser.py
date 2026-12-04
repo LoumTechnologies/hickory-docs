@@ -927,7 +927,13 @@ def table_acceptance(driver, folder):
     assert "| café 😀 | 120 |" in driver.act("content", path=path)
     driver.act("table-grid")
     assert driver.act("table-keys", before="café 😀", keys=["ArrowRight"]) == "120"
-    assert driver.act("resize-gutter") >= 64
+    grip = driver.act("resize-gutter")
+    assert grip["cursor"] == "ew-resize"
+    assert grip["dragging"] == "rgb(22, 135, 255)" and grip["released"]
+    assert grip["pointerWidth"] == grip["maximum"] == grip["keyboardWidth"]
+    viewport = driver.act("resize-table-viewport")
+    assert abs(viewport["viewport"] - viewport["rows"]) <= 1, viewport
+    assert (folder / path).read_text() == original
     driver.act("open", path="stock.csv")
     assert driver.act("table-keys", before="Pen", keys=["ArrowRight"]) == "30"
     assert driver.act("table-caret") == {"start": 0, "end": 0}
@@ -946,6 +952,13 @@ def table_acceptance(driver, folder):
     assert driver.act("table-caret") == {"start": 8, "end": 8}
     driver.act("table-keys", before="abcdefghijklm", keys=["ArrowUp", "ArrowLeft", "ArrowDown"])
     assert driver.act("table-caret") == {"start": 0, "end": 0}
+    driver.act("open", path="debug.py")
+    eventually(lambda: driver.act("resize-gutter")["maximum"], 46)
+    driver.act("split")
+    for orientation, cursor in (("vertical", "ew-resize"), ("horizontal", "ns-resize")):
+        pane = driver.act("resize-pane", orientation=orientation)
+        assert pane["cursor"] == cursor and pane["color"] == "rgb(22, 135, 255)", pane
+        assert pane["before"] == pane["pressed"] < pane["after"] and pane["released"], pane
     assert (folder / "caret.csv").read_text() == "Label,Count\nabcdefghijk,1\nx,2\nabcdefghijklm,3\n"
 
 def markdown_acceptance(driver):

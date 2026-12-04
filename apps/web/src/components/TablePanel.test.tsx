@@ -511,7 +511,7 @@ describe("showing the formulas instead of their values", () => {
 
 describe("a size the table keeps", () => {
   it("opens at the size it was left", () => {
-    grid({ layout: { height: 300, widths: { "0": 220 } } });
+    grid({ source: "x,y\n".repeat(20).trimEnd(), layout: { height: 300, widths: { "0": 220 } } });
     const scroll = document.querySelector(".table-panel__scroll") as HTMLElement;
     expect(scroll.style.height).toBe("300px");
     const cols = document.querySelectorAll("colgroup col");
@@ -521,7 +521,7 @@ describe("a size the table keeps", () => {
 
   it("reports a new height, so the workspace can remember it", () => {
     const onLayout = vi.fn();
-    grid({ layout: { height: 200 }, onLayout });
+    grid({ source: "x,y\n".repeat(20).trimEnd(), layout: { height: 200 }, onLayout });
     const bar = screen.getByTestId("height-resizer");
     fireEvent.mouseDown(bar, { clientY: 500 });
     fireEvent.mouseMove(window, { clientY: 560 });
@@ -531,7 +531,7 @@ describe("a size the table keeps", () => {
 
   it("will not be dragged smaller than its own furniture", () => {
     const onLayout = vi.fn();
-    grid({ layout: { height: 100 }, onLayout });
+    grid({ source: "x,y\n".repeat(20).trimEnd(), layout: { height: 100 }, onLayout });
     fireEvent.mouseDown(screen.getByTestId("height-resizer"), { clientY: 500 });
     fireEvent.mouseMove(window, { clientY: 0 });
     expect(onLayout).toHaveBeenLastCalledWith({ height: 64 });
@@ -540,7 +540,7 @@ describe("a size the table keeps", () => {
 
   it("keeps the widths when the height changes, and the height when a width does", () => {
     const onLayout = vi.fn();
-    grid({ layout: { height: 200, widths: { "1": 150 } }, onLayout });
+    grid({ source: "x,y\n".repeat(20).trimEnd(), layout: { height: 200, widths: { "1": 150 } }, onLayout });
     fireEvent.mouseDown(screen.getByTestId("height-resizer"), { clientY: 0 });
     fireEvent.mouseMove(window, { clientY: 40 });
     expect(onLayout).toHaveBeenLastCalledWith({ height: 240, widths: { "1": 150 } });
@@ -560,7 +560,7 @@ describe("a size the table keeps", () => {
 
 it("resizes table height from the keyboard without changing table source", () => {
   const onLayout = vi.fn(), onChange = vi.fn();
-  grid({ layout: { height: 180 }, onLayout, onChange });
+  grid({ source: "x,y\n".repeat(20).trimEnd(), layout: { height: 180 }, onLayout, onChange });
   fireEvent.keyDown(screen.getByLabelText("Table height"), { key: "ArrowDown" });
   expect(onLayout).toHaveBeenLastCalledWith({ height: 204 });
   fireEvent.keyDown(screen.getByLabelText("Table height"), { key: "Home" });
@@ -1062,10 +1062,29 @@ describe("how much of the table is on screen", () => {
     expect(document.querySelectorAll("tbody tr")).toHaveLength(40);
   });
 
-  it("keeps a remembered height instead, however many rows there are", () => {
+  it("keeps a remembered height when it fits within the populated rows", () => {
     // It is what this person decided this table is worth.
     grid({ source: rowsOf(40), layout: { height: 500 } });
     expect(scroller().style.height).toBe("500px");
+  });
+
+  it("caps saved heights, dragging, and keyboard resizing at the last row", () => {
+    const onLayout = vi.fn(), onChange = vi.fn();
+    grid({ source: rowsOf(2), layout: { height: 500 }, onLayout, onChange });
+    const handle = screen.getByRole("separator", { name: "Table height" });
+    const maximum = 22 + 2 * 24;
+    expect(scroller().style.height).toBe(`${maximum}px`);
+    expect(handle.getAttribute("aria-valuemax")).toBe(String(maximum));
+
+    fireEvent.mouseDown(handle, { clientY: 0 });
+    expect(handle.dataset.resizing).toBe("true");
+    fireEvent.mouseMove(window, { clientY: 2000 });
+    fireEvent.mouseUp(window);
+    expect(handle.dataset.resizing).toBeUndefined();
+    expect(onLayout).toHaveBeenLastCalledWith({ height: maximum });
+    fireEvent.keyDown(handle, { key: "ArrowDown" });
+    expect(onLayout).toHaveBeenLastCalledWith({ height: maximum });
+    expect(onChange).not.toHaveBeenCalled();
   });
 
   it("can be dragged past the nine rows to see more at a time", () => {

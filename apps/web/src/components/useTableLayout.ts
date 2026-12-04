@@ -9,6 +9,7 @@ export function useTableLayout(
   source: string,
 ) {
   const gridRef = useRef<HTMLTableElement | null>(null);
+  const [contentHeight, setContentHeight] = useState(0);
   const [size, setSize] = useState<TableLayout>(() => initial ?? {});
   const fitProse = size.fitProse ?? (defaultFit && !Object.keys(size.widths ?? {}).length);
   const [measured, setMeasured] = useState<{ widths: Record<string, number>; heights: Record<string, number> }>({ widths: {}, heights: {} });
@@ -25,14 +26,20 @@ export function useTableLayout(
     return { widths, heights };
   };
   useLayoutEffect(() => {
-    if (!fitProse || !gridRef.current) return;
+    const grid = gridRef.current, scroller = grid?.parentElement;
+    if (!grid || !scroller) return;
     const measure = () => {
-      const next = read();
-      setMeasured(previous => JSON.stringify(previous) === JSON.stringify(next) ? previous : next);
+      const scrollbar = scroller.offsetHeight - scroller.clientHeight;
+      setContentHeight(grid.offsetHeight > 0 ? grid.offsetHeight + scrollbar : 0);
+      if (fitProse) {
+        const next = read();
+        setMeasured(previous => JSON.stringify(previous) === JSON.stringify(next) ? previous : next);
+      }
     };
     measure();
     const observer = new ResizeObserver(measure);
-    observer.observe(gridRef.current);
+    observer.observe(grid);
+    observer.observe(scroller);
     return () => observer.disconnect();
   }, [fitProse, source]);
   const resize = (next: TableLayout) => { setSize(next); onLayout?.(next); };
@@ -56,5 +63,5 @@ export function useTableLayout(
     if (enabled) delete next.heights;
     resize(next);
   };
-  return { gridRef, size, resize, fitProse, setFitProse, columnWidth, rowHeight, widen, heighten };
+  return { gridRef, contentHeight, size, resize, fitProse, setFitProse, columnWidth, rowHeight, widen, heighten };
 }

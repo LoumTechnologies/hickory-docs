@@ -246,10 +246,20 @@ Read all populated rows together before writing positions, including the separat
 
 Write absolute positions only after measuring. Reserve the next populated row’s first slot; remaining icons stay hidden until their three-dot trigger opens the grid. Reserve a rightmost gutter lane only when icons exist.
 
+The simple editor’s width cap uses the largest measured stack before selecting
+icons for overflow. The cap returns to one slot when no action row is in view.
+The same rows still drive line anchoring and overflow placement.
+
 <storycode:copy id="just-gutter-apps-web-src-editor-gutterIconLayout-ts-7">
     }, write: rows => {
       if (this.destroyed) return;
       this.close(false);
+      const rail = this.view.dom.closest(".editor-cm-host")?.parentElement?.querySelector<HTMLElement>(":scope > .cm-debug-rail");
+      if (rail?.previousElementSibling?.classList.contains("simple-rail-resize")) {
+        const count = rows.reduce((maximum, row) => row.gutter === rail ? Math.max(maximum, row.icons.length) : maximum, 1);
+        const maximum = `${Math.min(220, 24 + (count - 1) * 22)}px`;
+        if (rail.style.getPropertyValue("--simple-rail-maximum") !== maximum) rail.style.setProperty("--simple-rail-maximum", maximum);
+      }
       this.buttons.forEach(button => button.remove()); this.buttons = [];
       const current = new Set(rows.flatMap(row => row.icons.map(icon => icon.node)));
       for (const [node, icon] of this.icons) if (!current.has(node)) { this.restore(icon); this.icons.delete(node); }

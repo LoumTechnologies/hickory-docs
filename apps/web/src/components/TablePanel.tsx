@@ -1,5 +1,5 @@
 import { useTableGestureActions, type TableClipboard } from "./useTableGestureActions";
-import { SelectAll, Resizer, HeightResizer } from "./TableGridControls";
+import { SelectAll, Resizer, HeightResizer, MIN_GRID_HEIGHT } from "./TableGridControls";
 import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 
 import { useUiCommands, useUiRevision } from "../lib/uiActionBridge";
@@ -296,20 +296,22 @@ export function TablePanel({
   // Where the right-click menu is, in viewport coordinates, or null.
   const [menu, setMenu] = useState<{ x: number; y: number } | null>(null);
 
-  const { gridRef, size, resize, fitProse, setFitProse, columnWidth, rowHeight, widen, heighten } =
+  const { gridRef, contentHeight, size, resize, fitProse, setFitProse, columnWidth, rowHeight, widen, heighten } =
     useTableLayout(layout, onLayout, fitProseDefault, source);
-  /** How tall the scrolling box is: what was remembered, or the first nine
-   * rows once there are more than nine, or nothing at all for a table that
-   * fits. Summed rather than multiplied, because a row that was dragged
-   * taller has to still be a whole row when it is one of the nine. */
-  const gridHeight =
-    size.height ??
-    (height > VISIBLE_ROWS
-      ? Array.from({ length: VISIBLE_ROWS }, (_, row) => rowHeight(row)).reduce(
-          (total, each) => total + each,
-          HEAD_HEIGHT,
-        )
-      : undefined);
+  const heightForRows = (count: number) => {
+    let pixels = HEAD_HEIGHT;
+    for (let row = 0; row < count; row++) pixels += rowHeight(row);
+    return pixels;
+  };
+  // Use the full table box for wrapped or manually enlarged rows. The row
+  // sizes provide a starting bound while the grid is mounting.
+  const maximumGridHeight = contentHeight || heightForRows(height);
+  const minimumGridHeight = Math.min(MIN_GRID_HEIGHT, maximumGridHeight);
+  const boundedHeight = (pixels: number) => clampTo(pixels, minimumGridHeight, maximumGridHeight);
+  const gridHeight = size.height !== undefined
+    ? boundedHeight(size.height)
+    : height > VISIBLE_ROWS ? boundedHeight(heightForRows(VISIBLE_ROWS)) : undefined;
+  const resizeGrid = (pixels: number) => resize({ ...size, height: boundedHeight(pixels) });
 
   const inputRef = useRef<HTMLInputElement | null>(null);
   const barRef = useRef<HTMLInputElement | null>(null);
@@ -1075,7 +1077,7 @@ export function TablePanel({
   useUiCommands(commands);
   useTableGestureActions({ parent, revision, current: sourceIsCurrent, editable, selected: !!selection, editing, pointing: !!pointing, rows: height, columns: width,
     begin: (row, column, from) => edit(row, column, undefined, from), change: typed, input: activeInput, viewport: () => gridRef.current?.closest<HTMLElement>(".table-panel__scroll") ?? null, copy: copyOut, paste: pasteIn,
-    point: (row, column, endRow, endColumn) => pointRangeTo({ row, column }, endRow, endColumn), resize: next => resize({ ...size, height: next }) });
+    point: (row, column, endRow, endColumn) => pointRangeTo({ row, column }, endRow, endColumn), resize: resizeGrid });
   const rowNumber = (row: number, lane = false) => (
     <th
       scope="row"
@@ -1243,11 +1245,8 @@ export function TablePanel({
       <div
         className="table-panel__scroll"
         data-testid="table-panel-scroll"
-        // A remembered height wins over everything: it is what this person
-        // decided this table is worth. Failing that, a table past nine rows
-        // is pinned to nine and scrolls; a shorter one is left to be its own
-        // height, because capping a four-row table would be furniture around
-        // nothing.
+        // The window can scroll through existing rows. Its stored height is
+        // clamped again whenever the table's content becomes shorter.
         style={
           gridHeight === undefined
             ? undefined
@@ -1502,12 +1501,11 @@ export function TablePanel({
           A dataset with two hundred rows and a dataset with four want very
           different amounts of room, and only the person reading it knows
           which one this is. */}
-      {/* The drag starts from the height the grid actually HAS — the
-          remembered one, or the nine rows it settled at — rather than from a
-          measurement, so the first pixel of the drag does not jump. */}
       <HeightResizer
         height={gridHeight}
-        onResize={(next) => resize({ ...size, height: next })}
+        minimum={minimumGridHeight}
+        maximum={maximumGridHeight}
+        onResize={resizeGrid}
       />
 
       {editable ? (

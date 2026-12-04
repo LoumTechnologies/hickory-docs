@@ -46,6 +46,8 @@ import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.input.key.*
 import androidx.compose.ui.input.pointer.PointerEventPass
+import androidx.compose.ui.input.pointer.PointerIcon
+import androidx.compose.ui.input.pointer.pointerHoverIcon
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.semantics.*
 import androidx.compose.ui.text.TextStyle
@@ -122,6 +124,36 @@ private const val TAB_MIME = "application/vnd.hickorydocs.tab"
     } }
 }
 @OptIn(ExperimentalFoundationApi::class)
+@Composable private fun Modifier.resizeGrip(horizontal: Boolean, onDrag: (Offset) -> Unit): Modifier {
+    val latestDrag by rememberUpdatedState(onDrag)
+    var dragging by remember { mutableStateOf(false) }
+    val idle = MaterialTheme.colorScheme.outlineVariant
+    val dots = MaterialTheme.colorScheme.onSurfaceVariant
+    val active = androidx.compose.ui.graphics.Color(0xff1687ff)
+    val cursor = if (horizontal) android.view.PointerIcon.TYPE_HORIZONTAL_DOUBLE_ARROW
+        else android.view.PointerIcon.TYPE_VERTICAL_DOUBLE_ARROW
+    return pointerHoverIcon(PointerIcon(cursor))
+        .drawWithContent {
+            drawRect(if (dragging) active else idle)
+            for (dot in -1..1) {
+                val offset = dot * 4.dp.toPx()
+                drawCircle(if (dragging) androidx.compose.ui.graphics.Color.White else dots, 1.dp.toPx(),
+                    center + if (horizontal) Offset(0f, offset) else Offset(offset, 0f))
+            }
+            drawContent()
+        }
+        .pointerInput(horizontal) {
+            detectDragGestures(
+                onDragStart = { dragging = true },
+                onDragEnd = { dragging = false },
+                onDragCancel = { dragging = false },
+            ) { change, amount ->
+                change.consume()
+                latestDrag(amount)
+            }
+        }
+}
+
 @Composable fun Pane(workspace: Workspace, id: String) {
     val clipboardContext=androidx.compose.ui.platform.LocalContext.current.applicationContext
     androidx.compose.runtime.SideEffect{workspace.engine?.let{engine->if(engine.snippetClipboardReader==null)engine.snippetClipboardReader={val manager=clipboardContext.getSystemService(android.content.Context.CLIPBOARD_SERVICE) as? android.content.ClipboardManager;manager?.primaryClip?.let{clip->if(clip.itemCount>0)clip.getItemAt(0).text?.toString() else null}}}}
@@ -133,7 +165,7 @@ private const val TAB_MIME = "application/vnd.hickorydocs.tab"
             val hidden = workspace.collapsedFilesPane
             val firstHidden = hidden == node.first
             val secondHidden = hidden == node.second
-            val gripSize = if (firstHidden || secondHidden) 0.dp else 5.dp
+            val gripSize = if (firstHidden || secondHidden) 0.dp else 6.dp
             val contentSize = (size - gripSize).coerceAtLeast(0.dp)
             val firstSize = when {
                 firstHidden -> 0.dp
@@ -143,14 +175,12 @@ private const val TAB_MIME = "application/vnd.hickorydocs.tab"
             val firstVisibility = if (firstHidden) Modifier.clipToBounds().clearAndSetSemantics {} else Modifier
             val secondVisibility = if (secondHidden) Modifier.clipToBounds().clearAndSetSemantics {} else Modifier
             val density = androidx.compose.ui.platform.LocalDensity.current
-            val pixels = with(density) { size.toPx() }.coerceAtLeast(1f)
-            val handle = Modifier.background(MaterialTheme.colorScheme.outlineVariant)
-                .semantics { contentDescription = "Resize panes"; progressBarRangeInfo = ProgressBarRangeInfo(node.ratio.toFloat(), 0.1f.. 0.9f)
-                    setProgress { value -> workspace.layout = workspace.layout.resize(id, value.toDouble()); true } }
-                .pointerInput(id, pixels) { detectDragGestures { change, amount ->
-                    change.consume(); val current = workspace.layout.nodes[id]?.ratio ?: 0.5
-                    workspace.layout = workspace.layout.resize(id, current + (if (horizontal) amount.x else amount.y) / pixels)
-                } }
+            val pixels = with(density) { contentSize.toPx() }.coerceAtLeast(1f)
+            val handle = Modifier.resizeGrip(horizontal) { amount ->
+                val current = workspace.layout.nodes[id]?.ratio ?: 0.5
+                workspace.layout = workspace.layout.resize(id, current + (if (horizontal) amount.x else amount.y) / pixels)
+            }.semantics { contentDescription = "Resize panes"; progressBarRangeInfo = ProgressBarRangeInfo(node.ratio.toFloat(), 0.1f.. 0.9f)
+                setProgress { value -> workspace.layout = workspace.layout.resize(id, value.toDouble()); true } }
             if (horizontal) Row(Modifier.fillMaxSize()) {
                 Box(Modifier.width(firstSize).fillMaxHeight().then(firstVisibility)) { Pane(workspace, node.first) }
                 if (gripSize > 0.dp) Box(handle.width(gripSize).fillMaxHeight())
@@ -840,7 +870,7 @@ private class NativeTableController(val buffer: DocumentBuffer, val scope: kotli
             }
             "height" -> if (event.optString("revision") == revision && buffer.text == source) {
                 val height = event.optDouble("height")
-                if (height.isFinite()) table?.let { buffer.tableHeights[it.from] = height.toInt().coerceIn(180, 1200) }
+                if (height.isFinite()) table?.let { buffer.tableHeights[it.from] = kotlin.math.ceil(height).toInt().coerceIn(30, 1200) }
             }
             "change" -> {
                 val table = table ?: return
@@ -1556,7 +1586,7 @@ private fun TextLayoutResult.previewBounds(at: Int, length: Int): Pair<Float, Fl
                 if (total > 0) drawRect(color.copy(alpha = .15f), Offset(0f, scroll.value / total * size.height), Size(size.width, maxOf(4f, scroll.viewportSize / total * size.height)))
             }
             if (debug != null) NativeDebugRail(buffer, debug, textLayout, scroll, replacements, recorded, reviewPatch, recordedRun, recordedConstruction, patchCommentEngine, showRunTerminal)
-            else if (buffer.startupObservation) Spacer(Modifier.width(28.dp))
+            else if (buffer.startupObservation) Spacer(Modifier.width(30.dp))
         }
         Box(Modifier.align(androidx.compose.ui.Alignment.TopEnd).padding(end = if (debug != null || buffer.startupObservation) 66.dp else 42.dp)) {
             Text("⌁", modifier = Modifier.background(MaterialTheme.colorScheme.surface).clickable {
@@ -1888,15 +1918,11 @@ private class ConstructionDisclosure(val line: Int) {
     val elementLines = if (recorded == null && buffer.canAuthorElements) {
         buffer.elementLines?.takeIf { it.first == revision }?.second.orEmpty()
     } else emptySet()
-    fun hasGutterAction(line: Int) = line in elementLines || (git != null && (line == 0 || gitRows?.containsKey(line) == true)) || line in breakpointLines || line in commentLines || line in patchLines || line in constructionLines || line in coverageLines ||
-        line in testLines || line in launchLines || line == paused || line in equationLines || buffer.receiptsOn(line).isNotEmpty()
-    Box(Modifier.width(4.dp).fillMaxHeight().background(MaterialTheme.colorScheme.outlineVariant).pointerInput(buffer) {
-        detectDragGestures { change, amount -> change.consume(); railWidth = (railWidth - amount.x / density.density).coerceIn(24f, 220f) }
-    }.semantics { contentDescription = "Resize right gutter" })
     LaunchedEffect(buffer.base) { buffer.refreshReceipts() }
-    BoxWithConstraints(Modifier.width(railWidth.dp).fillMaxHeight().background(MaterialTheme.colorScheme.surfaceContainer)) {
+    BoxWithConstraints(Modifier.fillMaxHeight()) {
         val height = with(density) { maxHeight.toPx() }
-        if (layout != null && layout.layoutInput.text.text == display) {
+        val rows = buildList {
+            if (layout == null || layout.layoutInput.text.text != display) return@buildList
             fun sourceLineAt(visual: Int): Int? {
                 val displayStart = layout.getLineStart(visual)
                 val offset = editorSourceOffset(displayStart, replacements)
@@ -1965,15 +1991,29 @@ private class ConstructionDisclosure(val line: Int) {
                     actions.add(Triple("↤", "Step out", { debug.step("out") }))
                     actions.add(Triple("■", "Stop", { debug.stop() })); actions.add(Triple("◎", "Inspect", { opened = line }))
                 }
-                if (actions.isEmpty()) continue
+                if (actions.isNotEmpty()) add(Triple(line, top, actions))
+            }
+        }
+        val maximum = minOf(220f, 24f + ((rows.maxOfOrNull { it.third.size } ?: 1) - 1) * 22f)
+        val width = railWidth.coerceAtMost(maximum)
+        Box(Modifier.width((width + 6).dp).fillMaxHeight()) {
+            Box(Modifier.width(6.dp).fillMaxHeight().resizeGrip(horizontal = true) { amount ->
+                railWidth = (railWidth.coerceAtMost(maximum) - amount.x / density.density).coerceIn(24f, maximum)
+            }.semantics {
+                contentDescription = "Resize right gutter"
+                progressBarRangeInfo = ProgressBarRangeInfo(width, 24f..maximum)
+                setProgress { value -> railWidth = value.coerceIn(24f, maximum); true }
+            })
+            Box(Modifier.align(Alignment.CenterEnd).width(width.dp).fillMaxHeight().background(MaterialTheme.colorScheme.surfaceContainer))
+
+            rows.forEachIndexed { index, (line, top, actions) ->
                 val columns = 1
                 // Only another populated action row limits wrapping; prose leaves room.
-                val next = (visual + 1..last).firstOrNull { sourceLineAt(it)?.let(::hasGutterAction) == true }
-                val room = if (next != null) layout.getLineTop(next) - layout.getLineTop(visual) else height - top
+                val room = (rows.getOrNull(index + 1)?.second ?: height) - top
                 val capacity = maxOf(1, (room / with(density) { 20.dp.toPx() }).toInt()) * columns
-                val visible = if (actions.size <= capacity) actions.size else maxOf(0, capacity - 1)
+                val visible = if (actions.size <= capacity) actions.size else (capacity - 1).coerceAtLeast(0)
                 val hitHeight = with(density) { room.toDp().coerceIn(1.dp, 18.dp) }
-                Box(Modifier.offset { IntOffset(0, top.toInt()) }) {
+                Box(Modifier.offset { IntOffset(6.dp.roundToPx(), top.toInt()) }) {
                     actions.take(visible).forEachIndexed { index, (glyph, label, run) ->
                         GutterHint(label, Modifier.offset((index % columns * 22).dp, (index / columns * 20).dp)) {
                             GutterRailIcon(glyph, "$label on line ${line + 1}", hitHeight, run)
@@ -2022,6 +2062,7 @@ private class ConstructionDisclosure(val line: Int) {
                         }
                     }
                     if (recordedRun != null && line in launchLines) {
+                        val run = recordedRun.result?.takeIf { it.line == line }
                         DropdownMenu(expanded = runOpened == line, onDismissRequest = { runOpened = null }) {
                             Column(Modifier.width(300.dp).padding(8.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                                 Text("Run on line ${line + 1}", fontSize = 12.sp)

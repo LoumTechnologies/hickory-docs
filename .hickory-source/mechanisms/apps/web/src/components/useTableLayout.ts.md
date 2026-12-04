@@ -13,6 +13,10 @@ Present and edit the shared engine state. Browser-side revisions, pending reques
 <a id="f-bea578e4e366-useTableLayout"></a>
 ### `useTableLayout`
 
+Observe the grid and its scroll box so a viewport resize is capped by the actual
+height of the header, data rows and any horizontal scrollbar. Prose wrapping,
+row-height edits and source changes can change the bound while the grid is open.
+
 <storycode:copy id="f-bea578e4e366-useTableLayout">
 import { useLayoutEffect, useRef, useState } from "react";
 import type { TableLayout } from "./TablePanel";
@@ -25,6 +29,7 @@ export function useTableLayout(
   source: string,
 ) {
   const gridRef = useRef<HTMLTableElement | null>(null);
+  const [contentHeight, setContentHeight] = useState(0);
   const [size, setSize] = useState<TableLayout>(() => initial ?? {});
   const fitProse = size.fitProse ?? (defaultFit && !Object.keys(size.widths ?? {}).length);
   const [measured, setMeasured] = useState<{ widths: Record<string, number>; heights: Record<string, number> }>({ widths: {}, heights: {} });
@@ -41,14 +46,20 @@ export function useTableLayout(
     return { widths, heights };
   };
   useLayoutEffect(() => {
-    if (!fitProse || !gridRef.current) return;
+    const grid = gridRef.current, scroller = grid?.parentElement;
+    if (!grid || !scroller) return;
     const measure = () => {
-      const next = read();
-      setMeasured(previous => JSON.stringify(previous) === JSON.stringify(next) ? previous : next);
+      const scrollbar = scroller.offsetHeight - scroller.clientHeight;
+      setContentHeight(grid.offsetHeight > 0 ? grid.offsetHeight + scrollbar : 0);
+      if (fitProse) {
+        const next = read();
+        setMeasured(previous => JSON.stringify(previous) === JSON.stringify(next) ? previous : next);
+      }
     };
     measure();
     const observer = new ResizeObserver(measure);
-    observer.observe(gridRef.current);
+    observer.observe(grid);
+    observer.observe(scroller);
     return () => observer.disconnect();
   }, [fitProse, source]);
   const resize = (next: TableLayout) => { setSize(next); onLayout?.(next); };
@@ -72,7 +83,7 @@ export function useTableLayout(
     if (enabled) delete next.heights;
     resize(next);
   };
-  return { gridRef, size, resize, fitProse, setFitProse, columnWidth, rowHeight, widen, heighten };
+  return { gridRef, contentHeight, size, resize, fitProse, setFitProse, columnWidth, rowHeight, widen, heighten };
 }
 </storycode:copy>
 

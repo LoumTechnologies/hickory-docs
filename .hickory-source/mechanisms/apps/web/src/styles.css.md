@@ -7991,22 +7991,27 @@ button.status-bar__item:hover { background: var(--bg-sunken); color: var(--fg); 
   outline: 2px solid var(--accent);
   outline-offset: -2px;
 }
-/* The bottom edge, dragged. Three grip lines so it reads as a handle rather
-   than as a border somebody forgot to style. */
+/* Match the pane dividers while giving the table its own pointer target. */
 .table-panel__height {
+  position: relative;
   height: 7px;
   margin-top: -1px;
   cursor: ns-resize;
   touch-action: none;
-  background:
-    linear-gradient(var(--border), var(--border)) center / 2.5rem 1px no-repeat;
-  opacity: 0.7;
+  color: var(--fg);
+  background: var(--border);
 }
-.table-panel__height:hover {
-  opacity: 1;
-  background:
-    linear-gradient(var(--accent), var(--accent)) center / 3.5rem 2px no-repeat;
+.table-panel__height::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  width: 15px;
+  margin-inline: auto;
+  background: radial-gradient(circle, currentColor 1px, transparent 1.5px) center / 5px 3px repeat-x;
+  pointer-events: none;
 }
+.table-panel__height:hover { background: color-mix(in srgb, #1687ff 27%, var(--bg)); }
+.table-panel__height[data-resizing="true"] { background: #1687ff; color: white; }
 .table-panel__actions { display: flex; gap: 0.3rem; align-items: center; flex-wrap: wrap; }
 .table-panel__note--bad { color: var(--fail); font-size: 0.72rem; margin: 0; }
 .table-panel__readonly { margin: 0; font-size: 0.74rem; }

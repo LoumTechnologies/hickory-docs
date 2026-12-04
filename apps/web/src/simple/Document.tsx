@@ -1954,6 +1954,20 @@ function WorkspaceDocument({ buffer, current, renderTools, authorship }: {
   const [csvGrid, setCsvGrid] = useState<CsvGridModules | null>(null);
   const [csvFailed, setCsvFailed] = useState(false);
   const [railWidth, setRailWidth] = useState(24);
+  const railDrag = useRef<{ pointer: number; x: number; width: number } | null>(null);
+  const railSize = (grip: HTMLElement) => {
+    const rail = grip.nextElementSibling;
+    return {
+      width: rail?.getBoundingClientRect().width || 24,
+      maximum: rail ? Number.parseFloat(getComputedStyle(rail).getPropertyValue("--simple-rail-maximum")) || 24 : 24,
+    };
+  };
+  const resizeRail = (width: number, maximum: number) => setRailWidth(Math.max(24, Math.min(maximum, width)));
+  const endRailResize = (event: React.PointerEvent<HTMLDivElement>) => {
+    if (railDrag.current?.pointer !== event.pointerId) return;
+    railDrag.current = null;
+    delete event.currentTarget.dataset.resizing;
+  };
   const [csvGridSelected, setCsvGridSelected] = useState(false);
   const csv = /\.csv$/i.test(buffer.file.path);
   const tableSource = buffer.text;
@@ -2259,10 +2273,25 @@ function WorkspaceDocument({ buffer, current, renderTools, authorship }: {
     {showingCsvGrid && csvGrid && view && <CsvGrid modules={csvGrid} embeddedControls="bounded" source={buffer.text} chooseFormulaLanguage header delimiter="," sourceCurrent={() => !buffer.readonly && authoredSource(view.state) === tableSource && buffer.text === tableSource}
       onChange={buffer.readonly ? undefined : text => { if (!buffer.readonly && buffer.text === tableSource && authoredSource(view.state) === tableSource) view.dispatch({ ...authoredChanges(view.state,[{from:0,to:authoredSource(view.state).length,insert:text}]), userEvent: "input.table" }); }} />}
     <div className="editor-row" style={{ ...(showingCsvGrid ? { display: "none" } : {}), "--simple-rail-width": `${railWidth}px` } as React.CSSProperties}><div ref={host} className="editor-host editor-cm-host" />{!buffer.transient && <Minimap buffer={buffer} />}
-      <div className="simple-rail-resize" role="separator" aria-label="Resize right gutter" tabIndex={0}
-        onKeyDown={event => { if (event.key === "ArrowLeft" || event.key === "ArrowRight") { event.preventDefault(); setRailWidth(width => Math.max(24, Math.min(220, width + (event.key === "ArrowLeft" ? 22 : -22)))); } }}
-        onPointerDown={event => { event.currentTarget.setPointerCapture(event.pointerId); }}
-        onPointerMove={event => { if (event.currentTarget.hasPointerCapture(event.pointerId)) setRailWidth(width => Math.max(24, Math.min(220, width - event.movementX))); }} />
+      <div className="simple-rail-resize workspace-resize-grip" role="separator" aria-label="Resize right gutter" aria-orientation="vertical" tabIndex={0}
+        onKeyDown={event => {
+          if (event.key !== "ArrowLeft" && event.key !== "ArrowRight") return;
+          event.preventDefault();
+          const { width, maximum } = railSize(event.currentTarget);
+          resizeRail(width + (event.key === "ArrowLeft" ? 22 : -22), maximum);
+        }}
+        onPointerDown={event => {
+          if (event.button !== 0 || railDrag.current) return;
+          event.preventDefault();
+          railDrag.current = { pointer: event.pointerId, x: event.clientX, width: railSize(event.currentTarget).width };
+          event.currentTarget.setPointerCapture(event.pointerId);
+          event.currentTarget.dataset.resizing = "true";
+        }}
+        onPointerMove={event => {
+          const drag = railDrag.current;
+          if (drag?.pointer === event.pointerId) resizeRail(drag.width + drag.x - event.clientX, railSize(event.currentTarget).maximum);
+        }}
+        onLostPointerCapture={endRailResize} onPointerUp={endRailResize} onPointerCancel={endRailResize} />
       <DebugLaunchRail actions={[...authoring.actions,...sourceTestActions,...coverageActions,...gitComparison.actions]} view={view} plainPath={debuggable && !literate ? buffer.file.path : undefined} enabled={["idle", "finished", "failed"].includes(debug.status)} onStart={debuggable && (!literate || parserReady) ? (program, at) => start(program, false, at) : undefined}
         onProfiles={debuggable && (!literate || parserReady) ? (program, at) => start(program, true, at) : undefined} />
     </div>
