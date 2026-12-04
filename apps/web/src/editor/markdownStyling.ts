@@ -16,6 +16,7 @@ import type { Extension, Range, Transaction } from "@codemirror/state";
 import { Decoration, EditorView, WidgetType } from "@codemirror/view";
 import type { DecorationSet } from "@codemirror/view";
 import { scanMarkdownProse, yamlFrontmatter } from "./hickDoc";
+import { paragraphReading } from "./paragraphReading";
 import type { Heading, InlineMark, ListMarker, ProseLine, QuoteLine, TaskItem } from "./hickDoc";
 
 // Reuse each line decoration so the editor can keep existing DOM on updates.
@@ -197,6 +198,13 @@ export function markdownDecorations(state: EditorState, prose = markdownProseOf(
     state.doc.length,
     proseCarets(state),
   );
+  for (const h of prose.headings) {
+    const line = state.doc.lineAt(h.from);
+    if (line.number > 1 && line.number < state.doc.lines &&
+        !state.doc.line(line.number - 1).text.trim() && !state.doc.line(line.number + 1).text.trim()) {
+      ranges.push(Decoration.line({ class: "cm-md-compact-heading" }).range(line.from));
+    }
+  }
   ranges.sort(
     (a, b) => a.from - b.from || a.value.startSide - b.value.startSide,
   );
@@ -213,7 +221,7 @@ export function proseStyling(
       ? markdownDecorations(tr.state, source(tr.state)) : value,
     provide: field => EditorView.decorations.from(field),
   });
-  return [field, quoteClipboard(state => source(state).quotes), EditorView.baseTheme({
+  return [field, paragraphReading(), quoteClipboard(state => source(state).quotes), EditorView.baseTheme({
     ".cm-line.cm-md-quote": {
       color: "var(--fg-muted, CanvasText)", borderLeft: "3px solid var(--border, GrayText)",
       paddingLeft: "0.7em", marginLeft: "0.1em",

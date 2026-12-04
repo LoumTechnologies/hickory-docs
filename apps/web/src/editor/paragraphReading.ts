@@ -8,6 +8,7 @@ class ParagraphSpace extends WidgetType {
     const space = document.createElement("span");
     space.className = "cm-paragraph-space";
     space.textContent = " ";
+    space.style.whiteSpace = "pre-wrap";
     return space;
   }
 }
@@ -22,10 +23,12 @@ function paragraphJoins(source: string): DecorationSet {
 }
 
 /** A reading projection, never a source rewrite or a persisted preference. */
-export function paragraphReading(): Extension {
-  return StateField.define<DecorationSet>({
+const paragraphReadingField = StateField.define<DecorationSet>({
     create: state => paragraphJoins(state.doc.toString()),
     update: (joins, transaction) => transaction.docChanged ? paragraphJoins(transaction.newDoc.toString()) : joins,
     provide: field => EditorView.decorations.from(field),
-  });
-}
+});
+
+// The same field can be requested by a reader and its prose styling without
+// installing duplicate replacements over a newline.
+export function paragraphReading(): Extension { return paragraphReadingField; }

@@ -2005,9 +2005,10 @@ function RustRichRail({ buffer, surface }: { buffer: Buffer; surface: RustSurfac
   </div>;
 }
 
-function configureRustSourceWrap(surface: RustSurface) {
+function configureRustSourceWrap(surface: RustSurface, buffer: Buffer) {
   const wrap = new URLSearchParams(surface.input.ownerDocument.defaultView?.location.search).get("source-wrap");
   if (wrap === "prose" || wrap === "code") surface.setSoftWrap(wrap);
+  else if (usesLiteratePresentation(buffer)) surface.setSoftWrap("prose");
 }
 
 function RustRoomPane({ buffer, current, modules, ...props }: WorkspaceDocumentProps & { modules: RustRoomModules }) {
@@ -2035,7 +2036,7 @@ function RustRoomPane({ buffer, current, modules, ...props }: WorkspaceDocumentP
         surface.update(buffer.file.path, !session.writable());
         surface.attach(host.current);
       } else {
-        configureRustSourceWrap(editor);
+        configureRustSourceWrap(editor, buffer);
         session.surface = editor;
       }
       const pane = { surface: editor, connection: session.connection, current: lease, setLease() {} };
@@ -2179,7 +2180,7 @@ function mountRustSource(buffer: Buffer, modules: RustSourceModules, parent: HTM
     const session = view && rustSourceMatches(buffer, view) ? view.state : undefined;
     const surface = modules.host.createRustEditorSurface(parent, connection.document, buffer.file.path, readOnly,
       session, buffer.editorHistoryChanged);
-    configureRustSourceWrap(surface);
+    configureRustSourceWrap(surface, buffer);
     return { surface, connection, current: () => lease(), setLease(next) { lease = next; } };
   } catch (error) {
     connection.close();

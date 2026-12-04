@@ -172,6 +172,16 @@ describe("markdownStyling — proseDecorationRanges", () => {
 });
 
 describe("markdownStyling — markdownDecorations (extension-level)", () => {
+  it("compacts only isolated headings without changing source bytes", () => {
+    const src = "before\n\n# Heading\n\nFirst line\ncontinues here.\n\n```md\ncode\nunchanged\n```\n";
+    const state = EditorState.create({ doc: src, extensions: [EditorState.readOnly.of(true)] });
+    const compact: number[] = [];
+    markdownDecorations(state).between(0, src.length, (from, _to, d) => {
+      if (d.spec.class === "cm-md-compact-heading") compact.push(from);
+    });
+    expect(compact).toEqual([src.indexOf("# Heading")]);
+    expect(state.doc.toString()).toBe(src);
+  });
   it("builds a sorted decoration set over a whole buffer without changing it", () => {
     const src = "# Title\n\nSome **bold** prose.\n\n```py\n# not a heading\n```\n";
     const state = EditorState.create({ doc: src });

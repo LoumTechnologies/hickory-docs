@@ -230,6 +230,12 @@ nav summary { list-style: none; cursor: pointer; padding: 3px; }
 .cm-md-h2 { font-size: 1.45em; }
 .cm-md-h3 { font-size: 1.2em; }
 .cm-md-h4, .cm-md-h5, .cm-md-h6 { font-size: 1.05em; }
+/* Borrow the surrounding empty rows without changing their source coordinates. */
+.cm-md-compact-heading { padding-top: 0; padding-bottom: 0; }
+.cm-md-h1.cm-md-compact-heading { line-height: calc(var(--editor-document-leading, 1.3846153846) / 1.8); }
+.cm-md-h2.cm-md-compact-heading { line-height: calc(var(--editor-document-leading, 1.3846153846) / 1.45); }
+.cm-md-h3.cm-md-compact-heading { line-height: calc(var(--editor-document-leading, 1.3846153846) / 1.2); }
+:is(.cm-md-h4, .cm-md-h5, .cm-md-h6).cm-md-compact-heading { line-height: calc(var(--editor-document-leading, 1.3846153846) / 1.05); }
 .cm-md-mark { opacity: .55; font-weight: 400; }
 .cm-md-strong { font-weight: 700; }
 .cm-md-em { font-style: italic; }
