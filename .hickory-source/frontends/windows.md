@@ -685,6 +685,8 @@ Set `HICKORY_RUST_ROOM=1` to use the same guarded room admission and draft
 confirmation as KDE. The native replica opens on saved text while admission
 is pending. Plain files and documents above the room limit keep standalone editing.
 
+The desktop source bridge checks the pane revision before forwarding paint ranges to RichEdit. Source, selection and scroll remain owned by the native editor.
+
 <ui:copy id="windows-native-source-bridge">
 #if HICKORY_RUST_EDITOR
 using System.Text;
@@ -723,7 +725,8 @@ internal sealed class NativeSourceBridge
 
     private sealed record Request(string Channel, string Operation, Guid Page, Guid Id, int Ticket,
         string? Text, long Revision, long Caret, bool ReadOnly, bool Markdown,
-        int X, int Y, int Width, int Height, double Scale, string? Document, int Admission, bool Allow);
+        int X, int Y, int Width, int Height, double Scale, string? Document, int Admission, bool Allow,
+        long[][]? Ranges);
 
     public string PageScript => Script.Replace("__HICKORY_ROOM__", collaboration ? "true" : "false", StringComparison.Ordinal);
 
@@ -780,6 +783,11 @@ internal sealed class NativeSourceBridge
                 break;
             case "readOnly":
                 if (pane.Room is null) pane.Editor.ReadOnly = message.ReadOnly;
+                break;
+            case "authorship":
+                var revision = pane.Room is null ? pane.Editor.WorkspaceRevision : pane.Revision;
+                if (message.Revision == revision && message.Ranges is { } ranges)
+                    pane.Editor.PresentAuthorship(ranges);
                 break;
             case "find":
                 if (pane.Editor.Visible) pane.Editor.OpenFind();
@@ -1026,6 +1034,7 @@ internal sealed class NativeSourceBridge
             replacePane: (id, revision, text, caret, done) => send('replace', id, {revision, text, caret}, done),
             placePane: (id, x, y, width, height) => send('place', id, {x, y, width, height, scale: devicePixelRatio}),
             setReadOnly: (id, readOnly) => send('readOnly', id, {readOnly}),
+            presentAuthorship: (id, revision, ranges) => send('authorship', id, {revision, ranges}),
             openFind: id => send('find', id),
             closePane: id => send('close', id)
           });

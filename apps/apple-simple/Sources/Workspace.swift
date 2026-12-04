@@ -19,6 +19,12 @@ struct StartupSourceObservation {
     @ObservationIgnored lazy var usesMobileRustEditor = MobileRustWorkspaceEditor.shouldMount(self)
 
     #endif
+    var recordedAuthorship: (revision: UUID, path: String, reading: NativeRecordedAuthorship)?
+    var currentAuthorship: NativeRecordedAuthorship? {
+        guard let entry = recordedAuthorship, entry.revision == sourceEditIdentity,
+              !resourceDeleted, !isUntitledDraft, exactUTF8(entry.path, file.path) else { return nil }
+        return entry.reading
+    }
     var gitComparison: GitEditorComparison?
     var gitComparisonChanges: (comparison: UUID, revision: UUID, rows: [Int: GitEditorComparison.Line]?)?
     var gitChanges: [Int: GitEditorComparison.Line]? {

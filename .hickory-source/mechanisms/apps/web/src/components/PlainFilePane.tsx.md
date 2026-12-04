@@ -138,6 +138,7 @@ import { openLocation, openProviderLocation, pathOfDocUri } from "../lib/revealL
 import { forgetFileProblems, setFileProblems } from "../lib/fileProblems";
 import { blameGutter } from "../editor/blameGutter";
 import { useBlame } from "../editor/useBlame";
+import { AuthorshipLegend, usePaneAuthorship } from "../lib/attribution";
 import { claimRevealPosition, onRevealLine } from "../lib/revealLine";
 import { wrapGutterMarkers } from "../editor/wrapGutter";
 import { createPlainSaver, type PlainSaver, type PlainSaveState } from "../lib/plainFileSave";
@@ -994,6 +995,7 @@ export function PlainFilePane({
 
   // Who last touched each line, when the column is on.
   useBlame(railView, retainedResource ? null : path);
+  const authorship = usePaneAuthorship(railView, retainedResource ? null : path);
 
   // And the other side: a session owned by ANOTHER pane is paused in this
   // file. Drawn as the paused line here, because for reading it is one.
@@ -1224,6 +1226,9 @@ export function PlainFilePane({
         <RightRail view={railView} />
         <DebugLaunchRail view={railView} plainPath={path} enabled={!!file && !startupReadOnly && isDebuggable(file.language)} onStart={()=>{void launchProfile();}} onProfiles={()=>{void launchProfile(true);}} />
       </div>
+      {railView && !merge && <footer aria-label="Document status" className="recorded-authorship-status">
+        <AuthorshipLegend {...authorship} />
+      </footer>}
     </div>
   );
 }

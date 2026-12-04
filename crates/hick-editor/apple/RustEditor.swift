@@ -1284,6 +1284,17 @@ public final class RustEditorView: NSView, NSUserInterfaceValidations, NSDraggin
         _ = presentForeground(foreground.styles, palette: palette)
     }
 
+    private var authoredRanges: (source: RustEditorSnapshot, ranges: [Range<Int>])?
+
+    /// Fade painted text only while the installed snapshot is current.
+    public func presentAuthorship(_ ranges: [Range<Int>], in snapshot: RustEditorSnapshot) {
+        guard snapshot.matches(document.snapshot()) else { return }
+        if let current = authoredRanges, current.source.matches(snapshot), current.ranges == ranges { return }
+        if authoredRanges == nil && ranges.isEmpty { return }
+        authoredRanges = ranges.isEmpty ? nil : (snapshot, ranges)
+        needsDisplay = true
+    }
+
     private var foreground: (styles: EditorStyleIndex, palette: [NSColor])?
     private var blockViews: [String: NSView] = [:]
     private var inlineSizes: [String: CGSize] = [:]
@@ -3479,12 +3490,24 @@ public final class RustEditorView: NSView, NSUserInterfaceValidations, NSDraggin
     private func styleText(_ text: NSMutableAttributedString, start: Int, source: RustEditorSnapshot,
                            draft: MarkedComposition?, presentation: EditorPresentation?) {
         let layer = foreground.flatMap { $0.styles.source.matches(draft?.base ?? source) ? $0 : nil }
-        guard presentation != nil || layer != nil else { return }
+        let authored = authoredRanges.flatMap { $0.source.matches(draft?.base ?? source) ? $0.ranges : nil } ?? []
+        guard presentation != nil || layer != nil || !authored.isEmpty else { return }
         func apply(_ start: Int, _ length: Int, _ destination: Int) {
             presentation?.style(text, sourceStart: start, length: length, destination: destination)
             if let layer {
                 layer.styles.visitStyles(start: start, length: length, destination: destination) {
                     text.addAttribute(.foregroundColor, value: layer.palette[$0], range: $1)
+                }
+            }
+            for range in authored where range.lowerBound < start + length && start < range.upperBound {
+                let from = max(range.lowerBound, start), to = min(range.upperBound, start + length)
+                let target = NSRange(location: destination + from - start, length: to - from)
+                var colors: [(NSRange, NSColor)] = []
+                text.enumerateAttribute(.foregroundColor, in: target) { value, part, _ in
+                    if let color = value as? NSColor { colors.append((part, color)) }
+                }
+                for (part, color) in colors {
+                    text.addAttribute(.foregroundColor, value: color.withAlphaComponent(color.alphaComponent * 0.76), range: part)
                 }
             }
         }
@@ -4931,6 +4954,16 @@ public final class RustEditorSurface: NSObject, UITextViewDelegate, UITextPasteD
         return true
     }
 
+    private var authoredRanges: (source: RustEditorSnapshot, ranges: [Range<Int>])?
+
+    public func presentAuthorship(_ ranges: [Range<Int>], in snapshot: RustEditorSnapshot) {
+        guard snapshot.matches(base) else { return }
+        if let current = authoredRanges, current.source.matches(snapshot), current.ranges == ranges { return }
+        if authoredRanges == nil && ranges.isEmpty { return }
+        authoredRanges = ranges.isEmpty ? nil : (snapshot, ranges)
+        refreshStyles()
+    }
+
     public var mountedSourceRange: Range<Int> { origin..<(origin + mountedUnits) }
 
     /// Let TextKit use revision-bound lexical restrictions for authored code lines.
@@ -5298,6 +5331,19 @@ public final class RustEditorSurface: NSObject, UITextViewDelegate, UITextPasteD
             let style = sourceParagraphStyle?.mutableCopy() as? NSMutableParagraphStyle ?? NSMutableParagraphStyle()
             style.paragraphSpacing = height + 8
             storage.addAttribute(.paragraphStyle, value: style, range: paragraph)
+        }
+        if let authoredRanges, authoredRanges.source.matches(base), input.markedTextRange == nil {
+            for range in authoredRanges.ranges where range.lowerBound < origin + storage.length && origin < range.upperBound {
+                let from = max(origin, range.lowerBound), to = min(origin + storage.length, range.upperBound)
+                let target = NSRange(location: from - origin, length: to - from)
+                var colors: [(NSRange, UIColor)] = []
+                storage.enumerateAttribute(.foregroundColor, in: target) { value, part, _ in
+                    if let color = value as? UIColor { colors.append((part, color)) }
+                }
+                for (part, color) in colors {
+                    storage.addAttribute(.foregroundColor, value: color.withAlphaComponent(color.cgColor.alpha * 0.76), range: part)
+                }
+            }
         }
         for range in slots.keys { storage.addAttribute(.foregroundColor, value: UIColor.clear, range: range) }
         storage.endEditing()

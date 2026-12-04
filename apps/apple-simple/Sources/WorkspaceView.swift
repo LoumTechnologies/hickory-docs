@@ -735,8 +735,9 @@ struct PaneView: View {
                     && exactUTF8(workspace.sourceWorkspaceID, id)
             }).id(ObjectIdentifier(session)).onAppear{workspace.configureAgentContext()}
         } else if let tab, let buffer = workspace.bufferForTab(tab) {
+            let session = workspace.engine?.session
+            let origin = workspace.engine?.origin
             VStack(spacing: 0) {
-                let session = workspace.engine?.session
                 LanguageEditor(showRunTerminal: { id in
                     guard let session, workspace.engine?.session === session else { return }
                     workspace.terminal.id = id
@@ -747,9 +748,13 @@ struct PaneView: View {
                 PaneStatusBar {
                     Text(editorPosition(buffer))
                     Spacer(minLength: 0)
+                    NativeAuthorshipLegend(buffer: buffer)
                     Text(editorSaveState(buffer)).layoutPriority(1)
                 }
             }
+            .modifier(RecordedAuthorshipTask(buffer: buffer, engine: workspace.engine, current: {
+                workspace.engine?.session === session && workspace.engine?.origin == origin && workspace.bufferForTab(tab) === buffer
+            }))
         } else {
             VStack(spacing: 0) {
                 Text("Open a file or move a tab here").foregroundStyle(.secondary).font(.callout)
@@ -781,6 +786,67 @@ extension Workspace {
     let position = languagePosition(buffer.text, buffer.selection.location)
     #endif
     return "Ln \(position["line", default: 0] + 1), Col \(position["character", default: 0] + 1)"
+}
+
+private struct NativeAuthorshipLegend: View {
+    var buffer: DocumentBuffer
+
+    var body: some View {
+        let reading = buffer.currentAuthorship
+        let total = reading?.total ?? NativeRecordedAuthorship.lineCount(buffer.text)
+        let human = "\(reading?.human ?? 0)/\(total)"
+        let agent = "\(reading?.agent ?? 0)/\(total)"
+        ViewThatFits(in: .horizontal) {
+            HStack(spacing: 8) {
+                Text(human + " lines human authored").fixedSize()
+                Text(agent + " lines AI authored").opacity(NativeRecordedAuthorship.agentOpacity).fixedSize()
+            }
+            HStack(spacing: 6) {
+                Text(human + " human").fixedSize()
+                Text(agent + " AI").opacity(NativeRecordedAuthorship.agentOpacity).fixedSize()
+            }
+        }
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(human + " lines human authored, " + agent + " lines AI authored")
+        .help("Mixed lines count toward both totals. Lines without recorded authorship count toward neither.")
+        .layoutPriority(1)
+    }
+}
+
+private struct RecordedAuthorshipTask: ViewModifier {
+    var buffer: DocumentBuffer
+    var engine: Engine?
+    var current: () -> Bool
+
+    struct Key: Equatable {
+        let revision: UUID
+        let path: Data
+        let hash: String
+        let ready: Bool
+        let session: ObjectIdentifier?
+        let origin: URL?
+    }
+
+    func body(content: Content) -> some View {
+        let path = buffer.file.path
+        let key = Key(revision: buffer.sourceEditIdentity, path: Data(path.utf8), hash: buffer.hash,
+                      ready: !buffer.dirty && !buffer.isUntitledDraft && !buffer.resourceDeleted && buffer.startupObservation == nil,
+                      session: engine.map { ObjectIdentifier($0.session) }, origin: engine?.origin)
+        return content.task(id: key) {
+            guard !Task.isCancelled, current() else { return }
+            buffer.recordedAuthorship = nil
+            guard key.ready, let engine else { return }
+            let source = buffer.text
+            let value: NativeRecordedAuthorshipResponse? = try? await engine.request("GET", "/api/blame", query: [
+                URLQueryItem(name: "recorded_only", value: "true"), URLQueryItem(name: "path", value: path),
+            ])
+            let hash = await Task.detached { nativeSourceHash(source) }.value
+            guard !Task.isCancelled, current(), buffer.sourceEditIdentity == key.revision,
+                  exactUTF8(buffer.file.path, path), let value, exactUTF8(value.path, path),
+                  let reading = value.authorship, reading.matches(source, hash: hash) else { return }
+            buffer.recordedAuthorship = (key.revision, path, reading)
+        }
+    }
 }
 
 @MainActor private func editorSaveState(_ buffer: DocumentBuffer) -> String {

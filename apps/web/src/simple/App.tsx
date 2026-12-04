@@ -38,6 +38,7 @@ import {EditorRecoveryModel} from "./EditorRecovery";
 import {captureEditorRecovery,editorRecoveryLease,restoreEditorRecovery} from "./EditorRecoveryAdapter";
 import {EditorRecoveryView,editorRecoveryTransport} from "./EditorRecoveryView";
 import { api,request } from "../api/client";
+import { AuthorshipLegend, useRecordedAuthorship } from "../lib/attribution";
 import { PlainDebugHosts,hasActivePlainDebugSession,retirePlainDebugIdentity } from "../debug/plainDebugHosts";
 import { onOpenLocation, onShowTerminal, openLocation, revealLine } from "../lib/revealLine";
 import type { OpenLocation } from "../lib/revealLine";
@@ -795,10 +796,8 @@ export function WorkspaceApp({ connected = true }: { connected?: boolean }) {
       return <Agent key={tab} session={session} newConversation={(id = null, fork) => openConversation(id, fork, session)} reviewProposals={() => openAgentProposals()} reviewRecordedPatch={reviewRecordedPatch} />;
     }
     const document = bufferForTab(tab);
-    return document ? <div className="pane-with-status" key={document.file.path}>
-      <Document buffer={document} current={()=>!document.resourceDeleted&&document.namespace===buffers.workspace&&buffers.values.get(document.file.path)===document} />
-      <footer className="pane-status" aria-label="Document status"><EditorStatus buffer={document} /></footer>
-    </div> : null;
+    return document ? <AuthoredDocumentPane key={document.sourceId} buffer={document}
+      current={() => !document.resourceDeleted && document.namespace === buffers.workspace && buffers.values.get(document.file.path) === document} /> : null;
   }
   // Keep the scroll recipient while the pointer rests. Scrolling content under
   // a stationary cursor must not silently transfer the next wheel to a grid.
@@ -1160,6 +1159,20 @@ function LayoutView(props: LayoutProps) {
 }
 
 type DevBuildReading = { backend: string; checkout: string; verdict: string };
+
+function AuthoredDocumentPane({ buffer, current }: { buffer: Buffer; current: () => boolean }) {
+  useSyncExternalStore(buffer.subscribe, buffer.snapshot);
+  const path = current() && !buffer.dirty && !buffer.transient && !buffer.isUntitledDraft && buffer.startupWorkspace === undefined
+    ? buffer.file.path : null;
+  const reading = useRecordedAuthorship(path, buffer.text, buffer.hash);
+  return <div className="pane-with-status">
+    <Document buffer={buffer} current={current} authorship={reading} />
+    <footer className="pane-status document-pane-status" aria-label="Document status">
+      <EditorStatus buffer={buffer} />
+      <AuthorshipLegend source={buffer.text} reading={reading} />
+    </footer>
+  </div>;
+}
 
 function EditorStatus({ buffer, notice }: { buffer: Buffer; notice?: string }) {
   useSyncExternalStore(buffer.subscribe, buffer.snapshot);

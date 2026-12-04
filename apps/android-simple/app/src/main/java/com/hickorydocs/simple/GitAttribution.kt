@@ -24,6 +24,30 @@ class GitAttributionModel(val path:String){
   try{val value=load(path);if(ticket!=id)return;check(value.path==path){"Attribution identity changed. Refresh the saved file."};check(value.lines.all{it.line>0}&&value.lines.map{it.line}.distinct().size==value.lines.size){"Ambiguous attribution lines. Refresh the saved file."};lines=value.lines.sortedBy{it.line};notice=if(lines.isEmpty())"No saved Git or recorded attribution is available." else "Captured saved attribution · draft line positions may differ."}catch(error:CancellationException){throw error}catch(error:Exception){if(ticket==id)notice=error.message.orEmpty()}finally{if(ticket==id)loading=false}
  }
 }
+
+internal const val recordedAgentOpacity = .76f
+
+internal data class RecordedAuthorship(val total: Int, val human: Int, val agent: Int, val ranges: List<IntRange>)
+
+internal fun recordedAuthorship(raw: JSONObject, path: String, source: String): RecordedAuthorship? {
+    val reading = raw.optJSONObject("authorship") ?: return null
+    val total = source.count { it == '\n' } + 1
+    if (raw.optString("path") != path || reading.optInt("total") != total || reading.optString("source_hash") != debugHash(source)) return null
+    val human = reading.optInt("human", -1)
+    val agent = reading.optInt("agent", -1)
+    if (human !in 0..total || agent !in 0..total) return null
+    val rows = reading.optJSONArray("agent_ranges") ?: return null
+    var previous = 0
+    val ranges = (0 until rows.length()).map { index ->
+        val pair = rows.optJSONArray(index) ?: return null
+        val start = pair.optInt(0, -1)
+        val end = pair.optInt(1, -1)
+        if (pair.length() != 2 || start < previous || start >= end || end > source.length) return null
+        previous = end
+        start until end
+    }
+    return RecordedAuthorship(total, human, agent, ranges)
+}
 @Composable fun GitAttributionView(workspace:Workspace,model:GitAttributionModel){
  val engine=workspace.engine;val scope=rememberCoroutineScope()
  suspend fun refresh(){if(engine==null){model.notice="Connect to a workspace server first.";return};model.refresh{attributionReading(engine.request("GET","/api/blame?path=${URLEncoder.encode(it,"UTF-8")}"))}}

@@ -144,6 +144,8 @@ callbacks before its WebEngine owner is destroyed; the container then owns the
 remaining widget cleanup. The focused rich replay reads the external AT-SPI
 tree and drives the actual native table rather than substituting a web preview.
 
+The Qt source bridge receives paint ranges for its current delivered revision. Its highlighter applies the editor palette, so authorship can be redrawn after a palette change without rewriting text.
+
 <ui:copy id="linux-simple-workspace-window">
 #include <KAboutData>
 #include <KMainWindow>
@@ -183,6 +185,7 @@ tree and drives the actual native table rather than substituting a web preview.
 #include <QFuture>
 #include <QFontDatabase>
 #include <QPalette>
+#include <QTextCharFormat>
 #include <QHash>
 #include <QKeyEvent>
 #include <QPromise>
@@ -259,7 +262,11 @@ public slots:
         if (family != QStringLiteral("classic") && family != QStringLiteral("studio")) return;
         studioPalette = family == QStringLiteral("studio");
         darkPalette = dark;
-        for (const auto &pane : std::as_const(panes)) applyEditorPalette(pane.editor);
+        for (auto pane = panes.begin(); pane != panes.end(); ++pane) {
+            applyEditorPalette(pane->editor);
+            if (pane->authorshipRevision == pane->revision)
+                presentAuthorship(pane.key(), pane->revision, pane->authorshipRanges);
+        }
     }
 
     QFuture<bool> openPane(const QString &id, const QString &source, int caret, bool readOnly, bool markdown)
@@ -383,6 +390,41 @@ public slots:
         pane->editor->setGeometry(QRect(view->mapTo(pane->editor->parentWidget(), bounds.topLeft()), bounds.size()));
         pane->editor->raise();
         pane->editor->show();
+    }
+
+    void presentAuthorship(const QString &id, int revision, const QVariantList &ranges)
+    {
+        auto pane = panes.find(id);
+        if (pane == panes.end() || pane->revision != revision) return;
+        auto *editor = pane->editor;
+        auto snapshot = editor->captureSource();
+        if (!pane->delivered || !hick_editor_snapshot_matches(snapshot.get(), pane->delivered.get())) return;
+        if (ranges.isEmpty()) {
+            pane->authorshipRanges.clear();
+            pane->authorshipRevision = -1;
+            editor->setSourceStyles({});
+            return;
+        }
+        auto color = editor->textControl()->palette().color(QPalette::Text);
+        color.setAlphaF(0.76);
+        QTextCharFormat format;
+        format.setForeground(color);
+        std::vector<hick_editor::Editor::SourceStyle> styles;
+        styles.reserve(std::size_t(ranges.size()));
+        for (const auto &value : ranges) {
+            const auto pair = value.toList();
+            if (pair.size() != 2) return;
+            bool fromValid = false, toValid = false;
+            const auto from = pair[0].toLongLong(&fromValid), to = pair[1].toLongLong(&toValid);
+            if (!fromValid || !toValid || from < 0 || from >= to) return;
+            styles.push_back({{std::size_t(from), std::size_t(to)}, format});
+        }
+        if (auto prepared = hick_editor::Editor::prepareStyles(std::move(snapshot), std::move(styles))) {
+            if (editor->setSourceStyles(std::move(prepared))) {
+                pane->authorshipRanges = ranges;
+                pane->authorshipRevision = revision;
+            }
+        }
     }
 
     void setReadOnly(const QString &id, bool readOnly)
@@ -557,6 +599,8 @@ private:
         int revision = 0;
         std::shared_ptr<HickEditorSnapshot> delivered;
         bool selectionPending = false;
+        int authorshipRevision = -1;
+        QVariantList authorshipRanges;
 #ifdef HICK_EDITOR_QT_ROOMS
         hick_editor::EditorRoom *room = nullptr;
 #endif

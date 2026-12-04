@@ -1231,6 +1231,25 @@ func simpleWordOffset(_ source: String, at offset: Int, forward: Bool, pieces: B
 }
 // Theme values are workspace presentation. A palette switch never replaces
 // the cached text view, source buffer, or platform input session.
+// Apply the recorded-origin treatment after syntax colors. Collect the
+// replacements first so enumeration never observes its own mutations.
+private func fadeNativeAuthorship(_ storage: NSMutableAttributedString, ranges: [Range<Int>]) {
+    var colors: [(NSRange, IDEEditorTheme.NativeColor)] = []
+    for range in ranges where range.upperBound <= storage.length {
+        storage.enumerateAttribute(.foregroundColor, in: NSRange(location: range.lowerBound, length: range.count)) { value, part, _ in
+            if let color = value as? IDEEditorTheme.NativeColor { colors.append((part, color)) }
+        }
+    }
+    for (range, color) in colors {
+        #if os(macOS)
+        let alpha = color.alphaComponent
+        #else
+        let alpha = color.cgColor.alpha
+        #endif
+        storage.addAttribute(.foregroundColor, value: color.withAlphaComponent(alpha * NativeRecordedAuthorship.agentOpacity), range: range)
+    }
+}
+
 struct IDEEditorTheme: Equatable {
     enum Role: Int, CaseIterable {
         case background, foreground, gutter, selection, keyword, string, number, comment, function, type, property
@@ -2629,6 +2648,16 @@ private struct EquationLayout: Equatable {
         paint(tokens, source: source)
     }
 
+    private var paintedAuthorship: [Range<Int>] = []
+
+    func refreshAuthorship() {
+        let ranges = buffer.currentAuthorship?.ranges ?? []
+        guard paintedAuthorship != ranges else { return }
+        let source = buffer.text
+        let tokens = buffer.language.map { rebaseNativeTokens($0.tokens, from: $0.tokenSource, to: source) } ?? []
+        paint(tokens, source: source)
+    }
+
     private func paint(_ tokens: [NativeSemanticToken], source: String) {
         presentMarkdown()
         guard exactUTF8(text.string,source), !text.hasMarkedText(), let storage = text.textStorage else { return }
@@ -2663,6 +2692,8 @@ private struct EquationLayout: Equatable {
             }
             hadInlineFonts = hasInlineMarks
         }
+        paintedAuthorship = exactUTF8(buffer.text, source) ? buffer.currentAuthorship?.ranges ?? [] : []
+        fadeNativeAuthorship(storage, ranges: paintedAuthorship)
         storage.endEditing(); text.typingAttributes[.foregroundColor] = theme.color(.foreground)
         presentTables()
     }
@@ -2736,6 +2767,7 @@ struct NativeEditor: NSViewRepresentable {
                 Task { @MainActor [weak editor] in editor?.measureDebugLines() }
             }
             editor.applyTheme(theme)
+            editor.refreshAuthorship()
             let editable = !(readOnly ?? buffer.readOnly)
             if editor.text.isEditable != editable {
                 let selection = editor.text.selectedRanges, viewport = editor.scroll.contentView.bounds.origin
@@ -3565,6 +3597,16 @@ import UIKit
         paint(tokens, source: source)
     }
 
+    private var paintedAuthorship: [Range<Int>] = []
+
+    func refreshAuthorship() {
+        let ranges = buffer.currentAuthorship?.ranges ?? []
+        guard paintedAuthorship != ranges else { return }
+        let source = buffer.text
+        let tokens = buffer.language.map { rebaseNativeTokens($0.tokens, from: $0.tokenSource, to: source) } ?? []
+        paint(tokens, source: source)
+    }
+
     private func paint(_ tokens: [NativeSemanticToken], source: String) {
         presentMarkdown()
         guard exactUTF8(text.text,source), text.markedTextRange == nil else { return }
@@ -3600,6 +3642,8 @@ import UIKit
             }
             hadInlineFonts = hasInlineMarks
         }
+        paintedAuthorship = exactUTF8(buffer.text, source) ? buffer.currentAuthorship?.ranges ?? [] : []
+        fadeNativeAuthorship(storage, ranges: paintedAuthorship)
         storage.endEditing(); text.typingAttributes[.foregroundColor] = theme.color(.foreground)
         presentTables()
     }
@@ -3666,6 +3710,7 @@ struct NativeEditor: UIViewRepresentable {
                 editor.text.undoManager?.removeAllActions()
             }
             editor.applyTheme(theme)
+            editor.refreshAuthorship()
             let editable = !(readOnly ?? buffer.readOnly)
             if editor.text.isEditable != editable {
                 let selection = editor.text.selectedRange, viewport = editor.text.contentOffset
@@ -4987,6 +5032,7 @@ private struct RustWorkspaceSource: NSViewRepresentable {
                 editor.synchronize()
                 host.attach()
             }
+            editor.surface.editor.presentAuthorship(buffer.currentAuthorship?.ranges ?? [], in: editor.surface.editor.document.snapshot())
         }
     }
 }
@@ -5864,6 +5910,7 @@ private struct MobileRustWorkspaceSource: UIViewRepresentable {
                 host.present(editor.surface.view) { [weak editor] in editor?.measure() }
             }
             editor.update()
+            editor.surface.presentAuthorship(buffer.currentAuthorship?.ranges ?? [], in: editor.surface.snapshot)
         }
 
         func dismantle(_ host: MobileEditorHost) {

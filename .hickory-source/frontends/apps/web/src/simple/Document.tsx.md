@@ -77,6 +77,7 @@ do not request the catalog.
 
 <ui:copy id="simple-browser-semantic-locations">
 import { useElementAuthoring } from './ElementAuthoring';
+import { useAuthorshipPaint, type RecordedAuthorship } from "../lib/attribution";
 import { applyDesktopSelection } from "./DesktopSourceSelection";
 import {sourceText,authoredSource,authoredOffset,editorOffset,editorOffsetIn,authoredChanges,authoredInsert,authoredReplacement} from './SourceText';
 import {sourceSnippets,moveSourceSnippet,finishSourceSnippet,openSourceSnippetChoices,sourceSnippetMenuState,readSourceEditorIntent,dispatchSourceSnippetTransactions} from './SourceSnippets';
@@ -361,8 +362,8 @@ function usesLiteratePresentation(buffer: Buffer): boolean {
   return Boolean(buffer.file.doc_id) || /\.(md|markdown)$/i.test(buffer.file.path);
 }
 
-function WorkspaceDocument({ buffer, current, renderTools }: {
-  buffer: Buffer; current?: () => boolean; renderTools?: (view: EditorView) => React.ReactNode;
+function WorkspaceDocument({ buffer, current, renderTools, authorship }: {
+  buffer: Buffer; current?: () => boolean; renderTools?: (view: EditorView) => React.ReactNode; authorship?: RecordedAuthorship;
 }) {
   const host = useRef<HTMLDivElement>(null);
   const [csvGrid, setCsvGrid] = useState<CsvGridModules | null>(null);
@@ -377,6 +378,7 @@ function WorkspaceDocument({ buffer, current, renderTools }: {
   }, [csv]);
   useSyncExternalStore(buffer.subscribe, buffer.snapshot);
   const [view, setView] = useState<EditorView | null>(null);
+  useAuthorshipPaint(view, authorship, buffer.text);
   const showingCsvGrid = csv && csvGridSelected && !!csvGrid && !!view;
   const [parserReady, setParserReady] = useState(hickLangReady);
   useEffect(() => {
@@ -1048,6 +1050,7 @@ type DesktopSourceBridge = {
   replacePane(id: string, revision: number, source: string, caret: number, done: (accepted: boolean) => void): void;
   placePane(id: string, x: number, y: number, width: number, height: number): void;
   setReadOnly(id: string, value: boolean): void;
+  presentAuthorship?(id: string, revision: number, ranges: readonly [number, number][]): void;
   openFind?(id: string): void;
   closePane(id: string): void;
   sourceEdited: DesktopSignal<[string, number, number, number, string]>;
@@ -1177,7 +1180,14 @@ function openDesktopRoom(bridge: DesktopRoomBridge, buffer: Buffer, current: () 
     if (closed && accepted) bridge.closePane(id);
     resolve(accepted && !closed);
   }));
-  return { ready, openFind: () => {
+  let painted: RecordedAuthorship | undefined;
+  let paintedRevision = -1;
+  return { ready, presentAuthorship: (reading: RecordedAuthorship | undefined) => {
+    if (!synced || !owns() || (painted === reading && paintedRevision === revision)) return;
+    bridge.presentAuthorship?.(id, revision, reading?.agent_ranges ?? []);
+    painted = reading;
+    paintedRevision = revision;
+  }, openFind: () => {
     if (closed || !bridge.openFind) return false;
     bridge.openFind(id);
     return true;
@@ -1214,6 +1224,8 @@ const desktopSource = typeof window === "undefined" ? undefined : (() => {
 
 function DesktopSourcePane(props: WorkspaceDocumentProps) {
   const { buffer, current } = props;
+  const authorship = useRef(props.authorship);
+  authorship.current = props.authorship;
   const lease = useRef(current);
   lease.current = current;
   const placeholder = useRef<HTMLDivElement>(null);
@@ -1280,14 +1292,29 @@ function DesktopSourcePane(props: WorkspaceDocumentProps) {
           if (!accepted || !element.isConnected) { setState("fallback"); return; }
           disconnect = session.attach(element, () => setState("fallback"));
           attachFind(session.openFind);
+          refresh.current = () => session.presentAuthorship(authorship.current);
+          const cleanup = disconnect;
+          disconnect = () => { refresh.current = undefined; cleanup(); };
+          refresh.current();
           setState("ready");
         });
         return;
       }
+      let painted: RecordedAuthorship | undefined;
+      let paintedRevision = -1;
       const synchronize = () => {
         if (!opened || disposed || conflict || pending) return;
         const next = buffer.text;
-        if (next === text) { bridge.setReadOnly(id, !allowed()); return; }
+        if (next === text) {
+          bridge.setReadOnly(id, !allowed());
+          const reading = buffer.dirty ? undefined : authorship.current;
+          if (painted !== reading || paintedRevision !== revision) {
+            bridge.presentAuthorship?.(id, revision, reading?.agent_ranges ?? []);
+            painted = reading;
+            paintedRevision = revision;
+          }
+          return;
+        }
         pending = true;
         bridge.setReadOnly(id, true);
         bridge.replacePane(id, revision, next, caret(next), accepted => {

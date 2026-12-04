@@ -46,6 +46,7 @@ import { WRAP_DEFAULT, WRAP_MIN, WRAP_MAX, proseWrap } from "./wrapColumn";
 import { editorChrome, paneSearch } from "./chrome";
 import { blameGutter } from "./blameGutter";
 import { useBlame } from "./useBlame";
+import { AuthorshipLegend, usePaneAuthorship } from "../lib/attribution";
 import { mathSpans } from "../lib/math";
 import {
   diagnosticRanges,
@@ -397,6 +398,7 @@ export function DocumentEditor({
   // Who last touched each line, when the column is on. Lazy: nothing is
   // asked of git until somebody turns it on.
   useBlame(railView, path);
+  const authorship = usePaneAuthorship(railView, path);
 
   // The action rail's contents, recomputed whenever an edit changes them.
   // Held as state rather than derived per render because the editor
@@ -1252,6 +1254,9 @@ export function DocumentEditor({
           </div>
         )}
       </div>
+      {railView && <footer aria-label="Document status" className="recorded-authorship-status">
+        <AuthorshipLegend {...authorship} />
+      </footer>}
       {renderedSlots.map((slot) =>
         createPortal(elementViews[slot.kind].render(slot, slotContext), slot.el, slot.key),
       )}

@@ -160,6 +160,14 @@ internal fun WorkspaceFileEditor(
             mounted.showSoftInputOnFocus = cursorVisible
         }
     }
+    val authorship = buffer.currentAuthorship
+    LaunchedEffect(mounted, failed, authorship, binding.contentRevision, palette) {
+        if (mounted == null || failed) return@LaunchedEffect
+        val foreground = palette.foreground
+        val background = palette.background
+        val faded = androidx.compose.ui.graphics.lerp(background, foreground, recordedAgentOpacity).toArgb()
+        binding.presentAuthorship(mounted, authorship, faded)
+    }
     DisposableEffect(buffer, mounted, failed) {
         val requestFocus: () -> Unit = { mounted?.requestFocus(); Unit }
         val sourcePosition = binding::sourcePosition
@@ -695,6 +703,13 @@ private class RustFileBinding(private val buffer: DocumentBuffer, private var aw
         private set
     var previewSelection by mutableStateOf(SourceSelection(0, 0))
         private set
+
+    fun presentAuthorship(editor: RustEditorView, reading: RecordedAuthorship?, color: Int) {
+        if (editor !== view || !currentText()) return
+        editor.sourceSnapshot().use { source ->
+            editor.presentAuthorship(source, reading?.ranges.orEmpty().map { it.first.toLong()..it.last.toLong() }, color)
+        }
+    }
 
     fun captureFind(): MountedFindSnapshot? {
         val editor = view ?: return null

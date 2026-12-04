@@ -2105,6 +2105,14 @@ textarea:focus {
   border-left: 2px solid var(--accent-2);
 }
 
+.recorded-authorship-status {
+  flex: 0 0 auto;
+  padding: 3px 8px;
+  border-top: 1px solid var(--border);
+  background: var(--bg-raised);
+  font-size: 11px;
+}
+
 .output-editor,
 .plain-file-pane .output-editor {
   flex: 1;

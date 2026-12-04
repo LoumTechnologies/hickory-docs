@@ -530,6 +530,37 @@ class RustEditorView(context: Context, private val buffer: EditorBuffer) : EditT
             SourceSelection(shift(selection.anchor), shift(selection.caret)))
     }
 
+    private class AuthorshipSpan(color: Int) : android.text.style.ForegroundColorSpan(color)
+    private var authorshipSnapshot: EditorSnapshot? = null
+    private var authorshipRanges = emptyList<LongRange>()
+    private var authorshipColor = 0
+
+    /** Paint a verified snapshot without replacing the native editable window. */
+    fun presentAuthorship(expected: EditorSnapshot, ranges: List<LongRange>, color: Int) {
+        if (!snapshot.matches(expected)) return
+        if (authorshipSnapshot?.matches(snapshot) == true && authorshipRanges == ranges && authorshipColor == color) return
+        if (authorshipSnapshot == null && ranges.isEmpty()) return
+        authorshipSnapshot?.close()
+        authorshipSnapshot = if (ranges.isEmpty()) null else buffer.snapshot()
+        authorshipRanges = ranges
+        authorshipColor = color
+        paintAuthorship()
+    }
+
+    private fun paintAuthorship() {
+        val editable = text ?: return
+        editable.getSpans(0, editable.length, AuthorshipSpan::class.java).forEach(editable::removeSpan)
+        if (authorshipSnapshot?.matches(snapshot) != true || composition != null) return
+        val stop = window.source(window.text.length)
+        for (range in authorshipRanges) {
+            if (range.last < window.start) continue
+            if (range.first >= stop) break
+            val from = window.local(maxOf(range.first, window.start)) ?: continue
+            val to = window.local(minOf(range.last + 1, stop), beforeSeam = true) ?: continue
+            if (from < to) editable.setSpan(AuthorshipSpan(authorshipColor), from, to, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+        }
+    }
+
     fun sourceSnapshot(): EditorSnapshot = buffer.snapshot()
 
     internal fun stageReplicaPreview(expected: EditorSnapshot, clientID: UInt,
@@ -687,6 +718,8 @@ class RustEditorView(context: Context, private val buffer: EditorBuffer) : EditT
     internal fun release() {
         active = false
         retireCodeIndex()
+        authorshipSnapshot?.close()
+        authorshipSnapshot = null
         snapshot.close()
         val detach = roomDetached
         roomDetached = null
@@ -1030,6 +1063,7 @@ class RustEditorView(context: Context, private val buffer: EditorBuffer) : EditT
                 }
             }
             if (text.toString() != window.text || window.hasWraps) setText(window.widgetText())
+            paintAuthorship()
             projectSelection(selected)
         } finally {
             installing = false
@@ -1688,6 +1722,7 @@ class RustEditorView(context: Context, private val buffer: EditorBuffer) : EditT
                 }
             }
         }
+        if (authorshipSnapshot?.matches(snapshot) == false) paintAuthorship()
         publishSourceChange(change)
     }
 

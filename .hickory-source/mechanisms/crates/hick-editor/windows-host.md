@@ -1137,6 +1137,59 @@ public sealed class HickoryEditor : UserControl
     {
         input.BackColor = background;
         input.ForeColor = foreground;
+        PaintAuthorship();
+    }
+
+    private EditorBuffer.Snapshot? authorshipSnapshot;
+    private IReadOnlyList<SourceSpan> authorshipRanges = [];
+    private bool paintedAuthorship;
+
+    /// <summary>Install display ranges for the current source without rewriting the RichEdit text.</summary>
+    public void PresentAuthorship(long[][] rows)
+    {
+        var ranges = new List<SourceSpan>(rows.Length);
+        long previous = 0;
+        foreach (var row in rows)
+        {
+            if (row is not { Length: 2 } || row[0] < previous || row[0] >= row[1] || row[1] > snapshot.Length) return;
+            ranges.Add(new SourceSpan(row[0], row[1]));
+            previous = row[1];
+        }
+        authorshipSnapshot = ranges.Count == 0 ? null : snapshot;
+        authorshipRanges = ranges;
+        PaintAuthorship();
+    }
+
+    private void PaintAuthorship()
+    {
+        if (input.Composing || !input.IsHandleCreated || input.TextLength == 0) return;
+        var current = authorshipSnapshot == snapshot && !SystemInformation.HighContrast;
+        if (!paintedAuthorship && !current) return;
+        var previous = installing;
+        installing = true;
+        try
+        {
+            var foreground = input.ForeColor;
+            var background = input.BackColor;
+            static int Fade(int from, int to) => (int)Math.Round(from * .76 + to * .24);
+            var faded = Color.FromArgb(Fade(foreground.R, background.R), Fade(foreground.G, background.G), Fade(foreground.B, background.B));
+            var stop = window.Source(window.Text.Length);
+            var parts = new List<(int Start, int Length)>();
+            if (current)
+            {
+                foreach (var span in authorshipRanges)
+                {
+                    if (span.End <= window.Start) continue;
+                    if (span.Start >= stop) break;
+                    if (window.Local(Math.Max(window.Start, span.Start)) is int from &&
+                        window.Local(Math.Min(stop, span.End), true) is int to && from < to)
+                        parts.Add((from, to - from));
+                }
+            }
+            input.PaintAuthorship(parts, faded);
+            paintedAuthorship = parts.Count != 0;
+        }
+        finally { installing = previous; }
     }
 
     public HickoryEditor(byte[] utf8) : this(new EditorBuffer(utf8)) { }
@@ -2533,6 +2586,7 @@ only the authored range.
             pendingProjectionSelection = null;
             window = wrapping == SoftWrap.Off ? next : input.WrapWindow(next, wrapping, CurrentCodeWrap());
             if (input.Text != window.Text) input.Text = window.Text;
+            PaintAuthorship();
             ProjectSelection(selected);
             scroll.Value = Math.Min(top, MaximumTop);
             if (input.IsHandleCreated)
@@ -2661,6 +2715,7 @@ authored line endings and apply the guarded source edit before RichEdit grows.
                 history.Record(source.Start, original!, replacement, originalSelection ?? source, finalSelection);
             if (window.Text == after)
             {
+                PaintAuthorship();
                 PublishWorkspaceEdit(source, replacement);
                 PublishReplicaUpdate(update);
                 return;
@@ -3147,6 +3202,29 @@ text back to the original source window in one transaction.
             return new LocalSpan(first, end >= first && end <= length ? end : length);
         }
 
+        internal void PaintAuthorship(IReadOnlyList<(int Start, int Length)> parts, Color faded)
+        {
+            var start = SelectionStart;
+            var length = SelectionLength;
+            var position = new NativeSize();
+            SendMessage(Handle, 0x04dd, 0, ref position); // EM_GETSCROLLPOS
+            try
+            {
+                SelectAll();
+                SelectionColor = ForeColor;
+                foreach (var part in parts)
+                {
+                    Select(part.Start, part.Length);
+                    SelectionColor = faded;
+                }
+            }
+            finally
+            {
+                Select(start, length);
+                SendMessage(Handle, 0x04de, 0, ref position); // EM_SETSCROLLPOS
+            }
+        }
+
         internal void ShowLine(int line)
         {
             var delta = line - TopLine;
@@ -3395,6 +3473,9 @@ text back to the original source window in one transaction.
         private static extern nint SendMessage(nint window, int message, nint wParam, nint lParam);
         [DllImport("user32.dll", EntryPoint = "SendMessageW", ExactSpelling = true)]
         private static extern nint SendMessage(nint window, int message, nint wParam, ref NativeRect rectangle);
+
+        [DllImport("user32.dll", EntryPoint = "SendMessageW", ExactSpelling = true)]
+        private static extern nint SendMessage(nint window, int message, nint wParam, ref NativeSize position);
 
         [StructLayout(LayoutKind.Sequential)]
         private struct NativeRect { internal int Left, Top, Right, Bottom; }

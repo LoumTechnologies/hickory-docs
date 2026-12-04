@@ -2042,6 +2042,8 @@ mod tree_tests;
 #[derive(Deserialize)]
 pub struct BlameParams {
     pub path: String,
+    #[serde(default)]
+    pub recorded_only: bool,
 }
 
 </storycode:copy>
@@ -2056,6 +2058,13 @@ A folder that is not a repository, a file that is untracked, a machine
 with no git — all answer `{"lines": []}` rather than an error. The column
 is an optional annotation; refusing to open a file because its history is
 unavailable would be absurd.
+
+The editor requests the recorded-only reading after opening the text. Session
+write fingerprints identify complete lines. Conversation roles identify exact
+body spans, even when two roles share a line. Count each origin independently
+and return UTF-16 ranges for the agent text, bound to the saved bytes by their
+SHA-256. This route skips Git blame, whose commit identities cannot establish
+whether a human or an agent wrote a line.
 
 <storycode:copy id="f-e71b04ae5298-blame">
 /// `GET /api/blame?path=…` — who last touched each line.
@@ -2085,6 +2094,19 @@ pub async fn blame(
         )));
     }
     let rel = std::path::PathBuf::from(&params.path);
+    if params.recorded_only {
+        let authorship = tokio::task::spawn_blocking(move || {
+            let path = root.join(rel).canonicalize().ok()?;
+            if !path.starts_with(root.canonicalize().ok()?) || !path.is_file() {
+                return None;
+            }
+            let source = std::fs::read_to_string(&path).ok()?;
+            Some(recorded_authorship(&path, &source))
+        })
+        .await
+        .map_err(|e| ApiError::internal(format!("the authorship task failed: {e}")))?;
+        return Ok(Json(json!({ "path": params.path, "authorship": authorship })));
+    }
     let lines = tokio::task::spawn_blocking(move || {
         let mut lines: Vec<Value> = crate::agent_lineage::blame_file(&root, &rel).into_iter()
             .filter_map(|line| serde_json::to_value(line).ok()).collect();
@@ -2095,21 +2117,11 @@ pub async fn blame(
             // Reuse strong session-write fingerprints, never guess origin from an author name.
             let mut ranges: Vec<(usize, usize, &str, &str)> = hickory_agent::context::context_for_document(&path, &source)
                 .into_iter().filter_map(|write| write.current_lines.map(|(first,last)| (first,last,"agent","Recorded agent write"))).collect();
-            if hick_lang::is_session_source(&source) {
-                let (document, _) = hick_lang::parse_lenient(&source);
-                for tag in document.all_tags() {
-                    let origin = match tag.name.as_str() { "user" => "human", "assistant" => "agent", _ => continue };
-                    let spans: Vec<_> = tag.children.iter().filter_map(|node| match node {
-                        hick_lang::HickNode::Text(text, Some(span)) if !text.trim().is_empty() => Some((span.start, span.end)),
-                        hick_lang::HickNode::Tag(child) if child.name == "input" && child.get_attribute("name").is_none() => child.source_span.zip(child.close_span).map(|(open,close)| (open.end,close.start)),
-                        _ => None,
-                    }).collect();
-                    for (start,end) in spans {
-                        let first = source[..start].bytes().filter(|b| *b == b'\n').count()+1;
-                        let last = source.as_bytes()[..end.saturating_sub(1).max(start)].iter().copied().filter(|b| *b == b'\n').count()+1;
-                        ranges.push((first,last,origin,"Recorded conversation role"));
-                    }
-                }
+            for (start, end, origin) in recorded_conversation_spans(&source) {
+                let first = source[..start].bytes().filter(|b| *b == b'\n').count() + 1;
+                let last = source.as_bytes()[..end.saturating_sub(1).max(start)]
+                    .iter().filter(|b| **b == b'\n').count() + 1;
+                ranges.push((first, last, origin, "Recorded conversation role"));
             }
             for (first,last,origin,evidence) in ranges {
                 for number in first..=last {
@@ -2137,6 +2149,113 @@ pub async fn blame(
         .map_err(|e| ApiError::internal(format!("the blame task failed: {e}")))?;
 
     Ok(Json(json!({ "path": params.path, "lines": lines })))
+}
+
+fn recorded_conversation_spans(source: &str) -> Vec<(usize, usize, &'static str)> {
+    if !hick_lang::is_session_source(source) {
+        return Vec::new();
+    }
+    let (document, _) = hick_lang::parse_lenient(source);
+    let mut spans = Vec::new();
+    for tag in document.all_tags() {
+        let origin = match tag.name.as_str() {
+            "user" => "human",
+            "assistant" => "agent",
+            _ => continue,
+        };
+        for child in &tag.children {
+            let span = match child {
+                hick_lang::HickNode::Text(text, Some(span)) if !text.trim().is_empty() =>
+                    Some((span.start, span.end)),
+                hick_lang::HickNode::Tag(child)
+                    if child.name == "input" && child.get_attribute("name").is_none() =>
+                    child.source_span.zip(child.close_span).map(|(open, close)| (open.end, close.start)),
+                _ => None,
+            };
+            if let Some((start, end)) = span
+                && start < end && source.get(start..end).is_some()
+            {
+                spans.push((start, end, origin));
+            }
+        }
+    }
+    spans
+}
+
+fn recorded_authorship(path: &std::path::Path, source: &str) -> Value {
+    let mut starts = vec![0];
+    starts.extend(source.match_indices('\n').map(|(index, _)| index + 1));
+    let mut spans: Vec<_> = recorded_conversation_spans(source)
+        .into_iter()
+        .filter_map(|(from, to, origin)| {
+            // Whitespace surrounding a message comes from the container.
+            let body = &source[from..to];
+            let content = body.trim();
+            let begin = from + body.len() - body.trim_start().len();
+            (!content.is_empty()).then_some((begin, begin + content.len(), origin))
+        })
+        .collect();
+    for write in hickory_agent::context::context_for_document(path, source) {
+        if let Some((first, last)) = write.current_lines
+            && let Some(&from) = first.checked_sub(1).and_then(|first| starts.get(first))
+        {
+            let to = starts.get(last).copied().unwrap_or(source.len());
+            if from < to {
+                spans.push((from, to, "agent"));
+            }
+        }
+    }
+    authorship_reading(source, &starts, spans)
+}
+
+fn authorship_reading(source: &str, starts: &[usize], spans: Vec<(usize, usize, &str)>) -> Value {
+    let mut human = vec![false; starts.len()];
+    let mut agent = vec![false; starts.len()];
+    let mut ranges: Vec<(usize, usize)> = Vec::new();
+    for (start, end, origin) in spans {
+        let first = starts.partition_point(|line| *line <= start) - 1;
+        let after = starts.partition_point(|line| *line < end);
+        let lines = if origin == "human" { &mut human } else { &mut agent };
+        lines[first..after].fill(true);
+        if origin == "agent" {
+            ranges.push((start, end));
+        }
+    }
+    ranges.sort_unstable();
+    let mut merged: Vec<(usize, usize)> = Vec::new();
+    for (start, end) in ranges {
+        if let Some(last) = merged.last_mut() && start <= last.1 {
+            last.1 = last.1.max(end);
+        } else {
+            merged.push((start, end));
+        }
+    }
+    let (mut byte, mut offset) = (0, 0);
+    let ranges: Vec<[usize; 2]> = merged.into_iter().map(|(start, end)| {
+        offset += source[byte..start].encode_utf16().count();
+        let from = offset;
+        offset += source[start..end].encode_utf16().count();
+        byte = end;
+        [from, offset]
+    }).collect();
+    json!({
+        "source_hash": super::workspace_fs::view::hash(source.as_bytes()),
+        "total": starts.len(),
+        "human": human.into_iter().filter(|line| *line).count(),
+        "agent": agent.into_iter().filter(|line| *line).count(),
+        "agent_ranges": ranges,
+    })
+}
+
+#[cfg(test)]
+#[test]
+fn recorded_authorship_counts_mixed_lines_and_uses_utf16_offsets() {
+    let source = "é🤖!\r\nunknown\n";
+    let reading = authorship_reading(source, &[0, 9, 17], vec![(0, 2, "human"), (2, 6, "agent"), (6, 7, "agent")]);
+    assert_eq!(reading["total"], 3);
+    assert_eq!(reading["human"], 1);
+    assert_eq!(reading["agent"], 1);
+    assert_eq!(reading["agent_ranges"], json!([[1, 4]]));
 }
 
 </storycode:copy>

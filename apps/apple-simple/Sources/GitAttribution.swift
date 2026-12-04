@@ -14,6 +14,39 @@ struct AttributionReading:Decodable {var path:String;var lines:[AttributionLine]
   do{let value=try await load(path);guard ticket==id else{return};guard exactUTF8(value.path,path) else{throw EngineError(message:"Attribution identity changed. Refresh the saved file.")};guard value.lines.allSatisfy({$0.line>0}),Set(value.lines.map{$0.line}).count==value.lines.count else{throw EngineError(message:"Ambiguous attribution lines. Refresh the saved file.")};lines=value.lines.sorted{$0.line<$1.line};notice=lines.isEmpty ? "No saved Git or recorded attribution is available.":"Captured saved attribution · draft line positions may differ."}catch{if ticket==id{notice=error.localizedDescription}}
  }
 }
+
+struct NativeRecordedAuthorship: Decodable {
+    let source_hash: String
+    let total: Int
+    let human: Int
+    let agent: Int
+    let agent_ranges: [[Int]]
+
+    static let agentOpacity = 0.76
+
+    static func lineCount(_ source: String) -> Int {
+        source.utf8.reduce(1) { $1 == 10 ? $0 + 1 : $0 }
+    }
+
+    func matches(_ source: String, hash: String) -> Bool {
+        guard source_hash == hash, total == Self.lineCount(source),
+              (0...total).contains(human), (0...total).contains(agent) else { return false }
+        var previous = 0
+        let length = source.utf16.count
+        for range in agent_ranges {
+            guard range.count == 2, range[0] >= previous, range[0] < range[1], range[1] <= length else { return false }
+            previous = range[1]
+        }
+        return true
+    }
+
+    var ranges: [Range<Int>] { agent_ranges.map { $0[0]..<$0[1] } }
+}
+
+struct NativeRecordedAuthorshipResponse: Decodable {
+    let path: String
+    let authorship: NativeRecordedAuthorship?
+}
 struct GitAttributionView:View {
  var workspace:Workspace;var model:GitAttributionModel
  private func refresh()async {guard let engine=workspace.engine else{model.notice="Connect to a workspace server first.";return};await model.refresh{try await engine.request("GET","/api/blame",query:[URLQueryItem(name:"path",value:$0)])}}

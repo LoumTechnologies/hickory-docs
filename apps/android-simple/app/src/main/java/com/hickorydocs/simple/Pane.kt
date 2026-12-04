@@ -942,6 +942,7 @@ private fun TextLayoutResult.previewBounds(at: Int, length: Int): Pair<Float, Fl
     var menu by remember { mutableStateOf(false) }
     LaunchedEffect(buffer.showSnippetTools){if(buffer.showSnippetTools){menu=true;buffer.showSnippetTools=false}}
     val editorPalette = LocalIDEEditorPalette.current
+    val authoredRanges = buffer.currentAuthorship?.ranges.orEmpty()
     val editorOutline = MaterialTheme.colorScheme.outline
     val color = MaterialTheme.colorScheme.primary
     val source = buffer.text
@@ -1227,7 +1228,22 @@ private fun TextLayoutResult.previewBounds(at: Int, length: Int): Pair<Float, Fl
                     fun displaySpan(style: SpanStyle, from: Int, to: Int) {
                         val start = editorDisplayOffset(from, replacements)
                         val end = editorDisplayOffset(to, replacements)
-                        if (start < end) addStyle(style, start, end)
+                        if (start >= end) return
+                        addStyle(style, start, end)
+                        if (style.color == androidx.compose.ui.graphics.Color.Unspecified) return
+                        val faded = style.copy(color = style.color.copy(alpha = style.color.alpha * recordedAgentOpacity))
+                        var index = authoredRanges.partitionPoint { it.last < from }
+                        while (index < authoredRanges.size && authoredRanges[index].first < to) {
+                            val range = authoredRanges[index++]
+                            val fadedStart = editorDisplayOffset(maxOf(from, range.first), replacements)
+                            val fadedEnd = editorDisplayOffset(minOf(to, range.last + 1), replacements)
+                            if (fadedStart < fadedEnd) addStyle(faded, fadedStart, fadedEnd)
+                        }
+                    }
+                    authoredRanges.forEach { range ->
+                        val start = editorDisplayOffset(range.first, replacements)
+                        val end = editorDisplayOffset(range.last + 1, replacements)
+                        if (start < end) addStyle(SpanStyle(color = editorPalette.foreground.copy(alpha = recordedAgentOpacity)), start, end)
                     }
                     if (paused != null) {
                         val start = debugLineOffset(source, paused)
@@ -1618,6 +1634,28 @@ internal fun editorSaveState(buffer: DocumentBuffer): String = when {
     else -> "Saved"
 }
 
+private inline fun List<IntRange>.partitionPoint(before: (IntRange) -> Boolean): Int {
+    var lower = 0
+    var upper = size
+    while (lower < upper) {
+        val middle = (lower + upper) ushr 1
+        if (before(this[middle])) lower = middle + 1 else upper = middle
+    }
+    return lower
+}
+
+@Composable private fun RecordedAuthorshipLegend(buffer: DocumentBuffer) {
+    val reading = buffer.currentAuthorship
+    val total = reading?.total ?: remember(buffer.sourceRevision) { buffer.text.count { it == '\n' } + 1 }
+    val human = "${reading?.human ?: 0}/$total lines human authored"
+    val agent = "${reading?.agent ?: 0}/$total lines AI authored"
+    Column(Modifier.semantics(mergeDescendants = true) {}, verticalArrangement = Arrangement.Center) {
+        PaneStatusText(human)
+        Text(agent, color = androidx.compose.material3.LocalContentColor.current.copy(alpha = recordedAgentOpacity),
+            fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+    }
+}
+
 @Composable private fun PaneContent(workspace: Workspace, tab: String?, group: String) {
     val conversation = workspace.agentSession(tab)
     if (conversation != null) { key(conversation) { AgentPane(workspace.engine, conversation, workspace) }; return }
@@ -1657,6 +1695,23 @@ internal fun editorSaveState(buffer: DocumentBuffer): String = when {
         else -> workspace.bufferForTab(tab)?.let { buffer ->
             Column(Modifier.fillMaxSize()) {
                 val server = workspace.engine
+                val path = buffer.file.path
+                val revision = buffer.sourceRevision
+                val ready = !buffer.dirty && !buffer.startupObservation && !buffer.isUntitledDraft && !buffer.resourceDeleted
+                LaunchedEffect(buffer, server, path, revision, buffer.hash, ready) {
+                    buffer.recordedAuthorship = null
+                    if (!ready || server == null) return@LaunchedEffect
+                    val source = buffer.text
+                    val reading = try {
+                        val raw = server.request("GET", "/api/blame?recorded_only=true&path=" + java.net.URLEncoder.encode(path, "UTF-8"))
+                        kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default) { recordedAuthorship(raw, path, source) }
+                    } catch (error: kotlinx.coroutines.CancellationException) {
+                        throw error
+                    } catch (_: Exception) { null }
+                    if (reading != null && workspace.engine === server && buffer.file.path == path && buffer.sourceRevision == revision) {
+                        buffer.recordedAuthorship = Triple(revision, path, reading)
+                    }
+                }
                 val sourceModifier = Modifier.weight(1f).fillMaxWidth()
                 WorkspaceFileEditor(buffer, sourceModifier, server, current = { workspace.engine === server },
                     focus = { workspace.focused = group },
@@ -1673,6 +1728,7 @@ internal fun editorSaveState(buffer: DocumentBuffer): String = when {
                 if (buffer.error.isNotEmpty()) Text(buffer.error, color = MaterialTheme.colorScheme.error, fontSize = 12.sp, modifier = Modifier.padding(6.dp))
                 PaneStatusBar {
                     PaneStatusText(editorPosition(buffer), Modifier.weight(1f))
+                    RecordedAuthorshipLegend(buffer)
                     PaneStatusText(editorSaveState(buffer))
                 }
             }

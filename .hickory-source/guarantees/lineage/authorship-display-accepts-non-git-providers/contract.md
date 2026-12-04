@@ -11,6 +11,24 @@ Git attribution using the existing strong session-write fingerprints. Session
 user and assistant elements expose their recorded roles. Absent origin evidence
 remains unknown; a Git identity alone never classifies text as human or agent.
 
+## Read recorded authorship in the editor status bar
+
+Every file editor pane shows recorded human and AI line counts against the
+number of logical lines in that buffer. A line with both recorded origins
+counts once in each total. A line with neither origin remains outside both
+numerators. The agent figure uses the same fade as the recorded agent text.
+The display leaves the right gutter available for contextual actions.
+
+The workspace reads a saved source snapshot independently of the editor opening.
+It validates the reported source identity before displaying the counts or using
+its UTF-16 ranges. An edit or file switch invalidates that reading. The buffer
+itself stays readable and editable during the request; missing evidence leaves
+the corresponding text at its ordinary shade. [The engine reading](
+../../../mechanisms/crates/hickory-cli/src/serve/api.rs.md#f-e71b04ae5298-blame)
+and [browser projection](
+../../../mechanisms/apps/web/src/lib/attribution.ts.md#f-42f83e0db578-authorColor)
+keep the counts and paint tied to the same revision.
+
 The existing requirement is retained. Its original detail is below; implementation evidence has not been renewed merely by reorganizing it.
 
 ## Read the detailed requirements
@@ -45,7 +63,10 @@ Related contracts: [Authorship display accepts non-Git providers](contract.md).
 <storycode:copy id="f-41082384fcfa-expression_statement">
 import { afterEach, expect, it } from "vitest";
 import { EditorState } from "@codemirror/state";
-import { authorColor, attributionProvider, installAttributionProvider } from "./attribution";
+import { EditorView } from "@codemirror/view";
+import { act, renderHook, render, screen } from "@testing-library/react";
+import { createElement } from "react";
+import { AuthorshipLegend, authorColor, attributionProvider, installAttributionProvider, useAuthorshipPaint } from "./attribution";
 import { blameGutter, authorshipField, setBlame, setAuthorshipShown } from "../editor/blameGutter";
 afterEach(() => localStorage.clear());
 </storycode:copy>
@@ -80,6 +101,25 @@ it("clears attribution when the attributed text changes", () => {
 it("keeps credited-author colors stable", () => {
   expect(authorColor("sam@example.com")).toBe(authorColor("sam@example.com"));
   expect(authorColor("sam@example.com")).toBeGreaterThanOrEqual(0);
+});
+
+it("shows overlapping recorded totals and fades only the agent span of a mixed line", () => {
+  const source = "human 🤖agent";
+  const reading = { source_hash: "fixture", total: 1, human: 1, agent: 1, agent_ranges: [[6, 13]] as [number, number][] };
+  const editor = new EditorView({ state: EditorState.create({ doc: source }), parent: document.body });
+  const paint = renderHook(() => useAuthorshipPaint(editor, reading, source));
+  const legend = render(createElement(AuthorshipLegend, { source, reading }));
+  try {
+    expect(editor.contentDOM.querySelector(".cm-recorded-agent-text")?.textContent).toBe("🤖agent");
+    expect(screen.getByText("1/1 lines human authored")).toBeTruthy();
+    expect(screen.getByText("1/1 lines AI authored").style.opacity).toBe("0.76");
+    act(() => editor.dispatch({ changes: { from: 0, insert: "draft " } }));
+    expect(editor.contentDOM.querySelector(".cm-recorded-agent-text")).toBeNull();
+  } finally {
+    legend.unmount();
+    paint.unmount();
+    editor.destroy();
+  }
 });
 </storycode:copy>
 
@@ -143,6 +183,15 @@ async fn unicode_and_mixed_roles_do_not_fabricate_a_single_origin() {
     let (status, body) = get(&session, "/api/blame?path=session.md").await;
     assert_eq!(status, 200, "{body}");
     assert_eq!(body["lines"][0]["origin"], "unknown", "{body}");
+    let (status, body) = get(&session, "/api/blame?recorded_only=true&path=session.md").await;
+    assert_eq!(status, 200, "{body}");
+    let reading = &body["authorship"];
+    assert_eq!(reading["total"], 1);
+    assert_eq!(reading["human"], 1);
+    assert_eq!(reading["agent"], 1);
+    let source = "<hick:session><hick:user>☕</hick:user><hick:assistant>🤖</hick:assistant></hick:session>";
+    let from = source.split('🤖').next().unwrap().encode_utf16().count();
+    assert_eq!(reading["agent_ranges"], serde_json::json!([[from, from + 2]]));
 }
 
 </storycode:copy>

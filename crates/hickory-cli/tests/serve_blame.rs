@@ -266,6 +266,15 @@ async fn unicode_and_mixed_roles_do_not_fabricate_a_single_origin() {
     let (status, body) = get(&session, "/api/blame?path=session.md").await;
     assert_eq!(status, 200, "{body}");
     assert_eq!(body["lines"][0]["origin"], "unknown", "{body}");
+    let (status, body) = get(&session, "/api/blame?recorded_only=true&path=session.md").await;
+    assert_eq!(status, 200, "{body}");
+    let reading = &body["authorship"];
+    assert_eq!(reading["total"], 1);
+    assert_eq!(reading["human"], 1);
+    assert_eq!(reading["agent"], 1);
+    let source = "<hick:session><hick:user>☕</hick:user><hick:assistant>🤖</hick:assistant></hick:session>";
+    let from = source.split('🤖').next().unwrap().encode_utf16().count();
+    assert_eq!(reading["agent_ranges"], serde_json::json!([[from, from + 2]]));
 }
 
 #[tokio::test(flavor = "multi_thread")]

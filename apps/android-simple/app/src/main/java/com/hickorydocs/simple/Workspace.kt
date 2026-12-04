@@ -49,6 +49,11 @@ class DocumentBuffer(file: FileNode, loaded: FileText, untitledDraft:Boolean=fal
     fun publishSourceRevision(){sourceRevisionPublished=sourceRevisionValue}
     var file by mutableStateOf(file)
     var resourceDeleted by mutableStateOf(false)
+    internal var recordedAuthorship by mutableStateOf<Triple<Long, String, RecordedAuthorship>?>(null)
+    internal val currentAuthorship: RecordedAuthorship?
+        get() = recordedAuthorship?.takeIf {
+            it.first == sourceRevision && it.second == file.path && !resourceDeleted && !isUntitledDraft
+        }?.third
     var unmaterializedHistoryDraft by mutableStateOf(false)
     val sourceScroll = androidx.compose.foundation.ScrollState(initialScroll)
     var recoveryBaseline:EditorRecoveryBaseline?=null
