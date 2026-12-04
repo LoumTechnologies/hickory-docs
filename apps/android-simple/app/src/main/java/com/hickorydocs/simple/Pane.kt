@@ -614,6 +614,7 @@ data class EditorReplacement(val from: Int, val to: Int, val text: String)
 fun editorReplacements(folds: List<SimpleFold>, tables: List<InlineTable>, source: String = "", diagrams: List<InlineDiagram> = emptyList(), equations: List<InlineEquation> = emptyList(), outputs: Map<Int, String> = emptyMap(), fontScale: Float = 1f,
     renderedEquations: List<InlineEquation> = emptyList(),
     markdown: List<MarkdownMarker> = emptyList(),
+    proseBreaks: List<Int> = emptyList(),
 ): List<EditorReplacement> {
     val tabs = mutableListOf<EditorReplacement>()
     var column = 0
@@ -634,7 +635,8 @@ fun editorReplacements(folds: List<SimpleFold>, tables: List<InlineTable>, sourc
         EditorReplacement(end, end, "\n ".repeat(kotlin.math.ceil(188f / (13f * fontScale.coerceAtLeast(.1f))).toInt() + 1))
     } }
     val equationText = renderedEquations.map { EditorReplacement(it.renderedFrom, it.renderedTo, " ") }
-    val candidates = outputSpace + math + equationText + diagrams.map { EditorReplacement(it.from, it.to, " \n".repeat(8) + " ") } + markdown.map { EditorReplacement(it.from, it.to, it.label) } + tabs + folds.map { EditorReplacement(it.from, it.to, " …") } + tables.map { EditorReplacement(it.from, it.to, " \n".repeat(it.displayRows - 1) + " ") }
+    val prose = proseBreaks.map { EditorReplacement(it - if (source.getOrNull(it - 1) == '\r') 1 else 0, it + 1, " ") }
+    val candidates = outputSpace + math + equationText + prose + diagrams.map { EditorReplacement(it.from, it.to, " \n".repeat(8) + " ") } + markdown.map { EditorReplacement(it.from, it.to, it.label) } + tabs + folds.map { EditorReplacement(it.from, it.to, " …") } + tables.map { EditorReplacement(it.from, it.to, " \n".repeat(it.displayRows - 1) + " ") }
     val result = mutableListOf<EditorReplacement>()
     for (item in candidates.sortedWith(compareBy<EditorReplacement> { it.from }.thenByDescending { it.to })) {
         if (result.lastOrNull()?.to?.let { it > item.from } != true) result.add(item)
@@ -998,7 +1000,7 @@ private fun TextLayoutResult.previewBounds(at: Int, length: Int): Pair<Float, Fl
     val blockLines = presentation.renderedBlockLines(selection.start.takeIf { selection.collapsed })
     val replacements = editorReplacements(folds, tables, source, diagrams, previews, outputs,
         fontScale = LocalDensity.current.fontScale, renderedEquations = renderedEquations,
-        markdown = blockLines.flatMap { it.markers })
+        markdown = blockLines.flatMap { it.markers }, proseBreaks = presentation.proseBreaks)
     val display = editorDisplay(source, replacements)
     var textLayout by remember(buffer) { mutableStateOf<TextLayoutResult?>(null) }
     // Observe the native text field's gestures without taking over its caret or IME.
@@ -1119,7 +1121,7 @@ private fun TextLayoutResult.previewBounds(at: Int, length: Int): Pair<Float, Fl
                     for (visual in first..last) {
                         val offset = editorSourceOffset(layout.getLineStart(visual), replacements)
                         if (layout.getLineStart(visual) != editorDisplayOffset(offset, replacements)) continue
-                        if (offset == 0 || source[offset - 1] == '\n') {
+                        if ((offset == 0 || source[offset - 1] == '\n') && offset - 1 !in presentation.proseBreaks) {
                             val logical = (if (inline.source == source) inlineLineAt(offset, inline.lineStarts) else source.take(offset).count { it == '\n' }) + 1
                             val baseline = layout.getLineBaseline(visual) - scroll.value + 8.dp.toPx()
                             drawContext.canvas.nativeCanvas.drawText(logical.toString(), size.width - 6.dp.toPx(), baseline, numberPaint)
@@ -1267,6 +1269,25 @@ private fun TextLayoutResult.previewBounds(at: Int, length: Int): Pair<Float, Fl
                             else -> SpanStyle(fontFamily = FontFamily.Monospace)
                         }
                         displaySpan(style, mark.from, mark.to)
+                        // A larger heading can share clearance with neighbouring
+                        // empty rows. The paragraph's baseline stays centred on
+                        // the usual 18sp row instead of moving following text.
+                        if (mark.kind == "heading" && mark.from > 0 && mark.to < source.length) {
+                            val previous = source.lastIndexOf('\n', mark.from - 2) + 1
+                            val following = source.indexOf('\n', mark.to)
+                            val followingEnd = if (following < 0) -1 else source.indexOf('\n', following + 1).let { if (it < 0) source.length else it }
+                            if (following >= 0 && source.substring(previous, mark.from - 1).isBlank() &&
+                                source.substring(following + 1, followingEnd).isBlank()) {
+                                val start = editorDisplayOffset(mark.from, replacements)
+                                val end = editorDisplayOffset(following + 1, replacements)
+                                if (start < end) addStyle(androidx.compose.ui.text.ParagraphStyle(
+                                    lineHeight = 18.sp,
+                                    lineHeightStyle = androidx.compose.ui.text.style.LineHeightStyle(
+                                        androidx.compose.ui.text.style.LineHeightStyle.Alignment.Center,
+                                        androidx.compose.ui.text.style.LineHeightStyle.Trim.None,
+                                        androidx.compose.ui.text.style.LineHeightStyle.Mode.Tight)), start, end)
+                            }
+                        }
                     }
                     val exposed = equations.firstOrNull { it.from == buffer.exposedEquation && it.displayBlock }
                     if (exposed != null) {

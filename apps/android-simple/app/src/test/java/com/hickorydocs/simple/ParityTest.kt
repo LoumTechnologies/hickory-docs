@@ -1594,6 +1594,16 @@ class ParityTest {
         assertEquals(source, snapshot.source)
     }
 
+    @Test fun authoredProseBreaksAreDisplayOnly() {
+        val source = "First row\ncontinues here.\n\n```text\ncode\nstays\n```\n"
+        val parsed = computeInlineMarkup(source, "book.md")
+        assertEquals(listOf(source.indexOf('\n')), parsed.proseBreaks)
+        val replacements = editorReplacements(emptyList(), emptyList(), source, proseBreaks = parsed.proseBreaks)
+        assertEquals(source.replaceFirst("\n", " "), editorDisplay(source, replacements))
+        assertEquals(source.indexOf("continues"), editorSourceOffset(source.indexOf("continues"), replacements))
+        assertEquals(source, parsed.source)
+    }
+
     @Test fun inlineMarkupKeepsSourceCoordinatesAndLiteralPayloads() {
         val source = "# Heading\r\n**bold** and `**literal**`\r\n| Name | Value |\r\n| --- | --- |\r\n| 😀 | a\\|b |\r\n```md\r\n# raw\r\n```\r\n<h:math>\r\nx^2\r\n</h:math>\r\n"
         val result = computeInlineMarkup(source, "source.md")

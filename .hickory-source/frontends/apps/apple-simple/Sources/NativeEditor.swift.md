@@ -1869,10 +1869,13 @@ private struct EquationLayout: Equatable {
         return range.length
     }
     func layoutManager(_ manager: NSLayoutManager, shouldUse action: NSLayoutManager.ControlCharacterAction, forControlCharacterAt index: Int) -> NSLayoutManager.ControlCharacterAction {
-        if equations.contains(where: { $0.range.location == index }) { return .whitespace }
+        if equations.contains(where: { $0.range.location == index }) || markdownGlyphs[index] == 32 { return .whitespace }
         return contains(index) ? .zeroAdvancement : action
     }
     func layoutManager(_ manager: NSLayoutManager, boundingBoxForControlGlyphAt glyphIndex: Int, for textContainer: NSTextContainer, proposedLineFragment proposedRect: CGRect, glyphPosition: CGPoint, characterIndex: Int) -> CGRect {
+        if markdownGlyphs[characterIndex] == 32 {
+            return CGRect(x: 0, y: 0, width: (" " as NSString).size(withAttributes: [.font: IDEEditorTheme.font]).width, height: 0)
+        }
         guard let equation = equations.first(where: { $0.range.location == characterIndex }) else { return .zero }
         return CGRect(origin: .zero, size: equation.size)
     }
@@ -1883,6 +1886,34 @@ private struct EquationLayout: Equatable {
         let characters = manager.characterRange(forGlyphRange: glyphs, actualGlyphRange: nil)
         let height = equations.filter { NSLocationInRange($0.range.location, characters) }.map(\.size.height).max() ?? 0
         let extra = max(0, height - rect.pointee.height)
+        // An isolated heading may draw beyond a normal row's bounds into the
+        // adjacent blank rows. Keep wrapped headings and equation previews
+        // at their natural height when the source offers no such clearance.
+        if extra == 0, let storage = manager.textStorage, characters.length > 0 {
+            let source = storage.string as NSString
+            let row = source.lineRange(for: characters)
+            let content = source.substring(with: row).trimmingCharacters(in: .newlines)
+            if characters.location == row.location, NSMaxRange(characters) >= row.location + content.utf16.count,
+               row.location > 0, NSMaxRange(row) < source.length,
+               let headingFont = storage.attribute(.font, at: row.location, effectiveRange: nil) as? FoldFont,
+               headingFont.pointSize > IDEEditorTheme.font.pointSize,
+               content.range(of: #"^#{1,6}\s+"#, options: .regularExpression) != nil,
+               source.substring(with: source.lineRange(for: NSRange(location: row.location - 1, length: 0))).trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+               source.substring(with: source.lineRange(for: NSRange(location: NSMaxRange(row), length: 0))).trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                #if os(macOS)
+                let normal = manager.defaultLineHeight(for: IDEEditorTheme.font)
+                #else
+                let normal = ceil(IDEEditorTheme.font.lineHeight)
+                #endif
+                let reduction = rect.pointee.height - normal
+                if reduction > 0 {
+                    rect.pointee.size.height = normal
+                    used.pointee.size.height = normal
+                    baselineOffset.pointee -= reduction / 2
+                    return true
+                }
+            }
+        }
         guard extra > 0 else { return false }
         rect.pointee.size.height += extra; used.pointee.size.height += extra
         baselineOffset.pointee += extra / 2
@@ -2297,6 +2328,7 @@ private struct EquationLayout: Equatable {
             let offset = manager.characterIndexForGlyph(at: range.location)
             guard !self.folding.contains(offset), offset == 0 || source.character(at: offset - 1) == 10 else { return }
             let line = lineNumber(at: offset)
+            if starts != nil, self.buffer.inlineMarkup.proseParagraphs.contains(where: { $0.contains(line) && line != $0.lowerBound }) { return }
             rows.append(DebugLine(line: line, y: rect.minY + origin.y - self.scroll.contentView.bounds.minY, height: rect.height))
         }
         // TextKit exposes a separate fragment for an empty document or trailing newline.
@@ -3259,6 +3291,7 @@ import UIKit
             let offset = manager.characterIndexForGlyph(at: range.location)
             guard !self.folding.contains(offset), offset == 0 || source.character(at: offset - 1) == 10 else { return }
             let line = starts.map { inlineLineAt(offset, starts: $0) } ?? source.substring(to: offset).filter { $0 == "\n" }.count
+            if starts != nil, self.buffer.inlineMarkup.proseParagraphs.contains(where: { $0.contains(line) && line != $0.lowerBound }) { return }
             rows.append(DebugLine(line: line, y: rect.minY + inset.top - self.text.contentOffset.y, height: rect.height))
         }
         if source.length == 0 || source.character(at: source.length - 1) == 10 {
@@ -4154,7 +4187,7 @@ content before updating the same view's source action.
         if opened.length > Self.retainedDraftThreshold || current.isRetained {
             buffer.retainSavedSource(ExactSourceText(opened))
         }
-        editor.wrapsSourceLines = rustParagraphWrappingEnabled || ProcessInfo.processInfo.environment["HICKORY_RUST_WRAP"] == "1"
+        editor.wrapsSourceLines = (rustParagraphWrappingEnabled && ["md", "markdown"].contains((buffer.file.path as NSString).pathExtension.lowercased())) || ProcessInfo.processInfo.environment["HICKORY_RUST_WRAP"] == "1"
         editor.documentUndoManager = UndoManager()
         _ = editor.setSelection(buffer.selection, reveal: false)
         editor.permitsEdit = { [weak self] in self?.canEdit == true }

@@ -198,6 +198,13 @@ extension InlineSnapshot {
         let activeRows = Set(active.map { $0.range.location })
         let activeQuotes = Set(active.compactMap(\.quoteStart))
         var glyphs: [Int: UInt16] = [:]
+        // TextKit's control-character delegate turns a classified prose newline
+        // into whitespace without replacing the stored source character.
+        for paragraph in proseParagraphs {
+            for line in paragraph.dropFirst() where line < lineStarts.count {
+                glyphs[lineStarts[line] - 1] = 32
+            }
+        }
         for line in blockLines where !activeRows.contains(line.range.location) {
             if let quote = line.quoteStart, activeQuotes.contains(quote) { continue }
             for marker in line.markers {
@@ -233,7 +240,7 @@ extension InlineSnapshot {
 
 struct InlineSnapshot: Sendable { var blockLines: [MarkdownBlockLine] = []; var diagrams: [InlineDiagram] = []; var source: String; var lineStarts: [Int] = [0]; var marks: [InlineMark] = []; var codeLines = IndexSet(); var cells: [InlineCell] = []; var equations: [InlineEquation] = []; var debug = InlineDebugContext(); var gridOverrides: [InlineTable] = []; var links: [InlineLink] = []; var proseParagraphs: [Range<Int>] = []; var syntaxCache = InlineSyntaxCache() }
 
-let rustParagraphWrappingEnabled = ProcessInfo.processInfo.environment["HICKORY_RUST_WRAP"] == "paragraph"
+let rustParagraphWrappingEnabled = ProcessInfo.processInfo.environment["HICKORY_RUST_WRAP"] != "0"
 // Tables are presentation ranges over the original source, never replacement text.
 struct InlineTable: Identifiable, Sendable {
     var range: NSRange; var rows: [[InlineCell]]
@@ -846,7 +853,7 @@ func computeInlineMarkup(_ source: String, path: String, formattingLimit: Int = 
     let taskMarker = try! NSRegularExpression(pattern: #"^\[([ xX])\](?=[ \t]|$)"#)
     let ruleMarker = try! NSRegularExpression(pattern: #"^ {0,3}(?:(?:-[ \t]*){3,}|(?:\*[ \t]*){3,}|(?:_[ \t]*){3,})$"#)
     let frontMatterEnd = rows.first?.trimmingCharacters(in: CharacterSet(charactersIn: "\u{feff}\r")) == "---"
-        ? rows.dropFirst().firstIndex { ["---", "..."].contains($0.trimmingCharacters(in: .whitespacesAndNewlines)) } : nil
+        ? (rows.dropFirst().firstIndex { ["---", "..."].contains($0.trimmingCharacters(in: .whitespacesAndNewlines)) } ?? rows.count) : nil
     let quoteFenceMarker = try! NSRegularExpression(pattern: #"^ {0,3}(`{3,}|~{3,})(.*)$"#)
     var quoteFence = ""
     var quoteRow = -2, quoteStart: Int?, listIndent: Int?, listRow = -2
@@ -995,7 +1002,10 @@ func computeInlineMarkup(_ source: String, path: String, formattingLimit: Int = 
         // container, list, hard break or other structural row leaves its
         // entire run on authored-line layout. Fences and payloads exit above.
         if rustParagraphWrappingEnabled {
-            proseLine = (frontMatterEnd.map { line > $0 } ?? true) && row.first?.isLetter == true
+            proseLine = (frontMatterEnd.map { line > $0 } ?? true) && row.first?.isWhitespace == false
+                && heading.firstMatch(in: row, range: all) == nil && quoteMarker.firstMatch(in: row, range: all) == nil
+                && listMarker.firstMatch(in: row, range: all) == nil && ruleMarker.firstMatch(in: row, range: all) == nil
+                && !row.allSatisfy { $0 == "=" || $0 == "-" || $0.isWhitespace }
                 && !row.hasSuffix("  ") && !row.hasSuffix("\\")
                 && !row.contains("|") && !row.contains("<") && !isSeparator && !nextSeparator && !table
         }
@@ -1088,7 +1098,7 @@ fun InlineSnapshot.renderedBlockLines(caret: Int?): List<MarkdownBlockLine> {
 }
 
 data class InlineSnapshot(val source: String, val lineStarts: List<Int> = listOf(0), val marks: List<InlineMark> = emptyList(), val cells: List<InlineCell> = emptyList(), val equations: List<InlineEquation> = emptyList(), val debug: InlineDebugContext = InlineDebugContext(), val diagrams: List<InlineDiagram> = emptyList(), val gridOverrides: List<InlineTable> = emptyList(), val links: List<InlineLink> = emptyList(),
-    val blockLines: List<MarkdownBlockLine> = emptyList())
+    val blockLines: List<MarkdownBlockLine> = emptyList(), val proseBreaks: List<Int> = emptyList())
 // Keep source offsets authoritative while the field displays a grid-sized placeholder.
 data class InlineTable(val from: Int, val to: Int, val rows: List<List<InlineCell>>, val visibleRows: Int? = null) {
     val displayRows: Int get() = visibleRows ?: maxOf(22, minOf(32, rows.size * 2 + 10))
@@ -1516,11 +1526,14 @@ fun computeInlineMarkup(source: String, path: String, recordedMessage: Boolean =
     val taskMarker = Regex("""^\[([ xX])\](?=[ \t]|$)""")
     val ruleMarker = Regex("""^ {0,3}(?:(?:-[ \t]*){3,}|(?:\*[ \t]*){3,}|(?:_[ \t]*){3,})$""")
     val frontMatterEnd = if (rows.first().trim('\uFEFF', '\r') == "---")
-        (1 until rows.size).firstOrNull { rows[it].trim() in listOf("---", "...") } ?: -1 else -1
+        (1 until rows.size).firstOrNull { rows[it].trim() in listOf("---", "...") } ?: rows.size else -1
     val blockLines = mutableListOf<MarkdownBlockLine>()
     val quoteFenceMarker = Regex("^ {0,3}(`{3,}|~{3,})(.*)$")
     var quoteFence = ""
     var quoteRow = -2; var quoteStart = 0; var listRow = -2; var listIndent = 0
+    // Classify only complete prose rows after structural payload/fence checks.
+    // A replacement consumes the newline alone, never the authored text.
+    val proseRows = BooleanArray(rows.size)
     rows.forEachIndexed { line, rawRow ->
         val row = rawRow.removeSuffix("\r")
         val start = offset; offset += rawRow.length + 1; val trimmed = row.trim()
@@ -1615,11 +1628,25 @@ fun computeInlineMarkup(source: String, path: String, recordedMessage: Boolean =
         }
         val isSeparator = separator.matches(row); val nextSeparator = rows.getOrNull(line + 1)?.let { separator.matches(it) } == true
         if (nextSeparator || table && row.contains('|')) { table = true; if (!isSeparator) cells.addAll(inlineCells(row, line, start)) } else if (!isSeparator) table = false
+        proseRows[line] = line > frontMatterEnd && row.firstOrNull()?.isWhitespace() == false &&
+            heading.find(row) == null && quoteMarker.find(row) == null && listMarker.find(row) == null &&
+            !ruleMarker.matches(row) && !row.all { it == '=' || it == '-' || it.isWhitespace() } &&
+            !row.contains('|') && !row.contains('<') && !row.contains('`') && !row.contains('$') &&
+            !isSeparator && !nextSeparator && !table && !row.endsWith("  ") && !row.endsWith("\\")
+    }
+    val proseBreaks = mutableListOf<Int>()
+    var first = 0
+    for (end in 0..rows.size) {
+        if (end < rows.size && rows[end].isNotBlank()) continue
+        if ((first until end).all { proseRows[it] }) {
+            for (line in first + 1 until end) proseBreaks.add(starts[line] - 1)
+        }
+        first = end + 1
     }
     val patchMarks = debug.code.flatMap { (line, target) ->
         if (rows.getOrNull(line)?.startsWith('+') == true) inlineSyntaxMarks(rows[line].drop(1), target).map { it.copy(from = it.from + starts[line] + 1, to = it.to + starts[line] + 1) } else emptyList()
     }
-    return InlineSnapshot(source, starts, marks + inlineSyntaxMarks(source, path) + patchMarks, cells, equations, debug, inlineDiagrams(source), links = links, blockLines = blockLines)
+    return InlineSnapshot(source, starts, marks + inlineSyntaxMarks(source, path) + patchMarks, cells, equations, debug, inlineDiagrams(source), links = links, blockLines = blockLines, proseBreaks = proseBreaks)
 }
 
 fun inlineTableAttribute(name: String, table: InlineTable, source: String): String? {

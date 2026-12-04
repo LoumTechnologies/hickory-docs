@@ -68,6 +68,13 @@ extension InlineSnapshot {
         let activeRows = Set(active.map { $0.range.location })
         let activeQuotes = Set(active.compactMap(\.quoteStart))
         var glyphs: [Int: UInt16] = [:]
+        // TextKit's control-character delegate turns a classified prose newline
+        // into whitespace without replacing the stored source character.
+        for paragraph in proseParagraphs {
+            for line in paragraph.dropFirst() where line < lineStarts.count {
+                glyphs[lineStarts[line] - 1] = 32
+            }
+        }
         for line in blockLines where !activeRows.contains(line.range.location) {
             if let quote = line.quoteStart, activeQuotes.contains(quote) { continue }
             for marker in line.markers {
@@ -103,7 +110,7 @@ extension InlineSnapshot {
 
 struct InlineSnapshot: Sendable { var blockLines: [MarkdownBlockLine] = []; var diagrams: [InlineDiagram] = []; var source: String; var lineStarts: [Int] = [0]; var marks: [InlineMark] = []; var codeLines = IndexSet(); var cells: [InlineCell] = []; var equations: [InlineEquation] = []; var debug = InlineDebugContext(); var gridOverrides: [InlineTable] = []; var links: [InlineLink] = []; var proseParagraphs: [Range<Int>] = []; var syntaxCache = InlineSyntaxCache() }
 
-let rustParagraphWrappingEnabled = ProcessInfo.processInfo.environment["HICKORY_RUST_WRAP"] == "paragraph"
+let rustParagraphWrappingEnabled = ProcessInfo.processInfo.environment["HICKORY_RUST_WRAP"] != "0"
 // Tables are presentation ranges over the original source, never replacement text.
 struct InlineTable: Identifiable, Sendable {
     var range: NSRange; var rows: [[InlineCell]]
@@ -716,7 +723,7 @@ func computeInlineMarkup(_ source: String, path: String, formattingLimit: Int = 
     let taskMarker = try! NSRegularExpression(pattern: #"^\[([ xX])\](?=[ \t]|$)"#)
     let ruleMarker = try! NSRegularExpression(pattern: #"^ {0,3}(?:(?:-[ \t]*){3,}|(?:\*[ \t]*){3,}|(?:_[ \t]*){3,})$"#)
     let frontMatterEnd = rows.first?.trimmingCharacters(in: CharacterSet(charactersIn: "\u{feff}\r")) == "---"
-        ? rows.dropFirst().firstIndex { ["---", "..."].contains($0.trimmingCharacters(in: .whitespacesAndNewlines)) } : nil
+        ? (rows.dropFirst().firstIndex { ["---", "..."].contains($0.trimmingCharacters(in: .whitespacesAndNewlines)) } ?? rows.count) : nil
     let quoteFenceMarker = try! NSRegularExpression(pattern: #"^ {0,3}(`{3,}|~{3,})(.*)$"#)
     var quoteFence = ""
     var quoteRow = -2, quoteStart: Int?, listIndent: Int?, listRow = -2
@@ -865,7 +872,10 @@ func computeInlineMarkup(_ source: String, path: String, formattingLimit: Int = 
         // container, list, hard break or other structural row leaves its
         // entire run on authored-line layout. Fences and payloads exit above.
         if rustParagraphWrappingEnabled {
-            proseLine = (frontMatterEnd.map { line > $0 } ?? true) && row.first?.isLetter == true
+            proseLine = (frontMatterEnd.map { line > $0 } ?? true) && row.first?.isWhitespace == false
+                && heading.firstMatch(in: row, range: all) == nil && quoteMarker.firstMatch(in: row, range: all) == nil
+                && listMarker.firstMatch(in: row, range: all) == nil && ruleMarker.firstMatch(in: row, range: all) == nil
+                && !row.allSatisfy { $0 == "=" || $0 == "-" || $0.isWhitespace }
                 && !row.hasSuffix("  ") && !row.hasSuffix("\\")
                 && !row.contains("|") && !row.contains("<") && !isSeparator && !nextSeparator && !table
         }
