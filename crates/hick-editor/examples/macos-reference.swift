@@ -2101,6 +2101,13 @@ extension AppKitReference {
         guard joined(), editor.setSelection(NSRange(location: second.lowerBound, length: 0)) else {
             throw CaptureError.editBoundary("continued prose after typing at the authored line start")
         }
+        guard editor.setSelection(NSRange(location: second.lowerBound + 2, length: 0)) else { throw CaptureError.focus }
+        editor.insertText("\n", replacementRange: NSRange(location: NSNotFound, length: 0))
+        guard joined(), !editor.visibleSourceRows().contains(where: { $0.line == 2 }),
+              editor.replayUndo(redo: false), joined(),
+              editor.setSelection(NSRange(location: second.lowerBound, length: 0)) else {
+            throw CaptureError.editBoundary("keep paragraph flowing when Enter inserts a soft break")
+        }
         editor.insertText("# ", replacementRange: NSRange(location: NSNotFound, length: 0))
         guard !joined() else { throw CaptureError.editBoundary("possible heading at the authored line start") }
         print("AppKit kept authored prose joined through typing, Undo, Redo and geometry queries, then accepted the current paragraph index.")

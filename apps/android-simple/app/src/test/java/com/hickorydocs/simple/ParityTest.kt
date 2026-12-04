@@ -1602,6 +1602,10 @@ class ParityTest {
         assertEquals(source.replaceFirst("\n", " "), editorDisplay(source, replacements))
         assertEquals(source.indexOf("continues"), editorSourceOffset(source.indexOf("continues"), replacements))
         assertEquals(source, parsed.source)
+        val changed = "First row\ncontinues\n here.\n\n```text\ncode\nstays\n```\n"
+        val pending = tablePresentation(parsed, changed)
+        assertEquals(listOf(changed.indexOf('\n'), changed.indexOf('\n', changed.indexOf('\n') + 1)), pending.proseBreaks)
+        assertEquals(changed, pending.source)
     }
 
     @Test fun inlineMarkupKeepsSourceCoordinatesAndLiteralPayloads() {

@@ -6197,19 +6197,41 @@ viewport or adding entries to the visible fragment cache.
         applyEdit(range, in: base, text: text, restoring: selection, preserveViewport: preserveViewport)
     }
 
+    // Preserve the reading projection during the input transaction, not
+    // after the asynchronous markup scan. Only the touched paragraph needs
+    // local classification; unrelated paragraphs translate by the line delta.
     private func visibleProseAfterEdit(_ range: Range<Int>, in base: RustEditorSnapshot,
                                        removed: String, inserted: String) -> [Range<Int>] {
-        guard wrapsSourceLines, !wrappedParagraphEnds.isEmpty,
-              !removed.contains(where: \.isNewline), !inserted.contains(where: \.isNewline),
-              let line = base.line(at: range.lowerBound), let authored = base.line(line) else { return [] }
-        let insideLine = range.lowerBound > authored.lowerBound && range.upperBound <= authored.upperBound
-        let startsWithLetter = range.isEmpty && range.lowerBound == authored.lowerBound && inserted.first?.isLetter == true
-        return wrappedParagraphEnds.keys.sorted().compactMap { first in
-            guard let end = wrappedParagraphEnds[first], end - first > 1 else { return nil }
-            let lines = first..<end
-            guard !lines.contains(line) || insideLine || startsWithLetter else { return nil }
-            return lines
+        guard wrapsSourceLines, !wrappedParagraphEnds.isEmpty else { return [] }
+        let delta = inserted.utf16.filter { $0 == 10 }.count - removed.utf16.filter { $0 == 10 }.count
+        var retained: [Range<Int>] = []
+        for first in wrappedParagraphEnds.keys.sorted() {
+            guard let end = wrappedParagraphEnds[first], end - first > 1,
+                  let head = base.line(first), let tail = base.line(end - 1) else { continue }
+            let span = head.lowerBound..<tail.upperBound
+            if span.upperBound <= range.lowerBound { retained.append(first..<end); continue }
+            if range.upperBound < span.lowerBound { retained.append((first + delta)..<(end + delta)); continue }
+            guard span.lowerBound <= range.lowerBound, range.upperBound < span.upperBound,
+                  let original = base.string(in: span), original.utf16.count + inserted.utf16.count <= 8192 else { continue }
+            let fresh = (original as NSString).replacingCharacters(in: NSRange(location: range.lowerBound - span.lowerBound, length: range.count), with: inserted)
+            var start: Int? = nil
+            func flush(_ line: Int) {
+                if let start, line - start > 1 { retained.append(start..<line) }
+                start = nil
+            }
+            let rows = fresh.components(separatedBy: "\n")
+            for (index, raw) in rows.enumerated() {
+                let row = raw.hasSuffix("\r") ? String(raw.dropLast()) : raw
+                let line = first + index
+                let trimmed = row.trimmingCharacters(in: .whitespaces)
+                if trimmed.isEmpty || row.range(of: #"^\s*(?:#|>|[+*-]\s|[0-9]+[.)]\s|[`~]{3}|<|[-=_*]{3})"#, options: .regularExpression) != nil ||
+                    row.contains("|") || row.contains("<") || row.hasSuffix("  ") || row.hasSuffix("\\") {
+                    flush(line)
+                } else if start == nil { start = line }
+            }
+            flush(first + rows.count)
         }
+        return retained
     }
 
     private func applyEdit(_ range: Range<Int>, in base: RustEditorSnapshot,
@@ -12620,6 +12642,13 @@ extension AppKitReference {
         editor.insertText("Y", replacementRange: NSRange(location: NSNotFound, length: 0))
         guard joined(), editor.setSelection(NSRange(location: second.lowerBound, length: 0)) else {
             throw CaptureError.editBoundary("continued prose after typing at the authored line start")
+        }
+        guard editor.setSelection(NSRange(location: second.lowerBound + 2, length: 0)) else { throw CaptureError.focus }
+        editor.insertText("\n", replacementRange: NSRange(location: NSNotFound, length: 0))
+        guard joined(), !editor.visibleSourceRows().contains(where: { $0.line == 2 }),
+              editor.replayUndo(redo: false), joined(),
+              editor.setSelection(NSRange(location: second.lowerBound, length: 0)) else {
+            throw CaptureError.editBoundary("keep paragraph flowing when Enter inserts a soft break")
         }
         editor.insertText("# ", replacementRange: NSRange(location: NSNotFound, length: 0))
         guard !joined() else { throw CaptureError.editBoundary("possible heading at the authored line start") }

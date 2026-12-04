@@ -183,8 +183,14 @@ async function verifyProseEdit() {
     assert.equal(await field.inputValue(), original.replace("cc", "cXc"));
     await field.press("Enter");
     assert.equal(await read(), edited.replace("cXc", "cX\r\nc"));
-    assert.ok((await field.inputValue()).startsWith("aa bb\ncX\nc dddd\neeeeee"));
-    console.log(`${engine}: retained a folded paragraph during typing, Undo and Redo, then retired it for a new authored line.`);
+    assert.equal(await field.inputValue(), original.replace("cc", "cX c"));
+    // An edit in the next paragraph must not drop the first paragraph's layout.
+    await field.evaluate(input => input.setSelectionRange(input.value.length, input.value.length));
+    await field.press("Enter");
+    assert.ok((await field.inputValue()).startsWith(original.replace("cc", "cX c")));
+    assert.ok((await read()).endsWith("The next paragraph.\r\n"));
+
+    console.log(`${engine}: retained a folded paragraph during typing, Undo and Redo, and kept it joined when Enter inserted a soft break.`);
   } finally {
     await page.close();
   }

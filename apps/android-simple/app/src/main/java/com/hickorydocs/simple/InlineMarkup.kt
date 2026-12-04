@@ -46,7 +46,7 @@ data class InlineTable(val from: Int, val to: Int, val rows: List<List<InlineCel
 fun tablePresentation(snapshot: InlineSnapshot, source: String): InlineSnapshot {
     if (snapshot.source == source) return snapshot
     if (snapshot.cells.isEmpty() && snapshot.gridOverrides.isEmpty() && snapshot.diagrams.isEmpty() &&
-        snapshot.equations.isEmpty() && snapshot.marks.isEmpty() && snapshot.blockLines.isEmpty()) return InlineSnapshot(source)
+        snapshot.equations.isEmpty() && snapshot.marks.isEmpty() && snapshot.blockLines.isEmpty() && snapshot.proseBreaks.isEmpty()) return InlineSnapshot(source)
     val old = snapshot.source
     var prefix = 0; var suffix = 0
     while (prefix < minOf(old.length, source.length) && old[prefix] == source[prefix]) prefix++
@@ -101,8 +101,30 @@ fun tablePresentation(snapshot: InlineSnapshot, source: String): InlineSnapshot 
         line.copy(from = line.from + offset, to = line.to + offset, quoteStart = line.quoteStart?.plus(offset),
             markers = line.markers.map { it.copy(from = it.from + offset, to = it.to + offset) })
     }
+    // Rebase the existing joins rather than showing hard lines until parsing
+    // catches up. New soft breaks inside an existing paragraph join immediately.
+    val breaks = mutableSetOf<Int>()
+    fun ordinary(row: String): Boolean = row.isNotBlank() &&
+        !Regex("""^\s*(?:#|>|[+*-]\s|[0-9]+[.)]\s|[`~]{3}|<|[-=_*]{3})""").containsMatchIn(row) &&
+        !row.contains('|') && !row.contains('<') && !row.endsWith("  ") && !row.endsWith("\\")
+    fun retain(at: Int) {
+        if (source.getOrNull(at) != '\n') return
+        val before = source.lastIndexOf('\n', at - 1) + 1
+        val after = source.indexOf('\n', at + 1).let { if (it < 0) source.length else it }
+        if (ordinary(source.substring(before, at).removeSuffix("\r")) &&
+            ordinary(source.substring(at + 1, after).removeSuffix("\r"))) breaks.add(at)
+    }
+    for (at in snapshot.proseBreaks) {
+        if (at < prefix) retain(at)
+        else if (at >= end) retain(at + delta)
+    }
+    val previousBreak = old.lastIndexOf('\n', prefix - 1)
+    val followingBreak = old.indexOf('\n', end)
+    if (previousBreak in snapshot.proseBreaks || followingBreak in snapshot.proseBreaks) {
+        for (at in prefix until end + delta) retain(at)
+    }
     return InlineSnapshot(source, lineStarts = starts, cells = cells, diagrams = diagrams,
-        gridOverrides = grids, equations = equations, marks = marks, blockLines = blocks)
+        gridOverrides = grids, equations = equations, marks = marks, blockLines = blocks, proseBreaks = breaks.sorted())
 }
 fun inlineTables(snapshot: InlineSnapshot): List<InlineTable> {
     val lines = snapshot.cells.filter { it.format == "markdown" }.groupBy { it.line }

@@ -2303,7 +2303,7 @@ private struct EquationLayout: Equatable {
         let visible = text.visibleRect.offsetBy(dx: -origin.x, dy: -origin.y)
         let glyphs = manager.glyphRange(forBoundingRect: visible, in: container)
         let visibleCharacters = manager.characterRange(forGlyphRange: glyphs, actualGlyphRange: nil)
-        let starts = exactUTF8(buffer.inlineMarkup.source, source as String) ? buffer.inlineMarkup.lineStarts : nil
+        let starts = exactUTF8(tableSnapshot.source, source as String) ? tableSnapshot.lineStarts : nil
         // Until the parse provides its line index, read the prefix once in
         // UTF-16 order for all visible rows. CRLF still contains one LF unit.
         var scanned = 0
@@ -2328,7 +2328,7 @@ private struct EquationLayout: Equatable {
             let offset = manager.characterIndexForGlyph(at: range.location)
             guard !self.folding.contains(offset), offset == 0 || source.character(at: offset - 1) == 10 else { return }
             let line = lineNumber(at: offset)
-            if starts != nil, self.buffer.inlineMarkup.proseParagraphs.contains(where: { $0.contains(line) && line != $0.lowerBound }) { return }
+            if starts != nil, self.tableSnapshot.proseParagraphs.contains(where: { $0.contains(line) && line != $0.lowerBound }) { return }
             rows.append(DebugLine(line: line, y: rect.minY + origin.y - self.scroll.contentView.bounds.minY, height: rect.height))
         }
         // TextKit exposes a separate fragment for an empty document or trailing newline.
@@ -3280,13 +3280,13 @@ import UIKit
         manager.ensureLayout(forBoundingRect: visible, in: container)
         let glyphs = manager.glyphRange(forBoundingRect: visible, in: container)
         let visibleCharacters = manager.characterRange(forGlyphRange: glyphs, actualGlyphRange: nil)
-        let starts = exactUTF8(buffer.inlineMarkup.source,source as String) ? buffer.inlineMarkup.lineStarts : nil
+        let starts = exactUTF8(tableSnapshot.source,source as String) ? tableSnapshot.lineStarts : nil
         var rows: [DebugLine] = []
         manager.enumerateLineFragments(forGlyphRange: glyphs) { rect, _, _, range, _ in
             let offset = manager.characterIndexForGlyph(at: range.location)
             guard !self.folding.contains(offset), offset == 0 || source.character(at: offset - 1) == 10 else { return }
             let line = starts.map { inlineLineAt(offset, starts: $0) } ?? source.substring(to: offset).filter { $0 == "\n" }.count
-            if starts != nil, self.buffer.inlineMarkup.proseParagraphs.contains(where: { $0.contains(line) && line != $0.lowerBound }) { return }
+            if starts != nil, self.tableSnapshot.proseParagraphs.contains(where: { $0.contains(line) && line != $0.lowerBound }) { return }
             rows.append(DebugLine(line: line, y: rect.minY + inset.top - self.text.contentOffset.y, height: rect.height))
         }
         if source.length == 0 || source.character(at: source.length - 1) == 10 {

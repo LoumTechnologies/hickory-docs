@@ -559,23 +559,40 @@ function mount(buffer: EditorDocument, viewport: HTMLDivElement, spacer: HTMLDiv
     return seam ? seam.start + Number(seam.offset !== 0) : local;
   }
 
+  // A source edit is not a reason to discard the paragraph layout. Map
+  // unaffected paragraphs immediately; only reclassify the edited paragraph
+  // locally while its authoritative Markdown parse runs in the worker.
   function visibleParagraphsAfterEdit(edits: readonly (SourceReplacement & { expected: string })[]) {
     if (softWrap !== "prose" || !paragraphs?.length || edits.length !== 1) return undefined;
     const edit = edits[0];
-    if (/[\r\n]/.test(edit.expected) || /[\r\n]/.test(edit.text)) return undefined;
     const delta = edit.text.length - (edit.end - edit.start);
-    const changedLine = snapshot.line(snapshot.lineAt(edit.start) ?? -1);
-    const insideLine = changedLine && edit.start > changedLine.start && edit.end <= contentEnd(changedLine);
     const carried: Span[] = [];
-    for (let line = window.first; line <= window.last; line++) {
-      const group = paragraphAt(line);
-      if (!group) continue;
-      line = group.last;
-      if (group.end < edit.start) carried.push({ start: group.start, end: group.end });
-      else if (edit.start < group.start && edit.end <= group.start) {
-        carried.push({ start: group.start + delta, end: group.end + delta });
-      } else if (insideLine && group.start < edit.start && edit.end <= group.end && group.end + delta - group.start <= 2048) {
-        carried.push({ start: group.start, end: group.end + delta });
+    for (const group of paragraphs) {
+      if (group.end < edit.start) carried.push(group);
+      else if (edit.end < group.start) carried.push({ start: group.start + delta, end: group.end + delta });
+      else if (group.start <= edit.start && edit.end <= group.end) {
+        const old = snapshot.read(group);
+        if (old === undefined || group.end + delta - group.start > 2048) continue;
+        const fresh = old.slice(0, edit.start - group.start) + edit.text + old.slice(edit.end - group.start);
+        let start = 0, at = 0, count = 0, last = 0;
+        const flush = () => {
+          if (count > 1) carried.push({ start: group.start + start, end: group.start + last });
+          count = 0;
+        };
+        for (const raw of fresh.split("\n")) {
+          const row = raw.replace(/\r$/, "");
+          // Structural and explicit breaks are never provisionally joined.
+          if (!row.trim() || /^\s*(?:#|>|[+*-]\s|\d+[.)]\s|[`~]{3}|<|[-=_*]{3})/.test(row) ||
+              /[|<]/.test(row) || (/[\r\n]/.test(edit.text + edit.expected) && /(?: {2}|\\)$/.test(row))) flush();
+          else {
+            if (!count) start = at;
+            count++;
+            last = at + row.length;
+            if (count === 16) flush();
+          }
+          at += raw.length + 1;
+        }
+        flush();
       }
     }
     return carried.length ? carried : undefined;

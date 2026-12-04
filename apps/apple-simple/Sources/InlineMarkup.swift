@@ -143,7 +143,7 @@ struct InlinePresentationChange {
 func tablePresentation(_ snapshot: InlineSnapshot, source: String) -> InlineSnapshot {
     if exactUTF8(snapshot.source,source) { return snapshot }
     guard !snapshot.cells.isEmpty || !snapshot.gridOverrides.isEmpty || !snapshot.diagrams.isEmpty ||
-          !snapshot.equations.isEmpty || !snapshot.marks.isEmpty || !snapshot.blockLines.isEmpty else {
+          !snapshot.equations.isEmpty || !snapshot.marks.isEmpty || !snapshot.blockLines.isEmpty || !snapshot.proseParagraphs.isEmpty else {
         return InlineSnapshot(source: source)
     }
     let text = source as NSString
@@ -169,6 +169,32 @@ func tablePresentation(_ snapshot: InlineSnapshot, source: String) -> InlineSnap
         return table.range.length > 0 ? table : nil
     }
     for (index, char) in new.enumerated() where char == 10 { result.lineStarts.append(index + 1) }
+    // Keep previously classified prose flowing while the new scan is pending.
+    // Recheck only affected rows; these provisional ranges are display-only.
+    let oldCount = old.length
+    for paragraph in snapshot.proseParagraphs {
+        guard paragraph.lowerBound < snapshot.lineStarts.count else { continue }
+        let start = snapshot.lineStarts[paragraph.lowerBound]
+        let stop = paragraph.upperBound < snapshot.lineStarts.count ? snapshot.lineStarts[paragraph.upperBound] : oldCount
+        let mappedStart = start <= prefix ? start : start >= end ? start + delta : prefix
+        let mappedStop = stop <= prefix ? stop : stop >= end ? stop + delta : prefix
+        guard mappedStart < mappedStop, mappedStart >= 0, mappedStop <= text.length else { continue }
+        let first = inlineLineAt(mappedStart, starts: result.lineStarts)
+        let last = inlineLineAt(mappedStop - 1, starts: result.lineStarts)
+        var run: Int?
+        for line in first...last {
+            let from = result.lineStarts[line]
+            let to = line + 1 < result.lineStarts.count ? result.lineStarts[line + 1] : text.length
+            let row = text.substring(with: NSRange(location: from, length: to - from)).trimmingCharacters(in: .newlines)
+            let ordinary = !row.trimmingCharacters(in: .whitespaces).isEmpty &&
+                row.range(of: #"^\s*(?:#|>|[+*-]\s|[0-9]+[.)]\s|[`~]{3}|<|[-=_*]{3})"#, options: .regularExpression) == nil &&
+                !row.contains("|") && !row.contains("<") && !row.hasSuffix("  ") && !row.hasSuffix("\\")
+            if ordinary { if run == nil { run = line } }
+            else { if let run, line - run > 1 { result.proseParagraphs.append(run..<line) }; run = nil }
+        }
+        if let run, last + 1 - run > 1 { result.proseParagraphs.append(run..<(last + 1)) }
+    }
+
     result.cells = snapshot.cells.compactMap { cell in
         var cell = cell
         if NSMaxRange(cell.range) <= prefix { }

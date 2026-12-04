@@ -273,7 +273,7 @@ struct InlinePresentationChange {
 func tablePresentation(_ snapshot: InlineSnapshot, source: String) -> InlineSnapshot {
     if exactUTF8(snapshot.source,source) { return snapshot }
     guard !snapshot.cells.isEmpty || !snapshot.gridOverrides.isEmpty || !snapshot.diagrams.isEmpty ||
-          !snapshot.equations.isEmpty || !snapshot.marks.isEmpty || !snapshot.blockLines.isEmpty else {
+          !snapshot.equations.isEmpty || !snapshot.marks.isEmpty || !snapshot.blockLines.isEmpty || !snapshot.proseParagraphs.isEmpty else {
         return InlineSnapshot(source: source)
     }
     let text = source as NSString
@@ -299,6 +299,32 @@ func tablePresentation(_ snapshot: InlineSnapshot, source: String) -> InlineSnap
         return table.range.length > 0 ? table : nil
     }
     for (index, char) in new.enumerated() where char == 10 { result.lineStarts.append(index + 1) }
+    // Keep previously classified prose flowing while the new scan is pending.
+    // Recheck only affected rows; these provisional ranges are display-only.
+    let oldCount = old.length
+    for paragraph in snapshot.proseParagraphs {
+        guard paragraph.lowerBound < snapshot.lineStarts.count else { continue }
+        let start = snapshot.lineStarts[paragraph.lowerBound]
+        let stop = paragraph.upperBound < snapshot.lineStarts.count ? snapshot.lineStarts[paragraph.upperBound] : oldCount
+        let mappedStart = start <= prefix ? start : start >= end ? start + delta : prefix
+        let mappedStop = stop <= prefix ? stop : stop >= end ? stop + delta : prefix
+        guard mappedStart < mappedStop, mappedStart >= 0, mappedStop <= text.length else { continue }
+        let first = inlineLineAt(mappedStart, starts: result.lineStarts)
+        let last = inlineLineAt(mappedStop - 1, starts: result.lineStarts)
+        var run: Int?
+        for line in first...last {
+            let from = result.lineStarts[line]
+            let to = line + 1 < result.lineStarts.count ? result.lineStarts[line + 1] : text.length
+            let row = text.substring(with: NSRange(location: from, length: to - from)).trimmingCharacters(in: .newlines)
+            let ordinary = !row.trimmingCharacters(in: .whitespaces).isEmpty &&
+                row.range(of: #"^\s*(?:#|>|[+*-]\s|[0-9]+[.)]\s|[`~]{3}|<|[-=_*]{3})"#, options: .regularExpression) == nil &&
+                !row.contains("|") && !row.contains("<") && !row.hasSuffix("  ") && !row.hasSuffix("\\")
+            if ordinary { if run == nil { run = line } }
+            else { if let run, line - run > 1 { result.proseParagraphs.append(run..<line) }; run = nil }
+        }
+        if let run, last + 1 - run > 1 { result.proseParagraphs.append(run..<(last + 1)) }
+    }
+
     result.cells = snapshot.cells.compactMap { cell in
         var cell = cell
         if NSMaxRange(cell.range) <= prefix { }
@@ -1106,7 +1132,7 @@ data class InlineTable(val from: Int, val to: Int, val rows: List<List<InlineCel
 fun tablePresentation(snapshot: InlineSnapshot, source: String): InlineSnapshot {
     if (snapshot.source == source) return snapshot
     if (snapshot.cells.isEmpty() && snapshot.gridOverrides.isEmpty() && snapshot.diagrams.isEmpty() &&
-        snapshot.equations.isEmpty() && snapshot.marks.isEmpty() && snapshot.blockLines.isEmpty()) return InlineSnapshot(source)
+        snapshot.equations.isEmpty() && snapshot.marks.isEmpty() && snapshot.blockLines.isEmpty() && snapshot.proseBreaks.isEmpty()) return InlineSnapshot(source)
     val old = snapshot.source
     var prefix = 0; var suffix = 0
     while (prefix < minOf(old.length, source.length) && old[prefix] == source[prefix]) prefix++
@@ -1161,8 +1187,30 @@ fun tablePresentation(snapshot: InlineSnapshot, source: String): InlineSnapshot 
         line.copy(from = line.from + offset, to = line.to + offset, quoteStart = line.quoteStart?.plus(offset),
             markers = line.markers.map { it.copy(from = it.from + offset, to = it.to + offset) })
     }
+    // Rebase the existing joins rather than showing hard lines until parsing
+    // catches up. New soft breaks inside an existing paragraph join immediately.
+    val breaks = mutableSetOf<Int>()
+    fun ordinary(row: String): Boolean = row.isNotBlank() &&
+        !Regex("""^\s*(?:#|>|[+*-]\s|[0-9]+[.)]\s|[`~]{3}|<|[-=_*]{3})""").containsMatchIn(row) &&
+        !row.contains('|') && !row.contains('<') && !row.endsWith("  ") && !row.endsWith("\\")
+    fun retain(at: Int) {
+        if (source.getOrNull(at) != '\n') return
+        val before = source.lastIndexOf('\n', at - 1) + 1
+        val after = source.indexOf('\n', at + 1).let { if (it < 0) source.length else it }
+        if (ordinary(source.substring(before, at).removeSuffix("\r")) &&
+            ordinary(source.substring(at + 1, after).removeSuffix("\r"))) breaks.add(at)
+    }
+    for (at in snapshot.proseBreaks) {
+        if (at < prefix) retain(at)
+        else if (at >= end) retain(at + delta)
+    }
+    val previousBreak = old.lastIndexOf('\n', prefix - 1)
+    val followingBreak = old.indexOf('\n', end)
+    if (previousBreak in snapshot.proseBreaks || followingBreak in snapshot.proseBreaks) {
+        for (at in prefix until end + delta) retain(at)
+    }
     return InlineSnapshot(source, lineStarts = starts, cells = cells, diagrams = diagrams,
-        gridOverrides = grids, equations = equations, marks = marks, blockLines = blocks)
+        gridOverrides = grids, equations = equations, marks = marks, blockLines = blocks, proseBreaks = breaks.sorted())
 }
 fun inlineTables(snapshot: InlineSnapshot): List<InlineTable> {
     val lines = snapshot.cells.filter { it.format == "markdown" }.groupBy { it.line }
