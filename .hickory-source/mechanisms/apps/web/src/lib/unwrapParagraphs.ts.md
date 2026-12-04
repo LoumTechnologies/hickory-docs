@@ -25,10 +25,12 @@ export const UNWRAP_PARAGRAPHS_KEY = "hickory.unwrapParagraphs";
 <a id="f-287fdbcc749d-loadUnwrapParagraphs"></a>
 ### `loadUnwrapParagraphs`
 
+The reading projection now flows paragraphs without editing the document. Only an explicit opt-in should rewrite source soft breaks. Preserve a previously specified preference.
+
 <storycode:copy id="f-287fdbcc749d-loadUnwrapParagraphs">
 export function loadUnwrapParagraphs(): boolean {
-  return typeof localStorage === "undefined" ||
-    localStorage.getItem(UNWRAP_PARAGRAPHS_KEY) !== "false";
+  return typeof localStorage !== "undefined" &&
+    localStorage.getItem(UNWRAP_PARAGRAPHS_KEY) === "true";
 }
 
 </storycode:copy>

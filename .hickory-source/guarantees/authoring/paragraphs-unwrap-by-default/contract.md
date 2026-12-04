@@ -3,14 +3,14 @@
 
 For: Authors editing executable documents and the files those documents produce.
 
-Given an editable document in the Document view, when it opens, receives source
-from the live room, or receives pasted or dropped text, then ordinary Markdown
-paragraphs, including bullet, numbered and task list items and blockquotes, have
-their soft line breaks replaced with spaces. Multiline setext heading text also
-reflows while its underline stays on a separate line. The editor wraps
-the resulting paragraph visually at the ruler's measure.
+In the default editable or read-only Document view, Markdown soft breaks are
+projected as spaces without modifying authored source. The display wraps the
+whole paragraph at the reading measure; blank lines and explicit hard breaks
+stay distinct. An explicit **Unwrap Markdown paragraphs** preference can still
+request an undoable source edit when opening, synchronizing or pasting.
 
-The existing requirement is retained. Its original detail is below; implementation evidence has not been renewed merely by reorganizing it.
+The December 3 maintainer request changes the earlier default: display reflow
+must not silently turn opening a document into a source rewrite.
 
 ## Read the detailed requirements
 
@@ -19,7 +19,7 @@ The existing requirement is retained. Its original detail is below; implementati
 
 Earlier wording and all later notes remain in [the preserved original](../../../support/files/docs/guarantees/authoring/paragraphs-unwrap-by-default.md.md). The paragraph ledger records their exact ranges and dispositions.
 
-Requirement decision: Retain the existing requirement without inferring new intent. Separate evidence history and retain follow-up paragraphs for review; no new implementation verification is claimed.
+Requirement decision: Reconcile the earlier automatic source-edit default with source-preserving paragraph presentation. The older explicit reflow behavior remains available as an opt-in.
 
 Focused verification (2026-11-03): `vitest run
 src/editor/unwrapParagraphs.test.ts src/editor/paragraphReading.test.ts` from
@@ -50,7 +50,7 @@ Related contracts: [Markdown Paragraphs Unwrap By Default](contract.md).
 <storycode:copy id="f-df418326657a-reflow">
 // @vitest-environment jsdom
 // Guarantee: docs/guarantees/authoring/paragraphs-unwrap-by-default.md
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { EditorState } from "@codemirror/state";
 import { EditorView } from "@codemirror/view";
 import { history, undo } from "@codemirror/commands";
@@ -72,6 +72,7 @@ const views: EditorView[] = [];
 ### `expression_statement`
 
 <storycode:copy id="f-df418326657a-expression_statement">
+beforeEach(() => saveUnwrapParagraphs(true));
 afterEach(() => {
   for (const view of views.splice(0)) view.destroy();
   localStorage.removeItem(UNWRAP_PARAGRAPHS_KEY);
@@ -164,8 +165,9 @@ describe("paragraph unwrapping", () => {
     expect(reflow('<hick:doc title="first\nsecond">\nProse\ncontinues.\n</hick:doc>')).toContain('title="first\nsecond"');
   });
 
-  it("is on by default, persists off, and leaves read-only documents alone", async () => {
-    expect(loadUnwrapParagraphs()).toBe(true);
+  it("is off by default, persists off, and leaves read-only documents alone", async () => {
+    localStorage.removeItem(UNWRAP_PARAGRAPHS_KEY);
+    expect(loadUnwrapParagraphs()).toBe(false);
     saveUnwrapParagraphs(false);
     expect(loadUnwrapParagraphs()).toBe(false);
     const off = editor("A paragraph\ncontinues.");

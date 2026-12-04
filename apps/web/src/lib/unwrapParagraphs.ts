@@ -2,8 +2,8 @@
 export const UNWRAP_PARAGRAPHS_KEY = "hickory.unwrapParagraphs";
 
 export function loadUnwrapParagraphs(): boolean {
-  return typeof localStorage === "undefined" ||
-    localStorage.getItem(UNWRAP_PARAGRAPHS_KEY) !== "false";
+  return typeof localStorage !== "undefined" &&
+    localStorage.getItem(UNWRAP_PARAGRAPHS_KEY) === "true";
 }
 
 export function saveUnwrapParagraphs(on: boolean): void {

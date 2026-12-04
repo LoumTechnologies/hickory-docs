@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 // Guarantee: docs/guarantees/authoring/paragraphs-unwrap-by-default.md
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { EditorState } from "@codemirror/state";
 import { EditorView } from "@codemirror/view";
 import { history, undo } from "@codemirror/commands";
@@ -12,6 +12,7 @@ const reflow = (doc: string) => EditorState.create({ doc }).update({
 }).state.doc.toString();
 
 const views: EditorView[] = [];
+beforeEach(() => saveUnwrapParagraphs(true));
 afterEach(() => {
   for (const view of views.splice(0)) view.destroy();
   localStorage.removeItem(UNWRAP_PARAGRAPHS_KEY);
@@ -89,8 +90,9 @@ describe("paragraph unwrapping", () => {
     expect(reflow('<hick:doc title="first\nsecond">\nProse\ncontinues.\n</hick:doc>')).toContain('title="first\nsecond"');
   });
 
-  it("is on by default, persists off, and leaves read-only documents alone", async () => {
-    expect(loadUnwrapParagraphs()).toBe(true);
+  it("is off by default, persists off, and leaves read-only documents alone", async () => {
+    localStorage.removeItem(UNWRAP_PARAGRAPHS_KEY);
+    expect(loadUnwrapParagraphs()).toBe(false);
     saveUnwrapParagraphs(false);
     expect(loadUnwrapParagraphs()).toBe(false);
     const off = editor("A paragraph\ncontinues.");
