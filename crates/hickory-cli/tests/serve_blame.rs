@@ -166,6 +166,114 @@ async fn a_path_outside_the_folder_is_refused() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires HICKORY_SPEC_COVERAGE_PYTHON pointing to a pytest-cov virtual environment"]
+async fn retained_case_and_recorded_prompt_have_independent_coverage() {
+    use serde_json::json;
+    use sha2::{Digest, Sha256};
+    let workspace = tempfile::tempdir().unwrap();
+    let root = workspace.path();
+    let python = std::path::PathBuf::from(std::env::var_os("HICKORY_SPEC_COVERAGE_PYTHON").unwrap()).canonicalize().unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(python, root.join(".venv")).unwrap();
+    let write = |path: &str, text: &str| std::fs::write(root.join(path), text).unwrap();
+    let hash = |text: &str| format!("{:x}", Sha256::digest(text.as_bytes()));
+    let implementation = "def reading():\n    return 41\n";
+    let test = "from app import reading\ndef test_reading():\n    assert reading() == 41\n";
+    write("app.py", implementation);
+    write("test_app.py", test);
+    write("unrelated.py", "extra = 12\n");
+    write("requirements.md", "Show the reading\nUnsolicited extra\n");
+    write("pyproject.toml", "[tool.pytest.ini_options]\n");
+    write(".hick-tests.json", r#"{"groups":{"selected":{"selectors":["test_app.py::test_reading"]}}}"#);
+    std::fs::create_dir(root.join("sessions")).unwrap();
+    let element = r#"<hick:user turn="assignment" goal="established">Explore what to build.</hick:user>"#;
+    let fingerprints = implementation.lines().map(hickory_agent::hashline::line_fingerprint).collect::<Vec<_>>().join(" ");
+    let recording = format!("<hick:session>\n{element}\n<hick:wrote file=\"app.py\" lines=\"1-2\" sha256-lines=\"{fingerprints}\"/>\n</hick:session>\n");
+    write("sessions/owner.md", &recording);
+
+    let node = |id: &str, kind: &str, path: &str, first: usize, last: usize, text: &str| json!({
+        "id":id,"kind":kind,"title":id,
+        "anchor":{"type":"passage","path":path,"lines":[first,last],"sha256":hash(text)}
+    });
+    let mut selected = node("test","test","test_app.py",2,3,"def test_reading():\n    assert reading() == 41\n");
+    selected["test_case"] = json!("test_app.py::test_reading");
+    let mut declaration = json!({"version":1,"nodes":[
+        node("display","behavior","requirements.md",1,1,"Show the reading\n"),
+        node("extra","behavior","requirements.md",2,2,"Unsolicited extra\n"),
+        node("display-source","implementation","app.py",1,2,implementation),
+        node("extra-source","implementation","unrelated.py",1,1,"extra = 12\n"),
+        selected,
+    ],"edges":[
+        {"from":"display-source","to":"display","relationship":"implements","claim":"explicit","reason":"Displays a reading"},
+        {"from":"extra-source","to":"extra","relationship":"implements","claim":"explicit","reason":"Adds something else"},
+        {"from":"test","to":"display","relationship":"verifies","claim":"explicit","reason":"Checks the displayed result"},
+    ]});
+    write("specification-coverage.json", &declaration.to_string());
+    let mounted = start(workspace).await;
+    let root = mounted._dir.path();
+    let route = "/api/specification-coverage?path=app.py";
+    let client = reqwest::Client::new();
+    let collector = async |body: Value| {
+        let reply = client.post(format!("{}/api/tests/coverage",mounted.base)).json(&body).send().await.unwrap();
+        let status = reply.status();
+        let value = reply.json::<Value>().await.unwrap();
+        assert!(status.is_success(), "{status} {value}");
+        value
+    };
+    let imported = collector(json!({"action":"import","path":".","format":"lcov",
+        "raw":"SF:app.py\nDA:1,1\nDA:2,1\nend_of_record\n",
+        "identity":{"collector":"imported","configuration":"example","scope":".","version":"1",
+            "source_hashes":{"app.py":hash(implementation)}}
+    })).await;
+    let (status, before) = get(&mounted, route).await;
+    assert_eq!(status, 200, "{before}");
+    assert_eq!(before["verification"], json!({"covered":[],"uncovered":["extra"],"unknown":["display"]}));
+    assert_eq!(before["provenance"], json!({"covered":["display"],"uncovered":[],"unknown":["extra"]}));
+    assert_eq!(before["provenance_evidence"][0]["passages"][0]["evidence"]["receipts"][0]["originating_goal"]["turn"], "assignment");
+
+    let run_selected = async || {
+        let run = collector(json!({"action":"run","path":".","language":"python","group":"selected"})).await;
+        let id = run["id"].as_str().unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(45), async {
+            loop {
+                let output = collector(json!({"action":"get","id":id})).await;
+                if output["status"] != "running" { break output; }
+                tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            }
+        }).await.unwrap()
+    };
+    let completed = run_selected().await;
+    let id = completed["id"].as_str().unwrap();
+    assert_eq!(completed["status"], "completed", "{completed}");
+    let (_, after) = get(&mounted, route).await;
+    assert_eq!(after["verification"], json!({"covered":["display"],"uncovered":["extra"],"unknown":[]}), "{after}");
+    let proof = &after["verification_evidence"][0]["checks"][0]["receipt"];
+    assert_eq!(proof["id"], id);
+    assert_ne!(proof["id"], imported["id"]);
+    assert_eq!(proof["compared_inputs"], json!(["app.py","requirements.md","test_app.py"]));
+
+    std::fs::write(root.join("sessions/alternate.md"), &recording).unwrap();
+    let (_, overlap) = get(&mounted, route).await;
+    assert_eq!(overlap["provenance"]["unknown"], json!(["display","extra"]));
+    assert_eq!(overlap["provenance_evidence"][0]["passages"][0]["evidence"]["status"], "ambiguous");
+    assert_eq!(overlap["verification"]["covered"], json!(["display"]));
+    let changed = "def reading():\n    return 43\n";
+    std::fs::write(root.join("app.py"), changed).unwrap();
+    declaration["nodes"][2]["anchor"]["sha256"] = json!(hash(changed));
+    std::fs::write(root.join("specification-coverage.json"), declaration.to_string()).unwrap();
+    let (_, stale) = get(&mounted, route).await;
+    assert_eq!(stale["verification"]["unknown"], json!(["display"]));
+    assert_eq!(stale["verification_evidence"][0]["checks"][0]["status"], "stale-or-unconfirmed-run");
+    assert_eq!(stale["provenance_evidence"][0]["passages"][0]["evidence"]["status"], "missing");
+    let failed = run_selected().await;
+    assert_eq!(failed["status"], "failed", "{failed}");
+    let (_, current_failure) = get(&mounted, route).await;
+    assert_eq!(current_failure["verification"]["uncovered"], json!(["display","extra"]));
+    assert_eq!(current_failure["verification_evidence"][0]["checks"][0]["status"], "failed");
+    assert_eq!(current_failure["verification_evidence"][0]["checks"][0]["receipt"]["id"], failed["id"]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn decision_review_records_human_actions_and_invalidates_changed_consequences() {
     use futures::{SinkExt, StreamExt};
     use serde_json::json;

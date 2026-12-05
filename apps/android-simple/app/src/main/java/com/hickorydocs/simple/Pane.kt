@@ -1721,8 +1721,9 @@ private data class SpecificationCoverageMetric(
 ) {
     val rows get() = uncovered.map { it to "uncovered" } + unknown.map { it to "unknown" } + covered.map { it to "covered" }
 
-    fun title(name: String): String {
-        val ratio = "$name ${covered.size}/${covered.size + uncovered.size}"
+    fun title(name: String, includeUnknown: Boolean = false): String {
+        val total = covered.size + uncovered.size + if (includeUnknown) unknown.size else 0
+        val ratio = "$name ${covered.size}/$total"
         return if (unknown.isEmpty()) ratio else "$ratio · ${unknown.size} unknown"
     }
 }
@@ -1735,11 +1736,13 @@ private data class CoverageDecision(
     val label get() = status.replace('-', ' ')
 }
 
-private enum class CoverageMetricChoice { Requirements, Specification, Review }
+private enum class CoverageMetricChoice { Requirements, Specification, Review, Verification, Provenance }
 
 private data class SpecificationCoverageReading(
     val requirements: SpecificationCoverageMetric, val specification: SpecificationCoverageMetric,
     val humanReview: SpecificationCoverageMetric?, val decisions: List<CoverageDecision>,
+    val verification: SpecificationCoverageMetric?, val provenance: SpecificationCoverageMetric?,
+    val verificationEvidence: Map<String, org.json.JSONObject>, val provenanceEvidence: Map<String, org.json.JSONObject>,
     val nodes: Map<String, SpecificationCoverageNode>, val edges: List<SpecificationCoverageEdge>,
 )
 
@@ -1791,8 +1794,15 @@ private fun specificationCoverage(raw: org.json.JSONObject): SpecificationCovera
                 decision.getBoolean("evidence_risk"), List(history.length(), history::getJSONObject))
         }
     }.orEmpty()
+    fun evidence(key: String): Map<String, org.json.JSONObject> {
+        val rows = raw.optJSONArray(key) ?: return emptyMap()
+        return List(rows.length(), rows::getJSONObject).associateBy { it.getString("target") }
+    }
     return SpecificationCoverageReading(metric("requirements"), metric("specification"),
-        if (raw.has("human_review")) metric("human_review") else null, decisions, nodes, edges)
+        if (raw.optJSONObject("human_review") != null) metric("human_review") else null, decisions,
+        if (raw.optJSONObject("verification") != null) metric("verification") else null,
+        if (raw.optJSONObject("provenance") != null) metric("provenance") else null,
+        evidence("verification_evidence"), evidence("provenance_evidence"), nodes, edges)
 }
 
 // The optional popup can outlive a network reply. Admit attachment and
@@ -1907,12 +1917,31 @@ private fun specificationCoverage(raw: org.json.JSONObject): SpecificationCovera
                             onClick = { metricChoice = CoverageMetricChoice.Review; selected = null; page = 0 },
                             label = { Text(review.title("Human review")) })
                     }
+                    graph.verification?.let { checks ->
+                        FilterChip(selected = metricChoice == CoverageMetricChoice.Verification,
+                            onClick = { metricChoice = CoverageMetricChoice.Verification; selected = null; page = 0 },
+                            label = { Text(checks.title("Verification")) })
+                    }
+                    graph.provenance?.let { provenance ->
+                        FilterChip(selected = metricChoice == CoverageMetricChoice.Provenance,
+                            onClick = { metricChoice = CoverageMetricChoice.Provenance; selected = null; page = 0 },
+                            label = { Text(provenance.title("Provenance", includeUnknown = true)) })
+                    }
+                    when (metricChoice) {
+                        CoverageMetricChoice.Verification ->
+                            Text("Passing checks out of requirements and implemented behaviors with resolved evidence.")
+                        CoverageMetricChoice.Provenance ->
+                            Text("Traced recorded goals out of all implemented behaviors.")
+                        else -> Unit
+                    }
                     val node = selected?.let(graph.nodes::get)
                     if (node == null) {
                         val rows = when (metricChoice) {
                             CoverageMetricChoice.Requirements -> graph.requirements.rows
                             CoverageMetricChoice.Specification -> graph.specification.rows
                             CoverageMetricChoice.Review -> graph.decisions.map { it.id to it.label }
+                            CoverageMetricChoice.Verification -> graph.verification?.rows.orEmpty()
+                            CoverageMetricChoice.Provenance -> graph.provenance?.rows.orEmpty()
                         }
                         val start = page * 8
                         for ((id, state) in rows.drop(start).take(8)) {
@@ -1925,6 +1954,12 @@ private fun specificationCoverage(raw: org.json.JSONObject): SpecificationCovera
                     } else {
                         TextButton(onClick = { selected = null }) { Text("Back to coverage results") }
                         Text(node.title, style = MaterialTheme.typography.titleSmall)
+                        if (metricChoice == CoverageMetricChoice.Verification) {
+                            graph.verificationEvidence[node.id]?.let { VerificationEvidenceDetails(it, graph.nodes, ::open) }
+                        }
+                        if (metricChoice == CoverageMetricChoice.Provenance) {
+                            graph.provenanceEvidence[node.id]?.let { ProvenanceEvidenceDetails(it, graph.nodes, ::open) }
+                        }
                         graph.decisions.firstOrNull { it.id == node.id }?.let { decision ->
                             key(decision.id, decision.head, decision.fingerprint, owner) {
                                 CoverageDecisionReview(decision, graph.nodes, workspace.canRecordCoverageDecision,
@@ -2012,6 +2047,61 @@ private fun specificationCoverage(raw: org.json.JSONObject): SpecificationCovera
     }
 }
 
+
+@Composable private fun VerificationEvidenceDetails(
+    row: org.json.JSONObject, nodes: Map<String, SpecificationCoverageNode>, open: (CoveragePassage) -> Unit,
+) {
+    Text("Verification evidence", style = MaterialTheme.typography.titleSmall)
+    Text(row.getString("status").replace('-', ' '))
+    val checks = row.getJSONArray("checks")
+    for (index in 0 until checks.length()) {
+        val check = checks.getJSONObject(index)
+        val test = nodes[check.getString("test")]
+        Text((test?.title ?: check.getString("test")) + " · " + check.getString("status").replace('-', ' '))
+        check.optJSONObject("receipt")?.let { receipt ->
+            val paths = receipt.getJSONArray("compared_inputs")
+            Text("Run " + receipt.getString("id") + " · " + receipt.getString("collector") + " · " + receipt.getString("case"))
+            Text("Compared " + List(paths.length(), paths::getString).joinToString(", ") + ". " +
+                receipt.getInt("uncompared_inputs") + " other captured inputs.")
+        }
+        test?.passage?.takeIf { test.anchorState == "current" }?.let { passage ->
+            TextButton(onClick = { open(passage) }) { Text("Open test") }
+        }
+    }
+}
+
+@Composable private fun ProvenanceEvidenceDetails(
+    row: org.json.JSONObject, nodes: Map<String, SpecificationCoverageNode>, open: (CoveragePassage) -> Unit,
+) {
+    Text("Provenance evidence", style = MaterialTheme.typography.titleSmall)
+    val passages = row.getJSONArray("passages")
+    for (index in 0 until passages.length()) {
+        val passage = passages.getJSONObject(index)
+        val artifact = nodes[passage.getString("implementation")]
+        val evidence = passage.getJSONObject("evidence")
+        Text((artifact?.title ?: passage.getString("implementation")) + " · " + evidence.getString("status").replace('-', ' '))
+        artifact?.passage?.takeIf { artifact.anchorState == "current" }?.let { value ->
+            TextButton(onClick = { open(value) }) { Text("Open implementation") }
+        }
+        val receipts = evidence.getJSONArray("receipts")
+        for (receiptIndex in 0 until receipts.length()) {
+            val receipt = receipts.getJSONObject(receiptIndex)
+            Text(receipt.getString("session") + " · recorded write line " + receipt.getInt("write_line"))
+            if (!receipt.getBoolean("ambiguous")) {
+                promptRef(receipt, "immediate_prompt")?.let { prompt ->
+                    TextButton(onClick = { open(CoveragePassage(prompt.session, prompt.line, prompt.line, "", prompt)) }) {
+                        Text("Open recorded instruction")
+                    }
+                }
+                promptRef(receipt, "originating_goal")?.let { prompt ->
+                    TextButton(onClick = { open(CoveragePassage(prompt.session, prompt.line, prompt.line, "", prompt)) }) {
+                        Text("Open originating goal")
+                    }
+                }
+            }
+        }
+    }
+}
 // A floating status action keeps the existing editor mounted while the
 // workspace reads evidence for the selected saved revision.
 @Composable private fun RecordedInstructionInspection(workspace: Workspace, buffer: DocumentBuffer, tab: String) {

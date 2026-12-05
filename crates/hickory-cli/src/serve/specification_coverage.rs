@@ -93,6 +93,8 @@ struct Node {
     kind: Kind,
     title: String,
     anchor: Option<Anchor>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    test_case: Option<String>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -323,7 +325,7 @@ fn declaration_counts<'a>(
     }
     (requirements, behaviors)
 }
-fn read_graph(root: &Path, focus: &str) -> Result<Value, String> {
+fn read_graph(root: &Path, focus: &str, project_evidence: bool) -> Result<Value, String> {
     let mut observed = Observation::new(root);
     let source_sha256 = observed
         .file(focus)
@@ -350,6 +352,13 @@ fn read_graph(root: &Path, focus: &str) -> Result<Value, String> {
         {
             return Err(format!(
                 "{MANIFEST}: use unique node IDs and nonempty titles."
+            ));
+        }
+        if node.test_case.as_ref().is_some_and(|case| {
+            node.kind != Kind::Test || case.trim().is_empty() || case.len() > 1024
+        }) {
+            return Err(format!(
+                "{MANIFEST}: test_case belongs to a test node and requires a retained result ID."
             ));
         }
         let evidence = match &node.anchor {
@@ -386,6 +395,7 @@ fn read_graph(root: &Path, focus: &str) -> Result<Value, String> {
     }
     let (requirements, specification) = declaration_counts(&nodes, &edges);
     let (decisions, human_review) = decision_readings(root, &nodes, &edges, &mut observed)?;
+    let evidence = project_evidence.then(|| coverage_evidence(root, &nodes, &edges, &mut observed));
     Ok(json!({
         "path":focus, "source_sha256":source_sha256, "state":"declared",
         "declaration":{"path":MANIFEST, "source_sha256":sha256},
@@ -394,6 +404,10 @@ fn read_graph(root: &Path, focus: &str) -> Result<Value, String> {
             json!({"edge":edge, "anchor_state":state, "declaration_index":index})).collect::<Vec<_>>(),
         "requirements":requirements, "specification":specification,
         "decisions":decisions, "human_review":human_review,
+        "verification":evidence.as_ref().map(|result| &result.verification),
+        "provenance":evidence.as_ref().map(|result| &result.provenance),
+        "verification_evidence":evidence.as_ref().map(|result| &result.verification_evidence),
+        "provenance_evidence":evidence.as_ref().map(|result| &result.provenance_evidence),
     }))
 }
 
@@ -416,7 +430,7 @@ pub(super) async fn reading(
         let canonical = root
             .canonicalize()
             .map_err(|_| ApiError::conflict("The workspace is unavailable."))?;
-        let reading = read_graph(&canonical, &query.path).map_err(ApiError::unprocessable);
+        let reading = read_graph(&canonical, &query.path, true).map_err(ApiError::unprocessable);
         if state
             .resource_root
             .check(root)
@@ -673,7 +687,7 @@ fn record_decision(state: &LocalState, request: &DecisionCommand) -> Result<Valu
             "This review request was already used for a different decision or action.".into(),
         );
     }
-    let graph = read_graph(&root, MANIFEST)?;
+    let graph = read_graph(&root, MANIFEST, false)?;
     let decision = graph["decisions"]
         .as_array()
         .into_iter()
@@ -718,4 +732,329 @@ pub(super) async fn decision_command(
         .map_err(|_| {
             "The decision review did not return. Reopen history before retrying.".to_owned()
         })?
+}
+struct CoverageEvidence<'a> {
+    verification: Metric<'a>,
+    provenance: Metric<'a>,
+    verification_evidence: Vec<Value>,
+    provenance_evidence: Vec<Value>,
+}
+
+type EvidenceNodes<'a> = BTreeMap<&'a str, (&'a Node, EvidenceState)>;
+type EdgeObservation<'a> = (&'a Edge, EvidenceState);
+
+fn coverage_evidence<'a>(
+    root: &Path,
+    nodes: &EvidenceNodes<'a>,
+    edges: &[EdgeObservation<'a>],
+    observed: &mut Observation<'_>,
+) -> CoverageEvidence<'a> {
+    let mut implementations: BTreeMap<&str, Vec<EdgeObservation<'_>>> = BTreeMap::new();
+    let mut requirements: BTreeMap<&str, Vec<EdgeObservation<'_>>> = BTreeMap::new();
+    let mut checks: BTreeMap<&str, Vec<EdgeObservation<'_>>> = BTreeMap::new();
+    let mut caller_cases = BTreeSet::new();
+    for &(edge, state) in edges {
+        match edge.relationship {
+            Relationship::Implements => implementations
+                .entry(&edge.to)
+                .or_default()
+                .push((edge, state)),
+            Relationship::Specifies if nodes[edge.from.as_str()].0.kind == Kind::Requirement => {
+                requirements
+                    .entry(&edge.from)
+                    .or_default()
+                    .push((edge, state))
+            }
+            Relationship::Verifies => {
+                checks.entry(&edge.to).or_default().push((edge, state));
+                let test = nodes[edge.from.as_str()].0;
+                if let (Some(anchor), Some(case)) = (&test.anchor, &test.test_case) {
+                    caller_cases.insert((anchor.path(), case.as_str()));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    // A missing, truncated or unreadable collector is optional evidence.
+    let collector = if caller_cases.is_empty() {
+        None
+    } else {
+        let known_hashes = observed
+            .files
+            .iter()
+            .filter_map(|(path, source)| {
+                source
+                    .as_ref()
+                    .map(|(_, hash, _, _)| (path.clone(), hash.clone()))
+            })
+            .collect();
+        super::resource_inputs::RootIdentity::fingerprint(root)
+            .ok()
+            .and_then(|physical| {
+                crate::coverage::reading_case_evidence(
+                    root,
+                    &physical,
+                    &known_hashes,
+                    Some(&caller_cases),
+                )
+                .ok()
+            })
+    };
+    let receipts = collector
+        .as_ref()
+        .and_then(|report| report["records"].as_array())
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+    let mut verification = Metric::default();
+    let mut provenance = Metric::default();
+    let mut verification_evidence = Vec::new();
+    let mut provenance_evidence = Vec::new();
+    let mut traces = BTreeMap::new();
+
+    for (id, (node, state)) in nodes {
+        let authored = implementations
+            .get(id)
+            .map(Vec::as_slice)
+            .unwrap_or_default();
+        if !authored.is_empty() {
+            let row = behavior_provenance(root, id, authored, nodes, observed, &mut traces);
+            provenance.observe(id, (row["status"] == "recorded-goal").then_some(true));
+            provenance_evidence.push(row);
+        }
+        if node.kind != Kind::Requirement && (node.kind != Kind::Behavior || authored.is_empty()) {
+            continue;
+        }
+        let obligations = checks.get(id).map(Vec::as_slice).unwrap_or_default();
+        let relevant_implementation = if node.kind == Kind::Behavior {
+            Some(authored.to_vec())
+        } else {
+            requirement_implementation(id, &requirements, &implementations)
+        };
+        if obligations.is_empty() {
+            verification.observe(id, (*state == EvidenceState::Current).then_some(false));
+            verification_evidence
+                .push(json!({"target":id,"status":"no-declared-test","checks":[]}));
+            continue;
+        }
+        let relevant = relevant_implementation
+            .as_ref()
+            .filter(|links| !links.is_empty())
+            .and_then(|links| {
+                let mut paths = BTreeSet::from([node.anchor.as_ref()?.path()]);
+                for (edge, state) in links {
+                    if edge.claim != Claim::Explicit || *state != EvidenceState::Current {
+                        return None;
+                    }
+                    paths.insert(nodes[edge.from.as_str()].0.anchor.as_ref()?.path());
+                    if nodes[edge.to.as_str()].0.kind == Kind::Behavior {
+                        paths.insert(nodes[edge.to.as_str()].0.anchor.as_ref()?.path());
+                    }
+                }
+                Some(paths)
+            });
+        let cases: Vec<_> = obligations
+            .iter()
+            .map(|&(edge, state)| {
+                let test = nodes[edge.from.as_str()].0;
+                verification_case(test, edge.claim, state, relevant.as_ref(), receipts)
+            })
+            .collect();
+        let status = if cases.iter().any(|row| row["status"] == "failed") {
+            "failed"
+        } else if cases.iter().all(|row| row["status"] == "passed") {
+            "passed"
+        } else {
+            "unknown"
+        };
+        verification.observe(
+            id,
+            match status {
+                "failed" => Some(false),
+                "passed" => Some(true),
+                _ => None,
+            },
+        );
+        verification_evidence.push(json!({"target":id,"status":status,"checks":cases}));
+    }
+
+    CoverageEvidence {
+        verification,
+        provenance,
+        verification_evidence,
+        provenance_evidence,
+    }
+}
+
+fn requirement_implementation<'a>(
+    target: &str,
+    requirements: &BTreeMap<&'a str, Vec<EdgeObservation<'a>>>,
+    implementations: &BTreeMap<&'a str, Vec<EdgeObservation<'a>>>,
+) -> Option<Vec<EdgeObservation<'a>>> {
+    let mut result = Vec::new();
+    for &(edge, state) in requirements.get(target)? {
+        let matching = implementations.get(edge.to.as_str())?;
+        result.push((edge, state));
+        result.extend(matching);
+    }
+    Some(result)
+}
+
+fn verification_case(
+    test: &Node,
+    claim: Claim,
+    state: EvidenceState,
+    relevant: Option<&BTreeSet<&str>>,
+    receipts: &[Value],
+) -> Value {
+    let unavailable = |status| json!({"test":test.id,"status":status});
+    let Some((anchor, case)) = test.anchor.as_ref().zip(test.test_case.as_ref()) else {
+        return unavailable("unbound-case");
+    };
+    if state != EvidenceState::Current || claim != Claim::Explicit {
+        return unavailable("unresolved-relationship");
+    }
+    let Some(relevant) = relevant else {
+        return unavailable("implementation-unresolved");
+    };
+    let mut compared = relevant.clone();
+    compared.insert(anchor.path());
+    let mut latest = None;
+    let mut retained = false;
+    for run in receipts {
+        let mut matching = run["test_results"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|result| result["path"] == anchor.path() && result["id"] == *case);
+        let Some(result) = matching.next() else {
+            continue;
+        };
+        retained = true;
+        if matching.next().is_some()
+            || run["test_results_truncated"] == true
+            || run["origin"] != "current-workspace"
+            || run["case_results_complete"] != true
+            || run["source_changed_during_run"] != false
+            || !compared.iter().all(|path| {
+                run["current_inputs"]
+                    .as_array()
+                    .is_some_and(|inputs| inputs.iter().any(|item| item.as_str() == Some(*path)))
+            })
+        {
+            continue;
+        }
+        if let (
+            Anchor::Passage {
+                lines: [first, last],
+                ..
+            },
+            Some(line),
+        ) = (anchor, result["line"].as_u64())
+            && !(*first as u64..=*last as u64).contains(&line)
+        {
+            continue;
+        }
+        let Some(start) = run["started_ms"].as_u64() else {
+            continue;
+        };
+        let Some(id) = run["id"].as_str() else {
+            continue;
+        };
+        if latest.is_none_or(|(previous, _, _)| (start, id) > previous) {
+            latest = Some(((start, id), run, result));
+        }
+    }
+    let Some((_, run, result)) = latest else {
+        return unavailable(if retained {
+            "stale-or-unconfirmed-run"
+        } else {
+            "no-retained-run"
+        });
+    };
+    let unmatched = run["captured_input_count"]
+        .as_u64()
+        .unwrap_or_default()
+        .saturating_sub(compared.len() as u64);
+    json!({
+        "test":test.id, "status":result["status"], "receipt":{
+            "id":run["id"], "case":case, "collector":run["collector"],
+            "compared_inputs":compared,"uncompared_inputs":unmatched,
+        },
+    })
+}
+
+fn behavior_provenance(
+    root: &Path,
+    target: &str,
+    implementations: &[EdgeObservation<'_>],
+    nodes: &EvidenceNodes<'_>,
+    observed: &mut Observation<'_>,
+    traces: &mut BTreeMap<String, Value>,
+) -> Value {
+    let mut passages = Vec::new();
+    for &(edge, state) in implementations {
+        let implementation = nodes[edge.from.as_str()].0;
+        let outcome = match &implementation.anchor {
+            Some(Anchor::Passage { path, lines, .. })
+                if state == EvidenceState::Current && edge.claim == Claim::Explicit =>
+            {
+                if !traces.contains_key(path)
+                    && traces.len() < 32
+                    && let Some((source, ..)) = observed.file(path)
+                {
+                    let reading =
+                        super::api::recorded_authorship(root, &root.join(path), source, true);
+                    traces.insert(path.clone(), reading["instruction_trace"].clone());
+                }
+                passage_provenance(traces.get(path), *lines)
+            }
+            _ => json!({"status":"unavailable-passage","receipts":[]}),
+        };
+        passages.push(json!({"implementation":implementation.id,"evidence":outcome}));
+    }
+    let complete = passages
+        .iter()
+        .all(|row| row["evidence"]["status"] == "recorded-goal");
+    json!({"target":target,"status":if complete {"recorded-goal"} else {"unknown"},"passages":passages})
+}
+
+fn passage_provenance(candidates: Option<&Value>, [first, last]: [usize; 2]) -> Value {
+    let mut next = first;
+    let mut matching = Vec::new();
+    let mut ambiguous = false;
+    for trace in candidates.and_then(Value::as_array).into_iter().flatten() {
+        let (Some(begin), Some(end)) = (trace["lines"][0].as_u64(), trace["lines"][1].as_u64())
+        else {
+            continue;
+        };
+        if end < first as u64 || begin > last as u64 {
+            continue;
+        }
+        if matching.len() == 20 {
+            return json!({"status":"partial","receipts":matching});
+        }
+        matching.push(trace);
+        if trace["ambiguous"] == true {
+            ambiguous = true;
+        }
+        if trace["ambiguous"] == false
+            && trace["immediate_prompt"].is_object()
+            && trace["originating_goal"].is_object()
+            && (begin as usize) <= next
+            && (end as usize) >= next
+        {
+            next = (end as usize).saturating_add(1);
+        }
+    }
+    let status = if ambiguous {
+        "ambiguous"
+    } else if next > last {
+        "recorded-goal"
+    } else if matching.is_empty() {
+        "missing"
+    } else {
+        "partial"
+    };
+    json!({"status":status,"receipts":matching})
 }

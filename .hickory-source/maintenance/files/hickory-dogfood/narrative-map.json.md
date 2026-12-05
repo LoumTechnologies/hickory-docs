@@ -141545,6 +141545,13 @@ The entry below owns this output. Its metadata is separate from semantic verific
       "basis": "explained-behavior"
     },
     {
+      "id": "coverage-retained-evidence",
+      "output": "crates/hickory-cli/src/serve/specification_coverage.rs",
+      "page": ".hickory-source/guarantees/agent/specification-coverage/contract.md",
+      "symbol": "Verification and prompt provenance for declared behaviors",
+      "basis": "explained-behavior"
+    },
+    {
       "id": "coverage-decision-review",
       "output": "crates/hickory-cli/src/serve/specification_coverage.rs",
       "page": ".hickory-source/guarantees/agent/specification-coverage/contract.md",

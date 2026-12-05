@@ -81,6 +81,38 @@ final class RecordedRunUITests: XCTestCase {
         NSLog("HickoryUIKitParity specification-decision-retained-review")
     }
 
+    @MainActor func testSpecificationVerificationAndRecordedProvenance() throws {
+        let environment = ProcessInfo.processInfo.environment
+        try XCTSkipUnless(environment["HICKORY_IOS_RETAINED_EVIDENCE"] == "1",
+                          "Use the owned mounted workspace with the real collector result.")
+        continueAfterFailure = false
+        let origin = try XCTUnwrap(environment["HICKORY_IOS_PARITY_ORIGIN"])
+        let app = XCUIApplication()
+        app.launchEnvironment["HICKORY_API_ORIGIN"] = origin
+        app.launchEnvironment["HICKORY_OPEN_FILE"] = "app.py"
+        app.launch()
+        let trigger = app.buttons["Specification coverage"].firstMatch
+        XCTAssertTrue(trigger.waitForExistence(timeout: 25), app.debugDescription)
+        trigger.tap()
+        let verification = app.buttons["Verification 1/2"].firstMatch
+        XCTAssertTrue(verification.waitForExistence(timeout: 15), app.debugDescription)
+        verification.tap()
+        app.buttons["Display reading · covered"].firstMatch.tap()
+        let evidence = app.staticTexts.containing(NSPredicate(format: "label CONTAINS %@", "pytest-cov")).firstMatch
+        XCTAssertTrue(evidence.waitForExistence(timeout: 10), app.debugDescription)
+        let provenance = app.buttons["Provenance 1/2 · 1 unknown"].firstMatch
+        XCTAssertTrue(provenance.exists, app.debugDescription)
+        provenance.tap()
+        app.buttons["Display reading · covered"].firstMatch.tap()
+        let goal = app.buttons["Open originating goal"].firstMatch
+        XCTAssertTrue(goal.waitForExistence(timeout: 10), app.debugDescription)
+        goal.tap()
+        let session = app.textViews["sessions/owner.md"].firstMatch
+        XCTAssertTrue(session.waitForExistence(timeout: 10), app.debugDescription)
+        XCTAssertTrue((session.value as? String)?.contains("Explore what to build.") == true)
+        NSLog("HickoryUIKitParity specification-retained-case-and-provenance")
+    }
+
     @MainActor func testViewTogglePreservesEditorAndItsDraft() throws {
         continueAfterFailure = false
         let environment = ProcessInfo.processInfo.environment

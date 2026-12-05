@@ -3017,6 +3017,38 @@ final class RecordedRunUITests: XCTestCase {
         NSLog("HickoryUIKitParity specification-decision-retained-review")
     }
 
+    @MainActor func testSpecificationVerificationAndRecordedProvenance() throws {
+        let environment = ProcessInfo.processInfo.environment
+        try XCTSkipUnless(environment["HICKORY_IOS_RETAINED_EVIDENCE"] == "1",
+                          "Use the owned mounted workspace with the real collector result.")
+        continueAfterFailure = false
+        let origin = try XCTUnwrap(environment["HICKORY_IOS_PARITY_ORIGIN"])
+        let app = XCUIApplication()
+        app.launchEnvironment["HICKORY_API_ORIGIN"] = origin
+        app.launchEnvironment["HICKORY_OPEN_FILE"] = "app.py"
+        app.launch()
+        let trigger = app.buttons["Specification coverage"].firstMatch
+        XCTAssertTrue(trigger.waitForExistence(timeout: 25), app.debugDescription)
+        trigger.tap()
+        let verification = app.buttons["Verification 1/2"].firstMatch
+        XCTAssertTrue(verification.waitForExistence(timeout: 15), app.debugDescription)
+        verification.tap()
+        app.buttons["Display reading · covered"].firstMatch.tap()
+        let evidence = app.staticTexts.containing(NSPredicate(format: "label CONTAINS %@", "pytest-cov")).firstMatch
+        XCTAssertTrue(evidence.waitForExistence(timeout: 10), app.debugDescription)
+        let provenance = app.buttons["Provenance 1/2 · 1 unknown"].firstMatch
+        XCTAssertTrue(provenance.exists, app.debugDescription)
+        provenance.tap()
+        app.buttons["Display reading · covered"].firstMatch.tap()
+        let goal = app.buttons["Open originating goal"].firstMatch
+        XCTAssertTrue(goal.waitForExistence(timeout: 10), app.debugDescription)
+        goal.tap()
+        let session = app.textViews["sessions/owner.md"].firstMatch
+        XCTAssertTrue(session.waitForExistence(timeout: 10), app.debugDescription)
+        XCTAssertTrue((session.value as? String)?.contains("Explore what to build.") == true)
+        NSLog("HickoryUIKitParity specification-retained-case-and-provenance")
+    }
+
     @MainActor func testViewTogglePreservesEditorAndItsDraft() throws {
         continueAfterFailure = false
         let environment = ProcessInfo.processInfo.environment
@@ -3943,11 +3975,15 @@ both counts and opens the added code while retaining the original editor
 frame and text. Use `--workflow specification-decision` to review the
 fixture's deadline decision from the native popup. This replay submits the
 entered reason through the workspace window and observes an approval receipt
-in the human review count.
+in the human review count. Use `--workflow specification-evidence` with a
+`--python-env` containing pytest-cov to collect one named case before the
+touch replay. The replay opens the test evidence and follows a separate
+recorded goal in the native editor.
 
 <ui:copy id="ios-mounted-parity-runner">
 """Owned mounted UIKit parity witness. Requires an explicitly selected simulator."""
 import argparse,hashlib,importlib.util,json,os,plistlib,shutil,socket,subprocess,sys,tempfile,urllib.error,urllib.parse,urllib.request,uuid
+import time
 from contextlib import ExitStack, contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -3986,6 +4022,7 @@ RECORDED_DEBUG_UI_SIDES = {'recorded-debug-ui-user': 'user', 'recorded-debug-ui-
 WORKFLOWS = {
     'specification-coverage': ('testSpecificationCoverageOpensAnchoredImplementation', ['specification-coverage-anchored-implementation']),
     'specification-decision': ('testSpecificationDecisionRecordsReviewFromTouch', ['specification-decision-retained-review']),
+    'specification-evidence': ('testSpecificationVerificationAndRecordedProvenance', ['specification-retained-case-and-provenance']),
     'editing': ('testMountedUIKitEditingAndSelectedRustDebug', ['native-paste-history-passed', 'coordinated-cleanup-history-passed', 'debug-paused', 'completed']),
     'workspace': ('testMountedSearchProblemsAndCollectedTests', ['workspace-navigation-problems-passed', 'workspace-tests-coverage-passed']),
     'quickfix': ('testMountedClangdQuickFixReviewsAndReplaysDraft', ['clangd-quickfix-preview-passed', 'clangd-quickfix-history-passed']),
@@ -4046,7 +4083,7 @@ def recorded_fixture_path(folder, workflow, path):
     return folder/fixture/path
 
 def workflow_target(workflow):
-    ui_workflows = {'recorded-run', 'proposal-native-send', 'python-definition', 'dirty-tab-close', 'specification-coverage', 'specification-decision'} | RECORDED_CONSTRUCTION_SIDES.keys() | RECORDED_DEBUG_UI_SIDES.keys() | GIT_WORKFLOWS
+    ui_workflows = {'recorded-run', 'proposal-native-send', 'python-definition', 'dirty-tab-close', 'specification-coverage', 'specification-decision', 'specification-evidence'} | RECORDED_CONSTRUCTION_SIDES.keys() | RECORDED_DEBUG_UI_SIDES.keys() | GIT_WORKFLOWS
     return RECORDED_RUN_TARGET if workflow in ui_workflows else TARGET
 
 DEFINITION_TRACE = r'''
@@ -4373,8 +4410,76 @@ def coverage_files():
         'specification-coverage.json': json.dumps(dict(version=1, nodes=nodes, edges=edges)),
     }
 
+def retained_coverage_files():
+    def sha(text):
+        return hashlib.sha256(text.encode()).hexdigest()
+
+    def node(id, kind, title, path, start, end, text):
+        return dict(id=id, kind=kind, title=title,
+                    anchor=dict(type='passage', path=path, lines=[start,end], sha256=sha(text)))
+
+    def edge(origin, target, relationship, reason):
+        return {'from':origin, 'to':target, 'relationship':relationship, 'claim':'explicit', 'reason':reason}
+
+    app = 'def reading():\n    return 41\n'
+    case = 'def test_reading():\n    assert reading() == 41\n'
+    case_id = 'test_app.py::test_reading'
+    files = {
+        'app.py':app,
+        'test_app.py':'from app import reading\n'+case,
+        'extra.py':'extra = 12\n',
+        'pyproject.toml':'[tool.pytest.ini_options]\n',
+        '.hick-tests.json':json.dumps({'groups':{'selected':{'selectors':[case_id]}}}),
+        'requirements.md':'Show the reading\nUnsolicited extra\n',
+    }
+    code_hashes = ' '.join(sha(line) for line in app.splitlines())
+    files['sessions/owner.md'] = (
+        '<hick:session>\n<hick:user turn="assignment" goal="established">Explore what to build.</hick:user>\n'
+        f'<hick:wrote file="app.py" lines="1-2" sha256-lines="{code_hashes}"/>\n</hick:session>\n'
+    )
+    nodes = [
+        node('display','behavior','Display reading','requirements.md',1,1,'Show the reading\n'),
+        node('extra','behavior','Unsolicited extra','requirements.md',2,2,'Unsolicited extra\n'),
+        node('display-code','implementation','Display code','app.py',1,2,app),
+        node('extra-code','implementation','Extra code','extra.py',1,1,files['extra.py']),
+        {**node('test','test','Reading test','test_app.py',2,3,case),'test_case':case_id},
+    ]
+    edges = [
+        edge('display-code','display','implements','Returns the reading.'),
+        edge('extra-code','extra','implements','Adds an unsolicited number.'),
+        edge('test','display','verifies','Checks the returned value.'),
+    ]
+    files['specification-coverage.json'] = json.dumps(dict(version=1,nodes=nodes,edges=edges))
+    return files
+
+def collect_coverage_fixture(origin):
+    def request(body):
+        message = urllib.request.Request(origin+'/api/tests/coverage', data=json.dumps(body).encode(),
+                                         headers={'Content-Type':'application/json'})
+        with urllib.request.urlopen(message,timeout=15) as response:
+            return json.load(response)
+
+    selected = request(dict(action='run',path='.',language='python',group='selected'))
+    deadline = time.monotonic()+40
+    while time.monotonic()<deadline:
+        record = request(dict(action='get',id=selected['id']))
+        if record['status'] != 'running':
+            assert record['status']=='completed' and any(result['id']=='test_app.py::test_reading'
+                and result['status']=='passed' for result in record['tests']), record
+            return record
+        time.sleep(.2)
+    raise RuntimeError("The owned collector run did not finish.")
+
 def prepare_workflow(workflow, workspace, python_env, slow_debug, recorded_fixtures=None):
     workspace.mkdir()
+    if workflow == 'specification-evidence':
+        files = retained_coverage_files()
+        (workspace/'.venv').symlink_to(python_env.resolve(),target_is_directory=True)
+        for relative, source in files.items():
+            path = workspace / relative
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(source)
+        return files, None
     if workflow in {'specification-coverage', 'specification-decision'}:
         files = coverage_files()
         for relative, source in files.items():
@@ -4556,6 +4661,8 @@ def run_workflow(workflow, device, seed, temporary_device, candidate, derived, d
         command = engine_command(workspace)
         archive = load_script('test-agent-proposal-persistence') if workflow == 'proposal' else None
         metadata = {}
+        if workflow == 'specification-evidence':
+            metadata['HICKORY_IOS_RETAINED_EVIDENCE'] = '1'
         if workflow in {'specification-coverage', 'specification-decision'}:
             metadata['HICKORY_IOS_COVERAGE_WITNESS'] = '1'
         if recorded:
@@ -4585,6 +4692,8 @@ def run_workflow(workflow, device, seed, temporary_device, candidate, derived, d
         engine = fixture.start(command, env=environment) if live_authority or not authority_mode else None
         try:
             upstream = fixture.origin(engine) if engine else None
+            if workflow == 'specification-evidence':
+                collect_coverage_fixture(upstream)
             if authority_mode:
                 origin, controls, authority_calls, authority_wire = cleanup.enter_context(
                     startup_authority_fixture(workspace.resolve(), authority_mode, upstream))

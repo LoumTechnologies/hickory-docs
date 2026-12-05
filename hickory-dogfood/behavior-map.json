@@ -66671,14 +66671,15 @@
       "owner": "agent/specification-coverage",
       "used_by": [],
       "role": "implementation",
-      "sha256": "e14243bbfc466f055d8ff096df36c4fecb3209e7063db28a966a918c31174a49",
+      "sha256": "c4ccc68984c65a1e5ce8d9579a5150ce31b6dee5824121dc2cc25b1c2092e901",
       "construction": "fragments",
       "fragments": [
         "coverage-declaration",
         "coverage-observation",
         "coverage-counts",
         "coverage-reading",
-        "coverage-decision-review"
+        "coverage-decision-review",
+        "coverage-retained-evidence"
       ]
     },
     "crates/hickory-cli/src/serve/editor_recovery.rs": {

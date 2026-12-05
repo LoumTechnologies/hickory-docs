@@ -1245,6 +1245,24 @@ type CoverageAnchor = { type: "passage"; path: string; lines: [number, number]; 
   | { type: "prompt"; prompt: RecordedPrompt };
 type CoverageNode = { node: { id: string; title: string; kind: string; anchor: CoverageAnchor | null }; anchor_state: string };
 type CoverageMetric = { covered: string[]; uncovered: string[]; unknown: string[] };
+type VerificationEvidence = {
+  target: string; status: string;
+  checks: { test: string; status: string; receipt?: {
+    id: string; case: string; collector: string; compared_inputs: string[]; uncompared_inputs: number;
+  } }[];
+};
+type ProvenanceEvidence = {
+  target: string; status: string;
+  passages: { implementation: string; evidence: { status: string; receipts: RecordedInstructionTrace[] } }[];
+};
+const coverageMetrics = {
+  requirements: ["Requirements", "Implemented requests out of declared requirements with resolved status."],
+  specification: ["Specification", "Justified behaviors out of declared implementations with resolved status."],
+  human_review: ["Human review", "Current approvals out of decisions with resolved evidence."],
+  verification: ["Verification", "Passing declared checks for requirements and implemented behaviors with resolved evidence."],
+  provenance: ["Provenance", "Implemented behaviors with fully traced recorded goals. The total includes behaviors with unknown provenance."],
+} as const;
+type CoverageMeasure = keyof typeof coverageMetrics;
 type CoverageReading = { path: string; source_sha256: string } & (
   { state: "undeclared" } | {
     state: "declared";
@@ -1254,6 +1272,10 @@ type CoverageReading = { path: string; source_sha256: string } & (
     specification: CoverageMetric;
     human_review: CoverageMetric;
     decisions: CoverageDecision[];
+    verification?: CoverageMetric;
+    provenance?: CoverageMetric;
+    verification_evidence?: VerificationEvidence[];
+    provenance_evidence?: ProvenanceEvidence[];
   }
 );
 
@@ -1391,7 +1413,7 @@ function SpecificationCoverageInspection({ buffer, path, current, navigate, send
   const revision = buffer.sourceRevision;
   const [reading, setReading] = useState<{ revision: typeof revision; value: CoverageReading }>();
   const [notice, setNotice] = useState("");
-  const [metric, setMetric] = useState<"requirements" | "specification" | "human_review">("requirements");
+  const [metric, setMetric] = useState<CoverageMeasure>("requirements");
   const [selection, setSelection] = useState("");
   const [page, setPage] = useState(0);
   const active = (request: number) => ticket.current === request && current() && !buffer.dirty
@@ -1449,8 +1471,7 @@ function SpecificationCoverageInspection({ buffer, path, current, navigate, send
     }
   }
 
-  async function open(node: CoverageNode) {
-    const anchor = node.node.anchor;
+  async function openAnchor(anchor: CoverageAnchor | null) {
     const requestId = ticket.current;
     if (!anchor || !active(requestId)) return;
     try {
@@ -1459,6 +1480,8 @@ function SpecificationCoverageInspection({ buffer, path, current, navigate, send
       if (active(requestId)) setNotice(error instanceof Error ? error.message : "The evidence passage is unavailable.");
     }
   }
+
+  function open(node: CoverageNode) { return openAnchor(node.node.anchor); }
 
   async function submit(command: DecisionCommand) {
     const id = ticket.current;
@@ -1476,6 +1499,8 @@ function SpecificationCoverageInspection({ buffer, path, current, navigate, send
   const selected = nodes.get(selection);
   const reviewedDecision = graph?.decisions?.find(row => row.id === selection);
   const value = graph?.[metric];
+  const verification = graph?.verification_evidence?.find(row => row.target === selection);
+  const provenance = graph?.provenance_evidence?.find(row => row.target === selection);
   const entries = metric === "human_review"
     ? graph?.decisions?.map(row => ({ id: row.id, status: row.status.replaceAll("-", " ") })) ?? []
     : value ? (["uncovered", "unknown", "covered"] as const).flatMap(status =>
@@ -1489,22 +1514,18 @@ function SpecificationCoverageInspection({ buffer, path, current, navigate, send
       <header><strong>Specification coverage</strong><button type="button" onClick={close}>Close</button></header>
       <p role="status">{path === null || reading && reading.revision !== revision ? "Source changed. Reopen coverage on the saved revision." : notice}</p>
       {graph && value && <>
-        {(["requirements", "specification", "human_review"] as const).map(key => {
+        {(Object.keys(coverageMetrics) as CoverageMeasure[]).map(key => {
           const entry = graph[key];
           if (!entry) return null;
           const { covered, uncovered, unknown } = entry;
           return <button key={key} type="button" aria-pressed={metric === key} onClick={() => {
             setMetric(key); setSelection(""); setPage(0);
           }}>
-            {key === "requirements" ? "Requirements" : key === "specification" ? "Specification" : "Human review"} {covered.length}/{covered.length + uncovered.length}
+            {coverageMetrics[key][0]} {covered.length}/{covered.length + uncovered.length + (key === "provenance" ? unknown.length : 0)}
             {unknown.length ? ` · ${unknown.length} unknown` : ""}
           </button>;
         })}
-        <p>{metric === "requirements"
-          ? "Implemented requests out of declared requirements with resolved status. Unknown evidence is shown separately."
-          : metric === "specification"
-            ? "Justified behaviors out of declared implementations with resolved status. Unknown evidence is shown separately."
-            : "Current approvals out of decisions with resolved evidence. Stale or missing evidence is counted separately."}</p>
+        <p>{coverageMetrics[metric][1]} Unknown evidence is shown separately.</p>
         {entries.slice(page * 8, (page + 1) * 8).map(({ id, status }) =>
           <div key={id}><button type="button" aria-pressed={selection === id} onClick={() => setSelection(id)}>
             {nodes.get(id)?.node.title ?? id} · {status}
@@ -1518,6 +1539,33 @@ function SpecificationCoverageInspection({ buffer, path, current, navigate, send
           {reviewedDecision && <DecisionInspector key={reviewedDecision.id + ":" + reviewedDecision.head + ":" + reviewedDecision.fingerprint}
             decision={reviewedDecision} nodes={nodes} open={open} submit={sendDecision ? submit : undefined} />}
           {selected.anchor_state === "current" && <button type="button" onClick={() => void open(selected)}>Open passage</button>}
+          {metric === "verification" && verification && <section aria-label="Verification evidence">
+            <p>{verification.status.replaceAll("-", " ")}</p>
+            {verification.checks.map(check => {
+              const test = nodes.get(check.test);
+              return <div key={check.test}>
+                <strong>{test?.node.title ?? check.test} · {check.status.replaceAll("-", " ")}</strong>
+                {check.receipt && <p>Run {check.receipt.id} · {check.receipt.collector} · {check.receipt.case}. Compared {check.receipt.compared_inputs.join(", ")}. {check.receipt.uncompared_inputs} other captured inputs.</p>}
+                {test?.anchor_state === "current" && <button type="button" onClick={() => void open(test)}>Open test</button>}
+              </div>;
+            })}
+          </section>}
+          {metric === "provenance" && provenance && <section aria-label="Provenance evidence">
+            {provenance.passages.map(({ implementation, evidence }) => {
+              const artifact = nodes.get(implementation);
+              return <div key={implementation}>
+                <strong>{artifact?.node.title ?? implementation} · {evidence.status.replaceAll("-", " ")}</strong>
+                {artifact?.anchor_state === "current" && <button type="button" onClick={() => void open(artifact)}>Open implementation</button>}
+                {evidence.receipts.map(receipt => <div key={receipt.session + ":" + receipt.write_line}>
+                  <p>{receipt.session} · recorded write line {receipt.write_line}{receipt.ambiguous ? " · ambiguous" : ""}</p>
+                  {!receipt.ambiguous && receipt.immediate_prompt &&
+                    <button type="button" onClick={() => void openAnchor({ type: "prompt", prompt: receipt.immediate_prompt! })}>Open recorded instruction</button>}
+                  {!receipt.ambiguous && receipt.originating_goal &&
+                    <button type="button" onClick={() => void openAnchor({ type: "prompt", prompt: receipt.originating_goal! })}>Open originating goal</button>}
+                </div>)}
+              </div>;
+            })}
+          </section>}
           <ul>{graph.edges.filter(({ edge }) => edge.from === selection || edge.to === selection).map(({ edge, anchor_state }) => {
             const outgoing = edge.from === selection;
             const neighbor = nodes.get(outgoing ? edge.to : edge.from);

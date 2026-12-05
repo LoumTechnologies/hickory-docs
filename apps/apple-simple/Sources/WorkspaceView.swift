@@ -925,8 +925,9 @@ private struct NativeSpecificationCoverage: Decodable {
         let unknown: [String]
         var ids: [String] { uncovered + unknown + covered }
 
-        func label(_ title: String) -> String {
-            let count = title + " " + String(covered.count) + "/" + String(covered.count + uncovered.count)
+        func label(_ title: String, includeUnknown: Bool = false) -> String {
+            let total = covered.count + uncovered.count + (includeUnknown ? unknown.count : 0)
+            let count = title + " " + String(covered.count) + "/" + String(total)
             return unknown.isEmpty ? count : count + " · " + String(unknown.count) + " unknown"
         }
         func state(_ id: String) -> String {
@@ -966,9 +967,54 @@ private struct NativeSpecificationCoverage: Decodable {
     let nodes: [Node]?
     let edges: [Edge]?
     let requirements: Metric?
+    struct Verification: Decodable {
+        struct Check: Decodable, Identifiable {
+            struct Receipt: Decodable {
+                let id: String
+                let `case`: String
+                let collector: String
+                let compared_inputs: [String]
+                let uncompared_inputs: Int
+            }
+            let test: String
+            let status: String
+            let receipt: Receipt?
+            var id: String { test }
+        }
+        let target: String
+        let status: String
+        let checks: [Check]
+    }
+
+    struct Provenance: Decodable {
+        struct Passage: Decodable, Identifiable {
+            struct Evidence: Decodable {
+                struct Receipt: Decodable, Identifiable {
+                    let session: String
+                    let write_line: Int
+                    let ambiguous: Bool
+                    let immediate_prompt: NativeRecordedPrompt?
+                    let originating_goal: NativeRecordedPrompt?
+                    var id: String { session + ":" + String(write_line) }
+                }
+                let status: String
+                let receipts: [Receipt]
+            }
+            let implementation: String
+            let evidence: Evidence
+            var id: String { implementation }
+        }
+        let target: String
+        let passages: [Passage]
+    }
+
     let specification: Metric?
     let human_review: Metric?
     let decisions: [Decision]?
+    let verification: Metric?
+    let provenance: Metric?
+    let verification_evidence: [Verification]?
+    let provenance_evidence: [Provenance]?
 }
 
 private struct NativeSpecificationCoverageInspection: View {
@@ -981,7 +1027,7 @@ private struct NativeSpecificationCoverageInspection: View {
     @State private var revision: UUID?
     @State private var owner: UUID?
     @State private var notice = ""
-    private enum MetricChoice { case requirements, specification, review }
+    private enum MetricChoice { case requirements, specification, review, verification, provenance }
     @State private var metricChoice = MetricChoice.requirements
     @State private var selected: String?
 
@@ -1009,8 +1055,13 @@ private struct NativeSpecificationCoverageInspection: View {
                 } else {
                     if !notice.isEmpty { Text(notice) }
                     if let graph = reading, let requirements = graph.requirements, let implemented = graph.specification {
-                        metricPicker(requirements, implemented, graph.human_review)
-                        let metric = metricChoice == .specification ? implemented : requirements
+                        metricPicker(requirements, implemented, graph)
+                        let metric = metricValue(requirements, implemented, graph)
+                        if metricChoice == .verification {
+                            Text("Passing checks out of requirements and implemented behaviors with resolved evidence.").font(.caption)
+                        } else if metricChoice == .provenance {
+                            Text("Traced recorded goals out of all implemented behaviors.").font(.caption)
+                        }
                         ScrollView {
                             LazyVStack(alignment: .leading, spacing: 8) {
                                 if let selected, let node = nodes[selected] {
@@ -1042,12 +1093,33 @@ private struct NativeSpecificationCoverageInspection: View {
 
     private func metricPicker(
         _ requirements: NativeSpecificationCoverage.Metric, _ implemented: NativeSpecificationCoverage.Metric,
-        _ reviewed: NativeSpecificationCoverage.Metric?
+        _ graph: NativeSpecificationCoverage
     ) -> some View {
         VStack(alignment: .leading, spacing: 4) {
-            metricButton(requirements.label("Requirements"), choice: .requirements)
-            metricButton(implemented.label("Specification"), choice: .specification)
-            if let reviewed { metricButton(reviewed.label("Human review"), choice: .review) }
+            HStack {
+                metricButton(requirements.label("Requirements"), choice: .requirements)
+                metricButton(implemented.label("Specification"), choice: .specification)
+            }
+            HStack {
+                if let reviewed = graph.human_review { metricButton(reviewed.label("Human review"), choice: .review) }
+                if let verification = graph.verification { metricButton(verification.label("Verification"), choice: .verification) }
+            }
+            if let provenance = graph.provenance {
+                metricButton(provenance.label("Provenance", includeUnknown: true), choice: .provenance)
+            }
+        }
+    }
+
+    private func metricValue(
+        _ requirements: NativeSpecificationCoverage.Metric, _ implementation: NativeSpecificationCoverage.Metric,
+        _ graph: NativeSpecificationCoverage
+    ) -> NativeSpecificationCoverage.Metric {
+        switch metricChoice {
+        case .requirements: requirements
+        case .specification: implementation
+        case .review: graph.human_review ?? requirements
+        case .verification: graph.verification ?? requirements
+        case .provenance: graph.provenance ?? requirements
         }
     }
 
@@ -1063,6 +1135,12 @@ private struct NativeSpecificationCoverageInspection: View {
         return VStack(alignment: .leading, spacing: 8) {
             Button("Back to coverage results") { selected = nil }
             Text(node.node.title).font(.headline)
+            if metricChoice == .verification, let evidence = graph.verification_evidence?.first(where: { $0.target == node.id }) {
+                verificationDetails(evidence)
+            }
+            if metricChoice == .provenance, let evidence = graph.provenance_evidence?.first(where: { $0.target == node.id }) {
+                provenanceDetails(evidence)
+            }
             if let decision = graph.decisions?.first(where: { $0.id == node.id }) {
                 NativeCoverageDecisionReview(decision: decision, nodes: nodes, canRecord: workspace.canRecordCoverageDecision,
                     onOpen: { anchor in Task { await open(anchor) } },
@@ -1086,6 +1164,51 @@ private struct NativeSpecificationCoverageInspection: View {
                 }
             }
         }
+    }
+
+    private func verificationDetails(_ reading: NativeSpecificationCoverage.Verification) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text("Verification evidence").font(.subheadline)
+            Text(reading.status.replacingOccurrences(of: "-", with: " "))
+            ForEach(reading.checks) { check in
+                Text((nodes[check.test]?.node.title ?? check.test) + " · " + check.status.replacingOccurrences(of: "-", with: " "))
+                if let receipt = check.receipt {
+                    Text("Run " + receipt.id + " · " + receipt.collector + " · " + receipt.case)
+                        .textSelection(.enabled)
+                    Text("Compared " + receipt.compared_inputs.joined(separator: ", ") + ". "
+                         + String(receipt.uncompared_inputs) + " other captured inputs.")
+                }
+                if let node = nodes[check.test], node.anchor_state == "current", let anchor = node.node.anchor {
+                    Button("Open test") { Task { await open(anchor) } }
+                }
+            }
+        }
+    }
+
+    private func provenanceDetails(_ reading: NativeSpecificationCoverage.Provenance) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text("Provenance evidence").font(.subheadline)
+            ForEach(reading.passages) { passage in
+                Text((nodes[passage.implementation]?.node.title ?? passage.implementation)
+                     + " · " + passage.evidence.status.replacingOccurrences(of: "-", with: " "))
+                if let node = nodes[passage.implementation], node.anchor_state == "current", let anchor = node.node.anchor {
+                    Button("Open implementation") { Task { await open(anchor) } }
+                }
+                ForEach(passage.evidence.receipts) { receipt in
+                    Text(receipt.session + " · recorded write line " + String(receipt.write_line))
+                    if !receipt.ambiguous, let prompt = receipt.immediate_prompt {
+                        Button("Open recorded instruction") { Task { await openPrompt(prompt) } }
+                    }
+                    if !receipt.ambiguous, let prompt = receipt.originating_goal {
+                        Button("Open originating goal") { Task { await openPrompt(prompt) } }
+                    }
+                }
+            }
+        }
+    }
+
+    private func openPrompt(_ prompt: NativeRecordedPrompt) async {
+        await open(.init(type: "prompt", path: nil, lines: nil, sha256: nil, prompt: prompt))
     }
 
     private func active(_ revision: UUID, _ owner: UUID) -> Bool {

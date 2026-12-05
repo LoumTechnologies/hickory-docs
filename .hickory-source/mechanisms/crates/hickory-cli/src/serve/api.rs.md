@@ -2194,7 +2194,7 @@ fn recorded_conversation_spans(source: &str) -> Vec<(usize, usize, &'static str)
     spans
 }
 
-fn recorded_authorship(root: &std::path::Path, path: &std::path::Path, source: &str, trace: bool) -> Value {
+pub(super) fn recorded_authorship(root: &std::path::Path, path: &std::path::Path, source: &str, trace: bool) -> Value {
     let mut starts = vec![0];
     starts.extend(source.match_indices('\n').map(|(index, _)| index + 1));
     let mut spans: Vec<_> = recorded_conversation_spans(source)
