@@ -182,6 +182,13 @@ nav summary { list-style: none; cursor: pointer; padding: 3px; }
   max-width: 100%; white-space: normal; overflow-wrap: anywhere; text-align: start;
   line-height: 22px; padding: 0 4px;
 }
+.file-tree button, .file-tree summary { position: relative; width: 100%; padding-inline-end: 5ch; }
+.spec-tree-count { position: absolute; inset-inline-end: 4px; inset-block-start: 0; font-variant-numeric: tabular-nums; color: GrayText; }
+.spec-status-button span { display: inline-block; width: 8ch; text-align: end; font-variant-numeric: tabular-nums; }
+.cm-editor .cm-line.spec-passage-warmth { background-image: linear-gradient(#bd7b2413, #bd7b2413); }
+.cm-lineNumbers .spec-line-number { font-weight: 700; text-decoration: underline; text-underline-offset: 2px; }
+.cm-lineNumbers .spec-line-unknown { text-decoration-style: dotted; }
+.cm-lineNumbers .spec-line-uncovered { text-decoration-style: double; }
 .empty { margin: 16px; color: GrayText; }
 .simple-workspace-problems { position: fixed; z-index: 40; right: 8px; top: 32px; width: min(420px, calc(100dvw - 16px)); max-height: calc(100dvh - 64px); overflow: auto; padding: 8px; background: Canvas; color: CanvasText; border: 1px solid GrayText; box-shadow: 0 4px 12px #0003; }
 .simple-workspace-problems > div > button { display: block; width: 100%; overflow-wrap: anywhere; }

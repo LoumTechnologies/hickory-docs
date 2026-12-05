@@ -417,8 +417,19 @@ fn read_graph(
     let (requirements, specification) = declaration_counts(&nodes, &edges);
     let (decisions, human_review) = decision_readings(root, &nodes, &edges, &mut observed)?;
     let evidence = project_evidence.then(|| coverage_evidence(root, &nodes, &edges, &mut observed));
+    let passage_sources: BTreeMap<_, _> = nodes
+        .values()
+        .filter_map(|(node, state)| match (&node.anchor, state) {
+            (Some(Anchor::Passage { path, .. }), EvidenceState::Current) => {
+                let (_, hash, ..) = observed.files.get(path)?.as_ref()?;
+                Some((path, hash))
+            }
+            _ => None,
+        })
+        .collect();
     Ok(json!({
         "path":focus, "source_sha256":source_sha256, "state":"declared","freshness_token":token,
+        "passage_sources":passage_sources,
         "declaration":{"path":MANIFEST, "source_sha256":sha256},
         "nodes":nodes.values().map(|(node, state)| json!({"node":node, "anchor_state":state})).collect::<Vec<_>>(),
         "edges":edges.iter().enumerate().map(|(index, (edge, state))|

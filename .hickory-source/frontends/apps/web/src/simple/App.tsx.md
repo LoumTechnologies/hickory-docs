@@ -358,6 +358,9 @@ export function WorkspaceApp({ connected = true, sendDecision }: {
   const [filesFolder, setFilesFolder] = useState("");
   const [directoryPicker, setDirectoryPicker] = useState<string | null>(null);
   const [workspaceFiles, setWorkspaceFiles] = useState<FileNode[]>([]);
+  const [coverageMeasure, setCoverageMeasure] = useState<CoverageMeasure>("requirements");
+  const [coverageVisit, setCoverageVisit] = useState("");
+  const [workspaceCoverage, setWorkspaceCoverage] = useState<{ mount: string; graph?: CoverageGraph }>();
   const [notice, setNotice] = useState("");
   const [analysis] = useState(() => new WorkspaceAnalysisModel());
   const [showCoverage,setShowCoverage]=useState(false);
@@ -387,6 +390,10 @@ export function WorkspaceApp({ connected = true, sendDecision }: {
   const [, refresh] = useState(0);
   const [changeHistory]=useState(()=>new WorkspaceChangeHistory());
   const [buffers] = useState(() => new Buffers(() => refresh(value => value + 1)));
+  const coverageMount = JSON.stringify([buffers.workspace, buffers.workspaceId]);
+  const coverageTree = useMemo(() => workspaceCoverage?.mount === coverageMount
+    ? projectCoverage(workspaceCoverage.graph, coverageMeasure).tree : new Map<string, number>(),
+    [workspaceCoverage, coverageMount, coverageMeasure]);
   const overlayWorkspace = () => JSON.stringify([buffers.workspace || workspaceIdentity.current, buffers.workspaceId]);
   const overlayScope = overlayWorkspace();
   useEffect(() => { setDirectoryPicker(null); }, [connected, overlayScope]);
@@ -897,7 +904,7 @@ its cursor position or save state.
       const root = filesFolder || workspaceRoot || "Workspace";
       const reading = filesReading === "failed" ? "Couldn’t refresh" : filesReading === "refreshing" ? "Refreshing…" : "";
       return <div className="pane-with-status">
-        <div className="file-tree" aria-label="Files"><Tree nodes={filesFolder ? findPath(filesFolder)?.children ?? [] : workspaceFiles} open={openFileVisit} /></div>
+        <div className="file-tree" aria-label="Files"><Tree nodes={filesFolder ? findPath(filesFolder)?.children ?? [] : workspaceFiles} open={openFileVisit} coverage={coverageTree} /></div>
         <footer className="pane-status" aria-label="Files status">
           <span className="pane-status-label" title={root}>{root}</span>
           {reading && <span role="status" title={listingFailure.current ?? undefined}>{reading}</span>}
@@ -914,6 +921,9 @@ its cursor position or save state.
     }
     const document = bufferForTab(tab);
     return document ? <AuthoredDocumentPane key={document.sourceId} buffer={document} sendDecision={sendDecision}
+      metric={coverageMeasure} selectMetric={metric => { setCoverageMeasure(metric); setCoverageVisit(""); }}
+      visited={coverageVisit} visit={setCoverageVisit}
+      publishCoverage={graph => setWorkspaceCoverage({ mount: coverageMount, graph })}
       current={() => !document.resourceDeleted && document.namespace === buffers.workspace && buffers.values.get(document.file.path) === document}
       navigateEvidence={async (anchor, originCurrent) => {
         const path = anchor.type === "prompt" ? anchor.prompt.session : anchor.path;
@@ -1201,10 +1211,18 @@ function WorkspaceWelcome({ retry, initialError = "" }: { retry: () => Promise<s
   </section></main>;
 }
 
-function Tree({ nodes, open }: { nodes: FileNode[]; open: (file: FileNode) => void }) {
-  return <ul>{nodes.map(node => <li key={node.path}>{node.dir
-    ? <details><summary>{node.name}</summary><Tree nodes={node.children ?? []} open={open} /></details>
-    : <button title={node.path} onClick={() => open(node)}>{node.name}</button>}</li>)}</ul>;
+function Tree({ nodes, open, coverage }: {
+  nodes: FileNode[]; open: (file: FileNode) => void; coverage: Map<string, number>;
+}) {
+  return <ul>{nodes.map(node => {
+    const count = coverage.get(node.path);
+    const badge = count ? <span className="spec-tree-count" aria-hidden="true">{count}</span> : null;
+    const description = count ? `${count} matching coverage ${count === 1 ? "entry" : "entries"}` : undefined;
+    return <li key={node.path}>{node.dir
+      ? <details><summary aria-description={description}>{node.name}{badge}</summary>
+        <Tree nodes={node.children ?? []} open={open} coverage={coverage} /></details>
+      : <button title={node.path} aria-description={description} onClick={() => open(node)}>{node.name}{badge}</button>}</li>;
+  })}</ul>;
 }
 interface LayoutProps {
   node: Layout; collapsedFilesPane: string | null; focused: string; focus: (id: string) => void; label: (tab: string) => string; title: (tab: string) => import("react").ReactNode;
@@ -1344,24 +1362,35 @@ the view after the reader switches prompts or changes the source.
 
 type DevBuildReading = { backend: string; checkout: string; verdict: string };
 
-function AuthoredDocumentPane({ buffer, current, navigatePrompt, navigateEvidence, sendDecision }: {
+function AuthoredDocumentPane({ buffer, current, navigatePrompt, navigateEvidence, sendDecision, metric, selectMetric, visited, visit, publishCoverage }: {
   buffer: Buffer;
   current: () => boolean;
   navigatePrompt: (session: string, prompt: RecordedPrompt, current: () => boolean) => Promise<boolean>;
   navigateEvidence: (anchor: CoverageAnchor, current: () => boolean) => Promise<boolean>;
   sendDecision?: (change: DecisionCommand) => Promise<void>;
+  metric: CoverageMeasure; selectMetric: (metric: CoverageMeasure) => void;
+  visited: string; visit: (id: string) => void; publishCoverage: (graph: CoverageGraph | undefined) => void;
 }) {
   useSyncExternalStore(buffer.subscribe, buffer.snapshot);
-  const path = current() && !buffer.dirty && !buffer.transient && !buffer.isUntitledDraft && buffer.startupWorkspace === undefined
+  const mountedPath = current() && !buffer.transient && !buffer.isUntitledDraft && buffer.startupWorkspace === undefined
     ? buffer.file.path : null;
+  const path = buffer.dirty ? null : mountedPath;
   const reading = useRecordedAuthorship(path, buffer.text, buffer.hash);
+  const { graph, notice, refresh } = useSpecificationCoverage(buffer, mountedPath, current, publishCoverage);
+  const projection = useMemo(() => projectCoverage(graph, metric), [graph, metric]);
+  const [inspectAt, setInspectAt] = useState<{ id: string }>();
+  const passages = useMemo(() => projection.passages.filter(row => row.anchor.path === path && graph?.passage_sources?.[path] === graph?.source_sha256),
+    [projection, path, graph]);
   return <div className="pane-with-status">
-    <Document buffer={buffer} current={current} authorship={reading} />
+    <Document buffer={buffer} current={current} authorship={reading} specificationPassages={passages}
+      inspectSpecification={id => setInspectAt({ id })} />
     <footer className="pane-status document-pane-status" aria-label="Document status">
       <EditorStatus buffer={buffer} />
       <AuthorshipLegend source={buffer.text} reading={reading} />
       <RecordedInstructionInspection buffer={buffer} path={path} current={current} navigate={navigatePrompt} />
-      <SpecificationCoverageInspection buffer={buffer} path={path} current={current} navigate={navigateEvidence} sendDecision={sendDecision} />
+      <SpecificationCoverageInspection buffer={buffer} path={path} current={current} navigate={navigateEvidence} sendDecision={sendDecision}
+        graph={graph} notice={notice} refresh={refresh} metric={metric} selectMetric={selectMetric}
+        passages={projection.passages} visited={visited} visit={visit} inspectAt={inspectAt} />
     </footer>
   </div>;
 }
@@ -1375,12 +1404,15 @@ links beside the text. For decision actions, show the affected artifacts
 before the reviewer records a choice over the existing exclusive workspace
 connection. Validate both the editor revision and the target
 passage when navigating. The status action and floating surface borrow the
-existing document buffer. Slow responses never own the editor.
+existing document buffer. The saved reading refreshes even when the inspector
+is closed. File counts deduplicate logical entries, including when a generated
+copy is in the same folder. Navigation retains the selected metric as it opens
+a file and verifies the passage again at the destination.
 
 <ui:copy id="browser-specification-coverage">
 
-type CoverageAnchor = { type: "passage"; path: string; lines: [number, number]; sha256: string }
-  | { type: "prompt"; prompt: RecordedPrompt };
+type PassageAnchor = { type: "passage"; path: string; lines: [number, number]; sha256: string };
+type CoverageAnchor = PassageAnchor | { type: "prompt"; prompt: RecordedPrompt };
 type CoverageNode = { node: { id: string; title: string; kind: string; anchor: CoverageAnchor | null }; anchor_state: string };
 type CoverageMetric = { covered: string[]; uncovered: string[]; unknown: string[] };
 type VerificationEvidence = {
@@ -1404,6 +1436,7 @@ type CoverageMeasure = keyof typeof coverageMetrics;
 type CoverageReading = { path: string; source_sha256: string; freshness_token?: string | null } & (
   { state: "undeclared" | "unchanged" } | {
     state: "declared";
+    passage_sources: Record<string, string>;
     nodes: CoverageNode[];
     edges: { edge: { from: string; to: string; relationship: string; claim: string; reason: string }; anchor_state: string }[];
     requirements: CoverageMetric;
@@ -1416,6 +1449,57 @@ type CoverageReading = { path: string; source_sha256: string; freshness_token?: 
     provenance_evidence?: ProvenanceEvidence[];
   }
 );
+
+type CoverageGraph = Extract<CoverageReading, { state: "declared" }>;
+type CoveragePassage = { id: string; key: string; anchor: PassageAnchor; status: "covered" | "uncovered" | "unknown" };
+
+function projectCoverage(graph: CoverageGraph | undefined, metric: CoverageMeasure) {
+  const passages: CoveragePassage[] = [];
+  const tree = new Map<string, number>();
+  const measure = graph?.[metric];
+  if (!graph || !measure) return { passages, tree };
+
+  const nodes = new Map(graph.nodes.map(item => [item.node.id, item]));
+  const links = new Map<string, typeof graph.edges>();
+  for (const item of graph.edges) {
+    const { edge } = item;
+    if (!["explicit", "derived"].includes(edge.claim)) continue;
+    if (edge.claim === "derived" && edge.relationship !== "derives-from") continue;
+    const parent = edge.relationship === "specifies" ? edge.from : edge.to;
+    const next = links.get(parent) ?? [];
+    next.push(item);
+    links.set(parent, next);
+  }
+  const scopes = new Map(graph.decisions.map(decision => [decision.id, decision.affected]));
+  for (const status of ["uncovered", "unknown", "covered"] as const) {
+    for (const id of measure[status]) {
+      const ids = new Set(metric === "human_review" ? scopes.get(id) : []);
+      ids.add(id);
+      const seen = new Set<string>();
+      const files = new Set<string>();
+      for (const nodeId of ids) {
+        const item = nodes.get(nodeId);
+        const anchor = item?.node.anchor;
+        if (item?.anchor_state === "current" && anchor?.type === "passage" && graph.passage_sources?.[anchor.path]) {
+          const location = JSON.stringify([anchor.path, anchor.lines]);
+          if (!seen.has(location)) passages.push({ id, key: JSON.stringify([id, location]), anchor, status });
+          seen.add(location);
+          const segments = anchor.path.split("/");
+          for (let i = 1; i <= segments.length; i++) files.add(segments.slice(0, i).join("/"));
+        }
+        for (const { edge, anchor_state } of links.get(nodeId) ?? []) {
+          if (anchor_state !== "current" && !(status === "unknown" && edge.claim === "explicit")) continue;
+          if (edge.relationship === "specifies" && item?.node.kind === "requirement") ids.add(edge.to);
+          if (edge.relationship === "implements" || (metric === "verification" && edge.relationship === "verifies")) ids.add(edge.from);
+          if (edge.relationship === "derives-from" && nodes.get(edge.from)?.node.kind === "implementation"
+            && item?.node.kind === "implementation") ids.add(edge.from);
+        }
+      }
+      for (const path of files) tree.set(path, (tree.get(path) ?? 0) + 1);
+    }
+  }
+  return { passages, tree };
+}
 
 
 const decisionActions = [
@@ -1540,22 +1624,81 @@ async function matchesCoverageAnchor(source: string, anchor: CoverageAnchor): Pr
     && await coverageDigest(lines.slice(first - 1, last).join("")) === anchor.sha256;
 }
 
-function SpecificationCoverageInspection({ buffer, path, current, navigate, sendDecision }: {
+function useSpecificationCoverage(buffer: Buffer, path: string | null, current: () => boolean,
+  publish: (graph: CoverageGraph | undefined) => void) {
+  const baseline = buffer.base;
+  const [reading, setReading] = useState<{ path: string; source: string; value: CoverageReading }>();
+  const [status, setStatus] = useState<{ path: string; source: string; message: string }>();
+  const reload = useRef<() => Promise<void>>(async () => {});
+  const callbacks = useRef({ current, publish });
+  callbacks.current = { current, publish };
+
+  useEffect(() => {
+    if (path === null) return;
+    const savedPath = path;
+    const hash = coverageDigest(baseline).catch(() => undefined);
+    let retired = false;
+    let timer = 0;
+    let sequence = 0;
+    let token: string | null | undefined;
+    const live = (id: number) => !retired && id === sequence && callbacks.current.current()
+      && buffer.base === baseline && buffer.file.path === savedPath;
+
+    async function read(conditional: boolean) {
+      const id = ++sequence;
+      clearTimeout(timer);
+      const query = new URLSearchParams({ path: savedPath });
+      if (conditional && token) query.set("since", token);
+      try {
+        const [value, digest] = await Promise.all([request<CoverageReading>("GET", "/api/specification-coverage?" + query), hash]);
+        if (!live(id)) return;
+        if (value.path !== path || value.source_sha256 !== digest) throw new Error("Coverage is unavailable for this source revision.");
+        if (value.state === "unchanged") return;
+        token = value.freshness_token;
+        setReading({ path: savedPath, source: baseline, value });
+        setStatus({ path: savedPath, source: baseline, message: value.state === "undeclared" ? "This workspace has no coverage declaration." : "" });
+        callbacks.current.publish(value.state === "declared" ? value : undefined);
+      } catch (error) {
+        if (!live(id)) return;
+        token = undefined;
+        setReading(undefined);
+        setStatus({ path: savedPath, source: baseline, message: error instanceof Error ? error.message : "Coverage is unavailable." });
+        callbacks.current.publish(undefined);
+      } finally {
+        if (live(id)) timer = window.setTimeout(() => void read(true), 1500);
+      }
+    }
+    reload.current = () => read(false);
+    void read(false);
+    return () => {
+      retired = true;
+      clearTimeout(timer);
+      reload.current = async () => {};
+    };
+  }, [buffer, path, baseline]);
+
+  return {
+    graph: !buffer.dirty && reading?.path === path && reading.source === baseline && reading.value.state === "declared" ? reading.value : undefined,
+    notice: path === null || buffer.dirty ? "Source changed. Reopen coverage on the saved revision."
+      : status?.path === path && status.source === baseline ? status.message : "Reading coverage…",
+    refresh: () => reload.current(),
+  };
+}
+
+function SpecificationCoverageInspection({ buffer, path, current, navigate, sendDecision, graph, notice, refresh,
+  metric, selectMetric, passages, visited, visit, inspectAt }: {
   buffer: Buffer; path: string | null; current: () => boolean;
   navigate: (anchor: CoverageAnchor, current: () => boolean) => Promise<boolean>;
   sendDecision?: (change: DecisionCommand) => Promise<void>;
+  graph?: CoverageGraph; notice: string; refresh: () => Promise<void>;
+  metric: CoverageMeasure; selectMetric: (metric: CoverageMeasure) => void;
+  passages: CoveragePassage[]; visited: string; visit: (id: string) => void; inspectAt?: { id: string };
 }) {
   const trigger = useRef<HTMLButtonElement>(null);
   const popover = useRef<HTMLElement>(null);
   const ticket = useRef(0);
-  const readSequence = useRef(0);
-  const [visible, setVisible] = useState(false);
   const revision = buffer.sourceRevision;
-  const [reading, setReading] = useState<{ revision: typeof revision; value: CoverageReading }>();
-  const latest = useRef<typeof reading>();
-  const quietRefresh = useRef<() => Promise<void>>(async () => {});
-  const [notice, setNotice] = useState("");
-  const [metric, setMetric] = useState<CoverageMeasure>("requirements");
+  const [actionNotice, setNotice] = useState("");
   const [selection, setSelection] = useState("");
   const [page, setPage] = useState(0);
   const active = (request: number) => ticket.current === request && current() && !buffer.dirty
@@ -1565,25 +1708,11 @@ function SpecificationCoverageInspection({ buffer, path, current, navigate, send
     const surface = popover.current;
     if (!surface) return;
     function restoreFocus() {
-      const open = surface?.matches(":popover-open") === true;
-      setVisible(open);
-      if (!open && document.activeElement === document.body && current()) trigger.current?.focus();
+      if (!surface?.matches(":popover-open") && document.activeElement === document.body && current()) trigger.current?.focus();
     }
     surface.addEventListener("toggle", restoreFocus);
     return () => surface.removeEventListener("toggle", restoreFocus);
   }, [current]);
-
-  useEffect(() => {
-    if (!visible || path === null) return;
-    let retired = false;
-    let timer: number;
-    async function probe() {
-      await quietRefresh.current();
-      if (!retired) timer = window.setTimeout(probe, 1500);
-    }
-    timer = window.setTimeout(probe, 1500);
-    return () => { retired = true; clearTimeout(timer); };
-  }, [visible, path, revision]);
 
   function close() {
     ticket.current++;
@@ -1593,56 +1722,32 @@ function SpecificationCoverageInspection({ buffer, path, current, navigate, send
       if (current() && !popover.current?.matches(":popover-open")) trigger.current?.focus();
     });
   }
-  async function inspect() {
+  function inspect(id = "") {
     const anchor = trigger.current, surface = popover.current;
     if (!anchor || !surface || path === null || !current()) return;
     const bounds = anchor.getBoundingClientRect();
+    ticket.current++;
     surface.style.bottom = `${window.innerHeight - bounds.top + 4}px`;
     surface.style.right = `${Math.max(8, window.innerWidth - bounds.right)}px`;
     surface.showPopover();
     surface.focus();
-    setSelection("");
+    setNotice("");
+    setSelection(id);
     setPage(0);
-    await refresh();
   }
-  async function refresh(keepReading = false, conditional = false) {
-    if (path === null) return;
-    const lifetime = keepReading ? ticket.current : ++ticket.current;
-    const requestId = ++readSequence.current;
-    const source = buffer.text;
-    const previous = latest.current;
-    const query = new URLSearchParams({ path });
-    if (conditional && previous?.revision === revision && previous.value.freshness_token) {
-      query.set("since", previous.value.freshness_token);
-    }
-    if (!keepReading) { latest.current = undefined; setReading(undefined); }
-    if (!conditional) setNotice("Reading coverage…");
-    const live = () => requestId === readSequence.current && active(lifetime);
-    try {
-      const [value, hash] = await Promise.all([
-        request<CoverageReading>("GET", "/api/specification-coverage?" + query),
-        coverageDigest(source),
-      ]);
-      if (!live()) return;
-      if (value.path !== path || value.source_sha256 !== hash) throw new Error("Coverage is unavailable for this source revision.");
-      if (value.state === "unchanged") return;
-      latest.current = { revision, value };
-      setReading(latest.current);
-      setNotice(value.state === "undeclared" ? "This workspace has no coverage declaration." : "");
-    } catch (error) {
-      if (!live()) return;
-      const reason = error instanceof Error ? error.message : "Coverage is unavailable.";
-      setNotice(previous?.revision === revision ? "Showing the last reading. " + reason : reason);
-      if (latest.current) latest.current = { ...latest.current, value: { ...latest.current.value, freshness_token: null } };
-    }
-  }
-  quietRefresh.current = () => active(ticket.current) ? refresh(true, true) : Promise.resolve();
+  const inspectLatest = useRef(inspect);
+  inspectLatest.current = inspect;
+  useEffect(() => { if (inspectAt) inspectLatest.current(inspectAt.id); }, [inspectAt]);
 
-  async function openAnchor(anchor: CoverageAnchor | null) {
+  async function openAnchor(anchor: CoverageAnchor | null, key?: string) {
     const requestId = ticket.current;
     if (!anchor || !active(requestId)) return;
     try {
-      if (await navigate(anchor, () => active(requestId))) popover.current?.hidePopover();
+      const opening = graph;
+      if (await navigate(anchor, () => active(requestId) && displayedGraph.current === opening)) {
+        if (key) visit(key);
+        popover.current?.hidePopover();
+      }
     } catch (error) {
       if (active(requestId)) setNotice(error instanceof Error ? error.message : "The evidence passage is unavailable.");
     }
@@ -1655,13 +1760,14 @@ function SpecificationCoverageInspection({ buffer, path, current, navigate, send
     if (!sendDecision || !active(id)) return;
     try {
       await sendDecision(command);
-      if (active(id)) await refresh(true);
+      if (active(id)) await refresh();
     } catch (error) {
       if (active(id)) setNotice(error instanceof Error ? error.message : "The decision review is unavailable.");
     }
   }
 
-  const graph = path !== null && reading?.revision === revision && reading.value.state === "declared" ? reading.value : undefined;
+  const displayedGraph = useRef(graph);
+  displayedGraph.current = graph;
   const nodes = new Map(graph?.nodes.map(item => [item.node.id, item]));
   const selected = nodes.get(selection);
   const reviewedDecision = graph?.decisions?.find(row => row.id === selection);
@@ -1672,27 +1778,41 @@ function SpecificationCoverageInspection({ buffer, path, current, navigate, send
     ? graph?.decisions?.map(row => ({ id: row.id, status: row.status.replaceAll("-", " ") })) ?? []
     : value ? (["uncovered", "unknown", "covered"] as const).flatMap(status =>
     value[status].map(id => ({ id, status }))) : [];
+  const index = passages.findIndex(row => row.key === visited);
+  function navigatePassage(direction: 1 | -1) {
+    const start = index === -1 ? (direction === 1 ? -1 : 0) : index;
+    const passage = passages[(start + direction + passages.length) % passages.length];
+    if (passage) void openAnchor(passage.anchor, passage.key);
+  }
+  const counts = value ? `${value.covered.length}/${value.covered.length + value.uncovered.length + (metric === "provenance" ? value.unknown.length : 0)}` : "";
   return <>
-    <button ref={trigger} type="button" aria-haspopup="dialog" disabled={path === null} onClick={() => void inspect()}>Coverage</button>
+    <button ref={trigger} type="button" className="spec-status-button" aria-haspopup="dialog" disabled={path === null}
+      aria-label="Coverage" aria-description={value ? `${coverageMetrics[metric][0]} ${counts}, ${value.unknown.length} unknown` : undefined}
+      onClick={() => inspect()}>Coverage <span aria-hidden="true">{counts}</span></button>
     <section ref={popover} {...{ popover: "auto" }} role="dialog" aria-label="Specification coverage" tabIndex={-1}
       className="simple-workspace-problems simple-source-tests"
       style={{ top: "auto", left: "auto", margin: 0, whiteSpace: "normal", overflow: "auto" }}
       onKeyDownCapture={event => { if (event.key === "Escape") { event.preventDefault(); event.stopPropagation(); close(); } }}>
       <header><strong>Specification coverage</strong><button type="button" onClick={close}>Close</button></header>
-      <p role="status">{path === null || reading && reading.revision !== revision ? "Source changed. Reopen coverage on the saved revision." : notice}</p>
+      <p role="status">{actionNotice || notice}</p>
       {graph && value && <>
         {(Object.keys(coverageMetrics) as CoverageMeasure[]).map(key => {
           const entry = graph[key];
           if (!entry) return null;
           const { covered, uncovered, unknown } = entry;
           return <button key={key} type="button" aria-pressed={metric === key} onClick={() => {
-            setMetric(key); setSelection(""); setPage(0);
+            selectMetric(key); setSelection(""); setPage(0);
           }}>
             {coverageMetrics[key][0]} {covered.length}/{covered.length + uncovered.length + (key === "provenance" ? unknown.length : 0)}
             {unknown.length ? ` · ${unknown.length} unknown` : ""}
           </button>;
         })}
         <p>{coverageMetrics[metric][1]} Unknown evidence is shown separately.</p>
+        {passages.length > 0 && <nav aria-label="Matching passages">
+          <button type="button" onClick={() => navigatePassage(-1)}>Previous passage</button>
+          <button type="button" onClick={() => navigatePassage(1)}>Next passage</button>
+          <span> {index >= 0 ? `${index + 1}/` : ""}{passages.length} {passages.length === 1 ? "passage" : "passages"}</span>
+        </nav>}
         {entries.slice(page * 8, (page + 1) * 8).map(({ id, status }) =>
           <div key={id}><button type="button" aria-pressed={selection === id} onClick={() => setSelection(id)}>
             {nodes.get(id)?.node.title ?? id} · {status}

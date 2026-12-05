@@ -1,7 +1,7 @@
 import { useElementAuthoring } from './ElementAuthoring';
 import { useAuthorshipPaint, type RecordedAuthorship } from "../lib/attribution";
 import { applyDesktopSelection } from "./DesktopSourceSelection";
-import {sourceText,authoredSource,authoredOffset,editorOffset,editorOffsetIn,authoredChanges,authoredInsert,authoredReplacement} from './SourceText';
+import {sourceText,authoredSource,authoredTransactionSource,authoredOffset,editorOffset,editorOffsetIn,authoredChanges,authoredInsert,authoredReplacement} from './SourceText';
 import {sourceSnippets,moveSourceSnippet,finishSourceSnippet,openSourceSnippetChoices,sourceSnippetMenuState,readSourceEditorIntent,dispatchSourceSnippetTransactions} from './SourceSnippets';
 import {useCoverageLineActions} from "./SourceCoverage";
 import {useSourceTestLineActions} from "./SourceTestGutters";
@@ -1686,8 +1686,8 @@ import type { TablePanelProps } from "../components/TablePanel";
 import { tableOpeningWithFormats } from "../lib/tableFormats";
 import { smartEnter, enterMode } from "./SmartEnter";
 import { gutterIconLayout, layoutEditorGutters } from "../editor/gutterIconLayout";
-import { Compartment, EditorState, StateEffect, EditorSelection, Transaction } from "@codemirror/state";
-import { EditorView, keymap, drawSelection, lineNumbers, rectangularSelection, crosshairCursor } from "@codemirror/view";
+import { Compartment, EditorState, StateEffect, StateField, RangeSet, EditorSelection, Transaction } from "@codemirror/state";
+import { EditorView, Decoration, GutterMarker, ViewPlugin, lineNumberMarkers, keymap, drawSelection, lineNumbers, rectangularSelection, crosshairCursor } from "@codemirror/view";
 import { addCursorAbove, addCursorBelow, defaultKeymap, history, historyKeymap, undo,redo,undoDepth,redoDepth,indentMore, indentLess } from "@codemirror/commands";
 import { codeFolding, foldKeymap, foldService, foldGutter, indentUnit } from "@codemirror/language";
 import { search, searchKeymap, openSearchPanel, SearchQuery, setSearchQuery } from "@codemirror/search";
@@ -1947,8 +1947,91 @@ function usesLiteratePresentation(buffer: Buffer): boolean {
   return Boolean(buffer.file.doc_id) || /\.(md|markdown)$/i.test(buffer.file.path);
 }
 
-function WorkspaceDocument({ buffer, current, renderTools, authorship }: {
+export type SpecificationPassage = {
+  id: string;
+  anchor: { lines: [number, number] };
+  status: "covered" | "uncovered" | "unknown";
+};
+type SpecificationMark = { id: string; first: number; last: number; status: SpecificationPassage["status"] };
+const noSpecificationMarks: readonly SpecificationMark[] = [];
+const setSpecificationMarks = StateEffect.define<readonly SpecificationMark[]>();
+const specificationField = StateField.define<readonly SpecificationMark[]>({
+  create: () => noSpecificationMarks,
+  update(marks, tx) {
+    if (tx.docChanged || authoredSource(tx.startState) !== authoredTransactionSource(tx)) return noSpecificationMarks;
+    return tx.effects.find(effect => effect.is(setSpecificationMarks))?.value ?? marks;
+  },
+});
+const specificationPriority = { covered: 0, unknown: 1, uncovered: 2 };
+
+class SpecificationNumber extends GutterMarker {
+  readonly elementClass: string;
+  constructor(readonly status: SpecificationMark["status"]) {
+    super();
+    this.elementClass = `spec-line-number spec-line-${status}`;
+  }
+  eq(other: SpecificationNumber) { return this.status === other.status; }
+}
+
+const specificationNumbers = lineNumberMarkers.compute([specificationField], state => {
+  const starts = new Map<number, SpecificationMark["status"]>();
+  for (const { first, status } of state.field(specificationField)) {
+    const prior = starts.get(first);
+    if (!prior || specificationPriority[status] > specificationPriority[prior]) starts.set(first, status);
+  }
+  return RangeSet.of([...starts].map(([line, status]) => new SpecificationNumber(status).range(state.doc.line(line).from)), true);
+});
+
+function specificationWarmth(view: EditorView) {
+  const marks = view.state.field(specificationField);
+  if (!marks.length) return Decoration.none;
+  const decorations = [];
+  for (const { from, to } of view.visibleRanges) {
+    const end = view.state.doc.lineAt(to).number;
+    for (let number = view.state.doc.lineAt(from).number; number <= end; number++) {
+      if (marks.some(mark => mark.first <= number && mark.last >= number)) {
+        decorations.push(Decoration.line({ class: "spec-passage-warmth" }).range(view.state.doc.line(number).from));
+      }
+    }
+  }
+  return Decoration.set(decorations, true);
+}
+
+const specificationPaint = ViewPlugin.fromClass(class {
+  decorations;
+  constructor(view: EditorView) { this.decorations = specificationWarmth(view); }
+  update({ view, startState, state, docChanged, viewportChanged }: import("@codemirror/view").ViewUpdate) {
+    if (docChanged || viewportChanged || startState.field(specificationField) !== state.field(specificationField)) {
+      this.decorations = specificationWarmth(view);
+    }
+  }
+}, { decorations: value => value.decorations });
+
+function locateSpecificationMarks(view: EditorView, passages: readonly SpecificationPassage[]) {
+  if (!passages.length) return noSpecificationMarks;
+  const source = authoredSource(view.state);
+  const requested = new Set(passages.flatMap(({ anchor }) => anchor.lines));
+  const positions = new Map<number, { first: number; last: number }>();
+  let first = 0;
+  for (let line = 1; first < source.length && positions.size < requested.size; line++) {
+    const newline = source.indexOf("\n", first);
+    const end = newline < 0 ? source.length : newline + 1;
+    if (requested.has(line)) positions.set(line, {
+      first: view.state.doc.lineAt(editorOffset(view.state, first)).number,
+      last: view.state.doc.lineAt(Math.max(0, editorOffset(view.state, end) - 1)).number,
+    });
+    first = end;
+  }
+  return passages.flatMap(({ id, anchor, status }) => {
+    const first = positions.get(anchor.lines[0])?.first;
+    const last = positions.get(anchor.lines[1])?.last;
+    return first !== undefined && last !== undefined ? [{ id, status, first, last }] : [];
+  });
+}
+
+function WorkspaceDocument({ buffer, current, renderTools, authorship, specificationPassages, inspectSpecification }: {
   buffer: Buffer; current?: () => boolean; renderTools?: (view: EditorView) => React.ReactNode; authorship?: RecordedAuthorship;
+  specificationPassages?: readonly SpecificationPassage[]; inspectSpecification?: (id: string) => void;
 }) {
   const host = useRef<HTMLDivElement>(null);
   const [csvGrid, setCsvGrid] = useState<CsvGridModules | null>(null);
@@ -2052,7 +2135,7 @@ function WorkspaceDocument({ buffer, current, renderTools, authorship }: {
     if (!cached) {
       const language = new Compartment(), prose = new Compartment(), completion=new Compartment(), address=new Compartment(), permission=new Compartment();
       const view = new EditorView({ dispatchTransactions:dispatchSourceSnippetTransactions,state: EditorState.create({ doc: buffer.text, ...(buffer.recoveryView?{selection:EditorSelection.single(editorOffsetIn(buffer.text,buffer.recoveryView.selection.anchor),editorOffsetIn(buffer.text,buffer.recoveryView.selection.head))}:{}), extensions: [
-        sourceText(buffer.text), history(), EditorView.domEventHandlers({paste:(event,view)=>{const text=event.clipboardData?.getData('text/plain');if(!text||view.state.readOnly||view.composing)return false;event.preventDefault();view.dispatch(authoredInsert(view.state,text));return true;}}), sourceSnippets({writable:()=>!buffer.readonly&&!buffer.saving,notice:value=>buffer.setCompletionNotice(value)}), layoutEditorGutters.of(false), gutterIconLayout, indentUnit.of(simpleIndent(buffer.text)), EditorState.tabSize.of(4), drawSelection(), EditorState.allowMultipleSelections.of(true), rectangularSelection(), crosshairCursor(), lineNumbers({ domEventHandlers: { mousedown: (editor, block, event) => {
+        sourceText(buffer.text), specificationField, specificationNumbers, specificationPaint, history(), EditorView.domEventHandlers({paste:(event,view)=>{const text=event.clipboardData?.getData('text/plain');if(!text||view.state.readOnly||view.composing)return false;event.preventDefault();view.dispatch(authoredInsert(view.state,text));return true;}}), sourceSnippets({writable:()=>!buffer.readonly&&!buffer.saving,notice:value=>buffer.setCompletionNotice(value)}), layoutEditorGutters.of(false), gutterIconLayout, indentUnit.of(simpleIndent(buffer.text)), EditorState.tabSize.of(4), drawSelection(), EditorState.allowMultipleSelections.of(true), rectangularSelection(), crosshairCursor(), lineNumbers({ domEventHandlers: { mousedown: (editor, block, event) => {
           const line = breakpointLine(editor.state, editor.state.doc.lineAt(block.from).number - 1);
           if (line === null) return false;
           event.preventDefault(); editors.get(buffer)?.toggleBreakpoint?.(line); return true;
@@ -2240,6 +2323,32 @@ function WorkspaceDocument({ buffer, current, renderTools, authorship }: {
   };
   const sourceTestActions=useSourceTestLineActions(buffer,view);
   const coverageActions=useCoverageLineActions(buffer,view);
+  const specificationMarks = useMemo(() => view && specificationPassages && !buffer.dirty && authoredSource(view.state) === buffer.text
+    ? locateSpecificationMarks(view, specificationPassages) : noSpecificationMarks,
+    [view, specificationPassages, buffer, buffer.sourceRevision, buffer.dirty]);
+  useLayoutEffect(() => {
+    if (view && view.state.field(specificationField) !== specificationMarks) {
+      view.dispatch({ effects: setSpecificationMarks.of(specificationMarks), annotations: Transaction.addToHistory.of(false) });
+    }
+  }, [view, specificationMarks]);
+  const specificationActions = [];
+  if (view && inspectSpecification) {
+    const byLine = new Map<number, SpecificationMark>();
+    for (const mark of specificationMarks) {
+      const existing = byLine.get(mark.first);
+      if (!existing || specificationPriority[mark.status] > specificationPriority[existing.status]) byLine.set(mark.first, mark);
+    }
+    for (const mark of byLine.values()) {
+      specificationActions.push({
+        at: view.state.doc.line(mark.first).from,
+        glyph: mark.status === "uncovered" ? "!" : mark.status === "unknown" ? "?" : "✓",
+        label: `Inspect specification evidence, ${mark.status}, line ${mark.first}`,
+        run: () => {
+          if (!buffer.dirty && current?.() && view.state.field(specificationField) === specificationMarks) inspectSpecification(mark.id);
+        },
+      });
+    }
+  }
   const gitComparison=useGitEditorComparison(buffer,view);
   const authoring = useElementAuthoring(buffer, view, parserReady, current);
   const semanticCurrent = !!view && !!semanticResult && semanticResult.ticket === semanticTicket.current && semanticResult.source === buffer.text && semanticResult.anchor === view.state.selection.main.anchor && semanticResult.head === view.state.selection.main.head;
@@ -2266,7 +2375,7 @@ function WorkspaceDocument({ buffer, current, renderTools, authorship }: {
     {csv && <button type="button" className="simple-source-toggle" disabled={!csvGrid || !view} title={!csvGrid ? (csvFailed ? "The table grid is unavailable. Reload to retry it." : "The table grid is loading.") : !view ? "Wait for the source editor to open." : csvFailed ? "Table grid unavailable. Keep editing source or reload to retry the grid." : !csvGrid ? "Loading the table grid" : undefined} onClick={() => setCsvGridSelected(value => !value)}>{showingCsvGrid ? "Edit source text" : "Edit table as grid"}</button>}
     {showingCsvGrid && csvGrid && view && <CsvGrid modules={csvGrid} embeddedControls="bounded" source={buffer.text} chooseFormulaLanguage header delimiter="," sourceCurrent={() => !buffer.readonly && authoredSource(view.state) === tableSource && buffer.text === tableSource}
       onChange={buffer.readonly ? undefined : text => { if (!buffer.readonly && buffer.text === tableSource && authoredSource(view.state) === tableSource) view.dispatch({ ...authoredChanges(view.state,[{from:0,to:authoredSource(view.state).length,insert:text}]), userEvent: "input.table" }); }} />}
-    <div className="editor-row" style={{ ...(showingCsvGrid ? { display: "none" } : {}), "--simple-rail-width": `${railWidth}px` } as React.CSSProperties}><div ref={host} className="editor-host editor-cm-host" />{!buffer.transient && <Minimap buffer={buffer} />}
+    <div className="editor-row" style={{ ...(showingCsvGrid ? { display: "none" } : {}), "--simple-rail-width": `${railWidth}px` } as React.CSSProperties}><div ref={host} className="editor-host editor-cm-host" />{!buffer.transient && <Minimap buffer={buffer} specificationMarks={specificationMarks} />}
       <div className="simple-rail-resize workspace-resize-grip" role="separator" aria-label="Resize right gutter" aria-orientation="vertical" tabIndex={0}
         onKeyDown={event => {
           if (event.key !== "ArrowLeft" && event.key !== "ArrowRight") return;
@@ -2286,7 +2395,7 @@ function WorkspaceDocument({ buffer, current, renderTools, authorship }: {
           if (drag?.pointer === event.pointerId) resizeRail(drag.width + drag.x - event.clientX, railSize(event.currentTarget).maximum);
         }}
         onLostPointerCapture={endRailResize} onPointerUp={endRailResize} onPointerCancel={endRailResize} />
-      <DebugLaunchRail actions={[...authoring.actions,...sourceTestActions,...coverageActions,...gitComparison.actions]} view={view} plainPath={debuggable && !literate ? buffer.file.path : undefined} enabled={["idle", "finished", "failed"].includes(debug.status)} onStart={debuggable && (!literate || parserReady) ? (program, at) => start(program, false, at, "debug") : undefined}
+      <DebugLaunchRail actions={[...authoring.actions,...sourceTestActions,...coverageActions,...specificationActions,...gitComparison.actions]} view={view} plainPath={debuggable && !literate ? buffer.file.path : undefined} enabled={["idle", "finished", "failed"].includes(debug.status)} onStart={debuggable && (!literate || parserReady) ? (program, at) => start(program, false, at, "debug") : undefined}
         onRun={debuggable && (!literate || parserReady) ? (program, at) => start(program, false, at, "run") : undefined}
         onProfiles={debuggable && (!literate || parserReady) ? (program, at) => start(program, true, at) : undefined} />
     </div>
@@ -2307,7 +2416,7 @@ function WorkspaceDocument({ buffer, current, renderTools, authorship }: {
     {buffer.error && <div role="alert" className="notice">{buffer.error}</div>}
   </div>;
 }
-function Minimap({ buffer }: { buffer: Buffer }) {
+function Minimap({ buffer, specificationMarks }: { buffer: Buffer; specificationMarks: readonly SpecificationMark[] }) {
   const canvas = useRef<HTMLCanvasElement>(null);
   useEffect(() => {
     const view = editors.get(buffer)!.view, element = canvas.current!;
@@ -2323,6 +2432,14 @@ function Minimap({ buffer }: { buffer: Buffer }) {
         context.globalAlpha = .5;
         context.fillRect(2, row * height / rows, Math.min(36, line.length * .65), 1);
       }
+      context.globalAlpha = .85;
+      context.fillStyle = getComputedStyle(element).getPropertyValue("--spec-mark").trim() || "#976013";
+      for (const { first, last, status } of specificationMarks) {
+        const markWidth = status === "uncovered" ? 6 : status === "unknown" ? 4 : 2;
+        context.fillRect(width - markWidth, (first - 1) / doc.lines * height,
+          markWidth, Math.max(2, (last - first + 1) / doc.lines * height));
+      }
+      context.fillStyle = getComputedStyle(element).color;
       const first = view.lineBlockAtHeight(view.scrollDOM.scrollTop).from;
       const last = view.lineBlockAtHeight(Math.min(view.contentHeight, view.scrollDOM.scrollTop + view.scrollDOM.clientHeight)).to;
       context.globalAlpha = .18;
@@ -2332,7 +2449,7 @@ function Minimap({ buffer }: { buffer: Buffer }) {
     const observer = new ResizeObserver(draw); observer.observe(element);
     view.scrollDOM.addEventListener("scroll", draw); draw();
     return () => { observer.disconnect(); view.scrollDOM.removeEventListener("scroll", draw); };
-  }, [buffer, buffer.text]);
+  }, [buffer, buffer.text, specificationMarks]);
   const jump = (fraction: number) => {
     const view = editors.get(buffer)!.view;
     const line = view.state.doc.line(Math.max(1, Math.min(view.state.doc.lines, 1 + Math.floor(fraction * view.state.doc.lines))));

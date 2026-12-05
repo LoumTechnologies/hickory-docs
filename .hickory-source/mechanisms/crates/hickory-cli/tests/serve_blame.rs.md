@@ -551,6 +551,12 @@ async fn coverage_distinguishes_requested_and_unsolicited_behavior_after_passage
     assert_eq!(status, 200, "{reading}");
     assert_eq!(reading["requirements"], json!({"covered":["reading"],"uncovered":[],"unknown":[]}));
     assert_eq!(reading["specification"], json!({"covered":["display"],"uncovered":["ranking"],"unknown":[]}));
+    assert_eq!(reading["passage_sources"], json!({
+        "program.txt": format!("{:x}", Sha256::digest("show reading\nrank readings\n")),
+        "generated.txt": format!("{:x}", Sha256::digest("show reading\n")),
+        "requirements.md": format!("{:x}", Sha256::digest("Read temperature\nShow the reading\nCompute a ranking\n")),
+        "check.txt": format!("{:x}", Sha256::digest("verifies the display\n")),
+    }));
     assert_eq!(reading["edges"][6]["anchor_state"], "current");
     assert_eq!(reading["edges"][7]["edge"]["claim"], "speculative");
     assert_eq!(reading["edges"][7]["anchor_state"], "unknown");
@@ -579,6 +585,9 @@ async fn coverage_distinguishes_requested_and_unsolicited_behavior_after_passage
     assert_eq!(refreshed["specification"]["uncovered"], json!(["ranking"]));
     assert_eq!(refreshed["specification"]["unknown"], json!(["display"]));
     assert_eq!(refreshed["requirements"]["unknown"], json!(["reading"]));
+    assert_eq!(refreshed["passage_sources"]["program.txt"], reading["source_sha256"]);
+    assert_eq!(refreshed["passage_sources"]["requirements.md"],
+        format!("{:x}", Sha256::digest("Read dew points.\nShow the reading\nCompute a ranking\n")));
 
     #[cfg(unix)]
     {
