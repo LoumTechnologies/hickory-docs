@@ -105,6 +105,10 @@ enum class NativePackageCommand(val route: String, val title: String) {
     CHECK_UPDATES("check-updates", "Check for package updates"),
 }
 
+data class NativePackageUpdate(val name: String, val resolved: String, val latest: String, val target: String) {
+    val summary: String get() = "$name $resolved → $latest · $target"
+}
+
 data class NativePackageReading(
     val declared: List<NativePackageDeclaration>,
     val restored: Map<NativePackageID, List<NativePackageDependency>>,
@@ -114,7 +118,15 @@ data class NativePackageReading(
     val restoreHash: String?,
     val editHash: String?,
     val updatesHash: String?,
+    val updateReportHash: String?,
+    val sharedVersions: String?,
 ) {
+    fun declarationForUpdate(name: String): NativePackageDeclaration? {
+        if (editHash == null || sharedVersions != null) return null
+        return declared.filter { it.name.lowercase() == name.lowercase() }
+            .singleOrNull()?.takeIf { it.conditions.isEmpty() }
+    }
+
     fun commandHash(action: NativePackageCommand): String? = when (action) {
         NativePackageCommand.RESTORE -> restoreHash
         NativePackageCommand.CHECK_UPDATES -> updatesHash
@@ -155,7 +167,9 @@ internal fun decodeNativePackages(wire: JSONObject, workspace: String): NativePa
     return NativePackageReading(declared, restored, requiredBy, source, notice,
         manifestHash.takeIf { wire.opt("can_restore") == true },
         manifestHash.takeIf { wire.opt("can_edit") == true },
-        manifestHash.takeIf { wire.opt("can_check_updates") == true })
+        manifestHash.takeIf { wire.opt("can_check_updates") == true },
+        manifestHash.takeIf { wire.opt("can_read_updates") == true },
+        wire.optional("shared_versions"))
 }
 
 internal fun decodeNativePackageEdit(wire: JSONObject, workspace: String, hash: String): Pair<String, String> {
@@ -446,6 +460,21 @@ class Engine(address: String) {
         val id = result.getString("id")
         check(id.matches(Regex("term-[a-f0-9]{32}"))) { "The package command returned no valid terminal." }
         return id
+    }
+
+    suspend fun readPackageUpdates(path: String, workspace: String, reading: NativePackageReading): List<NativePackageUpdate> {
+        check(sourceWorkspaceID == workspace) { "The workspace changed. Reopen Packages." }
+        val hash = checkNotNull(reading.updateReportHash) { "Package updates are unavailable. Reopen Packages." }
+        val body = JSONObject().put("manifest", path).put("workspace_id", workspace).put("manifest_hash", hash)
+        val wire = exchange("POST", "/api/project-packages/update-report", writeBody = { it.write(body.toString()) }) { _, stream ->
+            JSONObject(stream.bufferedReader(Charsets.UTF_8).use { it.readText() })
+        }
+        check(sourceWorkspaceID == workspace && wire.opt("workspace_id") == workspace) {
+            "The workspace changed. Reopen Packages."
+        }
+        return wire.getJSONArray("updates").objects().map {
+            NativePackageUpdate(it.getString("name"), it.getString("resolved"), it.getString("latest"), it.getString("target"))
+        }
     }
 
     suspend fun planPackageEdit(path: String, workspace: String, reading: NativePackageReading,

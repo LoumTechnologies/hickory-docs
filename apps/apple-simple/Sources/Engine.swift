@@ -27,6 +27,20 @@ enum NativePackageCommand: String, CaseIterable {
     }
 }
 
+struct NativePackageUpdate: Decodable {
+    let name: String
+    let resolved: String
+    let latest: String
+    let target: String
+
+    var summary: String { "\(name) \(resolved) → \(latest) · \(target)" }
+}
+
+private struct NativePackageUpdateReport: Decodable {
+    let workspace_id: String
+    let updates: [NativePackageUpdate]
+}
+
 struct NativePackageReading: Decodable {
     struct Declaration: Decodable {
         let name: String
@@ -69,6 +83,8 @@ struct NativePackageReading: Decodable {
     let manifest_hash: String?
     let can_restore: Bool?
     let can_check_updates: Bool?
+    let can_read_updates: Bool?
+    let shared_versions: String?
     let can_edit: Bool?
 
     private var checkedManifestHash: String? {
@@ -85,6 +101,14 @@ struct NativePackageReading: Decodable {
         case .checkUpdates: return can_check_updates == true ? checkedManifestHash : nil
         }
     }
+    var updateReportHash: String? { can_read_updates == true ? checkedManifestHash : nil }
+
+    func declarationForUpdate(_ name: String) -> Declaration? {
+        guard editHash != nil, shared_versions == nil else { return nil }
+        let matches = packages.filter { $0.name.lowercased() == name.lowercased() }
+        return matches.count == 1 && matches[0].conditions.isEmpty ? matches[0] : nil
+    }
+
     var editHash: String? { can_edit == true ? checkedManifestHash : nil }
 
     func editRequest(manifest: String, workspace: String, name: String, version: String?) throws -> [String: Any] {
@@ -455,6 +479,18 @@ struct Engine {
             throw EngineError(message: "The workspace changed. Reopen Packages.")
         }
         return reading
+    }
+
+    func readPackageUpdates(_ path: String, workspace: String, reading: NativePackageReading) async throws -> [NativePackageUpdate] {
+        guard exactUTF8(reading.workspace_id, workspace), let hash = reading.updateReportHash else {
+            throw EngineError(message: "Package updates are unavailable. Reopen Packages.")
+        }
+        let body = ["manifest": path, "workspace_id": workspace, "manifest_hash": hash]
+        let report: NativePackageUpdateReport = try await request("POST", "/api/project-packages/update-report", body: body)
+        guard exactUTF8(report.workspace_id, workspace) else {
+            throw EngineError(message: "The workspace changed. Reopen Packages.")
+        }
+        return report.updates
     }
 
     func startPackageCommand(_ path: String, workspace: String, reading: NativePackageReading, action: NativePackageCommand) async throws -> String {

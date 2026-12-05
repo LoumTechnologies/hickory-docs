@@ -2235,15 +2235,18 @@ private struct FilePackageReading: View {
             Text(node.name).font(.headline)
             if let reading {
                 ForEach(NativePackageCommand.allCases.filter { reading.commandHash($0) != nil }, id: \.self) { action in
-                    Button(action.title) { startCommand(reading, action) }
+                    Button(action == .checkUpdates && reading.updateReportHash != nil ? "Check in Terminal" : action.title) {
+                        startCommand(reading, action)
+                    }
                         .disabled(restorePending || restoreAttempted)
                 }
                 if let restoreError { Text(restoreError).font(.caption) }
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: 6) {
-                        if reading.editHash != nil {
+                        if reading.editHash != nil || reading.updateReportHash != nil {
                             FilePackageEditControls(node: node, workspace: workspace, reading: reading,
                                                     restoring: restorePending, close: close)
+                                .id(reading.workspace_id)
                         }
                         DisclosureGroup("Declared packages (\(reading.packages.count))") {
                             ForEach(reading.packages.indices, id: \.self) { index in
@@ -2346,16 +2349,60 @@ private struct FilePackageEditControls: View {
     @State private var intent: Intent?
     @State private var failure: String?
 
+    @State private var reportRequest: UUID?
+    @State private var updates: [NativePackageUpdate]?
+    @State private var reportFailure: String?
+
     @MainActor private func writable(_ buffer: DocumentBuffer) -> Bool {
         !buffer.dirty && !buffer.readOnly && !buffer.resourceDeleted && !buffer.saving
             && buffer.sourceEditorState?()?.composing != true
     }
 
     var body: some View {
+        VStack(alignment: .leading) { controls }
+            .task(id: intent) {
+                guard let intent else { return }
+                await prepare(intent)
+            }
+            .task(id: reportRequest) {
+                guard let reportRequest else { return }
+                await readUpdates(reportRequest)
+            }
+    }
+
+    @ViewBuilder private var controls: some View {
         let packageName = name.trimmingCharacters(in: .whitespacesAndNewlines)
         let packageVersion = version.trimmingCharacters(in: .whitespacesAndNewlines)
         let canPlan = !restoring && workspace.changes.mode == nil
             && (workspace.buffers[node.path].map { writable($0) } ?? true)
+        let canRead = !restoring && (workspace.buffers[node.path].map { !$0.dirty && !$0.saving } ?? true)
+        if reading.updateReportHash != nil {
+            Button("Check for package updates") { reportRequest = UUID() }
+                .disabled(!canRead || reportRequest != nil || intent != nil)
+            if reportRequest != nil { ProgressView("Checking package updates…") }
+            if let reportFailure { Text(reportFailure).font(.caption) }
+            if canRead, let updates {
+                if updates.isEmpty { Text("No package updates reported.") }
+                ForEach(updates.indices, id: \.self) { index in
+                    let update = updates[index]
+                    Text(update.summary)
+                    if let declaration = reading.declarationForUpdate(update.name) {
+                        Button("Review \(update.name) \(update.latest)") {
+                            intent = Intent(name: declaration.name, version: update.latest)
+                        }
+                        .disabled(!canPlan || intent != nil || reportRequest != nil)
+                    }
+                }
+            }
+        }
+        if reading.editHash != nil {
+            packageEditFields(packageName: packageName, packageVersion: packageVersion, canPlan: canPlan)
+        }
+        if intent != nil { ProgressView("Preparing package change…") }
+        if let failure { Text(failure).font(.caption) }
+    }
+
+    private func packageEditFields(packageName: String, packageVersion: String, canPlan: Bool) -> some View {
         DisclosureGroup("Edit packages") {
             TextField("Package name", text: $name).disabled(intent != nil)
             TextField("Version", text: $version).disabled(intent != nil)
@@ -2363,13 +2410,25 @@ private struct FilePackageEditControls: View {
                 .disabled(intent != nil || !canPlan || packageName.isEmpty || packageVersion.isEmpty)
             Button("Review removal") { intent = Intent(name: packageName, version: nil) }
                 .disabled(intent != nil || !canPlan || packageName.isEmpty)
-            if intent != nil { ProgressView("Preparing package change…") }
-            else if !canPlan { Text("Save the manifest and close any open change review before editing packages.").font(.caption) }
-            if let failure { Text(failure).font(.caption) }
+            if !canPlan { Text("Save the manifest and close any open change review before editing packages.").font(.caption) }
         }
-        .task(id: intent) {
-            guard let intent else { return }
-            await prepare(intent)
+    }
+
+    @MainActor private func readUpdates(_ request: UUID) async {
+        defer { if reportRequest == request { reportRequest = nil } }
+        reportFailure = nil
+        updates = nil
+        guard let engine = workspace.engine, let identity = workspace.sourceWorkspaceID else { return }
+        let epoch = workspace.sourceNavigationEpoch
+        func current() -> Bool {
+            !Task.isCancelled && reportRequest == request && workspace.engine?.session === engine.session
+                && exactUTF8(workspace.sourceWorkspaceID, identity) && workspace.sourceNavigationEpoch == epoch
+        }
+        do {
+            let result = try await engine.readPackageUpdates(node.path, workspace: identity, reading: reading)
+            if current() { updates = result }
+        } catch {
+            if current() { reportFailure = error.localizedDescription }
         }
     }
 

@@ -2823,11 +2823,14 @@ private fun specificationCoverage(raw: org.json.JSONObject): SpecificationCovera
                                         restorePending = false
                                     }
                                 }
-                            }) { Text(action.title) }
+                            }) {
+                                Text(if (action == NativePackageCommand.CHECK_UPDATES && result.updateReportHash != null)
+                                    "Check in Terminal" else action.title)
+                            }
                         }
                         restoreError?.let { Text(it, fontSize = 12.sp) }
                     }
-                    if (result.editHash != null && engine != null && identity != null && open) {
+                    if ((result.editHash != null || result.updateReportHash != null) && engine != null && identity != null && open) {
                         PackageEditControls(node, workspace, engine, identity, result, restorePending) { open = false }
                     }
                     PackageReadingContent(result)
@@ -2849,11 +2852,13 @@ private fun specificationCoverage(raw: org.json.JSONObject): SpecificationCovera
     var failure by remember { mutableStateOf<String?>(null) }
     fun writable(buffer: DocumentBuffer) = !buffer.dirty && !buffer.readOnly &&
         !buffer.resourceDeleted && !buffer.saving && buffer.state.composition == null
-    val canPlan = !planning && !restoring && workspace.changes.mode == null &&
+    var checking by remember { mutableStateOf(false) }
+    var updates by remember { mutableStateOf<List<NativePackageUpdate>?>(null) }
+    var reportFailure by remember { mutableStateOf<String?>(null) }
+    val canPlan = reading.editHash != null && !planning && !restoring && workspace.changes.mode == null &&
         workspace.buffers[node.path]?.let(::writable) != false
 
-    fun review(version: String?) {
-        val name = packageName.trim()
+    fun review(name: String, version: String?) {
         if (!canPlan || name.isEmpty()) return
         val epoch = workspace.sourceNavigationEpoch
         val reviewSnapshot = workspace.changes.actionSnapshot
@@ -2897,21 +2902,61 @@ private fun specificationCoverage(raw: org.json.JSONObject): SpecificationCovera
         }
     }
 
-    TextButton(enabled = !planning, onClick = { expanded = !expanded }) { Text("Edit packages") }
+    val canRead = !restoring && workspace.buffers[node.path]?.let { !it.dirty && !it.saving } != false
+    if (reading.updateReportHash != null) {
+        TextButton(enabled = canRead && !checking && !planning, onClick = {
+            checking = true
+            updates = null
+            reportFailure = null
+            val epoch = workspace.sourceNavigationEpoch
+            val current = {
+                workspace.engine === engine && engine.sourceWorkspaceID == identity &&
+                    workspace.sourceNavigationEpoch == epoch
+            }
+            scope.launch {
+                try {
+                    val result = engine.readPackageUpdates(node.path, identity, reading)
+                    if (current()) updates = result
+                } catch (error: kotlinx.coroutines.CancellationException) {
+                    throw error
+                } catch (error: Exception) {
+                    if (current()) reportFailure = error.message ?: "Could not check package updates."
+                } finally {
+                    checking = false
+                }
+            }
+        }) { Text("Check for package updates") }
+        if (checking) Text("Checking package updates…", fontSize = 12.sp)
+        reportFailure?.let { Text(it, fontSize = 12.sp) }
+        if (canRead) updates?.let { report ->
+            if (report.isEmpty()) Text("No package updates reported.")
+            report.forEach { update ->
+                Text(update.summary)
+                reading.declarationForUpdate(update.name)?.let { declaration ->
+                    TextButton(enabled = canPlan && !checking, onClick = { review(declaration.name, update.latest) }) {
+                        Text("Review ${update.name} ${update.latest}")
+                    }
+                }
+            }
+        }
+    }
+    if (reading.editHash != null) {
+        TextButton(enabled = !planning, onClick = { expanded = !expanded }) { Text("Edit packages") }
+    }
     if (expanded) {
         OutlinedTextField(packageName, { packageName = it }, label = { Text("Package name") },
             singleLine = true, enabled = !planning)
         OutlinedTextField(version, { version = it }, label = { Text("Version") },
             singleLine = true, enabled = !planning)
         TextButton(enabled = canPlan && packageName.isNotBlank() && version.isNotBlank(),
-            onClick = { review(version.trim()) }) { Text("Review add or update") }
-        TextButton(enabled = canPlan && packageName.isNotBlank(), onClick = { review(null) }) {
+            onClick = { review(packageName.trim(), version.trim()) }) { Text("Review add or update") }
+        TextButton(enabled = canPlan && packageName.isNotBlank(), onClick = { review(packageName.trim(), null) }) {
             Text("Review removal")
         }
-        if (planning) Text("Preparing package change…", fontSize = 12.sp)
-        else if (!canPlan) Text("Save the manifest and close any open change review before editing packages.", fontSize = 12.sp)
-        failure?.let { Text(it, fontSize = 12.sp) }
+        if (!planning && !canPlan) Text("Save the manifest and close any open change review before editing packages.", fontSize = 12.sp)
     }
+    if (planning) Text("Preparing package change…", fontSize = 12.sp)
+    failure?.let { Text(it, fontSize = 12.sp) }
 }
 
 @Composable private fun PackageReadingContent(reading: NativePackageReading) {

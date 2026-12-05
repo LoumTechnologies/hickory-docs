@@ -111,7 +111,8 @@ class ParityTest {
             exchange.responseBody.use { it.write(bytes) }
         }
         val inventory = JSONObject().put("workspace_id", workspace).put("manifest_hash", hash)
-            .put("can_restore", true).put("can_check_updates", true).put("packages", org.json.JSONArray())
+            .put("can_restore", true).put("can_check_updates", true).put("can_read_updates", true)
+            .put("can_edit", true).put("packages", org.json.JSONArray())
         server.createContext("/api/files") {
             respond(it, JSONObject().put("root", "fixture").put("workspace_id", workspace).put("tree", org.json.JSONArray()))
         }
@@ -122,6 +123,13 @@ class ParityTest {
                     .put("observed_route", it.requestURI.path))
                 respond(it, JSONObject().put("id", terminal))
             }
+        }
+        val reportWorkspace = java.util.concurrent.atomic.AtomicReference(workspace)
+        server.createContext("/api/project-packages/update-report") {
+            requests.add(JSONObject(it.requestBody.bufferedReader().use { body -> body.readText() }))
+            val row = JSONObject().put("name", "Example.Package").put("resolved", "1.0")
+                .put("latest", "2.0").put("target", "net10.0")
+            respond(it, JSONObject().put("workspace_id", reportWorkspace.get()).put("updates", org.json.JSONArray().put(row)))
         }
         server.start()
         try {
@@ -148,6 +156,23 @@ class ParityTest {
             assertEquals(manifest, update.getString("manifest"))
             assertEquals(workspace, update.getString("workspace_id"))
             assertEquals(hash, update.getString("manifest_hash"))
+            assertTrue(runCatching {
+                engine.readPackageUpdates(manifest, workspace, reading.copy(updateReportHash = null))
+            }.isFailure)
+            assertTrue(requests.isEmpty())
+            val report = engine.readPackageUpdates(manifest, workspace, reading)
+            assertEquals(listOf(NativePackageUpdate("Example.Package", "1.0", "2.0", "net10.0")), report)
+            val reportRequest = requests.remove()
+            assertEquals(manifest, reportRequest.getString("manifest"))
+            assertEquals(workspace, reportRequest.getString("workspace_id"))
+            assertEquals(hash, reportRequest.getString("manifest_hash"))
+            val declaration = NativePackageDeclaration("example.package", "1.0", emptyList())
+            val editable = reading.copy(declared = listOf(declaration))
+            assertEquals(declaration, editable.declarationForUpdate(report.single().name))
+            assertEquals(null, editable.copy(sharedVersions = "Directory.Packages.props").declarationForUpdate(report.single().name))
+            assertEquals(null, editable.copy(declared = listOf(declaration, declaration)).declarationForUpdate(report.single().name))
+            reportWorkspace.set("stale")
+            assertTrue(runCatching { engine.readPackageUpdates(manifest, workspace, reading) }.isFailure)
         } finally {
             server.stop(0)
         }

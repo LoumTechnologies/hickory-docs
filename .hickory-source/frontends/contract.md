@@ -177,7 +177,7 @@ configured NuGet feeds. It runs the .NET 10 SDK's outdated-package command in
 Terminal and skips restore. Shared package-version files keep their edit
 actions, since a project supplies the graph needed to check versions. The
 update check uses the same workspace and saved-manifest guard as restore.
-In the browser Packages popover, the structured NuGet report shows the
+In the browser, Apple, and Android Packages popovers, the structured NuGet report shows the
 resolved and latest versions per framework. A row for an unambiguous,
 unconditional local declaration can open the shared package-edit draft review.
 Terminal remains available for tool output, and other providers can supply
