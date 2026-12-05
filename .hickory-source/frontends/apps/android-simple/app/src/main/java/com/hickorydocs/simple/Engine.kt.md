@@ -71,7 +71,7 @@ import java.net.HttpURLConnection
 import java.net.URI
 import java.net.URLEncoder
 
-data class FileNode(val name: String, val path: String, val dir: Boolean, val children: List<FileNode>, val docID: String?, val generatedBy: String?, val language: String? = null, val projectPackages: Boolean = false)
+data class FileNode(val name: String, val path: String, val dir: Boolean, val children: List<FileNode>, val docID: String?, val generatedBy: String?, val language: String? = null, val projectPackages: Boolean = false, val projectMembers: Boolean = false)
 data class StartupSource(val path: String, val content: String, val rootPath: String, val workspaceID: String?, val docID: String? = null)
 data class FileText(val content: String, val hash: String, val saveGuard:String?=null, val saveGuardReason:String?=null)
 data class AgentTurn(val id: String, val prompt: String, val answer: String?, val error: String?, val status: String, val model: String? = null,
@@ -152,6 +152,16 @@ internal fun decodeNativePackageEdit(wire: JSONObject, workspace: String, hash: 
     check(debugHash(before) == hash) { "The saved manifest changed. Reopen Packages." }
     return before to wire.getString("after")
 }
+
+data class NativeBuildConfiguration(val configuration: String, val platform: String) {
+    val label get() = "$configuration · $platform"
+}
+
+data class NativeProjectMembership(
+    val members: List<String>,
+    val configurations: List<NativeBuildConfiguration>,
+    val buildHash: String?,
+)
 
 class Engine(address: String) {
     var snippetClipboardReader:(()->String?)?=null
@@ -296,12 +306,46 @@ class Engine(address: String) {
     suspend fun files(): Pair<String, List<FileNode>> {
         val response = request("GET", "/api/files")
         fun decode(array: JSONArray): List<FileNode> = array.objects().map {
-            FileNode(it.getString("name"), it.getString("path"), it.getBoolean("dir"), decode(it.optJSONArray("children") ?: JSONArray()), it.optional("doc_id"), it.optional("generated_by"), it.optional("language"), it.opt("project_packages") == true)
+            FileNode(it.getString("name"), it.getString("path"), it.getBoolean("dir"), decode(it.optJSONArray("children") ?: JSONArray()), it.optional("doc_id"), it.optional("generated_by"), it.optional("language"), it.opt("project_packages") == true, it.opt("project_members") == true)
         }
         sourceRootAddress=response.optional("root_path")
         sourceWorkspaceID=response.optional("workspace_id")?.takeIf{it.matches(Regex("[a-f0-9]{32}"))}
         return response.getString("root") to decode(response.getJSONArray("tree"))
     }
+    suspend fun projectMembers(path: String, workspace: String): NativeProjectMembership {
+        check(sourceWorkspaceID == workspace) { "The workspace changed. Reopen Projects." }
+        val query = "/api/project-members?manifest=" + URLEncoder.encode(path, "UTF-8") +
+            "&workspace_id=" + URLEncoder.encode(workspace, "UTF-8")
+        val wire = request("GET", query)
+        check(sourceWorkspaceID == workspace && wire.opt("workspace_id") == workspace) {
+            "The workspace changed. Reopen Projects."
+        }
+        val members = wire.getJSONArray("members")
+        val hash = wire.optional("manifest_hash")
+            ?.takeIf { wire.opt("can_build") == true && it.matches(Regex("[a-f0-9]{64}")) }
+        val configurations = wire.optJSONArray("configurations")?.objects().orEmpty().map {
+            NativeBuildConfiguration(it.getString("configuration"), it.getString("platform"))
+        }
+        return NativeProjectMembership((0 until members.length()).map(members::getString), configurations, hash)
+    }
+
+    suspend fun buildProjectMembers(path: String, workspace: String, reading: NativeProjectMembership,
+                                    configuration: NativeBuildConfiguration?): String {
+        check(sourceWorkspaceID == workspace) { "The workspace changed. Reopen Projects." }
+        check(configuration == null || configuration in reading.configurations) { "Choose a saved solution configuration." }
+        val hash = checkNotNull(reading.buildHash) { "Build is unavailable for this saved manifest." }
+        val body = JSONObject().put("manifest", path).put("workspace_id", workspace).put("manifest_hash", hash)
+        if (configuration != null) body.put("configuration", JSONObject()
+            .put("configuration", configuration.configuration).put("platform", configuration.platform))
+        val result = exchange("POST", "/api/project-members/build", writeBody = { it.write(body.toString()) }) { _, stream ->
+            JSONObject(stream.bufferedReader(Charsets.UTF_8).use { it.readText() })
+        }
+        check(sourceWorkspaceID == workspace) { "The workspace changed after the build request." }
+        val id = result.getString("id")
+        check(id.matches(Regex("term-[a-f0-9]{32}"))) { "The build response had no valid terminal." }
+        return id
+    }
+
     suspend fun projectPackages(path: String, workspace: String): NativePackageReading {
         check(sourceWorkspaceID == workspace) { "The workspace changed. Reopen Packages." }
         val query = "/api/project-packages?manifest=" + URLEncoder.encode(path, "UTF-8") +

@@ -2836,6 +2836,7 @@ private fun specificationCoverage(raw: org.json.JSONObject): SpecificationCovera
                 }) {
                     val prefix = if (node.dir) { if (expanded) "▾ " else "▸ " } else ""
                     Text(prefix + node.name, fontSize = 13.sp, modifier = Modifier.weight(1f))
+                    if (!node.dir && node.projectMembers) ProjectMembershipMenu(node, workspace)
                     if (!node.dir && node.projectPackages) PackageReadingMenu(node, workspace)
                     Text(count?.toString().orEmpty(), color = MaterialTheme.colorScheme.onSurfaceVariant,
                         fontSize = 12.sp, modifier = Modifier.width(20.dp).clearAndSetSemantics {}, textAlign = TextAlign.End)
@@ -2863,12 +2864,112 @@ in the correct target. Page long lists within the same floating menu.
 Restore uses the hash from that reading and the ordinary terminal. Each open
 menu accepts one restore request so an uncertain reply does not launch a retry.
 
+Solutions use the same Files row pattern for provider-owned project membership.
+Open only listed workspace files and submit the inspected hash and selected
+configuration to Build. A confirmed process opens in the existing Terminal.
+
 Package edit planning takes a saved manifest fingerprint and returns exact
 before and after text. Acquire the ordinary editor only after the response,
 then compare the saved preimage and editor ownership again before offering the
 patch. The existing source draft review owns Apply, workspace Undo and Save.
 
 <ui:copy id="simple-android-package-reading">
+@Composable private fun ProjectMembershipMenu(node: FileNode, workspace: Workspace) {
+    val scope = rememberCoroutineScope()
+    val engine = workspace.engine
+    val identity = engine?.sourceWorkspaceID
+    val epoch = workspace.sourceNavigationEpoch
+    var open by remember(engine, identity, epoch, node.path) { mutableStateOf(false) }
+    var reading by remember(engine, identity, epoch, node.path, open) { mutableStateOf<NativeProjectMembership?>(null) }
+    var failure by remember(engine, identity, epoch, node.path, open) { mutableStateOf<String?>(null) }
+    var building by remember(engine, identity, epoch, node.path) { mutableStateOf(false) }
+    var attempted by remember(engine, identity, epoch, node.path, open) { mutableStateOf(false) }
+    var selection by remember(reading) { mutableStateOf<NativeBuildConfiguration?>(null) }
+    var chooseConfiguration by remember(reading) { mutableStateOf(false) }
+    var memberLimit by remember(reading) { mutableStateOf(50) }
+    fun current() = workspace.engine === engine && engine?.sourceWorkspaceID == identity &&
+        workspace.sourceNavigationEpoch == epoch
+    fun saved() = workspace.buffers[node.path]?.let { !it.dirty && !it.saving && !it.resourceDeleted } != false
+
+    LaunchedEffect(engine, identity, epoch, node.path, open) {
+        if (!open || engine == null || identity == null) return@LaunchedEffect
+        try {
+            val result = engine.projectMembers(node.path, identity)
+            if (current()) reading = result
+        } catch (error: kotlinx.coroutines.CancellationException) {
+            throw error
+        } catch (error: Exception) {
+            if (current()) failure = error.message ?: "Could not read solution projects."
+        }
+    }
+
+    Box {
+        GutterRailIcon("▤", "Projects in ${node.name}", 24.dp) { if (identity != null) open = true }
+        DropdownMenu(expanded = open, onDismissRequest = { open = false }) {
+            Column(Modifier.width(310.dp).heightIn(max = 460.dp).verticalScroll(rememberScrollState()).padding(8.dp)) {
+                Text(node.name, style = MaterialTheme.typography.titleSmall)
+                val result = reading
+                if (result == null) Text(failure ?: "Reading projects…", fontSize = 12.sp)
+                else {
+                    if (result.members.isEmpty()) Text("This solution has no projects.", fontSize = 12.sp)
+                    result.members.take(memberLimit).forEach { path ->
+                        val listed = workspace.workspaceFolder(path.substringBeforeLast('/', ""))?.firstOrNull { it.path == path && !it.dir }
+                        TextButton(enabled = listed != null, onClick = {
+                            if (listed != null && current()) {
+                                open = false
+                                scope.launch { workspace.open(listed) }
+                            }
+                        }) { Text(path) }
+                    }
+                    if (result.members.size > memberLimit) TextButton(onClick = { memberLimit += 50 }) { Text("Show more projects") }
+                    if (result.buildHash != null && identity != null && engine != null) {
+                        if (result.configurations.isNotEmpty()) {
+                            TextButton(enabled = !building, onClick = { chooseConfiguration = !chooseConfiguration }) {
+                                Text(selection?.label ?: "SDK default")
+                            }
+                            if (chooseConfiguration) {
+                                TextButton(onClick = { selection = null; chooseConfiguration = false }) { Text("SDK default") }
+                                result.configurations.forEach { configuration ->
+                                    TextButton(onClick = { selection = configuration; chooseConfiguration = false }) {
+                                        Text(configuration.label)
+                                    }
+                                }
+                            }
+                        }
+                        TextButton(enabled = !building && !attempted && saved(), onClick = {
+                            if (building || attempted || !saved()) return@TextButton
+                            building = true
+                            attempted = true
+                            failure = null
+                            val configuration = selection
+                            scope.launch {
+                                try {
+                                    if (!current() || !saved()) return@launch
+                                    val id = engine.buildProjectMembers(node.path, identity, result, configuration)
+                                    if (current()) {
+                                        workspace.terminal.id = id
+                                        workspace.terminal.error = ""
+                                        workspace.show("terminal")
+                                        open = false
+                                    }
+                                } catch (error: kotlinx.coroutines.CancellationException) {
+                                    throw error
+                                } catch (error: Exception) {
+                                    if (current()) failure = error.message ?: "Could not confirm solution build."
+                                } finally {
+                                    building = false
+                                }
+                            }
+                        }) { Text(if (building) "Starting build…" else "Build solution") }
+                        if (!saved()) Text("Save the solution before building.", fontSize = 12.sp)
+                    }
+                    failure?.let { Text(it, fontSize = 12.sp) }
+                }
+            }
+        }
+    }
+}
+
 @Composable private fun PackageReadingMenu(node: FileNode, workspace: Workspace) {
     val scope = rememberCoroutineScope()
     val engine = workspace.engine

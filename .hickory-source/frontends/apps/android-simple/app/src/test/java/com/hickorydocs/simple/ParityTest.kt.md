@@ -140,6 +140,56 @@ class ParityTest {
         }
     }
 
+    @Test fun solutionBuildSendsTheInspectedManifestAndConfiguration() = kotlinx.coroutines.runBlocking {
+        val workspace = "a".repeat(32)
+        val hash = "b".repeat(64)
+        val terminal = "term-" + "c".repeat(32)
+        val manifest = "nested/My App.slnx"
+        val posts = java.util.concurrent.LinkedBlockingQueue<JSONObject>()
+        val server = com.sun.net.httpserver.HttpServer.create(java.net.InetSocketAddress("127.0.0.1", 0), 0)
+        fun respond(exchange: com.sun.net.httpserver.HttpExchange, value: String) {
+            val bytes = value.toByteArray()
+            exchange.sendResponseHeaders(200, bytes.size.toLong())
+            exchange.responseBody.use { it.write(bytes) }
+        }
+        server.createContext("/api/files") {
+            respond(it, """{"root":"fixture","workspace_id":"$workspace","tree":[
+                {"name":"My App.slnx","path":"$manifest","dir":false,"project_members":true}
+            ]}""")
+        }
+        server.createContext("/api/project-members") {
+            respond(it, """{"workspace_id":"$workspace","manifest_hash":"$hash","can_build":true,
+                "members":["nested/App.csproj"],"configurations":[{"configuration":"Release","platform":"Any CPU"}]}""")
+        }
+        server.createContext("/api/project-members/build") {
+            posts.add(JSONObject(it.requestBody.bufferedReader().use { body -> body.readText() }))
+            respond(it, """{"id":"$terminal"}""")
+        }
+        server.start()
+        try {
+            val engine = Engine("http://127.0.0.1:" + server.address.port)
+            val (_, tree) = engine.files()
+            assertTrue(tree.single().projectMembers)
+            val reading = engine.projectMembers(manifest, workspace)
+            assertEquals(listOf("nested/App.csproj"), reading.members)
+            assertTrue(runCatching {
+                engine.buildProjectMembers(manifest, workspace, reading, NativeBuildConfiguration("Other", "Any CPU"))
+            }.isFailure)
+            assertTrue(posts.isEmpty())
+            assertEquals(terminal, engine.buildProjectMembers(manifest, workspace, reading, reading.configurations.single()))
+            val post = posts.remove()
+            assertEquals(manifest, post.getString("manifest"))
+            assertEquals(workspace, post.getString("workspace_id"))
+            assertEquals(hash, post.getString("manifest_hash"))
+            assertEquals("Release", post.getJSONObject("configuration").getString("configuration"))
+            assertEquals("Any CPU", post.getJSONObject("configuration").getString("platform"))
+            assertEquals(terminal, engine.buildProjectMembers(manifest, workspace, reading, null))
+            assertTrue(!posts.remove().has("configuration"))
+        } finally {
+            server.stop(0)
+        }
+    }
+
     @Test fun packageEditRejectsForeignWorkspaceAndAlteredPreimage() {
         val before = "<PackageReference Include=\"NUnit\" Version=\"3.14\" />"
         val after = before.replace("3.14", "4.0")
