@@ -100,6 +100,7 @@ import { PerformanceTools } from "../performance/PerformanceTools";
 import type {CoverageSourceNavigation} from "../coverage/CoverageSurface";
 import { TestSourcesView } from "./TestSourcesView";
 import { SourceTemplatesView } from "./SourceTemplatesView";
+import type { ScaffoldCatalog, ScaffoldPreview, ScaffoldSpec, ScaffoldStarted, ScaffoldTemplateDetail } from "../api/types";
 import type { TestSourcePoint } from "../api/testSources";
 import { workspaceCommands, type CommandContext } from "./WorkspaceCommands";
 import { SearchEverywhereView } from "./SearchEverywhereView";
@@ -366,6 +367,8 @@ export function WorkspaceApp({ connected = true, sendDecision }: {
   const [analysis] = useState(() => new WorkspaceAnalysisModel());
   const [showCoverage,setShowCoverage]=useState(false);
   const [showTests,setShowTests]=useState(false);
+  const [newProjectScope, setNewProjectScope] = useState<string | null>(null);
+  const [scaffoldSessions, setScaffoldSessions] = useState<{id: string; scope: string}[]>([]);
   const [showTemplates,setShowTemplates]=useState(false);
   const [showRecovery,setShowRecovery]=useState(false);
   const [showEditorRecovery,setShowEditorRecovery]=useState(false);
@@ -413,6 +416,29 @@ export function WorkspaceApp({ connected = true, sendDecision }: {
   const owner = agentOwner.current, agent = owner.session;
   const agentCurrent = () => connectedNow.current && agentOwner.current === owner;
   const overlayCurrent = () => connectedNow.current && overlayWorkspace() === overlayScope;
+  useEffect(() => {
+    const pending = scaffoldSessions.filter(session => session.scope === overlayScope);
+    if (!pending.length) return;
+    let active = true;
+    let timer: ReturnType<typeof setTimeout>;
+    async function readResults() {
+      const results = await Promise.all(pending.map(async ({id}) => ({
+        id, state: await api.scaffoldResult(id).then(result => result.state, () => "unavailable"),
+      })));
+      if (!active || !overlayCurrent()) return;
+      const completed = new Set(results.filter(result => result.state !== "running").map(result => result.id));
+      if (!completed.size) {
+        timer = setTimeout(() => void readResults(), 750);
+        return;
+      }
+      if (results.some(result => result.state === "committed")) void loadFiles();
+      if (results.some(result => result.state === "unavailable")) setNotice("Could not read a project creation result. See Terminal.");
+      setScaffoldSessions(previous => previous.filter(session =>
+        session.scope !== overlayScope || !completed.has(session.id)));
+    }
+    timer = setTimeout(() => void readResults(), 750);
+    return () => { active = false; clearTimeout(timer); };
+  }, [scaffoldSessions, overlayScope]);
   agent.workspaceCurrent = agentCurrent;
   const conversations = useMemo(() => {
     const sessions = new Map<string, AgentSession>([['agent', agent]]);
@@ -1043,7 +1069,7 @@ reuses the current Files entry and the ordinary editor path.
   const context:CommandContext={separateFiles:!!separateFilesPane,...sourceSnippetContext(buffer),editor:!!buffer,writable:!!buffer&&!buffer.readonly&&!buffer.resourceDeleted,dirty:buffer?.dirty??false,saving:buffer?.saving??false,back:trail.canBack,forward:trail.canForward,tab:!!active,groups:groups(layout).length};
   const contextRef=useRef(context);contextRef.current=context;
   const handlers:Record<string,()=>void>={
-    "file.open":()=>{void openPath();},"file.directory":openDirectory,"file.new":newTab,"file.window":()=>{window.open(new URL("/simple.html?blank-window", location.href), "_blank", "noopener");},
+    "file.open":()=>{void openPath();},"file.directory":openDirectory,"file.new":newTab,"file.newProject":()=>{if(overlayCurrent())setNewProjectScope(overlayScope);},"file.window":()=>{window.open(new URL("/simple.html?blank-window", location.href), "_blank", "noopener");},
     "file.save":()=>{void saveCurrent();},"file.saveAs":()=>{void saveAs();},"file.saveAll":()=>{void saveAll();},"file.refresh":()=>{const recheck = buffer?.startupWorkspace === undefined; void loadFiles().then(() => { if (recheck) return refreshCurrentSource(); });},"file.close":()=>{if(active)close(active);},
     "shell.search":()=>setShowEverywhere(true),"edit.find":()=>{if(buffer)openFind(buffer);},"workspace.find":()=>setShowWorkspaceSearch(true),
     "symbol.rename":()=>requestWorkspaceChange("rename"),"symbol.fixAll":()=>requestWorkspaceChange("fixAll"),"symbol.sourceActions":()=>requestWorkspaceChange("sourceActions"),"symbol.organizeImports":()=>requestWorkspaceChange("organizeImports"),"symbol.actions":()=>requestWorkspaceChange("actions"),"document.format":()=>requestWorkspaceChange("format"),"document.cleanup":()=>requestWorkspaceChange("cleanup"),"workspace.moveEntry":()=>requestWorkspaceChange("entryMove"),"workspace.undo":()=>requestWorkspaceChange("undo"),"workspace.redo":()=>requestWorkspaceChange("redo"),
@@ -1141,6 +1167,14 @@ reuses the current Files entry and the ordinary editor path.
     />}
     <SearchEverywhereView visible={showEverywhere} setVisible={setShowEverywhere} buffers={buffers} files={workspaceFiles} analysis={analysis} commands={commands} openFile={path=>{const file=buffers.values.get(path)?.file??findPath(path);if(file)void openFileVisit(file);else setNotice("File no longer listed. Refresh the workspace.");}} focusCurrent={()=>{if(buffer)editorForBuffer(buffer)?.view.focus();}} />
     <WorkspaceChanges history={changeHistory} adoptResources={routes=>{requested.current.clear();const next=resourceLayout(liveLayout.current,tabRoutes(routes),resourcePlacements.current);liveLayout.current=next;setLayout(next);void loadFiles();}} files={workspaceFiles} buffers={buffers} current={() => buffer} focus={() => { if (buffer) editorForBuffer(buffer)?.view.focus(); }} />
+    {newProjectScope !== null && newProjectScope === overlayScope && <NewProjectDialog
+      key={newProjectScope} current={overlayCurrent}
+      close={() => { setNewProjectScope(null); focusCurrent(); }}
+      started={({ session }) => {
+        setNewProjectScope(null);
+        setScaffoldSessions(previous => [...previous.filter(item => item.scope === overlayScope), {id: session.id, scope: overlayScope}]);
+        showTerminalRequest(session.id, session.title);
+      }}/>}
     <WorkspaceSearch key={`workspace-search:${overlayScope}`} workspaceCurrent={overlayCurrent} visible={showWorkspaceSearch} close={restoreFocus => { setShowWorkspaceSearch(false); if (restoreFocus && buffer) editorForBuffer(buffer)?.view.focus(); }} buffers={buffers} files={workspaceFiles}
       navigate={(file,line,character,current,verify)=>openLine(file,line,character,{current,verify})} />
     <AgentProposalReview key={"agent-proposals:"+buffers.workspaceId} open={showAgentProposals} initialSelection={proposalSelection} close={()=>{proposalRequest.current++;setShowAgentProposals(false);setProposalSelection(null);if(buffer)editorForBuffer(buffer)?.view.focus();}} buffers={buffers} history={changeHistory} acquire={async path=>{const namespace=buffers.workspace,workspace=buffers.workspaceId,response=await api.files();if(response.root_path!==namespace||response.workspace_id!==workspace||buffers.workspace!==namespace||buffers.workspaceId!==workspace)throw Error('Proposal workspace changed while acquiring a target.');const file=findPath(path,response.tree);if(!file||file.dir)throw Error('Reviewed source is not available in this workspace: '+path);const target=await buffers.open(file);if(buffers.workspace!==namespace||buffers.workspaceId!==workspace)throw Error('Proposal workspace changed.');return target;}} adopt={routes=>{requested.current.clear();const next=resourceLayout(liveLayout.current,tabRoutes(routes),resourcePlacements.current);liveLayout.current=next;setLayout(next);void loadFiles();}} />
@@ -2576,6 +2610,181 @@ function DevBuildStatus({ ui }: { ui: string }) {
 }
 </ui:copy>
 
-<ui:file path="apps/web/src/simple/App.tsx"><ui:paste select="#simple-e8a50a27b2-0"/><ui:paste select="#simple-e8a50a27b2-1"/><ui:paste select="#dev-browser-status-view"/><ui:paste select="#browser-specification-coverage"/><ui:paste select="#dev-browser-instruction-view"/></ui:file>
+## Review a language provider's project scaffold
+
+The dialog reads one toolchain catalogue and loads option metadata only after
+a template and language are selected. Field changes discard the preview.
+Creation submits the reviewed parameters once, then hands the command to
+Terminal. Files refreshes after the scaffold service reports its commit.
+
+<ui:copy id="browser-project-scaffold-dialog">
+function NewProjectDialog({ current, close, started }: {
+  current: () => boolean; close: () => void; started: (session: ScaffoldStarted) => void;
+}) {
+  const dialog = useRef<HTMLDialogElement>(null);
+  const mounted = useRef(false);
+  const inFlight = useRef(false);
+  const [catalog, setCatalog] = useState<ScaffoldCatalog | null>(null);
+  const [tool, setTool] = useState("");
+  const [template, setTemplate] = useState("");
+  const [language, setLanguage] = useState("");
+  const [detail, setDetail] = useState<ScaffoldTemplateDetail | null>(null);
+  const [name, setName] = useState("");
+  const [location, setLocation] = useState("");
+  const [values, setValues] = useState<Record<string, string>>({});
+  const [initialize, setInitialize] = useState(false);
+  const [preview, setPreview] = useState<{ spec: ScaffoldSpec; report: ScaffoldPreview } | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+
+  useEffect(() => {
+    mounted.current = true;
+    if (!dialog.current?.open) dialog.current?.showModal();
+    return () => { mounted.current = false; };
+  }, []);
+
+  useEffect(() => {
+    let live = true;
+    setCatalog(null);
+    setDetail(null);
+    setError("");
+    const load = tool ? api.scaffoldTemplates(tool) : api.scaffoldTemplates().catch(() =>
+      Promise.any([api.scaffoldTemplates("uv"), api.scaffoldTemplates("cargo")]));
+    void load.then(result => {
+      if (!live) return;
+      setCatalog(result);
+      setLocation(previous => previous || result.location);
+      const first = result.templates[0];
+      setTemplate(first?.short_names[0] ?? "");
+      setLanguage(first?.default_language ?? first?.languages[0] ?? "");
+    }).catch(cause => {
+      if (live) setError(cause instanceof AggregateError
+        ? "No supported project toolchain is available on this server. Install a .NET SDK, uv, or Cargo and reopen New Project."
+        : String(cause));
+    });
+    return () => { live = false; };
+  }, [tool]);
+
+  const selected = catalog?.templates.find(row => row.short_names[0] === template);
+  useEffect(() => {
+    setDetail(null);
+    setValues({});
+    if (!catalog || !template) return;
+    let live = true;
+    setError("");
+    void api.scaffoldOptions(template, language || null, catalog.kind).then(result => {
+      if (live) setDetail(result);
+    }).catch(cause => { if (live) setError(String(cause)); });
+    return () => { live = false; };
+  }, [catalog, template, language]);
+
+  function revise(change: () => void) {
+    setPreview(null);
+    setError("");
+    change();
+  }
+
+  async function run() {
+    if (!catalog || !selected || !detail || !name.trim() || !location.trim() || inFlight.current || !current()) return;
+    const spec: ScaffoldSpec = {
+      toolchain: catalog.kind, title: selected.name, template, language: language || null,
+      name: name.trim(), output: name.trim(), location: location.trim(),
+      image: catalog.image, open: "none", init_repository: initialize,
+      options: detail.options.flatMap(option => {
+        const value = values[option.flag];
+        return !value ? [] : option.kind === "bool" && value === "true" ? [{flag: option.flag}]
+          : [{flag: option.flag, value}];
+      }),
+    };
+    inFlight.current = true;
+    setBusy(true);
+    setError("");
+    try {
+      if (preview && (preview.report.repository || preview.report.needs_repository && preview.spec.init_repository)) {
+        const session = await api.scaffoldCreate(preview.spec);
+        if (mounted.current && current()) { dialog.current?.close(); started(session); }
+      } else {
+        const report = await api.scaffoldPreview(spec);
+        if (mounted.current && current()) setPreview({spec, report});
+      }
+    } catch (cause) {
+      if (mounted.current && current()) { setError(String(cause)); setPreview(null); }
+    } finally {
+      inFlight.current = false;
+      if (mounted.current) setBusy(false);
+    }
+  }
+
+  function dismiss() {
+    dialog.current?.close();
+    close();
+  }
+
+  const canCreate = !!(preview && (preview.report.repository || preview.report.needs_repository && preview.spec.init_repository));
+  return <dialog ref={dialog} className="workspace-folder-picker" aria-label="New Project"
+    onCancel={event => { event.preventDefault(); if (!inFlight.current) dismiss(); }}>
+    <h2>New Project</h2>
+    {!catalog && !error && <p role="status">Reading project templates…</p>}
+    {error && <p role="alert">{error}</p>}
+    {catalog && <form onSubmit={event => { event.preventDefault(); void run(); }}>
+      <fieldset disabled={busy}>
+        <p><label>Toolchain <select aria-label="Toolchain" value={catalog.kind} onChange={event => event.target.value !== catalog.kind && revise(() => {
+          setTool(event.target.value);
+          setCatalog(null);
+          setDetail(null);
+        })}>{catalog.toolchains.map(item => <option key={item.id} value={item.id}>{item.label}</option>)}</select></label></p>
+        <p><label>Template <select aria-label="Template" value={template} onChange={event => event.target.value !== template && revise(() => {
+          const next = catalog.templates.find(item => item.short_names[0] === event.target.value);
+          setDetail(null);
+          setTemplate(event.target.value);
+          setLanguage(next?.default_language ?? next?.languages[0] ?? "");
+        })}>{catalog.templates.filter(item => item.short_names.length > 0).map(item =>
+          <option key={item.short_names[0]} value={item.short_names[0]}>{item.name} ({item.short_names[0]})</option>
+        )}</select></label></p>
+        {!!selected?.languages.length && <p><label>Language <select aria-label="Language" value={language} onChange={event => event.target.value !== language && revise(() => {
+          setDetail(null);
+          setLanguage(event.target.value);
+        })}>{selected.languages.map(item => <option key={item}>{item}</option>)}</select></label></p>}
+        <p><label>Project name <input required value={name} onChange={event => revise(() => setName(event.target.value))}/></label></p>
+        <p><label>Parent folder <input required value={location} onChange={event => revise(() => setLocation(event.target.value))}/></label></p>
+        {!detail && !error && <p role="status">Reading template options…</p>}
+        {!!detail?.options.length && <details><summary>Template options</summary>
+          {detail.options.map(option => {
+            const value = values[option.flag] ?? "";
+            const change = (next: string) => revise(() => setValues(previous => ({...previous, [option.flag]: next})));
+            const title = [option.description, option.enabled_if].filter(Boolean).join(" ");
+            return <p key={option.flag}><label title={title}>{option.flag}{" "}
+              {option.kind === "choice" || option.kind === "bool"
+                ? <select value={value} onChange={event => change(event.target.value)}>
+                    <option value="">Default{option.default !== null ? ` (${option.default})` : ""}</option>
+                    {option.kind === "bool"
+                      ? (catalog.kind === "dotnet" ? ["true", "false"] : ["true"]).map(choice => <option key={choice}>{choice}</option>)
+                      : option.choices.map(choice => <option key={choice.value} value={choice.value}>{choice.value}</option>)}
+                  </select>
+                : <input value={value} placeholder={option.default ?? undefined} onChange={event => change(event.target.value)}/>}
+            </label></p>;
+          })}
+        </details>}
+        {(preview?.report.needs_repository || initialize) && <p><label>
+          <input type="checkbox" checked={initialize} onChange={event => revise(() => setInitialize(event.target.checked))}/>
+          Initialize a Git repository if needed
+        </label></p>}
+        {preview && <section aria-label="Project creation preview">
+          {preview.report.problem && <p role="status">{preview.report.problem}</p>}
+          <p>{preview.report.folder ?? preview.report.output}</p>
+          <pre style={{ whiteSpace: "pre-wrap", overflowWrap: "anywhere" }}>{preview.report.command}</pre>
+          <details><summary>Commit message</summary><pre style={{ whiteSpace: "pre-wrap" }}>{preview.report.message}</pre></details>
+        </section>}
+        <button type="submit" disabled={!detail || !name.trim() || !location.trim() || (!!preview && !canCreate)}>
+          {canCreate ? "Create and commit" : "Preview project"}
+        </button>
+      </fieldset>
+    </form>}
+    <button type="button" disabled={busy} onClick={dismiss}>Cancel</button>
+  </dialog>;
+}
+</ui:copy>
+
+<ui:file path="apps/web/src/simple/App.tsx"><ui:paste select="#simple-e8a50a27b2-0"/><ui:paste select="#simple-e8a50a27b2-1"/><ui:paste select="#dev-browser-status-view"/><ui:paste select="#browser-specification-coverage"/><ui:paste select="#dev-browser-instruction-view"/><ui:paste select="#browser-project-scaffold-dialog"/></ui:file>
 
 </ui:doc>

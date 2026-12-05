@@ -37,6 +37,12 @@ command still brings Files into view.
     "requires": "always"
   },
   {
+    "id": "file.newProject",
+    "label": "New Project…",
+    "group": "File",
+    "requires": "always"
+  },
+  {
     "id": "file.window",
     "label": "New Window",
     "group": "File",
