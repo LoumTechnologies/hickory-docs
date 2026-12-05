@@ -753,13 +753,20 @@ pub struct ProjectBuildConfiguration {
     pub platform: String,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum BuildColumnUnit {
+    Utf16,
+    UnicodeScalar,
+    Utf8Byte,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, serde::Serialize)]
 pub struct BuildDiagnostic {
     pub path: String,
     pub line: u32,
     pub column: u32,
     #[serde(skip)]
-    pub scalar_column: bool,
+    pub column_unit: BuildColumnUnit,
     pub severity: String,
     pub code: String,
     pub message: String,
@@ -768,7 +775,7 @@ pub struct BuildDiagnostic {
 #[derive(Debug, Clone, Copy)]
 pub struct ProjectMembershipBuild {
     pub configurations: fn(&str, &str) -> anyhow::Result<Vec<ProjectBuildConfiguration>>,
-    pub command: fn(&Path, &Path, Option<&ProjectBuildConfiguration>) -> anyhow::Result<ManifestCommand>,
+    pub command: fn(&Path, &Path, &str, Option<&ProjectBuildConfiguration>) -> anyhow::Result<ManifestCommand>,
     pub diagnostics: fn(&str) -> Vec<BuildDiagnostic>,
     pub source_extensions: &'static [&'static str],
 }
@@ -787,13 +794,18 @@ pub fn project_members(root: &Path, manifest: &Path) -> anyhow::Result<Vec<Strin
 }
 
 pub fn project_membership(root: &Path, manifest: &Path) -> anyhow::Result<ProjectMembership> {
+    let root = root.canonicalize()?;
+    let (relative, source) = read_project_manifest(&root, manifest)?;
+    read_project_membership(&root, &relative, &source)
+}
+
+fn read_project_membership(root: &Path, relative: &Path, source: &str) -> anyhow::Result<ProjectMembership> {
     use sha2::{Digest, Sha256};
-    let (relative, source) = read_project_manifest(root, manifest)?;
     let extension = manifest_extension(&relative);
-    let (read, build) = membership_provider(&relative)?;
+    let (read, build) = membership_provider(relative)?;
     let parent = relative.parent().unwrap_or_else(|| Path::new(""));
     let mut normalized = std::collections::BTreeSet::new();
-    for entry in read(&root.canonicalize()?.join(&relative), &source)? {
+    for entry in read(&root.join(relative), source)? {
         let entry = entry.replace('\\', "/");
         anyhow::ensure!(!entry.starts_with('/') && !entry.contains([':', '\0']),
             "A project member must be relative to its manifest");
@@ -817,7 +829,7 @@ pub fn project_membership(root: &Path, manifest: &Path) -> anyhow::Result<Projec
         manifest_hash: format!("{:x}", Sha256::digest(source.as_bytes())),
         can_build: build.is_some(),
         configurations: match build {
-            Some(build) => (build.configurations)(extension, &source)?,
+            Some(build) => (build.configurations)(extension, source)?,
             None => Vec::new(),
         },
     })
@@ -838,7 +850,8 @@ pub fn project_members_build(
     root: &Path, manifest: &Path, expected_hash: &str, configuration: Option<&ProjectBuildConfiguration>,
 ) -> anyhow::Result<ManifestCommand> {
     let root = root.canonicalize()?;
-    let inventory = project_membership(&root, manifest)?;
+    let (relative, source) = read_project_manifest(&root, manifest)?;
+    let inventory = read_project_membership(&root, &relative, &source)?;
     anyhow::ensure!(inventory.manifest_hash == expected_hash,
         "The saved project manifest changed. Reopen its project list before building.");
     anyhow::ensure!(!inventory.members.is_empty(), "The manifest has no projects to build");
@@ -849,10 +862,10 @@ pub fn project_members_build(
         anyhow::ensure!(path.is_file() && path.canonicalize().ok().as_ref() == Some(&path),
             "The project member {member} must be an ordinary saved file in the workspace");
     }
-    let (_, command) = membership_provider(manifest)?;
+    let (_, command) = membership_provider(&relative)?;
     let build = command.ok_or_else(|| anyhow::anyhow!("The manifest provider does not offer Build"))?;
-    let path = root.join(manifest);
-    let command = (build.command)(&root, &path, configuration)?;
+    let path = root.join(relative);
+    let command = (build.command)(&root, &path, &source, configuration)?;
     anyhow::ensure!(!command.argv.is_empty() && command.cwd.starts_with(&root)
         && command.cwd.is_dir() && command.cwd.canonicalize()? == command.cwd,
         "Build must use a command and an ordinary working directory inside the workspace");

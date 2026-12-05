@@ -7,6 +7,17 @@ pub static PLUGIN: Plugin = Plugin {
         Interface::Project {
             markers: &["go.mod", "go.work"],
         },
+        Interface::ProjectMembers {
+            extensions: &[],
+            file_names: &["go.mod", "go.work"],
+            read: go_project_members,
+            build: Some(ProjectMembershipBuild {
+                configurations: |_, _| Ok(Vec::new()),
+                command: go_project_build,
+                diagnostics: go_build_diagnostics,
+                source_extensions: &["go"],
+            }),
+        },
         Interface::ProjectPackages {
             extensions: &[],
             file_names: &["go.mod", "go.work"],
@@ -444,6 +455,55 @@ fn go_download(root: &Path, path: &Path, source: &str) -> anyhow::Result<Option<
     if is_go_workspace(path) { go_workspace_download(root, path, source) } else { go_module_download(root, path, source) }
 }
 
+fn go_project_members(path: &Path, source: &str) -> anyhow::Result<Vec<String>> {
+    if !is_go_workspace(path) {
+        go_manifest(source)?;
+        return Ok(vec!["go.mod".into()]);
+    }
+    go_workspace_members(source)?.into_iter().map(|member| {
+        anyhow::ensure!(!member.contains(['\\', '\0', '\n', '\r']) && !member.is_empty(),
+            "Invalid Go workspace module directory");
+        Ok(format!("{}/go.mod", member.trim_end_matches('/')))
+    }).collect()
+}
+
+fn go_project_build(root: &Path, path: &Path, source: &str, _: Option<&ProjectBuildConfiguration>)
+    -> anyhow::Result<ManifestCommand>
+{
+    use anyhow::Context;
+    let cwd = path.parent().context("Missing Go manifest directory")?;
+    let mut argv = vec!["go".into(), "build".into()];
+    let workfile = if is_go_workspace(path) {
+        let members = go_workspace_members(source)?;
+        go_workspace_manifests(root, cwd, members.clone())?;
+        argv.extend(members.into_iter().map(|member| {
+            let member = member.trim_start_matches("./").trim_end_matches('/');
+            if member.is_empty() || member == "." { "./...".into() } else { format!("./{member}/...") }
+        }));
+        path.to_str().context("The Go workspace path is not UTF-8")?
+    } else {
+        argv.push("./...".into());
+        "off"
+    };
+    Ok(ManifestCommand { cwd: cwd.to_owned(), argv, env: vec![("GOWORK".into(), workfile.into())] })
+}
+
+fn go_build_diagnostics(output: &str) -> Vec<BuildDiagnostic> {
+    static ROW: std::sync::LazyLock<regex_lite::Regex> = std::sync::LazyLock::new(|| {
+        regex_lite::Regex::new(r"^(.+?\.go):(\d+):(\d+): (.+)$").unwrap()
+    });
+    let mut rows = std::collections::BTreeSet::new();
+    for record in output.lines().filter_map(|line| ROW.captures(line)) {
+        let (Ok(line), Ok(column)) = (record[2].parse(), record[3].parse()) else { continue };
+        rows.insert(BuildDiagnostic {
+            path: record[1].into(), line, column, column_unit: BuildColumnUnit::Utf8Byte,
+            severity: "error".into(), code: String::new(), message: record[4].into(),
+        });
+        if rows.len() == 512 { break; }
+    }
+    rows.into_iter().collect()
+}
+
 fn go_workspace_members(source: &str) -> anyhow::Result<Vec<String>> {
     Ok(go_directives(source)?.members)
 }
@@ -491,6 +551,51 @@ fn go_workspace_download(root: &Path, manifest: &Path, source: &str)
 #[cfg(test)]
 mod go_package_tests {
     use super::*;
+
+    #[test]
+    fn go_project_build_binds_workspace_members_and_standalone_modules() {
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path().canonicalize().unwrap();
+        let workfile = Path::new("work/go.work");
+        std::fs::create_dir(root.join("work")).unwrap();
+        let work = "go 1.24.0\nuse (\n../app\n\"../other module\"\n)\n";
+        std::fs::write(root.join(workfile), work).unwrap();
+        for (module, name) in [("app", "app"), ("other module", "other")] {
+            std::fs::create_dir(root.join(module)).unwrap();
+            std::fs::write(root.join(module).join("go.mod"), format!("module example.test/{name}\ngo 1.24.0\n")).unwrap();
+        }
+        let reading = project_membership(&root, workfile).unwrap();
+        assert_eq!(reading.members, ["app/go.mod", "other module/go.mod"]);
+        let plan = project_members_build(&root, workfile, &reading.manifest_hash, None).unwrap();
+        assert_eq!(plan.cwd, root.join("work"));
+        assert_eq!(plan.argv, ["go", "build", "./../app/...", "./../other module/..."]);
+        assert_eq!(plan.env, [("GOWORK".into(), root.join(workfile).to_str().unwrap().into())]);
+
+        let module = Path::new("app/go.mod");
+        let reading = project_membership(&root, module).unwrap();
+        assert_eq!(reading.members, ["app/go.mod"]);
+        let plan = project_members_build(&root, module, &reading.manifest_hash, None).unwrap();
+        assert_eq!(plan.argv, ["go", "build", "./..."]);
+        assert_eq!(plan.env, [("GOWORK".into(), "off".into())]);
+
+        let initial = project_membership(&root, workfile).unwrap();
+        std::fs::write(root.join(workfile), format!("{work}\n")).unwrap();
+        assert!(project_members_build(&root, workfile, &initial.manifest_hash, None).is_err());
+        std::fs::write(root.join(workfile), "go 1.24.0\nuse ../../outside\n").unwrap();
+        assert!(project_membership(&root, workfile).is_err());
+    }
+
+    #[test]
+    fn go_project_build_parses_byte_column_errors() {
+        let message = "other module/main.go:4:24: undefined: missing";
+        let output = format!("# example.test/other\r\n{message}\r\n{message}\n");
+        let rows = project_build_diagnostics(Path::new("go.work"), &output).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].path, "other module/main.go");
+        assert_eq!((rows[0].line, rows[0].column, rows[0].column_unit), (4, 24, BuildColumnUnit::Utf8Byte));
+        assert_eq!(rows[0].message, "undefined: missing");
+    }
+
 
     #[test]
     fn go_vendor_inventory_links_known_requirements_and_refuses_stale_metadata() {

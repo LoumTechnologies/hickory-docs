@@ -162,9 +162,8 @@ fn cargo_members(path: &Path, source: &str) -> anyhow::Result<Vec<String>> {
     Ok(rows.into_iter().collect())
 }
 
-fn cargo_manifest_build(root: &Path, path: &Path, _: Option<&ProjectBuildConfiguration>) -> anyhow::Result<ManifestCommand> {
-    let (_, source) = read_project_manifest(root, path)?;
-    let cwd = cargo_workspace_directory(root, path, &source)?;
+fn cargo_manifest_build(root: &Path, path: &Path, source: &str, _: Option<&ProjectBuildConfiguration>) -> anyhow::Result<ManifestCommand> {
+    let cwd = cargo_workspace_directory(root, path, source)?;
     let path = path.to_str().ok_or_else(|| anyhow::anyhow!("The Cargo manifest path is not UTF-8"))?;
     let argv = ["cargo", "build", "--manifest-path", path, "--message-format=short", "--color=never"]
         .map(str::to_owned).to_vec();
@@ -179,7 +178,7 @@ fn cargo_build_diagnostics(output: &str) -> Vec<BuildDiagnostic> {
     for record in output.lines().filter_map(|line| ROW.captures(line)) {
         let (Ok(line), Ok(column)) = (record[2].parse(), record[3].parse()) else { continue };
         rows.insert(BuildDiagnostic {
-            path: record[1].into(), line, column, scalar_column: true,
+            path: record[1].into(), line, column, column_unit: BuildColumnUnit::UnicodeScalar,
             severity: record[4].into(), code: record.get(5).map_or("", |code| code.as_str()).into(),
             message: record[6].into(),
         });
@@ -488,7 +487,7 @@ mod cargo_package_tests {
         assert_eq!(rows.len(), 1);
         let row = &rows[0];
         assert_eq!((&*row.path, row.line, row.column, &*row.code), ("crate/src/main.rs", 1, 25, "E0425"));
-        assert!(row.scalar_column);
+        assert_eq!(row.column_unit, crate::BuildColumnUnit::UnicodeScalar);
     }
 
     #[test]

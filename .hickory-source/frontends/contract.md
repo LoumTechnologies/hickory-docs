@@ -87,6 +87,10 @@ reads the authored members and expands their patterns without invoking Cargo.
 Build uses Cargo's default package selection, and short rustc errors and
 warnings appear in Problems. A precise jump converts the compiler's column
 against the saved bytes that established the build location.
+Go uses Projects and Build on `go.work` and `go.mod`. A workfile build
+compiles the declared modules, while a module build uses that module's
+standalone context. Compiler messages use the same Problems view and
+saved-source checks as Cargo and .NET.
 
 The same Files popover also shows direct package declarations for C#, F# and
 Visual Basic project files. The .NET reader preserves authored version ranges,

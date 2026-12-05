@@ -15,13 +15,18 @@ This page owns the output construction and the explained fragments below. Source
 use super::*;
 
 #[test]
-fn cargo_build_columns_use_utf16_only_for_valid_saved_positions() {
+fn build_columns_use_utf16_only_for_valid_saved_positions() {
+    use hick_plugins::BuildColumnUnit::{UnicodeScalar, Utf8Byte};
     let source = "first\r\n😀x\r\n".as_bytes();
-    assert_eq!(build_utf16_column(source, 2, 2), Some(3));
-    assert_eq!(build_utf16_column(source, 2, 3), Some(4));
-    assert_eq!(build_utf16_column(source, 2, 4), None);
-    assert_eq!(build_utf16_column(source, 4, 1), None);
-    assert_eq!(build_utf16_column(source, 0, 1), None);
+    assert_eq!(build_utf16_column(source, 2, 2, UnicodeScalar), Some(3));
+    assert_eq!(build_utf16_column(source, 2, 3, UnicodeScalar), Some(4));
+    assert_eq!(build_utf16_column(source, 2, 4, UnicodeScalar), None);
+    assert_eq!(build_utf16_column(source, 2, 5, Utf8Byte), Some(3));
+    assert_eq!(build_utf16_column(source, 2, 6, Utf8Byte), Some(4));
+    assert_eq!(build_utf16_column(source, 2, 3, Utf8Byte), None);
+    assert_eq!(build_utf16_column(source, 2, 7, Utf8Byte), None);
+    assert_eq!(build_utf16_column(source, 4, 1, Utf8Byte), None);
+    assert_eq!(build_utf16_column(source, 0, 1, UnicodeScalar), None);
 }
 
 #[test]

@@ -716,16 +716,20 @@ fn observe_build_source(path: &std::path::Path) -> Option<(BuildSourceStamp, Vec
     Some((BuildSourceStamp { hash: format!("{:x}", Sha256::digest(&content)), modified }, content))
 }
 
-/// Rust reports Unicode scalar columns. Editors use UTF-16 columns, so convert
-/// against the same saved bytes that establish the location proof.
-fn build_utf16_column(source: &[u8], line: u32, column: u32) -> Option<u32> {
+/// Convert provider columns against the saved bytes that also prove the location.
+fn build_utf16_column(source: &[u8], line: u32, column: u32, unit: hick_plugins::BuildColumnUnit) -> Option<u32> {
+    use hick_plugins::BuildColumnUnit;
+    if unit == BuildColumnUnit::Utf16 { return Some(column); }
     let text = std::str::from_utf8(source).ok()?;
     let line = text.split('\n').nth(line.checked_sub(1)? as usize)?.trim_end_matches('\r');
-    let scalars = column.checked_sub(1)? as usize;
-    let prefix = line.char_indices().nth(scalars).map(|(index, _)| index).or_else(|| {
-        (line.chars().count() == scalars).then_some(line.len())
-    })?;
-    u32::try_from(line[..prefix].encode_utf16().count()).ok()?.checked_add(1)
+    let index = column.checked_sub(1)? as usize;
+    let offset = if unit == BuildColumnUnit::Utf8Byte {
+        index
+    } else {
+        line.char_indices().nth(index).map(|(offset, _)| offset)
+            .or_else(|| (line.chars().count() == index).then_some(line.len()))?
+    };
+    u32::try_from(line.get(..offset)?.encode_utf16().count()).ok()?.checked_add(1)
 }
 
 fn build_source_snapshot(root: &std::path::Path, extensions: &[&str]) -> HashMap<String, BuildSourceStamp> {
@@ -828,9 +832,7 @@ pub async fn project_build_diagnostics(
                 .and_then(|expected| {
                     let (observed, bytes) = observe_build_source(&root.join(&row.path))?;
                     if &observed != expected { return None; }
-                    if row.scalar_column {
-                        row.column = build_utf16_column(&bytes, row.line, row.column)?;
-                    }
+                    row.column = build_utf16_column(&bytes, row.line, row.column, row.column_unit)?;
                     Some(expected.hash.as_str())
                 });
             let mut value = json!(row);
