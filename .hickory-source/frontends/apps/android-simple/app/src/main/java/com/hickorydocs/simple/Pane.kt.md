@@ -127,6 +127,8 @@ import androidx.compose.ui.unit.sp
 import androidx.lifecycle.viewModelScope
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.ensureActive
+import org.json.JSONArray
+import org.json.JSONObject
 
 // The workspace chooses the palette. Compose and the bounded Android view
 // share the same preference and follow the system mode independently of it.
@@ -2861,6 +2863,11 @@ in the correct target. Page long lists within the same floating menu.
 Restore uses the hash from that reading and the ordinary terminal. Each open
 menu accepts one restore request so an uncertain reply does not launch a retry.
 
+Package edit planning takes a saved manifest fingerprint and returns exact
+before and after text. Acquire the ordinary editor only after the response,
+then compare the saved preimage and editor ownership again before offering the
+patch. The existing source draft review owns Apply, workspace Undo and Save.
+
 <ui:copy id="simple-android-package-reading">
 @Composable private fun PackageReadingMenu(node: FileNode, workspace: Workspace) {
     val scope = rememberCoroutineScope()
@@ -2918,10 +2925,90 @@ menu accepts one restore request so an uncertain reply does not launch a retry.
                         }) { Text(if (restorePending) "Starting restore…" else "Restore packages") }
                         restoreError?.let { Text(it, fontSize = 12.sp) }
                     }
+                    if (result.editHash != null && engine != null && identity != null && open) {
+                        PackageEditControls(node, workspace, engine, identity, result, restorePending) { open = false }
+                    }
                     PackageReadingContent(result)
                 }
             }
         }
+    }
+}
+
+@Composable private fun PackageEditControls(
+    node: FileNode, workspace: Workspace, engine: Engine, identity: String,
+    reading: NativePackageReading, restoring: Boolean, closeMenu: () -> Unit,
+) {
+    val scope = rememberCoroutineScope()
+    var expanded by remember { mutableStateOf(false) }
+    var packageName by remember { mutableStateOf("") }
+    var version by remember { mutableStateOf("") }
+    var planning by remember { mutableStateOf(false) }
+    var failure by remember { mutableStateOf<String?>(null) }
+    fun writable(buffer: DocumentBuffer) = !buffer.dirty && !buffer.readOnly &&
+        !buffer.resourceDeleted && !buffer.saving && buffer.state.composition == null
+    val canPlan = !planning && !restoring && workspace.changes.mode == null &&
+        workspace.buffers[node.path]?.let(::writable) != false
+
+    fun review(version: String?) {
+        val name = packageName.trim()
+        if (!canPlan || name.isEmpty()) return
+        val epoch = workspace.sourceNavigationEpoch
+        val reviewSnapshot = workspace.changes.actionSnapshot
+        val readingCurrent = {
+            workspace.engine === engine && engine.sourceWorkspaceID == identity &&
+                workspace.sourceNavigationEpoch == epoch
+        }
+        val lease = workspace.sourceAcquisitionLease(external = {
+            readingCurrent() && workspace.changes.mode == null &&
+                workspace.changes.actionSnapshot == reviewSnapshot
+        })
+        planning = true
+        failure = null
+        scope.launch {
+            try {
+                val (before, after) = engine.planPackageEdit(node.path, identity, reading, name, version)
+                check(lease.current(node.path)) { "The source or current review changed. Open Packages again." }
+                val buffer = workspace.loadBuffer(node)
+                lease.retain(node.path, buffer)
+                check(lease.current() && writable(buffer) && buffer.text == before && !buffer.saveGuard.isNullOrEmpty()) {
+                    "The saved manifest changed or is read-only. Refresh Files and reopen Packages."
+                }
+                val replacement = reviewedSourceReplacement(before, after)
+                    ?: error("This package change already matches the saved manifest.")
+                val range = JSONObject().put("start", languagePosition(before, replacement.from))
+                    .put("end", languagePosition(before, replacement.to))
+                val edit = JSONObject().put("changes", JSONObject().put(languageURI(node.path),
+                    JSONArray().put(JSONObject().put("range", range).put("newText", replacement.text))))
+                workspace.changes.offer(
+                    if (version == null) "Remove $name" else "Set $name to $version",
+                    edit, mapOf(node.path to before), workspace, readingCurrent,
+                )
+                closeMenu()
+            } catch (error: kotlinx.coroutines.CancellationException) {
+                throw error
+            } catch (error: Exception) {
+                failure = error.message ?: "Could not prepare the package change."
+            } finally {
+                planning = false
+            }
+        }
+    }
+
+    TextButton(enabled = !planning, onClick = { expanded = !expanded }) { Text("Edit packages") }
+    if (expanded) {
+        OutlinedTextField(packageName, { packageName = it }, label = { Text("Package name") },
+            singleLine = true, enabled = !planning)
+        OutlinedTextField(version, { version = it }, label = { Text("Version") },
+            singleLine = true, enabled = !planning)
+        TextButton(enabled = canPlan && packageName.isNotBlank() && version.isNotBlank(),
+            onClick = { review(version.trim()) }) { Text("Review add or update") }
+        TextButton(enabled = canPlan && packageName.isNotBlank(), onClick = { review(null) }) {
+            Text("Review removal")
+        }
+        if (planning) Text("Preparing package change…", fontSize = 12.sp)
+        else if (!canPlan) Text("Save the manifest and close any open change review before editing packages.", fontSize = 12.sp)
+        failure?.let { Text(it, fontSize = 12.sp) }
     }
 }
 

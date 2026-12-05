@@ -107,6 +107,7 @@ data class NativePackageReading(
     val restoreSource: String?,
     val restoreNotice: String?,
     val restoreHash: String?,
+    val editHash: String?,
 )
 
 internal fun decodeNativePackages(wire: JSONObject, workspace: String): NativePackageReading {
@@ -139,9 +140,17 @@ internal fun decodeNativePackages(wire: JSONObject, workspace: String): NativePa
         "missing" -> notice = "No saved restore output found."
         "unavailable" -> notice = restore.getString("reason")
     }
-    val restoreHash = wire.optional("manifest_hash")
-        ?.takeIf { wire.opt("can_restore") == true && it.matches(Regex("[a-f0-9]{64}")) }
-    return NativePackageReading(declared, restored, requiredBy, source, notice, restoreHash)
+    val manifestHash = wire.optional("manifest_hash")?.takeIf { it.matches(Regex("[a-f0-9]{64}")) }
+    return NativePackageReading(declared, restored, requiredBy, source, notice,
+        manifestHash.takeIf { wire.opt("can_restore") == true },
+        manifestHash.takeIf { wire.opt("can_edit") == true })
+}
+
+internal fun decodeNativePackageEdit(wire: JSONObject, workspace: String, hash: String): Pair<String, String> {
+    check(wire.opt("workspace_id") == workspace) { "The workspace changed. Reopen Packages." }
+    val before = wire.getString("before")
+    check(debugHash(before) == hash) { "The saved manifest changed. Reopen Packages." }
+    return before to wire.getString("after")
 }
 
 class Engine(address: String) {
@@ -315,6 +324,20 @@ class Engine(address: String) {
         val id = result.getString("id")
         check(id.matches(Regex("term-[a-f0-9]{32}"))) { "The restore response had no valid terminal." }
         return id
+    }
+
+    suspend fun planPackageEdit(path: String, workspace: String, reading: NativePackageReading,
+                                name: String, version: String?): Pair<String, String> {
+        check(sourceWorkspaceID == workspace) { "The workspace changed. Reopen Packages." }
+        val hash = checkNotNull(reading.editHash) { "Package edits are unavailable for this saved manifest." }
+        val change = JSONObject().put("kind", if (version == null) "remove" else "set").put("name", name)
+        if (version != null) change.put("version", version)
+        val body = JSONObject().put("manifest", path).put("workspace_id", workspace)
+            .put("manifest_hash", hash).put("change", change)
+        val wire = request("POST", "/api/project-packages/plan", body)
+        val edit = withContext(Dispatchers.Default) { decodeNativePackageEdit(wire, workspace, hash) }
+        check(sourceWorkspaceID == workspace) { "The workspace changed. Reopen Packages." }
+        return edit
     }
 
     suspend fun startupSource(path: String): StartupSource {

@@ -140,6 +140,16 @@ class ParityTest {
         }
     }
 
+    @Test fun packageEditRejectsForeignWorkspaceAndAlteredPreimage() {
+        val before = "<PackageReference Include=\"NUnit\" Version=\"3.14\" />"
+        val after = before.replace("3.14", "4.0")
+        val hash = debugHash(before)
+        val wire = JSONObject().put("workspace_id", "ours").put("before", before).put("after", after)
+        assertEquals(before to after, decodeNativePackageEdit(wire, "ours", hash))
+        assertTrue(runCatching { decodeNativePackageEdit(wire, "foreign", hash) }.isFailure)
+        assertTrue(runCatching { decodeNativePackageEdit(wire.put("before", "changed"), "ours", hash) }.isFailure)
+    }
+
     @Test fun answerReplacementRetainsTheReadingAndDraft() {
         val session = AgentSession()
         session.prompt = "Unsent response"

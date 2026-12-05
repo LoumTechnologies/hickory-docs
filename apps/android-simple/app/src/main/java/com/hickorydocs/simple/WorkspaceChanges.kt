@@ -215,11 +215,13 @@ class WorkspaceChanges {
             install("Trim trailing whitespace",edit,workspace)
         }catch(cancelled:CancellationException){throw cancelled}catch(error:Exception){if(revision==request)notice=error.message.orEmpty()}
     }
-    fun offer(title:String,edit:Any,expected:Map<String,String>,workspace:Workspace){
+    // An external reading can bind the preview to its original workspace identity.
+    fun offer(title:String,edit:Any,expected:Map<String,String>,workspace:Workspace,
+              readingCurrent: () -> Boolean = { true }) {
         val snapshots=workspace.sourceSnapshots();val next=planWorkspaceEdit(title,edit,snapshots)
         validateChangePlan(next,snapshots)?.let{error(it)}
         val targets=next.patches.map{patch->val before=expected[patch.path] ?: error("Reviewed source target was not captured. Prepare again.");val buffer=workspace.buffers[patch.path] ?: error("Reviewed source is unavailable. Prepare again.");check(before==patch.before&&buffer.text==before){"Reviewed source changed. Prepare the whole proposal again."};Triple(buffer,before,buffer.state.selection)}
-        val request=++revision;val lease=workspace.sourceAcquisitionLease();sources=snapshots;current={revision==request&&lease.current()&&targets.all{(buffer,text,selection)->workspace.buffers[buffer.file.path]===buffer&&buffer.text==text&&buffer.state.selection==selection}}
+        val request=++revision;val lease=workspace.sourceAcquisitionLease(external=readingCurrent);sources=snapshots;current={revision==request&&lease.current()&&targets.all{(buffer,text,selection)->workspace.buffers[buffer.file.path]===buffer&&buffer.text==text&&buffer.state.selection==selection}}
         mode="proposal";plan=next;choices=emptyList();referencePaths=emptyList();notice="";file=0;page=0;actionPage=0
     }
     private fun resourceEdit(edit:JSONObject)=edit.optJSONArray("documentChanges")?.let{rows->(0 until rows.length()).any{rows.optJSONObject(it)?.has("kind")==true}}==true
