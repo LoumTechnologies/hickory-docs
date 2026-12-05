@@ -1973,7 +1973,7 @@ class NativeDebugTest {
         threadDebugger(adopt = false) { debug, requests ->
             val launch = requests.last()
             debug.receive(JSONObject("""{"event":"started","doc":"hick:///main.py","session":"ours",
-                "breakpoints":[],"exception_filters":["user-unhandled"],"capabilities":{"exception_filters":[
+                "breakpoints":[],"exception_filters":["user-unhandled"],"capabilities":{"exception_filter_options":true,"exception_filters":[
                 {"id":"user-unhandled","label":"User-unhandled"},{"id":"all","label":"Thrown"}]}}""")
                 .put("request_id", launch.getString("request_id")).put("source_hash", launch.getString("source_hash")))
             assertEquals(setOf("user-unhandled"), debug.activeExceptionFilters)
@@ -1994,6 +1994,38 @@ class NativeDebugTest {
             assertFalse(debug.exceptionFiltersPending)
             assertEquals(active, debug.activeExceptionFilters)
             assertEquals("Refused", debug.exceptionFilterNotice)
+
+            val condition = "System.InvalidOperationException"
+            debug.setExceptionCondition("all", condition)
+            val conditional = requests.last()
+            assertEquals(listOf("user-unhandled"), (0 until conditional.getJSONArray("filters").length())
+                .map { conditional.getJSONArray("filters").getString(it) })
+            val option = conditional.getJSONArray("options").getJSONObject(0)
+            assertEquals("all", option.getString("filter_id"))
+            assertEquals(condition, option.getString("condition"))
+            assertEquals(active, debug.activeExceptionFilters)
+            assertTrue(debug.exceptionConditions.isEmpty())
+            debug.receive(JSONObject(conditional.toString()).put("event", "exception_breakpoints").apply { remove("options") })
+            assertEquals(active, debug.activeExceptionFilters)
+            assertTrue(debug.exceptionConditions.isEmpty())
+
+            debug.setExceptionCondition("all", condition)
+            debug.receive(JSONObject(requests.last().toString()).put("event", "exception_breakpoints"))
+            assertEquals(setOf("user-unhandled"), debug.activeExceptionFilters)
+            assertEquals(mapOf("all" to condition), debug.exceptionConditions)
+            debug.toggleExceptionFilter("user-unhandled")
+            val withoutUnhandled = requests.last()
+            assertEquals(0, withoutUnhandled.getJSONArray("filters").length())
+            assertEquals(condition, withoutUnhandled.getJSONArray("options").getJSONObject(0).getString("condition"))
+
+            assertTrue(debug.canRestart)
+            debug.restart()
+            assertEquals("stop", requests.last().getString("op"))
+            debug.receive(JSONObject().put("event", "ended").put("session", "ours"))
+            withTimeout(3000) { while (requests.last().getString("op") != "start") delay(10) }
+            val restarted = requests.last()
+            assertEquals("user-unhandled", restarted.getJSONArray("exception_filters").getString(0))
+            assertEquals(condition, restarted.getJSONArray("exception_filter_options").getJSONObject(0).getString("condition"))
         }
     }
 

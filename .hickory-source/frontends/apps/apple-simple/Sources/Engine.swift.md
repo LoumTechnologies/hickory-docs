@@ -1843,7 +1843,7 @@ Keep renderer handles out of the runtime model. It retains exact source relation
     func launch(_ profile: NativeDebugProfile) {
         launch(profile, restarting: false)
     }
-    private func launch(_ profile: NativeDebugProfile, restarting: Bool, functions: [NativeFunctionBreakpoint] = [], exceptionFilters: Set<String>? = nil) {
+    private func launch(_ profile: NativeDebugProfile, restarting: Bool, functions: [NativeFunctionBreakpoint] = [], exceptionFilters: ExceptionSelection? = nil) {
         guard let catalog else{message="Resolve a current scoped launch profile before Debug. No Start command was sent.";return}
         guard compatibleDebugger(catalog) else{return}
         let selected = restarting ? retainedProgramProfile : profiles.first {
@@ -1861,7 +1861,10 @@ Keep renderer handles out of the runtime model. It retains exact source relation
         var request: [String: Any] = ["op": "start", "request_id":launch,"doc": nativeDebugURI(owner), "breakpoints": breakpoints[owner] ?? [],
             "profile": ["id": profile.id, "fingerprint": catalog.fingerprint]]
         if let launchProgram,attachReading==nil { request["program"] = launchProgram }
-        if let exceptionFilters { request["exception_filters"] = exceptionFilters.sorted() }
+        if let exceptionFilters {
+            request["exception_filters"] = exceptionFilters.filters.sorted()
+            if !exceptionFilters.conditions.isEmpty { request["exception_filter_options"] = exceptionFilters.wireOptions }
+        }
         if !functions.isEmpty { request["function_breakpoints"] = functions.map(\.wire) }
         appendLaunchBreakpoints(launch,to:&request)
         send(request)
@@ -1974,7 +1977,7 @@ Keep renderer handles out of the runtime model. It retains exact source relation
 
 ## Admit replies at their observed scope
 
-Exception filters start with the engine’s reported selections. Replace them
+Exception filters and their conditions start with the engine’s reported selections. Replace them
 only when the live session acknowledges the exact edit.
 
 Disassembly follows the current stopped frame. Match the complete observation
@@ -2043,7 +2046,7 @@ Session, launch, stopped generation, thread, selected frame and latest request i
             functionBreakpoints = NativeFunctionBreakpoint.decode(event["function_breakpoints"]) ?? []
             supportsBreakpointMute = attachReading == nil && event["can_mute_breakpoints"] as? Bool == true
             sessionID = event["session"] as? String; capabilities = event["capabilities"] as? [String: Any] ?? [:]; status = "running"
-            activeExceptionFilters = (event["exception_filters"] as? [String]).map { Set($0) }
+            exceptionSelection = ExceptionSelection.decode(event, filters: "exception_filters", options: "exception_filter_options")
             retainedSessionID=sessionID
             if let terminalID, !stopPending { onTerminal?(terminalID) }
             if let pending=pendingSourceTest,let session=sessionID {pendingSourceTest=nil;testOutcomes[session]=pending.outcome;pending.admitted(session)}
@@ -2134,8 +2137,8 @@ Session, launch, stopped generation, thread, selected frame and latest request i
         case "exception_breakpoints":
             guard let request = exceptionFilterRequest, event["request_id"] as? String == request.id else { return }
             exceptionFilterRequest = nil
-            if let filters = event["filters"] as? [String], Set(filters) == request.filters {
-                activeExceptionFilters = request.filters
+            if ExceptionSelection.decode(event, filters: "filters", options: "options") == request.selection {
+                exceptionSelection = request.selection
             } else { exceptionFilterNotice = "The debugger did not confirm the exception filters." }
         case "modules":
             guard let request = modulesRequest, event["request_id"] as? String == request else { return }
@@ -2164,7 +2167,7 @@ Session, launch, stopped generation, thread, selected frame and latest request i
         case "finished", "ended":
             let restart = restartSession != nil && restartSession == sessionID ? retainedProgramProfile : nil
             let functions = functionBreakpoints
-            let filters = (capabilities["exception_filters"] as? [[String: Any]])?.isEmpty == false ? activeExceptionFilters : nil
+            let filters = (capabilities["exception_filters"] as? [[String: Any]])?.isEmpty == false ? exceptionSelection : nil
             restartSession = nil
             if let session=sessionID{testOutcomes.removeValue(forKey:session)?(session,kind=="finished" ? "process finished":"debugger ended / process verdict uncollected",nativeDebugID(event["exit_code"]))}
             releaseOwnedRecordedCapture()
@@ -2498,8 +2501,36 @@ A breakpoint setter receipt must cover every requested source line exactly once 
               "frame": frame, "request_id": request])
     }
 
-    private(set) var activeExceptionFilters: Set<String>?
-    private var exceptionFilterRequest: (id: String, filters: Set<String>)?
+    private struct ExceptionSelection: Equatable {
+        var filters: Set<String>
+        var conditions: [String: String]
+
+        var wireOptions: [[String: String]] {
+            conditions.keys.sorted().compactMap { id in
+                conditions[id].map { ["filter_id": id, "condition": $0] }
+            }
+        }
+
+        static func decode(_ event: [String: Any], filters: String, options: String) -> Self? {
+            guard let ids = event[filters] as? [String], Set(ids).count == ids.count else { return nil }
+            let active = Set(ids)
+            let raw = event[options]
+            guard let rows = (raw ?? [[String: String]]()) as? [[String: Any]] else { return nil }
+            var conditions: [String: String] = [:]
+            for row in rows {
+                guard let id = row["filter_id"] as? String, let condition = row["condition"] as? String,
+                      !active.contains(id), !condition.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                      conditions.updateValue(condition, forKey: id) == nil else { return nil }
+            }
+            return Self(filters: active, conditions: conditions)
+        }
+    }
+
+    private var exceptionSelection: ExceptionSelection?
+    var activeExceptionFilters: Set<String>? { exceptionSelection?.filters }
+    var exceptionConditions: [String: String] { exceptionSelection?.conditions ?? [:] }
+    var supportsExceptionConditions: Bool { capabilities["exception_filter_options"] as? Bool == true }
+    private var exceptionFilterRequest: (id: String, selection: ExceptionSelection)?
     var exceptionFiltersPending: Bool { exceptionFilterRequest != nil }
     private(set) var exceptionFilterNotice = ""
     var exceptionFilterChoices: [(id: String, label: String)] {
@@ -2514,13 +2545,34 @@ A breakpoint setter receipt must cover every requested source line exactly once 
     }
 
     func toggleExceptionFilter(_ id: String) {
-        guard let sessionID, var filters = activeExceptionFilters,
-              !exceptionFiltersPending, exceptionFilterChoices.contains(where: { $0.id == id }) else { return }
-        if filters.remove(id) == nil { filters.insert(id) }
+        guard var selection = exceptionSelection, selection.conditions[id] == nil,
+              exceptionFilterChoices.contains(where: { $0.id == id }) else { return }
+        if selection.filters.remove(id) == nil { selection.filters.insert(id) }
+        replaceExceptionSelection(selection)
+    }
+
+    func setExceptionCondition(_ id: String, condition: String) {
+        guard var selection = exceptionSelection, supportsExceptionConditions, !exceptionFiltersPending,
+              exceptionFilterChoices.contains(where: { $0.id == id }) else { return }
+        let text = condition.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard text.utf8.count <= 4096 else {
+            exceptionFilterNotice = "Use an exception filter condition up to 4096 bytes."
+            return
+        }
+        selection.conditions[id] = text.isEmpty ? nil : text
+        if !text.isEmpty { selection.filters.remove(id) }
+        replaceExceptionSelection(selection)
+    }
+
+    private func replaceExceptionSelection(_ selection: ExceptionSelection) {
+        guard let sessionID, !exceptionFiltersPending else { return }
         let request = UUID().uuidString
         exceptionFilterNotice = ""
-        exceptionFilterRequest = (request, filters)
-        send(["op": "exception_breakpoints", "session": sessionID, "request_id": request, "filters": filters.sorted()])
+        exceptionFilterRequest = (request, selection)
+        var wire: [String: Any] = ["op": "exception_breakpoints", "session": sessionID,
+                                  "request_id": request, "filters": selection.filters.sorted()]
+        if !selection.conditions.isEmpty { wire["options"] = selection.wireOptions }
+        send(wire)
     }
 
     private var modulesRequest: String?
@@ -2556,7 +2608,7 @@ A breakpoint setter receipt must cover every requested source line exactly once 
     }
 
     private func resetSessionControls() {
-        activeExceptionFilters = nil
+        exceptionSelection = nil
         exceptionFilterRequest = nil
         exceptionFilterNotice = ""
         modulesRequest = nil

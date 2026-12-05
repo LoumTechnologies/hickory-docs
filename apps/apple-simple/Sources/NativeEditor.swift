@@ -6473,6 +6473,7 @@ struct NativeDebugInspector: View, Identifiable {
     @State private var expressionValue = ""
     @State private var breakpointPage = 0
     @State private var modulePage = 0
+    @State private var exceptionConditionDrafts: [String: String] = [:]
 
     var sourceCurrent: Bool { recordedDebug?.current() ?? true }
     private var paused: Int? { debug.sourceMatches(buffer) ? debug.line(in: buffer.file.path) : nil }
@@ -6614,10 +6615,28 @@ struct NativeDebugInspector: View, Identifiable {
             if showsSession, !debug.exceptionFilterChoices.isEmpty {
                 Text("Break on exceptions").font(.caption)
                 ForEach(Array(debug.exceptionFilterChoices.enumerated()), id: \.offset) { _, filter in
+                    let active = debug.exceptionConditions[filter.id]
+                    let draft = exceptionConditionDrafts[filter.id] ?? active ?? ""
                     Toggle(filter.label, isOn: Binding(
                         get: { debug.activeExceptionFilters?.contains(filter.id) == true },
                         set: { _ in debug.toggleExceptionFilter(filter.id) }
-                    )).disabled(debug.exceptionFiltersPending)
+                    )).disabled(debug.exceptionFiltersPending || active != nil)
+                    if debug.supportsExceptionConditions {
+                        DisclosureGroup(active == nil ? "Add \(filter.label) condition" : "\(filter.label) · conditional") {
+                            TextField("\(filter.label) condition", text: Binding(
+                                get: { exceptionConditionDrafts[filter.id] ?? active ?? "" },
+                                set: { exceptionConditionDrafts[filter.id] = String($0.prefix(4096)) }
+                            )).disabled(debug.exceptionFiltersPending)
+                            Button("Apply condition") { debug.setExceptionCondition(filter.id, condition: draft) }
+                                .disabled(debug.exceptionFiltersPending || draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                            if active != nil {
+                                Button("Remove condition") { debug.setExceptionCondition(filter.id, condition: "") }
+                                    .disabled(debug.exceptionFiltersPending)
+                            }
+                        }
+                        .onChange(of: active) { _, _ in exceptionConditionDrafts[filter.id] = nil }
+                        .onChange(of: debug.sessionID) { _, _ in exceptionConditionDrafts[filter.id] = nil }
+                    }
                 }
                 if !debug.exceptionFilterNotice.isEmpty {
                     Text(debug.exceptionFilterNotice).font(.caption).textSelection(.enabled)

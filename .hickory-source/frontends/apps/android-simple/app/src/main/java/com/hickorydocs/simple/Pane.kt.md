@@ -3274,12 +3274,31 @@ private class ConstructionDisclosure(val line: Int) {
                             if (exceptionChoices.isNotEmpty()) {
                                 Text("Break on exceptions", fontSize = 12.sp)
                                 exceptionChoices.forEach { (id, label) ->
+                                    val active = debug.exceptionConditions[id]
                                     Row(verticalAlignment = Alignment.CenterVertically) {
                                         Checkbox(checked = debug.activeExceptionFilters?.contains(id) == true,
                                             modifier = Modifier.semantics { contentDescription = label },
-                                            enabled = !debug.exceptionFiltersPending,
+                                            enabled = !debug.exceptionFiltersPending && active == null,
                                             onCheckedChange = { debug.toggleExceptionFilter(id) })
                                         Text(label, fontSize = 12.sp)
+                                    }
+                                    if (debug.supportsExceptionConditions) {
+                                        var expanded by remember(debug.sessionID, id) { mutableStateOf(false) }
+                                        TextButton(onClick = { expanded = !expanded }) {
+                                            Text(if (active != null) "$label · conditional" else "Add $label condition")
+                                        }
+                                        if (expanded) {
+                                            var draft by remember(debug.sessionID, id, active) { mutableStateOf(active.orEmpty()) }
+                                            OutlinedTextField(draft, { draft = it.take(4096) },
+                                                label = { Text("$label condition") }, singleLine = true,
+                                                enabled = !debug.exceptionFiltersPending)
+                                            Row {
+                                                TextButton(enabled = !debug.exceptionFiltersPending && draft.isNotBlank(),
+                                                    onClick = { debug.setExceptionCondition(id, draft) }) { Text("Apply condition") }
+                                                if (active != null) TextButton(enabled = !debug.exceptionFiltersPending,
+                                                    onClick = { debug.setExceptionCondition(id, "") }) { Text("Remove condition") }
+                                            }
+                                        }
                                     }
                                 }
                                 if (debug.exceptionFilterNotice.isNotEmpty()) Text(debug.exceptionFilterNotice, fontSize = 12.sp)

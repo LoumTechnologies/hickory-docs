@@ -720,7 +720,7 @@ class NativeDebugger(private val engine: Engine, private val scope: CoroutineSco
     }
 
     suspend fun launch(profile:JSONObject)=launch(profile,null)
-    private suspend fun launch(profile: JSONObject, test: SourceTestLaunch?, restarting: Boolean = false, functions: List<NativeFunctionBreakpoint> = emptyList(), exceptionFilters: Set<String>? = null) {
+    private suspend fun launch(profile: JSONObject, test: SourceTestLaunch?, restarting: Boolean = false, functions: List<NativeFunctionBreakpoint> = emptyList(), exceptionFilters: ExceptionSelection? = null) {
         val buffer = launchBuffer; val catalog = catalog
         val ownedProfile = if (restarting) retainedProgramProfile === profile
             else profiles.any { it.optString("id") == profile.optString("id") }
@@ -744,7 +744,10 @@ class NativeDebugger(private val engine: Engine, private val scope: CoroutineSco
             val request = JSONObject().put("op", "start").put("request_id",requestID).put("source_hash",launchHash).put("doc", address)
                 .put("profile", JSONObject().put("id", profile.getString("id")).put("fingerprint", catalog.getString("fingerprint")))
             if(!attaching)launchProgram?.let { request.put("program", it) }
-            exceptionFilters?.let { request.put("exception_filters", JSONArray(it.toList())) }
+            exceptionFilters?.let {
+                request.put("exception_filters", JSONArray(it.filters.sorted()))
+                if (it.conditions.isNotEmpty()) request.put("exception_filter_options", it.wireOptions())
+            }
             if (functions.isNotEmpty()) request.put("function_breakpoints", JSONArray(functions.map { it.wire() }))
             val sources=JSONObject();val sourceHashes=JSONObject();var primary=JSONArray()
             for(intent in candidates){val source=currentBreakpointSource(intent.source.identity) ?: continue;breakpointModel.request(source,"pending-start",requestID);if(source.path==owner)primary=JSONArray(intent.marks) else {sources.put(debugURI(source.path),JSONArray(intent.marks));sourceHashes.put(debugURI(source.path),hashes.first.getValue(source.identity))}}
@@ -854,7 +857,7 @@ class NativeDebugger(private val engine: Engine, private val scope: CoroutineSco
                 functionBreakpoints = nativeFunctionBreakpoints(event.optJSONArray("function_breakpoints")).orEmpty()
                 supportsBreakpointMute = !attaching && event.opt("can_mute_breakpoints") == true
                 retireThreads(true);message=""; sessionID = event.getString("session");capabilities = event.optJSONObject("capabilities") ?: JSONObject();status = "running"
-                activeExceptionFilters = decodeExceptionFilters(event.optJSONArray("exception_filters"))
+                exceptionSelection = decodeExceptionSelection(event, "exception_filters", "exception_filter_options")
                 runSourceHashes=launchSourceBindings.values.associate{it.first.path to it.second};sourceSnapshots=launchSourceBindings.values.associate{it.first.path to it.first.text};breakpointModel.adoptStart(launchRequest!!,sessionID!!);bind(event,owner)
                 if(test!=null){sourceTestDeadline?.cancel();sourceTestDeadline=null;sourceTestPreparing=false;sourceTestLaunch=null;sourceTestOutcome=test.outcome;test.admitted(sessionID!!)}
                 terminalID = event.optional("terminal_id")?.takeIf { it.matches(Regex("term-[0-9a-f]{32}")) }
@@ -988,8 +991,8 @@ class NativeDebugger(private val engine: Engine, private val scope: CoroutineSco
                 val request = exceptionFilterRequest ?: return
                 if (event.optional("request_id") != request.first) return
                 exceptionFilterRequest = null
-                if (decodeExceptionFilters(event.optJSONArray("filters")) == request.second) {
-                    activeExceptionFilters = request.second
+                if (decodeExceptionSelection(event, "filters", "options") == request.second) {
+                    exceptionSelection = request.second
                 } else exceptionFilterNotice = "The debugger did not confirm the exception filters."
             }
             "modules" -> {
@@ -1020,7 +1023,7 @@ class NativeDebugger(private val engine: Engine, private val scope: CoroutineSco
             "finished", "ended" -> {
                 val restart = retainedProgramProfile?.takeIf { restartSession != null && restartSession == sessionID }
                 val functions = functionBreakpoints
-                val filters = activeExceptionFilters?.takeIf { (capabilities.optJSONArray("exception_filters")?.length() ?: 0) > 0 }
+                val filters = exceptionSelection?.takeIf { (capabilities.optJSONArray("exception_filters")?.length() ?: 0) > 0 }
                 restartSession = null
                 pauseRequest = null; supportsPause = false; resetSessionControls()
                 sessionID?.let { sourceTestOutcome?.invoke(it, kind, if (event.isNull("exit_code")) null else event.optInt("exit_code")) }
@@ -1181,13 +1184,32 @@ class NativeDebugger(private val engine: Engine, private val scope: CoroutineSco
             .put("frame", scope.frame).put("request_id", request))
     }
 
-    private fun decodeExceptionFilters(rows: JSONArray?): Set<String>? {
-        if (rows == null) return null
-        return (0 until rows.length()).map { rows.opt(it) as? String ?: return null }.toSet()
+    private data class ExceptionSelection(val filters: Set<String>, val conditions: Map<String, String>) {
+        fun wireOptions() = JSONArray(conditions.toSortedMap().map { (id, condition) ->
+            JSONObject().put("filter_id", id).put("condition", condition)
+        })
     }
 
-    var activeExceptionFilters by mutableStateOf<Set<String>?>(null); private set
-    private var exceptionFilterRequest by mutableStateOf<Pair<String, Set<String>>?>(null)
+    private fun decodeExceptionSelection(event: JSONObject, filtersKey: String, optionsKey: String): ExceptionSelection? {
+        val rows = event.optJSONArray(filtersKey) ?: return null
+        val filters = (0 until rows.length()).map { rows.opt(it) as? String ?: return null }.toSet()
+        if (filters.size != rows.length()) return null
+        val options = if (event.isNull(optionsKey)) JSONArray() else event.optJSONArray(optionsKey) ?: return null
+        val conditions = mutableMapOf<String, String>()
+        for (index in 0 until options.length()) {
+            val row = options.optJSONObject(index) ?: return null
+            val id = row.opt("filter_id") as? String ?: return null
+            val condition = row.opt("condition") as? String ?: return null
+            if (id in filters || condition.isBlank() || conditions.put(id, condition) != null) return null
+        }
+        return ExceptionSelection(filters, conditions)
+    }
+
+    private var exceptionSelection by mutableStateOf<ExceptionSelection?>(null)
+    val activeExceptionFilters get() = exceptionSelection?.filters
+    val exceptionConditions get() = exceptionSelection?.conditions.orEmpty()
+    val supportsExceptionConditions get() = capabilities.opt("exception_filter_options") == true
+    private var exceptionFilterRequest by mutableStateOf<Pair<String, ExceptionSelection>?>(null)
     val exceptionFiltersPending get() = exceptionFilterRequest != null
     var exceptionFilterNotice by mutableStateOf(""); private set
     val exceptionFilterChoices: Map<String, String> get() {
@@ -1202,15 +1224,34 @@ class NativeDebugger(private val engine: Engine, private val scope: CoroutineSco
     }
 
     fun toggleExceptionFilter(id: String) {
+        val active = exceptionSelection ?: return
+        if (id !in exceptionFilterChoices || id in active.conditions) return
+        val filters = if (id in active.filters) active.filters - id else active.filters + id
+        replaceExceptionSelection(active.copy(filters = filters))
+    }
+
+    fun setExceptionCondition(id: String, condition: String) {
+        val active = exceptionSelection ?: return
+        if (!supportsExceptionConditions || exceptionFiltersPending || id !in exceptionFilterChoices) return
+        val text = condition.trim()
+        if (text.toByteArray(Charsets.UTF_8).size > 4096) {
+            exceptionFilterNotice = "Use an exception filter condition up to 4096 bytes."
+            return
+        }
+        val conditions = if (text.isEmpty()) active.conditions - id else active.conditions + (id to text)
+        replaceExceptionSelection(ExceptionSelection(if (text.isEmpty()) active.filters else active.filters - id, conditions))
+    }
+
+    private fun replaceExceptionSelection(selection: ExceptionSelection) {
         val session = sessionID ?: return
-        val active = activeExceptionFilters ?: return
-        if (exceptionFiltersPending || id !in exceptionFilterChoices) return
-        val filters = if (id in active) active - id else active + id
+        if (exceptionFiltersPending) return
         val request = UUID.randomUUID().toString()
         exceptionFilterNotice = ""
-        exceptionFilterRequest = request to filters
-        send(JSONObject().put("op", "exception_breakpoints").put("session", session)
-            .put("request_id", request).put("filters", JSONArray(filters.toList())))
+        exceptionFilterRequest = request to selection
+        val wire = JSONObject().put("op", "exception_breakpoints").put("session", session)
+            .put("request_id", request).put("filters", JSONArray(selection.filters.sorted()))
+        if (selection.conditions.isNotEmpty()) wire.put("options", selection.wireOptions())
+        send(wire)
     }
 
     private var modulesRequest by mutableStateOf<String?>(null)
@@ -1246,7 +1287,7 @@ class NativeDebugger(private val engine: Engine, private val scope: CoroutineSco
     }
 
     private fun resetSessionControls() {
-        activeExceptionFilters = null
+        exceptionSelection = null
         exceptionFilterRequest = null
         exceptionFilterNotice = ""
         modulesRequest = null
