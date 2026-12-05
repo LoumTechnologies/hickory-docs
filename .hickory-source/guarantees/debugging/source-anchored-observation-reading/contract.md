@@ -1467,6 +1467,11 @@ async fn pause_interrupts_the_active_start_wait_and_reports_an_adapter_stop() {
 <a id="f-83c29f05f862-real_adapter_relocation_and_stale_actions_share_the_reading"></a>
 ### `real_adapter_relocation_and_stale_actions_share_the_reading`
 
+The C# relaunch test sends the guarded Start, Stop and Start sequence used by
+Restart. Check that the second session has a distinct identity and binds the
+same authored Markdown line. The authored document and its containing folder
+provide the witness that debugging stays in scratch space.
+
 <storycode:copy id="f-83c29f05f862-real_adapter_relocation_and_stale_actions_share_the_reading">
 // Guarantee: docs/guarantees/debugging/source-anchored-observation-reading.md
 #[cfg(unix)]
@@ -2235,6 +2240,65 @@ async fn real_running_launch_exposes_session_for_stop_and_live_breakpoints() {
         std::fs::read_to_string(root.path().join("running.py")).unwrap(),
         source
     );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires .NET 10 SDK and netcoredbg on PATH"]
+async fn real_csharp_relaunch_rebinds_the_markdown_breakpoint_after_shutdown() {
+    let root = tempfile::tempdir().unwrap();
+    std::fs::create_dir(root.path().join(".git")).unwrap();
+    let document = r#"# Restart a C# program
+<hick:file path="app/app.csproj">
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup><TargetFramework>net10.0</TargetFramework><OutputType>Exe</OutputType></PropertyGroup>
+</Project>
+</hick:file>
+
+<hick:file path="app/Program.cs">
+class Program
+{
+    static void Main()
+    {
+        int total = 42;
+        System.Console.WriteLine(total);
+    }
+}
+</hick:file>
+"#;
+    let file = root.path().join("restart.md");
+    std::fs::write(&file, document).unwrap();
+    let line = document.lines().position(|line| line.contains("int total")).unwrap();
+    let hash = super::super::source_tests::digest(document.as_bytes());
+    let registry = Arc::new(Registry::new());
+    let mut previous = None;
+
+    // The UI issues a fresh guarded Start only after the owned Stop response.
+    for ticket in ["csharp-first", "csharp-restart"] {
+        let request = serde_json::from_value(json!({
+            "op": "start", "doc": "hick:///restart.md", "program": "app/Program.cs",
+            "request_id": ticket, "source_hash": hash, "breakpoints": [{"line": line}],
+        })).unwrap();
+        let launch = tokio::time::timeout(Duration::from_secs(60), handle(&registry, root.path(), request))
+            .await.expect("C# did not reach its Markdown breakpoint");
+        let session = launch.iter().find_map(|response| match response {
+            Response::Started { session, request_id, .. } if request_id.as_deref() == Some(ticket) => Some(session.clone()),
+            _ => None,
+        }).unwrap_or_else(|| panic!("C# launch failed: {launch:?}"));
+        assert_ne!(previous.as_ref(), Some(&session));
+        assert!(launch.iter().any(|response| matches!(
+            response, Response::Stopped { reason, line: Some(actual), .. }
+                if reason == "breakpoint" && *actual as usize == line
+        )), "{launch:?}");
+
+        let stop = serde_json::from_value(json!({"op": "stop", "session": session})).unwrap();
+        let stopped = tokio::time::timeout(Duration::from_secs(15), handle(&registry, root.path(), stop))
+            .await.expect("C# shutdown did not finish");
+        assert!(stopped.iter().any(|response| matches!(response, Response::Ended { session: ended } if ended == &session)));
+        assert!(registry.get(&session).await.is_err());
+        previous = Some(session);
+    }
+    assert_eq!(std::fs::read_to_string(file).unwrap(), document);
+    assert!(!root.path().join("app").exists());
 }
 
 #[cfg(unix)]
