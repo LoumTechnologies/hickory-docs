@@ -67,7 +67,7 @@ pub static PLUGIN: Plugin = Plugin {
             read: npm_declarations,
             read_restore: |_| Some(npm_locked_packages),
             restore_command: npm_restore_command,
-            check_updates: None,
+            check_updates: Some(npm_check_updates),
             shared_versions: None,
             edit: |_| Some(edit_npm_dependency),
         },
@@ -197,7 +197,10 @@ entries only. The same workspace package reader
 can admit this inventory independently of whether the selected package has
 an available restore command. Restore requires npm project evidence and
 runs from the selected package root, with installation scripts disabled.
-Workspace members use the action on their owning root manifest.
+Workspace members use Restore on their owning root manifest. Their update
+check instead targets the selected package through the owning root. npm reports
+the installed version, the highest version permitted by the saved requirement,
+and the latest registry tag.
 
 A TypeScript build can start at a project or a solution config. The Projects
 reading exposes direct references with the compiler's directory-to-config
@@ -326,6 +329,44 @@ fn npm_restore_command(root: &Path, manifest: &Path, source: &str)
     let argv = ["npm", "install", "--prefix", prefix, "--global=false", "--ignore-scripts", "--no-audit", "--no-fund"]
         .into_iter().map(str::to_owned).collect();
     Ok(Some((cwd.to_owned(), argv).into()))
+}
+
+fn npm_check_updates(root: &Path, manifest: &Path, source: &str)
+    -> anyhow::Result<Option<ManifestCommand>>
+{
+    use anyhow::Context;
+    use hick_project_env::{Provider, providers::node};
+    let directory = manifest.parent().context("Missing npm package directory")?;
+    let saved: serde_json::Value = serde_json::from_str(source.trim_start_matches('\u{feff}'))?;
+    let selected = match node::resolve(&saved, |lock| directory.join(lock).symlink_metadata().is_ok()) {
+        Ok(manager) => manager,
+        Err(()) => return Ok(None),
+    };
+    let owner = node::Node.detects(directory).and_then(|project| node::member_owner(&project, root));
+    let (cwd, workspace) = if let Some(owner) = owner {
+        if owner.manager != "npm" { return Ok(None); }
+        let owning_manifest = owner.root.join("package.json");
+        crate::read_project_manifest(root, owning_manifest.strip_prefix(root)?)?;
+        (owner.root, Some(directory.to_str().context("The npm workspace package path is not UTF-8")?))
+    } else {
+        if selected != Some("npm") { return Ok(None); }
+        (directory.to_owned(), None)
+    };
+    for folder in [&cwd, directory] {
+        for entry in ["package-lock.json", "npm-shrinkwrap.json", "node_modules"] {
+            anyhow::ensure!(!folder.join(entry).symlink_metadata().is_ok_and(|metadata| metadata.is_symlink()),
+                "npm update checks cannot use a linked {entry}");
+        }
+    }
+    let prefix = cwd.to_str().context("The npm project directory is not UTF-8")?;
+    let mut argv = ["npm", "outdated", "--prefix", prefix, "--global=false", "--ignore-scripts"]
+        .map(str::to_owned).to_vec();
+    if let Some(workspace) = workspace {
+        argv.extend(["--workspace", workspace, "--include-workspace-root=false"].map(str::to_owned));
+    } else {
+        argv.push("--workspaces=false".into());
+    }
+    Ok(Some((cwd, argv).into()))
 }
 
 fn npm_locked_packages(root: &Path, manifest: &Path, source: &str)
@@ -665,6 +706,35 @@ mod npm_package_tests {
         std::fs::remove_file(dir.join("pnpm-lock.yaml")).unwrap();
         std::fs::write(root.join(manifest), "{}").unwrap();
         assert!(project_package_restore(&root, manifest, &inventory.manifest_hash).is_err());
+    }
+
+    #[test]
+    fn npm_update_check_targets_the_member_and_refuses_conflicting_manager_evidence() {
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path().canonicalize().unwrap();
+        let manifest = Path::new("package.json");
+        let member = Path::new("packages/with spaces/package.json");
+        let member_path = root.join(member);
+        let source = r#"{"packageManager":"npm@11.0.0","workspaces":["packages/*"]}"#;
+        std::fs::create_dir_all(member_path.parent().unwrap()).unwrap();
+        std::fs::write(root.join(manifest), source).unwrap();
+        std::fs::write(&member_path, r#"{"name":"member"}"#).unwrap();
+        let reading = project_packages(&root, member).unwrap();
+        assert!(reading.can_check_updates);
+        let command = project_package_check_updates(&root, member, &reading.manifest_hash).unwrap();
+        assert_eq!(command.cwd, root);
+        assert_eq!(command.argv, ["npm", "outdated", "--prefix", root.to_str().unwrap(), "--global=false",
+            "--ignore-scripts", "--workspace", member_path.parent().unwrap().to_str().unwrap(),
+            "--include-workspace-root=false"]);
+        let root_reading = project_packages(&root, manifest).unwrap();
+        let command = project_package_check_updates(&root, manifest, &root_reading.manifest_hash).unwrap();
+        assert_eq!(command.argv.last().unwrap(), "--workspaces=false");
+        std::fs::write(root.join("pnpm-lock.yaml"), "").unwrap();
+        assert!(!project_packages(&root, member).unwrap().can_check_updates);
+        assert!(project_package_check_updates(&root, member, &reading.manifest_hash).is_err());
+        std::fs::remove_file(root.join("pnpm-lock.yaml")).unwrap();
+        std::fs::write(member_path, r#"{"name":"changed"}"#).unwrap();
+        assert!(project_package_check_updates(&root, member, &reading.manifest_hash).is_err());
     }
 
     #[test]

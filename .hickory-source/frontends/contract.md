@@ -209,6 +209,13 @@ requirements and CRLF preservation.
 using `cargo update --dry-run`. A workspace member's action previews the
 workspace lockfile. Cargo keeps `Cargo.lock` unchanged.
 
+For an npm package, **Check for package updates** reports the direct
+dependencies' installed, wanted and latest versions in Terminal. In a
+workspace, the selected member uses its owning npm root, and the report
+covers that member's direct dependencies. A check on the root covers the
+root package. npm uses exit status 1 when it finds updates.
+
+
 Development launches expose the running UI's build commit under View, or Panes on macOS.
 The focused source tab shows its one-based line and column. Each Agent pane
 shows provider, model, effort and reported conversation usage in its own bottom

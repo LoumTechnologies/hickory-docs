@@ -125,7 +125,8 @@ pub fn resolve<'a>(
 
 <storycode:copy id="f-ba22aa8b5782-package">
 fn package(root: &Path) -> Option<serde_json::Value> {
-    serde_json::from_str(&std::fs::read_to_string(root.join("package.json")).ok()?).ok()
+    let source = std::fs::read_to_string(root.join("package.json")).ok()?;
+    serde_json::from_str(source.trim_start_matches('\u{feff}')).ok()
 }
 
 </storycode:copy>
@@ -212,8 +213,15 @@ fn member_manifests(root: &Path, manager: &str) -> Vec<std::path::PathBuf> {
 <a id="f-ba22aa8b5782-is_member"></a>
 ### `is_member`
 
+Resolve the nearest owning workspace so a caller can act on a single member
+using the same root that provides its manager and workspace patterns.
+
 <storycode:copy id="f-ba22aa8b5782-is_member">
 pub fn is_member(project: &Project, boundary: &Path) -> bool {
+    member_owner(project, boundary).is_some()
+}
+
+pub fn member_owner(project: &Project, boundary: &Path) -> Option<Project> {
     let unselected = project.manager == "ambiguous"
         && !project
             .evidence
@@ -221,7 +229,7 @@ pub fn is_member(project: &Project, boundary: &Path) -> bool {
             .skip(1)
             .any(|p| p.is_file() && p.file_name().and_then(|n| n.to_str()).is_some_and(is_lockfile));
     if !unselected && manager(&project.manager).is_none() {
-        return false;
+        return None;
     }
     for parent in project
         .root
@@ -237,13 +245,13 @@ pub fn is_member(project: &Project, boundary: &Path) -> bool {
                 project.root.strip_prefix(parent).unwrap(),
             )
         {
-            return true;
+            return Some(owner);
         }
         if parent.join("package.json").is_file() {
             break;
         }
     }
-    false
+    None
 }
 
 pub fn is_lockfile(name: &str) -> bool {
