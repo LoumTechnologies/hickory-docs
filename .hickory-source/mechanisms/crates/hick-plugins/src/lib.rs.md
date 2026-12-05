@@ -232,11 +232,21 @@ pub struct ProjectPackage {
     pub conditions: Vec<String>,
 }
 
+/// A dependency recorded for one resolved package in one restore target.
+#[derive(Debug, serde::Serialize)]
+pub struct ResolvedPackageDependency {
+    pub name: String,
+    pub requirement: String,
+    pub version: Option<String>,
+}
+
 #[derive(Debug, serde::Serialize)]
 pub struct ResolvedPackage {
     pub name: String,
     pub version: String,
     pub target: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dependencies: Option<Vec<ResolvedPackageDependency>>,
 }
 
 #[derive(Debug, serde::Serialize)]

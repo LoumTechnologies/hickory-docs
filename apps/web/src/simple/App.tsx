@@ -1138,7 +1138,8 @@ type ProjectTreeActions = {
 };
 
 type ProjectPackage = { name: string; requirement: string | null; conditions: string[] };
-type ResolvedPackage = { name: string; version: string; target: string | null };
+type ResolvedPackageDependency = { name: string; requirement: string; version: string | null };
+type ResolvedPackage = { name: string; version: string; target: string | null; dependencies?: ResolvedPackageDependency[] };
 type RestoreReading = { state: "available"; source?: string; packages: ResolvedPackage[] }
   | { state: "missing" }
   | { state: "unavailable"; reason: string };
@@ -1155,17 +1156,51 @@ type ProjectReading = {
   shared_versions?: string | null;
 };
 
+const resolvedPackageKey = (target: string | null, name: string, version: string) =>
+  JSON.stringify([target, name, version]);
+
 function RestorePackages({ reading }: { reading: RestoreReading }) {
   const [shown, setShown] = useState(100);
+  const [selected, setSelected] = useState<string | null>(null);
+  const requiredBy = useMemo(() => {
+    const parents = new Map<string, ResolvedPackage[]>();
+    if (reading.state !== "available") return parents;
+    for (const item of reading.packages) {
+      for (const dependency of item.dependencies ?? []) {
+        if (dependency.version === null) continue;
+        const key = resolvedPackageKey(item.target, dependency.name, dependency.version);
+        const rows = parents.get(key);
+        if (rows) rows.push(item);
+        else parents.set(key, [item]);
+      }
+    }
+    return parents;
+  }, [reading]);
   if (reading.state === "missing") return <p>No saved restore output found.</p>;
   if (reading.state === "unavailable") return <p role="status">{reading.reason}</p>;
   return <details>
     <summary>Resolved packages from saved restore output ({reading.packages.length})</summary>
     {reading.source && <p>{reading.source}</p>}
-    <ul>{reading.packages.slice(0, shown).map(item =>
-      <li key={JSON.stringify([item.target, item.name, item.version])}>
+    <ul>{reading.packages.slice(0, shown).map(item => {
+      const key = resolvedPackageKey(item.target, item.name, item.version);
+      const parents = requiredBy.get(key) ?? [];
+      const expanded = selected === key;
+      return <li key={key}>
         <strong>{item.name}</strong> {item.version}{item.target && <> · {item.target}</>}
-      </li>)}</ul>
+        {(item.dependencies?.length || parents.length) ? <>
+          {" "}<button type="button" aria-expanded={expanded} aria-label={`Dependencies for ${item.name} ${item.version}${item.target ? ` on ${item.target}` : ""}`}
+            onClick={() => setSelected(expanded ? null : key)}>Dependencies</button>
+          {expanded && <>
+            {!!item.dependencies?.length && <div><strong>Requires</strong><ul>{item.dependencies.map(dependency =>
+              <li key={dependency.name}>{dependency.name} {dependency.requirement}
+                {dependency.version ? <> · resolved to {dependency.version}</> : <> · no matching package in this target</>}
+              </li>)}</ul></div>}
+            {!!parents.length && <div><strong>Required by</strong><ul>{parents.map(parent =>
+              <li key={resolvedPackageKey(parent.target, parent.name, parent.version)}>{parent.name} {parent.version}</li>)}</ul></div>}
+          </>}
+        </> : null}
+      </li>;
+    })}</ul>
     {shown < reading.packages.length && <button type="button" onClick={() => setShown(count => count + 100)}>
       Show more resolved packages
     </button>}

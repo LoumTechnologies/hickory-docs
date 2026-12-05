@@ -85,7 +85,10 @@ after inspection.
 When matching project assets exist at the default NuGet path,
 the package list also offers a collapsed reading of saved resolved versions,
 including transitives and the target framework or runtime. Missing or invalid
-restore output leaves the authored declarations readable.
+restore output leaves the authored declarations readable. Expand a restored
+package’s dependencies to see what it requires and which packages require it.
+Each version and reverse link is resolved within the same framework or runtime
+target. A dependency without a unique package match retains its saved requirement.
 A rendered Chromium check read real xUnit project assets, displayed a
 transitive Microsoft test-platform package and its net10.0 target, and
 retained the original editor and geometry. The assets bytes and modification

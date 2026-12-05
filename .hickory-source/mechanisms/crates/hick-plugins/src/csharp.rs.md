@@ -676,7 +676,10 @@ fn restored_packages(
     let targets = report["targets"].as_object().context("Restore output has no target inventory")?;
     let mut packages = Vec::new();
     let mut emitted_bytes = 0;
+    let mut emitted_edges = 0;
     for (target, entries) in targets {
+        let mut resolved_names = std::collections::HashMap::new();
+        let mut resolved_rows = Vec::new();
         for (identity, details) in entries.as_object().context("Invalid restore target inventory")? {
             if details["type"].as_str() != Some("package") {
                 continue;
@@ -685,9 +688,33 @@ fn restored_packages(
                 !name.is_empty() && !version.is_empty() && !version.contains('/')
             }).context("Invalid resolved NuGet package identity")?;
             emitted_bytes += name.len() + version.len() + target.len();
-            anyhow::ensure!(packages.len() < 20_000 && emitted_bytes <= 8 * 1024 * 1024,
+            anyhow::ensure!(packages.len() + resolved_rows.len() < 20_000 && emitted_bytes <= 8 * 1024 * 1024,
                 "Resolved packages exceed the inspection limit");
-            packages.push(ResolvedPackage { name: name.into(), version: version.into(), target: Some(target.into()) });
+            resolved_rows.push((name, version, details));
+            resolved_names.entry(name.to_ascii_lowercase())
+                .and_modify(|entry| *entry = None).or_insert(Some((name, version)));
+        }
+        for (name, version, details) in resolved_rows {
+            let mut dependencies = Vec::new();
+            if let Some(declared) = details.get("dependencies") {
+                for (dependency, requirement) in declared.as_object().context("Invalid restored dependency list")? {
+                    let requirement = requirement.as_str().context("Invalid restored dependency requirement")?;
+                    let resolved = resolved_names.get(&dependency.to_ascii_lowercase()).copied().flatten();
+                    let dependency_name = resolved.map_or(dependency.as_str(), |(name, _)| name);
+                    let dependency_version = resolved.map(|(_, version)| version);
+                    emitted_bytes += dependency_name.len() + requirement.len() + dependency_version.map_or(0, str::len);
+                    emitted_edges += 1;
+                    anyhow::ensure!(emitted_edges <= 100_000 && emitted_bytes <= 8 * 1024 * 1024,
+                        "Resolved package dependencies exceed the inspection limit");
+                    dependencies.push(crate::ResolvedPackageDependency {
+                        name: dependency_name.into(), requirement: requirement.into(),
+                        version: dependency_version.map(str::to_owned),
+                    });
+                }
+            }
+            packages.push(ResolvedPackage {
+                name: name.into(), version: version.into(), target: Some(target.into()), dependencies: Some(dependencies),
+            });
         }
     }
     Ok(Some((assets, packages)))
@@ -1051,9 +1078,13 @@ mod source_scope_tests {
         let mut report = serde_json::json!({
             "project": { "restore": { "projectPath": project }},
             "targets": {
-                "net9.0": { "Example/1.0.0": { "type": "package" }},
+                "net9.0": {
+                    "Example/1.0.0": { "type": "package", "dependencies": { "helper": "[1.0.0, )" }},
+                    "Helper/1.0.0": { "type": "package" }
+                },
                 "net10.0/linux-x64": {
-                    "Example/2.0.0": { "type": "package" },
+                    "Example/2.0.0": { "type": "package", "dependencies": { "Helper": "2.0.0", "ProjectRef": "1.0.0" }},
+                    "Helper/2.0.0": { "type": "package" },
                     "ProjectRef/1.0.0": { "type": "project" }
                 }
             }
@@ -1061,8 +1092,16 @@ mod source_scope_tests {
         std::fs::write(&assets, report.to_string()).unwrap();
         let result = crate::project_packages(&root, manifest).unwrap();
         let Some(PackageRestoreReading::Available { packages, .. }) = result.restore else { panic!("{result:?}") };
-        assert_eq!(packages.len(), 2);
-        assert!(packages.iter().any(|package| package.target.as_deref() == Some("net10.0/linux-x64") && package.version == "2.0.0"));
+        assert_eq!(packages.len(), 4);
+        let example = |target| packages.iter().find(|package|
+            package.name == "Example" && package.target.as_deref() == Some(target)).unwrap();
+        let older = example("net9.0").dependencies.as_ref().unwrap();
+        assert_eq!((&*older[0].name, &*older[0].requirement, older[0].version.as_deref()),
+            ("Helper", "[1.0.0, )", Some("1.0.0")));
+        let newer = example("net10.0/linux-x64").dependencies.as_ref().unwrap();
+        assert_eq!(newer[0].version.as_deref(), Some("2.0.0"));
+        assert_eq!(newer[1].name, "ProjectRef");
+        assert!(newer[1].version.is_none());
         assert!(packages.iter().any(|package| package.target.as_deref() == Some("net9.0") && package.version == "1.0.0"));
         report["project"]["restore"]["projectPath"] = serde_json::json!(root.join("Other.csproj"));
         std::fs::write(assets, report.to_string()).unwrap();

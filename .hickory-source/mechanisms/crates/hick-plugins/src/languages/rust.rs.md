@@ -281,7 +281,7 @@ fn cargo_locked_packages(
         identities.insert((name, version));
     }
     Ok(Some((lock, identities.into_iter().map(|(name, version)| ResolvedPackage {
-        name: name.into(), version: version.into(), target: None,
+        name: name.into(), version: version.into(), target: None, dependencies: None,
     }).collect())))
 }
 
