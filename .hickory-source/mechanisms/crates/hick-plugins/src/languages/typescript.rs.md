@@ -43,6 +43,17 @@ pub static PLUGIN: Plugin = Plugin {
         Interface::Project {
             markers: &["package.json", "tsconfig.json"],
         },
+        Interface::ProjectMembers {
+            extensions: &[],
+            matches_name: is_typescript_config,
+            read: typescript_project_members,
+            build: Some(ProjectMembershipBuild {
+                configurations: |_, _| Ok(Vec::new()),
+                command: typescript_project_build,
+                diagnostics: typescript_build_diagnostics,
+                source_extensions: &["ts", "tsx", "mts", "cts", "js", "jsx", "mjs", "cjs"],
+            }),
+        },
         Interface::ProjectPackages {
             extensions: &[],
             file_names: &["package.json"],
@@ -180,6 +191,12 @@ an available restore command. Restore requires npm project evidence and
 runs from the selected package root, with installation scripts disabled.
 Workspace members use the action on their owning root manifest.
 
+A TypeScript build can start at a project or a solution config. The Projects
+reading exposes direct references with the compiler's directory-to-config
+rule. The build checks transitive references against the open workspace,
+then runs the installed compiler in build mode so TypeScript determines
+order, incremental state and outputs.
+
 <storycode:copy id="npm-package-reading">
 const NPM_GROUPS: [(&str, Option<&str>); 4] = [
     ("dependencies", None),
@@ -187,6 +204,94 @@ const NPM_GROUPS: [(&str, Option<&str>); 4] = [
     ("peerDependencies", Some("Peer")),
     ("optionalDependencies", Some("Optional")),
 ];
+
+fn is_typescript_config(name: &str) -> bool {
+    matches!(name, "tsconfig.json" | "jsconfig.json")
+        || (name.ends_with(".json") && (name.starts_with("tsconfig.") || name.starts_with("jsconfig.")))
+}
+
+fn typescript_references(source: &str) -> anyhow::Result<Vec<String>> {
+    use anyhow::Context;
+    let value: serde_json::Value = serde_json::from_str(&strip_jsonc(source.trim_start_matches('\u{feff}')))?;
+    let object = value.as_object().context("Expected a TypeScript configuration object")?;
+    let Some(references) = object.get("references") else { return Ok(Vec::new()) };
+    let references = references.as_array().context("TypeScript references must be an array")?;
+    anyhow::ensure!(references.len() <= 512, "Too many TypeScript project references");
+    references.iter().map(|entry| {
+        let path = entry.get("path").and_then(serde_json::Value::as_str)
+            .filter(|value| !value.is_empty()).context("Expected a TypeScript project reference path")?
+            .replace('\\', "/");
+        Ok(if path.ends_with(".json") { path } else { format!("{}/tsconfig.json", path.trim_end_matches('/')) })
+    }).collect()
+}
+
+fn typescript_project_members(path: &Path, source: &str) -> anyhow::Result<Vec<String>> {
+    use anyhow::Context;
+    let mut references = typescript_references(source)?;
+    if references.is_empty() {
+        references.push(path.file_name().and_then(|name| name.to_str())
+            .context("The TypeScript configuration name is not UTF-8")?.to_owned());
+    }
+    Ok(references)
+}
+
+fn typescript_project_build(
+    root: &Path, config: &Path, source: &str, _: Option<&ProjectBuildConfiguration>,
+) -> anyhow::Result<ManifestCommand> {
+    use anyhow::Context;
+    let cwd = config.parent().context("Missing TypeScript project directory")?;
+    check_typescript_build_references(root, config, source)?;
+    // Prefer the workspace's installed TypeScript. Build never resolves an npm package or runs a script.
+    let compiler = cwd.ancestors().take_while(|directory| directory.starts_with(root))
+        .map(|directory| directory.join("node_modules/typescript/bin/tsc"))
+        .find(|candidate| candidate.is_file());
+    let mut argv = if let Some(compiler) = compiler {
+        let compiler = compiler.canonicalize()?;
+        anyhow::ensure!(compiler.starts_with(root), "The installed TypeScript compiler is outside the workspace");
+        vec!["node".into(), compiler.to_str().context("The TypeScript compiler path is not UTF-8")?.to_owned()]
+    } else {
+        vec!["tsc".into()]
+    };
+    argv.extend(["--build", config.to_str().context("The TypeScript configuration path is not UTF-8")?, "--pretty", "false"]
+        .map(str::to_owned));
+    Ok((cwd.to_owned(), argv).into())
+}
+
+fn check_typescript_build_references(root: &Path, config: &Path, source: &str) -> anyhow::Result<()> {
+    use anyhow::Context;
+    let mut visited = std::collections::BTreeSet::from([config.to_owned()]);
+    let mut pending = vec![(config.to_owned(), typescript_references(source)?)];
+    let mut read_bytes = source.len();
+    while let Some((config, references)) = pending.pop() {
+        let parent = config.parent().context("Missing TypeScript reference directory")?;
+        for reference in references {
+            let path = root.join(project_member_path(parent.strip_prefix(root)?, &reference)?);
+            if !visited.insert(path.clone()) { continue; }
+            anyhow::ensure!(visited.len() <= 512, "Too many TypeScript build configurations");
+            let (_, text) = read_project_manifest(root, &path)?;
+            read_bytes += text.len();
+            anyhow::ensure!(read_bytes <= 16 * 1024 * 1024, "TypeScript build configurations exceed the inspection limit");
+            pending.push((path, typescript_references(&text)?));
+        }
+    }
+    Ok(())
+}
+
+fn typescript_build_diagnostics(output: &str) -> Vec<BuildDiagnostic> {
+    static ROW: std::sync::LazyLock<regex_lite::Regex> = std::sync::LazyLock::new(|| {
+        regex_lite::Regex::new(r"^(.+?)\((\d+),(\d+)\): (error|warning) (TS\d+): (.+)$").unwrap()
+    });
+    let mut rows = std::collections::BTreeSet::new();
+    for record in output.lines().filter_map(|line| ROW.captures(line)) {
+        let (Ok(line), Ok(column)) = (record[2].parse(), record[3].parse()) else { continue };
+        rows.insert(BuildDiagnostic {
+            path: record[1].into(), line, column, column_unit: BuildColumnUnit::Utf16,
+            severity: record[4].into(), code: record[5].into(), message: record[6].into(),
+        });
+        if rows.len() == 512 { break; }
+    }
+    rows.into_iter().collect()
+}
 
 fn npm_declarations(_: &Path, source: &str) -> anyhow::Result<Vec<ProjectPackage>> {
     use anyhow::Context;
@@ -482,6 +587,52 @@ mod npm_package_tests {
     use super::*;
 
     #[test]
+    fn typescript_project_build_routes_named_configs_and_checks_saved_references() {
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path().canonicalize().unwrap();
+        let selected = Path::new("tsconfig.build.json");
+        let source = r#"{
+          // Paths may name a folder or a config.
+          "references": [{ "path": "lib" }, { "path": "./tools/compile.json" },],
+          "files": [],
+        }"#;
+        for (path, text) in [(selected, source), (Path::new("lib/tsconfig.json"), "{}"),
+            (Path::new("tools/compile.json"), "{}")] {
+            let path = root.join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        }
+        assert!(has_project_members(Path::new("jsconfig.json")));
+        assert!(!has_project_members(Path::new("package.json")));
+        let reading = project_membership(&root, selected).unwrap();
+        assert_eq!(reading.members, ["lib/tsconfig.json", "tools/compile.json"]);
+        let compiler = root.join("node_modules/typescript/bin/tsc");
+        std::fs::create_dir_all(compiler.parent().unwrap()).unwrap();
+        std::fs::write(&compiler, "").unwrap();
+        let plan = project_members_build(&root, selected, &reading.manifest_hash, None).unwrap();
+        assert_eq!(plan.cwd, root);
+        assert_eq!(plan.argv, ["node", compiler.to_str().unwrap(), "--build",
+            root.join(selected).to_str().unwrap(), "--pretty", "false"]);
+        std::fs::write(root.join("lib/tsconfig.json"), r#"{"references":[{"path":"../../outside"}]}"#).unwrap();
+        assert!(project_members_build(&root, selected, &reading.manifest_hash, None).is_err());
+        std::fs::write(root.join(selected), "{}").unwrap();
+        assert!(project_members_build(&root, selected, &reading.manifest_hash, None).is_err());
+        assert_eq!(project_members(&root, selected).unwrap(), ["tsconfig.build.json"]);
+    }
+
+    #[test]
+    fn typescript_project_build_parses_readable_compiler_errors() {
+        let record = "with spaces/app.ts(2,18): error TS2322: Type 'number' is not assignable to type 'string'.";
+        let output = format!("{record}\r\n{record}\nerror TS18003: No inputs");
+        let reports = project_build_diagnostics(Path::new("tsconfig.build.json"), &output).unwrap();
+        assert_eq!(reports.len(), 1);
+        assert_eq!((&*reports[0].path, reports[0].line, reports[0].column, &*reports[0].code),
+            ("with spaces/app.ts", 2, 18, "TS2322"));
+        assert_eq!(reports[0].column_unit, BuildColumnUnit::Utf16);
+    }
+
+
+    #[test]
     fn npm_restore_targets_the_saved_root_and_refuses_other_managers_and_members() {
         let fixture = tempfile::tempdir().unwrap();
         let root = fixture.path().canonicalize().unwrap();
@@ -597,6 +748,6 @@ mod npm_package_tests {
 }
 </storycode:copy>
 
-<storycode:file path="crates/hick-plugins/src/languages/typescript.rs"><storycode:paste select="#typescript-relative-imports"/><storycode:paste select="#f-1d2ae9a2e366-PLUGIN"/><storycode:paste select="#f-1d2ae9a2e366-test_command"/><storycode:paste select="#npm-package-reading"/><storycode:paste select="#npm-package-edit"/><storycode:paste select="#npm-package-reading-tests"/></storycode:file>
+<storycode:file path="crates/hick-plugins/src/languages/typescript.rs"><storycode:paste select="#typescript-relative-imports"/><storycode:paste select="#f-1d2ae9a2e366-PLUGIN"/><storycode:paste select="#f-1d2ae9a2e366-test_command"/><storycode:paste select="#f-9905078fa456-strip_jsonc"/><storycode:paste select="#npm-package-reading"/><storycode:paste select="#npm-package-edit"/><storycode:paste select="#npm-package-reading-tests"/></storycode:file>
 
 </storycode:doc>

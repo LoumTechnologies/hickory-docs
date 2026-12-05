@@ -14,7 +14,7 @@ pub static PLUGIN: Plugin = Plugin {
         },
         Interface::ProjectMembers {
             extensions: &[],
-            file_names: &["Cargo.toml"],
+            matches_name: |name| name == "Cargo.toml",
             read: cargo_members,
             build: Some(ProjectMembershipBuild {
                 configurations: |_, _| Ok(Vec::new()),

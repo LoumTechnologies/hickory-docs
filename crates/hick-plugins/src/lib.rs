@@ -11,7 +11,7 @@ mod install;
 pub mod java;
 pub mod java_debug;
 mod languages;
-pub use languages::relative_ecmascript_imports;
+pub use languages::{relative_ecmascript_imports, strip_jsonc};
 pub mod lsp_discovery;
 pub mod metadata;
 pub mod routing;
@@ -165,7 +165,7 @@ pub enum Interface {
     },
     ProjectMembers {
         extensions: &'static [&'static str],
-        file_names: &'static [&'static str],
+        matches_name: fn(&str) -> bool,
         read: MembershipReader,
         build: Option<ProjectMembershipBuild>,
     },
@@ -610,8 +610,8 @@ fn project_member_readers(path: &Path) -> impl Iterator<Item = &'static Interfac
     let extension = manifest_extension(path);
     let name = path.file_name().and_then(|name| name.to_str()).unwrap_or_default();
     project_readers(move |entry| match entry {
-        Interface::ProjectMembers { extensions, file_names, .. }
-            if extensions.contains(&extension) || file_names.contains(&name) => Some(entry),
+        Interface::ProjectMembers { extensions, matches_name, .. }
+            if extensions.contains(&extension) || matches_name(name) => Some(entry),
         _ => None,
     })
 }
@@ -806,22 +806,7 @@ fn read_project_membership(root: &Path, relative: &Path, source: &str) -> anyhow
     let parent = relative.parent().unwrap_or_else(|| Path::new(""));
     let mut normalized = std::collections::BTreeSet::new();
     for entry in read(&root.join(relative), source)? {
-        let entry = entry.replace('\\', "/");
-        anyhow::ensure!(!entry.starts_with('/') && !entry.contains([':', '\0']),
-            "A project member must be relative to its manifest");
-        let mut parts: Vec<_> = parent.iter().collect();
-        for component in entry.split('/') {
-            match component {
-                "" | "." => {}
-                ".." => {
-                    anyhow::ensure!(parts.pop().is_some(), "A project member escapes the workspace");
-                }
-                value => parts.push(std::ffi::OsStr::new(value)),
-            }
-        }
-        anyhow::ensure!(!parts.is_empty(), "A project member cannot name the workspace itself");
-        let path = parts.into_iter().map(|part| part.to_str().ok_or_else(|| anyhow::anyhow!("Non-UTF-8 project path")))
-            .collect::<anyhow::Result<Vec<_>>>()?.join("/");
+        let path = project_member_path(parent, &entry)?;
         anyhow::ensure!(normalized.insert(path), "The project manifest lists a member twice");
     }
     Ok(ProjectMembership {
@@ -833,6 +818,25 @@ fn read_project_membership(root: &Path, relative: &Path, source: &str) -> anyhow
             None => Vec::new(),
         },
     })
+}
+
+fn project_member_path(parent: &Path, entry: &str) -> anyhow::Result<String> {
+    let entry = entry.replace('\\', "/");
+    anyhow::ensure!(!entry.starts_with('/') && !entry.contains([':', '\0']),
+        "A project member must be relative to its manifest");
+    let mut parts: Vec<_> = parent.iter().collect();
+    for component in entry.split('/') {
+        match component {
+            "" | "." => {}
+            ".." => {
+                anyhow::ensure!(parts.pop().is_some(), "A project member escapes the workspace");
+            }
+            value => parts.push(std::ffi::OsStr::new(value)),
+        }
+    }
+    anyhow::ensure!(!parts.is_empty(), "A project member cannot name the workspace itself");
+    Ok(parts.into_iter().map(|part| part.to_str().ok_or_else(|| anyhow::anyhow!("Non-UTF-8 project path")))
+        .collect::<anyhow::Result<Vec<_>>>()?.join("/"))
 }
 
 type MembershipReader = fn(&Path, &str) -> anyhow::Result<Vec<String>>;

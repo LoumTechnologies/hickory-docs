@@ -23,7 +23,7 @@ pub static PLUGIN: Plugin = Plugin {
         },
         Interface::ProjectMembers {
             extensions: &[],
-            file_names: &["go.mod", "go.work"],
+            matches_name: |name| matches!(name, "go.mod" | "go.work"),
             read: go_project_members,
             build: Some(ProjectMembershipBuild {
                 configurations: |_, _| Ok(Vec::new()),

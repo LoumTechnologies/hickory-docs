@@ -605,6 +605,8 @@ every editor's settings file in practice does.
 <storycode:copy id="f-9905078fa456-read_jsonc_object">
 /// Read a JSON file that may carry `//` comments and trailing commas, as
 /// every editor's settings file in practice does.
+use hick_plugins::strip_jsonc;
+
 fn read_jsonc_object(path: &Path) -> Option<Map<String, Value>> {
     let text = std::fs::read_to_string(path).ok()?;
     let value: Value = serde_json::from_str(&strip_jsonc(&text)).ok()?;
@@ -615,15 +617,12 @@ fn read_jsonc_object(path: &Path) -> Option<Map<String, Value>> {
 <a id="f-9905078fa456-strip_jsonc"></a>
 ### `strip_jsonc`
 
-Strip `//` and `/* */` comments and trailing commas, leaving byte offsets
-otherwise untouched. String literals are respected, so a `//` inside a path
-survives.
+Editor settings and TypeScript project configurations share the same JSONC
+reader. It removes comments and trailing commas while retaining literals.
 
 <storycode:copy id="f-9905078fa456-strip_jsonc">
-/// Strip `//` and `/* */` comments and trailing commas, leaving byte offsets
-/// otherwise untouched. String literals are respected, so a `//` inside a path
-/// survives.
-fn strip_jsonc(text: &str) -> String {
+/// Strip JSONC comments and trailing commas while retaining string literals.
+pub fn strip_jsonc(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut chars = text.chars().peekable();
     let mut in_string = false;
@@ -654,6 +653,7 @@ fn strip_jsonc(text: &str) -> String {
                 }
             }
             '/' if chars.peek() == Some(&'*') => {
+                out.push(' ');
                 chars.next();
                 let mut prev = '\0';
                 for c in chars.by_ref() {
@@ -1124,7 +1124,7 @@ language-servers = ["ruff", "pylsp"]
 
 The selections below preserve the original byte order. Narrative reading order does not change the output.
 
-<storycode:file path="crates/hickory-cli/src/editor_lsp.rs"><storycode:paste select="#f-9905078fa456-AdoptedServer"/><storycode:paste select="#f-9905078fa456-EditorOutcome"/><storycode:paste select="#f-9905078fa456-EditorSetup"/><storycode:paste select="#f-9905078fa456-configure_editors"/><storycode:paste select="#f-9905078fa456-SERVER_COMMANDS"/><storycode:paste select="#f-9905078fa456-SERVER_LANGUAGES"/><storycode:paste select="#f-9905078fa456-command_for_server"/><storycode:paste select="#f-9905078fa456-language_for_server"/><storycode:paste select="#f-9905078fa456-discover_servers"/><storycode:paste select="#f-9905078fa456-from_vscode"/><storycode:paste select="#f-9905078fa456-from_zed"/><storycode:paste select="#f-9905078fa456-from_helix"/><storycode:paste select="#f-9905078fa456-unquote"/><storycode:paste select="#f-9905078fa456-toml_string_array"/><storycode:paste select="#f-9905078fa456-read_jsonc_object"/><storycode:paste select="#f-9905078fa456-strip_jsonc"/><storycode:paste select="#f-9905078fa456-write_server_overrides"/><storycode:paste select="#f-9905078fa456-detected"/><storycode:paste select="#f-9905078fa456-on_path"/><storycode:paste select="#f-9905078fa456-configure_vscode"/><storycode:paste select="#f-9905078fa456-HELIX_BLOCK_START"/><storycode:paste select="#f-9905078fa456-HELIX_BLOCK_END"/><storycode:paste select="#f-9905078fa456-HELIX_BODY"/><storycode:paste select="#f-9905078fa456-configure_helix"/><storycode:paste select="#f-9905078fa456-tests"/></storycode:file>
+<storycode:file path="crates/hickory-cli/src/editor_lsp.rs"><storycode:paste select="#f-9905078fa456-AdoptedServer"/><storycode:paste select="#f-9905078fa456-EditorOutcome"/><storycode:paste select="#f-9905078fa456-EditorSetup"/><storycode:paste select="#f-9905078fa456-configure_editors"/><storycode:paste select="#f-9905078fa456-SERVER_COMMANDS"/><storycode:paste select="#f-9905078fa456-SERVER_LANGUAGES"/><storycode:paste select="#f-9905078fa456-command_for_server"/><storycode:paste select="#f-9905078fa456-language_for_server"/><storycode:paste select="#f-9905078fa456-discover_servers"/><storycode:paste select="#f-9905078fa456-from_vscode"/><storycode:paste select="#f-9905078fa456-from_zed"/><storycode:paste select="#f-9905078fa456-from_helix"/><storycode:paste select="#f-9905078fa456-unquote"/><storycode:paste select="#f-9905078fa456-toml_string_array"/><storycode:paste select="#f-9905078fa456-read_jsonc_object"/><storycode:paste select="#f-9905078fa456-write_server_overrides"/><storycode:paste select="#f-9905078fa456-detected"/><storycode:paste select="#f-9905078fa456-on_path"/><storycode:paste select="#f-9905078fa456-configure_vscode"/><storycode:paste select="#f-9905078fa456-HELIX_BLOCK_START"/><storycode:paste select="#f-9905078fa456-HELIX_BLOCK_END"/><storycode:paste select="#f-9905078fa456-HELIX_BODY"/><storycode:paste select="#f-9905078fa456-configure_helix"/><storycode:paste select="#f-9905078fa456-tests"/></storycode:file>
 
 ## Implementation review
 

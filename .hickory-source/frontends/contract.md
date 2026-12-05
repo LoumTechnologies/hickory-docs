@@ -91,6 +91,10 @@ Go uses Projects and Build on `go.work` and `go.mod`. A workfile build
 compiles the declared modules, while a module build uses that module's
 standalone context. Compiler messages use the same Problems view and
 saved-source checks as Cargo and .NET.
+TypeScript and JavaScript configs expose Projects and Build through
+`tsconfig.json`, `jsconfig.json` and their named variants. The build checks
+project references inside the workspace and runs `tsc --build` with the
+installed toolchain. Source diagnostics use the same Problems view.
 
 The same Files popover also shows direct package declarations for C#, F# and
 Visual Basic project files. The .NET reader preserves authored version ranges,

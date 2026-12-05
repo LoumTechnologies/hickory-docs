@@ -13,7 +13,7 @@ pub static PLUGIN: Plugin = Plugin {
         },
         Interface::ProjectMembers {
             extensions: &["sln", "slnx"],
-            file_names: &[],
+            matches_name: |_| false,
             read: |path, source| solution_members(manifest_extension(path), source),
             build: Some(ProjectMembershipBuild {
                 configurations: solution_configurations,

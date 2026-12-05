@@ -441,95 +441,12 @@ fn toml_string_array(value: &str) -> Vec<String> {
 
 /// Read a JSON file that may carry `//` comments and trailing commas, as
 /// every editor's settings file in practice does.
+use hick_plugins::strip_jsonc;
+
 fn read_jsonc_object(path: &Path) -> Option<Map<String, Value>> {
     let text = std::fs::read_to_string(path).ok()?;
     let value: Value = serde_json::from_str(&strip_jsonc(&text)).ok()?;
     value.as_object().cloned()
-}
-
-/// Strip `//` and `/* */` comments and trailing commas, leaving byte offsets
-/// otherwise untouched. String literals are respected, so a `//` inside a path
-/// survives.
-fn strip_jsonc(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    let mut chars = text.chars().peekable();
-    let mut in_string = false;
-    let mut escaped = false;
-    while let Some(c) = chars.next() {
-        if in_string {
-            out.push(c);
-            if escaped {
-                escaped = false;
-            } else if c == '\\' {
-                escaped = true;
-            } else if c == '"' {
-                in_string = false;
-            }
-            continue;
-        }
-        match c {
-            '"' => {
-                in_string = true;
-                out.push(c);
-            }
-            '/' if chars.peek() == Some(&'/') => {
-                for c in chars.by_ref() {
-                    if c == '\n' {
-                        out.push('\n');
-                        break;
-                    }
-                }
-            }
-            '/' if chars.peek() == Some(&'*') => {
-                chars.next();
-                let mut prev = '\0';
-                for c in chars.by_ref() {
-                    if prev == '*' && c == '/' {
-                        break;
-                    }
-                    prev = c;
-                }
-            }
-            _ => out.push(c),
-        }
-    }
-    // Trailing commas, now that comments are gone.
-    let mut cleaned = String::with_capacity(out.len());
-    let bytes: Vec<char> = out.chars().collect();
-    let mut i = 0;
-    let mut in_string = false;
-    let mut escaped = false;
-    while i < bytes.len() {
-        let c = bytes[i];
-        if in_string {
-            cleaned.push(c);
-            if escaped {
-                escaped = false;
-            } else if c == '\\' {
-                escaped = true;
-            } else if c == '"' {
-                in_string = false;
-            }
-            i += 1;
-            continue;
-        }
-        if c == '"' {
-            in_string = true;
-            cleaned.push(c);
-            i += 1;
-            continue;
-        }
-        if c == ',' {
-            let next = bytes[i + 1..].iter().find(|c| !c.is_whitespace());
-            if matches!(next, Some('}') | Some(']')) {
-                i += 1;
-                continue;
-            }
-        }
-        cleaned.push(c);
-        i += 1;
-    }
-    cleaned
 }
 
 // ---------------------------------------------------------------------------
