@@ -108,6 +108,14 @@ Maven exposes Projects and Build on `pom.xml`. The Projects action reads
 declared top-level reactor modules and the build runs Maven's compile phase.
 Verified javac locations use the same Problems and gutter actions as other
 build providers.
+CMake exposes Projects and Build on `CMakePresets.json` and
+`CMakeUserPresets.json`. Build runs a directly declared configure-and-build
+workflow using CMake 3.25 or newer. Default selects the first eligible
+workflow. Compiler messages with absolute paths appear in Problems, with
+precise locations on verified printable ASCII lines.
+A Chromium check selected a non-default workflow, verified its CMake cache
+and jumped to a real C++ compiler error. A second error on a line containing
+an emoji remained readable with its precise jump unavailable.
 
 The same Files popover also shows direct package declarations for C#, F# and
 Visual Basic project files. The .NET reader preserves authored version ranges,

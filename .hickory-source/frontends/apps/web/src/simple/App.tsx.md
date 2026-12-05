@@ -1575,7 +1575,7 @@ function ProjectFileReading({ file, kind, actions, open }: {
       {result.can_build && <>
         {!!result.configurations?.length && <label>Build configuration <select aria-label="Build configuration" value={buildChoice} disabled={restoring}
           onChange={event => setBuildChoice(event.target.value)}>
-          <option value="">SDK default</option>
+          <option value="">Default</option>
           {result.configurations.map((choice, index) => <option key={index} value={index}>
             {choice.configuration} · {choice.platform}
           </option>)}

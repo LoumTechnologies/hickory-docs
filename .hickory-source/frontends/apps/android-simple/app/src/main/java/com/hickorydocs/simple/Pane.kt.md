@@ -2927,10 +2927,10 @@ patch. The existing source draft review owns Apply, workspace Undo and Save.
                     if (result.buildHash != null && identity != null && engine != null) {
                         if (result.configurations.isNotEmpty()) {
                             TextButton(enabled = !building, onClick = { chooseConfiguration = !chooseConfiguration }) {
-                                Text(selection?.label ?: "SDK default")
+                                Text(selection?.label ?: "Default")
                             }
                             if (chooseConfiguration) {
-                                TextButton(onClick = { selection = null; chooseConfiguration = false }) { Text("SDK default") }
+                                TextButton(onClick = { selection = null; chooseConfiguration = false }) { Text("Default") }
                                 result.configurations.forEach { configuration ->
                                     TextButton(onClick = { selection = configuration; chooseConfiguration = false }) {
                                         Text(configuration.label)

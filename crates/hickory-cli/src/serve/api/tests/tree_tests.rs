@@ -20,6 +20,11 @@ fn build_columns_use_utf16_only_for_valid_saved_positions() {
     let second_tab = "😀\tz".as_bytes();
     assert_eq!(build_utf16_column(second_tab, 1, 9, Utf16WithTabStops), Some(4));
     assert_eq!(build_utf16_column(second_tab, 1, 2, Utf16WithTabStops), None);
+    use hick_plugins::BuildColumnUnit::AsciiLine;
+    assert_eq!(build_utf16_column(b"ascii\r\n", 1, 5, AsciiLine), Some(5));
+    assert_eq!(build_utf16_column(b"ascii", 1, 7, AsciiLine), None);
+    assert_eq!(build_utf16_column(b"indent\ttarget", 1, 3, AsciiLine), None);
+    assert_eq!(build_utf16_column("before😀target".as_bytes(), 1, 3, AsciiLine), None);
 }
 
 #[test]

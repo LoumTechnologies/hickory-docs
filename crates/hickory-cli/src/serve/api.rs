@@ -723,7 +723,12 @@ fn build_utf16_column(source: &[u8], line: u32, column: u32, unit: hick_plugins:
     let text = std::str::from_utf8(source).ok()?;
     let line = text.split('\n').nth(line.checked_sub(1)? as usize)?.trim_end_matches('\r');
     let index = column.checked_sub(1)? as usize;
-    let offset = if unit == BuildColumnUnit::Utf8Byte {
+    let offset = if unit == BuildColumnUnit::AsciiLine {
+        // Native compilers may report display or byte columns. On a printable
+        // ASCII row the standard one-based coordinates coincide.
+        if !line.bytes().all(|byte| (b' '..=b'~').contains(&byte)) { return None; }
+        index
+    } else if unit == BuildColumnUnit::Utf8Byte {
         index
     } else if unit == BuildColumnUnit::Utf16WithTabStops {
         let mut displayed = 0;

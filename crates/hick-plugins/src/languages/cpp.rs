@@ -4,6 +4,17 @@ pub static PLUGIN: Plugin = Plugin {
     id: "cpp",
     languages: &["cpp"],
     interfaces: &[
+        Interface::ProjectMembers {
+            extensions: &[],
+            matches_name: |name| matches!(name, "CMakePresets.json" | "CMakeUserPresets.json"),
+            read: |_, _, _| Ok(vec!["CMakeLists.txt".into()]),
+            build: Some(ProjectMembershipBuild {
+                configurations: cmake_build_configurations,
+                command: cmake_project_build,
+                diagnostics: cmake_build_diagnostics,
+                source_extensions: &["c", "C", "cc", "cpp", "cxx", "h", "hh", "hpp", "hxx", "inl", "ixx", "cppm"],
+            }),
+        },
         Interface::Build {
             recipe: crate::build::Build::Compile {
                 compilers: &["c++", "g++", "clang++"],
@@ -32,3 +43,122 @@ pub static PLUGIN: Plugin = Plugin {
         },
     ],
 };
+
+#[derive(serde::Deserialize)]
+struct CMakePresets {
+    version: u32,
+    #[serde(rename = "workflowPresets", default)]
+    workflows: Vec<CMakeWorkflow>,
+}
+
+#[derive(serde::Deserialize)]
+struct CMakeWorkflow {
+    name: String,
+    steps: Vec<CMakeWorkflowStep>,
+}
+
+#[derive(serde::Deserialize)]
+struct CMakeWorkflowStep {
+    #[serde(rename = "type")]
+    kind: String,
+}
+
+fn cmake_build_configurations(_: &str, source: &str) -> anyhow::Result<Vec<ProjectBuildConfiguration>> {
+    let presets: CMakePresets = serde_json::from_str(source.trim_start_matches('\u{feff}'))?;
+    let mut choices = Vec::new();
+    anyhow::ensure!(presets.workflows.len() <= 512, "Too many CMake workflow presets");
+    let mut names = std::collections::BTreeSet::new();
+    for workflow in presets.workflows {
+        anyhow::ensure!(names.insert(workflow.name.clone()), "Duplicate CMake workflow preset");
+        if presets.version < 6 || !workflow.steps.first().is_some_and(|step| step.kind == "configure")
+            || workflow.steps.len() < 2 || !workflow.steps[1..].iter().all(|step| step.kind == "build")
+        {
+            continue;
+        }
+        anyhow::ensure!(!workflow.name.is_empty() && !workflow.name.starts_with('-')
+            && !workflow.name.chars().any(char::is_control), "Invalid CMake workflow name");
+        choices.push(ProjectBuildConfiguration { configuration: workflow.name, platform: "Workflow".into() });
+    }
+    anyhow::ensure!(!choices.is_empty(), "Declare a CMake workflow with configure and build steps to use Build.");
+    Ok(choices)
+}
+
+fn cmake_project_build(
+    _: &Path, manifest: &Path, source: &str, selection: Option<&ProjectBuildConfiguration>,
+) -> anyhow::Result<ManifestCommand> {
+    use anyhow::Context;
+    let configurations = cmake_build_configurations("json", source)?;
+    let choice = selection.unwrap_or(&configurations[0]);
+    let cwd = manifest.parent().context("Missing CMake project directory")?.to_owned();
+    Ok((cwd, ["cmake", "--workflow", "--preset", &choice.configuration].map(str::to_owned).to_vec()).into())
+}
+
+fn cmake_build_diagnostics(output: &str) -> Vec<BuildDiagnostic> {
+    static ANSI: std::sync::LazyLock<regex_lite::Regex> = std::sync::LazyLock::new(|| {
+        regex_lite::Regex::new(r"\x1b\[[0-?]*[ -/]*[@-~]").unwrap()
+    });
+    static ROW: std::sync::LazyLock<regex_lite::Regex> = std::sync::LazyLock::new(|| {
+        regex_lite::Regex::new(r"^(.+?):(\d+):(\d+): (fatal error|error|warning): (.+)$").unwrap()
+    });
+    let mut rows = std::collections::BTreeSet::new();
+    for line in output.lines() {
+        let line = ANSI.replace_all(line, "");
+        let Some(record) = ROW.captures(line.trim()) else { continue };
+        // Build tools can run from a different directory within the build tree.
+        // Resolve only compiler paths with an explicit absolute address.
+        if !Path::new(&record[1]).is_absolute() { continue; }
+        let (Ok(line), Ok(column)) = (record[2].parse(), record[3].parse()) else { continue };
+        rows.insert(BuildDiagnostic {
+            path: record[1].into(), line, column, column_unit: BuildColumnUnit::AsciiLine,
+            severity: if &record[4] == "warning" { "warning" } else { "error" }.into(),
+            code: String::new(), message: record[5].into(),
+        });
+        if rows.len() == 512 { break; }
+    }
+    rows.into_iter().collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const PRESETS: &str = r#"{"version":6,"workflowPresets":[
+      {"name":"includes tests","steps":[{"type":"configure","name":"debug"},{"type":"build","name":"debug"},{"type":"test","name":"tests"}]},
+      {"name":"debug build","steps":[{"type":"configure","name":"debug"},{"type":"build","name":"debug"}]},
+      {"name":"release","steps":[{"type":"configure","name":"release"},{"type":"build","name":"release"}]}
+    ]}"#;
+
+    #[test]
+    fn cmake_project_build_offers_only_build_workflows_and_guards_saved_presets() {
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path().canonicalize().unwrap();
+        let manifest = Path::new("CMakePresets.json");
+        std::fs::write(root.join(manifest), PRESETS).unwrap();
+        assert!(!has_project_members(Path::new("package.json")));
+        assert!(has_project_members(Path::new("CMakeUserPresets.json")));
+        let reading = project_membership(&root, manifest).unwrap();
+        assert_eq!(reading.members, ["CMakeLists.txt"]);
+        assert_eq!(reading.configurations.iter().map(|choice| choice.configuration.as_str()).collect::<Vec<_>>(),
+            ["debug build", "release"]);
+        assert!(project_members_build(&root, manifest, &reading.manifest_hash, None).is_err());
+        std::fs::write(root.join("CMakeLists.txt"), "cmake_minimum_required(VERSION 3.25)\n").unwrap();
+        let default = project_members_build(&root, manifest, &reading.manifest_hash, None).unwrap();
+        assert_eq!(default.cwd, root);
+        assert_eq!(default.argv, ["cmake", "--workflow", "--preset", "debug build"]);
+        let release = project_members_build(&root, manifest, &reading.manifest_hash, reading.configurations.get(1)).unwrap();
+        assert_eq!(release.argv, ["cmake", "--workflow", "--preset", "release"]);
+        std::fs::write(root.join(manifest), format!("{PRESETS}\n")).unwrap();
+        assert!(project_members_build(&root, manifest, &reading.manifest_hash, None).is_err());
+    }
+
+    #[test]
+    fn cmake_project_build_uses_absolute_compiler_locations() {
+        let absolute = std::env::current_dir().unwrap().join("with spaces/main.cpp");
+        let failure = format!("{}:1:21: error: unknown identifier", absolute.display());
+        let output = format!("\x1b[31m{failure}\x1b[0m\r\n{failure}\nrelative.cpp:3:1: error: unknown\n");
+        let rows = project_build_diagnostics(Path::new("CMakePresets.json"), &output).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!((&*rows[0].path, rows[0].line, rows[0].column), (absolute.to_str().unwrap(), 1, 21));
+        assert_eq!(rows[0].column_unit, BuildColumnUnit::AsciiLine);
+    }
+}

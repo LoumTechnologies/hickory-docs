@@ -2116,7 +2116,7 @@ private struct FileProjectReading: View {
                 if reading.buildHash != nil {
                     if let configurations = reading.configurations, !configurations.isEmpty {
                         Picker("Build configuration", selection: $selection) {
-                            Text("SDK default").tag(nil as NativeProjectMembership.Configuration?)
+                            Text("Default").tag(nil as NativeProjectMembership.Configuration?)
                             ForEach(configurations.indices, id: \.self) { index in
                                 Text(configurations[index].label).tag(Optional(configurations[index]))
                             }

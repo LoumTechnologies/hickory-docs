@@ -949,6 +949,7 @@ pub enum BuildColumnUnit {
     UnicodeScalar,
     Utf8Byte,
     Utf16WithTabStops,
+    AsciiLine,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, serde::Serialize)]
