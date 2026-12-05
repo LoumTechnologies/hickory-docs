@@ -2020,7 +2020,7 @@ class NativeDebugTest {
         val listener=com.sun.net.httpserver.HttpServer.create(java.net.InetSocketAddress("127.0.0.1",0),0)
         listener.createContext("/api/launch-profiles"){exchange->val payload=JSONObject("""{"profiles":[{"id":"python","name":"Python","can_debug":true,"program":"main.py"}],"fingerprint":"current"}""");if(protocol!=null)payload.put("debug_protocol",protocol);if(notices!=null)payload.put("notices",notices);val bytes=payload.toString().toByteArray();exchange.sendResponseHeaders(200,bytes.size.toLong());exchange.responseBody.use{it.write(bytes)}};listener.start()
         val debug=NativeDebugger(Engine("http://127.0.0.1:${listener.address.port}"),this);val requests=mutableListOf<JSONObject>();debug.emitForTest={requests.add(it)}
-        try{debug.prepare(DocumentBuffer(file(),FileText(source,"saved")));if(adopt)debug.receive(JSONObject("""{"event":"started","doc":"hick:///main.py","session":"ours","breakpoints":[],"capabilities":{"frame_locals":true}}""").apply{getJSONObject("capabilities").put("run_to",runTo)}.put("request_id",requests.last().getString("request_id")).put("source_hash",requests.last().getString("source_hash")));block(debug,requests)}finally{debug.close();listener.stop(0)}
+        try{debug.prepare(DocumentBuffer(file(),FileText(source,"saved")));if(adopt)debug.receive(JSONObject("""{"event":"started","doc":"hick:///main.py","session":"ours","breakpoints":[],"capabilities":{"frame_locals":true}}""").apply{getJSONObject("capabilities").put("run_to",runTo).put("force_run_to",runTo)}.put("request_id",requests.last().getString("request_id")).put("source_hash",requests.last().getString("source_hash")));block(debug,requests)}finally{debug.close();listener.stop(0)}
     }
     private fun threadStop(stop:Long,thread:Long,frame:Long)=JSONObject("""{"event":"stopped","session":"ours","line":0,"frames":[{"name":"frame","source":"main.py","source_line":0}],"variables":[{"name":"value","value":"retained"}]}""").put("stop",stop).put("thread",thread).apply{getJSONArray("frames").getJSONObject(0).put("id",frame)}
     private fun threadReply(request:String,stop:Long,thread:Long)=JSONObject("""{"event":"threads","session":"ours","threads":[{"id":10,"name":"Main"},{"id":20,"name":"Worker"}]}""").put("stop",stop).put("selected",thread).put("request_id",request)
@@ -2116,10 +2116,14 @@ class NativeDebugTest {
             assertEquals(10, move.getInt("thread"))
             assertEquals(debugHash(primary.text), move.getString("source_hash").removePrefix("sha256:"))
             debug.receive(threadStop(6, 10, 100))
+            debug.runToCursor(primary, force = true)
+            assertTrue(requests.last().getBoolean("force"))
+            assertEquals(6, requests.last().getInt("stop"))
+            debug.receive(threadStop(7, 10, 100))
             primary.state.edit { append("# edited") }
             assertNotNull(debug.movementSourceBlock(primary))
             val beforeRefusal = requests.size
-            debug.runToCursor(primary)
+            debug.runToCursor(primary, force = true)
             assertEquals(beforeRefusal, requests.size)
         }
     }

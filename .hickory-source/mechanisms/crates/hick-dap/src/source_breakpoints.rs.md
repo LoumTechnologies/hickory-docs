@@ -35,7 +35,7 @@ updating one contributor cannot erase another contributor in the same file.
 pub(super) struct Sources {
     serial: tokio::sync::Mutex<()>,
     muted: AtomicBool,
-    force_step: AtomicBool,
+    suppressed_for_move: AtomicBool,
     desired: std::sync::Mutex<HashMap<String, SourceSet>>,
     files: std::sync::Mutex<HashSet<PathBuf>>,
     statuses: std::sync::Mutex<HashMap<String, Vec<BreakpointStatus>>>,
@@ -65,7 +65,7 @@ engine while delivery can partially affect the adapter.
 
 Run to Cursor delivers an unconditional breakpoint for the target line even if the saved intention there has a condition, hit count, or log message. The overlay lives in the adapter delivery path so edits to saved intentions can be applied while it remains active. The next stop restores the latest intentions, including when an intervening breakpoint stops execution first.
 
-Force Step Over masks source breakpoints and configured exception filters for a single adapter step. The session retains edits to those intentions during the move and restores the current set before publishing the next pause. A refused step restores the mask while it still owns the breakpoint transition.
+Force Step Over and Force Run to Cursor mask source breakpoints and configured exception filters until the next stop. Force Run to Cursor delivers one unconditional breakpoint at the guarded source target through that mask. The session retains edits to those intentions during the move and restores the current set before publishing the next pause. A refused step restores the mask while it still owns the breakpoint transition.
 
 <storycode:copy id="f-41b419af990c-impl-Session">
 impl Session {
@@ -107,8 +107,8 @@ impl Session {
         self.sources.muted.load(Ordering::Relaxed)
     }
 
-    pub(super) fn force_step_active(&self) -> bool {
-        self.sources.force_step.load(Ordering::Relaxed)
+    pub(super) fn breakpoint_suppression_active(&self) -> bool {
+        self.sources.suppressed_for_move.load(Ordering::Relaxed)
     }
 
     pub(super) async fn deliver_exception_breakpoints(&self, filters: &[String]) -> Result<()> {
@@ -119,19 +119,16 @@ impl Session {
     pub(super) async fn force_step_over(&self, thread: i64) -> Result<()> {
         anyhow::ensure!(self.capabilities.force_step_over, "Force Step Over requires an owned debugger session");
         let _transition = self.breakpoint_transition.lock().await;
-        anyhow::ensure!(!self.force_step_active() && self.running_to.lock().await.is_none(),
+        anyhow::ensure!(!self.breakpoint_suppression_active() && self.running_to.lock().await.is_none(),
             "Wait for the current temporary breakpoint operation to finish");
-        self.sources.force_step.store(true, Ordering::Relaxed);
         let operation = async {
+            self.begin_breakpoint_suppression().await?;
             self.deliver_source_mask(true).await?;
-            if self.exception_filters.lock().await.as_ref().is_some_and(|filters| !filters.is_empty()) {
-                self.deliver_exception_breakpoints(&[]).await?;
-            }
             self.adapter.request("next", json!({ "threadId": thread })).await?;
             Ok::<(), anyhow::Error>(())
         }.await;
         if let Err(error) = operation {
-            if let Err(restore) = self.restore_force_step().await {
+            if let Err(restore) = self.restore_breakpoint_suppression().await {
                 bail!("Force Step Over failed: {error:#}. Breakpoint restoration failed: {restore:#}");
             }
             return Err(error);
@@ -139,18 +136,21 @@ impl Session {
         Ok(())
     }
 
-    pub(super) async fn clear_force_step(&self) -> Result<()> {
-        let _transition = self.breakpoint_transition.lock().await;
-        self.restore_force_step().await
+    pub(super) async fn begin_breakpoint_suppression(&self) -> Result<()> {
+        self.sources.suppressed_for_move.store(true, Ordering::Relaxed);
+        if self.exception_filters.lock().await.as_ref().is_some_and(|filters| !filters.is_empty()) {
+            self.deliver_exception_breakpoints(&[]).await?;
+        }
+        Ok(())
     }
 
-    async fn restore_force_step(&self) -> Result<()> {
-        if self.force_step_active() {
+    pub(super) async fn restore_breakpoint_suppression(&self) -> Result<()> {
+        if self.breakpoint_suppression_active() {
             self.deliver_source_mask(self.breakpoints_muted()).await?;
             if let Some(filters) = self.exception_filters.lock().await.as_ref() {
                 self.deliver_exception_breakpoints(filters).await?;
             }
-            self.sources.force_step.store(false, Ordering::Relaxed);
+            self.sources.suppressed_for_move.store(false, Ordering::Relaxed);
         }
         Ok(())
     }
@@ -165,7 +165,7 @@ impl Session {
     pub async fn set_breakpoints_muted(&self, muted: bool) -> Result<()> {
         anyhow::ensure!(self.can_mute_breakpoints(), "Mapped breakpoints are unavailable for attached processes");
         let _transition = self.breakpoint_transition.lock().await;
-        anyhow::ensure!(!self.force_step_active(), "Wait for Force Step Over to stop before changing breakpoint mute");
+        anyhow::ensure!(!self.breakpoint_suppression_active(), "Wait for the forced movement to stop before changing breakpoint mute");
         anyhow::ensure!(self.running_to.lock().await.is_none(), "Wait for the current Run to Cursor to stop before changing breakpoint mute");
         let _serial = self.sources.serial.lock().await;
         let sets = self.sources.desired.lock().unwrap().clone();
@@ -235,7 +235,7 @@ impl Session {
             );
             desired
         };
-        self.apply_sets(key, sets, self.breakpoints_muted() || self.force_step_active(), temporary).await
+        self.apply_sets(key, sets, self.breakpoints_muted() || self.breakpoint_suppression_active(), temporary).await
     }
 
     async fn apply_sets(
@@ -772,7 +772,7 @@ while True:
         assert_eq!(serde_json::to_value(&*session.desired.lock().await).unwrap(), serde_json::to_value(&replacement).unwrap());
         assert!(session.run_to(1, 1).await.unwrap_err().to_string().contains("still pending"));
         assert!(session.sources.desired.lock().unwrap()[""].breakpoints.iter().any(|bp|bp.line == 2));
-        session.clear_run_to().await.unwrap();
+        session.clear_temporary_breakpoints().await.unwrap();
         let before_failed_mute = calls(&trace).len();
         let retained = source_wishes(&session);
         std::fs::write(&fault, "fail").unwrap();
@@ -796,7 +796,7 @@ while True:
         let temporary_calls = calls(&trace);
         assert_eq!(temporary_calls[before_run_to]["breakpoints"], json!([{"line":2}]));
         assert!(session.set_breakpoints_muted(false).await.is_err());
-        session.clear_run_to().await.unwrap();
+        session.clear_temporary_breakpoints().await.unwrap();
 
         let before_restore = calls(&trace).len();
         session.set_breakpoints_muted(false).await.unwrap();
@@ -810,12 +810,12 @@ while True:
         session.set_exception_breakpoints(&["raised".into()]).await.unwrap();
         let before_force = calls(&trace).len();
         session.step(Step::ForceOver, 1, None).await.unwrap();
-        assert!(session.force_step_active());
+        assert!(session.breakpoint_suppression_active());
         assert!(!session.breakpoints_muted());
         assert!(calls(&trace)[before_force..].iter().all(|call| call["breakpoints"] == json!([])));
         session.set_exception_breakpoints(&["uncaught".into()]).await.unwrap();
-        session.clear_force_step().await.unwrap();
-        assert!(!session.force_step_active());
+        session.clear_temporary_breakpoints().await.unwrap();
+        assert!(!session.breakpoint_suppression_active());
         assert_eq!(
             std::fs::read_to_string(trace.with_extension("exceptions")).unwrap().lines().collect::<Vec<_>>(),
             vec![r#"["raised"]"#, "[]", r#"["uncaught"]"#]

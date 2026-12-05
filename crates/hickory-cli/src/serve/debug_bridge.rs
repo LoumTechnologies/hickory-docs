@@ -946,6 +946,7 @@ async fn handle_inner(
         Request::RunTo {
             session,
             line,
+            force,
             stop,
             thread,
             request_id,
@@ -960,10 +961,12 @@ async fn handle_inner(
                 .map_err(|e| (Some(session.clone()), e))?;
             sources::validate_primary(&live, source_hash.as_deref(), &[line])
                 .map_err(|e| (Some(session.clone()), e))?;
-            live.session
-                .run_to(line, thread)
-                .await
-                .map_err(|e| (Some(session.clone()), e))?;
+            let result = if force {
+                live.session.force_run_to(line, thread).await
+            } else {
+                live.session.run_to(line, thread).await
+            };
+            result.map_err(|e| (Some(session.clone()), e))?;
             retire_observation(&live).await;
             *live.stopped.lock().await = None;
             Ok(settle(registry, root, &session, &live).await)

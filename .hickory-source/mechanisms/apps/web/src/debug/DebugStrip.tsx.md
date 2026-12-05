@@ -290,7 +290,7 @@ export interface DebugStripProps {
   launchNotices?:string[];
   breakpointNotice?:string|null;
   breakpointIntentions?:{source:string;marks:import('./client').DebugBreakpoint[];namespace:string|null;hash?:string|null;historical?:boolean}[];
-  onRunTo?:(line:number)=>void;onJumpTo?:(line:number)=>void;
+  onRunTo?:(line:number,force?:boolean)=>void;onJumpTo?:(line:number)=>void;
   threads?:import("./client").DebugThread[];
   selectedThread?:number|null;
   threadStop?:number|null;
@@ -382,7 +382,7 @@ Thread inspection lives inside the existing floating Debug options menu. It adds
 
 The stepping buttons use a down arrow for movement within the current frame and a vertical bar for the call boundary. The arrows toward and away from that boundary distinguish entering a call from leaving it. The debugger’s reported stop still determines where the group appears.
 
-Run to Cursor takes the current authored line from the retained editor at activation. It reuses the guarded Run to Line command, including the saved source proof and current stop. The debugger's floating menu leaves the editor viewport and selection in place.
+Run to Cursor and Force Run to Cursor take the current authored line from the retained editor at activation. It reuses the guarded Run to Line command, including the saved source proof and current stop. The debugger's floating menu leaves the editor viewport and selection in place.
 
 <storycode:copy id="f-09306f4ec1a5-DebugStrip">
 function DebugValueRow({node,read,expand,collapse}:{node:import('./DebugValueTree').DebugValueNode;read?:DebugStripProps['valueNode'];expand?:DebugStripProps['expandValue'];collapse?:DebugStripProps['collapseValue']}){
@@ -416,11 +416,12 @@ export function DebugStrip(props: DebugStripProps) {
     ? "Enter a positive whole line number." : undefined);
   const runBlock = !props.onRunTo ? "Running to a line is unavailable in this session." : undefined;
   const cursorBlock = runBlock ?? positionalBlock ?? (!props.editorView ? "Open the source editor and place the cursor." : undefined);
-  const runToCursor = () => {
+  const runToCursor = (force = false) => {
     const view = props.editorView;
     if (!view?.dom.isConnected || cursorBlock) return;
     const line = view.state.doc.lineAt(view.state.selection.main.head);
-    props.onRunTo?.(line.number - 1);
+    if (force) props.onRunTo?.(line.number - 1, true);
+    else props.onRunTo?.(line.number - 1);
   };
 
   // The keys the tooltips promise. Bound only while a step can act, so the
@@ -580,7 +581,11 @@ export function DebugStrip(props: DebugStripProps) {
       {paused && (props.capabilities?.run_to || props.capabilities?.goto_targets) && (
         <section aria-label="Positional debugger movement">
           {props.capabilities?.run_to && (
-            <button type="button" disabled={!!cursorBlock} title={cursorBlock} onClick={runToCursor}>Run to cursor</button>
+            <button type="button" disabled={!!cursorBlock} title={cursorBlock} onClick={() => runToCursor()}>Run to cursor</button>
+          )}
+          {props.capabilities?.force_run_to && (
+            <button type="button" disabled={!!cursorBlock} title={cursorBlock}
+              onClick={() => runToCursor(true)}>Force run to cursor</button>
           )}
           <label>Target line <input aria-label="Debugger target line" type="number" min="1"
             value={targetLine} onChange={event => setTargetLine(event.target.value)} /></label>
@@ -1234,7 +1239,7 @@ it("runs to the current editor cursor from a source-bound stop", async () => {
     selectedFrame: 1,
     frames: [{ id: 1, name: "main", in_document: true, line: 0, source: "main.cs" }],
     capabilities: {
-      run_to: true, conditional_breakpoints: false, hit_conditional_breakpoints: false,
+      run_to: true, force_run_to: true, conditional_breakpoints: false, hit_conditional_breakpoints: false,
       log_points: false, set_variable: false, restart_frame: false, step_in_targets: false,
       goto_targets: false, step_back: false, exception_filters: [],
     },
@@ -1246,10 +1251,12 @@ it("runs to the current editor cursor from a source-bound stop", async () => {
     const cursor = () => screen.getByRole("button", { name: "Run to cursor" }) as HTMLButtonElement;
     fireEvent.click(cursor());
     expect(onRunTo).toHaveBeenCalledExactlyOnceWith(2);
+    fireEvent.click(screen.getByRole("button", { name: "Force run to cursor" }));
+    expect(onRunTo).toHaveBeenLastCalledWith(2, true);
     rendered.rerender(<DebugStrip {...props} positionSourceBound={false} />);
     expect(cursor().disabled).toBe(true);
     fireEvent.click(cursor());
-    expect(onRunTo).toHaveBeenCalledTimes(1);
+    expect(onRunTo).toHaveBeenCalledTimes(2);
     rendered.rerender(<DebugStrip {...props} status="running" />);
     expect(screen.queryByRole("button", { name: "Run to cursor" })).toBeNull();
   } finally {

@@ -3034,6 +3034,9 @@ private class ConstructionDisclosure(val line: Int) {
                                     if (debug.capabilities.optBoolean("run_to")) {
                                         WithDisabledReason(debug.movementSourceBlock(buffer)) { available ->
                                             TextButton(enabled = available, onClick = { debug.runToCursor(buffer) }) { Text("Run to cursor") }
+                                            if (debug.capabilities.optBoolean("force_run_to")) {
+                                                TextButton(enabled = available, onClick = { debug.runToCursor(buffer, force = true) }) { Text("Force run to cursor") }
+                                            }
                                         }
                                     }
                                     if(debug.capabilities.optBoolean("run_to")||debug.capabilities.optBoolean("goto_targets")){

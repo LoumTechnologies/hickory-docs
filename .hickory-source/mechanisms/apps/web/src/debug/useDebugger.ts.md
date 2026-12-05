@@ -165,7 +165,7 @@ export interface DebugSession {
   pausePending?: boolean;
   step(how: Step): void;
   jumpTo(line: number): void;
-  runTo(line: number): void;
+  runTo(line: number, force?: boolean): void;
   toggleBreakpoint(line: number): void;
   /** Turn one of the adapter's exception filters on or off. */
   toggleExceptionFilter(id: string): void;
@@ -990,10 +990,11 @@ export function useDebuggerOver(client: DebugClient | null, docPath: string, ini
     } });
   }, [client, program, start, stopSession]);
 
-  function moveDebug(kind:Step|'jump'|'run_to',line?:number){
+  function moveDebug(kind:Step|'jump'|'run_to',line?:number, force = false){
     const session=sessionRef.current,scope=threadModel.scope;if(!client||!session||statusRef.current!=='paused'||!scope||threadModel.selecting||movement.current)return;
     const selected=selectedFrameRef.current,frame=currentFrames.current.find(value=>value.id===selected);
     if (kind === "force_over" && !capabilitiesRef.current?.force_step_over) return;
+    if (kind === "run_to" && force && !capabilitiesRef.current?.force_run_to) return;
     if(kind==='drop_frame'&&(!frame||!capabilitiesRef.current?.restart_frame)){setMessage('A current reported frame is required to restart it.');return;}
     let hash:string|undefined;if(kind==='jump'||kind==='run_to'){
       const proof=runProofs.current.get(uri);if(!frame?.in_document||!primaryBound()||!proof||line===undefined||!Number.isInteger(line)||line<0||line>=proof.lines){setMessage('Choose a current captured primary-source frame and exact source line before positional movement.');return;}
@@ -1001,7 +1002,7 @@ export function useDebuggerOver(client: DebugClient | null, docPath: string, ini
     }
     const request=crypto.randomUUID();movement.current={request,session,scope:{...scope},frames:currentFrames.current,variables:variablesRef.current,selected,observation:scopeRef.current,roots:valueTree.roots()};
     setHistoricalFrames(currentFrames.current);currentFrames.current=[];setFrames([]);holdVariables([]);selectedFrameRef.current=null;setSelectedFrame(null);setPausedLine(null);threadModel.clear();retireObservationScope();retireFrameRead();retireEvaluations();valueTree.retire();refreshTree();refreshThreads();holdStatus('running');
-    const ticket={stop:scope.stop,thread:scope.thread,request_id:request};if(kind==='jump')client.jump(session,line!,{...ticket,source_hash:hash!});else if(kind==='run_to')client.runTo(session,line!,{...ticket,source_hash:hash!});else client.step(session,kind,frame?.id,ticket);
+    const ticket={stop:scope.stop,thread:scope.thread,request_id:request};if(kind==='jump')client.jump(session,line!,{...ticket,source_hash:hash!});else if(kind==='run_to')client.runTo(session,line!,{...ticket,source_hash:hash!},force);else client.step(session,kind,frame?.id,ticket);
   }
   const toggleBreakpointMute = useCallback(() => {
     const session = sessionRef.current;
@@ -1022,7 +1023,7 @@ export function useDebuggerOver(client: DebugClient | null, docPath: string, ini
   }, [client, canPause]);
   const step=useCallback((how:Step)=>moveDebug(how),[client,uri]);
   const jumpTo=useCallback((line:number)=>moveDebug('jump',line),[client,uri]);
-  const runTo=useCallback((line:number)=>moveDebug('run_to',line),[client,uri]);
+  const runTo=useCallback((line:number,force?:boolean)=>moveDebug('run_to',line,force),[client,uri]);
   const refreshState=useCallback(()=>{const session=sessionRef.current;if(!client||!session||statusRef.current!=='unconfirmed'||refreshTicket.current)return;const request_id=crypto.randomUUID();refreshTicket.current=request_id;client.state(session,undefined,{request_id});setMessage('Reading an actual queued stop; the previous pause remains historical until confirmed.');},[client]);
   const expandValue=useCallback((id:string)=>{const scope=valueScope();if(!client||!scope)return;const request=valueTree.expand(id);refreshTree();if(request)client.children(request.session,request.reference,{stop:request.stop,thread:request.thread,frame:request.frame,request_id:request.request_id});},[client]);
   const collapseValue=useCallback((id:string)=>{valueTree.collapse(id);refreshTree();},[]);
@@ -1496,7 +1497,7 @@ describe("the debugger, over the socket", () => {
   });
 
   it("sends the session and exact current scope with every admitted request",async()=>{
-    const {socket,hook}=open();await settle(()=>hook.result.current.start());await settle(()=>socket.deliver({...STARTED, capabilities: {...STARTED.capabilities, run_to: true}}));await settle(()=>socket.deliver(STOPPED));
+    const {socket,hook}=open();await settle(()=>hook.result.current.start());await settle(()=>socket.deliver({...STARTED, capabilities: {...STARTED.capabilities, run_to: true, force_run_to: true}}));await settle(()=>socket.deliver(STOPPED));
     await settle(()=>hook.result.current.step('over'));expect(socket.sent.at(-1)).toMatchObject({op:'step',session:'dbg-0',how:'over',frame:2,stop:1,thread:1,request_id:expect.any(String)});
     await settle(()=>socket.deliver({...STOPPED,stop:2}));await settle(()=>hook.result.current.evaluate('quantity * 2'));expect(socket.sent.at(-1)).toMatchObject({op:'eval',session:'dbg-0',expression:'quantity * 2',context:'repl',frame:2,stop:2,thread:1,request_id:expect.any(String)});
     await settle(()=>hook.result.current.jumpTo(12));expect(socket.sent.at(-1)).toMatchObject({op:'jump',session:'dbg-0',line:12,stop:2,thread:1,source_hash:expect.any(String),request_id:expect.any(String)});
@@ -1504,6 +1505,12 @@ describe("the debugger, over the socket", () => {
     await settle(() => hook.result.current.runTo(13));
     expect(socket.sent.at(-1)).toMatchObject({
       op: "run_to", session: "dbg-0", line: 13, stop: 3, thread: 1,
+      source_hash: expect.any(String), request_id: expect.any(String),
+    });
+    await settle(() => socket.deliver({ ...STOPPED, stop: 4 }));
+    await settle(() => hook.result.current.runTo(14, true));
+    expect(socket.sent.at(-1)).toMatchObject({
+      op: "run_to", force: true, session: "dbg-0", line: 14, stop: 4, thread: 1,
       source_hash: expect.any(String), request_id: expect.any(String),
     });
   });

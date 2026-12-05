@@ -56,6 +56,8 @@ pub struct Capabilities {
     pub run_to: bool,
     #[serde(default)]
     pub force_step_over: bool,
+    #[serde(default)]
+    pub force_run_to: bool,
     pub conditional_breakpoints: bool,
     pub hit_conditional_breakpoints: bool,
     pub log_points: bool,
@@ -90,6 +92,7 @@ impl Capabilities {
             source_content: true,
             run_to: true,
             force_step_over: false,
+            force_run_to: false,
             conditional_breakpoints: flag("supportsConditionalBreakpoints"),
             hit_conditional_breakpoints: flag("supportsHitConditionalBreakpoints"),
             log_points: flag("supportsLogPoints"),
@@ -735,6 +738,7 @@ impl Session {
             .context("the adapter refused to initialize")?;
         let mut capabilities = Capabilities::from_initialize(&body);
         capabilities.force_step_over = !attached;
+        capabilities.force_run_to = !attached;
         let exception_filters = body.get("exceptionBreakpointFilters").and_then(Value::as_array)
             .filter(|filters| !filters.is_empty())
             .map(|filters| filters.iter()
@@ -1079,7 +1083,7 @@ impl Session {
     async fn accept_stop(&self, received: Option<Option<Stopped>>) -> Result<Option<Stopped>> {
         match received {
             Some(Some(mut stopped)) => {
-                self.clear_force_step().await?;
+                self.clear_temporary_breakpoints().await?;
                 if !stopped.thread_id_known {
                     if !stopped.all_threads_stopped {
                         bail!("The adapter stopped without identifying a stopped thread");
@@ -1093,7 +1097,6 @@ impl Session {
                     stopped.thread_id_known = true;
                 }
                 *self.last_stopped.lock().await = Some(stopped.clone());
-                self.clear_run_to().await?;
                 Ok(Some(stopped))
             }
             // The program ended, or the adapter is gone: either way there
@@ -1109,8 +1112,13 @@ impl Session {
     /// somewhere the person is now looking at, and leaving an invisible
     /// breakpoint armed behind them is how a later `continue` stops for no
     /// reason anyone can see.
-    async fn clear_run_to(&self) -> Result<()> {
+    async fn clear_temporary_breakpoints(&self) -> Result<()> {
         let _transition = self.breakpoint_transition.lock().await;
+        self.restore_run_to().await?;
+        self.restore_breakpoint_suppression().await
+    }
+
+    async fn restore_run_to(&self) -> Result<()> {
         if self.running_to.lock().await.is_some() {
             let desired = self.desired.lock().await.clone();
             self.apply_breakpoints(&desired).await.context("The temporary run-to breakpoint could not be removed; reconcile breakpoints before continuing")?;
@@ -1283,7 +1291,7 @@ impl Session {
 
     /// Move.
     pub async fn step(&self, step: Step, thread_id: i64, frame_id: Option<i64>) -> Result<()> {
-        anyhow::ensure!(!self.force_step_active(), "Wait for Force Step Over and breakpoint restoration to finish");
+        anyhow::ensure!(!self.breakpoint_suppression_active(), "Wait for the forced movement and breakpoint restoration to finish");
         match step {
             Step::ForceOver => self.force_step_over(thread_id).await?,
             Step::DropFrame => {
@@ -1332,10 +1340,19 @@ impl Session {
     /// Layer one unconditional breakpoint over the requested source set.
     /// Other breakpoints remain active. The next stop restores the source set.
     pub async fn run_to(&self, line: u32, thread_id: i64) -> Result<()> {
+        self.run_to_inner(line, thread_id, false).await
+    }
+
+    pub async fn force_run_to(&self, line: u32, thread_id: i64) -> Result<()> {
+        anyhow::ensure!(self.capabilities.force_run_to, "Force Run to Cursor requires an owned debugger session");
+        self.run_to_inner(line, thread_id, true).await
+    }
+
+    async fn run_to_inner(&self, line: u32, thread_id: i64, force: bool) -> Result<()> {
         anyhow::ensure!(!self.attached, "External process source revision is unverified; source-coordinate execution is unavailable");
         let _transition = self.breakpoint_transition.lock().await;
-        if self.force_step_active() {
-            bail!("Wait for Force Step Over to finish before running to a line");
+        if self.breakpoint_suppression_active() {
+            bail!("Wait for the forced movement to finish before running to a line");
         }
         if self.running_to.lock().await.is_some() {
             bail!("A run-to breakpoint is still pending; wait for its stop or reconcile breakpoints");
@@ -1355,20 +1372,29 @@ impl Session {
         // Retain cleanup intent before the first await that may change adapter
         // state, including partial delivery failure or task cancellation.
         *self.running_to.lock().await = Some(line);
-        let statuses = self.apply_run_to_breakpoints(&set, line).await?;
-        if statuses
-            .iter()
-            .find(|status| status.line == line)
-            .is_some_and(|status| status.state.is_refused())
-        {
-            // Put back what was there before giving up, or the failure would
-            // also have quietly changed the breakpoints.
-            let desired = self.desired.lock().await.clone();
-            self.apply_breakpoints(&desired).await.context("The refused run-to breakpoint could not be cleared")?;
-            *self.running_to.lock().await = None;
-            bail!("nothing to run to on that line — the adapter could not bind a breakpoint there");
+        let operation = async {
+            if force {
+                self.begin_breakpoint_suppression().await?;
+            }
+            let statuses = self.apply_run_to_breakpoints(&set, line).await?;
+            if statuses.iter().find(|status| status.line == line)
+                .is_none_or(|status| status.state.is_refused()) {
+                bail!("nothing to run to on that line — the adapter could not bind a breakpoint there");
+            }
+            self.adapter.request("continue", json!({ "threadId": thread_id })).await?;
+            Ok::<(), anyhow::Error>(())
+        }.await;
+        if let Err(error) = operation {
+            let recovery = async {
+                self.restore_run_to().await?;
+                self.restore_breakpoint_suppression().await
+            }.await;
+            if let Err(restore) = recovery {
+                bail!("Run to Cursor failed: {error:#}. Breakpoint restoration failed: {restore:#}");
+            }
+            return Err(error);
         }
-        self.step(Step::Continue, thread_id, None).await
+        Ok(())
     }
 
     /// Move the instruction pointer to a document line in the current frame.
@@ -1464,7 +1490,7 @@ impl Session {
     /// Break where an exception is raised rather than where it surfaced.
     pub async fn set_exception_breakpoints(&self, filters: &[String]) -> Result<()> {
         let _transition = self.breakpoint_transition.lock().await;
-        if !self.force_step_active() {
+        if !self.breakpoint_suppression_active() {
             self.deliver_exception_breakpoints(filters).await?;
         }
         *self.exception_filters.lock().await = Some(filters.to_vec());

@@ -137,6 +137,7 @@ export interface DebugCapabilities {
   restart_frame: boolean;
   step_in_targets: boolean;
   force_step_over?: boolean;
+  force_run_to?: boolean;
   /** True reverse execution. Almost nothing has it. */
   step_back: boolean;
   /** Move the instruction pointer within the frame — the other way back. */
@@ -398,8 +399,8 @@ export class DebugClient {
     this.send({ op: "jump", session, line,...scope });
   }
 
-  runTo(session: string, line: number,scope?:{stop:number;thread:number;request_id:string;source_hash:string}) {
-    this.send({ op: "run_to", session, line,...scope });
+  runTo(session: string, line: number,scope?:{stop:number;thread:number;request_id:string;source_hash:string}, force = false) {
+    this.send({ op: "run_to", session, line, ...scope, ...(force ? { force } : {}) });
   }
 
   children(session: string, reference: number,scope?:{stop:number;thread:number;frame:number;request_id:string}) {

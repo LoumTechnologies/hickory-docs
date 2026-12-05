@@ -465,7 +465,7 @@ it("runs to the current editor cursor from a source-bound stop", async () => {
     selectedFrame: 1,
     frames: [{ id: 1, name: "main", in_document: true, line: 0, source: "main.cs" }],
     capabilities: {
-      run_to: true, conditional_breakpoints: false, hit_conditional_breakpoints: false,
+      run_to: true, force_run_to: true, conditional_breakpoints: false, hit_conditional_breakpoints: false,
       log_points: false, set_variable: false, restart_frame: false, step_in_targets: false,
       goto_targets: false, step_back: false, exception_filters: [],
     },
@@ -477,10 +477,12 @@ it("runs to the current editor cursor from a source-bound stop", async () => {
     const cursor = () => screen.getByRole("button", { name: "Run to cursor" }) as HTMLButtonElement;
     fireEvent.click(cursor());
     expect(onRunTo).toHaveBeenCalledExactlyOnceWith(2);
+    fireEvent.click(screen.getByRole("button", { name: "Force run to cursor" }));
+    expect(onRunTo).toHaveBeenLastCalledWith(2, true);
     rendered.rerender(<DebugStrip {...props} positionSourceBound={false} />);
     expect(cursor().disabled).toBe(true);
     fireEvent.click(cursor());
-    expect(onRunTo).toHaveBeenCalledTimes(1);
+    expect(onRunTo).toHaveBeenCalledTimes(2);
     rendered.rerender(<DebugStrip {...props} status="running" />);
     expect(screen.queryByRole("button", { name: "Run to cursor" })).toBeNull();
   } finally {

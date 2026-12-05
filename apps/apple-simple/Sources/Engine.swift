@@ -2045,8 +2045,9 @@ private struct NativeDebugFrameVariables:Decodable {
         retireThreadChoices();status = "running"; pausedLine = nil; variables = []; values = [:]; send(request)
     }
     func canMoveToSource(_ buffer:DocumentBuffer,how:String)->Bool {canInspectFrame && sourceMatches(buffer) && exactUTF8(buffer.file.path,owner) && (capabilities[how=="jump" ? "goto_targets":"run_to"] as? Bool==true)}
-    func moveToSource(_ buffer:DocumentBuffer,line:Int,how:String) {guard ["jump","run_to"].contains(how),line>=0,line<buffer.text.components(separatedBy:"\n").count,recordedLaunch?.fence.contains(line) ?? true,canMoveToSource(buffer,how:how),let sessionID,let stop=latestThreadStop,let thread=selectedThread else{message="Runtime target requires the unchanged captured primary source and a supported paused adapter.";return};let ticket=UUID().uuidString;movementRequest=(ticket,stackNotice)
-        let request:[String:Any]=["op":how,"session":sessionID,"line":line,"stop":stop,"thread":thread,"request_id":ticket,"source_hash":nativeSourceHash(buffer.text)]
+    func moveToSource(_ buffer:DocumentBuffer,line:Int,how:String,force:Bool=false) {guard ["jump","run_to"].contains(how),!force || (how == "run_to" && capabilities["force_run_to"] as? Bool == true),line>=0,line<buffer.text.components(separatedBy:"\n").count,recordedLaunch?.fence.contains(line) ?? true,canMoveToSource(buffer,how:how),let sessionID,let stop=latestThreadStop,let thread=selectedThread else{message="Runtime target requires the unchanged captured primary source and a supported paused adapter.";return};let ticket=UUID().uuidString;movementRequest=(ticket,stackNotice)
+        var request:[String:Any]=["op":how,"session":sessionID,"line":line,"stop":stop,"thread":thread,"request_id":ticket,"source_hash":nativeSourceHash(buffer.text)]
+        if force { request["force"] = true }
         retireThreadChoices();status="running";pausedLine=nil;variables=[];values=[:];send(request)
     }
     func restart() {

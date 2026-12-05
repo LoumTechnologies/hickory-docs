@@ -76,6 +76,7 @@ class Program
         System.Console.WriteLine(LineTotal(4, 1.25m));
         System.Console.WriteLine(LineTotal(5, 1.25m));
         System.Console.WriteLine(LineTotal(6, 1.25m));
+        System.Console.WriteLine(LineTotal(7, 1.25m));
     }
 }
 </hick:file>
@@ -316,8 +317,17 @@ async fn a_breakpoint_on_a_csharp_document_line_stops_inside_the_assembly() {
     let (thread, line) = stop_line().await;
     assert_eq!(line, Some(third_call + 1), "Force Step Over skips the breakpoint inside the third call");
     session.step(hick_dap::Step::Continue, thread, None).await.unwrap();
-    let (_, line) = stop_line().await;
+    let (thread, line) = stop_line().await;
     assert_eq!(line, Some(SUBTOTAL_LINE), "the same breakpoint stops the fourth call");
+
+    let intervening = Breakpoint { line: SUBTOTAL_LINE + 1, ..breakpoints[0].clone() };
+    session.set_breakpoints(&[breakpoints[0].clone(), intervening]).await.unwrap();
+    session.force_run_to(target, thread).await.unwrap();
+    let (thread, line) = stop_line().await;
+    assert_eq!(line, Some(target), "Force Run to Cursor passes the intervening breakpoint");
+    session.step(hick_dap::Step::Continue, thread, None).await.unwrap();
+    let (_, line) = stop_line().await;
+    assert_eq!(line, Some(SUBTOTAL_LINE), "the original breakpoints are active again");
 }
 </storycode:copy>
 

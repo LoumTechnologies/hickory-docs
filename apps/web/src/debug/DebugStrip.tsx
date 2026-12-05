@@ -215,7 +215,7 @@ export interface DebugStripProps {
   launchNotices?:string[];
   breakpointNotice?:string|null;
   breakpointIntentions?:{source:string;marks:import('./client').DebugBreakpoint[];namespace:string|null;hash?:string|null;historical?:boolean}[];
-  onRunTo?:(line:number)=>void;onJumpTo?:(line:number)=>void;
+  onRunTo?:(line:number,force?:boolean)=>void;onJumpTo?:(line:number)=>void;
   threads?:import("./client").DebugThread[];
   selectedThread?:number|null;
   threadStop?:number|null;
@@ -316,11 +316,12 @@ export function DebugStrip(props: DebugStripProps) {
     ? "Enter a positive whole line number." : undefined);
   const runBlock = !props.onRunTo ? "Running to a line is unavailable in this session." : undefined;
   const cursorBlock = runBlock ?? positionalBlock ?? (!props.editorView ? "Open the source editor and place the cursor." : undefined);
-  const runToCursor = () => {
+  const runToCursor = (force = false) => {
     const view = props.editorView;
     if (!view?.dom.isConnected || cursorBlock) return;
     const line = view.state.doc.lineAt(view.state.selection.main.head);
-    props.onRunTo?.(line.number - 1);
+    if (force) props.onRunTo?.(line.number - 1, true);
+    else props.onRunTo?.(line.number - 1);
   };
 
   // The keys the tooltips promise. Bound only while a step can act, so the
@@ -480,7 +481,11 @@ export function DebugStrip(props: DebugStripProps) {
       {paused && (props.capabilities?.run_to || props.capabilities?.goto_targets) && (
         <section aria-label="Positional debugger movement">
           {props.capabilities?.run_to && (
-            <button type="button" disabled={!!cursorBlock} title={cursorBlock} onClick={runToCursor}>Run to cursor</button>
+            <button type="button" disabled={!!cursorBlock} title={cursorBlock} onClick={() => runToCursor()}>Run to cursor</button>
+          )}
+          {props.capabilities?.force_run_to && (
+            <button type="button" disabled={!!cursorBlock} title={cursorBlock}
+              onClick={() => runToCursor(true)}>Force run to cursor</button>
           )}
           <label>Target line <input aria-label="Debugger target line" type="number" min="1"
             value={targetLine} onChange={event => setTargetLine(event.target.value)} /></label>

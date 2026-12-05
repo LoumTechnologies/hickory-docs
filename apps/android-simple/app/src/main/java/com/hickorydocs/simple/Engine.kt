@@ -1008,11 +1008,12 @@ class NativeDebugger(private val engine: Engine, private val scope: CoroutineSco
         }
         return null
     }
-    fun runToCursor(buffer: DocumentBuffer) {
+    fun runToCursor(buffer: DocumentBuffer, force: Boolean = false) {
         val line = languagePosition(buffer.text, buffer.state.selection.end).getInt("line")
-        moveTo(buffer, line)
+        moveTo(buffer, line, force = force)
     }
-    fun moveTo(buffer:DocumentBuffer,line:Int,jump:Boolean=false){
+    fun moveTo(buffer:DocumentBuffer,line:Int,jump:Boolean=false,force:Boolean=false){
+        if (force && (jump || !capabilities.optBoolean("force_run_to"))) return
         movementSourceBlock(buffer, jump)?.let { message = it; return }
         if (languageOffset(buffer.text, JSONObject().put("line", line).put("character", 0)) == null) {
             message = "Choose a line in the saved source."
@@ -1023,7 +1024,7 @@ class NativeDebugger(private val engine: Engine, private val scope: CoroutineSco
         val thread = stoppedThread ?: return
         val hash = runSourceHashes[owner] ?: return
         val request=UUID.randomUUID().toString();movement=Movement(request,stop,thread,selectedFrame,framesCurrent,variables,threadReading);retireThreads();status="running";variables=emptyList();values=emptyMap()
-        send(JSONObject().put("op",if(jump)"jump" else "run_to").put("session",session).put("stop",java.math.BigInteger(stop)).put("thread",thread).put("request_id",request).put("source_hash",hash).put("line",line))
+        send(JSONObject().put("op",if(jump)"jump" else "run_to").put("session",session).put("stop",java.math.BigInteger(stop)).put("thread",thread).put("request_id",request).put("source_hash",hash).put("line",line).apply { if (force) put("force", true) })
     }
     fun restart() {
         if (!canRestart) return

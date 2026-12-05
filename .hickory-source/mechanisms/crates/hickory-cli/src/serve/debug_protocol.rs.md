@@ -161,6 +161,8 @@ pub enum Request {
         session: String,
         line: u32,
         #[serde(default)]
+        force: bool,
+        #[serde(default)]
         stop: Option<u64>,
         #[serde(default)]
         thread: Option<i64>,
