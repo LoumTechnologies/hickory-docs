@@ -21,6 +21,9 @@ Next and Previous use one file-and-position order for provider and compiler
 reports. A keyboard or menu request verifies saved compiler source as needed
 and skips unusable locations. Each request yields when a newer navigation or
 editor interaction takes precedence.
+Android uses the same ordering and source checks for both Edit commands.
+A loopback witness traverses provider and compiler reports, then verifies
+that a changed saved file is skipped without replacing the retained editor.
 
 Use the same report for the editor's right gutter. Compare the source hash
 asynchronously, then check the buffer revision, authored editor text and

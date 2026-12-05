@@ -440,7 +440,7 @@ class Workspace(private val backgroundScope: kotlinx.coroutines.CoroutineScope? 
     private var buildReport by mutableStateOf<NativeBuildReport?>(null)
     private var buildFailure by mutableStateOf<String?>(null)
     private var buildJob: kotlinx.coroutines.Job? = null
-    private var buildNavigation = 0L
+    private var problemNavigation = 0L
 
     private fun ownsBuild(owner: BuildOwner) = buildOwner === owner && engine === owner.engine &&
         sourceNavigationEpoch == owner.epoch && engine?.sourceWorkspaceID == owner.workspace
@@ -475,32 +475,62 @@ class Workspace(private val backgroundScope: kotlinx.coroutines.CoroutineScope? 
         }
     }
 
+    private data class SavedBuildSource(val text: String, val hash: String)
+
+    private fun cleanBuildDestination(path: String, expectedSource: String? = null): Boolean =
+        buffers[path]?.let { buffer ->
+            !buffer.dirty && !buffer.saving && !buffer.resourceDeleted && !buffer.isUntitledDraft &&
+                (expectedSource == null || buffer.text == expectedSource)
+        } ?: true
+
+    private fun captureProblemEditor(): () -> Boolean {
+        val origin = currentBuffer
+        val revision = origin?.sourceRevision
+        val selection = origin?.sourceSelection
+        val scroll = origin?.sourceScroll?.value
+        return {
+            origin?.sourceRevision == revision && origin?.sourceSelection == selection && origin?.sourceScroll?.value == scroll
+        }
+    }
+
+    private suspend fun revealBuildProblem(
+        owner: BuildOwner, report: NativeBuildDiagnostic, current: () -> Boolean,
+        foreground: () -> Boolean, editorCurrent: () -> Boolean, cache: MutableMap<String, SavedBuildSource?>,
+    ): Boolean {
+        fun ownsRequest() = current() && ownsBuild(owner) && editorCurrent()
+        if (!ownsRequest() || !foreground() || !cleanBuildDestination(report.path)) return false
+        val file = findFileNode(report.path, rootFiles)?.takeUnless { it.dir } ?: return false
+        if (report.path !in cache) {
+            val source = owner.engine.file(file.copy(docID = null)).content
+            val hash = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default) { debugHash(source) }
+            cache[report.path] = SavedBuildSource(source, hash)
+        }
+        val saved = cache[report.path] ?: return false
+        if (!ownsRequest() || !foreground() || !cleanBuildDestination(report.path, saved.text)) return false
+        val location = buildDiagnosticLocation(report, saved.text, saved.hash) ?: return false
+        var revealed = false
+        openSemanticLocation(location, expectedSource = saved.text,
+            isCurrent = { ownsRequest() && cleanBuildDestination(report.path, saved.text) },
+            onRevealed = { revealed = true; showProblems = false })
+        return revealed
+    }
+
     suspend fun openBuildProblem(report: NativeBuildDiagnostic) {
         val owner = buildOwner ?: return
         if (!ownsBuild(owner) || report.sourceHash == null || report !in completedBuildProblems) return
-        val request = ++buildNavigation
+        val request = ++problemNavigation
         val foreground = captureForegroundNavigation()
-        fun current() = request == buildNavigation && ownsBuild(owner) && showProblems && report in completedBuildProblems
-        val file = findFileNode(report.path, rootFiles)?.takeUnless { it.dir } ?: return
+        val editorCurrent = captureProblemEditor()
+        fun current() = request == problemNavigation && ownsBuild(owner) && showProblems
         try {
-            val source = owner.engine.file(file.copy(docID = null)).content
-            val location = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default) {
-                buildDiagnosticLocation(report, source)
-            }
-            if (!current() || !foreground()) return
-            fun bufferMatches() = buffers[report.path]?.let {
-                !it.dirty && !it.saving && !it.resourceDeleted && it.text == source
-            } ?: true
-            if (location == null || !bufferMatches()) {
+            val revealed = revealBuildProblem(owner, report, ::current, foreground, editorCurrent, mutableMapOf())
+            if (!revealed && current() && foreground() && editorCurrent()) {
                 buildFailure = "Build source changed. Build again for a current location."
-                return
             }
-            openSemanticLocation(location, expectedSource = source, isCurrent = { current() && bufferMatches() },
-                onRevealed = { showProblems = false })
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (error: Exception) {
-            if (current() && foreground()) buildFailure = error.message ?: "Could not open the build location."
+            if (current() && foreground() && editorCurrent()) buildFailure = error.message ?: "Could not open the build location."
         }
     }
 
@@ -514,18 +544,68 @@ class Workspace(private val backgroundScope: kotlinx.coroutines.CoroutineScope? 
             WorkspaceProblem("${buffer.file.path}:$index", buffer.file.path, diagnostic.message, diagnostic.severity, location, source, current)
         }
     }
-    suspend fun openProblem(problem: WorkspaceProblem, precise: Boolean = true) {
-        if (!precise) { buffers[problem.path]?.let { open(it.file) }; return }
+    private suspend fun revealProviderProblem(problem: WorkspaceProblem, current: () -> Boolean): Boolean {
         val source = problem.source
-        if (!problem.current || problem.location == null || source == null || buffers[problem.path]?.text != source) {
-            status = "Problem source changed or its location is unversioned. Refresh diagnostics."; showProblems = true; return
-        }
-        openSemanticLocation(problem.location, allowDirty = true, expectedSource = source); showProblems = false
+        if (!current() || !problem.current || problem.location == null || source == null || buffers[problem.path]?.text != source) return false
+        var revealed = false
+        openSemanticLocation(problem.location, allowDirty = true, expectedSource = source,
+            isCurrent = { current() && buffers[problem.path]?.text == source },
+            onRevealed = { revealed = true; showProblems = false })
+        return revealed
     }
+
+    suspend fun openProblem(problem: WorkspaceProblem, precise: Boolean = true) {
+        val request = ++problemNavigation
+        if (!precise) { buffers[problem.path]?.let { open(it.file) }; return }
+        if (!revealProviderProblem(problem) { request == problemNavigation } && request == problemNavigation) {
+            status = "Problem source changed or its location is unversioned. Refresh diagnostics."
+            showProblems = true
+        }
+    }
+
+    private sealed interface ProblemTarget {
+        val location: SemanticLocation
+        data class Provider(val problem: WorkspaceProblem, override val location: SemanticLocation) : ProblemTarget
+        data class Build(val report: NativeBuildDiagnostic, override val location: SemanticLocation) : ProblemTarget
+    }
+
     suspend fun navigateProblem(direction: Int) {
-        val problem = nextWorkspaceProblem(problems, currentSemanticLocation(), direction)
-        if (problem == null) { status = "No current source locations. Open Problems to read provider messages."; showProblems = true; return }
-        openProblem(problem)
+        if (direction != -1 && direction != 1) return
+        val request = ++problemNavigation
+        val epoch = generation
+        val owner = buildOwner?.takeIf(::ownsBuild)
+        val foreground = captureForegroundNavigation()
+        val editorCurrent = captureProblemEditor()
+        fun current() = request == problemNavigation && generation == epoch
+        val candidates = problems.mapNotNull { problem ->
+            problem.location?.takeIf { problem.current }?.let { ProblemTarget.Provider(problem, it) }
+        } + completedBuildProblems.mapNotNull { report ->
+            if (report.sourceHash == null || report.line < 1 || report.column < 1 || !cleanBuildDestination(report.path)) null
+            else ProblemTarget.Build(report, SemanticLocation(languageURI(report.path), report.line - 1, report.column - 1))
+        }
+        val savedSources = mutableMapOf<String, SavedBuildSource?>()
+        for (candidate in workspaceProblemNavigationOrder(candidates, currentSemanticLocation(), direction) { it.location }) {
+            if (!current() || !foreground() || !editorCurrent()) return
+            val revealed = when (candidate) {
+                is ProblemTarget.Provider -> revealProviderProblem(candidate.problem) { current() && editorCurrent() }
+                is ProblemTarget.Build -> {
+                    if (owner == null) continue
+                    try {
+                        revealBuildProblem(owner, candidate.report, ::current, foreground, editorCurrent, savedSources)
+                    } catch (cancelled: CancellationException) {
+                        throw cancelled
+                    } catch (_: Exception) {
+                        savedSources[candidate.report.path] = null
+                        false
+                    }
+                }
+            }
+            if (revealed) return
+        }
+        if (current() && foreground() && editorCurrent()) {
+            status = "No current source locations. Open Problems to read reports."
+            showProblems = true
+        }
     }
     var navigationTrail by mutableStateOf(NavigationTrail())
     var layout by mutableStateOf(PaneLayout.workspaceDefault())

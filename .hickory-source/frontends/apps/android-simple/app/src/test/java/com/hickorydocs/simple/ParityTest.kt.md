@@ -140,6 +140,76 @@ class ParityTest {
         }
     }
 
+    @Test fun nextProblemCombinesBuildAndProviderReportsAndSkipsStaleSavedFiles() = kotlinx.coroutines.runBlocking {
+        val identity = "a".repeat(32)
+        val source = "first\nprovider\nthird\n"
+        val otherSource = "other"
+        val disk = java.util.concurrent.atomic.AtomicReference(source)
+        val files = java.util.concurrent.ConcurrentLinkedQueue<String>()
+        val listener = com.sun.net.httpserver.HttpServer.create(java.net.InetSocketAddress("127.0.0.1", 0), 0)
+        fun reply(exchange: com.sun.net.httpserver.HttpExchange, body: JSONObject) {
+            val bytes = body.toString().toByteArray()
+            exchange.sendResponseHeaders(200, bytes.size.toLong())
+            exchange.responseBody.use { it.write(bytes) }
+        }
+        fun report(path: String, line: Int, text: String) = JSONObject().put("path", path).put("line", line)
+            .put("column", 2).put("severity", "error").put("code", "CS0103").put("message", "Compiler error")
+            .put("source_hash", debugHash(text))
+        listener.createContext("/api/files") { exchange ->
+            reply(exchange, JSONObject().put("root", "fixture").put("workspace_id", identity).put("tree", org.json.JSONArray()))
+        }
+        listener.createContext("/api/project-members/build-diagnostics") { exchange ->
+            val rows = org.json.JSONArray().put(report("Source.cs", 1, source))
+                .put(report("Source.cs", 3, source)).put(report("Z.cs", 1, otherSource))
+            reply(exchange, JSONObject().put("done", true).put("diagnostics", rows))
+        }
+        listener.createContext("/api/file") { exchange ->
+            val path = exchange.requestURI.query.removePrefix("path=")
+            files.add(path)
+            reply(exchange, JSONObject().put("path", path)
+                .put("content", if (path == "Source.cs") disk.get() else otherSource).put("hash", "saved"))
+        }
+        listener.start()
+        val workspace = Workspace(this)
+        try {
+            val engine = Engine("http://127.0.0.1:${listener.address.port}")
+            engine.files()
+            workspace.engine = engine
+            val primary = FileNode("Source.cs", "Source.cs", false, emptyList(), null, null)
+            val other = primary.copy(name = "Z.cs", path = "Z.cs")
+            val buffer = DocumentBuffer(primary, FileText(source, "saved"))
+            workspace.rootFiles = listOf(primary, other)
+            workspace.buffers[primary.path] = buffer
+            workspace.buffers[other.path] = DocumentBuffer(other, FileText(otherSource, "saved"))
+            val language = NativeLanguage(engine, buffer, this)
+            buffer.language = language
+            val params = JSONObject("""{"uri":"hick:///Source.cs","version":1,"diagnostics":[
+              {"message":"Provider report","severity":2,"range":{"start":{"line":1,"character":1},"end":{"line":1,"character":2}}}
+            ]}""")
+            language.diagnostics = decodeNativeDiagnostics(params, source, 1)
+            language.diagnosticSource = source
+            workspace.watchBuild(engine, identity, "App.csproj", "term-" + "b".repeat(32))
+            withTimeout(3000) { while (workspace.completedBuildProblems.size != 3) delay(10) }
+            workspace.navigateProblem(1)
+            assertEquals(SemanticLocation(languageURI("Source.cs"), 0, 1), workspace.currentSemanticLocation())
+            workspace.navigateProblem(1)
+            assertEquals(SemanticLocation(languageURI("Source.cs"), 1, 1), workspace.currentSemanticLocation())
+            workspace.navigateProblem(1)
+            assertEquals(SemanticLocation(languageURI("Source.cs"), 2, 1), workspace.currentSemanticLocation())
+            workspace.navigateProblem(-1)
+            assertEquals(SemanticLocation(languageURI("Source.cs"), 1, 1), workspace.currentSemanticLocation())
+            files.clear()
+            disk.set(source + "// changed externally")
+            workspace.navigateProblem(1)
+            assertEquals(SemanticLocation(languageURI("Z.cs"), 0, 1), workspace.currentSemanticLocation())
+            assertEquals(listOf("Source.cs", "Z.cs"), files.toList())
+            assertEquals(source, buffer.text)
+        } finally {
+            workspace.buffers.values.forEach { it.language?.close() }
+            listener.stop(0)
+        }
+    }
+
     @Test fun buildGutterGroupsOnlyProvedLocationsForTheCurrentFile() {
         val source = "first\n😀value"
         val report = NativeBuildDiagnostic("Source.cs", 2, 3, "error", "CS0001", "Example", debugHash(source))

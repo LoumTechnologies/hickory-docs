@@ -170,8 +170,8 @@ data class NativeBuildDiagnostic(
 
 data class NativeBuildReport(val diagnostics: List<NativeBuildDiagnostic>, val done: Boolean)
 
-internal fun buildDiagnosticLocation(report: NativeBuildDiagnostic, source: String): SemanticLocation? {
-    if (report.sourceHash == null || report.sourceHash != debugHash(source)) return null
+internal fun buildDiagnosticLocation(report: NativeBuildDiagnostic, source: String, hash: String = debugHash(source)): SemanticLocation? {
+    if (report.sourceHash == null || report.sourceHash != hash) return null
     return buildDiagnosticPosition(report, source)
 }
 

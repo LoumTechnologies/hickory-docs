@@ -415,14 +415,21 @@ A reported problem is information from a language provider, not a verification v
 
 <ui:copy id="simple-intelligence-android-problems">
 data class WorkspaceProblem(val id: String, val path: String, val message: String, val severity: Int, val location: SemanticLocation?, val source: String?, val current: Boolean)
-fun nextWorkspaceProblem(problems: List<WorkspaceProblem>, current: SemanticLocation?, direction: Int): WorkspaceProblem? {
-    if (direction !in listOf(-1, 1)) return null
+internal fun <T> workspaceProblemNavigationOrder(
+    problems: List<T>, current: SemanticLocation?, direction: Int, location: (T) -> SemanticLocation?,
+): List<T> {
+    if (direction != -1 && direction != 1) return emptyList()
     val order = compareBy<SemanticLocation>({ it.uri }, { it.line }, { it.character })
-    val located = problems.filter { it.current && it.location != null }.sortedWith { a, b -> order.compare(a.location!!, b.location!!) }
-    if (located.isEmpty()) return null
-    if (direction == 1) return current?.let { point -> located.firstOrNull { order.compare(it.location!!, point) > 0 } } ?: located.first()
-    return current?.let { point -> located.lastOrNull { order.compare(it.location!!, point) < 0 } } ?: located.last()
+    val ascending = problems.mapNotNull { item -> location(item)?.let { item to it } }
+        .sortedWith { a, b -> order.compare(a.second, b.second) }
+    val located = if (direction == 1) ascending else ascending.asReversed()
+    val start = current?.let { point -> located.indexOfFirst { direction * order.compare(it.second, point) > 0 } } ?: -1
+    val rotated = if (start > 0) located.drop(start) + located.take(start) else located
+    return rotated.map { it.first }
 }
+
+fun nextWorkspaceProblem(problems: List<WorkspaceProblem>, current: SemanticLocation?, direction: Int): WorkspaceProblem? =
+    workspaceProblemNavigationOrder(problems, current, direction) { it.location.takeIf { _ -> it.current } }.firstOrNull()
 </ui:copy>
 
 ### simple-intelligence-browser-search
