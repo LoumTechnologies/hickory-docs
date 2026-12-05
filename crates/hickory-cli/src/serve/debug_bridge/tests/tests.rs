@@ -83,6 +83,7 @@ async fn pause_interrupts_the_active_start_wait_and_reports_an_adapter_stop() {
     let start = Request::Start {
         function_breakpoints: Vec::new(),
         exception_filters: None,
+        exception_filter_options: Vec::new(),
         doc: doc.into(), request_id: Some("start-attached".into()), breakpoints: vec![],
         program: None, project: None, sources: Default::default(), source_test: None,
         source_hash: Some(super::super::source_tests::digest(source.as_bytes())), source_hashes: Default::default(),
@@ -149,6 +150,7 @@ async fn real_adapter_relocation_and_stale_actions_share_the_reading() {
         Request::Start {
             function_breakpoints: Vec::new(),
             exception_filters: None,
+            exception_filter_options: Vec::new(),
             request_id: Some("reading-start".into()),
             source_hash: Some(super::super::source_tests::digest(source.as_bytes())),
             source_hashes: Default::default(),
@@ -280,6 +282,7 @@ async fn a_failed_build_reaches_the_client_before_the_failure() {
         Request::Start {
             function_breakpoints: Vec::new(),
             exception_filters: None,
+            exception_filter_options: Vec::new(),
             request_id: Some("failure-start".into()),
             source_hash: Some(super::super::source_tests::digest(
                 &std::fs::read(dir.path().join("a.md")).unwrap(),

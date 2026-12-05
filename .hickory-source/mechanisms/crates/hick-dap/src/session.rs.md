@@ -161,7 +161,7 @@ pub struct ExceptionFilterOption {
 }
 
 #[derive(Clone, Default)]
-pub(super) struct ExceptionSelection {
+pub struct ExceptionSelection {
     pub filters: Vec<String>,
     pub options: Vec<ExceptionFilterOption>,
 }
@@ -776,7 +776,7 @@ impl FunctionBreakpoint {
 pub struct Launch {
     /// Adapter function names installed before the program can execute.
     pub function_breakpoints: Vec<FunctionBreakpoint>,
-    pub exception_filters: Option<Vec<String>>,
+    pub exception_filters: Option<ExceptionSelection>,
     /// The adapter command, from discovery.
     pub adapter: Vec<String>,
     /// How that adapter is talked to. `Transport::Stdio` is the default,
@@ -1414,7 +1414,9 @@ impl Session {
         }
         // Confirm the requested selection or adapter defaults before releasing execution.
         // Some([]) explicitly clears the defaults.
-        if let Some(filters) = launch.exception_filters.as_ref().or(default_exception_filters.as_ref()) {
+        if let Some(selection) = &launch.exception_filters {
+            session.set_exception_selection(&selection.filters, &selection.options).await?;
+        } else if let Some(filters) = &default_exception_filters {
             session.set_exception_breakpoints(filters).await?;
         }
         if !launch.function_breakpoints.is_empty() {
@@ -1968,8 +1970,8 @@ impl Session {
         })
     }
 
-    pub async fn active_exception_filters(&self) -> Vec<String> {
-        self.exception_filters.lock().await.as_ref().map(|selection| selection.filters.clone()).unwrap_or_default()
+    pub async fn active_exception_selection(&self) -> ExceptionSelection {
+        self.exception_filters.lock().await.clone().unwrap_or_default()
     }
 
     /// Break where an exception is raised rather than where it surfaced.
@@ -2275,7 +2277,7 @@ try {
             .current_dir(root.path()).output().await.unwrap();
         assert!(build.status.success(), "{}", String::from_utf8_lossy(&build.stdout));
         let adapter = crate::adapter_for_language("csharp", root.path()).unwrap();
-        let start = |filters: Vec<String>| Launch {
+        let start = |selection: ExceptionSelection| Launch {
                 adapter: adapter.command.clone(),
                 transport: adapter.transport.clone(),
                 adapter_extra: adapter.launch_extra.clone(),
@@ -2284,14 +2286,15 @@ try {
                 cwd: root.path().to_owned(),
                 extra: json!({}),
                 function_breakpoints: Vec::new(),
-                exception_filters: Some(filters),
+                exception_filters: Some(selection),
             };
         for filters in [vec!["all".to_owned()], vec![]] {
             let expect_exception = !filters.is_empty();
             let (session, _) = Session::start_with_sources(
-                start(filters.clone()), Arc::new(Mapping::identity(&source)), &[], &[],
+                start(ExceptionSelection { filters: filters.clone(), options: Vec::new() }),
+                Arc::new(Mapping::identity(&source)), &[], &[],
             ).await.unwrap();
-            assert_eq!(session.active_exception_filters().await, filters);
+            assert_eq!(session.active_exception_selection().await.filters, filters);
             let stopped = tokio::time::timeout(std::time::Duration::from_secs(10), session.wait_until_stop())
                 .await.expect("adapter reports a stop or clean exit").unwrap();
             if expect_exception {
@@ -2305,20 +2308,31 @@ try {
 
         let breakpoint = Breakpoint { line: 2, condition: None, hit_condition: None, log_message: None };
         let (session, _) = Session::start_with_sources(
-            start(Vec::new()), Arc::new(Mapping::identity(&source)), &[breakpoint], &[],
+            start(ExceptionSelection::default()), Arc::new(Mapping::identity(&source)), &[breakpoint], &[],
         ).await.unwrap();
         let at_throw = session.wait_for_stop(std::time::Duration::from_secs(10)).await.unwrap().unwrap();
         assert_eq!(at_throw.reason, "breakpoint");
         let option = ExceptionFilterOption { filter_id: "all".to_owned(),
             condition: "System.InvalidOperationException".to_owned() };
         assert!(session.set_exception_selection(&["all".to_owned()], std::slice::from_ref(&option)).await.is_err());
-        session.set_exception_selection(&[], &[option]).await.unwrap();
+        session.set_exception_selection(&[], std::slice::from_ref(&option)).await.unwrap();
         session.step(Step::Continue, at_throw.thread_id, None).await.unwrap();
         let caught = session.wait_for_stop(std::time::Duration::from_secs(10)).await.unwrap().unwrap();
         assert_eq!(caught.reason, "exception");
         let details = session.exception_info(caught.thread_id).await.unwrap();
         assert_eq!(details.id.rsplit('/').next(), Some("System.InvalidOperationException"));
         session.shutdown().await;
+
+        let (restarted, _) = Session::start_with_sources(
+            start(ExceptionSelection { filters: Vec::new(), options: vec![option.clone()] }),
+            Arc::new(Mapping::identity(&source)), &[], &[],
+        ).await.unwrap();
+        assert_eq!(restarted.active_exception_selection().await.options, [option]);
+        let caught = restarted.wait_for_stop(std::time::Duration::from_secs(10)).await.unwrap().unwrap();
+        assert_eq!(caught.reason, "exception");
+        let details = restarted.exception_info(caught.thread_id).await.unwrap();
+        assert_eq!(details.id.rsplit('/').next(), Some("System.InvalidOperationException"));
+        restarted.shutdown().await;
     }
 
     async fn assert_endpoint_attach(multi_session: bool, owned: bool, external_pid: bool) {

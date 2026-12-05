@@ -40,6 +40,8 @@ pub enum Request {
         function_breakpoints: Vec<hick_dap::session::FunctionBreakpoint>,
         #[serde(default)]
         exception_filters: Option<Vec<String>>,
+        #[serde(default)]
+        exception_filter_options: Vec<hick_dap::session::ExceptionFilterOption>,
         /// Which generated file to run. Omitted means "the first one that can
         /// be debugged", which is only ever right by accident once a document
         /// generates two.
@@ -386,6 +388,8 @@ pub enum Response {
         can_pause: bool,
         can_mute_breakpoints: bool,
         exception_filters: Vec<String>,
+        #[serde(skip_serializing_if = "Vec::is_empty")]
+        exception_filter_options: Vec<hick_dap::session::ExceptionFilterOption>,
         #[serde(skip_serializing_if = "Vec::is_empty")]
         function_breakpoints: Vec<hick_dap::session::FunctionBreakpoint>,
         breakpoints: Vec<hick_dap::BreakpointStatus>,

@@ -382,7 +382,7 @@ impl Registry {
         breakpoints: &[Breakpoint],
         sources: &[hick_dap::SourceBreakpoints],
         function_breakpoints: &[hick_dap::session::FunctionBreakpoint],
-        exception_filters: Option<&[String]>,
+        exception_filters: Option<&hick_dap::session::ExceptionSelection>,
         on_build: &mut (dyn FnMut(BuildOutput) + Send),
     ) -> Result<(String, Arc<Live>, Vec<BreakpointStatus>)> {
         self.ensure_session_namespace()?;
@@ -415,7 +415,7 @@ impl Registry {
         let (session, statuses) = self.start_discovered_session(
             Launch {
                 function_breakpoints: function_breakpoints.to_vec(),
-                exception_filters: exception_filters.map(<[String]>::to_vec),
+                exception_filters: exception_filters.cloned(),
                 transport: adapter.transport,
                 multi_session: adapter.multi_session,
                 adapter_extra: adapter.launch_extra.clone(),
@@ -484,7 +484,7 @@ impl Registry {
         endpoint: &hick_lsp::ProjectEndpoint,
         sources: &[hick_dap::SourceBreakpoints],
         function_breakpoints: &[hick_dap::session::FunctionBreakpoint],
-        exception_filters: Option<&[String]>,
+        exception_filters: Option<&hick_dap::session::ExceptionSelection>,
         on_build: &mut (dyn FnMut(BuildOutput) + Send),
     ) -> Result<(String, Arc<Live>, Vec<BreakpointStatus>)> {
         self.ensure_session_namespace()?;
@@ -550,7 +550,7 @@ impl Registry {
         let (session, statuses) = self.start_discovered_session(
             Launch {
                 function_breakpoints: function_breakpoints.to_vec(),
-                exception_filters: exception_filters.map(<[String]>::to_vec),
+                exception_filters: exception_filters.cloned(),
                 transport: adapter.transport,
                 multi_session: adapter.multi_session,
                 adapter_extra: adapter.launch_extra.clone(),
@@ -604,7 +604,7 @@ impl Registry {
         breakpoints: &[Breakpoint],
         sources: &[hick_dap::SourceBreakpoints],
         function_breakpoints: &[hick_dap::session::FunctionBreakpoint],
-        exception_filters: Option<&[String]>,
+        exception_filters: Option<&hick_dap::session::ExceptionSelection>,
         on_build: &mut (dyn FnMut(BuildOutput) + Send),
     ) -> Result<(String, Arc<Live>, Vec<BreakpointStatus>)> {
         self.ensure_session_namespace()?;
@@ -628,7 +628,7 @@ impl Registry {
         let (session, statuses) = self.start_discovered_session(
             Launch {
                 function_breakpoints: function_breakpoints.to_vec(),
-                exception_filters: exception_filters.map(<[String]>::to_vec),
+                exception_filters: exception_filters.cloned(),
                 transport: adapter.transport,
                 multi_session: adapter.multi_session,
                 adapter_extra: adapter.launch_extra.clone(),

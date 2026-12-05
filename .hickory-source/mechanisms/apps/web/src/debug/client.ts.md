@@ -132,6 +132,7 @@ export interface DebugCapabilities {
   frame_locals?: boolean;
   function_breakpoints?: boolean;
   exception_info?: boolean;
+  exception_filter_options?: boolean;
   module_inventory?: boolean;
   disassemble?: boolean;
   conditional_breakpoints: boolean;
@@ -211,6 +212,16 @@ export interface DebugModule {
   symbol_status?: string | null;
   symbol_file?: string | null;
 }
+export interface ExceptionFilterOption {
+  filter_id: string;
+  condition: string;
+}
+
+export interface ExceptionSelection {
+  filters: string[];
+  options: ExceptionFilterOption[];
+}
+
 export interface DisassembledInstruction {
   address: string;
   instruction: string;
@@ -227,7 +238,7 @@ export interface ModuleInventory {
 export type DebugEvent =
   | { event: "modules"; session: string; request_id: string; inventory: ModuleInventory }
   | { event: "variable_set"; session: string; stop: number; thread: number; frame: number; request_id: string; variable: Variable }
-  | { event: "exception_breakpoints"; session: string; request_id: string; filters: string[] }
+  | { event: "exception_breakpoints"; session: string; request_id: string; filters: string[]; options?: ExceptionFilterOption[] }
   | { event: "disassembly"; session: string; stop: number; thread: number; frame: number; request_id: string; instructions: DisassembledInstruction[] }
   | { event: "exception_info"; session: string; stop: number; thread: number; request_id: string; details: ExceptionDetails }
   | { event: "function_breakpoints"; session: string; request_id: string; names: FunctionBreakpoint[] }
@@ -246,6 +257,7 @@ export type DebugEvent =
       can_mute_breakpoints?: boolean;
       function_breakpoints?: FunctionBreakpoint[];
       exception_filters?: string[];
+      exception_filter_options?: ExceptionFilterOption[];
       terminal_id?: string;
       browser_on_listen?: string;
       source_test?:import("../simple/TestSources").SourceTestDebugBinding|null;
@@ -400,11 +412,11 @@ export class DebugClient {
     return Object.fromEntries(Object.entries(sources).map(([source, marks]) => [source, this.enabledBreakpoints(marks)]));
   }
 
-  start(doc: string, breakpoints: DebugBreakpoint[], program?: string, project?: string, sources?: Record<string, DebugBreakpoint[]>, profile?: import("./launchProfiles").LaunchSelection,request_id?:string,source_hash?:string,source_hashes?:Record<string,string>, functionBreakpoints: FunctionBreakpoint[] = [], exceptionFilters?: string[]) {
+  start(doc: string, breakpoints: DebugBreakpoint[], program?: string, project?: string, sources?: Record<string, DebugBreakpoint[]>, profile?: import("./launchProfiles").LaunchSelection,request_id?:string,source_hash?:string,source_hashes?:Record<string,string>, functionBreakpoints: FunctionBreakpoint[] = [], exceptionSelection?: ExceptionSelection) {
     // `program` names which generated file to run. A document with two
     // Python files has two answers, and picking the first is right only by
     // accident.
-    this.send({ op: "start", doc, breakpoints: this.enabledBreakpoints(breakpoints), program,source_hash,source_hashes, ...(functionBreakpoints.length ? { function_breakpoints: functionBreakpoints } : {}), ...(exceptionFilters !== undefined ? { exception_filters: exceptionFilters } : {}),...(request_id?{request_id}:{}), ...(profile ? {profile:{id:profile.id,fingerprint:profile.fingerprint,...(profile.attach_process ? {attach_process:profile.attach_process} : {})}} : {}), ...(project && project !== "new" ? {project} : {}), ...(sources && Object.keys(sources).length ? {sources: this.enabledSourceBreakpoints(sources)} : {}) });
+    this.send({ op: "start", doc, breakpoints: this.enabledBreakpoints(breakpoints), program,source_hash,source_hashes, ...(functionBreakpoints.length ? { function_breakpoints: functionBreakpoints } : {}), ...(exceptionSelection ? { exception_filters: exceptionSelection.filters, ...(exceptionSelection.options.length ? { exception_filter_options: exceptionSelection.options } : {}) } : {}),...(request_id?{request_id}:{}), ...(profile ? {profile:{id:profile.id,fingerprint:profile.fingerprint,...(profile.attach_process ? {attach_process:profile.attach_process} : {})}} : {}), ...(project && project !== "new" ? {project} : {}), ...(sources && Object.keys(sources).length ? {sources: this.enabledSourceBreakpoints(sources)} : {}) });
   }
 
   /** A distinct verb prevents an older engine from ignoring test selection. */
@@ -497,8 +509,8 @@ export class DebugClient {
     this.send({ op: "function_breakpoints", session, request_id, names });
   }
 
-  setExceptionBreakpoints(session: string, filters: string[], request_id?: string) {
-    this.send({ op: "exception_breakpoints", session, filters, ...(request_id ? { request_id } : {}) });
+  setExceptionBreakpoints(session: string, filters: string[], request_id?: string, options: ExceptionFilterOption[] = []) {
+    this.send({ op: "exception_breakpoints", session, filters, ...(options.length ? { options } : {}), ...(request_id ? { request_id } : {}) });
   }
 
   setExpression(session: string, expression: string, value: string,

@@ -687,7 +687,7 @@ while True:
             Session::start(
                 Launch {
                     function_breakpoints: Vec::new(),
-                    exception_filters: (!replace_root).then(Vec::new),
+                    exception_filters: (!replace_root).then(super::super::ExceptionSelection::default),
                     transport: crate::Transport::Stdio,
                     multi_session: false,
                     adapter_extra: json!({}),
@@ -891,10 +891,10 @@ while True:
         assert_eq!(function_trace().lines().last(), Some(r#"[{"name":"Module.First"}]"#));
         assert!(session.set_function_breakpoints(&["Module.First".into(), "Module.First".into()]).await.is_err());
         let initial = if replace_root { vec!["raised"] } else { Vec::new() };
-        assert_eq!(session.active_exception_filters().await, initial);
+        assert_eq!(session.active_exception_selection().await.filters, initial);
         assert!(session.set_exception_breakpoints(&["unknown".into()]).await.is_err());
         session.set_exception_breakpoints(&["raised".into()]).await.unwrap();
-        assert_eq!(session.active_exception_filters().await, ["raised"]);
+        assert_eq!(session.active_exception_selection().await.filters, ["raised"]);
         let before_force = calls(&trace).len();
         session.step(Step::ForceOver, 1, None).await.unwrap();
         assert!(session.breakpoint_suppression_active());

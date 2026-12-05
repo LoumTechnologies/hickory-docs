@@ -343,6 +343,7 @@ export interface DebugStripProps {
   /** The adapter's exception filters that are switched on, by id. */
   exceptionFilters: string[];
   exceptionFiltersPending?: boolean;
+  exceptionConditions?: import("./useDebugger").ExceptionConditions;
   exceptionFilterFailure?: string | null;
   onToggleExceptionFilter: (id: string) => void;
   onRemoveWatch: (expression: string) => void;
@@ -781,19 +782,37 @@ export function DebugStrip(props: DebugStripProps) {
           uncaught, and an adapter with none draws nothing. */}
       {(props.capabilities?.exception_filters ?? []).map((filter) => {
         const on = props.exceptionFilters.includes(filter.id);
+        const conditions = props.exceptionConditions;
+        const activeCondition = conditions?.options.find(option => option.filter_id === filter.id)?.condition;
+        const disabled = props.exceptionFiltersPending || (props.status !== "paused" && props.status !== "running");
         return (
+          <div key={filter.id}>
           <button
-            key={filter.id}
             type="button"
             role="switch"
             aria-checked={on}
-            disabled={props.exceptionFiltersPending || (props.status !== "paused" && props.status !== "running")}
+            disabled={disabled || activeCondition !== undefined}
             className={`debug-strip__exception${on ? " on" : ""}`}
             data-tip={`Stop when an exception is ${filter.label.toLowerCase()}`}
             onClick={() => props.onToggleExceptionFilter(filter.id)}
           >
             {filter.label}
           </button>
+          {conditions && <details>
+            <summary>{activeCondition ? "Active exception condition" : "Add exception condition"}</summary>
+            <form onSubmit={event => {
+              event.preventDefault();
+              const condition = new FormData(event.currentTarget).get("condition");
+              if (typeof condition === "string" && condition.trim()) conditions.set(filter.id, condition);
+            }}>
+              <label>{filter.label} condition <input name="condition" key={activeCondition ?? ""}
+                defaultValue={activeCondition ?? ""} maxLength={4096} required disabled={disabled} /></label>
+              <button type="submit" disabled={disabled}>Apply condition</button>
+              {activeCondition && <button type="button" disabled={disabled}
+                onClick={() => conditions.set(filter.id, "")}>Remove condition</button>}
+            </form>
+          </details>}
+          </div>
         );
       })}
       {props.exceptionFilterFailure && <p role="status">{props.exceptionFilterFailure}</p>}

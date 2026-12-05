@@ -384,6 +384,7 @@ async fn handle_inner(
                 breakpoints: value.breakpoints,
                 function_breakpoints: Vec::new(),
                 exception_filters: None,
+                exception_filter_options: Vec::new(),
                 program: None,
                 project: None,
                 profile: None,
@@ -477,8 +478,16 @@ async fn handle_inner(
             source_hashes,
             function_breakpoints,
             exception_filters,
+            exception_filter_options,
             source_test: _,
         } => {
+            let exception_filters = if exception_filters.is_some() || !exception_filter_options.is_empty() {
+                Some(hick_dap::session::ExceptionSelection {
+                    filters: exception_filters.unwrap_or_default(), options: exception_filter_options,
+                })
+            } else {
+                None
+            };
             let launch_request = intent_ticket(request_id.as_deref())
                 .map_err(|e| (None, e))?;
             let primary_hash = sources::valid_hash(source_hash.as_deref())
@@ -566,12 +575,12 @@ async fn handle_inner(
                     )
                     .map_err(|e| (None, e))?;
                 registry
-                    .start_profile(context, &profile, &[], &sources, &function_breakpoints, exception_filters.as_deref(), &mut on_build)
+                    .start_profile(context, &profile, &[], &sources, &function_breakpoints, exception_filters.as_ref(), &mut on_build)
                     .await
             } else if doc.starts_with("hick-project:///") {
                 let uri = tower_lsp::lsp_types::Url::parse(&doc).map_err(|e| (None, e.into()))?;
                 registry
-                    .start_captured_with_sources(&uri, program.as_deref(), &[], &sources, &function_breakpoints, exception_filters.as_deref(), &mut on_build)
+                    .start_captured_with_sources(&uri, program.as_deref(), &[], &sources, &function_breakpoints, exception_filters.as_ref(), &mut on_build)
                     .await
             } else if crate::debug_sessions::is_document(&path) {
                 registry
@@ -582,13 +591,13 @@ async fn handle_inner(
                         &endpoint,
                         &sources,
                         &function_breakpoints,
-                        exception_filters.as_deref(),
+                        exception_filters.as_ref(),
                         &mut on_build,
                     )
                     .await
             } else {
                 registry
-                    .start_plain_with_sources(&path, root, &[], &sources, &function_breakpoints, exception_filters.as_deref(), &mut on_build)
+                    .start_plain_with_sources(&path, root, &[], &sources, &function_breakpoints, exception_filters.as_ref(), &mut on_build)
                     .await
             };
             let (session, live, statuses) = started.map_err(|e| (None, e))?;
@@ -614,6 +623,7 @@ async fn handle_inner(
                     events: std::mem::take(built),
                 });
             }
+            let exception_selection = live.session.active_exception_selection().await;
             out.push(Response::Started {
                 request_id,
                 session: session.clone(),
@@ -622,7 +632,8 @@ async fn handle_inner(
                 can_pause: true,
                 can_mute_breakpoints: live.session.can_mute_breakpoints(),
                 function_breakpoints,
-                exception_filters: live.session.active_exception_filters().await,
+                exception_filters: exception_selection.filters,
+                exception_filter_options: exception_selection.options,
                 source_hash: live.session.primary_source_hash(),
                 terminal_id: live.session.terminal_id().map(str::to_owned),
                 browser_on_listen: live.browser_on_listen.clone(),

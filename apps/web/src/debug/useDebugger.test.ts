@@ -940,6 +940,30 @@ describe("a breakpoint carries what the person attached to it", () => {
 
 // Protects docs/guarantees/debugging/an-exception-breakpoint-uses-the-adapters-own-filters.md
 describe("exception breakpoints", () => {
+  it("confirms a conditional filter and includes it in Restart", async () => {
+    const { socket, hook } = open();
+    const option = { filter_id: "all", condition: "System.InvalidOperationException" };
+    const capabilities = { ...STARTED.capabilities, exception_filter_options: true,
+      exception_filters: [{ id: "all", label: "All" }] };
+    await settle(() => hook.result.current.start());
+    await settle(() => socket.deliver({ ...STARTED, capabilities, exception_filters: ["all"] }));
+    await settle(() => hook.result.current.exceptionConditions?.set(option.filter_id, option.condition));
+    const sent = socket.sent.at(-1) as { request_id: string };
+    expect(sent).toMatchObject({ op: "exception_breakpoints", filters: [], options: [option] });
+    expect(hook.result.current.exceptionFilters).toEqual(["all"]);
+    await settle(() => socket.deliver({ ...sent, event: "exception_breakpoints", filters: [], options: [option] }));
+    expect(hook.result.current.exceptionFilters).toEqual([]);
+    expect(hook.result.current.exceptionConditions?.options).toEqual([option]);
+    await settle(() => hook.result.current.restart?.());
+    await settle(() => socket.deliver({ event: "ended", session: "dbg-0" }));
+    expect(socket.sent.at(-1)).toMatchObject({
+      op: "start", exception_filters: [], exception_filter_options: [option],
+    });
+    await settle(() => socket.deliver({ ...STARTED, session: "dbg-1", capabilities,
+      exception_filters: [], exception_filter_options: [option] }));
+    expect(hook.result.current.exceptionConditions?.options).toEqual([option]);
+    expect(hook.result.current.exceptionFiltersPending).toBe(false);
+  });
   const withFilters = { ...STARTED, capabilities: { ...STARTED.capabilities, exception_filters: [
     { id: "uncaught", label: "Uncaught" }, { id: "raised", label: "Raised" },
   ] } };

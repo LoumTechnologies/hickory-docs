@@ -90,6 +90,21 @@ export interface FunctionBreakpointControl {
   replace(names: FunctionBreakpoint[]): void;
 }
 
+export interface ExceptionConditions {
+  options: import("./client").ExceptionFilterOption[];
+  set(id: string, condition: string): void;
+}
+
+type ExceptionSelection = import("./client").ExceptionSelection;
+
+function equalExceptionSelection(left: ExceptionSelection, right: ExceptionSelection): boolean {
+  return left.filters.length === right.filters.length && new Set(left.filters).size === right.filters.length &&
+    left.filters.every(id => right.filters.includes(id)) &&
+    left.options.length === right.options.length &&
+    right.options.every(option => left.options.some(row =>
+      row && row.filter_id === option.filter_id && row.condition === option.condition));
+}
+
 export interface ExceptionControl {
   read(): void;
   pending: boolean;
@@ -200,6 +215,7 @@ export interface DebugSession {
    */
   exceptionFilters: string[];
   exceptionFiltersPending?: boolean;
+  exceptionConditions?: ExceptionConditions;
   exceptionFilterFailure?: string | null;
 
   /** Debug one generated file. Omitted means the first debuggable one. */
@@ -516,7 +532,8 @@ Adopt exception filters from the engine’s launch receipt. Remember a confirmed
 selection for the same target and filter catalog, including an empty set, and
 reapply it through the same confirmation path when the program runs again.
 Restart supplies that selection in Start so the engine configures the adapter
-before the first instruction can run.
+before the first instruction can run. Keep the adapter's condition text in the
+same selection so a restart cannot silently broaden a type-specific filter.
 
 Disassembly belongs to the selected frame in the current stop. The client
 sends its identity and matches the reply against the same scope before showing
@@ -634,15 +651,17 @@ export function useDebuggerOver(client: DebugClient | null, docPath: string, ini
   const [exceptionFilters, setExceptionFilters] = useState<string[]>([]);
   const [exceptionFiltersPending, setExceptionFiltersPending] = useState(false);
   const [exceptionFilterFailure, setExceptionFilterFailure] = useState<string | null>(null);
-  const exceptionFiltersRef = useRef<string[]>([]);
-  const filterPreferences = useRef(new Map<string, string[]>());
+  const [exceptionOptions, setExceptionOptions] = useState<ExceptionSelection["options"]>([]);
+  const exceptionSelection = useRef<ExceptionSelection>({ filters: [], options: [] });
+  const filterPreferences = useRef(new Map<string, ExceptionSelection>());
   const legacyFilters = useRef<string[]>([]);
   const filterScope = useRef<{ target: string; offered: Set<string> } | null>(null);
-  const filterRequest = useRef<{ id: string; filters: string[] } | null>(null);
+  const filterRequest = useRef<{ id: string; selection: ExceptionSelection } | null>(null);
 
-  function showExceptionFilters(filters: string[]) {
-    exceptionFiltersRef.current = filters;
-    setExceptionFilters(filters);
+  function showExceptionFilters(selection: ExceptionSelection) {
+    exceptionSelection.current = selection;
+    setExceptionFilters(selection.filters);
+    setExceptionOptions(selection.options);
   }
 
   function retireFilterRequest() {
@@ -652,13 +671,13 @@ export function useDebuggerOver(client: DebugClient | null, docPath: string, ini
     setExceptionFilterFailure(null);
   }
 
-  function sendExceptionFilters(session: string, filters: string[]) {
+  function sendExceptionFilters(session: string, selection: ExceptionSelection) {
     if (!client || filterRequest.current) return;
     const id = crypto.randomUUID();
-    filterRequest.current = { id, filters };
+    filterRequest.current = { id, selection };
     setExceptionFiltersPending(true);
     setExceptionFilterFailure(null);
-    client.setExceptionBreakpoints(session, filters, id);
+    client.setExceptionBreakpoints(session, selection.filters, id, selection.options);
   }
   const [exitCode, setExitCode] = useState<number | null>(null);
   const [buildOutput, setBuildOutput] = useState<TranscriptEvent[]>([]);
@@ -802,17 +821,21 @@ export function useDebuggerOver(client: DebugClient | null, docPath: string, ini
           retireFilterRequest();
           const offered = new Set((event.capabilities.exception_filters ?? []).map(filter => filter.id));
           if (Array.isArray(event.exception_filters)) {
-            const target = JSON.stringify([uri, prepared?.filterTarget, [...offered].sort()]);
+            const target = JSON.stringify([uri, prepared?.filterTarget, [...offered].sort(), event.capabilities.exception_filter_options === true]);
             filterScope.current = { target, offered };
             const defaults = [...new Set(event.exception_filters.filter(id => offered.has(id)))];
-            showExceptionFilters(defaults);
+            const options = Array.isArray(event.exception_filter_options) ? event.exception_filter_options : [];
+            const selection = { filters: defaults, options: options.filter(
+              option => option && offered.has(option.filter_id) && typeof option.condition === "string",
+            ) };
+            showExceptionFilters(selection);
             const standing = filterPreferences.current.get(target);
-            if (standing && (standing.length !== defaults.length || standing.some(id => !defaults.includes(id)))) {
+            if (standing && !equalExceptionSelection(selection, standing)) {
               sendExceptionFilters(event.session, standing);
             }
           } else {
             const standing = legacyFilters.current.filter(id => offered.has(id));
-            showExceptionFilters(standing);
+            showExceptionFilters({ filters: standing, options: [] });
             if (standing.length > 0) client?.setExceptionBreakpoints(event.session, standing);
           }
           break;
@@ -903,14 +926,13 @@ export function useDebuggerOver(client: DebugClient | null, docPath: string, ini
           if (!request || !scope || event.request_id !== request.id) break;
           filterRequest.current = null;
           setExceptionFiltersPending(false);
-          if (!Array.isArray(event.filters) || event.filters.length !== request.filters.length ||
-              new Set(event.filters).size !== request.filters.length ||
-              event.filters.some(id => !request.filters.includes(id))) {
+          if (!Array.isArray(event.filters) || !Array.isArray(event.options ?? []) ||
+              !equalExceptionSelection({ filters: event.filters, options: event.options ?? [] }, request.selection)) {
             setExceptionFilterFailure("The debugger did not confirm the exception filters.");
             break;
           }
-          showExceptionFilters(request.filters);
-          filterPreferences.current.set(scope.target, request.filters);
+          showExceptionFilters(request.selection);
+          filterPreferences.current.set(scope.target, request.selection);
           break;
         }
         case "disassembly": {
@@ -1162,15 +1184,30 @@ export function useDebuggerOver(client: DebugClient | null, docPath: string, ini
     const session = sessionRef.current, scope = filterScope.current;
     if (!session || !["paused", "running"].includes(statusRef.current) ||
         !capabilitiesRef.current?.exception_filters?.some(filter => filter.id === id)) return;
-    const current = exceptionFiltersRef.current;
+    const { filters: current, options } = exceptionSelection.current;
     const next = current.includes(id) ? current.filter(one => one !== id) : [...current, id];
     if (scope) {
-      if (scope.offered.has(id)) sendExceptionFilters(session, next);
+      if (scope.offered.has(id) && !options.some(option => option.filter_id === id)) sendExceptionFilters(session, { filters: next, options });
     } else {
       legacyFilters.current = next;
-      showExceptionFilters(next);
+      showExceptionFilters({ filters: next, options: [] });
       client?.setExceptionBreakpoints(session, next);
     }
+  }, [client]);
+
+  const setExceptionCondition = useCallback((id: string, condition: string) => {
+    const session = sessionRef.current, scope = filterScope.current;
+    const text = condition.trim();
+    if (!session || !scope?.offered.has(id) || !capabilitiesRef.current?.exception_filter_options ||
+        !["paused", "running"].includes(statusRef.current)) return;
+    if (new TextEncoder().encode(text).length > 4096) {
+      setExceptionFilterFailure("Use an exception filter condition up to 4096 bytes.");
+      return;
+    }
+    const { filters, options } = exceptionSelection.current;
+    const next = options.filter(option => option.filter_id !== id);
+    if (text) next.push({ filter_id: id, condition: text });
+    sendExceptionFilters(session, { filters: text ? filters.filter(filter => filter !== id) : filters, options: next });
   }, [client]);
 
   const setBreakpointCondition=useCallback((line:number,patch:{condition?:string;hit_condition?:string;log_message?:string;enabled?:boolean})=>{
@@ -1185,7 +1222,7 @@ export function useDebuggerOver(client: DebugClient | null, docPath: string, ini
   const launchProfile = useRef<import("./launchProfiles").LaunchSelection>();
   const launchContext = useRef(projectContext);
   useEffect(() => { launchContext.current = projectContext; launchProfile.current = undefined; }, [uri, projectContext]);
-  const start=useCallback((program?:string,sources:Record<string,HeldBreakpoint[]>={},selection?:string,profile?:import('./launchProfiles').LaunchSelection,origins:Record<string,CapturedDebugIntent>={},test?:TestPending,functions: FunctionBreakpoint[] = [], exceptionFilters?: string[])=>{
+  const start=useCallback((program?:string,sources:Record<string,HeldBreakpoint[]>={},selection?:string,profile?:import('./launchProfiles').LaunchSelection,origins:Record<string,CapturedDebugIntent>={},test?:TestPending,functions: FunctionBreakpoint[] = [], exceptionFilters?: ExceptionSelection)=>{
     if (!test && !profile && selection === undefined && launchProfile.current?.attach_process) {
       setMessage("Choose the process again in Debug profiles before attaching.");
       return;
@@ -1269,7 +1306,7 @@ export function useDebuggerOver(client: DebugClient | null, docPath: string, ini
     const context = launchContext.current;
     const lifetime = ownerLifetime.current;
     const scope = filterScope.current;
-    const filters = scope?.offered.size ? filterPreferences.current.get(scope.target) ?? exceptionFiltersRef.current : undefined;
+    const filters = scope?.offered.size ? filterPreferences.current.get(scope.target) ?? exceptionSelection.current : undefined;
     stopSession({ session, launch: () => {
       if (!ownerMounted.current || ownerLifetime.current !== lifetime
           || context !== launchContext.current || profile !== launchProfile.current) return;
@@ -1558,6 +1595,8 @@ export function useDebuggerOver(client: DebugClient | null, docPath: string, ini
       exceptionFilters,
       exceptionFiltersPending,
       exceptionFilterFailure,
+      exceptionConditions: capabilities?.exception_filter_options
+        ? { options: exceptionOptions, set: setExceptionCondition } : undefined,
       start,
       stop,
       restart: !launchProfile.current?.attach_process && !testIntent.current
@@ -1615,6 +1654,7 @@ export function useDebuggerOver(client: DebugClient | null, docPath: string, ini
       exceptionFilters,
       exceptionFiltersPending,
       exceptionFilterFailure,
+      exceptionOptions, setExceptionCondition,
       start,
       stop, restart,
       canPause, pause, pausePending, canMuteBreakpoints, breakpointsMuted, mutePending, toggleBreakpointMute,
@@ -2646,6 +2686,30 @@ Protects docs/guarantees/debugging/an-exception-breakpoint-uses-the-adapters-own
 <storycode:copy id="f-101aa3d58173-expression_statement-4">
 // Protects docs/guarantees/debugging/an-exception-breakpoint-uses-the-adapters-own-filters.md
 describe("exception breakpoints", () => {
+  it("confirms a conditional filter and includes it in Restart", async () => {
+    const { socket, hook } = open();
+    const option = { filter_id: "all", condition: "System.InvalidOperationException" };
+    const capabilities = { ...STARTED.capabilities, exception_filter_options: true,
+      exception_filters: [{ id: "all", label: "All" }] };
+    await settle(() => hook.result.current.start());
+    await settle(() => socket.deliver({ ...STARTED, capabilities, exception_filters: ["all"] }));
+    await settle(() => hook.result.current.exceptionConditions?.set(option.filter_id, option.condition));
+    const sent = socket.sent.at(-1) as { request_id: string };
+    expect(sent).toMatchObject({ op: "exception_breakpoints", filters: [], options: [option] });
+    expect(hook.result.current.exceptionFilters).toEqual(["all"]);
+    await settle(() => socket.deliver({ ...sent, event: "exception_breakpoints", filters: [], options: [option] }));
+    expect(hook.result.current.exceptionFilters).toEqual([]);
+    expect(hook.result.current.exceptionConditions?.options).toEqual([option]);
+    await settle(() => hook.result.current.restart?.());
+    await settle(() => socket.deliver({ event: "ended", session: "dbg-0" }));
+    expect(socket.sent.at(-1)).toMatchObject({
+      op: "start", exception_filters: [], exception_filter_options: [option],
+    });
+    await settle(() => socket.deliver({ ...STARTED, session: "dbg-1", capabilities,
+      exception_filters: [], exception_filter_options: [option] }));
+    expect(hook.result.current.exceptionConditions?.options).toEqual([option]);
+    expect(hook.result.current.exceptionFiltersPending).toBe(false);
+  });
   const withFilters = { ...STARTED, capabilities: { ...STARTED.capabilities, exception_filters: [
     { id: "uncaught", label: "Uncaught" }, { id: "raised", label: "Raised" },
   ] } };

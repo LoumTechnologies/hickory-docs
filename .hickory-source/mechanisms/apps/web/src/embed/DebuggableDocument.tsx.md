@@ -155,7 +155,7 @@ export function DebuggableDocument(props: DebuggableDocumentProps) {
       frames={debug.frames} selectedFrame={debug.selectedFrame} watches={debug.watches} exitCode={debug.exitCode}
       onStart={start} onStop={debug.stop} onRestart={debug.restart} breakpointMute={debug.breakpointMute} onPause={debug.pause} pausePending={debug.pausePending} onStep={debug.step} onSelectFrame={debug.selectFrame}
       onJumpHere={() => {}} onAddWatch={() => document.getElementById(`watch-${props.path}`)?.focus()}
-      exceptionFilters={debug.exceptionFilters} exceptionFiltersPending={debug.exceptionFiltersPending} exceptionFilterFailure={debug.exceptionFilterFailure} onToggleExceptionFilter={debug.toggleExceptionFilter} onRemoveWatch={debug.removeWatch} />
+      exceptionFilters={debug.exceptionFilters} exceptionFiltersPending={debug.exceptionFiltersPending} exceptionFilterFailure={debug.exceptionFilterFailure} exceptionConditions={debug.exceptionConditions} onToggleExceptionFilter={debug.toggleExceptionFilter} onRemoveWatch={debug.removeWatch} />
     <DocumentEmbed {...props} extensions={extensions} onViewReady={ready} />
     <RuntimeHistory runs={runtimeHistory.runs} source={props.source} view={view} onPin={runtimeHistory.pin} onDelete={runtimeHistory.remove} />
     {runtimeHistory.error && <p role="alert">Runtime retention unavailable: {runtimeHistory.error}</p>}
