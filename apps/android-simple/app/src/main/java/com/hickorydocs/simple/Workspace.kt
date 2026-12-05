@@ -273,6 +273,12 @@ class DocumentBuffer(file: FileNode, loaded: FileText, untitledDraft:Boolean=fal
         foldSource = text
         foldedLines = if (line in foldedLines) foldedLines - line else foldedLines + line
     }
+    internal var specificationCues by mutableStateOf<SpecificationCues?>(null)
+    internal var specificationInspection by mutableStateOf<SpecificationInspectionRequest?>(null)
+    internal val currentSpecificationPassages: List<ProjectedSpecificationPassage>
+        get() = specificationCues?.takeIf {
+            !dirty && !resourceDeleted && it.path == file.path && it.baseline == base
+        }?.passages.orEmpty()
     var base by mutableStateOf(loaded.content)
     var hash = loaded.hash
     var saveGuard=loaded.saveGuard
@@ -642,6 +648,13 @@ class Workspace(private val backgroundScope: kotlinx.coroutines.CoroutineScope? 
     private var startupPreview: StartupPreview? = null
     private var generation = UUID.randomUUID()
     val sourceNavigationEpoch:UUID get()=generation
+    internal var specificationMeasure by mutableStateOf(CoverageMetricChoice.Requirements)
+    internal var specificationVisit by mutableStateOf<SpecificationPassageKey?>(null)
+    internal var specificationTree by mutableStateOf<SpecificationTree?>(null)
+    fun specificationCount(path: String): Int? = specificationTree?.takeIf {
+        it.mount == sourceNavigationEpoch && it.metric == specificationMeasure
+    }?.counts?.get(path)
+
     private val loading = mutableMapOf<String,kotlinx.coroutines.Deferred<DocumentBuffer>>()
     private val newestOpen = mutableMapOf<String, Any>()
     val agent = AgentSession()

@@ -6,6 +6,7 @@ import androidx.compose.foundation.relocation.BringIntoViewRequester
 import androidx.compose.foundation.relocation.bringIntoViewRequester
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.tween
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.nativeCanvas
 import androidx.compose.ui.graphics.toArgb
@@ -43,6 +44,7 @@ import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.text.TextRange
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.input.key.*
 import androidx.compose.ui.input.pointer.PointerEventPass
@@ -1062,6 +1064,36 @@ private fun TextLayoutResult.previewBounds(at: Int, length: Int): Pair<Float, Fl
         }
     }
     val lexical = rebaseNativeTokens(highlighting.second.map { NativeLanguageSpan(it.first, it.last + 1, "keyword") }, highlighting.first, source)
+    val specificationPassages = buffer.currentSpecificationPassages
+    val specificationStarts = remember(specificationPassages) { specificationPassages.groupBy { it.first } }
+    val specificationRanges = remember<List<Pair<Int, Int>>>(source, specificationPassages) {
+        if (specificationPassages.isEmpty()) emptyList() else {
+            val boundaries = specificationPassages.flatMap { listOf(it.first, it.last + 1) }.toSet()
+            val offsets = HashMap<Int, Int>()
+            var line = 0
+            var offset = 0
+            while (offset <= source.length && offsets.size < boundaries.size) {
+                if (line in boundaries) offsets[line] = offset
+                val next = source.indexOf('\n', offset)
+                if (next < 0) break
+                offset = next + 1
+                line++
+            }
+            val ranges = specificationPassages.mapNotNull { row ->
+                offsets[row.first]?.let { it to (offsets[row.last + 1] ?: source.length) }
+            }.sortedBy { it.first }
+            buildList<Pair<Int, Int>> {
+                for (range in ranges) {
+                    val prior = lastOrNull()
+                    if (prior != null && range.first <= prior.second) {
+                        this[lastIndex] = prior.first to maxOf(prior.second, range.second)
+                    } else add(range)
+                }
+            }
+        }
+    }
+    val specificationWarmth = Color(0xFFBC7B24).copy(alpha = .09f)
+    val specificationMark = Color(0xFFB7731C)
     val wheelScale = with(LocalDensity.current) { 64.dp.toPx() }
     val nestedWheelRanges by rememberUpdatedState((tables.map { it.from to it.to } + diagrams.map { it.from to it.to }).mapNotNull { (from, to) ->
         val layout = textLayout ?: return@mapNotNull null
@@ -1148,7 +1180,20 @@ private fun TextLayoutResult.previewBounds(at: Int, length: Int): Pair<Float, Fl
                         if ((offset == 0 || source[offset - 1] == '\n') && offset - 1 !in presentation.proseBreaks) {
                             val logical = (if (inline.source == source) inlineLineAt(offset, inline.lineStarts) else source.take(offset).count { it == '\n' }) + 1
                             val baseline = layout.getLineBaseline(visual) - scroll.value + 8.dp.toPx()
+                            val specification = specificationStarts[logical - 1]?.firstOrNull()
+                            numberPaint.isFakeBoldText = specification != null
                             drawContext.canvas.nativeCanvas.drawText(logical.toString(), size.width - 6.dp.toPx(), baseline, numberPaint)
+                            numberPaint.isFakeBoldText = false
+                            if (specification != null) {
+                                val right = size.width - 6.dp.toPx()
+                                val left = right - numberPaint.measureText(logical.toString())
+                                val y = baseline + 2.dp.toPx()
+                                val effect = if (specification.status == "unknown")
+                                    androidx.compose.ui.graphics.PathEffect.dashPathEffect(floatArrayOf(1.dp.toPx(), 2.dp.toPx())) else null
+                                drawLine(numberColor, Offset(left, y), Offset(right, y), 1.dp.toPx(), pathEffect = effect)
+                                if (specification.status == "uncovered") drawLine(numberColor,
+                                    Offset(left, y + 2.dp.toPx()), Offset(right, y + 2.dp.toPx()), 1.dp.toPx())
+                            }
                             val mark = debug?.breakpoints?.get(buffer.file.path)?.firstOrNull { it.optInt("line", -1) == logical - 1 }
                             if (mark != null) {
                                 numberPaint.color = android.graphics.Color.RED
@@ -1394,8 +1439,20 @@ private fun TextLayoutResult.previewBounds(at: Int, length: Int): Pair<Float, Fl
                         buffer.snippets.inputParallel(typed) || buffer.replaceMultiple(typed)
                     } else false
                 }.drawWithContent {
-                    drawContent()
                     val layout = textLayout
+                    if (layout?.layoutInput?.text?.text == display) {
+                        for ((from, to) in specificationRanges) {
+                            val first = layout.getLineForOffset(editorDisplayOffset(from, replacements).coerceAtMost(display.length))
+                            val lastOffset = (editorDisplayOffset(to, replacements) - 1).coerceIn(0, display.length)
+                            val last = layout.getLineForOffset(lastOffset)
+                            val top = layout.getLineTop(first) - scroll.value
+                            val bottom = layout.getLineBottom(last) - scroll.value
+                            if (bottom > 0 && top < size.height && bottom > top) {
+                                drawRect(specificationWarmth, Offset(0f, top), Size(size.width, bottom - top))
+                            }
+                        }
+                    }
+                    drawContent()
                     if (layout?.layoutInput?.text?.text == display && blockLines.isNotEmpty()) {
                         val firstVisible = layout.getLineForVerticalPosition(scroll.value.toFloat())
                         val lastVisible = layout.getLineForVerticalPosition(scroll.value + size.height)
@@ -1573,6 +1630,12 @@ private fun TextLayoutResult.previewBounds(at: Int, length: Int): Pair<Float, Fl
                 }
                 val total = scroll.maxValue.toFloat() + scroll.viewportSize
                 if (total > 0) drawRect(color.copy(alpha = .15f), Offset(0f, scroll.value / total * size.height), Size(size.width, maxOf(4f, scroll.viewportSize / total * size.height)))
+                for (passage in specificationPassages) {
+                    val width = when (passage.status) { "uncovered" -> 6.dp; "unknown" -> 4.dp; else -> 2.dp }.toPx()
+                    val top = passage.first * size.height / lines.size
+                    val height = ((passage.last - passage.first + 1) * size.height / lines.size).coerceIn(2.dp.toPx(), 8.dp.toPx())
+                    drawRect(specificationMark, Offset(size.width - width, top), Size(width, height))
+                }
             }
             if (debug != null) NativeDebugRail(buffer, debug, textLayout, scroll, replacements, recorded, reviewPatch, recordedRun, recordedConstruction, patchCommentEngine, showRunTerminal)
             else if (buffer.startupObservation) Spacer(Modifier.width(30.dp))
@@ -1698,7 +1761,7 @@ private inline fun List<IntRange>.partitionPoint(before: (IntRange) -> Boolean):
     }
 }
 
-private data class CoveragePassage(
+internal data class CoveragePassage(
     val path: String, val first: Int, val last: Int, val hash: String, val prompt: RecordedPrompt?,
 ) {
     fun matches(source: String): Boolean {
@@ -1709,7 +1772,7 @@ private data class CoveragePassage(
 }
 
 private data class SpecificationCoverageNode(
-    val id: String, val title: String, val passage: CoveragePassage?, val anchorState: String,
+    val id: String, val title: String, val kind: String, val passage: CoveragePassage?, val anchorState: String,
 )
 
 private data class SpecificationCoverageEdge(
@@ -1736,7 +1799,26 @@ private data class CoverageDecision(
     val label get() = status.replace('-', ' ')
 }
 
-private enum class CoverageMetricChoice { Requirements, Specification, Review, Verification, Provenance }
+internal enum class CoverageMetricChoice(val title: String) {
+    Requirements("Requirements"), Specification("Specification"), Review("Human review"),
+    Verification("Verification"), Provenance("Provenance")
+}
+
+internal data class SpecificationPassageKey(val entry: String, val path: String, val first: Int, val last: Int)
+
+internal data class ProjectedSpecificationPassage(
+    val key: SpecificationPassageKey, val anchor: CoveragePassage, val status: String,
+) {
+    val first get() = anchor.first - 1
+    val last get() = anchor.last - 1
+}
+
+internal data class SpecificationCues(val path: String, val baseline: String, val passages: List<ProjectedSpecificationPassage>)
+internal data class SpecificationTree(val mount: java.util.UUID, val metric: CoverageMetricChoice, val counts: Map<String, Int>)
+internal data class SpecificationInspectionRequest(val entry: String, val revision: Long, val id: java.util.UUID = java.util.UUID.randomUUID())
+
+private data class SpecificationProjection(val passages: List<ProjectedSpecificationPassage>, val counts: Map<String, Int>)
+
 
 private data class SpecificationCoverageReading(
     val requirements: SpecificationCoverageMetric, val specification: SpecificationCoverageMetric,
@@ -1744,7 +1826,56 @@ private data class SpecificationCoverageReading(
     val verification: SpecificationCoverageMetric?, val provenance: SpecificationCoverageMetric?,
     val verificationEvidence: Map<String, org.json.JSONObject>, val provenanceEvidence: Map<String, org.json.JSONObject>,
     val nodes: Map<String, SpecificationCoverageNode>, val edges: List<SpecificationCoverageEdge>,
-)
+    val sources: Set<String>,
+) {
+    fun metric(choice: CoverageMetricChoice) = when (choice) {
+        CoverageMetricChoice.Requirements -> requirements
+        CoverageMetricChoice.Specification -> specification
+        CoverageMetricChoice.Review -> humanReview
+        CoverageMetricChoice.Verification -> verification
+        CoverageMetricChoice.Provenance -> provenance
+    }
+
+    fun project(choice: CoverageMetricChoice): SpecificationProjection {
+        val passages = mutableListOf<ProjectedSpecificationPassage>()
+        val counts = mutableMapOf<String, Int>()
+        val links = edges.filter {
+            it.claim == "explicit" || (it.claim == "derived" && it.relationship == "derives-from")
+        }.groupBy { if (it.relationship == "specifies") it.from else it.to }
+        val scopes = decisions.associateBy { it.id }
+        for ((entry, status) in metric(choice)?.rows.orEmpty()) {
+            val visited = mutableSetOf<String>()
+            val locations = mutableSetOf<SpecificationPassageKey>()
+            val paths = mutableSetOf<String>()
+            val pending = ArrayDeque<String>()
+            if (choice == CoverageMetricChoice.Review) pending.addAll(scopes[entry]?.affected.orEmpty())
+            pending.add(entry)
+            while (pending.isNotEmpty()) {
+                val id = pending.removeFirst()
+                if (!visited.add(id)) continue
+                val node = nodes[id] ?: continue
+                val anchor = node.passage
+                if (node.anchorState == "current" && anchor != null && anchor.prompt == null && anchor.path in sources) {
+                    val key = SpecificationPassageKey(entry, anchor.path, anchor.first, anchor.last)
+                    if (locations.add(key)) passages.add(ProjectedSpecificationPassage(key, anchor, status))
+                    val segments = anchor.path.split('/')
+                    for (depth in 1..segments.size) paths.add(segments.take(depth).joinToString("/"))
+                }
+                for (edge in links[id].orEmpty()) {
+                    if (edge.anchorState != "current" && !(status == "unknown" && edge.claim == "explicit")) continue
+                    when (edge.relationship) {
+                        "specifies" -> if (node.kind == "requirement") pending.add(edge.to)
+                        "implements" -> pending.add(edge.from)
+                        "verifies" -> if (choice == CoverageMetricChoice.Verification) pending.add(edge.from)
+                        "derives-from" -> if (node.kind == "implementation" && nodes[edge.from]?.kind == "implementation") pending.add(edge.from)
+                    }
+                }
+            }
+            for (path in paths) counts[path] = (counts[path] ?: 0) + 1
+        }
+        return SpecificationProjection(passages, counts)
+    }
+}
 
 private fun specificationCoverage(raw: org.json.JSONObject): SpecificationCoverageReading? {
     if (raw.getString("state") == "undeclared") return null
@@ -1772,7 +1903,7 @@ private fun specificationCoverage(raw: org.json.JSONObject): SpecificationCovera
     val nodes = List(nodeArray.length()) { index ->
         val item = nodeArray.getJSONObject(index)
         val node = item.getJSONObject("node")
-        SpecificationCoverageNode(node.getString("id"), node.getString("title"),
+        SpecificationCoverageNode(node.getString("id"), node.getString("title"), node.getString("kind"),
             node.optJSONObject("anchor")?.let(::passage), item.getString("anchor_state"))
     }.associateBy { it.id }
     val edgeArray = raw.getJSONArray("edges")
@@ -1802,37 +1933,53 @@ private fun specificationCoverage(raw: org.json.JSONObject): SpecificationCovera
         if (raw.optJSONObject("human_review") != null) metric("human_review") else null, decisions,
         if (raw.optJSONObject("verification") != null) metric("verification") else null,
         if (raw.optJSONObject("provenance") != null) metric("provenance") else null,
-        evidence("verification_evidence"), evidence("provenance_evidence"), nodes, edges)
+        evidence("verification_evidence"), evidence("provenance_evidence"), nodes, edges,
+        raw.optJSONObject("passage_sources")?.keys()?.asSequence()?.toSet().orEmpty())
 }
 
-// The optional popup can outlive a network reply. Admit attachment and
-// navigation only while the same saved editor, mount and popup still own it.
 @Composable private fun SpecificationCoverageInspection(workspace: Workspace, buffer: DocumentBuffer, tab: String) {
     val server = workspace.engine
     val path = buffer.file.path
     val revision = buffer.sourceRevision
+    val baseline = buffer.base
     val mount = workspace.sourceNavigationEpoch
-    val ready = server != null && !buffer.dirty && !buffer.startupObservation && !buffer.isUntitledDraft && !buffer.resourceDeleted
+    val observed = !buffer.startupObservation && !buffer.isUntitledDraft && !buffer.resourceDeleted
+    val ready = server != null && observed && !buffer.dirty
     var showing by remember(buffer, server, path, revision, mount) { mutableStateOf(false) }
     var owner by remember { mutableIntStateOf(0) }
-    var reading by remember { mutableStateOf<SpecificationCoverageReading?>(null) }
-    var notice by remember { mutableStateOf("") }
-    var metricChoice by remember { mutableStateOf(CoverageMetricChoice.Requirements) }
-    var selected by remember { mutableStateOf<String?>(null) }
+    var reading by remember(buffer, server, path, baseline, mount) { mutableStateOf<SpecificationCoverageReading?>(null) }
+    var notice by remember(buffer, server, path, baseline, mount) { mutableStateOf("") }
+    val metricChoice = workspace.specificationMeasure
+    var selected by remember(buffer, path, mount) { mutableStateOf<String?>(null) }
     var page by remember { mutableIntStateOf(0) }
+    val refresh = remember(buffer, path, mount) { kotlinx.coroutines.channels.Channel<Unit>(kotlinx.coroutines.channels.Channel.CONFLATED) }
 
-    fun active(intent: Int) = showing && owner == intent && workspace.engine === server &&
-        workspace.sourceNavigationEpoch == mount && workspace.bufferForTab(tab) === buffer &&
-        buffer.sourceRevision == revision && buffer.file.path == path && !buffer.dirty
+    fun live() = workspace.engine === server && workspace.sourceNavigationEpoch == mount &&
+        workspace.bufferForTab(tab) === buffer && buffer.base == baseline && buffer.file.path == path && !buffer.resourceDeleted
 
-    LaunchedEffect(showing, ready, buffer, server, path, revision, mount, owner) {
-        if (!ready || !showing || server == null) return@LaunchedEffect
-        val intent = owner
-        val source = buffer.text
-        val hash = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default) { debugHash(source) }
+    fun active(intent: Int) = showing && owner == intent && live() && buffer.sourceRevision == revision && !buffer.dirty
+
+    fun inspect(entry: String? = null) {
+        if (!ready || !live()) return
+        owner++
+        page = 0
+        selected = entry
+        showing = true
+    }
+
+    LaunchedEffect(buffer.specificationInspection) {
+        val request = buffer.specificationInspection ?: return@LaunchedEffect
+        buffer.specificationInspection = null
+        if (request.revision == revision) inspect(request.entry)
+    }
+
+    LaunchedEffect(observed, buffer, server, path, baseline, mount) {
+        if (!observed || server == null || !live()) return@LaunchedEffect
+        notice = "Reading coverage…"
+        val hash = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default) { debugHash(baseline) }
         val address = "/api/specification-coverage?path=" + java.net.URLEncoder.encode(path, "UTF-8")
         var freshness: String? = null
-        while (active(intent)) {
+        while (live()) {
             try {
                 val query = freshness?.let { address + "&since=" + java.net.URLEncoder.encode(it, "UTF-8") } ?: address
                 val response = server.request("GET", query)
@@ -1843,7 +1990,7 @@ private fun specificationCoverage(raw: org.json.JSONObject): SpecificationCovera
                     val parsed = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default) {
                         specificationCoverage(response)
                     }
-                    if (!active(intent)) return@LaunchedEffect
+                    if (!live()) return@LaunchedEffect
                     reading = parsed
                     freshness = response.optString("freshness_token").takeIf { !response.isNull("freshness_token") }
                     notice = if (parsed == null) "This workspace has no coverage declaration." else ""
@@ -1851,19 +1998,33 @@ private fun specificationCoverage(raw: org.json.JSONObject): SpecificationCovera
             } catch (error: kotlinx.coroutines.CancellationException) {
                 throw error
             } catch (error: Exception) {
-                if (!active(intent)) return@LaunchedEffect
-                val explanation = error.message ?: "Coverage is unavailable."
-                notice = if (reading == null) explanation else "Showing the last reading. " + explanation
+                if (!live()) return@LaunchedEffect
+                reading = null
+                notice = error.message ?: "Coverage is unavailable."
                 freshness = null
             }
-            kotlinx.coroutines.delay(1500)
+            if (kotlinx.coroutines.withTimeoutOrNull(1500) { refresh.receive() } != null) freshness = null
         }
     }
 
-    fun open(passage: CoveragePassage) {
+    var projection by remember(buffer, path, baseline, mount, metricChoice) { mutableStateOf<SpecificationProjection?>(null) }
+    LaunchedEffect(reading, metricChoice, path, baseline, mount) {
+        val graph = reading
+        val result = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default) { graph?.project(metricChoice) }
+        if (!live() || reading !== graph || workspace.specificationMeasure != metricChoice) return@LaunchedEffect
+        projection = result
+        buffer.specificationCues = result?.let { reading ->
+            SpecificationCues(path, baseline, reading.passages.filter { it.key.path == path })
+        }
+        workspace.specificationTree = result?.let { SpecificationTree(mount, metricChoice, it.counts) }
+    }
+
+    fun openAt(passage: CoveragePassage, visit: SpecificationPassageKey?) {
         val intent = owner
+        val observedGraph = reading
         workspace.viewModelScope.launch {
-            if (!active(intent)) return@launch
+            fun current() = active(intent) && reading === observedGraph
+            if (!current()) return@launch
             try {
                 val folder = passage.path.substringBeforeLast('/', "")
                 val file = workspace.workspaceFolder(folder)?.firstOrNull { it.path == passage.path && !it.dir }
@@ -1871,16 +2032,37 @@ private fun specificationCoverage(raw: org.json.JSONObject): SpecificationCovera
                 val target = workspace.loadBuffer(file)
                 val source = target.text
                 val matches = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default) { passage.matches(source) }
-                if (!active(intent)) return@launch
+                if (!current()) return@launch
                 check(matches && target.text == source) { "The evidence passage changed. Reopen coverage to refresh it." }
                 workspace.openSemanticLocation(SemanticLocation(languageURI(passage.path), passage.first - 1, 0),
-                    expectedSource = source, isCurrent = { active(intent) }, onRevealed = { showing = false })
+                    expectedSource = source, isCurrent = ::current, onRevealed = {
+                        if (visit != null) workspace.specificationVisit = visit
+                        showing = false
+                    })
             } catch (error: kotlinx.coroutines.CancellationException) {
                 throw error
             } catch (error: Exception) {
                 if (active(intent)) notice = error.message ?: "The evidence passage is unavailable."
             }
         }
+    }
+
+    fun open(passage: CoveragePassage) = openAt(passage, null)
+
+    fun navigate(direction: Int) {
+        val passages = projection?.passages.orEmpty()
+        if (passages.isEmpty()) return
+        val found = passages.indexOfFirst { it.key == workspace.specificationVisit }
+        val start = if (found >= 0 || direction == 1) found else 0
+        val target = passages[(start + direction + passages.size) % passages.size]
+        openAt(target.anchor, target.key)
+    }
+
+    fun choose(choice: CoverageMetricChoice) {
+        workspace.specificationMeasure = choice
+        workspace.specificationVisit = null
+        selected = null
+        page = 0
     }
 
     fun record(decision: CoverageDecision, action: String, reason: String, proposal: String) {
@@ -1896,7 +2078,7 @@ private fun specificationCoverage(raw: org.json.JSONObject): SpecificationCovera
                 .put("expected_head", decision.head ?: org.json.JSONObject.NULL)
             try {
                 workspace.recordCoverageDecision(command, id)
-                if (active(intent)) owner++
+                if (active(intent)) refresh.trySend(Unit)
             } catch (error: kotlinx.coroutines.CancellationException) {
                 throw error
             } catch (error: Exception) {
@@ -1906,13 +2088,15 @@ private fun specificationCoverage(raw: org.json.JSONObject): SpecificationCovera
     }
 
     Box {
-        if (ready) PaneStatusAction("Coverage", "Specification coverage") {
-            owner++
-            page = 0
-            selected = null
-            reading = null
-            notice = "Reading coverage…"
-            showing = true
+        val metric = reading?.metric(metricChoice)?.takeIf { ready }
+        val total = metric?.let { it.covered.size + it.uncovered.size + if (metricChoice == CoverageMetricChoice.Provenance) it.unknown.size else 0 }
+        Row(Modifier.heightIn(min = 26.dp).wrapContentHeight().clickable(enabled = ready, role = Role.Button) { inspect() }
+            .semantics {
+                contentDescription = "Specification coverage"
+                stateDescription = metric?.title(metricChoice.title, metricChoice == CoverageMetricChoice.Provenance).orEmpty()
+            }, verticalAlignment = Alignment.CenterVertically) {
+            PaneStatusText("◌")
+            PaneStatusText(if (metric == null) "" else " ${metric.covered.size}/$total", Modifier.width(32.dp))
         }
         DropdownMenu(expanded = showing && ready, onDismissRequest = { showing = false }) {
             Column(Modifier.widthIn(max = 320.dp).padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -1920,25 +2104,29 @@ private fun specificationCoverage(raw: org.json.JSONObject): SpecificationCovera
                 if (notice.isNotEmpty()) Text(notice)
                 reading?.let { graph ->
                     FilterChip(selected = metricChoice == CoverageMetricChoice.Requirements,
-                        onClick = { metricChoice = CoverageMetricChoice.Requirements; selected = null; page = 0 },
+                        onClick = { choose(CoverageMetricChoice.Requirements) },
                         label = { Text(graph.requirements.title("Requirements")) })
                     FilterChip(selected = metricChoice == CoverageMetricChoice.Specification,
-                        onClick = { metricChoice = CoverageMetricChoice.Specification; selected = null; page = 0 },
+                        onClick = { choose(CoverageMetricChoice.Specification) },
                         label = { Text(graph.specification.title("Specification")) })
                     graph.humanReview?.let { review ->
                         FilterChip(selected = metricChoice == CoverageMetricChoice.Review,
-                            onClick = { metricChoice = CoverageMetricChoice.Review; selected = null; page = 0 },
+                            onClick = { choose(CoverageMetricChoice.Review) },
                             label = { Text(review.title("Human review")) })
                     }
                     graph.verification?.let { checks ->
                         FilterChip(selected = metricChoice == CoverageMetricChoice.Verification,
-                            onClick = { metricChoice = CoverageMetricChoice.Verification; selected = null; page = 0 },
+                            onClick = { choose(CoverageMetricChoice.Verification) },
                             label = { Text(checks.title("Verification")) })
                     }
                     graph.provenance?.let { provenance ->
                         FilterChip(selected = metricChoice == CoverageMetricChoice.Provenance,
-                            onClick = { metricChoice = CoverageMetricChoice.Provenance; selected = null; page = 0 },
+                            onClick = { choose(CoverageMetricChoice.Provenance) },
                             label = { Text(provenance.title("Provenance", includeUnknown = true)) })
+                    }
+                    if (!projection?.passages.isNullOrEmpty()) Row {
+                        TextButton(onClick = { navigate(-1) }) { Text("Previous passage") }
+                        TextButton(onClick = { navigate(1) }) { Text("Next passage") }
                     }
                     when (metricChoice) {
                         CoverageMetricChoice.Verification ->
@@ -2417,10 +2605,18 @@ private fun specificationCoverage(raw: org.json.JSONObject): SpecificationCovera
                     drawLine(guide, Offset(x, y), Offset(11.dp.toPx(), y), 1.dp.toPx())
                 }
             }.padding(start = if (nested) 12.dp else 0.dp)) {
-                if (node.dir) {
-                    Text((if (expanded) "▾ " else "▸ ") + node.name, fontSize = 13.sp, modifier = Modifier.fillMaxWidth().clickable { expanded = !expanded }.padding(vertical = 4.dp))
-                    if (expanded) FileRows(node.children, workspace, nested = true)
-                } else Text(node.name, fontSize = 13.sp, modifier = Modifier.fillMaxWidth().clickable { scope.launch { workspace.open(node) } }.padding(vertical = 4.dp))
+                val count = workspace.specificationCount(node.path)
+                Row(Modifier.fillMaxWidth().clickable {
+                    if (node.dir) expanded = !expanded else scope.launch { workspace.open(node) }
+                }.padding(vertical = 4.dp).semantics {
+                    if (count != null) stateDescription = "$count matching coverage " + if (count == 1) "entry" else "entries"
+                }) {
+                    val prefix = if (node.dir) { if (expanded) "▾ " else "▸ " } else ""
+                    Text(prefix + node.name, fontSize = 13.sp, modifier = Modifier.weight(1f))
+                    Text(count?.toString().orEmpty(), color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        fontSize = 12.sp, modifier = Modifier.width(20.dp).clearAndSetSemantics {}, textAlign = TextAlign.End)
+                }
+                if (node.dir && expanded) FileRows(node.children, workspace, nested = true)
             }
         }
     }
@@ -2513,6 +2709,7 @@ private class ConstructionDisclosure(val line: Int) {
     }
     val display = editorDisplay(source, replacements)
     val coverageLines=buffer.coverageRows().associateBy {it.line}
+    val specificationLines = buffer.currentSpecificationPassages.groupBy { it.first }
     val testLines=buffer.sourceTestRows().map {it.first}.toSet()
     val git = buffer.gitComparison?.takeIf { it.path == buffer.file.path && !buffer.resourceDeleted }
     val revision = buffer.sourceRevision
@@ -2578,6 +2775,14 @@ private class ConstructionDisclosure(val line: Int) {
                                     }
                                 }
                             }
+                        }
+                    }))
+                }
+                specificationLines[line]?.firstOrNull()?.let { passage ->
+                    val glyph = when (passage.status) { "uncovered" -> "!"; "unknown" -> "?"; else -> "✓" }
+                    actions.add(Triple(glyph, "Inspect specification evidence, ${passage.status}", {
+                        if (buffer.sourceRevision == revision && buffer.currentSpecificationPassages.any { it.key == passage.key }) {
+                            buffer.specificationInspection = SpecificationInspectionRequest(passage.key.entry, revision)
                         }
                     }))
                 }
