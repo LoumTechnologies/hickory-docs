@@ -319,6 +319,10 @@ fn with_args(path: PathBuf, args: &[&str]) -> Vec<String> {
 /// Keep provider state under the actual analysis root, even when discovery
 /// found the executable in a different project or in a global installation.
 pub fn bind_workspace(command: &mut Vec<String>, root: &Path, options: &mut Option<serde_json::Value>) {
+    if command.first().is_some_and(|exe| is_vbnet_server(Path::new(exe))) {
+        options.get_or_insert_with(vbnet_options);
+        return;
+    }
     let is_fsac = command.first().and_then(|exe| Path::new(exe).file_stem())
         .and_then(|name| name.to_str())
         .is_some_and(|name| name.eq_ignore_ascii_case("fsautocomplete"));
@@ -354,11 +358,23 @@ fn fsautocomplete_options() -> serde_json::Value {
     serde_json::json!({"AutomaticWorkspaceInit": true})
 }
 
+fn is_vbnet_server(path: &Path) -> bool {
+    let Some(file_name) = path.file_name().and_then(|name| name.to_str()) else {
+        return false;
+    };
+    let file_name = file_name.to_ascii_lowercase();
+    let executable = file_name.strip_suffix(".exe").or_else(|| file_name.strip_suffix(".cmd"))
+        .unwrap_or(&file_name);
+    matches!(executable, "vbnet.languageserver" | "vbnet-ls")
+}
+
+fn vbnet_options() -> serde_json::Value {
+    serde_json::json!({"workspace": {"projectSearchPaths": ["."]}})
+}
+
 fn init_options(bin: &str, discovered: &Path, root: &Path) -> Option<serde_json::Value> {
-    // The default scans ancestors recursively for projects. Keep that work
-    // inside the analysis workspace, including one populated by literate files.
-    if matches!(bin, "VbNet.LanguageServer" | "vbnet-ls") {
-        return Some(serde_json::json!({"workspace": {"projectSearchPaths": ["."]}}));
+    if is_vbnet_server(Path::new(bin)) {
+        return Some(vbnet_options());
     }
     if bin == "fsautocomplete" {
         return Some(fsautocomplete_options());
@@ -565,6 +581,20 @@ mod tests {
             } else {
                 assert_eq!(found.command.len(), 1, "{:?}", found.command);
             }
+        }
+    }
+
+    #[test]
+    fn configured_visual_basic_server_uses_the_same_project_search_as_discovery() {
+        let root = tempfile::tempdir().unwrap();
+        for executable in ["VbNet.LanguageServer", "VbNet.LanguageServer.exe", "vbnet-ls", "vbnet-ls.cmd"] {
+            let program = root.path().join("tools").join(executable);
+            let mut command = vec![program.to_string_lossy().into_owned(), "--stdio".into()];
+            let configured = command.clone();
+            let mut options = None;
+            bind_workspace(&mut command, root.path(), &mut options);
+            assert_eq!(options, Some(serde_json::json!({"workspace": {"projectSearchPaths": ["."]}})));
+            assert_eq!(command, configured);
         }
     }
 
