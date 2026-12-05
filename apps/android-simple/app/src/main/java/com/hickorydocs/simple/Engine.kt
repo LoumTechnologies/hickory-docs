@@ -1129,9 +1129,9 @@ class NativeDebugger(private val engine: Engine, private val scope: CoroutineSco
         if(runSourceHashes[path]!=hash)return
         breakpointModel.admit(source,event,session,request,hash)
     }
-    fun toggle(buffer:DocumentBuffer,line:Int,condition:String?=null){
+    fun toggle(buffer:DocumentBuffer,line:Int,condition:String?=null,hitCondition:String?=null,logMessage:String?=null){
         registerSource(buffer);val source=sourceSnapshot(buffer)
-        val intent=try{breakpointModel.toggle(source,line,condition)}catch(error:Exception){message=error.message.orEmpty();return}
+        val intent=try{breakpointModel.toggle(source,line,condition,hitCondition,logMessage)}catch(error:Exception){message=error.message.orEmpty();return}
         val connection=epoch;val session=sessionID
         scope.launch{
             val hash=kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default){debugHash(source.text)}

@@ -7006,6 +7006,8 @@ struct NativeDebugInspector: View, Identifiable {
     @State private var expressionValue = ""
     @State private var breakpointPage = 0
     @State private var modulePage = 0
+    @State private var sourceHitCondition: String?
+    @State private var sourceLogMessage: String?
     @State private var exceptionConditionDrafts: [String: String] = [:]
 
     var sourceCurrent: Bool { recordedDebug?.current() ?? true }
@@ -7144,6 +7146,29 @@ struct NativeDebugInspector: View, Identifiable {
             if showsSession, code, debug.capabilities["conditional_breakpoints"] as? Bool == true {
                 TextField("Breakpoint condition", text: $condition)
                 Button("Apply condition", systemImage: "checkmark") { debug.toggle(buffer, line: line, condition: condition) }
+            }
+            if showsSession, code {
+                let mark = debug.breakpointMarkers(buffer).first { ($0["line"] as? Int) == line }
+                if debug.capabilities["hit_conditional_breakpoints"] as? Bool == true {
+                    let active = mark?["hit_condition"] as? String
+                    let value = sourceHitCondition ?? active ?? ""
+                    TextField("Breakpoint hit condition", text: Binding(
+                        get: { sourceHitCondition ?? active ?? "" }, set: { sourceHitCondition = $0 }
+                    ))
+                    Button("Apply hit condition") { debug.toggle(buffer, line: line, hitCondition: value) }
+                        .disabled(value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && active == nil)
+                        .onChange(of: active) { _, _ in sourceHitCondition = nil }
+                }
+                if debug.capabilities["log_points"] as? Bool == true {
+                    let active = mark?["log_message"] as? String
+                    let value = sourceLogMessage ?? active ?? ""
+                    TextField("Breakpoint log message", text: Binding(
+                        get: { sourceLogMessage ?? active ?? "" }, set: { sourceLogMessage = $0 }
+                    ))
+                    Button("Apply log message") { debug.toggle(buffer, line: line, logMessage: value) }
+                        .disabled(value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && active == nil)
+                        .onChange(of: active) { _, _ in sourceLogMessage = nil }
+                }
             }
             if showsSession, !debug.exceptionFilterChoices.isEmpty {
                 Text("Break on exceptions").font(.caption)

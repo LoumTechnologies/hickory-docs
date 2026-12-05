@@ -1309,7 +1309,16 @@ private struct NativeDebugFrameVariables:Decodable {
     private var retainedBreakpointIntents:[Data:[[String:Any]]]=[:]
     func retainedBreakpointReading(_ path:String)->[String] {
         let key=Data(path.utf8)
-        func render(_ mark:[String:Any],earlier:Bool)->String {let raw=mark["source_hash"] as? String ?? "";let hash=raw.range(of:"^[0-9a-f]{64}$",options:.regularExpression) != nil ? String(raw.prefix(8)):"hash unconfirmed";return "\(earlier ? "Earlier":"Retained") source \(hash): line \((mark["line"] as? Int ?? 0)+1)"+((mark["condition"] as? String).map{" if \($0)"} ?? "")}
+        func render(_ mark: [String: Any], earlier: Bool) -> String {
+            let raw = mark["source_hash"] as? String ?? ""
+            let hash = raw.range(of: "^[0-9a-f]{64}$", options: .regularExpression) != nil
+                ? String(raw.prefix(8)) : "hash unconfirmed"
+            let label = earlier ? "Earlier" : "Retained"
+            let line = (mark["line"] as? Int ?? 0) + 1
+            let details = [("condition", " if "), ("hit_condition", " · hit "), ("log_message", " · log ")]
+                .compactMap { key, prefix in (mark[key] as? String).map { prefix + $0 } }.joined()
+            return "\(label) source \(hash): line \(line)" + details
+        }
         let previous=(retainedBreakpointIntents[key] ?? []).map{render($0,earlier:true)}
         let same=breakpointBuffers[key]?.buffer.map{buffer in intentOwners[key]==buffer.id&&intentSources[key].map{exactUTF8($0,buffer.text)}==true} ?? false
         let current=breakpointIntents(path).map{mark->String in var row=mark;if let source=intentSources[key],boundSources[key].map({exactUTF8($0,source)})==true,let hash=sourceHashes[key]{row["source_hash"]=hash};return render(row,earlier:!same)}
@@ -2206,7 +2215,7 @@ private struct NativeDebugFrameVariables:Decodable {
         adapterSources.retire();let id=UUID().uuidString;threadRequest=NativeDebugThreadRequest(id:id,stop:stop,thread:thread);threadBusy=true;threadNotice="Requesting the selected thread’s stopped stack…"
         send(["op":"select_thread","session":sessionID,"thread":thread,"stop":stop,"request_id":id])
     }
-    private func breakpointIntents(_ path:String)->[[String:Any]] {(breakpoints[path] ?? []).map{mark in var clean:[String:Any]=["line":mark["line"] ?? 0];if let condition=mark["condition"] as? String{clean["condition"]=condition};return clean}}
+    private func breakpointIntents(_ path:String)->[[String:Any]] {(breakpoints[path] ?? []).map{mark in var clean:[String:Any]=["line":mark["line"] ?? 0];for key in ["condition", "hit_condition", "log_message"] {clean[key]=mark[key] as? String};return clean}}
     private func launchBreakpointIntents(_ path: String) -> [[String: Any]] {
         let intentions = breakpointIntents(path)
         guard let recordedLaunch, exactUTF8(path, owner) else { return intentions }
@@ -2254,25 +2263,34 @@ private struct NativeDebugFrameVariables:Decodable {
         }
         return true
     }
-    func toggle(_ buffer:DocumentBuffer,line:Int,condition:String?=nil) {
+    func toggle(_ buffer:DocumentBuffer,line:Int,condition:String?=nil,hitCondition:String?=nil,logMessage:String?=nil) {
         guard acceptsBreakpointPath(buffer.file.path) else { return }
         guard line>=0,line<buffer.text.components(separatedBy:"\n").count else{breakpointNotice="Breakpoint position is outside current source.";return}
         let key=Data(buffer.file.path.utf8)
         if intentOwners[key] != buffer.id,!breakpointIntents(buffer.file.path).isEmpty {retainedBreakpointIntents[key]=Array(((retainedBreakpointIntents[key] ?? [])+breakpointIntents(buffer.file.path).map{mark in var item=mark;item["source_hash"]=intentSources[key].map(nativeSourceHash) ?? "unknown";return item}).suffix(4096));breakpoints[buffer.file.path]=[];intentSources.removeValue(forKey:key)}
         intentOwners[key]=buffer.id;breakpointBuffers[key]=NativeDebugBufferRef(buffer)
         if sourceIdentities[key]==nil,sourceNamespace==launchNamespace,let proof=exactUTF8(buffer.file.path,owner) ? launchBoundHash:sourceHashes[key] {_ = admitSourceReading(buffer,path:buffer.file.path,proof:proof)}
-        toggle(buffer.file.path,line:line,condition:condition,source:buffer.text,writable:!buffer.dirty && !buffer.saving && !buffer.resourceDeleted)
+        toggle(buffer.file.path,line:line,condition:condition,source:buffer.text,writable:!buffer.dirty && !buffer.saving && !buffer.resourceDeleted,hitCondition:hitCondition,logMessage:logMessage)
     }
-    func toggle(_ path:String,line:Int,condition:String?=nil,source:String?=nil,writable:Bool=true) {
+    func toggle(_ path:String,line:Int,condition:String?=nil,source:String?=nil,writable:Bool=true,hitCondition:String?=nil,logMessage:String?=nil) {
         guard acceptsBreakpointPath(path) else { return }
         guard line>=0,line<=Int(Int32.max) else{breakpointNotice="Invalid breakpoint coordinate refused; current intentions are retained.";return};let key=Data(path.utf8);let text=source
-        if text==nil {var unknown:[String:Any]=["line":line,"source_hash":"unknown"];if let condition{unknown["condition"]=condition};retainedBreakpointIntents[key]=Array(((retainedBreakpointIntents[key] ?? [])+[unknown]).suffix(4096));breakpointNotice="Unbound path-only intention retained. Place it explicitly on current source; no coordinates were sent.";return}
+        if text==nil {var unknown:[String:Any]=["line":line,"source_hash":"unknown"];if let condition{unknown["condition"]=condition};if let hitCondition{unknown["hit_condition"]=hitCondition};if let logMessage{unknown["log_message"]=logMessage};retainedBreakpointIntents[key]=Array(((retainedBreakpointIntents[key] ?? [])+[unknown]).suffix(4096));breakpointNotice="Unbound path-only intention retained. Place it explicitly on current source; no coordinates were sent.";return}
         if let text,line>=text.components(separatedBy:"\n").count {breakpointNotice="Breakpoint position is outside the captured source. Current intentions are retained.";return}
         if let text,let buffer=breakpointBuffers[key]?.buffer,(!exactUTF8(buffer.file.path,path) || !exactUTF8(buffer.text,text)){breakpointNotice="Stale breakpoint source/ownership refused. Current intentions and editor text are retained.";return}
         if let text,!breakpointIntents(path).isEmpty,intentSources[key].map({!exactUTF8($0,text)}) ?? true {let previous=intentSources[key];retainedBreakpointIntents[key]=Array(((retainedBreakpointIntents[key] ?? [])+breakpointIntents(path).map{mark in var retained=mark;retained["source_hash"]=previous.map(nativeSourceHash) ?? "unknown";return retained}).suffix(4096));breakpoints[path]=[];breakpointNotice="Earlier source breakpoint intentions remain readable; place new intentions explicitly on current text."};if let text{intentSources[key]=text}
         let bound=boundSources[key].flatMap{saved in text.map{exactUTF8(saved,$0)}} ?? false
         let index=(breakpoints[path] ?? []).firstIndex{$0["line"] as? Int==line} ?? (bound ? (breakpoints[path] ?? []).firstIndex{$0["display_line"] as? Int==line}:nil)
-        var held=breakpoints[path] ?? [];if let index {if let condition{held[index]["condition"]=condition}else{held.remove(at:index)}}else{var mark:[String:Any]=["line":line];if let condition{mark["condition"]=condition};held.append(mark)}
+        var held = breakpoints[path] ?? []
+        if let index, condition == nil, hitCondition == nil, logMessage == nil {
+            held.remove(at: index)
+        } else {
+            var mark: [String: Any] = index.map { held[$0] } ?? ["line": line]
+            for (key, value) in [("condition", condition), ("hit_condition", hitCondition), ("log_message", logMessage)] {
+                if let value { mark[key] = value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : value }
+            }
+            if let index { held[index] = mark } else { held.append(mark) }
+        }
         if let recordedLaunch, exactUTF8(path, owner), active, !recordedLaunch.fence.contains(line) {
             breakpoints[path] = held
             breakpointNotice = "Breakpoint retained for another fence in this message. It will bind only if you launch that fence."

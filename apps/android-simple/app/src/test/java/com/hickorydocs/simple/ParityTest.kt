@@ -1925,6 +1925,35 @@ class NativeDebugTest {
         model.request(source,"session","refused");assertFalse(model.refuse("other","refused","wrong session"));assertFalse(model.refuse("session","old","held refusal"));assertTrue(model.refuse("session","refused","provider refused"));assertEquals("refused",model.rows(source,"session",hash).single().getString("state"));assertTrue(model.notice(source,"session",hash).contains("provider refused"));assertFalse(model.refuse("session","refused","duplicate"))
         model.readdress(source.copy(path="renamed.py"));assertTrue(model.rows(source,"session",hash).isEmpty());assertTrue(model.receipts.isEmpty())
     }
+    @Test fun lineBreakpointOptionsKeepTheOriginalSourceCoordinate() = kotlinx.coroutines.runBlocking {
+        threadDebugger { debug, requests ->
+            val buffer = debug.sourceEditor("main.py")!!
+            debug.toggle(buffer, 0, condition = "value > 0")
+            withTimeout(3000) { while (requests.last().optString("op") != "breakpoints") delay(10) }
+            val first = requests.last()
+            debug.receive(JSONObject(first.toString()).put("event", "breakpoints").put("breakpoints",
+                org.json.JSONArray().put(JSONObject().put("line", 0).put("moved_to", 1).put("state", "bound"))))
+            debug.toggle(buffer, 1, hitCondition = "3")
+            withTimeout(3000) { while (requests.last() === first) delay(10) }
+            val second = requests.last()
+            val moved = second.getJSONArray("breakpoints").getJSONObject(0)
+            assertEquals(0, moved.getInt("line"))
+            assertEquals("value > 0", moved.getString("condition"))
+            assertEquals("3", moved.getString("hit_condition"))
+            debug.toggle(buffer, 0, logMessage = "value = {value}")
+            withTimeout(3000) { while (requests.last() === second) delay(10) }
+            val third = requests.last()
+            val logged = third.getJSONArray("breakpoints").getJSONObject(0)
+            assertEquals("3", logged.getString("hit_condition"))
+            assertEquals("value = {value}", logged.getString("log_message"))
+            debug.toggle(buffer, 0, logMessage = "")
+            withTimeout(3000) { while (requests.last() === third) delay(10) }
+            val cleared = requests.last().getJSONArray("breakpoints").getJSONObject(0)
+            assertEquals("3", cleared.getString("hit_condition"))
+            assertFalse(cleared.has("log_message"))
+        }
+    }
+
     @Test fun breakpointFailureRetiresAllBoundAndPendingAuthorityWithoutLosingPause()=kotlinx.coroutines.runBlocking{
         threadDebugger{debug,_->
             debug.receive(threadStop(5,10,100));val frames=debug.frames;val model=debug.breakpointModel

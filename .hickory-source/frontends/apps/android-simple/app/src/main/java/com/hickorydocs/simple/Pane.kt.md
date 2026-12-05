@@ -3266,7 +3266,7 @@ private class ConstructionDisclosure(val line: Int) {
                             val retained=debug.breakpointReadingPage(buffer,retainedPage)
                             if(retained.total>0){Text("Retained breakpoint intentions · ${retained.total}",fontSize=12.sp);Text("Readonly source wishes; they do not authorize changed-source coordinates. Earlier history retains the latest 32 snapshot groups in memory.",fontSize=11.sp)
                                 if(retained.total>64)Row{WithDisabledReason(if (retained.page <= 0) "You’re on the first page." else null) { available -> TextButton(enabled = available,onClick={retainedPage=retained.page-1}){Text("Previous intentions")} };Text("${retained.page+1} / ${(retained.total+63)/64}",fontSize=11.sp);WithDisabledReason(if ((retained.page+1)*64 >= retained.total) "You’re on the last page." else null) { available -> TextButton(enabled = available,onClick={retainedPage=retained.page+1}){Text("Next intentions")} }}
-                                retained.rows.forEach{row->androidx.compose.foundation.text.selection.SelectionContainer{Text("${if(row.historical)"Earlier" else "Retained"} source ${row.path} · ${row.hash?.take(8) ?: "hash unconfirmed"} · line ${row.line+1}"+(row.condition?.let{" if $it"} ?: ""),fontSize=12.sp)}}
+                                retained.rows.forEach{row->androidx.compose.foundation.text.selection.SelectionContainer{Text("${if(row.historical)"Earlier" else "Retained"} source ${row.path} · ${row.hash?.take(8) ?: "hash unconfirmed"} · line ${row.line+1}"+(row.condition?.let{" if $it"} ?: "")+(row.hitCondition?.let{" · hit $it"} ?: "")+(row.logMessage?.let{" · log $it"} ?: ""),fontSize=12.sp)}}
                             }
                             debug.breakpointModel.intents[buffer.debugIdentity]?.let{intent->if(intent.source.text!=buffer.text||intent.source.path!=buffer.file.path){WithDisabledReason(if (debug.active) "Stop the current debugger session first." else null) { available -> TextButton(enabled = available,onClick={debug.discardBreakpointIntentions(buffer)}){Text("Archive earlier intentions")} }}}
                             if (buffer.dirty) Text("Save edited text before launching. Values belong to the source that ran.", fontSize = 12.sp)
@@ -3466,6 +3466,24 @@ private class ConstructionDisclosure(val line: Int) {
                             if (debug.capabilities.optBoolean("conditional_breakpoints") && (recorded == null || codeHere)) {
                                 OutlinedTextField(value = condition, onValueChange = { condition = it }, label = { Text("Breakpoint condition") })
                                 TextButton(onClick = { debug.toggle(buffer, line, condition) }) { Text("✓ Apply condition") }
+                            }
+                            if ((recorded == null || codeHere) &&
+                                (debug.capabilities.optBoolean("hit_conditional_breakpoints") || debug.capabilities.optBoolean("log_points"))) {
+                                val mark = debug.breakpointRows(buffer).firstOrNull { it.optInt("line", -1) == line }
+                                if (debug.capabilities.optBoolean("hit_conditional_breakpoints")) {
+                                    val active = mark?.opt("hit_condition") as? String
+                                    var hit by remember(buffer.debugIdentity, line, active) { mutableStateOf(active.orEmpty()) }
+                                    OutlinedTextField(hit, { hit = it }, label = { Text("Breakpoint hit condition") }, singleLine = true)
+                                    TextButton(enabled = hit.isNotBlank() || active != null,
+                                        onClick = { debug.toggle(buffer, line, hitCondition = hit) }) { Text("Apply hit condition") }
+                                }
+                                if (debug.capabilities.optBoolean("log_points")) {
+                                    val active = mark?.opt("log_message") as? String
+                                    var log by remember(buffer.debugIdentity, line, active) { mutableStateOf(active.orEmpty()) }
+                                    OutlinedTextField(log, { log = it }, label = { Text("Breakpoint log message") }, singleLine = true)
+                                    TextButton(enabled = log.isNotBlank() || active != null,
+                                        onClick = { debug.toggle(buffer, line, logMessage = log) }) { Text("Apply log message") }
+                                }
                             }
                             NativeAdapterSourceView(debug,adapterInspection)
                             if (debug.status == "paused") {

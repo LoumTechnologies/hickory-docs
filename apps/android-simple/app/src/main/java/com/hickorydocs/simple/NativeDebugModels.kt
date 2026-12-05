@@ -24,7 +24,7 @@ data class NativeBreakpointIntent(val source:NativeSourceSnapshot,val revision:L
 data class NativeBreakpointRequest(val identity:String,val path:String,val text:String,val revision:Long,val hash:String,val session:String,val request:String)
 data class NativeBreakpointReceipt(val request:NativeBreakpointRequest,val marks:List<JSONObject>)
 data class NativeBreakpointReading(val identity:String,val path:String,val revision:Long,val hash:String?,val marks:List<JSONObject>,val historical:Boolean)
-data class NativeBreakpointReadingLine(val identity:String,val path:String,val revision:Long,val hash:String?,val historical:Boolean,val line:Int,val condition:String?)
+data class NativeBreakpointReadingLine(val identity:String,val path:String,val revision:Long,val hash:String?,val historical:Boolean,val line:Int,val condition:String?,val hitCondition:String?,val logMessage:String?)
 data class NativeBreakpointReadingPage(val total:Int,val page:Int,val rows:List<NativeBreakpointReadingLine>)
 
 class NativeBreakpointModel {
@@ -43,16 +43,26 @@ class NativeBreakpointModel {
  fun readingPage(source:NativeSourceSnapshot,requested:Int):NativeBreakpointReadingPage {
   val groups=history.filter{it.identity==source.identity||it.path==source.path}+intents.values.filter{it.source.identity==source.identity||it.source.path==source.path}.map{NativeBreakpointReading(it.source.identity,it.source.path,it.revision,it.hash,it.marks,!matches(it,source))}
   val total=groups.sumOf{it.marks.size};val page=requested.coerceIn(0,maxOf(0,(total-1)/64));var offset=0;val rows=mutableListOf<NativeBreakpointReadingLine>()
-  for(group in groups){val first=maxOf(0,page*64-offset);val last=minOf(group.marks.size,(page+1)*64-offset);for(index in first until last){val mark=group.marks[index];rows.add(NativeBreakpointReadingLine(group.identity,group.path,group.revision,group.hash,group.historical,mark.optInt("line"),mark.opt("condition") as? String))};offset+=group.marks.size;if(offset>=(page+1)*64)break};return NativeBreakpointReadingPage(total,page,rows)
+  for(group in groups){val first=maxOf(0,page*64-offset);val last=minOf(group.marks.size,(page+1)*64-offset);for(index in first until last){val mark=group.marks[index];rows.add(NativeBreakpointReadingLine(group.identity,group.path,group.revision,group.hash,group.historical,mark.optInt("line"),mark.opt("condition") as? String,mark.opt("hit_condition") as? String,mark.opt("log_message") as? String))};offset+=group.marks.size;if(offset>=(page+1)*64)break};return NativeBreakpointReadingPage(total,page,rows)
  }
  fun matches(intent:NativeBreakpointIntent,source:NativeSourceSnapshot)=intent.source.identity==source.identity&&intent.source.path==source.path&&intent.source.text==source.text&&source.writable
- fun toggle(source:NativeSourceSnapshot,line:Int,condition:String?=null):NativeBreakpointIntent {
+ fun toggle(source:NativeSourceSnapshot,line:Int,condition:String?=null,hitCondition:String?=null,logMessage:String?=null):NativeBreakpointIntent {
   require(source.writable&&line>=0&&line<source.text.split('\n').size){"Choose a writable source line before setting a breakpoint."}
   val original=intents[source.identity];val previous=original?.takeIf{matches(it,source)}
   if(original!=null&&previous==null)archive(original)
   val requested=receipts[source.identity]?.takeIf{it.request.revision==previous?.revision}?.marks?.firstOrNull{it.optInt("line",-1)==line}?.optInt("requested_line",line) ?: line
   val marks=previous?.marks.orEmpty().map{JSONObject(it.toString())}.toMutableList();val index=marks.indexOfFirst{it.optInt("line",-1)==requested}
-  if(index>=0){if(condition==null)marks.removeAt(index) else marks[index]=JSONObject().put("line",requested).put("condition",condition)}else marks.add(JSONObject().put("line",line).apply{if(condition!=null)put("condition",condition)})
+  if(index>=0 && condition==null && hitCondition==null && logMessage==null) {
+      marks.removeAt(index)
+  } else {
+      val mark = marks.getOrNull(index) ?: JSONObject().put("line", requested)
+      for ((key, value) in listOf("condition" to condition, "hit_condition" to hitCondition, "log_message" to logMessage)) {
+          if (value != null) {
+              if (value.isBlank()) mark.remove(key) else mark.put(key, value)
+          }
+      }
+      if (index < 0) marks.add(mark)
+  }
   require(marks.size<=4096){"Too many breakpoint intentions for one source; earlier wishes are retained."}
   val next=NativeBreakpointIntent(source,++revision,marks,previous?.hash);refusals=refusals-source.identity;intents=intents+(source.identity to next);receipts=receipts-source.identity;pending.remove(source.identity);return next
  }
