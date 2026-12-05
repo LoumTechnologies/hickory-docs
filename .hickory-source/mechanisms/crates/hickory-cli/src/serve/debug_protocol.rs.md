@@ -182,6 +182,15 @@ pub enum Request {
         session: String,
         request_id: String,
     },
+    CompleteExpression {
+        session: String,
+        stop: u64,
+        thread: i64,
+        frame: i64,
+        request_id: String,
+        text: String,
+        cursor: usize,
+    },
     Disassemble {
         session: String,
         stop: u64,
@@ -293,6 +302,7 @@ impl Request {
             | Self::ExceptionInfo { session, .. }
             | Self::Modules { session, .. }
             | Self::Disassemble { session, .. }
+            | Self::CompleteExpression { session, .. }
             | Self::Children { session, .. }
             | Self::FunctionBreakpoints { session, .. }
             | Self::SetExceptionBreakpoints { session, .. }
@@ -442,6 +452,14 @@ pub enum Response {
         filters: Vec<String>,
         #[serde(skip_serializing_if = "Vec::is_empty")]
         options: Vec<hick_dap::session::ExceptionFilterOption>,
+    },
+    ExpressionCompletions {
+        session: String,
+        stop: u64,
+        thread: i64,
+        frame: i64,
+        request_id: String,
+        items: Vec<hick_dap::session::ExpressionCompletion>,
     },
     Disassembly {
         session: String,

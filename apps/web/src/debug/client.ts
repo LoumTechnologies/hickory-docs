@@ -90,6 +90,7 @@ export interface DebugCapabilities {
   exception_filter_options?: boolean;
   module_inventory?: boolean;
   disassemble?: boolean;
+  expression_completions?: boolean;
   conditional_breakpoints: boolean;
   hit_conditional_breakpoints: boolean;
   log_points: boolean;
@@ -161,6 +162,15 @@ export interface ExceptionSelection {
   options: ExceptionFilterOption[];
 }
 
+export interface ExpressionCompletion {
+  label: string;
+  text: string;
+  start: number;
+  length: number;
+  selection_start: number;
+  selection_length: number;
+}
+
 export interface DisassembledInstruction {
   address: string;
   instruction: string;
@@ -178,6 +188,7 @@ export type DebugEvent =
   | { event: "modules"; session: string; request_id: string; inventory: ModuleInventory }
   | { event: "variable_set"; session: string; stop: number; thread: number; frame: number; request_id: string; variable: Variable }
   | { event: "exception_breakpoints"; session: string; request_id: string; filters: string[]; options?: ExceptionFilterOption[] }
+  | { event: "expression_completions"; session: string; stop: number; thread: number; frame: number; request_id: string; items: ExpressionCompletion[] }
   | { event: "disassembly"; session: string; stop: number; thread: number; frame: number; request_id: string; instructions: DisassembledInstruction[] }
   | { event: "exception_info"; session: string; stop: number; thread: number; request_id: string; details: ExceptionDetails }
   | { event: "function_breakpoints"; session: string; request_id: string; names: FunctionBreakpoint[] }
@@ -433,6 +444,10 @@ export class DebugClient {
 
   modules(session: string, request_id: string) {
     this.send({ op: "modules", session, request_id });
+  }
+
+  completeExpression(scope: { session: string; stop: number; thread: number; frame: number; request_id: string }, text: string, cursor: number) {
+    this.send({ op: "complete_expression", ...scope, text, cursor });
   }
 
   disassemble(session: string, scope: { stop: number; thread: number; frame: number; request_id: string }) {

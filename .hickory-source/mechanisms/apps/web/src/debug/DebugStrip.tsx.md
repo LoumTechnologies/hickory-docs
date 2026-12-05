@@ -281,6 +281,7 @@ export interface DebugStripProps {
   frames: Frame[];
   variables?:Variable[];
   query?: (expression: string) => Promise<string | null>;
+  completeExpression?: import("./useDebugger").DebugSession["completeExpression"];
   editVariable?: (id: string, value: string) => void;
   setExpression?: (expression: string, value: string) => void;
   variableEditPending?: boolean;
@@ -393,7 +394,9 @@ export function statusWord(status: DebugStripProps["status"], exitCode?: number 
 
 Evaluate submits an explicit expression in the paused frame. Suggestions
 come from already reported locals and never send requests. Changing the pause,
-thread or frame retires the popover’s evaluation result.
+thread or frame retires the popover’s evaluation result. The adapter can offer
+its own replacements for an explicit Suggest request. Selecting one edits the
+draft without evaluating it.
 
 Thread inspection lives inside the existing floating Debug options menu. It adds no gutter slot or content-space reservation. The selector shows only the admitted current list, keeps the confirmed selection while a request is pending, and explicitly distinguishes an unavailable stop identity from an unread or failed provider capability.
 
@@ -449,20 +452,55 @@ export function breakpointReadingPage(groups:NonNullable<DebugStripProps['breakp
  for(const group of groups){const first=Math.max(0,page*64-offset),last=Math.min(group.marks.length,(page+1)*64-offset);for(let index=first;index<last;index++){const mark=group.marks[index];rows.push(`${group.historical?'Earlier':'Retained'} source ${group.source} · ${group.hash?.slice(0,8)??'hash unconfirmed'} · ${group.namespace??'namespace unconfirmed'}\n  line ${mark.line+1}${mark.enabled===false?" · disabled":""}${mark.condition?` if ${mark.condition}`:''}${mark.hit_condition?` hit ${mark.hit_condition}`:''}${mark.log_message?` log ${mark.log_message}`:''}`);}offset+=group.marks.length;if(offset>=(page+1)*64)break;}
  return {total,page,rows};
 }
-function EvaluateExpression({ query, variables }: {
+function EvaluateExpression({ query, variables, complete }: {
   query: NonNullable<DebugStripProps["query"]>;
   variables: readonly Variable[];
+  complete?: DebugStripProps["completeExpression"];
 }) {
   const suggestions = useId();
+  const field = useRef<HTMLInputElement>(null);
+  const draftRevision = useRef(0);
+  const [options, setOptions] = useState<import("./client").ExpressionCompletion[] | null>(null);
+  const [suggesting, setSuggesting] = useState(false);
+  const [suggestionFailure, setSuggestionFailure] = useState(false);
   const [expression, setExpression] = useState("");
   const [pending, setPending] = useState(false);
   const [reading, setReading] = useState<{ expression: string; value: string | null } | null>(null);
   const names = [...new Set(variables.map(variable => variable.name).filter(Boolean))].slice(0, 100);
 
+  async function requestSuggestions() {
+    if (!complete || !field.current || suggesting) return;
+    const seen = draftRevision.current;
+    const cursor = field.current.selectionStart ?? expression.length;
+    setSuggesting(true);
+    setOptions(null);
+    setSuggestionFailure(false);
+    const result = await complete(expression, cursor).catch(() => null);
+    setSuggesting(false);
+    if (seen !== draftRevision.current || !field.current || field.current.selectionStart !== cursor) return;
+    setOptions(result);
+    setSuggestionFailure(result === null);
+  }
+
+  function accept(option: import("./client").ExpressionCompletion) {
+    const end = option.start + option.length;
+    const selected = option.start + option.selection_start;
+    const selectionEnd = selected + option.selection_length;
+    if (end > expression.length || selectionEnd > option.start + option.text.length) return;
+    setExpression(expression.slice(0, option.start) + option.text + expression.slice(end));
+    setOptions(null);
+    draftRevision.current++;
+    requestAnimationFrame(() => {
+      field.current?.focus();
+      field.current?.setSelectionRange(selected, selectionEnd);
+    });
+  }
+
   async function evaluate() {
     const text = expression.trim();
     if (!text || pending) return;
     setPending(true);
+    setOptions(null);
     setReading(null);
     try {
       setReading({ expression: text, value: await query(text) });
@@ -476,15 +514,29 @@ function EvaluateExpression({ query, variables }: {
   return <details>
     <summary>Evaluate expression</summary>
     <form onSubmit={event => { event.preventDefault(); void evaluate(); }}>
-      <label>Expression <input value={expression} onChange={event => setExpression(event.target.value)}
-        list={names.length ? suggestions : undefined} disabled={pending} maxLength={4096} /></label>
+      <label>Expression <input ref={field} value={expression} onChange={event => {
+        draftRevision.current++;
+        setExpression(event.target.value);
+        setOptions(null);
+        setSuggestionFailure(false);
+      }} list={names.length ? suggestions : undefined} disabled={pending} maxLength={4096} /></label>
       {names.length > 0 && <datalist id={suggestions}>
         {names.map(name => <option key={name} value={name} />)}
       </datalist>}
       <button type="submit" disabled={pending || !expression.trim()}>
         {pending ? "Evaluating…" : "Evaluate"}
       </button>
+      {complete && <button type="button" disabled={pending || suggesting} onClick={() => void requestSuggestions()}>
+        {suggesting ? "Reading suggestions…" : "Suggest"}
+      </button>}
     </form>
+    {options?.length === 0 && <p role="status">No adapter suggestions.</p>}
+    {suggestionFailure && <p role="status">Adapter suggestions unavailable.</p>}
+    {!!options?.length && <ul aria-label="Expression suggestions">
+      {options.map((option, index) => <li key={index}><button type="button" onClick={() => accept(option)}>
+        {option.label}
+      </button></li>)}
+    </ul>}
     {reading && <p role="status" aria-label="Evaluation result"><code>{reading.expression}</code>{" · "}
       {reading.value === null ? "No value returned." : <code>{reading.value}</code>}
     </p>}
@@ -687,7 +739,7 @@ export function DebugStrip(props: DebugStripProps) {
       {props.modules && <LoadedModules model={props.modules} />}
       {paused && props.query && props.selectedFrame !== null && !props.threadSelecting && (
         <EvaluateExpression key={JSON.stringify([props.threadStop, props.selectedThread, props.selectedFrame])}
-          query={props.query} variables={props.frameVariablesPending ? [] : props.variables ?? []} />
+          query={props.query} complete={props.completeExpression} variables={props.frameVariablesPending ? [] : props.variables ?? []} />
       )}
       {paused && props.setExpression && props.selectedFrame !== null && (
         <details>
@@ -1448,6 +1500,25 @@ it("reads complete selected-frame locals only while current, distinguishing pend
  rendered.rerender(<DebugStrip {...base({variables,status:"running"})}/>);expect(locals()).toBeNull();
 });
 it('retains test process identity without program restart or automatic tool setup',()=>{const start=vi.fn(),release=vi.fn();const rendered=render(<DebugStrip {...base({status:'failed',message:'Provider unavailable',onStart:start,offerInstall:{kind:'debugger',language:'python'},sourceTestIntent:{choice:{candidateName:'TestChoice.test_selected',selection:{kind:'name_filter'}}} as never,releaseSourceTest:release})}/>);try{fireEvent.click(rendered.container.querySelector('[aria-label="Debug options"]')!);expect(screen.queryByRole('button',{name:'Debug again'})).toBeNull();expect(screen.queryByText(/Install.*debugger/)).toBeNull();expect(rendered.container.querySelector('[aria-label="Test debug process"]')?.textContent).toContain('Collected test verdicts are unavailable');fireEvent.click(screen.getByRole('button',{name:'Release retained test selection'}));expect(release).toHaveBeenCalledOnce();expect(start).not.toHaveBeenCalled();}finally{rendered.unmount();}});
+it("inserts an adapter suggestion into the draft without evaluating", async () => {
+  const query = vi.fn(async () => "value");
+  const completeExpression = vi.fn(async () => [
+    { label: "Length", text: "Length", start: 4, length: 3, selection_start: 6, selection_length: 0 },
+  ]);
+  const rendered = render(<DebugStrip {...base({ query, completeExpression })} />);
+  try {
+    fireEvent.click(screen.getByLabelText("Debug options"));
+    fireEvent.click(screen.getByText("Evaluate expression"));
+    const field = screen.getByLabelText<HTMLInputElement>("Expression");
+    fireEvent.change(field, { target: { value: "row.Len" } });
+    field.setSelectionRange(7, 7);
+    await act(async () => { fireEvent.click(screen.getByRole("button", { name: "Suggest" })); });
+    expect(completeExpression).toHaveBeenCalledWith("row.Len", 7);
+    fireEvent.click(screen.getByRole("button", { name: "Length" }));
+    expect(field.value).toBe("row.Length");
+    expect(query).not.toHaveBeenCalled();
+  } finally { rendered.unmount(); }
+});
 it("evaluates only on submit and retires results on a frame change", async () => {
   let resolve!: (value: string | null) => void;
   const query = vi.fn(() => new Promise<string | null>(done => { resolve = done; }));

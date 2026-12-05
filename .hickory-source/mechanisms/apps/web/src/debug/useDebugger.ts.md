@@ -255,6 +255,7 @@ export interface DebugSession {
    * known-name guard, answered as a promise for the inline eval widget.
    */
   query(expression: string): Promise<string | null>;
+  completeExpression?: (text: string, cursor: number) => Promise<import("./client").ExpressionCompletion[] | null>;
   addWatch(expression: string): void;
   removeWatch(expression: string): void;
 }
@@ -561,6 +562,10 @@ export function useDebuggerOver(client: DebugClient | null, docPath: string, ini
   const variableEdit = useRef<(DebugValueScope & { id: string; name: string }) | null>(null);
   const [variableEditPending, setVariableEditPending] = useState(false);
   function retireVariableEdit() { variableEdit.current = null; setVariableEditPending(false); }
+  const expressionCompletion = useRef<(DebugValueScope & {
+    request_id: string;
+    finish: (items: import("./client").ExpressionCompletion[] | null) => void;
+  }) | null>(null);
   const disassemblyRequest = useRef<(DebugValueScope & { request_id: string }) | null>(null);
   const [disassembly, setDisassembly] = useState<Omit<DisassemblyControl, "read"> | null>(null);
   function retireDisassembly() {
@@ -703,7 +708,7 @@ export function useDebuggerOver(client: DebugClient | null, docPath: string, ini
     if(next!=="running"&&pauseTicket.current){pauseTicket.current=null;setPausePending(false);}statusRef.current=next;setStatus(next);if(sessionRef.current&&testHistory.current.has(sessionRef.current))publishTest(sessionRef.current,next);}
   function observationKey(scope:import("./observations").ObservationScope){return JSON.stringify([scope.session??null,scope.run,scope.stop,scope.frame,scope.invocation]);}
   function retireObservationScope(){scopeRef.current=null;setObservationScope(null);pendingReadings.current.clear();}
-  function retireFrameRead(){retireDisassembly();retireVariableEdit();retireExceptionRead();retireSmartStep();adapterSource.retire();frameRead.current=null;setFrameVariablesPending(false);setFrameVariablesMessage(null);}
+  function retireFrameRead(){expressionCompletion.current?.finish(null);retireDisassembly();retireVariableEdit();retireExceptionRead();retireSmartStep();adapterSource.retire();frameRead.current=null;setFrameVariablesPending(false);setFrameVariablesMessage(null);}
   function retireEvaluations(){evaluationRequests.current.clear();latestEvaluation.current.clear();for(const resolve of pendingValues.current.values())resolve(null);pendingValues.current.clear();setLastValue(null);}
   const currentRows=(source=uri)=>breakpointModel.rows(source,sourceReadings.current.get(source)??null,sessionRef.current,runHashes.current.get(source)??null) as HeldBreakpoint[];
   function repaintBreakpoints(){setBreakpoints(currentRows());holdSources(Object.fromEntries(breakpointModel.sources().filter(source=>source!==uri).map(source=>[source,currentRows(source)])));paintPolicy(value=>value+1);}
@@ -935,6 +940,21 @@ export function useDebuggerOver(client: DebugClient | null, docPath: string, ini
           filterPreferences.current.set(scope.target, request.selection);
           break;
         }
+        case "expression_completions": {
+          const held = expressionCompletion.current, scope = valueScope();
+          if (!held || !scope || event.request_id !== held.request_id ||
+              event.session !== held.session || event.session !== scope.session ||
+              event.stop !== held.stop || event.stop !== scope.stop ||
+              event.thread !== held.thread || event.thread !== scope.thread ||
+              event.frame !== held.frame || event.frame !== scope.frame) break;
+          const items = event.items;
+          const valid = Array.isArray(items) && items.length <= 64 && items.every(item =>
+            item && typeof item.label === "string" && typeof item.text === "string" &&
+            [item.start, item.length, item.selection_start, item.selection_length].every(
+              offset => Number.isSafeInteger(offset) && offset >= 0));
+          held.finish(valid ? items : null);
+          break;
+        }
         case "disassembly": {
           const held = disassemblyRequest.current, scope = valueScope();
           if (!held || !scope || event.request_id !== held.request_id ||
@@ -1099,6 +1119,11 @@ export function useDebuggerOver(client: DebugClient | null, docPath: string, ini
             }
             break;
           }
+          if (event.about === "complete_expression") {
+            const held = expressionCompletion.current;
+            if (held && event.session === held.session && event.request_id === held.request_id) held.finish(null);
+            break;
+          }
           if (event.about === "disassemble") {
             const held = disassemblyRequest.current;
             if (held && event.session === held.session && event.request_id === held.request_id) {
@@ -1169,7 +1194,7 @@ export function useDebuggerOver(client: DebugClient | null, docPath: string, ini
   useEffect(() => {
     ownerMounted.current=true;ownerLifetime.current++;
     return () => {
-      ownerMounted.current=false;ownerLifetime.current++;pendingRestart.current=null;muteTicket.current=null;adapterSource.retire();rejectTest(Error("Debugger owner closed before test admission."));movement.current=null;refreshTicket.current=null;valueTree.retire();scopeRef.current=null;pendingReadings.current.clear();launches.retire();const session=sessionRef.current;sessionRef.current=null;statusRef.current="idle";currentFrames.current=[];frameRead.current=null;evaluationRequests.current.clear();latestEvaluation.current.clear();for(const resolve of pendingValues.current.values())resolve(null);pendingValues.current.clear();
+      ownerMounted.current=false;ownerLifetime.current++;expressionCompletion.current?.finish(null);pendingRestart.current=null;muteTicket.current=null;adapterSource.retire();rejectTest(Error("Debugger owner closed before test admission."));movement.current=null;refreshTicket.current=null;valueTree.retire();scopeRef.current=null;pendingReadings.current.clear();launches.retire();const session=sessionRef.current;sessionRef.current=null;statusRef.current="idle";currentFrames.current=[];frameRead.current=null;evaluationRequests.current.clear();latestEvaluation.current.clear();for(const resolve of pendingValues.current.values())resolve(null);pendingValues.current.clear();
       if (client && session) client.stop(session);
     };
   }, [client,uri]);
@@ -1340,6 +1365,24 @@ export function useDebuggerOver(client: DebugClient | null, docPath: string, ini
     setModuleFailure(null);
     client.modules(session, id);
   }, [client]);
+
+  const completeExpression = useCallback((text: string, cursor: number) => {
+    const scope = valueScope();
+    if (!client || !scope || !capabilitiesRef.current?.expression_completions ||
+        new TextEncoder().encode(text).length > 4096) return Promise.resolve(null);
+    expressionCompletion.current?.finish(null);
+    const request_id = crypto.randomUUID();
+    return new Promise<import("./client").ExpressionCompletion[] | null>(resolve => {
+      const timeout = setTimeout(() => finish(null), 5000);
+      const finish = (items: import("./client").ExpressionCompletion[] | null) => {
+        clearTimeout(timeout);
+        if (expressionCompletion.current?.request_id === request_id) expressionCompletion.current = null;
+        resolve(items);
+      };
+      expressionCompletion.current = { ...scope, request_id, finish };
+      client.completeExpression({ ...scope, request_id }, text, cursor);
+    });
+  }, [client, threadModel]);
 
   const readDisassembly = useCallback(() => {
     const scope = valueScope();
@@ -1627,11 +1670,12 @@ export function useDebuggerOver(client: DebugClient | null, docPath: string, ini
       evaluate,
       valueAt,
       query,
+      completeExpression: capabilities?.expression_completions ? completeExpression : undefined,
       addWatch,
       removeWatch,
     }),
     [
-      disassembly,readDisassembly,moduleInventory,modulePending,moduleFailure,readModules,exception,readExceptionInfo,functionNames,functionPending,replaceFunctionBreakpoints,
+      completeExpression,disassembly,readDisassembly,moduleInventory,modulePending,moduleFailure,readModules,exception,readExceptionInfo,functionNames,functionPending,replaceFunctionBreakpoints,
       adapterSourceVersion,adapterSource,readAdapterSource,readSmartStep,chooseSmartStep,smartTargets,smartPending,
       testEpoch,startSourceTest,cancelSourceTestStart,releaseSourceTest,launchNotices,treeRevision,editVariable,setExpression,variableEditPending,expandValue,collapseValue,closeValues,refreshState,threadRevision,readThreads,selectThread,frameVariablesPending,frameVariablesMessage,stackMessage,historicalFrames,observationScope,captureFrame,
       reading,
@@ -2035,6 +2079,25 @@ describe("the debugger, over the socket", () => {
     expect(hook.result.current.modules?.inventory).toEqual(inventory);
     await settle(() => socket.deliver({ event: "ended", session: "dbg-0" }));
     expect(hook.result.current.modules).toBeUndefined();
+  });
+
+  it("scopes adapter expression suggestions to the selected pause and frame", async () => {
+    const { socket, hook } = open();
+    const capabilities = { ...STARTED.capabilities, expression_completions: true };
+    await settle(() => hook.result.current.start());
+    await settle(() => socket.deliver({ ...STARTED, capabilities }));
+    await settle(() => socket.deliver(STOPPED));
+    const read = hook.result.current.completeExpression!;
+    const result = read("😀v", 3);
+    const request = socket.sent.at(-1) as { request_id: string };
+    expect(request).toMatchObject({ op: "complete_expression", text: "😀v", cursor: 3, frame: 2, stop: 1, thread: 1 });
+    const items = [{label:"value",text:"value",start:2,length:1,selection_start:5,selection_length:0}];
+    await settle(() => socket.deliver({ ...request, event: "expression_completions", frame: 9, items: [] }));
+    await settle(() => socket.deliver({ ...request, event: "expression_completions", items }));
+    await expect(result).resolves.toEqual(items);
+    const retired = read("other.", 6);
+    await settle(() => hook.result.current.step("continue"));
+    await expect(retired).resolves.toBeNull();
   });
 
   it("binds disassembly to the selected stopped frame", async () => {

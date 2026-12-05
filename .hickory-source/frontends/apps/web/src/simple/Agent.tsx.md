@@ -1215,7 +1215,7 @@ function ActiveFenceDebugger({ capture, source, view, current, marks, publish, l
     onSelectFrame={debug.selectFrame} onStep={debug.step} onStop={debug.stop} onRestart={debug.restart} breakpointMute={debug.breakpointMute} onPause={debug.pause} pausePending={debug.pausePending} onStart={start}
     onJumpHere={() => debug.jumpTo(view.state.doc.lineAt(view.state.selection.main.head).number - 1 - lineOffset)}
     onAddWatch={() => { const expression = window.prompt("Expression to watch"); if (expression) debug.addWatch(expression); }}
-    exceptionFilters={debug.exceptionFilters} exceptionFiltersPending={debug.exceptionFiltersPending} exceptionFilterFailure={debug.exceptionFilterFailure} exceptionConditions={debug.exceptionConditions} query={debug.query} threadStop={debug.threadStop} selectedThread={debug.selectedThread} threadSelecting={debug.threadSelecting} frameVariablesPending={debug.frameVariablesPending} onToggleExceptionFilter={debug.toggleExceptionFilter} onRemoveWatch={debug.removeWatch} />;
+    exceptionFilters={debug.exceptionFilters} exceptionFiltersPending={debug.exceptionFiltersPending} exceptionFilterFailure={debug.exceptionFilterFailure} exceptionConditions={debug.exceptionConditions} query={debug.query} completeExpression={debug.completeExpression} threadStop={debug.threadStop} selectedThread={debug.selectedThread} threadSelecting={debug.threadSelecting} frameVariablesPending={debug.frameVariablesPending} onToggleExceptionFilter={debug.toggleExceptionFilter} onRemoveWatch={debug.removeWatch} />;
 }
 </ui:copy>
 

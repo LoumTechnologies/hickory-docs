@@ -449,6 +449,25 @@ it("reads complete selected-frame locals only while current, distinguishing pend
  rendered.rerender(<DebugStrip {...base({variables,status:"running"})}/>);expect(locals()).toBeNull();
 });
 it('retains test process identity without program restart or automatic tool setup',()=>{const start=vi.fn(),release=vi.fn();const rendered=render(<DebugStrip {...base({status:'failed',message:'Provider unavailable',onStart:start,offerInstall:{kind:'debugger',language:'python'},sourceTestIntent:{choice:{candidateName:'TestChoice.test_selected',selection:{kind:'name_filter'}}} as never,releaseSourceTest:release})}/>);try{fireEvent.click(rendered.container.querySelector('[aria-label="Debug options"]')!);expect(screen.queryByRole('button',{name:'Debug again'})).toBeNull();expect(screen.queryByText(/Install.*debugger/)).toBeNull();expect(rendered.container.querySelector('[aria-label="Test debug process"]')?.textContent).toContain('Collected test verdicts are unavailable');fireEvent.click(screen.getByRole('button',{name:'Release retained test selection'}));expect(release).toHaveBeenCalledOnce();expect(start).not.toHaveBeenCalled();}finally{rendered.unmount();}});
+it("inserts an adapter suggestion into the draft without evaluating", async () => {
+  const query = vi.fn(async () => "value");
+  const completeExpression = vi.fn(async () => [
+    { label: "Length", text: "Length", start: 4, length: 3, selection_start: 6, selection_length: 0 },
+  ]);
+  const rendered = render(<DebugStrip {...base({ query, completeExpression })} />);
+  try {
+    fireEvent.click(screen.getByLabelText("Debug options"));
+    fireEvent.click(screen.getByText("Evaluate expression"));
+    const field = screen.getByLabelText<HTMLInputElement>("Expression");
+    fireEvent.change(field, { target: { value: "row.Len" } });
+    field.setSelectionRange(7, 7);
+    await act(async () => { fireEvent.click(screen.getByRole("button", { name: "Suggest" })); });
+    expect(completeExpression).toHaveBeenCalledWith("row.Len", 7);
+    fireEvent.click(screen.getByRole("button", { name: "Length" }));
+    expect(field.value).toBe("row.Length");
+    expect(query).not.toHaveBeenCalled();
+  } finally { rendered.unmount(); }
+});
 it("evaluates only on submit and retires results on a frame change", async () => {
   let resolve!: (value: string | null) => void;
   const query = vi.fn(() => new Promise<string | null>(done => { resolve = done; }));

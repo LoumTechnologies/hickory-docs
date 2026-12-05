@@ -316,6 +316,25 @@ describe("the debugger, over the socket", () => {
     expect(hook.result.current.modules).toBeUndefined();
   });
 
+  it("scopes adapter expression suggestions to the selected pause and frame", async () => {
+    const { socket, hook } = open();
+    const capabilities = { ...STARTED.capabilities, expression_completions: true };
+    await settle(() => hook.result.current.start());
+    await settle(() => socket.deliver({ ...STARTED, capabilities }));
+    await settle(() => socket.deliver(STOPPED));
+    const read = hook.result.current.completeExpression!;
+    const result = read("😀v", 3);
+    const request = socket.sent.at(-1) as { request_id: string };
+    expect(request).toMatchObject({ op: "complete_expression", text: "😀v", cursor: 3, frame: 2, stop: 1, thread: 1 });
+    const items = [{label:"value",text:"value",start:2,length:1,selection_start:5,selection_length:0}];
+    await settle(() => socket.deliver({ ...request, event: "expression_completions", frame: 9, items: [] }));
+    await settle(() => socket.deliver({ ...request, event: "expression_completions", items }));
+    await expect(result).resolves.toEqual(items);
+    const retired = read("other.", 6);
+    await settle(() => hook.result.current.step("continue"));
+    await expect(retired).resolves.toBeNull();
+  });
+
   it("binds disassembly to the selected stopped frame", async () => {
     const { socket, hook } = open();
     await settle(() => hook.result.current.start());

@@ -1197,7 +1197,7 @@ export function PlainFilePane({
           });
         }}
         exceptionFilters={debug.exceptionFilters}
-        exceptionFiltersPending={debug.exceptionFiltersPending} exceptionFilterFailure={debug.exceptionFilterFailure} exceptionConditions={debug.exceptionConditions} query={debug.query} onToggleExceptionFilter={debug.toggleExceptionFilter}
+        exceptionFiltersPending={debug.exceptionFiltersPending} exceptionFilterFailure={debug.exceptionFilterFailure} exceptionConditions={debug.exceptionConditions} query={debug.query} completeExpression={debug.completeExpression} onToggleExceptionFilter={debug.toggleExceptionFilter}
         onRemoveWatch={debug.removeWatch}
       />
       {!file && (startup

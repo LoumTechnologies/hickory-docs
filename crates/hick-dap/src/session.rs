@@ -91,6 +91,8 @@ pub struct Capabilities {
     pub modules_request: bool,
     #[serde(default)]
     pub disassemble: bool,
+    #[serde(default)]
+    pub expression_completions: bool,
     pub exception_filters: Vec<ExceptionFilter>,
 }
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -135,6 +137,7 @@ impl Capabilities {
             module_inventory: true,
             modules_request: flag("supportsModulesRequest"),
             disassemble: flag("supportsDisassembleRequest"),
+            expression_completions: flag("supportsCompletionsRequest"),
             exception_filters: body
                 .get("exceptionBreakpointFilters")
                 .and_then(Value::as_array)
@@ -383,6 +386,50 @@ pub struct DisassembledInstruction {
     pub instruction: String,
     pub symbol: Option<String>,
     pub bytes: Option<String>,
+}
+
+#[derive(Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ExpressionCompletion {
+    pub label: String,
+    pub text: String,
+    pub start: usize,
+    pub length: usize,
+    pub selection_start: usize,
+    pub selection_length: usize,
+}
+
+fn utf16_boundary(text: &str, offset: usize) -> bool {
+    let mut units = 0;
+    for ch in text.chars() {
+        if units >= offset { break; }
+        units += ch.len_utf16();
+    }
+    units == offset
+}
+
+fn decode_expression_completions(body: &Value, draft: &str, cursor: usize) -> Result<Vec<ExpressionCompletion>> {
+    let rows = body.get("targets").and_then(Value::as_array)
+        .context("The adapter omitted expression suggestions")?;
+    Ok(rows.iter().take(64).filter_map(|row| {
+        let label = row.get("label")?.as_str()?;
+        let text = row.get("text").and_then(Value::as_str).filter(|text| !text.is_empty()).unwrap_or(label);
+        if label.is_empty() || label.len() > 1024 || text.len() > 4096 || text.contains(['\r', '\n', '\0']) {
+            return None;
+        }
+        let offset = |key: &str, default| match row.get(key) {
+            None => Some(default),
+            Some(value) => usize::try_from(value.as_u64()?).ok(),
+        };
+        let start = offset("start", cursor + 1)?.checked_sub(1)?;
+        let length = offset("length", 0)?;
+        let selection_start = offset("selectionStart", text.encode_utf16().count())?;
+        let selection_length = offset("selectionLength", 0)?;
+        if !utf16_boundary(draft, start) || !utf16_boundary(draft, start.checked_add(length)?) ||
+            !utf16_boundary(text, selection_start) || !utf16_boundary(text, selection_start.checked_add(selection_length)?) {
+            return None;
+        }
+        Some(ExpressionCompletion { label: label.into(), text: text.into(), start, length, selection_start, selection_length })
+    }).collect())
 }
 
 const DISASSEMBLY_WINDOW: usize = 48;
@@ -1761,6 +1808,17 @@ impl Session {
         Ok(ModuleInventory { modules: events.rows.values().cloned().collect(), snapshot: false, truncated: events.truncated })
     }
 
+    /// The browser supplies zero-based UTF-16 offsets in a single-line draft.
+    pub async fn complete_expression(&self, frame: i64, text: &str, cursor: usize) -> Result<Vec<ExpressionCompletion>> {
+        anyhow::ensure!(self.capabilities.expression_completions, "This adapter does not provide expression suggestions");
+        anyhow::ensure!(text.len() <= 4096 && !text.contains(['\r', '\n', '\0']) && utf16_boundary(text, cursor),
+            "Use a single-line expression up to 4096 bytes and a valid caret position");
+        let response = self.adapter.request("completions", json!({
+            "frameId": frame, "text": text, "column": cursor + 1,
+        })).await?;
+        decode_expression_completions(&response, text, cursor)
+    }
+
     pub async fn disassemble(&self, reference: &str) -> Result<Vec<DisassembledInstruction>> {
         anyhow::ensure!(self.capabilities.disassemble, "This adapter does not report disassembly");
         let body = self.adapter.request("disassemble", json!({
@@ -1867,6 +1925,19 @@ fn merge(base: &mut Value, extra: &Value) {
 #[cfg(test)]
 mod source_admission_tests {
     use super::*;
+    #[test]
+    fn expression_completions_validate_utf16_ranges() {
+        let rows = decode_expression_completions(&json!({"targets":[
+            {"label":"value","start":3,"length":1,"selectionStart":1,"selectionLength":2},
+            {"label":"split pair","start":2,"length":1},
+            {"label":"invalid range","start":3,"length":4},
+            {"label":"append"},
+        ]}), "😀v", 3).unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!((rows[0].start, rows[0].length, rows[0].selection_start, rows[0].selection_length), (2, 1, 1, 2));
+        assert_eq!((rows[1].start, rows[1].length), (3, 0));
+    }
+
     #[test]
     fn disassembly_decodes_only_bounded_display_rows() {
         let row = json!({"address":"0x1234","instruction":"ret","instructionBytes":"c3","symbol":"return_here"});
@@ -2098,7 +2169,11 @@ try {
                     assert_eq!(request["arguments"], attach_arguments);
                 }
                 let body = match command {
-                    "initialize" if owned => json!({"supportsDisassembleRequest":true}),
+                    "initialize" if owned => json!({"supportsDisassembleRequest":true,"supportsCompletionsRequest":true}),
+                    "completions" => {
+                        assert_eq!(request["arguments"], json!({"frameId":7,"text":"😀v","column":4}));
+                        json!({"targets":[{"label":"value","start":3,"length":1}]})
+                    }
                     "disassemble" => {
                         assert!(owned);
                         assert_eq!(request["arguments"], json!({
@@ -2182,9 +2257,11 @@ try {
             let reference = frames[0].instruction_reference.as_deref().unwrap();
             let instructions = session.disassemble(reference).await.unwrap();
             assert_eq!(instructions[0].instruction, "ret");
+            let suggestions = session.complete_expression(frames[0].id, "😀v", 3).await.unwrap();
+            assert_eq!((suggestions[0].start, suggestions[0].length), (2, 1));
             session.shutdown().await;
             let (commands, _) = server.await.unwrap();
-            assert_eq!(commands, ["initialize", "attach", "setBreakpoints", "configurationDone", "stackTrace", "disassemble", "disconnect"]);
+            assert_eq!(commands, ["initialize", "attach", "setBreakpoints", "configurationDone", "stackTrace", "disassemble", "completions", "disconnect"]);
             return;
         }
         let session = if external_pid {
