@@ -526,6 +526,90 @@ async fn coverage_distinguishes_requested_and_unsolicited_behavior_after_passage
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn coverage_confirms_saved_generated_passages_against_compiler_origins() {
+    use serde_json::json;
+    use sha2::{Digest, Sha256};
+
+    let workspace = tempfile::tempdir().unwrap();
+    let root = workspace.path();
+    let entry = r#"<h:doc xmlns:h="http://www.hickorydocs.com/1.0"><h:project sources="parts.md layout.md"/></h:doc>"#;
+    let fragments = "<h:doc xmlns:h=\"http://www.hickorydocs.com/1.0\">\n<h:copy id=\"display\">\nshow reading\n</h:copy>\n<h:copy id=\"rank\">\nrank readings\n</h:copy>\n</h:doc>\n";
+    let layout = r##"<h:doc xmlns:h="http://www.hickorydocs.com/1.0"><h:file path="generated.txt"><h:paste select="#display"/></h:file></h:doc>"##;
+    let original = "show reading\n";
+    for (path, text) in [
+        ("project.md", entry),
+        ("parts.md", fragments),
+        ("layout.md", layout),
+        ("generated.txt", original),
+    ] {
+        std::fs::write(root.join(path), text).unwrap();
+    }
+    let passage = |id: &str, kind: &str, path: &str, line: usize, text: &str| {
+        json!({
+            "id":id,"title":id,"kind":kind,
+            "anchor":{"type":"passage","path":path,"lines":[line,line],"sha256":format!("{:x}", Sha256::digest(text))}
+        })
+    };
+    let link = |from: &str, to: &str, relationship: &str, claim: &str| {
+        json!({
+            "from":from,"to":to,"relationship":relationship,"claim":claim,"reason":"Reading fixture."
+        })
+    };
+    let declaration = json!({
+        "version":1,"project_entry":"project.md","nodes":[
+            passage("behavior","behavior","parts.md",3,original),
+            passage("authored","implementation","parts.md",3,original),
+            passage("generated","implementation","generated.txt",1,original),
+            passage("decoy","implementation","parts.md",6,"rank readings\n"),
+        ],"edges":[
+            link("authored","behavior","implements","explicit"),
+            link("generated","authored","derives-from","derived"),
+            link("generated","decoy","derives-from","derived"),
+        ]
+    });
+    std::fs::write(
+        root.join("specification-coverage.json"),
+        declaration.to_string(),
+    )
+    .unwrap();
+    let mounted = start(workspace).await;
+    let route = "/api/specification-coverage?path=generated.txt";
+    let (status, initial) = get(&mounted, route).await;
+    assert_eq!(status, 200, "{initial}");
+    assert_eq!(initial["specification"]["uncovered"], json!(["behavior"]));
+    assert_eq!(
+        initial["edges"][1]["compiler_link"], "confirmed",
+        "{initial}"
+    );
+    assert_eq!(initial["edges"][1]["anchor_state"], "current");
+    assert_eq!(initial["edges"][2]["compiler_link"], "unproven");
+    assert_eq!(initial["edges"][2]["anchor_state"], "unknown");
+    let since = initial["freshness_token"].as_str().unwrap();
+    let quiet = format!("{route}&since={since}");
+    assert_eq!(get(&mounted, &quiet).await.1["state"], "unchanged");
+
+    // The authored and generated anchor bytes are identical. Changing only
+    // the assembly invalidates the proof and leaves the old output on disk.
+    let root = mounted._dir.path();
+    std::fs::write(root.join("layout.md"), layout.replace("#display", "#rank")).unwrap();
+    let (status, updated) = get(&mounted, &quiet).await;
+    assert_eq!(status, 200, "{updated}");
+    assert_eq!(updated["state"], "declared");
+    assert_eq!(updated["source_sha256"], initial["source_sha256"]);
+    assert_eq!(updated["edges"][1]["compiler_link"], "output-changed");
+    assert_eq!(updated["edges"][1]["anchor_state"], "stale");
+    assert_eq!(
+        std::fs::read_to_string(root.join("generated.txt")).unwrap(),
+        original
+    );
+    std::fs::write(root.join("layout.md"), layout).unwrap();
+    assert_eq!(
+        get(&mounted, route).await.1["edges"][1]["compiler_link"],
+        "confirmed"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn instruction_trace_binds_to_saved_text_and_mount() {
     use sha2::{Digest, Sha256};
     let outer = tempfile::tempdir().unwrap();

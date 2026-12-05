@@ -14,7 +14,8 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
-    path::Path,
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex},
 };
 
 const MANIFEST: &str = "specification-coverage.json";
@@ -111,6 +112,7 @@ struct Edge {
 #[serde(deny_unknown_fields)]
 struct Manifest {
     version: u32,
+    project_entry: Option<String>,
     nodes: Vec<Node>,
     edges: Vec<Edge>,
 }
@@ -225,6 +227,298 @@ fn eligible(edge: &Edge, from: Kind, to: Kind) -> bool {
         Relationship::Approves => from == Instruction && matches!(to, Decision | Requirement),
         Relationship::Supersedes => from == to,
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+enum CompilerLink {
+    Confirmed,
+    OutputChanged,
+    Unproven,
+}
+
+impl CompilerLink {
+    fn evidence(self) -> EvidenceState {
+        match self {
+            Self::Confirmed => EvidenceState::Current,
+            Self::OutputChanged => EvidenceState::Stale,
+            Self::Unproven => EvidenceState::Unknown,
+        }
+    }
+
+    fn explanation(self) -> &'static str {
+        match self {
+            Self::Confirmed => "Compiler byte origins cover the saved generated passage.",
+            Self::OutputChanged => "The saved output differs from the selected construction.",
+            Self::Unproven => {
+                "The selected construction does not establish this exact byte mapping."
+            }
+        }
+    }
+}
+
+struct CompiledLinks {
+    root: PathBuf,
+    declaration: String,
+    inputs: BTreeMap<String, Value>,
+    links: BTreeMap<usize, CompilerLink>,
+}
+
+// A compiled reading keeps only its proofs and observed file identities.
+// Requests read those identities before reusing a proof. No materializer or
+// captured program executes when the editor asks for this relationship.
+static COMPILED_LINKS: Mutex<VecDeque<Arc<CompiledLinks>>> = Mutex::new(VecDeque::new());
+
+fn compiler_input(root: &Path, key: &str) -> Option<Value> {
+    hick_lang::validate_project_path(key).ok()?;
+    let path = root.join(key);
+    if path.canonicalize().ok()? != path {
+        return None;
+    }
+    let metadata = std::fs::symlink_metadata(&path).ok()?;
+    if !metadata.is_file() || metadata.file_type().is_symlink() {
+        return None;
+    }
+    catalog_file_stamp(&path, &metadata)
+}
+
+fn compiler_links(
+    root: &Path,
+    manifest: &Manifest,
+    declaration: &str,
+) -> BTreeMap<usize, CompilerLink> {
+    let Some(entry) = &manifest.project_entry else {
+        return BTreeMap::new();
+    };
+    let nodes: BTreeMap<_, _> = manifest
+        .nodes
+        .iter()
+        .map(|node| (node.id.as_str(), node))
+        .collect();
+    let targets: Vec<_> = manifest
+        .edges
+        .iter()
+        .enumerate()
+        .filter_map(|(index, edge)| {
+            let from = nodes.get(edge.from.as_str())?;
+            let to = nodes.get(edge.to.as_str())?;
+            (edge.relationship == Relationship::DerivesFrom
+                && matches!(edge.claim, Claim::Explicit | Claim::Derived)
+                && from.kind == Kind::Implementation
+                && to.kind == Kind::Implementation)
+                .then_some((index, from.anchor.as_ref(), to.anchor.as_ref()))
+        })
+        .collect();
+    if targets.is_empty() {
+        return BTreeMap::new();
+    }
+    let cached = COMPILED_LINKS.lock().ok().and_then(|rows| {
+        rows.iter()
+            .find(|row| row.root == root && row.declaration == declaration)
+            .cloned()
+    });
+    if let Some(cached) = cached
+        && cached
+            .inputs
+            .iter()
+            .all(|(key, stamp)| compiler_input(root, key).as_ref() == Some(stamp))
+    {
+        return cached.links.clone();
+    }
+    let unknown = || {
+        targets
+            .iter()
+            .map(|(index, ..)| (*index, CompilerLink::Unproven))
+            .collect()
+    };
+    let Ok(normalized) = super::source_tests::relative(Path::new(""), entry) else {
+        return unknown();
+    };
+    if normalized != *entry {
+        return unknown();
+    }
+    let path = Path::new(entry);
+    let (Some(base), Some(name)) = (
+        path.parent(),
+        path.file_name().and_then(|name| name.to_str()),
+    ) else {
+        return unknown();
+    };
+    let budget = std::cell::Cell::new(128usize * 1024 * 1024);
+    let stamps = std::cell::RefCell::new(BTreeMap::<String, Value>::new());
+    let read = |key: &str| {
+        let before = compiler_input(root, key).ok_or("Construction input unavailable.")?;
+        let (_, saved) = saved_target(root, key)?;
+        let SavedSource::File { text, .. } = saved else {
+            return Err("Construction input unavailable.".into());
+        };
+        if compiler_input(root, key).as_ref() != Some(&before) {
+            return Err("Construction input changed while being read.".into());
+        }
+        let remaining = budget
+            .get()
+            .checked_sub(text.len())
+            .ok_or("Construction observation exceeds 128 MiB.")?;
+        budget.set(remaining);
+        let mut inputs = stamps.borrow_mut();
+        if inputs.len() >= 4096 {
+            return Err("Construction observation exceeds 4096 inputs.".into());
+        }
+        inputs.insert(key.into(), before);
+        Ok(text)
+    };
+    let Ok(sources) = hick_lang::load_project_sources(name, &|logical| {
+        read(&super::source_tests::relative(base, logical)?)
+    }) else {
+        return unknown();
+    };
+    let Ok(project) =
+        hick_lang::evaluate_project(name, &sources, &hick_lang::ProjectTree::default())
+    else {
+        return unknown();
+    };
+    let mut generated = BTreeMap::new();
+    for (_, from, _) in &targets {
+        if let Some(Anchor::Passage { path, .. }) = from {
+            generated
+                .entry(path.as_str())
+                .or_insert_with(|| read(path).ok());
+        }
+    }
+    let links = targets
+        .iter()
+        .map(|(index, from, to)| {
+            let result = match (from, to) {
+                (
+                    Some(Anchor::Passage { path, lines, .. }),
+                    Some(Anchor::Passage {
+                        path: origin,
+                        lines: region,
+                        ..
+                    }),
+                ) => {
+                    let output = generated.get(path.as_str()).and_then(Option::as_deref);
+                    compiled_relationship(
+                        base,
+                        &project.new,
+                        &sources,
+                        path,
+                        *lines,
+                        origin,
+                        *region,
+                        output,
+                    )
+                }
+                _ => CompilerLink::Unproven,
+            };
+            (*index, result)
+        })
+        .collect::<BTreeMap<_, _>>();
+    let inputs = stamps.into_inner();
+    if inputs
+        .iter()
+        .any(|(key, stamp)| compiler_input(root, key).as_ref() != Some(stamp))
+    {
+        return unknown();
+    }
+    // A missing generated output can appear without touching a dependency.
+    // Leave this observation uncached until those paths are observed too.
+    if generated.values().all(Option::is_some)
+        && let Ok(mut rows) = COMPILED_LINKS.lock()
+    {
+        rows.retain(|row| row.root != root || row.declaration != declaration);
+        rows.push_front(Arc::new(CompiledLinks {
+            root: root.to_path_buf(),
+            declaration: declaration.into(),
+            inputs,
+            links: links.clone(),
+        }));
+        rows.truncate(4);
+    }
+    links
+}
+
+fn compiled_relationship(
+    base: &Path,
+    tree: &hick_lang::ProjectTree,
+    sources: &BTreeMap<String, String>,
+    path: &str,
+    lines: [usize; 2],
+    origin: &str,
+    region: [usize; 2],
+    output: Option<&str>,
+) -> CompilerLink {
+    let local = |path: &str| {
+        Path::new(path)
+            .strip_prefix(base)
+            .ok()
+            .and_then(|local| local.to_str().map(str::to_owned))
+    };
+    let (Some(path), Some(origin), Some(output)) = (local(path), local(origin), output) else {
+        return CompilerLink::Unproven;
+    };
+    let (Some(artifact), Some(source)) = (tree.get(&path), sources.get(&origin)) else {
+        return CompilerLink::Unproven;
+    };
+    if artifact.kind != hick_lang::EntryKind::File {
+        return CompilerLink::Unproven;
+    }
+    if artifact.bytes.as_ref() != output.as_bytes() {
+        return CompilerLink::OutputChanged;
+    }
+    let (Some((start, end)), Some((owner_start, owner_end))) =
+        (line_bytes(output, lines), line_bytes(source, region))
+    else {
+        return CompilerLink::Unproven;
+    };
+    let mut pieces: Vec<_> = artifact
+        .origins
+        .iter()
+        .filter(|piece| piece.output.0 < end && piece.output.1 > start)
+        .collect();
+    pieces.sort_by_key(|piece| piece.output);
+    let mut next = start;
+    for piece in pieces {
+        let (begin, finish) = (piece.output.0.max(start), piece.output.1.min(end));
+        if begin != next
+            || piece.document != origin
+            || piece.output.1 - piece.output.0 != piece.source.1 - piece.source.0
+        {
+            return CompilerLink::Unproven;
+        }
+        let from = piece.source.0 + begin - piece.output.0;
+        let to = from + (finish - begin);
+        if from < owner_start
+            || to > owner_end
+            || source.as_bytes().get(from..to) != output.as_bytes().get(begin..finish)
+        {
+            return CompilerLink::Unproven;
+        }
+        next = finish;
+    }
+    if next == end {
+        CompilerLink::Confirmed
+    } else {
+        CompilerLink::Unproven
+    }
+}
+
+fn line_bytes(source: &str, [first, last]: [usize; 2]) -> Option<(usize, usize)> {
+    if first == 0 || last < first {
+        return None;
+    }
+    let mut cursor = 0;
+    let mut start = 0;
+    for (index, row) in source.split_inclusive('\n').enumerate() {
+        if index + 1 == first {
+            start = cursor;
+        }
+        cursor += row.len();
+        if index + 1 == last {
+            return Some((start, cursor));
+        }
+    }
+    None
 }
 
 fn relationship_state(from: EvidenceState, to: EvidenceState) -> EvidenceState {
@@ -357,9 +651,14 @@ fn read_graph(
     {
         return Err(format!("{MANIFEST}: unsupported version or graph size."));
     }
-    let token = project_evidence
-        .then(|| freshness_token(root, focus, &sha256, &manifest, &mut observed))
-        .flatten();
+    let compiled = compiler_links(root, &manifest, &sha256);
+    let token = if project_evidence {
+        freshness_token(root, focus, &sha256, &manifest, &mut observed).map(|token| {
+            if compiled.is_empty() { token } else { hash_material(&json!([token, &compiled])) }
+        })
+    } else {
+        None
+    };
     if token.is_some() && token.as_deref() == since {
         return Ok(
             json!({"path":focus,"source_sha256":source_sha256,"state":"unchanged","freshness_token":token}),
@@ -395,7 +694,7 @@ fn read_graph(
     }
     let mut seen = BTreeSet::new();
     let mut edges = Vec::new();
-    for edge in &manifest.edges {
+    for (index, edge) in manifest.edges.iter().enumerate() {
         let (Some((from, from_state)), Some((to, to_state))) =
             (nodes.get(edge.from.as_str()), nodes.get(edge.to.as_str()))
         else {
@@ -412,7 +711,9 @@ fn read_graph(
                 "{MANIFEST}: links need distinct compatible endpoints, a reason and a unique relationship."
             ));
         }
-        edges.push((edge, relationship_state(*from_state, *to_state)));
+        let anchors = relationship_state(*from_state, *to_state);
+        let state = compiled.get(&index).map_or(anchors, |proof| relationship_state(anchors, proof.evidence()));
+        edges.push((edge, state));
     }
     let (requirements, specification) = declaration_counts(&nodes, &edges);
     let (decisions, human_review) = decision_readings(root, &nodes, &edges, &mut observed)?;
@@ -432,8 +733,13 @@ fn read_graph(
         "passage_sources":passage_sources,
         "declaration":{"path":MANIFEST, "source_sha256":sha256},
         "nodes":nodes.values().map(|(node, state)| json!({"node":node, "anchor_state":state})).collect::<Vec<_>>(),
-        "edges":edges.iter().enumerate().map(|(index, (edge, state))|
-            json!({"edge":edge, "anchor_state":state, "declaration_index":index})).collect::<Vec<_>>(),
+        "edges":edges.iter().enumerate().map(|(index, (edge, state))| {
+            let mut inspected = json!(edge);
+            if let Some(proof) = compiled.get(&index) {
+                inspected["reason"] = json!(format!("{} {}", edge.reason, proof.explanation()));
+            }
+            json!({"edge":inspected, "anchor_state":state, "declaration_index":index, "compiler_link":compiled.get(&index)})
+        }).collect::<Vec<_>>(),
         "requirements":requirements, "specification":specification,
         "decisions":decisions, "human_review":human_review,
         "verification":evidence.as_ref().map(|result| &result.verification),
