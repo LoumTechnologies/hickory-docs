@@ -98,6 +98,35 @@ class ParityTest {
         assertTrue(runCatching { decodeNativePackages(wire, "older") }.isFailure)
     }
 
+    @Test fun projectCreationSendsTheReviewedSpecAndRequiresATerminalReceipt() = kotlinx.coroutines.runBlocking {
+        val terminal = "term-" + "d".repeat(32)
+        val replyID = java.util.concurrent.atomic.AtomicReference(terminal)
+        val requests = java.util.concurrent.LinkedBlockingQueue<Pair<String, JSONObject>>()
+        val server = com.sun.net.httpserver.HttpServer.create(java.net.InetSocketAddress("127.0.0.1", 0), 0)
+        server.createContext("/api/scaffold") {
+            requests.add(it.requestMethod to JSONObject(it.requestBody.bufferedReader().use { body -> body.readText() }))
+            val bytes = JSONObject().put("session", JSONObject().put("id", replyID.get())).toString().toByteArray()
+            it.sendResponseHeaders(202, bytes.size.toLong())
+            it.responseBody.use { output -> output.write(bytes) }
+        }
+        server.start()
+        try {
+            val engine = Engine("http://127.0.0.1:${server.address.port}")
+            val spec = JSONObject("""{"toolchain":"cargo","template":"new","title":"Rust project",
+                "language":"Rust","name":"fixture","output":"fixture","location":"/workspace",
+                "image":"rust:1","options":[{"flag":"--lib"}],"init_repository":false,"open":"none"}""")
+            assertEquals(terminal, engine.startProjectScaffold(spec))
+            val (method, observed) = requests.remove()
+            assertEquals("POST", method)
+            assertEquals(spec.toString(), observed.toString())
+            replyID.set("other")
+            assertTrue(runCatching { engine.startProjectScaffold(spec) }.isFailure)
+            assertEquals(1, requests.size)
+        } finally {
+            server.stop(0)
+        }
+    }
+
     @Test fun packageRestoreSendsTheInspectedManifestGuard() = kotlinx.coroutines.runBlocking {
         val workspace = "a".repeat(32)
         val hash = "b".repeat(64)

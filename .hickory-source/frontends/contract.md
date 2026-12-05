@@ -46,7 +46,7 @@ reveals its parameters and defaults. **Create** runs the selected template in
 a new folder and opens it in a separate workspace when a local host is available.
 Creation refuses an existing destination and surfaces SDK errors in the form.
 
-In the browser workspace, **File → New Project…** offers the installed
+In the browser and Android workspaces, **File → New Project…** offers the installed
 scaffold providers for .NET, Python and Rust. Select a template, language and
 destination to preview the command and recipe commit before creation. The
 command runs in Terminal, and Files refreshes after the provider commits the

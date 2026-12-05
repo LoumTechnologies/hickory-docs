@@ -281,6 +281,16 @@ class Engine(address: String) {
             } else JSONObject(text)
         }
 
+    internal suspend fun startProjectScaffold(spec: JSONObject): String {
+        // Stream the accepted preview parameters so a buffered POST cannot be replayed.
+        val result = exchange("POST", "/api/scaffold", writeBody = { it.write(spec.toString()) }) { _, stream ->
+            JSONObject(stream.bufferedReader(Charsets.UTF_8).use { it.readText() })
+        }
+        val id = result.getJSONObject("session").getString("id")
+        check(id.matches(Regex("term-[a-f0-9]{32}"))) { "The server did not return a project terminal." }
+        return id
+    }
+
     internal suspend fun requestGuardedSave(
         path: String,
         write: (Writer) -> Unit,

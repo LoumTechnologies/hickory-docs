@@ -81,6 +81,8 @@ import androidx.compose.ui.unit.sp
 import androidx.core.view.WindowCompat
 import androidx.lifecycle.lifecycleScope
 import kotlinx.coroutines.launch
+import org.json.JSONArray
+import org.json.JSONObject
 
 private enum class WorkspaceAppearance(val label: String) {
     SYSTEM("System"), LIGHT("Light"), DARK("Dark");
@@ -154,6 +156,10 @@ class MainActivity : ComponentActivity() {
     var connectionError by remember { mutableStateOf("") }
     val showServerConnection = { connectionError = ""; connection = true }
     val scope = rememberCoroutineScope()
+    val projectEngine = workspace.engine
+    val projectWorkspace = projectEngine?.sourceWorkspaceID
+    val projectEpoch = workspace.sourceNavigationEpoch
+    var newProject by remember(projectEngine, projectWorkspace, projectEpoch, workspace.windowConnectionLost) { mutableStateOf(false) }
     var directoryPicker by remember(workspace.engine, workspace.windowConnectionLost) { mutableStateOf<String?>(null) }
     val openDirectory: () -> Unit = {
         if (!workspace.connecting) {
@@ -178,6 +184,7 @@ class MainActivity : ComponentActivity() {
     val commands = workspace.commands(descriptors, mapOf(
         "file.connect" to showServerConnection,
         "file.directory" to openDirectory,
+        "file.newProject" to { if (projectWorkspace != null && !workspace.windowConnectionLost) newProject = true },
         "file.window" to {
             context.startActivity(Intent(context, MainActivity::class.java)
                 .putExtra("hickory_suggested_origin", workspace.engine?.origin?.toString() ?: suggestedServer)
@@ -282,6 +289,40 @@ class MainActivity : ComponentActivity() {
                 }
             }
         }
+    }
+    if (newProject && projectEngine != null && projectWorkspace != null) {
+        fun currentProjectWorkspace() = workspace.engine === projectEngine &&
+            projectEngine.sourceWorkspaceID == projectWorkspace &&
+            workspace.sourceNavigationEpoch == projectEpoch && !workspace.windowConnectionLost
+        NewProjectDialog(
+            projectEngine, ::currentProjectWorkspace,
+            close = { newProject = false; workspace.currentBuffer?.focusSource?.invoke() },
+            started = { id ->
+                newProject = false
+                workspace.terminal.id = id
+                workspace.terminal.error = ""
+                workspace.show("terminal")
+                workspace.runCommand {
+                    while (currentProjectWorkspace()) {
+                        kotlinx.coroutines.delay(750)
+                        if (!currentProjectWorkspace()) break
+                        try {
+                            val result = projectEngine.request("GET", "/api/scaffold/result?session=$id")
+                            if (!currentProjectWorkspace()) break
+                            when (result.getString("state")) {
+                                "running" -> continue
+                                "committed" -> workspace.refresh()
+                            }
+                        } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                            throw cancelled
+                        } catch (_: Exception) {
+                            if (currentProjectWorkspace()) workspace.status = "Could not read the project creation result. See Terminal."
+                        }
+                        break
+                    }
+                }
+            },
+        )
     }
     directoryPicker?.let { folder ->
         val children = workspace.workspaceFolder(folder)
@@ -535,6 +576,232 @@ the editor and gives the full identities with explicit dirty-state labels.
 }
 </ui:copy>
 
-<ui:file path="apps/android-simple/app/src/main/java/com/hickorydocs/simple/MainActivity.kt"><ui:paste select="#simple-d8c991adb6-0"/><ui:paste select="#dev-android-status-view"/></ui:file>
+## Preview and launch a project from its installed provider
+
+The File menu dialog reads toolchain and template metadata on demand.
+A field edit retires the displayed preview. Creation uses the reviewed
+parameters and hands the receipt to the existing Terminal pane. The Files
+refresh waits for a committed receipt from the same workspace.
+
+<ui:copy id="android-provider-project-dialog">
+@Composable private fun NewProjectDialog(
+    engine: Engine, current: () -> Boolean, close: () -> Unit, started: (String) -> Unit,
+) {
+    val scope = rememberCoroutineScope()
+    var toolchain by remember { mutableStateOf("") }
+    var catalog by remember { mutableStateOf<JSONObject?>(null) }
+    var template by remember { mutableStateOf("") }
+    var language by remember { mutableStateOf("") }
+    var detail by remember { mutableStateOf<JSONObject?>(null) }
+    var name by remember { mutableStateOf("") }
+    var location by remember { mutableStateOf("") }
+    var values by remember { mutableStateOf<Map<String, String>>(emptyMap()) }
+    var initialize by remember { mutableStateOf(false) }
+    var preview by remember { mutableStateOf<Pair<JSONObject, JSONObject>?>(null) }
+    var busy by remember { mutableStateOf(false) }
+    var failure by remember { mutableStateOf("") }
+
+    fun rows(value: JSONObject?, key: String): List<JSONObject> =
+        value?.optJSONArray(key)?.let { array -> List(array.length(), array::getJSONObject) }.orEmpty()
+    fun strings(value: JSONObject?, key: String): List<String> =
+        value?.optJSONArray(key)?.let { array -> List(array.length(), array::getString) }.orEmpty()
+    fun defaultLanguage(row: JSONObject?) =
+        row?.takeUnless { it.isNull("default_language") }?.optString("default_language")
+            ?: strings(row, "languages").firstOrNull().orEmpty()
+
+    LaunchedEffect(toolchain) {
+        catalog = null
+        detail = null
+        failure = ""
+        val requested = if (toolchain.isEmpty()) listOf("dotnet", "uv", "cargo") else listOf(toolchain)
+        var unavailable = ""
+        for (id in requested) {
+            try {
+                val result = engine.request("GET", "/api/scaffold/templates?toolchain=$id")
+                if (!current()) return@LaunchedEffect
+                val first = rows(result, "templates").firstOrNull()
+                template = strings(first, "short_names").firstOrNull().orEmpty()
+                language = defaultLanguage(first)
+                if (location.isEmpty()) location = result.getString("location")
+                catalog = result
+                return@LaunchedEffect
+            } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                throw cancelled
+            } catch (error: Exception) {
+                unavailable = error.message ?: "Could not read project templates."
+            }
+        }
+        if (current()) failure = if (requested.size > 1)
+            "No supported project toolchain is available on this server." else unavailable
+    }
+    LaunchedEffect(catalog, template, language) {
+        detail = null
+        values = emptyMap()
+        val kind = catalog?.getString("kind") ?: return@LaunchedEffect
+        if (template.isEmpty()) return@LaunchedEffect
+        failure = ""
+        fun arg(value: String) = java.net.URLEncoder.encode(value, "UTF-8")
+        try {
+            val result = engine.request("GET", "/api/scaffold/options?template=${arg(template)}&language=${arg(language)}&toolchain=${arg(kind)}")
+            if (current()) detail = result
+        } catch (cancelled: kotlinx.coroutines.CancellationException) {
+            throw cancelled
+        } catch (error: Exception) {
+            if (current()) failure = error.message ?: "Could not read template options."
+        }
+    }
+
+    val selected = rows(catalog, "templates").firstOrNull { strings(it, "short_names").firstOrNull() == template }
+    val report = preview?.second
+    val canCreate = preview?.let { (spec, proposal) ->
+        !proposal.isNull("repository") || !proposal.isNull("needs_repository") && spec.optBoolean("init_repository")
+    } == true
+    fun revise(change: () -> Unit) {
+        preview = null
+        failure = ""
+        change()
+    }
+    fun submit() {
+        val installed = catalog ?: return
+        val selectedTemplate = selected ?: return
+        val templateDetail = detail ?: return
+        if (busy || name.isBlank() || location.isBlank() || !current()) return
+        val options = JSONArray()
+        for (option in rows(templateDetail, "options")) {
+            val flag = option.getString("flag")
+            val value = values[flag]?.takeUnless { it.isEmpty() } ?: continue
+            val parameter = JSONObject().put("flag", flag)
+            if (option.optString("kind") != "bool" || value != "true") parameter.put("value", value)
+            options.put(parameter)
+        }
+        val spec = JSONObject().put("toolchain", installed.getString("kind"))
+            .put("template", template).put("title", selectedTemplate.getString("name"))
+            .put("language", language.takeUnless { it.isEmpty() } ?: JSONObject.NULL)
+            .put("name", name.trim()).put("output", name.trim()).put("location", location.trim())
+            .put("image", installed.getString("image")).put("options", options)
+            .put("init_repository", initialize).put("open", "none")
+        val approved = preview?.first.takeIf { canCreate }
+        busy = true
+        failure = ""
+        scope.launch {
+            try {
+                if (approved != null) {
+                    val id = engine.startProjectScaffold(approved)
+                    if (current()) started(id)
+                } else {
+                    val result = engine.request("POST", "/api/scaffold/preview", spec)
+                    if (current()) preview = spec to result
+                }
+            } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                throw cancelled
+            } catch (error: Exception) {
+                if (current()) {
+                    preview = null
+                    failure = error.message ?: "Could not prepare the project."
+                }
+            } finally {
+                busy = false
+            }
+        }
+    }
+
+    AlertDialog(
+        onDismissRequest = { if (!busy) close() },
+        title = { Text("New Project") },
+        text = {
+            Column(Modifier.heightIn(max = 420.dp).verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                if (failure.isNotEmpty()) Text(failure)
+                if (catalog == null && failure.isEmpty()) Text("Reading project templates…")
+                catalog?.let { installed ->
+                    ScaffoldChoiceField("Toolchain", installed.getString("kind"),
+                        rows(installed, "toolchains").map { it.getString("id") to it.getString("label") }, !busy) { choice ->
+                        if (choice != installed.getString("kind")) revise { toolchain = choice; catalog = null }
+                    }
+                    ScaffoldChoiceField("Template", template, rows(installed, "templates").mapNotNull { row ->
+                        strings(row, "short_names").firstOrNull()?.let { it to row.getString("name") }
+                    }, !busy) { choice ->
+                        if (choice != template) revise {
+                            detail = null
+                            template = choice
+                            language = defaultLanguage(rows(installed, "templates").firstOrNull {
+                                strings(it, "short_names").firstOrNull() == choice
+                            })
+                        }
+                    }
+                    val languages = strings(selected, "languages")
+                    if (languages.isNotEmpty()) ScaffoldChoiceField("Language", language, languages.map { it to it }, !busy) {
+                        if (it != language) revise { detail = null; language = it }
+                    }
+                    OutlinedTextField(name, { revise { name = it } }, label = { Text("Project name") },
+                        enabled = !busy, singleLine = true)
+                    OutlinedTextField(location, { revise { location = it } }, label = { Text("Parent folder") },
+                        enabled = !busy, singleLine = true)
+                    if (detail == null && failure.isEmpty()) Text("Reading template options…")
+                    var expanded by remember { mutableStateOf(false) }
+                    val options = rows(detail, "options")
+                    if (options.isNotEmpty()) {
+                        TextButton(onClick = { expanded = !expanded }) { Text("Template options") }
+                        if (expanded) options.forEach { option ->
+                            val flag = option.getString("flag")
+                            val value = values[flag].orEmpty()
+                            val choices = when (option.getString("kind")) {
+                                "choice" -> rows(option, "choices").map { it.getString("value") }
+                                "bool" -> if (installed.getString("kind") == "dotnet") listOf("true", "false") else listOf("true")
+                                else -> emptyList()
+                            }
+                            val change: (String) -> Unit = { next -> revise { values = values + (flag to next) } }
+                            val default = option.takeUnless { it.isNull("default") }?.optString("default").orEmpty()
+                            if (choices.isNotEmpty()) ScaffoldChoiceField(flag, value,
+                                listOf("" to (if (default.isBlank()) "Default" else "Default ($default)")) +
+                                    choices.map { it to it }, !busy, change)
+                            else OutlinedTextField(value, change, label = { Text(flag) }, enabled = !busy,
+                                placeholder = { Text(default) }, singleLine = true)
+                        }
+                    }
+                    if (report?.isNull("needs_repository") == false || initialize) {
+                        Row {
+                            Checkbox(initialize, { choice -> revise { initialize = choice } }, enabled = !busy)
+                            Text("Initialize a Git repository if needed", Modifier.padding(top = 12.dp))
+                        }
+                    }
+                    report?.let {
+                        if (!it.isNull("problem")) Text(it.getString("problem"))
+                        Text(it.optString("folder", it.getString("output")))
+                        Text(it.getString("command"), fontFamily = androidx.compose.ui.text.font.FontFamily.Monospace)
+                        var message by remember { mutableStateOf(false) }
+                        TextButton(onClick = { message = !message }) { Text("Commit message") }
+                        if (message) Text(it.getString("message"))
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(enabled = !busy && detail != null && name.isNotBlank() && location.isNotBlank() &&
+                (preview == null || canCreate), onClick = ::submit) {
+                Text(if (canCreate) "Create and commit" else "Preview project")
+            }
+        },
+        dismissButton = { TextButton(enabled = !busy, onClick = close) { Text("Cancel") } },
+    )
+}
+
+@Composable private fun ScaffoldChoiceField(
+    label: String, value: String, choices: List<Pair<String, String>>, available: Boolean, change: (String) -> Unit,
+) {
+    var expanded by remember { mutableStateOf(false) }
+    Box {
+        TextButton(enabled = available, onClick = { expanded = true }) {
+            Text("$label · ${choices.firstOrNull { it.first == value }?.second ?: value}")
+        }
+        DropdownMenu(expanded, { expanded = false }) {
+            choices.forEach { (id, title) ->
+                DropdownMenuItem(text = { Text(title) }, onClick = { expanded = false; change(id) })
+            }
+        }
+    }
+}
+</ui:copy>
+
+<ui:file path="apps/android-simple/app/src/main/java/com/hickorydocs/simple/MainActivity.kt"><ui:paste select="#simple-d8c991adb6-0"/><ui:paste select="#dev-android-status-view"/><ui:paste select="#android-provider-project-dialog"/></ui:file>
 
 </ui:doc>
