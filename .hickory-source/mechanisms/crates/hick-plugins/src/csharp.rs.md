@@ -1064,7 +1064,7 @@ fn edit_managed_project_references(
                 .next().context("Missing Project element name")?;
             let prefix = qualified.split_once(':').map_or(String::new(), |(prefix, _)| format!("{prefix}:"));
             let newline = if text.contains("\r\n") { "\r\n" } else { "\n" };
-            let escaped = xml_project_path(&path);
+            let escaped = escape_xml_path(&path);
             let group = format!("  <{prefix}ItemGroup>{newline}    <{prefix}ProjectReference Include=\"{escaped}\" />{newline}  </{prefix}ItemGroup>{newline}");
             if text[range.clone()].ends_with("/>") {
                 revised.replace_range(range.end - 2..range.end, &format!(">{newline}{group}</{qualified}>"));
@@ -1091,17 +1091,6 @@ fn edit_managed_project_references(
         }
     }
     Ok(format!("{}{revised}", &source[..source.len() - text.len()]))
-}
-
-fn xml_project_path(path: &str) -> String {
-    path.replace('&', "&amp;").replace('<', "&lt;").replace('"', "&quot;")
-}
-
-fn whole_xml_line(text: &str, range: std::ops::Range<usize>) -> std::ops::Range<usize> {
-    let start = text[..range.start].rfind('\n').map_or(0, |index| index + 1);
-    let end = text[range.end..].find('\n').map_or(text.len(), |index| range.end + index + 1);
-    if text[start..range.start].trim().is_empty() && text[range.end..end].trim().is_empty() { start..end }
-    else { range }
 }
 
 fn build_managed_project_command(
@@ -1368,7 +1357,7 @@ fn edit_slnx_membership(manifest: &Path, source: &str, change: ProjectMembership
             anyhow::ensure!(matches!(manifest_extension(Path::new(member)), "csproj" | "fsproj" | "vbproj"),
                 "Choose an existing C#, F#, or Visual Basic project manifest");
             let relative = manifest_relative_member(parent, member);
-            let escaped = xml_project_path(&relative);
+            let escaped = escape_xml_path(&relative);
             let newline = if text.contains("\r\n") { "\r\n" } else { "\n" };
             let entry = format!("  <Project Path=\"{escaped}\" />{newline}");
             let range = solution.range();

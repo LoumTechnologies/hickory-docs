@@ -156,7 +156,10 @@ saved reference graph. Configurations with an empty reference list can build. Cl
 Rebuild uses `tsc --build --force` to compile the graph again. Source
 diagnostics use the shared Problems view.
 Maven exposes Build, Clean and Rebuild in Projects on `pom.xml`. Projects reads
-declared top-level reactor modules. Build runs Maven's compile phase, Clean
+declared top-level reactor modules. An aggregator can add or remove saved
+module POMs through a guarded draft. Adds that would create a cycle in the
+saved reactor are refused. Removals keep the module files and leave profile
+declarations available in the POM. Build runs Maven's compile phase, Clean
 runs its clean phase, and Rebuild runs clean then compile.
 Verified javac locations use the same Problems and gutter actions as other
 build providers.
