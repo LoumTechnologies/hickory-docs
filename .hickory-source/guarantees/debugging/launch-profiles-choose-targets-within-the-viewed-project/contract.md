@@ -1115,7 +1115,7 @@ impl Registry {
                 continue;
             }
             let relevant = hick_dap::language_of(std::path::Path::new(&relative)).is_some()
-                || [".py", ".js", ".mjs", ".cjs", ".rs", ".go", ".cs", ".csproj"]
+                || [".py", ".js", ".mjs", ".cjs", ".rs", ".go", ".cs", ".csproj", ".fsproj", ".vbproj", ".run.json"]
                     .iter()
                     .any(|e| relative.ends_with(e))
                 || [
@@ -1125,6 +1125,7 @@ impl Registry {
                     "go.mod",
                     "pyproject.toml",
                     "pytest.ini",
+                    "launchSettings.json",
                 ]
                 .contains(&item.file_name().to_string_lossy().as_ref());
             if !relevant && item.file_name().to_str().is_some_and(|name| lockfiles.contains(name)) {
@@ -1133,6 +1134,15 @@ impl Registry {
                 tree.insert(&relative, ProjectEntry::file(Vec::new()))
                     .map_err(anyhow::Error::msg)?;
             } else if relevant {
+                if (item.file_name() == "launchSettings.json" || relative.ends_with(".run.json"))
+                    && item.metadata().map_or(true, |metadata| metadata.len() > 262_144)
+                {
+                    tree.skip(format!("Skipped oversized launch settings: {relative}"));
+                    // Keep its presence so discovery cannot fall back to a lower-priority file.
+                    tree.insert(&relative, ProjectEntry::file(Vec::new()))
+                        .map_err(anyhow::Error::msg)?;
+                    continue;
+                }
                 match std::fs::read(item.path()) {
                     Ok(bytes) => {
                         tree.insert(&relative, ProjectEntry::file(bytes))
@@ -1204,38 +1214,83 @@ impl Registry {
                 endpoint.arguments.clone(), Arc::new(mapping)).await?;
             return self.register(session, None, Vec::new()).await;
         }
-        let (root, scratch) = context.prepare()?;
-        let cwd = safe_cwd(&root, &profile.definition.cwd)?;
-        run_build(&profile, &cwd, on_build).await?;
-        let entry = root.join(
-            profile
-                .definition
-                .program
-                .as_ref()
-                .context("Profile has no program")?,
-        );
-        let install_root = self.host_root.as_deref().unwrap_or(&context.root);
-        let adapter = hick_dap::adapter_for(&entry, install_root)?;
-        let program = if adapter.hosted {
-            anyhow::ensure!(profile.definition.artifact.is_none(),
-                "Java Debug resolves the main class from the selected source. Remove the binary artifact from this profile.");
-            entry.clone()
-        } else if let Some(artifact) = &profile.definition.artifact {
-            let artifact = root.join(artifact).canonicalize().context(
-                "The configured debug artifact does not exist. Fix the build or artifact path.",
-            )?;
-            anyhow::ensure!(
-                artifact.starts_with(root.canonicalize()?),
-                "The debug artifact escapes the project"
-            );
-            artifact
-        } else if scratch.is_some() {
-            hick_dap::build(&entry, &root, &context.root, on_build).await?
-        } else {
-            hick_dap::build_plain(&entry, &root, on_build).await?
+        let (root, mut scratch) = context.prepare()?;
+        let build_cwd = safe_cwd(&root, &profile.definition.cwd)?;
+        let properties = match &profile.project_debug {
+            Some(target) => target.evaluate_properties(&root, &build_cwd, scratch.as_ref().map(|_| context.root.as_path())).await?,
+            None => Default::default(),
         };
-        let mut extra =
-            serde_json::json!({"args":profile.definition.args,"env":profile.definition.env});
+        let cwd = match profile.project_debug.as_ref().and_then(|target| target.expanded_working_directory(&root, &build_cwd, &properties)) {
+            Some(directory) => safe_cwd_path(&root, &directory)?,
+            None => build_cwd.clone(),
+        };
+        run_build(&profile, &build_cwd, on_build).await?;
+        let install_root = self.host_root.as_deref().unwrap_or(&context.root);
+        let (entry, adapter, program, args, env) = if let Some(target) = &profile.project_debug {
+            let adapter = hick_dap::adapter_for_language(target.language, install_root)?;
+            let (entry, program) = match &target.input {
+                launch_profiles::DebugBuildInput::Manifest(manifest) => {
+                    let entry = root.join(manifest);
+                    let program = hick_dap::build_selected_project(
+                        target.language, &entry, &root, scratch.as_ref().map(|_| context.root.as_path()),
+                        target.framework.as_deref(), on_build,
+                    ).await?;
+                    (entry, program)
+                }
+                launch_profiles::DebugBuildInput::DotnetFile(source) => {
+                    let entry = root.join(source);
+                    if scratch.is_none() {
+                        scratch = Some(tempfile::tempdir()?);
+                    }
+                    let owner = scratch.as_ref().context("Missing debug build directory")?;
+                    let artifacts = tempfile::Builder::new().prefix("dotnet-debug-").tempdir_in(owner.path())?.keep();
+                    let program = hick_dap::build_dotnet_file(&entry, &root, &artifacts, on_build).await?;
+                    (entry, program)
+                }
+            };
+            let (mut args, env) = target.process_options(&properties).map_err(anyhow::Error::msg)?;
+            let program = if target.managed_executable() {
+                let assembly = args.first().context("The executable profile did not specify a managed assembly")?;
+                let assembly = cwd.join(assembly).canonicalize().context("The managed assembly in the executable profile does not exist")?;
+                anyhow::ensure!(assembly.is_file() && assembly.starts_with(root.canonicalize()?)
+                    && assembly.extension().is_some_and(|suffix| suffix.eq_ignore_ascii_case("dll")),
+                    "The executable profile must name a managed DLL inside the workspace");
+                args.remove(0);
+                assembly
+            } else {
+                program
+            };
+            (entry, adapter, program, args, env)
+        } else {
+            let entry = root.join(
+                profile
+                    .definition
+                    .program
+                    .as_ref()
+                    .context("Profile has no program")?,
+            );
+            let adapter = hick_dap::adapter_for(&entry, install_root)?;
+            let program = if adapter.hosted {
+                anyhow::ensure!(profile.definition.artifact.is_none(),
+                    "Java Debug resolves the main class from the selected source. Remove the binary artifact from this profile.");
+                entry.clone()
+            } else if let Some(artifact) = &profile.definition.artifact {
+                let artifact = root.join(artifact).canonicalize().context(
+                    "The configured debug artifact does not exist. Fix the build or artifact path.",
+                )?;
+                anyhow::ensure!(
+                    artifact.starts_with(root.canonicalize()?),
+                    "The debug artifact escapes the project"
+                );
+                artifact
+            } else if scratch.is_some() {
+                hick_dap::build(&entry, &root, &context.root, on_build).await?
+            } else {
+                hick_dap::build_plain(&entry, &root, on_build).await?
+            };
+            (entry, adapter, program, profile.definition.args.clone(), profile.definition.env.clone())
+        };
+        let mut extra = serde_json::json!({"args":args,"env":env});
         if adapter.hosted {
             extra["args"] = serde_json::json!(hick_plugins::java_debug::launch_arguments(&profile.definition.args));
         }
@@ -1268,7 +1323,7 @@ impl Registry {
             on_build,
         )
         .await?;
-        self.register(session, scratch, statuses).await
+        self.register_runtime(session, scratch, statuses, None, profile.browser_on_listen).await
     }
 }
 </storycode:copy>
@@ -1338,11 +1393,12 @@ pub fn source_document(root: &Path, source: &str) -> Result<PathBuf> {
 
 <storycode:copy id="f-05e2104e1cc1-safe_cwd">
 pub fn safe_cwd(root: &Path, relative: &str) -> Result<PathBuf> {
-    let path = root.join(relative).canonicalize().with_context(|| {
-        format!(
-            "Working directory {relative} does not exist in this project. Fix the launch profile."
-        )
-    })?;
+    safe_cwd_path(root, &root.join(relative))
+}
+fn safe_cwd_path(root: &Path, directory: &Path) -> Result<PathBuf> {
+    let path = directory.canonicalize().context(
+        "The launch working directory does not exist in the active workspace. Fix the launch profile."
+    )?;
     anyhow::ensure!(
         path.starts_with(root.canonicalize()?),
         "Launch working directory escapes this project. Fix the launch profile."
@@ -1483,7 +1539,44 @@ pub struct Profile {
     pub definition: Definition,
     pub origin: String,
     pub can_debug: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub declaration: Option<ProfileDeclaration>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub browser_on_listen: Option<String>,
+    #[serde(skip)]
+    pub(crate) project_debug: Option<ProjectDebug>,
 }
+
+/// A declaration in a saved JSON manifest, independent of its launch backend.
+#[derive(Clone, Debug, Serialize)]
+pub struct ProfileDeclaration {
+    pub path: String,
+    pub section: &'static str,
+    pub key: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub identity_field: Option<&'static str>,
+    pub label: String,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct ProjectDebug {
+    pub language: &'static str,
+    pub input: DebugBuildInput,
+    cwd: Option<String>,
+    pub framework: Option<String>,
+    executable_settings_dir: Option<String>,
+    launch_name: String,
+    command_line: String,
+    application_url: Option<String>,
+    env: BTreeMap<String, String>,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) enum DebugBuildInput {
+    Manifest(String),
+    DotnetFile(String),
+}
+
 </storycode:copy>
 <a id="f-01e001976095-Config"></a>
 ### `Config`
@@ -1556,6 +1649,9 @@ fn profile(
         },
         origin: origin.into(),
         can_debug,
+        declaration: None,
+        browser_on_listen: None,
+        project_debug: None,
     }
 }
 </storycode:copy>
@@ -1661,6 +1757,10 @@ impl Provider for Applications {
                 path.ends_with("Program.cs")
                     || source.contains("static void Main(")
                     || source.contains("static async Task Main(")
+            } else if path.ends_with(".fs") {
+                path.ends_with("/Program.fs") || path == "Program.fs" || source.contains("[<EntryPoint>]")
+            } else if path.ends_with(".vb") {
+                path.ends_with("/Program.vb") || path == "Program.vb" || source.to_ascii_lowercase().contains("sub main(")
             } else {
                 false
             };
@@ -1669,6 +1769,10 @@ impl Provider for Applications {
                     Some("Cargo.toml")
                 } else if path.ends_with(".cs") {
                     Some(".csproj")
+                } else if path.ends_with(".fs") {
+                    Some(".fsproj")
+                } else if path.ends_with(".vb") {
+                    Some(".vbproj")
                 } else {
                     None
                 };
@@ -1699,6 +1803,367 @@ impl Provider for Applications {
         Ok(found)
     }
 }
+</storycode:copy>
+<a id="dotnet-launch-settings"></a>
+### .NET launch settings
+
+A launch settings file belongs to the single SDK project in its parent project directory. Run passes the original profile name to the SDK for Project and Executable profiles. An Executable profile that invokes dotnet with a managed DLL also offers Debug, using the explicit workspace assembly and the profile arguments after its path. Debug uses a provider-owned project target with separately decoded process arguments and environment. The target joins the existing adapter and source-mapping path, and carries the exact selected manifest through the build. A literal unconditional framework list contributes separately labeled Run and Debug choices. The selected framework is passed to the SDK and checked against the assembly query. Percent-delimited variables in arguments, environment values, and the debug working directory expand at launch from the host environment. Simple MSBuild properties are evaluated for the selected project and framework at Debug time. The picker receives no evaluated values. The admitted debug session carries its profile’s browser route to its own terminal. The optional debuggee working directory is resolved from the project folder, including the `$(ProjectDir)` prefix, and checked against the active workspace tree before compilation. A settings file shared by multiple candidate projects is ambiguous. A matching `App.run.json` identifies a standalone `App.cs` for the file-based runner. If the directory also has traditional settings, the SDK gives those priority.
+
+<storycode:copy id="dotnet-launch-settings">
+struct DotnetProfiles;
+
+/// Preserve strings while removing the two JSON extensions accepted by
+/// SDK launch settings: comments and a comma before a closing delimiter.
+fn launch_settings_json(source: &str) -> Option<serde_json::Value> {
+    let mut clean = Vec::with_capacity(source.len());
+    let mut input = source.trim_start_matches('\u{feff}').bytes().peekable();
+    let mut quoted = false;
+    let mut comma = None;
+    while let Some(byte) = input.next() {
+        if quoted {
+            clean.push(byte);
+            match byte {
+                b'"' => quoted = false,
+                b'\\' => clean.push(input.next()?),
+                _ => {}
+            }
+            continue;
+        }
+        if byte == b'/' && input.peek() == Some(&b'/') {
+            for part in input.by_ref() {
+                if part == b'\n' { clean.push(part); break; }
+            }
+            continue;
+        }
+        if byte == b'/' && input.peek() == Some(&b'*') {
+            input.next();
+            clean.push(b' ');
+            loop {
+                if input.next()? == b'*' && input.peek() == Some(&b'/') {
+                    input.next();
+                    break;
+                }
+            }
+            continue;
+        }
+        if !byte.is_ascii_whitespace() {
+            if matches!(byte, b']' | b'}') && let Some(at) = comma {
+                clean[at] = b' ';
+            }
+            comma = (byte == b',').then_some(clean.len());
+        }
+        quoted = byte == b'"';
+        clean.push(byte);
+    }
+    serde_json::from_slice(&clean).ok()
+}
+
+/// Decode the double quotes and backslashes used by .NET process arguments.
+/// The profile supplies an argument string, not a shell program.
+fn dotnet_arguments(input: &str) -> Option<Vec<String>> {
+    if input.contains('\0') { return None; }
+    let mut input = input.chars().peekable();
+    let mut args = Vec::new();
+    while input.peek().is_some() {
+        while input.next_if(|c| matches!(c, ' ' | '\t')).is_some() {}
+        if input.peek().is_none() { break; }
+        let mut arg = String::new();
+        let mut quoted = false;
+        while let Some(&next) = input.peek() {
+            if !quoted && matches!(next, ' ' | '\t') { break; }
+            let mut slashes = 0;
+            while input.next_if_eq(&'\\').is_some() { slashes += 1; }
+            if input.next_if_eq(&'"').is_some() {
+                arg.extend(std::iter::repeat_n('\\', slashes / 2));
+                if slashes % 2 != 0 || quoted && input.next_if_eq(&'"').is_some() {
+                    arg.push('"');
+                } else {
+                    quoted = !quoted;
+                }
+            } else {
+                arg.extend(std::iter::repeat_n('\\', slashes));
+                if let Some(c) = input.next_if(|c| quoted || !matches!(c, ' ' | '\t')) {
+                    arg.push(c);
+                }
+            }
+        }
+        args.push(arg);
+    }
+    Some(args)
+}
+
+fn dotnet_project_debug(language: &'static str, input: DebugBuildInput, launch: &str, settings: &serde_json::Value) -> Option<ProjectDebug> {
+    let valid_template = |value: &str| !value.contains('\0') && dotnet_property_names(value).is_some();
+    let cwd = match settings.get("workingDirectory") {
+        None | Some(serde_json::Value::Null) => None,
+        Some(value) => {
+            let path = value.as_str()?;
+            if !valid_template(path) { return None; }
+            (!path.is_empty()).then(|| match path.strip_prefix("$(ProjectDir)") {
+                Some(suffix) => format!("$(ProjectDir){}", suffix.trim_start_matches(['/', '\\'])),
+                None => path.to_owned(),
+            })
+        }
+    };
+    let command_line = match settings.get("commandLineArgs") {
+        None => String::new(),
+        Some(value) => value.as_str().filter(|value| valid_template(value))?.into(),
+    };
+    let application_url = match settings.get("applicationUrl") {
+        None => None,
+        Some(url) => Some(url.as_str().filter(|value| valid_template(value))?.into()),
+    };
+    let mut env = BTreeMap::new();
+    if let Some(variables) = settings.get("environmentVariables") {
+        for (key, value) in variables.as_object()? {
+            if key.is_empty() || key.contains(['=', '\0']) { return None; }
+            env.insert(key.clone(), value.as_str().filter(|value| valid_template(value))?.into());
+        }
+    }
+    Some(ProjectDebug {
+        language, input, cwd, framework: None, executable_settings_dir: None, launch_name: launch.into(),
+        command_line, application_url, env,
+    })
+}
+
+/// Expand percent references once, using the debug host environment. A missing
+/// variable remains readable as an unchanged reference.
+fn expand_dotnet_environment(mut template: &str, read: &impl Fn(&str) -> Option<String>) -> String {
+    let mut result = String::new();
+    while let Some((prefix, reference)) = template.split_once('%') {
+        result.push_str(prefix);
+        if let Some((key, suffix)) = reference.split_once('%')
+            && !key.is_empty()
+            && let Some(value) = read(key)
+        {
+            result.push_str(&value);
+            template = suffix;
+        } else {
+            result.push('%');
+            template = reference;
+        }
+    }
+    result.push_str(template);
+    result
+}
+
+/// Accept simple property names. Property functions and item expressions
+/// have different execution semantics and are not passed to the CLI as switches.
+fn dotnet_property_names(mut template: &str) -> Option<Vec<&str>> {
+    let mut names = Vec::new();
+    while let Some((_, reference)) = template.split_once("$(") {
+        let (name, tail) = reference.split_once(')')?;
+        if !name.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
+            || !name.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_')
+        {
+            return None;
+        }
+        names.push(name);
+        template = tail;
+    }
+    Some(names)
+}
+
+fn expand_dotnet_properties(mut template: &str, properties: &BTreeMap<String, String>) -> String {
+    let mut result = String::new();
+    while let Some((prefix, reference)) = template.split_once("$(") {
+        let Some((name, tail)) = reference.split_once(')') else { break; };
+        result.push_str(prefix);
+        if let Some(value) = properties.get(&name.to_ascii_lowercase()) {
+            result.push_str(value);
+        }
+        template = tail;
+    }
+    result.push_str(template);
+    result
+}
+
+impl ProjectDebug {
+    pub async fn evaluate_properties(
+        &self,
+        root: &std::path::Path,
+        project_folder: &std::path::Path,
+        cache_root: Option<&std::path::Path>,
+    ) -> anyhow::Result<BTreeMap<String, String>> {
+        let templates = self.cwd.iter().chain([&self.command_line]).chain(self.application_url.iter()).chain(self.env.values());
+        let mut names = BTreeMap::new();
+        for template in templates {
+            for name in dotnet_property_names(template).expect("profile templates were validated") {
+                if !name.eq_ignore_ascii_case("ProjectDir") {
+                    names.entry(name.to_ascii_lowercase()).or_insert(name);
+                }
+            }
+        }
+        let mut properties = BTreeMap::from([("projectdir".into(), format!("{}{sep}", project_folder.display(),
+            sep = std::path::MAIN_SEPARATOR))]);
+        if !names.is_empty() {
+            let (path, standalone) = match &self.input {
+                DebugBuildInput::Manifest(path) => (path, false),
+                DebugBuildInput::DotnetFile(path) => (path, true),
+            };
+            properties.extend(hick_dap::query_dotnet_launch_properties(
+                &root.join(path), root, cache_root, standalone, self.framework.as_deref(),
+                &names.into_values().collect::<Vec<_>>(),
+            ).await?);
+        }
+        Ok(properties)
+    }
+
+    pub fn expanded_working_directory(&self, root: &std::path::Path, project_folder: &std::path::Path, properties: &BTreeMap<String, String>) -> Option<std::path::PathBuf> {
+        let value = self.cwd.as_deref()?;
+        let expanded = expand_dotnet_properties(value, properties);
+        let path = expand_dotnet_environment(&expanded, &|key| std::env::var(key).ok());
+        let base = self.executable_settings_dir.as_deref()
+            .map_or_else(|| project_folder.to_path_buf(), |directory| root.join(directory));
+        Some(base.join(path))
+    }
+
+    pub fn managed_executable(&self) -> bool {
+        self.executable_settings_dir.is_some()
+    }
+
+    pub fn process_options(&self, properties: &BTreeMap<String, String>) -> Result<(Vec<String>, BTreeMap<String, String>), String> {
+        self.process_options_with(properties, &|key| std::env::var(key).ok())
+    }
+
+    fn process_options_with(&self, properties: &BTreeMap<String, String>, read: &impl Fn(&str) -> Option<String>) -> Result<(Vec<String>, BTreeMap<String, String>), String> {
+        let expand = |value: &str| expand_dotnet_environment(&expand_dotnet_properties(value, properties), read);
+        let mut env = BTreeMap::from([("DOTNET_LAUNCH_PROFILE".into(), self.launch_name.clone())]);
+        if let Some(url) = &self.application_url {
+            let url = expand_dotnet_properties(url, properties);
+            if !url.is_empty() {
+                env.insert("ASPNETCORE_URLS".into(), url);
+            }
+        }
+        env.extend(self.env.iter().map(|(key, value)| (key.clone(), expand(value))));
+        // The SDK expands the raw argument string before splitting it into argv.
+        let args = dotnet_arguments(&expand(&self.command_line))
+            .ok_or("The expanded launch arguments contain an invalid character.")?;
+        Ok((args, env))
+    }
+}
+
+impl Provider for DotnetProfiles {
+    fn discover(&self, tree: &dyn SourceInventory) -> Result<Vec<Profile>, String> {
+        let mut found = Vec::new();
+        for path in tree.entries().keys() {
+            let (folder, name) = path.rsplit_once('/').unwrap_or(("", path));
+            let Some(project_source) = text(tree, path) else { continue; };
+            let relative = |file: &str| if folder.is_empty() { file.into() } else { format!("{folder}/{file}") };
+            let (flag, settings) = match name.rsplit_once('.') {
+                Some((stem, "cs")) => {
+                    let flat = relative(&format!("{stem}.run.json"));
+                    if tree.get(&flat).is_none() { continue; }
+                    let traditional = relative("Properties/launchSettings.json");
+                    ("--file", if tree.get(&traditional).is_some() { traditional } else { flat })
+                }
+                Some((_, suffix @ ("csproj" | "fsproj" | "vbproj"))) => {
+                    let visual_basic = suffix == "vbproj";
+                    let competing = tree.entries().keys().filter(|candidate| {
+                        let (parent, file) = candidate.rsplit_once('/').unwrap_or(("", candidate));
+                        parent == folder && file.rsplit_once('.').is_some_and(|(_, suffix)| {
+                            if visual_basic { suffix == "vbproj" } else { matches!(suffix, "csproj" | "fsproj") }
+                        })
+                    }).take(2).count();
+                    if competing != 1 { continue; }
+                    let settings = if visual_basic { "My Project" } else { "Properties" };
+                    ("--project", relative(&format!("{settings}/launchSettings.json")))
+                }
+                _ => continue,
+            };
+            let Some(source) = text(tree, &settings).filter(|source| source.len() <= 262_144) else { continue };
+            let Some(value) = launch_settings_json(source) else { continue };
+            let Some(profiles) = value["profiles"].as_object() else { continue };
+            let mut names = BTreeSet::new();
+            let mut duplicate = BTreeSet::new();
+            for name in profiles.keys().map(|name| name.to_lowercase()) {
+                if !names.insert(name.clone()) { duplicate.insert(name); }
+            }
+            let frameworks = if flag == "--project" {
+                hick_plugins::declared_dotnet_launch_frameworks(project_source)
+            } else {
+                vec![]
+            };
+            for (launch, definition) in profiles {
+                let command = definition["commandName"].as_str();
+                let executable = definition["executablePath"].as_str().filter(|value| {
+                    !value.trim().is_empty() && !value.contains('\0')
+                });
+                if !matches!(command, Some("Project" | "Executable"))
+                    || command == Some("Executable") && executable.is_none()
+                    || launch.is_empty() || launch.starts_with('-') || launch.chars().any(char::is_control)
+                    || duplicate.contains(&launch.to_lowercase())
+                {
+                    continue;
+                }
+                let mut profile = command_profile(
+                    format!("dotnet:{path}:{launch}"),
+                    format!("{path} · {launch}"),
+                    vec!["dotnet".into(), "run".into(), flag.into(), format!("./{name}"),
+                        "--launch-profile".into(), launch.clone()],
+                    if folder.is_empty() { ".".into() } else { folder.into() },
+                    &settings,
+                );
+                let target = match name.rsplit_once('.').map(|(_, extension)| extension) {
+                    Some("csproj") => Some(("csharp", DebugBuildInput::Manifest(path.clone()))),
+                    Some("fsproj") => Some(("fsharp", DebugBuildInput::Manifest(path.clone()))),
+                    Some("vbproj") => Some(("vb", DebugBuildInput::Manifest(path.clone()))),
+                    Some("cs") if flag == "--file" => Some(("csharp", DebugBuildInput::DotnetFile(path.clone()))),
+                    _ => None,
+                };
+                profile.project_debug = target.and_then(|(language, input)| {
+                    let mut debug = dotnet_project_debug(language, input, launch, definition)?;
+                    if command == Some("Executable") {
+                        // An explicit dotnet invocation can name a managed assembly.
+                        // Native executables keep the SDK's Run action.
+                        if !matches!(executable, Some("dotnet" | "dotnet.exe")) {
+                            return None;
+                        }
+                        let args = dotnet_arguments(&debug.command_line)?;
+                        let first = args.first()?;
+                        if !first.to_ascii_lowercase().ends_with(".dll") && first != "$(TargetPath)" {
+                            return None;
+                        }
+                        debug.executable_settings_dir = Some(settings.rsplit_once('/').map_or(".", |(dir, _)| dir).into());
+                        debug.application_url = None;
+                    }
+                    Some(debug)
+                });
+                profile.can_debug = profile.project_debug.is_some();
+                profile.declaration = Some(ProfileDeclaration {
+                    path: settings.clone(), section: "profiles", key: launch.clone(),
+                    identity_field: None, label: launch.clone(),
+                });
+                if command == Some("Project") && definition["launchBrowser"].as_bool() == Some(true) {
+                    if let Some(route) = definition["launchUrl"].as_str().or_else(|| definition["launchUrl"].is_null().then_some(""))
+                        .filter(|route| route.len() <= 2048 && !route.chars().any(char::is_control) && !route.contains("$("))
+                    {
+                        profile.browser_on_listen = Some(route.into());
+                    }
+                }
+                if frameworks.is_empty() {
+                    found.push(profile);
+                } else {
+                    for framework in &frameworks {
+                        let mut variant = profile.clone();
+                        variant.definition.id = format!("dotnet-framework:{path}:{launch}:{framework}");
+                        variant.definition.name = format!("{} · {framework}", variant.definition.name);
+                        variant.definition.command.extend(["--framework".into(), framework.clone()]);
+                        if let Some(debug) = &mut variant.project_debug {
+                            debug.framework = Some(framework.clone());
+                        }
+                        if let Some(declaration) = &mut variant.declaration {
+                            declaration.label = format!("{launch} · {framework}");
+                        }
+                        found.push(variant);
+                    }
+                }
+            }
+        }
+        Ok(found)
+    }
+}
+
 </storycode:copy>
 <a id="f-01e001976095-impl-Provider-for-PackageScripts"></a>
 ### `impl-Provider for PackageScripts`
@@ -1733,14 +2198,19 @@ impl Provider for PackageScripts {
             }
             if let Some(scripts) = manifest["scripts"].as_object() {
                 for name in scripts.keys().filter(|name| !name.is_empty() && !name.starts_with('-')) {
-                    found.push(profile(
+                    let mut script = profile(
                         format!("{manager}:{path}:{name}"),
                         format!("{cwd} · {manager} run {name}"),
                         None,
                         vec![manager.into(), "run".into(), name.clone()],
                         cwd.into(),
                         "package script",
-                    ));
+                    );
+                    script.declaration = Some(ProfileDeclaration {
+                        path: path.clone(), section: "scripts", key: name.clone(),
+                        identity_field: None, label: name.clone(),
+                    });
+                    found.push(script);
                 }
             }
         }
@@ -1751,6 +2221,171 @@ impl Provider for PackageScripts {
 #[cfg(test)]
 mod package_provider_tests {
     use super::*;
+
+    #[test]
+    fn dotnet_profiles_use_named_sdk_project_launches_from_captured_inputs() {
+        let mut tree = PhysicalSources::default();
+        tree.insert("app/Space Name.csproj", hick_lang::ProjectEntry::file(b"<Project />".to_vec())).unwrap();
+        tree.insert("app/Properties/launchSettings.json", hick_lang::ProjectEntry::file(br#"{
+          // Keep the URL string intact.
+          "profiles": {
+            "Local web": {"commandName": "Project", "applicationUrl":"http://localhost:5555","launchBrowser":true,"launchUrl":"docs",},
+            "Docker": {"commandName":"Docker"},
+            "Duplicate": {"commandName":"Project"},
+            "duplicate": {"commandName":"Project"},
+          },
+        }"#.to_vec())).unwrap();
+        let profiles = DotnetProfiles.discover(&tree).unwrap();
+        assert_eq!(profiles.len(), 1);
+        assert!(profiles[0].can_debug);
+        assert_eq!(profiles[0].browser_on_listen.as_deref(), Some("docs"));
+        let debug = profiles[0].project_debug.as_ref().unwrap();
+        assert!(matches!(&debug.input, DebugBuildInput::Manifest(path) if path == "app/Space Name.csproj"));
+        assert_eq!(debug.process_options(&BTreeMap::new()).unwrap().1["ASPNETCORE_URLS"], "http://localhost:5555");
+        assert_eq!(profiles[0].definition.cwd, "app");
+        assert_eq!(profiles[0].definition.command, ["dotnet", "run", "--project", "./Space Name.csproj", "--launch-profile", "Local web"]);
+        tree.insert("app/Other.csproj", hick_lang::ProjectEntry::file(b"<Project />".to_vec())).unwrap();
+        assert!(DotnetProfiles.discover(&tree).unwrap().is_empty());
+    }
+
+    #[test]
+    fn dotnet_managed_languages_use_their_own_manifest_and_adapter_route() {
+        let mut tree = PhysicalSources::default();
+        for (path, contents) in [
+            ("fs/App.fsproj", "<Project />"),
+            ("fs/Properties/launchSettings.json", r#"{"profiles":{"Local":{"commandName":"Project"}}}"#),
+            ("vb/App.vbproj", "<Project />"),
+            ("vb/My Project/launchSettings.json", r#"{"profiles":{"Local":{"commandName":"Project"}}}"#),
+        ] {
+            tree.insert(path, hick_lang::ProjectEntry::file(contents.as_bytes().to_vec())).unwrap();
+        }
+        let profiles = DotnetProfiles.discover(&tree).unwrap();
+        for (profile, (language, manifest, source)) in profiles.iter().zip([
+            ("fsharp", "fs/App.fsproj", "Program.fs"), ("vb", "vb/App.vbproj", "Program.vb"),
+        ]) {
+            let target = profile.project_debug.as_ref().unwrap();
+            assert_eq!(target.language, language);
+            assert!(matches!(&target.input, DebugBuildInput::Manifest(path) if path == manifest));
+            assert_eq!(hick_dap::language_of(std::path::Path::new(source)), Some(language));
+        }
+        assert_eq!(profiles.len(), 2);
+    }
+
+    #[test]
+    fn dotnet_executable_profiles_only_offer_managed_debug_for_an_assembly() {
+        let mut tree = PhysicalSources::default();
+        for (path, text) in [
+            ("App.csproj", "<Project />"),
+            ("Properties/launchSettings.json", r#"{"profiles":{
+                "Managed":{"commandName":"Executable","executablePath":"dotnet","commandLineArgs":"bin/Debug/app.dll"},
+                "Native":{"commandName":"Executable","executablePath":"printf"},
+                "No path":{"commandName":"Executable"}
+            }}"#),
+        ] {
+            tree.insert(path, hick_lang::ProjectEntry::file(text.as_bytes().to_vec())).unwrap();
+        }
+        let profiles = DotnetProfiles.discover(&tree).unwrap();
+        assert_eq!(profiles.len(), 2);
+        assert!(profiles[0].project_debug.as_ref().unwrap().managed_executable());
+        assert!(!profiles[1].can_debug);
+        assert_eq!(profiles[1].definition.command.last().unwrap(), "Native");
+    }
+
+    #[test]
+    fn dotnet_profiles_bind_run_and_debug_to_the_same_framework() {
+        let mut tree = PhysicalSources::default();
+        for (path, text) in [
+            ("App.csproj", "<Project><PropertyGroup><TargetFrameworks>net8.0;net10.0</TargetFrameworks></PropertyGroup></Project>"),
+            ("Properties/launchSettings.json", r#"{"profiles":{"Local":{"commandName":"Project"}}}"#),
+        ] {
+            tree.insert(path, hick_lang::ProjectEntry::file(text.as_bytes().to_vec())).unwrap();
+        }
+        let profiles = DotnetProfiles.discover(&tree).unwrap();
+        assert_eq!(profiles.len(), 2);
+        for (profile, framework) in profiles.iter().zip(["net8.0", "net10.0"]) {
+            assert!(profile.definition.id.ends_with(framework));
+            assert_eq!(profile.project_debug.as_ref().unwrap().framework.as_deref(), Some(framework));
+            assert!(profile.definition.command.ends_with(&["--framework".into(), framework.into()]));
+        }
+    }
+
+    #[test]
+    fn dotnet_debug_parses_process_arguments_without_a_shell() {
+        assert_eq!(dotnet_arguments(r#"plain "two words" "" "quote\"here" $HOME"#).unwrap(),
+            ["plain", "two words", "", "quote\"here", "$HOME"]);
+    }
+
+    #[test]
+    fn dotnet_debug_resolves_working_directory_from_the_project_folder() {
+        let folder = std::env::temp_dir().join("nested");
+        let project_dir = format!("{}{sep}", folder.display(), sep = std::path::MAIN_SEPARATOR);
+        for raw in ["data", "$(ProjectDir)/data"] {
+            let target = dotnet_project_debug(
+                "csharp", DebugBuildInput::Manifest("nested/App.csproj".into()), "Local",
+                &serde_json::json!({"workingDirectory": raw}),
+            ).unwrap();
+            assert_eq!(target.expanded_working_directory(&folder, &folder,
+                &BTreeMap::from([("projectdir".into(), project_dir.clone())])).unwrap(), folder.join("data"));
+        }
+    }
+
+    #[test]
+    fn dotnet_launch_expands_host_variables_before_splitting_arguments() {
+        let target = dotnet_project_debug(
+            "csharp", DebugBuildInput::Manifest("App.csproj".into()), "Name %VALUE%",
+            &serde_json::json!({
+                "commandLineArgs": "\"%VALUE%\" %ABSENT% $VALUE",
+                "environmentVariables": {"RESULT": "start-%VALUE%-%ABSENT%"},
+                "applicationUrl": "http://localhost:5555",
+            }),
+        ).unwrap();
+        let (args, env) = target.process_options_with(&BTreeMap::new(), &|key| (key == "VALUE").then(|| "two words".into())).unwrap();
+        assert_eq!(args, ["two words", "%ABSENT%", "$VALUE"]);
+        assert_eq!(env["RESULT"], "start-two words-%ABSENT%");
+        assert_eq!(env["DOTNET_LAUNCH_PROFILE"], "Name %VALUE%");
+    }
+
+    #[test]
+    fn dotnet_launch_expands_simple_evaluated_properties() {
+        let target = dotnet_project_debug(
+            "csharp", DebugBuildInput::Manifest("App.csproj".into()), "Local",
+            &serde_json::json!({
+                "commandLineArgs": "\"$(Message)\"",
+                "environmentVariables": {"RESULT": "$(Configuration)-$(MESSAGE)"},
+                "applicationUrl": "http://localhost:$(Port)",
+            }),
+        ).unwrap();
+        let properties = BTreeMap::from([
+            ("message".into(), "two words".into()), ("configuration".into(), "Debug".into()),
+            ("port".into(), "5555".into()),
+        ]);
+        let (args, env) = target.process_options_with(&properties, &|_| None).unwrap();
+        assert_eq!(args, ["two words"]);
+        assert_eq!(env["RESULT"], "Debug-two words");
+        assert_eq!(env["ASPNETCORE_URLS"], "http://localhost:5555");
+        assert!(dotnet_property_names("$([System.IO.File]::ReadAllText('secret'))").is_none());
+    }
+
+    #[test]
+    fn dotnet_file_profiles_follow_sdk_settings_precedence() {
+        let mut tree = PhysicalSources::default();
+        for (path, content) in [
+            ("scripts/App.cs", "System.Console.WriteLine(1);"),
+            ("scripts/App.run.json", r#"{"profiles":{"Flat":{"commandName":"Project"}}}"#),
+        ] {
+            tree.insert(path, hick_lang::ProjectEntry::file(content.as_bytes().to_vec())).unwrap();
+        }
+        let profiles = DotnetProfiles.discover(&tree).unwrap();
+        assert!(matches!(&profiles[0].project_debug.as_ref().unwrap().input,
+            DebugBuildInput::DotnetFile(path) if path == "scripts/App.cs"));
+        assert_eq!(profiles[0].definition.command, ["dotnet", "run", "--file", "./App.cs", "--launch-profile", "Flat"]);
+        tree.insert("scripts/Properties/launchSettings.json", hick_lang::ProjectEntry::file(
+            br#"{"profiles":{"Traditional":{"commandName":"Project"}}}"#.to_vec()
+        )).unwrap();
+        let profiles = DotnetProfiles.discover(&tree).unwrap();
+        assert_eq!(profiles.len(), 1);
+        assert_eq!(profiles[0].definition.command.last().unwrap(), "Traditional");
+    }
 
     #[test]
     fn launch_profiles_use_captured_manager_evidence() {
@@ -1851,9 +2486,15 @@ pub fn discover_with(
             found.insert(
                 definition.id.clone(),
                 Profile {
+                    declaration: Some(ProfileDeclaration {
+                        path: CONFIG.into(), section: "profiles", key: definition.id.clone(),
+                        identity_field: Some("id"), label: definition.name.clone(),
+                    }),
                     definition,
                     origin: CONFIG.into(),
                     can_debug,
+                    project_debug: None,
+                    browser_on_listen: None,
                 },
             );
         }
@@ -1874,7 +2515,7 @@ pub fn discover_with(
 
 <storycode:copy id="f-01e001976095-discover">
 pub fn discover(tree: &dyn SourceInventory) -> Result<Vec<Profile>, String> {
-    discover_with(tree, &[&Applications, &PackageScripts, &PythonTests])
+    discover_with(tree, &[&Applications, &PackageScripts, &PythonTests, &DotnetProfiles])
 }
 </storycode:copy>
 <a id="f-01e001976095-select"></a>
@@ -1889,7 +2530,7 @@ pub fn select(tree: &dyn SourceInventory, id: Option<&str>) -> Result<Profile, S
     if let Some(default) = profiles.iter().find(|p| p.definition.default) {
         return Ok(default.clone());
     }
-    let apps: Vec<_> = profiles.iter().filter(|p| p.can_debug).collect();
+    let apps: Vec<_> = profiles.iter().filter(|p| p.can_debug && p.project_debug.is_none()).collect();
     if apps.len() == 1 {
         return Ok(apps[0].clone());
     }
@@ -1968,7 +2609,7 @@ impl Profile {
         if d.attach.is_some() { return Err("Attach profiles connect through Debug; they do not launch a Run process".into()); }
         let mut argv = if let Some(artifact) = &d.artifact {
             let artifact = root.join(artifact).to_string_lossy().into_owned();
-            if d.program.as_ref().is_some_and(|p| p.ends_with(".cs")) {
+            if d.program.as_deref().is_some_and(|p| matches!(hick_plugins::routing::language_id(p), Some("csharp" | "fsharp" | "vb"))) {
                 vec!["dotnet".into(), artifact]
             } else {
                 vec![artifact]
@@ -1981,7 +2622,7 @@ impl Profile {
                 Some("rust") => vec!["cargo".into(), "run".into(), "--".into()],
                 Some("go") => vec!["go".into(), "run".into(), absolute.clone()],
                 Some("java") => vec!["java".into(), absolute.clone()],
-                Some("csharp") => vec!["dotnet".into(), "run".into(), "--".into()],
+                Some("csharp" | "fsharp" | "vb") => vec!["dotnet".into(), "run".into(), "--".into()],
                 _ => {
                     return Err(format!(
                         "No runner for {path}. Configure command in {CONFIG}."
@@ -2001,7 +2642,7 @@ impl Profile {
 
 The selections below preserve the original byte order. Narrative reading order does not change the output.
 
-<storycode:file path="crates/hick-debug/src/launch_profiles.rs"><storycode:paste select="#f-01e001976095-CONFIG"/><storycode:paste select="#f-01e001976095-Definition"/><storycode:paste select="#f-01e001976095-root"/><storycode:paste select="#f-01e001976095-Profile"/><storycode:paste select="#f-01e001976095-Config"/><storycode:paste select="#f-01e001976095-Provider"/><storycode:paste select="#f-01e001976095-Applications"/><storycode:paste select="#f-01e001976095-PackageScripts"/><storycode:paste select="#f-01e001976095-PythonTests"/><storycode:paste select="#f-01e001976095-profile"/><storycode:paste select="#f-01e001976095-command_profile"/><storycode:paste select="#f-01e001976095-text"/><storycode:paste select="#f-01e001976095-impl-Provider-for-Applications"/><storycode:paste select="#f-01e001976095-impl-Provider-for-PackageScripts"/><storycode:paste select="#f-01e001976095-impl-Provider-for-PythonTests"/><storycode:paste select="#f-01e001976095-discover_with"/><storycode:paste select="#f-01e001976095-discover"/><storycode:paste select="#f-01e001976095-select"/><storycode:paste select="#f-01e001976095-validate"/><storycode:paste select="#f-01e001976095-impl-Profile"/></storycode:file>
+<storycode:file path="crates/hick-debug/src/launch_profiles.rs"><storycode:paste select="#f-01e001976095-CONFIG"/><storycode:paste select="#f-01e001976095-Definition"/><storycode:paste select="#f-01e001976095-root"/><storycode:paste select="#f-01e001976095-Profile"/><storycode:paste select="#f-01e001976095-Config"/><storycode:paste select="#f-01e001976095-Provider"/><storycode:paste select="#f-01e001976095-Applications"/><storycode:paste select="#f-01e001976095-PackageScripts"/><storycode:paste select="#f-01e001976095-PythonTests"/><storycode:paste select="#f-01e001976095-profile"/><storycode:paste select="#f-01e001976095-command_profile"/><storycode:paste select="#f-01e001976095-text"/><storycode:paste select="#f-01e001976095-impl-Provider-for-Applications"/><storycode:paste select="#dotnet-launch-settings"/><storycode:paste select="#f-01e001976095-impl-Provider-for-PackageScripts"/><storycode:paste select="#f-01e001976095-impl-Provider-for-PythonTests"/><storycode:paste select="#f-01e001976095-discover_with"/><storycode:paste select="#f-01e001976095-discover"/><storycode:paste select="#f-01e001976095-select"/><storycode:paste select="#f-01e001976095-validate"/><storycode:paste select="#f-01e001976095-impl-Profile"/></storycode:file>
 
 <a id="output-97a426cc0869"></a>
 ## `crates/hickory-cli/src/serve/launch_profiles.rs`

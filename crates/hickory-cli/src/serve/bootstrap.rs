@@ -109,6 +109,7 @@ async fn prepare_inner(
         }),
         refactors: Arc::new(Mutex::new(HashMap::new())),
         terminals: Arc::new(hick_term::Terminals::new(term_config)),
+        build_sources: Default::default(),
         environments: Arc::new(environments::Environments::default()),
         anchors: Arc::new(anchored::Anchors::default()),
         lsp: Arc::new(lsp_bridge::LspHub::new(index.root())),

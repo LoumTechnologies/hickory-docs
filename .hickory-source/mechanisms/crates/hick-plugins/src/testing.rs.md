@@ -149,7 +149,10 @@ chooses argv, module or adapter launch keys.
 pub type DebugPlanner = fn(&Path, &Path, &str,Option<&Path>) -> Result<TestDebugCommand, String>;
 /// A language-owned launch configuration, never a client-supplied command.
 #[derive(Debug)]
-pub enum TestDebugPreparation { RustCargo { filter:String } }
+pub enum TestDebugPreparation {
+    RustCargo { filter: String },
+    DotnetVSTest { project: PathBuf },
+}
 /// Read-only typed preparation; only the debugger registry executes it.
 #[derive(Debug)]
 pub struct TestDebugCommand {

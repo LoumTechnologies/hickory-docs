@@ -1,7 +1,7 @@
 import type {CodeAction, LspClient} from './client';
 import type {LspRange} from './positions';
 
-export type SourceActionKind = "source" | "source.fixAll";
+export type SourceActionKind = "source" | "source.fixAll" | "source.organizeImports";
 
 export function codeActionMatchesKind(action: CodeAction, kind: SourceActionKind): boolean {
   return action?.kind === kind || (typeof action?.kind === "string" && action.kind.startsWith(kind + "."));

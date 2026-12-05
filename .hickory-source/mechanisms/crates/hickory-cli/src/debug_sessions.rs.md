@@ -124,10 +124,14 @@ pub struct Live {
     pub observations: Mutex<hick_observe::Run>,
     pub reading: Mutex<Option<hick_observe::reading::Reading>>,
     pub session: Session,
+    /// Page offered by this launch after its own terminal reports a listener.
+    pub browser_on_listen: Option<String>,
     /// Owned constructed runtime or compiled-test artifacts, deleted with the session.
     /// Plain source debugging normally uses its project directly; selected compiled
     /// tests retain an owned build target while keeping a source-side working directory.
     scratch: Option<tempfile::TempDir>,
+    /// Runner-owned lifetime guard. Stop releases it even when a caller still holds Live.
+    runner: Mutex<Option<Box<dyn Send>>>,
     /// The thread the program last stopped on, so a caller need not repeat it.
     pub thread_id: Mutex<Option<i64>>,
     last_touched: Mutex<Instant>,
@@ -208,6 +212,11 @@ impl Live {
         self.scratch.as_ref().map(|dir| dir.path())
     }
 
+    async fn shutdown(&self) {
+        self.session.shutdown().await;
+        drop(self.runner.lock().await.take());
+    }
+
     async fn touch(&self) {
         *self.last_touched.lock().await = Instant::now();
     }
@@ -283,6 +292,11 @@ constructed document and an explicit launch profile. A discovered Java
 adapter denotes a language-server host. Pass the runtime project root and
 the installation root separately so an authored launch imports its scratch
 project while retaining the real workspace's installed adapter.
+
+When a runner has already started a test host, transfer its lifetime guard
+alongside the debugger session. Failed attachment drops the guard before a
+session is visible. Stop, program completion and idle cleanup take the guard
+after adapter shutdown, even when a host still holds a session reference.
 
 <storycode:copy id="f-24a9413a429b-impl-Registry">
 impl Registry {
@@ -601,12 +615,41 @@ impl Registry {
         Session::start_with_terminal(launch, mapping, breakpoints, sources, self.terminals.clone()).await
     }
 
+    /// The provider must admit the test host PID and supply a guard whose
+    /// destructor closes its owned runner on every exit path.
+    pub async fn attach_runner(
+        &self,
+        launch: Launch,
+        process_id: std::num::NonZeroU32,
+        runner: impl Send + 'static,
+        mapping: Arc<Mapping>,
+        sources: &[hick_dap::SourceBreakpoints],
+        scratch: Option<tempfile::TempDir>,
+    ) -> Result<(String, Arc<Live>, Vec<BreakpointStatus>)> {
+        self.ensure_session_namespace()?;
+        let (session, statuses) = Session::attach_to_owned_process(
+            launch, process_id, mapping, &[], sources, self.terminals.clone(),
+        ).await?;
+        self.register_runtime(session, scratch, statuses, Some(Box::new(runner)), None).await
+    }
+
     /// Retain an adapter session and the scratch directory owned by its launch.
     pub async fn register(
         &self,
         session: Session,
         scratch: Option<tempfile::TempDir>,
         statuses: Vec<BreakpointStatus>,
+    ) -> Result<(String, Arc<Live>, Vec<BreakpointStatus>)> {
+        self.register_runtime(session, scratch, statuses, None, None).await
+    }
+
+    async fn register_runtime(
+        &self,
+        session: Session,
+        scratch: Option<tempfile::TempDir>,
+        statuses: Vec<BreakpointStatus>,
+        runner: Option<Box<dyn Send>>,
+        browser_on_listen: Option<String>,
     ) -> Result<(String, Arc<Live>, Vec<BreakpointStatus>)> {
         let id = match self.next_session_identity() {
             Ok(id) => id,
@@ -650,7 +693,9 @@ impl Registry {
             observations: Mutex::new(observations),
             reading: Mutex::new(None),
             session,
+            browser_on_listen,
             scratch,
+            runner: Mutex::new(runner),
             thread_id: Mutex::new(None),
             last_touched: Mutex::new(Instant::now()),
         });
@@ -701,7 +746,7 @@ impl Registry {
         let live = self.sessions.lock().await.remove(id);
         match live {
             Some(live) => {
-                live.session.shutdown().await;
+                live.shutdown().await;
                 true
             }
             None => false,
@@ -713,7 +758,7 @@ impl Registry {
     pub async fn stop_all(&self) {
         let sessions: Vec<Arc<Live>> = self.sessions.lock().await.drain().map(|(_, v)| v).collect();
         for live in sessions {
-            live.session.shutdown().await;
+            live.shutdown().await;
         }
     }
 
@@ -731,7 +776,7 @@ impl Registry {
         for id in expired {
             if let Some(live) = self.sessions.lock().await.remove(&id) {
                 tracing::info!(session = %id, "closing an idle debug session");
-                live.session.shutdown().await;
+                live.shutdown().await;
             }
         }
     }
@@ -859,6 +904,33 @@ fn project_dir_of(root: &Path, file: &Path) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Failed startup must close the runner even though no Live was published.
+    #[tokio::test]
+    async fn failed_runner_attach_releases_its_lifetime_guard() {
+        let registry = Registry::new();
+        let root = tempfile::tempdir().unwrap();
+        let program = root.path().join("test.cs");
+        std::fs::write(&program, "class Test {}").unwrap();
+        let mapping = Arc::new(Mapping::identity(&program));
+        let launch = Launch {
+            adapter: Vec::new(),
+            transport: hick_dap::Transport::Stdio,
+            adapter_extra: serde_json::json!({}),
+            multi_session: true,
+            program,
+            cwd: root.path().to_path_buf(),
+            extra: serde_json::json!({}),
+        };
+        let ownership = Arc::new(());
+        let live_runner = Arc::downgrade(&ownership);
+        let result = registry.attach_runner(
+            launch, std::num::NonZeroU32::new(1).unwrap(), ownership, mapping, &[], None,
+        ).await;
+        assert!(result.is_err());
+        assert!(live_runner.upgrade().is_none());
+        assert!(registry.is_empty().await);
+    }
 
     #[tokio::test]
     async fn an_unknown_session_says_why_it_might_be_gone() {

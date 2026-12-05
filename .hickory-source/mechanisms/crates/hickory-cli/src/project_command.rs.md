@@ -44,6 +44,13 @@ against current source and adopts that baseline without writing any product.
 <storycode:copy id="f-3d5623416448-ProjectCommand">
 #[derive(Subcommand)]
 pub enum ProjectCommand {
+    /// Read workspace-relative project paths declared by a language manifest.
+    Members {
+        /// Solution or project manifest path relative to the workspace root.
+        manifest: PathBuf,
+        #[arg(long, default_value = ".")]
+        root: PathBuf,
+    },
     /// Export frozen source, highlighting and compiler-backed read-only intelligence.
     Export(crate::project_export::ExportArgs),
     /// Install a blocking, read-only staged project check in Git's hooks directory.
@@ -147,6 +154,11 @@ pub async fn run(args: ProjectArgs) -> Result<ExitCode> {
     use hick_project_env::pending;
     let command = match args.command {
         ProjectCommand::Export(args) => return crate::project_export::run(args),
+        ProjectCommand::Members { root, manifest } => {
+            let members = hick_plugins::project_members(&root, &manifest)?;
+            println!("{}", serde_json::to_string_pretty(&members)?);
+            return Ok(ExitCode::SUCCESS);
+        }
         ProjectCommand::InstallHook { root, entry } => {
             let hook = crate::init::install_project_hook(&root, &entry)?;
             println!(

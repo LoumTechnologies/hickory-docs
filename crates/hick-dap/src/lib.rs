@@ -21,10 +21,10 @@ pub mod session;
 pub use mapping::Mapping;
 
 pub use adapter::{Adapter, Transport};
-pub use build::{BuildOutput, build, build_plain, is_compiled};
+pub use build::{BuildOutput, build, build_dotnet_file, build_plain, build_selected_project, is_compiled, query_dotnet_launch_properties};
 pub use capture::{CaptureSpec, Captured, Hit};
 pub use discovery::{Discovered, discover, how_to_get, known_languages, suggests_hick_install};
-pub use program::{MissingAdapter, adapter_for, entry_point, language_of, weave_into};
+pub use program::{MissingAdapter, adapter_for, adapter_for_language, entry_point, language_of, weave_into};
 pub use session::{
     BindState, Breakpoint, BreakpointStatus, Capabilities, Exit, Frame, Launch, Session,
     SourceBreakpoints, Step, Stopped, Variable,

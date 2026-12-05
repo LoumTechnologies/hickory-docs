@@ -5,6 +5,7 @@ import {authoredSource,editorOffset} from './SourceText';
 import { SourceTestGutterProvider, SOURCE_TEST_INSPECTION, type SourceTestInspection } from "./SourceTestGutters";
 import {SourceCoverageProvider,SOURCE_COVERAGE_INSPECTION} from "./SourceCoverage";
 import {SimpleCoverageView} from "./SimpleCoverageView";
+import { PerformanceTools } from "../performance/PerformanceTools";
 import type {CoverageSourceNavigation} from "../coverage/CoverageSurface";
 import { TestSourcesView } from "./TestSourcesView";
 import { SourceTemplatesView } from "./SourceTemplatesView";
@@ -13,7 +14,7 @@ import { workspaceCommands, type CommandContext } from "./WorkspaceCommands";
 import { SearchEverywhereView } from "./SearchEverywhereView";
 import { WorkspaceAnalysis as WorkspaceAnalysisModel } from "./WorkspaceAnalysis";
 import { focusSourceEditor, runEditorCommand, sourceEditorActivity, sourceEditorPosition, sourceSnippetContext } from "./Document";
-import { WorkspaceChanges, requestWorkspaceChange } from "./WorkspaceChanges";
+import { WorkspaceChanges, requestWorkspaceChange, requestWorkspaceProposal } from "./WorkspaceChanges";
 import { WorkspaceAnalysisView, requestWorkspaceAnalysis } from "./WorkspaceAnalysisView";
 import { WorkspaceSearch } from "./WorkspaceSearch";
 import {SourceRecoveryView} from "./SourceRecovery";
@@ -25,7 +26,7 @@ import {GitAttributionView} from "./GitAttribution";
 import {GitHistoryView,type GitHistoryRequest} from "./GitHistory";
 import {GitReviewView} from "./GitReview";
 import { SimpleLanguages } from "./WorkspaceLanguages";
-import { WorkspaceProblems, requestProblemNavigation } from "./Problems";
+import { WorkspaceProblems, BuildProblemsProvider, requestProblemNavigation, type BuildProblemsInput } from "./Problems";
 import { NavigationTrail, semanticPath, type SemanticLocation } from "./Intelligence";
 import { matchesWorkspaceSymbol } from "../lib/workspaceSearch";
 import { documentUri } from "../lsp/documentUri";
@@ -40,7 +41,7 @@ import {EditorRecoveryView,editorRecoveryTransport} from "./EditorRecoveryView";
 import { api,request } from "../api/client";
 import { AuthorshipLegend, matchesRecordedPrompt, readRecordedAuthorship, useRecordedAuthorship, type RecordedInstructionTrace, type RecordedPrompt } from "../lib/attribution";
 import { PlainDebugHosts,hasActivePlainDebugSession,retirePlainDebugIdentity } from "../debug/plainDebugHosts";
-import { onOpenLocation, onShowTerminal, openLocation, revealLine } from "../lib/revealLine";
+import { onOpenLocation, onShowTerminal, openLocation, revealLine, showTerminalRequest } from "../lib/revealLine";
 import type { OpenLocation } from "../lib/revealLine";
 import type { FileNode } from "../api/types";
 import { Buffer, Buffers, createSourceCopy,adoptCreatedDraft } from "./buffers";
@@ -292,6 +293,7 @@ export function WorkspaceApp({ connected = true, sendDecision }: {
   const workspaceIdentity=useRef(workspaceRoot);workspaceIdentity.current=workspaceRoot;
   const [showEverywhere, setShowEverywhere] = useState(false);
   const [showProblems, setShowProblems] = useState(false);
+  const [buildProblems, setBuildProblems] = useState<BuildProblemsInput>();
   const [showWorkspaceSearch, setShowWorkspaceSearch] = useState(false);
   const [trail] = useState(() => new NavigationTrail());
   const [, refreshTrail] = useState(0);
@@ -586,12 +588,13 @@ export function WorkspaceApp({ connected = true, sendDecision }: {
       : isAgentTab(tab) && sidebar(currentGroup) ? panes.find(group => !sidebar(group)) : undefined;
     activateTab(owner?.id ?? fallback?.id ?? currentGroup.id, tab);
   }
-  useEffect(() => onShowTerminal(({ id, kind }) => {
+  useEffect(() => onShowTerminal(({ id, kind, browserOnListen }) => {
     if (!/^term-[0-9a-f]{32}$/.test(id)) return;
     const debug = kind === "debug";
     const session = debug ? debugTerminal : terminal;
     const tab = debug ? "debug-terminal" : "terminal";
     session.id = id;
+    session.browserOnListen = browserOnListen;
     session.error = "";
     session.publish();
     const panes = groups(liveLayout.current);
@@ -800,7 +803,14 @@ export function WorkspaceApp({ connected = true, sendDecision }: {
       const root = filesFolder || workspaceRoot || "Workspace";
       const reading = filesReading === "failed" ? "Couldn’t refresh" : filesReading === "refreshing" ? "Refreshing…" : "";
       return <div className="pane-with-status">
-        <div className="file-tree" aria-label="Files"><Tree nodes={filesFolder ? findPath(filesFolder)?.children ?? [] : workspaceFiles} open={openFileVisit} coverage={coverageTree} /></div>
+        <div className="file-tree" aria-label="Files"><Tree key={overlayScope} nodes={filesFolder ? findPath(filesFolder)?.children ?? [] : workspaceFiles}
+          open={openFileVisit} coverage={coverageTree} projectActions={{ workspace: buffers.workspaceId, current: overlayCurrent, find: findPath,
+            acquire: file => buffers.open(file),
+            built: setBuildProblems,
+            saved: path => {
+              const project = buffers.values.get(path);
+              return !project || (!project.dirty && !project.saving && !project.resourceDeleted);
+            } }} /></div>
         <footer className="pane-status" aria-label="Files status">
           <span className="pane-status-label" title={root}>{root}</span>
           {reading && <span role="status" title={listingFailure.current ?? undefined}>{reading}</span>}
@@ -908,7 +918,7 @@ export function WorkspaceApp({ connected = true, sendDecision }: {
     "file.open":()=>{void openPath();},"file.directory":openDirectory,"file.new":newTab,"file.window":()=>{window.open(new URL("/simple.html?blank-window", location.href), "_blank", "noopener");},
     "file.save":()=>{void saveCurrent();},"file.saveAs":()=>{void saveAs();},"file.saveAll":()=>{void saveAll();},"file.refresh":()=>{const recheck = buffer?.startupWorkspace === undefined; void loadFiles().then(() => { if (recheck) return refreshCurrentSource(); });},"file.close":()=>{if(active)close(active);},
     "shell.search":()=>setShowEverywhere(true),"edit.find":()=>{if(buffer)openFind(buffer);},"workspace.find":()=>setShowWorkspaceSearch(true),
-    "symbol.rename":()=>requestWorkspaceChange("rename"),"symbol.fixAll":()=>requestWorkspaceChange("fixAll"),"symbol.sourceActions":()=>requestWorkspaceChange("sourceActions"),"symbol.actions":()=>requestWorkspaceChange("actions"),"document.format":()=>requestWorkspaceChange("format"),"document.cleanup":()=>requestWorkspaceChange("cleanup"),"workspace.moveEntry":()=>requestWorkspaceChange("entryMove"),"workspace.undo":()=>requestWorkspaceChange("undo"),"workspace.redo":()=>requestWorkspaceChange("redo"),
+    "symbol.rename":()=>requestWorkspaceChange("rename"),"symbol.fixAll":()=>requestWorkspaceChange("fixAll"),"symbol.sourceActions":()=>requestWorkspaceChange("sourceActions"),"symbol.organizeImports":()=>requestWorkspaceChange("organizeImports"),"symbol.actions":()=>requestWorkspaceChange("actions"),"document.format":()=>requestWorkspaceChange("format"),"document.cleanup":()=>requestWorkspaceChange("cleanup"),"workspace.moveEntry":()=>requestWorkspaceChange("entryMove"),"workspace.undo":()=>requestWorkspaceChange("undo"),"workspace.redo":()=>requestWorkspaceChange("redo"),
     "document.attribution":()=>{if(buffer){setShowReview(false);setShowHistory(false);setAttributionPath(buffer.file.path);}},"workspace.review":()=>{setAttributionPath(null);setShowHistory(false);setShowReview(true);},"workspace.history":()=>{setAttributionPath(null);setHistoryRequest({kind:'log',path:null});setShowReview(false);setShowHistory(true);},"document.history":()=>{setAttributionPath(null);setHistoryRequest({kind:'log',path:buffer?.file.path??null});setShowReview(false);setShowHistory(true);},"workspace.coverage":()=>setShowCoverage(true),"workspace.recovery":()=>setShowRecovery(true),"workspace.construction":()=>setShowConstruction(true),"agent.proposals":()=>setShowAgentProposals(true),"workspace.tests":()=>setShowTests(true),"source.templates":()=>setShowTemplates(true),"source.history":()=>setShowSourceHistory(true),"workspace.problems":()=>setShowProblems(true),"workspace.analysis":requestWorkspaceAnalysis,"problem.next":()=>requestProblemNavigation(1),"problem.previous":()=>requestProblemNavigation(-1),"navigation.back":()=>navigateHistory(-1),"navigation.forward":()=>navigateHistory(1),
     "view.files":()=>openTab("files"),"view.toggleFiles":toggleFilesPane,"view.agent":()=>openConversation(),"view.agentHistory":()=>openTab("agent-history"),"view.terminal":()=>{void openTerminal();},"view.splitRight":()=>divide("horizontal"),"view.splitBelow":()=>divide("vertical"),"view.move":nextGroup,
   };
@@ -935,7 +945,8 @@ export function WorkspaceApp({ connected = true, sendDecision }: {
       return listingFailure.current && "Could not open the workspace on this server. Check its address and try again.";
     }} />;
   }
-  return <SimpleLanguages buffers={buffers}><SourceTestGutterProvider workspace={workspaceRoot}><SourceCoverageProvider workspace={overlayScope}><main>
+  return <SimpleLanguages buffers={buffers}><SourceTestGutterProvider workspace={workspaceRoot}><SourceCoverageProvider workspace={overlayScope}><BuildProblemsProvider buffers={buffers}
+    build={buildProblems?.workspace_id === buffers.workspaceId ? buildProblems : undefined} setVisible={setShowProblems}><main>
     {/* Shared gutter controls declare data-tip; mount their delegated reader here. */}
     <TooltipLayer />
     {[...conversations].map(([address, session]) => <AgentHistory key={address} session={session} visible={connected && (address === 'agent' || groups(layout).some(group => group.active === address))} />)}
@@ -1035,7 +1046,7 @@ export function WorkspaceApp({ connected = true, sendDecision }: {
       opened.buffer.setGitComparison(comparison);return true;
     }} close={()=>{setShowHistory(false);if(buffer)editorForBuffer(buffer)?.view.focus();}} />
     <GitReviewView key={`git-review:${overlayScope}`} workspace={overlayScope} buffers={buffers} history={changeHistory} alive={overlayCurrent} adopt={routes=>{requested.current.clear();const next=resourceLayout(liveLayout.current,tabRoutes(routes),resourcePlacements.current);liveLayout.current=next;setLayout(next);void loadFiles();}} acquire={async path=>{if(!overlayCurrent())throw new Error("Workspace changed. Prepare the conflict again.");const file=buffers.values.get(path)?.file??findPath(path);if(!file||file.dir)throw new Error("Conflict source is no longer listed. Refresh files and try again.");const target=await buffers.open(file);if(!overlayCurrent())throw new Error("Workspace changed. Prepare the conflict again.");return target;}} visible={showReview} close={()=>{setShowReview(false);if(buffer)editorForBuffer(buffer)?.view.focus();}} />
-  </main></SourceCoverageProvider></SourceTestGutterProvider></SimpleLanguages>;
+  </main></BuildProblemsProvider></SourceCoverageProvider></SourceTestGutterProvider></SimpleLanguages>;
 }
 function openDesktopDirectory() {
   if (!("hickoryDesktopFolderPicker" in window)) return false;
@@ -1117,17 +1128,266 @@ function WorkspaceWelcome({ retry, initialError = "" }: { retry: () => Promise<s
   </section></main>;
 }
 
-function Tree({ nodes, open, coverage }: {
-  nodes: FileNode[]; open: (file: FileNode) => void; coverage: Map<string, number>;
+type ProjectTreeActions = {
+  workspace: string;
+  current: () => boolean;
+  find: (path: string) => FileNode | undefined;
+  saved: (path: string) => boolean;
+  acquire: (file: FileNode) => Promise<Buffer>;
+  built: (input: BuildProblemsInput) => void;
+};
+
+type ProjectPackage = { name: string; requirement: string | null; conditions: string[] };
+type ResolvedPackage = { name: string; version: string; target: string | null };
+type RestoreReading = { state: "available"; source?: string; packages: ResolvedPackage[] }
+  | { state: "missing" }
+  | { state: "unavailable"; reason: string };
+type ProjectReading = {
+  workspace_id: string;
+  members?: string[];
+  packages?: ProjectPackage[];
+  restore?: RestoreReading | null;
+  manifest_hash?: string;
+  can_restore?: boolean;
+  can_build?: boolean;
+  configurations?: {configuration: string; platform: string}[];
+  can_edit?: boolean;
+  shared_versions?: string | null;
+};
+
+function RestorePackages({ reading }: { reading: RestoreReading }) {
+  const [shown, setShown] = useState(100);
+  if (reading.state === "missing") return <p>No saved restore output found.</p>;
+  if (reading.state === "unavailable") return <p role="status">{reading.reason}</p>;
+  return <details>
+    <summary>Resolved packages from saved restore output ({reading.packages.length})</summary>
+    {reading.source && <p>{reading.source}</p>}
+    <ul>{reading.packages.slice(0, shown).map(item =>
+      <li key={JSON.stringify([item.target, item.name, item.version])}>
+        <strong>{item.name}</strong> {item.version}{item.target && <> · {item.target}</>}
+      </li>)}</ul>
+    {shown < reading.packages.length && <button type="button" onClick={() => setShown(count => count + 100)}>
+      Show more resolved packages
+    </button>}
+  </details>;
+}
+
+function ProjectFileReading({ file, kind, actions, open }: {
+  file: FileNode;
+  kind: "projects" | "packages";
+  actions: ProjectTreeActions;
+  open: (file: FileNode) => void;
+}) {
+  const panel = useRef<HTMLDivElement>(null);
+  const sequence = useRef(0);
+  const [reading, setReading] = useState<ProjectReading | null>(null);
+  const [error, setError] = useState("");
+  const restorePending = useRef(false);
+  const [restoring, setRestoring] = useState(false);
+  const [restoreError, setRestoreError] = useState("");
+  const [packageName, setPackageName] = useState("");
+  const [packageVersion, setPackageVersion] = useState("");
+  const [planning, setPlanning] = useState(false);
+  const [buildChoice, setBuildChoice] = useState("");
+  useEffect(() => { panel.current?.setAttribute("popover", "auto"); }, []);
+
+  async function inspect(anchor: HTMLButtonElement) {
+    const popover = panel.current;
+    if (!popover || !actions.current()) return;
+    if (popover.matches(":popover-open")) {
+      sequence.current++;
+      popover.hidePopover();
+      return;
+    }
+    const bounds = anchor.getBoundingClientRect();
+    popover.style.left = Math.max(8, Math.min(bounds.left, window.innerWidth - 328)) + "px";
+    popover.style.top = Math.max(8, Math.min(bounds.bottom + 4, window.innerHeight - 220)) + "px";
+    setReading(null);
+    setError("");
+    setRestoreError("");
+    setPackageName("");
+    setPackageVersion("");
+    setBuildChoice("");
+    popover.showPopover();
+    const choice = ++sequence.current;
+    const current = () => panel.current === popover && popover.matches(":popover-open")
+      && choice === sequence.current && actions.current();
+    try {
+      const query = new URLSearchParams({ manifest: file.path, workspace_id: actions.workspace });
+      const route = kind === "projects" ? "/api/project-members" : "/api/project-packages";
+      const result = await request<ProjectReading>("GET", route + "?" + query);
+      if (current() && result.workspace_id === actions.workspace) setReading(result);
+    } catch (cause) {
+      if (current()) setError(String(cause));
+    }
+  }
+
+  async function startManifestCommand(result: ProjectReading, action: "build" | "restore") {
+    const popover = panel.current;
+    const choice = sequence.current;
+    if (!popover?.matches(":popover-open") || !actions.current() || !actions.saved(file.path)
+      || !result.manifest_hash || restorePending.current) return;
+    restorePending.current = true;
+    setRestoring(true);
+    setRestoreError("");
+    const current = () => panel.current === popover && popover.matches(":popover-open")
+      && choice === sequence.current && actions.current();
+    try {
+      const route = action === "build" ? "/api/project-members/build" : "/api/project-packages/restore";
+      const terminal = await request<{ id: string; title: string }>("POST", route, {
+        manifest: file.path,
+        workspace_id: actions.workspace,
+        manifest_hash: result.manifest_hash,
+        ...(action === "build" && buildChoice !== "" ? {configuration: result.configurations?.[Number(buildChoice)]} : {}),
+      });
+      if (current()) {
+        popover.hidePopover();
+        if (action === "build") actions.built({workspace_id: actions.workspace, manifest: file.path, terminal: terminal.id});
+        showTerminalRequest(terminal.id, terminal.title);
+      }
+    } catch (cause) {
+      if (current()) setRestoreError(String(cause));
+    } finally {
+      restorePending.current = false;
+      setRestoring(false);
+    }
+  }
+
+  async function reviewPackage(result: ProjectReading, kind: "set" | "remove") {
+    const popover = panel.current;
+    const choice = sequence.current;
+    const name = packageName.trim();
+    const version = packageVersion.trim();
+    if (!popover?.matches(":popover-open") || !actions.current() || !actions.saved(file.path)
+      || !result.manifest_hash || !name || (kind === "set" && !version) || restorePending.current) return;
+    restorePending.current = true;
+    setPlanning(true);
+    setRestoreError("");
+    const current = () => panel.current === popover && popover.matches(":popover-open")
+      && choice === sequence.current && actions.current() && actions.saved(file.path);
+    try {
+      const proposal = await request<{ workspace_id: string; before: string; after: string }>("POST", "/api/project-packages/plan", {
+        manifest: file.path,
+        workspace_id: actions.workspace,
+        manifest_hash: result.manifest_hash,
+        change: kind === "set" ? {kind, name, version} : {kind, name},
+      });
+      if (!current() || proposal.workspace_id !== actions.workspace) return;
+      const buffer = await actions.acquire(file);
+      if (!current() || buffer.text !== proposal.before || buffer.readonly || buffer.resourceDeleted)
+        throw new Error("The project changed or is read-only. Reopen the package list before editing.");
+      requestWorkspaceProposal(kind === "set" ? `Set ${name} to ${version}` : `Remove ${name}`, {
+        changes: {[documentUri(file.path)]: [{
+          range: {start: {line: 0, character: 0}, end: utf16ToPosition(proposal.before, proposal.before.length)},
+          newText: proposal.after,
+        }]},
+      }, new Map([[file.path, proposal.before]]));
+      popover.hidePopover();
+    } catch (cause) {
+      if (current()) setRestoreError(String(cause));
+    } finally {
+      restorePending.current = false;
+      setPlanning(false);
+    }
+  }
+
+  function list(result: ProjectReading) {
+    if (kind === "packages") {
+      const packages = result.packages ?? [];
+      const shared = result.shared_versions ? actions.find(result.shared_versions) : undefined;
+      return <>
+        {packages.length === 0 ? <p>No package references declared in this file.</p>
+          : <><p>Declared package references</p><ul>{packages.map((item, index) =>
+            <li key={index}>
+              <strong>{item.name}</strong>{item.requirement && <> {item.requirement}</>}
+              {item.conditions.map((condition, conditionIndex) => <div key={conditionIndex}>{condition}</div>)}
+            </li>)}</ul></>}
+        {result.shared_versions && <button type="button" disabled={!shared || shared.dir}
+          title={result.shared_versions} onClick={() => {
+            const central = result.shared_versions && actions.find(result.shared_versions);
+            if (central && !central.dir && actions.current()) {
+              panel.current?.hidePopover();
+              open(central);
+            }
+          }}>Open shared package versions</button>}
+        {result.restore && <RestorePackages reading={result.restore} />}
+        {result.can_restore && <button type="button" disabled={restoring || planning || !actions.saved(file.path)}
+          title={actions.saved(file.path) ? undefined : "Save the project before restoring packages"}
+          onClick={() => void startManifestCommand(result, "restore")}>{restoring ? "Starting restore…" : "Restore packages"}</button>}
+        {result.can_edit && <details>
+          <summary>Edit package references</summary>
+          <label>Package ID <input value={packageName} onChange={event => setPackageName(event.target.value)} disabled={planning} /></label>
+          <label>Version <input value={packageVersion} onChange={event => setPackageVersion(event.target.value)} disabled={planning} /></label>
+          <button type="button" disabled={planning || restoring || !actions.saved(file.path) || !packageName.trim() || !packageVersion.trim()}
+            onClick={() => void reviewPackage(result, "set")}>Review add or update</button>
+          <button type="button" disabled={planning || restoring || !actions.saved(file.path) || !packageName.trim()}
+            onClick={() => void reviewPackage(result, "remove")}>Review removal</button>
+        </details>}
+        {restoreError && <p role="status">{restoreError}</p>}
+      </>;
+    }
+
+    const members = result.members ?? [];
+    if (!members.length) return <p role="status">This solution has no projects.</p>;
+    return <>{members.map(path => {
+      const available = actions.find(path);
+      return <button type="button" key={path} disabled={!available || available.dir}
+        title={available && !available.dir ? path : "Project file is absent from Files"}
+        onClick={() => {
+          if (!actions.current()) return;
+          const member = actions.find(path);
+          if (member && !member.dir) {
+            panel.current?.hidePopover();
+            open(member);
+          }
+        }}>{path}</button>;
+    })}
+      {result.can_build && <>
+        {!!result.configurations?.length && <label>Build configuration <select aria-label="Build configuration" value={buildChoice} disabled={restoring}
+          onChange={event => setBuildChoice(event.target.value)}>
+          <option value="">SDK default</option>
+          {result.configurations.map((choice, index) => <option key={index} value={index}>
+            {choice.configuration} · {choice.platform}
+          </option>)}
+        </select></label>}
+        <button type="button" disabled={restoring || !actions.saved(file.path)}
+          title={actions.saved(file.path) ? undefined : "Save the solution before building"}
+          onClick={() => void startManifestCommand(result, "build")}>{restoring ? "Starting build…" : "Build solution"}</button>
+      </>}
+      {restoreError && <p role="status">{restoreError}</p>}
+    </>;
+  }
+
+  return <>
+    <button type="button" aria-label={`Show ${kind} in ${file.name}`} aria-haspopup="dialog"
+      onClick={event => void inspect(event.currentTarget)} disabled={!actions.workspace}>⋯</button>
+    <div ref={panel} role="dialog" aria-label={`${kind === "projects" ? "Projects" : "Packages"} in ${file.name}`}
+      className="file-project-members">
+      {error ? <p role="status">{error}</p> : reading === null
+        ? <p role="status">Reading {kind}…</p> : list(reading)}
+    </div>
+  </>;
+}
+
+function Tree({ nodes, open, projectActions, coverage }: {
+  nodes: FileNode[];
+  open: (file: FileNode) => void;
+  projectActions: ProjectTreeActions;
+  coverage: Map<string, number>;
 }) {
   return <ul>{nodes.map(node => {
     const count = coverage.get(node.path);
     const badge = count ? <span className="spec-tree-count" aria-hidden="true">{count}</span> : null;
     const description = count ? `${count} matching coverage ${count === 1 ? "entry" : "entries"}` : undefined;
     return <li key={node.path}>{node.dir
-      ? <details><summary aria-description={description}>{node.name}{badge}</summary>
-        <Tree nodes={node.children ?? []} open={open} coverage={coverage} /></details>
-      : <button title={node.path} aria-description={description} onClick={() => open(node)}>{node.name}{badge}</button>}</li>;
+    ? <details><summary aria-description={description}>{node.name}{badge}</summary><Tree nodes={node.children ?? []} open={open} projectActions={projectActions} coverage={coverage} /></details>
+    : <span className={node.project_members || node.project_packages || node.project_profile ? "file-project-row" : undefined}>
+      <button title={node.path} aria-description={description} onClick={() => open(node)}>{node.name}{badge}</button>
+      {node.project_members && <ProjectFileReading file={node} kind="projects" actions={projectActions} open={open} />}
+      {node.project_packages && <ProjectFileReading file={node} kind="packages" actions={projectActions} open={open} />}
+      {node.project_profile && <PerformanceTools key={projectActions.workspace}
+        path={node.path} contextual disabled={!projectActions.workspace || !projectActions.saved(node.path)} />}
+    </span>}</li>;
   })}</ul>;
 }
 interface LayoutProps {

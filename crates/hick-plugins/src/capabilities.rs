@@ -45,6 +45,7 @@ impl Interface {
             | Self::Indexer { .. }
             | Self::RuntimeObservation { .. }
             | Self::Profiling { .. }
+            | Self::ProjectProfiling(_)
             | Self::CodeModel { .. } => Activation::OnRequest,
             _ => Activation::Background,
         }
@@ -278,6 +279,7 @@ mod tests {
                     | Interface::Formula(_)
                     | Interface::RuntimeObservation { .. }
                     | Interface::Profiling { .. }
+                    | Interface::ProjectProfiling(_)
                     | Interface::Indexer { .. }
                     | Interface::CodeModel { .. }
             ) {

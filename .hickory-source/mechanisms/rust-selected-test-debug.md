@@ -60,7 +60,7 @@ mod rust_selected_test_live {
         let request = saved_request(dir.path(), "cases.md", text);
         let value = admit(dir.path(), &request).unwrap();
         assert!(value.plan.available, "{:?}", value.plan.reason);
-        assert_eq!(value.launch.rust_manifest.as_ref().unwrap().0, "Cargo.toml");
+        assert_eq!(value.launch.runtime_manifest.as_ref().unwrap().0, "Cargo.toml");
         assert!(!dir.path().join("Cargo.toml").exists());
         assert!(!dir.path().join("src/lib.rs").exists());
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);

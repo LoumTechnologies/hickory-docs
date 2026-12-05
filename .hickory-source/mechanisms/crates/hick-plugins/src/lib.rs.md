@@ -32,6 +32,7 @@ pub mod capabilities;
 
 <storycode:copy id="f-ff0c576452e2-csharp">
 mod csharp;
+pub use csharp::declared_launch_frameworks as declared_dotnet_launch_frameworks;
 </storycode:copy>
 <a id="f-ff0c576452e2-dap_discovery"></a>
 ### `dap_discovery`
@@ -150,6 +151,9 @@ use std::sync::LazyLock;
 pub enum InterfaceKind {
     SessionWrites,
     Project,
+    ProjectMembers,
+    ProjectPackages,
+    ImportOrganizer,
     Syntax,
     Structure,
     Lsp,
@@ -217,6 +221,47 @@ pub struct Environment {
 ### `Interface`
 
 <storycode:copy id="f-ff0c576452e2-Interface">
+/// A package declaration in the supplied manifest. Versions and conditions
+/// are authored text and can contain ecosystem-specific expressions.
+#[derive(Debug, serde::Serialize)]
+pub struct ProjectPackage {
+    pub name: String,
+    pub requirement: Option<String>,
+    pub conditions: Vec<String>,
+}
+
+#[derive(Debug, serde::Serialize)]
+pub struct ResolvedPackage {
+    pub name: String,
+    pub version: String,
+    pub target: Option<String>,
+}
+
+#[derive(Debug, serde::Serialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum PackageRestoreReading {
+    Available { source: String, packages: Vec<ResolvedPackage> },
+    Missing,
+    Unavailable { reason: String },
+}
+
+#[derive(Debug, serde::Serialize)]
+pub struct ProjectPackageInventory {
+    pub packages: Vec<ProjectPackage>,
+    pub restore: Option<PackageRestoreReading>,
+    pub manifest_hash: String,
+    pub can_restore: bool,
+    pub can_edit: bool,
+    pub shared_versions: Option<String>,
+}
+
+#[derive(Debug, serde::Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum PackageEdit {
+    Set { name: String, version: String },
+    Remove { name: String },
+}
+
 #[derive(Debug)]
 pub enum Interface {
     SessionWrites {
@@ -230,6 +275,26 @@ pub enum Interface {
     },
     Project {
         markers: &'static [&'static str],
+    },
+    ProjectMembers {
+        extensions: &'static [&'static str],
+        read: fn(&str, &str) -> anyhow::Result<Vec<String>>,
+        build: Option<ProjectMembershipBuild>,
+    },
+    ProjectPackages {
+        extensions: &'static [&'static str],
+        file_names: &'static [&'static str],
+        read: fn(&Path, &str) -> anyhow::Result<Vec<ProjectPackage>>,
+        read_restore: Option<fn(&Path, &Path, &str) -> anyhow::Result<Option<(std::path::PathBuf, Vec<ResolvedPackage>)>>>,
+        restore_command: fn(&Path) -> Option<&'static [&'static str]>,
+        shared_versions: Option<fn(&Path, &Path) -> Option<std::path::PathBuf>>,
+        edit: Option<fn(&Path, &Path, &str, &PackageEdit) -> anyhow::Result<String>>,
+    },
+    /// A scratch command that reads input.txt and prints JSON LSP text edits.
+    ImportOrganizer {
+        unused_diagnostic: Option<&'static str>,
+        files: &'static [(&'static str, &'static str)],
+        argv: &'static [&'static str],
     },
     Syntax {
         file_names: &'static [(&'static str, &'static str, routing::Highlight)],
@@ -286,6 +351,7 @@ pub enum Interface {
         provider: &'static str,
         script: &'static str,
     },
+    ProjectProfiling(ProjectProfiler),
     Profiling {
         provider: &'static str,
         script: &'static str,
@@ -310,6 +376,9 @@ impl Interface {
         match self {
             Self::SessionWrites { .. } => InterfaceKind::SessionWrites,
             Self::Project { .. } => InterfaceKind::Project,
+            Self::ProjectMembers { .. } => InterfaceKind::ProjectMembers,
+            Self::ProjectPackages { .. } => InterfaceKind::ProjectPackages,
+            Self::ImportOrganizer { .. } => InterfaceKind::ImportOrganizer,
             Self::Syntax { .. } => InterfaceKind::Syntax,
             Self::Structure { .. } => InterfaceKind::Structure,
             Self::Lsp { .. } => InterfaceKind::Lsp,
@@ -325,7 +394,7 @@ impl Interface {
             Self::ProjectEnvironment { .. } => InterfaceKind::ProjectEnvironment,
             Self::EditorEnvironment { .. } => InterfaceKind::EditorEnvironment,
             Self::RuntimeObservation { .. } => InterfaceKind::RuntimeObservation,
-            Self::Profiling { .. } => InterfaceKind::Profiling,
+            Self::Profiling { .. } | Self::ProjectProfiling(_) => InterfaceKind::Profiling,
         }
     }
     pub fn project_dirs(&self) -> &'static [&'static str] {
@@ -641,7 +710,293 @@ fn valid_env_name(name: &str) -> bool {
 <a id="f-ff0c576452e2-registry"></a>
 ### `registry`
 
+Project membership is a read-only module capability. The shared entry point
+opens only the selected manifest. Each provider interprets its own format,
+while Hickory normalizes workspace-relative paths and rejects escapes before
+a frontend can use the list for navigation.
+
 <storycode:copy id="f-ff0c576452e2-registry">
+fn manifest_extension(path: &Path) -> &str {
+    path.extension().and_then(|value| value.to_str()).unwrap_or_default()
+}
+
+fn project_readers<T>(reader: impl FnMut(&'static Interface) -> Option<T>) -> impl Iterator<Item = T> {
+    registry().plugins().flat_map(|plugin| plugin.interfaces.iter()).filter_map(reader)
+}
+
+pub fn project_profiler(path: &Path) -> Option<(&'static str, &'static ProjectProfiler)> {
+    let extension = manifest_extension(path);
+    registry().plugins().find_map(|plugin| {
+        plugin.interfaces.iter().find_map(|entry| match entry {
+            Interface::ProjectProfiling(recipe) if recipe.extension == extension => {
+                Some((plugin.id, recipe))
+            }
+            _ => None,
+        })
+    })
+}
+
+/// Describes a saved-project sampling run. The host owns process lifetime and
+/// report storage while the language provider supplies its launch conventions.
+#[derive(Debug, Clone, Copy)]
+pub struct ProjectProfiler {
+    pub extension: &'static str,
+    pub label: &'static str,
+    pub collector: &'static str,
+    pub argv: &'static [&'static str],
+    pub version_argv: &'static [&'static str],
+    pub format: &'static str,
+    pub report_name: &'static str,
+    pub frameworks: fn(&str) -> Vec<String>,
+    pub artifact_argument: fn(&Path) -> anyhow::Result<String>,
+}
+
+fn project_member_readers(extension: &str) -> impl Iterator<Item = &'static Interface> + '_ {
+    project_readers(move |entry| match entry {
+        Interface::ProjectMembers { extensions, .. } if extensions.contains(&extension) => Some(entry),
+        _ => None,
+    })
+}
+
+fn project_package_readers(path: &Path) -> impl Iterator<Item = &'static Interface> + '_ {
+    let extension = manifest_extension(path);
+    let name = path.file_name().and_then(|name| name.to_str()).unwrap_or_default();
+    project_readers(move |entry| match entry {
+        Interface::ProjectPackages { extensions, file_names, .. }
+            if extensions.contains(&extension) || file_names.contains(&name) => Some(entry),
+        _ => None,
+    })
+}
+
+pub fn has_project_members(path: &Path) -> bool {
+    project_member_readers(manifest_extension(path)).next().is_some()
+}
+
+pub fn has_project_packages(path: &Path) -> bool {
+    project_package_readers(path).next().is_some()
+}
+
+fn read_project_manifest(root: &Path, manifest: &Path) -> anyhow::Result<(std::path::PathBuf, String)> {
+    use std::io::Read;
+    let root = root.canonicalize()?;
+    let selected = root.join(manifest);
+    let canonical = selected.canonicalize()?;
+    anyhow::ensure!(canonical == selected && canonical.starts_with(&root) && canonical.is_file(),
+        "Choose an ordinary project manifest inside the workspace");
+    let relative = canonical.strip_prefix(&root)?.to_owned();
+    let mut source = String::new();
+    std::fs::File::open(&canonical)?.take(2_097_153).read_to_string(&mut source)?;
+    anyhow::ensure!(source.len() <= 2_097_152, "Project manifest exceeds the 2 MiB read limit");
+    Ok((relative, source))
+}
+
+/// Read authored package references and existing restore output independently.
+pub fn project_packages(root: &Path, manifest: &Path) -> anyhow::Result<ProjectPackageInventory> {
+    let root = root.canonicalize()?;
+    let (relative, source) = read_project_manifest(&root, manifest)?;
+    let extension = manifest_extension(&relative);
+    let mut readers = project_package_readers(&relative);
+    let Some(Interface::ProjectPackages { read, read_restore, restore_command, shared_versions, edit, .. }) = readers.next() else {
+        anyhow::bail!("No package declaration reader for .{extension}");
+    };
+    anyhow::ensure!(readers.next().is_none(), "Several providers claim .{extension} package declarations");
+    let path = root.join(&relative);
+    let packages = read(&path, &source)?;
+    let can_restore = restore_command(&path).is_some();
+    let restore = read_restore.filter(|_| can_restore).map(|read| match read(&root, &path, &source) {
+        Ok(Some((path, packages))) => PackageRestoreReading::Available {
+            source: path.strip_prefix(&root).unwrap_or(&path).to_string_lossy().replace('\\', "/"),
+            packages,
+        },
+        Ok(None) => PackageRestoreReading::Missing,
+        Err(error) => PackageRestoreReading::Unavailable { reason: error.to_string() },
+    });
+    use sha2::{Digest, Sha256};
+    Ok(ProjectPackageInventory {
+        packages,
+        restore,
+        manifest_hash: format!("{:x}", Sha256::digest(source.as_bytes())),
+        can_restore,
+        can_edit: edit.is_some(),
+        shared_versions: shared_versions.and_then(|find| find(&root, &path))
+            .filter(|path| path.is_file() && path.canonicalize().ok().as_ref() == Some(path))
+            .and_then(|path| path.strip_prefix(&root).ok()?.to_str().map(|text| text.replace('\\', "/"))),
+    })
+}
+
+/// Prepare a manifest-only proposal for a package change against saved bytes.
+pub fn project_package_edit(
+    root: &Path,
+    manifest: &Path,
+    expected_hash: &str,
+    change: &PackageEdit,
+) -> anyhow::Result<(String, String)> {
+    use sha2::{Digest, Sha256};
+    let root = root.canonicalize()?;
+    let (relative, source) = read_project_manifest(&root, manifest)?;
+    anyhow::ensure!(format!("{:x}", Sha256::digest(source.as_bytes())) == expected_hash,
+        "The saved project changed. Reopen the package list before reviewing a change.");
+    let extension = manifest_extension(&relative);
+    let mut readers = project_package_readers(&relative);
+    let Some(Interface::ProjectPackages { edit: Some(edit), .. }) = readers.next() else {
+        anyhow::bail!("No package editor is available for .{extension}");
+    };
+    anyhow::ensure!(readers.next().is_none(), "Several providers claim .{extension} package editing");
+    let after = edit(&root, &root.join(&relative), &source, change)?;
+    anyhow::ensure!(after != source, "The package declaration already has the requested version");
+    Ok((source, after))
+}
+
+/// Plan a provider-owned runtime action for the exact saved manifest that
+/// the user inspected. This function has no process or filesystem effects.
+pub fn project_package_restore(
+    root: &Path,
+    manifest: &Path,
+    expected_hash: &str,
+) -> anyhow::Result<(std::path::PathBuf, Vec<String>)> {
+    use sha2::{Digest, Sha256};
+    let root = root.canonicalize()?;
+    let (relative, source) = read_project_manifest(&root, manifest)?;
+    anyhow::ensure!(
+        format!("{:x}", Sha256::digest(source.as_bytes())) == expected_hash,
+        "The saved project changed. Reopen the package list before restoring."
+    );
+    let extension = manifest_extension(&relative);
+    let mut readers = project_package_readers(&relative);
+    let Some(Interface::ProjectPackages { restore_command, .. }) = readers.next() else {
+        anyhow::bail!("No restore command is available for .{extension}");
+    };
+    anyhow::ensure!(readers.next().is_none(), "Several providers claim .{extension} package restore");
+    let path = root.join(&relative);
+    let command = restore_command(&path).ok_or_else(|| anyhow::anyhow!("Choose a project file to restore packages"))?;
+    let cwd = path.parent().expect("an ordinary project file has a parent").to_owned();
+    let mut argv = command.iter().map(|arg| (*arg).to_owned()).collect::<Vec<_>>();
+    argv.push(path.into_os_string().into_string().map_err(|_| anyhow::anyhow!("The project path is not UTF-8"))?);
+    Ok((cwd, argv))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProjectBuildConfiguration {
+    pub configuration: String,
+    pub platform: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, serde::Serialize)]
+pub struct BuildDiagnostic {
+    pub path: String,
+    pub line: u32,
+    pub column: u32,
+    pub severity: String,
+    pub code: String,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct ProjectMembershipBuild {
+    pub configurations: fn(&str, &str) -> anyhow::Result<Vec<ProjectBuildConfiguration>>,
+    pub command: fn(Option<&ProjectBuildConfiguration>) -> Vec<String>,
+    pub diagnostics: fn(&str) -> Vec<BuildDiagnostic>,
+    pub source_extensions: &'static [&'static str],
+}
+
+pub struct ProjectMembership {
+    pub members: Vec<String>,
+    pub manifest_hash: String,
+    pub can_build: bool,
+    pub configurations: Vec<ProjectBuildConfiguration>,
+}
+
+/// Read the project entries declared in one manifest without running a tool
+/// or opening any of the member paths. Returned paths are workspace-relative.
+pub fn project_members(root: &Path, manifest: &Path) -> anyhow::Result<Vec<String>> {
+    Ok(project_membership(root, manifest)?.members)
+}
+
+pub fn project_membership(root: &Path, manifest: &Path) -> anyhow::Result<ProjectMembership> {
+    use sha2::{Digest, Sha256};
+    let (relative, source) = read_project_manifest(root, manifest)?;
+    let extension = manifest_extension(&relative);
+    let (read, build) = membership_provider(extension)?;
+    let parent = relative.parent().unwrap_or_else(|| Path::new(""));
+    let mut normalized = std::collections::BTreeSet::new();
+    for entry in read(extension, &source)? {
+        let entry = entry.replace('\\', "/");
+        anyhow::ensure!(!entry.starts_with('/') && !entry.contains([':', '\0']),
+            "A project member must be relative to its manifest");
+        let mut parts: Vec<_> = parent.iter().collect();
+        for component in entry.split('/') {
+            match component {
+                "" | "." => {}
+                ".." => {
+                    anyhow::ensure!(parts.pop().is_some(), "A project member escapes the workspace");
+                }
+                value => parts.push(std::ffi::OsStr::new(value)),
+            }
+        }
+        anyhow::ensure!(!parts.is_empty(), "A project member cannot name the workspace itself");
+        let path = parts.into_iter().map(|part| part.to_str().ok_or_else(|| anyhow::anyhow!("Non-UTF-8 project path")))
+            .collect::<anyhow::Result<Vec<_>>>()?.join("/");
+        anyhow::ensure!(normalized.insert(path), "The project manifest lists a member twice");
+    }
+    Ok(ProjectMembership {
+        members: normalized.into_iter().collect(),
+        manifest_hash: format!("{:x}", Sha256::digest(source.as_bytes())),
+        can_build: build.is_some(),
+        configurations: match build {
+            Some(build) => (build.configurations)(extension, &source)?,
+            None => Vec::new(),
+        },
+    })
+}
+
+type MembershipReader = fn(&str, &str) -> anyhow::Result<Vec<String>>;
+
+fn membership_provider(extension: &str) -> anyhow::Result<(MembershipReader, Option<ProjectMembershipBuild>)> {
+    let mut providers = project_member_readers(extension);
+    let Some(Interface::ProjectMembers { read, build, .. }) = providers.next() else {
+        anyhow::bail!("No project membership reader for .{extension}");
+    };
+    anyhow::ensure!(providers.next().is_none(), "Several providers claim .{extension} project membership");
+    Ok((*read, *build))
+}
+
+pub fn project_members_build(
+    root: &Path, manifest: &Path, expected_hash: &str, configuration: Option<&ProjectBuildConfiguration>,
+) -> anyhow::Result<(std::path::PathBuf, Vec<String>)> {
+    let root = root.canonicalize()?;
+    let inventory = project_membership(&root, manifest)?;
+    anyhow::ensure!(inventory.manifest_hash == expected_hash,
+        "The saved solution changed. Reopen its project list before building.");
+    anyhow::ensure!(!inventory.members.is_empty(), "The solution has no projects to build");
+    anyhow::ensure!(configuration.is_none_or(|choice| inventory.configurations.contains(choice)),
+        "The solution does not offer the selected build configuration");
+    for member in inventory.members {
+        let path = root.join(&member);
+        anyhow::ensure!(path.is_file() && path.canonicalize().ok().as_ref() == Some(&path),
+            "The solution member {member} must be an ordinary saved file in the workspace");
+    }
+    let (_, command) = membership_provider(manifest_extension(manifest))?;
+    let build = command.ok_or_else(|| anyhow::anyhow!("The manifest provider does not offer Build"))?;
+    let path = root.join(manifest);
+    let cwd = path.parent().expect("a saved solution has a parent").to_owned();
+    let mut argv = (build.command)(configuration);
+    argv.push(path.into_os_string().into_string().map_err(|_| anyhow::anyhow!("The solution path is not UTF-8"))?);
+    Ok((cwd, argv))
+}
+
+pub fn project_build_source_extensions(manifest: &Path) -> anyhow::Result<&'static [&'static str]> {
+    let (_, build) = membership_provider(manifest_extension(manifest))?;
+    Ok(build.map_or(&[], |build| build.source_extensions))
+}
+
+/// Decode one admitted provider's human build output into reported locations.
+pub fn project_build_diagnostics(manifest: &Path, output: &str) -> anyhow::Result<Vec<BuildDiagnostic>> {
+    let (_, build) = membership_provider(manifest_extension(manifest))?;
+    let build = build.ok_or_else(|| anyhow::anyhow!("The solution does not provide build diagnostics"))?;
+    Ok((build.diagnostics)(output))
+}
+
 pub fn registry() -> &'static Registry {
     static REGISTRY: LazyLock<Registry> = LazyLock::new(|| {
         Registry::new(languages::PLUGINS).expect("built-in plugin declarations are valid")

@@ -109,6 +109,12 @@ command still brings Files into view.
     "requires": "writable"
   },
   {
+    "id": "symbol.organizeImports",
+    "label": "Organize imports",
+    "group": "Edit",
+    "requires": "writable"
+  },
+  {
     "id": "symbol.actions",
     "label": "Refactor and quick fixes",
     "group": "Edit",

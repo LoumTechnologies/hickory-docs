@@ -189,6 +189,15 @@ nav summary { list-style: none; cursor: pointer; padding: 3px; }
 .cm-lineNumbers .spec-line-number { font-weight: 700; text-decoration: underline; text-underline-offset: 2px; }
 .cm-lineNumbers .spec-line-unknown { text-decoration-style: dotted; }
 .cm-lineNumbers .spec-line-uncovered { text-decoration-style: double; }
+.file-project-row { display: inline-flex; align-items: start; max-width: 100%; }
+.file-project-row > button:first-child { min-width: 0; }
+.file-project-row > button[aria-haspopup="dialog"] { flex: none; }
+.file-project-members { position: fixed; inset: auto; margin: 0; width: min(320px, calc(100dvw - 16px)); max-height: min(210px, calc(100dvh - 16px)); padding: 6px; background: Canvas; color: CanvasText; border: 1px solid GrayText; overflow: auto; }
+.file-project-members > button { display: block; width: 100%; }
+.file-project-members ul { padding-left: 4px; overflow-wrap: anywhere; }
+.file-project-members ul > li { padding: 3px 0; }
+.file-project-members ul > li::before, .file-project-members ul > li::after { display: none; }
+ .file-project-row > button[aria-haspopup="dialog"] { width: auto; padding-inline-end: 4px; }
 .empty { margin: 16px; color: GrayText; }
 .simple-workspace-problems { position: fixed; z-index: 40; right: 8px; top: 32px; width: min(420px, calc(100dvw - 16px)); max-height: calc(100dvh - 64px); overflow: auto; padding: 8px; background: Canvas; color: CanvasText; border: 1px solid GrayText; box-shadow: 0 4px 12px #0003; }
 .simple-workspace-problems > div > button { display: block; width: 100%; overflow-wrap: anywhere; }

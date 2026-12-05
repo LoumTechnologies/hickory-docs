@@ -11,17 +11,29 @@ pub static PLUGIN: Plugin = Plugin {
         Interface::Project {
             markers: &["*.csproj", "*.sln", "*.slnx"],
         },
-        Interface::Build {
-            recipe: crate::build::Build::Command {
-                project: "*.csproj",
-                argv: &["dotnet", "build", "--nologo", "--configuration", "Debug"],
-                artifact: "bin/Debug/*/*.dll",
-                needs: "a `hick:file path=\"app/app.csproj\"` block, or `hick ingest` the one \
-                    `dotnet new` writes",
-            },
+        Interface::ProjectMembers {
+            extensions: &["sln", "slnx"],
+            read: solution_members,
+            build: Some(ProjectMembershipBuild {
+                configurations: solution_configurations,
+                command: build_solution_command,
+                diagnostics: solution_build_diagnostics,
+                source_extensions: &["cs", "fs", "vb", "razor"],
+            }),
         },
+        Interface::ProjectPackages {
+            extensions: &["csproj", "fsproj", "vbproj"],
+            file_names: &["Directory.Packages.props"],
+            read: package_references,
+            read_restore: Some(restored_packages),
+            restore_command: package_restore_command,
+            shared_versions: Some(central_package_file),
+            edit: Some(edit_package_reference),
+        },
+        managed_import_organizer(Some("CS8019")),
+        managed_build("*.csproj", "a `hick:file path=\"app/app.csproj\"` block, or `hick ingest` the one `dotnet new` writes"),
         Interface::TestRunner {
-            debug: None,
+            debug: Some(test_debug_command),
             plan: test_command,
             detect: Some(crate::testing::candidates::csharp),
             scope: crate::testing::Scope::Project,
@@ -50,23 +62,8 @@ pub static PLUGIN: Plugin = Plugin {
             project_dirs: &[".hick-cache/servers/dotnet"],
             installer: Some(&LSP_INSTALLER),
         },
-        // C# launch/build handling stays in hick-dap; the plugin declares
-        // how to find and speak to its adapter.
-        Interface::Dap {
-            candidates: &[DebugCandidate {
-                adapter: "netcoredbg",
-                recipe: DebugRecipe::Binary {
-                    bin: "netcoredbg",
-                    args: &["--interpreter=vscode"],
-                },
-                transport: Transport::Stdio,
-                hosted: false,
-                launch: "{}",
-                multi_session: false,
-            }],
-            project_dirs: &[".hick-cache/adapters/netcoredbg"],
-            installer: Some(&DAP_INSTALLER),
-        },
+        MANAGED_DEBUGGER,
+        managed_profiler("csproj"),
         Interface::CodeModel {
             bin: "hick-model-csharp",
         },
@@ -96,6 +93,151 @@ pub static PLUGIN: Plugin = Plugin {
         },
     ],
 };
+/// Sample managed thread stacks from the application process launched by EventPipe.
+pub(crate) const fn managed_profiler(extension: &'static str) -> Interface {
+    Interface::ProjectProfiling(ProjectProfiler {
+        extension,
+        label: ".NET sampling",
+        collector: "dotnet-trace",
+        argv: &["dotnet-trace", "collect", "--format", "Speedscope", "--output",
+            "{root}/.hick-cache/profiles/{run}/trace.nettrace", "--", "dotnet"],
+        version_argv: &["dotnet-trace", "--version"],
+        format: "speedscope",
+        report_name: "trace.speedscope.json",
+        frameworks: declared_launch_frameworks,
+        artifact_argument: managed_profile_artifact,
+    })
+}
+
+fn managed_profile_artifact(artifact: &std::path::Path) -> anyhow::Result<String> {
+    anyhow::ensure!(
+        artifact.with_extension("runtimeconfig.json").is_file(),
+        "The selected profiling project must build a runnable .NET application"
+    );
+    artifact.to_str().map(str::to_owned)
+        .ok_or_else(|| anyhow::anyhow!("Profiling artifact path must be UTF-8"))
+}
+
+/// CoreCLR projects in C#, F#, and Visual Basic share the same adapter and installation.
+pub(crate) const MANAGED_DEBUGGER: Interface = Interface::Dap {
+    candidates: &[DebugCandidate {
+        adapter: "netcoredbg",
+        recipe: DebugRecipe::Binary {
+            bin: "netcoredbg",
+            args: &["--interpreter=vscode"],
+        },
+        transport: Transport::Stdio,
+        hosted: false,
+        launch: "{}",
+        multi_session: false,
+    }],
+    project_dirs: &[".hick-cache/adapters/netcoredbg"],
+    installer: Some(&DAP_INSTALLER),
+};
+
+pub(crate) const fn managed_build(project: &'static str, needs: &'static str) -> Interface {
+    Interface::Build {
+        recipe: crate::build::Build::Command {
+            project,
+            argv: &["dotnet", "build", "--nologo", "--configuration", "Debug"],
+            artifact: "bin/Debug/*/*.dll",
+            needs,
+        },
+    }
+}
+
+/// C# and Visual Basic share Roslyn's import organization service.
+pub(crate) const fn managed_import_organizer(unused_diagnostic: Option<&'static str>) -> Interface {
+    Interface::ImportOrganizer {
+        unused_diagnostic,
+        files: &[("Organizer.csproj", ORGANIZER_PROJECT), ("Program.cs", ORGANIZER_SOURCE)],
+        argv: &["dotnet", "run", "--project", "Organizer.csproj", "--no-launch-profile", "--verbosity", "quiet"],
+    }
+}
+
+// Use only the selected SDK's bundled Roslyn assemblies; the helper does
+// not restore application dependencies or load the user's project.
+const ORGANIZER_PROJECT: &str = r#"<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net$([System.Text.RegularExpressions.Regex]::Match($([System.IO.Path]::GetFileName($(MSBuildToolsPath))), '^[0-9]+')).0</TargetFramework>
+    <OutputType>Exe</OutputType>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <NuGetAudit>false</NuGetAudit>
+    <RestoreSources>$(MSBuildThisFileDirectory)</RestoreSources>
+    <FormatterPath>$(MSBuildToolsPath)/DotnetTools/dotnet-format</FormatterPath>
+  </PropertyGroup>
+  <ItemGroup>
+    <Reference Include="$(FormatterPath)/Microsoft.CodeAnalysis.dll;$(FormatterPath)/Microsoft.CodeAnalysis.CSharp.dll;$(FormatterPath)/Microsoft.CodeAnalysis.Workspaces.dll;$(FormatterPath)/Microsoft.CodeAnalysis.CSharp.Workspaces.dll;$(FormatterPath)/Microsoft.CodeAnalysis.VisualBasic.dll;$(FormatterPath)/Microsoft.CodeAnalysis.VisualBasic.Workspaces.dll;$(FormatterPath)/System.Composition.*.dll;$(FormatterPath)/Humanizer.dll"/>
+  </ItemGroup>
+</Project>
+"#;
+
+const ORGANIZER_SOURCE: &str = r#"
+using Microsoft.CodeAnalysis;
+using Microsoft.CodeAnalysis.Formatting;
+using Microsoft.CodeAnalysis.CSharp.Syntax;
+using Microsoft.CodeAnalysis.Text;
+using System.Text.Json;
+using System.Text.Json.Serialization;
+
+var source = SourceText.From(System.Text.Encoding.UTF8.GetString(await File.ReadAllBytesAsync("input.txt")));
+using var workspace = new AdhocWorkspace();
+var input = JsonSerializer.Deserialize<OrganizerInput>(await File.ReadAllTextAsync("style.json"))!;
+var language = Path.GetExtension(input.Path).Equals(".vb", StringComparison.OrdinalIgnoreCase)
+    ? LanguageNames.VisualBasic : LanguageNames.CSharp;
+var project = workspace.AddProject("Hickory", language);
+var solution = project.Solution;
+foreach (var config in input.Configs)
+{
+    solution = solution.GetProject(project.Id)!
+        .AddAnalyzerConfigDocument(".editorconfig", SourceText.From(config.Text), filePath: config.Path).Project.Solution;
+}
+var id = DocumentId.CreateNewId(project.Id);
+var document = solution.AddDocument(id, Path.GetFileName(input.Path), source, filePath: input.Path).GetDocument(id)!;
+var edited = document;
+if (language == LanguageNames.CSharp && input.Unused.Length > 0)
+{
+    var root = (await document.GetSyntaxRootAsync())!;
+    // A directive can have different uses in another conditional compilation.
+    // Leave conditional files and project-wide global usings to the provider.
+    if (!root.DescendantTrivia().Any(trivia => trivia.GetStructure() is ConditionalDirectiveTriviaSyntax))
+    {
+        var spans = input.Unused.Select(range =>
+            new LinePositionSpan(new LinePosition(range.Start.Line, range.Start.Character),
+                new LinePosition(range.End.Line, range.End.Character)))
+            .Select(span => source.Lines.GetTextSpan(span)).ToHashSet();
+        var removable = root.DescendantNodes().OfType<UsingDirectiveSyntax>()
+            .Where(directive => spans.Contains(directive.Span) && directive.GlobalKeyword.RawKind == 0);
+        edited = document.WithSyntaxRoot(root.RemoveNodes(removable, SyntaxRemoveOptions.KeepExteriorTrivia) ?? root);
+    }
+}
+var organized = await Formatter.OrganizeImportsAsync(edited);
+var changes = await organized.GetTextChangesAsync(document);
+Console.Write(JsonSerializer.Serialize(changes.Select(change =>
+{
+    var span = source.Lines.GetLinePositionSpan(change.Span);
+    return new
+    {
+        range = new
+        {
+            start = new { line = span.Start.Line, character = span.Start.Character },
+            end = new { line = span.End.Line, character = span.End.Character },
+        },
+        newText = change.NewText,
+    };
+})));
+
+record OrganizerInput([property: JsonPropertyName("path")] string Path,
+    [property: JsonPropertyName("configs")] OrganizerConfig[] Configs,
+    [property: JsonPropertyName("unused")] OrganizerRange[] Unused);
+record OrganizerRange([property: JsonPropertyName("start")] OrganizerPosition Start,
+    [property: JsonPropertyName("end")] OrganizerPosition End);
+record OrganizerPosition([property: JsonPropertyName("line")] int Line,
+    [property: JsonPropertyName("character")] int Character);
+record OrganizerConfig([property: JsonPropertyName("path")] string Path,
+    [property: JsonPropertyName("text")] string Text);
+"#;
+
 const LSP_INSTALLER: Installer = Installer {
     language: "csharp",
     tool: "dotnet",
@@ -125,7 +267,7 @@ const LSP_INSTALLER: Installer = Installer {
     assets: &[],
     reason: "a Roslyn-based C# server that installs as a dotnet tool",
 };
-const DAP_INSTALLER: Installer = Installer {
+static DAP_INSTALLER: Installer = Installer {
     language: "csharp",
     tool: "curl",
     package: "netcoredbg",
@@ -185,12 +327,341 @@ const NETCOREDBG: &[Asset] = &[
         into: "",
     },
 ];
+/// Read the explicit unconditional framework list without evaluating a project during discovery.
+pub fn declared_launch_frameworks(source: &str) -> Vec<String> {
+    let Ok(xml) = roxmltree::Document::parse(source.trim_start_matches('\u{feff}')) else {
+        return vec![];
+    };
+    let groups = xml.root_element().children().filter(|node| node.has_tag_name("PropertyGroup"));
+    let mut values = groups.flat_map(|group| group.children()).filter(|node| {
+        node.has_tag_name("TargetFramework") || node.has_tag_name("TargetFrameworks")
+    });
+    let Some(value) = values.next() else { return vec![]; };
+    if values.next().is_some() || !value.has_tag_name("TargetFrameworks")
+        || value.attribute("Condition").is_some()
+        || value.parent().is_some_and(|node| node.attribute("Condition").is_some())
+    {
+        return vec![];
+    }
+    let mut frameworks = Vec::new();
+    for framework in value.text().unwrap_or("").split(';').map(str::trim).filter(|item| !item.is_empty()) {
+        if !framework.starts_with(|c: char| c.is_ascii_alphanumeric())
+            || !framework.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'-' | b'_'))
+        {
+            return vec![];
+        }
+        if !frameworks.iter().any(|other: &String| other.eq_ignore_ascii_case(framework)) {
+            frameworks.push(framework.to_owned());
+        }
+    }
+    frameworks
+}
+
+fn is_central_package_file(path: &std::path::Path) -> bool {
+    path.file_name().is_some_and(|name| name == "Directory.Packages.props")
+}
+
+fn central_package_file(root: &std::path::Path, project: &std::path::Path) -> Option<std::path::PathBuf> {
+    if is_central_package_file(project) {
+        return None;
+    }
+    project.parent()?.ancestors().take_while(|folder| folder.starts_with(root))
+        .map(|folder| folder.join("Directory.Packages.props"))
+        .find(|candidate| std::fs::symlink_metadata(candidate).is_ok())
+}
+
+fn package_restore_command(path: &std::path::Path) -> Option<&'static [&'static str]> {
+    (!is_central_package_file(path)).then_some(&["dotnet", "restore"])
+}
+
+fn package_element(path: &std::path::Path) -> &'static str {
+    if is_central_package_file(path) { "PackageVersion" } else { "PackageReference" }
+}
+
+fn package_references(path: &std::path::Path, source: &str) -> anyhow::Result<Vec<ProjectPackage>> {
+    let xml = roxmltree::Document::parse(source.trim_start_matches('\u{feff}'))?;
+    let project = xml.root_element();
+    anyhow::ensure!(project.tag_name().name() == "Project", "Expected an MSBuild Project root");
+    let mut packages = Vec::new();
+    let mut emitted_bytes = 0usize;
+    for reference in project.descendants().filter(|node| node.tag_name().name() == package_element(path)) {
+        if reference.ancestors().any(|node| node.tag_name().name() == "Target") {
+            continue;
+        }
+        let Some(name) = reference.attribute("Include").filter(|value| !value.is_empty()) else { continue };
+        let conditions: Vec<_> = reference.ancestors().filter_map(|node| match node.tag_name().name() {
+            "Otherwise" => Some("Otherwise".to_owned()),
+            _ => node.attribute("Condition").map(str::to_owned),
+        }).collect();
+        let mut versions = Vec::new();
+        for field in ["VersionOverride", "Version"] {
+            versions.extend(reference.children().filter(|node| node.tag_name().name() == field)
+                .filter_map(|node| node.text().map(|value| (value.trim(), node.attribute("Condition")))));
+            versions.extend(reference.attribute(field).map(|value| (value, None)));
+        }
+        if versions.is_empty() {
+            versions.push(("", None));
+        }
+        for (version, condition) in versions {
+            emitted_bytes += name.len() + version.len() + conditions.iter().map(String::len).sum::<usize>()
+                + condition.map_or(0, str::len);
+            anyhow::ensure!(emitted_bytes <= 2_097_152 && packages.len() < 4096,
+                "Package declarations exceed the inspection limit");
+            let mut conditions = conditions.clone();
+            conditions.extend(condition.map(str::to_owned));
+            packages.push(ProjectPackage {
+                name: name.into(),
+                requirement: (!version.is_empty()).then(|| version.into()),
+                conditions,
+            });
+        }
+    }
+    Ok(packages)
+}
+
+fn edit_package_reference(
+    root: &std::path::Path,
+    path: &std::path::Path,
+    source: &str,
+    change: &PackageEdit,
+) -> anyhow::Result<String> {
+    use anyhow::{Context, ensure};
+    let name = match change {
+        PackageEdit::Set { name, .. } | PackageEdit::Remove { name } => name,
+    };
+    ensure!(!name.is_empty() && name.len() <= 100 &&
+        name.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-' | b'_')),
+        "Enter a literal NuGet package ID");
+    let text = source.strip_prefix('\u{feff}').unwrap_or(source);
+    let xml = roxmltree::Document::parse(text)?;
+    let project = xml.root_element();
+    ensure!(project.tag_name().name() == "Project", "Expected an MSBuild Project root");
+    let element = package_element(path);
+    let mut matches = project.descendants().filter(|node| node.tag_name().name() == element
+        && node.attribute("Include").is_some_and(|value| value.eq_ignore_ascii_case(name)));
+    let reference = matches.next();
+    ensure!(matches.next().is_none(), "This package has multiple declarations. Review the project file directly.");
+    if let Some(node) = reference {
+        ensure!(
+            node.parent().is_some_and(|group| group.tag_name().name() == "ItemGroup"
+                && group.parent() == Some(project) && group.attribute("Condition").is_none())
+                && node.attribute("Condition").is_none(),
+            "Review conditional package declarations in the project file"
+        );
+    }
+    let (range, replacement) = match change {
+        PackageEdit::Remove { .. } => {
+            let node = reference.context("The project does not declare that package")?;
+            (node.range(), String::new())
+        }
+        PackageEdit::Set { version, .. } => {
+            ensure!(!version.is_empty() && version.len() <= 100
+                && version.bytes().any(|byte| byte.is_ascii_digit())
+                && version.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-' | b'+')),
+                "Enter a literal NuGet version such as 1.2.3");
+            if !is_central_package_file(path) {
+                ensure!(!project.descendants().any(|node| node.tag_name().name() == "ManagePackageVersionsCentrally")
+                    && central_package_file(root, path).is_none(),
+                    "Review the version in central package configuration");
+            }
+            if let Some(node) = reference {
+                ensure!(node.attribute("VersionOverride").is_none()
+                    && !node.children().any(|child| matches!(child.tag_name().name(), "VersionOverride" | "Version")),
+                    "Review element-based or overridden versions in the project file");
+                let attribute = node.attribute_node("Version")
+                    .context("Review the inherited version in the project configuration")?;
+                (attribute.range_value(), version.clone())
+            } else {
+                let newline = if text.contains("\r\n") { "\r\n" } else { "\n" };
+                let group = format!("{newline}  <ItemGroup>{newline}    <{element} Include=\"{name}\" Version=\"{version}\" />{newline}  </ItemGroup>{newline}");
+                let range = project.range();
+                let tag = &text[range.clone()];
+                if tag.ends_with("/>") {
+                    (range.end - 2..range.end, format!(">{group}</Project>"))
+                } else {
+                    let close = tag.rfind("</").context("Project closing tag is unavailable")? + range.start;
+                    (close..close, group)
+                }
+            }
+        }
+    };
+    let mut after = text.to_owned();
+    after.replace_range(range, &replacement);
+    roxmltree::Document::parse(&after).context("The proposed project XML is invalid")?;
+    Ok(format!("{}{after}", &source[..source.len() - text.len()]))
+}
+
+fn restored_packages(
+    _: &std::path::Path, project: &std::path::Path, _: &str,
+) -> anyhow::Result<Option<(std::path::PathBuf, Vec<ResolvedPackage>)>> {
+    use std::io::Read;
+    use anyhow::Context;
+    let assets = project.parent().context("The project directory is unavailable")?
+        .join("obj/project.assets.json");
+    let metadata = match std::fs::symlink_metadata(&assets) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.into()),
+    };
+    anyhow::ensure!(metadata.is_file() && !metadata.file_type().is_symlink() && assets.canonicalize()? == assets,
+        "Restore output must be an ordinary file in the project directory");
+    const LIMIT: u64 = 32 * 1024 * 1024;
+    let mut contents = Vec::new();
+    std::fs::File::open(&assets)?.take(LIMIT + 1).read_to_end(&mut contents)?;
+    anyhow::ensure!(contents.len() as u64 <= LIMIT, "Restore output exceeds the inspection limit");
+    let report: serde_json::Value = serde_json::from_slice(&contents).context("Invalid NuGet restore output")?;
+    let owner = report.pointer("/project/restore/projectPath").and_then(serde_json::Value::as_str)
+        .map(std::path::Path::new);
+    anyhow::ensure!(owner == Some(project), "Restore output belongs to a different project");
+    let targets = report["targets"].as_object().context("Restore output has no target inventory")?;
+    let mut packages = Vec::new();
+    let mut emitted_bytes = 0;
+    for (target, entries) in targets {
+        for (identity, details) in entries.as_object().context("Invalid restore target inventory")? {
+            if details["type"].as_str() != Some("package") {
+                continue;
+            }
+            let (name, version) = identity.split_once('/').filter(|(name, version)| {
+                !name.is_empty() && !version.is_empty() && !version.contains('/')
+            }).context("Invalid resolved NuGet package identity")?;
+            emitted_bytes += name.len() + version.len() + target.len();
+            anyhow::ensure!(packages.len() < 20_000 && emitted_bytes <= 8 * 1024 * 1024,
+                "Resolved packages exceed the inspection limit");
+            packages.push(ResolvedPackage { name: name.into(), version: version.into(), target: Some(target.into()) });
+        }
+    }
+    Ok(Some((assets, packages)))
+}
+
+fn solution_configurations(extension: &str, source: &str) -> anyhow::Result<Vec<ProjectBuildConfiguration>> {
+    let mut rows = Vec::new();
+    if extension == "slnx" {
+        let xml = roxmltree::Document::parse(source.trim_start_matches('\u{feff}'))?;
+        let section = xml.root_element().children().find(|node| node.has_tag_name("Configurations"));
+        let names = |tag| -> Vec<&str> {
+            section.into_iter().flat_map(|node| node.children())
+                .filter(|node| node.has_tag_name(tag)).filter_map(|node| node.attribute("Name")).collect()
+        };
+        let mut configurations = names("BuildType");
+        let mut platforms = names("Platform");
+        if configurations.is_empty() { configurations.extend(["Debug", "Release"]); }
+        if platforms.is_empty() { platforms.push("Any CPU"); }
+        anyhow::ensure!(configurations.len().saturating_mul(platforms.len()) <= 1024,
+            "The solution declares too many build configurations");
+        for configuration in configurations {
+            for platform in &platforms {
+                rows.push(ProjectBuildConfiguration { configuration: configuration.into(), platform: (*platform).into() });
+            }
+        }
+    } else {
+        for line in source.lines().map(str::trim)
+            .skip_while(|line| !line.starts_with("GlobalSection(SolutionConfigurationPlatforms)"))
+            .skip(1).take_while(|line| *line != "EndGlobalSection")
+        {
+            if let Some((identity, _)) = line.split_once('=')
+                && let Some((configuration, platform)) = identity.trim().split_once('|')
+            {
+                anyhow::ensure!(rows.len() < 1024, "The solution declares too many build configurations");
+                rows.push(ProjectBuildConfiguration { configuration: configuration.into(), platform: platform.into() });
+            }
+        }
+    }
+    // MSBuild interprets delimiters inside property values. Offer literal names
+    // only, even when the solution itself declares additional unusual entries.
+    rows.retain(|row| [&row.configuration, &row.platform].iter().all(|name| {
+        !name.is_empty() && name.len() <= 128
+            && name.chars().all(|character| character.is_alphanumeric() || matches!(character, ' ' | '-' | '_' | '.'))
+    }));
+    let mut known = std::collections::BTreeSet::new();
+    rows.retain(|row| known.insert((row.configuration.clone(), row.platform.clone())));
+    Ok(rows)
+}
+
+fn solution_build_diagnostics(output: &str) -> Vec<BuildDiagnostic> {
+    use std::sync::LazyLock;
+    static ANSI: LazyLock<regex_lite::Regex> = LazyLock::new(|| {
+        regex_lite::Regex::new(r"\x1b\[[0-?]*[ -/]*[@-~]").expect("valid ANSI CSI pattern")
+    });
+    static RECORD: LazyLock<regex_lite::Regex> = LazyLock::new(|| {
+        regex_lite::Regex::new(
+            r"^(.+)\(([0-9]+),([0-9]+)\) *: *(error|warning) +([A-Z][A-Z0-9]*[0-9]) *: *(.+)$",
+        ).expect("valid MSBuild compiler line pattern")
+    });
+    let mut seen = std::collections::BTreeSet::new();
+    let mut rows = Vec::new();
+    for line in output.lines().filter(|line| line.len() <= 8192) {
+        let line = ANSI.replace_all(line, "");
+        let Some(record) = RECORD.captures(line.trim()) else { continue };
+        let (Ok(line), Ok(column)) = (record[2].parse::<u32>(), record[3].parse::<u32>()) else { continue };
+        if line == 0 || column == 0 { continue; }
+        let row = BuildDiagnostic { path: record[1].into(), line, column,
+            severity: record[4].into(), code: record[5].into(), message: record[6].into() };
+        if seen.insert(row.clone()) {
+            rows.push(row);
+        }
+        if rows.len() == 512 { break; }
+    }
+    rows
+}
+
+fn build_solution_command(configuration: Option<&ProjectBuildConfiguration>) -> Vec<String> {
+    let mut argv = ["dotnet", "build", "--nologo"].map(str::to_owned).to_vec();
+    if let Some(choice) = configuration {
+        // Property switches keep spaces in the chosen platform in one argv
+        // item and avoid the dotnet -c short flag's option parsing.
+        argv.push(format!("-p:Configuration={}", choice.configuration));
+        argv.push(format!("-p:Platform={}", choice.platform));
+    }
+    argv
+}
+
+fn solution_members(extension: &str, source: &str) -> anyhow::Result<Vec<String>> {
+    let source = source.trim_start_matches('\u{feff}');
+    if extension == "slnx" {
+        let xml = roxmltree::Document::parse(source)?;
+        let solution = xml.root_element();
+        anyhow::ensure!(solution.has_tag_name("Solution"), "Expected a .NET Solution root");
+        return solution.descendants().filter(|node| node.has_tag_name("Project"))
+            .map(|node| {
+                node.attribute("Path").filter(|path| !path.is_empty()).map(str::to_owned)
+                    .ok_or_else(|| anyhow::anyhow!("A solution project has no Path"))
+            })
+            .collect();
+    }
+
+    anyhow::ensure!(
+        source.lines().find(|line| !line.trim().is_empty())
+            .is_some_and(|line| line.starts_with("Microsoft Visual Studio Solution File,")),
+        "Expected a Visual Studio solution header"
+    );
+    source.lines().filter(|line| line.trim_start().starts_with("Project("))
+        .map(|line| {
+            let quoted = |text: &str| -> anyhow::Result<(String, String)> {
+                let (field, rest) = text.trim_start().strip_prefix('"')
+                    .and_then(|text| text.split_once('"'))
+                    .ok_or_else(|| anyhow::anyhow!("Malformed solution project field"))?;
+                Ok((field.to_owned(), rest.to_owned()))
+            };
+            let (_, fields) = line.split_once('=')
+                .ok_or_else(|| anyhow::anyhow!("Malformed solution project entry"))?;
+            let (_, remainder) = quoted(fields)?;
+            let path_field = remainder.trim_start().strip_prefix(',')
+                .ok_or_else(|| anyhow::anyhow!("A solution project has no path field"))?;
+            let (path, _) = quoted(path_field)?;
+            Ok(path)
+        })
+        .filter(|result| result.as_ref().is_err() || result.as_ref().is_ok_and(|path| {
+            path.rsplit_once('.').is_some_and(|(_, extension)| extension.to_ascii_lowercase().ends_with("proj"))
+        }))
+        .collect()
+}
+
 fn test_command(
     root: &std::path::Path,
     file: &std::path::Path,
     name: &str,
 ) -> Result<crate::testing::TestCommand, String> {
-    use crate::testing::{TestCommand, nearest_glob};
+    use crate::testing::TestCommand;
     let rel = file
         .strip_prefix(root)
         .unwrap_or(file)
@@ -204,7 +675,28 @@ fn test_command(
     };
     let s = |text: &str| text.to_string();
 
-    let dir = nearest_glob(root, file, ".csproj")
+    let (dir, project) = test_project(root, file, &rel)?;
+    let mut argv = vec![
+        s("dotnet"),
+        s("test"),
+        project.to_string_lossy().into_owned(),
+    ];
+    if !name.is_empty() {
+        argv.push(s("--filter"));
+        argv.push(format!("FullyQualifiedName~{name}"));
+    }
+    Ok(TestCommand {
+        title,
+        cwd: dir,
+        argv,
+    })
+}
+fn test_project(
+    root: &std::path::Path,
+    file: &std::path::Path,
+    rel: &str,
+) -> Result<(std::path::PathBuf, std::path::PathBuf), String> {
+    let dir = crate::testing::nearest_glob(root, file, ".csproj")
         .ok_or_else(|| format!("{rel} is not inside a project: no .csproj above it"))?;
     let mut projects = std::fs::read_dir(&dir)
         .map_err(|e| e.to_string())?
@@ -218,23 +710,268 @@ fn test_command(
             "{rel} has ambiguous project ownership. Keep one .csproj in its owning directory or choose an explicit launch profile."
         ));
     }
-    let mut argv = vec![
-        s("dotnet"),
-        s("test"),
-        projects[0].to_string_lossy().into_owned(),
-    ];
-    if !name.is_empty() {
-        argv.push(s("--filter"));
-        argv.push(format!("FullyQualifiedName~{name}"));
+    Ok((dir, projects.remove(0)))
+}
+
+fn test_debug_command(
+    root: &std::path::Path,
+    file: &std::path::Path,
+    name: &str,
+    manifest: Option<&std::path::Path>,
+) -> Result<crate::testing::TestDebugCommand, String> {
+    use crate::testing::{TestDebugCommand, TestDebugPreparation};
+    if !cfg!(unix) {
+        return Err("C# test debugging is unavailable on this host".into());
     }
-    Ok(TestCommand {
-        title,
-        cwd: dir,
-        argv,
+    if name.is_empty() || !name.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'_') {
+        return Err("Select one named C# test declaration to debug".into());
+    }
+    let (cwd, project) = if let Some(project) = manifest {
+        let relative = project.strip_prefix(root).map_err(|_| "Constructed C# project escaped its runtime root")?;
+        if relative.extension().is_none_or(|extension| extension != "csproj")
+            || relative.components().any(|component| !matches!(component, std::path::Component::Normal(_)))
+        {
+            return Err("Invalid constructed C# test project descriptor".into());
+        }
+        (project.parent().unwrap().to_owned(), project.to_owned())
+    } else {
+        let (cwd, project) = test_project(root, file, &file.display().to_string())?;
+        let canonical = project.canonicalize().map_err(|error| error.to_string())?;
+        if canonical != project || !canonical.starts_with(root) {
+            return Err("C# test project is not an ordinary file inside the workspace".into());
+        }
+        (cwd, project)
+    };
+    Ok(TestDebugCommand {
+        title: format!("Debug {name}"),
+        cwd,
+        program: file.to_path_buf(),
+        launch: serde_json::json!({}),
+        framework: "VSTest",
+        preparation: Some(TestDebugPreparation::DotnetVSTest { project }),
     })
 }
+
 #[cfg(test)]
 mod source_scope_tests {
+    #[test]
+    fn package_declarations_keep_raw_versions_conditions_and_inherited_versions() {
+        let fixture = tempfile::tempdir().unwrap();
+        let manifest = std::path::Path::new("Demo.csproj");
+        std::fs::write(fixture.path().join(manifest), r#"
+<Project xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
+  <ItemGroup Condition="'$(TargetFramework)' == 'net10.0'">
+    <PackageReference Include="Literal" Version="[1.0,2.0)" />
+    <PackageReference Include="Central" />
+    <PackageReference Include="Property"><Version Condition="'$(UsePin)' == 'true'">$(Pin)</Version></PackageReference>
+    <PackageReference Update="NotADirectDeclaration" Version="1.2" />
+  </ItemGroup>
+  <Target Name="ComputePackages">
+    <ItemGroup><PackageReference Include="Dynamic" /></ItemGroup>
+  </Target>
+</Project>"#).unwrap();
+        let inventory = crate::project_packages(fixture.path(), manifest).unwrap();
+        assert!(matches!(inventory.restore, Some(crate::PackageRestoreReading::Missing)));
+        let packages = inventory.packages;
+        assert_eq!(packages.iter().map(|item| item.name.as_str()).collect::<Vec<_>>(), ["Literal", "Central", "Property"]);
+        assert_eq!(packages[0].requirement.as_deref(), Some("[1.0,2.0)"));
+        assert!(packages[1].requirement.is_none());
+        assert_eq!(packages[2].requirement.as_deref(), Some("$(Pin)"));
+        assert!(packages[2].conditions.iter().any(|text| text.contains("UsePin")));
+        assert!(packages[2].conditions.iter().any(|text| text.contains("TargetFramework")));
+    }
+
+    #[test]
+    fn central_package_versions_are_an_explicit_shared_manifest_edit() {
+        use crate::{PackageEdit, project_package_edit, project_packages};
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path();
+        let project = std::path::Path::new("app/Tests.csproj");
+        std::fs::create_dir(root.join("app")).unwrap();
+        let project_text = r#"<Project><ItemGroup><PackageReference Include="Example" /></ItemGroup></Project>"#;
+        std::fs::write(root.join(project), project_text).unwrap();
+        let central = std::path::Path::new("Directory.Packages.props");
+        let central_text = r#"<Project><ItemGroup><PackageVersion Include="Example" Version="1.2.0" /></ItemGroup></Project>"#;
+        std::fs::write(root.join(central), central_text).unwrap();
+        let reference = project_packages(root, project).unwrap();
+        assert_eq!(reference.shared_versions.as_deref(), Some("Directory.Packages.props"));
+        let edit = PackageEdit::Set { name: "example".into(), version: "2.0.0".into() };
+        assert!(project_package_edit(root, project, &reference.manifest_hash, &edit).is_err());
+        let inventory = project_packages(root, central).unwrap();
+        assert_eq!(inventory.packages[0].requirement.as_deref(), Some("1.2.0"));
+        assert!(!inventory.can_restore);
+        let (before, after) = project_package_edit(root, central, &inventory.manifest_hash, &edit).unwrap();
+        assert_eq!(before, central_text);
+        assert_eq!(after, central_text.replace("1.2.0", "2.0.0"));
+        assert_eq!(std::fs::read_to_string(root.join(project)).unwrap(), project_text);
+        assert_eq!(std::fs::read_to_string(root.join(central)).unwrap(), central_text);
+    }
+
+    #[test]
+    fn package_edits_preserve_other_xml_bytes_and_refuse_ambiguous_references() {
+        use crate::{PackageEdit, project_package_edit, project_packages};
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path();
+        let manifest = std::path::Path::new("Demo.csproj");
+        let path = root.join(manifest);
+        let source = "\u{feff}<Project>\r\n  <ItemGroup>\r\n    \r\n    <PackageReference Include='Example' Version='1.2.0' />\r\n  </ItemGroup>\r\n</Project>\r\n";
+        std::fs::write(&path, source).unwrap();
+        let hash = project_packages(root, manifest).unwrap().manifest_hash;
+        let update = PackageEdit::Set { name: "example".into(), version: "2.0.0".into() };
+        let (before, after) = project_package_edit(root, manifest, &hash, &update).unwrap();
+        assert_eq!(before, source);
+        assert_eq!(after, source.replace("1.2.0", "2.0.0"));
+        let remove = PackageEdit::Remove { name: "example".into() };
+        let (_, removed) = project_package_edit(root, manifest, &hash, &remove).unwrap();
+        assert_eq!(removed, source.replace("<PackageReference Include='Example' Version='1.2.0' />", ""));
+        let add = PackageEdit::Set { name: "New.Package".into(), version: "1.0.0".into() };
+        let (_, added) = project_package_edit(root, manifest, &hash, &add).unwrap();
+        assert!(added.contains("<PackageReference Include=\"New.Package\" Version=\"1.0.0\" />\r\n"));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), source);
+        let duplicate = source.replace("</ItemGroup>", "<PackageReference Include='Example' Version='3.0.0' /></ItemGroup>");
+        std::fs::write(&path, duplicate).unwrap();
+        assert!(project_package_edit(root, manifest, &hash, &update).is_err());
+        let hash = project_packages(root, manifest).unwrap().manifest_hash;
+        assert!(project_package_edit(root, manifest, &hash, &update).unwrap_err().to_string().contains("multiple"));
+    }
+
+    #[test]
+    fn package_restore_rechecks_the_saved_manifest_and_uses_literal_arguments() {
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path().canonicalize().unwrap();
+        let manifest = std::path::Path::new("Spaces & punctuation.csproj");
+        let project = root.join(manifest);
+        std::fs::write(&project, "<Project />").unwrap();
+        let reading = crate::project_packages(&root, manifest).unwrap();
+        assert!(reading.can_restore);
+        let (cwd, argv) = crate::project_package_restore(&root, manifest, &reading.manifest_hash).unwrap();
+        assert_eq!(cwd, root);
+        assert_eq!(argv, ["dotnet", "restore", project.to_str().unwrap()]);
+        std::fs::write(project, "<Project> </Project>").unwrap();
+        assert!(crate::project_package_restore(&root, manifest, &reading.manifest_hash).is_err());
+    }
+
+    #[test]
+    fn saved_restore_packages_keep_framework_identity_and_require_the_correct_owner() {
+        use crate::PackageRestoreReading;
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path().canonicalize().unwrap();
+        let manifest = std::path::Path::new("Tests.csproj");
+        let project = root.join(manifest);
+        std::fs::write(&project, r#"<Project><ItemGroup><PackageReference Include="Declared" /></ItemGroup></Project>"#).unwrap();
+        std::fs::create_dir(root.join("obj")).unwrap();
+        let assets = root.join("obj/project.assets.json");
+        let mut report = serde_json::json!({
+            "project": { "restore": { "projectPath": project }},
+            "targets": {
+                "net9.0": { "Example/1.0.0": { "type": "package" }},
+                "net10.0/linux-x64": {
+                    "Example/2.0.0": { "type": "package" },
+                    "ProjectRef/1.0.0": { "type": "project" }
+                }
+            }
+        });
+        std::fs::write(&assets, report.to_string()).unwrap();
+        let result = crate::project_packages(&root, manifest).unwrap();
+        let Some(PackageRestoreReading::Available { packages, .. }) = result.restore else { panic!("{result:?}") };
+        assert_eq!(packages.len(), 2);
+        assert!(packages.iter().any(|package| package.target.as_deref() == Some("net10.0/linux-x64") && package.version == "2.0.0"));
+        assert!(packages.iter().any(|package| package.target.as_deref() == Some("net9.0") && package.version == "1.0.0"));
+        report["project"]["restore"]["projectPath"] = serde_json::json!(root.join("Other.csproj"));
+        std::fs::write(assets, report.to_string()).unwrap();
+        let result = crate::project_packages(&root, manifest).unwrap();
+        assert_eq!(result.packages[0].name, "Declared");
+        assert!(matches!(result.restore, Some(PackageRestoreReading::Unavailable { .. })));
+    }
+
+    #[test]
+    fn explicit_solution_build_choices_match_the_saved_format() {
+        use crate::ProjectBuildConfiguration;
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path().canonicalize().unwrap();
+        let manifest = std::path::Path::new("Build.slnx");
+        std::fs::write(root.join("App.csproj"), "<Project />").unwrap();
+        std::fs::write(root.join(manifest), r#"<Solution><Configurations>
+  <BuildType Name="Production" /><Platform Name="Any CPU" /><Platform Name="x64" />
+</Configurations><Project Path="App.csproj" /></Solution>"#).unwrap();
+        let reading = crate::project_membership(&root, manifest).unwrap();
+        assert_eq!(reading.configurations.len(), 2);
+        let choice = ProjectBuildConfiguration { configuration: "Production".into(), platform: "Any CPU".into() };
+        let (_, argv) = crate::project_members_build(&root, manifest, &reading.manifest_hash, Some(&choice)).unwrap();
+        assert_eq!(&argv[3..5], ["-p:Configuration=Production", "-p:Platform=Any CPU"]);
+        let invalid = ProjectBuildConfiguration { configuration: "Debug".into(), ..choice };
+        assert!(crate::project_members_build(&root, manifest, &reading.manifest_hash, Some(&invalid)).is_err());
+        let legacy = super::solution_configurations("sln", r#"
+GlobalSection(SolutionConfigurationPlatforms) = preSolution
+  Release|Any CPU = Release|Any CPU
+EndGlobalSection
+"#).unwrap();
+        assert_eq!(legacy, [ProjectBuildConfiguration { configuration: "Release".into(), platform: "Any CPU".into() }]);
+    }
+
+    #[test]
+    fn solution_build_diagnostics_keep_positions_and_deduplicate_summary_rows() {
+        let output = "\x1b[31m/Work/With Spaces/Program.cs(8,12): error CS0103: Unknown name [App.csproj]\x1b[0m\r\n/Work/With Spaces/Program.cs(8,12): error CS0103: Unknown name [App.csproj]\n/Work/F.fs(6,1): warning FS0020: Ignored value\nerror MSB1000: No source position";
+        let rows = super::solution_build_diagnostics(output);
+        assert_eq!(rows.len(), 2);
+        assert_eq!((rows[0].line, rows[0].column), (8, 12));
+        assert_eq!(rows[0].path, "/Work/With Spaces/Program.cs");
+        assert_eq!(rows[1].code, "FS0020");
+    }
+
+    #[test]
+    fn solution_build_binds_saved_solution_and_requires_saved_members() {
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path().canonicalize().unwrap();
+        let manifest = std::path::Path::new("Build With Spaces.slnx");
+        let source = r#"<Solution><Project Path="App.csproj" /></Solution>"#;
+        std::fs::write(root.join(manifest), source).unwrap();
+        let reading = crate::project_membership(&root, manifest).unwrap();
+        assert!(reading.can_build);
+        assert!(crate::project_members_build(&root, manifest, &reading.manifest_hash, None).is_err());
+        std::fs::write(root.join("App.csproj"), "<Project />").unwrap();
+        let (cwd, argv) = crate::project_members_build(&root, manifest, &reading.manifest_hash, None).unwrap();
+        assert_eq!(cwd, root);
+        assert_eq!(argv, ["dotnet", "build", "--nologo", root.join(manifest).to_str().unwrap()]);
+        std::fs::write(root.join(manifest), format!("{source}\n")).unwrap();
+        assert!(crate::project_members_build(&root, manifest, &reading.manifest_hash, None).is_err());
+    }
+
+    #[test]
+    fn solution_members_normalize_relative_paths_without_running_msbuild() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        std::fs::create_dir(root.join("solutions")).unwrap();
+        let legacy = r#"Microsoft Visual Studio Solution File, Format Version 12.00
+Project("{FAKE}") = "Tests, Linux", "..\tests\Tests.csproj", "{ID}"
+EndProject
+Project("{FOLDER}") = "Logical folder", "Logical folder", "{ID2}"
+EndProject
+"#;
+        let xml = r#"<Solution><Folder Name="/Tests/"><Project Path="../tests/Tests.csproj" /></Folder></Solution>"#;
+        for (name, text) in [("All.sln", legacy), ("All.slnx", xml)] {
+            let relative = std::path::Path::new("solutions").join(name);
+            std::fs::write(root.join(&relative), text).unwrap();
+            assert_eq!(crate::project_members(root, &relative).unwrap(), ["tests/Tests.csproj"]);
+        }
+        assert!(!root.join("tests").exists());
+    }
+
+    #[test]
+    fn a_solution_member_cannot_escape_its_workspace_or_alias_a_duplicate() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let manifest = std::path::Path::new("All.slnx");
+        for (text, expected) in [
+            (r#"<Solution><Project Path="../escape/Bad.csproj" /></Solution>"#, "escapes"),
+            (r#"<Solution><Project Path="C:\Bad.csproj" /></Solution>"#, "relative"),
+            (r#"<Solution><Project Path="src/A.csproj" /><Project Path="./src/A.csproj" /></Solution>"#, "twice"),
+        ] {
+            std::fs::write(root.join(manifest), text).unwrap();
+            assert!(crate::project_members(root, manifest).unwrap_err().to_string().contains(expected));
+        }
+    }
+
     #[test]
     fn source_test_csharp_scope_is_one_explicit_project() {
         let temp = tempfile::tempdir().unwrap();

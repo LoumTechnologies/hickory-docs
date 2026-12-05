@@ -49,6 +49,8 @@ pub struct Request {
     pub id: Option<String>,
     pub other: Option<String>,
     pub profile: Option<String>,
+    #[serde(default)]
+    pub arguments: Vec<String>,
     pub format: Option<String>,
     pub raw: Option<String>,
     pub identity: Option<Identity>,
@@ -60,6 +62,7 @@ pub struct Request {
     pub offset: Option<usize>,
     pub limit: Option<usize>,
     pub thread: Option<usize>,
+    pub right_thread: Option<usize>,
     pub program: Option<String>,
 }
 fn id(request: &Request) -> Result<&str> {
@@ -130,7 +133,7 @@ pub async fn dispatch(root: &Path, request: Request) -> Result<Value> {
         "inspect" => {
             let project = project(&root, &request)?;
             Ok(
-                json!({"profiles":native::config(&project)?,"formats":["chrome-cpu","speedscope","cprofile-json","firefox"],"browser":"V8 CPU sampling via loopback CDP; source maps or byte-identical JavaScript required for inline anchors","python":"Existing explicit confined saved-Python provider via capture-python","native":"Project-owned argv profiles; process runs with local permissions"}),
+                json!({"profiles":native::config(&root, &project, &request.path)?,"formats":["chrome-cpu","speedscope","cprofile-json","firefox"],"browser":"V8 CPU sampling via loopback CDP; source maps or byte-identical JavaScript required for inline anchors","python":"Existing explicit confined saved-Python provider via capture-python","native":"Project-owned argv profiles; process runs with local permissions"}),
             )
         }
         "capture-python" => {
@@ -268,14 +271,14 @@ fn compare(root: &Path, request: &Request) -> Result<Value> {
         .as_ref()
         .context("Right profile missing")?
         .threads
-        .get(index)
+        .get(request.right_thread.unwrap_or(index))
         .context("Right scope missing")?;
     ensure!(
         left.unit == right.unit
             && left.interval_unit == right.interval_unit
             && left.clock == right.clock
             && left.aggregation == right.aggregation
-            && left.name == right.name,
+            && (request.right_thread.is_some() || left.name == right.name),
         "Metric or thread semantics differ"
     );
     let left_rows: BTreeMap<_, _> = left
@@ -312,9 +315,9 @@ fn compare(root: &Path, request: &Request) -> Result<Value> {
     ensure!(offset <= total, "Comparison offset exceeds rows");
     let rows: Vec<_> = rows.into_iter().skip(offset).take(limit).collect();
     Ok(
-        json!({"left":a.id,"right":b.id,"left_source_state":store::source_state(root,&a),"right_source_state":store::source_state(root,&b),"same_sources":a.identity.source_hashes==b.identity.source_hashes,"unit":left.unit,"rows":rows,"total":total,"next":(offset+limit<total).then_some(offset+limit),"scope":"Recorded workload comparison; changes in input/environment, profiler overhead and sampling noise can affect cost. A missing function is unavailable, not zero."}),
+        json!({"left":a.id,"right":b.id,"left_source_state":store::source_state(root,&a),"right_source_state":store::source_state(root,&b),"same_sources":a.identity.source_hashes==b.identity.source_hashes,"left_scope":left.name,"right_scope":right.name,"unit":left.unit,"rows":rows,"total":total,"next":(offset+limit<total).then_some(offset+limit),"scope":"Recorded workload comparison; changes in input/environment, profiler overhead and sampling noise can affect cost. A missing function is unavailable, not zero."}),
     )
 }
 pub fn catalogue() -> Value {
-    json!({"name":"performance_profile","description":"Collect and inspect performance evidence for human/AI workflows. browser-start uses V8 CPU sampling in an existing loopback Chrome tab; drive the UI separately, then stop and inspect locations. run launches a project-owned .hick-profile.json collector profile. capture-python reuses the explicit confined saved-Python provider. Import chrome-cpu, Speedscope or cprofile-json. Inspect bounded per-scope rows, source mappings, sample weights and measured intervals; select evidence inline in literate documents. Sampling counts are not calls; inclusive time overlaps. Compare retains before/after source identities and never infers speedups from missing samples.","inputSchema":{"type":"object","required":["action"],"properties":{"action":{"type":"string","enum":["list","get","locations","inspect","capture-python","import","browser-start","run","stop","compare"]},"path":{"type":"string"},"id":{"type":"string"},"other":{"type":"string"},"profile":{"type":"string"},"format":{"type":"string","enum":["chrome-cpu","speedscope","cprofile-json","firefox"]},"raw":{"type":"string"},"identity":{"type":"object"},"labels":{"type":"array","items":{"type":"string"}},"url":{"type":"string"},"selector":{"type":"string"},"seconds":{"type":"integer","minimum":1,"maximum":120},"program":{"type":"string"},"thread":{"type":"integer","minimum":0},"offset":{"type":"integer","minimum":0},"limit":{"type":"integer","minimum":1,"maximum":500}}}})
+    json!({"name":"performance_profile","description":"Collect and inspect performance evidence for human/AI workflows. browser-start uses V8 CPU sampling in an existing loopback Chrome tab; drive the UI separately, then stop and inspect locations. run launches a discovered project or explicit .hick-profile.json collector profile. Compare can accept a right_thread when explicitly choosing scopes with runtime-specific names. capture-python reuses the explicit confined saved-Python provider. Import chrome-cpu, Speedscope or cprofile-json. Inspect bounded per-scope rows, source mappings, sample weights and measured intervals; select evidence inline in literate documents. Sampling counts are not calls; inclusive time overlaps. Compare retains before/after source identities and never infers speedups from missing samples.","inputSchema":{"type":"object","required":["action"],"properties":{"action":{"type":"string","enum":["list","get","locations","inspect","capture-python","import","browser-start","run","stop","compare"]},"path":{"type":"string"},"id":{"type":"string"},"other":{"type":"string"},"profile":{"type":"string"},"format":{"type":"string","enum":["chrome-cpu","speedscope","cprofile-json","firefox"]},"raw":{"type":"string"},"identity":{"type":"object"},"labels":{"type":"array","items":{"type":"string"}},"url":{"type":"string"},"selector":{"type":"string"},"seconds":{"type":"integer","minimum":1,"maximum":120},"program":{"type":"string"},"thread":{"type":"integer","minimum":0},"right_thread":{"type":"integer","minimum":0},"arguments":{"type":"array","items":{"type":"string"}},"offset":{"type":"integer","minimum":0},"limit":{"type":"integer","minimum":1,"maximum":500}}}})
 }

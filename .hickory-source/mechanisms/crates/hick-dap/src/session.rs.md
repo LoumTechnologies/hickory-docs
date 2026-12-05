@@ -789,12 +789,26 @@ the server alive for that session and end it after disconnecting the adapter.
 
 An ordinary workspace Debug launch can reserve an interactive terminal after source admission. External attachments and private capture keep their existing DAP transport. For adapters using the terminal, render the PTY stream directly. An adapter that only emits DAP output can still supply a transcript in the same tab.
 
+A runner can start a test host before the debugger connects. Its verified process
+ID belongs to the runner, while the captured source and breakpoints belong to
+the session. Choose the DAP request independently of source authority. An
+owned test host receives an attach request and retains the same source mapping
+and Stop behavior as an ordinary launch. A user-selected external endpoint
+still detaches on Stop and cannot use captured source coordinates.
+
 <storycode:copy id="f-3c41c22e0551-impl-Session">
 // Keep the slave alive through configuration and every pause. A failed or
 // canceled startup releases it even when no Session reached the registry.
 struct LaunchTerminal(Arc<hick_term::Session>);
 impl Drop for LaunchTerminal {
     fn drop(&mut self) { self.0.finish_debug(None); }
+}
+
+#[derive(Clone, Copy)]
+enum Startup {
+    Launch,
+    OwnedProcess(std::num::NonZeroU32),
+    ExternalEndpoint,
 }
 
 impl Session {
@@ -814,6 +828,33 @@ impl Session {
         sources: &[SourceBreakpoints],
         terminals: Option<Arc<hick_term::Terminals>>,
     ) -> Result<(Self, Vec<BreakpointStatus>)> {
+        Self::start_workspace(launch, mapping, breakpoints, sources, terminals, Startup::Launch).await
+    }
+
+    /// Attach to a runner-owned child. The caller must retain ownership of the
+    /// live process and verify that it was prepared from the admitted sources.
+    pub async fn attach_to_owned_process(
+        launch: Launch,
+        process_id: std::num::NonZeroU32,
+        mapping: Arc<Mapping>,
+        breakpoints: &[Breakpoint],
+        sources: &[SourceBreakpoints],
+        terminals: Option<Arc<hick_term::Terminals>>,
+    ) -> Result<(Self, Vec<BreakpointStatus>)> {
+        anyhow::ensure!(!launch.multi_session, "Owned process attachment requires a single-session adapter");
+        Self::start_workspace(
+            launch, mapping, breakpoints, sources, terminals, Startup::OwnedProcess(process_id),
+        ).await
+    }
+
+    async fn start_workspace(
+        launch: Launch,
+        mapping: Arc<Mapping>,
+        breakpoints: &[Breakpoint],
+        sources: &[SourceBreakpoints],
+        terminals: Option<Arc<hick_term::Terminals>>,
+        startup: Startup,
+    ) -> Result<(Self, Vec<BreakpointStatus>)> {
         let mapping = Self::checked_mapping(mapping, sources)?;
         let terminal = terminals.as_ref().map(|registry| {
             registry.reserve_debug(format!("Debug · {}", launch.program.file_name().unwrap_or_default().to_string_lossy()), launch.cwd.clone())
@@ -821,7 +862,7 @@ impl Session {
         }).transpose()?;
         let adapter = Adapter::start(&launch.adapter, launch.transport).await?;
         let extra = launch.extra.clone();
-        let result = Self::start_on(adapter, None, &launch, extra, mapping, breakpoints, sources, false,
+        let result = Self::start_on(adapter, None, &launch, extra, mapping, breakpoints, sources, startup,
             terminal.clone()).await?;
         if let (Some(registry), Some(terminal)) = (terminals, terminal) {
             registry.retain(terminal.0.clone());
@@ -868,7 +909,7 @@ impl Session {
             program: PathBuf::new(), cwd: PathBuf::new(), extra: json!({}),
         };
         let (session, _) = Self::start_on(adapter, None, &launch, arguments,
-            mapping, &[], &[], true, None).await?;
+            mapping, &[], &[], Startup::ExternalEndpoint, None).await?;
         Ok(session)
     }
 
@@ -888,9 +929,10 @@ impl Session {
         mapping: Arc<Mapping>,
         breakpoints: &[Breakpoint],
         source_breakpoints: &[SourceBreakpoints],
-        attached: bool,
+        startup: Startup,
         terminal: Option<Arc<LaunchTerminal>>,
     ) -> Result<(Self, Vec<BreakpointStatus>)> {
+        let attached = matches!(startup, Startup::ExternalEndpoint);
         if let Some(terminal) = &terminal {
             adapter.bind_terminal(&terminal.0, &launch.cwd);
         }
@@ -933,7 +975,7 @@ impl Session {
             "justMyCode": true,
             "console": "internalConsole",
         });
-        if attached { launch_args = json!({}); }
+        if !matches!(startup, Startup::Launch) { launch_args = json!({}); }
         merge(&mut launch_args, &launch.adapter_extra);
         // For a child this is the configuration the adapter handed back,
         // `__pendingTargetId` and all — which is what names the target this
@@ -970,10 +1012,18 @@ impl Session {
         // The protocol's real sequence is: send launch, wait for the
         // `initialized` EVENT, set breakpoints, send configurationDone — and
         // only then does the launch response arrive.
+        let request = match startup {
+            Startup::Launch => "launch",
+            Startup::OwnedProcess(process_id) => {
+                launch_args["processId"] = json!(process_id.get());
+                "attach"
+            }
+            Startup::ExternalEndpoint => "attach",
+        };
         adapter
-            .notify(if attached { "attach" } else { "launch" }, launch_args)
+            .notify(request, launch_args)
             .await
-            .context("sending launch")?;
+            .with_context(|| format!("sending debugger {request}"))?;
 
         // The adapter says when it is ready for breakpoints. Setting them
         // before this is the other classic DAP mistake: they are accepted and
@@ -1157,7 +1207,7 @@ impl Session {
                 mapping.clone(),
                 breakpoints,
                 source_breakpoints,
-                attached,
+                startup,
                 terminal,
             ))
             .await;
@@ -1746,7 +1796,10 @@ Two endpoint fixtures check the attachment boundary over ordinary loopback
 TCP. The Node supervisor issues its reverse request after configuration. Only
 the sibling receives stack reads, and both connections detach with process
 termination disabled. A supplied source path still grants no authored-source
-authority to either attachment.
+authority to either attachment. The runner-owned test host uses the same
+wire handshake with an admitted process ID. Its breakpoint must bind before
+configuration completes, its frame keeps the captured source hash, and Stop
+asks the adapter to terminate it.
 
 <storycode:copy id="debug-source-admission-tests">
 #[cfg(test)]
@@ -1756,15 +1809,20 @@ mod source_admission_tests {
     // matching path text must not confer source authority on an external target.
     #[tokio::test]
     async fn endpoint_attach_detaches_and_keeps_frames_unverified() {
-        assert_endpoint_attach(false).await;
+        assert_endpoint_attach(false, false).await;
     }
 
     #[tokio::test]
     async fn node_endpoint_attach_follows_the_exact_child_and_detaches_both_connections() {
-        assert_endpoint_attach(true).await;
+        assert_endpoint_attach(true, false).await;
     }
 
-    async fn assert_endpoint_attach(multi_session: bool) {
+    #[tokio::test]
+    async fn owned_process_attach_binds_source_and_terminates_on_stop() {
+        assert_endpoint_attach(false, true).await;
+    }
+
+    async fn assert_endpoint_attach(multi_session: bool, owned: bool) {
         use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
         use tokio::net::TcpStream;
         async fn serve_connection(
@@ -1772,6 +1830,7 @@ mod source_admission_tests {
             path: PathBuf,
             attach_arguments: Value,
             child: Option<Value>,
+            owned: bool,
         ) -> Vec<String> {
             let (read, mut write) = stream.into_split();
             let mut read = BufReader::new(read);
@@ -1801,7 +1860,7 @@ mod source_admission_tests {
                 }
                 commands.push(command.to_owned());
                 if command == "disconnect" {
-                    assert_eq!(request["arguments"]["terminateDebuggee"], false);
+                    assert_eq!(request["arguments"]["terminateDebuggee"], owned);
                     assert_eq!(acknowledged, child.is_some());
                     return commands;
                 }
@@ -1809,9 +1868,15 @@ mod source_admission_tests {
                     assert_eq!(request["arguments"], attach_arguments);
                 }
                 let body = match command {
+                    "setBreakpoints" => {
+                        assert!(owned);
+                        assert_eq!(request["arguments"]["source"]["path"], json!(path));
+                        assert_eq!(request["arguments"]["breakpoints"][0]["line"], 1);
+                        json!({"breakpoints":[{"id":9,"line":1,"verified":true}]})
+                    }
                     "stackTrace" => json!({"totalFrames":1,"stackFrames":[{
                         "id":7,"name":"external","line":1,
-                        "source":{"path":path,"sourceReference":12}
+                        "source":{"path":path,"sourceReference":if owned { 0 } else { 12 }}
                     }]}),
                     _ => json!({}),
                 };
@@ -1836,19 +1901,47 @@ mod source_admission_tests {
         let mapping = Arc::new(Mapping::identity(&path));
         let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
         let port = listener.local_addr().unwrap().port();
-        let arguments = if multi_session { json!({"type":"pwa-node","port":55123}) }
+        let process_id = std::num::NonZeroU32::new(12345).unwrap();
+        let arguments = if owned { json!({"processId":process_id.get()}) }
+            else if multi_session { json!({"type":"pwa-node","port":55123}) }
             else { json!({"justMyCode":false}) };
         let parent_arguments = arguments.clone();
         let child = multi_session.then(|| json!({"type":"pwa-node","__pendingTargetId":"owned-child"}));
+        let source_path = path.clone();
         let server = tokio::spawn(async move {
             let (parent, _) = listener.accept().await.unwrap();
-            let parent = tokio::spawn(serve_connection(parent, path.clone(), parent_arguments, child.clone()));
+            let parent = tokio::spawn(serve_connection(parent, path.clone(), parent_arguments, child.clone(), owned));
             let sibling = if let Some(arguments) = child {
                 let (stream, _) = listener.accept().await.unwrap();
-                Some(serve_connection(stream, path, arguments, None).await)
+                Some(serve_connection(stream, path, arguments, None, false).await)
             } else { None };
             (parent.await.unwrap(), sibling)
         });
+        if owned {
+            let source_hash = mapping.source_hash(&source_path).unwrap();
+            let launch = Launch {
+                adapter: Vec::new(),
+                transport: crate::adapter::Transport::Attached(port),
+                adapter_extra: json!({}),
+                multi_session: false,
+                program: source_path,
+                cwd: root.path().to_path_buf(),
+                extra: json!({"processId": 1}),
+            };
+            let breakpoint = Breakpoint { line: 0, condition: None, hit_condition: None, log_message: None };
+            let (session, statuses) = Session::attach_to_owned_process(
+                launch, process_id, mapping, &[breakpoint], &[], None,
+            ).await.unwrap();
+            assert_eq!(statuses[0].state, BindState::Bound);
+            assert_eq!(session.primary_source_hash().as_deref(), Some(source_hash.as_str()));
+            let frames = session.stack(1).await.unwrap();
+            assert!(frames[0].in_document);
+            assert_eq!(frames[0].source_hash.as_deref(), Some(source_hash.as_str()));
+            session.shutdown().await;
+            let (commands, _) = server.await.unwrap();
+            assert_eq!(commands, ["initialize", "attach", "setBreakpoints", "configurationDone", "stackTrace", "disconnect"]);
+            return;
+        }
         let session = Session::attach_to_endpoint(port, arguments, mapping).await.unwrap();
         assert!(session.observation_source.is_none());
         assert!(session.primary_source_hash().is_none());

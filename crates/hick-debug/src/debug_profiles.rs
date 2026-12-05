@@ -263,7 +263,7 @@ impl Registry {
                 continue;
             }
             let relevant = hick_dap::language_of(std::path::Path::new(&relative)).is_some()
-                || [".py", ".js", ".mjs", ".cjs", ".rs", ".go", ".cs", ".csproj"]
+                || [".py", ".js", ".mjs", ".cjs", ".rs", ".go", ".cs", ".csproj", ".fsproj", ".vbproj", ".run.json"]
                     .iter()
                     .any(|e| relative.ends_with(e))
                 || [
@@ -273,6 +273,7 @@ impl Registry {
                     "go.mod",
                     "pyproject.toml",
                     "pytest.ini",
+                    "launchSettings.json",
                 ]
                 .contains(&item.file_name().to_string_lossy().as_ref());
             if !relevant && item.file_name().to_str().is_some_and(|name| lockfiles.contains(name)) {
@@ -281,6 +282,15 @@ impl Registry {
                 tree.insert(&relative, ProjectEntry::file(Vec::new()))
                     .map_err(anyhow::Error::msg)?;
             } else if relevant {
+                if (item.file_name() == "launchSettings.json" || relative.ends_with(".run.json"))
+                    && item.metadata().map_or(true, |metadata| metadata.len() > 262_144)
+                {
+                    tree.skip(format!("Skipped oversized launch settings: {relative}"));
+                    // Keep its presence so discovery cannot fall back to a lower-priority file.
+                    tree.insert(&relative, ProjectEntry::file(Vec::new()))
+                        .map_err(anyhow::Error::msg)?;
+                    continue;
+                }
                 match std::fs::read(item.path()) {
                     Ok(bytes) => {
                         tree.insert(&relative, ProjectEntry::file(bytes))
@@ -352,38 +362,83 @@ impl Registry {
                 endpoint.arguments.clone(), Arc::new(mapping)).await?;
             return self.register(session, None, Vec::new()).await;
         }
-        let (root, scratch) = context.prepare()?;
-        let cwd = safe_cwd(&root, &profile.definition.cwd)?;
-        run_build(&profile, &cwd, on_build).await?;
-        let entry = root.join(
-            profile
-                .definition
-                .program
-                .as_ref()
-                .context("Profile has no program")?,
-        );
-        let install_root = self.host_root.as_deref().unwrap_or(&context.root);
-        let adapter = hick_dap::adapter_for(&entry, install_root)?;
-        let program = if adapter.hosted {
-            anyhow::ensure!(profile.definition.artifact.is_none(),
-                "Java Debug resolves the main class from the selected source. Remove the binary artifact from this profile.");
-            entry.clone()
-        } else if let Some(artifact) = &profile.definition.artifact {
-            let artifact = root.join(artifact).canonicalize().context(
-                "The configured debug artifact does not exist. Fix the build or artifact path.",
-            )?;
-            anyhow::ensure!(
-                artifact.starts_with(root.canonicalize()?),
-                "The debug artifact escapes the project"
-            );
-            artifact
-        } else if scratch.is_some() {
-            hick_dap::build(&entry, &root, &context.root, on_build).await?
-        } else {
-            hick_dap::build_plain(&entry, &root, on_build).await?
+        let (root, mut scratch) = context.prepare()?;
+        let build_cwd = safe_cwd(&root, &profile.definition.cwd)?;
+        let properties = match &profile.project_debug {
+            Some(target) => target.evaluate_properties(&root, &build_cwd, scratch.as_ref().map(|_| context.root.as_path())).await?,
+            None => Default::default(),
         };
-        let mut extra =
-            serde_json::json!({"args":profile.definition.args,"env":profile.definition.env});
+        let cwd = match profile.project_debug.as_ref().and_then(|target| target.expanded_working_directory(&root, &build_cwd, &properties)) {
+            Some(directory) => safe_cwd_path(&root, &directory)?,
+            None => build_cwd.clone(),
+        };
+        run_build(&profile, &build_cwd, on_build).await?;
+        let install_root = self.host_root.as_deref().unwrap_or(&context.root);
+        let (entry, adapter, program, args, env) = if let Some(target) = &profile.project_debug {
+            let adapter = hick_dap::adapter_for_language(target.language, install_root)?;
+            let (entry, program) = match &target.input {
+                launch_profiles::DebugBuildInput::Manifest(manifest) => {
+                    let entry = root.join(manifest);
+                    let program = hick_dap::build_selected_project(
+                        target.language, &entry, &root, scratch.as_ref().map(|_| context.root.as_path()),
+                        target.framework.as_deref(), on_build,
+                    ).await?;
+                    (entry, program)
+                }
+                launch_profiles::DebugBuildInput::DotnetFile(source) => {
+                    let entry = root.join(source);
+                    if scratch.is_none() {
+                        scratch = Some(tempfile::tempdir()?);
+                    }
+                    let owner = scratch.as_ref().context("Missing debug build directory")?;
+                    let artifacts = tempfile::Builder::new().prefix("dotnet-debug-").tempdir_in(owner.path())?.keep();
+                    let program = hick_dap::build_dotnet_file(&entry, &root, &artifacts, on_build).await?;
+                    (entry, program)
+                }
+            };
+            let (mut args, env) = target.process_options(&properties).map_err(anyhow::Error::msg)?;
+            let program = if target.managed_executable() {
+                let assembly = args.first().context("The executable profile did not specify a managed assembly")?;
+                let assembly = cwd.join(assembly).canonicalize().context("The managed assembly in the executable profile does not exist")?;
+                anyhow::ensure!(assembly.is_file() && assembly.starts_with(root.canonicalize()?)
+                    && assembly.extension().is_some_and(|suffix| suffix.eq_ignore_ascii_case("dll")),
+                    "The executable profile must name a managed DLL inside the workspace");
+                args.remove(0);
+                assembly
+            } else {
+                program
+            };
+            (entry, adapter, program, args, env)
+        } else {
+            let entry = root.join(
+                profile
+                    .definition
+                    .program
+                    .as_ref()
+                    .context("Profile has no program")?,
+            );
+            let adapter = hick_dap::adapter_for(&entry, install_root)?;
+            let program = if adapter.hosted {
+                anyhow::ensure!(profile.definition.artifact.is_none(),
+                    "Java Debug resolves the main class from the selected source. Remove the binary artifact from this profile.");
+                entry.clone()
+            } else if let Some(artifact) = &profile.definition.artifact {
+                let artifact = root.join(artifact).canonicalize().context(
+                    "The configured debug artifact does not exist. Fix the build or artifact path.",
+                )?;
+                anyhow::ensure!(
+                    artifact.starts_with(root.canonicalize()?),
+                    "The debug artifact escapes the project"
+                );
+                artifact
+            } else if scratch.is_some() {
+                hick_dap::build(&entry, &root, &context.root, on_build).await?
+            } else {
+                hick_dap::build_plain(&entry, &root, on_build).await?
+            };
+            (entry, adapter, program, profile.definition.args.clone(), profile.definition.env.clone())
+        };
+        let mut extra = serde_json::json!({"args":args,"env":env});
         if adapter.hosted {
             extra["args"] = serde_json::json!(hick_plugins::java_debug::launch_arguments(&profile.definition.args));
         }
@@ -416,7 +471,7 @@ impl Registry {
             on_build,
         )
         .await?;
-        self.register(session, scratch, statuses).await
+        self.register_runtime(session, scratch, statuses, None, profile.browser_on_listen).await
     }
 }
 pub fn source_document(root: &Path, source: &str) -> Result<PathBuf> {
@@ -469,11 +524,12 @@ pub fn source_document(root: &Path, source: &str) -> Result<PathBuf> {
     Ok(path)
 }
 pub fn safe_cwd(root: &Path, relative: &str) -> Result<PathBuf> {
-    let path = root.join(relative).canonicalize().with_context(|| {
-        format!(
-            "Working directory {relative} does not exist in this project. Fix the launch profile."
-        )
-    })?;
+    safe_cwd_path(root, &root.join(relative))
+}
+fn safe_cwd_path(root: &Path, directory: &Path) -> Result<PathBuf> {
+    let path = directory.canonicalize().context(
+        "The launch working directory does not exist in the active workspace. Fix the launch profile."
+    )?;
     anyhow::ensure!(
         path.starts_with(root.canonicalize()?),
         "Launch working directory escapes this project. Fix the launch profile."

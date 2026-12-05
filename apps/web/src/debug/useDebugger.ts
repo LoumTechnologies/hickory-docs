@@ -484,7 +484,11 @@ export function useDebuggerOver(client: DebugClient | null, docPath: string, ini
           sessionRef.current = event.session;lastOwnedSession.current=event.session;
           const test=pendingTest.current;if(test&&test.request===event.request_id){const record:SourceTestDebugProcess={session:event.session,choice:retainedSourceTestDebugChoice(test.prepared.choice),binding:sourceTestDebugBinding(test.prepared),phase:'running',exitCode:null,message:null};testHistory.current.set(event.session,record);while(testHistory.current.size>32)testHistory.current.delete(testHistory.current.keys().next().value!);testContext.current=event.session;pendingTest.current=null;setMessage(null);test.resolve(record);paintTest(value=>value+1);}
           if (event.terminal_id && /^term-[0-9a-f]{32}$/.test(event.terminal_id)) {
-            showTerminalRequest(event.terminal_id, "Debug Terminal", { kind: "debug" });
+            const browserOnListen = event.browser_on_listen;
+            showTerminalRequest(event.terminal_id, "Debug Terminal", {
+              kind: "debug",
+              ...(typeof browserOnListen === "string" ? {browserOnListen} : {}),
+            });
           }
           capabilitiesRef.current=event.capabilities;setCapabilities(event.capabilities);
           const prepared=preparedStart.current;runProofs.current=prepared&&prepared.request===event.request_id?new Map(prepared.proofs):new Map();runHashes.current.clear();

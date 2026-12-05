@@ -191,13 +191,13 @@ export function pathOfDocUri(uri: string): string | null {
 
 export const SHOW_TERMINAL_EVENT = "hickory:show-terminal";
 
-export function showTerminalRequest(id: string, title: string, options?: { kind: "debug" }): void {
+export function showTerminalRequest(id: string, title: string, options?: { kind?: "debug"; browserOnListen?: string }): void {
   window.dispatchEvent(new CustomEvent(SHOW_TERMINAL_EVENT, { detail: { id, title, ...options } }));
 }
 
-export function onShowTerminal(handler: (session: { id: string; title: string; kind?: "debug" }) => void): () => void {
+export function onShowTerminal(handler: (session: { id: string; title: string; kind?: "debug"; browserOnListen?: string }) => void): () => void {
   const listener = (event: Event) => {
-    const detail = (event as CustomEvent<{ id: string; title: string; kind?: "debug" }>).detail;
+    const detail = (event as CustomEvent<{ id: string; title: string; kind?: "debug"; browserOnListen?: string }>).detail;
     if (detail && typeof detail.id === "string") handler(detail);
   };
   window.addEventListener(SHOW_TERMINAL_EVENT, listener);

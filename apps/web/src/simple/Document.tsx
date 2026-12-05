@@ -5,6 +5,7 @@ import {sourceText,authoredSource,authoredTransactionSource,authoredOffset,edito
 import {sourceSnippets,moveSourceSnippet,finishSourceSnippet,openSourceSnippetChoices,sourceSnippetMenuState,readSourceEditorIntent,dispatchSourceSnippetTransactions} from './SourceSnippets';
 import {useCoverageLineActions} from "./SourceCoverage";
 import {useSourceTestLineActions} from "./SourceTestGutters";
+import {useBuildProblemLineActions} from "./Problems";
 import { lazy, Suspense, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { semanticPath, semanticLocations, querySemanticLocations, type SemanticQuery, type SemanticLocation } from "./Intelligence";
 export { semanticQueries, semanticPath, semanticLocations, querySemanticLocations } from "./Intelligence";
@@ -1716,7 +1717,7 @@ import { DebugLaunchRail } from "../debug/DebugRail";
 import { DebugStrip } from "../debug/DebugStrip";
 import { observationSourceChanged } from "../debug/observations";
 import { api, request } from "../api/client";
-import { launchWithProfiles, type LaunchMode } from "../debug/launchProfiles";
+import { isLaunchSettingsFile, launchWithProfiles, readLaunchProfileLines, type LaunchMode } from "../debug/launchProfiles";
 import { claimRevealPosition, onRevealLine, openProviderLocation, openCapturedLocation, openDiagramLocation, workspaceLinkTarget } from "../lib/revealLine";
 async function loadCsvGrid() {
   const [{ TablePanel }, css] = await Promise.all([import("../components/TablePanel"), loadCsvGridStyles()]);
@@ -2070,7 +2071,9 @@ function WorkspaceDocument({ buffer, current, renderTools, authorship, specifica
   }, []);
   const language = languageFromPath(buffer.file.path);
   const literate = usesLiteratePresentation(buffer);
-  const debuggable = !buffer.transient && buffer.startupWorkspace === undefined && (literate || isDebuggable(language));
+  const workspaceSource = !buffer.transient && buffer.startupWorkspace === undefined;
+  const debuggable = workspaceSource && (literate || isDebuggable(language));
+  const launchSettings = workspaceSource && !literate && isLaunchSettingsFile(buffer.file.path);
   const debug = useFollowingDebugSession(buffer.file.path,undefined,buffer,()=>!buffer.resourceDeleted&&(current?.()??true),{
     read:()=>{const file=buffer.file,text=buffer.text,namespace=buffer.namespace,revision=buffer.sourceRevision;return {uri:documentUri(file.path),workspace:namespace,namespace,identity:buffer,text,saved:!buffer.dirty&&!buffer.saving&&!buffer.resourceDeleted,current:()=>buffer.file===file&&buffer.sourceRevision===revision&&buffer.text===text&&buffer.namespace===namespace&&!buffer.resourceDeleted&&(current?.()??true)};},subscribe:buffer.subscribe
   }) ?? IDLE_SESSION;
@@ -2284,7 +2287,7 @@ function WorkspaceDocument({ buffer, current, renderTools, authorship, specifica
     };
     reveal(); return onRevealLine(path => { if (path === buffer.file.path) reveal(); });
   }, [view, buffer]);
-  const start = async (program?: string, choose = false, at?: number, mode?: LaunchMode) => {
+  const start = async (program?: string, choose = false, at?: number, mode?: LaunchMode, anchor?: HTMLElement, profileId?: string) => {
     if(buffer.resourceDeleted){setDebugNotice("This retained source was deleted. Its existing debugger still addresses the captured launch; save a copy before starting a new session.");return;}
     if (buffer.dirty || buffer.saving) { setDebugNotice("Save this file before launching so the program uses the text shown here."); return; }
     setDebugNotice("");
@@ -2295,7 +2298,7 @@ function WorkspaceDocument({ buffer, current, renderTools, authorship, specifica
         view?.dispatch({ effects: setRunOutput.of(null) });
         debugRef.current.start(target, {}, undefined, profile);
       },
-      { choose, mode, preferProgram: true, isCurrent: () => !!view?.dom.isConnected && buffer.sourceRevision === revision && buffer.text === source && !buffer.resourceDeleted && !buffer.dirty && !buffer.saving,
+      { choose, mode, anchor, profileId, origin: launchSettings ? buffer.file.path : undefined, preferProgram: true, isCurrent: () => !!view?.dom.isConnected && buffer.sourceRevision === revision && buffer.text === source && !buffer.resourceDeleted && !buffer.dirty && !buffer.saving,
         onRun: id => {
           if (!literate || !target || at === undefined || !/^term-[0-9a-f]{32}$/.test(id)) return;
           const reading = { id, at, program: target, revision, text: "" };
@@ -2321,7 +2324,38 @@ function WorkspaceDocument({ buffer, current, renderTools, authorship, specifica
           void read();
         } });
   };
+  const [profileLines, setProfileLines] = useState<{
+    path: string; source: string; revision: number; rows: Awaited<ReturnType<typeof readLaunchProfileLines>>;
+  } | null>(null);
+  useEffect(() => {
+    if (!launchSettings || buffer.dirty || buffer.saving || buffer.resourceDeleted) return;
+    const path = buffer.file.path, source = buffer.text, revision = buffer.sourceRevision;
+    // Launch metadata arrives independently of the editor.
+    let current = true;
+    void readLaunchProfileLines({uri: documentUri(path), expected_source: source}, path, source)
+      .then(rows => { if (current) setProfileLines({path, source, revision, rows}); })
+      .catch(() => { if (current) setProfileLines(null); });
+    return () => { current = false; };
+  }, [buffer, buffer.file.path, buffer.text, buffer.sourceRevision, buffer.dirty, buffer.saving, buffer.resourceDeleted, launchSettings]);
+  const canLaunch = ["idle", "finished", "failed"].includes(debug.status);
+  // Reuse the guarded picker and retain its debugger on the settings editor.
+  const settingsActions = launchSettings && canLaunch ? [{
+    at: 0,
+    label: `Launch profiles for ${buffer.file.path.split("/").at(-1)}`,
+    glyph: "▷",
+    run: (anchor?: HTMLElement) => { void start(undefined, true, undefined, undefined, anchor); },
+  }] : [];
+  const matchingProfileLines = view && launchSettings && canLaunch && !buffer.dirty && !buffer.saving && !buffer.resourceDeleted
+    && profileLines?.path === buffer.file.path && profileLines.source === buffer.text && profileLines.revision === buffer.sourceRevision
+    && authoredSource(view.state) === profileLines.source ? profileLines.rows : [];
+  const profileLineActions = view ? matchingProfileLines.map(row => ({
+    at: view.state.doc.lineAt(row.at).from,
+    label: `${row.mode === "run" ? "Run" : "Debug"} profile ${row.name}`,
+    glyph: row.mode === "run" ? "▶" : "▷",
+    run: (anchor?: HTMLElement) => { void start(undefined, false, undefined, row.mode, anchor, row.id); },
+  })) : [];
   const sourceTestActions=useSourceTestLineActions(buffer,view);
+  const buildProblemActions=useBuildProblemLineActions(buffer,view);
   const coverageActions=useCoverageLineActions(buffer,view);
   const specificationMarks = useMemo(() => view && specificationPassages && !buffer.dirty && authoredSource(view.state) === buffer.text
     ? locateSpecificationMarks(view, specificationPassages) : noSpecificationMarks,
@@ -2395,11 +2429,11 @@ function WorkspaceDocument({ buffer, current, renderTools, authorship, specifica
           if (drag?.pointer === event.pointerId) resizeRail(drag.width + drag.x - event.clientX, railSize(event.currentTarget).maximum);
         }}
         onLostPointerCapture={endRailResize} onPointerUp={endRailResize} onPointerCancel={endRailResize} />
-      <DebugLaunchRail actions={[...authoring.actions,...sourceTestActions,...coverageActions,...specificationActions,...gitComparison.actions]} view={view} plainPath={debuggable && !literate ? buffer.file.path : undefined} enabled={["idle", "finished", "failed"].includes(debug.status)} onStart={debuggable && (!literate || parserReady) ? (program, at) => start(program, false, at, "debug") : undefined}
+      <DebugLaunchRail actions={[...authoring.actions,...settingsActions,...profileLineActions,...buildProblemActions,...sourceTestActions,...coverageActions,...specificationActions,...gitComparison.actions]} view={view} plainPath={debuggable && !literate ? buffer.file.path : undefined} enabled={canLaunch} onStart={debuggable && (!literate || parserReady) ? (program, at) => start(program, false, at, "debug") : undefined}
         onRun={debuggable && (!literate || parserReady) ? (program, at) => start(program, false, at, "run") : undefined}
         onProfiles={debuggable && (!literate || parserReady) ? (program, at) => start(program, true, at) : undefined} />
     </div>
-    {debuggable && view && (!literate || parserReady) && <DebugStrip editorView={view} pausedLine={positionCurrent?positionLine:null}
+    {(debuggable || launchSettings && debug.status !== "idle") && view && (!literate || parserReady) && <DebugStrip editorView={view} pausedLine={positionCurrent?positionLine:null}
       status={debug.status} program={debug.program} message={debug.message} offerInstall={debug.offerInstall}
       onInstall={offer => api.installTool(offer.kind, offer.language).then(() => undefined)}
       variableRoots={debug.variableRoots} valueNode={debug.valueNode} valueHistory={debug.valueHistory} valueNotice={debug.valueNotice} expandValue={debug.expandValue} collapseValue={debug.collapseValue} closeValues={debug.closeValues} refreshState={debug.refreshState} positionSourceBound={debug.positionSourceBound} sourceTestIntent={debug.sourceTestIntent} sourceTest={debug.sourceTest} releaseSourceTest={debug.releaseSourceTest} launchNotices={debug.launchNotices} breakpointNotice={debug.breakpointNotice} breakpointIntentions={debug.breakpointIntentions} onRunTo={debug.runTo} onJumpTo={debug.jumpTo} variables={debug.variables} threads={debug.threads} selectedThread={debug.selectedThread} threadStop={debug.threadStop} threadPending={debug.threadPending} threadSelecting={debug.threadSelecting} threadMessage={debug.threadMessage} frameVariablesPending={debug.frameVariablesPending} frameVariablesMessage={debug.frameVariablesMessage} stackMessage={debug.stackMessage} historicalFrames={debug.historicalFrames} observationScope={debug.observationScope} readThreads={debug.readThreads} selectThread={debug.selectThread}
@@ -2408,7 +2442,7 @@ function WorkspaceDocument({ buffer, current, renderTools, authorship, specifica
       watches={debug.watches} exitCode={debug.exitCode} buildOutput={debug.buildOutput}
       onSelectFrame={id => {debug.selectFrame(id);const captured=debug.captureFrame?.(id);if(!captured){setDebugNotice("Debugger frame changed; select it again from the current stack.");return;}const frame=captured.frame;if((frame.source_reference??0)>0){debug.readAdapterSource?.(id);return;}const path=frame.in_document?buffer.file.path:frame.source,line=frame.in_document?frame.line:frame.source_line;if(path)openCapturedLocation(path,line==null?null:line+1,frame.source_hash??null,captured.current,frame.source_reference);}}
       onStep={debug.step} onJumpHere={() => debug.jumpTo(view.state.doc.lineAt(view.state.selection.main.head).number - 1)}
-      onStart={() => start(debug.program ?? undefined)} onStop={debug.stop} onAddWatch={() => { const expression = window.prompt("Expression to watch"); if (expression) debug.addWatch(expression); }}
+      onStart={() => start(debug.program ?? undefined, launchSettings)} onStop={debug.stop} onAddWatch={() => { const expression = window.prompt("Expression to watch"); if (expression) debug.addWatch(expression); }}
       exceptionFilters={debug.exceptionFilters} onToggleExceptionFilter={debug.toggleExceptionFilter} onRemoveWatch={debug.removeWatch} />}
     {debugNotice && <div role="alert" className="notice">{debugNotice}</div>}
     {authoring.dialog}

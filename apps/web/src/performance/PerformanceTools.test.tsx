@@ -1,6 +1,6 @@
 import { afterEach, expect, it, vi } from "vitest";
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
-import { PerformancePanel } from "./PerformanceTools";
+import { PerformancePanel, PerformanceTools } from "./PerformanceTools";
 import { request } from "../api/client";
 vi.mock("../api/client", () => ({ request: vi.fn() }));
 vi.mock("../lib/revealLine", () => ({ openLocation: vi.fn() }));
@@ -8,7 +8,7 @@ afterEach(cleanup);
 const run = { id: "1".repeat(32), mode: "manual-browser", status: "completed", source_state: "historical", source_changed: false, started_ms: 1, labels: [], sources: {}, mappings: {}, identity: { collector: "V8", version: "1", scope: ".", source_hashes: {} }, report: { limitations: ["sampling"], raw: "{}", format: "chrome-cpu", threads: [{ name: "main", unit: "seconds", measured_weight: 0.2, interval_start: 0, interval_end: 0.2, aggregation: "sampled", rows: [{ frame: { name: "hot", file: null, line: null }, self_weight: 0.1, inclusive_weight: 0.2, samples: 12, total_calls: null, primitive_calls: null }] }] }, output: "" };
 // Guarantee: docs/guarantees/execution/profiles-keep-their-measured-scope.md
 it("keeps sampled calls unavailable and unresolved native frames visible", async () => {
-  vi.mocked(request).mockImplementation(async (_method, _path, body) => ((body as { action: string }).action === "list" ? { runs: [run] } : run) as never);
+  vi.mocked(request).mockImplementation(async (_method, _path, body) => ((body as { action: string }).action === "list" ? { runs: [run] } : (body as { action: string }).action === "inspect" ? { profiles: {} } : run) as never);
   render(<PerformancePanel close={() => {}} />);
   fireEvent.click(await screen.findByRole("button", { name: /manual-browser · completed/ }));
   expect(await screen.findByText("V8 · completed · historical source")).toBeTruthy();
@@ -16,9 +16,82 @@ it("keeps sampled calls unavailable and unresolved native frames visible", async
   expect(screen.getByText("unavailable / unavailable")).toBeTruthy();
 });
 it("starts real manual profiling through the shared endpoint", async () => {
-  vi.mocked(request).mockReset(); vi.mocked(request).mockImplementation(async (_method, _path, body) => ((body as { action: string }).action === "list" ? { runs: [] } : run) as never);
+  vi.mocked(request).mockReset(); vi.mocked(request).mockImplementation(async (_method, _path, body) => ((body as { action: string }).action === "list" ? { runs: [] } : (body as { action: string }).action === "inspect" ? { profiles: {} } : run) as never);
   render(<PerformancePanel close={() => {}} />);
   fireEvent.change(screen.getByLabelText("Page URL contains"), { target: { value: "localhost:3000" } });
   fireEvent.click(screen.getByRole("button", { name: "Start browser CPU profile" }));
   await waitFor(() => expect(request).toHaveBeenCalledWith("POST", "/api/performance", expect.objectContaining({ action: "browser-start", selector: "localhost:3000", url: "http://127.0.0.1:9222" })));
+});
+it("discovers a saved project profile and loads its finished report", async () => {
+  const profile = ".NET sampling: App.csproj";
+  const finished = { ...run, mode: "native-profile", identity: { ...run.identity, collector: "dotnet-trace" } };
+  const running = { ...finished, status: "running", report: null };
+  let current: typeof finished | typeof running = running;
+  vi.mocked(request).mockImplementation(async (_method, _path, body) => {
+    const { action, path } = body as { action: string; path?: string };
+    switch (action) {
+      case "inspect": return { profiles: path === "src/Program.cs" ? { [profile]: { accepts_arguments: true } } : {} } as never;
+      case "list": return { runs: [current] } as never;
+      default: return current as never;
+    }
+  });
+  render(<PerformancePanel initialPath="src/Program.cs" close={() => {}} />);
+  await waitFor(() => expect(document.querySelector("datalist option")?.getAttribute("value")).toBe(profile));
+  fireEvent.change(screen.getByLabelText("Native collector profile"), { target: { value: profile } });
+  fireEvent.change(screen.getByLabelText("Application arguments (one per line)"), { target: { value: "--scenario\nheavy {run}" } });
+  fireEvent.click(screen.getByRole("button", { name: "Run profiler profile" }));
+  expect(await screen.findByText("dotnet-trace · running · historical source")).toBeTruthy();
+  expect(request).toHaveBeenCalledWith("POST", "/api/performance", expect.objectContaining({
+    action: "run", path: "src/Program.cs", profile, arguments: ["--scenario", "heavy {run}"],
+  }));
+
+  current = finished;
+  expect(await screen.findByText("dotnet-trace · completed · historical source", {}, { timeout: 4000 })).toBeTruthy();
+  expect(screen.getByRole("button", { name: /hot · native\/unresolved/ })).toBeTruthy();
+  fireEvent.change(screen.getByLabelText("Project or saved file"), { target: { value: "other/Program.cs" } });
+  expect(document.querySelector("datalist option")).toBeNull();
+  expect((screen.getByRole("button", { name: "Run profiler profile" }) as HTMLButtonElement).disabled).toBe(true);
+});
+it("compares an explicitly selected second scope and keeps missing costs unavailable", async () => {
+  const other = { ...run, id: "2".repeat(32), source_state: "current", report: {
+    ...run.report,
+    threads: [run.report.threads[0], { ...run.report.threads[0], name: "Thread (4321)" }],
+  } };
+  const row = run.report.threads[0].rows[0];
+  vi.mocked(request).mockImplementation(async (_method, _path, body) => {
+    switch ((body as { action: string }).action) {
+      case "list": return { runs: [run, other] } as never;
+      case "inspect": return { profiles: {} } as never;
+      case "compare": return {
+        left: run.id, right: other.id, left_scope: "main", right_scope: "Thread (4321)",
+        left_source_state: "historical", right_source_state: "current", same_sources: false,
+        unit: "seconds", scope: "Recorded workload", total: 1,
+        rows: [{ frame: row.frame, left: row, right: null, self_delta: null }],
+      } as never;
+      default: return run as never;
+    }
+  });
+  render(<PerformancePanel close={() => {}} />);
+  fireEvent.click(await screen.findByRole("button", { name: /manual-browser · completed.*historical/ }));
+  fireEvent.change(await screen.findByLabelText("Compare recorded workload"), { target: { value: other.id } });
+  fireEvent.change(screen.getByLabelText("Scope in second run"), { target: { value: "1" } });
+  fireEvent.click(screen.getByRole("button", { name: "Compare profile costs" }));
+  expect(await screen.findByRole("table", { name: "Compared function costs" })).toBeTruthy();
+  expect(screen.getAllByRole("cell", { name: "Unavailable" })).toHaveLength(2);
+  expect(request).toHaveBeenCalledWith("POST", "/api/performance", expect.objectContaining({
+    action: "compare", id: run.id, other: other.id, thread: 0, right_thread: 1,
+  }));
+});
+it("opens a project file's performance panel without launching the profile", async () => {
+  const path = "src/Example.csproj";
+  const profile = ".NET sampling: src/Example.csproj";
+  vi.mocked(request).mockClear();
+  vi.mocked(request).mockImplementation(async (_method, _path, body) =>
+    ((body as { action: string }).action === "inspect" ? { profiles: { [profile]: { accepts_arguments: true } } } : { runs: [] }) as never);
+  render(<PerformanceTools contextual path={path} />);
+  fireEvent.click(screen.getByRole("button", { name: `Profile ${path}` }));
+  expect(await screen.findByRole("dialog", { name: "Performance profiles" })).toBeTruthy();
+  await waitFor(() => expect((screen.getByLabelText("Native collector profile") as HTMLInputElement).value).toBe(profile));
+  expect(request).toHaveBeenCalledWith("POST", "/api/performance", { action: "inspect", path });
+  expect(request).not.toHaveBeenCalledWith("POST", "/api/performance", expect.objectContaining({ action: "run" }));
 });

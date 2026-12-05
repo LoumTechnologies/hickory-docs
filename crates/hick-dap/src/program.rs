@@ -105,6 +105,10 @@ pub fn adapter_for(program: &Path, project: &Path) -> Result<crate::Discovered> 
             program.file_name().unwrap_or_default().to_string_lossy()
         )
     })?;
+    adapter_for_language(language, project)
+}
+
+pub fn adapter_for_language(language: &str, project: &Path) -> Result<crate::Discovered> {
     crate::discover(language, project).ok_or_else(|| {
         anyhow::Error::new(MissingAdapter {
             language: language.to_string(),

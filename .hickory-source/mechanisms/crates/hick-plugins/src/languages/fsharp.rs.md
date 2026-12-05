@@ -11,18 +11,26 @@ This page owns the output construction and the explained fragments below. Source
 <a id="f-830b8d6cc605-PLUGIN"></a>
 ### `PLUGIN`
 
+The language registers its own `*.fsproj` project discovery and reuses the CoreCLR build and debugger declarations. The launch engine keeps the selected manifest and source path through the session.
+
 <storycode:copy id="f-830b8d6cc605-PLUGIN">
 use crate::*;
 pub static PLUGIN: Plugin = Plugin {
     id: "fsharp",
     languages: &["fsharp"],
-    interfaces: &[Interface::Syntax {
-        file_names: &[],
-        extensions: &[
-            ("fs", "fsharp", crate::routing::Highlight::Editor),
-            ("fsx", "fsharp", crate::routing::Highlight::Editor),
-        ],
-    }],
+    interfaces: &[
+        Interface::Project { markers: &["*.fsproj"] },
+        crate::csharp::managed_build("*.fsproj", "a matching .fsproj project containing the source"),
+        Interface::Syntax {
+            file_names: &[],
+            extensions: &[
+                ("fs", "fsharp", crate::routing::Highlight::Editor),
+                ("fsx", "fsharp", crate::routing::Highlight::Editor),
+            ],
+        },
+        crate::csharp::MANAGED_DEBUGGER,
+        crate::csharp::managed_profiler("fsproj"),
+    ],
 };
 </storycode:copy>
 

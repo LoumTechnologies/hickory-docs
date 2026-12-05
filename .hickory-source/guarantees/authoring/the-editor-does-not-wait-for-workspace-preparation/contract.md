@@ -198,6 +198,8 @@ pub(super) fn editor_bootstrap(path: &str, method: &axum::http::Method) -> bool 
                 "/api/health"
                     | "/api/settings/ui"
                     | "/api/files"
+                    | "/api/project-members"
+                    | "/api/project-packages"
                     | "/api/projects"
                     | "/api/prediction/state"
                     | "/api/source-history"

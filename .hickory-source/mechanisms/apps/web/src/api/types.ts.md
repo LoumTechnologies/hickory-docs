@@ -419,6 +419,9 @@ export type RefactorStatus =
 
 <storycode:copy id="f-8a4c3188ff6c-FileNode">
 export interface FileNode {
+  project_members?: boolean;
+  project_packages?: boolean;
+  project_profile?: boolean;
   /** Engine language routing; absent means unclassified, not analyzed. */
   language?: string;
   name: string;

@@ -66,6 +66,7 @@ pub(crate) fn post_observation(method: &axum::http::Method, path: &str) -> bool 
                 | "/api/git/conflict-resolution/validate"
                 | "/api/templates/catalog"
                 | "/api/templates/plan"
+                | "/api/project-packages/plan"
                 | "/api/tests/debug-plan"
                 | "/api/tests/source-candidates"
                 | "/api/construction/reading"
@@ -99,6 +100,7 @@ mod observation_tests {
             "/api/git/conflict-resolution/validate",
             "/api/templates/catalog",
             "/api/templates/plan",
+            "/api/project-packages/plan",
             "/api/tests/source-candidates",
             "/api/tests/debug-plan",
             "/api/construction/reading",

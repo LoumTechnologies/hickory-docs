@@ -49,6 +49,28 @@ it.each(['rename','format'] as const)('reviews the complete bound %s envelope an
 });
 it('reports unavailable when the provider returns no complete-file family',async()=>{fixture([action('quickfix')]);await prepare();await screen.findByText(/offers no file-wide diagnostic fixes/);expect(screen.queryByRole('button',{name:'Complete file fix'})).toBeNull();expect(screen.queryByRole('button',{name:'Apply to source drafts'})).toBeNull();});
 it('retires an equal-byte edit/Undo before a held bulk list arrives',async()=>{const {buffer,request}=fixture([]);let release!:(value:unknown)=>void;request.mockImplementationOnce(()=>new Promise(resolve=>{release=resolve;}));await prepare();act(()=>{buffer.edit('later');buffer.edit('old\n');});await act(async()=>release([action()]));await screen.findByText(/Source, selection or provider changed/);expect(screen.queryByRole('button',{name:'Complete file fix'})).toBeNull();expect(buffer.text).toBe('old\n');});
+it("previews and undoes only the provider's organize-imports action", async () => {
+  const {buffer,request}=fixture([
+    {...action("source.organizeImports.typescript"), title:"Sort and remove unused imports"},
+    {...action("source.fixAll"), title:"Unrelated complete-file fix"},
+  ]);
+  act(() => requestWorkspaceChange("organizeImports"));
+  fireEvent.click(screen.getByRole("button", {name:"Prepare import organization"}));
+  const offered = await screen.findByRole("button", {name:"Sort and remove unused imports"});
+  expect(screen.queryByRole("button", {name:"Unrelated complete-file fix"})).toBeNull();
+  expect(request).toHaveBeenCalledWith("textDocument/codeAction", expect.objectContaining({
+    range:{start:{line:0,character:0},end:{line:1,character:0}},
+    context:{diagnostics:[],only:["source.organizeImports"]},
+  }));
+  fireEvent.click(offered);
+  const apply = await screen.findByRole("button", {name:"Apply to source drafts"});
+  expect(buffer.text).toBe("old\n");
+  fireEvent.click(apply);
+  expect(buffer.text).toBe("new\n");
+  act(() => requestWorkspaceChange("undo"));
+  expect(buffer.text).toBe("old\n");
+});
+
 it('refuses a resolved action that changes from complete-file fixing to a quick fix',async()=>{const original={...action(),edit:undefined,data:{hickory_action:'held'}};const {buffer,request}=fixture([original]);request.mockImplementation(async(method:string)=>method==='codeAction/resolve'?action('quickfix'):[original]);await prepare();fireEvent.click(await screen.findByRole('button',{name:'Complete file fix'}));await screen.findByText(/changed the complete file-wide action kind/);expect(screen.queryByRole('button',{name:'Apply to source drafts'})).toBeNull();expect(buffer.text).toBe('old\n');});
 it.each(['undo','guard','baseline','handle','unknown'])('retains original owner authority through a held query: %s',async change=>{
  const {buffer,buffers,request}=fixture([]);const file={path:'other.py',name:'other.py',dir:false},target=new Buffer(file,'old\n','base',()=>{});buffers.values.set(file.path,target);

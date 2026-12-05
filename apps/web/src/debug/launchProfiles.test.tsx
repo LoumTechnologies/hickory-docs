@@ -3,7 +3,7 @@ import {act,cleanup,fireEvent,render,screen,waitFor} from "@testing-library/reac
 import {afterEach,beforeEach,expect,it,vi} from "vitest";
 import {request} from "../api/client";
 import {showTerminalRequest} from "../lib/revealLine";
-import {LaunchProfiles,launchWithProfiles,withDebugProtocol,type LaunchProfile} from "./launchProfiles";
+import {LaunchProfiles,launchWithProfiles,readLaunchProfileLines,withDebugProtocol,type LaunchProfile} from "./launchProfiles";
 vi.mock("../api/client",()=>({request:vi.fn()}));
 vi.mock("../lib/revealLine",()=>({showTerminalRequest:vi.fn()}));
 const profile=(id:string,debug=true):LaunchProfile=>({id,name:id,origin:"application",program:"app.py",command:[],args:[],env:{},cwd:".",build:[],default:false,can_debug:debug});
@@ -32,6 +32,67 @@ it("shows explicit endpoint source limits and makes attach Debug-only",async()=>
  expect(request).not.toHaveBeenCalledWith("POST","/api/launch-profiles/run",expect.anything());
 });
 // Guarantee: docs/guarantees/debugging/launch-profiles-choose-targets-within-the-viewed-project.md
+it("anchors supported launch modes to matching saved JSONC property names", async () => {
+  const origin = "Properties/launchSettings.json";
+  const source = '{\n // "Wrong": {} 👋\n "profiles": {\n "Local\\u0020web": {"url":"http://localhost"},\n },\n}';
+  const query = {uri: `hick:///${origin}`, expected_source: source};
+  vi.mocked(request).mockResolvedValue(catalog([
+    {...profile("local"), origin, declaration: {path: origin, section: "profiles", key: "Local web", label: "Local web"}, can_debug: false},
+    {...profile("other"), declaration: {path: "Other/Properties/launchSettings.json", section: "profiles", key: "Local web", label: "Local web"}},
+    {...profile("comment"), origin, declaration: {path: origin, section: "profiles", key: "Wrong", label: "Wrong"}},
+  ]));
+  const rows = await readLaunchProfileLines(query, origin, source);
+  expect(rows).toEqual([{at: source.indexOf('"Local'), mode: "run", id: "local", name: "Local web"}]);
+  expect(request).toHaveBeenCalledWith("POST", "/api/launch-profiles", query);
+});
+
+it("joins generic launch configurations by ID and package scripts by name", async () => {
+  const config = ".hick-launch.json", manifest = "web/package.json";
+  const manual = '{"version":1,"profiles":[{"name":"Named run","id":"run-id"}]}';
+  const scripts = '{"scripts":{"start":"node app.js"}}';
+  vi.mocked(request).mockResolvedValue(catalog([
+    {...profile("run-id"), origin: config, declaration: {path: config, section: "profiles", identity_field: "id", key: "run-id", label: "Named run"}},
+    {...profile("npm:start", false), origin: "package script", declaration: {path: manifest, section: "scripts", key: "start", label: "start"}},
+  ]));
+  expect(await readLaunchProfileLines({uri: `hick:///${config}`}, config, manual)).toEqual([
+    {at: manual.indexOf('"id"'), mode: "run", id: "run-id", name: "Named run"},
+    {at: manual.indexOf('"id"'), mode: "debug", id: "run-id", name: "Named run"},
+  ]);
+  expect(await readLaunchProfileLines({uri: `hick:///${manifest}`}, manifest, scripts)).toEqual([
+    {at: scripts.indexOf('"start"'), mode: "run", id: "npm:start", name: "start"},
+  ]);
+});
+
+it("refuses a stale line action without launching a different profile", async () => {
+  render(<LaunchProfiles />);
+  vi.mocked(request).mockResolvedValue(catalog([profile("replacement")]));
+  const debug = vi.fn();
+  let pending!: Promise<void>;
+  act(() => { pending = launchWithProfiles({uri: "hick:///launchSettings.json"}, debug,
+    {profileId: "removed", mode: "debug"}); });
+  expect((await screen.findByRole("alert")).textContent).toContain("This profile is no longer available");
+  expect(debug).not.toHaveBeenCalled();
+  fireEvent.click(screen.getByRole("button", {name: "Close launch profiles"}));
+  await pending;
+});
+
+it("shows only profiles declared by the viewed settings document", async () => {
+  const origin = "App/Properties/launchSettings.json";
+  vi.mocked(request).mockResolvedValue(catalog([
+    {...profile("wanted"), origin},
+    {...profile("other"), origin: "Other/Properties/launchSettings.json"},
+  ]));
+  render(<LaunchProfiles />);
+  const start = vi.fn();
+  let pending!: Promise<void>;
+  act(() => { pending = launchWithProfiles({uri: `hick:///${origin}`, expected_source: "saved"}, start, {choose: true, origin}); });
+  const debug = await screen.findByRole("button", {name: "Debug wanted"});
+  expect(screen.queryByRole("button", {name: "Debug other"})).toBeNull();
+  fireEvent.click(debug);
+  await pending;
+  expect(start).toHaveBeenCalledWith({id: "wanted", fingerprint: "one", name: "wanted"});
+});
+
 it("uses the one discovered app while keeping the viewed library as the debug source",async()=>{
   vi.mocked(request).mockResolvedValue(catalog([profile("greeting")]));
   const start=vi.fn();

@@ -9,7 +9,7 @@ import { isolateHistory } from "@codemirror/commands";
 import { type Transaction } from "@codemirror/state";
 import { EditorView } from "@codemirror/view";
 import { editorForBuffer } from "./Document";
-import {codeActionMatchesKind,resolveCodeAction} from "../lsp/codeActionResolution";
+import {codeActionMatchesKind,resolveCodeAction,type SourceActionKind} from "../lsp/codeActionResolution";
 import {acquireReferenceSources,acquireSourceProposal} from "./ReferenceSources";
 import {providerSourceProofPaths,validateProviderSourceProofs} from "./ProviderSourceProofs";
 import type {FileNode} from "../api/types";
@@ -21,7 +21,17 @@ import { semanticLocations, semanticPath } from "./Intelligence";
 import { WorkspaceChangeHistory,type WorkspaceHistoryToken,providerActionPaths,validateReferencedTargets, planWorkspaceEdit, invertChangePlan, validateChangePlan, type SourceSnapshot, type ChangePlan, type WorkspaceHistoryEntry } from "./ChangePlan";
 import {workspaceChangeEventName as eventName,type ChangeCommand} from "./WorkspaceChangeEvents";
 export type {ChangeCommand} from "./WorkspaceChangeEvents";
-export function scopedProviderActions(actions:CodeAction[],scope:string|null):CodeAction[]{const prefix=scope==="fixAll"?"source.fixAll":scope==="sourceActions"?"source":null;return prefix?actions.filter(action=>codeActionMatchesKind(action,prefix)):actions;}
+function sourceActionScope(mode: string | null): SourceActionKind | undefined {
+  switch (mode) {
+    case "fixAll": return "source.fixAll";
+    case "sourceActions": return "source";
+    case "organizeImports": return "source.organizeImports";
+  }
+}
+export function scopedProviderActions(actions: CodeAction[], mode: string | null): CodeAction[] {
+  const prefix = sourceActionScope(mode);
+  return prefix ? actions.filter(action => codeActionMatchesKind(action, prefix)) : actions;
+}
 export function fileWideFixActions(actions:CodeAction[]):CodeAction[]{return scopedProviderActions(actions,"fixAll");}
 export function workspaceSnapshots(buffers: Buffers): Map<string, SourceSnapshot> { return new Map([...buffers.values].map(([path, buffer]) => [path, { text: buffer.text, writable: !buffer.readonly && !buffer.saving && !buffer.transient }])); }
 export function captureDraftHistory(buffers:Buffers,plan:ChangePlan):WorkspaceHistoryEntry {
@@ -147,7 +157,7 @@ export function WorkspaceChanges({ buffers, current, focus,files,adoptResources,
         return;
       }
       const next = (event as CustomEvent).detail as ChangeCommand;
-      if (!["rename", "fixAll", "sourceActions", "actions", "format", "cleanup", "entryMove", "undo", "redo"].includes(next)) return;
+      if (!["rename", "fixAll", "sourceActions", "organizeImports", "actions", "format", "cleanup", "entryMove", "undo", "redo"].includes(next)) return;
       if(busy.current)return;ticket.current++;const scope=++entryScope.current;setEntrySelection(null);resourceHistory.current=null; setResource(null);setMode(next); setPlan(null); setChoices([]); setName(""); setNotice(""); setActionPage(0);
       if(next==='entryMove'){void openEntryMove(scope);return;}
       if (next === "undo" || next === "redo") {
@@ -203,7 +213,19 @@ export function WorkspaceChanges({ buffers, current, focus,files,adoptResources,
     try {
       const uri = session.uri, position = utf16ToPosition(source, authoredOffset(view.state,selection.main.head));
       const method = mode === "rename" ? "hick/rename" : mode === "format" ? "hick/formatting" : "textDocument/codeAction";
-      const params = { textDocument: { uri }, ...(mode === "rename" ? { position, newName: name } : mode === "format" ? { options: { tabSize: view.state.tabSize, insertSpaces: !/^\t/m.test(source) } } : { range: { start: utf16ToPosition(source, (mode==="fixAll"||mode==="sourceActions") ? 0:authoredOffset(view.state,selection.main.from)), end: utf16ToPosition(source, (mode==="fixAll"||mode==="sourceActions") ? source.length:authoredOffset(view.state,selection.main.to)) }, context: { diagnostics: [],...((mode==="fixAll"||mode==="sourceActions") ? {only:[mode==="fixAll"?"source.fixAll":"source"]}:{}) } }) };
+      const scope = sourceActionScope(mode);
+      const params = {
+        textDocument: {uri},
+        ...(mode === "rename" ? {position, newName: name}
+          : mode === "format" ? {options: {tabSize: view.state.tabSize, insertSpaces: !/^\t/m.test(source)}}
+          : {
+            range: {
+              start: utf16ToPosition(source, scope ? 0 : authoredOffset(view.state, selection.main.from)),
+              end: utf16ToPosition(source, scope ? source.length : authoredOffset(view.state, selection.main.to)),
+            },
+            context: {diagnostics: [], ...(scope ? {only: [scope]} : {})},
+          }),
+      };
       captured.current!.query=async()=>{const value=await client.request("textDocument/codeAction",params);return Array.isArray(value)?scopedProviderActions(value,mode):[];};
       await prepareSource(buffer,source);if(!valid())throw new Error("Original source changed during provider preparation. Prepare again.");
       if (mode === "rename") {
@@ -229,7 +251,7 @@ export function WorkspaceChanges({ buffers, current, focus,files,adoptResources,
       }
       const result = await client.request(method, params);
       if (!valid()) { if (id === ticket.current) setNotice("Source, selection or provider changed. Prepare the proposal again."); return; }
-      if (mode === "actions" || mode === "fixAll" || mode === "sourceActions") { const actions:CodeAction[]=Array.isArray(result)?structuredClone(result):[];const choices=scopedProviderActions(actions,mode);captured.current!.choices=choices;setChoices(choices); setNotice(choices.length ? "Choose one complete provider action to preview. Nothing is saved or verified." : mode==="fixAll" ? "The current provider offers no file-wide diagnostic fixes. No edits were applied.":mode==="sourceActions"?"No source cleanup or generation actions are available here. No edits were applied.":"No provider actions here. Support depends on the installed language server."); }
+      if (mode === "actions" || scope) { const actions:CodeAction[]=Array.isArray(result)?structuredClone(result):[];const choices=scopedProviderActions(actions,mode);captured.current!.choices=choices;setChoices(choices); setNotice(choices.length ? "Choose one complete provider action to preview. Nothing is saved or verified." : mode==="fixAll" ? "The current provider offers no file-wide diagnostic fixes. No edits were applied.":mode==="organizeImports"?"The current provider offers no import organization for this file.":mode==="sourceActions"?"No source cleanup or generation actions are available here. No edits were applied.":"No provider actions here. Support depends on the installed language server."); }
       else throw new Error("Prepare a supported source action.");
     } catch (error) { if (id===ticket.current) setNotice(String(error)); }
   }
@@ -242,7 +264,7 @@ export function WorkspaceChanges({ buffers, current, focus,files,adoptResources,
       if(action.disabled)throw new Error(action.disabled.reason);
       setPlan(null);setNotice("Resolving complete provider action…");
       let first:CodeAction|undefined=await capture.resolve(action);
-      if((mode==="fixAll"||mode==="sourceActions")&&!scopedProviderActions([first],mode).length)throw new Error("The provider changed the complete file-wide action kind. Prepare again.");
+      if(sourceActionScope(mode)&&!scopedProviderActions([first],mode).length)throw new Error("The provider changed the complete file-wide action kind. Prepare again.");
       let editTargets=new Set<string>();
       const acquired=await acquireSourceProposal(capture.sources,async()=>{
         let resolved=first;first=undefined;
@@ -252,7 +274,7 @@ export function WorkspaceChanges({ buffers, current, focus,files,adoptResources,
           resolved=await capture.resolve(candidates[0]);
         }
         if(!owned()||!capture.current())throw new Error("Source, selection or provider changed. Prepare actions again.");
-        if((mode==="fixAll"||mode==="sourceActions")&&!scopedProviderActions([resolved],mode).length)throw new Error("The provider changed the complete file-wide action kind. Prepare again.");
+        if(sourceActionScope(mode)&&!scopedProviderActions([resolved],mode).length)throw new Error("The provider changed the complete file-wide action kind. Prepare again.");
         if(resolved.disabled)throw new Error(resolved.disabled.reason);
         if(resolved.command)throw new Error("This action requires a provider command; its edit has not been applied.");
         let paths:string[];
@@ -293,7 +315,7 @@ export function WorkspaceChanges({ buffers, current, focus,files,adoptResources,
       <label>New workspace-relative path <input disabled={publishing} title={publishing ? "A reviewed resource change is being published." : undefined} value={name} onChange={event=>{ticket.current++;setResource(null);setName(event.target.value);setNotice('');}} /></label>
       <button disabled={publishing||!name||name===entrySelection.entryPath} title={publishing ? "A reviewed resource change is being published." : !name ? "Enter a destination path." : name===entrySelection.entryPath ? "Enter a different destination path." : undefined} onClick={()=>void prepare()}>Prepare move</button>
     </>}
-    {!["undo", "redo", "proposal", "entryMove"].includes(mode) && <button disabled={publishing||(mode === "rename" && !name.trim())} title={publishing ? "A reviewed resource change is being published." : (mode === "rename" && !name.trim()) ? "Enter a new symbol name." : undefined} onClick={() => { void prepare(); }}>Prepare {mode === "fixAll" ? "file-wide diagnostic fixes" : mode === "sourceActions" ? "source actions" : mode === "actions" ? "provider actions" : mode === "format" ? "formatting" : mode === "cleanup" ? "cleanup" : "rename"}</button>}
+    {!["undo", "redo", "proposal", "entryMove"].includes(mode) && <button disabled={publishing||(mode === "rename" && !name.trim())} title={publishing ? "A reviewed resource change is being published." : (mode === "rename" && !name.trim()) ? "Enter a new symbol name." : undefined} onClick={() => { void prepare(); }}>Prepare {mode === "fixAll" ? "file-wide diagnostic fixes" : mode === "organizeImports" ? "import organization" : mode === "sourceActions" ? "source actions" : mode === "actions" ? "provider actions" : mode === "format" ? "formatting" : mode === "cleanup" ? "cleanup" : "rename"}</button>}
     {notice && <p role="status">{notice}</p>}
     {resource&&<section aria-label="Resource change preview"><strong>{resource.plan.title}</strong><p>{resource.patches.length} reviewed paths · saved sources and drafts</p><select aria-label="Resource preview source" value={file} onChange={event=>{setFile(Number(event.target.value));setPage(0);}}>{resource.patches.map((item,index)=><option key={item.path} value={index}>{item.path}</option>)}</select>
     {resource.patches.slice(file,file+1).map(item=><div key={item.path}><strong>Current draft</strong><pre>{item.before?.text.slice(page*16000,(page+1)*16000)??'Source absent'}</pre><strong>After draft</strong><pre>{item.after?.text.slice(page*16000,(page+1)*16000)??'Source absent'}</pre><strong>Current saved baseline</strong><pre>{resource.savedBefore[item.path]?.kind==='file'?(resource.savedBefore[item.path] as {text:string}).text.slice(page*16000,(page+1)*16000):'Source absent'}</pre><strong>After saved baseline</strong><pre>{resource.saved[item.path]?.kind==='file'?(resource.saved[item.path] as {text:string}).text.slice(page*16000,(page+1)*16000):'Source absent'}</pre><p>Text page {page+1} · 16,000 characters per side</p><button disabled={!page} title={!page ? "You’re on the first page." : undefined} onClick={()=>setPage(page-1)}>Previous text</button><button disabled={Math.max(item.before?.text.length??0,item.after?.text.length??0,resource.savedBefore[item.path]?.kind==='file'?(resource.savedBefore[item.path] as {text:string}).text.length:0,resource.saved[item.path]?.kind==='file'?(resource.saved[item.path] as {text:string}).text.length:0)<=(page+1)*16000} title={Math.max(item.before?.text.length??0,item.after?.text.length??0,resource.savedBefore[item.path]?.kind==='file'?(resource.savedBefore[item.path] as {text:string}).text.length:0,resource.saved[item.path]?.kind==='file'?(resource.saved[item.path] as {text:string}).text.length:0)<=(page+1)*16000 ? "You’re on the last page." : undefined} onClick={()=>setPage(page+1)}>Next text</button></div>)}

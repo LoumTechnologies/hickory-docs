@@ -181,29 +181,89 @@ async fn node_collector_profile_runs_an_automated_workload_and_keeps_real_sample
 }
 
 #[tokio::test]
-#[ignore = "requires dotnet and dotnet-trace; records actual Speedscope scopes from a tiny C# workload"]
+#[ignore = "requires dotnet and dotnet-trace; samples a saved C# workload"]
 async fn dotnet_collector_preserves_sampled_scopes_and_unresolved_symbols() {
+    sample_dotnet_app("csproj", "cs", "", &["--scenario", "heavy {run}"], r#"
+using System;
+class App {
+    static double Hot(int n) { double total = 0; for (int i = 0; i < n; i++) total += Math.Sqrt(i); return total; }
+    static void Main(string[] args) {
+        if (args.Length != 2 || args[0] != "--scenario" || args[1] != "heavy {run}") Environment.Exit(42);
+        var watch = System.Diagnostics.Stopwatch.StartNew();
+        double value = 0;
+        while (watch.ElapsedMilliseconds < 500) value += Hot(10000);
+        Console.WriteLine(value);
+    }
+}
+"#).await;
+}
+
+#[tokio::test]
+#[ignore = "requires dotnet and dotnet-trace; samples a saved F# workload"]
+async fn dotnet_collector_samples_fsharp_project() {
+    sample_dotnet_app("fsproj", "fs", r#"<ItemGroup><Compile Include="src/Program.fs" /></ItemGroup>"#, &[], r#"
+module App
+open System
+let hot n =
+    let mutable sum = 0.0
+    for i in 0 .. n do
+        sum <- sum + Math.Sqrt(float i)
+    sum
+
+[<EntryPoint>]
+let main _ =
+    let watch = Diagnostics.Stopwatch.StartNew()
+    let mutable value = 0.0
+    while watch.ElapsedMilliseconds < 500L do
+        value <- value + hot 10000
+    printfn "%f" value
+    0
+"#).await;
+}
+
+#[tokio::test]
+#[ignore = "requires dotnet and dotnet-trace; samples a saved Visual Basic workload"]
+async fn dotnet_collector_samples_visual_basic_project() {
+    sample_dotnet_app("vbproj", "vb", "", &[], r#"
+Imports System
+Module App
+    Function Hot(n As Integer) As Double
+        Dim total As Double = 0
+        For i As Integer = 0 To n
+            total += Math.Sqrt(i)
+        Next
+        Return total
+    End Function
+    Sub Main()
+        Dim watch = Diagnostics.Stopwatch.StartNew()
+        Dim value As Double = 0
+        While watch.ElapsedMilliseconds < 500
+            value += Hot(10000)
+        End While
+        Console.WriteLine(value)
+    End Sub
+End Module
+"#).await;
+}
+
+async fn sample_dotnet_app(project_extension: &str, source_extension: &str, project_items: &str, arguments: &[&str], source: &str) {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().canonicalize().unwrap();
-    std::fs::write(root.join("App.csproj"),"<Project Sdk=\"Microsoft.NET.Sdk\"><PropertyGroup><OutputType>Exe</OutputType><TargetFramework>net10.0</TargetFramework></PropertyGroup></Project>").unwrap();
-    std::fs::write(root.join("Program.cs"),"using System; class App { static double Hot(int n) { double total=0;for(int i=0;i<n;i++)total+=Math.Sqrt(i);return total; } static void Main(){var watch=System.Diagnostics.Stopwatch.StartNew();double value=0;while(watch.ElapsedMilliseconds<500)value+=Hot(10000);Console.WriteLine(value);} }").unwrap();
-    let build = crate::coverage::execute(
-        &[
-            "dotnet".into(),
-            "build".into(),
-            "--configuration".into(),
-            "Release".into(),
-        ],
-        &root,
-        None,
-    )
-    .await
-    .unwrap();
-    assert_eq!(build.code, Some(0), "{}", build.text);
-    std::fs::write(root.join(".hick-profile.json"),json!({"dotnet-workload":{"argv":["dotnet-trace","collect","--format","Speedscope","--output","{root}/.hick-cache/profiles/{run}/trace.nettrace","--","dotnet","{root}/bin/Release/net10.0/App.dll"],"format":"speedscope","report":".hick-cache/profiles/{run}/trace.speedscope.json","collector":"dotnet-trace","version_argv":["dotnet-trace","--version"]}}).to_string()).unwrap();
+    let manifest = format!("App.{project_extension}");
+    std::fs::write(root.join(&manifest), format!(
+        r#"<Project Sdk="Microsoft.NET.Sdk"><PropertyGroup><OutputType>Exe</OutputType><TargetFramework>net10.0</TargetFramework></PropertyGroup>{project_items}</Project>"#
+    )).unwrap();
+    let path = format!("src/Program.{source_extension}");
+    std::fs::create_dir(root.join("src")).unwrap();
+    std::fs::write(root.join(&path), source).unwrap();
+    let profile = format!(".NET sampling: {manifest}");
+    let inspect = dispatch(&root, req(json!({"action":"inspect","path":path})))
+        .await
+        .unwrap();
+    assert_eq!(inspect["profiles"][&profile]["collector"], "dotnet-trace");
     let start = dispatch(
         &root,
-        req(json!({"action":"run","path":".","profile":"dotnet-workload"})),
+        req(json!({"action":"run","path":path,"profile":profile,"arguments":arguments})),
     )
     .await
     .unwrap();
@@ -215,7 +275,8 @@ async fn dotnet_collector_preserves_sampled_scopes_and_unresolved_symbols() {
         threads
             .iter()
             .flat_map(|t| t["rows"].as_array().unwrap())
-            .any(|r| r["frame"]["name"].as_str().unwrap().contains("App"))
+            .any(|r| r["frame"]["name"].as_str().is_some_and(|name| name.contains("App") && name.to_ascii_lowercase().contains("hot"))),
+        "{run}"
     );
     assert!(
         threads
@@ -223,4 +284,26 @@ async fn dotnet_collector_preserves_sampled_scopes_and_unresolved_symbols() {
             .flat_map(|t| t["rows"].as_array().unwrap())
             .all(|r| r["total_calls"].is_null())
     );
+    if project_extension == "csproj" {
+        // An edit changes the source revision without changing how we run the workload.
+        std::fs::write(root.join(&path), format!("{source}\n// subsequent revision\n")).unwrap();
+        let next = dispatch(
+            &root,
+            req(json!({"action":"run","path":path,"profile":profile,"arguments":arguments})),
+        )
+        .await
+        .unwrap();
+        let next = finished(&root, next["id"].as_str().unwrap()).await;
+        assert_eq!(run["identity"]["configuration"], next["identity"]["configuration"]);
+        assert_ne!(run["environment"]["launch"]["argv"], next["environment"]["launch"]["argv"]);
+        let comparison = dispatch(
+            &root,
+            req(json!({"action":"compare","id":run["id"],"other":next["id"],"thread":0,"right_thread":0})),
+        )
+        .await
+        .unwrap();
+        assert_eq!(comparison["same_sources"], false);
+        assert_eq!(comparison["left_source_state"], "historical");
+        assert_eq!(comparison["right_source_state"], "current");
+    }
 }

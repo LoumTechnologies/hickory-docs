@@ -180,3 +180,15 @@ fn native_profile_report_traversal_and_symlink_escape_are_refused_before_writes(
     let mut run = fresh(&root, &root, &request, "native").unwrap();
     assert!(native::plan(&root, &root, &request, &mut run).is_err());
 }
+#[tokio::test]
+async fn profile_manifest_selects_its_own_targets() {
+    let (_temp, root) = project();
+    std::fs::write(root.join("First.csproj"), "<Project/>").unwrap();
+    std::fs::write(root.join("Second.fsproj"), "<Project/>").unwrap();
+    let folder = dispatch(&root, req(json!({"action":"inspect","path":"."}))).await.unwrap();
+    assert_eq!(folder["profiles"].as_object().unwrap().len(), 2);
+    let selected = dispatch(&root, req(json!({"action":"inspect","path":"Second.fsproj"}))).await.unwrap();
+    let profiles = selected["profiles"].as_object().unwrap();
+    assert_eq!(profiles.len(), 1);
+    assert!(profiles.contains_key(".NET sampling: Second.fsproj"));
+}

@@ -243,6 +243,9 @@ export type RefactorStatus =
   | { active: true; started_at: string; clean: boolean; diffs: RefactorDiff[] };
 
 export interface FileNode {
+  project_members?: boolean;
+  project_packages?: boolean;
+  project_profile?: boolean;
   /** Engine language routing; absent means unclassified, not analyzed. */
   language?: string;
   name: string;

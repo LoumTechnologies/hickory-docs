@@ -14,6 +14,41 @@ The entry below owns this output. Its metadata is separate from semantic verific
   "relocated_annotated_tests": 184,
   "fragments": [
     {
+      "id": "vstest-sdk-client-project",
+      "output": "crates/hickory-cli/src/test_debug_vstest/Hickory.TestDebug.VSTest.csproj",
+      "page": ".hickory-source/mechanisms/test-debug-session.md",
+      "symbol": "Use the selected SDK test platform",
+      "basis": "explained-behavior"
+    },
+    {
+      "id": "vstest-exact-case",
+      "output": "crates/hickory-cli/src/test_debug_vstest/Program.cs",
+      "page": ".hickory-source/mechanisms/test-debug-session.md",
+      "symbol": "Run one case from the admitted source range",
+      "basis": "explained-behavior"
+    },
+    {
+      "id": "vstest-collect-source",
+      "output": "crates/hickory-cli/src/test_debug_vstest/Program.cs",
+      "page": ".hickory-source/mechanisms/test-debug-session.md",
+      "symbol": "Refuse incomplete test discovery",
+      "basis": "explained-behavior"
+    },
+    {
+      "id": "vstest-owned-host",
+      "output": "crates/hickory-cli/src/test_debug_vstest/Program.cs",
+      "page": ".hickory-source/mechanisms/test-debug-session.md",
+      "symbol": "Wait for debugger configuration",
+      "basis": "explained-behavior"
+    },
+    {
+      "id": "vstest-run-completion",
+      "output": "crates/hickory-cli/src/test_debug_vstest/Program.cs",
+      "page": ".hickory-source/mechanisms/test-debug-session.md",
+      "symbol": "Report the runner result",
+      "basis": "explained-behavior"
+    },
+    {
       "id": "model-diagram-evaluation",
       "output": "crates/hickory-cli/src/diagram.rs",
       "page": ".hickory-source/guarantees/authoring/a-diagram-the-code-can-regenerate/contract.md",

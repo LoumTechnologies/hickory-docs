@@ -16,6 +16,7 @@ Related contracts: [Captured reading surfaces share owned native actions](../../
 ### `LaunchSelection`
 
 <storycode:copy id="f-1a7a9a03aa8d-LaunchSelection">
+import { jsonLanguage } from "@codemirror/lang-json";
 import { useEffect, useMemo, useRef, useSyncExternalStore } from "react";
 import { createPortal } from "react-dom";
 import { useUiCommands, useUiRevision } from "../lib/uiActionBridge";
@@ -42,6 +43,8 @@ also refuses that route before spawning anything.
 <storycode:copy id="f-1a7a9a03aa8d-LaunchProfile">
 export interface LaunchProfile {
   attach?: {port:number;arguments:Record<string,unknown>};
+  browser_on_listen?: string;
+  declaration?: {path:string; section:string; key:string; identity_field?:string; label:string};
   id: string; name: string; origin: string; program: string | null; command: string[];
   args: string[]; env: Record<string,string>; cwd: string; build: string[]; default: boolean; can_debug: boolean; can_run?: boolean;
 }
@@ -52,7 +55,7 @@ export interface LaunchProfile {
 Startup identity correlation requires protocol 3. Read-only catalog negotiation happens before any Start effect; old engines still expose Run and readable code. The actual hook rechecks rather than trusting picker metadata.
 
 <storycode:copy id="f-1a7a9a03aa8d-Catalog">
-interface Catalog { notices?:unknown;debug_protocol?: number; profiles: LaunchProfile[]; fingerprint: string; viewed: string; workspace: string; configuration: string }
+interface Catalog { origin?: string; notices?:unknown;debug_protocol?: number; profiles: LaunchProfile[]; fingerprint: string; viewed: string; workspace: string; configuration: string }
 /** Inventory notices are readable metadata, bounded independently of launch. */
 export const launchCatalogNotices=(catalog:{notices?:unknown}):string[]=>Array.isArray(catalog.notices)?catalog.notices.filter((value):value is string=>typeof value==='string').slice(0,64).map(value=>value.slice(0,4096)):[];
 export const debugProtocolNotice="This engine does not advertise debugger protocol 3. Restart or update the engine to debug safely. Run remains available.";
@@ -133,21 +136,98 @@ function choose(anchor: DOMRect | null, catalog?: Catalog, error?: string, conte
 <a id="f-1a7a9a03aa8d-launchWithProfiles"></a>
 ### `launchWithProfiles`
 
-Simple UI gutter gestures already identify a program: prefer that exact program over remembered or default applications elsewhere in the project. Keep profile fingerprint and displayed-source checks before launch. Other callers retain their existing selection policy, and explicit profile selection still opens the overlay.
+Simple UI gutter gestures already identify a program: prefer that exact program over remembered or default applications elsewhere in the project. Keep profile fingerprint and displayed-source checks before launch. A manifest gutter action scopes the overlay by its declaration path. A provider supplies a JSON section and key, or an ID field for entries in an array. The editor joins these declarations to source offsets without depending on the tool that runs them.
 
 <storycode:copy id="f-1a7a9a03aa8d-launchWithProfiles">
+export function isLaunchSettingsFile(path: string): boolean {
+  return path === ".hick-launch.json" || /(?:^|\/)package\.json$/.test(path) || /(?:^|\/)(?:Properties|My Project)\/launchSettings\.json$/.test(path)
+    || path.endsWith(".run.json");
+}
+
+/** Join engine-owned profile IDs to JSON property offsets in the exact saved text. */
+export async function readLaunchProfileLines(query: LaunchQuery, path: string, source: string) {
+  const catalog = await request<Catalog>("POST", "/api/launch-profiles", query);
+  // Preserve UTF-16 offsets and line breaks while hiding comments from the JSON parser.
+  const json = source.replace(/"(?:\\[\s\S]|[^"\\])*"|\/\/[^\r\n]*|\/\*[\s\S]*?\*\//g,
+    part => part.startsWith("/") ? part.replace(/[^\r\n]/g, " ") : part);
+  const root = jsonLanguage.parser.parse(json).topNode.getChild("Object");
+  if (!root) return [];
+  const nameOf = (node: Pick<import("@lezer/common").SyntaxNode, "from" | "to">) =>
+    JSON.parse(json.slice(node.from, node.to)) as string;
+  type SyntaxNode = import("@lezer/common").SyntaxNode;
+  const propertyIndex = (object: SyntaxNode) => {
+    const index = new Map<string, SyntaxNode[]>();
+    for (const property of object.getChildren("Property")) {
+      const key = property.getChild("PropertyName");
+      if (!key) continue;
+      const name = nameOf(key);
+      const matches = index.get(name) ?? [];
+      matches.push(property);
+      index.set(name, matches);
+    }
+    return index;
+  };
+  const sections = propertyIndex(root);
+  const indexes = new Map<string, Map<string, number | null>>();
+  const rows = catalog.profiles.flatMap(profile => {
+    const location = profile.declaration;
+    if (location?.path !== path) return [];
+    const indexKey = JSON.stringify([location.section, location.identity_field]);
+    let offsets = indexes.get(indexKey);
+    if (!offsets) {
+      offsets = new Map();
+      indexes.set(indexKey, offsets);
+      const matching = sections.get(location.section);
+      if (matching?.length === 1) {
+        const section = matching[0];
+        if (location.identity_field === undefined) {
+          const object = section.getChild("Object");
+          if (object) for (const [key, properties] of propertyIndex(object)) {
+            if (properties.length === 1) offsets.set(key, properties[0].from);
+          }
+        } else {
+          for (const item of section.getChild("Array")?.getChildren("Object") ?? []) {
+            const fields = propertyIndex(item).get(location.identity_field);
+            if (fields?.length !== 1) continue;
+            const value = fields[0].getChild("String");
+            if (!value) continue;
+            const key = nameOf(value);
+            offsets.set(key, offsets.has(key) ? null : fields[0].from);
+          }
+        }
+      }
+    }
+    const at = offsets.get(location.key);
+    if (at == null) return [];
+    const modes = (["run", "debug"] as const).filter(mode => canChoose(profile, mode, catalog));
+    return modes.map(mode => ({at, mode, id: profile.id, name: location.label, fallback: profile.name}));
+  });
+  const labels = new Map<string, number>();
+  for (const row of rows) {
+    const key = JSON.stringify([row.at, row.mode, row.name]);
+    labels.set(key, (labels.get(key) ?? 0) + 1);
+  }
+  return rows.map(({fallback, ...row}) => labels.get(JSON.stringify([row.at, row.mode, row.name])) === 1
+    ? row : {...row, name: fallback});
+}
+
 /** Both gutter buttons resolve profiles from the same source snapshot. Scope remembered choices
  * to the requested mode so Run cannot inherit an attach target. */
 export async function launchWithProfiles(query: LaunchQuery, onDebug: (selection: LaunchSelection) => void,
-  options: {mode?: LaunchMode; choose?: boolean; preferProgram?: boolean; isCurrent?: () => boolean; contextLabel?: string; onRun?: (id: string) => void} = {}): Promise<void> {
+  options: {mode?: LaunchMode; choose?: boolean; preferProgram?: boolean; isCurrent?: () => boolean; contextLabel?: string; onRun?: (id: string) => void; origin?: string; anchor?: HTMLElement; profileId?: string} = {}): Promise<void> {
   const key = JSON.stringify(query);
   if(pending.has(key))return;
   pending.add(key);
-  const active = document.activeElement;
+  const active = options.anchor ?? document.activeElement;
   const anchor = active instanceof HTMLElement ? active.getBoundingClientRect() : null;
   const mode = options.mode ?? "debug";
   try {
-    const catalog = await request<Catalog>("POST","/api/launch-profiles",query);
+    const response = await request<Catalog>("POST","/api/launch-profiles",query);
+    const catalog = options.origin === undefined ? response : {
+      ...response,
+      origin: options.origin,
+      profiles: response.profiles.filter(profile => (profile.declaration?.path ?? profile.origin) === options.origin),
+    };
     const memory = `${catalog.workspace}:${query.uri.replace(/hick-project:\/\/\/[^/]+\//,"captured/")}:${catalog.viewed}:`;
     const candidates = catalog.profiles.filter(profile => canChoose(profile, mode, catalog));
     const last = remembered.get(memory + mode);
@@ -162,7 +242,9 @@ export async function launchWithProfiles(query: LaunchQuery, onDebug: (selection
       ?? (mode === "run" && applications.length === 1 ? applications[0] : undefined)
       ?? (candidates.length === 1 ? candidates[0] : undefined);
     const automatic = preferred && canChoose(preferred, mode, catalog) ? preferred : undefined;
-    const choice = !options.choose && (!unavailable || clicked) && automatic ? { profile: automatic, mode }
+    const exact = options.profileId === undefined ? undefined : candidates.find(profile => profile.id === options.profileId);
+    if (options.profileId !== undefined && !exact) throw new Error("This profile is no longer available for this action. Reopen Launch profiles.");
+    const choice = exact ? {profile: exact, mode} : !options.choose && (!unavailable || clicked) && automatic ? { profile: automatic, mode }
       : await choose(anchor, catalog, undefined, options.contextLabel,
         unavailable ? "The previous profile is unavailable in this project version. Choose another target." : undefined,
         options.mode);
@@ -175,7 +257,9 @@ export async function launchWithProfiles(query: LaunchQuery, onDebug: (selection
       const session=await request<{id:string;title:string}>("POST","/api/launch-profiles/run",{...query,profile:selection});
       if (options.isCurrent?.() === false) return;
       options.onRun?.(session.id);
-      showTerminalRequest(session.id,session.title);
+      const route = choice.profile.browser_on_listen;
+      if (typeof route === "string") showTerminalRequest(session.id,session.title,{browserOnListen:route});
+      else showTerminalRequest(session.id,session.title);
     }
   } catch(e) { await choose(anchor, undefined, e instanceof Error ? e.message : String(e), options.contextLabel, undefined, options.mode); }
   finally {pending.delete(key);}
@@ -226,7 +310,7 @@ export function LaunchProfiles() {
         {!!launchCatalogNotices(state.catalog).length&&<section aria-label="Launch source notices"><strong>Source inventory notices</strong>{launchCatalogNotices(state.catalog).map((notice,index)=><p key={index} role="status">{notice}</p>)}</section>}
         {state.mode !== "run" && !supportsDebugProtocol(state.catalog)&&<p role="status">{debugProtocolNotice}</p>}
         <p className="muted">For {state.catalog.viewed} · {state.contextLabel ?? "Latest compatible project"}</p>
-        {!profiles.length && <p>No launch targets found. Add a profile in {state.catalog.configuration}.</p>}
+        {!profiles.length && <p>No launch targets found. Check {state.catalog.origin ?? state.catalog.configuration}.</p>}
         {profiles.map(profile=><section key={profile.id} className="launch-profile-option">
           <strong>{profile.name}</strong><span className="muted">{profile.origin}{profile.default?" · default":""}</span>
           <code>{profile.attach ? `Attach · loopback port ${profile.attach.port} · external source revision unverified` : profile.program ?? profile.command.join(" ")}</code>
@@ -268,7 +352,7 @@ import {act,cleanup,fireEvent,render,screen,waitFor} from "@testing-library/reac
 import {afterEach,beforeEach,expect,it,vi} from "vitest";
 import {request} from "../api/client";
 import {showTerminalRequest} from "../lib/revealLine";
-import {LaunchProfiles,launchWithProfiles,withDebugProtocol,type LaunchProfile} from "./launchProfiles";
+import {LaunchProfiles,launchWithProfiles,readLaunchProfileLines,withDebugProtocol,type LaunchProfile} from "./launchProfiles";
 vi.mock("../api/client",()=>({request:vi.fn()}));
 </storycode:copy>
 <a id="f-af7d3cd605b8-expression_statement-2"></a>
@@ -332,6 +416,67 @@ it("shows explicit endpoint source limits and makes attach Debug-only",async()=>
 
 <storycode:copy id="f-af7d3cd605b8-expression_statement-5">
 // Guarantee: docs/guarantees/debugging/launch-profiles-choose-targets-within-the-viewed-project.md
+it("anchors supported launch modes to matching saved JSONC property names", async () => {
+  const origin = "Properties/launchSettings.json";
+  const source = '{\n // "Wrong": {} 👋\n "profiles": {\n "Local\\u0020web": {"url":"http://localhost"},\n },\n}';
+  const query = {uri: `hick:///${origin}`, expected_source: source};
+  vi.mocked(request).mockResolvedValue(catalog([
+    {...profile("local"), origin, declaration: {path: origin, section: "profiles", key: "Local web", label: "Local web"}, can_debug: false},
+    {...profile("other"), declaration: {path: "Other/Properties/launchSettings.json", section: "profiles", key: "Local web", label: "Local web"}},
+    {...profile("comment"), origin, declaration: {path: origin, section: "profiles", key: "Wrong", label: "Wrong"}},
+  ]));
+  const rows = await readLaunchProfileLines(query, origin, source);
+  expect(rows).toEqual([{at: source.indexOf('"Local'), mode: "run", id: "local", name: "Local web"}]);
+  expect(request).toHaveBeenCalledWith("POST", "/api/launch-profiles", query);
+});
+
+it("joins generic launch configurations by ID and package scripts by name", async () => {
+  const config = ".hick-launch.json", manifest = "web/package.json";
+  const manual = '{"version":1,"profiles":[{"name":"Named run","id":"run-id"}]}';
+  const scripts = '{"scripts":{"start":"node app.js"}}';
+  vi.mocked(request).mockResolvedValue(catalog([
+    {...profile("run-id"), origin: config, declaration: {path: config, section: "profiles", identity_field: "id", key: "run-id", label: "Named run"}},
+    {...profile("npm:start", false), origin: "package script", declaration: {path: manifest, section: "scripts", key: "start", label: "start"}},
+  ]));
+  expect(await readLaunchProfileLines({uri: `hick:///${config}`}, config, manual)).toEqual([
+    {at: manual.indexOf('"id"'), mode: "run", id: "run-id", name: "Named run"},
+    {at: manual.indexOf('"id"'), mode: "debug", id: "run-id", name: "Named run"},
+  ]);
+  expect(await readLaunchProfileLines({uri: `hick:///${manifest}`}, manifest, scripts)).toEqual([
+    {at: scripts.indexOf('"start"'), mode: "run", id: "npm:start", name: "start"},
+  ]);
+});
+
+it("refuses a stale line action without launching a different profile", async () => {
+  render(<LaunchProfiles />);
+  vi.mocked(request).mockResolvedValue(catalog([profile("replacement")]));
+  const debug = vi.fn();
+  let pending!: Promise<void>;
+  act(() => { pending = launchWithProfiles({uri: "hick:///launchSettings.json"}, debug,
+    {profileId: "removed", mode: "debug"}); });
+  expect((await screen.findByRole("alert")).textContent).toContain("This profile is no longer available");
+  expect(debug).not.toHaveBeenCalled();
+  fireEvent.click(screen.getByRole("button", {name: "Close launch profiles"}));
+  await pending;
+});
+
+it("shows only profiles declared by the viewed settings document", async () => {
+  const origin = "App/Properties/launchSettings.json";
+  vi.mocked(request).mockResolvedValue(catalog([
+    {...profile("wanted"), origin},
+    {...profile("other"), origin: "Other/Properties/launchSettings.json"},
+  ]));
+  render(<LaunchProfiles />);
+  const start = vi.fn();
+  let pending!: Promise<void>;
+  act(() => { pending = launchWithProfiles({uri: `hick:///${origin}`, expected_source: "saved"}, start, {choose: true, origin}); });
+  const debug = await screen.findByRole("button", {name: "Debug wanted"});
+  expect(screen.queryByRole("button", {name: "Debug other"})).toBeNull();
+  fireEvent.click(debug);
+  await pending;
+  expect(start).toHaveBeenCalledWith({id: "wanted", fingerprint: "one", name: "wanted"});
+});
+
 it("uses the one discovered app while keeping the viewed library as the debug source",async()=>{
   vi.mocked(request).mockResolvedValue(catalog([profile("greeting")]));
   const start=vi.fn();

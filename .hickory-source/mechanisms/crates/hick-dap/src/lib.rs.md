@@ -103,7 +103,7 @@ pub use adapter::{Adapter, Transport};
 ### `use_declaration`
 
 <storycode:copy id="f-b12ed8d1197a-use_declaration-3">
-pub use build::{BuildOutput, build, build_plain, is_compiled};
+pub use build::{BuildOutput, build, build_dotnet_file, build_plain, build_selected_project, is_compiled, query_dotnet_launch_properties};
 </storycode:copy>
 <a id="f-b12ed8d1197a-use_declaration-4"></a>
 ### `use_declaration`
@@ -121,7 +121,7 @@ pub use discovery::{Discovered, discover, how_to_get, known_languages, suggests_
 ### `use_declaration`
 
 <storycode:copy id="f-b12ed8d1197a-use_declaration-6">
-pub use program::{MissingAdapter, adapter_for, entry_point, language_of, weave_into};
+pub use program::{MissingAdapter, adapter_for, adapter_for_language, entry_point, language_of, weave_into};
 </storycode:copy>
 <a id="f-b12ed8d1197a-use_declaration-7"></a>
 ### `use_declaration`

@@ -179,6 +179,7 @@ export type DebugEvent =
   | {
       event: "started";
       terminal_id?: string;
+      browser_on_listen?: string;
       source_test?:import("../simple/TestSources").SourceTestDebugBinding|null;
       source_hash?:string|null;
       request_id?:string|null;

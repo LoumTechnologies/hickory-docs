@@ -624,9 +624,8 @@ impl HickBackend {
                 continue;
             }
 
-            // Skip languages where we don't have an LSP command.
-            if lsp_command(lang_id).is_err() {
-                tracing::debug!(lang_id, "no LSP command for language, skipping");
+            let forward_to_lsp = lsp_command(lang_id).is_ok();
+            if !forward_to_lsp && !has_import_organizer(lang_id) {
                 continue;
             }
 
@@ -656,6 +655,11 @@ impl HickBackend {
                         primary_source_hash: primary_source_hash.clone(),
                     },
                 );
+            }
+
+            if !forward_to_lsp {
+                new_open_vfiles.push(vf_uri);
+                continue;
             }
 
             // Send to child LSP.
@@ -741,7 +745,7 @@ impl HickBackend {
         let Some(language_id) = plain_language(uri) else {
             return;
         };
-        if lsp_command(language_id).is_err() {
+        if lsp_command(language_id).is_err() && !has_import_organizer(language_id) {
             tracing::debug!(
                 language_id,
                 "no LSP command for language, skipping plain file"
@@ -806,6 +810,17 @@ impl HickBackend {
                     primary_source_hash: diagnostic_source_digest(source),
                 },
             );
+        }
+
+        // A local organizer still owns a source mapping and revision even
+        // when no child server can accept didOpen for this language.
+        if lsp_command(language_id).is_err() {
+            let mut docs = self.documents.write().await;
+            let entry = docs.entry(uri.clone()).or_insert_with(DocEntry::empty);
+            entry.state = None;
+            entry.open_vfiles = vec![child_uri.clone()];
+            entry.vfile_version = version;
+            return;
         }
 
         let direct = uri == child_uri && uri.scheme() == "file";
@@ -3840,6 +3855,10 @@ fn is_hick_document(uri: &Url, source: &str) -> bool {
 }
 
 /// The language a plain file is in, by its name.
+fn has_import_organizer(language: &str) -> bool {
+    hick_plugins::registry().interface(language, hick_plugins::InterfaceKind::ImportOrganizer).is_some()
+}
+
 fn plain_language(uri: &Url) -> Option<&'static str> {
     let name = uri.path().rsplit('/').next()?;
     crate::lang_detect::language_id(name)

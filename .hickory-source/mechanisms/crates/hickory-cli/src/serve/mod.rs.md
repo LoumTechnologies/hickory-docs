@@ -738,6 +738,7 @@ pub struct LocalState {
     /// them. Sessions outlive their panes, so they belong to the session
     /// state rather than to any one client. See [`terminal`].
     pub terminals: Arc<hick_term::Terminals>,
+    build_sources: Arc<Mutex<api::BuildSources>>,
     pub environments: Arc<environments::Environments>,
     /// Which terminals are writing into which documents. See [`anchored`];
     /// empty is the normal state, because a terminal writes nothing until
@@ -1293,6 +1294,12 @@ pub(crate) fn router(state: LocalState) -> Router {
             get(history::get_continuity).put(history::put_continuity),
         )
         .route("/files", get(api::files))
+        .route("/project-members", get(api::project_members))
+        .route("/project-members/build", post(api::build_project_members))
+        .route("/project-members/build-diagnostics", get(api::project_build_diagnostics))
+        .route("/project-packages", get(api::project_packages))
+        .route("/project-packages/restore", post(api::restore_project_packages))
+        .route("/project-packages/plan", post(api::plan_project_packages))
         .route("/files/op", post(files_ops::file_op))
         .route("/pick-folder", post(shell::pick_folder))
         .route("/save-file-dialog", post(shell::save_file_dialog))

@@ -1,0 +1,23 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net10.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+  </PropertyGroup>
+  <ItemGroup>
+    <Reference Include="Microsoft.VisualStudio.TestPlatform.ObjectModel"
+               HintPath="$(MSBuildToolsPath)/Microsoft.VisualStudio.TestPlatform.ObjectModel.dll" />
+    <Reference Include="Microsoft.TestPlatform.VsTestConsole.TranslationLayer"
+               HintPath="$(MSBuildToolsPath)/Microsoft.TestPlatform.VsTestConsole.TranslationLayer.dll" />
+    <Reference Include="Microsoft.TestPlatform.CommunicationUtilities"
+               HintPath="$(MSBuildToolsPath)/Microsoft.TestPlatform.CommunicationUtilities.dll" />
+    <Reference Include="Microsoft.TestPlatform.CoreUtilities"
+               HintPath="$(MSBuildToolsPath)/Microsoft.TestPlatform.CoreUtilities.dll" />
+    <Reference Include="Microsoft.TestPlatform.PlatformAbstractions"
+               HintPath="$(MSBuildToolsPath)/Microsoft.TestPlatform.PlatformAbstractions.dll" />
+    <Reference Include="Microsoft.TestPlatform.Utilities"
+               HintPath="$(MSBuildToolsPath)/Microsoft.TestPlatform.Utilities.dll" />
+    <Reference Include="Newtonsoft.Json" HintPath="$(MSBuildToolsPath)/Newtonsoft.Json.dll" />
+  </ItemGroup>
+</Project>

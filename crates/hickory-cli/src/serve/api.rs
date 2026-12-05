@@ -539,6 +539,12 @@ struct TreeNode {
     language: Option<&'static str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     doc_id: Option<String>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    project_members: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    project_packages: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    project_profile: bool,
     /// The document that generates this file, when one does.
     ///
     /// This is what stops the app offering to "make literate" a file that
@@ -583,9 +589,266 @@ static VOLUME_OUTPUT_ATTR: std::sync::LazyLock<regex::Regex> = std::sync::LazyLo
 /// `"truncated": true`, instead of walking (and shipping) a monster.
 const FILE_TREE_CAP: usize = 10_000;
 
+/// Read membership for one manifest after the user opens its file-row action.
+pub async fn project_members(
+    State(state): State<LocalState>,
+    Query(query): Query<ProjectManifestQuery>,
+) -> ApiResult<Json<Value>> {
+    let (workspace, reading) = inspect_project_manifest(state, query, hick_plugins::project_membership).await?;
+    Ok(Json(json!({
+        "workspace_id": workspace, "members": reading.members,
+        "manifest_hash": reading.manifest_hash, "can_build": reading.can_build,
+        "configurations": reading.configurations,
+    })))
+}
+
+pub async fn project_packages(
+    State(state): State<LocalState>,
+    Query(query): Query<ProjectManifestQuery>,
+) -> ApiResult<Json<Value>> {
+    let (workspace, inventory) = inspect_project_manifest(state, query, hick_plugins::project_packages).await?;
+    Ok(Json(json!({
+        "workspace_id": workspace, "packages": inventory.packages, "restore": inventory.restore,
+        "manifest_hash": inventory.manifest_hash, "can_restore": inventory.can_restore, "can_edit": inventory.can_edit,
+        "shared_versions": inventory.shared_versions,
+    })))
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GuardedManifestCommand {
+    manifest: String,
+    workspace_id: String,
+    manifest_hash: String,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PlanProjectPackages {
+    manifest: String,
+    workspace_id: String,
+    manifest_hash: String,
+    change: hick_plugins::PackageEdit,
+}
+
+pub async fn plan_project_packages(
+    State(state): State<LocalState>,
+    Json(request): Json<PlanProjectPackages>,
+) -> ApiResult<Json<Value>> {
+    let root = state.index.root().to_path_buf();
+    let workspace = state.resource_root.check(&root).map_err(ApiError::conflict)?;
+    if !state.folder_open || workspace != request.workspace_id {
+        return Err(ApiError::conflict("The workspace changed. Reopen the package list before editing."));
+    }
+    hick_lang::validate_project_path(&request.manifest).map_err(ApiError::bad_request)?;
+    let worker_root = root.clone();
+    let manifest = request.manifest;
+    let (before, after) = tokio::task::spawn_blocking(move || hick_plugins::project_package_edit(
+        &worker_root, std::path::Path::new(&manifest), &request.manifest_hash, &request.change,
+    )).await.map_err(|error| ApiError::internal(error.to_string()))?
+        .map_err(|error| ApiError::unprocessable(format!("{error:#}")))?;
+    if state.resource_root.check(&root).map_err(ApiError::conflict)? != workspace {
+        return Err(ApiError::conflict("The workspace changed while preparing the package edit."));
+    }
+    Ok(Json(json!({ "workspace_id": workspace, "before": before, "after": after })))
+}
+
+pub async fn restore_project_packages(
+    State(state): State<LocalState>,
+    Json(request): Json<GuardedManifestCommand>,
+) -> ApiResult<Json<Value>> {
+    start_manifest_command(state, request, "Restore packages", hick_plugins::project_package_restore)
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SolutionBuildRequest {
+    manifest: String,
+    workspace_id: String,
+    manifest_hash: String,
+    configuration: Option<hick_plugins::ProjectBuildConfiguration>,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub(super) struct BuildSourceStamp {
+    hash: String,
+    modified: std::time::SystemTime,
+}
+pub(super) type BuildSources = std::collections::VecDeque<(
+    String, Arc<HashMap<String, BuildSourceStamp>>,
+)>;
+
+fn build_source_stamp(path: &std::path::Path) -> Option<BuildSourceStamp> {
+    use std::io::Read;
+    use sha2::{Digest, Sha256};
+    let file = std::fs::File::open(path).ok()?;
+    let original = file.metadata().ok()?;
+    if !original.is_file() || original.len() > 524_288 { return None; }
+    let modified = original.modified().ok()?;
+    let mut content = Vec::new();
+    (&file).take(524_289).read_to_end(&mut content).ok()?;
+    let after = file.metadata().ok()?;
+    if after.modified().ok()? != modified || after.len() != original.len() || content.len() as u64 != original.len() {
+        return None;
+    }
+    Some(BuildSourceStamp { hash: format!("{:x}", Sha256::digest(&content)), modified })
+}
+
+fn build_source_snapshot(root: &std::path::Path, extensions: &[&str]) -> HashMap<String, BuildSourceStamp> {
+    let mut captured = HashMap::new();
+    let mut budget = 32 * 1024 * 1024;
+    if extensions.is_empty() { return captured; }
+    let walk = ignore::WalkBuilder::new(root).follow_links(false).filter_entry(|entry| {
+        !entry.file_type().is_some_and(|kind| kind.is_dir())
+            || !matches!(entry.file_name().to_str(), Some("bin" | "obj" | "target" | "node_modules"))
+    }).build();
+    for entry in walk.take(12_000).filter_map(Result::ok) {
+        let path = entry.path();
+        if !entry.file_type().is_some_and(|kind| kind.is_file())
+            || !path.extension().and_then(|extension| extension.to_str()).is_some_and(|extension| extensions.contains(&extension)) {
+            continue;
+        }
+        let Some(name) = path.strip_prefix(root).ok().and_then(std::path::Path::to_str) else { continue };
+        let size = entry.metadata().ok().and_then(|value| usize::try_from(value.len()).ok()).unwrap_or(usize::MAX);
+        if size > budget { continue; }
+        if let Some(stamp) = build_source_stamp(path) {
+            budget -= size;
+            captured.insert(name.replace('\\', "/"), stamp);
+        }
+    }
+    captured
+}
+
+pub async fn build_project_members(
+    State(state): State<LocalState>,
+    Json(request): Json<SolutionBuildRequest>,
+) -> ApiResult<Json<Value>> {
+    let guard = GuardedManifestCommand {
+        manifest: request.manifest, workspace_id: request.workspace_id, manifest_hash: request.manifest_hash,
+    };
+    hick_lang::validate_project_path(&guard.manifest).map_err(ApiError::bad_request)?;
+    let root = state.index.root().to_path_buf();
+    let workspace = state.resource_root.check(&root).map_err(ApiError::conflict)?;
+    if !state.folder_open || workspace != guard.workspace_id {
+        return Err(ApiError::conflict("The workspace changed. Reopen the build action."));
+    }
+    let extensions = hick_plugins::project_build_source_extensions(std::path::Path::new(&guard.manifest))
+        .map_err(|error| ApiError::unprocessable(error.to_string()))?;
+    let observed = tokio::task::spawn_blocking(move || build_source_snapshot(&root, extensions))
+        .await.map_err(|error| ApiError::internal(error.to_string()))?;
+    let store = state.build_sources.clone();
+    let result = start_manifest_command(state, guard, "Build", |root, manifest, hash| {
+        hick_plugins::project_members_build(root, manifest, hash, request.configuration.as_ref())
+    })?;
+    if let Some(id) = result.0["id"].as_str() {
+        let mut store = store.lock().expect("build source lock");
+        if store.len() >= 8 { store.pop_front(); }
+        store.push_back((id.into(), Arc::new(observed)));
+    }
+    Ok(result)
+}
+
+#[derive(serde::Deserialize)]
+pub struct BuildDiagnosticQuery {
+    terminal: String,
+    manifest: String,
+    workspace_id: String,
+}
+
+pub async fn project_build_diagnostics(
+    State(state): State<LocalState>,
+    Query(query): Query<BuildDiagnosticQuery>,
+) -> ApiResult<Json<Value>> {
+    let root = state.index.root();
+    let workspace = state.resource_root.check(root).map_err(ApiError::conflict)?;
+    if workspace != query.workspace_id || !state.folder_open {
+        return Err(ApiError::conflict("The build belongs to a different workspace"));
+    }
+    hick_lang::validate_project_path(&query.manifest).map_err(ApiError::bad_request)?;
+    let root = root.canonicalize().map_err(|error| ApiError::unprocessable(error.to_string()))?;
+    let manifest = root.join(&query.manifest);
+    let terminal = state.terminals.get(&query.terminal)
+        .filter(|terminal| terminal.spec.title == format!("Build · {}", query.manifest)
+            && terminal.spec.argv.last().is_some_and(|argument| std::path::Path::new(argument) == manifest))
+        .ok_or_else(|| ApiError::not_found("The solution build terminal is unavailable"))?;
+    let done = terminal.output_done();
+    let sources = state.build_sources.lock().expect("build source lock").iter()
+        .find(|(id, _)| id == &query.terminal).map(|(_, sources)| sources.clone());
+    let rows = tokio::task::spawn_blocking(move || {
+        let replay = terminal.attach().0;
+        let mut rows = hick_plugins::project_build_diagnostics(&manifest, &String::from_utf8_lossy(&replay))?;
+        rows.retain_mut(|row| {
+            let path = terminal.spec.cwd.join(&row.path);
+            let Some(path) = path.starts_with(&root).then(|| path.canonicalize().ok()).flatten() else {
+                return false;
+            };
+            let Some(path) = path.strip_prefix(&root).ok().and_then(std::path::Path::to_str) else { return false };
+            row.path = path.replace('\\', "/");
+            true
+        });
+        Ok::<_, anyhow::Error>(rows.into_iter().map(|row| {
+            let source_hash = sources.as_ref().and_then(|entries| entries.get(&row.path))
+                .filter(|expected| done && build_source_stamp(&root.join(&row.path)).as_ref() == Some(*expected))
+                .map(|stamp| stamp.hash.as_str());
+            let mut value = json!(row);
+            value["source_hash"] = json!(source_hash);
+            value
+        }).collect::<Vec<_>>())
+    }).await.map_err(|error| ApiError::internal(error.to_string()))?
+        .map_err(|error| ApiError::unprocessable(error.to_string()))?;
+    Ok(Json(json!({"diagnostics": rows, "done": done})))
+}
+
+fn start_manifest_command(
+    state: LocalState, request: GuardedManifestCommand, action: &str,
+    plan: impl FnOnce(&std::path::Path, &std::path::Path, &str) -> anyhow::Result<(std::path::PathBuf, Vec<String>)>,
+) -> ApiResult<Json<Value>> {
+    let root = state.index.root().to_path_buf();
+    let workspace = state.resource_root.check(&root).map_err(ApiError::conflict)?;
+    if !state.folder_open || workspace != request.workspace_id {
+        return Err(ApiError::conflict("The workspace changed. Reopen the manifest action."));
+    }
+    hick_lang::validate_project_path(&request.manifest).map_err(ApiError::bad_request)?;
+    let (cwd, argv) = plan(&root, std::path::Path::new(&request.manifest), &request.manifest_hash)
+        .map_err(|error| ApiError::conflict(format!("{error:#}")))?;
+    if state.resource_root.check(&root).map_err(ApiError::conflict)? != workspace {
+        return Err(ApiError::conflict("The workspace changed before starting the command."));
+    }
+    let title = format!("{action} · {}", request.manifest);
+    let session = state.terminals.open(hick_term::SessionSpec { title, cwd, argv, monitor: false })
+        .map_err(|error| ApiError::unprocessable(format!("{error:#}")))?;
+    Ok(Json(json!(session.summary())))
+}
+
+async fn inspect_project_manifest<T: Send + 'static>(
+    state: LocalState,
+    query: ProjectManifestQuery,
+    read: fn(&std::path::Path, &std::path::Path) -> anyhow::Result<T>,
+) -> ApiResult<(String, T)> {
+    let root = state.index.root().to_path_buf();
+    let workspace = state.resource_root.check(&root).map_err(ApiError::conflict)?;
+    if !state.folder_open || workspace != query.workspace_id {
+        return Err(ApiError::conflict("The workspace changed. Reopen the project information."));
+    }
+    let worker_root = root.clone();
+    let manifest = query.manifest;
+    let result = tokio::task::spawn_blocking(move || read(&worker_root, std::path::Path::new(&manifest)))
+        .await.map_err(|error| ApiError::internal(error.to_string()))?;
+    if state.resource_root.check(&root).map_err(ApiError::conflict)? != workspace {
+        return Err(ApiError::conflict("The workspace changed while reading the project."));
+    }
+    Ok((workspace.to_owned(), result.map_err(|error| ApiError::unprocessable(format!("{error:#}")))?))
+}
+
+#[derive(serde::Deserialize)]
+pub struct ProjectManifestQuery {
+    manifest: String,
+    workspace_id: String,
+}
+
 /// `GET /api/files` — the served root's file tree, for the folder pane.
 ///
-/// Names only, gitignore-aware; excludes the same hidden and cached files as search.
+/// Names only, gitignore-aware. The root launch configuration is visible in the file tree.
 pub async fn files(State(state): State<LocalState>) -> ApiResult<Json<Value>> {
     let root_name = state
         .index
@@ -629,7 +892,7 @@ pub async fn files(State(state): State<LocalState>) -> ApiResult<Json<Value>> {
 
 /// Walk the root and assemble the tree. Same walker configuration as
 /// `hick-search`'s indexer: gitignore honoured even outside a git repository,
-/// hidden files (which covers `.git`) skipped, `.hick-cache` and
+/// hidden files skipped except the root launch configuration, `.hick-cache` and
 /// `node_modules` never entered.
 fn file_tree(root: &std::path::Path, index: &super::store::DocIndex) -> (Vec<TreeNode>, bool) {
     let mut top: Vec<TreeNode> = Vec::new();
@@ -639,14 +902,31 @@ fn file_tree(root: &std::path::Path, index: &super::store::DocIndex) -> (Vec<Tre
     let retained_entry = super::workspace_entry_authority::retained_tree_entry(root)
         .ok()
         .flatten();
+    let launch_config = root.join(crate::launch_profiles::CONFIG);
     let walker = ignore::WalkBuilder::new(root)
-        .hidden(true)
+        .hidden(false)
         .git_ignore(true)
         // Honour .gitignore files even when the root is not (yet) a git
         // repository — the intent of the file is the same either way.
         .require_git(false)
         .git_global(false)
-        .filter_entry(|e| e.file_name() != ".hick-cache" && e.file_name() != "node_modules")
+        .filter_entry(move |entry| {
+            if entry.depth() == 0 {
+                return true;
+            }
+            if entry.path() == launch_config {
+                return entry.file_type().is_some_and(|kind| kind.is_file());
+            }
+            #[cfg(windows)]
+            {
+                use std::os::windows::fs::MetadataExt;
+                const FILE_ATTRIBUTE_HIDDEN: u32 = 0x2;
+                if entry.metadata().is_ok_and(|meta| meta.file_attributes() & FILE_ATTRIBUTE_HIDDEN != 0) {
+                    return false;
+                }
+            }
+            !entry.file_name().as_encoded_bytes().starts_with(b".") && entry.file_name() != "node_modules"
+        })
         .build();
     for entry in walker.flatten() {
         let Ok(rel) = entry.path().strip_prefix(root) else {
@@ -965,6 +1245,9 @@ fn insert_tree_node(
                     hick_plugins::routing::language_id(rel)
                 },
                 doc_id,
+                project_members: !dir && hick_plugins::has_project_members(std::path::Path::new(rel)),
+                project_packages: !dir && hick_plugins::has_project_packages(std::path::Path::new(rel)),
+                project_profile: !dir && hick_plugins::project_profiler(std::path::Path::new(rel)).is_some(),
                 generated_by: None,
                 diverged: None,
                 children: dir.then(Vec::new),
@@ -981,6 +1264,9 @@ fn insert_tree_node(
                     dir: true,
                     language: None,
                     doc_id: None,
+                    project_members: false,
+                    project_packages: false,
+                    project_profile: false,
                     generated_by: None,
                     diverged: None,
                     children: Some(Vec::new()),

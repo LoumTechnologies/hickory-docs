@@ -588,9 +588,8 @@ pub async fn build(
     }
     let Build::Command {
         project,
-        argv,
-        artifact,
         needs,
+        ..
     } = build
     else {
         return Ok(source.to_path_buf());
@@ -608,12 +607,38 @@ pub async fn build(
              Next step: generate one — {needs} — and the debugger will build it."
         )
     })?;
-    let dir = project_file.parent().unwrap_or(scratch).to_path_buf();
+    build_selected_project(language, &project_file, scratch, Some(cache_root), None, on_output).await
+}
+
+/// Build an explicitly selected manifest with its language module's recipe.
+/// Named profiles can own a project even when the viewed file belongs to another.
+pub async fn build_selected_project(
+    language: &str,
+    project_file: &Path,
+    root: &Path,
+    cache_root: Option<&Path>,
+    framework: Option<&str>,
+    on_output: &mut (dyn FnMut(BuildOutput) + Send),
+) -> Result<PathBuf> {
+    let Build::Command { argv, artifact, .. } = build_for(language) else {
+        bail!("No project build recipe is registered for {language}");
+    };
+    let project_file = project_file.canonicalize().context("The selected project file is missing")?;
+    anyhow::ensure!(project_file.is_file() && project_file.starts_with(root.canonicalize()?),
+        "The selected build project must be a file inside the workspace");
+    let dir = project_file.parent().context("The selected build project has no parent directory")?;
+    if cache_root.is_none() {
+        let out_dir = if language == "rust" { cargo_target_dir(dir).await } else { dir.to_path_buf() };
+        on_output(BuildOutput::Cmd(format!("{} ({})", argv.join(" "), display_relative(&project_file, root))));
+        return finish(argv, dir, &BuildEnv::Own, &project_file, root, &out_dir, artifact, framework, on_output).await;
+    }
+    let cache_root = cache_root.expect("checked above");
+
 
     on_output(BuildOutput::Cmd(format!(
         "{} ({})",
         argv.join(" "),
-        display_relative(&project_file, scratch)
+        display_relative(&project_file, root)
     )));
 
     // Never fetch silently. `dotnet build` restores from the network by
@@ -642,7 +667,7 @@ pub async fn build(
         std::fs::create_dir_all(&packages)
             .with_context(|| format!("creating {}", packages.display()))?;
     }
-    let out_dir = artifact_root(language, &dir, cache_root);
+    let out_dir = artifact_root(language, dir, cache_root);
     if language == "rust" && !out_dir.exists() {
         // cargo's registry cache is the user's own (`~/.cargo`); what this
         // app redirects is only where the build lands.
@@ -659,12 +684,13 @@ pub async fn build(
     };
     finish(
         argv,
-        &dir,
+        dir,
         &env,
         &project_file,
-        scratch,
+        root,
         &out_dir,
         artifact,
+        framework,
         on_output,
     )
     .await
@@ -728,8 +754,6 @@ pub async fn build_plain(
     };
     let Build::Command {
         project,
-        argv,
-        artifact,
         ..
     } = build_for(language)
     else {
@@ -748,35 +772,17 @@ pub async fn build_plain(
             root.display()
         )
     })?;
-    let dir = project_file.parent().unwrap_or(root).to_path_buf();
-
-    on_output(BuildOutput::Cmd(format!(
-        "{} ({})",
-        argv.join(" "),
-        display_relative(&project_file, root)
-    )));
-    let out_dir = match language {
-        "rust" => cargo_target_dir(&dir).await,
-        _ => dir.clone(),
-    };
-    finish(
-        argv,
-        &dir,
-        &BuildEnv::Own,
-        &project_file,
-        root,
-        &out_dir,
-        artifact,
-        on_output,
-    )
-    .await
+    build_selected_project(language, &project_file, root, None, None, on_output).await
 }
-
 </storycode:copy>
 <a id="f-a283ca144066-finish"></a>
 ### `finish`
 
 Run a build whose project has been found, and locate what it wrote.
+
+For .NET, pass the chosen project explicitly and ask MSBuild where that Debug configuration puts its assembly. This respects imported output settings and avoids selecting a stale DLL or a dependency by filename. Older MSBuild versions that lack the property query use the existing artifact lookup.
+
+For a standalone C# file, the SDK builds directly into a directory kept for the lifetime of the debug session. The source stays in its original tree for breakpoint mapping. A property query checks the resulting managed assembly against the session directory before the adapter starts.
 
 <storycode:copy id="f-a283ca144066-finish">
 /// Run a build whose project has been found, and locate what it wrote.
@@ -789,9 +795,25 @@ async fn finish(
     display_root: &Path,
     out_dir: &Path,
     artifact: &str,
+    framework: Option<&str>,
     on_output: &mut (dyn FnMut(BuildOutput) + Send),
 ) -> Result<PathBuf> {
-    let code = run(argv, dir, env, on_output).await?;
+    let dotnet = argv.first() == Some(&"dotnet");
+    let mut build_args = argv.to_vec();
+    let project_arg = if dotnet {
+        let name = project_file.file_name().and_then(|name| name.to_str())
+            .context("The .NET project filename is not valid UTF-8")?;
+        Some(format!("./{name}"))
+    } else {
+        None
+    };
+    build_args.extend(project_arg.as_deref());
+    if let Some(framework) = framework {
+        anyhow::ensure!(dotnet, "The selected tool does not support a .NET framework option");
+        build_args.extend(["--framework", framework]);
+        on_output(BuildOutput::Note(format!("Target framework: {framework}")));
+    }
+    let code = run(&build_args, dir, env, on_output).await?;
     on_output(BuildOutput::Exit(code));
     if code != 0 {
         // Deliberately neutral about WHERE the output is: this same error
@@ -805,9 +827,130 @@ async fn finish(
         );
     }
 
+    if let Some(project_arg) = project_arg
+        && let Some(assembly) = dotnet_target_path(dir, env, &project_arg, framework).await?
+    {
+        let assembly = assembly.canonicalize().context("MSBuild's debug assembly was not produced")?;
+        anyhow::ensure!(assembly.is_file() && assembly.starts_with(display_root.canonicalize()?),
+            "MSBuild's debug assembly must be a file inside the project");
+        return Ok(assembly);
+    }
+    anyhow::ensure!(framework.is_none(), "This SDK could not report the selected framework's debug assembly");
     locate_artifact(out_dir, artifact, project_file)
 }
 
+
+async fn dotnet_target_path(dir: &Path, env: &BuildEnv, project: &str, framework: Option<&str>) -> Result<Option<PathBuf>> {
+    let mut command = build_command("dotnet", dir, env);
+    command.args(["msbuild", project, "-nologo", "-p:Configuration=Debug", "-getProperty:TargetPath,TargetFramework"]);
+    if let Some(framework) = framework {
+        command.arg(format!("-p:TargetFramework={framework}"));
+    }
+    let output = command.output().await.context("Could not query MSBuild for the debug assembly")?;
+    if !output.status.success() {
+        // MSBuild before 17.8 does not recognize -getProperty.
+        if [&output.stdout, &output.stderr].iter().any(|bytes| {
+            let text = String::from_utf8_lossy(bytes);
+            text.contains("MSB1001") && text.contains("-getProperty")
+        }) {
+            return Ok(None);
+        }
+        bail!("MSBuild could not report the debug assembly: {}", String::from_utf8_lossy(&output.stderr).trim());
+    }
+    dotnet_reported_assembly(&output.stdout, framework).map(Some)
+}
+
+/// Read only properties of the exact project the user chose to debug.
+pub async fn query_dotnet_launch_properties(
+    input: &Path,
+    root: &Path,
+    cache_root: Option<&Path>,
+    standalone: bool,
+    framework: Option<&str>,
+    names: &[&str],
+) -> Result<std::collections::BTreeMap<String, String>> {
+    let input = input.canonicalize().context("The selected .NET launch source is missing")?;
+    anyhow::ensure!(input.is_file() && input.starts_with(root.canonicalize()?),
+        "The selected .NET launch source must be a file inside the project");
+    anyhow::ensure!(names.iter().all(|name| !name.is_empty() && name.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_')),
+        "A launch property name is invalid");
+    let dir = input.parent().context("The .NET launch source has no parent directory")?;
+    let env = cache_root.map_or(BuildEnv::Own, |cache| BuildEnv::Confined {
+        packages: cache.join(".hick-cache/dotnet/nuget"),
+        cli_home: cache.join(".hick-cache/dotnet"),
+        out_dir: dir.to_path_buf(),
+    });
+    let mut query = build_command("dotnet", dir, &env);
+    query.arg(if standalone { "build" } else { "msbuild" }).arg(&input)
+        .args(["-nologo", "-p:Configuration=Debug"]);
+    if standalone {
+        query.arg("-p:PublishAot=false");
+    }
+    if let Some(framework) = framework {
+        query.arg(format!("-p:TargetFramework={framework}"));
+    }
+    // Two or more properties produce a JSON object. The extra property
+    // ensures the output format stays the same for a single reference.
+    let switches = names.iter().copied().chain(["MSBuildProjectFullPath"]).collect::<Vec<_>>().join(",");
+    let output = query.arg(format!("-getProperty:{switches}")).output().await
+        .context("Could not start MSBuild to resolve the launch profile")?;
+    anyhow::ensure!(output.status.success(),
+        "MSBuild could not resolve the launch profile's properties. Check the project and SDK.");
+    let reply: serde_json::Value = serde_json::from_slice(&output.stdout)
+        .context("MSBuild did not return launch properties as JSON")?;
+    let properties = reply["Properties"].as_object().context("MSBuild omitted the launch properties")?;
+    Ok(properties.iter().filter_map(|(key, value)| {
+        value.as_str().map(|value| (key.to_ascii_lowercase(), value.to_owned()))
+    }).collect())
+}
+
+fn dotnet_reported_assembly(stdout: &[u8], requested_framework: Option<&str>) -> Result<PathBuf> {
+    let reply: serde_json::Value = serde_json::from_slice(stdout)
+        .context("Could not read the debug assembly reported by MSBuild")?;
+    let properties = &reply["Properties"];
+    let framework = properties["TargetFramework"].as_str().filter(|value| !value.is_empty())
+        .context("The .NET build has no single target framework. Choose a framework in Launch profiles.")?;
+    anyhow::ensure!(requested_framework.is_none_or(|requested| requested.eq_ignore_ascii_case(framework)),
+        "MSBuild reported {framework} for a different requested framework");
+    let path = properties["TargetPath"].as_str().map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+        .context("MSBuild did not report an absolute path to the debug assembly")?;
+    Ok(path)
+}
+
+/// The SDK compiles a C# file directly into output owned by this debug session.
+pub async fn build_dotnet_file(
+    source: &Path,
+    root: &Path,
+    artifacts: &Path,
+    on_output: &mut (dyn FnMut(BuildOutput) + Send),
+) -> Result<PathBuf> {
+    let source = source.canonicalize().context("The standalone C# source is missing")?;
+    anyhow::ensure!(source.is_file() && source.starts_with(root.canonicalize()?),
+        "Standalone debug source must be a file inside the project");
+    let source_arg = source.to_str().context("The C# source path is not valid UTF-8")?;
+    let artifacts_arg = artifacts.to_str().context("The debug artifact path is not valid UTF-8")?;
+    let dir = source.parent().context("The C# source has no parent directory")?;
+    let argv = ["dotnet", "build", source_arg, "--nologo", "--configuration", "Debug",
+        "-p:PublishAot=false", "--artifacts-path", artifacts_arg];
+    on_output(BuildOutput::Cmd(format!("dotnet build {}", display_relative(&source, root))));
+    on_output(BuildOutput::Note("The .NET SDK may restore dependencies before building.".into()));
+    let status = run(&argv, dir, &BuildEnv::Own, on_output).await?;
+    on_output(BuildOutput::Exit(status));
+    anyhow::ensure!(status == 0, "Building the standalone C# source failed. See the build output.");
+
+    let output = build_command("dotnet", dir, &BuildEnv::Own)
+        .args(&argv[1..])
+        .arg("-getProperty:TargetPath,TargetFramework")
+        .output().await.context("Could not query the .NET SDK for the standalone debug assembly")?;
+    anyhow::ensure!(output.status.success(), "The .NET SDK could not report the standalone debug assembly: {}",
+        String::from_utf8_lossy(&output.stderr).trim());
+    let assembly = dotnet_reported_assembly(&output.stdout, None)?.canonicalize()
+        .context("The standalone debug assembly was not produced")?;
+    anyhow::ensure!(assembly.is_file() && assembly.starts_with(artifacts.canonicalize()?),
+        "The standalone debug assembly must be inside this session's build directory");
+    Ok(assembly)
+}
 </storycode:copy>
 <a id="f-a283ca144066-cargo_target_dir"></a>
 ### `cargo_target_dir`
@@ -940,24 +1083,8 @@ async fn run(
 ) -> Result<i32> {
     use tokio::io::{AsyncBufReadExt, BufReader};
 
-    let mut command = tokio::process::Command::new(argv[0]);
-    command
-        .args(&argv[1..])
-        .current_dir(dir)
-        .env("DOTNET_CLI_TELEMETRY_OPTOUT", "1");
-    if let BuildEnv::Confined {
-        packages,
-        cli_home,
-        out_dir,
-    } = env
-    {
-        command
-            .env("NUGET_PACKAGES", packages)
-            .env("DOTNET_CLI_HOME", cli_home)
-            // Harmless to dotnet; the whole point for cargo. See
-            // `artifact_root`.
-            .env("CARGO_TARGET_DIR", out_dir);
-    }
+    let mut command = build_command(argv[0], dir, env);
+    command.args(&argv[1..]);
     command
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
@@ -998,6 +1125,28 @@ async fn run(
     Ok(child.wait().await?.code().unwrap_or(-1))
 }
 
+
+fn build_command(executable: &str, dir: &Path, env: &BuildEnv) -> tokio::process::Command {
+    let mut command = tokio::process::Command::new(executable);
+    command
+        .current_dir(dir)
+        .env("DOTNET_CLI_TELEMETRY_OPTOUT", "1")
+        .kill_on_drop(true);
+    if let BuildEnv::Confined {
+        packages,
+        cli_home,
+        out_dir,
+    } = env
+    {
+        command
+            .env("NUGET_PACKAGES", packages)
+            .env("DOTNET_CLI_HOME", cli_home)
+            // Harmless to dotnet; the whole point for cargo. See
+            // `artifact_root`.
+            .env("CARGO_TARGET_DIR", out_dir);
+    }
+    command
+}
 </storycode:copy>
 <a id="f-a283ca144066-locate_artifact"></a>
 ### `locate_artifact`
@@ -1290,6 +1439,24 @@ mod csharp {
         assert_eq!(seen.last(), Some(&BuildOutput::Exit(0)));
         // And the packages landed where they were said to.
         assert!(cache.path().join(".hick-cache/dotnet/nuget").exists());
+    }
+
+    #[tokio::test]
+    async fn plain_dotnet_debug_uses_the_reported_assembly_instead_of_a_stale_default() {
+        if !have_dotnet() {
+            eprintln!("skipped: dotnet is not installed on this machine");
+            return;
+        }
+        let root = tempfile::tempdir().unwrap();
+        let project = CSPROJ.replace("<Nullable>", "<AssemblyName>Renamed</AssemblyName><OutputPath>custom/</OutputPath><Nullable>");
+        std::fs::write(root.path().join("App.csproj"), project).unwrap();
+        let stale = root.path().join("bin/Debug/net10.0/App.dll");
+        std::fs::create_dir_all(stale.parent().unwrap()).unwrap();
+        std::fs::write(&stale, b"stale").unwrap();
+        let source = root.path().join("Program.cs");
+        std::fs::write(&source, "System.Console.WriteLine(1);").unwrap();
+        let actual = build_plain(&source, root.path(), &mut |_| {}).await.unwrap();
+        assert!(actual.ends_with("custom/net10.0/Renamed.dll"), "{actual:?}");
     }
 
     #[tokio::test]

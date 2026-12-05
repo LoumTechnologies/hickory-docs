@@ -7,6 +7,20 @@ For maintainers changing runtime preparation without giving a renderer command a
 
 The engine carries the selected target, compiler state and checked authors across slow adapter preparation. A rendered menu does not choose a program or runner command.
 
+A runner that prepares an existing host starts in a separate owned process group.
+Accept one bounded protocol record and confirm that the PID is still in that
+group before handing it to the debugger. Send the runner its acknowledgement
+after debugger setup. A failed acknowledgement reaps the session. The registry
+holds the helper and its protocol stream while the session is live.
+
+For VSTest, MSBuild identifies the test assembly and SDK console for the
+selected project. Build the project and the helper into separate temporary
+directories. The source-side project remains the working directory so SDK
+selection follows that project. Check the selected source after compilation,
+then recheck saved contributors before attaching. Passing the native case
+through the helper keeps adapter selection and breakpoint mapping shared
+with the other test providers.
+
 <ui:copy id="test-debug-session-inputs">
 use crate::debug_sessions::{Live, Registry};
 use hick_dap::{BreakpointStatus, BuildOutput, Launch, Mapping};
@@ -16,7 +30,7 @@ use std::{collections::BTreeMap, sync::Arc};
 pub(crate) struct TestLaunch {
     pub workspace: PathBuf,
     pub workspace_id: String,
-    pub rust_manifest: Option<(String, String)>,
+    pub runtime_manifest: Option<(String, String)>,
     pub target_line: u32,
     pub target_character: u32,
     pub target_hash: String,
@@ -98,19 +112,22 @@ pub(crate) async fn start_test_with_sources(
             );
             (launch.workspace.clone(), None, program, mapping)
         };
-    if let Some((relative, expected)) = &launch.rust_manifest {
+    if let Some((relative, expected)) = &launch.runtime_manifest {
         let manifest = root.join(relative);
         let bytes = std::fs::read(&manifest)?;
         anyhow::ensure!(
             crate::serve::source_tests::digest(&bytes) == *expected,
-            "Constructed or saved Rust manifest changed before preparation"
+            "The test project manifest changed before preparation"
         );
     }
-    let mut plan = hick_plugins::testing::test_debug_command(
+    let manifest = launch.construction.as_ref().and_then(|_| launch.runtime_manifest.as_ref())
+        .map(|(relative, _)| root.join(relative));
+    let mut plan = hick_plugins::testing::test_debug_command_with_manifest(
         &root,
         &program,
         &launch.filter,
         &launch.language,
+        manifest.as_deref(),
     )
     .map_err(anyhow::Error::msg)?;
     // Discover against the source-side project environment, including a
@@ -126,6 +143,21 @@ pub(crate) async fn start_test_with_sources(
     {
         plan.launch["python"] = serde_json::json!(python);
     }
+    #[cfg(unix)]
+    let dotnet_runner = if let Some(hick_plugins::testing::TestDebugPreparation::DotnetVSTest { project }) =
+        &plan.preparation
+    {
+        if scratch.is_none() {
+            scratch = Some(tempfile::tempdir()?);
+        }
+        on_build(BuildOutput::Note("Building the selected VSTest project".into()));
+        Some(prepare_dotnet_runner(
+            project, &program, launch.target_line, &launch.filter, &launch.target_hash,
+            scratch.as_ref().unwrap().path(),
+        ).await?)
+    } else {
+        None
+    };
     let prepared_artifact =
         if let Some(hick_plugins::testing::TestDebugPreparation::RustCargo { filter }) =
             plan.preparation.take()
@@ -178,11 +210,11 @@ pub(crate) async fn start_test_with_sources(
     )
     .map_err(|error| anyhow::anyhow!("{}", error.detail()))?;
     require_saved_test_workspace(&launch.workspace, &root_identity)?;
-    if let Some((relative, expected)) = &launch.rust_manifest {
+    if let Some((relative, expected)) = &launch.runtime_manifest {
         anyhow::ensure!(
             crate::serve::source_tests::digest(&std::fs::read(root.join(relative))?)
                 == *expected,
-            "Rust manifest changed during compiler preparation"
+            "The test project manifest changed during compiler preparation"
         );
     }
     if let Some(prepared) = &prepared_artifact {
@@ -192,21 +224,21 @@ pub(crate) async fn start_test_with_sources(
         "{} · {} provider · saved contributors checked; process outcome only",
         plan.title, plan.framework
     )));
-    let (session, statuses) = registry.start_runtime(
-        Launch {
-            adapter: adapter.command,
-            transport: adapter.transport,
-            adapter_extra: adapter.launch_extra,
-            multi_session: adapter.multi_session,
-            program: plan.program,
-            cwd: plan.cwd,
-            extra: plan.launch,
-        },
-        Arc::new(mapping),
-        &[],
-        sources,
-    )
-    .await?;
+    let runtime = Launch {
+        adapter: adapter.command,
+        transport: adapter.transport,
+        adapter_extra: adapter.launch_extra,
+        multi_session: adapter.multi_session,
+        program: plan.program,
+        cwd: plan.cwd,
+        extra: plan.launch,
+    };
+    let mapping = Arc::new(mapping);
+    #[cfg(unix)]
+    if let Some(runner) = dotnet_runner {
+        return runner.attach(registry, runtime, mapping, sources, scratch).await;
+    }
+    let (session, statuses) = registry.start_runtime(runtime, mapping, &[], sources).await?;
     registry.register(session, scratch, statuses).await
 }
 fn require_saved_test_workspace(path: &Path, expected: &str) -> Result<()> {
@@ -218,6 +250,172 @@ fn require_saved_test_workspace(path: &Path, expected: &str) -> Result<()> {
     );
     Ok(())
 }
+
+#[cfg(unix)]
+async fn prepare_dotnet_runner(
+    project: &Path,
+    source: &Path,
+    line: u32,
+    method: &str,
+    expected_hash: &str,
+    scratch: &Path,
+) -> Result<PendingRunner> {
+    let cwd = project.parent().context("C# project directory unavailable")?;
+    let artifacts = scratch.join("vstest-project");
+    let helper_dir = scratch.join("vstest-helper");
+    let helper_output = scratch.join("vstest-helper-output");
+    std::fs::create_dir_all(&helper_dir)?;
+    let helper_project = helper_dir.join("Hickory.TestDebug.VSTest.csproj");
+    std::fs::write(&helper_project, include_str!("test_debug_vstest/Hickory.TestDebug.VSTest.csproj"))?;
+    std::fs::write(helper_dir.join("Program.cs"), include_str!("test_debug_vstest/Program.cs"))?;
+
+    let dotnet = |verb: &str| {
+        let mut command = tokio::process::Command::new("dotnet");
+        command.current_dir(cwd).env("DOTNET_CLI_TELEMETRY_OPTOUT", "1")
+            .env("DOTNET_NOLOGO", "1").arg(verb);
+        command
+    };
+    let mut properties = dotnet("msbuild");
+    properties.arg(project).arg("-nologo")
+        .arg(format!("-p:ArtifactsPath={}", artifacts.display()))
+        .arg("-getProperty:TargetPath,TargetFramework,TargetFrameworks,IsTestProject,MSBuildToolsPath");
+    let (properties, _) = test_preparation_output(properties).await?;
+    let properties: serde_json::Value = serde_json::from_slice(&properties)
+        .context("Could not read the selected C# project's MSBuild properties")?;
+    let property = |name: &str| -> Result<&str> {
+        properties["Properties"][name].as_str().with_context(|| format!("MSBuild did not report {name}"))
+    };
+    anyhow::ensure!(
+        property("IsTestProject")? == "true" && !property("TargetFramework")?.is_empty()
+            && property("TargetFrameworks")?.is_empty(),
+        "Choose a single-target VSTest project to debug"
+    );
+    let assembly = PathBuf::from(property("TargetPath")?);
+    anyhow::ensure!(assembly.starts_with(&artifacts), "MSBuild selected an assembly outside its scratch output");
+    let console = PathBuf::from(property("MSBuildToolsPath")?).join("vstest.console.dll");
+    anyhow::ensure!(console.is_file(), "The selected .NET SDK does not supply VSTest");
+
+    let mut build = dotnet("build");
+    build.arg(project).arg("--artifacts-path").arg(&artifacts)
+        .args(["--nologo", "--disable-build-servers"]);
+    test_preparation_output(build).await?;
+    let assembly = assembly.canonicalize().context("The C# test assembly was not produced")?;
+    anyhow::ensure!(assembly.starts_with(artifacts.canonicalize()?) && assembly.is_file(),
+        "The built C# test assembly escaped its scratch output");
+
+    let mut helper_build = dotnet("build");
+    helper_build.arg(helper_project).arg("--output").arg(&helper_output)
+        .args(["--nologo", "--disable-build-servers"]);
+    test_preparation_output(helper_build).await?;
+
+    let source_bytes = std::fs::read(source)?;
+    anyhow::ensure!(
+        crate::serve::source_tests::digest(&source_bytes) == expected_hash,
+        "The selected C# test source changed during compilation"
+    );
+    let source_text = std::str::from_utf8(&source_bytes)?;
+    let index = line.checked_sub(1).context("Invalid C# test line")?;
+    let mut lines = source_text.lines().skip(index as usize);
+    let declaration = lines.next().context("The selected C# declaration no longer exists")?;
+    anyhow::ensure!(declaration.contains(method), "The selected C# test declaration no longer matches");
+    let last = line.checked_add(u32::from(lines.next().is_some_and(|text| text.trim() == "{")))
+        .context("Invalid C# test source range")?;
+    let mut runner = dotnet("exec");
+    runner.arg(helper_output.join("Hickory.TestDebug.VSTest.dll"))
+        .arg(console).arg(assembly).arg(source)
+        .arg(line.to_string()).arg(last.to_string()).arg(method);
+    PendingRunner::start(runner).await
+}
+
+#[cfg(unix)]
+struct PendingRunner {
+    host: std::num::NonZeroU32,
+    acknowledgement: tokio::process::ChildStdin,
+    lifetime: RunnerLifetime,
+}
+
+#[cfg(unix)]
+struct RunnerLifetime {
+    child: TestProcess,
+    _protocol: tokio::io::BufReader<tokio::process::ChildStdout>,
+}
+
+#[cfg(unix)]
+impl PendingRunner {
+    async fn start(mut command: tokio::process::Command) -> Result<Self> {
+        use tokio::io::{AsyncBufReadExt, AsyncReadExt};
+        command
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .kill_on_drop(true)
+            .process_group(0);
+        let mut child = command.spawn().context("Could not start the test runner helper")?;
+        let pid = child.id().context("Test runner helper process ID missing")?;
+        let acknowledgement = child.stdin.take().context("Test runner input unavailable")?;
+        let mut protocol = tokio::io::BufReader::new(
+            child.stdout.take().context("Test runner output unavailable")?,
+        );
+        let mut child = TestProcess { child, pid };
+        let mut record = Vec::new();
+        tokio::time::timeout(
+            std::time::Duration::from_secs(40),
+            (&mut protocol).take(1024).read_until(b'\n', &mut record),
+        )
+        .await
+        .context("The test runner did not report an attachable host in time")??;
+        anyhow::ensure!(
+            record.ends_with(b"\n"),
+            "The test runner exited or returned an oversized attach record"
+        );
+        #[derive(serde::Deserialize)]
+        #[serde(tag = "kind", rename_all = "lowercase", deny_unknown_fields)]
+        enum Record {
+            Attach {
+                #[serde(rename = "processId")]
+                process_id: std::num::NonZeroU32,
+            },
+        }
+        let Record::Attach { process_id } = serde_json::from_slice(&record)
+            .context("The test runner returned an invalid attach record")?;
+        let host = i32::try_from(process_id.get()).context("Test host process ID out of range")?;
+        let group = i32::try_from(pid).context("Test runner process group out of range")?;
+        anyhow::ensure!(
+            host != group && child.child.try_wait()?.is_none()
+                && unsafe { libc::getpgid(host) } == group,
+            "The test runner did not identify a live member of its own process group"
+        );
+        Ok(Self {
+            host: process_id,
+            acknowledgement,
+            lifetime: RunnerLifetime { child, _protocol: protocol },
+        })
+    }
+
+    async fn attach(
+        self,
+        registry: &Registry,
+        launch: Launch,
+        mapping: Arc<Mapping>,
+        sources: &[hick_dap::SourceBreakpoints],
+        scratch: Option<tempfile::TempDir>,
+    ) -> Result<(String, Arc<Live>, Vec<BreakpointStatus>)> {
+        use tokio::io::AsyncWriteExt;
+        let Self { host, mut acknowledgement, mut lifetime } = self;
+        anyhow::ensure!(
+            lifetime.child.child.try_wait()?.is_none()
+                && unsafe { libc::getpgid(i32::try_from(host.get())?) }
+                    == i32::try_from(lifetime.child.pid)?,
+            "The test host left its runner before debugger configuration"
+        );
+        let result = registry.attach_runner(launch, host, lifetime, mapping, sources, scratch).await?;
+        if let Err(error) = acknowledgement.write_all(b"attached\n").await {
+            registry.reap(&result.0).await;
+            return Err(error).context("The runner ended before debugger acknowledgement");
+        }
+        Ok(result)
+    }
+}
 </ui:copy>
 
 ## Admit compiler artifacts rather than guessing a test binary
@@ -225,6 +423,121 @@ fn require_saved_test_workspace(path: &Path, expected: &str) -> Result<()> {
 Cargo JSON identifies each emitted test executable under a retained owned target directory. Listing names does not execute test bodies. Resolve one exact qualified name, refuse missing or ambiguous matches, and recheck compiler-tool, executable and original physical workspace identity before the existing debugger launches. The compiler test-profile flag alone is not sufficient: Cargo also marks custom `harness=false` binaries as tests. Match each emitted target to its exact ordinary package manifest and prove its built-in harness before invoking `--list`. A custom or unproven harness refuses before executing its entry point. Preparation uses the existing owned process-group drop pattern so timeouts cancel descendants. Output, time and artifact counts are bounded; failure leaves no debugger session registered.
 
 <ui:copy id="rust-test-debug-artifact-preparation">
+#[cfg(all(test, unix))]
+mod owned_runner_witness {
+    use super::*;
+
+    #[tokio::test]
+    async fn an_attach_record_cannot_name_the_runner_itself() {
+        let mut command = tokio::process::Command::new("sh");
+        command.args(["-c", r#"printf '{"kind":"attach","processId":%s}\n' "$$"; read -r line"#]);
+        let result = PendingRunner::start(command).await;
+        let error = result.err().expect("self PID refused");
+        assert!(error.to_string().contains("own process group"), "{error}");
+    }
+
+    #[tokio::test]
+    #[ignore = "requires a .NET SDK, a saved xUnit fixture, and netcoredbg on PATH"]
+    async fn live_vstest_host_stops_on_the_admitted_source_line() {
+        use crate::serve::source_tests::{self, Request, RunInput, RunRequest, Selection};
+        let fixture = PathBuf::from(std::env::var_os("HICK_VSTEST_WITNESS_ROOT").unwrap());
+        let workspace = fixture.join("fixture").canonicalize().unwrap();
+        let source = workspace.join("Probe.cs");
+        let analysis = Request {
+            path: "Probe.cs".into(),
+            source: std::fs::read_to_string(&source).unwrap(),
+            project_entry: None,
+            sources: BTreeMap::new(),
+            capture: false,
+        };
+        let scan = source_tests::scan(&workspace, &analysis).unwrap();
+        let candidate = scan.candidates.iter().find(|case| case.name == "Selected").unwrap();
+        let request = RunRequest {
+            version: 1,
+            input: RunInput::Saved {},
+            analysis,
+            fingerprint: scan.fingerprint,
+            candidate_id: candidate.id.clone(),
+            selection: Selection::NameFilter {},
+        };
+        let admitted = crate::serve::test_debug::admit(&workspace, &request).unwrap();
+        assert!(admitted.plan.available, "{:?}", admitted.plan.reason);
+        let sources = [hick_dap::SourceBreakpoints {
+            source: String::new(),
+            source_hash: None,
+            document: source,
+            breakpoints: vec![hick_dap::Breakpoint {
+                line: 7, condition: None, hit_condition: None, log_message: None,
+            }],
+        }];
+        let registry = Registry::new();
+        let (id, live, _) = start_test_with_sources(
+            &registry, admitted.launch, &sources, &mut |_| {},
+        ).await.unwrap();
+        let stop = live.session.wait_for_stop(std::time::Duration::from_secs(15)).await.unwrap().unwrap();
+        let frames = live.session.stack(stop.thread_id).await.unwrap();
+        assert_eq!(frames[0].line, Some(7));
+        assert!(frames[0].in_document);
+        registry.stop(&id).await.unwrap();
+        assert!(registry.is_empty().await);
+    }
+    #[tokio::test]
+    #[ignore = "requires a .NET SDK, a saved xUnit fixture, and netcoredbg on PATH"]
+    async fn live_vstest_host_maps_back_to_the_authoring_document() {
+        use crate::serve::source_tests::{self, Request, RunInput, RunRequest, Selection};
+        let fixture = PathBuf::from(std::env::var_os("HICK_VSTEST_WITNESS_ROOT").unwrap()).join("fixture");
+        let root = tempfile::tempdir().unwrap();
+        let project = std::fs::read_to_string(fixture.join("Probe.csproj")).unwrap();
+        let tests = std::fs::read_to_string(fixture.join("Probe.cs")).unwrap();
+        let text = format!(
+            "<h:doc xmlns:h=\"http://www.hickorydocs.com/1.0\">\n# Debug the authored test\n<h:file path=\"app/Probe.csproj\">\n{project}</h:file>\n<h:file path=\"app/Probe.cs\">\n{tests}</h:file>\n</h:doc>\n"
+        );
+        let document = root.path().join("Tests.md");
+        std::fs::write(&document, &text).unwrap();
+        let line = text.lines().position(|line| line.contains("Assert.Equal")).unwrap() as u32;
+        let analysis = Request {
+            path: "Tests.md".into(),
+            source: text.clone(),
+            project_entry: None,
+            sources: BTreeMap::new(),
+            capture: false,
+        };
+        let scan = source_tests::scan(root.path(), &analysis).unwrap();
+        let candidate = scan.candidates.iter().find(|case| case.name == "Selected").unwrap();
+        let request = RunRequest {
+            version: 1,
+            input: RunInput::Saved {},
+            analysis,
+            fingerprint: scan.fingerprint,
+            candidate_id: candidate.id.clone(),
+            selection: Selection::NameFilter {},
+        };
+        let admitted = crate::serve::test_debug::admit(root.path(), &request).unwrap();
+        assert!(admitted.plan.available, "{:?}", admitted.plan.reason);
+        assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), 1);
+        let sources = [hick_dap::SourceBreakpoints {
+            source: String::new(),
+            source_hash: Some(source_tests::digest(text.as_bytes())),
+            document: document.clone(),
+            breakpoints: vec![hick_dap::Breakpoint {
+                line, condition: None, hit_condition: None, log_message: None,
+            }],
+        }];
+        let registry = Registry::new();
+        let (id, live, _) = start_test_with_sources(
+            &registry, admitted.launch, &sources, &mut |_| {},
+        ).await.unwrap();
+        let stop = live.session.wait_for_stop(std::time::Duration::from_secs(15)).await.unwrap().unwrap();
+        let frames = live.session.stack(stop.thread_id).await.unwrap();
+        assert_eq!(frames[0].line, Some(line));
+        assert!(frames[0].in_document);
+        registry.stop(&id).await.unwrap();
+        assert_eq!(std::fs::read_to_string(document).unwrap(), text);
+        assert!(!root.path().join("app").exists());
+    }
+
+}
+
 #[cfg(test)]
 mod saved_test_root_witness {
     use super::*;
@@ -655,11 +968,11 @@ fn rust_builtin_harness(value: &serde_json::Value, runtime: &Path, source: &Path
     );
     Ok(())
 }
-struct RustTestProcess {
+struct TestProcess {
     child: tokio::process::Child,
     pid: u32,
 }
-impl Drop for RustTestProcess {
+impl Drop for TestProcess {
     fn drop(&mut self) {
         #[cfg(unix)]
         unsafe {
@@ -668,7 +981,7 @@ impl Drop for RustTestProcess {
         let _ = self.child.start_kill();
     }
 }
-async fn rust_test_command_output(
+async fn test_preparation_output(
     command: tokio::process::Command,
 ) -> anyhow::Result<(Vec<u8>, Vec<u8>)> {
     rust_test_command_output_with_limit(command, std::time::Duration::from_secs(120)).await
@@ -686,7 +999,7 @@ async fn rust_test_command_output_with_limit(
             .await?;
         anyhow::ensure!(
             bytes.len() <= 8 * 1024 * 1024,
-            "Rust test preparation output budget exceeded"
+            "Test preparation output budget exceeded"
         );
         Ok(bytes)
     }
@@ -699,11 +1012,11 @@ async fn rust_test_command_output_with_limit(
     command.process_group(0);
     let mut child = command
         .spawn()
-        .context("Could not start the Rust test toolchain")?;
-    let stdout = child.stdout.take().context("Rust stdout unavailable")?;
-    let stderr = child.stderr.take().context("Rust stderr unavailable")?;
-    let mut running = RustTestProcess {
-        pid: child.id().context("Rust preparation process id missing")?,
+        .context("Could not start the test preparation tool")?;
+    let stdout = child.stdout.take().context("Test preparation stdout unavailable")?;
+    let stderr = child.stderr.take().context("Test preparation stderr unavailable")?;
+    let mut running = TestProcess {
+        pid: child.id().context("Test preparation process ID missing")?,
         child,
     };
     let read = async {
@@ -712,14 +1025,14 @@ async fn rust_test_command_output_with_limit(
         })?;
         anyhow::ensure!(
             status.success(),
-            "Rust test preparation failed: {}",
+            "Test preparation failed: {}",
             String::from_utf8_lossy(&err[..err.len().min(16384)])
         );
         Ok((out, err))
     };
     tokio::time::timeout(limit, read)
         .await
-        .context("Rust test preparation exceeded its time budget")?
+        .context("Test preparation exceeded its time budget")?
 }
 #[cfg(test)]
 async fn prepare_rust_selected_test_inner(
@@ -762,7 +1075,7 @@ async fn prepare_rust_selected_test_inner(
     on_build(BuildOutput::Note(
         "Preparing saved Rust test harnesses; no test bodies run during compiler discovery".into(),
     ));
-    let (output, stderr) = rust_test_command_output(command).await?;
+    let (output, stderr) = test_preparation_output(command).await?;
     rust_cargo_current(&cargo)?;
     runtime_current()?;
     if !stderr.is_empty() {
@@ -778,7 +1091,7 @@ async fn prepare_rust_selected_test_inner(
         let mut list = tokio::process::Command::new(&artifact.executable);
         list.current_dir(&plan.cwd)
             .args(["--list", "--format", "terse"]);
-        let (names, _) = rust_test_command_output(list).await?;
+        let (names, _) = test_preparation_output(list).await?;
         rust_artifact_current(&artifact)?;
         runtime_current()?;
         for name in rust_harness_names(&names, filter)? {
@@ -851,7 +1164,7 @@ mod rust_test_prepare_live {
         let mut run = tokio::process::Command::new(&plan.program);
         run.current_dir(&plan.cwd)
             .args(["tests::chosen", "--exact", "--nocapture"]);
-        rust_test_command_output(run).await.unwrap();
+        test_preparation_output(run).await.unwrap();
         assert_eq!(
             std::fs::read(root.path().join("chosen-ran")).unwrap(),
             b"ok"
@@ -978,7 +1291,7 @@ async fn prepare_rust_selected_test_proven_inner(
         .current_dir(&plan.cwd)
         .args(["metadata", "--no-deps", "--format-version=1"]);
     rust_held_cwd(&mut metadata, &runtime)?;
-    let (reading, _) = rust_test_command_output(metadata).await?;
+    let (reading, _) = test_preparation_output(metadata).await?;
     rust_cargo_current(&cargo)?;
     runtime_current()?;
     selection.current()?;
@@ -998,7 +1311,7 @@ async fn prepare_rust_selected_test_proven_inner(
     on_build(BuildOutput::Note(
         "Preparing saved Rust test harnesses; no test bodies run during compiler discovery".into(),
     ));
-    let (output, stderr) = rust_test_command_output(command).await?;
+    let (output, stderr) = test_preparation_output(command).await?;
     rust_cargo_current(&cargo)?;
     runtime_current()?;
     if !stderr.is_empty() {
@@ -1018,7 +1331,7 @@ async fn prepare_rust_selected_test_proven_inner(
             .args(["--list", "--format", "terse"]);
         rust_held_cwd(&mut list, &runtime)?;
         source.current()?;
-        let (names, _) = rust_test_command_output(list).await?;
+        let (names, _) = test_preparation_output(list).await?;
         source.current()?;
         rust_artifact_current(&artifact)?;
         runtime_current()?;
@@ -1126,4 +1439,252 @@ fn rust_artifact_crate_name(output: &[u8], executable: &Path) -> Result<String> 
 </ui:copy>
 
 <ui:file path="crates/hickory-cli/src/test_debug_sessions.rs"><ui:paste select="#test-debug-session-inputs"/><ui:paste select="#test-debug-session-launch"/><ui:paste select="#rust-test-debug-artifact-preparation"/></ui:file>
+
+## Hand a selected C# test host to the debugger
+
+### Use the selected SDK test platform
+
+Build the helper against the same SDK that supplies the VSTest console. Its protocol assemblies come from that SDK.
+
+<ui:copy id="vstest-sdk-client-project">
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net10.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+  </PropertyGroup>
+  <ItemGroup>
+    <Reference Include="Microsoft.VisualStudio.TestPlatform.ObjectModel"
+               HintPath="$(MSBuildToolsPath)/Microsoft.VisualStudio.TestPlatform.ObjectModel.dll" />
+    <Reference Include="Microsoft.TestPlatform.VsTestConsole.TranslationLayer"
+               HintPath="$(MSBuildToolsPath)/Microsoft.TestPlatform.VsTestConsole.TranslationLayer.dll" />
+    <Reference Include="Microsoft.TestPlatform.CommunicationUtilities"
+               HintPath="$(MSBuildToolsPath)/Microsoft.TestPlatform.CommunicationUtilities.dll" />
+    <Reference Include="Microsoft.TestPlatform.CoreUtilities"
+               HintPath="$(MSBuildToolsPath)/Microsoft.TestPlatform.CoreUtilities.dll" />
+    <Reference Include="Microsoft.TestPlatform.PlatformAbstractions"
+               HintPath="$(MSBuildToolsPath)/Microsoft.TestPlatform.PlatformAbstractions.dll" />
+    <Reference Include="Microsoft.TestPlatform.Utilities"
+               HintPath="$(MSBuildToolsPath)/Microsoft.TestPlatform.Utilities.dll" />
+    <Reference Include="Newtonsoft.Json" HintPath="$(MSBuildToolsPath)/Newtonsoft.Json.dll" />
+  </ItemGroup>
+</Project>
+</ui:copy>
+
+<ui:file path="crates/hickory-cli/src/test_debug_vstest/Hickory.TestDebug.VSTest.csproj"><ui:paste select="#vstest-sdk-client-project"/></ui:file>
+
+### Run one case from the admitted source range
+
+Request source locations from VSTest, then match the file, declaration range and method name. Pass one native case to the runner. Missing and ambiguous matches refuse before test bodies execute.
+
+<ui:copy id="vstest-exact-case">
+using System.Diagnostics;
+using System.Text.Json;
+using Microsoft.TestPlatform.VsTestConsole.TranslationLayer;
+using Microsoft.VisualStudio.TestPlatform.ObjectModel;
+using Microsoft.VisualStudio.TestPlatform.ObjectModel.Client;
+using Microsoft.VisualStudio.TestPlatform.ObjectModel.Client.Interfaces;
+using Microsoft.VisualStudio.TestPlatform.ObjectModel.Logging;
+
+if (args.Length != 6
+    || !int.TryParse(args[3], out int firstLine) || firstLine < 1
+    || !int.TryParse(args[4], out int lastLine) || lastLine < firstLine
+    || string.IsNullOrWhiteSpace(args[5]))
+{
+    Console.Error.WriteLine("Expected VSTest path, test assembly, source path, source line range and method name.");
+    return 2;
+}
+
+string assembly = Path.GetFullPath(args[1]);
+string source = Path.GetFullPath(args[2]);
+StringComparison pathComparison = OperatingSystem.IsWindows()
+    ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+const string settings = """
+<RunSettings><RunConfiguration>
+<CollectSourceInformation>true</CollectSourceInformation>
+</RunConfiguration></RunSettings>
+""";
+var wrapper = new VsTestConsoleWrapper(Path.GetFullPath(args[0]));
+try
+{
+    var discovery = new Discovery();
+    wrapper.DiscoverTests([assembly], settings, discovery);
+    if (discovery.Aborted || discovery.Overflow)
+        throw new InvalidOperationException("VSTest discovery was incomplete.");
+
+    var selected = discovery.Tests.Where(test =>
+        string.Equals(test.Source, assembly, pathComparison)
+        && string.Equals(test.CodeFilePath, source, pathComparison)
+        && test.LineNumber >= firstLine && test.LineNumber <= lastLine
+        && test.FullyQualifiedName.EndsWith("." + args[5], StringComparison.Ordinal))
+        .Take(2).ToArray();
+    if (selected.Length != 1)
+        throw new InvalidOperationException("Expected one VSTest case at the selected source declaration.");
+
+    using var host = new Host();
+    var run = new Run();
+    wrapper.RunTestsWithCustomTestHost(selected, settings, run, host);
+    if (run.Complete is not { IsAborted: false, IsCanceled: false } complete
+        || complete.TestRunStatistics is not { ExecutedTests: 1 } statistics)
+        throw new InvalidOperationException("VSTest did not complete exactly one test.");
+    Console.WriteLine(JsonSerializer.Serialize(new { kind = "finished", executed = 1,
+        failed = statistics[TestOutcome.Failed] }));
+    return 0;
+}
+catch (Exception error)
+{
+    Console.Error.WriteLine(error.Message);
+    return 1;
+}
+finally
+{
+    wrapper.EndSession();
+}
+
+</ui:copy>
+
+### Refuse incomplete test discovery
+
+Discovery items arrive in batches and in the last callback. Reconcile the total and reject aborted or oversized listings before selecting a case.
+
+<ui:copy id="vstest-collect-source">
+sealed class Discovery : ITestDiscoveryEventsHandler
+{
+    private const int MaxCases = 50_000;
+    public List<TestCase> Tests { get; } = [];
+    public bool Aborted { get; private set; }
+    public bool Overflow { get; private set; }
+
+    public void HandleDiscoveredTests(IEnumerable<TestCase>? tests)
+    {
+        foreach (var test in tests ?? [])
+        {
+            if (Tests.Count == MaxCases)
+            {
+                Overflow = true;
+                break;
+            }
+            Tests.Add(test);
+        }
+    }
+
+    public void HandleDiscoveryComplete(long total, IEnumerable<TestCase>? tests, bool aborted)
+    {
+        HandleDiscoveredTests(tests);
+        Aborted = aborted || total != Tests.Count;
+    }
+
+    public void HandleLogMessage(TestMessageLevel level, string? message) => Console.Error.WriteLine(message);
+    public void HandleRawMessage(string message) {}
+}
+
+</ui:copy>
+
+### Wait for debugger configuration
+
+Use the structured VSTest callback to identify the host. Hold the callback until the caller confirms configuration. For a host the helper launches directly, verify readiness against its own child PID. Keep child output off the protocol stream.
+
+<ui:copy id="vstest-owned-host">
+sealed class Host : ITestHostLauncher2, IDisposable
+{
+    private Process? process;
+    private bool announced;
+    public bool IsDebug => true;
+    public int LaunchTestHost(TestProcessStartInfo info) => LaunchTestHost(info, default);
+
+    public int LaunchTestHost(TestProcessStartInfo info, CancellationToken cancellation)
+    {
+        if (process is not null)
+            throw new InvalidOperationException("VSTest requested a second test host.");
+        var start = new ProcessStartInfo(info.FileName ?? throw new InvalidOperationException("VSTest host executable is missing."), info.Arguments ?? "")
+        {
+            WorkingDirectory = info.WorkingDirectory,
+            UseShellExecute = false,
+            RedirectStandardOutput = true,
+        };
+        if (info.EnvironmentVariables is not null)
+            foreach (var pair in info.EnvironmentVariables)
+                start.Environment[pair.Key] = pair.Value;
+        start.Environment["VSTEST_HOST_DEBUG"] = "1";
+
+        process = Process.Start(start) ?? throw new InvalidOperationException("Could not start the VSTest host.");
+        using var budget = CancellationTokenSource.CreateLinkedTokenSource(cancellation);
+        budget.CancelAfter(TimeSpan.FromSeconds(20));
+        string prefix = $"Process Id: {process.Id},";
+        for (int i = 0; i < 64; i++)
+        {
+            string? line = process.StandardOutput.ReadLineAsync(budget.Token).AsTask().GetAwaiter().GetResult();
+            if (line is null)
+                break;
+            if (line.StartsWith(prefix, StringComparison.Ordinal) && !process.HasExited)
+            {
+                Announce(process.Id, cancellation);
+                _ = process.StandardOutput.BaseStream.CopyToAsync(Stream.Null);
+                return process.Id;
+            }
+        }
+        throw new InvalidOperationException("The owned VSTest host did not wait for a debugger.");
+    }
+
+    public bool AttachDebuggerToProcess(int pid) => AttachDebuggerToProcess(pid, default);
+
+    public bool AttachDebuggerToProcess(int pid, CancellationToken cancellation)
+    {
+        if (pid <= 0)
+            return false;
+        if (process is null)
+            process = Process.GetProcessById(pid);
+        if (process.Id != pid || process.HasExited)
+            return false;
+        if (!announced)
+            Announce(pid, cancellation);
+        return true;
+    }
+
+    private void Announce(int pid, CancellationToken cancellation)
+    {
+        using var budget = CancellationTokenSource.CreateLinkedTokenSource(cancellation);
+        budget.CancelAfter(TimeSpan.FromSeconds(40));
+        Console.WriteLine(JsonSerializer.Serialize(new { kind = "attach", processId = pid }));
+        using var input = new StreamReader(Console.OpenStandardInput());
+        if (input.ReadLineAsync(budget.Token).AsTask().GetAwaiter().GetResult() != "attached")
+            throw new InvalidOperationException("Hickory did not acknowledge debugger attachment.");
+        announced = true;
+    }
+
+    public void Dispose()
+    {
+        if (process is null) return;
+        using (process)
+        {
+            try
+            {
+                if (!process.HasExited) process.Kill(entireProcessTree: true);
+            }
+            catch (InvalidOperationException) {}
+        }
+    }
+}
+
+</ui:copy>
+
+### Report the runner result
+
+Collect completion from VSTest itself. An assertion failure is a test outcome, while cancellation and abort leave the run incomplete.
+
+<ui:copy id="vstest-run-completion">
+sealed class Run : ITestRunEventsHandler
+{
+    public TestRunCompleteEventArgs? Complete { get; private set; }
+    public int LaunchProcessWithDebuggerAttached(TestProcessStartInfo info) => throw new NotSupportedException();
+    public void HandleTestRunStatsChange(TestRunChangedEventArgs? change) {}
+    public void HandleTestRunComplete(TestRunCompleteEventArgs complete, TestRunChangedEventArgs? last,
+        ICollection<AttachmentSet>? attachments, ICollection<string>? executors) => Complete = complete;
+    public void HandleLogMessage(TestMessageLevel level, string? message) => Console.Error.WriteLine(message);
+    public void HandleRawMessage(string message) {}
+}
+</ui:copy>
+
+<ui:file path="crates/hickory-cli/src/test_debug_vstest/Program.cs"><ui:paste select="#vstest-exact-case"/><ui:paste select="#vstest-collect-source"/><ui:paste select="#vstest-owned-host"/><ui:paste select="#vstest-run-completion"/></ui:file>
 </ui:doc>

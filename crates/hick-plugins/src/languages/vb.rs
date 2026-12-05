@@ -2,8 +2,15 @@ use crate::*;
 pub static PLUGIN: Plugin = Plugin {
     id: "vb",
     languages: &["vb"],
-    interfaces: &[Interface::Syntax {
-        file_names: &[],
-        extensions: &[("vb", "vb", crate::routing::Highlight::Editor)],
-    }],
+    interfaces: &[
+        Interface::Project { markers: &["*.vbproj"] },
+        crate::csharp::managed_import_organizer(None),
+        crate::csharp::managed_build("*.vbproj", "a matching .vbproj project containing the source"),
+        Interface::Syntax {
+            file_names: &[],
+            extensions: &[("vb", "vb", crate::routing::Highlight::Editor)],
+        },
+        crate::csharp::MANAGED_DEBUGGER,
+        crate::csharp::managed_profiler("vbproj"),
+    ],
 };

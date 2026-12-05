@@ -17749,6 +17749,33 @@ The entry below owns this output. Its metadata is separate from semantic verific
     }
   },
   "constructors": {
+    "crates/hickory-cli/src/test_debug_vstest/Hickory.TestDebug.VSTest.csproj": {
+      "source": ".hickory-source/mechanisms/test-debug-session.md",
+      "owner": "shared",
+      "used_by": [],
+      "role": "implementation",
+      "sha256": "66d858d08265ad60b682bdc7cea9623efd37efc339754115611d9505edc45a15",
+      "construction": "fragments",
+      "fragments": [
+        "vstest-sdk-client-project"
+      ],
+      "narrative_owner": "mechanism:test-debug-session"
+    },
+    "crates/hickory-cli/src/test_debug_vstest/Program.cs": {
+      "source": ".hickory-source/mechanisms/test-debug-session.md",
+      "owner": "shared",
+      "used_by": [],
+      "role": "implementation",
+      "sha256": "d3c10bc43a423dfcaf0c93c4aceac4ded3d47c67075c68f03b38c46f4b658812",
+      "construction": "fragments",
+      "fragments": [
+        "vstest-exact-case",
+        "vstest-collect-source",
+        "vstest-owned-host",
+        "vstest-run-completion"
+      ],
+      "narrative_owner": "mechanism:test-debug-session"
+    },
     ".claude/skills/audience-first-docs/SKILL.md": {
       "source": ".hickory-source/support/files/.claude/skills/audience-first-docs/SKILL.md.md",
       "owner": "support",

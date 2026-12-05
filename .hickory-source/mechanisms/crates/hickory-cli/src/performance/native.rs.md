@@ -29,6 +29,19 @@ pub(super) struct Profile {
     pub version_argv: Vec<String>,
     #[serde(default)]
     pub finish: Vec<String>,
+    #[serde(skip_deserializing)]
+    pub accepts_arguments: bool,
+    #[serde(skip)]
+    build: Option<ProjectBuild>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct ProjectBuild {
+    language: &'static str,
+    manifest: PathBuf,
+    framework: Option<String>,
+    #[serde(skip)]
+    recipe: &'static hick_plugins::ProjectProfiler,
 }
 </storycode:copy>
 <a id="f-7c2a7d2033c5-Plan"></a>
@@ -38,6 +51,7 @@ pub(super) struct Profile {
 pub(super) struct Plan {
     profile: Profile,
     report: PathBuf,
+    arguments: Vec<String>,
 }
 </storycode:copy>
 <a id="f-7c2a7d2033c5-Sessions"></a>
@@ -87,20 +101,88 @@ pub(super) fn stop(root: &Path, id: &str) -> bool {
 <a id="f-7c2a7d2033c5-config"></a>
 ### `config`
 
+Find manifests in the closest owning directory without starting the SDK. Explicit
+project profiles keep their names and take precedence on collision. The build
+descriptor comes from discovery and cannot be supplied by a profile file.
+
 <storycode:copy id="f-7c2a7d2033c5-config">
-pub(super) fn config(project: &Path) -> Result<BTreeMap<String, Profile>> {
+pub(super) fn config(root: &Path, project: &Path, request_path: &str) -> Result<BTreeMap<String, Profile>> {
+    let requested_manifest = if hick_plugins::project_profiler(Path::new(request_path)).is_some() {
+        Some(safe_path(root, request_path)?)
+    } else {
+        None
+    };
     let p = project.join(".hick-profile.json");
-    if !p.exists() {
-        return Ok(BTreeMap::new());
+    let mut profiles: BTreeMap<String, Profile> = if p.exists() {
+        serde_json::from_str(&std::fs::read_to_string(safe_path(
+            project,
+            ".hick-profile.json",
+        )?)?)?
+    } else {
+        BTreeMap::new()
+    };
+    for dir in project.ancestors().take_while(|dir| dir.starts_with(root)) {
+        let mut discovered = BTreeMap::new();
+        for entry in std::fs::read_dir(dir)?.filter_map(std::result::Result::ok) {
+            let path = entry.path();
+            if requested_manifest.as_ref().is_some_and(|manifest| manifest != &path) {
+                continue;
+            }
+            let Some((language, recipe)) = hick_plugins::project_profiler(&path) else {
+                continue;
+            };
+            if !entry.file_type().is_ok_and(|kind| kind.is_file()) {
+                continue;
+            }
+            let relative_manifest = relative(root, &path);
+            let frameworks = std::fs::read_to_string(&path)
+                .map(|source| (recipe.frameworks)(&source))
+                .unwrap_or_default();
+            let frameworks = if frameworks.is_empty() {
+                vec![None]
+            } else {
+                frameworks.into_iter().map(Some).collect()
+            };
+            for framework in frameworks {
+                let label = match &framework {
+                    Some(framework) => format!("{}: {relative_manifest} ({framework})", recipe.label),
+                    None => format!("{}: {relative_manifest}", recipe.label),
+                };
+                discovered.insert(label, Profile {
+                    argv: recipe.argv.iter().map(|arg| (*arg).into()).collect(),
+                    format: recipe.format.into(),
+                    report: format!(".hick-cache/profiles/{{run}}/{}", recipe.report_name),
+                    collector: recipe.collector.into(),
+                    version: String::new(),
+                    version_argv: recipe.version_argv.iter().map(|arg| (*arg).into()).collect(),
+                    finish: vec![],
+                    accepts_arguments: true,
+                    build: Some(ProjectBuild {
+                        language,
+                        manifest: path.clone(),
+                        framework,
+                        recipe,
+                    }),
+                });
+            }
+        }
+        if !discovered.is_empty() {
+            for (label, profile) in discovered {
+                profiles.entry(label).or_insert(profile);
+            }
+            break;
+        }
     }
-    Ok(serde_json::from_str(&std::fs::read_to_string(safe_path(
-        project,
-        ".hick-profile.json",
-    )?)?)?)
+    Ok(profiles)
 }
 </storycode:copy>
 <a id="f-7c2a7d2033c5-plan"></a>
 ### `plan`
+
+Only discovered recipes have a child application argument boundary. Keep its
+arguments separate from collector templates and append them after the artifact.
+Compare runs using the template and workload inputs. The run-specific artifact
+destination belongs in launch evidence because it changes on every capture.
 
 <storycode:copy id="f-7c2a7d2033c5-plan">
 pub(super) fn plan(
@@ -109,7 +191,7 @@ pub(super) fn plan(
     request: &Request,
     run: &mut Record,
 ) -> Result<Plan> {
-    let profiles = config(project)?;
+    let profiles = config(root, project, &request.path)?;
     let original = profiles
         .get(
             request
@@ -118,6 +200,14 @@ pub(super) fn plan(
                 .context("Select a project profiling profile")?,
         )
         .context("Unknown profiling profile")?;
+    ensure!(
+        request.arguments.is_empty() || original.build.is_some(),
+        "Application arguments require a discovered project profile"
+    );
+    ensure!(
+        request.arguments.iter().all(|argument| !argument.contains('\0')),
+        "Application arguments cannot contain a NUL character"
+    );
     ensure!(!original.argv.is_empty(), "Empty profiling command");
     ensure!(
         ["chrome-cpu", "speedscope", "cprofile-json", "firefox"]
@@ -131,7 +221,18 @@ pub(super) fn plan(
         &original.version
     }
     .into();
-    run.identity.configuration = serde_json::to_string(original)?;
+    run.identity.configuration = if let Some(build) = &original.build {
+        run.identity.scope = relative(root, build.manifest.parent().context("Profiling project has no directory")?);
+        json!({
+            "manifest": relative(root, &build.manifest),
+            "language": build.language,
+            "framework": build.framework,
+            "profile": original,
+            "arguments": request.arguments,
+        }).to_string()
+    } else {
+        serde_json::to_string(original)?
+    };
     let base = |s: &str| {
         s.replace("{root}", &root.to_string_lossy())
             .replace("{project}", &project.to_string_lossy())
@@ -172,7 +273,11 @@ pub(super) fn plan(
             *arg = base(arg).replace("{report}", &report.to_string_lossy());
         }
     }
-    Ok(Plan { profile, report })
+    Ok(Plan {
+        profile,
+        report,
+        arguments: request.arguments.clone(),
+    })
 }
 </storycode:copy>
 <a id="f-7c2a7d2033c5-start"></a>
@@ -196,16 +301,23 @@ pub(super) fn start(root: PathBuf, project: PathBuf, mut run: Record, plan: Plan
 <a id="f-7c2a7d2033c5-collect"></a>
 ### `collect`
 
+A discovered target builds through its language recipe after an explicit start.
+Launch the artifact returned by the build so the collector samples the app
+process. Both discovered and explicit targets use the same report pipeline.
+
 <storycode:copy id="f-7c2a7d2033c5-collect">
 async fn collect(
     root: &Path,
     project: &Path,
     run: &mut Record,
-    plan: Plan,
-    stop: oneshot::Receiver<()>,
+    mut plan: Plan,
+    mut stop: oneshot::Receiver<()>,
 ) -> Result<()> {
     if !plan.profile.version_argv.is_empty() {
-        let output = crate::coverage::execute(&plan.profile.version_argv, project, None).await?;
+        let output = tokio::select! {
+            _ = &mut stop => anyhow::bail!("Profiling stopped before launch"),
+            output = crate::coverage::execute(&plan.profile.version_argv, project, None) => output,
+        }.with_context(|| format!("Run {} --version; ensure the collector is on PATH", plan.profile.collector))?;
         ensure!(
             output.code == Some(0),
             "Profiler version failed: {}",
@@ -213,7 +325,29 @@ async fn collect(
         );
         run.identity.version = output.text.trim().into();
     }
-    let output = crate::coverage::execute(&plan.profile.argv, project, Some(stop)).await?;
+    let mut cwd = project;
+    if let Some(build) = &plan.profile.build {
+        let mut on_output = |_| {};
+        let artifact = tokio::select! {
+            _ = &mut stop => anyhow::bail!("Profiling stopped during build"),
+            artifact = hick_plugins::build::build_selected_project(
+                build.language,
+                &build.manifest,
+                root,
+                None,
+                build.framework.as_deref(),
+                &mut on_output,
+            ) => artifact,
+        }?;
+        plan.profile.argv.push((build.recipe.artifact_argument)(&artifact)?);
+        plan.profile.argv.extend(plan.arguments);
+        cwd = build.manifest.parent().context("Profiling project has no directory")?;
+        run.environment["launch"] = json!({
+            "argv": plan.profile.argv,
+            "cwd": cwd,
+        });
+    }
+    let output = crate::coverage::execute(&plan.profile.argv, cwd, Some(stop)).await?;
     run.output = output.text;
     let code = output.code;
     if !plan.profile.finish.is_empty() {

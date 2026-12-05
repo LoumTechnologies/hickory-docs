@@ -195,6 +195,9 @@ fn marking_skips_documents_and_directories() {
             doc_id: None,
             generated_by: None,
             diverged: None,
+            project_members: false,
+            project_packages: false,
+            project_profile: false,
             children: None,
         },
         TreeNode {
@@ -205,6 +208,9 @@ fn marking_skips_documents_and_directories() {
             doc_id: Some("d2".into()),
             generated_by: None,
             diverged: None,
+            project_members: false,
+            project_packages: false,
+            project_profile: false,
             children: None,
         },
         TreeNode {
@@ -215,6 +221,9 @@ fn marking_skips_documents_and_directories() {
             doc_id: None,
             generated_by: None,
             diverged: None,
+            project_members: false,
+            project_packages: false,
+            project_profile: false,
             children: Some(vec![TreeNode {
                 language: None,
                 name: "main.rs".into(),
@@ -223,6 +232,9 @@ fn marking_skips_documents_and_directories() {
                 doc_id: None,
                 generated_by: None,
                 diverged: None,
+                project_members: false,
+                project_packages: false,
+                project_profile: false,
                 children: None,
             }]),
         },
@@ -250,6 +262,7 @@ fn workspace_tree_routing_facts_do_not_wait_for_source_parsing() {
     let root = tempfile::tempdir().unwrap();
     std::fs::create_dir(root.path().join("src")).unwrap();
     std::fs::write(root.path().join("src/binary.py"), [0xff, 0xfe]).unwrap();
+    std::fs::write(root.path().join("App.fsproj"), [0xff, 0xfe]).unwrap();
     std::fs::write(
         root.path().join("src/not-python.py"),
         "this is not valid python (".as_bytes(),
@@ -267,6 +280,9 @@ fn workspace_tree_routing_facts_do_not_wait_for_source_parsing() {
     let nodes = serialized.as_array().unwrap();
     let directory = nodes.iter().find(|node| node["path"] == "src").unwrap();
     assert!(directory.get("language").is_none());
+    let manifest = nodes.iter().find(|node| node["path"] == "App.fsproj").unwrap();
+    assert_eq!(manifest["project_profile"], true);
+    assert!(directory.get("project_profile").is_none());
     for path in ["src/binary.py", "src/not-python.py"] {
         let node = directory["children"]
             .as_array()

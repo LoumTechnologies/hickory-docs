@@ -43,7 +43,7 @@ Related contracts: [Profiles keep their measured scope](contract.md).
 <storycode:copy id="f-9f4934c1bafd-expression_statement">
 import { afterEach, expect, it, vi } from "vitest";
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
-import { PerformancePanel } from "./PerformanceTools";
+import { PerformancePanel, PerformanceTools } from "./PerformanceTools";
 import { request } from "../api/client";
 vi.mock("../api/client", () => ({ request: vi.fn() }));
 </storycode:copy>
@@ -71,7 +71,7 @@ const run = { id: "1".repeat(32), mode: "manual-browser", status: "completed", s
 <storycode:copy id="f-9f4934c1bafd-expression_statement-4">
 // Guarantee: docs/guarantees/execution/profiles-keep-their-measured-scope.md
 it("keeps sampled calls unavailable and unresolved native frames visible", async () => {
-  vi.mocked(request).mockImplementation(async (_method, _path, body) => ((body as { action: string }).action === "list" ? { runs: [run] } : run) as never);
+  vi.mocked(request).mockImplementation(async (_method, _path, body) => ((body as { action: string }).action === "list" ? { runs: [run] } : (body as { action: string }).action === "inspect" ? { profiles: {} } : run) as never);
   render(<PerformancePanel close={() => {}} />);
   fireEvent.click(await screen.findByRole("button", { name: /manual-browser · completed/ }));
   expect(await screen.findByText("V8 · completed · historical source")).toBeTruthy();
@@ -84,7 +84,7 @@ it("keeps sampled calls unavailable and unresolved native frames visible", async
 
 <storycode:copy id="f-9f4934c1bafd-expression_statement-5">
 it("starts real manual profiling through the shared endpoint", async () => {
-  vi.mocked(request).mockReset(); vi.mocked(request).mockImplementation(async (_method, _path, body) => ((body as { action: string }).action === "list" ? { runs: [] } : run) as never);
+  vi.mocked(request).mockReset(); vi.mocked(request).mockImplementation(async (_method, _path, body) => ((body as { action: string }).action === "list" ? { runs: [] } : (body as { action: string }).action === "inspect" ? { profiles: {} } : run) as never);
   render(<PerformancePanel close={() => {}} />);
   fireEvent.change(screen.getByLabelText("Page URL contains"), { target: { value: "localhost:3000" } });
   fireEvent.click(screen.getByRole("button", { name: "Start browser CPU profile" }));
@@ -92,11 +92,111 @@ it("starts real manual profiling through the shared endpoint", async () => {
 });
 </storycode:copy>
 
+<a id="project-sampling-completion"></a>
+### View the result of the selected project run when it finishes
+
+A run selected at launch should show its measured frames when the history poll
+observes completion. The user can stay in the performance panel throughout.
+
+<storycode:copy id="project-sampling-completion">
+it("discovers a saved project profile and loads its finished report", async () => {
+  const profile = ".NET sampling: App.csproj";
+  const finished = { ...run, mode: "native-profile", identity: { ...run.identity, collector: "dotnet-trace" } };
+  const running = { ...finished, status: "running", report: null };
+  let current: typeof finished | typeof running = running;
+  vi.mocked(request).mockImplementation(async (_method, _path, body) => {
+    const { action, path } = body as { action: string; path?: string };
+    switch (action) {
+      case "inspect": return { profiles: path === "src/Program.cs" ? { [profile]: { accepts_arguments: true } } : {} } as never;
+      case "list": return { runs: [current] } as never;
+      default: return current as never;
+    }
+  });
+  render(<PerformancePanel initialPath="src/Program.cs" close={() => {}} />);
+  await waitFor(() => expect(document.querySelector("datalist option")?.getAttribute("value")).toBe(profile));
+  fireEvent.change(screen.getByLabelText("Native collector profile"), { target: { value: profile } });
+  fireEvent.change(screen.getByLabelText("Application arguments (one per line)"), { target: { value: "--scenario\nheavy {run}" } });
+  fireEvent.click(screen.getByRole("button", { name: "Run profiler profile" }));
+  expect(await screen.findByText("dotnet-trace · running · historical source")).toBeTruthy();
+  expect(request).toHaveBeenCalledWith("POST", "/api/performance", expect.objectContaining({
+    action: "run", path: "src/Program.cs", profile, arguments: ["--scenario", "heavy {run}"],
+  }));
+
+  current = finished;
+  expect(await screen.findByText("dotnet-trace · completed · historical source", {}, { timeout: 4000 })).toBeTruthy();
+  expect(screen.getByRole("button", { name: /hot · native\/unresolved/ })).toBeTruthy();
+  fireEvent.change(screen.getByLabelText("Project or saved file"), { target: { value: "other/Program.cs" } });
+  expect(document.querySelector("datalist option")).toBeNull();
+  expect((screen.getByRole("button", { name: "Run profiler profile" }) as HTMLButtonElement).disabled).toBe(true);
+});
+</storycode:copy>
+
+<a id="explicit-profile-comparison"></a>
+### Compare independently chosen scopes
+
+The second run can have different thread names and ordering. Display missing
+measurements as unavailable in the comparison table.
+
+<storycode:copy id="explicit-profile-comparison">
+it("compares an explicitly selected second scope and keeps missing costs unavailable", async () => {
+  const other = { ...run, id: "2".repeat(32), source_state: "current", report: {
+    ...run.report,
+    threads: [run.report.threads[0], { ...run.report.threads[0], name: "Thread (4321)" }],
+  } };
+  const row = run.report.threads[0].rows[0];
+  vi.mocked(request).mockImplementation(async (_method, _path, body) => {
+    switch ((body as { action: string }).action) {
+      case "list": return { runs: [run, other] } as never;
+      case "inspect": return { profiles: {} } as never;
+      case "compare": return {
+        left: run.id, right: other.id, left_scope: "main", right_scope: "Thread (4321)",
+        left_source_state: "historical", right_source_state: "current", same_sources: false,
+        unit: "seconds", scope: "Recorded workload", total: 1,
+        rows: [{ frame: row.frame, left: row, right: null, self_delta: null }],
+      } as never;
+      default: return run as never;
+    }
+  });
+  render(<PerformancePanel close={() => {}} />);
+  fireEvent.click(await screen.findByRole("button", { name: /manual-browser · completed.*historical/ }));
+  fireEvent.change(await screen.findByLabelText("Compare recorded workload"), { target: { value: other.id } });
+  fireEvent.change(screen.getByLabelText("Scope in second run"), { target: { value: "1" } });
+  fireEvent.click(screen.getByRole("button", { name: "Compare profile costs" }));
+  expect(await screen.findByRole("table", { name: "Compared function costs" })).toBeTruthy();
+  expect(screen.getAllByRole("cell", { name: "Unavailable" })).toHaveLength(2);
+  expect(request).toHaveBeenCalledWith("POST", "/api/performance", expect.objectContaining({
+    action: "compare", id: run.id, other: other.id, thread: 0, right_thread: 1,
+  }));
+});
+</storycode:copy>
+
+<a id="profile-manifest-trigger"></a>
+### Open performance tools from a project file
+
+The file action opens the panel at the chosen manifest and discovers targets
+before the user explicitly starts a capture.
+
+<storycode:copy id="profile-manifest-trigger">
+it("opens a project file's performance panel without launching the profile", async () => {
+  const path = "src/Example.csproj";
+  const profile = ".NET sampling: src/Example.csproj";
+  vi.mocked(request).mockClear();
+  vi.mocked(request).mockImplementation(async (_method, _path, body) =>
+    ((body as { action: string }).action === "inspect" ? { profiles: { [profile]: { accepts_arguments: true } } } : { runs: [] }) as never);
+  render(<PerformanceTools contextual path={path} />);
+  fireEvent.click(screen.getByRole("button", { name: `Profile ${path}` }));
+  expect(await screen.findByRole("dialog", { name: "Performance profiles" })).toBeTruthy();
+  await waitFor(() => expect((screen.getByLabelText("Native collector profile") as HTMLInputElement).value).toBe(profile));
+  expect(request).toHaveBeenCalledWith("POST", "/api/performance", { action: "inspect", path });
+  expect(request).not.toHaveBeenCalledWith("POST", "/api/performance", expect.objectContaining({ action: "run" }));
+});
+</storycode:copy>
+
 ### Assemble `apps/web/src/performance/PerformanceTools.test.tsx`
 
 The selections below preserve the original byte order. Narrative reading order does not change the output.
 
-<storycode:file path="apps/web/src/performance/PerformanceTools.test.tsx"><storycode:paste select="#f-9f4934c1bafd-expression_statement"/><storycode:paste select="#f-9f4934c1bafd-expression_statement-2"/><storycode:paste select="#f-9f4934c1bafd-expression_statement-3"/><storycode:paste select="#f-9f4934c1bafd-run"/><storycode:paste select="#f-9f4934c1bafd-expression_statement-4"/><storycode:paste select="#f-9f4934c1bafd-expression_statement-5"/></storycode:file>
+<storycode:file path="apps/web/src/performance/PerformanceTools.test.tsx"><storycode:paste select="#f-9f4934c1bafd-expression_statement"/><storycode:paste select="#f-9f4934c1bafd-expression_statement-2"/><storycode:paste select="#f-9f4934c1bafd-expression_statement-3"/><storycode:paste select="#f-9f4934c1bafd-run"/><storycode:paste select="#f-9f4934c1bafd-expression_statement-4"/><storycode:paste select="#f-9f4934c1bafd-expression_statement-5"/><storycode:paste select="#project-sampling-completion"/><storycode:paste select="#explicit-profile-comparison"/><storycode:paste select="#profile-manifest-trigger"/></storycode:file>
 
 <a id="output-da78f5045853"></a>
 ## `apps/web/src/performance/inline.test.ts`
@@ -709,11 +809,32 @@ fn native_profile_report_traversal_and_symlink_escape_are_refused_before_writes(
 }
 </storycode:copy>
 
+<a id="profile-selected-manifest"></a>
+### Limit a manifest request to its own discovered targets
+
+A folder may contain distinct projects with their own target frameworks.
+Opening one project's profiler should not select a neighboring project.
+
+<storycode:copy id="profile-selected-manifest">
+#[tokio::test]
+async fn profile_manifest_selects_its_own_targets() {
+    let (_temp, root) = project();
+    std::fs::write(root.join("First.csproj"), "<Project/>").unwrap();
+    std::fs::write(root.join("Second.fsproj"), "<Project/>").unwrap();
+    let folder = dispatch(&root, req(json!({"action":"inspect","path":"."}))).await.unwrap();
+    assert_eq!(folder["profiles"].as_object().unwrap().len(), 2);
+    let selected = dispatch(&root, req(json!({"action":"inspect","path":"Second.fsproj"}))).await.unwrap();
+    let profiles = selected["profiles"].as_object().unwrap();
+    assert_eq!(profiles.len(), 1);
+    assert!(profiles.contains_key(".NET sampling: Second.fsproj"));
+}
+</storycode:copy>
+
 ### Assemble `crates/hickory-cli/src/performance/tests.rs`
 
 The selections below preserve the original byte order. Narrative reading order does not change the output.
 
-<storycode:file path="crates/hickory-cli/src/performance/tests.rs"><storycode:paste select="#f-0ac04607554d-req"/><storycode:paste select="#f-0ac04607554d-project"/><storycode:paste select="#f-0ac04607554d-report"/><storycode:paste select="#f-0ac04607554d-imports_keep_unknown_identity_and_original_evidence"/><storycode:paste select="#f-0ac04607554d-captured_hashes_bind_to_literate_source_and_stale_edits_remain_historical"/><storycode:paste select="#f-0ac04607554d-browser_generated_code_requires_exact_bytes_or_verified_source_map"/><storycode:paste select="#f-0ac04607554d-before_after_comparisons_preserve_revision_changes_and_missing_rows"/><storycode:paste select="#f-0ac04607554d-unsafe_paths_and_remote_debugger_endpoints_are_refused"/><storycode:paste select="#f-0ac04607554d-native_profile_report_traversal_and_symlink_escape_are_refused_before_writes"/></storycode:file>
+<storycode:file path="crates/hickory-cli/src/performance/tests.rs"><storycode:paste select="#f-0ac04607554d-req"/><storycode:paste select="#f-0ac04607554d-project"/><storycode:paste select="#f-0ac04607554d-report"/><storycode:paste select="#f-0ac04607554d-imports_keep_unknown_identity_and_original_evidence"/><storycode:paste select="#f-0ac04607554d-captured_hashes_bind_to_literate_source_and_stale_edits_remain_historical"/><storycode:paste select="#f-0ac04607554d-browser_generated_code_requires_exact_bytes_or_verified_source_map"/><storycode:paste select="#f-0ac04607554d-before_after_comparisons_preserve_revision_changes_and_missing_rows"/><storycode:paste select="#f-0ac04607554d-unsafe_paths_and_remote_debugger_endpoints_are_refused"/><storycode:paste select="#f-0ac04607554d-native_profile_report_traversal_and_symlink_escape_are_refused_before_writes"/><storycode:paste select="#profile-selected-manifest"/></storycode:file>
 
 ## Implementation review
 

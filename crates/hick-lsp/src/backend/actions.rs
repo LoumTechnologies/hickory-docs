@@ -6,7 +6,9 @@ use std::time::{Duration, Instant};
 #[derive(Clone)]
 struct PreparedAction {
     original: Value,
-    handle: ChildLspHandle,
+    handle: Option<ChildLspHandle>,
+    import_style: Option<ImportStyle>,
+    import_diagnostics: Option<ImportDiagnostics>,
     resolve: bool,
     refactor_query: Option<(Url, Value)>,
     already_mapped: bool,
@@ -471,7 +473,7 @@ impl HickBackend {
   self.require_action_sources(&proofs).await?;self.require_bound_maps(snapshot,&targets).await?;self.require_bound_capture(origin,expected).await?;
   let revision=self.provider_source_revision().await;
   let data=action_discovery_data(action.get("data"));
-  let token=self.prepared_actions.lock().await.values.insert(Instant::now(),revision,PreparedAction{original:action.clone(),handle,resolve:false,refactor_query:None,already_mapped:true,display_title:None,source_proofs:proofs.clone()});
+  let token=self.prepared_actions.lock().await.values.insert(Instant::now(),revision,PreparedAction{original:action.clone(),handle:Some(handle),import_style:None,import_diagnostics:None,resolve:false,refactor_query:None,already_mapped:true,display_title:None,source_proofs:proofs.clone()});
   action["data"]=data;action["data"]["hickory_action"]=json!(token);action["data"]["hickory_sources"]=action_source_data(&proofs);action["source_files_modified"]=json!(false);
   self.require_action_sources(&proofs).await?;self.require_bound_maps(snapshot,&targets).await?;self.require_bound_capture(origin,expected).await?;Ok(action)
  }
@@ -547,6 +549,143 @@ mod bound_edit_tests {
   assert!(bound_project_edit(edit,&index,None).is_err());
  }
 }
+#[derive(Clone, Debug, PartialEq, serde::Serialize)]
+struct ImportStyleConfig {
+    path: std::path::PathBuf,
+    text: String,
+}
+
+#[derive(Clone, Debug, PartialEq, serde::Serialize)]
+struct ImportStyle {
+    path: std::path::PathBuf,
+    configs: Vec<ImportStyleConfig>,
+    #[serde(skip)]
+    root: Option<std::path::PathBuf>,
+}
+
+impl ImportStyle {
+    fn capture(
+        path: std::path::PathBuf,
+        root: Option<std::path::PathBuf>,
+    ) -> std::io::Result<Self> {
+        let mut configs = Vec::new();
+        if let Some(root) = &root {
+            use std::io::Read;
+            let mut remaining = 256 * 1024;
+            for folder in path.ancestors().skip(1).take_while(|folder| folder.starts_with(root)) {
+                if configs.len() >= 32 {
+                    return Err(std::io::Error::other("Too many workspace EditorConfig files."));
+                }
+                let config = folder.join(".editorconfig");
+                match std::fs::symlink_metadata(&config) {
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                    Err(error) => return Err(error),
+                    Ok(metadata) if !metadata.is_file() => return Err(std::io::Error::other("An EditorConfig path is not a regular file.")),
+                    Ok(_) => {}
+                }
+                let canonical = config.canonicalize()?;
+                if canonical != config || !canonical.starts_with(root) {
+                    return Err(std::io::Error::other("EditorConfig is outside the workspace source tree."));
+                }
+                let mut text = String::new();
+                std::fs::File::open(&canonical)?.take(remaining + 1).read_to_string(&mut text)?;
+                if text.len() as u64 > remaining {
+                    return Err(std::io::Error::other("Workspace EditorConfig exceeds the import review budget."));
+                }
+                remaining -= text.len() as u64;
+                configs.push(ImportStyleConfig { path: canonical, text });
+            }
+            // Roslyn handles section matches, ancestor precedence and root=true.
+            configs.reverse();
+        }
+        Ok(Self { path, configs, root })
+    }
+
+    async fn require_current(&self) -> Result<()> {
+        let path = self.path.clone();
+        let root = self.root.clone();
+        let current = tokio::task::spawn_blocking(move || Self::capture(path, root)).await
+            .ok().and_then(std::result::Result::ok);
+        if current.as_ref() != Some(self) {
+            return Err(tower_lsp::jsonrpc::Error::invalid_params(
+                "Workspace EditorConfig changed. Prepare import organization again.",
+            ));
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone)]
+struct ImportDiagnostics {
+    uri: Url,
+    language: String,
+    root: String,
+    code: &'static str,
+    ranges: Vec<Range>,
+}
+
+impl HickBackend {
+    async fn unused_import_ranges(&self, request: &ImportDiagnostics) -> Vec<Range> {
+        let (handle, identifier) = {
+            let dispatcher = self.dispatcher.lock().await;
+            let Ok(handle) = dispatcher.get_child(&request.language, &request.root) else { return vec![]; };
+            let Some(identifier) = static_diagnostics::identifier(
+                dispatcher.server_capabilities(&request.language, &request.root), &request.language, &request.uri,
+            ) else { return vec![]; };
+            (handle.clone(), identifier)
+        };
+        let mut params = json!({"textDocument":{"uri":request.uri}});
+        if let Some(identifier) = identifier {
+            params["identifier"] = json!(identifier);
+        }
+        let Ok(Ok(report)) = tokio::time::timeout(Duration::from_secs(6),
+            handle.request("textDocument/diagnostic", params)).await else { return vec![]; };
+        if report["kind"] != "full" { return vec![]; }
+        let Some(diagnostics) = report["items"].as_array() else { return vec![]; };
+        if diagnostics.iter().any(|diagnostic| diagnostic["severity"] == 1) { return vec![]; }
+        let mut ranges = diagnostics.iter().filter(|diagnostic| diagnostic["code"] == request.code)
+            .filter_map(|diagnostic| serde_json::from_value::<Range>(diagnostic["range"].clone()).ok())
+            .collect::<Vec<_>>();
+        ranges.sort_by_key(|range| (range.start.line, range.start.character, range.end.line, range.end.character));
+        ranges.dedup();
+        ranges
+    }
+}
+
+/// The built-in provider receives authored bytes and returns only text edits.
+async fn run_import_organizer(source: &str, style: &ImportStyle, unused: &[Range], files: &[(&str, &str)], argv: &[&str]) -> std::result::Result<Vec<tower_lsp::lsp_types::TextEdit>, Box<dyn std::error::Error + Send + Sync>> {
+    if source.len() > 524_288 {
+        return Err("Import organization supports sources up to 512 KiB.".into());
+    }
+    let scratch = tempfile::tempdir()?;
+    for (path, contents) in files {
+        std::fs::write(scratch.path().join(path), contents)?;
+    }
+    std::fs::write(scratch.path().join("input.txt"), source)?;
+    let mut input = serde_json::to_value(style)?;
+    input["unused"] = json!(unused);
+    std::fs::write(scratch.path().join("style.json"), serde_json::to_vec(&input)?)?;
+    let (tool, args) = argv.split_first().ok_or("No import organizer command is registered.")?;
+    let process = async {
+        let command = |arguments: &[&str]| {
+            let mut child = tokio::process::Command::new(tool);
+            child.args(arguments).current_dir(scratch.path()).kill_on_drop(true)
+                .env("DOTNET_NOLOGO", "1").env("DOTNET_CLI_TELEMETRY_OPTOUT", "1")
+                .stdin(std::process::Stdio::null());
+            child
+        };
+        let result = command(args).output().await?;
+        if !result.status.success() {
+            return Err("The import organizer failed. Check that its language toolchain is installed.".into());
+        }
+        if result.stdout.len() > 2_097_152 {
+            return Err("The import edit exceeds the review budget.".into());
+        }
+        Ok(serde_json::from_slice(&result.stdout)?)
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(30), process).await?
+}
+
 impl HickBackend {
     pub(super) async fn provider_source_revision(&self) -> String {
         let mut rows = {
@@ -792,6 +931,13 @@ impl HickBackend {
             label,
             source_proofs,
         } = target;
+        if params.context.only.as_ref().is_some_and(|kinds| kinds.len() == 1
+            && kinds[0] == CodeActionKind::SOURCE_ORGANIZE_IMPORTS)
+            && let Some(hick_plugins::Interface::ImportOrganizer { unused_diagnostic, files, argv }) =
+                hick_plugins::registry().interface(&language, hick_plugins::InterfaceKind::ImportOrganizer)
+        {
+            return self.organize_provider_imports(&vf_uri, label.as_deref(), revision, &source_proofs, *unused_diagnostic, files, argv).await;
+        }
         let start = range.start;
         let end = (range.end.line, range.end.character);
         let diagnostics = {
@@ -868,7 +1014,9 @@ impl HickBackend {
                 revision.to_string(),
                 PreparedAction {
                     original: original.clone(),
-                    handle: handle.clone(),
+                    handle: Some(handle.clone()),
+                    import_style: None,
+                    import_diagnostics: None,
                     resolve,
                     refactor_query: crate::provider_refactors::query(original, &vf_uri, refactor_reads)
                         .map(|query| (vf_uri.clone(), query)),
@@ -898,6 +1046,65 @@ impl HickBackend {
                 ))
             })
     }
+    async fn organize_provider_imports(
+        &self, uri: &Url, label: Option<&str>, revision: &str, proofs: &[ProviderSourceProof],
+        unused_diagnostic: Option<&'static str>, files: &[(&str, &str)], argv: &[&str],
+    ) -> Result<Option<CodeActionResponse>> {
+        self.require_provider_revision(revision).await?;
+        self.require_action_sources(proofs).await?;
+        let (source, mapped_root, is_plain, language) = self.vfile_index.read().await.get(uri)
+            .map(|entry| (entry.provider_source.clone(), entry.root_uri.clone(), entry.position_map.is_identity(), entry.language_id.clone()))
+            .ok_or_else(|| tower_lsp::jsonrpc::Error::invalid_params("Import source changed. Prepare again."))?;
+        let workspace = self.workspace_root.read().await.clone();
+        let provider_root = if is_plain { workspace.as_ref().and_then(|uri| uri.to_file_path().ok()) }
+            else { Url::parse(&mapped_root).ok().and_then(|uri| uri.to_file_path().ok()) };
+        let source_path = uri.to_file_path().ok();
+        let style = tokio::task::spawn_blocking(move || {
+            let source = source_path.unwrap_or_else(|| std::env::temp_dir().join("Source.cs"));
+            let root = provider_root.and_then(|root| root.canonicalize().ok());
+            let canonical = source.parent().and_then(|parent| parent.canonicalize().ok())
+                .zip(source.file_name()).map(|(parent, name)| parent.join(name));
+            let (path, root) = match (canonical, root) {
+                (Some(path), Some(root)) if path.starts_with(&root) => (path, Some(root)),
+                _ => (source, None),
+            };
+            ImportStyle::capture(path, root)
+        }).await.map_err(|e| tower_lsp::jsonrpc::Error::invalid_params(e.to_string()))?
+            .map_err(|e| tower_lsp::jsonrpc::Error::invalid_params(e.to_string()))?;
+        let mut diagnostics = unused_diagnostic.map(|code| ImportDiagnostics {
+            uri: uri.clone(), language, root: mapped_root, code, ranges: vec![],
+        });
+        if let Some(request) = &mut diagnostics {
+            request.ranges = self.unused_import_ranges(request).await;
+        }
+        let unused = diagnostics.as_ref().map_or(&[][..], |request| request.ranges.as_slice());
+        let edits = run_import_organizer(&source, &style, unused, files, argv).await
+            .map_err(|e| tower_lsp::jsonrpc::Error::invalid_params(e.to_string()))?;
+        self.require_provider_revision(revision).await?;
+        self.require_action_sources(proofs).await?;
+        style.require_current().await?;
+        if edits.is_empty() { return Ok(None); }
+
+        let title = label.map_or_else(|| "Organize imports".into(), |label| format!("Organize imports · {label}"));
+        let original = json!([{"title":title,"kind":"source.organizeImports",
+            "edit":{"changes":{(uri.as_str()):edits}}}]);
+        let index = self.index_snapshot().await;
+        let mut translated = translate_provider_edits(original, &index, workspace.as_ref())
+            .map_err(tower_lsp::jsonrpc::Error::invalid_params)?;
+        let action = &mut translated[0];
+        let token = self.prepared_actions.lock().await.values.insert(
+            Instant::now(), revision.into(), PreparedAction {
+                original: action.clone(), handle: None, import_style: Some(style),
+                import_diagnostics: diagnostics.filter(|request| !request.ranges.is_empty()), resolve: false, refactor_query: None,
+                already_mapped: true, display_title: None, source_proofs: Arc::new(proofs.to_vec()),
+            },
+        );
+        action["data"] = json!({"hickory_action":token,"hickory_sources":action_source_data(proofs)});
+        self.require_provider_revision(revision).await?;
+        self.require_action_sources(proofs).await?;
+        serde_json::from_value(translated).map(Some)
+            .map_err(|e| tower_lsp::jsonrpc::Error::invalid_params(e.to_string()))
+    }
     pub(super) async fn resolve_provider_action(&self, item: CodeAction) -> Result<CodeAction> {
         let token = item
             .data
@@ -922,6 +1129,16 @@ impl HickBackend {
                 )
             })?;
         self.require_action_sources(&prepared.source_proofs).await?;
+        if let Some(style) = &prepared.import_style {
+            style.require_current().await?;
+        }
+        if let Some(request) = &prepared.import_diagnostics {
+            if self.unused_import_ranges(request).await != request.ranges {
+                return Err(tower_lsp::jsonrpc::Error::invalid_params(
+                    "Unused import diagnostics changed. Prepare import organization again.",
+                ));
+            }
+        }
         if prepared.already_mapped {
             let mut action=prepared.original;
             let mut data=action_discovery_data(action.get("data"));
@@ -929,13 +1146,16 @@ impl HickBackend {
             self.require_provider_revision(&revision).await?;self.require_action_sources(&prepared.source_proofs).await?;
             return serde_json::from_value(action).map_err(|_|tower_lsp::jsonrpc::Error::invalid_params("Malformed held source-bound action"));
         }
+        let handle = prepared.handle.ok_or_else(|| tower_lsp::jsonrpc::Error::invalid_params(
+            "This provider action no longer has a process. Prepare actions again."
+        ))?;
         let source_proofs = prepared.source_proofs;
         let display_title = prepared.display_title;
         let mut original = prepared.original;
         if let Some((origin, query)) = prepared.refactor_query {
             self.require_provider_revision(&revision).await?;
             self.require_action_sources(&source_proofs).await?;
-            let reading = prepared.handle.request("workspace/executeCommand", query).await.map_err(child_request_error)?;
+            let reading = handle.request("workspace/executeCommand", query).await.map_err(child_request_error)?;
             self.require_provider_revision(&revision).await?;
             self.require_action_sources(&source_proofs).await?;
             let workspace = self.workspace_root.read().await.clone().and_then(|uri| uri.to_file_path().ok());
@@ -959,8 +1179,7 @@ impl HickBackend {
             object.insert("edit".into(), edit);
         } else if prepared.resolve {
             self.require_provider_revision(&revision).await?;
-            let result = prepared
-                .handle
+            let result = handle
                 .request("codeAction/resolve", original.clone())
                 .await
                 .map_err(child_request_error)?;

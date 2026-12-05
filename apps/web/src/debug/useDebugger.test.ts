@@ -513,14 +513,14 @@ describe("two panes on one socket", () => {
     const unsubscribe = onShowTerminal(show);
     try {
       await settle(() => {
-        client.handleFrame(frame({ ...STARTED, doc: "hick:///tools/a.py", request_id: "unowned", terminal_id: terminal }));
+        client.handleFrame(frame({ ...STARTED, doc: "hick:///tools/a.py", request_id: "unowned", terminal_id: terminal, browser_on_listen: "stale" }));
       });
       expect(show).not.toHaveBeenCalled();
       await settle(() => {
         client.handleFrame(frame({ ...STARTED, doc: "hick:///tools/a.py",
-          request_id: (sent[0] as { request_id: string }).request_id, terminal_id: terminal }));
+          request_id: (sent[0] as { request_id: string }).request_id, terminal_id: terminal, browser_on_listen: "docs" }));
       });
-      expect(show).toHaveBeenCalledExactlyOnceWith({ id: terminal, title: "Debug Terminal", kind: "debug" });
+      expect(show).toHaveBeenCalledExactlyOnceWith({ id: terminal, title: "Debug Terminal", kind: "debug", browserOnListen: "docs" });
     } finally {
       unsubscribe();
     }
