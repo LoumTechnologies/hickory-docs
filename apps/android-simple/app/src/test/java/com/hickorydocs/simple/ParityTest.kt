@@ -2075,6 +2075,41 @@ class NativeDebugTest {
         }
     }
 
+    @Test fun expressionSuggestionsUseTheStoppedFrameAndCurrentDraft() = kotlinx.coroutines.runBlocking {
+        threadDebugger { debug, requests ->
+            debug.capabilities.put("expression_completions", true)
+            debug.receive(threadStop(5, 10, 100))
+            debug.suggestExpression("😀v", 3)
+            val sent = requests.last()
+            assertEquals("complete_expression", sent.getString("op"))
+            assertEquals(3, sent.getInt("cursor"))
+            assertEquals(100L, sent.getLong("frame"))
+            val item = JSONObject().put("label", "value").put("text", "value").put("start", 2).put("length", 1)
+                .put("selection_start", 5).put("selection_length", 0)
+            val reply = JSONObject(sent.toString()).put("event", "expression_completions")
+                .put("items", org.json.JSONArray().put(item))
+            debug.receive(JSONObject(reply.toString()).put("frame", 200))
+            assertTrue(debug.expressionSuggestionsPending)
+            assertNull(debug.expressionSuggestions)
+            debug.receive(reply)
+            assertEquals(2, debug.expressionSuggestions!!.single().start)
+            debug.suggestExpression("value.", 6)
+            val stale = JSONObject(requests.last().toString()).put("event", "expression_completions")
+                .put("items", org.json.JSONArray().put(item))
+            debug.retireExpressionSuggestions()
+            debug.receive(stale)
+            assertNull(debug.expressionSuggestions)
+
+            debug.capabilities.put("expression_completions", false)
+            val sentCount = requests.size
+            debug.suggestExpression("va", 2)
+            assertEquals("value", debug.expressionSuggestions!!.single().text)
+            assertEquals(sentCount, requests.size)
+            debug.receive(threadStop(6, 10, 100))
+            assertNull(debug.expressionSuggestions)
+        }
+    }
+
     @Test fun disassemblyFollowsTheSelectedStoppedFrame() = kotlinx.coroutines.runBlocking {
         threadDebugger { debug, requests ->
             debug.capabilities.put("disassemble", true)

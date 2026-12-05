@@ -7330,7 +7330,29 @@ struct NativeDebugInspector: View, Identifiable {
                 if !debug.sourceReferenceNotice.isEmpty {Text(debug.sourceReferenceNotice).font(.caption).textSelection(.enabled)}
                 Button(debug.frameBusy ? "Reading frame variables…":"Read selected-frame variables"){debug.readFrameLocals()}.disabled(reason: !debug.canReadFrameLocals ? "Select a current paused frame to read its local variables." : nil)
                 if !debug.frameNotice.isEmpty {Text(debug.frameNotice).font(.caption).textSelection(.enabled)}
-                TextField("Expression", text: $expression)
+                TextField("Expression", text: Binding(get: { expression }, set: {
+                    debug.retireExpressionSuggestions()
+                    expression = $0
+                })).onDisappear { debug.retireExpressionSuggestions() }
+                if debug.canSuggestExpressions {
+                    Button(debug.expressionSuggestionsPending ? "Reading suggestions…" : "Suggest") {
+                        debug.suggestExpression(expression)
+                    }.disabled(debug.expressionSuggestionsPending)
+                    if !debug.expressionSuggestionsNotice.isEmpty {
+                        Text(debug.expressionSuggestionsNotice).font(.caption).textSelection(.enabled)
+                    }
+                    if let options = debug.expressionSuggestions, debug.expressionSuggestionDraft == expression {
+                        if options.isEmpty { Text("No expression suggestions.").font(.caption) }
+                        ForEach(Array(options.enumerated()), id: \.offset) { _, option in
+                            if let replacement = option.applying(to: expression) {
+                                Button(option.label) {
+                                    expression = replacement
+                                    debug.retireExpressionSuggestions()
+                                }
+                            }
+                        }
+                    }
+                }
                 HStack { Button("Evaluate", systemImage: "equal") { debug.evaluate(expression) }.disabled(reason: !debug.canEvaluate ? "Select a frame at the current debugger stop." : expression.isEmpty ? "Enter an expression to evaluate." : nil); Button("Watch", systemImage: "eye") { debug.evaluate(expression, watch: true) }.disabled(reason: !debug.canEvaluate ? "Select a frame at the current debugger stop." : expression.isEmpty ? "Enter an expression to evaluate." : nil) }
                 if debug.canSetExpression {
                     if expressionAssignment {

@@ -1893,10 +1893,11 @@ private struct NativeDebugFrameVariables:Decodable {
             receiveBreakpointReceipt(event,path:owner)
             if stopPending { stopPending = false; stop() }
         case "stopped":
-            guard let bytes=try? JSONSerialization.data(withJSONObject:event),let pause=try? JSONDecoder().decode(NativeDebugThreadPause.self,from:bytes) else{retireDisassembly();adapterSources.retire("Stopped identity is unavailable. Captured adapter text is historical.");clearVariableTree();pauseIdentityKnown=false;stackNotice="Stopped response has no valid integer thread/stop identity. Earlier frames are historical; refresh through a current engine.";threadNotice=stackNotice;values=[:];evaluations=[:];frameRequest=nil;frameBusy=false;frameVariablesCurrent=false;threadRequest=nil;threadBusy=false;return}
+            guard let bytes=try? JSONSerialization.data(withJSONObject:event),let pause=try? JSONDecoder().decode(NativeDebugThreadPause.self,from:bytes) else{retireExpressionSuggestions();retireDisassembly();adapterSources.retire("Stopped identity is unavailable. Captured adapter text is historical.");clearVariableTree();pauseIdentityKnown=false;stackNotice="Stopped response has no valid integer thread/stop identity. Earlier frames are historical; refresh through a current engine.";threadNotice=stackNotice;values=[:];evaluations=[:];frameRequest=nil;frameBusy=false;frameVariablesCurrent=false;threadRequest=nil;threadBusy=false;return}
             guard status != "stopping" else{return}
             if let latestThreadStop {guard pause.stop>=latestThreadStop,!["running","unconfirmed"].contains(status) || pause.stop>latestThreadStop else{return}}
             pauseRequest = nil
+            retireExpressionSuggestions()
             retireDisassembly()
             retireSmartStep()
             retireExceptionRead()
@@ -1935,6 +1936,20 @@ private struct NativeDebugFrameVariables:Decodable {
                   let variable = event["variable"] as? [String: Any],
                   exactUTF8(variable["name"] as? String, held.name) else { return }
             variableEdit = nil
+        case "expression_completions":
+            guard let request = expressionSuggestionRequest, scopeCurrent(request),
+                  event["request_id"] as? String == request.id,
+                  let bytes = try? JSONSerialization.data(withJSONObject: event),
+                  let pause = try? JSONDecoder().decode(NativeDebugThreadPause.self, from: bytes),
+                  pause.stop == request.stop, pause.thread == request.thread,
+                  nativeDebugID(event["frame"]) == request.frame else { return }
+            expressionSuggestionRequest = nil
+            guard let reading = try? JSONDecoder().decode(ExpressionSuggestions.self, from: bytes),
+                  reading.items.count <= 64 else {
+                expressionSuggestionsNotice = "The adapter returned invalid expression suggestions."
+                return
+            }
+            expressionSuggestions = reading.items
         case "disassembly":
             guard let request = disassemblyRequest, scopeCurrent(request),
                   event["request_id"] as? String == request.id,
@@ -2020,6 +2035,14 @@ private struct NativeDebugFrameVariables:Decodable {
                 launch(restart, restarting: true, functions: functions, exceptionFilters: filters)
             }
         case "failed":
+            if event["about"] as? String == "complete_expression" {
+                if let request = expressionSuggestionRequest, scopeCurrent(request),
+                   event["request_id"] as? String == request.id {
+                    expressionSuggestionRequest = nil
+                    expressionSuggestionsNotice = event["message"] as? String ?? "Could not read expression suggestions."
+                }
+                return
+            }
             if event["about"] as? String == "disassemble" {
                 if let request = disassemblyRequest, scopeCurrent(request),
                    event["request_id"] as? String == request.id {
@@ -2158,10 +2181,10 @@ private struct NativeDebugFrameVariables:Decodable {
         guard let children=event["variables"] as? [[String:Any]],children.count<=10000-variableNodes.count,children.allSatisfy({$0["name"] is String && $0["value"] is String && ($0["variables_reference"]==nil || nativeDebugID($0["variables_reference"]).map{$0>=0}==true)}) else{node.notice="Expansion is malformed or exceeds the 10,000-variable display limit.";variableNodes[node.id]=node;return}
         for value in children {let child=variableNode(value,depth:node.depth+1);variableNodes[child.id]=child;node.children.append(child.id)};node.notice=children.isEmpty ? "No child variables reported.":"";variableNodes[node.id]=node
     }
-    private func resetThreads() {retireDisassembly();exceptionStop=false;retireExceptionRead();retireSmartStep();adapterSources.retire();
+    private func resetThreads() {retireExpressionSuggestions();retireDisassembly();exceptionStop=false;retireExceptionRead();retireSmartStep();adapterSources.retire();
         pauseUnconfirmed=false;clearVariableTree();threads=[];threadStop=nil;selectedThread=nil;threadRequest=nil;threadBusy=false;refreshingPause=false;threadNotice="";pauseIdentityKnown=false;latestThreadStop=nil;threadSnapshot=UUID();frameSnapshot=UUID();evaluations=[:];evaluationNotice="";frameRequest=nil;frameBusy=false;frameVariablesCurrent=false;frameNotice="";stackNotice="";threadPage=0
     }
-    private func retireThreadChoices() {retireDisassembly();retireExceptionRead();retireSmartStep();adapterSources.retire();
+    private func retireThreadChoices() {retireExpressionSuggestions();retireDisassembly();retireExceptionRead();retireSmartStep();adapterSources.retire();
         clearVariableTree();threads=[];threadStop=nil;threadRequest=nil;threadBusy=false;refreshingPause=false;threadSnapshot=UUID();frameSnapshot=UUID();evaluations=[:];evaluationNotice="";frameRequest=nil;frameBusy=false;frameVariablesCurrent=false;frameNotice="";stackNotice="";threadPage=0
     }
     private func admitThreadPause(_ pause:NativeDebugThreadPause?) {
@@ -2209,6 +2232,7 @@ private struct NativeDebugFrameVariables:Decodable {
     func selectThread(_ thread:Int64,snapshot:UUID) {
         guard canSelectThreads,let sessionID,let stop=threadStop,snapshot==threadSnapshot,threads.contains(where:{$0.id==thread}) else{threadNotice="Thread choices changed. Read the current stopped threads again.";return}
         guard thread != selectedThread else{return}
+        retireExpressionSuggestions()
         retireDisassembly()
         variableEdit = nil
         retireExceptionRead()
@@ -2318,6 +2342,56 @@ private struct NativeDebugFrameVariables:Decodable {
         let id=UUID().uuidString;breakpointRequests[key]=NativeDebugBreakpointRequest(id:id,source:text)
         var request:[String:Any]=["op":exactUTF8(path,owner) ? "breakpoints":"source_breakpoints","session":sessionID,"breakpoints":launchBreakpointIntents(path),"source_hash":nativeSourceHash(text),"request_id":id];if !exactUTF8(path,owner){request["source"]=nativeDebugURI(path)};send(request)
     }
+    struct ExpressionSuggestion: Decodable {
+        let label: String
+        let text: String
+        let start: Int
+        let length: Int
+        let selection_start: Int
+        let selection_length: Int
+
+        func applying(to draft: String) -> String? {
+            guard start >= 0, length >= 0, start <= draft.utf16.count,
+                  length <= draft.utf16.count - start,
+                  let range = Range(NSRange(location: start, length: length), in: draft) else { return nil }
+            return draft.replacingCharacters(in: range, with: text)
+        }
+    }
+
+    private struct ExpressionSuggestions: Decodable { let items: [ExpressionSuggestion] }
+    private var expressionSuggestionRequest: NativeDebugEvaluation?
+    var expressionSuggestionsPending: Bool { expressionSuggestionRequest != nil }
+    private(set) var expressionSuggestionDraft: String?
+    private(set) var expressionSuggestions: [ExpressionSuggestion]?
+    private(set) var expressionSuggestionsNotice = ""
+    var canSuggestExpressions: Bool { canEvaluate && selectedFrame != nil }
+
+    func retireExpressionSuggestions() {
+        expressionSuggestionRequest = nil
+        expressionSuggestionDraft = nil
+        expressionSuggestions = nil
+        expressionSuggestionsNotice = ""
+    }
+
+    func suggestExpression(_ draft: String) {
+        guard canSuggestExpressions, !expressionSuggestionsPending, draft.utf8.count <= 4096,
+              let sessionID, let stop = latestThreadStop, let thread = selectedThread, let frame = selectedFrame else { return }
+        retireExpressionSuggestions()
+        expressionSuggestionDraft = draft
+        if capabilities["expression_completions"] as? Bool != true {
+            var seen = Set<String>()
+            expressionSuggestions = variables.compactMap { $0["name"] as? String }
+                .filter { !$0.isEmpty && $0.hasPrefix(draft) && seen.insert($0).inserted }
+                .prefix(64).map { ExpressionSuggestion(label: $0, text: $0, start: 0, length: draft.utf16.count,
+                                                       selection_start: $0.utf16.count, selection_length: 0) }
+            return
+        }
+        let request = UUID().uuidString
+        expressionSuggestionRequest = NativeDebugEvaluation(id: request, stop: stop, thread: thread, frame: frame)
+        send(["op": "complete_expression", "session": sessionID, "stop": stop, "thread": thread, "frame": frame,
+              "request_id": request, "text": draft, "cursor": draft.utf16.count])
+    }
+
     private var disassemblyRequest: NativeDebugEvaluation?
     var disassemblyPending: Bool { disassemblyRequest != nil }
     private(set) var disassembly: [String]?
@@ -2569,6 +2643,7 @@ private struct NativeDebugFrameVariables:Decodable {
     }
     func select(_ frame:[String:Any],snapshot:UUID?=nil) {
         guard status=="paused",snapshot==nil || snapshot==frameSnapshot,let id=nativeDebugID(frame["id"]),frames.contains(where:{nativeDebugID($0["id"])==id}),threadRequest?.thread==nil,!refreshingPause,stackNotice.isEmpty else{return}
+        retireExpressionSuggestions()
         retireDisassembly()
         retireSmartStep()
         adapterSources.retire();clearVariableTree();selectedFrame=id;evaluations=[:];evaluationNotice="";frameRequest=nil;frameBusy=false;frameVariablesCurrent=false

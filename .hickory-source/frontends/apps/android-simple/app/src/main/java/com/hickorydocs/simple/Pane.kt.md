@@ -2984,7 +2984,8 @@ private class ConstructionDisclosure(val line: Int) {
     var runProfilesOpened by remember(buffer, buffer.sourceRevision) { mutableStateOf<Int?>(null) }
     var runRequest by remember(buffer) { mutableLongStateOf(0) }
     var construction by remember(buffer, recordedConstruction) { mutableStateOf<ConstructionDisclosure?>(null) }
-    var expression by remember(buffer) { mutableStateOf("") }
+    var expressionDraft by remember(buffer) { mutableStateOf(TextFieldValue("")) }
+    val expression = expressionDraft.text
     var expressionAssignment by remember(buffer, debug.sessionID) { mutableStateOf<String?>(null) }
     var condition by remember(buffer) { mutableStateOf("") }
     var functionName by remember(buffer, debug.sessionID) { mutableStateOf("") }
@@ -3504,7 +3505,37 @@ private class ConstructionDisclosure(val line: Int) {
                                     Row{WithDisabledReason(if (threadPage <= 0) "You’re on the first page." else null) { available -> TextButton(enabled = available,onClick={threadPage--}){Text("Previous threads")} };Text("${threadPage+1} / ${(reading.threads.size+63)/64}",fontSize=12.sp);WithDisabledReason(if ((threadPage+1)*64 >= reading.threads.size) "You’re on the last page." else null) { available -> TextButton(enabled = available,onClick={threadPage++}){Text("Next threads")} }}
                                     reading.threads.drop(threadPage*64).take(64).forEach{thread->WithDisabledReason(if (debug.threadBusy) "Wait for the debugger thread request to finish." else if (thread.id == reading.selected) "This thread is already selected." else null) { available -> TextButton(enabled = available,modifier=Modifier.semantics{selected=thread.id==reading.selected},onClick={debug.selectThread(reading,thread.id)}){Text((if(thread.id==reading.selected)"✓ " else "")+thread.name+" (#${thread.id})")} }}
                                 }
-                                OutlinedTextField(value = expression, onValueChange = { expression = it }, label = { Text("Expression") })
+                                OutlinedTextField(value = expressionDraft, onValueChange = {
+                                    if (it.text != expressionDraft.text || it.selection != expressionDraft.selection) {
+                                        debug.retireExpressionSuggestions()
+                                    }
+                                    expressionDraft = it
+                                }, label = { Text("Expression") }, singleLine = true)
+                                if (debug.canSuggestExpressions) {
+                                    TextButton(enabled = !debug.expressionSuggestionsPending,
+                                        onClick = { debug.suggestExpression(expression, expressionDraft.selection.end) }) {
+                                        Text(if (debug.expressionSuggestionsPending) "Reading suggestions…" else "Suggest")
+                                    }
+                                    if (debug.expressionSuggestionsNotice.isNotEmpty()) {
+                                        Text(debug.expressionSuggestionsNotice, fontSize = 12.sp)
+                                    }
+                                    debug.expressionSuggestions?.takeIf {
+                                        debug.expressionSuggestionDraft == (expression to expressionDraft.selection.end)
+                                    }?.let { rows ->
+                                        if (rows.isEmpty()) Text("No expression suggestions.", fontSize = 12.sp)
+                                        rows.forEach { option ->
+                                            TextButton(onClick = {
+                                                val end = option.start + option.length
+                                                if (end <= expression.length) {
+                                                    val text = expression.replaceRange(option.start, end, option.text)
+                                                    val start = option.start + option.selectionStart
+                                                    expressionDraft = TextFieldValue(text, TextRange(start, start + option.selectionLength))
+                                                }
+                                                debug.retireExpressionSuggestions()
+                                            }) { Text(option.label) }
+                                        }
+                                    }
+                                }
                                 Row { TextButton(onClick = { debug.evaluate(expression) }) { Text("= Evaluate") }; TextButton(onClick = { debug.evaluate(expression, true) }) { Text("◉ Watch") } }
                                 if (debug.canSetExpression) {
                                     val value = expressionAssignment
