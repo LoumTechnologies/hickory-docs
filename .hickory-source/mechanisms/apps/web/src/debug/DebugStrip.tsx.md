@@ -279,6 +279,8 @@ export interface DebugStripProps {
   capabilities: DebugCapabilities | null;
   frames: Frame[];
   variables?:Variable[];
+  editVariable?: (id: string, value: string) => void;
+  variableEditPending?: boolean;
   variableRoots?:import('./DebugValueTree').DebugValueNode[];
   valueNode?:(id:string)=>import('./DebugValueTree').DebugValueNode|null;
   valueHistory?:string[];valueNotice?:string|null;
@@ -388,8 +390,16 @@ The stepping buttons use a down arrow for movement within the current frame and 
 Run to Cursor and Force Run to Cursor take the current authored line from the retained editor at activation. It reuses the guarded Run to Line command, including the saved source proof and current stop. The debugger's floating menu leaves the editor viewport and selection in place.
 
 <storycode:copy id="f-09306f4ec1a5-DebugStrip">
-function DebugValueRow({node,read,expand,collapse}:{node:import('./DebugValueTree').DebugValueNode;read?:DebugStripProps['valueNode'];expand?:DebugStripProps['expandValue'];collapse?:DebugStripProps['collapseValue']}){
- return <div style={{marginLeft:node.depth?8:0}} data-debug-value-node={node.id}><code>{node.name} = {node.value.slice(0,4096)}{node.type?` · ${node.type}`:''}</code>{node.value.length>4096&&<small> Value abbreviated; debugger detail reading retains the reported value.</small>}{node.reference>0&&<button type="button" aria-label={`${node.expanded?'Collapse':'Expand'} value ${node.name}`} disabled={!!node.pending||!(node.expanded?collapse:expand)} title={!!node.pending ? "A read of this value is already in progress." : !(node.expanded?collapse:expand) ? "Refresh the current debugger stop to inspect this value." : undefined} onClick={()=>node.expanded?collapse?.(node.id):expand?.(node.id)}>{node.expanded?'−':'+'}</button>}{node.pending&&<p role="status">Reading children…</p>}{node.error&&<><p role="status">{node.error}</p><button type="button" onClick={()=>expand?.(node.id)}>Retry children of {node.name}</button></>}{node.expanded&&node.children?.length===0&&<p>No children reported.</p>}{node.expanded&&node.children?.map(id=>{const child=read?.(id);return child?<DebugValueRow key={id} node={child} read={read} expand={node.pending?undefined:expand} collapse={collapse}/>:null;})}</div>;
+function DebugValueRow({node,read,expand,collapse,edit,pending}:{edit?:DebugStripProps['editVariable'];pending?:boolean;node:import('./DebugValueTree').DebugValueNode;read?:DebugStripProps['valueNode'];expand?:DebugStripProps['expandValue'];collapse?:DebugStripProps['collapseValue']}){
+ const [draft, setDraft] = useState<string | null>(null);
+ return <div style={{marginLeft:node.depth?8:0}} data-debug-value-node={node.id}><code>{node.name} = {node.value.slice(0,4096)}{node.type?` · ${node.type}`:''}</code>{edit && node.writableContainer && (draft === null
+   ? <button type="button" disabled={pending} onClick={() => setDraft(node.value)}>Edit {node.name}</button>
+   : <span>
+       <input aria-label={`New value for ${node.name}`} maxLength={16384} value={draft}
+         onChange={event => setDraft(event.target.value)} />
+       <button type="button" disabled={pending} onClick={() => edit(node.id, draft)}>Set value</button>
+       <button type="button" onClick={() => setDraft(null)}>Cancel</button>
+     </span>)}{node.value.length>4096&&<small> Value abbreviated; debugger detail reading retains the reported value.</small>}{node.reference>0&&<button type="button" aria-label={`${node.expanded?'Collapse':'Expand'} value ${node.name}`} disabled={!!node.pending||!(node.expanded?collapse:expand)} title={!!node.pending ? "A read of this value is already in progress." : !(node.expanded?collapse:expand) ? "Refresh the current debugger stop to inspect this value." : undefined} onClick={()=>node.expanded?collapse?.(node.id):expand?.(node.id)}>{node.expanded?'−':'+'}</button>}{node.pending&&<p role="status">Reading children…</p>}{node.error&&<><p role="status">{node.error}</p><button type="button" onClick={()=>expand?.(node.id)}>Retry children of {node.name}</button></>}{node.expanded&&node.children?.length===0&&<p>No children reported.</p>}{node.expanded&&node.children?.map(id=>{const child=read?.(id);return child?<DebugValueRow key={id} node={child} read={read} expand={node.pending?undefined:expand} collapse={collapse} edit={edit} pending={pending}/>:null;})}</div>;
 }
 
 export function breakpointReadingPage(groups:NonNullable<DebugStripProps['breakpointIntentions']>,requested:number) {
@@ -669,7 +679,7 @@ export function DebugStrip(props: DebugStripProps) {
       )}
       {paused&&!props.threadSelecting&&!props.stackMessage&&!props.frameVariablesPending&&!props.frameVariablesMessage&&props.variableRoots===undefined&&props.variables!==undefined&&(props.selectedFrame===props.frames[0]?.id||props.capabilities?.frame_locals)&&<section aria-label="Selected-frame locals"><strong>Selected-frame locals</strong>{props.variables.length?<pre>{props.variables.slice(0,512).map(variable=>{const type=variable.type_name??variable.type;return `${variable.name} = ${variable.value}${type?` · ${type}`:''}`;}).join('\n')}</pre>:<p>No variables reported for this frame.</p>}{props.variables.length>512&&<p>Showing the first 512 of {props.variables.length} reported variables.</p>}</section>}
       {props.valueNotice&&<p role="status">{props.valueNotice}</p>}
-      {paused&&!props.threadSelecting&&props.variableRoots!==undefined&&<section aria-label="Selected-frame values">{props.variableRoots.length?props.variableRoots.map(node=><DebugValueRow key={node.id} node={node} read={props.valueNode} expand={props.expandValue} collapse={props.collapseValue}/>):<p>{props.frameVariablesPending?'Reading selected-frame locals…':props.frameVariablesMessage?'Selected-frame values unavailable.':'No values reported for this frame.'}</p>}</section>}
+      {paused&&!props.threadSelecting&&props.variableRoots!==undefined&&<section aria-label="Selected-frame values">{props.variableRoots.length?props.variableRoots.map(node=><DebugValueRow key={node.id} node={node} read={props.valueNode} expand={props.expandValue} collapse={props.collapseValue} edit={props.editVariable} pending={props.variableEditPending}/>):<p>{props.frameVariablesPending?'Reading selected-frame locals…':props.frameVariablesMessage?'Selected-frame values unavailable.':'No values reported for this frame.'}</p>}</section>}
       {!!props.valueHistory?.length&&<details><summary>Previous values · historical</summary><pre>{props.valueHistory.join('\n')}</pre></details>}
       {paused&&props.frames.length>0&&props.selectedFrame!==props.frames[0]?.id&&!props.capabilities?.frame_locals&&<p>Local variables are not reported for this frame; use an explicit watch or expression.</p>}
       {/* The adapter's OWN exception filters. Never a list written here:

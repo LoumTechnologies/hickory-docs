@@ -387,6 +387,14 @@ pub enum Response {
         request_id: String,
         names: Vec<String>,
     },
+    VariableSet {
+        session: String,
+        stop: u64,
+        thread: i64,
+        frame: i64,
+        request_id: Option<String>,
+        variable: hick_dap::Variable,
+    },
     ExceptionInfo {
         session: String,
         stop: u64,

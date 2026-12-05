@@ -119,6 +119,8 @@ export interface DebugSession {
   valueNode?:(id:string)=>DebugValueNode|null;
   valueHistory?:string[];
   valueNotice?:string|null;
+  editVariable?: (id: string, value: string) => void;
+  variableEditPending?: boolean;
   expandValue?:(id:string)=>void;
   collapseValue?:(id:string)=>void;
   closeValues?:()=>void;
@@ -508,6 +510,9 @@ export function useDebuggerOver(client: DebugClient | null, docPath: string, ini
   const [, renderEventEpoch] = useState(0);
   const [reading, setReading] = useState<import("./observations").ObservationReading | null>(null);
   const [observationScope,setObservationScope]=useState<import("./observations").ObservationScope|null>(null),scopeRef=useRef<import("./observations").ObservationScope|null>(null),pendingReadings=useRef(new Map<string,import("./observations").ObservationReading>());
+  const variableEdit = useRef<(DebugValueScope & { id: string; name: string }) | null>(null);
+  const [variableEditPending, setVariableEditPending] = useState(false);
+  function retireVariableEdit() { variableEdit.current = null; setVariableEditPending(false); }
   const exceptionStop = useRef(false);
   const exceptionRequest = useRef<{ id: string; stop: number; thread: number } | null>(null);
   const [exception, setException] = useState<{ pending: boolean; details: ExceptionDetails | null; failure: string | null } | null>(null);
@@ -609,7 +614,7 @@ export function useDebuggerOver(client: DebugClient | null, docPath: string, ini
     if(next!=="running"&&pauseTicket.current){pauseTicket.current=null;setPausePending(false);}statusRef.current=next;setStatus(next);if(sessionRef.current&&testHistory.current.has(sessionRef.current))publishTest(sessionRef.current,next);}
   function observationKey(scope:import("./observations").ObservationScope){return JSON.stringify([scope.session??null,scope.run,scope.stop,scope.frame,scope.invocation]);}
   function retireObservationScope(){scopeRef.current=null;setObservationScope(null);pendingReadings.current.clear();}
-  function retireFrameRead(){retireExceptionRead();retireSmartStep();adapterSource.retire();frameRead.current=null;setFrameVariablesPending(false);setFrameVariablesMessage(null);}
+  function retireFrameRead(){retireVariableEdit();retireExceptionRead();retireSmartStep();adapterSource.retire();frameRead.current=null;setFrameVariablesPending(false);setFrameVariablesMessage(null);}
   function retireEvaluations(){evaluationRequests.current.clear();latestEvaluation.current.clear();for(const resolve of pendingValues.current.values())resolve(null);pendingValues.current.clear();setLastValue(null);}
   const currentRows=(source=uri)=>breakpointModel.rows(source,sourceReadings.current.get(source)??null,sessionRef.current,runHashes.current.get(source)??null) as HeldBreakpoint[];
   function repaintBreakpoints(){setBreakpoints(currentRows());holdSources(Object.fromEntries(breakpointModel.sources().filter(source=>source!==uri).map(source=>[source,currentRows(source)])));paintPolicy(value=>value+1);}
@@ -791,6 +796,14 @@ export function useDebuggerOver(client: DebugClient | null, docPath: string, ini
           const source=event.source||uri;if(breakpointModel.admit(source,event.session,event.request_id,event.source_hash,event.breakpoints)){if(typeof event.source_hash==='string')runHashes.current.set(source,event.source_hash);const proof=breakpointModel.acceptedProof(source);if(proof)runProofs.current.set(source,proof);repaintBreakpoints();}break;
         }
         case "adapter_source": {void adapterSource.accept(event);break;}
+        case "variable_set": {
+          const held = variableEdit.current;
+          if (!held || event.request_id !== held.id || event.session !== held.session ||
+              event.stop !== held.stop || event.thread !== held.thread || event.frame !== held.frame ||
+              event.variable?.name !== held.name) break;
+          retireVariableEdit();
+          break;
+        }
         case "exception_info": {
           const held = exceptionRequest.current, scope = threadModel.scope;
           if (!held || statusRef.current !== "paused" || !exceptionStop.current || threadModel.selecting ||
@@ -913,6 +926,13 @@ export function useDebuggerOver(client: DebugClient | null, docPath: string, ini
           if(event.about==='source'){adapterSource.failed(event.session,event.request_id,event.message);break;}
           if(!event.session&&pendingTest.current?.request===event.request_id)rejectTest(Error(event.message));
           if(event.about==='children'){if(valueTree.fail(event.request_id,event.message))refreshTree();break;}
+          if (event.about === "set_variable") {
+            if (variableEdit.current && event.request_id === variableEdit.current.id) {
+              retireVariableEdit();
+              setMessage(event.message);
+            }
+            break;
+          }
           if (event.about === "exception_info") {
             if (exceptionRequest.current && event.request_id === exceptionRequest.current.id) {
               exceptionRequest.current = null;
@@ -1183,6 +1203,19 @@ export function useDebuggerOver(client: DebugClient | null, docPath: string, ini
   const jumpTo=useCallback((line:number)=>moveDebug('jump',line),[client,uri]);
   const runTo=useCallback((line:number,force?:boolean)=>moveDebug('run_to',line,force),[client,uri]);
   const refreshState=useCallback(()=>{const session=sessionRef.current;if(!client||!session||statusRef.current!=='unconfirmed'||refreshTicket.current)return;const request_id=crypto.randomUUID();refreshTicket.current=request_id;client.state(session,undefined,{request_id});setMessage('Reading an actual queued stop; the previous pause remains historical until confirmed.');},[client]);
+  const editVariable = useCallback((id: string, value: string) => {
+    const scope = valueScope(), node = valueTree.writable(id);
+    if (!client || !scope || !node?.writableContainer || variableEdit.current ||
+        !capabilitiesRef.current?.set_variable || node.scope.session !== scope.session ||
+        node.scope.stop !== scope.stop || node.scope.thread !== scope.thread || node.scope.frame !== scope.frame) return;
+    if (new TextEncoder().encode(value).length > 16_384) { setMessage("Variable edit exceeds 16 KiB."); return; }
+    const request_id = crypto.randomUUID();
+    variableEdit.current = { ...scope, id: request_id, name: node.name };
+    setVariableEditPending(true);
+    client.setVariable(scope.session, node.writableContainer, node.name, value,
+      { stop: scope.stop, thread: scope.thread, frame: scope.frame, request_id });
+  }, [client, valueTree, threadModel]);
+
   const expandValue=useCallback((id:string)=>{const scope=valueScope();if(!client||!scope)return;const request=valueTree.expand(id);refreshTree();if(request)client.children(request.session,request.reference,{stop:request.stop,thread:request.thread,frame:request.frame,request_id:request.request_id});},[client]);
   const collapseValue=useCallback((id:string)=>{valueTree.collapse(id);refreshTree();},[]);
   const closeValues=useCallback(()=>{if(valueTree.closeInspection())refreshTree();},[]);
@@ -1316,7 +1349,7 @@ export function useDebuggerOver(client: DebugClient | null, docPath: string, ini
       launchNotices,breakpointRows:()=>currentRows(),capturedBreakpointIntents:capturedIntents,
       breakpointNotice:breakpointModel.notice(uri,sourceReadings.current.get(uri)??null,sessionRef.current,runHashes.current.get(uri)??null),
       breakpointIntentions:[...breakpointModel.archived.map(intent=>({...intent,historical:true})),...breakpointModel.sources().map(source=>({source,marks:breakpointModel.desired(source),namespace:breakpointModel.captured(source)?.reading.namespace??null,hash:breakpointModel.acceptedProof(source)?.hash??null,historical:false}))],
-      variableRoots:valueTree.roots(),valueNode:(id:string)=>valueTree.node(id),valueHistory:[...valueTree.historical],valueNotice:valueTree.notice,expandValue,collapseValue,closeValues,refreshState,positionSourceBound:primaryBound(),
+      variableRoots:valueTree.roots(),valueNode:(id:string)=>valueTree.node(id),valueHistory:[...valueTree.historical],valueNotice:valueTree.notice,editVariable:capabilities?.set_variable?editVariable:undefined,variableEditPending,expandValue,collapseValue,closeValues,refreshState,positionSourceBound:primaryBound(),
       reading,
       status,
       message,
@@ -1368,7 +1401,7 @@ export function useDebuggerOver(client: DebugClient | null, docPath: string, ini
     [
       exception,readExceptionInfo,functionNames,functionPending,replaceFunctionBreakpoints,
       adapterSourceVersion,adapterSource,readAdapterSource,readSmartStep,chooseSmartStep,smartTargets,smartPending,
-      testEpoch,startSourceTest,cancelSourceTestStart,releaseSourceTest,launchNotices,treeRevision,expandValue,collapseValue,closeValues,refreshState,threadRevision,readThreads,selectThread,frameVariablesPending,frameVariablesMessage,stackMessage,historicalFrames,observationScope,captureFrame,
+      testEpoch,startSourceTest,cancelSourceTestStart,releaseSourceTest,launchNotices,treeRevision,editVariable,variableEditPending,expandValue,collapseValue,closeValues,refreshState,threadRevision,readThreads,selectThread,frameVariablesPending,frameVariablesMessage,stackMessage,historicalFrames,observationScope,captureFrame,
       reading,
       status,
       message,
@@ -1687,6 +1720,35 @@ describe("the debugger, over the socket", () => {
     await settle(() => socket.deliver({ ...wire, event: "function_breakpoints", names }));
     expect(hook.result.current.functionBreakpoints?.names).toEqual(names);
     expect(hook.result.current.functionBreakpoints?.pending).toBe(false);
+  });
+
+  it("sends a variable edit with the reported container and current pause", async () => {
+    const { socket, hook } = open();
+    await settle(() => hook.result.current.start());
+    await settle(() => socket.deliver(STARTED));
+    const writable = { ...STOPPED.variables[0], writable_container: 19 };
+    await settle(() => socket.deliver({ ...STOPPED, variables: [writable] }));
+    const node = hook.result.current.variableRoots?.[0];
+    expect(node?.writableContainer).toBe(19);
+    await settle(() => hook.result.current.editVariable?.(node!.id, "83"));
+    const held = socket.sent.at(-1) as { request_id: string };
+    expect(held).toMatchObject({
+      op: "set_variable", session: "dbg-0", stop: 1, thread: 1, frame: 2,
+      name: "quantity", container: 19, value: "83",
+    });
+    await settle(() => socket.deliver({
+      ...held, event: "variable_set", request_id: "stale", variable: { ...writable, value: "83" },
+    }));
+    expect(hook.result.current.variableEditPending).toBe(true);
+    await settle(() => socket.deliver({
+      ...held, event: "variable_set", variable: { ...writable, value: "83" },
+    }));
+    expect(hook.result.current.variableEditPending).toBe(false);
+    await settle(() => socket.deliver({ ...STOPPED, stop: 2, variables: [{ ...writable, value: "83" }] }));
+    expect(hook.result.current.variableRoots?.[0].value).toBe("83");
+    const count = socket.sent.length;
+    await settle(() => hook.result.current.editVariable?.(node!.id, "10"));
+    expect(socket.sent).toHaveLength(count);
   });
 
   it("reads exception details only for the current exception pause", async () => {

@@ -236,6 +236,35 @@ describe("the debugger, over the socket", () => {
     expect(hook.result.current.functionBreakpoints?.pending).toBe(false);
   });
 
+  it("sends a variable edit with the reported container and current pause", async () => {
+    const { socket, hook } = open();
+    await settle(() => hook.result.current.start());
+    await settle(() => socket.deliver(STARTED));
+    const writable = { ...STOPPED.variables[0], writable_container: 19 };
+    await settle(() => socket.deliver({ ...STOPPED, variables: [writable] }));
+    const node = hook.result.current.variableRoots?.[0];
+    expect(node?.writableContainer).toBe(19);
+    await settle(() => hook.result.current.editVariable?.(node!.id, "83"));
+    const held = socket.sent.at(-1) as { request_id: string };
+    expect(held).toMatchObject({
+      op: "set_variable", session: "dbg-0", stop: 1, thread: 1, frame: 2,
+      name: "quantity", container: 19, value: "83",
+    });
+    await settle(() => socket.deliver({
+      ...held, event: "variable_set", request_id: "stale", variable: { ...writable, value: "83" },
+    }));
+    expect(hook.result.current.variableEditPending).toBe(true);
+    await settle(() => socket.deliver({
+      ...held, event: "variable_set", variable: { ...writable, value: "83" },
+    }));
+    expect(hook.result.current.variableEditPending).toBe(false);
+    await settle(() => socket.deliver({ ...STOPPED, stop: 2, variables: [{ ...writable, value: "83" }] }));
+    expect(hook.result.current.variableRoots?.[0].value).toBe("83");
+    const count = socket.sent.length;
+    await settle(() => hook.result.current.editVariable?.(node!.id, "10"));
+    expect(socket.sent).toHaveLength(count);
+  });
+
   it("reads exception details only for the current exception pause", async () => {
     const { socket, hook } = open();
     await settle(() => hook.result.current.start());

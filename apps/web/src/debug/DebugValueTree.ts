@@ -1,6 +1,6 @@
 import type {Variable} from './client';
 export interface DebugValueScope {session:string;stop:number;thread:number;frame:number}
-export interface DebugValueNode {id:string;slot:string;name:string;value:string;type:string|null;reference:number;scope:DebugValueScope;parent:string|null;depth:number;expanded:boolean;pending:string|null;error:string|null;children:string[]|null}
+export interface DebugValueNode {id:string;slot:string;name:string;value:string;type:string|null;reference:number;writableContainer?:number;scope:DebugValueScope;parent:string|null;depth:number;expanded:boolean;pending:string|null;error:string|null;children:string[]|null}
 export interface DebugChildrenRequest extends DebugValueScope {reference:number;request_id:string;node:string}
 const equalScope=(a:DebugValueScope|null,b:DebugValueScope)=>!!a&&a.session===b.session&&a.stop===b.stop&&a.thread===b.thread&&a.frame===b.frame;
 const validReference=(value:unknown):value is number=>typeof value==='number'&&Number.isSafeInteger(value)&&value>=0;
@@ -14,7 +14,7 @@ export class DebugValueTree {
  private visible(id:string):boolean {let node=this.nodes.get(id);if(!node)return false;for(let depth=0;node.parent!==null;depth++){if(depth>12)return false;const parent=this.nodes.get(node.parent);if(!parent?.expanded||parent.pending!==null||!parent.children?.includes(node.id))return false;node=parent;}return this.slots.get(node.slot)?.includes(node.id)??false;}
  setScope(scope:DebugValueScope){if(!equalScope(this.scope,scope)){this.retire();this.scope={...scope};}}
  retire(){if(this.nodes.size)this.historical=[...this.nodes.values()].filter(node=>this.visible(node.id)).slice(0,512).map(node=>`${'  '.repeat(node.depth)}${node.name} = ${node.value}`).map(text=>text.slice(0,4096));this.scope=null;this.nodes.clear();this.slots.clear();this.pending.clear();this.notice=null;}
- closeInspection():boolean {const scope=this.scope;if(!scope)return false;const roots=this.roots(),slots=new Map<string,Variable[]>();for(const node of roots){const rows=slots.get(node.slot)??[];rows.push({name:node.name,value:node.value,type_name:node.type,variables_reference:node.reference});slots.set(node.slot,rows);}this.retire();this.setScope(scope);for(const [slot,rows] of slots)this.replace(slot,scope,rows);return true;}
+ closeInspection():boolean {const scope=this.scope;if(!scope)return false;const roots=this.roots(),slots=new Map<string,Variable[]>();for(const node of roots){const rows=slots.get(node.slot)??[];rows.push({name:node.name,value:node.value,type_name:node.type,variables_reference:node.reference,writable_container:node.writableContainer});slots.set(node.slot,rows);}this.retire();this.setScope(scope);for(const [slot,rows] of slots)this.replace(slot,scope,rows);return true;}
  private drop(id:string){const node=this.nodes.get(id);if(!node)return;for(const child of node.children??[])this.drop(child);for(const [request,value] of this.pending)if(value.node===id)this.pending.delete(request);this.nodes.delete(id);}
  remove(slot:string){for(const id of this.slots.get(slot)??[])this.drop(id);this.slots.delete(slot);}
  replace(slot:string,scope:DebugValueScope,variables:readonly Variable[]):boolean {
@@ -22,7 +22,11 @@ export class DebugValueTree {
   const previous=[...this.nodes.values()].filter(node=>node.slot===slot).length;if(this.nodes.size-previous+variables.length>16384){this.notice='Reported value roots exceed the inspection budget.';return false;}this.remove(slot);
   const roots=variables.map(variable=>this.make(slot,scope,variable,null,0));this.slots.set(slot,roots);this.notice=null;return true;
  }
- private make(slot:string,scope:DebugValueScope,variable:Variable,parent:string|null,depth:number):string {const id=`value-${++this.serial}-${crypto.randomUUID()}`;this.nodes.set(id,{id,slot,name:variable.name,value:variable.value,type:variable.type_name??variable.type??null,reference:variable.variables_reference,scope:{...scope},parent,depth,expanded:false,pending:null,error:null,children:null});return id;}
+ private make(slot:string,scope:DebugValueScope,variable:Variable,parent:string|null,depth:number):string {const id=`value-${++this.serial}-${crypto.randomUUID()}`;this.nodes.set(id,{id,slot,name:variable.name,value:variable.value,type:variable.type_name??variable.type??null,reference:variable.variables_reference,writableContainer:validReference(variable.writable_container)&&variable.writable_container>0?variable.writable_container:undefined,scope:{...scope},parent,depth,expanded:false,pending:null,error:null,children:null});return id;}
+ writable(id: string): DebugValueNode | null {
+  const node = this.nodes.get(id);
+  return node?.writableContainer && equalScope(this.scope, node.scope) && this.visible(id) ? this.copy(node) : null;
+ }
  expand(id:string):DebugChildrenRequest|null {
   const node=this.nodes.get(id);if(!node||!this.scope||!equalScope(this.scope,node.scope)||!this.visible(id)||node.reference<=0||node.pending)return null;
   if(node.depth>=12){node.error='Maximum value inspection depth reached.';return null;}

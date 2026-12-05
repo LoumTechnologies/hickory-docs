@@ -209,6 +209,12 @@ async fn a_breakpoint_on_a_csharp_document_line_stops_inside_the_assembly() {
         .await
         .expect("evaluating in the stopped frame");
     assert_eq!(value.value, "3", "argument read from the real frame");
+    let locals = session.variables(top.id).await.unwrap();
+    let quantity = locals.iter().find(|local| local.name == "quantity").unwrap();
+    let container = quantity.writable_container.expect("adapter-reported writable local container");
+    let updated = session.set_variable(container, "quantity", "9").await.unwrap();
+    assert_eq!(updated.value, "9");
+    assert_eq!(session.evaluate("quantity", Some(top.id), "watch").await.unwrap().value, "9");
 
     // The promotion: netcoredbg sent a `breakpoint` event when the module
     // loaded, and the status the app reads has moved from pending to bound.

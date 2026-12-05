@@ -76,6 +76,7 @@ export interface Variable {
   /** Retained browser interpreter/legacy variable spelling. */
   type?: string | null;
   variables_reference: number;
+  writable_container?: number;
 }
 
 /** What this adapter can do. Every control is gated on one of these. */
@@ -125,6 +126,7 @@ export interface ExceptionDetails {
 }
 
 export type DebugEvent =
+  | { event: "variable_set"; session: string; stop: number; thread: number; frame: number; request_id: string; variable: Variable }
   | { event: "exception_info"; session: string; stop: number; thread: number; request_id: string; details: ExceptionDetails }
   | { event: "function_breakpoints"; session: string; request_id: string; names: string[] }
   | { event: "step_targets"; session: string; stop: number; thread: number; frame: number; request_id: string; targets: StepTarget[] }
@@ -412,8 +414,9 @@ export class DebugClient {
     this.send({ op: "exception_breakpoints", session, filters });
   }
 
-  setVariable(session: string, container: number, name: string, value: string) {
-    this.send({ op: "set_variable", session, container, name, value });
+  setVariable(session: string, container: number, name: string, value: string,
+    scope: { stop: number; thread: number; frame: number; request_id: string }) {
+    this.send({ op: "set_variable", session, container, name, value, ...scope });
   }
 
   pause(session: string, request_id: string) {

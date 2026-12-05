@@ -319,6 +319,9 @@ pub struct Variable {
     /// Non-zero when this value has children to expand, lazily.
     #[serde(default)]
     pub variables_reference: i64,
+    /// Positive adapter container from the variables response, when writable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub writable_container: Option<i64>,
 }
 /// How the debuggee ended.
 ///
@@ -1262,6 +1265,11 @@ impl Session {
             .context("Adapter returned no valid variable list")?
             .iter()
             .map(|v| Variable {
+                writable_container: (self.capabilities.set_variable && variables_reference > 0 &&
+                    v.get("name").and_then(Value::as_str).is_some_and(|name| !name.is_empty()) &&
+                    !v.pointer("/presentationHint/attributes").and_then(Value::as_array)
+                        .is_some_and(|attrs| attrs.iter().any(|attr| attr == "readOnly")))
+                    .then_some(variables_reference),
                 name: v
                     .get("name")
                     .and_then(Value::as_str)
@@ -1300,6 +1308,7 @@ impl Session {
         let body = self.adapter.request("evaluate", args).await?;
         Ok(Variable {
             name: expression.to_string(),
+            writable_container: None,
             value: body
                 .get("result")
                 .and_then(Value::as_str)
@@ -1498,6 +1507,7 @@ impl Session {
             .await?;
         Ok(Variable {
             name: name.to_string(),
+            writable_container: Some(container),
             value: body
                 .get("value")
                 .and_then(Value::as_str)

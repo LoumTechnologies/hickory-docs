@@ -2490,6 +2490,8 @@ Smart Step Into adds a call list to the reported stack. Refreshing the list reti
 
 Exception details are read on demand from the thread that actually reported the exception stop. A later selected thread or older stop cannot issue that read.
 
+Variable edits require the exact writable container and name from a reported value in the current frame. Editing refreshes the observation and retires the old writable values.
+
 <storycode:copy id="debugger-published-stack-churn">
 #[cfg(unix)]
 #[tokio::test]
@@ -2525,7 +2527,7 @@ while line := sys.stdin.buffer.readline():
         print(json.dumps([command, args]), file=out)
     body = {}
     if command == "initialize":
-        body = {"supportsStepInTargetsRequest": True, "supportsConfigurationDoneRequest": True, "supportsExceptionInfoRequest": True}
+        body = {"supportsStepInTargetsRequest": True, "supportsConfigurationDoneRequest": True, "supportsExceptionInfoRequest": True, "supportsSetVariable": True}
     elif command == "exceptionInfo":
         assert args == {"threadId": 7}, args
         body = {"exceptionId": "FixtureError", "breakMode": "always", "details": {"message": "fixture failure"}}
@@ -2546,6 +2548,9 @@ while line := sys.stdin.buffer.readline():
     elif command == "scopes":
         assert args["frameId"] in (top, 0), args
         body = {"scopes": [{"name": "Locals", "variablesReference": 10}]}
+    elif command == "setVariable":
+        assert args == {"variablesReference": 10, "name": "marker", "value": "83"}, args
+        body = {"value": "83"}
     elif command == "variables":
         assert args["variablesReference"] in (10, 11), args
         body = {"variables": [{"name": "marker", "value": "41", "variablesReference": 11}]}
@@ -2680,6 +2685,21 @@ while line := sys.stdin.buffer.readline():
     let before = wire();
     event(&registry, root.path(), smart("replayed", Some(("second-list", 22))), "failed").await;
     assert_eq!(wire(), before, "movement retires its target inventory");
+    let stop = stepped["stop"].as_u64().unwrap();
+    let frame = stepped["frames"][0]["id"].as_i64().unwrap();
+    assert_eq!(stepped["variables"][0]["writable_container"], 10);
+    let change = |stop, container, name: &str| json!({
+        "op": "set_variable", "session": id, "stop": stop, "thread": 8, "frame": frame,
+        "request_id": "write-value", "container": container, "name": name, "value": "83",
+    });
+    event(&registry, root.path(), change(stop, 11, "marker"), "failed").await;
+    event(&registry, root.path(), change(stop, 10, "invented"), "failed").await;
+    assert_eq!(wire(), before, "only a published container and name pair can be edited");
+    let changed = event(&registry, root.path(), change(stop, 10, "marker"), "variable_set").await;
+    assert_eq!(changed["variable"]["value"], "83");
+    let before = wire();
+    event(&registry, root.path(), change(stop, 10, "marker"), "failed").await;
+    assert_eq!(wire(), before, "the refreshed pause retires its previous writable values");
     assert!(registry.reap(&id).await);
 }
 </storycode:copy>

@@ -122,13 +122,19 @@ impl PublishedStepTargets {
     }
 }
 
+#[derive(Default, Clone)]
+pub struct PublishedValues {
+    references: std::collections::HashSet<i64>,
+    writable: std::collections::HashSet<(i64, String)>,
+}
+
 pub struct Live {
     /// Exact frames from the last interactive stopped response.
     pub published_stack: Mutex<Option<PublishedStack>>,
     /// Positive references actually reported in the current stopped stack.
     pub adapter_sources: Mutex<HashMap<(u64, i64, i64), i64>>,
     pub breakpoint_intents: std::sync::Mutex<HashMap<String, BreakpointIntent>>,
-    pub value_references: Mutex<HashMap<(u64, i64, i64), std::collections::HashSet<i64>>>,
+    pub value_references: Mutex<HashMap<(u64, i64, i64), PublishedValues>>,
     pub source_aliases: Vec<String>,
     pub operation: Arc<Mutex<()>>,
     pub breakpoint_operation: Mutex<()>,
@@ -175,22 +181,37 @@ impl Live {
             table.contains_key(&(stop, thread, frame)) || table.len() < 64,
             "Variable frame budget exceeded. Resume or restart the debugger before reading more frames."
         );
-        let known = table.entry((stop, thread, frame)).or_default();
+        let key = (stop, thread, frame);
+        let mut known = table.get(&key).cloned().unwrap_or_default();
         for value in values {
             anyhow::ensure!(
                 (0..=i32::MAX as i64).contains(&value.variables_reference),
                 "Adapter reported an invalid variable reference. Read this frame again."
             );
             if value.variables_reference > 0 {
-                known.insert(value.variables_reference);
+                known.references.insert(value.variables_reference);
+            }
+            if let Some(container) = value.writable_container {
+                anyhow::ensure!((1..=i32::MAX as i64).contains(&container), "Adapter reported an invalid variable container");
+                known.writable.insert((container, value.name.clone()));
             }
         }
         anyhow::ensure!(
-            known.len() <= 16384,
+            known.references.len() <= 16384 && known.writable.len() <= 16384,
             "Variable reference budget exceeded. Resume or restart before expanding more values."
         );
+        table.insert(key, known);
         Ok(())
     }
+    pub async fn require_writable_variable(
+        &self, stop: u64, thread: i64, frame: i64, container: i64, name: &str,
+    ) -> Result<()> {
+        anyhow::ensure!(self.value_references.lock().await.get(&(stop, thread, frame))
+            .is_some_and(|values| values.writable.contains(&(container, name.to_owned()))),
+            "Variable was not reported as writable in this stopped frame. Read its current value first.");
+        Ok(())
+    }
+
     pub async fn require_reference(
         &self,
         stop: u64,
@@ -205,7 +226,7 @@ impl Live {
                     .lock()
                     .await
                     .get(&(stop, thread, frame))
-                    .is_some_and(|values| values.contains(&reference)),
+                    .is_some_and(|values| values.references.contains(&reference)),
             "Variable reference was not reported in this stopped frame. Read its locals or evaluate the expression again."
         );
         Ok(())

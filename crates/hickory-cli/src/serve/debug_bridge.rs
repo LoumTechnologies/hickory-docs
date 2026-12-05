@@ -1094,14 +1094,21 @@ async fn handle_inner(
             let frame = observed_frame(&live, stop, thread, frame)
                 .await
                 .map_err(|e| (Some(session.clone()), e))?;
-            live.require_reference(stop, thread, frame, container)
+            live.require_writable_variable(stop, thread, frame, container, &name)
                 .await
                 .map_err(|e| (Some(session.clone()), e))?;
-            live.session
+            if value.len() > 16_384 {
+                return Err((Some(session), anyhow::anyhow!("Variable edit exceeds 16 KiB")));
+            }
+            let variable = live.session
                 .set_variable(container, &name, &value)
                 .await
                 .map_err(|e| (Some(session.clone()), e))?;
-            Ok(position(root, &session, &live).await)
+            let mut replies = vec![Response::VariableSet {
+                session: session.clone(), stop, thread, frame, request_id, variable,
+            }];
+            replies.extend(position(root, &session, &live).await);
+            Ok(replies)
         }
 
         Request::FunctionBreakpoints { session, request_id, names } => {
@@ -1380,7 +1387,7 @@ pub fn describe() -> Value {
         ],
         "responses": [
             "started", "stopped", "breakpoints", "breakpoints_muted", "value", "children",
-            "finished", "ended", "failed", "build", "test_preparing", "reading", "threads", "frame_variables", "step_targets", "function_breakpoints", "exception_info"
+            "finished", "ended", "failed", "build", "test_preparing", "reading", "threads", "frame_variables", "step_targets", "function_breakpoints", "exception_info", "variable_set"
         ],
     })
 }
