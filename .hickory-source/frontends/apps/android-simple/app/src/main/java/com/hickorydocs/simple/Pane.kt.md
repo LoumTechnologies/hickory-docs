@@ -1794,6 +1794,12 @@ splits or the user focuses another editor. Long labels yield to retry controls.
 
 Load recorded authorship independently of Compose text input. The status bar can stack its counts in a narrow pane. The output transformation fades a recorded agent range after projection into display coordinates, while preserving the syntax token colors.
 
+Document status displays directional specification metrics in a floating
+Android menu. The selected metric identifies behaviors and requirements.
+The reader can follow graph relationships or open a saved passage. The
+touch navigation rechecks its evidence while the underlying editor retains
+ownership of text and drafts.
+
 <ui:copy id="simple-0d1e071614-1">
 @Composable internal fun PaneStatusBar(content: @Composable RowScope.() -> Unit = {}) {
     Box(Modifier.fillMaxWidth().heightIn(min = 26.dp).background(MaterialTheme.colorScheme.surfaceContainer)) {
@@ -1844,12 +1850,210 @@ private inline fun List<IntRange>.partitionPoint(before: (IntRange) -> Boolean):
 @Composable private fun RecordedAuthorshipLegend(buffer: DocumentBuffer) {
     val reading = buffer.currentAuthorship
     val total = reading?.total ?: remember(buffer.sourceRevision) { buffer.text.count { it == '\n' } + 1 }
-    val human = "${reading?.human ?: 0}/$total lines human authored"
-    val agent = "${reading?.agent ?: 0}/$total lines AI authored"
-    Column(Modifier.semantics(mergeDescendants = true) {}, verticalArrangement = Arrangement.Center) {
+    val human = "${reading?.human ?: 0}/$total human"
+    val agent = "${reading?.agent ?: 0}/$total AI"
+    Column(Modifier.clearAndSetSemantics {
+        contentDescription = human + " authored lines, " + agent + " authored lines"
+    }, verticalArrangement = Arrangement.Center) {
         PaneStatusText(human)
         Text(agent, color = androidx.compose.material3.LocalContentColor.current.copy(alpha = recordedAgentOpacity),
             fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+    }
+}
+
+private data class CoveragePassage(
+    val path: String, val first: Int, val last: Int, val hash: String, val prompt: RecordedPrompt?,
+) {
+    fun matches(source: String): Boolean {
+        if (prompt != null) return prompt.matches(source)
+        val lines = Regex("[^\n]*\n|[^\n]+$").findAll(source).drop(first - 1).take(last - first + 1).toList()
+        return lines.size == last - first + 1 && debugHash(lines.joinToString("") { it.value }) == hash
+    }
+}
+
+private data class SpecificationCoverageNode(
+    val id: String, val title: String, val passage: CoveragePassage?, val anchorState: String,
+)
+
+private data class SpecificationCoverageEdge(
+    val from: String, val to: String, val relationship: String, val claim: String, val reason: String, val anchorState: String,
+)
+
+private data class SpecificationCoverageMetric(
+    val covered: List<String>, val uncovered: List<String>, val unknown: List<String>,
+) {
+    val rows get() = uncovered.map { it to "uncovered" } + unknown.map { it to "unknown" } + covered.map { it to "covered" }
+
+    fun title(name: String): String {
+        val ratio = "$name ${covered.size}/${covered.size + uncovered.size}"
+        return if (unknown.isEmpty()) ratio else "$ratio · ${unknown.size} unknown"
+    }
+}
+
+private data class SpecificationCoverageReading(
+    val requirements: SpecificationCoverageMetric, val specification: SpecificationCoverageMetric,
+    val nodes: Map<String, SpecificationCoverageNode>, val edges: List<SpecificationCoverageEdge>,
+)
+
+private fun specificationCoverage(raw: org.json.JSONObject): SpecificationCoverageReading? {
+    if (raw.getString("state") == "undeclared") return null
+    fun metric(key: String): SpecificationCoverageMetric {
+        val value = raw.getJSONObject(key)
+        fun ids(bucket: String): List<String> {
+            val array = value.getJSONArray(bucket)
+            return List(array.length(), array::getString)
+        }
+        return SpecificationCoverageMetric(ids("covered"), ids("uncovered"), ids("unknown"))
+    }
+    fun passage(value: org.json.JSONObject): CoveragePassage? = when (value.getString("type")) {
+        "prompt" -> promptRef(value, "prompt")?.let { CoveragePassage(it.session, it.line, it.line, "", it) }
+        "passage" -> {
+            val lines = value.getJSONArray("lines")
+            val first = lines.getInt(0)
+            val last = lines.getInt(1)
+            if (first < 1 || last < first) null
+            else CoveragePassage(value.getString("path"), first, last, value.getString("sha256"), null)
+        }
+        else -> null
+    }
+
+    val nodeArray = raw.getJSONArray("nodes")
+    val nodes = List(nodeArray.length()) { index ->
+        val item = nodeArray.getJSONObject(index)
+        val node = item.getJSONObject("node")
+        SpecificationCoverageNode(node.getString("id"), node.getString("title"),
+            node.optJSONObject("anchor")?.let(::passage), item.getString("anchor_state"))
+    }.associateBy { it.id }
+    val edgeArray = raw.getJSONArray("edges")
+    val edges = List(edgeArray.length()) { index ->
+        val item = edgeArray.getJSONObject(index)
+        val edge = item.getJSONObject("edge")
+        SpecificationCoverageEdge(edge.getString("from"), edge.getString("to"), edge.getString("relationship"),
+            edge.getString("claim"), edge.getString("reason"), item.getString("anchor_state"))
+    }
+    return SpecificationCoverageReading(metric("requirements"), metric("specification"), nodes, edges)
+}
+
+// The optional popup can outlive a network reply. Admit attachment and
+// navigation only while the same saved editor, mount and popup still own it.
+@Composable private fun SpecificationCoverageInspection(workspace: Workspace, buffer: DocumentBuffer, tab: String) {
+    val server = workspace.engine
+    val path = buffer.file.path
+    val revision = buffer.sourceRevision
+    val mount = workspace.sourceNavigationEpoch
+    val ready = server != null && !buffer.dirty && !buffer.startupObservation && !buffer.isUntitledDraft && !buffer.resourceDeleted
+    var showing by remember(buffer, server, path, revision, mount) { mutableStateOf(false) }
+    var owner by remember { mutableIntStateOf(0) }
+    var reading by remember { mutableStateOf<SpecificationCoverageReading?>(null) }
+    var notice by remember { mutableStateOf("") }
+    var specification by remember { mutableStateOf(false) }
+    var selected by remember { mutableStateOf<String?>(null) }
+    var page by remember { mutableIntStateOf(0) }
+
+    fun active(intent: Int) = showing && owner == intent && workspace.engine === server &&
+        workspace.sourceNavigationEpoch == mount && workspace.bufferForTab(tab) === buffer &&
+        buffer.sourceRevision == revision && buffer.file.path == path && !buffer.dirty
+
+    LaunchedEffect(showing, buffer, server, path, revision, mount, owner) {
+        if (!ready || !showing || server == null) return@LaunchedEffect
+        val intent = owner
+        val source = buffer.text
+        try {
+            val response = server.request("GET", "/api/specification-coverage?path=" + java.net.URLEncoder.encode(path, "UTF-8"))
+            val parsed = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default) {
+                check(response.getString("path") == path && response.getString("source_sha256") == debugHash(source)) {
+                    "Coverage is unavailable for this source revision."
+                }
+                specificationCoverage(response)
+            }
+            if (!active(intent)) return@LaunchedEffect
+            reading = parsed
+            notice = if (parsed == null) "This workspace has no coverage declaration." else ""
+        } catch (error: kotlinx.coroutines.CancellationException) {
+            throw error
+        } catch (error: Exception) {
+            if (active(intent)) notice = error.message ?: "Coverage is unavailable."
+        }
+    }
+
+    fun open(passage: CoveragePassage) {
+        val intent = owner
+        workspace.viewModelScope.launch {
+            if (!active(intent)) return@launch
+            try {
+                val folder = passage.path.substringBeforeLast('/', "")
+                val file = workspace.workspaceFolder(folder)?.firstOrNull { it.path == passage.path && !it.dir }
+                    ?: error("The evidence file is no longer listed in Files.")
+                val target = workspace.loadBuffer(file)
+                val source = target.text
+                val matches = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default) { passage.matches(source) }
+                if (!active(intent)) return@launch
+                check(matches && target.text == source) { "The evidence passage changed. Reopen coverage to refresh it." }
+                workspace.openSemanticLocation(SemanticLocation(languageURI(passage.path), passage.first - 1, 0),
+                    expectedSource = source, isCurrent = { active(intent) }, onRevealed = { showing = false })
+            } catch (error: kotlinx.coroutines.CancellationException) {
+                throw error
+            } catch (error: Exception) {
+                if (active(intent)) notice = error.message ?: "The evidence passage is unavailable."
+            }
+        }
+    }
+
+    Box {
+        if (ready) PaneStatusAction("Coverage", "Specification coverage") {
+            owner++
+            page = 0
+            selected = null
+            reading = null
+            notice = "Reading coverage…"
+            showing = true
+        }
+        DropdownMenu(expanded = showing && ready, onDismissRequest = { showing = false }) {
+            Column(Modifier.widthIn(max = 320.dp).padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                Text("Specification coverage", style = MaterialTheme.typography.titleSmall)
+                if (notice.isNotEmpty()) Text(notice)
+                reading?.let { graph ->
+                    FilterChip(selected = !specification,
+                        onClick = { specification = false; selected = null; page = 0 },
+                        label = { Text(graph.requirements.title("Requirements")) })
+                    FilterChip(selected = specification,
+                        onClick = { specification = true; selected = null; page = 0 },
+                        label = { Text(graph.specification.title("Specification")) })
+                    val node = selected?.let(graph.nodes::get)
+                    if (node == null) {
+                        val metric = if (specification) graph.specification else graph.requirements
+                        val rows = metric.rows
+                        val start = page * 8
+                        for ((id, state) in rows.drop(start).take(8)) {
+                            TextButton(onClick = { selected = id }) { Text((graph.nodes[id]?.title ?: id) + " · " + state) }
+                        }
+                        if (rows.size > 8) Row {
+                            TextButton(onClick = { page-- }, enabled = page > 0) { Text("Previous") }
+                            TextButton(onClick = { page++ }, enabled = start + 8 < rows.size) { Text("Next") }
+                        }
+                    } else {
+                        TextButton(onClick = { selected = null }) { Text("Back to coverage results") }
+                        Text(node.title, style = MaterialTheme.typography.titleSmall)
+                        node.passage?.takeIf { node.anchorState == "current" }?.let { passage ->
+                            TextButton(onClick = { open(passage) }) { Text("Open passage") }
+                        }
+                        for (edge in graph.edges.filter { it.from == node.id || it.to == node.id }) {
+                            val outgoing = edge.from == node.id
+                            val neighbor = graph.nodes[if (outgoing) edge.to else edge.from]
+                            val direction = if (outgoing) "Outgoing" else "Incoming"
+                            Text("$direction · ${edge.relationship} · ${neighbor?.title.orEmpty()}")
+                            Text("${edge.claim} evidence · ${edge.anchorState} anchor. ${edge.reason}")
+                            if (neighbor != null) {
+                                neighbor.passage?.takeIf { neighbor.anchorState == "current" }?.let { passage ->
+                                    TextButton(onClick = { open(passage) }) { Text("Open " + neighbor.title) }
+                                }
+                                TextButton(onClick = { selected = neighbor.id }) { Text("Inspect " + neighbor.title) }
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -2131,6 +2335,7 @@ private inline fun List<IntRange>.partitionPoint(before: (IntRange) -> Boolean):
                     PaneStatusText(editorPosition(buffer), Modifier.weight(1f))
                     RecordedAuthorshipLegend(buffer)
                     RecordedInstructionInspection(workspace, buffer, tab)
+                    SpecificationCoverageInspection(workspace, buffer, tab)
                     PaneStatusText(editorSaveState(buffer))
                 }
             }

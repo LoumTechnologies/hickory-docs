@@ -55,7 +55,7 @@ internal data class RecordedInstructionTrace(
     val branch: RecordedPrompt?, val goal: RecordedPrompt?, val ambiguous: Boolean,
 )
 
-private fun promptRef(raw: JSONObject, key: String): RecordedPrompt? {
+internal fun promptRef(raw: JSONObject, key: String): RecordedPrompt? {
     if (!raw.has(key)) throw IllegalArgumentException("Missing recorded prompt field")
     if (raw.isNull(key)) return null
     val value = raw.getJSONObject(key)

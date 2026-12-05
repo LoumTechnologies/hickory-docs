@@ -36,6 +36,7 @@ LIVE_STARTUP_AUTHORITY = {'startup-authority-live', 'startup-authority-live-retr
 RECORDED_CONSTRUCTION_SIDES = {'recorded-construction': 'assistant', 'recorded-construction-user': 'user'}
 RECORDED_DEBUG_UI_SIDES = {'recorded-debug-ui-user': 'user', 'recorded-debug-ui-assistant': 'assistant'}
 WORKFLOWS = {
+    'specification-coverage': ('testSpecificationCoverageOpensAnchoredImplementation', ['specification-coverage-anchored-implementation']),
     'editing': ('testMountedUIKitEditingAndSelectedRustDebug', ['native-paste-history-passed', 'coordinated-cleanup-history-passed', 'debug-paused', 'completed']),
     'workspace': ('testMountedSearchProblemsAndCollectedTests', ['workspace-navigation-problems-passed', 'workspace-tests-coverage-passed']),
     'quickfix': ('testMountedClangdQuickFixReviewsAndReplaysDraft', ['clangd-quickfix-preview-passed', 'clangd-quickfix-history-passed']),
@@ -96,7 +97,7 @@ def recorded_fixture_path(folder, workflow, path):
     return folder/fixture/path
 
 def workflow_target(workflow):
-    ui_workflows = {'recorded-run', 'proposal-native-send', 'python-definition', 'dirty-tab-close'} | RECORDED_CONSTRUCTION_SIDES.keys() | RECORDED_DEBUG_UI_SIDES.keys() | GIT_WORKFLOWS
+    ui_workflows = {'recorded-run', 'proposal-native-send', 'python-definition', 'dirty-tab-close', 'specification-coverage'} | RECORDED_CONSTRUCTION_SIDES.keys() | RECORDED_DEBUG_UI_SIDES.keys() | GIT_WORKFLOWS
     return RECORDED_RUN_TARGET if workflow in ui_workflows else TARGET
 
 DEFINITION_TRACE = r'''
@@ -378,8 +379,55 @@ def managed_move_publication(files):
     saved = files['notes.md'].replace(MANAGED_MOVE_DECLARATION, MANAGED_MOVE_IMPORT, 1) + MANAGED_MOVE_MARKER
     return {**files, 'notes.md': saved, 'relocate.ts': 'export ' + MANAGED_MOVE_DECLARATION}
 
+def coverage_files():
+    def digest(text):
+        return hashlib.sha256(text.encode()).hexdigest()
+
+    def passage(node, kind, title, path, line, text):
+        return dict(id=node, kind=kind, title=title,
+                    anchor=dict(type='passage', path=path, lines=[line, line], sha256=digest(text)))
+
+    def edge(source, destination, relationship, reason):
+        return {'from': source, 'to': destination, 'relationship': relationship, 'claim': 'explicit', 'reason': reason}
+
+    prefix = '<hick:session>\n'
+    quote = 'Show the current reading.'
+    element = f'<hick:user turn="goal" goal="established">{quote}</hick:user>'
+    session = 'sessions/goal.md'
+    prompt = dict(session=session, turn='goal', session_line=2, start_byte=len(prefix.encode()),
+                  end_byte=len((prefix + element).encode()), element_sha256=digest(element), sha256=digest(quote))
+    requirements = 'requirements.md'
+    program = 'program.txt'
+    nodes = [
+        dict(id='goal', kind='instruction', title='Human request', anchor=dict(type='prompt', prompt=prompt)),
+        passage('requirement', 'requirement', 'Read temperature', requirements, 1, 'Read temperature\n'),
+        passage('display', 'behavior', 'Show the reading', requirements, 2, 'Show the reading\n'),
+        passage('ranking', 'behavior', 'Rank readings', requirements, 3, 'Compute a ranking\n'),
+        passage('display-code', 'implementation', 'Display code', program, 1, 'show reading\n'),
+        passage('ranking-code', 'implementation', 'Ranking code', program, 2, 'rank readings\n'),
+    ]
+    edges = [
+        edge('goal', 'requirement', 'specifies', 'The recorded request asks for a reading.'),
+        edge('requirement', 'display', 'specifies', 'Show the measured value.'),
+        edge('display-code', 'display', 'implements', 'Displays the current value.'),
+        edge('ranking-code', 'ranking', 'implements', 'Adds a leaderboard of measured values.'),
+    ]
+    return {
+        session: prefix + element + '\n</hick:session>\n',
+        requirements: 'Read temperature\nShow the reading\nCompute a ranking\n',
+        program: 'show reading\nrank readings\n',
+        'specification-coverage.json': json.dumps(dict(version=1, nodes=nodes, edges=edges)),
+    }
+
 def prepare_workflow(workflow, workspace, python_env, slow_debug, recorded_fixtures=None):
     workspace.mkdir()
+    if workflow == 'specification-coverage':
+        files = coverage_files()
+        for relative, source in files.items():
+            path = workspace / relative
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(source)
+        return files, None
     if workflow == 'dirty-tab-close':
         (workspace/'note.txt').write_bytes(b'')
         return {'note.txt': 'saved draft'}, None
@@ -554,6 +602,8 @@ def run_workflow(workflow, device, seed, temporary_device, candidate, derived, d
         command = engine_command(workspace)
         archive = load_script('test-agent-proposal-persistence') if workflow == 'proposal' else None
         metadata = {}
+        if workflow == 'specification-coverage':
+            metadata['HICKORY_IOS_COVERAGE_WITNESS'] = '1'
         if recorded:
             metadata['HICKORY_IOS_RECORDED_ROOT'] = str(workspace.resolve())
         if workflow in RECORDED_DEBUG_UI_SIDES:

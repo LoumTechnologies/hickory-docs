@@ -147,7 +147,17 @@ and dismiss it, checked unchanged editor geometry and focus restoration,
 opened the extra behavior's implementation at its saved line, and reopened
 the reading after a requirement edit to inspect stale evidence.
 
-Native coverage inspection, editor styling, review actions, execution receipts
+The macOS, iOS and Android document status popovers read the same graph.
+AppKit and both mobile simulators showed complete requirement coverage
+alongside the uncovered ranking, displayed the implementation relationship,
+and opened the saved implementation at line 2. The iOS touch test confirmed
+the editor retained its frame and source text. The Android touch walkthrough
+confirmed unchanged editor bounds after dismissing the popover and unchanged
+text after navigation. Use the
+[mounted UIKit coverage workflow](../../../mechanisms/ios-mounted-parity-acceptance.md#ios-mounted-parity-runner)
+to replay the iOS case on an owned simulator.
+
+Editor styling, human review actions, execution receipts, automatic freshness
 and end-to-end witnesses on Hickory still need implementation or verification.
 
 ### Anchor declarations to saved passages

@@ -17,6 +17,36 @@ final class RecordedRunUITests: XCTestCase {
         return conversation
     }
 
+    @MainActor func testSpecificationCoverageOpensAnchoredImplementation() throws {
+        let environment = ProcessInfo.processInfo.environment
+        try XCTSkipUnless(environment["HICKORY_IOS_COVERAGE_WITNESS"] == "1",
+                          "Use the owned mounted workspace with the specification coverage fixture.")
+        continueAfterFailure = false
+        let origin = try XCTUnwrap(environment["HICKORY_IOS_PARITY_ORIGIN"])
+        let app = XCUIApplication()
+        app.launchEnvironment["HICKORY_API_ORIGIN"] = origin
+        app.launchEnvironment["HICKORY_OPEN_FILE"] = "program.txt"
+        app.launch()
+
+        let editor = app.textViews["program.txt"].firstMatch
+        XCTAssertTrue(editor.waitForExistence(timeout: 20))
+        let original = try XCTUnwrap(editor.value as? String)
+        XCTAssertTrue(original.contains("rank readings"), app.debugDescription)
+        let originalFrame = editor.frame
+        let coverage = app.buttons["Specification coverage"].firstMatch
+        XCTAssertTrue(coverage.waitForExistence(timeout: 10))
+        coverage.tap()
+        XCTAssertTrue(app.buttons["Requirements 1/1"].waitForExistence(timeout: 10), app.debugDescription)
+        app.buttons["Specification 1/2"].tap()
+        app.buttons["Rank readings · uncovered"].tap()
+        XCTAssertTrue(app.staticTexts.containing(NSPredicate(format: "label CONTAINS %@", "Adds a leaderboard")).firstMatch.exists)
+        app.buttons["Open Ranking code"].tap()
+        XCTAssertTrue(app.staticTexts.containing(NSPredicate(format: "label BEGINSWITH %@", "Ln 2,")).firstMatch.waitForExistence(timeout: 10))
+        XCTAssertEqual(editor.value as? String, original)
+        XCTAssertEqual(editor.frame, originalFrame)
+        NSLog("HickoryUIKitParity specification-coverage-anchored-implementation")
+    }
+
     @MainActor func testViewTogglePreservesEditorAndItsDraft() throws {
         continueAfterFailure = false
         let environment = ProcessInfo.processInfo.environment
