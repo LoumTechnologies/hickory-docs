@@ -79,6 +79,9 @@ Problems popover. Messages appear as the terminal runs. A precise jump requires
 a completed report, a fresh read of the matching saved bytes and a clean
 destination buffer. Apple shares the Problems filter and result pages across
 language and build reports.
+Android adds one right-gutter action per line with completed build diagnostics
+bound to the current clean editor source. The action opens Problems using the
+same gutter stack and overflow as test, debugger and coverage actions.
 
 The same Files popover also shows direct package declarations for C#, F# and
 Visual Basic project files. The .NET reader preserves authored version ranges,

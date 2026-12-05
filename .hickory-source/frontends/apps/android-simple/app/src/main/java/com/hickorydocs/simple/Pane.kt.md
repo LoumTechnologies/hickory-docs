@@ -1086,6 +1086,7 @@ private fun TextLayoutResult.previewBounds(at: Int, length: Int): Pair<Float, Fl
     recordedRun: RecordedRunActions? = null, recordedConstruction: RecordedConstructionReader? = null,
     patchCommentEngine: Engine? = null,
     showRunTerminal: ((String) -> Unit)? = null,
+    buildWorkspace: Workspace? = null,
 ) {
     val context = androidx.compose.ui.platform.LocalContext.current
     val editorPreferences = remember(context) { context.getSharedPreferences("editor", android.content.Context.MODE_PRIVATE) }
@@ -1779,7 +1780,7 @@ private fun TextLayoutResult.previewBounds(at: Int, length: Int): Pair<Float, Fl
                     drawRect(specificationMark, Offset(size.width - width, top), Size(width, height))
                 }
             }
-            if (debug != null) NativeDebugRail(buffer, debug, textLayout, scroll, replacements, recorded, reviewPatch, recordedRun, recordedConstruction, patchCommentEngine, showRunTerminal)
+            if (debug != null) NativeDebugRail(buffer, debug, textLayout, scroll, replacements, recorded, reviewPatch, recordedRun, recordedConstruction, patchCommentEngine, showRunTerminal, buildWorkspace)
             else if (buffer.startupObservation) Spacer(Modifier.width(30.dp))
         }
         Box(Modifier.align(androidx.compose.ui.Alignment.TopEnd).padding(end = if (debug != null || buffer.startupObservation) 66.dp else 42.dp)) {
@@ -2792,6 +2793,7 @@ private fun specificationCoverage(raw: org.json.JSONObject): SpecificationCovera
                     save = { workspace.viewModelScope.launch { workspace.save() } }) {
                     LanguageEditor(buffer, workspace.debugger.takeUnless { buffer.startupObservation },
                         sourceModifier.onFocusChanged { if (it.isFocused) workspace.focused = group },
+                        buildWorkspace = workspace,
                         showRunTerminal = { id ->
                             if (server != null && workspace.engine === server) {
                                 workspace.terminal.id = id
@@ -3234,6 +3236,11 @@ Exception details are a separate read from the owning stopped thread. The popove
 
 Variable editing uses the writable container carried by a visible value row. Expression assignment takes the target and new value directly from the debugger popover and sends them only for the selected paused frame. The debugger sends the edit for the current paused frame, and the adapter’s subsequent observation supplies the refreshed values.
 
+The Android rail verifies completed compiler reports in the background for the
+current clean source revision. The marker opens the existing Problems
+popover. It shares the line's overflow menu with debugger, test and coverage
+actions, so a new marker does not move the next line.
+
 <ui:copy id="simple-android-debug-rail">
 fun debugLineOffset(source: String, line: Int): Int? {
     if (line < 0) return null
@@ -3293,6 +3300,12 @@ private class ConstructionDisclosure(val line: Int) {
 }
 
 @OptIn(ExperimentalLayoutApi::class)
+private data class BuildGutterProjection(
+    val reports: List<NativeBuildDiagnostic>,
+    val revision: Long,
+    val lines: Map<Int, List<NativeBuildDiagnostic>>,
+)
+
 @Composable private fun NativeDebugRail(
     buffer: DocumentBuffer, debug: NativeDebugger, layout: TextLayoutResult?, scroll: ScrollState,
     replacements: List<EditorReplacement>,
@@ -3300,6 +3313,7 @@ private class ConstructionDisclosure(val line: Int) {
     recordedConstruction: RecordedConstructionReader?,
     patchCommentEngine: Engine?,
     showRunTerminal: ((String) -> Unit)?,
+    buildWorkspace: Workspace?,
 ) {
     val density = LocalDensity.current
     val scope = rememberCoroutineScope()
@@ -3339,6 +3353,23 @@ private class ConstructionDisclosure(val line: Int) {
             if (buffer.gitComparison === git && buffer.text == source && buffer.sourceRevision == revision) value = Triple(git, revision, rows)
         }
     }
+    val path = buffer.file.path
+    fun savedSourceCurrent() = buildWorkspace?.buffers?.get(path) === buffer &&
+        buffer.file.path == path && !buffer.dirty && !buffer.saving && !buffer.resourceDeleted &&
+        !buffer.isUntitledDraft && buffer.sourceRevision == revision && buffer.text == source
+    val buildReports = if (savedSourceCurrent()) buildWorkspace?.completedBuildProblems.orEmpty() else emptyList()
+    val buildProjection by produceState<BuildGutterProjection?>(
+        null, buildReports, buffer, path, revision,
+    ) {
+        if (buildReports.isEmpty()) return@produceState
+        val rows = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default) {
+            buildDiagnosticGutterRows(path, source, buildReports)
+        }
+        if (savedSourceCurrent()) value = BuildGutterProjection(buildReports, revision, rows)
+    }
+    val buildLines = buildProjection?.takeIf {
+        it.reports == buildReports && it.revision == revision && savedSourceCurrent()
+    }?.lines.orEmpty()
     val gitRows = computed?.takeIf { it.first === git && it.second == revision }?.third
     val breakpointLines = if (recorded == null) emptySet() else debugContext?.code?.keys.orEmpty()
     val patchLines = if (reviewPatch == null) emptySet() else debugContext?.recordedPatches.orEmpty()
@@ -3406,6 +3437,13 @@ private class ConstructionDisclosure(val line: Int) {
                     }))
                 }
                 coverageLines[line]?.let {row->actions.add(Triple(if(row.state=="covered")"●" else if(row.state=="uncovered")"○" else "◐","Coverage ${row.state} · ${row.count?.let {"count $it"} ?: "count unavailable"} · ${row.origins.size} measured location(s)",{buffer.inspectCoverage?.invoke(line)}))}
+                buildLines[line]?.firstOrNull()?.let { report ->
+                    actions.add(Triple("!", "Build ${report.severity} ${report.code}: ${report.message}", {
+                        if (savedSourceCurrent() && buildWorkspace != null && report in buildWorkspace.completedBuildProblems) {
+                            buildWorkspace.showProblems = true
+                        }
+                    }))
+                }
                 if(line in testLines)actions.add(Triple("▷","Inspect source tests",{buffer.inspectTests?.invoke(line)}))
                 val run = recordedRun?.result?.takeIf { it.line == line }
                 if (recordedRun != null && line in launchLines) {

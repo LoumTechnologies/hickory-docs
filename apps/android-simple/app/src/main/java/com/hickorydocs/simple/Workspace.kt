@@ -446,6 +446,7 @@ class Workspace(private val backgroundScope: kotlinx.coroutines.CoroutineScope? 
         sourceNavigationEpoch == owner.epoch && engine?.sourceWorkspaceID == owner.workspace
 
     val buildProblems get() = buildOwner?.takeIf(::ownsBuild)?.let { buildReport?.diagnostics }.orEmpty()
+    val completedBuildProblems get() = buildProblems.takeIf { buildReport?.done == true }.orEmpty()
     val buildProblemsNotice: String? get() = buildOwner?.takeIf(::ownsBuild)?.let {
         buildFailure ?: if (buildReport?.done == true) "Build finished" else "Reading build reports…"
     }
@@ -476,10 +477,10 @@ class Workspace(private val backgroundScope: kotlinx.coroutines.CoroutineScope? 
 
     suspend fun openBuildProblem(report: NativeBuildDiagnostic) {
         val owner = buildOwner ?: return
-        if (!ownsBuild(owner) || report.sourceHash == null || report !in buildProblems) return
+        if (!ownsBuild(owner) || report.sourceHash == null || report !in completedBuildProblems) return
         val request = ++buildNavigation
         val foreground = captureForegroundNavigation()
-        fun current() = request == buildNavigation && ownsBuild(owner) && showProblems && report in buildProblems
+        fun current() = request == buildNavigation && ownsBuild(owner) && showProblems && report in completedBuildProblems
         val file = findFileNode(report.path, rootFiles)?.takeUnless { it.dir } ?: return
         try {
             val source = owner.engine.file(file.copy(docID = null)).content
@@ -487,11 +488,14 @@ class Workspace(private val backgroundScope: kotlinx.coroutines.CoroutineScope? 
                 buildDiagnosticLocation(report, source)
             }
             if (!current() || !foreground()) return
-            if (location == null || buffers[report.path]?.let { it.text != source || it.resourceDeleted } == true) {
+            fun bufferMatches() = buffers[report.path]?.let {
+                !it.dirty && !it.saving && !it.resourceDeleted && it.text == source
+            } ?: true
+            if (location == null || !bufferMatches()) {
                 buildFailure = "Build source changed. Build again for a current location."
                 return
             }
-            openSemanticLocation(location, expectedSource = source, isCurrent = ::current,
+            openSemanticLocation(location, expectedSource = source, isCurrent = { current() && bufferMatches() },
                 onRevealed = { showProblems = false })
         } catch (cancelled: CancellationException) {
             throw cancelled

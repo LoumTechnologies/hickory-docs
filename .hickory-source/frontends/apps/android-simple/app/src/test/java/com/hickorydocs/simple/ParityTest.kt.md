@@ -140,6 +140,16 @@ class ParityTest {
         }
     }
 
+    @Test fun buildGutterGroupsOnlyProvedLocationsForTheCurrentFile() {
+        val source = "first\n😀value"
+        val report = NativeBuildDiagnostic("Source.cs", 2, 3, "error", "CS0001", "Example", debugHash(source))
+        val warning = report.copy(severity = "warning", code = "CS0002")
+        val rows = listOf(report, warning, report.copy(path = "Other.cs"),
+            report.copy(sourceHash = null), report.copy(column = 2), report.copy(line = 3))
+        assertEquals(mapOf(1 to listOf(report, warning)), buildDiagnosticGutterRows("Source.cs", source, rows))
+        assertTrue(buildDiagnosticGutterRows("Source.cs", source + " ", rows).isEmpty())
+    }
+
     @Test fun buildDiagnosticLocationRequiresExactSavedBytesAndValidPosition() {
         val source = "// header\r\n😀value\r\n"
         val reading = NativeBuildDiagnostic("Source.cs", 2, 3, "error", "CS0103", "Undefined", debugHash(source))

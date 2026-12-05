@@ -134,7 +134,22 @@ data class NativeBuildDiagnostic(
 data class NativeBuildReport(val diagnostics: List<NativeBuildDiagnostic>, val done: Boolean)
 
 internal fun buildDiagnosticLocation(report: NativeBuildDiagnostic, source: String): SemanticLocation? {
-    if (report.line < 1 || report.column < 1 || report.sourceHash == null || report.sourceHash != debugHash(source)) return null
+    if (report.sourceHash == null || report.sourceHash != debugHash(source)) return null
+    return buildDiagnosticPosition(report, source)
+}
+
+internal fun buildDiagnosticGutterRows(
+    path: String, source: String, reports: List<NativeBuildDiagnostic>,
+): Map<Int, List<NativeBuildDiagnostic>> {
+    val candidates = reports.filter { it.path == path && it.sourceHash != null }
+    if (candidates.isEmpty()) return emptyMap()
+    val hash = debugHash(source)
+    return candidates.filter { it.sourceHash == hash && buildDiagnosticPosition(it, source) != null }
+        .groupBy { it.line - 1 }
+}
+
+private fun buildDiagnosticPosition(report: NativeBuildDiagnostic, source: String): SemanticLocation? {
+    if (report.line < 1 || report.column < 1) return null
     val row = source.splitToSequence('\n').drop(report.line - 1).firstOrNull()?.removeSuffix("\r") ?: return null
     val column = report.column - 1
     if (column !in 0..row.length ||
