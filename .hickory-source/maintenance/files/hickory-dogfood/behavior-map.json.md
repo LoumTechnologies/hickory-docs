@@ -48946,6 +48946,7 @@ The entry below owns this output. Its metadata is separate from semantic verific
         "behavior-reading-server-module",
         "git-resolution-server-module",
         "agent-proposal-server-module",
+        "coverage-server-module",
         "dev-build-status-http"
       ],
       "anchor": "output-09ea558208cd",
@@ -61992,7 +61993,9 @@ The entry below owns this output. Its metadata is separate from semantic verific
       "fragments": [
         "simple-e8a50a27b2-0",
         "simple-e8a50a27b2-1",
-        "dev-browser-status-view"
+        "dev-browser-status-view",
+        "browser-specification-coverage",
+        "dev-browser-instruction-view"
       ]
     },
     "apps/web/src/simple/main.tsx": {
@@ -66669,6 +66672,20 @@ The entry below owns this output. Its metadata is separate from semantic verific
         "agent-proposals-android-seal",
         "agent-proposals-android-controller",
         "agent-proposals-android-view"
+      ]
+    },
+    "crates/hickory-cli/src/serve/specification_coverage.rs": {
+      "source": ".hickory-source/guarantees/agent/specification-coverage/contract.md",
+      "owner": "agent/specification-coverage",
+      "used_by": [],
+      "role": "implementation",
+      "sha256": "81eb8d5aa4f5d2faddd1267143d74566251f9f0c8c98e7682a26af4440b80324",
+      "construction": "fragments",
+      "fragments": [
+        "coverage-declaration",
+        "coverage-observation",
+        "coverage-counts",
+        "coverage-reading"
       ]
     },
     "crates/hickory-cli/src/serve/editor_recovery.rs": {

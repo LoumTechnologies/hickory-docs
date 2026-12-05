@@ -215,6 +215,10 @@ impl Names {
 fn confined(root: &Path, path: &str, names: &mut Names) -> Result<PathBuf, String> {
     resource_changes::validate_path(path)?;
     super::workspace_fs::view::writable(path).map_err(|error| error.to_string())?;
+    exact_child(root, path, names)
+}
+
+fn exact_child(root: &Path, path: &str, names: &mut Names) -> Result<PathBuf, String> {
     let mut current = root.to_path_buf();
     let parts: Vec<_> = path.split('/').collect();
     for (index, part) in parts.iter().enumerate() {
@@ -315,6 +319,23 @@ pub(super) fn saved_target(root: &Path, path: &str) -> Result<(PathBuf, SavedSou
     let full = exact_saved_path(root, path)?;
     let saved = read_saved(&full)?;
     Ok((full, saved))
+}
+
+/// Read a retained session with the ordinary file byte limit. Only the
+/// immediate, exactly-spelled sessions directory receives read admission.
+pub(super) fn saved_session(root: &Path, path: &str) -> Result<SavedSource, String> {
+    let Some((parent, name)) = path.rsplit_once('/') else {
+        return Err("Select a file in the workspace sessions directory.".into());
+    };
+    resource_changes::validate_path(name)?;
+    if parent != "sessions" {
+        let ancestor = parent.strip_suffix("/sessions")
+            .ok_or("Select a file in the workspace sessions directory.")?;
+        resource_changes::validate_path(ancestor)?;
+    }
+    let mut names = Names { entries: BTreeMap::new(), count: 0, bytes: 0 };
+    let file = exact_child(root, path, &mut names)?;
+    read_saved(&file)
 }
 
 /// Ordinary source history uses the same exact namespace with its own byte budget.

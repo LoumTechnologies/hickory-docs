@@ -2062,6 +2062,20 @@ The entry below owns this output. Its metadata is separate from semantic verific
       "original_range": null
     },
     {
+      "id": "browser-specification-coverage",
+      "output": "apps/web/src/simple/App.tsx",
+      "page": ".hickory-source/frontends/apps/web/src/simple/App.tsx.md",
+      "symbol": "Saved coverage metric and anchored navigation",
+      "basis": "explained-behavior"
+    },
+    {
+      "id": "dev-browser-instruction-view",
+      "output": "apps/web/src/simple/App.tsx",
+      "page": ".hickory-source/frontends/apps/web/src/simple/App.tsx.md",
+      "symbol": "Recorded instruction inspection and other status views",
+      "basis": "existing-source-comment"
+    },
+    {
       "id": "dev-browser-status-view",
       "output": "apps/web/src/simple/App.tsx",
       "page": ".hickory-source/frontends/apps/web/src/simple/App.tsx.md",
@@ -141507,6 +141521,41 @@ The entry below owns this output. Its metadata is separate from semantic verific
       "output": "apps/android-simple/app/src/main/java/com/hickorydocs/simple/AgentProposals.kt",
       "page": ".hickory-source/frontends/agent-proposals-android.md",
       "symbol": "agent proposals android view",
+      "basis": "explained-behavior"
+    },
+    {
+      "id": "coverage-declaration",
+      "output": "crates/hickory-cli/src/serve/specification_coverage.rs",
+      "page": ".hickory-source/guarantees/agent/specification-coverage/contract.md",
+      "symbol": "Coverage declaration and typed evidence",
+      "basis": "explained-behavior"
+    },
+    {
+      "id": "coverage-observation",
+      "output": "crates/hickory-cli/src/serve/specification_coverage.rs",
+      "page": ".hickory-source/guarantees/agent/specification-coverage/contract.md",
+      "symbol": "Confined source observation and invalidation",
+      "basis": "explained-behavior"
+    },
+    {
+      "id": "coverage-counts",
+      "output": "crates/hickory-cli/src/serve/specification_coverage.rs",
+      "page": ".hickory-source/guarantees/agent/specification-coverage/contract.md",
+      "symbol": "Directional coverage over unique behaviors",
+      "basis": "explained-behavior"
+    },
+    {
+      "id": "coverage-reading",
+      "output": "crates/hickory-cli/src/serve/specification_coverage.rs",
+      "page": ".hickory-source/guarantees/agent/specification-coverage/contract.md",
+      "symbol": "Mounted graph and revision-scoped response",
+      "basis": "explained-behavior"
+    },
+    {
+      "id": "coverage-server-module",
+      "output": "crates/hickory-cli/src/serve/mod.rs",
+      "page": ".hickory-source/mechanisms/crates/hickory-cli/src/serve/mod.rs.md",
+      "symbol": "Mounted specification coverage route",
       "basis": "explained-behavior"
     },
     {

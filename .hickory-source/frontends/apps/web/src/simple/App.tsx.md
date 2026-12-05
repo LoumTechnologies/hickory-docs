@@ -911,6 +911,20 @@ its cursor position or save state.
     const document = bufferForTab(tab);
     return document ? <AuthoredDocumentPane key={document.sourceId} buffer={document}
       current={() => !document.resourceDeleted && document.namespace === buffers.workspace && buffers.values.get(document.file.path) === document}
+      navigateEvidence={async (anchor, originCurrent) => {
+        const path = anchor.type === "prompt" ? anchor.prompt.session : anchor.path;
+        const line = anchor.type === "prompt" ? anchor.prompt.session_line : anchor.lines[0];
+        const file = buffers.values.get(path)?.file ?? findPath(path);
+        if (!file || file.dir) throw new Error("The evidence file is no longer listed in Files.");
+        return openLine(file, line, 0, {
+          originCurrent,
+          verify: async target => {
+            if (!await matchesCoverageAnchor(target.text, anchor)) {
+              throw new Error("The evidence passage changed. Reopen coverage to refresh it.");
+            }
+          },
+        });
+      }}
       navigatePrompt={async (session, prompt, originCurrent) => {
         const file = buffers.values.get(session)?.file ?? findPath(session);
         if (!file || file.dir) throw new Error("The recorded session is no longer listed in Files.");
@@ -1326,10 +1340,11 @@ the view after the reader switches prompts or changes the source.
 
 type DevBuildReading = { backend: string; checkout: string; verdict: string };
 
-function AuthoredDocumentPane({ buffer, current, navigatePrompt }: {
+function AuthoredDocumentPane({ buffer, current, navigatePrompt, navigateEvidence }: {
   buffer: Buffer;
   current: () => boolean;
   navigatePrompt: (session: string, prompt: RecordedPrompt, current: () => boolean) => Promise<boolean>;
+  navigateEvidence: (anchor: CoverageAnchor, current: () => boolean) => Promise<boolean>;
 }) {
   useSyncExternalStore(buffer.subscribe, buffer.snapshot);
   const path = current() && !buffer.dirty && !buffer.transient && !buffer.isUntitledDraft && buffer.startupWorkspace === undefined
@@ -1341,10 +1356,167 @@ function AuthoredDocumentPane({ buffer, current, navigatePrompt }: {
       <EditorStatus buffer={buffer} />
       <AuthorshipLegend source={buffer.text} reading={reading} />
       <RecordedInstructionInspection buffer={buffer} path={path} current={current} navigate={navigatePrompt} />
+      <SpecificationCoverageInspection buffer={buffer} path={path} current={current} navigate={navigateEvidence} />
     </footer>
   </div>;
 }
 
+</ui:copy>
+
+### Open saved coverage from document status
+
+Use the metric to select an entry, then follow incoming and outgoing graph
+links beside the text. Validate both the editor revision and the target
+passage when navigating. The status action and floating surface borrow the
+existing document buffer. Slow responses never own the editor.
+
+<ui:copy id="browser-specification-coverage">
+
+type CoverageAnchor = { type: "passage"; path: string; lines: [number, number]; sha256: string }
+  | { type: "prompt"; prompt: RecordedPrompt };
+type CoverageNode = { node: { id: string; title: string; kind: string; anchor: CoverageAnchor | null }; anchor_state: string };
+type CoverageMetric = { covered: string[]; uncovered: string[]; unknown: string[] };
+type CoverageReading = { path: string; source_sha256: string } & (
+  { state: "undeclared" } | {
+    state: "declared";
+    nodes: CoverageNode[];
+    edges: { edge: { from: string; to: string; relationship: string; claim: string; reason: string }; anchor_state: string }[];
+    requirements: CoverageMetric;
+    specification: CoverageMetric;
+  }
+);
+
+async function coverageDigest(source: string): Promise<string> {
+  const bytes = new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(source)));
+  return Array.from(bytes, byte => byte.toString(16).padStart(2, "0")).join("");
+}
+
+async function matchesCoverageAnchor(source: string, anchor: CoverageAnchor): Promise<boolean> {
+  if (anchor.type === "prompt") return matchesRecordedPrompt(source, anchor.prompt);
+  const [first, last] = anchor.lines;
+  const lines = source.match(/[^\n]*\n|[^\n]+$/g) ?? [];
+  return first > 0 && last >= first && last <= lines.length
+    && await coverageDigest(lines.slice(first - 1, last).join("")) === anchor.sha256;
+}
+
+function SpecificationCoverageInspection({ buffer, path, current, navigate }: {
+  buffer: Buffer; path: string | null; current: () => boolean;
+  navigate: (anchor: CoverageAnchor, current: () => boolean) => Promise<boolean>;
+}) {
+  const trigger = useRef<HTMLButtonElement>(null);
+  const popover = useRef<HTMLElement>(null);
+  const ticket = useRef(0);
+  const revision = buffer.sourceRevision;
+  const [reading, setReading] = useState<{ revision: typeof revision; value: CoverageReading }>();
+  const [notice, setNotice] = useState("");
+  const [metric, setMetric] = useState<"requirements" | "specification">("requirements");
+  const [selection, setSelection] = useState("");
+  const [page, setPage] = useState(0);
+  const active = (request: number) => ticket.current === request && current() && !buffer.dirty
+    && buffer.sourceRevision === revision && popover.current?.matches(":popover-open") === true;
+
+  function close() {
+    ticket.current++;
+    popover.current?.hidePopover();
+    trigger.current?.focus();
+  }
+  async function inspect() {
+    const anchor = trigger.current, surface = popover.current;
+    if (!anchor || !surface || path === null || !current()) return;
+    const bounds = anchor.getBoundingClientRect();
+    surface.style.bottom = `${window.innerHeight - bounds.top + 4}px`;
+    surface.style.right = `${Math.max(8, window.innerWidth - bounds.right)}px`;
+    surface.showPopover();
+    surface.focus();
+    const requestId = ++ticket.current;
+    const source = buffer.text;
+    setReading(undefined);
+    setSelection("");
+    setPage(0);
+    setNotice("Reading coverage…");
+    try {
+      const [value, hash] = await Promise.all([
+        request<CoverageReading>("GET", "/api/specification-coverage?" + new URLSearchParams({ path })),
+        coverageDigest(source),
+      ]);
+      if (!active(requestId)) return;
+      if (value.path !== path || value.source_sha256 !== hash) throw new Error("Coverage is unavailable for this source revision.");
+      setReading({ revision, value });
+      setNotice(value.state === "undeclared" ? "This workspace has no coverage declaration." : "");
+    } catch (error) {
+      if (active(requestId)) setNotice(error instanceof Error ? error.message : "Coverage is unavailable.");
+    }
+  }
+
+  async function open(node: CoverageNode) {
+    const anchor = node.node.anchor;
+    const requestId = ticket.current;
+    if (!anchor || !active(requestId)) return;
+    try {
+      if (await navigate(anchor, () => active(requestId))) popover.current?.hidePopover();
+    } catch (error) {
+      if (active(requestId)) setNotice(error instanceof Error ? error.message : "The evidence passage is unavailable.");
+    }
+  }
+
+  const graph = path !== null && reading?.revision === revision && reading.value.state === "declared" ? reading.value : undefined;
+  const nodes = new Map(graph?.nodes.map(item => [item.node.id, item]));
+  const selected = nodes.get(selection);
+  const value = graph?.[metric];
+  const entries = value ? (["uncovered", "unknown", "covered"] as const).flatMap(status =>
+    value[status].map(id => ({ id, status }))) : [];
+  return <>
+    <button ref={trigger} type="button" aria-haspopup="dialog" disabled={path === null} onClick={() => void inspect()}>Coverage</button>
+    <section ref={popover} {...{ popover: "auto" }} role="dialog" aria-label="Specification coverage" tabIndex={-1}
+      className="simple-workspace-problems simple-source-tests"
+      style={{ top: "auto", left: "auto", margin: 0, whiteSpace: "normal", overflow: "auto" }}
+      onKeyDown={event => { if (event.key === "Escape") { event.preventDefault(); close(); } }}>
+      <header><strong>Specification coverage</strong><button type="button" onClick={close}>Close</button></header>
+      <p role="status">{path === null || reading && reading.revision !== revision ? "Source changed. Reopen coverage on the saved revision." : notice}</p>
+      {graph && value && <>
+        {(["requirements", "specification"] as const).map(key => {
+          const { covered, uncovered, unknown } = graph[key];
+          return <button key={key} type="button" aria-pressed={metric === key} onClick={() => {
+            setMetric(key); setSelection(""); setPage(0);
+          }}>
+            {key === "requirements" ? "Requirements" : "Specification"} {covered.length}/{covered.length + uncovered.length}
+            {unknown.length ? ` · ${unknown.length} unknown` : ""}
+          </button>;
+        })}
+        <p>{metric === "requirements"
+          ? "Implemented requests out of declared requirements with resolved status. Unknown evidence is shown separately."
+          : "Justified behaviors out of declared implementations with resolved status. Unknown evidence is shown separately."}</p>
+        {entries.slice(page * 8, (page + 1) * 8).map(({ id, status }) =>
+          <div key={id}><button type="button" aria-pressed={selection === id} onClick={() => setSelection(id)}>
+            {nodes.get(id)?.node.title ?? id} · {status}
+          </button></div>)}
+        {entries.length > 8 && <nav aria-label="Coverage pages">
+          <button type="button" disabled={page === 0} onClick={() => setPage(page - 1)}>Previous</button>
+          <button type="button" disabled={(page + 1) * 8 >= entries.length} onClick={() => setPage(page + 1)}>Next</button>
+        </nav>}
+        {selected && <section aria-label="Relationship evidence">
+          <h3>{selected.node.title}</h3>
+          {selected.anchor_state === "current" && <button type="button" onClick={() => void open(selected)}>Open passage</button>}
+          <ul>{graph.edges.filter(({ edge }) => edge.from === selection || edge.to === selection).map(({ edge, anchor_state }) => {
+            const outgoing = edge.from === selection;
+            const neighbor = nodes.get(outgoing ? edge.to : edge.from);
+            return <li key={JSON.stringify([edge.from, edge.to, edge.relationship])}>
+              <strong>{outgoing ? "Outgoing" : "Incoming"} · {edge.relationship} · {neighbor?.node.title}</strong>
+              <p>{edge.claim} evidence · {anchor_state} anchor. {edge.reason}</p>
+              {neighbor?.anchor_state === "current" && <button type="button" onClick={() => void open(neighbor)}>Open {neighbor.node.title}</button>}
+              {neighbor && <button type="button" onClick={() => setSelection(neighbor.node.id)}>Inspect relationships</button>}
+            </li>;
+          })}</ul>
+        </section>}
+      </>}
+    </section>
+  </>;
+}
+
+
+</ui:copy>
+
+<ui:copy id="dev-browser-instruction-view">
 // The status action loads evidence on demand. It never owns the editor or
 // attaches a stale result to a new draft, even if the path is unchanged.
 function RecordedInstructionInspection({ buffer, path, current, navigate }: {
@@ -1588,6 +1760,6 @@ function DevBuildStatus({ ui }: { ui: string }) {
 }
 </ui:copy>
 
-<ui:file path="apps/web/src/simple/App.tsx"><ui:paste select="#simple-e8a50a27b2-0"/><ui:paste select="#simple-e8a50a27b2-1"/><ui:paste select="#dev-browser-status-view"/></ui:file>
+<ui:file path="apps/web/src/simple/App.tsx"><ui:paste select="#simple-e8a50a27b2-0"/><ui:paste select="#simple-e8a50a27b2-1"/><ui:paste select="#dev-browser-status-view"/><ui:paste select="#browser-specification-coverage"/><ui:paste select="#dev-browser-instruction-view"/></ui:file>
 
 </ui:doc>

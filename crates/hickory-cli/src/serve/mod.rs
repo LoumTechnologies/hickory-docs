@@ -613,6 +613,7 @@ pub(crate) fn router(state: LocalState) -> Router {
         .route("/sessions/audit", post(sessions::annotate))
         .route("/reviews", get(reviews::list).post(reviews::create))
         .route("/goal-specificity", post(reviews::goal_specificity))
+        .route("/specification-coverage", get(specification_coverage::reading))
         .route("/docs/{id}/refactor/begin", post(refactor::begin))
         .route("/docs/{id}/refactor/status", get(refactor::status))
         .route("/docs/{id}/refactor/end", post(refactor::end))
@@ -1180,3 +1181,4 @@ pub mod behavior_readings;
 pub mod git_resolutions;
 mod agent_proposals;
 mod editor_recovery;
+mod specification_coverage;

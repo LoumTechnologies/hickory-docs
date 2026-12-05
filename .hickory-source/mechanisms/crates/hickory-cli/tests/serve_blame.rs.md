@@ -246,6 +246,100 @@ async fn a_path_outside_the_folder_is_refused() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn coverage_distinguishes_requested_and_unsolicited_behavior_after_passage_edits() {
+    use serde_json::json;
+    use sha2::{Digest, Sha256};
+    let workspace = tempfile::tempdir().unwrap();
+    let root = workspace.path();
+    std::fs::create_dir(root.join("sessions")).unwrap();
+    let element = r#"<hick:user turn="goal" goal="established">Show the current reading.</hick:user>"#;
+    let prefix = "<hick:session>\n";
+    let prompt = json!({
+        "session":"sessions/goal.md", "turn":"goal", "session_line":2,
+        "start_byte":prefix.len(), "end_byte":prefix.len() + element.len(),
+        "element_sha256":format!("{:x}", Sha256::digest(element)),
+        "sha256":format!("{:x}", Sha256::digest("Show the current reading.")),
+    });
+    std::fs::write(root.join("sessions/goal.md"), format!("{prefix}{element}\n</hick:session>\n")).unwrap();
+    std::fs::write(root.join("requirements.md"), "Read temperature\nShow the reading\nCompute a ranking\n").unwrap();
+    std::fs::write(root.join("program.txt"), "show reading\nrank readings\n").unwrap();
+    std::fs::write(root.join("generated.txt"), "show reading\n").unwrap();
+    std::fs::write(root.join("check.txt"), "verifies the display\n").unwrap();
+    let mounted = start(workspace).await;
+    let root = mounted._dir.path();
+    let route = "/api/specification-coverage?path=program.txt";
+    let (status, absent) = get(&mounted, route).await;
+    assert_eq!((status, &absent["state"]), (200, &json!("undeclared")));
+
+    let node = |id: &str, kind: &str, path: &str, line: u32, text: &str| json!({
+        "id":id, "kind":kind, "title":id,
+        "anchor":{"type":"passage", "path":path, "lines":[line,line], "sha256":format!("{:x}", Sha256::digest(text))},
+    });
+    let link = |from: &str, to: &str, relationship: &str, claim: &str| json!({
+        "from":from, "to":to, "relationship":relationship, "claim":claim, "reason":"Fixture declaration",
+    });
+    let mut declaration = json!({
+        "version":1,
+        "nodes":[
+            {"id":"goal", "kind":"instruction", "title":"Recorded request", "anchor":{"type":"prompt", "prompt":prompt}},
+            node("reading", "requirement", "requirements.md", 1, "Read temperature\n"),
+            node("display", "behavior", "requirements.md", 2, "Show the reading\n"),
+            node("ranking", "behavior", "requirements.md", 3, "Compute a ranking\n"),
+            node("display-source", "implementation", "program.txt", 1, "show reading\n"),
+            node("ranking-source", "implementation", "program.txt", 2, "rank readings\n"),
+            node("display-generated", "implementation", "generated.txt", 1, "show reading\n"),
+            node("display-check", "test", "check.txt", 1, "verifies the display\n"),
+            {"id":"idea", "kind":"decision", "title":"Speculative idea"},
+        ],
+        "edges":[
+            link("goal", "reading", "specifies", "explicit"),
+            link("reading", "display", "specifies", "explicit"),
+            link("display-source", "display", "implements", "explicit"),
+            link("display-generated", "display", "implements", "explicit"),
+            link("display-generated", "display-source", "derives-from", "derived"),
+            link("ranking-source", "ranking", "implements", "explicit"),
+            link("display-check", "display", "verifies", "explicit"),
+            link("idea", "ranking", "introduces", "speculative"),
+        ],
+    });
+    let save = |value: &Value| std::fs::write(root.join("specification-coverage.json"), value.to_string()).unwrap();
+    save(&declaration);
+    let (status, reading) = get(&mounted, route).await;
+    assert_eq!(status, 200, "{reading}");
+    assert_eq!(reading["requirements"], json!({"covered":["reading"],"uncovered":[],"unknown":[]}));
+    assert_eq!(reading["specification"], json!({"covered":["display"],"uncovered":["ranking"],"unknown":[]}));
+    assert_eq!(reading["edges"][6]["anchor_state"], "current");
+    assert_eq!(reading["edges"][7]["edge"]["claim"], "speculative");
+    assert_eq!(reading["edges"][7]["anchor_state"], "unknown");
+
+    std::fs::write(root.join("requirements.md"), "Read humidity\nShow the reading\nCompute a ranking\n").unwrap();
+    let (status, refreshed) = get(&mounted, route).await;
+    assert_eq!(status, 200, "{refreshed}");
+    assert_eq!(refreshed["source_sha256"], reading["source_sha256"]);
+    assert_eq!(refreshed["edges"][0]["anchor_state"], "stale");
+    assert_eq!(refreshed["edges"][1]["anchor_state"], "stale");
+    assert_eq!(refreshed["edges"][2]["anchor_state"], "current");
+    assert_eq!(refreshed["specification"]["uncovered"], json!(["ranking"]));
+    assert_eq!(refreshed["specification"]["unknown"], json!(["display"]));
+    assert_eq!(refreshed["requirements"]["unknown"], json!(["reading"]));
+
+    #[cfg(unix)]
+    {
+        std::fs::remove_file(root.join("sessions/goal.md")).unwrap();
+        let outside = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(outside.path(), format!("{prefix}{element}\n</hick:session>\n")).unwrap();
+        std::os::unix::fs::symlink(outside.path(), root.join("sessions/goal.md")).unwrap();
+        let (_, linked) = get(&mounted, route).await;
+        let recorded = linked["nodes"].as_array().unwrap().iter().find(|item| item["node"]["id"] == "goal").unwrap();
+        assert_eq!(recorded["anchor_state"], "unknown");
+    }
+    let copied = declaration["edges"][0].clone();
+    declaration["edges"].as_array_mut().unwrap().push(copied);
+    save(&declaration);
+    assert_eq!(get(&mounted, route).await.0, 422);
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn instruction_trace_binds_to_saved_text_and_mount() {
     use sha2::{Digest, Sha256};
     let outer = tempfile::tempdir().unwrap();
