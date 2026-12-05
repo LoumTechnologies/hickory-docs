@@ -26,6 +26,17 @@ pub static PLUGIN: Plugin = Plugin {
         Interface::Project {
             markers: &["Cargo.toml"],
         },
+        Interface::ProjectMembers {
+            extensions: &[],
+            file_names: &["Cargo.toml"],
+            read: cargo_members,
+            build: Some(ProjectMembershipBuild {
+                configurations: |_, _| Ok(Vec::new()),
+                command: cargo_manifest_build,
+                diagnostics: cargo_build_diagnostics,
+                source_extensions: &["rs"],
+            }),
+        },
         Interface::ProjectPackages {
             extensions: &[],
             file_names: &["Cargo.toml"],
@@ -84,7 +95,99 @@ change the version while retaining the key, path, features and comments.
 Add a direct dependency to its table and remove only a complete named
 declaration. Return the proposal through the shared draft preview.
 
+The Projects reading includes the manifest's authored members and a root
+package when present. Expand member patterns without executing Cargo. Build
+then uses the shared saved-manifest guard and leaves readable short compiler
+output in the terminal. Problems converts the compiler's scalar columns
+against the same bytes that prove each saved location.
+
 <storycode:copy id="f-e752d4988cd1-test_command">
+// Read the authored workspace membership without invoking Cargo or touching Cargo.lock.
+fn cargo_members(path: &Path, source: &str) -> anyhow::Result<Vec<String>> {
+    use anyhow::{Context, ensure};
+    let manifest: toml::Value = toml::from_str(source)?;
+    let mut rows = std::collections::BTreeSet::new();
+    if manifest.get("package").is_some() { rows.insert("Cargo.toml".to_owned()); }
+    let Some(workspace) = manifest.get("workspace") else { return Ok(rows.into_iter().collect()) };
+    let patterns = |key: &str| -> anyhow::Result<Vec<(&str, glob::Pattern)>> {
+        let Some(values) = workspace.get(key) else { return Ok(Vec::new()) };
+        let values = values.as_array().context("Expected Cargo workspace path patterns")?;
+        ensure!(values.len() <= 512, "Too many Cargo workspace path patterns");
+        values.iter().map(|value| {
+            let entry = value.as_str().context("Expected a Cargo workspace path pattern")?;
+            let entry = entry.trim_start_matches("./").trim_end_matches('/');
+            ensure!(!entry.is_empty() && !entry.contains(['\\', ':'])
+                && Path::new(entry).components().all(|part| matches!(part, Component::Normal(_))),
+                "Cargo workspace member patterns must stay in the workspace directory");
+            Ok((entry, glob::Pattern::new(entry)?))
+        }).collect()
+    };
+    let members = patterns("members")?;
+    let excludes = patterns("exclude")?;
+    let options = glob::MatchOptions { require_literal_separator: true, ..glob::MatchOptions::new() };
+    let excluded = |relative: &Path| excludes.iter().any(|(_, pattern)| pattern.matches_path_with(relative, options));
+    let patterned = |entry: &str| entry.contains(['*', '?', '[']);
+    for (entry, _) in members.iter().filter(|(entry, _)| !patterned(entry)) {
+        if !excluded(Path::new(entry)) { rows.insert(format!("{entry}/Cargo.toml")); }
+    }
+    let globs: Vec<_> = members.iter().filter(|(entry, _)| patterned(entry)).collect();
+    if !globs.is_empty() {
+        let parent = path.parent().context("Cargo manifest has no parent")?;
+        let prefixes: Vec<std::path::PathBuf> = globs.iter().map(|(entry, _)| {
+            entry.split('/').take_while(|part| !patterned(part)).collect()
+        }).collect();
+        let mut directories = vec![parent.to_path_buf()];
+        let mut inspected = 0;
+        while let Some(directory) = directories.pop() {
+            for entry in std::fs::read_dir(&directory)? {
+                inspected += 1;
+                ensure!(inspected <= 12_000, "Cargo workspace member search exceeds its inspection limit");
+                let entry = entry?;
+                if !entry.file_type()?.is_dir() || matches!(entry.file_name().to_str(), Some(".git" | "target")) { continue; }
+                let path = entry.path();
+                let relative = path.strip_prefix(parent)?;
+                if prefixes.iter().any(|prefix| relative.starts_with(prefix) || prefix.starts_with(relative)) {
+                    directories.push(path);
+                }
+            }
+            if directory == parent { continue; }
+            let relative = directory.strip_prefix(parent)?;
+            if globs.iter().any(|(_, pattern)| pattern.matches_path_with(relative, options)) && !excluded(relative) {
+                let relative = relative.to_str().context("Non-UTF-8 Cargo member directory")?;
+                rows.insert(format!("{relative}/Cargo.toml"));
+            }
+        }
+    }
+    ensure!(rows.len() <= 512, "Too many Cargo workspace members");
+    Ok(rows.into_iter().collect())
+}
+
+fn cargo_manifest_build(root: &Path, path: &Path, _: Option<&ProjectBuildConfiguration>) -> anyhow::Result<ManifestCommand> {
+    let (_, source) = read_project_manifest(root, path)?;
+    let cwd = cargo_workspace_directory(root, path, &source)?;
+    let path = path.to_str().ok_or_else(|| anyhow::anyhow!("The Cargo manifest path is not UTF-8"))?;
+    let argv = ["cargo", "build", "--manifest-path", path, "--message-format=short", "--color=never"]
+        .map(str::to_owned).to_vec();
+    Ok((cwd, argv).into())
+}
+
+fn cargo_build_diagnostics(output: &str) -> Vec<BuildDiagnostic> {
+    static ROW: std::sync::LazyLock<regex_lite::Regex> = std::sync::LazyLock::new(|| {
+        regex_lite::Regex::new(r"^(.+?):(\d+):(\d+): (error|warning)(?:\[([^\]]+)\])?: (.+)$").unwrap()
+    });
+    let mut rows = std::collections::BTreeSet::new();
+    for record in output.lines().filter_map(|line| ROW.captures(line)) {
+        let (Ok(line), Ok(column)) = (record[2].parse(), record[3].parse()) else { continue };
+        rows.insert(BuildDiagnostic {
+            path: record[1].into(), line, column, scalar_column: true,
+            severity: record[4].into(), code: record.get(5).map_or("", |code| code.as_str()).into(),
+            message: record[6].into(),
+        });
+        if rows.len() == 512 { break; }
+    }
+    rows.into_iter().collect()
+}
+
 fn cargo_dependencies(_: &std::path::Path, source: &str) -> anyhow::Result<Vec<ProjectPackage>> {
     let manifest: toml::Value = toml::from_str(source)?;
     let mut packages = Vec::new();
@@ -329,6 +432,64 @@ fn cargo_locked_packages(
 mod cargo_package_tests {
     use crate::{PackageRestoreReading, project_package_restore, project_packages};
     use std::path::Path;
+
+    #[test]
+    fn cargo_project_build_routes_only_cargo_manifests_and_reads_members() {
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path().canonicalize().unwrap();
+        let manifest = Path::new("Cargo.toml");
+        let source = "[workspace]\nmembers = ['crates/*']\nexclude = ['crates/skipped']\n";
+        std::fs::write(root.join(manifest), source).unwrap();
+        for member in ["app", "skipped"] {
+            let folder = root.join("crates").join(member);
+            std::fs::create_dir_all(&folder).unwrap();
+            std::fs::write(folder.join(manifest), format!("[package]\nname = '{member}'\nversion = '0.1.0'\n")).unwrap();
+        }
+        assert!(!crate::has_project_members(Path::new("pyproject.toml")));
+        let reading = crate::project_membership(&root, manifest).unwrap();
+        assert_eq!(reading.members, ["crates/app/Cargo.toml"]);
+        assert!(!root.join("Cargo.lock").exists());
+        let command = crate::project_members_build(&root, manifest, &reading.manifest_hash, None).unwrap();
+        assert_eq!(command.cwd, root);
+        assert_eq!(&command.argv[4..], ["--message-format=short", "--color=never"]);
+        let member = Path::new("crates/app/Cargo.toml");
+        let reading = crate::project_membership(&root, member).unwrap();
+        assert_eq!(reading.members, ["crates/app/Cargo.toml"]);
+        assert_eq!(crate::project_members_build(&root, member, &reading.manifest_hash, None).unwrap().cwd, root);
+        std::fs::write(root.join(manifest), "[workspace]\nmembers = ['../outside']\n").unwrap();
+        assert!(crate::project_membership(&root, manifest).is_err());
+    }
+
+    #[test]
+    fn cargo_project_build_collects_real_member_compiler_output() {
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path().canonicalize().unwrap();
+        let manifest = Path::new("crates/app/Cargo.toml");
+        std::fs::create_dir_all(root.join("crates/app/src")).unwrap();
+        std::fs::write(root.join("Cargo.toml"), "[workspace]\nmembers = ['crates/*']\nresolver = '3'\n").unwrap();
+        std::fs::write(root.join(manifest), "[package]\nname = 'app'\nversion = '0.1.0'\nedition = '2024'\n").unwrap();
+        std::fs::write(root.join("crates/app/src/main.rs"), "fn main(){ let _ = \"😀\"; missing(); }\n").unwrap();
+        let reading = crate::project_membership(&root, manifest).unwrap();
+        let command = crate::project_members_build(&root, manifest, &reading.manifest_hash, None).unwrap();
+        let output = std::process::Command::new(env!("CARGO")).args(&command.argv[1..]).arg("--offline")
+            .current_dir(command.cwd).output().unwrap();
+        assert!(!output.status.success());
+        let output = String::from_utf8(output.stderr).unwrap();
+        let diagnostics = crate::project_build_diagnostics(manifest, &output).unwrap();
+        assert!(diagnostics.iter().any(|row| row.path == "crates/app/src/main.rs"
+            && row.code == "E0425" && row.line == 1 && row.column == 25), "{output}");
+    }
+
+    #[test]
+    fn cargo_project_build_parses_short_compiler_diagnostics() {
+        let error = "crate/src/main.rs:1:25: error[E0425]: cannot find function";
+        let output = format!("{error}\r\n{error}\nerror: could not compile demo");
+        let rows = crate::project_build_diagnostics(Path::new("Cargo.toml"), &output).unwrap();
+        assert_eq!(rows.len(), 1);
+        let row = &rows[0];
+        assert_eq!((&*row.path, row.line, row.column, &*row.code), ("crate/src/main.rs", 1, 25, "E0425"));
+        assert!(row.scalar_column);
+    }
 
     #[test]
     fn cargo_package_edits_keep_source_bytes_and_dependency_metadata() {

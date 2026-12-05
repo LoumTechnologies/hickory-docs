@@ -55,7 +55,7 @@ SLN and SLNX solutions containing C# and F# projects. It opened both lists,
 retained the original editor and its geometry, then opened the F# project
 from the SLNX row.
 
-The solution popover offers **Build solution** and uses the existing
+The solution popover offers **Build** and uses the existing
 terminal for SDK output. The engine checks the inspected solution hash and
 requires its named members to be ordinary saved files. A rendered Chromium
 check refused a changed solution, then reopened it and built the C# and F#
@@ -82,6 +82,11 @@ language and build reports.
 Apple and Android add one right-gutter action per line with completed build diagnostics
 bound to the current clean editor source. The action opens Problems using the
 same gutter stack and overflow as test, debugger and coverage actions.
+Cargo uses the same Projects and Build actions on `Cargo.toml`. Inspection
+reads the authored members and expands their patterns without invoking Cargo.
+Build uses Cargo's default package selection, and short rustc errors and
+warnings appear in Problems. A precise jump converts the compiler's column
+against the saved bytes that established the build location.
 
 The same Files popover also shows direct package declarations for C#, F# and
 Visual Basic project files. The .NET reader preserves authored version ranges,

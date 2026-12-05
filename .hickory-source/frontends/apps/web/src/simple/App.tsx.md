@@ -1538,7 +1538,7 @@ function ProjectFileReading({ file, kind, actions, open }: {
     }
 
     const members = result.members ?? [];
-    if (!members.length) return <p role="status">This solution has no projects.</p>;
+    if (!members.length) return <p role="status">This manifest declares no projects.</p>;
     return <>{members.map(path => {
       const available = actions.find(path);
       return <button type="button" key={path} disabled={!available || available.dir}
@@ -1561,8 +1561,8 @@ function ProjectFileReading({ file, kind, actions, open }: {
           </option>)}
         </select></label>}
         <button type="button" disabled={restoring || !actions.saved(file.path)}
-          title={actions.saved(file.path) ? undefined : "Save the solution before building"}
-          onClick={() => void startManifestCommand(result, "build")}>{restoring ? "Starting build…" : "Build solution"}</button>
+          title={actions.saved(file.path) ? undefined : "Save the manifest before building"}
+          onClick={() => void startManifestCommand(result, "build")}>{restoring ? "Starting build…" : "Build"}</button>
       </>}
       {restoreError && <p role="status">{restoreError}</p>}
     </>;

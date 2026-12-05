@@ -29,7 +29,8 @@ pub static PLUGIN: Plugin = Plugin {
         },
         Interface::ProjectMembers {
             extensions: &["sln", "slnx"],
-            read: solution_members,
+            file_names: &[],
+            read: |path, source| solution_members(manifest_extension(path), source),
             build: Some(ProjectMembershipBuild {
                 configurations: solution_configurations,
                 command: build_solution_command,
@@ -784,7 +785,7 @@ fn solution_build_diagnostics(output: &str) -> Vec<BuildDiagnostic> {
         let Some(record) = RECORD.captures(line.trim()) else { continue };
         let (Ok(line), Ok(column)) = (record[2].parse::<u32>(), record[3].parse::<u32>()) else { continue };
         if line == 0 || column == 0 { continue; }
-        let row = BuildDiagnostic { path: record[1].into(), line, column,
+        let row = BuildDiagnostic { path: record[1].into(), line, column, scalar_column: false,
             severity: record[4].into(), code: record[5].into(), message: record[6].into() };
         if seen.insert(row.clone()) {
             rows.push(row);
@@ -794,7 +795,7 @@ fn solution_build_diagnostics(output: &str) -> Vec<BuildDiagnostic> {
     rows
 }
 
-fn build_solution_command(path: &Path, configuration: Option<&ProjectBuildConfiguration>) -> anyhow::Result<ManifestCommand> {
+fn build_solution_command(_: &Path, path: &Path, configuration: Option<&ProjectBuildConfiguration>) -> anyhow::Result<ManifestCommand> {
     let mut argv = ["dotnet", "build", "--nologo"].map(str::to_owned).to_vec();
     if let Some(choice) = configuration {
         // Property switches keep spaces in the chosen platform in one argv

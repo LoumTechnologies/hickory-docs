@@ -2234,7 +2234,7 @@ private struct FileProjectReading: View {
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: 6) {
                         if reading.members.isEmpty {
-                            Text("This solution has no projects.")
+                            Text("This manifest declares no projects.")
                         }
                         ForEach(reading.members.indices, id: \.self) { index in
                             let path = reading.members[index]
@@ -2263,9 +2263,9 @@ private struct FileProjectReading: View {
                         }
                         .disabled(building)
                     }
-                    Button(building ? "Starting build…" : "Build solution") { build(reading, selection) }
+                    Button(building ? "Starting build…" : "Build") { build(reading, selection) }
                         .disabled(building || attempted || !saved)
-                    if !saved { Text("Save the solution before building.").font(.caption) }
+                    if !saved { Text("Save the manifest before building.").font(.caption) }
                     if let buildError { Text(buildError).font(.caption) }
                 }
             } else if let failure {
@@ -2683,7 +2683,7 @@ removes our animation. The modifier never replaces or keys its content, so the
 editor, selection and undo owner survive the reveal.
 
 Problems shares its filter and page limit between language messages and
-solution build reports. Compiler messages without verified source remain
+build reports. Compiler messages without verified source remain
 readable, and a checked location uses the existing semantic reveal.
 
 <ui:copy id="simple-apple-motion">

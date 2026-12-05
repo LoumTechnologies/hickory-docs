@@ -2704,7 +2704,7 @@ private fun specificationCoverage(raw: org.json.JSONObject): SpecificationCovera
                 val result = reading
                 if (result == null) Text(failure ?: "Reading projects…", fontSize = 12.sp)
                 else {
-                    if (result.members.isEmpty()) Text("This solution has no projects.", fontSize = 12.sp)
+                    if (result.members.isEmpty()) Text("This manifest declares no projects.", fontSize = 12.sp)
                     result.members.take(memberLimit).forEach { path ->
                         val listed = workspace.workspaceFolder(path.substringBeforeLast('/', ""))?.firstOrNull { it.path == path && !it.dir }
                         TextButton(enabled = listed != null, onClick = {
@@ -2754,8 +2754,8 @@ private fun specificationCoverage(raw: org.json.JSONObject): SpecificationCovera
                                     building = false
                                 }
                             }
-                        }) { Text(if (building) "Starting build…" else "Build solution") }
-                        if (!saved()) Text("Save the solution before building.", fontSize = 12.sp)
+                        }) { Text(if (building) "Starting build…" else "Build") }
+                        if (!saved()) Text("Save the manifest before building.", fontSize = 12.sp)
                     }
                     failure?.let { Text(it, fontSize = 12.sp) }
                 }

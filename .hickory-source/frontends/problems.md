@@ -203,7 +203,7 @@ export function WorkspaceProblems({ buffers, source, visible, setVisible, curren
         {!problem.current && <small>Source location stale or unversioned. <button type="button" onClick={() => { openLocation(problem.path, 1); setVisible(false); }}>Open file</button></small>}
       </div>)}
       {!!matchingBuild.length && <details open>
-        <summary>Solution build reports ({matchingBuild.length})</summary>
+        <summary>Build reports ({matchingBuild.length})</summary>
         {matchingBuild.map((row, index) => <div key={index}>
           {row.source_hash && <button type="button" onClick={() => void openBuild(row)}>
             Go to {row.path}:{row.line}

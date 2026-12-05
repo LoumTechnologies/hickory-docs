@@ -670,7 +670,7 @@ struct StartupSourceObservation {
 
     var buildProblemsStatus: String? {
         guard let owner = buildProblemsOwner, ownsBuildProblems(owner) else { return nil }
-        return buildReadError ?? (buildReport?.done == true ? "Solution build reports" : "Reading solution build reports…")
+        return buildReadError ?? (buildReport?.done == true ? "Build reports" : "Reading build reports…")
     }
 
     func readBuildProblems(manifest: String, terminal: String, engine: Engine, workspace: String) {
@@ -689,7 +689,7 @@ struct StartupSourceObservation {
                     try await Task.sleep(for: .milliseconds(750))
                 } catch {
                     guard !Task.isCancelled, self?.ownsBuildProblems(owner) == true else { return }
-                    self?.buildReadError = "Solution build reports unavailable. Read the build terminal for details."
+                    self?.buildReadError = "Build reports unavailable. Read the build terminal for details."
                     return
                 }
             }

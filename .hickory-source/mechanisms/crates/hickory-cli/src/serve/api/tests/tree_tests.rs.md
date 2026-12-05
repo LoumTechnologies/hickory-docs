@@ -15,6 +15,16 @@ This page owns the output construction and the explained fragments below. Source
 use super::*;
 
 #[test]
+fn cargo_build_columns_use_utf16_only_for_valid_saved_positions() {
+    let source = "first\r\n😀x\r\n".as_bytes();
+    assert_eq!(build_utf16_column(source, 2, 2), Some(3));
+    assert_eq!(build_utf16_column(source, 2, 3), Some(4));
+    assert_eq!(build_utf16_column(source, 2, 4), None);
+    assert_eq!(build_utf16_column(source, 4, 1), None);
+    assert_eq!(build_utf16_column(source, 0, 1), None);
+}
+
+#[test]
 fn build_reports_require_the_recorded_terminal_manifest_and_workspace() {
     let mut store = BuildSources::default();
     let mut query = BuildDiagnosticQuery {

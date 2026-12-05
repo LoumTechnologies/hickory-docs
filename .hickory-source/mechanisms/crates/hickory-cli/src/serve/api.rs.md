@@ -1020,7 +1020,7 @@ impl BuildSources {
     }
 }
 
-fn build_source_stamp(path: &std::path::Path) -> Option<BuildSourceStamp> {
+fn observe_build_source(path: &std::path::Path) -> Option<(BuildSourceStamp, Vec<u8>)> {
     use std::io::Read;
     use sha2::{Digest, Sha256};
     let file = std::fs::File::open(path).ok()?;
@@ -1033,7 +1033,19 @@ fn build_source_stamp(path: &std::path::Path) -> Option<BuildSourceStamp> {
     if after.modified().ok()? != modified || after.len() != original.len() || content.len() as u64 != original.len() {
         return None;
     }
-    Some(BuildSourceStamp { hash: format!("{:x}", Sha256::digest(&content)), modified })
+    Some((BuildSourceStamp { hash: format!("{:x}", Sha256::digest(&content)), modified }, content))
+}
+
+/// Rust reports Unicode scalar columns. Editors use UTF-16 columns, so convert
+/// against the same saved bytes that establish the location proof.
+fn build_utf16_column(source: &[u8], line: u32, column: u32) -> Option<u32> {
+    let text = std::str::from_utf8(source).ok()?;
+    let line = text.split('\n').nth(line.checked_sub(1)? as usize)?.trim_end_matches('\r');
+    let scalars = column.checked_sub(1)? as usize;
+    let prefix = line.char_indices().nth(scalars).map(|(index, _)| index).or_else(|| {
+        (line.chars().count() == scalars).then_some(line.len())
+    })?;
+    u32::try_from(line[..prefix].encode_utf16().count()).ok()?.checked_add(1)
 }
 
 fn build_source_snapshot(root: &std::path::Path, extensions: &[&str]) -> HashMap<String, BuildSourceStamp> {
@@ -1053,7 +1065,7 @@ fn build_source_snapshot(root: &std::path::Path, extensions: &[&str]) -> HashMap
         let Some(name) = path.strip_prefix(root).ok().and_then(std::path::Path::to_str) else { continue };
         let size = entry.metadata().ok().and_then(|value| usize::try_from(value.len()).ok()).unwrap_or(usize::MAX);
         if size > budget { continue; }
-        if let Some(stamp) = build_source_stamp(path) {
+        if let Some((stamp, _)) = observe_build_source(path) {
             budget -= size;
             captured.insert(name.replace('\\', "/"), stamp);
         }
@@ -1131,10 +1143,16 @@ pub async fn project_build_diagnostics(
             row.path = path.replace('\\', "/");
             true
         });
-        Ok::<_, anyhow::Error>(rows.into_iter().map(|row| {
-            let source_hash = sources.as_ref().and_then(|entries| entries.get(&row.path))
-                .filter(|expected| done && build_source_stamp(&root.join(&row.path)).as_ref() == Some(*expected))
-                .map(|stamp| stamp.hash.as_str());
+        Ok::<_, anyhow::Error>(rows.into_iter().map(|mut row| {
+            let source_hash = sources.as_ref().filter(|_| done).and_then(|entries| entries.get(&row.path))
+                .and_then(|expected| {
+                    let (observed, bytes) = observe_build_source(&root.join(&row.path))?;
+                    if &observed != expected { return None; }
+                    if row.scalar_column {
+                        row.column = build_utf16_column(&bytes, row.line, row.column)?;
+                    }
+                    Some(expected.hash.as_str())
+                });
             let mut value = json!(row);
             value["source_hash"] = json!(source_hash);
             value
