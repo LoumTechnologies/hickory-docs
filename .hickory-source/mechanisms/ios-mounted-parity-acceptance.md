@@ -3049,6 +3049,63 @@ final class RecordedRunUITests: XCTestCase {
         NSLog("HickoryUIKitParity specification-retained-case-and-provenance")
     }
 
+    @MainActor func testSpecificationCoverageRefreshesWhileOpen() async throws {
+        let environment = ProcessInfo.processInfo.environment
+        try XCTSkipUnless(environment["HICKORY_IOS_COVERAGE_FRESHNESS"] == "1",
+                          "Use the owned mounted workspace with the coverage freshness fixture.")
+        continueAfterFailure = false
+        let origin = try XCTUnwrap(environment["HICKORY_IOS_PARITY_ORIGIN"])
+        let app = XCUIApplication()
+        app.launchEnvironment["HICKORY_API_ORIGIN"] = origin
+        app.launchEnvironment["HICKORY_OPEN_FILE"] = "program.txt"
+        app.launch()
+        let editor = app.textViews["program.txt"].firstMatch
+        XCTAssertTrue(editor.waitForExistence(timeout: 20))
+        let originalFrame = editor.frame
+        let originalSource = try XCTUnwrap(editor.value as? String)
+        let trigger = app.buttons["Specification coverage"].firstMatch
+        XCTAssertTrue(trigger.waitForExistence(timeout: 10))
+        trigger.tap()
+        XCTAssertTrue(app.buttons["Requirements 1/1"].waitForExistence(timeout: 10), app.debugDescription)
+        app.buttons["Read temperature · covered"].firstMatch.tap()
+
+        func call(_ path: String, body: [String: Any]? = nil) async throws -> [String: Any] {
+            var request = URLRequest(url: try XCTUnwrap(URL(string: origin + path)), timeoutInterval: 10)
+            if let body {
+                request.httpMethod = "PUT"
+                request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+                request.httpBody = try JSONSerialization.data(withJSONObject: body)
+            }
+            let (data, response) = try await URLSession.shared.data(for: request)
+            let status = try XCTUnwrap(response as? HTTPURLResponse).statusCode
+            XCTAssertEqual(status, 200, String(decoding: data, as: UTF8.self))
+            return try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+        }
+        func replace(_ expected: String, with source: String) async throws {
+            let saved = try await call("/api/file?path=requirements.txt")
+            XCTAssertEqual(saved["content"] as? String, expected, "Refuse to edit a different fixture")
+            let result = try await call("/api/source-history/file", body: [
+                "path":"requirements.txt", "content":source, "version":1,
+                "request_id":UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased(),
+                "base_hash":try XCTUnwrap(saved["hash"] as? String),
+                "save_guard":try XCTUnwrap(saved["save_guard"] as? String),
+            ])
+            XCTAssertEqual(result["path"] as? String, "requirements.txt")
+        }
+        let original = "Read temperature\nShow the reading\nCompute a ranking\n"
+        let changed = "Read humidity\nShow the reading\nCompute a ranking\n"
+        try await replace(original, with: changed)
+        XCTAssertTrue(app.buttons["Requirements 0/0 · 1 unknown"].waitForExistence(timeout: 12), app.debugDescription)
+        XCTAssertTrue(app.buttons["Back to coverage results"].exists, app.debugDescription)
+        XCTAssertTrue(app.staticTexts.containing(NSPredicate(format: "label CONTAINS %@", "stale anchor")).firstMatch.exists)
+        try await replace(changed, with: original)
+        XCTAssertTrue(app.buttons["Requirements 1/1"].waitForExistence(timeout: 12), app.debugDescription)
+        app.buttons["Close"].firstMatch.tap()
+        XCTAssertEqual(editor.value as? String, originalSource)
+        XCTAssertEqual(editor.frame, originalFrame)
+        NSLog("HickoryUIKitParity specification-freshness-open-reading")
+    }
+
     @MainActor func testViewTogglePreservesEditorAndItsDraft() throws {
         continueAfterFailure = false
         let environment = ProcessInfo.processInfo.environment
@@ -3978,7 +4035,10 @@ entered reason through the workspace window and observes an approval receipt
 in the human review count. Use `--workflow specification-evidence` with a
 `--python-env` containing pytest-cov to collect one named case before the
 touch replay. The replay opens the test evidence and follows a separate
-recorded goal in the native editor.
+recorded goal in the native editor. Use `--workflow specification-freshness`
+to keep the inspector open as the runner changes and restores the fixture
+through guarded saves. The replay checks both readings, the selected
+evidence, and the underlying editor's text and frame.
 
 <ui:copy id="ios-mounted-parity-runner">
 """Owned mounted UIKit parity witness. Requires an explicitly selected simulator."""
@@ -4023,6 +4083,7 @@ WORKFLOWS = {
     'specification-coverage': ('testSpecificationCoverageOpensAnchoredImplementation', ['specification-coverage-anchored-implementation']),
     'specification-decision': ('testSpecificationDecisionRecordsReviewFromTouch', ['specification-decision-retained-review']),
     'specification-evidence': ('testSpecificationVerificationAndRecordedProvenance', ['specification-retained-case-and-provenance']),
+    'specification-freshness': ('testSpecificationCoverageRefreshesWhileOpen', ['specification-freshness-open-reading']),
     'editing': ('testMountedUIKitEditingAndSelectedRustDebug', ['native-paste-history-passed', 'coordinated-cleanup-history-passed', 'debug-paused', 'completed']),
     'workspace': ('testMountedSearchProblemsAndCollectedTests', ['workspace-navigation-problems-passed', 'workspace-tests-coverage-passed']),
     'quickfix': ('testMountedClangdQuickFixReviewsAndReplaysDraft', ['clangd-quickfix-preview-passed', 'clangd-quickfix-history-passed']),
@@ -4083,7 +4144,7 @@ def recorded_fixture_path(folder, workflow, path):
     return folder/fixture/path
 
 def workflow_target(workflow):
-    ui_workflows = {'recorded-run', 'proposal-native-send', 'python-definition', 'dirty-tab-close', 'specification-coverage', 'specification-decision', 'specification-evidence'} | RECORDED_CONSTRUCTION_SIDES.keys() | RECORDED_DEBUG_UI_SIDES.keys() | GIT_WORKFLOWS
+    ui_workflows = {'recorded-run', 'proposal-native-send', 'python-definition', 'dirty-tab-close', 'specification-coverage', 'specification-decision', 'specification-evidence', 'specification-freshness'} | RECORDED_CONSTRUCTION_SIDES.keys() | RECORDED_DEBUG_UI_SIDES.keys() | GIT_WORKFLOWS
     return RECORDED_RUN_TARGET if workflow in ui_workflows else TARGET
 
 DEFINITION_TRACE = r'''
@@ -4480,8 +4541,11 @@ def prepare_workflow(workflow, workspace, python_env, slow_debug, recorded_fixtu
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text(source)
         return files, None
-    if workflow in {'specification-coverage', 'specification-decision'}:
+    if workflow in {'specification-coverage', 'specification-decision', 'specification-freshness'}:
         files = coverage_files()
+        if workflow == 'specification-freshness':
+            files['requirements.txt'] = files.pop('requirements.md')
+            files['specification-coverage.json'] = files['specification-coverage.json'].replace('requirements.md', 'requirements.txt')
         for relative, source in files.items():
             path = workspace / relative
             path.parent.mkdir(parents=True, exist_ok=True)
@@ -4661,6 +4725,8 @@ def run_workflow(workflow, device, seed, temporary_device, candidate, derived, d
         command = engine_command(workspace)
         archive = load_script('test-agent-proposal-persistence') if workflow == 'proposal' else None
         metadata = {}
+        if workflow == 'specification-freshness':
+            metadata['HICKORY_IOS_COVERAGE_FRESHNESS'] = '1'
         if workflow == 'specification-evidence':
             metadata['HICKORY_IOS_RETAINED_EVIDENCE'] = '1'
         if workflow in {'specification-coverage', 'specification-decision'}:

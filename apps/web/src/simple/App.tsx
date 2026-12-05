@@ -1263,8 +1263,8 @@ const coverageMetrics = {
   provenance: ["Provenance", "Implemented behaviors with fully traced recorded goals. The total includes behaviors with unknown provenance."],
 } as const;
 type CoverageMeasure = keyof typeof coverageMetrics;
-type CoverageReading = { path: string; source_sha256: string } & (
-  { state: "undeclared" } | {
+type CoverageReading = { path: string; source_sha256: string; freshness_token?: string | null } & (
+  { state: "undeclared" | "unchanged" } | {
     state: "declared";
     nodes: CoverageNode[];
     edges: { edge: { from: string; to: string; relationship: string; claim: string; reason: string }; anchor_state: string }[];
@@ -1410,8 +1410,12 @@ function SpecificationCoverageInspection({ buffer, path, current, navigate, send
   const trigger = useRef<HTMLButtonElement>(null);
   const popover = useRef<HTMLElement>(null);
   const ticket = useRef(0);
+  const readSequence = useRef(0);
+  const [visible, setVisible] = useState(false);
   const revision = buffer.sourceRevision;
   const [reading, setReading] = useState<{ revision: typeof revision; value: CoverageReading }>();
+  const latest = useRef<typeof reading>();
+  const quietRefresh = useRef<() => Promise<void>>(async () => {});
   const [notice, setNotice] = useState("");
   const [metric, setMetric] = useState<CoverageMeasure>("requirements");
   const [selection, setSelection] = useState("");
@@ -1423,13 +1427,25 @@ function SpecificationCoverageInspection({ buffer, path, current, navigate, send
     const surface = popover.current;
     if (!surface) return;
     function restoreFocus() {
-      if (!surface?.matches(":popover-open") && document.activeElement === document.body && current()) {
-        trigger.current?.focus();
-      }
+      const open = surface?.matches(":popover-open") === true;
+      setVisible(open);
+      if (!open && document.activeElement === document.body && current()) trigger.current?.focus();
     }
     surface.addEventListener("toggle", restoreFocus);
     return () => surface.removeEventListener("toggle", restoreFocus);
   }, [current]);
+
+  useEffect(() => {
+    if (!visible || path === null) return;
+    let retired = false;
+    let timer: number;
+    async function probe() {
+      await quietRefresh.current();
+      if (!retired) timer = window.setTimeout(probe, 1500);
+    }
+    timer = window.setTimeout(probe, 1500);
+    return () => { retired = true; clearTimeout(timer); };
+  }, [visible, path, revision]);
 
   function close() {
     ticket.current++;
@@ -1451,25 +1467,38 @@ function SpecificationCoverageInspection({ buffer, path, current, navigate, send
     setPage(0);
     await refresh();
   }
-  async function refresh(keepReading = false) {
+  async function refresh(keepReading = false, conditional = false) {
     if (path === null) return;
-    const requestId = ++ticket.current;
+    const lifetime = keepReading ? ticket.current : ++ticket.current;
+    const requestId = ++readSequence.current;
     const source = buffer.text;
-    if (!keepReading) setReading(undefined);
-    setNotice("Reading coverage…");
+    const previous = latest.current;
+    const query = new URLSearchParams({ path });
+    if (conditional && previous?.revision === revision && previous.value.freshness_token) {
+      query.set("since", previous.value.freshness_token);
+    }
+    if (!keepReading) { latest.current = undefined; setReading(undefined); }
+    if (!conditional) setNotice("Reading coverage…");
+    const live = () => requestId === readSequence.current && active(lifetime);
     try {
       const [value, hash] = await Promise.all([
-        request<CoverageReading>("GET", "/api/specification-coverage?" + new URLSearchParams({ path })),
+        request<CoverageReading>("GET", "/api/specification-coverage?" + query),
         coverageDigest(source),
       ]);
-      if (!active(requestId)) return;
+      if (!live()) return;
       if (value.path !== path || value.source_sha256 !== hash) throw new Error("Coverage is unavailable for this source revision.");
-      setReading({ revision, value });
+      if (value.state === "unchanged") return;
+      latest.current = { revision, value };
+      setReading(latest.current);
       setNotice(value.state === "undeclared" ? "This workspace has no coverage declaration." : "");
     } catch (error) {
-      if (active(requestId)) setNotice(error instanceof Error ? error.message : "Coverage is unavailable.");
+      if (!live()) return;
+      const reason = error instanceof Error ? error.message : "Coverage is unavailable.";
+      setNotice(previous?.revision === revision ? "Showing the last reading. " + reason : reason);
+      if (latest.current) latest.current = { ...latest.current, value: { ...latest.current.value, freshness_token: null } };
     }
   }
+  quietRefresh.current = () => active(ticket.current) ? refresh(true, true) : Promise.resolve();
 
   async function openAnchor(anchor: CoverageAnchor | null) {
     const requestId = ticket.current;

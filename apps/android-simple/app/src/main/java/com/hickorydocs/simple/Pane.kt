@@ -1825,25 +1825,38 @@ private fun specificationCoverage(raw: org.json.JSONObject): SpecificationCovera
         workspace.sourceNavigationEpoch == mount && workspace.bufferForTab(tab) === buffer &&
         buffer.sourceRevision == revision && buffer.file.path == path && !buffer.dirty
 
-    LaunchedEffect(showing, buffer, server, path, revision, mount, owner) {
+    LaunchedEffect(showing, ready, buffer, server, path, revision, mount, owner) {
         if (!ready || !showing || server == null) return@LaunchedEffect
         val intent = owner
         val source = buffer.text
-        try {
-            val response = server.request("GET", "/api/specification-coverage?path=" + java.net.URLEncoder.encode(path, "UTF-8"))
-            val parsed = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default) {
-                check(response.getString("path") == path && response.getString("source_sha256") == debugHash(source)) {
+        val hash = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default) { debugHash(source) }
+        val address = "/api/specification-coverage?path=" + java.net.URLEncoder.encode(path, "UTF-8")
+        var freshness: String? = null
+        while (active(intent)) {
+            try {
+                val query = freshness?.let { address + "&since=" + java.net.URLEncoder.encode(it, "UTF-8") } ?: address
+                val response = server.request("GET", query)
+                check(response.getString("path") == path && response.getString("source_sha256") == hash) {
                     "Coverage is unavailable for this source revision."
                 }
-                specificationCoverage(response)
+                if (response.getString("state") != "unchanged") {
+                    val parsed = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default) {
+                        specificationCoverage(response)
+                    }
+                    if (!active(intent)) return@LaunchedEffect
+                    reading = parsed
+                    freshness = response.optString("freshness_token").takeIf { !response.isNull("freshness_token") }
+                    notice = if (parsed == null) "This workspace has no coverage declaration." else ""
+                }
+            } catch (error: kotlinx.coroutines.CancellationException) {
+                throw error
+            } catch (error: Exception) {
+                if (!active(intent)) return@LaunchedEffect
+                val explanation = error.message ?: "Coverage is unavailable."
+                notice = if (reading == null) explanation else "Showing the last reading. " + explanation
+                freshness = null
             }
-            if (!active(intent)) return@LaunchedEffect
-            reading = parsed
-            notice = if (parsed == null) "This workspace has no coverage declaration." else ""
-        } catch (error: kotlinx.coroutines.CancellationException) {
-            throw error
-        } catch (error: Exception) {
-            if (active(intent)) notice = error.message ?: "Coverage is unavailable."
+            kotlinx.coroutines.delay(1500)
         }
     }
 

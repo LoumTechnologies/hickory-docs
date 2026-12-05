@@ -40,6 +40,7 @@ WORKFLOWS = {
     'specification-coverage': ('testSpecificationCoverageOpensAnchoredImplementation', ['specification-coverage-anchored-implementation']),
     'specification-decision': ('testSpecificationDecisionRecordsReviewFromTouch', ['specification-decision-retained-review']),
     'specification-evidence': ('testSpecificationVerificationAndRecordedProvenance', ['specification-retained-case-and-provenance']),
+    'specification-freshness': ('testSpecificationCoverageRefreshesWhileOpen', ['specification-freshness-open-reading']),
     'editing': ('testMountedUIKitEditingAndSelectedRustDebug', ['native-paste-history-passed', 'coordinated-cleanup-history-passed', 'debug-paused', 'completed']),
     'workspace': ('testMountedSearchProblemsAndCollectedTests', ['workspace-navigation-problems-passed', 'workspace-tests-coverage-passed']),
     'quickfix': ('testMountedClangdQuickFixReviewsAndReplaysDraft', ['clangd-quickfix-preview-passed', 'clangd-quickfix-history-passed']),
@@ -100,7 +101,7 @@ def recorded_fixture_path(folder, workflow, path):
     return folder/fixture/path
 
 def workflow_target(workflow):
-    ui_workflows = {'recorded-run', 'proposal-native-send', 'python-definition', 'dirty-tab-close', 'specification-coverage', 'specification-decision', 'specification-evidence'} | RECORDED_CONSTRUCTION_SIDES.keys() | RECORDED_DEBUG_UI_SIDES.keys() | GIT_WORKFLOWS
+    ui_workflows = {'recorded-run', 'proposal-native-send', 'python-definition', 'dirty-tab-close', 'specification-coverage', 'specification-decision', 'specification-evidence', 'specification-freshness'} | RECORDED_CONSTRUCTION_SIDES.keys() | RECORDED_DEBUG_UI_SIDES.keys() | GIT_WORKFLOWS
     return RECORDED_RUN_TARGET if workflow in ui_workflows else TARGET
 
 DEFINITION_TRACE = r'''
@@ -497,8 +498,11 @@ def prepare_workflow(workflow, workspace, python_env, slow_debug, recorded_fixtu
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text(source)
         return files, None
-    if workflow in {'specification-coverage', 'specification-decision'}:
+    if workflow in {'specification-coverage', 'specification-decision', 'specification-freshness'}:
         files = coverage_files()
+        if workflow == 'specification-freshness':
+            files['requirements.txt'] = files.pop('requirements.md')
+            files['specification-coverage.json'] = files['specification-coverage.json'].replace('requirements.md', 'requirements.txt')
         for relative, source in files.items():
             path = workspace / relative
             path.parent.mkdir(parents=True, exist_ok=True)
@@ -678,6 +682,8 @@ def run_workflow(workflow, device, seed, temporary_device, candidate, derived, d
         command = engine_command(workspace)
         archive = load_script('test-agent-proposal-persistence') if workflow == 'proposal' else None
         metadata = {}
+        if workflow == 'specification-freshness':
+            metadata['HICKORY_IOS_COVERAGE_FRESHNESS'] = '1'
         if workflow == 'specification-evidence':
             metadata['HICKORY_IOS_RETAINED_EVIDENCE'] = '1'
         if workflow in {'specification-coverage', 'specification-decision'}:

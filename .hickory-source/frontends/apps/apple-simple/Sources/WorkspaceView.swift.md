@@ -202,6 +202,7 @@ private struct NativeSpecificationCoverage: Decodable {
 
     let path: String
     let source_sha256: String
+    let freshness_token: String?
     let state: String
     let nodes: [Node]?
     let edges: [Edge]?
@@ -265,6 +266,8 @@ private struct NativeSpecificationCoverageInspection: View {
     @State private var nodes: [String: NativeSpecificationCoverage.Node] = [:]
     @State private var revision: UUID?
     @State private var owner: UUID?
+    @State private var readRequest: UUID?
+    @State private var freshnessToken: String?
     @State private var notice = ""
     private enum MetricChoice { case requirements, specification, review, verification, provenance }
     @State private var metricChoice = MetricChoice.requirements
@@ -276,7 +279,14 @@ private struct NativeSpecificationCoverageInspection: View {
     }
 
     var body: some View {
-        Button { showing = true } label: {
+        Button {
+            owner = nil
+            readRequest = nil
+            reading = nil
+            nodes = [:]
+            selected = nil
+            showing = true
+        } label: {
             Image(systemName: "point.3.connected.trianglepath.dotted")
         }
         .accessibilityLabel("Specification coverage")
@@ -326,7 +336,15 @@ private struct NativeSpecificationCoverageInspection: View {
             #if os(iOS)
             .presentationCompactAdaptation(.popover)
             #endif
-            .task { await inspect() }
+            .task(id: ready ? buffer.sourceEditIdentity : nil) {
+                guard ready, showing, current() else { return }
+                await inspect(keepReading: reading != nil)
+                while !Task.isCancelled && showing && ready && current() {
+                    do { try await Task.sleep(for: .milliseconds(1500)) } catch { return }
+                    guard showing, ready, current() else { return }
+                    await inspect(keepReading: true, conditional: true)
+                }
+            }
         }
     }
 
@@ -455,34 +473,47 @@ private struct NativeSpecificationCoverageInspection: View {
             && buffer.sourceEditIdentity == revision && self.owner == owner
     }
 
-    private func inspect(keepReading: Bool = false) async {
+    private func inspect(keepReading: Bool = false, conditional: Bool = false) async {
         guard ready, current(), let engine = workspace.engine else { return }
-        let revision = buffer.sourceEditIdentity, owner = UUID()
+        let revision = buffer.sourceEditIdentity, read = UUID()
         let path = buffer.file.path, source = buffer.text
+        let changedRevision = self.revision != revision
+        if changedRevision || !keepReading || self.owner == nil {
+            self.owner = UUID()
+            freshnessToken = nil
+        }
+        guard let owner = self.owner else { return }
         self.revision = revision
-        self.owner = owner
-        if !keepReading {
+        self.readRequest = read
+        if changedRevision || !keepReading {
             reading = nil
             nodes = [:]
-            selected = nil
         }
-        notice = "Reading coverage…"
+        if !keepReading { selected = nil }
+        if !conditional { notice = "Reading coverage…" }
+        var query = [URLQueryItem(name: "path", value: path)]
+        if conditional, let freshnessToken { query.append(URLQueryItem(name: "since", value: freshnessToken)) }
         do {
             let result: NativeSpecificationCoverage = try await engine.request(
-                "GET", "/api/specification-coverage", query: [URLQueryItem(name: "path", value: path)]
+                "GET", "/api/specification-coverage", query: query
             )
             let hash = await Task.detached { nativeSourceHash(source) }.value
-            guard active(revision, owner) else { return }
+            guard active(revision, owner), readRequest == read else { return }
             guard exactUTF8(path, result.path), result.source_sha256 == hash else {
                 throw EngineError(message: "Coverage is unavailable for this source revision.")
             }
+            if result.state == "unchanged" { return }
+            freshnessToken = result.freshness_token
             var currentNodes: [String: NativeSpecificationCoverage.Node] = [:]
             for node in result.nodes ?? [] { currentNodes[node.id] = node }
             nodes = currentNodes
             reading = result
             notice = result.state == "undeclared" ? "This workspace has no coverage declaration." : ""
         } catch {
-            if active(revision, owner) { notice = error.localizedDescription }
+            if active(revision, owner), readRequest == read {
+                notice = (reading == nil ? "" : "Showing the last reading. ") + error.localizedDescription
+                freshnessToken = nil
+            }
         }
     }
 

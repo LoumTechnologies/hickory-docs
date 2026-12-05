@@ -66679,7 +66679,7 @@ The entry below owns this output. Its metadata is separate from semantic verific
       "owner": "agent/specification-coverage",
       "used_by": [],
       "role": "implementation",
-      "sha256": "c4ccc68984c65a1e5ce8d9579a5150ce31b6dee5824121dc2cc25b1c2092e901",
+      "sha256": "3ab6989dd28b89d19e05adf1090dfba7c29410222beebf49450badd0a3c4cf5b",
       "construction": "fragments",
       "fragments": [
         "coverage-declaration",
@@ -66687,7 +66687,8 @@ The entry below owns this output. Its metadata is separate from semantic verific
         "coverage-counts",
         "coverage-reading",
         "coverage-decision-review",
-        "coverage-retained-evidence"
+        "coverage-retained-evidence",
+        "coverage-freshness-token"
       ]
     },
     "crates/hickory-cli/src/serve/editor_recovery.rs": {

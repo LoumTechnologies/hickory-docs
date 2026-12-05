@@ -113,6 +113,63 @@ final class RecordedRunUITests: XCTestCase {
         NSLog("HickoryUIKitParity specification-retained-case-and-provenance")
     }
 
+    @MainActor func testSpecificationCoverageRefreshesWhileOpen() async throws {
+        let environment = ProcessInfo.processInfo.environment
+        try XCTSkipUnless(environment["HICKORY_IOS_COVERAGE_FRESHNESS"] == "1",
+                          "Use the owned mounted workspace with the coverage freshness fixture.")
+        continueAfterFailure = false
+        let origin = try XCTUnwrap(environment["HICKORY_IOS_PARITY_ORIGIN"])
+        let app = XCUIApplication()
+        app.launchEnvironment["HICKORY_API_ORIGIN"] = origin
+        app.launchEnvironment["HICKORY_OPEN_FILE"] = "program.txt"
+        app.launch()
+        let editor = app.textViews["program.txt"].firstMatch
+        XCTAssertTrue(editor.waitForExistence(timeout: 20))
+        let originalFrame = editor.frame
+        let originalSource = try XCTUnwrap(editor.value as? String)
+        let trigger = app.buttons["Specification coverage"].firstMatch
+        XCTAssertTrue(trigger.waitForExistence(timeout: 10))
+        trigger.tap()
+        XCTAssertTrue(app.buttons["Requirements 1/1"].waitForExistence(timeout: 10), app.debugDescription)
+        app.buttons["Read temperature · covered"].firstMatch.tap()
+
+        func call(_ path: String, body: [String: Any]? = nil) async throws -> [String: Any] {
+            var request = URLRequest(url: try XCTUnwrap(URL(string: origin + path)), timeoutInterval: 10)
+            if let body {
+                request.httpMethod = "PUT"
+                request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+                request.httpBody = try JSONSerialization.data(withJSONObject: body)
+            }
+            let (data, response) = try await URLSession.shared.data(for: request)
+            let status = try XCTUnwrap(response as? HTTPURLResponse).statusCode
+            XCTAssertEqual(status, 200, String(decoding: data, as: UTF8.self))
+            return try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+        }
+        func replace(_ expected: String, with source: String) async throws {
+            let saved = try await call("/api/file?path=requirements.txt")
+            XCTAssertEqual(saved["content"] as? String, expected, "Refuse to edit a different fixture")
+            let result = try await call("/api/source-history/file", body: [
+                "path":"requirements.txt", "content":source, "version":1,
+                "request_id":UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased(),
+                "base_hash":try XCTUnwrap(saved["hash"] as? String),
+                "save_guard":try XCTUnwrap(saved["save_guard"] as? String),
+            ])
+            XCTAssertEqual(result["path"] as? String, "requirements.txt")
+        }
+        let original = "Read temperature\nShow the reading\nCompute a ranking\n"
+        let changed = "Read humidity\nShow the reading\nCompute a ranking\n"
+        try await replace(original, with: changed)
+        XCTAssertTrue(app.buttons["Requirements 0/0 · 1 unknown"].waitForExistence(timeout: 12), app.debugDescription)
+        XCTAssertTrue(app.buttons["Back to coverage results"].exists, app.debugDescription)
+        XCTAssertTrue(app.staticTexts.containing(NSPredicate(format: "label CONTAINS %@", "stale anchor")).firstMatch.exists)
+        try await replace(changed, with: original)
+        XCTAssertTrue(app.buttons["Requirements 1/1"].waitForExistence(timeout: 12), app.debugDescription)
+        app.buttons["Close"].firstMatch.tap()
+        XCTAssertEqual(editor.value as? String, originalSource)
+        XCTAssertEqual(editor.frame, originalFrame)
+        NSLog("HickoryUIKitParity specification-freshness-open-reading")
+    }
+
     @MainActor func testViewTogglePreservesEditorAndItsDraft() throws {
         continueAfterFailure = false
         let environment = ProcessInfo.processInfo.environment

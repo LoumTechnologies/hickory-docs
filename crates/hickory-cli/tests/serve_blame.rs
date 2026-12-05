@@ -245,7 +245,13 @@ async fn retained_case_and_recorded_prompt_have_independent_coverage() {
     let completed = run_selected().await;
     let id = completed["id"].as_str().unwrap();
     assert_eq!(completed["status"], "completed", "{completed}");
+    let previous = before["freshness_token"].as_str().unwrap();
+    assert_eq!(get(&mounted, &format!("{route}&since={previous}")).await.1["state"], "declared");
     let (_, after) = get(&mounted, route).await;
+    let passed_token = after["freshness_token"].as_str().unwrap();
+    let (_, quiet) = get(&mounted, &format!("{route}&since={passed_token}")).await;
+    assert_eq!(quiet["state"], "unchanged");
+    assert!(quiet.get("verification_evidence").is_none());
     assert_eq!(after["verification"], json!({"covered":["display"],"uncovered":["extra"],"unknown":[]}), "{after}");
     let proof = &after["verification_evidence"][0]["checks"][0]["receipt"];
     assert_eq!(proof["id"], id);
@@ -253,11 +259,12 @@ async fn retained_case_and_recorded_prompt_have_independent_coverage() {
     assert_eq!(proof["compared_inputs"], json!(["app.py","requirements.md","test_app.py"]));
 
     std::fs::write(root.join("sessions/alternate.md"), &recording).unwrap();
-    let (_, overlap) = get(&mounted, route).await;
+    let (_, overlap) = get(&mounted, &format!("{route}&since={passed_token}")).await;
+    assert_eq!(overlap["state"], "declared");
     assert_eq!(overlap["provenance"]["unknown"], json!(["display","extra"]));
     assert_eq!(overlap["provenance_evidence"][0]["passages"][0]["evidence"]["status"], "ambiguous");
     assert_eq!(overlap["verification"]["covered"], json!(["display"]));
-    let changed = "def reading():\n    return 43\n";
+    let changed = "def reading():\n    return 43 + 0\n";
     std::fs::write(root.join("app.py"), changed).unwrap();
     declaration["nodes"][2]["anchor"]["sha256"] = json!(hash(changed));
     std::fs::write(root.join("specification-coverage.json"), declaration.to_string()).unwrap();
@@ -268,7 +275,9 @@ async fn retained_case_and_recorded_prompt_have_independent_coverage() {
     let failed = run_selected().await;
     assert_eq!(failed["status"], "failed", "{failed}");
     let (_, current_failure) = get(&mounted, route).await;
-    assert_eq!(current_failure["verification"]["uncovered"], json!(["display","extra"]));
+    assert_eq!(current_failure["verification"]["uncovered"], json!(["display","extra"]),
+        "error: {:?}, recorded cases: {:?}, changed inputs: {:?}, projected evidence: {:?}",
+        failed["error"], failed["tests"], failed["source_changed_during_run"], current_failure["verification_evidence"]);
     assert_eq!(current_failure["verification_evidence"][0]["checks"][0]["status"], "failed");
     assert_eq!(current_failure["verification_evidence"][0]["checks"][0]["receipt"]["id"], failed["id"]);
 }
@@ -347,7 +356,9 @@ async fn decision_review_records_human_actions_and_invalidates_changed_consequen
     let stale_head = command(first, "defer", "review-deadline-0002", None);
     assert!(review!(stale_head)["error"].is_string());
 
-    let (_, approved) = get(&session, route).await;
+    let initial = graph["freshness_token"].as_str().unwrap();
+    let (_, approved) = get(&session, &format!("{route}&since={initial}")).await;
+    assert_eq!(approved["state"], "declared");
     assert_eq!(approved["human_review"]["covered"], json!(["deadline","unrelated"]));
     let current = approved["decisions"].as_array().unwrap().iter().find(|row| row["id"] == "deadline").unwrap();
     assert_eq!(current["history"].as_array().unwrap().len(), 1);
@@ -454,7 +465,9 @@ async fn coverage_distinguishes_requested_and_unsolicited_behavior_after_passage
     });
     let save = |value: &Value| std::fs::write(root.join("specification-coverage.json"), value.to_string()).unwrap();
     save(&declaration);
-    let (status, reading) = get(&mounted, route).await;
+    let undeclared = absent["freshness_token"].as_str().unwrap();
+    let (status, reading) = get(&mounted, &format!("{route}&since={undeclared}")).await;
+    assert_eq!(reading["state"], "declared");
     assert_eq!(status, 200, "{reading}");
     assert_eq!(reading["requirements"], json!({"covered":["reading"],"uncovered":[],"unknown":[]}));
     assert_eq!(reading["specification"], json!({"covered":["display"],"uncovered":["ranking"],"unknown":[]}));
@@ -462,8 +475,22 @@ async fn coverage_distinguishes_requested_and_unsolicited_behavior_after_passage
     assert_eq!(reading["edges"][7]["edge"]["claim"], "speculative");
     assert_eq!(reading["edges"][7]["anchor_state"], "unknown");
 
-    std::fs::write(root.join("requirements.md"), "Read humidity\nShow the reading\nCompute a ranking\n").unwrap();
-    let (status, refreshed) = get(&mounted, route).await;
+    let initial = reading["freshness_token"].as_str().unwrap();
+    let probe = format!("{route}&since={initial}");
+    let (status, quiet) = get(&mounted, &probe).await;
+    assert_eq!(status, 200, "{quiet}");
+    assert_eq!(quiet["state"], "unchanged");
+    assert!(quiet.get("edges").is_none());
+    std::fs::write(root.join("unrelated.txt"), "Unrelated note").unwrap();
+    assert_eq!(get(&mounted, &probe).await.1["state"], "unchanged");
+    let requirement = root.join("requirements.md");
+    let metadata = std::fs::metadata(&requirement).unwrap();
+    let modified = metadata.modified().unwrap();
+    std::fs::write(&requirement, "Read dew points.\nShow the reading\nCompute a ranking\n").unwrap();
+    std::fs::File::options().write(true).open(&requirement).unwrap()
+        .set_times(std::fs::FileTimes::new().set_modified(modified)).unwrap();
+    assert_eq!(std::fs::metadata(&requirement).unwrap().len(), metadata.len());
+    let (status, refreshed) = get(&mounted, &probe).await;
     assert_eq!(status, 200, "{refreshed}");
     assert_eq!(refreshed["source_sha256"], reading["source_sha256"]);
     assert_eq!(refreshed["edges"][0]["anchor_state"], "stale");

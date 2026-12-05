@@ -184,8 +184,18 @@ session from the provenance entry.
 Collectors that cannot supply an exact test file and case identity leave the
 verification reading unknown for that declaration.
 
-Editor coverage cues, automatic freshness, and the evaluations on Hickory
-still need implementation or verification.
+The open inspector refreshes on all four frontends. The focused mounted
+tests cover a quiet probe, a requirement edit that preserves length and
+modification time, and new test, session and review receipts. A related edit
+changes the affected statuses and an unrelated file leaves the reading quiet.
+The Chromium replay held a response across a new editor draft, then checked
+that the draft, undo history, caret and editor geometry survived. AppKit and
+UIKit changed a requirement while the detail was selected. The UIKit and Android replays restored the saved
+requirement while retaining the selected evidence and the editor text. The
+UIKit replay also checked the original editor frame.
+
+Editor-wide coverage cues, metric highlighting, and the evaluations on
+Hickory still need implementation or verification.
 
 ### Anchor declarations to saved passages
 
@@ -570,7 +580,12 @@ where counts have no denominator. Invalid or duplicate graph identities refuse
 the reading instead of selecting one candidate as authoritative.
 
 <book:copy id="coverage-reading">
-fn read_graph(root: &Path, focus: &str, project_evidence: bool) -> Result<Value, String> {
+fn read_graph(
+    root: &Path,
+    focus: &str,
+    project_evidence: bool,
+    since: Option<&str>,
+) -> Result<Value, String> {
     let mut observed = Observation::new(root);
     let source_sha256 = observed
         .file(focus)
@@ -579,7 +594,15 @@ fn read_graph(root: &Path, focus: &str, project_evidence: bool) -> Result<Value,
         .clone();
     let (_, declaration) = saved_target(root, MANIFEST)?;
     let SavedSource::File { text, sha256, .. } = declaration else {
-        return Ok(json!({"path":focus, "source_sha256":source_sha256, "state":"undeclared"}));
+        let token = hash_material(&json!(["undeclared", focus, &source_sha256]));
+        let state = if since == Some(token.as_str()) {
+            "unchanged"
+        } else {
+            "undeclared"
+        };
+        return Ok(
+            json!({"path":focus, "source_sha256":source_sha256, "state":state, "freshness_token":token}),
+        );
     };
     let manifest: Manifest =
         serde_json::from_str(&text).map_err(|error| format!("{MANIFEST}: {error}"))?;
@@ -588,6 +611,14 @@ fn read_graph(root: &Path, focus: &str, project_evidence: bool) -> Result<Value,
         || manifest.edges.len() > EDGE_LIMIT
     {
         return Err(format!("{MANIFEST}: unsupported version or graph size."));
+    }
+    let token = project_evidence
+        .then(|| freshness_token(root, focus, &sha256, &manifest, &mut observed))
+        .flatten();
+    if token.is_some() && token.as_deref() == since {
+        return Ok(
+            json!({"path":focus,"source_sha256":source_sha256,"state":"unchanged","freshness_token":token}),
+        );
     }
     let mut nodes = BTreeMap::new();
     for node in &manifest.nodes {
@@ -642,7 +673,7 @@ fn read_graph(root: &Path, focus: &str, project_evidence: bool) -> Result<Value,
     let (decisions, human_review) = decision_readings(root, &nodes, &edges, &mut observed)?;
     let evidence = project_evidence.then(|| coverage_evidence(root, &nodes, &edges, &mut observed));
     Ok(json!({
-        "path":focus, "source_sha256":source_sha256, "state":"declared",
+        "path":focus, "source_sha256":source_sha256, "state":"declared","freshness_token":token,
         "declaration":{"path":MANIFEST, "source_sha256":sha256},
         "nodes":nodes.values().map(|(node, state)| json!({"node":node, "anchor_state":state})).collect::<Vec<_>>(),
         "edges":edges.iter().enumerate().map(|(index, (edge, state))|
@@ -659,6 +690,7 @@ fn read_graph(root: &Path, focus: &str, project_evidence: bool) -> Result<Value,
 #[derive(Deserialize)]
 pub(super) struct CoverageQuery {
     path: String,
+    since: Option<String>,
 }
 
 pub(super) async fn reading(
@@ -675,7 +707,8 @@ pub(super) async fn reading(
         let canonical = root
             .canonicalize()
             .map_err(|_| ApiError::conflict("The workspace is unavailable."))?;
-        let reading = read_graph(&canonical, &query.path, true).map_err(ApiError::unprocessable);
+        let reading = read_graph(&canonical, &query.path, true, query.since.as_deref())
+            .map_err(ApiError::unprocessable);
         if state
             .resource_root
             .check(root)
@@ -951,7 +984,7 @@ fn record_decision(state: &LocalState, request: &DecisionCommand) -> Result<Valu
             "This review request was already used for a different decision or action.".into(),
         );
     }
-    let graph = read_graph(&root, MANIFEST, false)?;
+    let graph = read_graph(&root, MANIFEST, false, None)?;
     let decision = graph["decisions"]
         .as_array()
         .into_iter()
@@ -1343,6 +1376,185 @@ fn passage_provenance(candidates: Option<&Value>, [first, last]: [usize; 2]) -> 
 }
 </book:copy>
 
-<book:file path="crates/hickory-cli/src/serve/specification_coverage.rs"><book:paste select="#coverage-declaration"/><book:paste select="#coverage-observation"/><book:paste select="#coverage-counts"/><book:paste select="#coverage-reading"/><book:paste select="#coverage-decision-review"/><book:paste select="#coverage-retained-evidence"/></book:file>
+### Refresh an open inspection without replacing the editor
+
+The inspector can send the freshness token from its last reading on
+`GET /api/specification-coverage?path=...&since=...`. The engine observes
+the saved declaration, its exact anchor files, and the receipt catalogs the
+graph uses. A quiet reply returns the current file digest and token without
+building another graph. A relevant change returns a replacement reading.
+A missing or unreadable dependency catalog cannot certify a quiet reply.
+
+A token describes a reading. Decision writes rebuild the current evidence
+and authorize against its fingerprint and review head. No token authorizes
+saving source, navigating obsolete passages, or approving a decision.
+
+<book:copy id="coverage-freshness-token">
+fn hash_material(value: &Value) -> String {
+    format!("{:x}", Sha256::digest(value.to_string()))
+}
+
+/// A reading depends on its declared source passages and on the receipt
+/// catalogs that can change the interpretation of those passages. Keep this
+/// observation read-only. If a catalog cannot be observed, rebuild rather
+/// than telling a client its previously rendered evidence is still current.
+fn freshness_token(
+    root: &Path,
+    focus: &str,
+    declaration: &str,
+    manifest: &Manifest,
+    observed: &mut Observation<'_>,
+) -> Option<String> {
+    let mut session_dirs = BTreeSet::new();
+    let mut git_markers = BTreeSet::new();
+    for node in &manifest.nodes {
+        let Some(anchor) = &node.anchor else { continue };
+        let present = observed.file(anchor.path()).is_some();
+        if node.kind == Kind::Implementation && present {
+            let file = root.join(anchor.path());
+            for directory in file
+                .ancestors()
+                .skip(1)
+                .take_while(|path| path.starts_with(root))
+            {
+                session_dirs.insert(directory.join("sessions"));
+                git_markers.insert(directory.join(".git"));
+            }
+        }
+    }
+    let files: BTreeMap<_, _> = observed
+        .files
+        .iter()
+        .map(|(path, value)| {
+            (
+                path,
+                value
+                    .as_ref()
+                    .map(|(_, hash, mode, readonly)| (hash, mode, readonly)),
+            )
+        })
+        .collect();
+    let mut remaining = 4096;
+    let mut catalogs = Vec::new();
+    for dir in session_dirs {
+        catalogs.push((
+            dir.clone(),
+            catalog_stamp(&dir, &["md", "hick"], &mut remaining)?,
+        ));
+    }
+    let git_markers: Vec<_> = git_markers
+        .iter()
+        .map(|path| (path, path.exists()))
+        .collect();
+    if manifest
+        .nodes
+        .iter()
+        .any(|node| node.kind == Kind::Decision)
+    {
+        let journal = hickory_workspace::WorkspaceStore::project_directory(root)
+            .ok()?
+            .join("reviews");
+        catalogs.push((
+            journal.clone(),
+            catalog_stamp(&journal, &["json"], &mut remaining)?,
+        ));
+    }
+    if manifest.nodes.iter().any(|node| node.test_case.is_some()) {
+        let cache = root.join(".hick-cache");
+        let path = cache.join("coverage");
+        match std::fs::symlink_metadata(&cache) {
+            Ok(info) if !info.is_dir() || info.file_type().is_symlink() => return None,
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => return None,
+            _ => {}
+        }
+        catalogs.push((
+            path.clone(),
+            catalog_stamp(&path, &["json"], &mut remaining)?,
+        ));
+    }
+    Some(hash_material(&json!([
+        focus,
+        declaration,
+        files,
+        git_markers,
+        catalogs
+    ])))
+}
+
+fn catalog_stamp(dir: &Path, extensions: &[&str], remaining: &mut usize) -> Option<Value> {
+    let info = match std::fs::symlink_metadata(dir) {
+        Ok(info) => info,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Some(json!("missing"));
+        }
+        Err(_) => return None,
+    };
+    if !info.is_dir() || info.file_type().is_symlink() {
+        return None;
+    }
+    let mut rows = BTreeMap::new();
+    for entry in std::fs::read_dir(dir).ok()? {
+        *remaining = remaining.checked_sub(1)?;
+        let entry = entry.ok()?;
+        let path = entry.path();
+        if !path
+            .extension()
+            .and_then(|value| value.to_str())
+            .is_some_and(|value| extensions.contains(&value))
+        {
+            continue;
+        }
+        let name = entry.file_name().into_string().ok()?;
+        let info = std::fs::symlink_metadata(&path).ok()?;
+        let value = if info.is_file() && !info.file_type().is_symlink() {
+            catalog_file_stamp(&path, &info)?
+        } else {
+            json!("not-a-regular-file")
+        };
+        rows.insert(name, value);
+    }
+    Some(json!(rows))
+}
+
+#[cfg(unix)]
+fn catalog_file_stamp(_path: &Path, info: &std::fs::Metadata) -> Option<Value> {
+    use std::os::unix::fs::MetadataExt;
+    // Include the kernel change time and identity. A rewritten receipt with
+    // restored length and modification time must still retire the projection.
+    Some(json!([
+        info.dev(),
+        info.ino(),
+        info.mode(),
+        info.len(),
+        info.mtime(),
+        info.mtime_nsec(),
+        info.ctime(),
+        info.ctime_nsec()
+    ]))
+}
+
+#[cfg(not(unix))]
+fn catalog_file_stamp(path: &Path, info: &std::fs::Metadata) -> Option<Value> {
+    use std::io::Read;
+    const LIMIT: u64 = 4 * 1024 * 1024;
+    if info.len() > LIMIT {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    std::fs::File::open(path)
+        .ok()?
+        .take(LIMIT + 1)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    (bytes.len() as u64 <= LIMIT).then(|| {
+        json!([
+            info.permissions().readonly(),
+            format!("{:x}", Sha256::digest(bytes))
+        ])
+    })
+}
+</book:copy>
+
+<book:file path="crates/hickory-cli/src/serve/specification_coverage.rs"><book:paste select="#coverage-declaration"/><book:paste select="#coverage-observation"/><book:paste select="#coverage-counts"/><book:paste select="#coverage-reading"/><book:paste select="#coverage-decision-review"/><book:paste select="#coverage-retained-evidence"/><book:paste select="#coverage-freshness-token"/></book:file>
 
 </book:doc>
