@@ -72,6 +72,7 @@ pub static PLUGIN: Plugin = Plugin {
                 command: npm_update_report_command,
                 parse: read_npm_update_report,
                 updates_exit_code: Some(1),
+                can_review: Some(npm_update_can_review),
             }),
             shared_versions: None,
             edit: |_| Some(edit_npm_dependency),
@@ -439,10 +440,16 @@ fn read_npm_update_report(manifest: &Path, cwd: &Path, bytes: &[u8]) -> anyhow::
                 latest: row.latest.clone(),
                 target: row.dependency_group.clone(),
                 case_sensitive_name: true,
+                review_name: None,
             });
         }
     }
     Ok(updates)
+}
+
+fn npm_update_can_review(update: &PackageUpdate, declaration: &ProjectPackage) -> bool {
+    NPM_GROUPS.iter().any(|(group, usage)| *group == update.target
+        && declaration.conditions.iter().map(String::as_str).eq(usage.iter().copied()))
 }
 
 fn npm_locked_packages(root: &Path, manifest: &Path, source: &str)
@@ -842,6 +849,38 @@ mod npm_package_tests {
         assert_eq!(rows[0].latest, "2.0.0");
         assert!(read_npm_update_report(&member, cwd, br#"{"error":{"code":"E500"}}"#).is_err());
         assert!(read_npm_update_report(&member, cwd, b"{}").unwrap().is_empty());
+    }
+
+    #[test]
+    fn npm_update_reviews_follow_the_saved_declaration_scope() {
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path();
+        let manifest = Path::new("package.json");
+        let source = r#"{"packageManager":"npm@11.0.0",
+            "dependencies":{"shared":"^1","already":"2.0.0"},
+            "devDependencies":{"dev":"^1","shared":"^1","wrong-group":"^1"},
+            "optionalDependencies":{"optional":"^1"},
+            "peerDependencies":{"peer":"^1"}}"#;
+        std::fs::write(root.join(manifest), source).unwrap();
+        let reading = project_packages(root, manifest).unwrap();
+        let (_, provider) = project_package_update_report(root, manifest, &reading.manifest_hash).unwrap();
+        let output = br#"{
+            "dev":{"latest":"2.0.0","type":"devDependencies","dependedByLocation":""},
+            "optional":{"latest":"2.0.0","type":"optionalDependencies","dependedByLocation":""},
+            "peer":{"latest":"2.0.0","type":"peerDependencies","dependedByLocation":""},
+            "shared":{"latest":"2.0.0","type":"dependencies","dependedByLocation":""},
+            "wrong-group":{"latest":"2.0.0","type":"dependencies","dependedByLocation":""},
+            "already":{"latest":"2.0.0","type":"dependencies","dependedByLocation":""}
+        }"#;
+        let mut updates = read_npm_update_report(&root.join(manifest), root, output).unwrap();
+        resolve_package_update_reviews(root, manifest, &reading.manifest_hash, provider, &mut updates).unwrap();
+        let review_names = updates.iter().filter_map(|update| update.review_name.as_deref()).collect::<Vec<_>>();
+        assert_eq!(review_names, ["dev", "optional", "peer"]);
+        let (_, proposal) = project_package_edit(root, manifest, &reading.manifest_hash,
+            &PackageEdit::Set { name: review_names[0].into(), version: "2.0.0".into() }).unwrap();
+        assert_eq!(proposal, source.replace("\"dev\":\"^1\"", "\"dev\":\"2.0.0\""));
+        std::fs::write(root.join(manifest), format!("{source}\n")).unwrap();
+        assert!(resolve_package_update_reviews(root, manifest, &reading.manifest_hash, provider, &mut updates).is_err());
     }
 
     #[test]

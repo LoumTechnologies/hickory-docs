@@ -32,7 +32,7 @@ struct NativePackageUpdate: Decodable {
     let resolved: String
     let latest: String
     let target: String
-    let case_sensitive_name: Bool?
+    let review_name: String?
 
     var summary: String { "\(name) \(resolved) → \(latest) · \(target)" }
 }
@@ -85,7 +85,6 @@ struct NativePackageReading: Decodable {
     let can_restore: Bool?
     let can_check_updates: Bool?
     let can_read_updates: Bool?
-    let shared_versions: String?
     let can_edit: Bool?
 
     private var checkedManifestHash: String? {
@@ -103,15 +102,6 @@ struct NativePackageReading: Decodable {
         }
     }
     var updateReportHash: String? { can_read_updates == true ? checkedManifestHash : nil }
-
-    func declarationForUpdate(_ update: NativePackageUpdate) -> Declaration? {
-        guard editHash != nil, shared_versions == nil else { return nil }
-        let matches = packages.filter {
-            update.case_sensitive_name == true ? exactUTF8($0.name, update.name)
-                : $0.name.lowercased() == update.name.lowercased()
-        }
-        return matches.count == 1 && matches[0].conditions.isEmpty ? matches[0] : nil
-    }
 
     var editHash: String? { can_edit == true ? checkedManifestHash : nil }
 

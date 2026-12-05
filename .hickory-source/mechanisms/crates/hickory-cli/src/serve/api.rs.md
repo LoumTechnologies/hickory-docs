@@ -1005,21 +1005,25 @@ pub async fn read_project_package_updates(
     if state.resource_root.check(&root).map_err(ApiError::conflict)? != workspace {
         return Err(ApiError::conflict("The workspace changed before checking package updates."));
     }
-    let cwd = command.cwd.clone();
     let output = tokio::time::timeout(std::time::Duration::from_secs(90),
-        run_package_update_report(command, provider.updates_exit_code))
+        run_package_update_report(&command, provider.updates_exit_code))
         .await.map_err(|_| ApiError::unprocessable("The update check timed out. Check the package feed and retry."))?
         .map_err(|error| ApiError::unprocessable(format!("{error:#}")))?;
     if state.resource_root.check(&root).map_err(ApiError::conflict)? != workspace {
         return Err(ApiError::conflict("The workspace changed during the update check."));
     }
-    plan()?;
+    if plan()?.0 != command {
+        return Err(ApiError::conflict("The package manager scope changed. Reopen Packages."));
+    }
     let project = root.canonicalize().map_err(|error| ApiError::conflict(error.to_string()))?.join(manifest);
-    let updates = (provider.parse)(&project, &cwd, &output).map_err(|error| ApiError::unprocessable(format!("{error:#}")))?;
+    let mut updates = (provider.parse)(&project, &command.cwd, &output)
+        .map_err(|error| ApiError::unprocessable(format!("{error:#}")))?;
+    hick_plugins::resolve_package_update_reviews(&root, manifest, &request.manifest_hash, provider, &mut updates)
+        .map_err(|error| ApiError::conflict(format!("{error:#}")))?;
     Ok(Json(json!({ "workspace_id": workspace, "updates": updates })))
 }
 
-async fn run_package_update_report(plan: hick_plugins::ManifestCommand, updates_exit_code: Option<i32>)
+async fn run_package_update_report(plan: &hick_plugins::ManifestCommand, updates_exit_code: Option<i32>)
     -> anyhow::Result<Vec<u8>>
 {
     use anyhow::Context;
@@ -1032,7 +1036,7 @@ async fn run_package_update_report(plan: hick_plugins::ManifestCommand, updates_
         Ok(bytes)
     }
     let (program, arguments) = plan.argv.split_first().context("Missing package update command")?;
-    let mut child = tokio::process::Command::new(program).args(arguments).current_dir(plan.cwd).envs(plan.env)
+    let mut child = tokio::process::Command::new(program).args(arguments).current_dir(&plan.cwd).envs(plan.env.iter().map(|(key, value)| (key, value)))
         .stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true).spawn()
         .context("Could not start the package manager")?;
     let stdout = child.stdout.take().context("Missing package report output")?;

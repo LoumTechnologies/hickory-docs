@@ -48,6 +48,7 @@ pub static PLUGIN: Plugin = Plugin {
                 command: package_update_report_command,
                 parse: |manifest, _, output| read_package_update_report(manifest, output),
                 updates_exit_code: None,
+                can_review: None,
             }),
             shared_versions: Some(central_package_file),
             edit: |_| Some(edit_package_reference),
@@ -547,6 +548,7 @@ fn read_package_update_report(project: &Path, bytes: &[u8]) -> anyhow::Result<Ve
         latest: package.latest_version.clone(),
         target: framework.framework.clone(),
         case_sensitive_name: false,
+        review_name: None,
     })).collect())
 }
 
@@ -1195,7 +1197,7 @@ mod source_scope_tests {
     #[test]
     fn nuget_update_report_keeps_frameworks_and_requires_the_selected_project() {
         let project = std::path::Path::new("My App.csproj");
-        let rows = super::read_package_update_report(project, br#"{
+        let mut rows = super::read_package_update_report(project, br#"{
           "version":1, "projects":[{"path":"My App.csproj","frameworks":[
             {"framework":"net10.0","topLevelPackages":[{"id":"Fixture","resolvedVersion":"1.0","latestVersion":"2.0"}]},
             {"framework":"net9.0","topLevelPackages":[{"id":"Fixture","resolvedVersion":"1.1","latestVersion":"2.0"}]}
@@ -1205,6 +1207,17 @@ mod source_scope_tests {
         assert_eq!((&*rows[0].name, &*rows[0].target, &*rows[0].resolved, &*rows[0].latest),
             ("Fixture", "net10.0", "1.0", "2.0"));
         assert_eq!(rows[1].target, "net9.0");
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path();
+        std::fs::write(root.join(project),
+            "<Project><ItemGroup><PackageReference Include='fixture' Version='1.0' /></ItemGroup></Project>").unwrap();
+        let hash = crate::project_packages(root, project).unwrap().manifest_hash;
+        let (_, provider) = crate::project_package_update_report(root, project, &hash).unwrap();
+        crate::resolve_package_update_reviews(root, project, &hash, provider, &mut rows).unwrap();
+        assert!(rows.iter().all(|row| row.review_name.as_deref() == Some("fixture")));
+        std::fs::write(root.join("Directory.Packages.props"), "<Project />").unwrap();
+        crate::resolve_package_update_reviews(root, project, &hash, provider, &mut rows).unwrap();
+        assert!(rows.iter().all(|row| row.review_name.is_none()));
         assert!(super::read_package_update_report(project, br#"{"version":1,"projects":[{"path":"My App.csproj"}]}"#).unwrap().is_empty());
         assert!(super::read_package_update_report(project, br#"{"version":1,"projects":[{"path":"Other.csproj"}]}"#).is_err());
     }

@@ -141,6 +141,7 @@ pub type PackageRestoreReader =
     fn(&Path, &Path, &str) -> anyhow::Result<Option<(std::path::PathBuf, Vec<ResolvedPackage>)>>;
 
 /// A provider's argv and child-only environment for a guarded manifest action.
+#[derive(PartialEq, Eq)]
 pub struct ManifestCommand {
     pub cwd: std::path::PathBuf,
     pub argv: Vec<String>,
@@ -163,6 +164,9 @@ pub struct PackageUpdate {
     pub target: String,
     /// Compare declarations using the ecosystem's package identity rules.
     pub case_sensitive_name: bool,
+    /// The engine sets this after matching an editable declaration in the saved manifest.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub review_name: Option<String>,
 }
 
 pub type PackageUpdateParser = fn(&Path, &Path, &[u8]) -> anyhow::Result<Vec<PackageUpdate>>;
@@ -173,6 +177,8 @@ pub struct PackageUpdateReportProvider {
     pub parse: PackageUpdateParser,
     /// Some managers use a separate exit code for reports containing updates.
     pub updates_exit_code: Option<i32>,
+    /// Interpret declaration metadata when conditions represent ecosystem-specific scopes.
+    pub can_review: Option<fn(&PackageUpdate, &ProjectPackage) -> bool>,
 }
 pub type PackageEditPlanner = fn(&Path, &Path, &str, &PackageEdit) -> anyhow::Result<String>;
 
@@ -765,6 +771,55 @@ pub fn project_package_update_report(
     };
     let command = project_package_command(root, manifest, expected_hash, |_, _| Some(provider.command))?;
     Ok((command, *provider))
+}
+
+/// Offer review only for a single declaration in the inspected saved file.
+pub fn resolve_package_update_reviews(
+    root: &Path, manifest: &Path, expected_hash: &str,
+    provider: PackageUpdateReportProvider, updates: &mut [PackageUpdate],
+) -> anyhow::Result<()> {
+    use sha2::{Digest, Sha256};
+    use std::collections::HashMap;
+
+    let root = root.canonicalize()?;
+    let (relative, source) = read_project_manifest(&root, manifest)?;
+    anyhow::ensure!(format!("{:x}", Sha256::digest(source.as_bytes())) == expected_hash,
+        "The saved project changed. Reopen Packages.");
+    let mut readers = project_package_readers(&relative);
+    let Some(Interface::ProjectPackages { read, shared_versions, edit, .. }) = readers.next() else {
+        anyhow::bail!("No package declaration reader is available");
+    };
+    anyhow::ensure!(readers.next().is_none(), "Several providers claim this project");
+    let path = root.join(&relative);
+    for update in updates.iter_mut() {
+        update.review_name = None;
+    }
+    if updates.is_empty() || edit(&path).is_none() || shared_versions.and_then(|find| find(&root, &path)).is_some() {
+        return Ok(());
+    }
+    let declarations = read(&path, &source)?;
+    let mut exact = HashMap::new();
+    let mut folded = HashMap::new();
+    for declaration in &declarations {
+        exact.entry(declaration.name.as_str()).and_modify(|entry| *entry = None).or_insert(Some(declaration));
+        folded.entry(declaration.name.to_ascii_lowercase()).and_modify(|entry| *entry = None).or_insert(Some(declaration));
+    }
+
+    for update in updates {
+        let declaration = if update.case_sensitive_name {
+            exact.get(update.name.as_str())
+        } else {
+            folded.get(&update.name.to_ascii_lowercase())
+        };
+        if let Some(Some(declaration)) = declaration {
+            let eligible = provider.can_review.map_or_else(
+                || declaration.conditions.is_empty(), |allows| allows(update, declaration));
+            if eligible && declaration.requirement.as_deref() != Some(update.latest.as_str()) {
+                update.review_name = Some(declaration.name.clone());
+            }
+        }
+    }
+    Ok(())
 }
 
 fn project_package_command(

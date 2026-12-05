@@ -222,7 +222,10 @@ For an npm package, **Check for package updates** shows the installed and
 latest versions of direct dependencies in the Packages popover. In a
 workspace, the selected member uses its owning npm root. Hickory matches
 rows to their declaring manifest, including when npm hoists the installation.
-A single regular dependency can open draft review. **Check in Terminal**
+A unique declaration in the reported dependency group can open draft review,
+including development, optional and peer dependencies. The engine resolves
+that declaration against the saved manifest. Every frontend uses the same
+review target and the guarded edit planner. **Check in Terminal**
 retains npm's table, including the wanted version.
 
 For a uv-managed Python project, **Check for package updates** shows the

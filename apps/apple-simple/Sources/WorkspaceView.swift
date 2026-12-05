@@ -2386,9 +2386,9 @@ private struct FilePackageEditControls: View {
                 ForEach(updates.indices, id: \.self) { index in
                     let update = updates[index]
                     Text(update.summary)
-                    if let declaration = reading.declarationForUpdate(update) {
+                    if reading.editHash != nil, let reviewName = update.review_name {
                         Button("Review \(update.name) \(update.latest)") {
-                            intent = Intent(name: declaration.name, version: update.latest)
+                            intent = Intent(name: reviewName, version: update.latest)
                         }
                         .disabled(!canPlan || intent != nil || reportRequest != nil)
                     }

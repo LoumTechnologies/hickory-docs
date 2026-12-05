@@ -56,7 +56,7 @@ class ParityTest {
         server.createContext("/api/project-packages/update-report") {
             requests.add(JSONObject(it.requestBody.bufferedReader().use { body -> body.readText() }))
             val row = JSONObject().put("name", "Example.Package").put("resolved", "1.0")
-                .put("latest", "2.0").put("target", "net10.0")
+                .put("latest", "2.0").put("target", "net10.0").put("review_name", "example.package")
             respond(it, JSONObject().put("workspace_id", reportWorkspace.get()).put("updates", org.json.JSONArray().put(row)))
         }
         server.start()
@@ -89,17 +89,11 @@ class ParityTest {
             }.isFailure)
             assertTrue(requests.isEmpty())
             val report = engine.readPackageUpdates(manifest, workspace, reading)
-            assertEquals(listOf(NativePackageUpdate("Example.Package", "1.0", "2.0", "net10.0")), report)
+            assertEquals(listOf(NativePackageUpdate("Example.Package", "1.0", "2.0", "net10.0", "example.package")), report)
             val reportRequest = requests.remove()
             assertEquals(manifest, reportRequest.getString("manifest"))
             assertEquals(workspace, reportRequest.getString("workspace_id"))
             assertEquals(hash, reportRequest.getString("manifest_hash"))
-            val declaration = NativePackageDeclaration("example.package", "1.0", emptyList())
-            val editable = reading.copy(declared = listOf(declaration))
-            assertEquals(declaration, editable.declarationForUpdate(report.single()))
-            assertEquals(null, editable.declarationForUpdate(report.single().copy(caseSensitiveName = true)))
-            assertEquals(null, editable.copy(sharedVersions = "Directory.Packages.props").declarationForUpdate(report.single()))
-            assertEquals(null, editable.copy(declared = listOf(declaration, declaration)).declarationForUpdate(report.single()))
             reportWorkspace.set("stale")
             assertTrue(runCatching { engine.readPackageUpdates(manifest, workspace, reading) }.isFailure)
         } finally {

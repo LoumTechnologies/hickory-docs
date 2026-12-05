@@ -107,7 +107,7 @@ enum class NativePackageCommand(val route: String, val title: String) {
 
 data class NativePackageUpdate(
     val name: String, val resolved: String, val latest: String, val target: String,
-    val caseSensitiveName: Boolean = false,
+    val reviewName: String? = null,
 ) {
     val summary: String get() = "$name $resolved → $latest · $target"
 }
@@ -122,16 +122,7 @@ data class NativePackageReading(
     val editHash: String?,
     val updatesHash: String?,
     val updateReportHash: String?,
-    val sharedVersions: String?,
 ) {
-    fun declarationForUpdate(update: NativePackageUpdate): NativePackageDeclaration? {
-        if (editHash == null || sharedVersions != null) return null
-        return declared.filter {
-            if (update.caseSensitiveName) it.name == update.name else it.name.lowercase() == update.name.lowercase()
-        }
-            .singleOrNull()?.takeIf { it.conditions.isEmpty() }
-    }
-
     fun commandHash(action: NativePackageCommand): String? = when (action) {
         NativePackageCommand.RESTORE -> restoreHash
         NativePackageCommand.CHECK_UPDATES -> updatesHash
@@ -173,8 +164,7 @@ internal fun decodeNativePackages(wire: JSONObject, workspace: String): NativePa
         manifestHash.takeIf { wire.opt("can_restore") == true },
         manifestHash.takeIf { wire.opt("can_edit") == true },
         manifestHash.takeIf { wire.opt("can_check_updates") == true },
-        manifestHash.takeIf { wire.opt("can_read_updates") == true },
-        wire.optional("shared_versions"))
+        manifestHash.takeIf { wire.opt("can_read_updates") == true })
 }
 
 internal fun decodeNativePackageEdit(wire: JSONObject, workspace: String, hash: String): Pair<String, String> {
@@ -479,7 +469,7 @@ class Engine(address: String) {
         }
         return wire.getJSONArray("updates").objects().map {
             NativePackageUpdate(it.getString("name"), it.getString("resolved"), it.getString("latest"),
-                it.getString("target"), it.opt("case_sensitive_name") == true)
+                it.getString("target"), it.optional("review_name"))
         }
     }
 
