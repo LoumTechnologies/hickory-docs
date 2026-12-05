@@ -711,6 +711,7 @@ const REPORTED_LANGUAGES: &[(&str, &str)] = &[
     ("python", "Python"),
     ("typescript", "TypeScript/JavaScript"),
     ("csharp", "C#"),
+    ("fsharp", "F#"),
     ("go", "Go"),
     ("java", "Java"),
     ("json", "JSON"),

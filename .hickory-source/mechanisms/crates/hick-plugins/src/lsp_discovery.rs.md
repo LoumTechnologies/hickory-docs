@@ -319,6 +319,7 @@ fn machine_dirs() -> Vec<PathBuf> {
     for suffix in [
         ".local/bin",
         ".cargo/bin",
+        ".dotnet/tools",
         "go/bin",
         ".bun/bin",
         ".deno/bin",
@@ -441,11 +442,28 @@ pub fn discover(language: &str, root: &Path) -> Option<Discovered> {
 
 <storycode:copy id="f-25da6e354bac-with_args">
 fn with_args(path: PathBuf, args: &[&str]) -> Vec<String> {
-    let mut command = vec![path.to_string_lossy().to_string()];
-    command.extend(args.iter().map(|a| (*a).to_string()));
+    let mut command = vec![path.to_string_lossy().into_owned()];
+    command.extend(args.iter().map(|arg| (*arg).into()));
     command
 }
 
+/// Keep provider state under the actual analysis root, even when discovery
+/// found the executable in a different project or in a global installation.
+pub fn bind_workspace(command: &mut Vec<String>, root: &Path, options: &mut Option<serde_json::Value>) {
+    let is_fsac = command.first().and_then(|exe| Path::new(exe).file_stem())
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| name.eq_ignore_ascii_case("fsautocomplete"));
+    if !is_fsac {
+        return;
+    }
+    options.get_or_insert_with(fsautocomplete_options);
+    let has_state_directory = command.iter().skip(1)
+        .any(|arg| arg == "--state-directory" || arg.starts_with("--state-directory="));
+    if !has_state_directory {
+        command.push("--state-directory".into());
+        command.push(root.join(".hick-cache/servers/fsharp-state").to_string_lossy().into_owned());
+    }
+}
 </storycode:copy>
 <a id="f-25da6e354bac-init_options"></a>
 ### `init_options`
@@ -470,8 +488,7 @@ the project's build.
 /// Configuration a server needs that depends on where things are, not on
 /// which server it is.
 ///
-/// So far exactly one server needs this, and the reason generalises badly,
-/// so it is written out rather than turned into a mechanism.
+/// FsAutoComplete loads the workspace through its initialization options.
 ///
 /// `typescript-language-server` is a wrapper: the actual analysis is
 /// `tsserver`, from the `typescript` package, which it locates relative to
@@ -485,7 +502,14 @@ the project's build.
 /// repository pinning a TypeScript version means that version, and analysing
 /// its code with a different one is how a document ends up disagreeing with
 /// the project's build.
+fn fsautocomplete_options() -> serde_json::Value {
+    serde_json::json!({"AutomaticWorkspaceInit": true})
+}
+
 fn init_options(bin: &str, discovered: &Path, root: &Path) -> Option<serde_json::Value> {
+    if bin == "fsautocomplete" {
+        return Some(fsautocomplete_options());
+    }
     if bin != "typescript-language-server" {
         return None;
     }
@@ -712,23 +736,41 @@ mod tests {
     }
 
     #[test]
-    fn the_csharp_server_this_project_installed_is_found_without_configuration() {
+    fn managed_servers_installed_in_a_project_are_found_without_configuration() {
         // `dotnet tool install --tool-path` puts the executable straight into
         // the directory it is given — no `bin/` beneath it, unlike every other
         // layout here. A discovery that assumed one would find nothing, and
         // `hick lsp install csharp` would silently do nothing.
-        let dir = tempfile::tempdir().unwrap();
-        fake_executable(&dir.path().join(".hick-cache/servers/dotnet"), "csharp-ls");
-        let found = discover("csharp", dir.path()).expect("the installed server is found");
-        assert_eq!(found.origin, "project");
-        assert!(
-            found.command[0].contains(".hick-cache/servers/dotnet"),
-            "{:?}",
-            found.command
-        );
-        // It speaks LSP on stdio with no flags; a stray argument would make
-        // it exit before saying anything.
-        assert_eq!(found.command.len(), 1, "{:?}", found.command);
+        for (language, executable) in [("csharp", "csharp-ls"), ("fsharp", "fsautocomplete")] {
+            let dir = tempfile::tempdir().unwrap();
+            fake_executable(&dir.path().join(".hick-cache/servers/dotnet"), executable);
+            let mut found = discover(language, dir.path()).expect("the installed server is found");
+            assert_eq!(found.origin, "project");
+            assert!(
+                found.command[0].contains(".hick-cache/servers/dotnet"),
+                "{:?}",
+                found.command
+            );
+            // It speaks LSP on stdio with no flags; a stray argument would make
+            // it exit before saying anything.
+            if language == "fsharp" {
+                let analysis_root = tempfile::tempdir().unwrap();
+                // The command may come from an explicit override rather than discovery.
+                let mut options = None;
+                bind_workspace(&mut found.command, analysis_root.path(), &mut options);
+                assert_eq!(options, found.init_options);
+                assert_eq!(found.command[1], "--state-directory");
+                let state = analysis_root.path().join(".hick-cache/servers/fsharp-state");
+                assert_eq!(Path::new(&found.command[2]), state);
+                assert!(!state.exists());
+                bind_workspace(&mut found.command, dir.path(), &mut options);
+                assert_eq!(Path::new(&found.command[2]), state);
+                assert_eq!(found.init_options, Some(serde_json::json!({"AutomaticWorkspaceInit":true})));
+                assert!(!dir.path().join(".hick-cache/servers/fsharp-state").exists());
+            } else {
+                assert_eq!(found.command.len(), 1, "{:?}", found.command);
+            }
+        }
     }
 
     #[test]

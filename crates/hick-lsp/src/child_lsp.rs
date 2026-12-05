@@ -62,7 +62,7 @@ impl ChildLspHandle {
         let root = tower_lsp::lsp_types::Url::parse(root_uri)
             .ok()
             .and_then(|u| u.to_file_path().ok());
-        let (cmd_parts, init_options) = if crate::server_config::command_for(language_id).is_none()
+        let (mut cmd_parts, mut init_options) = if crate::server_config::command_for(language_id).is_none()
         {
             root.as_deref()
                 .and_then(|p| crate::discovery::discover(language_id, p))
@@ -72,6 +72,9 @@ impl ChildLspHandle {
         } else {
             lsp_launch(language_id)?
         };
+        if let Some(root) = root.as_deref() {
+            hick_plugins::lsp_discovery::bind_workspace(&mut cmd_parts, root, &mut init_options);
+        }
         let program = &cmd_parts[0];
         let environment_kind = if language_id != "python" {
             None

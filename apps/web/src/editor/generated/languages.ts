@@ -221,7 +221,7 @@ export const LANGUAGE_CAPABILITIES: Readonly<Record<string, readonly string[]>> 
   "dart": ["Project", "Syntax", "Lsp"],
   "dockerfile": ["Syntax", "Lsp"],
   "elixir": ["Syntax", "Project", "Lsp"],
-  "fsharp": ["Project", "Build", "Syntax", "Dap", "ProcessAttach", "TestCoverage", "TestRunner", "Profiling"],
+  "fsharp": ["Project", "Build", "Syntax", "Lsp", "Dap", "ProcessAttach", "TestCoverage", "TestRunner", "Profiling"],
   "go": ["Project", "TypedClient", "TestRunner", "Syntax", "Lsp", "Dap", "CodeModel"],
   "groovy": ["Syntax"],
   "haskell": ["Syntax", "Project", "Lsp"],
