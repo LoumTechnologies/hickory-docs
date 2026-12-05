@@ -36,7 +36,7 @@ use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
 use crate::clap_help;
-use crate::scaffold::{self, Catalog, ScaffoldSpec, Template, TemplateDetail, shell_quote};
+use crate::scaffold::{self, Catalog, Choice, OptionKind, ScaffoldSpec, Template, TemplateDetail, TemplateOption, shell_quote};
 
 /// Where a scaffolder wants the directory it is writing into.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -57,6 +57,7 @@ pub enum Toolchain {
     Uv,
     Cargo,
     Go,
+    Npm,
 }
 
 /// Everything that differs between one scaffolder and the next.
@@ -94,8 +95,17 @@ pub struct Shape {
     pub forced: &'static [(&'static str, &'static str)],
 }
 
+const NPM_INIT_SETTINGS: &[(&str, &str, &str)] = &[
+    ("--init-version", "1.0.0", "Initial package version"),
+    ("--init-license", "ISC", "Package license"),
+    ("--init-type", "commonjs", "JavaScript module format"),
+    ("--init-private", "false", "Prevent publishing this package"),
+];
+
 impl Toolchain {
-    pub const ALL: [Toolchain; 4] = [Toolchain::Dotnet, Toolchain::Uv, Toolchain::Cargo, Toolchain::Go];
+    pub const ALL: [Toolchain; 5] = [
+        Toolchain::Dotnet, Toolchain::Uv, Toolchain::Cargo, Toolchain::Go, Toolchain::Npm,
+    ];
 
     pub fn shape(self) -> Shape {
         match self {
@@ -148,11 +158,56 @@ impl Toolchain {
                 image: "golang:{version}",
                 forced: &[],
             },
+            Toolchain::Npm => Shape {
+                id: "npm",
+                label: "Node.js (npm)",
+                language: "JavaScript",
+                program: "npm",
+                subcommand: "init",
+                templated: false,
+                output: OutputArg::WorkingDirectory,
+                name_flag: "",
+                image: "node:{version}",
+                forced: &[],
+            },
         }
     }
 
     pub fn name_label(self) -> &'static str {
-        if self == Toolchain::Go { "Module path" } else { "Project name" }
+        match self {
+            Toolchain::Go => "Module path",
+            Toolchain::Npm => "Package name",
+            _ => "Project name",
+        }
+    }
+
+    pub fn separate_output(self) -> bool {
+        self == Toolchain::Go
+    }
+
+    pub fn validate_project(self, spec: &ScaffoldSpec) -> Result<()> {
+        if self != Toolchain::Npm { return Ok(()); }
+        let name = spec.name.as_str();
+        anyhow::ensure!(name.len() <= 214
+            && name.as_bytes().first().is_some_and(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit())
+            && name.bytes().all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || b"-._".contains(&byte))
+            && !matches!(name, "node_modules" | "favicon.ico"),
+            "Enter a lowercase, unscoped npm package name");
+        let output = std::path::Path::new(spec.output.trim());
+        anyhow::ensure!(output.file_name().and_then(|value| value.to_str()) == Some(name),
+            "The npm package name must match the project folder name");
+        for option in &spec.options {
+            let value = option.value.as_deref().unwrap_or("true");
+            let valid = match option.flag.as_str() {
+                "--init-version" | "--init-license" => option.value.is_some() && !value.trim().is_empty()
+                    && value.len() <= 128 && !value.chars().any(char::is_control),
+                "--init-type" => matches!(value, "commonjs" | "module"),
+                "--init-private" => matches!(value, "true" | "false"),
+                _ => false,
+            };
+            anyhow::ensure!(valid, "Unsupported npm project setting: {}", option.flag);
+        }
+        Ok(())
     }
 
     pub fn output_is_working_directory(self) -> bool {
@@ -193,7 +248,14 @@ impl Toolchain {
             "`{} {version_arg}` failed",
             shape.program
         );
-        Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
+        let version = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        if self == Toolchain::Npm {
+            let node = std::process::Command::new("node").arg("--version").output()
+                .context("`node` is not on this machine's PATH")?;
+            anyhow::ensure!(node.status.success(), "`node --version` failed");
+            return Ok(format!("node {} npm {version}", String::from_utf8_lossy(&node.stdout).trim()));
+        }
+        Ok(version)
     }
 
     /// The version number alone, out of whatever the tool prints around it.
@@ -220,7 +282,13 @@ impl Toolchain {
             return scaffold::sdk_image(version);
         }
         let shape = self.shape();
-        match Toolchain::version_number(version) {
+        let number = if self == Toolchain::Npm {
+            version.split_whitespace().nth(1).and_then(|word| word.strip_prefix('v'))
+                .and_then(Toolchain::version_number)
+        } else {
+            Toolchain::version_number(version)
+        };
+        match number {
             Some(number) => shape.image.replace("{version}", &number),
             None => shape.image.replace("{version}", "latest"),
         }
@@ -252,6 +320,23 @@ impl Toolchain {
     pub fn detail(self, template: &str, language: Option<&str>) -> Result<TemplateDetail> {
         if self == Toolchain::Dotnet {
             return scaffold::template_detail(template, language);
+        }
+        if self == Toolchain::Npm {
+            return Ok(TemplateDetail {
+                title: "Node.js package".into(),
+                description: "Initialize a package.json with npm's built-in initializer.".into(),
+                options: NPM_INIT_SETTINGS.iter().map(|&(flag, default, description)| TemplateOption {
+                    names: vec![flag.into()], flag: flag.into(), default: Some(default.into()),
+                    kind: if matches!(flag, "--init-type" | "--init-private") { OptionKind::Choice } else { OptionKind::Text },
+                    choices: match flag {
+                        "--init-type" => &["commonjs", "module"][..],
+                        "--init-private" => &["false", "true"][..],
+                        _ => &[],
+                    }.iter().map(|value| Choice { value: (*value).into(), description: String::new() }).collect(),
+                    description: description.into(), enabled_if: None, section: None,
+                }).collect(),
+                ..TemplateDetail::default()
+            });
         }
         if self == Toolchain::Go {
             return Ok(TemplateDetail {
@@ -301,6 +386,20 @@ impl Toolchain {
         }
         if self == Toolchain::Go {
             return ["go", "mod", "init", "--", &spec.name].map(str::to_owned).to_vec();
+        }
+        if self == Toolchain::Npm {
+            let mut argv = [
+                "npm", "init", "--yes", "--offline", "--ignore-scripts", "--workspaces=false",
+                "--global=false", "--prefix=.", "--userconfig=.hickory-unused-user-npmrc",
+                "--globalconfig=.hickory-unused-global-npmrc", "--init-module=./.hickory-unused-npm-init.cjs",
+                "--scope=", "--init-author-name=", "--init-author-email=", "--init-author-url=",
+            ].map(str::to_owned).to_vec();
+            for &(flag, default, _) in NPM_INIT_SETTINGS {
+                let value = spec.options.iter().rev().find(|option| option.flag == flag)
+                    .map(|option| option.value.as_deref().unwrap_or("true")).unwrap_or(default);
+                argv.push(format!("{flag}={value}"));
+            }
+            return argv;
         }
         let shape = self.shape();
         let mut argv = vec![shape.program.to_string(), shape.subcommand.to_string()];
@@ -450,6 +549,24 @@ mod tests {
             assert_eq!(Toolchain::parse(toolchain.id()), Some(toolchain));
         }
         assert_eq!(Toolchain::parse("nope"), None);
+    }
+
+    #[test]
+    fn npm_scaffold_keeps_the_builtin_initializer_and_pins_the_node_image() {
+        let mut spec = spec(vec![ChosenOption { flag: "--init-type".into(), value: Some("module".into()) }]);
+        assert!(Toolchain::Npm.validate_project(&spec).is_ok());
+        let argv = Toolchain::Npm.argv(&spec, "orders");
+        assert_eq!(&argv[..3], ["npm", "init", "--yes"]);
+        assert!(argv.contains(&"--init-type=module".into()));
+        assert!(argv.contains(&"--workspaces=false".into()));
+        assert!(argv.contains(&"--init-module=./.hickory-unused-npm-init.cjs".into()));
+        assert_eq!(Toolchain::Npm.image("node v26.14.0 npm 11.21.3"), "node:26.14.0");
+        spec.options.push(ChosenOption { flag: "--workspace".into(), value: Some("elsewhere".into()) });
+        assert!(Toolchain::Npm.validate_project(&spec).is_err());
+        assert!(!Toolchain::Npm.argv(&spec, "orders").iter().any(|value| value.contains("elsewhere")));
+        spec.options.clear();
+        spec.output = "different-name".into();
+        assert!(Toolchain::Npm.validate_project(&spec).is_err());
     }
 
     #[test]

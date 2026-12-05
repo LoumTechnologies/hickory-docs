@@ -47,9 +47,10 @@ a new folder and opens it in a separate workspace when a local host is available
 Creation refuses an existing destination and surfaces SDK errors in the form.
 
 In connected workspaces, **File → New Project…** offers the installed
-scaffold providers for .NET, Python, Rust and Go. Select a template, language
+scaffold providers for .NET, Python, Rust, Go and Node.js. Select a template, language
 and destination to preview the command and recipe commit before creation.
-For Go, enter the module import path and the project folder separately. The
+For Go, enter the module import path and the project folder separately.
+For Node.js, npm creates the package manifest without installing dependencies. The
 command runs in Terminal, and Files refreshes after the provider commits the
 project.
 

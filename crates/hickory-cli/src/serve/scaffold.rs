@@ -192,7 +192,7 @@ pub async fn templates(
             }))
             .collect::<Vec<_>>(),
         "name_label": toolchain.name_label(),
-        "separate_output": toolchain.output_is_working_directory(),
+        "separate_output": toolchain.separate_output(),
         "sdk_version": catalog.sdk_version,
         "image": image,
         // The location field opens on the folder the app has open, spelled
@@ -312,6 +312,7 @@ pub async fn preview(
     Json(body): Json<CreateRequest>,
 ) -> ApiResult<Json<Value>> {
     let toolchain = chosen(body.toolchain.as_deref())?;
+    toolchain.validate_project(&body.spec).map_err(|error| ApiError::bad_request(error.to_string()))?;
     let root = state.index.root().to_path_buf();
     match scaffold_commit::resolve_target(&root, &body.location, &body.spec.output) {
         Ok(target) => {
@@ -401,6 +402,7 @@ pub async fn create(
             _ => "a project needs a name — it becomes the package name.",
         }));
     }
+    toolchain.validate_project(&body.spec).map_err(|error| ApiError::bad_request(error.to_string()))?;
     let root = state.index.root().to_path_buf();
     // The checkbox, honoured before the location is resolved. "Create a git
     // repository" means "see to it that there is one", so a location already
