@@ -114,8 +114,14 @@ impl Session {
         self.sources.suppressed_for_move.load(Ordering::Relaxed)
     }
 
-    pub(super) async fn deliver_exception_breakpoints(&self, filters: &[String]) -> Result<()> {
-        self.adapter.request("setExceptionBreakpoints", json!({ "filters": filters })).await?;
+    pub(super) async fn deliver_exception_breakpoints(&self, selection: &super::ExceptionSelection) -> Result<()> {
+        let mut arguments = json!({ "filters": selection.filters });
+        if self.capabilities.exception_filter_options {
+            arguments["filterOptions"] = json!(selection.options.iter().map(|option| json!({
+                "filterId": option.filter_id, "condition": option.condition,
+            })).collect::<Vec<_>>());
+        }
+        self.adapter.request("setExceptionBreakpoints", arguments).await?;
         Ok(())
     }
 
@@ -192,8 +198,8 @@ impl Session {
     pub(super) async fn begin_breakpoint_suppression(&self) -> Result<()> {
         self.sources.suppressed_for_move.store(true, Ordering::Relaxed);
         if !self.breakpoints_muted() { self.deliver_function_mask(true).await?; }
-        if self.exception_filters.lock().await.as_ref().is_some_and(|filters| !filters.is_empty()) {
-            self.deliver_exception_breakpoints(&[]).await?;
+        if self.exception_filters.lock().await.as_ref().is_some_and(|selection| !selection.filters.is_empty() || !selection.options.is_empty()) {
+            self.deliver_exception_breakpoints(&super::ExceptionSelection::default()).await?;
         }
         Ok(())
     }

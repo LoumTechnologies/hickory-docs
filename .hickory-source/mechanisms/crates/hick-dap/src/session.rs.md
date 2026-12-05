@@ -130,6 +130,8 @@ pub struct Capabilities {
     #[serde(default)]
     pub exception_info: bool,
     #[serde(default)]
+    pub exception_filter_options: bool,
+    #[serde(default)]
     pub module_inventory: bool,
     #[serde(default)]
     pub modules_request: bool,
@@ -152,6 +154,18 @@ pub struct ExceptionFilter {
 ### `impl-Capabilities`
 
 <storycode:copy id="f-3c41c22e0551-impl-Capabilities">
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ExceptionFilterOption {
+    pub filter_id: String,
+    pub condition: String,
+}
+
+#[derive(Clone, Default)]
+pub(super) struct ExceptionSelection {
+    pub filters: Vec<String>,
+    pub options: Vec<ExceptionFilterOption>,
+}
+
 impl Capabilities {
     fn from_initialize(body: &Value) -> Self {
         let flag = |name: &str| body.get(name).and_then(Value::as_bool).unwrap_or(false);
@@ -173,6 +187,7 @@ impl Capabilities {
             step_back: flag("supportsStepBack"),
             terminate_threads: flag("supportsTerminateThreadsRequest"),
             exception_info: flag("supportsExceptionInfoRequest"),
+            exception_filter_options: flag("supportsExceptionFilterOptions"),
             module_inventory: true,
             modules_request: flag("supportsModulesRequest"),
             disassemble: flag("supportsDisassembleRequest"),
@@ -701,7 +716,7 @@ pub struct Session {
     /// Set while a one-shot "run to" breakpoint is in the adapter, so the
     /// next stop can take it out again.
     running_to: tokio::sync::Mutex<Option<u32>>,
-    exception_filters: tokio::sync::Mutex<Option<Vec<String>>>,
+    exception_filters: tokio::sync::Mutex<Option<ExceptionSelection>>,
     /// Serializes temporary breakpoint delivery with user replacements and stop cleanup.
     breakpoint_transition: tokio::sync::Mutex<()>,
     /// Stops, queued from the moment the session exists.
@@ -1954,21 +1969,33 @@ impl Session {
     }
 
     pub async fn active_exception_filters(&self) -> Vec<String> {
-        self.exception_filters.lock().await.clone().unwrap_or_default()
+        self.exception_filters.lock().await.as_ref().map(|selection| selection.filters.clone()).unwrap_or_default()
     }
 
     /// Break where an exception is raised rather than where it surfaced.
     pub async fn set_exception_breakpoints(&self, filters: &[String]) -> Result<()> {
+        self.set_exception_selection(filters, &[]).await
+    }
+
+    // A conditional filter replaces its unconditional ID. Sending both would
+    // let the unconditional entry match every exception for that filter.
+    pub async fn set_exception_selection(&self, filters: &[String], options: &[ExceptionFilterOption]) -> Result<()> {
+        anyhow::ensure!(options.is_empty() || self.capabilities.exception_filter_options,
+            "This adapter does not support exception filter conditions");
         let mut seen = std::collections::HashSet::new();
-        anyhow::ensure!(filters.len() <= self.capabilities.exception_filters.len() &&
-            filters.iter().all(|id| seen.insert(id) &&
-                self.capabilities.exception_filters.iter().any(|filter| &filter.id == id)),
+        anyhow::ensure!(filters.len().saturating_add(options.len()) <= self.capabilities.exception_filters.len() &&
+            filters.iter().chain(options.iter().map(|option| &option.filter_id)).all(|id|
+                seen.insert(id) && self.capabilities.exception_filters.iter().any(|filter| &filter.id == id)),
             "Choose distinct exception filters reported by this debugger");
+        anyhow::ensure!(options.iter().all(|option| !option.condition.trim().is_empty() &&
+            option.condition.len() <= 4096 && !option.condition.contains('\0')),
+            "Use an exception filter condition between 1 and 4096 bytes");
+        let selection = ExceptionSelection { filters: filters.to_vec(), options: options.to_vec() };
         let _transition = self.breakpoint_transition.lock().await;
         if !self.breakpoint_suppression_active() {
-            self.deliver_exception_breakpoints(filters).await?;
+            self.deliver_exception_breakpoints(&selection).await?;
         }
-        *self.exception_filters.lock().await = Some(filters.to_vec());
+        *self.exception_filters.lock().await = Some(selection);
         Ok(())
     }
 
@@ -2119,8 +2146,9 @@ fn merge(base: &mut Value, extra: &Value) {
 <a id="debug-source-admission-tests"></a>
 ### Exercise source admission without starting a provider
 
-The opt-in .NET launch witness runs the same caught exception with an active
-filter and with the selection cleared, then checks for a stop or clean exit.
+The opt-in .NET launch witness runs caught exceptions with an active filter,
+a cleared selection, and an adapter condition that names only the second
+exception type. It checks the stop reason and the reported exception identity.
 
 The disassembly decoder checks required display fields and rejects responses
 that exceed the requested window. The owned-process witness also verifies the
@@ -2231,6 +2259,11 @@ mod source_admission_tests {
         let source = root.path().join("Program.cs");
         std::fs::write(&source, r#"
 try {
+    throw new System.ArgumentException("ignore this type");
+} catch (System.ArgumentException) {
+    System.Console.WriteLine("caught argument");
+}
+try {
     throw new System.InvalidOperationException("launch filter witness");
 } catch (System.InvalidOperationException) {
     System.Console.WriteLine("caught");
@@ -2242,9 +2275,7 @@ try {
             .current_dir(root.path()).output().await.unwrap();
         assert!(build.status.success(), "{}", String::from_utf8_lossy(&build.stdout));
         let adapter = crate::adapter_for_language("csharp", root.path()).unwrap();
-        for filters in [vec!["all".to_owned()], vec![]] {
-            let expect_exception = !filters.is_empty();
-            let launch = Launch {
+        let start = |filters: Vec<String>| Launch {
                 adapter: adapter.command.clone(),
                 transport: adapter.transport.clone(),
                 adapter_extra: adapter.launch_extra.clone(),
@@ -2253,10 +2284,12 @@ try {
                 cwd: root.path().to_owned(),
                 extra: json!({}),
                 function_breakpoints: Vec::new(),
-                exception_filters: Some(filters.clone()),
+                exception_filters: Some(filters),
             };
+        for filters in [vec!["all".to_owned()], vec![]] {
+            let expect_exception = !filters.is_empty();
             let (session, _) = Session::start_with_sources(
-                launch, Arc::new(Mapping::identity(&source)), &[], &[],
+                start(filters.clone()), Arc::new(Mapping::identity(&source)), &[], &[],
             ).await.unwrap();
             assert_eq!(session.active_exception_filters().await, filters);
             let stopped = tokio::time::timeout(std::time::Duration::from_secs(10), session.wait_until_stop())
@@ -2269,6 +2302,23 @@ try {
             }
             session.shutdown().await;
         }
+
+        let breakpoint = Breakpoint { line: 2, condition: None, hit_condition: None, log_message: None };
+        let (session, _) = Session::start_with_sources(
+            start(Vec::new()), Arc::new(Mapping::identity(&source)), &[breakpoint], &[],
+        ).await.unwrap();
+        let at_throw = session.wait_for_stop(std::time::Duration::from_secs(10)).await.unwrap().unwrap();
+        assert_eq!(at_throw.reason, "breakpoint");
+        let option = ExceptionFilterOption { filter_id: "all".to_owned(),
+            condition: "System.InvalidOperationException".to_owned() };
+        assert!(session.set_exception_selection(&["all".to_owned()], std::slice::from_ref(&option)).await.is_err());
+        session.set_exception_selection(&[], &[option]).await.unwrap();
+        session.step(Step::Continue, at_throw.thread_id, None).await.unwrap();
+        let caught = session.wait_for_stop(std::time::Duration::from_secs(10)).await.unwrap().unwrap();
+        assert_eq!(caught.reason, "exception");
+        let details = session.exception_info(caught.thread_id).await.unwrap();
+        assert_eq!(details.id.rsplit('/').next(), Some("System.InvalidOperationException"));
+        session.shutdown().await;
     }
 
     async fn assert_endpoint_attach(multi_session: bool, owned: bool, external_pid: bool) {

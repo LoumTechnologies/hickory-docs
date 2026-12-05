@@ -213,6 +213,8 @@ pub enum Request {
         request_id: Option<String>,
         #[serde(default)]
         filters: Vec<String>,
+        #[serde(default)]
+        options: Vec<hick_dap::session::ExceptionFilterOption>,
     },
     /// Assign to an expression in the observed paused frame.
     SetExpression {
@@ -394,6 +396,8 @@ pub enum Response {
         session: String,
         request_id: String,
         filters: Vec<String>,
+        #[serde(skip_serializing_if = "Vec::is_empty")]
+        options: Vec<hick_dap::session::ExceptionFilterOption>,
     },
     Disassembly {
         session: String,

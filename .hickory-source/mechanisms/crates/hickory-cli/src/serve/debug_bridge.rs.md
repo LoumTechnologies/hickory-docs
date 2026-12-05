@@ -1302,7 +1302,7 @@ async fn handle_inner(
             Ok(vec![Response::FunctionBreakpoints { session, request_id, names }])
         }
 
-        Request::SetExceptionBreakpoints { session, filters, request_id } => {
+        Request::SetExceptionBreakpoints { session, filters, options, request_id } => {
             if request_id.is_some() {
                 intent_ticket(request_id.as_deref()).map_err(|error| (Some(session.clone()), error))?;
             }
@@ -1311,11 +1311,11 @@ async fn handle_inner(
                 .await
                 .map_err(|e| (Some(session.clone()), e))?;
             live.session
-                .set_exception_breakpoints(&filters)
+                .set_exception_selection(&filters, &options)
                 .await
                 .map_err(|e| (Some(session.clone()), e))?;
             Ok(request_id.into_iter().map(|request_id| Response::ExceptionBreakpoints {
-                session: session.clone(), request_id, filters: filters.clone(),
+                session: session.clone(), request_id, filters: filters.clone(), options: options.clone(),
             }).collect())
         }
 
