@@ -41,7 +41,10 @@ pub static PLUGIN: Plugin = Plugin {
             read_restore: |_| Some(go_vendored_packages),
             restore_command: go_download,
             check_updates: Some(go_check_updates),
-            update_report: None,
+            update_report: Some(PackageUpdateReportProvider {
+                command: go_update_report_command,
+                parse: read_go_update_report,
+            }),
             shared_versions: None,
             edit: |path| (!is_go_workspace(path)).then_some(edit_go_requirement),
         },
@@ -535,6 +538,11 @@ uses single-module mode. Rebuild asks Go to compile up-to-date packages again
 with `-a`. Go compiler reports carry UTF-8 byte columns, which
 the server converts only against the exact saved source that proves a jump.
 
+The structured update report uses the same read-only module graph selection as
+the terminal command. Go emits one JSON object per module. A replacement owns
+the effective version, so it never becomes a reviewable upgrade of the original
+requirement. Report names retain Go's case-sensitive module identity.
+
 <storycode:copy id="go-workspace-package-download">
 fn is_go_workspace(path: &Path) -> bool {
     path.file_name().is_some_and(|name| name == "go.work")
@@ -572,6 +580,59 @@ fn go_check_updates(root: &Path, manifest: &Path, source: &str)
     };
     argv.push("all".into());
     Ok(Some(ManifestCommand { cwd: cwd.to_owned(), argv, env: vec![("GOWORK".into(), workfile.into())] }))
+}
+
+fn go_update_report_command(root: &Path, manifest: &Path, source: &str)
+    -> anyhow::Result<Option<ManifestCommand>>
+{
+    Ok(go_check_updates(root, manifest, source)?.map(|mut command| {
+        command.argv.insert(command.argv.len() - 1, "-json".into());
+        command
+    }))
+}
+
+fn read_go_update_report(manifest: &Path, bytes: &[u8]) -> anyhow::Result<Vec<PackageUpdate>> {
+    #[derive(serde::Deserialize)]
+    #[serde(rename_all = "PascalCase")]
+    struct ModuleVersion {
+        path: String,
+        version: String,
+    }
+
+    #[derive(serde::Deserialize)]
+    #[serde(rename_all = "PascalCase")]
+    struct Module {
+        path: String,
+        version: Option<String>,
+        update: Option<ModuleVersion>,
+        replace: Option<serde_json::Value>,
+        error: Option<serde_json::Value>,
+        #[serde(default)]
+        main: bool,
+    }
+
+    let target = if is_go_workspace(manifest) { "Go workspace" } else { "Go module" };
+    let mut updates = Vec::new();
+    let mut has_main_module = false;
+    let rows = serde_json::Deserializer::from_slice(bytes).into_iter::<Module>();
+    for row in rows {
+        let module = row?;
+        anyhow::ensure!(module.error.is_none(), "Go could not inspect module {}", module.path);
+        has_main_module |= module.main;
+        if module.main || module.replace.is_some() || matches!(module.path.as_str(), "go" | "toolchain") {
+            continue;
+        }
+        if let (Some(resolved), Some(update)) = (module.version, module.update) {
+            anyhow::ensure!(!module.path.is_empty() && module.path == update.path
+                && !resolved.is_empty() && !update.version.is_empty(),
+                "Go reported invalid module update metadata");
+            updates.push(PackageUpdate {
+                name: module.path, resolved, latest: update.version, target: target.into(), case_sensitive_name: true,
+            });
+        }
+    }
+    anyhow::ensure!(has_main_module, "Go did not report a main module");
+    Ok(updates)
 }
 
 fn go_project_members(path: &Path, source: &str) -> anyhow::Result<Vec<String>> {
@@ -866,6 +927,10 @@ mod go_package_tests {
         assert_eq!(updates.cwd, root);
         assert_eq!(updates.argv, ["go", "list", "-m", "-u", "-mod=readonly", "all"]);
         assert_eq!(updates.env, command.env);
+        assert!(reading.can_read_updates);
+        let (report, _) = project_package_update_report(&root, manifest, &reading.manifest_hash).unwrap();
+        assert_eq!(report.argv, ["go", "list", "-m", "-u", "-mod=readonly", "-json", "all"]);
+        assert_eq!(report.env, updates.env);
         let member_manifest = Path::new("module with spaces/go.mod");
         let member_reading = project_packages(&root, member_manifest).unwrap();
         assert!(member_reading.can_check_updates && !member_reading.can_restore);
@@ -880,8 +945,34 @@ mod go_package_tests {
         assert!(project_package_restore(&root, manifest, &next.manifest_hash).is_err());
         assert!(project_package_restore(&root, manifest, &reading.manifest_hash).is_err());
         assert!(!next.can_check_updates);
+        assert!(!next.can_read_updates);
+        assert!(project_package_update_report(&root, manifest, &reading.manifest_hash).is_err());
         assert!(project_package_check_updates(&root, manifest, &next.manifest_hash).is_err());
         assert!(project_package_check_updates(&root, manifest, &reading.manifest_hash).is_err());
+    }
+
+    #[test]
+    fn go_structured_update_report_preserves_module_identity_and_skips_replacements() {
+        let output = br#"
+            {"Path":"example.org/main", "Main":true}
+            {"Path":"example.org/Case", "Version":"v1.0.0",
+                "Update":{"Path":"example.org/Case", "Version":"v1.1.0"}}
+            {"Path":"example.org/replaced", "Version":"v1.0.0", "Replace":{"Path":"../local"},
+                "Update":{"Path":"example.org/replaced", "Version":"v1.1.0"}}
+            {"Path":"go", "Version":"1.24.0", "Update":{"Path":"go", "Version":"1.25.0"}}
+        "#;
+        let report = read_go_update_report(Path::new("go.work"), output).unwrap();
+        assert_eq!(report.len(), 1);
+        assert_eq!(report[0].name, "example.org/Case");
+        assert_eq!(report[0].resolved, "v1.0.0");
+        assert_eq!(report[0].latest, "v1.1.0");
+        assert_eq!(report[0].target, "Go workspace");
+        assert!(report[0].case_sensitive_name);
+        assert!(read_go_update_report(Path::new("go.mod"), b"").is_err());
+        assert!(read_go_update_report(Path::new("go.mod"), br#"
+            {"Path":"example.org/main", "Main":true}
+            {"Path":"example.org/broken", "Error":{"Err":"proxy unavailable"}}
+        "#).is_err());
     }
 
     #[test]

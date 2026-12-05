@@ -545,6 +545,7 @@ fn read_package_update_report(project: &Path, bytes: &[u8]) -> anyhow::Result<Ve
         resolved: package.resolved_version.clone(),
         latest: package.latest_version.clone(),
         target: framework.framework.clone(),
+        case_sensitive_name: false,
     })).collect())
 }
 

@@ -180,8 +180,11 @@ update check uses the same workspace and saved-manifest guard as restore.
 In the browser, Apple, and Android Packages popovers, the structured NuGet report shows the
 resolved and latest versions per framework. A row for an unambiguous,
 unconditional local declaration can open the shared package-edit draft review.
-Terminal remains available for tool output, and other providers can supply
-their own structured report.
+Terminal remains available for tool output. Go uses the same popover for
+module and workspace graph updates, with exact-case names for draft review.
+Replaced modules and Go toolchain upgrades stay out of the package report.
+Workspace graph reports are read-only. Open an individual `go.mod` to review
+an update to one of its requirements.
 
 
 

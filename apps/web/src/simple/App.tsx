@@ -1297,7 +1297,7 @@ export function RestorePackages({ reading }: { reading: RestoreReading }) {
   </details>;
 }
 
-type PackageUpdate = {name: string; resolved: string; latest: string; target: string};
+type PackageUpdate = {name: string; resolved: string; latest: string; target: string; case_sensitive_name?: boolean};
 
 function ProjectFileReading({ file, kind, actions, open }: {
   file: FileNode;
@@ -1469,7 +1469,8 @@ function ProjectFileReading({ file, kind, actions, open }: {
         {checkingUpdates && <p role="status">Checking package updates…</p>}
         {packageUpdates && actions.saved(file.path) && <section aria-label="Package updates">
           {packageUpdates.length === 0 ? <p>No package updates reported.</p> : <ul>{packageUpdates.map((update, index) => {
-            const declarations = packages.filter(item => item.name.toLowerCase() === update.name.toLowerCase());
+            const declarations = packages.filter(item => update.case_sensitive_name
+              ? item.name === update.name : item.name.toLowerCase() === update.name.toLowerCase());
             const declaration = declarations.length === 1 && declarations[0].conditions.length === 0 ? declarations[0] : undefined;
             return <li key={index}>
               <strong>{update.name}</strong> {update.resolved} → {update.latest} · {update.target}

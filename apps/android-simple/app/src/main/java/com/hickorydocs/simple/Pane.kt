@@ -2932,7 +2932,7 @@ private fun specificationCoverage(raw: org.json.JSONObject): SpecificationCovera
             if (report.isEmpty()) Text("No package updates reported.")
             report.forEach { update ->
                 Text(update.summary)
-                reading.declarationForUpdate(update.name)?.let { declaration ->
+                reading.declarationForUpdate(update)?.let { declaration ->
                     TextButton(enabled = canPlan && !checking, onClick = { review(declaration.name, update.latest) }) {
                         Text("Review ${update.name} ${update.latest}")
                     }

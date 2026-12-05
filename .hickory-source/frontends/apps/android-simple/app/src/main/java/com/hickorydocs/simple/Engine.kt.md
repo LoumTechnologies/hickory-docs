@@ -105,7 +105,10 @@ enum class NativePackageCommand(val route: String, val title: String) {
     CHECK_UPDATES("check-updates", "Check for package updates"),
 }
 
-data class NativePackageUpdate(val name: String, val resolved: String, val latest: String, val target: String) {
+data class NativePackageUpdate(
+    val name: String, val resolved: String, val latest: String, val target: String,
+    val caseSensitiveName: Boolean = false,
+) {
     val summary: String get() = "$name $resolved → $latest · $target"
 }
 
@@ -121,9 +124,11 @@ data class NativePackageReading(
     val updateReportHash: String?,
     val sharedVersions: String?,
 ) {
-    fun declarationForUpdate(name: String): NativePackageDeclaration? {
+    fun declarationForUpdate(update: NativePackageUpdate): NativePackageDeclaration? {
         if (editHash == null || sharedVersions != null) return null
-        return declared.filter { it.name.lowercase() == name.lowercase() }
+        return declared.filter {
+            if (update.caseSensitiveName) it.name == update.name else it.name.lowercase() == update.name.lowercase()
+        }
             .singleOrNull()?.takeIf { it.conditions.isEmpty() }
     }
 
@@ -473,7 +478,8 @@ class Engine(address: String) {
             "The workspace changed. Reopen Packages."
         }
         return wire.getJSONArray("updates").objects().map {
-            NativePackageUpdate(it.getString("name"), it.getString("resolved"), it.getString("latest"), it.getString("target"))
+            NativePackageUpdate(it.getString("name"), it.getString("resolved"), it.getString("latest"),
+                it.getString("target"), it.opt("case_sensitive_name") == true)
         }
     }
 

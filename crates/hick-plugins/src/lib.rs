@@ -161,6 +161,8 @@ pub struct PackageUpdate {
     pub resolved: String,
     pub latest: String,
     pub target: String,
+    /// Compare declarations using the ecosystem's package identity rules.
+    pub case_sensitive_name: bool,
 }
 
 pub type PackageUpdateParser = fn(&Path, &[u8]) -> anyhow::Result<Vec<PackageUpdate>>;

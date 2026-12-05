@@ -168,9 +168,10 @@ class ParityTest {
             assertEquals(hash, reportRequest.getString("manifest_hash"))
             val declaration = NativePackageDeclaration("example.package", "1.0", emptyList())
             val editable = reading.copy(declared = listOf(declaration))
-            assertEquals(declaration, editable.declarationForUpdate(report.single().name))
-            assertEquals(null, editable.copy(sharedVersions = "Directory.Packages.props").declarationForUpdate(report.single().name))
-            assertEquals(null, editable.copy(declared = listOf(declaration, declaration)).declarationForUpdate(report.single().name))
+            assertEquals(declaration, editable.declarationForUpdate(report.single()))
+            assertEquals(null, editable.declarationForUpdate(report.single().copy(caseSensitiveName = true)))
+            assertEquals(null, editable.copy(sharedVersions = "Directory.Packages.props").declarationForUpdate(report.single()))
+            assertEquals(null, editable.copy(declared = listOf(declaration, declaration)).declarationForUpdate(report.single()))
             reportWorkspace.set("stale")
             assertTrue(runCatching { engine.readPackageUpdates(manifest, workspace, reading) }.isFailure)
         } finally {

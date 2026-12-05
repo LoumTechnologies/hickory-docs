@@ -2386,7 +2386,7 @@ private struct FilePackageEditControls: View {
                 ForEach(updates.indices, id: \.self) { index in
                     let update = updates[index]
                     Text(update.summary)
-                    if let declaration = reading.declarationForUpdate(update.name) {
+                    if let declaration = reading.declarationForUpdate(update) {
                         Button("Review \(update.name) \(update.latest)") {
                             intent = Intent(name: declaration.name, version: update.latest)
                         }
