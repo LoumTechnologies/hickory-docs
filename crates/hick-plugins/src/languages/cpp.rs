@@ -12,6 +12,7 @@ pub static PLUGIN: Plugin = Plugin {
                 configurations: cmake_build_configurations,
                 command: cmake_project_build,
                 rebuild: None,
+                clean: None,
                 diagnostics: cmake_build_diagnostics,
                 source_extensions: &["c", "C", "cc", "cpp", "cxx", "h", "hh", "hpp", "hxx", "inl", "ixx", "cppm"],
             }),

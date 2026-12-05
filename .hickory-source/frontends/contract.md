@@ -86,7 +86,14 @@ Choices without a framework leave target selection to the SDK.
 configuration, platform and framework guards apply. Rebuild delegates to
 `dotnet build --no-incremental` and reports results through Terminal and
 Problems. The focused `--standalone-rebuild-only` browser witness starts
-with an up-to-date library and checks that the action rewrites its output. The focused
+with an up-to-date library and checks that the action rewrites its output.
+**Clean** uses the selected build settings and delegates output removal to
+`dotnet clean`. Hickory shows the command in Terminal and retains previous
+compiler reports. It prevents a Clean from overlapping a tracked project
+build in the same workspace because references can share output directories.
+The focused `--standalone-clean-only` browser witness checks that the
+selected configuration's library is removed and the Release library and
+saved source remain intact. The focused
 Chromium witness selects Checked for `net10.0`, verifies the referenced
 assembly, and jumps to the real CS0103 caret.
 It checks that an unsaved edit removes the marker and rejects the older jump

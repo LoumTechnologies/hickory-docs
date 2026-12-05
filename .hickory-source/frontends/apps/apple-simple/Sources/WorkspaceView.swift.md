@@ -2184,7 +2184,7 @@ private struct FileProjectsButton: View {
             }
     }
 
-    @MainActor private func build(_ reading: NativeProjectMembership, _ selection: NativeProjectMembership.Configuration?, _ rebuild: Bool) {
+    @MainActor private func build(_ reading: NativeProjectMembership, _ selection: NativeProjectMembership.Configuration?, _ operation: NativeProjectOperation) {
         guard !building, !attempted, saved, let engine = workspace.engine,
               let identity = workspace.sourceWorkspaceID, exactUTF8(reading.workspace_id, identity) else { return }
         let epoch = workspace.sourceNavigationEpoch
@@ -2200,11 +2200,13 @@ private struct FileProjectsButton: View {
             guard current(), saved else { return }
             do {
                 let id = try await engine.buildProjectMembers(node.path, workspace: identity, reading: reading,
-                                                              configuration: selection, rebuild: rebuild)
+                                                              configuration: selection, operation: operation)
                 guard current() else { return }
                 workspace.terminal.id = id
                 workspace.terminal.error = ""
-                workspace.readBuildProblems(manifest: node.path, terminal: id, engine: engine, workspace: identity)
+                if operation != .clean {
+                    workspace.readBuildProblems(manifest: node.path, terminal: id, engine: engine, workspace: identity)
+                }
                 workspace.showUtility(.terminal)
                 open = false
             } catch {
@@ -2221,7 +2223,7 @@ private struct FileProjectReading: View {
     let building: Bool
     let attempted: Bool
     let buildError: String?
-    let build: @MainActor (NativeProjectMembership, NativeProjectMembership.Configuration?, Bool) -> Void
+    let build: @MainActor (NativeProjectMembership, NativeProjectMembership.Configuration?, NativeProjectOperation) -> Void
     let close: () -> Void
     @State private var reading: NativeProjectMembership?
     @State private var failure: String?
@@ -2263,12 +2265,11 @@ private struct FileProjectReading: View {
                         }
                         .disabled(building)
                     }
-                    Button(building ? "Starting build…" : "Build") { build(reading, selection, false) }
-                        .disabled(building || attempted || !saved)
-                    if reading.can_rebuild == true {
-                        Button("Rebuild") { build(reading, selection, true) }
+                    ForEach(NativeProjectOperation.allCases.filter { reading.supports($0) }, id: \.self) { operation in
+                        Button(operation.rawValue.capitalized) { build(reading, selection, operation) }
                             .disabled(building || attempted || !saved)
                     }
+                    if building { ProgressView("Starting…") }
                     if !saved { Text("Save the manifest before building.").font(.caption) }
                     if let buildError { Text(buildError).font(.caption) }
                 }

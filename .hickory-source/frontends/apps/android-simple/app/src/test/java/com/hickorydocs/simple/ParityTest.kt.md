@@ -248,7 +248,7 @@ class ParityTest {
             ]}""")
         }
         server.createContext("/api/project-members") {
-            respond(it, """{"workspace_id":"$workspace","manifest_hash":"$hash","can_build":true,"can_rebuild":true,
+            respond(it, """{"workspace_id":"$workspace","manifest_hash":"$hash","can_build":true,"can_rebuild":true,"can_clean":true,
                 "members":["nested/App.csproj"],"configurations":[{"configuration":"Release","platform":"Any CPU"},{"configuration":"Release","platform":"Any CPU","framework":"net10.0"}]}""")
         }
         server.createContext("/api/project-members/build") {
@@ -279,12 +279,18 @@ class ParityTest {
             assertEquals(terminal, engine.buildProjectMembers(manifest, workspace, reading, selected))
             assertEquals("net10.0", posts.remove().getJSONObject("configuration").getString("framework"))
             assertTrue(reading.canRebuild)
-            assertEquals(terminal, engine.buildProjectMembers(manifest, workspace, reading, selected, rebuild = true))
+            assertEquals(terminal, engine.buildProjectMembers(manifest, workspace, reading, selected, operation = NativeProjectOperation.REBUILD))
             val rebuild = posts.remove()
             assertEquals("rebuild", rebuild.getString("operation"))
             assertEquals("net10.0", rebuild.getJSONObject("configuration").getString("framework"))
+            assertTrue(reading.canClean)
+            assertEquals(terminal, engine.buildProjectMembers(manifest, workspace, reading, selected,
+                operation = NativeProjectOperation.CLEAN))
+            val clean = posts.remove()
+            assertEquals("clean", clean.getString("operation"))
+            assertEquals("net10.0", clean.getJSONObject("configuration").getString("framework"))
             assertTrue(runCatching {
-                engine.buildProjectMembers(manifest, workspace, reading.copy(canRebuild = false), selected, rebuild = true)
+                engine.buildProjectMembers(manifest, workspace, reading.copy(canRebuild = false), selected, operation = NativeProjectOperation.REBUILD)
             }.isFailure)
             assertTrue(posts.isEmpty())
             assertEquals(terminal, engine.buildProjectMembers(manifest, workspace, reading, null))

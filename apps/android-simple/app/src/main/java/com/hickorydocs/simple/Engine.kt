@@ -120,12 +120,25 @@ data class NativeBuildConfiguration(val configuration: String, val platform: Str
     val label get() = listOfNotNull(configuration, platform, framework).joinToString(" · ")
 }
 
+enum class NativeProjectOperation(val wire: String, val label: String) {
+    BUILD("build", "Build"),
+    REBUILD("rebuild", "Rebuild"),
+    CLEAN("clean", "Clean"),
+}
+
 data class NativeProjectMembership(
     val members: List<String>,
     val configurations: List<NativeBuildConfiguration>,
     val buildHash: String?,
     val canRebuild: Boolean = false,
-)
+    val canClean: Boolean = false,
+) {
+    fun supports(operation: NativeProjectOperation) = buildHash != null && when (operation) {
+        NativeProjectOperation.BUILD -> true
+        NativeProjectOperation.REBUILD -> canRebuild
+        NativeProjectOperation.CLEAN -> canClean
+    }
+}
 
 data class NativeBuildDiagnostic(
     val path: String, val line: Int, val column: Int, val severity: String,
@@ -322,17 +335,17 @@ class Engine(address: String) {
             NativeBuildConfiguration(it.getString("configuration"), it.getString("platform"), it.optional("framework"))
         }
         return NativeProjectMembership((0 until members.length()).map(members::getString), configurations, hash,
-            wire.opt("can_rebuild") == true)
+            wire.opt("can_rebuild") == true, wire.opt("can_clean") == true)
     }
 
     suspend fun buildProjectMembers(path: String, workspace: String, reading: NativeProjectMembership,
-                                    configuration: NativeBuildConfiguration?, rebuild: Boolean = false): String {
+                                    configuration: NativeBuildConfiguration?, operation: NativeProjectOperation = NativeProjectOperation.BUILD): String {
         check(sourceWorkspaceID == workspace) { "The workspace changed. Reopen Projects." }
         check(configuration == null || configuration in reading.configurations) { "Choose a saved solution configuration." }
         val hash = checkNotNull(reading.buildHash) { "Build is unavailable for this saved manifest." }
-        check(!rebuild || reading.canRebuild) { "Rebuild is unavailable for this saved manifest." }
+        check(reading.supports(operation)) { "${operation.label} is unavailable for this saved manifest." }
         val body = JSONObject().put("manifest", path).put("workspace_id", workspace).put("manifest_hash", hash)
-        if (rebuild) body.put("operation", "rebuild")
+        if (operation != NativeProjectOperation.BUILD) body.put("operation", operation.wire)
         if (configuration != null) body.put("configuration", JSONObject()
             .put("configuration", configuration.configuration).put("platform", configuration.platform)
             .put("framework", configuration.framework))

@@ -1782,6 +1782,29 @@ try {
           await jump.click();
           await expect(panel).toContainText("Build source changed. Run the build again for a current location.");
           await expect(source).toContainText("// unsaved change");
+          if (request.clean) {
+            await panel.getByRole("button", { name: "Close Problems" }).click();
+            await page.getByRole("tab", { name: "Files", exact: true }).click();
+            await page.getByRole("button", { name: "Show projects in App.csproj", exact: true }).click();
+            await page.getByRole("combobox", { name: "Build configuration" })
+              .selectOption({ label: "Checked · AnyCPU · net10.0" });
+            const [clean] = await Promise.all([
+              page.waitForResponse(response => new URL(response.url()).pathname === "/api/project-members/build"
+                && response.request().method() === "POST"),
+              page.getByRole("button", { name: "Clean", exact: true }).click(),
+            ]);
+            if (!clean.ok()) throw new Error(await clean.text());
+            const command = clean.request().postDataJSON();
+            const receipt = await clean.json();
+            expect(command.operation).toBe("clean");
+            expect(command.configuration.framework).toBe("net10.0");
+            expect(receipt.title).toBe("Clean · App.csproj");
+            const query = new URLSearchParams({ manifest: command.manifest, workspace_id: command.workspace_id, terminal: receipt.id });
+            const report = await page.request.get(new URL(`/api/project-members/build-diagnostics?${query}`, page.url()).href);
+            expect(report.status()).toBe(404);
+            await showProblems();
+            await expect(panel).toContainText("CS0103");
+          }
           if (request.artifacts) await page.screenshot({ path: `${request.artifacts}/standalone-build.png` });
           break;
         }

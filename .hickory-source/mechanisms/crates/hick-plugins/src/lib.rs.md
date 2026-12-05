@@ -972,6 +972,7 @@ pub enum ProjectBuildOperation {
     #[default]
     Build,
     Rebuild,
+    Clean,
 }
 
 type BuildManifestCommand = fn(&Path, &Path, &str, Option<&ProjectBuildConfiguration>) -> anyhow::Result<ManifestCommand>;
@@ -981,6 +982,7 @@ pub struct ProjectMembershipBuild {
     pub configurations: fn(&str, &str) -> anyhow::Result<Vec<ProjectBuildConfiguration>>,
     pub command: BuildManifestCommand,
     pub rebuild: Option<BuildManifestCommand>,
+    pub clean: Option<BuildManifestCommand>,
     pub diagnostics: fn(&str) -> Vec<BuildDiagnostic>,
     pub source_extensions: &'static [&'static str],
 }
@@ -990,6 +992,7 @@ pub struct ProjectMembership {
     pub manifest_hash: String,
     pub can_build: bool,
     pub can_rebuild: bool,
+    pub can_clean: bool,
     pub configurations: Vec<ProjectBuildConfiguration>,
 }
 
@@ -1020,6 +1023,7 @@ fn read_project_membership(root: &Path, relative: &Path, source: &str) -> anyhow
         manifest_hash: format!("{:x}", Sha256::digest(source.as_bytes())),
         can_build: build.is_some(),
         can_rebuild: build.is_some_and(|build| build.rebuild.is_some()),
+        can_clean: build.is_some_and(|build| build.clean.is_some()),
         configurations: match build {
             Some(build) => (build.configurations)(extension, source)?,
             None => Vec::new(),
@@ -1107,6 +1111,8 @@ pub fn project_members_build_operation(
         ProjectBuildOperation::Build => build.command,
         ProjectBuildOperation::Rebuild => build.rebuild
             .ok_or_else(|| anyhow::anyhow!("The manifest provider does not offer Rebuild"))?,
+        ProjectBuildOperation::Clean => build.clean
+            .ok_or_else(|| anyhow::anyhow!("The manifest provider does not offer Clean"))?,
     };
     let path = root.join(relative);
     let command = plan(&root, &path, &source, configuration)?;

@@ -15,6 +15,7 @@ pub static PLUGIN: Plugin = Plugin {
                 configurations: |_, _| Ok(Vec::new()),
                 command: maven_project_build,
                 rebuild: None,
+                clean: None,
                 diagnostics: maven_build_diagnostics,
                 source_extensions: &["java"],
             }),

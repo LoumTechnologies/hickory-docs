@@ -40,8 +40,15 @@ pub static PLUGIN: Plugin = Plugin {
                     if is_solution_extension(extension) { solution_configurations(extension, source) }
                     else { managed_project_configurations(extension, source) }
                 },
-                command: |root, path, source, configuration| build_managed_project_command(root, path, source, configuration, false),
-                rebuild: Some(|root, path, source, configuration| build_managed_project_command(root, path, source, configuration, true)),
+                command: |root, path, source, configuration| {
+                    build_managed_project_command(root, path, source, configuration, ProjectBuildOperation::Build)
+                },
+                rebuild: Some(|root, path, source, configuration| {
+                    build_managed_project_command(root, path, source, configuration, ProjectBuildOperation::Rebuild)
+                }),
+                clean: Some(|root, path, source, configuration| {
+                    build_managed_project_command(root, path, source, configuration, ProjectBuildOperation::Clean)
+                }),
                 diagnostics: solution_build_diagnostics,
                 source_extensions: &["cs", "fs", "vb", "razor"],
             }),
@@ -856,12 +863,12 @@ fn managed_project_members(path: &Path, source: &str) -> anyhow::Result<Vec<Stri
 }
 
 fn build_managed_project_command(
-    root: &Path, path: &Path, source: &str, configuration: Option<&ProjectBuildConfiguration>, rebuild: bool,
+    root: &Path, path: &Path, source: &str, configuration: Option<&ProjectBuildConfiguration>, operation: ProjectBuildOperation,
 ) -> anyhow::Result<ManifestCommand> {
     if !is_solution_extension(manifest_extension(path)) {
         check_project_build_members(root, path, source, |_, _, source| managed_project_references(source))?;
     }
-    build_dotnet_manifest(path, configuration, rebuild)
+    build_dotnet_manifest(path, configuration, operation)
 }
 
 fn solution_build_diagnostics(output: &str) -> Vec<BuildDiagnostic> {
@@ -891,9 +898,13 @@ fn solution_build_diagnostics(output: &str) -> Vec<BuildDiagnostic> {
     rows
 }
 
-fn build_dotnet_manifest(path: &Path, configuration: Option<&ProjectBuildConfiguration>, rebuild: bool) -> anyhow::Result<ManifestCommand> {
-    let mut argv = ["dotnet", "build", "--nologo"].map(str::to_owned).to_vec();
-    if rebuild { argv.push("--no-incremental".into()); }
+fn build_dotnet_manifest(path: &Path, configuration: Option<&ProjectBuildConfiguration>, operation: ProjectBuildOperation) -> anyhow::Result<ManifestCommand> {
+    let args: &[&str] = match operation {
+        ProjectBuildOperation::Build => &["dotnet", "build", "--nologo"],
+        ProjectBuildOperation::Rebuild => &["dotnet", "build", "--nologo", "--no-incremental"],
+        ProjectBuildOperation::Clean => &["dotnet", "clean", "--nologo"],
+    };
+    let mut argv = args.iter().map(|argument| (*argument).to_owned()).collect::<Vec<_>>();
     if let Some(choice) = configuration {
         // Property switches keep spaces in the chosen platform in one argv
         // item and avoid the dotnet -c short flag's option parsing.
@@ -1242,6 +1253,11 @@ mod source_scope_tests {
             Some(browser), crate::ProjectBuildOperation::Rebuild).unwrap();
         assert_eq!(rebuild.argv[3], "--no-incremental");
         assert!(rebuild.argv.windows(2).any(|args| args == ["--framework", "net10.0-browser"]));
+        assert!(reading.can_clean);
+        let clean = crate::project_members_build_operation(&root, manifest, &reading.manifest_hash,
+            Some(browser), crate::ProjectBuildOperation::Clean).unwrap();
+        assert_eq!(clean.argv, ["dotnet", "clean", "--nologo", "-p:Configuration=Debug", "-p:Platform=AnyCPU",
+            "--framework", "net10.0-browser", root.join(manifest).to_str().unwrap()]);
         let unoffered = crate::ProjectBuildConfiguration { framework: Some("net8.0".into()), ..browser.clone() };
         assert!(crate::project_members_build(&root, manifest, &reading.manifest_hash, Some(&unoffered)).is_err());
         std::fs::write(root.join(manifest), source.replace(";net10.0-browser", "")).unwrap();
@@ -1351,6 +1367,10 @@ EndGlobalSection
         let rebuild = crate::project_members_build_operation(&root, manifest, &reading.manifest_hash,
             None, crate::ProjectBuildOperation::Rebuild).unwrap();
         assert_eq!(rebuild.argv, ["dotnet", "build", "--nologo", "--no-incremental", root.join(manifest).to_str().unwrap()]);
+        assert!(reading.can_clean);
+        let clean = crate::project_members_build_operation(&root, manifest, &reading.manifest_hash,
+            None, crate::ProjectBuildOperation::Clean).unwrap();
+        assert_eq!(clean.argv, ["dotnet", "clean", "--nologo", root.join(manifest).to_str().unwrap()]);
         std::fs::write(root.join(manifest), format!("{source}\n")).unwrap();
         assert!(crate::project_members_build(&root, manifest, &reading.manifest_hash, None).is_err());
     }

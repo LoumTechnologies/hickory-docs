@@ -29,6 +29,7 @@ pub static PLUGIN: Plugin = Plugin {
                 configurations: |_, _| Ok(Vec::new()),
                 command: go_project_build,
                 rebuild: None,
+                clean: None,
                 diagnostics: go_build_diagnostics,
                 source_extensions: &["go"],
             }),

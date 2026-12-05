@@ -598,7 +598,7 @@ pub async fn project_members(
     Ok(Json(json!({
         "workspace_id": workspace, "members": reading.members,
         "manifest_hash": reading.manifest_hash, "can_build": reading.can_build,
-        "configurations": reading.configurations, "can_rebuild": reading.can_rebuild,
+        "configurations": reading.configurations, "can_rebuild": reading.can_rebuild, "can_clean": reading.can_clean,
     })))
 }
 
@@ -680,6 +680,7 @@ struct BuildRun {
     terminal: String,
     manifest: String,
     workspace_id: String,
+    clean: bool,
     sources: Option<Arc<HashMap<String, BuildSourceStamp>>>,
 }
 
@@ -690,15 +691,21 @@ pub(super) struct BuildSources {
 
 impl BuildSources {
     fn remember(&mut self, run: BuildRun) {
-        if let Some(oldest) = self.runs.iter_mut().rev().nth(7) {
-            oldest.sources = None;
+        if !run.clean {
+            if let Some(oldest) = self.runs.iter_mut().rev().filter(|run| !run.clean).nth(7) {
+                oldest.sources = None;
+            }
         }
         self.runs.push_back(run);
     }
 
+    fn clean_conflicts(&self, workspace: &str, clean: bool, running: impl Fn(&str) -> bool) -> bool {
+        self.runs.iter().any(|run| run.workspace_id == workspace && (clean || run.clean) && running(&run.terminal))
+    }
+
     fn find(&self, query: &BuildDiagnosticQuery) -> Option<&BuildRun> {
-        self.runs.iter().find(|run| run.terminal == query.terminal && run.manifest == query.manifest
-            && run.workspace_id == query.workspace_id)
+        self.runs.iter().find(|run| !run.clean && run.terminal == query.terminal
+            && run.manifest == query.manifest && run.workspace_id == query.workspace_id)
     }
 }
 
@@ -787,27 +794,38 @@ pub async fn build_project_members(
     if !state.folder_open || workspace != guard.workspace_id {
         return Err(ApiError::conflict("The workspace changed. Reopen the build action."));
     }
-    let extensions = hick_plugins::project_build_source_extensions(std::path::Path::new(&guard.manifest))
-        .map_err(|error| ApiError::unprocessable(error.to_string()))?;
-    let observed = tokio::task::spawn_blocking(move || build_source_snapshot(&root, extensions))
-        .await.map_err(|error| ApiError::internal(error.to_string()))?;
+    let title = match request.operation {
+        hick_plugins::ProjectBuildOperation::Build => "Build",
+        hick_plugins::ProjectBuildOperation::Rebuild => "Rebuild",
+        hick_plugins::ProjectBuildOperation::Clean => "Clean",
+    };
+    let plan = |root: &std::path::Path, manifest: &std::path::Path, hash: &str| {
+        hick_plugins::project_members_build_operation(root, manifest, hash, request.configuration.as_ref(), request.operation)
+    };
+    let clean = matches!(request.operation, hick_plugins::ProjectBuildOperation::Clean);
+    let sources = if clean {
+        None
+    } else {
+        let extensions = hick_plugins::project_build_source_extensions(std::path::Path::new(&guard.manifest))
+            .map_err(|error| ApiError::unprocessable(error.to_string()))?;
+        let observed = tokio::task::spawn_blocking(move || build_source_snapshot(&root, extensions))
+            .await.map_err(|error| ApiError::internal(error.to_string()))?;
+        Some(Arc::new(observed))
+    };
     let store = state.build_sources.clone();
     let terminals = state.terminals.clone();
     let manifest = guard.manifest.clone();
     let workspace_id = guard.workspace_id.clone();
-    let title = match request.operation {
-        hick_plugins::ProjectBuildOperation::Build => "Build",
-        hick_plugins::ProjectBuildOperation::Rebuild => "Rebuild",
-    };
-    let result = start_manifest_command(state, guard, title, |root, manifest, hash| {
-        hick_plugins::project_members_build_operation(root, manifest, hash, request.configuration.as_ref(), request.operation)
-    })?;
+    let mut store = store.lock().expect("build source lock");
+    store.runs.retain(|run| terminals.get(&run.terminal).is_some());
+    // A clean may remove outputs for a shared dependency of another project.
+    // Hold admission through terminal registration so the two actions cannot race.
+    if store.clean_conflicts(&workspace_id, clean, |id| terminals.get(id).is_some_and(|terminal| !terminal.output_done())) {
+        return Err(ApiError::conflict("Clean and Build can share outputs. Wait for the current project command to finish."));
+    }
+    let result = start_manifest_command(state, guard, title, plan)?;
     if let Some(id) = result.0["id"].as_str() {
-        let mut store = store.lock().expect("build source lock");
-        store.runs.retain(|run| terminals.get(&run.terminal).is_some());
-        store.remember(BuildRun {
-            terminal: id.into(), manifest, workspace_id, sources: Some(Arc::new(observed)),
-        });
+        store.remember(BuildRun { terminal: id.into(), manifest, workspace_id, clean, sources });
     }
     Ok(result)
 }

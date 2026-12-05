@@ -1281,6 +1281,7 @@ type ProjectReading = {
   can_restore?: boolean;
   can_build?: boolean;
   can_rebuild?: boolean;
+  can_clean?: boolean;
   configurations?: {configuration: string; platform: string; framework?: string}[];
   can_edit?: boolean;
   shared_versions?: string | null;
@@ -1453,29 +1454,30 @@ function ProjectFileReading({ file, kind, actions, open }: {
     }
   }
 
-  async function startManifestCommand(result: ProjectReading, action: "build" | "rebuild" | "restore") {
+  async function startManifestCommand(result: ProjectReading, action: "build" | "rebuild" | "clean" | "restore") {
     const popover = panel.current;
     const choice = sequence.current;
     if (!popover?.matches(":popover-open") || !actions.current() || !actions.saved(file.path)
-      || !result.manifest_hash || restorePending.current || (action === "rebuild" && !result.can_rebuild)) return;
+      || !result.manifest_hash || restorePending.current || (action === "rebuild" && !result.can_rebuild)
+      || (action === "clean" && !result.can_clean)) return;
     restorePending.current = true;
     setRestoring(true);
     setRestoreError("");
     const current = () => panel.current === popover && popover.matches(":popover-open")
       && choice === sequence.current && actions.current();
     try {
-      const building = action !== "restore";
-      const route = building ? "/api/project-members/build" : "/api/project-packages/restore";
+      const projectCommand = action !== "restore";
+      const route = projectCommand ? "/api/project-members/build" : "/api/project-packages/restore";
       const terminal = await request<{ id: string; title: string }>("POST", route, {
         manifest: file.path,
         workspace_id: actions.workspace,
         manifest_hash: result.manifest_hash,
-        ...(building && buildChoice !== "" ? {configuration: result.configurations?.[Number(buildChoice)]} : {}),
-        ...(action === "rebuild" ? {operation: action} : {}),
+        ...(projectCommand && buildChoice !== "" ? {configuration: result.configurations?.[Number(buildChoice)]} : {}),
+        ...(action === "rebuild" || action === "clean" ? {operation: action} : {}),
       });
       if (current()) {
         popover.hidePopover();
-        if (building) actions.built({workspace_id: actions.workspace, manifest: file.path, terminal: terminal.id});
+        if (action === "build" || action === "rebuild") actions.built({workspace_id: actions.workspace, manifest: file.path, terminal: terminal.id});
         showTerminalRequest(terminal.id, terminal.title);
       }
     } catch (cause) {
@@ -1589,6 +1591,9 @@ function ProjectFileReading({ file, kind, actions, open }: {
         {result.can_rebuild && <button type="button" disabled={restoring || !actions.saved(file.path)}
           title={actions.saved(file.path) ? undefined : "Save the manifest before rebuilding"}
           onClick={() => void startManifestCommand(result, "rebuild")}>Rebuild</button>}
+        {result.can_clean && <button type="button" disabled={restoring || !actions.saved(file.path)}
+          title={actions.saved(file.path) ? undefined : "Save the manifest before cleaning"}
+          onClick={() => void startManifestCommand(result, "clean")}>Clean</button>}
       </>}
       {restoreError && <p role="status">{restoreError}</p>}
     </>;

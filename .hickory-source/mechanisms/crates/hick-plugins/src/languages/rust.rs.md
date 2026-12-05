@@ -34,6 +34,7 @@ pub static PLUGIN: Plugin = Plugin {
                 configurations: |_, _| Ok(Vec::new()),
                 command: cargo_manifest_build,
                 rebuild: None,
+                clean: None,
                 diagnostics: cargo_build_diagnostics,
                 source_extensions: &["rs"],
             }),

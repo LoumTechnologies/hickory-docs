@@ -28,6 +28,28 @@ fn build_columns_use_utf16_only_for_valid_saved_positions() {
 }
 
 #[test]
+fn project_clean_cannot_overlap_compilation_or_publish_a_build_report() {
+    let mut store = BuildSources::default();
+    let workspace = "workspace";
+    store.remember(BuildRun {
+        terminal: "build".into(), manifest: "A.csproj".into(), workspace_id: workspace.into(),
+        clean: false, sources: Some(Arc::new(HashMap::new())),
+    });
+    assert!(store.clean_conflicts(workspace, true, |id| id == "build"));
+    assert!(!store.clean_conflicts(workspace, false, |_| true));
+    assert!(!store.clean_conflicts("other", true, |_| true));
+    store.remember(BuildRun {
+        terminal: "clean".into(), manifest: "B.csproj".into(), workspace_id: workspace.into(),
+        clean: true, sources: None,
+    });
+    assert!(store.clean_conflicts(workspace, false, |id| id == "clean"));
+    assert!(!store.clean_conflicts(workspace, false, |_| false));
+    assert!(store.find(&BuildDiagnosticQuery {
+        terminal: "clean".into(), manifest: "B.csproj".into(), workspace_id: workspace.into(),
+    }).is_none());
+}
+
+#[test]
 fn build_reports_require_the_recorded_terminal_manifest_and_workspace() {
     let mut store = BuildSources::default();
     let mut query = BuildDiagnosticQuery {
@@ -35,13 +57,13 @@ fn build_reports_require_the_recorded_terminal_manifest_and_workspace() {
     };
     store.remember(BuildRun {
         terminal: query.terminal.clone(), manifest: query.manifest.clone(),
-        workspace_id: query.workspace_id.clone(), sources: Some(Arc::new(HashMap::new())),
+        workspace_id: query.workspace_id.clone(), clean: false, sources: Some(Arc::new(HashMap::new())),
     });
     assert!(store.find(&query).unwrap().sources.is_some());
     for id in 0..8 {
         store.remember(BuildRun {
             terminal: format!("registered-{id}"), manifest: query.manifest.clone(),
-            workspace_id: query.workspace_id.clone(), sources: Some(Arc::new(HashMap::new())),
+            workspace_id: query.workspace_id.clone(), clean: false, sources: Some(Arc::new(HashMap::new())),
         });
     }
     assert!(store.find(&query).unwrap().sources.is_none());

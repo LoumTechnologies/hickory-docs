@@ -64,6 +64,7 @@ pub static PLUGIN: Plugin = Plugin {
                 configurations: |_, _| Ok(Vec::new()),
                 command: typescript_project_build,
                 rebuild: None,
+                clean: None,
                 diagnostics: typescript_build_diagnostics,
                 source_extensions: &["ts", "tsx", "mts", "cts", "js", "jsx", "mjs", "cjs"],
             }),

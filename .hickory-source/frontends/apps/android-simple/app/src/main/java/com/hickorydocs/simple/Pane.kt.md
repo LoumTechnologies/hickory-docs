@@ -2938,8 +2938,7 @@ patch. The existing source draft review owns Apply, workspace Undo and Save.
                                 }
                             }
                         }
-                        val operations = if (result.canRebuild) listOf(false, true) else listOf(false)
-                        operations.forEach { rebuild ->
+                        NativeProjectOperation.entries.filter(result::supports).forEach { operation ->
                             TextButton(enabled = !building && !attempted && saved(), onClick = {
                                 if (building || attempted || !saved()) return@TextButton
                                 building = true
@@ -2949,11 +2948,13 @@ patch. The existing source draft review owns Apply, workspace Undo and Save.
                                 scope.launch {
                                     try {
                                         if (!current() || !saved()) return@launch
-                                        val id = engine.buildProjectMembers(node.path, identity, result, configuration, rebuild)
+                                        val id = engine.buildProjectMembers(node.path, identity, result, configuration, operation)
                                         if (current()) {
                                             workspace.terminal.id = id
                                             workspace.terminal.error = ""
-                                            workspace.watchBuild(engine, identity, node.path, id)
+                                            if (operation != NativeProjectOperation.CLEAN) {
+                                                workspace.watchBuild(engine, identity, node.path, id)
+                                            }
                                             workspace.show("terminal")
                                             open = false
                                         }
@@ -2965,8 +2966,9 @@ patch. The existing source draft review owns Apply, workspace Undo and Save.
                                         building = false
                                     }
                                 }
-                            }) { Text(if (rebuild) "Rebuild" else if (building) "Starting build…" else "Build") }
+                            }) { Text(operation.label) }
                         }
+                        if (building) Text("Starting…", fontSize = 12.sp)
                         if (!saved()) Text("Save the manifest before building.", fontSize = 12.sp)
                     }
                     failure?.let { Text(it, fontSize = 12.sp) }

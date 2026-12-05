@@ -141,6 +141,10 @@ struct NativeBuildReport: Decodable {
     let done: Bool
 }
 
+enum NativeProjectOperation: String, CaseIterable {
+    case build, rebuild, clean
+}
+
 struct NativeProjectMembership: Decodable {
     struct Configuration: Codable, Hashable {
         let configuration: String
@@ -162,6 +166,16 @@ struct NativeProjectMembership: Decodable {
     let manifest_hash: String?
     let can_build: Bool?
     let can_rebuild: Bool?
+    let can_clean: Bool?
+
+    func supports(_ operation: NativeProjectOperation) -> Bool {
+        guard buildHash != nil else { return false }
+        switch operation {
+        case .build: return true
+        case .rebuild: return can_rebuild == true
+        case .clean: return can_clean == true
+        }
+    }
 
     var buildHash: String? {
         guard can_build == true, let manifest_hash, manifest_hash.utf8.count == 64,
@@ -169,15 +183,15 @@ struct NativeProjectMembership: Decodable {
         return manifest_hash
     }
 
-    func buildRequest(manifest: String, workspace: String, selection: Configuration?, rebuild: Bool = false) throws -> [String: Any] {
+    func buildRequest(manifest: String, workspace: String, selection: Configuration?, operation: NativeProjectOperation = .build) throws -> [String: Any] {
         guard exactUTF8(workspace_id, workspace), let buildHash else {
             throw EngineError(message: "The saved solution or workspace changed. Reopen Projects.")
         }
         var body: [String: Any] = ["manifest": manifest, "workspace_id": workspace, "manifest_hash": buildHash]
-        if rebuild {
-            guard can_rebuild == true else { throw EngineError(message: "Rebuild is unavailable for this saved manifest.") }
-            body["operation"] = "rebuild"
+        guard supports(operation) else {
+            throw EngineError(message: "\(operation.rawValue.capitalized) is unavailable for this saved manifest.")
         }
+        if operation != .build { body["operation"] = operation.rawValue }
         if let selection {
             guard configurations?.contains(selection) == true else {
                 throw EngineError(message: "Choose a saved solution configuration.")
@@ -394,8 +408,8 @@ struct Engine {
     }
 
     func buildProjectMembers(_ path: String, workspace: String, reading: NativeProjectMembership,
-                             configuration: NativeProjectMembership.Configuration?, rebuild: Bool = false) async throws -> String {
-        let body = try reading.buildRequest(manifest: path, workspace: workspace, selection: configuration, rebuild: rebuild)
+                             configuration: NativeProjectMembership.Configuration?, operation: NativeProjectOperation = .build) async throws -> String {
+        let body = try reading.buildRequest(manifest: path, workspace: workspace, selection: configuration, operation: operation)
         let terminal: TerminalOpened = try await request("POST", "/api/project-members/build", body: body)
         guard terminal.id.utf8.count == 37,
               terminal.id.range(of: "^term-[0-9a-f]{32}$", options: .regularExpression) != nil else {
