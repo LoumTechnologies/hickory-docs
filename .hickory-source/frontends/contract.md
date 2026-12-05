@@ -205,6 +205,9 @@ shared draft preview. A rendered Chromium check changed the requirement
 of the path dependency, preserved its path, and kept saved Cargo.toml
 byte-identical. Focused provider tests also cover add, remove, invalid
 requirements and CRLF preservation.
+**Check for package updates** previews Cargo's compatible updates in Terminal
+using `cargo update --dry-run`. A workspace member's action previews the
+workspace lockfile. Cargo keeps `Cargo.lock` unchanged.
 
 Development launches expose the running UI's build commit under View, or Panes on macOS.
 The focused source tab shows its one-based line and column. Each Agent pane

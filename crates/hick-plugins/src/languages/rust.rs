@@ -31,7 +31,7 @@ pub static PLUGIN: Plugin = Plugin {
             read: cargo_dependencies,
             read_restore: |_| Some(cargo_locked_packages),
             restore_command: |_, path, _| restore_with_manifest(path, &["cargo", "fetch", "--manifest-path"]).map(Some),
-            check_updates: None,
+            check_updates: Some(cargo_check_updates),
             shared_versions: None,
             edit: |_| Some(edit_cargo_dependency),
         },
@@ -319,6 +319,13 @@ fn cargo_workspace_directory(
     Ok(local.to_owned())
 }
 
+fn cargo_check_updates(root: &Path, manifest: &Path, source: &str) -> anyhow::Result<Option<ManifestCommand>> {
+    let cwd = cargo_workspace_directory(root, manifest, source)?;
+    let mut command = restore_with_manifest(manifest, &["cargo", "update", "--dry-run", "--manifest-path"])?;
+    command.cwd = cwd;
+    Ok(Some(command))
+}
+
 fn cargo_locked_packages(
     root: &std::path::Path, manifest: &std::path::Path, source: &str,
 ) -> anyhow::Result<Option<(std::path::PathBuf, Vec<ResolvedPackage>)>> {
@@ -421,6 +428,31 @@ mod cargo_package_tests {
         assert_eq!(crate::project_members_build(&root, member, &reading.manifest_hash, None).unwrap().cwd, root);
         std::fs::write(root.join(manifest), "[workspace]\nmembers = ['../outside']\n").unwrap();
         assert!(crate::project_membership(&root, manifest).is_err());
+    }
+
+    #[test]
+    fn cargo_update_check_uses_the_selected_manifest_and_its_workspace() {
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path().canonicalize().unwrap();
+        let workspace = Path::new("Cargo.toml");
+        let member = Path::new("with spaces/Cargo.toml");
+        let source = "[package]\nname = 'app'\nversion = '1.0.0'\n";
+        std::fs::create_dir(root.join("with spaces")).unwrap();
+        std::fs::write(root.join(workspace), "[workspace]\nmembers = ['with spaces']\nresolver = '3'\n").unwrap();
+        std::fs::write(root.join(member), source).unwrap();
+
+        for manifest in [workspace, member] {
+            let reading = project_packages(&root, manifest).unwrap();
+            assert!(reading.can_check_updates);
+            let command = crate::project_package_check_updates(&root, manifest, &reading.manifest_hash).unwrap();
+            assert_eq!(command.cwd, root);
+            assert_eq!(command.argv, ["cargo", "update", "--dry-run", "--manifest-path",
+                root.join(manifest).to_str().unwrap()]);
+        }
+        let reading = project_packages(&root, member).unwrap();
+        std::fs::write(root.join(member), format!("{source}# Updated after inspection\n")).unwrap();
+        assert!(crate::project_package_check_updates(&root, member, &reading.manifest_hash).is_err());
+        assert!(!root.join("Cargo.lock").exists());
     }
 
     #[test]
