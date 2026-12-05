@@ -80,6 +80,7 @@ pub static PLUGIN: Plugin = Plugin {
                 command: npm_update_report_command,
                 parse: read_npm_update_report,
                 updates_exit_code: Some(1),
+                report_on_stderr: false,
                 can_review: Some(npm_update_can_review),
             }),
             shared_versions: None,

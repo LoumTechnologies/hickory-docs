@@ -214,9 +214,12 @@ shared draft preview. A rendered Chromium check changed the requirement
 of the path dependency, preserved its path, and kept saved Cargo.toml
 byte-identical. Focused provider tests also cover add, remove, invalid
 requirements and CRLF preservation.
-**Check for package updates** previews Cargo's compatible updates in Terminal
-using `cargo update --dry-run`. A workspace member's action previews the
-workspace lockfile. Cargo keeps `Cargo.lock` unchanged.
+**Check for package updates** previews changes to an existing `Cargo.lock`
+inline using Cargo's dry run. A workspace member's action previews the
+workspace lockfile, including Git revisions, additions, removals and
+downgrades. Both inline and terminal previews pass `--locked` so Cargo
+cannot create a lockfile if the workspace has none or it disappears before
+the command starts. **Check in Terminal** shows Cargo's full output.
 
 For an npm package, **Check for package updates** shows the installed and
 latest versions of direct dependencies in the Packages popover. In a

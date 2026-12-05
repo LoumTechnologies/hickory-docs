@@ -325,6 +325,8 @@ pub struct PackageUpdateReportProvider {
     pub parse: PackageUpdateParser,
     /// Some managers use a separate exit code for reports containing updates.
     pub updates_exit_code: Option<i32>,
+    /// Use the status stream for package managers that print reports there.
+    pub report_on_stderr: bool,
     /// Interpret declaration metadata when conditions represent ecosystem-specific scopes.
     pub can_review: Option<fn(&PackageUpdate, &ProjectPackage) -> bool>,
 }

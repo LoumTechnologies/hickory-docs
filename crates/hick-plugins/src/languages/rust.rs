@@ -32,7 +32,13 @@ pub static PLUGIN: Plugin = Plugin {
             read_restore: |_| Some(cargo_locked_packages),
             restore_command: |_, path, _| restore_with_manifest(path, &["cargo", "fetch", "--manifest-path"]).map(Some),
             check_updates: Some(cargo_check_updates),
-            update_report: None,
+            update_report: Some(PackageUpdateReportProvider {
+                command: cargo_update_report_command,
+                parse: read_cargo_update_report,
+                updates_exit_code: None,
+                report_on_stderr: true,
+                can_review: Some(|_, _| false),
+            }),
             shared_versions: None,
             edit: |_| Some(edit_cargo_dependency),
         },
@@ -322,9 +328,62 @@ fn cargo_workspace_directory(
 
 fn cargo_check_updates(root: &Path, manifest: &Path, source: &str) -> anyhow::Result<Option<ManifestCommand>> {
     let cwd = cargo_workspace_directory(root, manifest, source)?;
-    let mut command = restore_with_manifest(manifest, &["cargo", "update", "--dry-run", "--manifest-path"])?;
+    // In the absence of a lockfile Cargo can generate one even with
+    // --dry-run. --locked prevents creation without suppressing the preview.
+    let mut command = restore_with_manifest(manifest, &["cargo", "update", "--dry-run", "--locked", "--manifest-path"])?;
     command.cwd = cwd;
     Ok(Some(command))
+}
+
+// Cargo previews revisions of the existing workspace lock, even when the
+// request starts from a member. Inline rows are lockfile changes rather than
+// suggestions to rewrite a member's dependency requirement.
+fn cargo_update_report_command(root: &Path, manifest: &Path, source: &str) -> anyhow::Result<Option<ManifestCommand>> {
+    let Some(mut command) = cargo_check_updates(root, manifest, source)? else { return Ok(None) };
+    let lock = command.cwd.join("Cargo.lock");
+    match lock.symlink_metadata() {
+        Ok(metadata) => anyhow::ensure!(metadata.is_file() && lock.canonicalize()? == lock,
+            "Cargo.lock must be an ordinary workspace file"),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.into()),
+    }
+    command.argv.extend(["--color", "never", "--verbose"].map(str::to_owned));
+    Ok(Some(command))
+}
+
+fn read_cargo_update_report(_: &Path, _: &Path, bytes: &[u8]) -> anyhow::Result<Vec<PackageUpdate>> {
+    let output = std::str::from_utf8(bytes)?;
+    anyhow::ensure!(output.lines().any(|line| line.trim() == "warning: not updating lockfile due to dry run"),
+        "Cargo did not return a recognized lockfile preview. Check in Terminal for details");
+    let mut updates = Vec::new();
+    for line in output.lines().map(str::trim) {
+        let Some((action, rest)) = line.split_once(' ') else { continue };
+        if !matches!(action, "Updating" | "Downgrading" | "Adding" | "Removing") { continue; }
+        let Some((name, change)) = rest.split_once(' ') else { continue };
+        if action == "Updating" && !change.starts_with('v') {
+            // Cargo also uses Updating for Git checkout and registry progress.
+            continue;
+        }
+        anyhow::ensure!(!name.is_empty()
+            && name.bytes().all(|byte| byte.is_ascii_alphanumeric() || b"-_".contains(&byte))
+            && change.split_whitespace().next().and_then(|value| value.strip_prefix('v'))
+                .is_some_and(|version| semver::Version::parse(version).is_ok()),
+            "Cargo reported an unrecognized package change. Check in Terminal for details");
+        let (resolved, latest, target) = match action {
+            "Adding" => ("Not locked", change, "Cargo.lock addition"),
+            "Removing" => (change, "Removed", "Cargo.lock removal"),
+            _ => {
+                let (from, to) = change.split_once(" -> ").filter(|(_, to)| !to.is_empty())
+                    .ok_or_else(|| anyhow::anyhow!("Cargo reported an unrecognized version change. Check in Terminal for details"))?;
+                (from, to, "Cargo.lock preview")
+            }
+        };
+        updates.push(PackageUpdate {
+            name: name.into(), resolved: resolved.into(), latest: latest.into(), target: target.into(),
+            case_sensitive_name: true, review_name: None,
+        });
+    }
+    Ok(updates)
 }
 
 fn cargo_locked_packages(
@@ -438,7 +497,8 @@ mod cargo_package_tests {
         let workspace = Path::new("Cargo.toml");
         let member = Path::new("with spaces/Cargo.toml");
         let source = "[package]\nname = 'app'\nversion = '1.0.0'\n";
-        std::fs::create_dir(root.join("with spaces")).unwrap();
+        std::fs::create_dir_all(root.join("with spaces/src")).unwrap();
+        std::fs::write(root.join("with spaces/src/lib.rs"), "").unwrap();
         std::fs::write(root.join(workspace), "[workspace]\nmembers = ['with spaces']\nresolver = '3'\n").unwrap();
         std::fs::write(root.join(member), source).unwrap();
 
@@ -447,13 +507,52 @@ mod cargo_package_tests {
             assert!(reading.can_check_updates);
             let command = crate::project_package_check_updates(&root, manifest, &reading.manifest_hash).unwrap();
             assert_eq!(command.cwd, root);
-            assert_eq!(command.argv, ["cargo", "update", "--dry-run", "--manifest-path",
+            assert_eq!(command.argv, ["cargo", "update", "--dry-run", "--locked", "--manifest-path",
                 root.join(manifest).to_str().unwrap()]);
+            let output = std::process::Command::new(env!("CARGO")).args(&command.argv[1..]).arg("--offline")
+                .current_dir(command.cwd).output().unwrap();
+            assert!(!output.status.success() && String::from_utf8_lossy(&output.stderr).contains("--locked"));
+            assert!(!root.join("Cargo.lock").exists());
         }
         let reading = project_packages(&root, member).unwrap();
         std::fs::write(root.join(member), format!("{source}# Updated after inspection\n")).unwrap();
         assert!(crate::project_package_check_updates(&root, member, &reading.manifest_hash).is_err());
         assert!(!root.join("Cargo.lock").exists());
+        let reading = project_packages(&root, member).unwrap();
+        assert!(!reading.can_read_updates);
+        std::fs::write(root.join("Cargo.lock"), "version = 4\n").unwrap();
+        assert!(project_packages(&root, member).unwrap().can_read_updates);
+        let (report, provider) = crate::project_package_update_report(&root, member, &reading.manifest_hash).unwrap();
+        assert_eq!(report.cwd, root);
+        assert_eq!(&report.argv[report.argv.len()-3..], ["--color", "never", "--verbose"]);
+        assert!(provider.report_on_stderr);
+    }
+
+    #[test]
+    fn cargo_inline_lockfile_preview_keeps_git_revisions_and_all_change_kinds() {
+        let manifest = Path::new("Cargo.toml");
+        let bytes = br#"
+            Updating crates.io index
+            Updating git repository `https://example.org/git`
+             Locking 3 packages
+            Updating git-crate v1.0.0 (https://example.org/git#11111111) -> #22222222
+         Downgrading registry-crate v2.1.0 -> v2.0.0
+              Adding other v1.0.0
+            Removing obsolete v0.3.2
+           Unchanged held v1.0.0 (available: v2.0.0)
+warning: not updating lockfile due to dry run
+"#;
+        let rows = super::read_cargo_update_report(manifest, Path::new("."), bytes).unwrap();
+        let changes = rows.iter().map(|row| (row.name.as_str(), row.resolved.as_str(), row.latest.as_str())).collect::<Vec<_>>();
+        assert_eq!(changes, [
+            ("git-crate", "v1.0.0 (https://example.org/git#11111111)", "#22222222"),
+            ("registry-crate", "v2.1.0", "v2.0.0"),
+            ("other", "Not locked", "v1.0.0"),
+            ("obsolete", "v0.3.2", "Removed"),
+        ]);
+        assert!(super::read_cargo_update_report(manifest, Path::new("."), b"Locking 1 package").is_err());
+        assert!(super::read_cargo_update_report(manifest, Path::new("."),
+            b"Locking 0 packages\nwarning: not updating lockfile due to dry run\n").unwrap().is_empty());
     }
 
     #[test]

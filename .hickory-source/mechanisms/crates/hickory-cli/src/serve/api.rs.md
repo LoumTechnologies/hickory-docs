@@ -1006,7 +1006,7 @@ pub async fn read_project_package_updates(
         return Err(ApiError::conflict("The workspace changed before checking package updates."));
     }
     let output = tokio::time::timeout(std::time::Duration::from_secs(90),
-        run_package_update_report(&command, provider.updates_exit_code))
+        run_package_update_report(&command, provider))
         .await.map_err(|_| ApiError::unprocessable("The update check timed out. Check the package feed and retry."))?
         .map_err(|error| ApiError::unprocessable(format!("{error:#}")))?;
     if state.resource_root.check(&root).map_err(ApiError::conflict)? != workspace {
@@ -1023,7 +1023,9 @@ pub async fn read_project_package_updates(
     Ok(Json(json!({ "workspace_id": workspace, "updates": updates })))
 }
 
-async fn run_package_update_report(plan: &hick_plugins::ManifestCommand, updates_exit_code: Option<i32>)
+async fn run_package_update_report(
+    plan: &hick_plugins::ManifestCommand, provider: hick_plugins::PackageUpdateReportProvider,
+)
     -> anyhow::Result<Vec<u8>>
 {
     use anyhow::Context;
@@ -1041,15 +1043,22 @@ async fn run_package_update_report(plan: &hick_plugins::ManifestCommand, updates
         .context("Could not start the package manager")?;
     let stdout = child.stdout.take().context("Missing package report output")?;
     let stderr = child.stderr.take().context("Missing package report errors")?;
+    const REPORT_LIMIT: u64 = 2 * 1024 * 1024;
+    const DIAGNOSTIC_LIMIT: u64 = 64 * 1024;
+    let (stdout_limit, stderr_limit) = if provider.report_on_stderr {
+        (DIAGNOSTIC_LIMIT, REPORT_LIMIT)
+    } else {
+        (REPORT_LIMIT, DIAGNOSTIC_LIMIT)
+    };
     let (output, errors, status) = tokio::try_join!(
-        read_pipe(stdout, 2 * 1024 * 1024),
-        read_pipe(stderr, 64 * 1024),
+        read_pipe(stdout, stdout_limit),
+        read_pipe(stderr, stderr_limit),
         async { Ok::<_, anyhow::Error>(child.wait().await?) },
     )?;
-    let reported_updates = status.code().is_some_and(|code| updates_exit_code == Some(code));
+    let reported_updates = status.code().is_some_and(|code| provider.updates_exit_code == Some(code));
     anyhow::ensure!(status.success() || reported_updates, "Package update check failed: {}",
         String::from_utf8_lossy(&errors).trim().chars().take(1000).collect::<String>());
-    Ok(output)
+    Ok(if provider.report_on_stderr { errors } else { output })
 }
 
 #[derive(serde::Deserialize)]
