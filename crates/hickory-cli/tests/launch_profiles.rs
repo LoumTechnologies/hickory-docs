@@ -216,15 +216,30 @@ fn launch_selection_is_frozen_to_the_listed_project() {
     let selection = hickory_cli::debug_sessions::ProfileSelection {
         id: "app:app.py".into(),
         fingerprint: context.fingerprint(),
+        attach_process: None,
     };
     assert_eq!(
         context.selected(&selection).unwrap().definition.name,
         "app.py"
     );
+    let transient = hickory_cli::debug_sessions::ProfileSelection {
+        id: launch_profiles::TRANSIENT_ATTACH_ID.into(),
+        fingerprint: context.fingerprint(),
+        attach_process: Some(launch_profiles::AttachProcess {
+            pid: std::num::NonZeroU32::new(12345).unwrap(),
+            language: "csharp".into(),
+        }),
+    };
+    let attach = context.selected(&transient).unwrap();
+    assert!(attach.can_debug);
+    assert_eq!(attach.definition.name, "Attach to PID 12345");
+    assert!(attach.run_argv(temp.path()).is_err());
+    assert!(context.profiles().unwrap().iter().all(|p| p.definition.id != transient.id));
     std::fs::write(temp.path().join("app.py"), "print(2)\n").unwrap();
     let changed = registry
         .launch_context(temp.path(), "hick:///app.py", "new", None)
         .unwrap();
+    assert!(changed.selected(&transient).is_err());
     assert!(
         changed
             .selected(&selection)

@@ -11,6 +11,8 @@ use tokio::io::{AsyncBufReadExt, BufReader};
 pub struct ProfileSelection {
     pub id: String,
     pub fingerprint: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attach_process: Option<launch_profiles::AttachProcess>,
 }
 pub struct LaunchContext {
     pub inputs: LaunchInputs,
@@ -77,11 +79,24 @@ impl LaunchContext {
         }
         launch_profiles::discover(self.inputs.inventory()).map_err(anyhow::Error::msg)
     }
+    pub fn process_attach_languages(&self) -> Vec<&'static str> {
+        if !matches!(self.identity, Identity::Plain(_) | Identity::Document(..)) {
+            return Vec::new();
+        }
+        hick_plugins::registry().languages(hick_plugins::InterfaceKind::ProcessAttach).collect()
+    }
+
     pub fn selected(&self, selection: &ProfileSelection) -> Result<Profile> {
         anyhow::ensure!(
             self.fingerprint() == selection.fingerprint,
             "The project changed after choosing a launch profile. Open Launch profiles and choose again."
         );
+        if let Some(process) = &selection.attach_process {
+            anyhow::ensure!(selection.id == launch_profiles::TRANSIENT_ATTACH_ID
+                && self.process_attach_languages().contains(&process.language.as_str()),
+                "Choose a supported local process in the workspace Debug chooser");
+            return Ok(launch_profiles::transient_process_profile(process.clone()));
+        }
         if matches!(self.identity, Identity::Fence(_, _)) {
             return self.profiles()?.into_iter().find(|profile| profile.definition.id == selection.id)
                 .context("Choose a current Run or Debug profile for this fence.");

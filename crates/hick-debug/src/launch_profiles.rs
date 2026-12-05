@@ -26,6 +26,19 @@ pub struct AttachProcess {
     pub pid: std::num::NonZeroU32,
     pub language: String,
 }
+
+pub const TRANSIENT_ATTACH_ID: &str = "transient-process-attach";
+
+pub fn transient_process_profile(target: AttachProcess) -> Profile {
+    let mut selected = profile(
+        TRANSIENT_ATTACH_ID.into(), format!("Attach to PID {}", target.pid),
+        None, Vec::new(), ".".into(), "Local process chooser",
+    );
+    selected.can_debug = true;
+    selected.definition.attach = Some(AttachTarget::Process(target));
+    selected
+}
+
 fn attach_arguments() -> serde_json::Value { serde_json::json!({}) }
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]

@@ -883,6 +883,24 @@ describe('source-test Debug guarded host',()=>{
  it('cancels held preparation before any effect and does not turn a legacy websocket refusal into ordinary Start',async()=>{const host=await testHost();let pending!:Promise<unknown>;await settle(()=>{pending=host.hook.result.current.startSourceTest!(host.prepared,()=>true).catch(error=>String(error));host.hook.result.current.cancelSourceTestStart?.(host.prepared);});expect(await pending).toContain('no Start');expect(host.socket.sent).toEqual([]);const next=await dispatch(host),rejected=next.admitted.catch(error=>String(error));await settle(()=>host.socket.deliver({event:'failed',doc:'hick:///orders.md',about:'start',request_id:next.request.request_id,message:'unknown variant start_test'}));expect(await rejected).toContain('unknown variant');expect(host.socket.sent.every(item=>(item as {op:string}).op!=='start')).toBe(true);});
  it('refuses another test choice while the source owns an active ordinary session',async()=>{const host=await testHost();await settle(()=>host.hook.result.current.start());await settle(()=>{host.socket.deliver(STARTED);host.socket.deliver(STOPPED);});const count=host.socket.sent.length,frames=host.hook.result.current.frames;await expect(host.hook.result.current.startSourceTest!(host.prepared,()=>true)).rejects.toThrow('active debugger');expect(host.socket.sent).toHaveLength(count);expect(host.hook.result.current.frames).toBe(frames);expect(host.hook.result.current.status).toBe('paused');});
 });
+
+it("sends a one-off process target and requires a fresh choice to attach again", async () => {
+  const { socket, hook } = open();
+  const selected = {
+    id: "transient-process-attach", fingerprint: "current", name: "Attach to PID 12345",
+    attach_process: { pid: 12345, language: "csharp" },
+  };
+  await settle(() => hook.result.current.start(undefined, {}, "new", selected));
+  expect(socket.sent.at(-1)).toMatchObject({
+    op: "start", profile: {
+      id: selected.id, fingerprint: selected.fingerprint, attach_process: selected.attach_process,
+    },
+  });
+  const count = socket.sent.length;
+  await settle(() => hook.result.current.start());
+  expect(socket.sent).toHaveLength(count);
+  hook.unmount();
+});
 describe("adapter-owned source hook integration",()=>{
  it("reads only the exact current frame reference and retires source authority on motion",async()=>{
   const {socket,hook}=open(),result=hook.result,frames=[{...STOPPED.frames[0],line:null,source:'same-name.py',in_document:false,source_hash:null,source_reference:123,source_line:0}];

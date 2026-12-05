@@ -68,7 +68,7 @@ pub async fn list(
             value
         }).collect::<Vec<_>>();
         Ok(Json(json!({"debug_protocol":3,"test_debug_protocol":1,"notices":context.notices(),
-            "profiles":profiles,"fingerprint":context.fingerprint(),"viewed":context.viewed,
+            "profiles":profiles,"process_attach_languages":context.process_attach_languages(),"fingerprint":context.fingerprint(),"viewed":context.viewed,
             "workspace":state.index.root(),"configuration":crate::launch_profiles::CONFIG})))
     })
     .await
@@ -86,6 +86,7 @@ pub async fn run(State(state): State<LocalState>, Json(body): Json<Run>) -> ApiR
         let root_lease = prep_state.resource_root.check(prep_state.index.root()).map_err(anyhow::Error::msg)?.to_owned();
         let context = context(&prep_state, &body.context)?;
         let profile = context.selected(&body.profile)?;
+        anyhow::ensure!(profile.definition.attach.is_none(), "Use Debug to attach to a running process");
         let (root, scratch) = context.prepare()?;
         Ok::<_, anyhow::Error>((context.root, profile, root, scratch, root_lease))
     })

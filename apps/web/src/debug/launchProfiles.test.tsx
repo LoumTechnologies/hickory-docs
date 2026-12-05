@@ -34,6 +34,25 @@ it.each([
  expect(start).toHaveBeenLastCalledWith({id:"external",fingerprint:"one",name:"external"});
  expect(request).not.toHaveBeenCalledWith("POST","/api/launch-profiles/run",expect.anything());
 });
+it("attaches a one-off PID through the Debug chooser", async () => {
+  vi.mocked(request).mockResolvedValue({...catalog([]), process_attach_languages: ["csharp", "fsharp", "vb"]});
+  render(<LaunchProfiles />);
+  const start = vi.fn();
+  let pending!: Promise<void>;
+  act(() => { pending = launchWithProfiles({uri: "hick:///App.cs"}, start, {choose: true, mode: "debug"}); });
+  const attach = await screen.findByRole("button", {name: "Attach to process"}) as HTMLButtonElement;
+  expect(attach.disabled).toBe(true);
+  fireEvent.change(screen.getByLabelText("Process ID"), {target: {value: "4294967296"}});
+  expect(attach.disabled).toBe(true);
+  fireEvent.change(screen.getByLabelText("Process ID"), {target: {value: "12345"}});
+  fireEvent.change(screen.getByLabelText("Process language"), {target: {value: "fsharp"}});
+  fireEvent.click(attach);
+  await pending;
+  expect(start).toHaveBeenCalledWith({id: "transient-process-attach", name: "Attach to PID 12345",
+    fingerprint: "one", attach_process: {pid: 12345, language: "fsharp"}});
+  expect(request).not.toHaveBeenCalledWith("POST", "/api/launch-profiles/run", expect.anything());
+});
+
 // Guarantee: docs/guarantees/debugging/launch-profiles-choose-targets-within-the-viewed-project.md
 it("anchors supported launch modes to matching saved JSONC property names", async () => {
   const origin = "Properties/launchSettings.json";

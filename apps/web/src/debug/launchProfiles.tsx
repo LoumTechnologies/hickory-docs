@@ -1,12 +1,14 @@
 import { jsonLanguage } from "@codemirror/lang-json";
-import { useEffect, useMemo, useRef, useSyncExternalStore } from "react";
+import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { createPortal } from "react-dom";
 import { useUiCommands, useUiRevision } from "../lib/uiActionBridge";
 import { useUiReading } from "../lib/uiReading";
 import { request } from "../api/client";
 import { showTerminalRequest } from "../lib/revealLine";
 
-export interface LaunchSelection { id: string; fingerprint: string; name?: string }
+type ProcessTarget = { pid: number; language: string };
+const transientAttachId = "transient-process-attach";
+export interface LaunchSelection { id: string; fingerprint: string; name?: string; attach_process?: ProcessTarget }
 export interface LaunchQuery { uri: string; project?: string; program?: string; expected_source?: string; expected_document?: string }
 export interface LaunchProfile {
   attach?: {port:number;arguments:Record<string,unknown>} | {pid:number;language:string};
@@ -15,7 +17,7 @@ export interface LaunchProfile {
   id: string; name: string; origin: string; program: string | null; command: string[];
   args: string[]; env: Record<string,string>; cwd: string; build: string[]; default: boolean; can_debug: boolean; can_run?: boolean;
 }
-interface Catalog { origin?: string; notices?:unknown;debug_protocol?: number; profiles: LaunchProfile[]; fingerprint: string; viewed: string; workspace: string; configuration: string }
+interface Catalog { origin?: string; notices?:unknown;debug_protocol?: number; profiles: LaunchProfile[]; process_attach_languages?: string[]; fingerprint: string; viewed: string; workspace: string; configuration: string }
 /** Inventory notices are readable metadata, bounded independently of launch. */
 export const launchCatalogNotices=(catalog:{notices?:unknown}):string[]=>Array.isArray(catalog.notices)?catalog.notices.filter((value):value is string=>typeof value==='string').slice(0,64).map(value=>value.slice(0,4096)):[];
 export const debugProtocolNotice="This engine does not advertise debugger protocol 3. Restart or update the engine to debug safely. Run remains available.";
@@ -27,7 +29,7 @@ export async function withDebugProtocol(query:LaunchQuery,effect:(catalog:{works
   await effect(catalog);
 }
 export type LaunchMode = "run" | "debug";
-type Choice = { profile: LaunchProfile; mode: LaunchMode };
+type Choice = { profile: LaunchProfile; mode: LaunchMode } | { process: ProcessTarget };
 function attachLabel(attach: NonNullable<LaunchProfile["attach"]>): string {
   const target = "port" in attach ? `loopback port ${attach.port}` : `local PID ${attach.pid} · ${attach.language}`;
   return `Attach · ${target} · external source revision unverified`;
@@ -138,6 +140,7 @@ export async function launchWithProfiles(query: LaunchQuery, onDebug: (selection
     const catalog = options.origin === undefined ? response : {
       ...response,
       origin: options.origin,
+      process_attach_languages: [],
       profiles: response.profiles.filter(profile => (profile.declaration?.path ?? profile.origin) === options.origin),
     };
     const memory = `${catalog.workspace}:${query.uri.replace(/hick-project:\/\/\/[^/]+\//,"captured/")}:${catalog.viewed}:`;
@@ -162,6 +165,12 @@ export async function launchWithProfiles(query: LaunchQuery, onDebug: (selection
         options.mode);
     if(!choice)return;
     if(options.isCurrent && !options.isCurrent())throw new Error("The displayed code changed. Open Launch profiles again after saving or reloading it.");
+    if ("process" in choice) {
+      if (!supportsDebugProtocol(catalog)) throw new Error(debugProtocolNotice);
+      onDebug({ id: transientAttachId, fingerprint: catalog.fingerprint,
+        name: `Attach to PID ${choice.process.pid}`, attach_process: choice.process });
+      return;
+    }
     remembered.set(memory + choice.mode, choice.profile.id);
     const selection = {id:choice.profile.id,fingerprint:catalog.fingerprint};
     if(choice.mode==="debug"){if(!supportsDebugProtocol(catalog))throw new Error(debugProtocolNotice);onDebug({...selection,name:choice.profile.name});}
@@ -177,12 +186,33 @@ export async function launchWithProfiles(query: LaunchQuery, onDebug: (selection
   finally {pending.delete(key);}
 }
 
+function AttachProcessFields({ languages, attach }: { languages: string[]; attach: (process: ProcessTarget) => void }) {
+  const [language, setLanguage] = useState(languages[0]);
+  const [pidText, setPidText] = useState("");
+  const pid = /^\d+$/.test(pidText) ? Number(pidText) : 0;
+  const valid = Number.isInteger(pid) && pid > 0 && pid <= 0xffffffff;
+  const languageNames: Record<string, string> = { csharp: "C#", fsharp: "F#", vb: "Visual Basic" };
+  return <form className="launch-profile-option" onSubmit={event => {
+    event.preventDefault();
+    if (valid) attach({ pid, language });
+  }}>
+    <label>Process ID <input inputMode="numeric" value={pidText} onChange={event => setPidText(event.target.value)} /></label>
+    <label>Process language <select value={language} onChange={event => setLanguage(event.target.value)}>
+      {languages.map(value => <option key={value} value={value}>{languageNames[value] ?? value}</option>)}
+    </select></label>
+    <span className="muted">External source revision unverified</span>
+    <button type="submit" disabled={!valid}>Attach to process</button>
+  </form>;
+}
+
 /** Workspace overlay: it never inserts editor rows or creates a second debugger. */
 export function LaunchProfiles() {
   const state = useSyncExternalStore(subscribe,()=>picker,()=>null);
   const panel=useRef<HTMLDivElement>(null);
   const modes: LaunchMode[] = state?.mode ? [state.mode] : ["run", "debug"];
   const profiles = state?.catalog?.profiles.filter(profile => !state.mode || canChoose(profile, state.mode, state.catalog!)) ?? [];
+  const languages = state?.mode !== "run" && state?.catalog && supportsDebugProtocol(state.catalog)
+    ? state.catalog.process_attach_languages ?? [] : [];
   const title = state?.mode === "run" ? "Run profiles" : state?.mode === "debug" ? "Debug profiles" : "Launch profiles";
   useEffect(()=>{ if(state)panel.current?.querySelector<HTMLButtonElement>("button")?.focus(); },[state]);
   useEffect(()=>()=>{picker?.settle(null);},[]);
@@ -215,7 +245,7 @@ export function LaunchProfiles() {
         {!!launchCatalogNotices(state.catalog).length&&<section aria-label="Launch source notices"><strong>Source inventory notices</strong>{launchCatalogNotices(state.catalog).map((notice,index)=><p key={index} role="status">{notice}</p>)}</section>}
         {state.mode !== "run" && !supportsDebugProtocol(state.catalog)&&<p role="status">{debugProtocolNotice}</p>}
         <p className="muted">For {state.catalog.viewed} · {state.contextLabel ?? "Latest compatible project"}</p>
-        {!profiles.length && <p>No launch targets found. Check {state.catalog.origin ?? state.catalog.configuration}.</p>}
+        {!profiles.length && !languages.length && <p>No launch targets found. Check {state.catalog.origin ?? state.catalog.configuration}.</p>}
         {profiles.map(profile=><section key={profile.id} className="launch-profile-option">
           <strong>{profile.name}</strong><span className="muted">{profile.origin}{profile.default?" · default":""}</span>
           <code>{profile.attach ? attachLabel(profile.attach) : profile.program ?? profile.command.join(" ")}</code>
@@ -223,6 +253,8 @@ export function LaunchProfiles() {
             <button key={mode} type="button" disabled={!canChoose(profile, mode, state.catalog!)}
               onClick={() => state.settle({ profile, mode })}>{mode === "run" ? "Run" : "Debug"} {profile.name}</button>)}</span>
         </section>)}
+        {languages.length > 0 && <AttachProcessFields key={capture} languages={languages}
+          attach={process => state.settle({ process })} />}
         <p className="muted">Manual profiles: {state.catalog.configuration} in this project. A declared document must construct this file in its project.</p>
       </>}
     </div>

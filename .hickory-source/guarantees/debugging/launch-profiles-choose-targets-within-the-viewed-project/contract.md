@@ -838,6 +838,8 @@ use tokio::io::{AsyncBufReadExt, BufReader};
 pub struct ProfileSelection {
     pub id: String,
     pub fingerprint: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attach_process: Option<launch_profiles::AttachProcess>,
 }
 </storycode:copy>
 <a id="f-05e2104e1cc1-LaunchContext"></a>
@@ -919,11 +921,24 @@ impl LaunchContext {
         }
         launch_profiles::discover(self.inputs.inventory()).map_err(anyhow::Error::msg)
     }
+    pub fn process_attach_languages(&self) -> Vec<&'static str> {
+        if !matches!(self.identity, Identity::Plain(_) | Identity::Document(..)) {
+            return Vec::new();
+        }
+        hick_plugins::registry().languages(hick_plugins::InterfaceKind::ProcessAttach).collect()
+    }
+
     pub fn selected(&self, selection: &ProfileSelection) -> Result<Profile> {
         anyhow::ensure!(
             self.fingerprint() == selection.fingerprint,
             "The project changed after choosing a launch profile. Open Launch profiles and choose again."
         );
+        if let Some(process) = &selection.attach_process {
+            anyhow::ensure!(selection.id == launch_profiles::TRANSIENT_ATTACH_ID
+                && self.process_attach_languages().contains(&process.language.as_str()),
+                "Choose a supported local process in the workspace Debug chooser");
+            return Ok(launch_profiles::transient_process_profile(process.clone()));
+        }
         if matches!(self.identity, Identity::Fence(_, _)) {
             return self.profiles()?.into_iter().find(|profile| profile.definition.id == selection.id)
                 .context("Choose a current Run or Debug profile for this fence.");
@@ -1498,7 +1513,9 @@ process already selected by the user. Discovery does not enumerate processes.
 A local process target supplies a nonzero PID and a language with a registered
 adapter protocol. For example, an entry in `.hick-launch.json` can use
 `"attach": {"pid": 12345, "language": "csharp"}`. Both forms use the Debug
-profile chooser and detach on disconnect. Frame locations remain unverified
+profile chooser and detach on disconnect. A one-off process selected in the
+chooser uses the same workspace fingerprint and stays out of saved profiles
+and remembered launch choices. Frame locations remain unverified
 against editor bytes, so source-bound breakpoint actions stay unavailable.
 
 <storycode:copy id="f-01e001976095-Definition">
@@ -1521,6 +1538,19 @@ pub struct AttachProcess {
     pub pid: std::num::NonZeroU32,
     pub language: String,
 }
+
+pub const TRANSIENT_ATTACH_ID: &str = "transient-process-attach";
+
+pub fn transient_process_profile(target: AttachProcess) -> Profile {
+    let mut selected = profile(
+        TRANSIENT_ATTACH_ID.into(), format!("Attach to PID {}", target.pid),
+        None, Vec::new(), ".".into(), "Local process chooser",
+    );
+    selected.can_debug = true;
+    selected.definition.attach = Some(AttachTarget::Process(target));
+    selected
+}
+
 fn attach_arguments() -> serde_json::Value { serde_json::json!({}) }
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -2784,7 +2814,7 @@ pub async fn list(
             value
         }).collect::<Vec<_>>();
         Ok(Json(json!({"debug_protocol":3,"test_debug_protocol":1,"notices":context.notices(),
-            "profiles":profiles,"fingerprint":context.fingerprint(),"viewed":context.viewed,
+            "profiles":profiles,"process_attach_languages":context.process_attach_languages(),"fingerprint":context.fingerprint(),"viewed":context.viewed,
             "workspace":state.index.root(),"configuration":crate::launch_profiles::CONFIG})))
     })
     .await
@@ -2812,6 +2842,7 @@ pub async fn run(State(state): State<LocalState>, Json(body): Json<Run>) -> ApiR
         let root_lease = prep_state.resource_root.check(prep_state.index.root()).map_err(anyhow::Error::msg)?.to_owned();
         let context = context(&prep_state, &body.context)?;
         let profile = context.selected(&body.profile)?;
+        anyhow::ensure!(profile.definition.attach.is_none(), "Use Debug to attach to a running process");
         let (root, scratch) = context.prepare()?;
         Ok::<_, anyhow::Error>((context.root, profile, root, scratch, root_lease))
     })
@@ -3196,15 +3227,30 @@ fn launch_selection_is_frozen_to_the_listed_project() {
     let selection = hickory_cli::debug_sessions::ProfileSelection {
         id: "app:app.py".into(),
         fingerprint: context.fingerprint(),
+        attach_process: None,
     };
     assert_eq!(
         context.selected(&selection).unwrap().definition.name,
         "app.py"
     );
+    let transient = hickory_cli::debug_sessions::ProfileSelection {
+        id: launch_profiles::TRANSIENT_ATTACH_ID.into(),
+        fingerprint: context.fingerprint(),
+        attach_process: Some(launch_profiles::AttachProcess {
+            pid: std::num::NonZeroU32::new(12345).unwrap(),
+            language: "csharp".into(),
+        }),
+    };
+    let attach = context.selected(&transient).unwrap();
+    assert!(attach.can_debug);
+    assert_eq!(attach.definition.name, "Attach to PID 12345");
+    assert!(attach.run_argv(temp.path()).is_err());
+    assert!(context.profiles().unwrap().iter().all(|p| p.definition.id != transient.id));
     std::fs::write(temp.path().join("app.py"), "print(2)\n").unwrap();
     let changed = registry
         .launch_context(temp.path(), "hick:///app.py", "new", None)
         .unwrap();
+    assert!(changed.selected(&transient).is_err());
     assert!(
         changed
             .selected(&selection)
