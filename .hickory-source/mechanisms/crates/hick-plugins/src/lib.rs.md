@@ -32,7 +32,10 @@ pub mod capabilities;
 
 <storycode:copy id="f-ff0c576452e2-csharp">
 mod csharp;
-pub use csharp::declared_launch_frameworks as declared_dotnet_launch_frameworks;
+pub use csharp::{
+    declared_launch_frameworks as declared_dotnet_launch_frameworks,
+    declares_executable as declares_dotnet_executable,
+};
 </storycode:copy>
 <a id="f-ff0c576452e2-dap_discovery"></a>
 ### `dap_discovery`

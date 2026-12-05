@@ -4,7 +4,10 @@
 pub mod build;
 pub mod capabilities;
 mod csharp;
-pub use csharp::declared_launch_frameworks as declared_dotnet_launch_frameworks;
+pub use csharp::{
+    declared_launch_frameworks as declared_dotnet_launch_frameworks,
+    declares_executable as declares_dotnet_executable,
+};
 pub mod dap_discovery;
 mod debug;
 mod install;

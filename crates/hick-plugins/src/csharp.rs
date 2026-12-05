@@ -418,6 +418,22 @@ const NETCOREDBG: &[Asset] = &[
         into: "",
     },
 ];
+/// Recognize an SDK executable without evaluating MSBuild during discovery.
+pub fn declares_executable(source: &str) -> bool {
+    let Ok(document) = roxmltree::Document::parse(source.trim_start_matches('\u{feff}')) else {
+        return false;
+    };
+    let project = document.root_element();
+    if !project.has_tag_name("Project") { return false; }
+    let Some(sdk) = project.attribute("Sdk") else { return false; };
+    let mut types = project.children().filter(|node| node.has_tag_name("PropertyGroup"))
+        .flat_map(|node| node.children().filter(|property| property.has_tag_name("OutputType")));
+    let Some(output) = types.next() else { return sdk == "Microsoft.NET.Sdk.Web"; };
+    types.next().is_none() && output.attribute("Condition").is_none()
+        && output.parent().is_some_and(|group| group.attribute("Condition").is_none())
+        && matches!(output.text().map(str::trim), Some("Exe" | "WinExe"))
+}
+
 /// Read the explicit unconditional framework list without evaluating a project during discovery.
 pub fn declared_launch_frameworks(source: &str) -> Vec<String> {
     let Ok(xml) = roxmltree::Document::parse(source.trim_start_matches('\u{feff}')) else {

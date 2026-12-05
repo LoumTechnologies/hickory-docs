@@ -531,7 +531,10 @@ impl ProjectDebug {
 
     fn process_options_with(&self, properties: &BTreeMap<String, String>, read: &impl Fn(&str) -> Option<String>) -> Result<(Vec<String>, BTreeMap<String, String>), String> {
         let expand = |value: &str| expand_dotnet_environment(&expand_dotnet_properties(value, properties), read);
-        let mut env = BTreeMap::from([("DOTNET_LAUNCH_PROFILE".into(), self.launch_name.clone())]);
+        let mut env = BTreeMap::new();
+        if !self.launch_name.is_empty() {
+            env.insert("DOTNET_LAUNCH_PROFILE".into(), self.launch_name.clone());
+        }
         if let Some(url) = &self.application_url {
             let url = expand_dotnet_properties(url, properties);
             if !url.is_empty() {
@@ -546,6 +549,26 @@ impl ProjectDebug {
     }
 }
 
+fn add_dotnet_framework_choices(found: &mut Vec<Profile>, profile: Profile, id: &str, frameworks: &[String]) {
+    if frameworks.is_empty() {
+        found.push(profile);
+        return;
+    }
+    for framework in frameworks {
+        let mut variant = profile.clone();
+        variant.definition.id = format!("{id}:{framework}");
+        variant.definition.name = format!("{} · {framework}", variant.definition.name);
+        variant.definition.command.extend(["--framework".into(), framework.clone()]);
+        if let Some(debug) = &mut variant.project_debug {
+            debug.framework = Some(framework.clone());
+        }
+        if let Some(declaration) = &mut variant.declaration {
+            declaration.label = format!("{} · {framework}", declaration.label);
+        }
+        found.push(variant);
+    }
+}
+
 impl Provider for DotnetProfiles {
     fn discover(&self, tree: &dyn SourceInventory) -> Result<Vec<Profile>, String> {
         let mut found = Vec::new();
@@ -553,6 +576,30 @@ impl Provider for DotnetProfiles {
             let (folder, name) = path.rsplit_once('/').unwrap_or(("", path));
             let Some(project_source) = text(tree, path) else { continue; };
             let relative = |file: &str| if folder.is_empty() { file.into() } else { format!("{folder}/{file}") };
+            let project_language = match name.rsplit_once('.').map(|(_, suffix)| suffix) {
+                Some("csproj") => Some("csharp"),
+                Some("fsproj") => Some("fsharp"),
+                Some("vbproj") => Some("vb"),
+                _ => None,
+            };
+            let frameworks = project_language.map_or_else(Vec::new, |_| {
+                hick_plugins::declared_dotnet_launch_frameworks(project_source)
+            });
+            if let Some(language) = project_language
+                && hick_plugins::declares_dotnet_executable(project_source)
+            {
+                let id = format!("dotnet-default:{path}");
+                let mut profile = command_profile(
+                    id.clone(), format!("{path} · SDK defaults"),
+                    vec!["dotnet".into(), "run".into(), "--project".into(), format!("./{name}"),
+                        "--no-launch-profile".into()],
+                    if folder.is_empty() { ".".into() } else { folder.into() },
+                    path,
+                );
+                profile.project_debug = dotnet_project_debug(language, DebugBuildInput::Manifest(path.clone()), "", &serde_json::Value::Null);
+                profile.can_debug = profile.project_debug.is_some();
+                add_dotnet_framework_choices(&mut found, profile, &id, &frameworks);
+            }
             let (flag, settings) = match name.rsplit_once('.') {
                 Some((stem, "cs")) => {
                     let flat = relative(&format!("{stem}.run.json"));
@@ -582,11 +629,6 @@ impl Provider for DotnetProfiles {
             for name in profiles.keys().map(|name| name.to_lowercase()) {
                 if !names.insert(name.clone()) { duplicate.insert(name); }
             }
-            let frameworks = if flag == "--project" {
-                hick_plugins::declared_dotnet_launch_frameworks(project_source)
-            } else {
-                vec![]
-            };
             for (launch, definition) in profiles {
                 let command = definition["commandName"].as_str();
                 let executable = definition["executablePath"].as_str().filter(|value| {
@@ -644,23 +686,7 @@ impl Provider for DotnetProfiles {
                         profile.browser_on_listen = Some(route.into());
                     }
                 }
-                if frameworks.is_empty() {
-                    found.push(profile);
-                } else {
-                    for framework in &frameworks {
-                        let mut variant = profile.clone();
-                        variant.definition.id = format!("dotnet-framework:{path}:{launch}:{framework}");
-                        variant.definition.name = format!("{} · {framework}", variant.definition.name);
-                        variant.definition.command.extend(["--framework".into(), framework.clone()]);
-                        if let Some(debug) = &mut variant.project_debug {
-                            debug.framework = Some(framework.clone());
-                        }
-                        if let Some(declaration) = &mut variant.declaration {
-                            declaration.label = format!("{launch} · {framework}");
-                        }
-                        found.push(variant);
-                    }
-                }
+                add_dotnet_framework_choices(&mut found, profile, &format!("dotnet-framework:{path}:{launch}"), &frameworks);
             }
         }
         Ok(found)
@@ -803,6 +829,32 @@ mod package_provider_tests {
             assert_eq!(profile.project_debug.as_ref().unwrap().framework.as_deref(), Some(framework));
             assert!(profile.definition.command.ends_with(&["--framework".into(), framework.into()]));
         }
+    }
+
+    #[test]
+    fn dotnet_defaults_select_only_executable_manifests_and_bind_frameworks() {
+        let mut tree = PhysicalSources::default();
+        for (path, source) in [
+            ("app/Custom Name.csproj", r#"<Project Sdk="Microsoft.NET.Sdk"><PropertyGroup><OutputType>Exe</OutputType><TargetFrameworks>net8.0;net10.0</TargetFrameworks></PropertyGroup></Project>"#),
+            ("app/Library.csproj", r#"<Project Sdk="Microsoft.NET.Sdk"><PropertyGroup><OutputType>Library</OutputType></PropertyGroup></Project>"#),
+            ("web/App.csproj", r#"<Project Sdk="Microsoft.NET.Sdk.Web"/>"#),
+            ("conditional/Maybe.csproj", r#"<Project Sdk="Microsoft.NET.Sdk"><PropertyGroup Condition="'$(Configuration)' == 'Debug'"><OutputType>Exe</OutputType></PropertyGroup></Project>"#),
+        ] {
+            tree.insert(path, hick_lang::ProjectEntry::file(source.as_bytes().to_vec())).unwrap();
+        }
+        let profiles = DotnetProfiles.discover(&tree).unwrap();
+        assert_eq!(profiles.len(), 3);
+        for (profile, framework) in profiles.iter().zip(["net8.0", "net10.0"]) {
+            assert_eq!(profile.definition.id, format!("dotnet-default:app/Custom Name.csproj:{framework}"));
+            assert_eq!(profile.definition.cwd, "app");
+            assert_eq!(profile.definition.command, ["dotnet", "run", "--project", "./Custom Name.csproj", "--no-launch-profile", "--framework", framework]);
+            let debug = profile.project_debug.as_ref().unwrap();
+            assert!(profile.can_debug);
+            assert!(matches!(&debug.input, DebugBuildInput::Manifest(path) if path == "app/Custom Name.csproj"));
+            assert_eq!(debug.framework.as_deref(), Some(framework));
+            assert!(debug.process_options(&BTreeMap::new()).unwrap().1.is_empty());
+        }
+        assert_eq!(profiles[2].definition.id, "dotnet-default:web/App.csproj");
     }
 
     #[test]
