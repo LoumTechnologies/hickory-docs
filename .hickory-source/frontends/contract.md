@@ -70,7 +70,9 @@ saved SLN or SLNX solution can add an existing
 C#, F#, or Visual Basic project and remove a listed project through the
 workspace draft review. Removal also drops solution-level build dependencies
 that point to that entry. For SLN, the review also shows the project’s
-configuration mappings and folder assignment when affected. Project files
+configuration mappings and folder assignment when affected. New SLN entries
+map solution settings to the added project's saved literal configurations and
+platforms, falling back to its first declared value when names differ. Project files
 remain available in Files.
 
 The solution popover offers **Build** and uses the existing

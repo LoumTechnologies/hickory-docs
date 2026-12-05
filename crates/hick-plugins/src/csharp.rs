@@ -14,9 +14,9 @@ pub static PLUGIN: Plugin = Plugin {
         Interface::ProjectMembers {
             edit: Some(ProjectMembershipEditor {
                 supports: |path| is_solution_extension(manifest_extension(path)),
-                plan: |path, source, member, operation| match manifest_extension(path) {
-                    "sln" => edit_sln_membership(path, source, member, operation),
-                    _ => edit_slnx_membership(path, source, member, operation),
+                plan: |path, source, change| match manifest_extension(path) {
+                    "sln" => edit_sln_membership(path, source, change),
+                    _ => edit_slnx_membership(path, source, change),
                 },
             }),
             extensions: &["sln", "slnx", "csproj", "fsproj", "vbproj"],
@@ -1016,12 +1016,13 @@ fn sln_project_fields(line: &str) -> anyhow::Result<(&str, &str)> {
 
 // Legacy solutions refer to project instances by GUID. Remove only the
 // matching block and known GUID-indexed rows, keeping the other bytes intact.
-fn edit_sln_membership(manifest: &Path, source: &str, member: &str, operation: ProjectMemberOperation)
+fn edit_sln_membership(manifest: &Path, source: &str, change: ProjectMembershipChange<'_>)
     -> anyhow::Result<String>
 {
     use anyhow::Context;
     use std::ops::Range;
 
+    let member = change.member();
     let parent = manifest.parent().unwrap_or_else(|| Path::new(""));
     let mut projects = Vec::new();
     let mut project = None;
@@ -1076,8 +1077,8 @@ fn edit_sln_membership(manifest: &Path, source: &str, member: &str, operation: P
         is_member(path) && project_member_path(parent, path).is_ok_and(|path| path.eq_ignore_ascii_case(member))
     }).collect::<Vec<_>>();
     let mut revised = source.to_owned();
-    match operation {
-        ProjectMemberOperation::Add => {
+    match change {
+        ProjectMembershipChange::Add { project_source, .. } => {
             use sha2::{Digest, Sha256};
             let kind = match manifest_extension(Path::new(member)) {
                 "csproj" => "FAE04EC0-301F-11D3-BF4B-00C04F79EFBC",
@@ -1096,10 +1097,16 @@ fn edit_sln_membership(manifest: &Path, source: &str, member: &str, operation: P
             anyhow::ensure!(!source.to_ascii_uppercase().contains(&id), "The generated project identity already exists");
             let newline = if source.contains("\r\n") { "\r\n" } else { "\n" };
             let mut mappings = String::new();
+            let project = managed_project_root(project_source)?;
+            let project = project.root_element();
+            let configurations = literal_managed_properties(project, "Configurations", &["Debug", "Release"]);
+            let platforms = literal_managed_properties(project, "Platforms", &["AnyCPU"]);
             for row in solution_configurations("sln", source)? {
                 let identity = format!("{}|{}", row.configuration, row.platform);
-                let platform = match row.platform.as_str() { "x86" | "x64" => "Any CPU", platform => platform };
-                let target = format!("{}|{platform}", row.configuration);
+                let configuration = sln_project_mapping(&configurations, &row.configuration)?;
+                let platform = sln_project_mapping(&platforms, &row.platform)?;
+                let platform = if platform.eq_ignore_ascii_case("AnyCPU") { "Any CPU" } else { platform };
+                let target = format!("{configuration}|{platform}");
                 for key in ["ActiveCfg", "Build.0"] {
                     mappings.push_str(&format!("\t\t{id}.{identity}.{key} = {target}{newline}"));
                 }
@@ -1113,7 +1120,7 @@ fn edit_sln_membership(manifest: &Path, source: &str, member: &str, operation: P
             }
             revised.insert_str(start, &format!("Project(\"{{{kind}}}\") = \"{name}\", \"{path}\", \"{id}\"{newline}EndProject{newline}"));
         }
-        ProjectMemberOperation::Remove => {
+        ProjectMembershipChange::Remove { .. } => {
             let [(block, _, id)] = matching.as_slice() else {
                 anyhow::bail!("Expected exactly one matching solution project");
             };
@@ -1137,6 +1144,18 @@ fn edit_sln_membership(manifest: &Path, source: &str, member: &str, operation: P
     Ok(revised)
 }
 
+// Solution keys and project targets are independent. Follow the authored order
+// when a solution configuration or platform has no matching project value.
+fn sln_project_mapping<'a>(values: &[&'a str], requested: &str) -> anyhow::Result<&'a str> {
+    use anyhow::Context;
+    let any_cpu = |name: &str| name.eq_ignore_ascii_case("AnyCPU") || name.eq_ignore_ascii_case("Any CPU");
+    let mut literal = values.iter().copied().filter(|name| valid_managed_configuration_name(name));
+    let first = literal.next().context("The project needs literal build configurations and platforms for a legacy solution mapping")?;
+    Ok(std::iter::once(first).chain(literal)
+        .find(|name| name.eq_ignore_ascii_case(requested) || (any_cpu(name) && any_cpu(requested)))
+        .unwrap_or(first))
+}
+
 fn relative_solution_member(parent: &Path, member: &str) -> String {
     let common = parent.iter().zip(Path::new(member).iter()).take_while(|(left, right)| left == right).count();
     let tail = member.split('/').skip(common).collect::<Vec<_>>().join("/");
@@ -1145,10 +1164,11 @@ fn relative_solution_member(parent: &Path, member: &str) -> String {
 
 // Use XML ranges so unrelated solution settings, comments and folder
 // structure stay intact. BuildDependency paths belong to the solution too.
-fn edit_slnx_membership(manifest: &Path, source: &str, member: &str, operation: ProjectMemberOperation)
+fn edit_slnx_membership(manifest: &Path, source: &str, change: ProjectMembershipChange<'_>)
     -> anyhow::Result<String>
 {
     use anyhow::Context;
+    let member = change.member();
     let text = source.trim_start_matches('\u{feff}');
     let xml = roxmltree::Document::parse(text)?;
     let solution = xml.root_element();
@@ -1161,8 +1181,8 @@ fn edit_slnx_membership(manifest: &Path, source: &str, member: &str, operation: 
         if project_member_path(parent, path)?.eq_ignore_ascii_case(member) { matching.push(project); }
     }
     let mut revised = text.to_owned();
-    match operation {
-        ProjectMemberOperation::Add => {
+    match change {
+        ProjectMembershipChange::Add { .. } => {
             anyhow::ensure!(matching.is_empty(), "The solution already lists this project");
             anyhow::ensure!(matches!(manifest_extension(Path::new(member)), "csproj" | "fsproj" | "vbproj"),
                 "Choose an existing C#, F#, or Visual Basic project manifest");
@@ -1183,7 +1203,7 @@ fn edit_slnx_membership(manifest: &Path, source: &str, member: &str, operation: 
                 }
             }
         }
-        ProjectMemberOperation::Remove => {
+        ProjectMembershipChange::Remove { .. } => {
             let [project] = matching.as_slice() else {
                 anyhow::bail!("Expected exactly one matching solution project");
             };
@@ -1683,7 +1703,10 @@ EndGlobalSection
         let keep = "{0A7183FB-04B3-4F45-B69F-DAB9B56AB054}";
         std::fs::create_dir_all(root.join("solutions")).unwrap();
         std::fs::create_dir_all(root.join("tools")).unwrap();
-        std::fs::write(root.join(member), "<Project />").unwrap();
+        std::fs::write(root.join(member), concat!(
+            "<Project><PropertyGroup><Configurations>Production;Staging</Configurations>",
+            "<Platforms>arm64;x64</Platforms></PropertyGroup></Project>",
+        )).unwrap();
         let source = format!(concat!(
             "\u{feff}Microsoft Visual Studio Solution File, Format Version 12.00\n",
             "# keep this comment\n",
@@ -1691,7 +1714,8 @@ EndGlobalSection
             "\tProjectSection(ProjectDependencies) = postProject\n\t\t{1} = {1}\n\tEndProjectSection\nEndProject\n",
             "Project(\"{{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}}\") = \"Old\", \"Old.csproj\", \"{1}\"\nEndProject\n",
             "Global\n",
-            "\tGlobalSection(SolutionConfigurationPlatforms) = preSolution\n\t\tRelease|x64 = Release|x64\n\tEndGlobalSection\n",
+            "\tGlobalSection(SolutionConfigurationPlatforms) = preSolution\n\t\tRelease|x64 = Release|x64\n",
+            "\t\tRelease|Any CPU = Release|Any CPU\n\tEndGlobalSection\n",
             "\tGlobalSection(ProjectConfigurationPlatforms) = postSolution\n\t\t{0}.Release|x64.Build.0 = Release|Any CPU\n",
             "\t\t{1}.Release|x64.Build.0 = Release|Any CPU\n\tEndGlobalSection\n",
             "\tGlobalSection(NestedProjects) = preSolution\n\t\t{1} = {{FOLDER}}\n\tEndGlobalSection\nEndGlobal\n",
@@ -1703,7 +1727,9 @@ EndGlobalSection
             member, ProjectMemberOperation::Add).unwrap();
         assert_eq!(before, source);
         assert!(added.contains(r#""More, Tools", "..\tools\More, Tools.fsproj""#));
-        assert!(added.contains(".Release|x64.ActiveCfg = Release|Any CPU\r\n"));
+        assert!(added.contains(".Release|x64.ActiveCfg = Production|x64\r\n"));
+        assert!(added.contains(".Release|x64.Build.0 = Production|x64\r\n"));
+        assert!(added.contains(".Release|Any CPU.ActiveCfg = Production|arm64\r\n"));
         assert!(added.starts_with('\u{feff}'));
         assert_eq!(std::fs::read_to_string(root.join(solution)).unwrap(), source);
 

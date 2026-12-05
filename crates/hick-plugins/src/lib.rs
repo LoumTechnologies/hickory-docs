@@ -979,7 +979,24 @@ pub struct ProjectMembershipBuild {
 #[derive(Clone, Copy, Debug)]
 pub struct ProjectMembershipEditor {
     pub supports: fn(&Path) -> bool,
-    pub plan: fn(&Path, &str, &str, ProjectMemberOperation) -> anyhow::Result<String>,
+    pub plan: fn(&Path, &str, ProjectMembershipChange<'_>) -> anyhow::Result<String>,
+}
+
+/// An addition includes the admitted project's saved text so a provider can
+/// derive settings without reopening a client-supplied path. A listed project
+/// can still be removed after its file has gone away.
+#[derive(Clone, Copy, Debug)]
+pub enum ProjectMembershipChange<'a> {
+    Add { member: &'a str, project_source: &'a str },
+    Remove { member: &'a str },
+}
+
+impl<'a> ProjectMembershipChange<'a> {
+    pub fn member(self) -> &'a str {
+        match self {
+            Self::Add { member, .. } | Self::Remove { member } => member,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize)]
@@ -1047,18 +1064,19 @@ pub fn project_membership_edit(
     let edit = edit.filter(|edit| (edit.supports)(&relative))
         .ok_or_else(|| anyhow::anyhow!("This manifest does not offer project membership editing"))?;
     let mut expected = reading.members.into_iter().collect::<std::collections::BTreeSet<_>>();
-    match operation {
+    let project_source;
+    let change = match operation {
         ProjectMemberOperation::Add => {
-            let path = root.join(member);
-            anyhow::ensure!(path.is_file() && path.canonicalize()? == path,
-                "Choose an ordinary saved project inside the workspace");
             anyhow::ensure!(expected.insert(member.to_owned()), "The solution already lists this project");
+            (_, project_source) = read_project_manifest(&root, Path::new(member))?;
+            ProjectMembershipChange::Add { member, project_source: &project_source }
         }
         ProjectMemberOperation::Remove => {
             anyhow::ensure!(expected.remove(member), "This project is absent from the saved solution");
+            ProjectMembershipChange::Remove { member }
         }
-    }
-    let after = (edit.plan)(&relative, &source, member, operation)?;
+    };
+    let after = (edit.plan)(&relative, &source, change)?;
     let actual = read_project_membership(&root, &relative, &after)?.members;
     anyhow::ensure!(actual.into_iter().eq(expected),
         "The provider changed unexpected project memberships");
