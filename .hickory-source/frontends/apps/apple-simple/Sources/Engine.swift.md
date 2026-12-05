@@ -41,6 +41,7 @@ struct FileNode: Codable, Identifiable {
     var generated_by: String?
     var language: String?
     var project_packages: Bool? = nil
+    var project_members: Bool? = nil
     var id: NativeSourceKey { NativeSourceKey(path) }
 }
 // Saved dependency links inherit the parent's target. A package's source
@@ -128,6 +129,40 @@ struct NativePackageEdit: Decodable {
         guard let hash, nativeSourceHash(before) == hash else {
             throw EngineError(message: "The saved manifest changed. Reopen Packages.")
         }
+    }
+}
+
+struct NativeProjectMembership: Decodable {
+    struct Configuration: Codable, Hashable {
+        let configuration: String
+        let platform: String
+        var label: String { "\(configuration) · \(platform)" }
+    }
+
+    let workspace_id: String
+    let members: [String]
+    let configurations: [Configuration]?
+    let manifest_hash: String?
+    let can_build: Bool?
+
+    var buildHash: String? {
+        guard can_build == true, let manifest_hash, manifest_hash.utf8.count == 64,
+              manifest_hash.range(of: "^[0-9a-f]{64}$", options: .regularExpression) != nil else { return nil }
+        return manifest_hash
+    }
+
+    func buildRequest(manifest: String, workspace: String, selection: Configuration?) throws -> [String: Any] {
+        guard exactUTF8(workspace_id, workspace), let buildHash else {
+            throw EngineError(message: "The saved solution or workspace changed. Reopen Projects.")
+        }
+        var body: [String: Any] = ["manifest": manifest, "workspace_id": workspace, "manifest_hash": buildHash]
+        if let selection {
+            guard configurations?.contains(selection) == true else {
+                throw EngineError(message: "Choose a saved solution configuration.")
+            }
+            body["configuration"] = ["configuration": selection.configuration, "platform": selection.platform]
+        }
+        return body
     }
 }
 
@@ -328,6 +363,28 @@ Save requests carry the exact baseline from the original read. Agent sends selec
         }
         return reply
     }
+    func projectMembers(_ path: String, workspace: String) async throws -> NativeProjectMembership {
+        let reading: NativeProjectMembership = try await request("GET", "/api/project-members", query: [
+            URLQueryItem(name: "manifest", value: path),
+            URLQueryItem(name: "workspace_id", value: workspace),
+        ])
+        guard exactUTF8(reading.workspace_id, workspace) else {
+            throw EngineError(message: "The workspace changed. Reopen Projects.")
+        }
+        return reading
+    }
+
+    func buildProjectMembers(_ path: String, workspace: String, reading: NativeProjectMembership,
+                             configuration: NativeProjectMembership.Configuration?) async throws -> String {
+        let body = try reading.buildRequest(manifest: path, workspace: workspace, selection: configuration)
+        let terminal: TerminalOpened = try await request("POST", "/api/project-members/build", body: body)
+        guard terminal.id.utf8.count == 37,
+              terminal.id.range(of: "^term-[0-9a-f]{32}$", options: .regularExpression) != nil else {
+            throw EngineError(message: "The build response had no valid terminal.")
+        }
+        return terminal.id
+    }
+
     func projectPackages(_ path: String, workspace: String) async throws -> NativePackageReading {
         let reading: NativePackageReading = try await request("GET", "/api/project-packages", query: [
             URLQueryItem(name: "manifest", value: path),

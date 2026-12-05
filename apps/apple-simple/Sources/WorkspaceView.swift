@@ -1987,6 +1987,10 @@ struct FileRows: View {
                         }
                         .help(node.path)
                         .accessibilityIdentifier(node.path)
+                        if node.project_members == true {
+                            FileProjectsButton(node: node, workspace: workspace)
+                                .id(workspace.sourceNavigationEpoch)
+                        }
                         if node.project_packages == true {
                             FilePackagesButton(node: node, workspace: workspace)
                                 .id(workspace.sourceNavigationEpoch)
@@ -2011,6 +2015,146 @@ struct FileRows: View {
         }
     }
 }
+private struct FileProjectsButton: View {
+    let node: FileNode
+    let workspace: Workspace
+    @State private var open = false
+    @State private var building = false
+    @State private var attempted = false
+    @State private var buildError: String?
+
+    private var saved: Bool {
+        guard let buffer = workspace.buffers[node.path] else { return true }
+        return !buffer.dirty && !buffer.saving && !buffer.resourceDeleted
+    }
+
+    var body: some View {
+        Button {
+            attempted = false
+            open = true
+        } label: { Image(systemName: "folder.badge.gearshape") }
+            .buttonStyle(.plain)
+            .help("Projects in \(node.name)")
+            .accessibilityLabel("Projects in \(node.name)")
+            .disabled(workspace.engine == nil || workspace.sourceWorkspaceID == nil)
+            .popover(isPresented: $open) {
+                FileProjectReading(node: node, workspace: workspace, saved: saved, building: building,
+                                   attempted: attempted, buildError: buildError, build: build, close: { open = false })
+                    .presentationCompactAdaptation(.popover)
+            }
+    }
+
+    @MainActor private func build(_ reading: NativeProjectMembership, _ selection: NativeProjectMembership.Configuration?) {
+        guard !building, !attempted, saved, let engine = workspace.engine,
+              let identity = workspace.sourceWorkspaceID, exactUTF8(reading.workspace_id, identity) else { return }
+        let epoch = workspace.sourceNavigationEpoch
+        building = true
+        attempted = true
+        buildError = nil
+        Task { @MainActor in
+            defer { building = false }
+            func current() -> Bool {
+                workspace.engine?.session === engine.session && workspace.sourceNavigationEpoch == epoch
+                    && exactUTF8(workspace.sourceWorkspaceID, identity)
+            }
+            guard current(), saved else { return }
+            do {
+                let id = try await engine.buildProjectMembers(node.path, workspace: identity, reading: reading,
+                                                              configuration: selection)
+                guard current() else { return }
+                workspace.terminal.id = id
+                workspace.terminal.error = ""
+                workspace.showUtility(.terminal)
+                open = false
+            } catch {
+                if current() { buildError = error.localizedDescription }
+            }
+        }
+    }
+}
+
+private struct FileProjectReading: View {
+    let node: FileNode
+    let workspace: Workspace
+    let saved: Bool
+    let building: Bool
+    let attempted: Bool
+    let buildError: String?
+    let build: @MainActor (NativeProjectMembership, NativeProjectMembership.Configuration?) -> Void
+    let close: () -> Void
+    @State private var reading: NativeProjectMembership?
+    @State private var failure: String?
+    @State private var selection: NativeProjectMembership.Configuration?
+
+    var body: some View {
+        VStack(alignment: .leading) {
+            Text(node.name).font(.headline)
+            if let reading {
+                ScrollView {
+                    LazyVStack(alignment: .leading, spacing: 6) {
+                        if reading.members.isEmpty {
+                            Text("This solution has no projects.")
+                        }
+                        ForEach(reading.members.indices, id: \.self) { index in
+                            let path = reading.members[index]
+                            Button(path) {
+                                let epoch = workspace.sourceNavigationEpoch
+                                guard exactUTF8(workspace.sourceWorkspaceID, reading.workspace_id),
+                                      let member = workspace.workspaceFile(path), !member.dir else { return }
+                                close()
+                                Task { @MainActor in
+                                    guard workspace.sourceNavigationEpoch == epoch,
+                                          exactUTF8(workspace.sourceWorkspaceID, reading.workspace_id) else { return }
+                                    await workspace.open(member)
+                                }
+                            }
+                            .disabled(workspace.workspaceFile(path)?.dir != false)
+                        }
+                    }
+                }
+                if reading.buildHash != nil {
+                    if let configurations = reading.configurations, !configurations.isEmpty {
+                        Picker("Build configuration", selection: $selection) {
+                            Text("SDK default").tag(nil as NativeProjectMembership.Configuration?)
+                            ForEach(configurations.indices, id: \.self) { index in
+                                Text(configurations[index].label).tag(Optional(configurations[index]))
+                            }
+                        }
+                        .disabled(building)
+                    }
+                    Button(building ? "Starting build…" : "Build solution") { build(reading, selection) }
+                        .disabled(building || attempted || !saved)
+                    if !saved { Text("Save the solution before building.").font(.caption) }
+                    if let buildError { Text(buildError).font(.caption) }
+                }
+            } else if let failure {
+                Text(failure)
+            } else {
+                ProgressView("Reading projects…")
+            }
+        }
+        .padding()
+        .frame(idealWidth: 340, minHeight: 160, idealHeight: 280, maxHeight: 460)
+        .task(id: workspace.sourceWorkspaceID) {
+            reading = nil
+            failure = nil
+            selection = nil
+            guard let engine = workspace.engine, let identity = workspace.sourceWorkspaceID else { return }
+            let epoch = workspace.sourceNavigationEpoch
+            func current() -> Bool {
+                !Task.isCancelled && workspace.engine?.session === engine.session
+                    && workspace.sourceNavigationEpoch == epoch && exactUTF8(workspace.sourceWorkspaceID, identity)
+            }
+            do {
+                let result = try await engine.projectMembers(node.path, workspace: identity)
+                if current() { reading = result }
+            } catch {
+                if current() { failure = error.localizedDescription }
+            }
+        }
+    }
+}
+
 private struct FilePackagesButton: View {
     let node: FileNode
     let workspace: Workspace

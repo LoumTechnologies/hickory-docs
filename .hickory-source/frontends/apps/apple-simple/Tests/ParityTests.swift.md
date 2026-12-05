@@ -73,6 +73,25 @@ import WebKit
 @testable import HickorySimple
 
 final class ParityTests: XCTestCase {
+    func testSolutionBuildRequestKeepsTheInspectedConfigurationAndWorkspace() throws {
+        let hash = String(repeating: "a", count: 64)
+        let wire = Data("""
+        {"workspace_id":"current","manifest_hash":"\(hash)","can_build":true,
+         "members":["App/App.csproj"],"configurations":[{"configuration":"Release","platform":"Any CPU"}]}
+        """.utf8)
+        let reading = try JSONDecoder().decode(NativeProjectMembership.self, from: wire)
+        let selection = try XCTUnwrap(reading.configurations?.first)
+        XCTAssertEqual(reading.members, ["App/App.csproj"])
+        let body = try reading.buildRequest(manifest: "My App.slnx", workspace: "current", selection: selection)
+        XCTAssertEqual(body["manifest"] as? String, "My App.slnx")
+        XCTAssertEqual(body["manifest_hash"] as? String, hash)
+        XCTAssertEqual(body["configuration"] as? [String: String], ["configuration": "Release", "platform": "Any CPU"])
+        XCTAssertNil(try reading.buildRequest(manifest: "My App.slnx", workspace: "current", selection: nil)["configuration"])
+        XCTAssertThrowsError(try reading.buildRequest(manifest: "My App.slnx", workspace: "old", selection: selection))
+        XCTAssertThrowsError(try reading.buildRequest(manifest: "My App.slnx", workspace: "current",
+                                                       selection: .init(configuration: "Unknown", platform: "Any CPU")))
+    }
+
     func testSavedPackageRestoreUsesTheInspectedManifestGuard() throws {
         let workspace = "workspace"
         let manifest = "nested/My App.csproj"
