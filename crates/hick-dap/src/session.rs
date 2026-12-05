@@ -2267,6 +2267,7 @@ try {
         let session = if external_pid {
             let adapter = crate::Discovered {
                 adapter: "netcoredbg",
+                launch_keys: hick_plugins::DebugLaunchKeys::NONE,
                 command: Vec::new(),
                 transport: crate::Transport::Attached(port),
                 hosted: false,

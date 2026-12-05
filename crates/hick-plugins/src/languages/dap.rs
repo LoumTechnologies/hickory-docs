@@ -1,6 +1,7 @@
 use crate::{DebugCandidate as Candidate, DebugRecipe as Recipe, Transport};
 pub const C_PYTHON: &[Candidate] = &[Candidate {
     adapter: "debugpy",
+    launch_keys: crate::DebugLaunchKeys { just_my_code: Some("justMyCode"), stop_at_entry: Some("stopOnEntry") },
     recipe: Recipe::PythonModule {
         module: "debugpy.adapter",
     },
@@ -15,6 +16,7 @@ pub const C_PYTHON: &[Candidate] = &[Candidate {
 // stdio either: it prints "Debug server listening at…" and waits.
 pub const C_NODE: &[Candidate] = &[Candidate {
     adapter: "js-debug",
+    launch_keys: crate::DebugLaunchKeys::NONE,
     recipe: Recipe::NodeScript {
         package: "js-debug",
         entry: "src/dapDebugServer.js",
@@ -33,6 +35,7 @@ pub const C_NODE: &[Candidate] = &[Candidate {
 // and tells nobody; given one, it is an ordinary DAP server.
 pub const C_GO: &[Candidate] = &[Candidate {
     adapter: "delve",
+    launch_keys: crate::DebugLaunchKeys::NONE,
     recipe: Recipe::Binary {
         bin: "dlv",
         args: &["dap", "--listen=127.0.0.1:{port}"],
@@ -45,6 +48,7 @@ pub const C_GO: &[Candidate] = &[Candidate {
 pub const C_NATIVE: &[Candidate] = &[
     Candidate {
         adapter: "codelldb",
+        launch_keys: crate::DebugLaunchKeys::NONE,
         recipe: Recipe::Binary {
             bin: "codelldb",
             args: &[],
@@ -57,6 +61,7 @@ pub const C_NATIVE: &[Candidate] = &[
     Candidate {
         // `lldb-dap` is what LLVM ships now; the older name is `lldb-vscode`.
         adapter: "lldb-dap",
+        launch_keys: crate::DebugLaunchKeys::NONE,
         recipe: Recipe::Binary {
             bin: "lldb-dap",
             args: &[],
@@ -72,6 +77,7 @@ pub const C_NATIVE: &[Candidate] = &[
 // port needs LSP, and that happens a layer up.
 pub const C_JAVA: &[Candidate] = &[Candidate {
     adapter: "java-debug",
+    launch_keys: crate::DebugLaunchKeys::NONE,
     recipe: Recipe::LanguageServerHosted,
     transport: Transport::Stdio,
     hosted: true,

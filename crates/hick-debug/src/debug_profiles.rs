@@ -479,7 +479,7 @@ impl Registry {
             (entry, adapter, program, profile.definition.args.clone(), profile.definition.env.clone())
         };
         let mut extra = profile.definition.debug.as_ref().map_or_else(
-            || Ok(serde_json::json!({})), |options| options.launch_arguments(adapter.adapter),
+            || Ok(serde_json::json!({})), |options| options.launch_arguments(&adapter),
         )?;
         extra["args"] = serde_json::json!(args);
         extra["env"] = serde_json::json!(env);

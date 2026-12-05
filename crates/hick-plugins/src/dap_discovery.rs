@@ -41,6 +41,7 @@ pub struct Discovered {
     /// adapter knowledge, so it belongs beside the adapter rather than in
     /// every caller that starts a session.
     pub launch_extra: serde_json::Value,
+    pub launch_keys: crate::DebugLaunchKeys,
     /// `project` or `machine`.
     pub origin: &'static str,
     /// The adapter's own name, for the report and for `<hick:needs>`.
@@ -192,6 +193,7 @@ fn resolve(candidate: &Candidate, root: &Path, project_only: bool) -> Option<Dis
                 multi_session: candidate.multi_session,
                 hosted: candidate.hosted,
                 launch_extra: launch_extra(candidate),
+                launch_keys: candidate.launch_keys,
             })
         }
         Recipe::NodeScript { package, entry } => {
@@ -217,6 +219,7 @@ fn resolve(candidate: &Candidate, root: &Path, project_only: bool) -> Option<Dis
                 multi_session: candidate.multi_session,
                 hosted: candidate.hosted,
                 launch_extra: launch_extra(candidate),
+                launch_keys: candidate.launch_keys,
             })
         }
         Recipe::LanguageServerHosted => {
@@ -233,6 +236,7 @@ fn resolve(candidate: &Candidate, root: &Path, project_only: bool) -> Option<Dis
                 multi_session: candidate.multi_session,
                 hosted: candidate.hosted,
                 launch_extra: launch_extra(candidate),
+                launch_keys: candidate.launch_keys,
             })
         }
         Recipe::PythonModule { module } => {
@@ -258,6 +262,7 @@ fn resolve(candidate: &Candidate, root: &Path, project_only: bool) -> Option<Dis
                 multi_session: candidate.multi_session,
                 hosted: candidate.hosted,
                 launch_extra: launch_extra(candidate),
+                launch_keys: candidate.launch_keys,
             })
         }
     }

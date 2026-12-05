@@ -252,29 +252,53 @@ fn launch_selection_is_frozen_to_the_listed_project() {
 
 #[tokio::test]
 #[ignore = "requires a .NET 10 SDK and netcoredbg on PATH"]
-async fn managed_profile_stops_at_entry_without_a_breakpoint() {
+async fn managed_profiles_honor_entry_stop_and_just_my_code() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path();
-    std::fs::write(root.join("Program.cs"), "System.Console.WriteLine(1);").unwrap();
-    std::fs::write(root.join("App.csproj"),
-        r#"<Project Sdk="Microsoft.NET.Sdk"><PropertyGroup><OutputType>Exe</OutputType><TargetFramework>net10.0</TargetFramework></PropertyGroup></Project>"#).unwrap();
+    std::fs::write(root.join("Program.cs"),
+        "int answer = Dependency.Helper.GetValue();\nSystem.Console.WriteLine(answer);\n").unwrap();
+    std::fs::create_dir(root.join("Dependency")).unwrap();
+    std::fs::write(root.join("Dependency/Library.csproj"),
+        r#"<Project Sdk="Microsoft.NET.Sdk"><PropertyGroup><TargetFramework>net10.0</TargetFramework></PropertyGroup></Project>"#).unwrap();
+    std::fs::write(root.join("Dependency/Helper.cs"), r#"
+namespace Dependency;
+public static class Helper {
+    [System.Diagnostics.DebuggerNonUserCode]
+    public static int GetValue() {
+        int answer = 42;
+        return answer;
+    }
+}
+"#).unwrap();
+    std::fs::write(root.join("App.csproj"), r#"<Project Sdk="Microsoft.NET.Sdk">
+        <PropertyGroup><OutputType>Exe</OutputType><TargetFramework>net10.0</TargetFramework></PropertyGroup>
+        <ItemGroup><Compile Remove="Dependency/**/*.cs"/><ProjectReference Include="Dependency/Library.csproj"/></ItemGroup>
+        </Project>"#).unwrap();
     std::fs::write(root.join(launch_profiles::CONFIG), r#"{"version":1,"profiles":[
-        {"id":"entry","name":"Debug at entry","program":"Program.cs","artifact":"bin/Debug/net10.0/App.dll",
-         "debug":{"just_my_code":false,"stop_at_entry":true}}
+        {"id":"all-code","name":"Debug dependency","program":"Program.cs","artifact":"bin/Debug/net10.0/App.dll",
+         "debug":{"just_my_code":false,"stop_at_entry":true}},
+        {"id":"user-code","name":"Debug user code","program":"Program.cs","artifact":"bin/Debug/net10.0/App.dll",
+         "debug":{"just_my_code":true,"stop_at_entry":true}}
     ]}"#).unwrap();
     let build = tokio::process::Command::new("dotnet").args(["build", "--nologo"])
         .current_dir(root).output().await.unwrap();
     assert!(build.status.success(), "{}", String::from_utf8_lossy(&build.stdout));
     let registry = hickory_cli::debug_sessions::Registry::new();
-    let context = registry.launch_context(root, "hick:///Program.cs", "new", None).unwrap();
-    let selection = hickory_cli::debug_sessions::ProfileSelection {
-        id: "entry".into(), fingerprint: context.fingerprint(), attach_process: None,
-    };
-    let (id, live, statuses) = registry.start_profile(context, &selection, &[], &[], &[], None, &mut |_| {}).await.unwrap();
-    assert!(statuses.is_empty());
-    let stopped = live.session.wait_for_stop(std::time::Duration::from_secs(10)).await.unwrap().unwrap();
-    assert_eq!(stopped.reason, "entry");
-    registry.reap(&id).await;
+    for (profile, expect_dependency) in [("all-code", true), ("user-code", false)] {
+        let context = registry.launch_context(root, "hick:///Program.cs", "new", None).unwrap();
+        let selection = hickory_cli::debug_sessions::ProfileSelection {
+            id: profile.into(), fingerprint: context.fingerprint(), attach_process: None,
+        };
+        let (id, live, statuses) = registry.start_profile(context, &selection, &[], &[], &[], None, &mut |_| {}).await.unwrap();
+        assert!(statuses.is_empty());
+        let stopped = live.session.wait_for_stop(std::time::Duration::from_secs(10)).await.unwrap().unwrap();
+        assert_eq!(stopped.reason, "entry");
+        live.session.step(hick_dap::Step::In, stopped.thread_id, None).await.unwrap();
+        let stepped = live.session.wait_for_stop(std::time::Duration::from_secs(10)).await.unwrap().unwrap();
+        let stack = live.session.stack(stepped.thread_id).await.unwrap();
+        assert_eq!(stack[0].name.contains("Dependency.Helper.GetValue"), expect_dependency, "{profile}: {stack:?}");
+        registry.reap(&id).await;
+    }
 }
 
 #[cfg(target_os = "linux")]

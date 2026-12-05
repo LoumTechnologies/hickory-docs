@@ -117,7 +117,7 @@ pub mod typed_client;
 ### `use_declaration`
 
 <storycode:copy id="f-ff0c576452e2-use_declaration">
-pub use debug::{DebugCandidate, DebugRecipe, PORT_PLACEHOLDER, Transport};
+pub use debug::{DebugCandidate, DebugLaunchKeys, DebugRecipe, PORT_PLACEHOLDER, Transport};
 </storycode:copy>
 <a id="f-ff0c576452e2-use_declaration-2"></a>
 ### `use_declaration`

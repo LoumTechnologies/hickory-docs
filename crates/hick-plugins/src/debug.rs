@@ -54,6 +54,17 @@ pub enum DebugRecipe {
     LanguageServerHosted,
 }
 
+/// Adapter-specific launch keys for shared profile options.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DebugLaunchKeys {
+    pub just_my_code: Option<&'static str>,
+    pub stop_at_entry: Option<&'static str>,
+}
+
+impl DebugLaunchKeys {
+    pub const NONE: Self = Self { just_my_code: None, stop_at_entry: None };
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct DebugCandidate {
     pub adapter: &'static str,
@@ -66,6 +77,7 @@ pub struct DebugCandidate {
     pub hosted: bool,
     /// Launch keys this adapter requires, as a JSON object literal.
     pub launch: &'static str,
+    pub launch_keys: DebugLaunchKeys,
     /// Whether this adapter runs the program on a SECOND connection.
     ///
     /// js-debug does: the connection that launches is a supervisor, and it

@@ -169,6 +169,10 @@ fn managed_processes(selected: Option<std::num::NonZeroU32>) -> std::io::Result<
 pub(crate) const MANAGED_DEBUGGER: Interface = Interface::Dap {
     candidates: &[DebugCandidate {
         adapter: "netcoredbg",
+        launch_keys: crate::DebugLaunchKeys {
+            just_my_code: Some("justMyCode"),
+            stop_at_entry: Some("stopAtEntry"),
+        },
         recipe: DebugRecipe::Binary {
             bin: "netcoredbg",
             args: &["--interpreter=vscode"],

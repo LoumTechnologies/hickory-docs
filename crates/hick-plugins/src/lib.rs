@@ -19,7 +19,7 @@ pub mod scaffold;
 pub mod session_writes;
 pub mod testing;
 pub mod typed_client;
-pub use debug::{DebugCandidate, DebugRecipe, PORT_PLACEHOLDER, Transport};
+pub use debug::{DebugCandidate, DebugLaunchKeys, DebugRecipe, PORT_PLACEHOLDER, Transport};
 pub use install::{Asset, Installer};
 use std::collections::HashSet;
 use std::path::{Component, Path};

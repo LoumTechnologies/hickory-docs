@@ -53,20 +53,18 @@ pub struct DebugOptions {
 }
 
 impl DebugOptions {
-    pub(crate) fn launch_arguments(&self, adapter: &str) -> anyhow::Result<serde_json::Value> {
+    pub(crate) fn launch_arguments(&self, adapter: &hick_dap::Discovered) -> anyhow::Result<serde_json::Value> {
         let mut args = serde_json::json!({});
-        if let Some(enabled) = self.just_my_code {
-            anyhow::ensure!(matches!(adapter, "netcoredbg" | "debugpy"),
-                "The {adapter} adapter does not expose a Just My Code launch option");
-            args["justMyCode"] = serde_json::json!(enabled);
-        }
-        if let Some(enabled) = self.stop_at_entry {
-            let key = match adapter {
-                "netcoredbg" => "stopAtEntry",
-                "debugpy" => "stopOnEntry",
-                _ => anyhow::bail!("The {adapter} adapter does not expose a Stop at Entry launch option"),
-            };
-            args[key] = serde_json::json!(enabled);
+        for (value, key, label) in [
+            (self.just_my_code, adapter.launch_keys.just_my_code, "Just My Code"),
+            (self.stop_at_entry, adapter.launch_keys.stop_at_entry, "Stop at Entry"),
+        ] {
+            if let Some(enabled) = value {
+                let key = key.ok_or_else(|| anyhow::anyhow!(
+                    "The {} adapter does not expose a {label} launch option", adapter.adapter,
+                ))?;
+                args[key] = serde_json::json!(enabled);
+            }
         }
         Ok(args)
     }
