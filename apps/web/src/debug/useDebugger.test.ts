@@ -293,6 +293,24 @@ describe("the debugger, over the socket", () => {
     expect(socket.sent).toHaveLength(count);
   });
 
+  it("keeps loaded modules scoped to the requested debugger session", async () => {
+    const { socket, hook } = open();
+    await settle(() => hook.result.current.start());
+    await settle(() => socket.deliver({
+      ...STARTED, capabilities: { ...STARTED.capabilities, module_inventory: true },
+    }));
+    await settle(() => hook.result.current.modules?.read());
+    const sent = socket.sent.at(-1) as { request_id: string };
+    expect(sent).toMatchObject({ op: "modules", session: "dbg-0" });
+    const inventory = { modules: [{ name: "app.dll", symbol_status: "Symbols loaded." }], snapshot: false, truncated: false };
+    await settle(() => socket.deliver({ ...sent, event: "modules", session: "other", inventory }));
+    expect(hook.result.current.modules?.pending).toBe(true);
+    await settle(() => socket.deliver({ ...sent, event: "modules", inventory }));
+    expect(hook.result.current.modules?.inventory).toEqual(inventory);
+    await settle(() => socket.deliver({ event: "ended", session: "dbg-0" }));
+    expect(hook.result.current.modules).toBeUndefined();
+  });
+
   it("reads exception details only for the current exception pause", async () => {
     const { socket, hook } = open();
     await settle(() => hook.result.current.start());

@@ -83,6 +83,10 @@ pub struct Capabilities {
     pub terminate_threads: bool,
     #[serde(default)]
     pub exception_info: bool,
+    #[serde(default)]
+    pub module_inventory: bool,
+    #[serde(default)]
+    pub modules_request: bool,
     pub exception_filters: Vec<ExceptionFilter>,
 }
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -111,6 +115,8 @@ impl Capabilities {
             step_back: flag("supportsStepBack"),
             terminate_threads: flag("supportsTerminateThreadsRequest"),
             exception_info: flag("supportsExceptionInfoRequest"),
+            module_inventory: true,
+            modules_request: flag("supportsModulesRequest"),
             exception_filters: body
                 .get("exceptionBreakpointFilters")
                 .and_then(Value::as_array)
@@ -335,6 +341,67 @@ pub struct Variable {
 pub struct Exit {
     pub code: Option<i64>,
 }
+const MODULE_LIMIT: usize = 512;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DebugModule {
+    pub name: String,
+    pub path: Option<String>,
+    pub version: Option<String>,
+    pub symbol_status: Option<String>,
+    pub symbol_file: Option<String>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct ModuleInventory {
+    pub modules: Vec<DebugModule>,
+    pub snapshot: bool,
+    pub truncated: bool,
+}
+
+fn module_id(row: &Value) -> Option<String> {
+    let id = row.get("id")?;
+    (id.as_str().is_some_and(|text| !text.is_empty() && text.len() <= 1024) || id.is_i64() || id.is_u64())
+        .then(|| id.to_string())
+}
+fn debug_module(row: &Value) -> Option<DebugModule> {
+    let text = |key, limit| row.get(key).and_then(Value::as_str).filter(|value| !value.is_empty())
+        .map(|value| value.chars().take(limit).collect::<String>());
+    Some(DebugModule {
+        name: text("name", 512)?,
+        path: text("path", 2048),
+        version: text("version", 512),
+        symbol_status: text("symbolStatus", 1024),
+        symbol_file: text("symbolFilePath", 2048),
+    })
+}
+
+#[derive(Default)]
+struct ModuleEvents {
+    rows: std::collections::BTreeMap<String, DebugModule>,
+    truncated: bool,
+}
+
+impl ModuleEvents {
+    fn record(&mut self, body: &Value) {
+        let Some(row) = body.get("module") else { return };
+        let Some(id) = module_id(row) else { return };
+        match body.get("reason").and_then(Value::as_str) {
+            Some("removed") => { self.rows.remove(&id); }
+            Some("new" | "changed") => {
+                if let Some(module) = debug_module(row) {
+                    if self.rows.len() == MODULE_LIMIT && !self.rows.contains_key(&id) {
+                        self.truncated = true;
+                        return;
+                    }
+                    self.rows.insert(id, module);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
 /// Adapter-reported exception details for one stopped thread.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ExceptionInfo {
@@ -393,6 +460,7 @@ pub struct Session {
     // Retain ordinary adapter output before configurationDone can start the
     // program. A late UI subscriber must not lose the first print statement.
     output: Arc<std::sync::Mutex<Vec<Value>>>,
+    module_events: Arc<std::sync::Mutex<ModuleEvents>>,
     pub observation_source: Option<hick_observe::Source>,
     /// The breakpoint statuses as they stand, promoted in place by the
     /// `breakpoint` event. A plain `std` mutex because the event pump is not
@@ -880,15 +948,21 @@ impl Session {
         let ended = exit.clone();
         let output = Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));
         let captured_output = output.clone();
+        let module_events = Arc::new(std::sync::Mutex::new(ModuleEvents::default()));
+        let captured_modules = module_events.clone();
         let terminal_output = terminal.as_ref().map(|terminal| Arc::downgrade(&terminal.0));
         tokio::spawn(async move {
             loop {
                 let event = match watch.recv().await {
                     Ok(event) => event,
-                    Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(broadcast::error::RecvError::Lagged(_)) => {
+                        captured_modules.lock().unwrap().truncated = true;
+                        continue;
+                    }
                     Err(broadcast::error::RecvError::Closed) => break,
                 };
                 match event.event.as_str() {
+                    "module" => captured_modules.lock().unwrap().record(&event.body),
                     "output" => {
                         if matches!(
                             event.body.get("category").and_then(Value::as_str),
@@ -991,6 +1065,7 @@ impl Session {
             attached,
             terminal: terminal.clone(),
             output,
+            module_events,
             observation_source,
             parent,
             java_host: tokio::sync::Mutex::new(None),
@@ -1585,6 +1660,28 @@ impl Session {
         anyhow::ensure!(!self.breakpoint_suppression_active(), "Wait for the forced movement to finish");
         self.adapter.request("stepIn", json!({ "threadId": thread_id, "targetId": target_id })).await?;
         Ok(())
+    }
+
+    /// Prefer a current adapter inventory. Event-only adapters report observed changes.
+    pub async fn modules(&self) -> Result<ModuleInventory> {
+        if self.capabilities.modules_request {
+            let body = self.adapter.request("modules", json!({
+                "startModule": 0, "moduleCount": MODULE_LIMIT,
+            })).await?;
+            let rows = body.get("modules").and_then(Value::as_array)
+                .context("The adapter did not return a module list")?;
+            let mut ids = std::collections::HashSet::new();
+            let modules = rows.iter().take(MODULE_LIMIT).map(|row| {
+                let id = module_id(row).context("The adapter returned an invalid module identity")?;
+                anyhow::ensure!(ids.insert(id), "The adapter returned duplicate modules");
+                debug_module(row).context("The adapter returned a module without a name")
+            }).collect::<Result<Vec<_>>>()?;
+            let truncated = rows.len() > MODULE_LIMIT || body.get("totalModules")
+                .and_then(Value::as_u64).is_some_and(|total| total > modules.len() as u64);
+            return Ok(ModuleInventory { modules, snapshot: true, truncated });
+        }
+        let events = self.module_events.lock().unwrap();
+        Ok(ModuleInventory { modules: events.rows.values().cloned().collect(), snapshot: false, truncated: events.truncated })
     }
 
     pub async fn exception_info(&self, thread_id: i64) -> Result<ExceptionInfo> {

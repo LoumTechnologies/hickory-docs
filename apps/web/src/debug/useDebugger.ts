@@ -28,6 +28,7 @@ import type {
   Step,
   StepTarget,
   ExceptionDetails,
+  ModuleInventory,
   Variable,
 } from "./client";
 
@@ -60,7 +61,15 @@ export interface ExceptionControl {
   failure: string | null;
 }
 
+export interface ModuleControl {
+  read(): void;
+  pending: boolean;
+  inventory: ModuleInventory | null;
+  failure: string | null;
+}
+
 export interface DebugSession {
+  modules?: ModuleControl;
   exceptionInfo?: ExceptionControl;
   functionBreakpoints?: FunctionBreakpointControl;
   smartStep?: SmartStepControl;
@@ -366,6 +375,16 @@ export function useDebuggerOver(client: DebugClient | null, docPath: string, ini
   const variableEdit = useRef<(DebugValueScope & { id: string; name: string }) | null>(null);
   const [variableEditPending, setVariableEditPending] = useState(false);
   function retireVariableEdit() { variableEdit.current = null; setVariableEditPending(false); }
+  const moduleRequest = useRef<string | null>(null);
+  const [moduleInventory, setModuleInventory] = useState<ModuleInventory | null>(null);
+  const [modulePending, setModulePending] = useState(false);
+  const [moduleFailure, setModuleFailure] = useState<string | null>(null);
+  function retireModules() {
+    moduleRequest.current = null;
+    setModuleInventory(null);
+    setModulePending(false);
+    setModuleFailure(null);
+  }
   const exceptionStop = useRef(false);
   const exceptionRequest = useRef<{ id: string; stop: number; thread: number } | null>(null);
   const [exception, setException] = useState<{ pending: boolean; details: ExceptionDetails | null; failure: string | null } | null>(null);
@@ -560,6 +579,7 @@ export function useDebuggerOver(client: DebugClient | null, docPath: string, ini
               ...(typeof browserOnListen === "string" ? {browserOnListen} : {}),
             });
           }
+          retireModules();
           setCanPause(event.can_pause === true);
           functionTicket.current = null;
           setFunctionPending(false);
@@ -653,6 +673,22 @@ export function useDebuggerOver(client: DebugClient | null, docPath: string, ini
               event.stop !== held.stop || event.thread !== held.thread || event.frame !== held.frame ||
               event.variable?.name !== held.name) break;
           retireVariableEdit();
+          break;
+        }
+        case "modules": {
+          if (moduleRequest.current !== event.request_id) break;
+          moduleRequest.current = null;
+          setModulePending(false);
+          const result = event.inventory;
+          if (!result || !Array.isArray(result.modules) || result.modules.length > 512 ||
+              typeof result.snapshot !== "boolean" || typeof result.truncated !== "boolean" ||
+              result.modules.some(module => !module || typeof module.name !== "string" ||
+                [module.path, module.version, module.symbol_status, module.symbol_file]
+                  .some(value => value != null && typeof value !== "string"))) {
+            setModuleFailure("The adapter returned an invalid module inventory.");
+            break;
+          }
+          setModuleInventory(result);
           break;
         }
         case "exception_info": {
@@ -781,6 +817,14 @@ export function useDebuggerOver(client: DebugClient | null, docPath: string, ini
             if (variableEdit.current && event.request_id === variableEdit.current.id) {
               retireVariableEdit();
               setMessage(event.message);
+            }
+            break;
+          }
+          if (event.about === "modules") {
+            if (moduleRequest.current === event.request_id) {
+              moduleRequest.current = null;
+              setModulePending(false);
+              setModuleFailure(event.message);
             }
             break;
           }
@@ -994,6 +1038,17 @@ export function useDebuggerOver(client: DebugClient | null, docPath: string, ini
     setHistoricalFrames(currentFrames.current);currentFrames.current=[];setFrames([]);holdVariables([]);selectedFrameRef.current=null;setSelectedFrame(null);setPausedLine(null);threadModel.clear();retireObservationScope();retireFrameRead();retireEvaluations();valueTree.retire();refreshTree();refreshThreads();holdStatus('running');
     const ticket={stop:scope.stop,thread:scope.thread,request_id:request};if(kind==='jump')client.jump(session,line!,{...ticket,source_hash:hash!});else if(kind==='run_to')client.runTo(session,line!,{...ticket,source_hash:hash!},force);else if(kind==='smart_step')client.smartStep(session,frame!.id,ticket,selection);else client.step(session,kind,frame?.id,ticket);
   }
+  const readModules = useCallback(() => {
+    const session = sessionRef.current;
+    if (!client || !session || !["paused", "running"].includes(statusRef.current) ||
+        !capabilitiesRef.current?.module_inventory || moduleRequest.current) return;
+    const id = crypto.randomUUID();
+    moduleRequest.current = id;
+    setModulePending(true);
+    setModuleFailure(null);
+    client.modules(session, id);
+  }, [client]);
+
   const readExceptionInfo = useCallback(() => {
     const session = sessionRef.current, scope = threadModel.scope;
     if (!client || !session || !scope || !exceptionStop.current || statusRef.current !== "paused" ||
@@ -1243,6 +1298,8 @@ export function useDebuggerOver(client: DebugClient | null, docPath: string, ini
         && (status === "paused" || status === "running") ? restart : undefined,
       pause: canPause ? pause : undefined,
       pausePending,
+      modules: capabilities?.module_inventory && (status === "paused" || status === "running")
+        ? { read: readModules, pending: modulePending, inventory: moduleInventory, failure: moduleFailure } : undefined,
       exceptionInfo: status === "paused" && exceptionStop.current && capabilities?.exception_info
         ? { read: readExceptionInfo, pending: exception?.pending ?? false,
             details: exception?.details ?? null, failure: exception?.failure ?? null } : undefined,
@@ -1266,7 +1323,7 @@ export function useDebuggerOver(client: DebugClient | null, docPath: string, ini
       removeWatch,
     }),
     [
-      exception,readExceptionInfo,functionNames,functionPending,replaceFunctionBreakpoints,
+      moduleInventory,modulePending,moduleFailure,readModules,exception,readExceptionInfo,functionNames,functionPending,replaceFunctionBreakpoints,
       adapterSourceVersion,adapterSource,readAdapterSource,readSmartStep,chooseSmartStep,smartTargets,smartPending,
       testEpoch,startSourceTest,cancelSourceTestStart,releaseSourceTest,launchNotices,treeRevision,editVariable,setExpression,variableEditPending,expandValue,collapseValue,closeValues,refreshState,threadRevision,readThreads,selectThread,frameVariablesPending,frameVariablesMessage,stackMessage,historicalFrames,observationScope,captureFrame,
       reading,

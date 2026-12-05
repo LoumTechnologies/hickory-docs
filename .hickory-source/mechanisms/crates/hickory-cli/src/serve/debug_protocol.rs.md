@@ -173,6 +173,11 @@ pub enum Request {
         #[serde(default)]
         source_hash: Option<String>,
     },
+    /// Read the session's loaded module and symbol inventory.
+    Modules {
+        session: String,
+        request_id: String,
+    },
     /// Read adapter exception details from the current exception stop.
     ExceptionInfo {
         session: String,
@@ -271,6 +276,7 @@ impl Request {
             | Self::RunTo { session, .. }
             | Self::SmartStep { session, .. }
             | Self::ExceptionInfo { session, .. }
+            | Self::Modules { session, .. }
             | Self::Children { session, .. }
             | Self::FunctionBreakpoints { session, .. }
             | Self::SetExceptionBreakpoints { session, .. }
@@ -397,6 +403,11 @@ pub enum Response {
         session: String,
         request_id: String,
         names: Vec<hick_dap::session::FunctionBreakpoint>,
+    },
+    Modules {
+        session: String,
+        request_id: String,
+        inventory: hick_dap::session::ModuleInventory,
     },
     VariableSet {
         session: String,

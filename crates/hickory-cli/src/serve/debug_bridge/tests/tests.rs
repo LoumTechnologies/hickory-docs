@@ -1079,7 +1079,10 @@ while line := sys.stdin.buffer.readline():
         print(json.dumps([command, args]), file=out)
     body = {}
     if command == "initialize":
-        body = {"supportsStepInTargetsRequest": True, "supportsConfigurationDoneRequest": True, "supportsExceptionInfoRequest": True, "supportsSetVariable": True, "supportsSetExpression": True}
+        body = {"supportsStepInTargetsRequest": True, "supportsConfigurationDoneRequest": True, "supportsExceptionInfoRequest": True, "supportsSetVariable": True, "supportsSetExpression": True, "supportsModulesRequest": True}
+    elif command == "modules":
+        assert args == {"startModule": 0, "moduleCount": 512}, args
+        body = {"modules": [{"id": "program", "name": "fixture.dll", "symbolStatus": "loaded"}], "totalModules": 513}
     elif command == "exceptionInfo":
         assert args == {"threadId": 7}, args
         body = {"exceptionId": "FixtureError", "breakMode": "always", "details": {"message": "fixture failure"}}
@@ -1175,6 +1178,11 @@ while line := sys.stdin.buffer.readline():
     let detail = event(&registry, root.path(), exception(first_stop, 7), "exception_info").await;
     assert_eq!(detail["details"]["message"], "fixture failure");
     assert!(first["frames"][0]["source_reference"].is_null());
+    assert_eq!(stacks(), 1);
+    let modules = event(&registry, root.path(), request("modules"), "modules").await;
+    assert_eq!(modules["inventory"]["snapshot"], true);
+    assert_eq!(modules["inventory"]["truncated"], true);
+    assert_eq!(modules["inventory"]["modules"][0]["symbol_status"], "loaded");
     assert_eq!(stacks(), 1);
 
     let frame_request = |op: &str, stop, frame| json!({

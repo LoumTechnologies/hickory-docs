@@ -222,6 +222,7 @@ export interface DebugStripProps {
   functionBreakpoints?: import("./useDebugger").FunctionBreakpointControl;
   smartStep?: import("./useDebugger").SmartStepControl;
   exceptionInfo?: import("./useDebugger").ExceptionControl;
+  modules?: import("./useDebugger").ModuleControl;
   onRunTo?:(line:number,force?:boolean)=>void;onJumpTo?:(line:number)=>void;
   threads?:import("./client").DebugThread[];
   selectedThread?:number|null;
@@ -302,6 +303,36 @@ function DebugValueRow({node,read,expand,collapse,edit,pending}:{edit?:DebugStri
        <button type="button" disabled={pending} onClick={() => edit(node.id, draft)}>Set value</button>
        <button type="button" onClick={() => setDraft(null)}>Cancel</button>
      </span>)}{node.value.length>4096&&<small> Value abbreviated; debugger detail reading retains the reported value.</small>}{node.reference>0&&<button type="button" aria-label={`${node.expanded?'Collapse':'Expand'} value ${node.name}`} disabled={!!node.pending||!(node.expanded?collapse:expand)} title={!!node.pending ? "A read of this value is already in progress." : !(node.expanded?collapse:expand) ? "Refresh the current debugger stop to inspect this value." : undefined} onClick={()=>node.expanded?collapse?.(node.id):expand?.(node.id)}>{node.expanded?'−':'+'}</button>}{node.pending&&<p role="status">Reading children…</p>}{node.error&&<><p role="status">{node.error}</p><button type="button" onClick={()=>expand?.(node.id)}>Retry children of {node.name}</button></>}{node.expanded&&node.children?.length===0&&<p>No children reported.</p>}{node.expanded&&node.children?.map(id=>{const child=read?.(id);return child?<DebugValueRow key={id} node={child} read={read} expand={node.pending?undefined:expand} collapse={collapse} edit={edit} pending={pending}/>:null;})}</div>;
+}
+
+function LoadedModules({ model }: { model: import("./useDebugger").ModuleControl }) {
+  const [requestedPage, setPage] = useState(0);
+  const inventory = model.inventory;
+  const count = inventory?.modules.length ?? 0;
+  const lastPage = Math.max(0, Math.ceil(count / 40) - 1);
+  const page = Math.min(requestedPage, lastPage);
+  return <section aria-label="Loaded modules">
+    <button type="button" disabled={model.pending} onClick={model.read}>
+      {model.pending ? "Reading modules…" : inventory ? "Refresh loaded modules" : "Read loaded modules"}
+    </button>
+    {model.failure && <p role="status">{model.failure}</p>}
+    {inventory && <>
+      <p>{inventory.snapshot ? "Adapter module snapshot" : "Observed module events"} · {count} modules
+        {inventory.truncated && " · incomplete inventory"}</p>
+      <ul>{inventory.modules.slice(page * 40, page * 40 + 40).map((row, index) => (
+        <li key={page * 40 + index}>
+          <strong>{row.name}</strong>{row.version && ` · ${row.version}`}
+          {row.symbol_status && <div>{row.symbol_status}</div>}
+          {row.path && <code>{row.path}</code>}
+          {row.symbol_file && <div>Symbols <code>{row.symbol_file}</code></div>}
+        </li>
+      ))}</ul>
+      {lastPage > 0 && <>
+        <button type="button" disabled={page === 0} onClick={() => setPage(page - 1)}>Previous modules</button>
+        <button type="button" disabled={page === lastPage} onClick={() => setPage(page + 1)}>Next modules</button>
+      </>}
+    </>}
+  </section>;
 }
 
 export function breakpointReadingPage(groups:NonNullable<DebugStripProps['breakpointIntentions']>,requested:number) {
@@ -502,6 +533,7 @@ export function DebugStrip(props: DebugStripProps) {
       <span>{props.launchTarget ?? props.program ?? ""} · {statusWord(props.status, props.exitCode)}</span>
       {testChoice&&<section aria-label="Test debug process"><strong>{testChoice.candidateName} · {testChoice.selection.kind}</strong><p>Process-only debugger state: {props.sourceTest?.phase??props.status}. Collected test verdicts are unavailable.</p>{!['starting','running','paused','unconfirmed','stopping'].includes(props.status)&&<button type="button" onClick={props.releaseSourceTest}>Release retained test selection</button>}<p>Use Source tests to prepare a fresh Debug choice. This session does not restart as an ordinary program.</p></section>}
       {!over && <>
+      {props.modules && <LoadedModules model={props.modules} />}
       {paused && props.setExpression && props.selectedFrame !== null && (
         <details>
           <summary>Set expression value</summary>

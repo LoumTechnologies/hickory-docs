@@ -180,6 +180,11 @@ async fn a_breakpoint_on_a_csharp_document_line_stops_inside_the_assembly() {
     let entry = session.wait_for_stop(Duration::from_secs(10)).await.unwrap().expect("entry method breakpoint stopped");
     let stack = session.stack(entry.thread_id).await.unwrap();
     assert!(stack[0].name.contains("Main"), "{stack:?}");
+    let modules = session.modules().await.unwrap();
+    let program_module = modules.modules.iter().find(|module| module.name == "app.dll")
+        .unwrap_or_else(|| panic!("app.dll was not reported: {modules:?}"));
+    assert!(program_module.symbol_status.as_deref().is_some_and(|status| status.contains("loaded")),
+        "{program_module:?}");
     session.set_function_breakpoints(&[]).await.unwrap();
     session.step(hick_dap::Step::Continue, entry.thread_id, None).await.unwrap();
 

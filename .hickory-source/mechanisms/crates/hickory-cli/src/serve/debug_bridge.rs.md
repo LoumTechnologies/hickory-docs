@@ -161,7 +161,7 @@ async fn handle_with(
     let request_id = match &request {
         Request::StartTest(value) => Some(value.request_id.clone()),
         Request::Source(value) => Some(value.request_id.clone()),
-        Request::Pause { request_id, .. } | Request::MuteBreakpoints { request_id, .. } | Request::SmartStep { request_id, .. } | Request::FunctionBreakpoints { request_id, .. } | Request::ExceptionInfo { request_id, .. } | Request::SetExpression { request_id, .. } => Some(request_id.clone()),
+        Request::Pause { request_id, .. } | Request::MuteBreakpoints { request_id, .. } | Request::SmartStep { request_id, .. } | Request::FunctionBreakpoints { request_id, .. } | Request::ExceptionInfo { request_id, .. } | Request::SetExpression { request_id, .. } | Request::Modules { request_id, .. } => Some(request_id.clone()),
         Request::Start { request_id, .. }
         | Request::Threads { request_id, .. }
         | Request::SelectThread { request_id, .. }
@@ -194,7 +194,7 @@ async fn handle_with(
     let _operation = match &operation_live {
         // Start and Step hold the operation lock while waiting for a stop.
         // Pause signals that waiter without competing to read the stop event.
-        Some(_) if matches!(request, Request::Stop { .. } | Request::Pause { .. } | Request::Source(_)) => None,
+        Some(_) if matches!(request, Request::Stop { .. } | Request::Pause { .. } | Request::Source(_) | Request::Modules { .. }) => None,
         Some(live)
             if matches!(
                 request,
@@ -381,6 +381,7 @@ fn about_of(request: &Request) -> &'static str {
         Request::Step { .. } => "step",
         Request::SmartStep { .. } => "smart_step",
         Request::ExceptionInfo { .. } => "exception_info",
+        Request::Modules { .. } => "modules",
         Request::Jump { .. } => "jump",
         Request::RunTo { .. } => "run_to",
         Request::Children { .. } => "children",
@@ -1017,6 +1018,14 @@ async fn handle_inner(
             Ok(out)
         }
 
+        Request::Modules { session, request_id } => {
+            let scoped = |error| (Some(session.clone()), error);
+            intent_ticket(Some(&request_id)).map_err(scoped)?;
+            let live = registry.get(&session).await.map_err(scoped)?;
+            let inventory = live.session.modules().await.map_err(scoped)?;
+            Ok(vec![Response::Modules { session, request_id, inventory }])
+        }
+
         Request::ExceptionInfo { session, stop, thread, request_id } => {
             let scoped = |error| (Some(session.clone()), error);
             let live = registry.get(&session).await.map_err(scoped)?;
@@ -1623,11 +1632,11 @@ pub fn describe() -> Value {
         "channel": CHANNEL_DEBUG,
         "requests": [
             "start", "start_test", "breakpoints", "state", "eval", "step", "pause", "mute_breakpoints", "jump", "run_to",
-            "children", "exception_breakpoints", "set_variable", "set_expression", "stop", "located", "threads", "select_thread", "smart_step", "function_breakpoints", "exception_info"
+            "children", "exception_breakpoints", "set_variable", "set_expression", "stop", "located", "threads", "select_thread", "smart_step", "function_breakpoints", "exception_info", "modules"
         ],
         "responses": [
             "started", "stopped", "breakpoints", "breakpoints_muted", "value", "children",
-            "finished", "ended", "failed", "build", "test_preparing", "reading", "threads", "frame_variables", "step_targets", "function_breakpoints", "exception_info", "variable_set"
+            "finished", "ended", "failed", "build", "test_preparing", "reading", "threads", "frame_variables", "step_targets", "function_breakpoints", "exception_info", "variable_set", "modules"
         ],
     })
 }

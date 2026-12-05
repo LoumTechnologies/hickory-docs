@@ -132,6 +132,7 @@ export interface DebugCapabilities {
   frame_locals?: boolean;
   function_breakpoints?: boolean;
   exception_info?: boolean;
+  module_inventory?: boolean;
   conditional_breakpoints: boolean;
   hit_conditional_breakpoints: boolean;
   log_points: boolean;
@@ -202,7 +203,21 @@ export interface ExceptionDetails {
   stack_trace?: string | null;
 }
 
+export interface DebugModule {
+  name: string;
+  path?: string | null;
+  version?: string | null;
+  symbol_status?: string | null;
+  symbol_file?: string | null;
+}
+export interface ModuleInventory {
+  modules: DebugModule[];
+  snapshot: boolean;
+  truncated: boolean;
+}
+
 export type DebugEvent =
+  | { event: "modules"; session: string; request_id: string; inventory: ModuleInventory }
   | { event: "variable_set"; session: string; stop: number; thread: number; frame: number; request_id: string; variable: Variable }
   | { event: "exception_info"; session: string; stop: number; thread: number; request_id: string; details: ExceptionDetails }
   | { event: "function_breakpoints"; session: string; request_id: string; names: FunctionBreakpoint[] }
@@ -428,6 +443,10 @@ export class DebugClient {
 
   step(session: string, how: Step, frame?: number,scope?:{stop:number;thread:number;request_id:string}) {
     this.send({ op: "step", session, how, frame,...scope });
+  }
+
+  modules(session: string, request_id: string) {
+    this.send({ op: "modules", session, request_id });
   }
 
   exceptionInfo(session: string, scope: { stop: number; thread: number; request_id: string }) {
