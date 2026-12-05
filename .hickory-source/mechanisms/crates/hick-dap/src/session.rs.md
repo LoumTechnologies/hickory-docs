@@ -761,6 +761,7 @@ impl FunctionBreakpoint {
 pub struct Launch {
     /// Adapter function names installed before the program can execute.
     pub function_breakpoints: Vec<FunctionBreakpoint>,
+    pub exception_filters: Option<Vec<String>>,
     /// The adapter command, from discovery.
     pub adapter: Vec<String>,
     /// How that adapter is talked to. `Transport::Stdio` is the default,
@@ -1068,6 +1069,7 @@ impl Session {
         let adapter = Adapter::attach(port).await?;
         let launch = Launch {
             function_breakpoints: Vec::new(),
+            exception_filters: None,
             adapter: Vec::new(), transport: crate::adapter::Transport::Attached(port),
             adapter_extra: json!({}), multi_session,
             program: PathBuf::new(), cwd: PathBuf::new(), extra: json!({}),
@@ -1089,6 +1091,7 @@ impl Session {
             "Local process attachment requires a standalone, single-session adapter");
         let launch = Launch {
             function_breakpoints: Vec::new(),
+            exception_filters: None,
             adapter: adapter.command,
             transport: adapter.transport,
             adapter_extra: adapter.launch_extra,
@@ -1388,6 +1391,11 @@ impl Session {
                     .set_source_breakpoints(&set.source, &set.document, &set.breakpoints)
                     .await?;
             }
+        }
+        // Restore the confirmed selection before configurationDone can release execution.
+        // Some([]) explicitly clears the adapter defaults.
+        if let Some(filters) = &launch.exception_filters {
+            session.set_exception_breakpoints(filters).await?;
         }
         if !launch.function_breakpoints.is_empty() {
             session.set_function_breakpoints(&launch.function_breakpoints).await?;
@@ -2317,6 +2325,7 @@ mod source_admission_tests {
             let source_hash = mapping.source_hash(&source_path).unwrap();
             let launch = Launch {
                 function_breakpoints: Vec::new(),
+                exception_filters: None,
                 adapter: Vec::new(),
                 transport: crate::adapter::Transport::Attached(port),
                 adapter_extra: json!({}),

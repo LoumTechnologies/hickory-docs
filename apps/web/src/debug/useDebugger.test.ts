@@ -109,14 +109,18 @@ describe("the debugger, over the socket", () => {
     const profile = { id: "app-profile", fingerprint: "fixture-profile", name: "Local app" };
     await settle(() => hook.result.current.toggleBreakpoint(25));
     await settle(() => hook.result.current.start("app.py", {}, "old", profile));
-    const capabilities = { ...STARTED.capabilities, function_breakpoints: true };
-    await settle(() => socket.deliver({ ...STARTED, capabilities }));
+    const capabilities = { ...STARTED.capabilities, function_breakpoints: true,
+      exception_filters: [{ id: "raised", label: "Raised" }] };
+    await settle(() => socket.deliver({ ...STARTED, capabilities, exception_filters: ["raised"] }));
     const names = [{ name: "Module.Entry", condition: "ready" }];
     await settle(() => hook.result.current.functionBreakpoints?.replace(names));
     const functionRequest = socket.sent.at(-1) as { request_id: string };
     await settle(() => socket.deliver({
       ...functionRequest, event: "function_breakpoints", session: "dbg-0", names,
     }));
+    await settle(() => hook.result.current.toggleExceptionFilter("raised"));
+    const filterRequest = socket.sent.at(-1) as { request_id: string };
+    await settle(() => socket.deliver({ ...filterRequest, event: "exception_breakpoints", filters: [] }));
     await settle(() => hook.result.current.restart?.());
     expect(hook.result.current.status).toBe("stopping");
     expect(socket.sent.at(-1)).toEqual({ op: "stop", session: "dbg-0" });
@@ -131,9 +135,10 @@ describe("the debugger, over the socket", () => {
       program: "app.py", project: "old", profile: { id: profile.id, fingerprint: profile.fingerprint },
       breakpoints: [{ line: 25 }],
       function_breakpoints: names,
+      exception_filters: [],
     });
     expect(starts[1]).not.toMatchObject({ request_id: (starts[0] as { request_id: string }).request_id });
-    await settle(() => socket.deliver({ ...STARTED, session: "dbg-1", capabilities, function_breakpoints: names }));
+    await settle(() => socket.deliver({ ...STARTED, session: "dbg-1", capabilities, function_breakpoints: names, exception_filters: [] }));
     expect(hook.result.current.functionBreakpoints?.names).toEqual(names);
     expect(hook.result.current.status).toBe("running");
   });

@@ -314,6 +314,7 @@ async fn prepare(
     let mapping = Arc::new(Mapping::for_document(document, source, scratch.path())?);
     let launch = Launch {
         function_breakpoints: Vec::new(),
+        exception_filters: None,
         transport: adapter.transport,
         multi_session: adapter.multi_session,
         adapter_extra: adapter.launch_extra.clone(),

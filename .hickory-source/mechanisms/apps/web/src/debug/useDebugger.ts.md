@@ -515,6 +515,8 @@ export function useWorkspaceDebugger(path: string,uiSource?:unknown,launchCurren
 Adopt exception filters from the engine’s launch receipt. Remember a confirmed
 selection for the same target and filter catalog, including an empty set, and
 reapply it through the same confirmation path when the program runs again.
+Restart supplies that selection in Start so the engine configures the adapter
+before the first instruction can run.
 
 Disassembly belongs to the selected frame in the current stop. The client
 sends its identity and matches the reply against the same scope before showing
@@ -1183,7 +1185,7 @@ export function useDebuggerOver(client: DebugClient | null, docPath: string, ini
   const launchProfile = useRef<import("./launchProfiles").LaunchSelection>();
   const launchContext = useRef(projectContext);
   useEffect(() => { launchContext.current = projectContext; launchProfile.current = undefined; }, [uri, projectContext]);
-  const start=useCallback((program?:string,sources:Record<string,HeldBreakpoint[]>={},selection?:string,profile?:import('./launchProfiles').LaunchSelection,origins:Record<string,CapturedDebugIntent>={},test?:TestPending,functions: FunctionBreakpoint[] = [])=>{
+  const start=useCallback((program?:string,sources:Record<string,HeldBreakpoint[]>={},selection?:string,profile?:import('./launchProfiles').LaunchSelection,origins:Record<string,CapturedDebugIntent>={},test?:TestPending,functions: FunctionBreakpoint[] = [], exceptionFilters?: string[])=>{
     if (!test && !profile && selection === undefined && launchProfile.current?.attach_process) {
       setMessage("Choose the process again in Debug profiles before attaching.");
       return;
@@ -1227,7 +1229,7 @@ export function useDebuggerOver(client: DebugClient | null, docPath: string, ini
       if(test&&(!test.current()||proof.hash!==test.prepared.choice.inputHash||uri!==test.prepared.choice.sourceUri))throw Error('Test-debug source or selection changed during preparation.');
       if(launchAdmission.current?.()===false||[...proofs.values()].some(value=>!value.current()))throw Error('Source ownership changed during debugger preparation. Observe it again.');
       preparedStart.current={request:request_id,proofs,functions,filterTarget:chosen?.id ?? program ?? ""};runHashes.current.clear();runProofs.current.clear();repaintBreakpoints();sessionRef.current=null;if(previous)client.stop(previous);
-      if(test){test.sent=true;client.startTest(uri,root?.marks??[],sets,request_id,proof.hash,hashes,test.prepared.choice.request);}else client.start(uri,root?.marks??[],program,context,sets,chosen,request_id,proof.hash,hashes,functions);
+      if(test){test.sent=true;client.startTest(uri,root?.marks??[],sets,request_id,proof.hash,hashes,test.prepared.choice.request);}else client.start(uri,root?.marks??[],program,context,sets,chosen,request_id,proof.hash,hashes,functions,exceptionFilters);
     }).catch(error=>{if(!ownerMounted.current||!launches.matches(request_id))return;launches.retire();holdStatus('failed');setMessage(error instanceof Error?error.message:String(error));rejectTest(error instanceof Error?error:Error(String(error)));});
   },[client,uri,projectContext]);
 
@@ -1266,10 +1268,12 @@ export function useDebuggerOver(client: DebugClient | null, docPath: string, ini
         || testIntent.current || profile?.attach_process || launchAdmission.current?.() === false) return;
     const context = launchContext.current;
     const lifetime = ownerLifetime.current;
+    const scope = filterScope.current;
+    const filters = scope?.offered.size ? filterPreferences.current.get(scope.target) ?? exceptionFiltersRef.current : undefined;
     stopSession({ session, launch: () => {
       if (!ownerMounted.current || ownerLifetime.current !== lifetime
           || context !== launchContext.current || profile !== launchProfile.current) return;
-      start(program ?? undefined, {}, context, profile, {}, undefined, functionNames);
+      start(program ?? undefined, {}, context, profile, {}, undefined, functionNames, filters);
     } });
   }, [client, program, start, stopSession, functionNames]);
 
@@ -1786,14 +1790,18 @@ describe("the debugger, over the socket", () => {
     const profile = { id: "app-profile", fingerprint: "fixture-profile", name: "Local app" };
     await settle(() => hook.result.current.toggleBreakpoint(25));
     await settle(() => hook.result.current.start("app.py", {}, "old", profile));
-    const capabilities = { ...STARTED.capabilities, function_breakpoints: true };
-    await settle(() => socket.deliver({ ...STARTED, capabilities }));
+    const capabilities = { ...STARTED.capabilities, function_breakpoints: true,
+      exception_filters: [{ id: "raised", label: "Raised" }] };
+    await settle(() => socket.deliver({ ...STARTED, capabilities, exception_filters: ["raised"] }));
     const names = [{ name: "Module.Entry", condition: "ready" }];
     await settle(() => hook.result.current.functionBreakpoints?.replace(names));
     const functionRequest = socket.sent.at(-1) as { request_id: string };
     await settle(() => socket.deliver({
       ...functionRequest, event: "function_breakpoints", session: "dbg-0", names,
     }));
+    await settle(() => hook.result.current.toggleExceptionFilter("raised"));
+    const filterRequest = socket.sent.at(-1) as { request_id: string };
+    await settle(() => socket.deliver({ ...filterRequest, event: "exception_breakpoints", filters: [] }));
     await settle(() => hook.result.current.restart?.());
     expect(hook.result.current.status).toBe("stopping");
     expect(socket.sent.at(-1)).toEqual({ op: "stop", session: "dbg-0" });
@@ -1808,9 +1816,10 @@ describe("the debugger, over the socket", () => {
       program: "app.py", project: "old", profile: { id: profile.id, fingerprint: profile.fingerprint },
       breakpoints: [{ line: 25 }],
       function_breakpoints: names,
+      exception_filters: [],
     });
     expect(starts[1]).not.toMatchObject({ request_id: (starts[0] as { request_id: string }).request_id });
-    await settle(() => socket.deliver({ ...STARTED, session: "dbg-1", capabilities, function_breakpoints: names }));
+    await settle(() => socket.deliver({ ...STARTED, session: "dbg-1", capabilities, function_breakpoints: names, exception_filters: [] }));
     expect(hook.result.current.functionBreakpoints?.names).toEqual(names);
     expect(hook.result.current.status).toBe("running");
   });

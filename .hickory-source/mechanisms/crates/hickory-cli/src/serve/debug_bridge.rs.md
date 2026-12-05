@@ -522,6 +522,7 @@ async fn handle_inner(
                 request_id: Some(value.request_id),
                 breakpoints: value.breakpoints,
                 function_breakpoints: Vec::new(),
+                exception_filters: None,
                 program: None,
                 project: None,
                 profile: None,
@@ -614,6 +615,7 @@ async fn handle_inner(
             source_hash,
             source_hashes,
             function_breakpoints,
+            exception_filters,
             source_test: _,
         } => {
             let launch_request = intent_ticket(request_id.as_deref())
@@ -703,12 +705,12 @@ async fn handle_inner(
                     )
                     .map_err(|e| (None, e))?;
                 registry
-                    .start_profile(context, &profile, &[], &sources, &function_breakpoints, &mut on_build)
+                    .start_profile(context, &profile, &[], &sources, &function_breakpoints, exception_filters.as_deref(), &mut on_build)
                     .await
             } else if doc.starts_with("hick-project:///") {
                 let uri = tower_lsp::lsp_types::Url::parse(&doc).map_err(|e| (None, e.into()))?;
                 registry
-                    .start_captured_with_sources(&uri, program.as_deref(), &[], &sources, &function_breakpoints, &mut on_build)
+                    .start_captured_with_sources(&uri, program.as_deref(), &[], &sources, &function_breakpoints, exception_filters.as_deref(), &mut on_build)
                     .await
             } else if crate::debug_sessions::is_document(&path) {
                 registry
@@ -719,12 +721,13 @@ async fn handle_inner(
                         &endpoint,
                         &sources,
                         &function_breakpoints,
+                        exception_filters.as_deref(),
                         &mut on_build,
                     )
                     .await
             } else {
                 registry
-                    .start_plain_with_sources(&path, root, &[], &sources, &function_breakpoints, &mut on_build)
+                    .start_plain_with_sources(&path, root, &[], &sources, &function_breakpoints, exception_filters.as_deref(), &mut on_build)
                     .await
             };
             let (session, live, statuses) = started.map_err(|e| (None, e))?;

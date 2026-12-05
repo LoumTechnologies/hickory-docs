@@ -1026,7 +1026,7 @@ export function useDebuggerOver(client: DebugClient | null, docPath: string, ini
   const launchProfile = useRef<import("./launchProfiles").LaunchSelection>();
   const launchContext = useRef(projectContext);
   useEffect(() => { launchContext.current = projectContext; launchProfile.current = undefined; }, [uri, projectContext]);
-  const start=useCallback((program?:string,sources:Record<string,HeldBreakpoint[]>={},selection?:string,profile?:import('./launchProfiles').LaunchSelection,origins:Record<string,CapturedDebugIntent>={},test?:TestPending,functions: FunctionBreakpoint[] = [])=>{
+  const start=useCallback((program?:string,sources:Record<string,HeldBreakpoint[]>={},selection?:string,profile?:import('./launchProfiles').LaunchSelection,origins:Record<string,CapturedDebugIntent>={},test?:TestPending,functions: FunctionBreakpoint[] = [], exceptionFilters?: string[])=>{
     if (!test && !profile && selection === undefined && launchProfile.current?.attach_process) {
       setMessage("Choose the process again in Debug profiles before attaching.");
       return;
@@ -1070,7 +1070,7 @@ export function useDebuggerOver(client: DebugClient | null, docPath: string, ini
       if(test&&(!test.current()||proof.hash!==test.prepared.choice.inputHash||uri!==test.prepared.choice.sourceUri))throw Error('Test-debug source or selection changed during preparation.');
       if(launchAdmission.current?.()===false||[...proofs.values()].some(value=>!value.current()))throw Error('Source ownership changed during debugger preparation. Observe it again.');
       preparedStart.current={request:request_id,proofs,functions,filterTarget:chosen?.id ?? program ?? ""};runHashes.current.clear();runProofs.current.clear();repaintBreakpoints();sessionRef.current=null;if(previous)client.stop(previous);
-      if(test){test.sent=true;client.startTest(uri,root?.marks??[],sets,request_id,proof.hash,hashes,test.prepared.choice.request);}else client.start(uri,root?.marks??[],program,context,sets,chosen,request_id,proof.hash,hashes,functions);
+      if(test){test.sent=true;client.startTest(uri,root?.marks??[],sets,request_id,proof.hash,hashes,test.prepared.choice.request);}else client.start(uri,root?.marks??[],program,context,sets,chosen,request_id,proof.hash,hashes,functions,exceptionFilters);
     }).catch(error=>{if(!ownerMounted.current||!launches.matches(request_id))return;launches.retire();holdStatus('failed');setMessage(error instanceof Error?error.message:String(error));rejectTest(error instanceof Error?error:Error(String(error)));});
   },[client,uri,projectContext]);
 
@@ -1109,10 +1109,12 @@ export function useDebuggerOver(client: DebugClient | null, docPath: string, ini
         || testIntent.current || profile?.attach_process || launchAdmission.current?.() === false) return;
     const context = launchContext.current;
     const lifetime = ownerLifetime.current;
+    const scope = filterScope.current;
+    const filters = scope?.offered.size ? filterPreferences.current.get(scope.target) ?? exceptionFiltersRef.current : undefined;
     stopSession({ session, launch: () => {
       if (!ownerMounted.current || ownerLifetime.current !== lifetime
           || context !== launchContext.current || profile !== launchProfile.current) return;
-      start(program ?? undefined, {}, context, profile, {}, undefined, functionNames);
+      start(program ?? undefined, {}, context, profile, {}, undefined, functionNames, filters);
     } });
   }, [client, program, start, stopSession, functionNames]);
 

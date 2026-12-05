@@ -450,7 +450,7 @@ while True:
     command = request['command']
     if command == 'initialize':
         respond(request, {'supportsConfigurationDoneRequest':True, 'supportsConditionalBreakpoints':True, 'supportsFunctionBreakpoints':True, 'supportsHitConditionalBreakpoints':True,
-            'exceptionBreakpointFilters':[{'filter':'raised','label':'Raised'},{'filter':'uncaught','label':'Uncaught'}]})
+            'exceptionBreakpointFilters':[{'filter':'raised','label':'Raised','default':True},{'filter':'uncaught','label':'Uncaught'}]})
     elif command == 'launch':
         emit({'type':'event', 'event':'initialized', 'body':{}})
         respond(request)
@@ -484,6 +484,9 @@ while True:
     elif command == 'setFunctionBreakpoints':
         with trace.with_suffix('.functions').open('a') as output:
             output.write(json.dumps(request['arguments']['breakpoints'], separators=(',', ':')) + '\n')
+        respond(request)
+    elif command == 'configurationDone':
+        assert trace.with_suffix('.exceptions').read_text().splitlines() == ['[]']
         respond(request)
     elif command == 'setExceptionBreakpoints':
         with trace.with_suffix('.exceptions').open('a') as output:
@@ -588,6 +591,7 @@ while True:
             Session::start(
                 Launch {
                     function_breakpoints: Vec::new(),
+                    exception_filters: Some(Vec::new()),
                     transport: crate::Transport::Stdio,
                     multi_session: false,
                     adapter_extra: json!({}),
@@ -809,7 +813,7 @@ while True:
         assert!(!session.breakpoint_suppression_active());
         assert_eq!(
             std::fs::read_to_string(trace.with_extension("exceptions")).unwrap().lines().collect::<Vec<_>>(),
-            vec![r#"["raised"]"#, "[]", r#"["uncaught"]"#]
+            vec!["[]", r#"["raised"]"#, "[]", r#"["uncaught"]"#]
         );
 
         let stack = session.stack(1).await.unwrap();

@@ -1843,7 +1843,7 @@ Keep renderer handles out of the runtime model. It retains exact source relation
     func launch(_ profile: NativeDebugProfile) {
         launch(profile, restarting: false)
     }
-    private func launch(_ profile: NativeDebugProfile, restarting: Bool, functions: [NativeFunctionBreakpoint] = []) {
+    private func launch(_ profile: NativeDebugProfile, restarting: Bool, functions: [NativeFunctionBreakpoint] = [], exceptionFilters: Set<String>? = nil) {
         guard let catalog else{message="Resolve a current scoped launch profile before Debug. No Start command was sent.";return}
         guard compatibleDebugger(catalog) else{return}
         let selected = restarting ? retainedProgramProfile : profiles.first {
@@ -1861,6 +1861,7 @@ Keep renderer handles out of the runtime model. It retains exact source relation
         var request: [String: Any] = ["op": "start", "request_id":launch,"doc": nativeDebugURI(owner), "breakpoints": breakpoints[owner] ?? [],
             "profile": ["id": profile.id, "fingerprint": catalog.fingerprint]]
         if let launchProgram,attachReading==nil { request["program"] = launchProgram }
+        if let exceptionFilters { request["exception_filters"] = exceptionFilters.sorted() }
         if !functions.isEmpty { request["function_breakpoints"] = functions.map(\.wire) }
         appendLaunchBreakpoints(launch,to:&request)
         send(request)
@@ -2163,6 +2164,7 @@ Session, launch, stopped generation, thread, selected frame and latest request i
         case "finished", "ended":
             let restart = restartSession != nil && restartSession == sessionID ? retainedProgramProfile : nil
             let functions = functionBreakpoints
+            let filters = (capabilities["exception_filters"] as? [[String: Any]])?.isEmpty == false ? activeExceptionFilters : nil
             restartSession = nil
             if let session=sessionID{testOutcomes.removeValue(forKey:session)?(session,kind=="finished" ? "process finished":"debugger ended / process verdict uncollected",nativeDebugID(event["exit_code"]))}
             releaseOwnedRecordedCapture()
@@ -2172,7 +2174,7 @@ Session, launch, stopped generation, thread, selected frame and latest request i
                 receiver?.cancel(); receiver = nil
                 sender?.cancel(); sender = nil
                 socket?.cancel(with: .normalClosure, reason: nil); socket = nil
-                launch(restart, restarting: true, functions: functions)
+                launch(restart, restarting: true, functions: functions, exceptionFilters: filters)
             }
         case "failed":
             if event["about"] as? String == "disassemble" {

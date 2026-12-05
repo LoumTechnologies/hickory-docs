@@ -18,6 +18,8 @@ pub enum Request {
         breakpoints: Vec<Breakpoint>,
         #[serde(default)]
         function_breakpoints: Vec<hick_dap::session::FunctionBreakpoint>,
+        #[serde(default)]
+        exception_filters: Option<Vec<String>>,
         /// Which generated file to run. Omitted means "the first one that can
         /// be debugged", which is only ever right by accident once a document
         /// generates two.

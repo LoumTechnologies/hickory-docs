@@ -720,7 +720,7 @@ class NativeDebugger(private val engine: Engine, private val scope: CoroutineSco
     }
 
     suspend fun launch(profile:JSONObject)=launch(profile,null)
-    private suspend fun launch(profile: JSONObject, test: SourceTestLaunch?, restarting: Boolean = false, functions: List<NativeFunctionBreakpoint> = emptyList()) {
+    private suspend fun launch(profile: JSONObject, test: SourceTestLaunch?, restarting: Boolean = false, functions: List<NativeFunctionBreakpoint> = emptyList(), exceptionFilters: Set<String>? = null) {
         val buffer = launchBuffer; val catalog = catalog
         val ownedProfile = if (restarting) retainedProgramProfile === profile
             else profiles.any { it.optString("id") == profile.optString("id") }
@@ -744,6 +744,7 @@ class NativeDebugger(private val engine: Engine, private val scope: CoroutineSco
             val request = JSONObject().put("op", "start").put("request_id",requestID).put("source_hash",launchHash).put("doc", address)
                 .put("profile", JSONObject().put("id", profile.getString("id")).put("fingerprint", catalog.getString("fingerprint")))
             if(!attaching)launchProgram?.let { request.put("program", it) }
+            exceptionFilters?.let { request.put("exception_filters", JSONArray(it.toList())) }
             if (functions.isNotEmpty()) request.put("function_breakpoints", JSONArray(functions.map { it.wire() }))
             val sources=JSONObject();val sourceHashes=JSONObject();var primary=JSONArray()
             for(intent in candidates){val source=currentBreakpointSource(intent.source.identity) ?: continue;breakpointModel.request(source,"pending-start",requestID);if(source.path==owner)primary=JSONArray(intent.marks) else {sources.put(debugURI(source.path),JSONArray(intent.marks));sourceHashes.put(debugURI(source.path),hashes.first.getValue(source.identity))}}
@@ -1019,6 +1020,7 @@ class NativeDebugger(private val engine: Engine, private val scope: CoroutineSco
             "finished", "ended" -> {
                 val restart = retainedProgramProfile?.takeIf { restartSession != null && restartSession == sessionID }
                 val functions = functionBreakpoints
+                val filters = activeExceptionFilters?.takeIf { (capabilities.optJSONArray("exception_filters")?.length() ?: 0) > 0 }
                 restartSession = null
                 pauseRequest = null; supportsPause = false; resetSessionControls()
                 sessionID?.let { sourceTestOutcome?.invoke(it, kind, if (event.isNull("exit_code")) null else event.optInt("exit_code")) }
@@ -1033,7 +1035,7 @@ class NativeDebugger(private val engine: Engine, private val scope: CoroutineSco
                     socket?.cancel()
                     socket = null
                     scope.launch {
-                        if (epoch == connection && launchTicket == ticket && retainedProgramProfile === restart) launch(restart, null, restarting = true, functions = functions)
+                        if (epoch == connection && launchTicket == ticket && retainedProgramProfile === restart) launch(restart, null, restarting = true, functions = functions, exceptionFilters = filters)
                     }
                 }
             }

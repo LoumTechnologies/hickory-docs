@@ -87,6 +87,7 @@ fn fixture_for(doc: &str) -> Option<Fixture> {
     Some(Fixture {
         launch: Launch {
             function_breakpoints: Vec::new(),
+            exception_filters: None,
             transport: adapter.transport,
             multi_session: adapter.multi_session,
             adapter_extra: adapter.launch_extra.clone(),
