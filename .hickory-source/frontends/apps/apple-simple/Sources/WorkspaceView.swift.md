@@ -49,7 +49,10 @@ Specification coverage uses the same status and navigation surfaces. It
 indexes the current metric's IDs and shows the saved graph's reasons and
 anchor states. Selecting an adjacent relationship keeps the inspector open.
 Opening an anchored passage verifies the exact UTF-8 bytes before revealing
-the line in the existing native editor.
+the line in the existing native editor. A background task reads the saved
+baseline even with the popover closed. Drafts withhold positional cues. The
+Files tree can still show the saved graph while a reader types. The metric
+and passage trail belong to the workspace so a navigation can cross files.
 
 <ui:copy id="dev-apple-status-view">
 extension Workspace {
@@ -101,7 +104,40 @@ private struct NativeAuthorshipLegend: View {
     }
 }
 
-private struct NativeSpecificationCoverage: Decodable {
+enum NativeSpecificationMeasure: String {
+    case requirements, specification, review, verification, provenance
+    var title: String {
+        switch self {
+        case .requirements: "Requirements"
+        case .specification: "Specification"
+        case .review: "Human review"
+        case .verification: "Verification"
+        case .provenance: "Provenance"
+        }
+    }
+}
+
+struct NativeSpecificationInspectionRequest: Equatable {
+    let event = UUID()
+    let entry: String
+}
+
+struct NativeSpecificationPassage {
+    struct Key: Hashable {
+        let entry: NativeSourceKey
+        let path: NativeSourceKey
+        let first: Int
+        let last: Int
+    }
+    let key: Key
+    let anchor: NativeSpecificationCoverage.Anchor
+    let status: String
+    var first: Int { key.first }
+    var last: Int { key.last }
+    var entry: String { key.entry.string }
+}
+
+struct NativeSpecificationCoverage: Decodable {
     struct Anchor: Decodable {
         let type: String
         let path: String?
@@ -139,6 +175,7 @@ private struct NativeSpecificationCoverage: Decodable {
         struct Entry: Decodable {
             let id: String
             let title: String
+            let kind: String
             let anchor: Anchor?
         }
         let node: Entry
@@ -203,6 +240,7 @@ private struct NativeSpecificationCoverage: Decodable {
     let path: String
     let source_sha256: String
     let freshness_token: String?
+    let passage_sources: [String: String]?
     let state: String
     let nodes: [Node]?
     let edges: [Edge]?
@@ -255,6 +293,68 @@ private struct NativeSpecificationCoverage: Decodable {
     let provenance: Metric?
     let verification_evidence: [Verification]?
     let provenance_evidence: [Provenance]?
+
+    func metric(_ measure: NativeSpecificationMeasure) -> Metric? {
+        switch measure {
+        case .requirements: requirements
+        case .specification: specification
+        case .review: human_review
+        case .verification: verification
+        case .provenance: provenance
+        }
+    }
+
+    func project(_ measure: NativeSpecificationMeasure) -> (passages: [NativeSpecificationPassage], counts: NativeSourceMap<Int>) {
+        guard let metric = metric(measure), let passage_sources else { return ([], [:]) }
+        let indexed = NativeSourceMap((nodes ?? []).map { (key: $0.id, value: $0) })
+        let sources = NativeSourceMap(passage_sources.map { (key: $0.key, value: $0.value) })
+        let scopes = NativeSourceMap((decisions ?? []).map { (key: $0.id, value: $0.affected) })
+        let links = Dictionary(grouping: (edges ?? []).filter {
+            $0.edge.claim == "explicit" || ($0.edge.claim == "derived" && $0.edge.relationship == "derives-from")
+        }) { row in
+            (row.edge.relationship == "specifies" ? row.edge.from : row.edge.to).nativeSourceKey
+        }
+        var passages: [NativeSpecificationPassage] = []
+        var counts: NativeSourceMap<Int> = [:]
+        for (status, entries) in [("uncovered", metric.uncovered), ("unknown", metric.unknown), ("covered", metric.covered)] {
+            for entry in entries {
+                var queue = measure == .review ? scopes[entry] ?? [] : []
+                queue.append(entry)
+                var index = 0
+                var visited: Set<NativeSourceKey> = []
+                var locations: Set<NativeSpecificationPassage.Key> = []
+                var paths: Set<NativeSourceKey> = []
+                while index < queue.count {
+                    let id = queue[index]
+                    index += 1
+                    guard visited.insert(id.nativeSourceKey).inserted, let node = indexed[id] else { continue }
+                    if node.anchor_state == "current", let anchor = node.node.anchor, anchor.type == "passage",
+                       let location = anchor.location, let last = anchor.lines?.last, sources[location.path] != nil {
+                        let key = NativeSpecificationPassage.Key(entry: entry.nativeSourceKey, path: location.path.nativeSourceKey,
+                                                                first: location.line - 1, last: last - 1)
+                        if locations.insert(key).inserted { passages.append(.init(key: key, anchor: anchor, status: status)) }
+                        let segments = location.path.split(separator: "/")
+                        for depth in 1...segments.count { paths.insert(segments.prefix(depth).joined(separator: "/").nativeSourceKey) }
+                    }
+                    for row in links[id.nativeSourceKey] ?? [] {
+                        let edge = row.edge
+                        guard row.anchor_state == "current" || (status == "unknown" && edge.claim == "explicit") else { continue }
+                        switch edge.relationship {
+                        case "specifies" where node.node.kind == "requirement": queue.append(edge.to)
+                        case "implements": queue.append(edge.from)
+                        case "verifies" where measure == .verification: queue.append(edge.from)
+                        case "derives-from" where node.node.kind == "implementation" && indexed[edge.from]?.node.kind == "implementation":
+                            queue.append(edge.from)
+                        default: break
+                        }
+                    }
+                }
+                for path in paths { counts[path.string] = (counts[path.string] ?? 0) + 1 }
+            }
+        }
+        return (passages, counts)
+    }
+
 }
 
 private struct NativeSpecificationCoverageInspection: View {
@@ -264,34 +364,68 @@ private struct NativeSpecificationCoverageInspection: View {
     @State private var showing = false
     @State private var reading: NativeSpecificationCoverage?
     @State private var nodes: [String: NativeSpecificationCoverage.Node] = [:]
-    @State private var revision: UUID?
-    @State private var owner: UUID?
-    @State private var readRequest: UUID?
+    @State private var readSerial = UUID()
+    @State private var owner = UUID()
     @State private var freshnessToken: String?
     @State private var notice = ""
-    private enum MetricChoice { case requirements, specification, review, verification, provenance }
-    @State private var metricChoice = MetricChoice.requirements
     @State private var selected: String?
+    @State private var passages: [NativeSpecificationPassage] = []
 
-    private var ready: Bool {
-        workspace.engine != nil && !buffer.dirty && !buffer.isUntitledDraft
-            && !buffer.resourceDeleted && buffer.startupObservation == nil
+    private struct ObservationKey: Hashable {
+        let workspace: UUID
+        let path: NativeSourceKey
+        let baseline: UUID
+    }
+
+    private var observation: ObservationKey? {
+        guard workspace.engine != nil, !buffer.isUntitledDraft, !buffer.resourceDeleted,
+              buffer.startupObservation == nil else { return nil }
+        return .init(workspace: workspace.sourceNavigationEpoch, path: buffer.file.path.nativeSourceKey,
+                     baseline: buffer.specificationBaseline)
+    }
+    private var ready: Bool { observation != nil && !buffer.dirty }
+    private var metricChoice: NativeSpecificationMeasure { workspace.specificationMeasure }
+
+    private func show(_ entry: String? = nil) {
+        guard ready, current() else { return }
+        owner = UUID()
+        selected = entry
+        showing = true
     }
 
     var body: some View {
-        Button {
-            owner = nil
-            readRequest = nil
-            reading = nil
-            nodes = [:]
-            selected = nil
-            showing = true
-        } label: {
-            Image(systemName: "point.3.connected.trianglepath.dotted")
+        let metric = ready ? reading?.metric(metricChoice) : nil
+        let total = metric.map { $0.covered.count + $0.uncovered.count + (metricChoice == .provenance ? $0.unknown.count : 0) }
+        Button { show() } label: {
+            HStack(spacing: 2) {
+                Image(systemName: "point.3.connected.trianglepath.dotted")
+                Text(metric.flatMap { value in total.map { "\(value.covered.count)/\($0)" } } ?? "")
+                    .monospacedDigit().frame(width: 42, alignment: .trailing)
+            }
         }
         .accessibilityLabel("Specification coverage")
+        .accessibilityValue(metric?.label(metricChoice.title, includeUnknown: metricChoice == .provenance) ?? "")
         .help("Specification coverage")
         .disabled(!ready)
+        .onChange(of: buffer.specificationInspection) { _, request in
+            if let request { show(request.entry) }
+        }
+        .onChange(of: metricChoice) { _, _ in applyProjection() }
+        .task(id: observation) {
+            reading = nil
+            nodes = [:]
+            freshnessToken = nil
+            applyProjection(publish: false)
+            guard let observation, current() else { return }
+            let source = buffer.base
+            notice = "Reading coverage…"
+            let hash = await Task.detached { nativeSourceHash(source) }.value
+            await inspect(observation, hash: hash)
+            while !Task.isCancelled && current() {
+                do { try await Task.sleep(for: .milliseconds(1500)) } catch { return }
+                await inspect(observation, hash: hash, conditional: true)
+            }
+        }
         .popover(isPresented: $showing) {
             VStack(alignment: .leading, spacing: 8) {
                 HStack {
@@ -299,13 +433,19 @@ private struct NativeSpecificationCoverageInspection: View {
                     Spacer()
                     Button("Close") { showing = false; buffer.focusSource?() }
                 }
-                if revision != buffer.sourceEditIdentity || !ready {
+                if !ready {
                     Text("Source changed. Reopen coverage on the saved revision.")
                 } else {
                     if !notice.isEmpty { Text(notice) }
-                    if let graph = reading, let requirements = graph.requirements, let implemented = graph.specification {
+                    if let graph = reading, let requirements = graph.requirements, let implemented = graph.specification, let metric {
                         metricPicker(requirements, implemented, graph)
-                        let metric = metricValue(requirements, implemented, graph)
+                        if !passages.isEmpty {
+                            HStack {
+                                Button("Previous passage") { Task { await navigatePassage(-1) } }
+                                Button("Next passage") { Task { await navigatePassage(1) } }
+                            }
+                            .accessibilityElement(children: .contain).accessibilityLabel("Matching passages")
+                        }
                         if metricChoice == .verification {
                             Text("Passing checks out of requirements and implemented behaviors with resolved evidence.").font(.caption)
                         } else if metricChoice == .provenance {
@@ -336,15 +476,28 @@ private struct NativeSpecificationCoverageInspection: View {
             #if os(iOS)
             .presentationCompactAdaptation(.popover)
             #endif
-            .task(id: ready ? buffer.sourceEditIdentity : nil) {
-                guard ready, showing, current() else { return }
-                await inspect(keepReading: reading != nil)
-                while !Task.isCancelled && showing && ready && current() {
-                    do { try await Task.sleep(for: .milliseconds(1500)) } catch { return }
-                    guard showing, ready, current() else { return }
-                    await inspect(keepReading: true, conditional: true)
-                }
+        }
+    }
+
+    private func navigatePassage(_ direction: Int) async {
+        guard !passages.isEmpty else { return }
+        let start = passages.firstIndex { $0.key == workspace.specificationVisit } ?? (direction == 1 ? -1 : 0)
+        let target = passages[(start + direction + passages.count) % passages.count]
+        await open(target.anchor, visit: target.key)
+    }
+
+    private func applyProjection(publish: Bool = true) {
+        let projection = reading?.project(metricChoice)
+        passages = projection?.passages ?? []
+        if let observation, let projection {
+            let local = passages.filter { $0.key.path == observation.path }
+            buffer.specificationCues = local.isEmpty ? nil : (observation.path, observation.baseline, local)
+            if publish {
+                workspace.specificationTree = (observation.workspace, metricChoice, projection.counts)
             }
+        } else {
+            buffer.specificationCues = nil
+            if publish { workspace.specificationTree = nil }
         }
     }
 
@@ -367,22 +520,13 @@ private struct NativeSpecificationCoverageInspection: View {
         }
     }
 
-    private func metricValue(
-        _ requirements: NativeSpecificationCoverage.Metric, _ implementation: NativeSpecificationCoverage.Metric,
-        _ graph: NativeSpecificationCoverage
-    ) -> NativeSpecificationCoverage.Metric {
-        switch metricChoice {
-        case .requirements: requirements
-        case .specification: implementation
-        case .review: graph.human_review ?? requirements
-        case .verification: graph.verification ?? requirements
-        case .provenance: graph.provenance ?? requirements
+    private func metricButton(_ label: String, choice: NativeSpecificationMeasure) -> some View {
+        Button(label) {
+            workspace.specificationMeasure = choice
+            workspace.specificationVisit = nil
+            selected = nil
         }
-    }
-
-    private func metricButton(_ label: String, choice: MetricChoice) -> some View {
-        Button(label) { metricChoice = choice; selected = nil }
-            .accessibilityAddTraits(metricChoice == choice ? .isSelected : [])
+        .accessibilityAddTraits(metricChoice == choice ? .isSelected : [])
     }
 
     private func relationshipReading(
@@ -473,33 +617,18 @@ private struct NativeSpecificationCoverageInspection: View {
             && buffer.sourceEditIdentity == revision && self.owner == owner
     }
 
-    private func inspect(keepReading: Bool = false, conditional: Bool = false) async {
-        guard ready, current(), let engine = workspace.engine else { return }
-        let revision = buffer.sourceEditIdentity, read = UUID()
-        let path = buffer.file.path, source = buffer.text
-        let changedRevision = self.revision != revision
-        if changedRevision || !keepReading || self.owner == nil {
-            self.owner = UUID()
-            freshnessToken = nil
-        }
-        guard let owner = self.owner else { return }
-        self.revision = revision
-        self.readRequest = read
-        if changedRevision || !keepReading {
-            reading = nil
-            nodes = [:]
-        }
-        if !keepReading { selected = nil }
-        if !conditional { notice = "Reading coverage…" }
-        var query = [URLQueryItem(name: "path", value: path)]
+    private func inspect(_ key: ObservationKey, hash: String, conditional: Bool = false) async {
+        guard !Task.isCancelled, observation == key, current(), let engine = workspace.engine else { return }
+        let request = UUID()
+        readSerial = request
+        var query = [URLQueryItem(name: "path", value: key.path.string)]
         if conditional, let freshnessToken { query.append(URLQueryItem(name: "since", value: freshnessToken)) }
         do {
             let result: NativeSpecificationCoverage = try await engine.request(
                 "GET", "/api/specification-coverage", query: query
             )
-            let hash = await Task.detached { nativeSourceHash(source) }.value
-            guard active(revision, owner), readRequest == read else { return }
-            guard exactUTF8(path, result.path), result.source_sha256 == hash else {
+            guard !Task.isCancelled, observation == key, current(), readSerial == request else { return }
+            guard exactUTF8(key.path.string, result.path), result.source_sha256 == hash else {
                 throw EngineError(message: "Coverage is unavailable for this source revision.")
             }
             if result.state == "unchanged" { return }
@@ -508,10 +637,14 @@ private struct NativeSpecificationCoverageInspection: View {
             for node in result.nodes ?? [] { currentNodes[node.id] = node }
             nodes = currentNodes
             reading = result
+            applyProjection()
             notice = result.state == "undeclared" ? "This workspace has no coverage declaration." : ""
         } catch {
-            if active(revision, owner), readRequest == read {
-                notice = (reading == nil ? "" : "Showing the last reading. ") + error.localizedDescription
+            if !Task.isCancelled, observation == key, current(), readSerial == request {
+                reading = nil
+                nodes = [:]
+                applyProjection()
+                notice = error.localizedDescription
                 freshnessToken = nil
             }
         }
@@ -519,7 +652,8 @@ private struct NativeSpecificationCoverageInspection: View {
 
     private func record(_ decision: NativeSpecificationCoverage.Decision, _ action: NativeDecisionAction,
                         _ reason: String, _ proposal: String) async {
-        guard let revision, let owner, active(revision, owner) else { return }
+        let revision = buffer.sourceEditIdentity, owner = self.owner
+        guard active(revision, owner) else { return }
         let request = UUID().uuidString
         let command: [String: Any] = [
             "expected_head": decision.head as Any? ?? NSNull(),
@@ -531,14 +665,17 @@ private struct NativeSpecificationCoverageInspection: View {
         ]
         do {
             try await workspace.recordCoverageDecision(command, request: request)
-            if active(revision, owner) { await inspect(keepReading: true) }
+            if active(revision, owner), let observation, let hash = reading?.source_sha256 {
+                await inspect(observation, hash: hash)
+            }
         } catch {
             if active(revision, owner) { notice = error.localizedDescription }
         }
     }
 
-    private func open(_ anchor: NativeSpecificationCoverage.Anchor) async {
-        guard let revision, let owner, active(revision, owner), let location = anchor.location else { return }
+    private func open(_ anchor: NativeSpecificationCoverage.Anchor, visit: NativeSpecificationPassage.Key? = nil) async {
+        let revision = buffer.sourceEditIdentity, owner = self.owner, token = freshnessToken
+        guard active(revision, owner), let location = anchor.location else { return }
         do {
             guard let file = workspace.workspaceFile(location.path), !file.dir else {
                 throw EngineError(message: "The evidence file is no longer listed in Files.")
@@ -546,13 +683,16 @@ private struct NativeSpecificationCoverageInspection: View {
             let target = try await workspace.loadBuffer(file)
             let source = target.text
             let matches = await Task.detached { anchor.matches(source) }.value
-            guard active(revision, owner) else { return }
+            guard active(revision, owner), token == freshnessToken else { return }
             guard matches, exactUTF8(target.text, source) else {
                 throw EngineError(message: "The evidence passage changed. Reopen coverage to refresh it.")
             }
             await workspace.openSemanticLocation(
                 SemanticLocation(uri: languageURI(location.path), line: location.line - 1, character: 0),
-                expectedSource: source, isCurrent: { active(revision, owner) }, onRevealed: { showing = false }
+                expectedSource: source, isCurrent: { active(revision, owner) && freshnessToken == token }, onRevealed: {
+                    if let visit { workspace.specificationVisit = visit }
+                    showing = false
+                }
             )
         } catch {
             if active(revision, owner) { notice = error.localizedDescription }
@@ -1849,7 +1989,7 @@ struct PaneView: View {
                     })
                     NativeSpecificationCoverageInspection(buffer: buffer, workspace: workspace, current: {
                         workspace.engine?.session === session && workspace.engine?.origin == origin && workspace.bufferForTab(tab) === buffer
-                    })
+                    }).id(buffer.id)
                     Text(editorSaveState(buffer)).layoutPriority(1)
                 }
             }
@@ -1913,6 +2053,17 @@ struct FileRows: View {
     let nodes: [FileNode]
     var workspace: Workspace
     var nested = false
+    private func label(_ node: FileNode) -> some View {
+        let count = workspace.specificationCount(node.path)
+        return HStack(spacing: 4) {
+            Text(node.name).fixedSize(horizontal: false, vertical: true)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            Text(count.map(String.init) ?? "").monospacedDigit().foregroundStyle(.secondary)
+                .frame(width: 30, alignment: .trailing).accessibilityHidden(true)
+        }
+        .accessibilityElement(children: .combine)
+        .accessibilityValue(count.map { "\($0) matching coverage \($0 == 1 ? "entry" : "entries")" } ?? "")
+    }
     var body: some View {
         ForEach(nodes) { node in
             VStack(alignment: .leading, spacing: 0) {
@@ -1920,16 +2071,14 @@ struct FileRows: View {
                     DisclosureGroup {
                         AnyView(FileRows(nodes: node.children ?? [], workspace: workspace, nested: true))
                     } label: {
-                        Text(node.name).fixedSize(horizontal: false, vertical: true)
+                        label(node)
                     }
                     .padding(.vertical, 2)
                 } else {
                     Button {
                         Task { await workspace.open(node) }
                     } label: {
-                        Text(node.name)
-                            .fixedSize(horizontal: false, vertical: true)
-                            .frame(maxWidth: .infinity, minHeight: 23, alignment: .leading)
+                        label(node).frame(minHeight: 23)
                     }
                     .help(node.path)
                     .accessibilityIdentifier(node.path)

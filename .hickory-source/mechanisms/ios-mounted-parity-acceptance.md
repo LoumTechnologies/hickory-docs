@@ -2980,6 +2980,17 @@ final class RecordedRunUITests: XCTestCase {
         XCTAssertTrue(app.staticTexts.containing(NSPredicate(format: "label BEGINSWITH %@", "Ln 2,")).firstMatch.waitForExistence(timeout: 10))
         XCTAssertEqual(editor.value as? String, original)
         XCTAssertEqual(editor.frame, originalFrame)
+        XCTAssertEqual(coverage.value as? String, "Specification 1/2")
+        let gutter = app.buttons["Inspect specification evidence, uncovered on line 2"].firstMatch
+        XCTAssertTrue(gutter.waitForExistence(timeout: 10), app.debugDescription)
+        gutter.tap()
+        XCTAssertTrue(app.buttons["Back to coverage results"].waitForExistence(timeout: 10), app.debugDescription)
+        XCTAssertTrue(app.staticTexts.containing(NSPredicate(format: "label CONTAINS %@", "Adds a leaderboard")).firstMatch.exists)
+        app.buttons["Next passage"].tap()
+        XCTAssertTrue(app.textViews["requirements.md"].firstMatch.waitForExistence(timeout: 10), app.debugDescription)
+        XCTAssertTrue(app.staticTexts.containing(NSPredicate(format: "label BEGINSWITH %@", "Ln 3,")).firstMatch.waitForExistence(timeout: 10))
+        let retainedMetric = XCTNSPredicateExpectation(predicate: NSPredicate(format: "value == %@", "Specification 1/2"), object: coverage)
+        XCTAssertEqual(XCTWaiter.wait(for: [retainedMetric], timeout: 10), .completed)
         NSLog("HickoryUIKitParity specification-coverage-anchored-implementation")
     }
 

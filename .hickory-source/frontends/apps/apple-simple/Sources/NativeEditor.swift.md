@@ -5948,6 +5948,12 @@ The editor gutter uses the same global-coordinate resize gesture as the split
 pane. Its width grows to the left, so its translation scale is negative.
 Keep the native editor mounted rather than replacing it as the gutter moves.
 
+Coverage cues borrow the measured rows used by the existing native gutters.
+The wash layer blends with the background and does not edit attributed text.
+The minimap and line numbers keep their width as evidence changes. Place the
+textually labeled inspection button in the existing right rail, including when
+the rail needs to move the action into its floating overflow grid.
+
 <ui:copy id="simple-apple-language-preview">
 struct NativeFindPanel: View {
     @Bindable var buffer: DocumentBuffer
@@ -6090,6 +6096,7 @@ struct NativeFindPanel: View {
 
 struct LanguageEditor: View {
     var showRunTerminal: ((String) -> Void)? = nil
+    @Environment(\.colorScheme) private var colorScheme
     @State private var railWidth: CGFloat = 24
     @State private var railMaximum: CGFloat = 24
     var buffer: DocumentBuffer
@@ -6146,7 +6153,7 @@ struct LanguageEditor: View {
         #if (os(macOS) || HICKORY_IOS_RUST_EDITOR) && canImport(HickoryRustEditor)
         if usesRustEditor { return rustSnapshot?.lineCount ?? 1 }
         #endif
-        return buffer.text.filter { $0 == "\n" }.count + 1
+        return buffer.text.utf8.reduce(1) { $0 + ($1 == 10 ? 1 : 0) }
     }
     private var breakpointMarkup: InlineDebugContext? {
         guard debugger != nil, recordedDebug?.current() != false,
@@ -6159,13 +6166,16 @@ struct LanguageEditor: View {
         return markup.code[line] != nil
     }
     private func lineNumber(_ line: Int, marker: String?) -> some View {
-        ZStack {
+        let specification = buffer.specificationPassage(startingAt: line)
+        return ZStack {
             if let marker {
                 Text(marker == "refused" ? "○" : marker == "bound" ? "●" : "◌")
                     .font(.system(size: 11)).foregroundStyle(.red)
                     .frame(maxWidth: .infinity, alignment: .leading).padding(.leading, 2)
             }
-            Text(String(line + 1)).font(.system(size: 13, design: .monospaced)).foregroundStyle(.secondary)
+            Text(String(line + 1)).font(.system(size: 13, weight: specification == nil ? .regular : .semibold, design: .monospaced))
+                .foregroundStyle(.secondary)
+                .underline(specification != nil, pattern: specification?.status == "unknown" ? .dot : .solid)
                 .frame(maxWidth: .infinity, alignment: .trailing).padding(.trailing, 6)
         }.frame(maxWidth: .infinity, maxHeight: .infinity)
             .overlay(alignment: .trailing) {
@@ -6252,6 +6262,22 @@ struct LanguageEditor: View {
             }.frame(width: 24)
             lineNumbers
             sourceEditor.overlay {
+                let passages = buffer.currentSpecificationPassages
+                if !passages.isEmpty {
+                    Canvas { context, size in
+                        let wash = colorScheme == .dark
+                            ? Color(red: 0.23, green: 0.16, blue: 0.08)
+                            : Color(red: 1, green: 0.95, blue: 0.84)
+                        for row in buffer.visibleDebugLines where row.y + row.height > 0 && row.y < size.height {
+                            if passages.contains(where: { $0.first <= row.line && $0.last >= row.line }) {
+                                context.fill(Path(CGRect(x: 0, y: row.y, width: size.width, height: row.height)), with: .color(wash))
+                            }
+                        }
+                    }
+                    .blendMode(colorScheme == .dark ? .lighten : .darken).opacity(0.5)
+                    .allowsHitTesting(false).accessibilityHidden(true).clipped()
+                }
+            }.overlay {
                 // Paint stopped execution independently of selection and text styling.
                 // The source guard retires positional facts as soon as displayed bytes change.
                 Canvas { context, size in
@@ -6276,6 +6302,14 @@ struct LanguageEditor: View {
             }
             GeometryReader { geometry in
                 Canvas { context, size in
+                    let count = max(1, gutterLineCount)
+                    for passage in buffer.currentSpecificationPassages {
+                        let width: Double = passage.status == "uncovered" ? 6 : passage.status == "unknown" ? 4 : 2
+                        let top = Double(passage.first) / Double(count) * size.height
+                        let height = min(12, max(2, Double(passage.last - passage.first + 1) / Double(count) * size.height))
+                        context.fill(Path(CGRect(x: size.width - width, y: top, width: width, height: height)),
+                                     with: .color(.orange.opacity(0.85)))
+                    }
                     #if (os(macOS) || HICKORY_IOS_RUST_EDITOR) && canImport(HickoryRustEditor)
                     if usesRustEditor {
                         guard let rustSnapshot else { return }
@@ -6563,6 +6597,10 @@ struct NativeDebugRail: View {
               exactUTF8(reading.path, buffer.file.path) else { return }
         if reading.action == "tests" {
             buffer.inspectTests?(reading.line)
+        } else if reading.action.hasPrefix("specification:") {
+            guard let passage = buffer.specificationPassage(startingAt: reading.line),
+                  "specification:" + passage.status == reading.action else { return }
+            buffer.specificationInspection = .init(entry: passage.entry)
         } else {
             buffer.inspectCoverage?(reading.line)
         }
@@ -6614,6 +6652,7 @@ struct NativeDebugRail: View {
     private func actions(_ line: Int,testLines:Set<Int>,coverageLines:[Int:CoverageProjectedLine],inline:NativeInlineGutterReading) -> [String] {
         var result: [String] = []
         if recordedDebug == nil, buffer.canAuthorElements, inline.elements.contains(line) { result.append("edit-element") }
+        if let passage = buffer.specificationPassage(startingAt: line) { result.append("specification:" + passage.status) }
         if let row=coverageLines[line]{result.append("coverage:"+row.state)}
         if testLines.contains(line){result.append("tests")}
         if let comparison = buffer.gitComparison, exactUTF8(comparison.path, buffer.file.path),
@@ -6636,12 +6675,18 @@ struct NativeDebugRail: View {
     }
     private func symbol(_ action: String) -> String {
         if action.hasPrefix("coverage:"){return action=="coverage:covered" ? "circle.fill":action=="coverage:uncovered" ? "circle":"circle.lefthalf.filled"}
+        if action.hasPrefix("specification:") {
+            return action == "specification:covered" ? "checkmark" : action == "specification:uncovered" ? "exclamationmark" : "questionmark"
+        }
         if action.hasPrefix("source:") { return "chevron.left.forwardslash.chevron.right" }
         if action == "edit-element" { return "pencil" }
         switch action { case "tests":return "checklist";case "git-change":return "plus.forwardslash.minus";case "patch-comment":return "text.bubble";case "debug", "recorded-debug", "continue": return "play"; case "run", "recorded-run": return "play.fill"; case "recorded-review", "recorded-construction": return "doc.text.magnifyingglass"; case "equation": return "function"; case "output": return "text.alignleft"; case "stop": return "stop.fill"; default: return "eye" }
     }
     private func actionLabel(_ action:String,line:Int)->String {
         if action.hasPrefix("coverage:"),let row=buffer.coverageRows().first(where:{$0.line==line}) {return "Coverage \(row.state) · \(row.count.map {"count \($0)"} ?? "count unavailable") · \(row.origins.count) measured location(s)"}
+        if let status = buffer.specificationPassage(startingAt: line)?.status, action == "specification:" + status {
+            return "Inspect specification evidence, \(status)"
+        }
         if action == "git-change" { return "Inspect Git comparison" }
         if action == "edit-element" { return "Edit element" }
         if action == "patch-comment" { return "Comment on patch line" }
@@ -6659,7 +6704,7 @@ struct NativeDebugRail: View {
         let launchesProgram = action == "run" || (action == "debug" && !showsSession)
         let launchDisabled = launchesProgram && (buffer.dirty || buffer.saving)
         Button {
-            if action == "tests" || action.hasPrefix("coverage:") {
+            if action == "tests" || action.hasPrefix("coverage:") || action.hasPrefix("specification:") {
                 let reading = LineReading(action: action, line: line, path: buffer.file.path,
                                           revision: buffer.sourceEditIdentity)
 #if os(iOS)

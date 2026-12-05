@@ -74,6 +74,18 @@ struct StartupSourceObservation {
               !resourceDeleted, !isUntitledDraft, exactUTF8(entry.path, file.path) else { return nil }
         return entry.reading
     }
+    var specificationCues: (path: NativeSourceKey, baseline: UUID, passages: [NativeSpecificationPassage])?
+    var specificationInspection: NativeSpecificationInspectionRequest?
+    private(set) var specificationBaseline = UUID()
+    var currentSpecificationPassages: [NativeSpecificationPassage] {
+        guard !dirty, !resourceDeleted, let specificationCues,
+              specificationCues.baseline == specificationBaseline,
+              specificationCues.path == file.path.nativeSourceKey else { return [] }
+        return specificationCues.passages
+    }
+    func specificationPassage(startingAt line: Int) -> NativeSpecificationPassage? {
+        currentSpecificationPassages.first { $0.first == line }
+    }
     var gitComparison: GitEditorComparison?
     var gitComparisonChanges: (comparison: UUID, revision: UUID, rows: [Int: GitEditorComparison.Line]?)?
     var gitChanges: [Int: GitEditorComparison.Line]? {
@@ -147,6 +159,7 @@ struct StartupSourceObservation {
     @ObservationIgnored var base: String {
         didSet {
             savedSourceSnapshot = nil
+            if !exactUTF8(oldValue, base) { specificationBaseline = UUID() }
             refreshDirtyState()
         }
     }
@@ -680,6 +693,14 @@ struct StartupSourceObservation {
     @ObservationIgnored private var filesRefreshTicket = UUID()
     var rootFiles: [FileNode] = []
     var files: [FileNode] = []
+    var specificationMeasure = NativeSpecificationMeasure.requirements
+    var specificationVisit: NativeSpecificationPassage.Key?
+    var specificationTree: (epoch: UUID, measure: NativeSpecificationMeasure, counts: NativeSourceMap<Int>)?
+    func specificationCount(_ path: String) -> Int? {
+        guard let specificationTree, specificationTree.epoch == sourceNavigationEpoch,
+              specificationTree.measure == specificationMeasure else { return nil }
+        return specificationTree.counts[path]
+    }
     private var displayedFolder: NativeSourceKey?
     private func treeEntry(_ path: String, in nodes: [FileNode], parent: FileNode? = nil) -> (file: FileNode, parent: FileNode?)? {
         for node in nodes {
