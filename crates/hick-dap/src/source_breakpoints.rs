@@ -44,9 +44,9 @@ impl Session {
     }
 
     pub(super) async fn apply_run_to_breakpoints(
-        &self, breakpoints: &[Breakpoint], temporary: Option<u32>,
+        &self, breakpoints: &[Breakpoint], temporary: u32,
     ) -> Result<Vec<BreakpointStatus>> {
-        self.apply_for("", None, breakpoints, temporary).await
+        self.apply_for("", None, breakpoints, Some(temporary)).await
     }
 
     pub fn can_mute_breakpoints(&self) -> bool {
@@ -147,10 +147,10 @@ impl Session {
         for (source, set) in &sets {
             let held = statuses.entry(source.clone()).or_default();
             for bp in &set.breakpoints {
-                let bp = if !muted {
-                    bp
-                } else if source.is_empty() && temporary == Some(bp.line) {
+                let bp = if source.is_empty() && temporary == Some(bp.line) {
                     temporary_breakpoint.as_ref().unwrap()
+                } else if !muted {
+                    bp
                 } else {
                     held.push(BreakpointStatus {
                         line: bp.line, moved_to: None, state: BindState::Pending,

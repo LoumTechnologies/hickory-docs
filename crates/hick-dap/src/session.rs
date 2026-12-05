@@ -1313,40 +1313,19 @@ impl Session {
 
     /// Run to a document line without setting a permanent breakpoint.
     ///
-    /// The step people reach for most, and DAP has it directly — doing it by
-    /// hand (set breakpoint, continue, remove breakpoint) would race the
-    /// program.
+    /// Layer one unconditional breakpoint over the requested source set.
+    /// Other breakpoints remain active. The next stop restores the source set.
     pub async fn run_to(&self, line: u32, thread_id: i64) -> Result<()> {
         anyhow::ensure!(!self.attached, "External process source revision is unverified; source-coordinate execution is unavailable");
         let _transition = self.breakpoint_transition.lock().await;
         if self.running_to.lock().await.is_some() {
             bail!("A run-to breakpoint is still pending; wait for its stop or reconcile breakpoints");
         }
-        let (path, target) = self
-            .mapping
+        self.mapping
             .to_generated(line)
             .context("that line is prose, not code — there is nothing there to run to")?;
-        self.adapter
-            .request(
-                "gotoTargets",
-                json!({ "source": { "path": path.to_string_lossy() }, "line": target + 1 }),
-            )
-            .await
-            .ok();
-        // `gotoTargets`/`goto` JUMPS, which is not what "run to cursor"
-        // means. The portable form is a one-shot breakpoint, and DAP has no
-        // flag for that — so it is set, continued to, and removed at the next
-        // stop (see `wait_for_stop`).
-        //
-        // Layered over the asked-for set rather than sent on its own:
-        // `setBreakpoints` replaces every breakpoint in a file, so sending
-        // only this one would silently delete the ones a person put there —
-        // and they would still be drawn in the gutter, which is worse than
-        // losing them outright.
         let mut set = self.desired.lock().await.clone();
-        let present = set.iter().any(|b| b.line == line);
-        let temporary = (!present || self.breakpoints_muted()).then_some(line);
-        if !present {
+        if !set.iter().any(|bp| bp.line == line) {
             set.push(Breakpoint {
                 line,
                 condition: None,
@@ -1356,8 +1335,8 @@ impl Session {
         }
         // Retain cleanup intent before the first await that may change adapter
         // state, including partial delivery failure or task cancellation.
-        if let Some(line) = temporary { *self.running_to.lock().await = Some(line); }
-        let statuses = self.apply_run_to_breakpoints(&set, temporary).await?;
+        *self.running_to.lock().await = Some(line);
+        let statuses = self.apply_run_to_breakpoints(&set, line).await?;
         if statuses
             .iter()
             .find(|status| status.line == line)

@@ -66,12 +66,14 @@ class Program
     static decimal LineTotal(int quantity, decimal unitPrice)
     {
         decimal subtotal = quantity * unitPrice;
+        subtotal += 1;
         return subtotal;
     }
 
     static void Main()
     {
         System.Console.WriteLine(LineTotal(3, 1.25m));
+        System.Console.WriteLine(LineTotal(4, 1.25m));
     }
 }
 </hick:file>
@@ -146,6 +148,8 @@ fn have(program: &str) -> bool {
 </storycode:copy>
 <a id="f-095fece59d06-a_breakpoint_on_a_csharp_document_line_stops_inside_the_assembly"></a>
 ### `a_breakpoint_on_a_csharp_document_line_stops_inside_the_assembly`
+
+The live test also runs toward a conditional breakpoint in the Markdown document. It observes an intervening breakpoint, continues through the restored conditional target, and then runs to the target during the program’s second call.
 
 <storycode:copy id="f-095fece59d06-a_breakpoint_on_a_csharp_document_line_stops_inside_the_assembly">
 #[tokio::test(flavor = "multi_thread")]
@@ -271,6 +275,34 @@ async fn a_breakpoint_on_a_csharp_document_line_stops_inside_the_assembly() {
         Some(hick_dap::BindState::Bound),
         "the breakpoint never left `pending` even though the program stopped on it: {settled:?}"
     );
+
+    // The target already has a conditional breakpoint that cannot fire. The
+    // temporary unconditional target must be cleared even when another stop wins.
+    assert!(session.capabilities().conditional_breakpoints);
+    let target = SUBTOTAL_LINE + 2;
+    let conditional = Breakpoint {
+        line: target,
+        condition: Some("quantity < 0".into()),
+        hit_condition: None,
+        log_message: None,
+    };
+    let intervening = Breakpoint { line: SUBTOTAL_LINE + 1, ..breakpoints[0].clone() };
+    session.set_breakpoints(&[breakpoints[0].clone(), intervening, conditional.clone()]).await.unwrap();
+    session.run_to(target, stopped.thread_id).await.expect("run to the document return line");
+    let stop_line = || async {
+        let stop = session.wait_for_stop(Duration::from_secs(10)).await.unwrap().expect("program stopped");
+        let stack = session.stack(stop.thread_id).await.unwrap();
+        (stop.thread_id, stack[0].line)
+    };
+    let (thread, line) = stop_line().await;
+    assert_eq!(line, Some(SUBTOTAL_LINE + 1), "the intervening breakpoint stops first");
+    session.step(hick_dap::Step::Continue, thread, None).await.unwrap();
+    let (thread, line) = stop_line().await;
+    assert_eq!(line, Some(SUBTOTAL_LINE), "continuing past the conditional target reaches the second call");
+    session.set_breakpoints(&[breakpoints[0].clone(), conditional]).await.unwrap();
+    session.run_to(target, thread).await.unwrap();
+    let (_, line) = stop_line().await;
+    assert_eq!(line, Some(target), "Run to Cursor overrides the false condition for this resume");
 }
 </storycode:copy>
 

@@ -62,6 +62,8 @@ user set while retaining only the user's actual wishes for cleanup.
 Receipt authority is independently suspended by the
 engine while delivery can partially affect the adapter.
 
+Run to Cursor delivers an unconditional breakpoint for the target line even if the saved intention there has a condition, hit count, or log message. The overlay lives in the adapter delivery path so edits to saved intentions can be applied while it remains active. The next stop restores the latest intentions, including when an intervening breakpoint stops execution first.
+
 <storycode:copy id="f-41b419af990c-impl-Session">
 impl Session {
     pub async fn set_breakpoints(
@@ -89,9 +91,9 @@ impl Session {
     }
 
     pub(super) async fn apply_run_to_breakpoints(
-        &self, breakpoints: &[Breakpoint], temporary: Option<u32>,
+        &self, breakpoints: &[Breakpoint], temporary: u32,
     ) -> Result<Vec<BreakpointStatus>> {
-        self.apply_for("", None, breakpoints, temporary).await
+        self.apply_for("", None, breakpoints, Some(temporary)).await
     }
 
     pub fn can_mute_breakpoints(&self) -> bool {
@@ -192,10 +194,10 @@ impl Session {
         for (source, set) in &sets {
             let held = statuses.entry(source.clone()).or_default();
             for bp in &set.breakpoints {
-                let bp = if !muted {
-                    bp
-                } else if source.is_empty() && temporary == Some(bp.line) {
+                let bp = if source.is_empty() && temporary == Some(bp.line) {
                     temporary_breakpoint.as_ref().unwrap()
+                } else if !muted {
+                    bp
                 } else {
                     held.push(BreakpointStatus {
                         line: bp.line, moved_to: None, state: BindState::Pending,
