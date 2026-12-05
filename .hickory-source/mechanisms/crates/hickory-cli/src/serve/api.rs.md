@@ -930,7 +930,7 @@ pub async fn project_packages(
     let (workspace, inventory) = inspect_project_manifest(state, query, hick_plugins::project_packages).await?;
     Ok(Json(json!({
         "workspace_id": workspace, "packages": inventory.packages, "restore": inventory.restore,
-        "manifest_hash": inventory.manifest_hash, "can_restore": inventory.can_restore, "can_edit": inventory.can_edit,
+        "manifest_hash": inventory.manifest_hash, "can_restore": inventory.can_restore, "can_check_updates": inventory.can_check_updates, "can_edit": inventory.can_edit,
         "shared_versions": inventory.shared_versions,
     })))
 }
@@ -979,6 +979,13 @@ pub async fn restore_project_packages(
     Json(request): Json<GuardedManifestCommand>,
 ) -> ApiResult<Json<Value>> {
     start_manifest_command(state, request, "Restore packages", hick_plugins::project_package_restore)
+}
+
+pub async fn check_project_package_updates(
+    State(state): State<LocalState>,
+    Json(request): Json<GuardedManifestCommand>,
+) -> ApiResult<Json<Value>> {
+    start_manifest_command(state, request, "Check for package updates", hick_plugins::project_package_check_updates)
 }
 
 #[derive(serde::Deserialize)]

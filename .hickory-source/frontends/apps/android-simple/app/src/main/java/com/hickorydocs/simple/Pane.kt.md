@@ -3007,31 +3007,33 @@ patch. The existing source draft review owns Apply, workspace Undo and Save.
                 val result = reading
                 if (result == null) Text(failure ?: "Reading packages…", fontSize = 12.sp)
                 else {
-                    if (result.restoreHash != null && engine != null && identity != null) {
-                        TextButton(enabled = !restorePending && !restoreAttempted, onClick = {
-                            restorePending = true
-                            restoreAttempted = true
-                            restoreError = null
-                            scope.launch {
-                                try {
-                                    val id = engine.restoreProjectPackages(node.path, identity, result)
-                                    if (workspace.engine === engine && engine.sourceWorkspaceID == identity) {
-                                        workspace.terminal.id = id
-                                        workspace.terminal.error = ""
-                                        workspace.show("terminal")
-                                        open = false
+                    if (engine != null && identity != null) {
+                        NativePackageCommand.entries.filter { result.commandHash(it) != null }.forEach { action ->
+                            TextButton(enabled = !restorePending && !restoreAttempted, onClick = {
+                                restorePending = true
+                                restoreAttempted = true
+                                restoreError = null
+                                scope.launch {
+                                    try {
+                                        val id = engine.restoreProjectPackages(node.path, identity, result, action)
+                                        if (workspace.engine === engine && engine.sourceWorkspaceID == identity) {
+                                            workspace.terminal.id = id
+                                            workspace.terminal.error = ""
+                                            workspace.show("terminal")
+                                            open = false
+                                        }
+                                    } catch (error: kotlinx.coroutines.CancellationException) {
+                                        throw error
+                                    } catch (error: Exception) {
+                                        if (workspace.engine === engine && engine.sourceWorkspaceID == identity) {
+                                            restoreError = error.message ?: "Could not start the package command."
+                                        }
+                                    } finally {
+                                        restorePending = false
                                     }
-                                } catch (error: kotlinx.coroutines.CancellationException) {
-                                    throw error
-                                } catch (error: Exception) {
-                                    if (workspace.engine === engine && engine.sourceWorkspaceID == identity) {
-                                        restoreError = error.message ?: "Could not confirm package restore."
-                                    }
-                                } finally {
-                                    restorePending = false
                                 }
-                            }
-                        }) { Text(if (restorePending) "Starting restore…" else "Restore packages") }
+                            }) { Text(action.title) }
+                        }
                         restoreError?.let { Text(it, fontSize = 12.sp) }
                     }
                     if (result.editHash != null && engine != null && identity != null && open) {

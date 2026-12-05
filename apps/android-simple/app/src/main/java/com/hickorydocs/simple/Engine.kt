@@ -63,6 +63,11 @@ data class NativePackageID(val target: String?, val name: String, val version: S
 
 data class NativePackageDependency(val name: String, val requirement: String?, val resolved: NativePackageID?)
 
+enum class NativePackageCommand(val route: String, val title: String) {
+    RESTORE("restore", "Restore packages"),
+    CHECK_UPDATES("check-updates", "Check for package updates"),
+}
+
 data class NativePackageReading(
     val declared: List<NativePackageDeclaration>,
     val restored: Map<NativePackageID, List<NativePackageDependency>>,
@@ -71,7 +76,13 @@ data class NativePackageReading(
     val restoreNotice: String?,
     val restoreHash: String?,
     val editHash: String?,
-)
+    val updatesHash: String?,
+) {
+    fun commandHash(action: NativePackageCommand): String? = when (action) {
+        NativePackageCommand.RESTORE -> restoreHash
+        NativePackageCommand.CHECK_UPDATES -> updatesHash
+    }
+}
 
 internal fun decodeNativePackages(wire: JSONObject, workspace: String): NativePackageReading {
     check(wire.opt("workspace_id") == workspace) { "The workspace changed. Reopen Packages." }
@@ -106,7 +117,8 @@ internal fun decodeNativePackages(wire: JSONObject, workspace: String): NativePa
     val manifestHash = wire.optional("manifest_hash")?.takeIf { it.matches(Regex("[a-f0-9]{64}")) }
     return NativePackageReading(declared, restored, requiredBy, source, notice,
         manifestHash.takeIf { wire.opt("can_restore") == true },
-        manifestHash.takeIf { wire.opt("can_edit") == true })
+        manifestHash.takeIf { wire.opt("can_edit") == true },
+        manifestHash.takeIf { wire.opt("can_check_updates") == true })
 }
 
 internal fun decodeNativePackageEdit(wire: JSONObject, workspace: String, hash: String): Pair<String, String> {
@@ -384,17 +396,18 @@ class Engine(address: String) {
         return reading
     }
 
-    suspend fun restoreProjectPackages(path: String, workspace: String, reading: NativePackageReading): String {
+    suspend fun restoreProjectPackages(path: String, workspace: String, reading: NativePackageReading,
+                                       action: NativePackageCommand = NativePackageCommand.RESTORE): String {
         check(sourceWorkspaceID == workspace) { "The workspace changed. Reopen Packages." }
-        val hash = checkNotNull(reading.restoreHash) { "Restore is unavailable for this saved manifest." }
+        val hash = checkNotNull(reading.commandHash(action)) { "This package action is unavailable for the saved manifest." }
         val body = JSONObject().put("manifest", path).put("workspace_id", workspace).put("manifest_hash", hash)
         // Stream the body so the transport cannot replay a buffered POST.
-        val result = exchange("POST", "/api/project-packages/restore", writeBody = { it.write(body.toString()) }) { _, stream ->
+        val result = exchange("POST", "/api/project-packages/${action.route}", writeBody = { it.write(body.toString()) }) { _, stream ->
             JSONObject(stream.bufferedReader(Charsets.UTF_8).use { it.readText() })
         }
-        check(sourceWorkspaceID == workspace) { "The workspace changed after the restore request." }
+        check(sourceWorkspaceID == workspace) { "The workspace changed after the package request." }
         val id = result.getString("id")
-        check(id.matches(Regex("term-[a-f0-9]{32}"))) { "The restore response had no valid terminal." }
+        check(id.matches(Regex("term-[a-f0-9]{32}"))) { "The package command returned no valid terminal." }
         return id
     }
 

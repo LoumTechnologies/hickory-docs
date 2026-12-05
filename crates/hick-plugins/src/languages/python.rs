@@ -35,6 +35,7 @@ pub static PLUGIN: Plugin = Plugin {
             read: pyproject_dependencies,
             read_restore: |_| Some(uv_locked_packages),
             restore_command: uv_restore_command,
+            check_updates: None,
             shared_versions: None,
             edit: |_| Some(edit_pyproject_dependency),
         },

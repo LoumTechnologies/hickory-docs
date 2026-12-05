@@ -43,6 +43,7 @@ pub static PLUGIN: Plugin = Plugin {
             read: package_references,
             read_restore: |path| (!is_central_package_file(path)).then_some(restored_packages),
             restore_command: package_restore_command,
+            check_updates: Some(package_updates_command),
             shared_versions: Some(central_package_file),
             edit: |_| Some(edit_package_reference),
         },
@@ -482,6 +483,13 @@ fn package_restore_command(_: &Path, path: &Path, _: &str)
 {
     if is_central_package_file(path) { return Ok(None) }
     restore_with_manifest(path, &["dotnet", "restore"]).map(Some)
+}
+
+fn package_updates_command(_: &Path, path: &Path, _: &str)
+    -> anyhow::Result<Option<ManifestCommand>>
+{
+    if is_central_package_file(path) { return Ok(None); }
+    restore_with_manifest(path, &["dotnet", "package", "list", "--outdated", "--no-restore", "--project"]).map(Some)
 }
 
 fn package_element(path: &std::path::Path) -> &'static str {
@@ -1111,8 +1119,19 @@ mod source_scope_tests {
         let crate::ManifestCommand { cwd, argv, .. } = crate::project_package_restore(&root, manifest, &reading.manifest_hash).unwrap();
         assert_eq!(cwd, root);
         assert_eq!(argv, ["dotnet", "restore", project.to_str().unwrap()]);
+        assert!(reading.can_check_updates);
+        let updates = crate::project_package_check_updates(&root, manifest, &reading.manifest_hash).unwrap();
+        assert_eq!(updates.cwd, root);
+        assert_eq!(updates.argv, ["dotnet", "package", "list", "--outdated", "--no-restore", "--project",
+            project.to_str().unwrap()]);
+        let central = std::path::Path::new("Directory.Packages.props");
+        std::fs::write(root.join(central), "<Project />").unwrap();
+        let shared = crate::project_packages(&root, central).unwrap();
+        assert!(!shared.can_check_updates);
+        assert!(crate::project_package_check_updates(&root, central, &shared.manifest_hash).is_err());
         std::fs::write(project, "<Project> </Project>").unwrap();
         assert!(crate::project_package_restore(&root, manifest, &reading.manifest_hash).is_err());
+        assert!(crate::project_package_check_updates(&root, manifest, &reading.manifest_hash).is_err());
     }
 
     #[test]

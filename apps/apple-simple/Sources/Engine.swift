@@ -15,6 +15,18 @@ struct FileNode: Codable, Identifiable {
 }
 // Saved dependency links inherit the parent's target. A package's source
 // distinguishes otherwise identical Cargo packages in the same lockfile.
+enum NativePackageCommand: String, CaseIterable {
+    case restore
+    case checkUpdates = "check-updates"
+
+    var title: String {
+        switch self {
+        case .restore: return "Restore packages"
+        case .checkUpdates: return "Check for package updates"
+        }
+    }
+}
+
 struct NativePackageReading: Decodable {
     struct Declaration: Decodable {
         let name: String
@@ -56,6 +68,7 @@ struct NativePackageReading: Decodable {
     let restore: Restore?
     let manifest_hash: String?
     let can_restore: Bool?
+    let can_check_updates: Bool?
     let can_edit: Bool?
 
     private var checkedManifestHash: String? {
@@ -65,6 +78,13 @@ struct NativePackageReading: Decodable {
     }
 
     var restoreHash: String? { can_restore == true ? checkedManifestHash : nil }
+
+    func commandHash(_ action: NativePackageCommand) -> String? {
+        switch action {
+        case .restore: return restoreHash
+        case .checkUpdates: return can_check_updates == true ? checkedManifestHash : nil
+        }
+    }
     var editHash: String? { can_edit == true ? checkedManifestHash : nil }
 
     func editRequest(manifest: String, workspace: String, name: String, version: String?) throws -> [String: Any] {
@@ -77,12 +97,12 @@ struct NativePackageReading: Decodable {
         return ["manifest": manifest, "workspace_id": workspace, "manifest_hash": editHash, "change": change]
     }
 
-    func restoreRequest(manifest: String, workspace: String) throws -> [String: String] {
+    func restoreRequest(manifest: String, workspace: String, action: NativePackageCommand = .restore) throws -> [String: String] {
         guard exactUTF8(workspace_id, workspace) else {
             throw EngineError(message: "The workspace changed. Reopen Packages.")
         }
-        guard let restoreHash else { throw EngineError(message: "Restore is unavailable for this saved manifest.") }
-        return ["manifest": manifest, "workspace_id": workspace, "manifest_hash": restoreHash]
+        guard let hash = commandHash(action) else { throw EngineError(message: "This package action is unavailable for the saved manifest.") }
+        return ["manifest": manifest, "workspace_id": workspace, "manifest_hash": hash]
     }
 }
 
@@ -437,12 +457,12 @@ struct Engine {
         return reading
     }
 
-    func restoreProjectPackages(_ path: String, workspace: String, reading: NativePackageReading) async throws -> String {
-        let body = try reading.restoreRequest(manifest: path, workspace: workspace)
-        let terminal: TerminalOpened = try await request("POST", "/api/project-packages/restore", body: body)
+    func startPackageCommand(_ path: String, workspace: String, reading: NativePackageReading, action: NativePackageCommand) async throws -> String {
+        let body = try reading.restoreRequest(manifest: path, workspace: workspace, action: action)
+        let terminal: TerminalOpened = try await request("POST", "/api/project-packages/" + action.rawValue, body: body)
         guard terminal.id.utf8.count == 37,
               terminal.id.range(of: "^term-[0-9a-f]{32}$", options: .regularExpression) != nil else {
-            throw EngineError(message: "The restore response had no valid terminal.")
+            throw EngineError(message: "The package command returned no valid terminal.")
         }
         return terminal.id
     }

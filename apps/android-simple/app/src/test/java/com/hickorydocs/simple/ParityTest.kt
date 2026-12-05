@@ -39,14 +39,17 @@ class ParityTest {
             exchange.responseBody.use { it.write(bytes) }
         }
         val inventory = JSONObject().put("workspace_id", workspace).put("manifest_hash", hash)
-            .put("can_restore", true).put("packages", org.json.JSONArray())
+            .put("can_restore", true).put("can_check_updates", true).put("packages", org.json.JSONArray())
         server.createContext("/api/files") {
             respond(it, JSONObject().put("root", "fixture").put("workspace_id", workspace).put("tree", org.json.JSONArray()))
         }
         server.createContext("/api/project-packages") { respond(it, inventory) }
-        server.createContext("/api/project-packages/restore") {
-            requests.add(JSONObject(it.requestBody.bufferedReader().use { body -> body.readText() }))
-            respond(it, JSONObject().put("id", terminal))
+        for (action in NativePackageCommand.entries) {
+            server.createContext("/api/project-packages/${action.route}") {
+                requests.add(JSONObject(it.requestBody.bufferedReader().use { body -> body.readText() })
+                    .put("observed_route", it.requestURI.path))
+                respond(it, JSONObject().put("id", terminal))
+            }
         }
         server.start()
         try {
@@ -63,6 +66,16 @@ class ParityTest {
             assertEquals(manifest, post.getString("manifest"))
             assertEquals(workspace, post.getString("workspace_id"))
             assertEquals(hash, post.getString("manifest_hash"))
+            assertTrue(runCatching {
+                engine.restoreProjectPackages(manifest, workspace, reading.copy(updatesHash = null), NativePackageCommand.CHECK_UPDATES)
+            }.isFailure)
+            assertTrue(requests.isEmpty())
+            assertEquals(terminal, engine.restoreProjectPackages(manifest, workspace, reading, NativePackageCommand.CHECK_UPDATES))
+            val update = requests.remove()
+            assertEquals("/api/project-packages/check-updates", update.getString("observed_route"))
+            assertEquals(manifest, update.getString("manifest"))
+            assertEquals(workspace, update.getString("workspace_id"))
+            assertEquals(hash, update.getString("manifest_hash"))
         } finally {
             server.stop(0)
         }

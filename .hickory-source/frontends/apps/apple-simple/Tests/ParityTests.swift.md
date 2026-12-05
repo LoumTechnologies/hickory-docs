@@ -140,9 +140,9 @@ final class ParityTests: XCTestCase {
         let workspace = "workspace"
         let manifest = "nested/My App.csproj"
         let hash = String(repeating: "a", count: 64)
-        func decode(hash: String, canRestore: Bool) throws -> NativePackageReading {
+        func decode(hash: String, canRestore: Bool, canCheckUpdates: Bool = false) throws -> NativePackageReading {
             let data = try JSONSerialization.data(withJSONObject: [
-                "workspace_id": workspace, "manifest_hash": hash, "can_restore": canRestore, "packages": [String]()
+                "workspace_id": workspace, "manifest_hash": hash, "can_restore": canRestore, "can_check_updates": canCheckUpdates, "packages": [String]()
             ])
             return try JSONDecoder().decode(NativePackageReading.self, from: data)
         }
@@ -152,6 +152,10 @@ final class ParityTests: XCTestCase {
         XCTAssertThrowsError(try reading.restoreRequest(manifest: manifest, workspace: "other"))
         XCTAssertThrowsError(try decode(hash: hash, canRestore: false).restoreRequest(manifest: manifest, workspace: workspace))
         XCTAssertThrowsError(try decode(hash: "invalid", canRestore: true).restoreRequest(manifest: manifest, workspace: workspace))
+        XCTAssertThrowsError(try reading.restoreRequest(manifest: manifest, workspace: workspace, action: .checkUpdates))
+        let canCheck = try decode(hash: hash, canRestore: false, canCheckUpdates: true)
+        XCTAssertEqual(try canCheck.restoreRequest(manifest: manifest, workspace: workspace, action: .checkUpdates),
+                       ["manifest": manifest, "workspace_id": workspace, "manifest_hash": hash])
     }
 
     func testSavedPackageEditValidatesItsPreimageAndWorkspace() throws {

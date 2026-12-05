@@ -45,6 +45,7 @@ pub static PLUGIN: Plugin = Plugin {
             read: cargo_dependencies,
             read_restore: |_| Some(cargo_locked_packages),
             restore_command: |_, path, _| restore_with_manifest(path, &["cargo", "fetch", "--manifest-path"]).map(Some),
+            check_updates: None,
             shared_versions: None,
             edit: |_| Some(edit_cargo_dependency),
         },

@@ -172,6 +172,13 @@ after opening the popover and observed refusal without restore artifacts.
 Reopening and restoring completed a real NuGet restore in the terminal,
 produced assets, and preserved the project file bytes.
 
+For .NET projects, **Check for package updates** uses the saved graph and the
+configured NuGet feeds. It runs the .NET 10 SDK's outdated-package command in
+Terminal and skips restore. Shared package-version files keep their edit
+actions, since a project supplies the graph needed to check versions. The
+update check uses the same workspace and saved-manifest guard as restore.
+
+
 The package popover can prepare an add, version change, or removal for an
 unambiguous direct declaration. The provider returns a manifest proposal
 against the saved fingerprint, and the workspace change preview applies it

@@ -272,6 +272,7 @@ pub struct ProjectPackageInventory {
     pub restore: Option<PackageRestoreReading>,
     pub manifest_hash: String,
     pub can_restore: bool,
+    pub can_check_updates: bool,
     pub can_edit: bool,
     pub shared_versions: Option<String>,
 }
@@ -328,6 +329,7 @@ pub enum Interface {
         read: fn(&Path, &str) -> anyhow::Result<Vec<ProjectPackage>>,
         read_restore: fn(&Path) -> Option<PackageRestoreReader>,
         restore_command: PackageRestoreCommand,
+        check_updates: Option<PackageRestoreCommand>,
         shared_versions: Option<fn(&Path, &Path) -> Option<std::path::PathBuf>>,
         edit: fn(&Path) -> Option<PackageEditPlanner>,
     },
@@ -849,7 +851,7 @@ pub fn project_packages(root: &Path, manifest: &Path) -> anyhow::Result<ProjectP
     let (relative, source) = read_project_manifest(&root, manifest)?;
     let extension = manifest_extension(&relative);
     let mut readers = project_package_readers(&relative);
-    let Some(Interface::ProjectPackages { read, read_restore, restore_command, shared_versions, edit, .. }) = readers.next() else {
+    let Some(Interface::ProjectPackages { read, read_restore, restore_command, check_updates, shared_versions, edit, .. }) = readers.next() else {
         anyhow::bail!("No package declaration reader for .{extension}");
     };
     anyhow::ensure!(readers.next().is_none(), "Several providers claim .{extension} package declarations");
@@ -871,6 +873,7 @@ pub fn project_packages(root: &Path, manifest: &Path) -> anyhow::Result<ProjectP
         restore,
         manifest_hash: format!("{:x}", Sha256::digest(source.as_bytes())),
         can_restore,
+        can_check_updates: check_updates.is_some_and(|plan| matches!(plan(&root, &path, &source), Ok(Some(_)))),
         can_edit: edit(&path).is_some(),
         shared_versions: shared_versions.and_then(|find| find(&root, &path))
             .filter(|path| path.is_file() && path.canonicalize().ok().as_ref() == Some(path))
@@ -910,25 +913,43 @@ pub fn project_package_restore(
     manifest: &Path,
     expected_hash: &str,
 ) -> anyhow::Result<ManifestCommand> {
+    project_package_command(root, manifest, expected_hash, |restore, _| Some(restore))
+}
+
+pub fn project_package_check_updates(
+    root: &Path,
+    manifest: &Path,
+    expected_hash: &str,
+) -> anyhow::Result<ManifestCommand> {
+    project_package_command(root, manifest, expected_hash, |_, check_updates| check_updates)
+}
+
+fn project_package_command(
+    root: &Path,
+    manifest: &Path,
+    expected_hash: &str,
+    select: impl FnOnce(PackageRestoreCommand, Option<PackageRestoreCommand>) -> Option<PackageRestoreCommand>,
+) -> anyhow::Result<ManifestCommand> {
     use sha2::{Digest, Sha256};
     let root = root.canonicalize()?;
     let (relative, source) = read_project_manifest(&root, manifest)?;
     anyhow::ensure!(
         format!("{:x}", Sha256::digest(source.as_bytes())) == expected_hash,
-        "The saved project changed. Reopen the package list before restoring."
+        "The saved project changed. Reopen the package list before starting the command."
     );
     let extension = manifest_extension(&relative);
     let mut readers = project_package_readers(&relative);
-    let Some(Interface::ProjectPackages { restore_command, .. }) = readers.next() else {
-        anyhow::bail!("No restore command is available for .{extension}");
+    let Some(Interface::ProjectPackages { restore_command, check_updates, .. }) = readers.next() else {
+        anyhow::bail!("No package command is available for .{extension}");
     };
-    anyhow::ensure!(readers.next().is_none(), "Several providers claim .{extension} package restore");
+    anyhow::ensure!(readers.next().is_none(), "Several providers claim .{extension} package commands");
     let path = root.join(&relative);
-    let command = restore_command(&root, &path, &source)?
-        .ok_or_else(|| anyhow::anyhow!("Choose a project file that supports package restore"))?;
+    let unavailable = || anyhow::anyhow!("This project does not support the selected package command");
+    let plan = select(*restore_command, *check_updates).ok_or_else(unavailable)?;
+    let command = plan(&root, &path, &source)?.ok_or_else(unavailable)?;
     let cwd = &command.cwd;
     anyhow::ensure!(cwd.starts_with(&root) && cwd.is_dir() && cwd.canonicalize()? == *cwd && !command.argv.is_empty(),
-        "Restore must use a command and an ordinary working directory inside the workspace");
+        "Package commands must use an ordinary working directory inside the workspace");
     Ok(command)
 }
 

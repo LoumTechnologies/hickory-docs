@@ -2323,12 +2323,12 @@ private struct FilePackagesButton: View {
                                    restorePending: restorePending,
                                    restoreAttempted: restoreAttempted,
                                    restoreError: restoreError,
-                                   restore: restore, close: { open = false })
+                                   startCommand: startCommand, close: { open = false })
                     .presentationCompactAdaptation(.popover)
             }
     }
 
-    @MainActor private func restore(_ reading: NativePackageReading) {
+    @MainActor private func startCommand(_ reading: NativePackageReading, action: NativePackageCommand) {
         guard !restorePending, !restoreAttempted, let engine = workspace.engine,
               let identity = workspace.sourceWorkspaceID, exactUTF8(reading.workspace_id, identity) else { return }
         let epoch = workspace.sourceNavigationEpoch
@@ -2343,7 +2343,7 @@ private struct FilePackagesButton: View {
             }
             guard isCurrent() else { return }
             do {
-                let id = try await engine.restoreProjectPackages(node.path, workspace: identity, reading: reading)
+                let id = try await engine.startPackageCommand(node.path, workspace: identity, reading: reading, action: action)
                 guard isCurrent() else { return }
                 workspace.terminal.id = id
                 workspace.terminal.error = ""
@@ -2363,7 +2363,7 @@ private struct FilePackageReading: View {
     let restorePending: Bool
     let restoreAttempted: Bool
     let restoreError: String?
-    let restore: (NativePackageReading) -> Void
+    let startCommand: (NativePackageReading, NativePackageCommand) -> Void
     let close: () -> Void
     @State private var reading: NativePackageReading?
     @State private var failure: String?
@@ -2374,11 +2374,11 @@ private struct FilePackageReading: View {
         VStack(alignment: .leading) {
             Text(node.name).font(.headline)
             if let reading {
-                if reading.restoreHash != nil {
-                    Button(restorePending ? "Starting restore…" : "Restore packages") { restore(reading) }
+                ForEach(NativePackageCommand.allCases.filter { reading.commandHash($0) != nil }, id: \.self) { action in
+                    Button(action.title) { startCommand(reading, action) }
                         .disabled(restorePending || restoreAttempted)
-                    if let restoreError { Text(restoreError).font(.caption) }
                 }
+                if let restoreError { Text(restoreError).font(.caption) }
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: 6) {
                         if reading.editHash != nil {
