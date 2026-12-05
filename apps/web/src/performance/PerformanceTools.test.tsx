@@ -30,7 +30,7 @@ it("discovers a saved project profile and loads its finished report", async () =
   vi.mocked(request).mockImplementation(async (_method, _path, body) => {
     const { action, path } = body as { action: string; path?: string };
     switch (action) {
-      case "inspect": return { profiles: path === "src/Program.cs" ? { [profile]: { accepts_arguments: true } } : {} } as never;
+      case "inspect": return { profiles: path === "src/Program.cs" ? { [profile]: { accepts_arguments: true, configurations: ["Debug", "Release"] } } : {} } as never;
       case "list": return { runs: [current] } as never;
       default: return current as never;
     }
@@ -38,11 +38,12 @@ it("discovers a saved project profile and loads its finished report", async () =
   render(<PerformancePanel initialPath="src/Program.cs" close={() => {}} />);
   await waitFor(() => expect(document.querySelector("datalist option")?.getAttribute("value")).toBe(profile));
   fireEvent.change(screen.getByLabelText("Native collector profile"), { target: { value: profile } });
+  fireEvent.change(screen.getByLabelText("Profiling build configuration"), { target: { value: "Release" } });
   fireEvent.change(screen.getByLabelText("Application arguments (one per line)"), { target: { value: "--scenario\nheavy {run}" } });
   fireEvent.click(screen.getByRole("button", { name: "Run profiler profile" }));
   expect(await screen.findByText("dotnet-trace · running · historical source")).toBeTruthy();
   expect(request).toHaveBeenCalledWith("POST", "/api/performance", expect.objectContaining({
-    action: "run", path: "src/Program.cs", profile, arguments: ["--scenario", "heavy {run}"],
+    action: "run", path: "src/Program.cs", profile, configuration: "Release", arguments: ["--scenario", "heavy {run}"],
   }));
 
   current = finished;
@@ -87,7 +88,7 @@ it("opens a project file's performance panel without launching the profile", asy
   const profile = ".NET sampling: src/Example.csproj";
   vi.mocked(request).mockClear();
   vi.mocked(request).mockImplementation(async (_method, _path, body) =>
-    ((body as { action: string }).action === "inspect" ? { profiles: { [profile]: { accepts_arguments: true } } } : { runs: [] }) as never);
+    ((body as { action: string }).action === "inspect" ? { profiles: { [profile]: { accepts_arguments: true, configurations: ["Debug", "Release"] } } } : { runs: [] }) as never);
   render(<PerformanceTools contextual path={path} />);
   fireEvent.click(screen.getByRole("button", { name: `Profile ${path}` }));
   expect(await screen.findByRole("dialog", { name: "Performance profiles" })).toBeTruthy();

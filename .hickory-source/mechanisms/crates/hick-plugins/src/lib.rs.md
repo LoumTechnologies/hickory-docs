@@ -748,6 +748,7 @@ pub struct ProjectProfiler {
     pub format: &'static str,
     pub report_name: &'static str,
     pub frameworks: fn(&str) -> Vec<String>,
+    pub configurations: &'static [&'static str],
     pub artifact_argument: fn(&Path) -> anyhow::Result<String>,
 }
 

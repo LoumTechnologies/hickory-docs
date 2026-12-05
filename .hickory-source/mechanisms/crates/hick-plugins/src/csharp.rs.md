@@ -126,6 +126,7 @@ pub(crate) const fn managed_profiler(extension: &'static str) -> Interface {
         format: "speedscope",
         report_name: "trace.speedscope.json",
         frameworks: declared_launch_frameworks,
+        configurations: &["Debug", "Release"],
         artifact_argument: managed_profile_artifact,
     })
 }

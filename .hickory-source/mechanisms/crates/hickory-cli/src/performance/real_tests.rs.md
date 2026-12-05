@@ -231,6 +231,7 @@ async fn dotnet_collector_preserves_sampled_scopes_and_unresolved_symbols() {
     sample_dotnet_app("csproj", "cs", "", &["--scenario", "heavy {run}"], r#"
 using System;
 class App {
+    [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]
     static double Hot(int n) { double total = 0; for (int i = 0; i < n; i++) total += Math.Sqrt(i); return total; }
     static void Main(string[] args) {
         if (args.Length != 2 || args[0] != "--scenario" || args[1] != "heavy {run}") Environment.Exit(42);
@@ -306,9 +307,10 @@ async fn sample_dotnet_app(project_extension: &str, source_extension: &str, proj
         .await
         .unwrap();
     assert_eq!(inspect["profiles"][&profile]["collector"], "dotnet-trace");
+    let configuration = (project_extension == "csproj").then_some("Release");
     let start = dispatch(
         &root,
-        req(json!({"action":"run","path":path,"profile":profile,"arguments":arguments})),
+        req(json!({"action":"run","path":path,"profile":profile,"arguments":arguments,"configuration":configuration})),
     )
     .await
     .unwrap();
@@ -330,11 +332,15 @@ async fn sample_dotnet_app(project_extension: &str, source_extension: &str, proj
             .all(|r| r["total_calls"].is_null())
     );
     if project_extension == "csproj" {
+        let argv = run["environment"]["launch"]["argv"].as_array().unwrap();
+        assert!(argv.iter().any(|arg| arg.as_str().is_some_and(|arg| {
+            Path::new(arg).ends_with(Path::new("bin/Release/net10.0/App.dll"))
+        })), "{argv:?}");
         // An edit changes the source revision without changing how we run the workload.
         std::fs::write(root.join(&path), format!("{source}\n// subsequent revision\n")).unwrap();
         let next = dispatch(
             &root,
-            req(json!({"action":"run","path":path,"profile":profile,"arguments":arguments})),
+            req(json!({"action":"run","path":path,"profile":profile,"arguments":arguments,"configuration":configuration})),
         )
         .await
         .unwrap();

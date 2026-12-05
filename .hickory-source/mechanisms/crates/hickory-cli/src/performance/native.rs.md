@@ -31,6 +31,8 @@ pub(super) struct Profile {
     pub finish: Vec<String>,
     #[serde(skip_deserializing)]
     pub accepts_arguments: bool,
+    #[serde(skip_deserializing, skip_serializing_if = "Vec::is_empty")]
+    pub configurations: Vec<&'static str>,
     #[serde(skip)]
     build: Option<ProjectBuild>,
 }
@@ -52,6 +54,7 @@ pub(super) struct Plan {
     profile: Profile,
     report: PathBuf,
     arguments: Vec<String>,
+    configuration: Option<String>,
 }
 </storycode:copy>
 <a id="f-7c2a7d2033c5-Sessions"></a>
@@ -157,6 +160,7 @@ pub(super) fn config(root: &Path, project: &Path, request_path: &str) -> Result<
                     version_argv: recipe.version_argv.iter().map(|arg| (*arg).into()).collect(),
                     finish: vec![],
                     accepts_arguments: true,
+                    configurations: recipe.configurations.to_vec(),
                     build: Some(ProjectBuild {
                         language,
                         manifest: path.clone(),
@@ -208,6 +212,10 @@ pub(super) fn plan(
         request.arguments.iter().all(|argument| !argument.contains('\0')),
         "Application arguments cannot contain a NUL character"
     );
+    ensure!(
+        request.configuration.as_deref().is_none_or(|configuration| original.configurations.contains(&configuration)),
+        "Choose a build configuration offered by the project profile"
+    );
     ensure!(!original.argv.is_empty(), "Empty profiling command");
     ensure!(
         ["chrome-cpu", "speedscope", "cprofile-json", "firefox"]
@@ -223,13 +231,21 @@ pub(super) fn plan(
     .into();
     run.identity.configuration = if let Some(build) = &original.build {
         run.identity.scope = relative(root, build.manifest.parent().context("Profiling project has no directory")?);
-        json!({
+        let mut profile = original.clone();
+        profile.configurations.clear();
+        let mut identity = json!({
             "manifest": relative(root, &build.manifest),
             "language": build.language,
             "framework": build.framework,
-            "profile": original,
+            "profile": profile,
             "arguments": request.arguments,
-        }).to_string()
+        });
+        if let Some(configuration) = request.configuration.as_deref()
+            && build.recipe.configurations.first() != Some(&configuration)
+        {
+            identity["configuration"] = json!(configuration);
+        }
+        identity.to_string()
     } else {
         serde_json::to_string(original)?
     };
@@ -277,6 +293,7 @@ pub(super) fn plan(
         profile,
         report,
         arguments: request.arguments.clone(),
+        configuration: request.configuration.clone(),
     })
 }
 </storycode:copy>
@@ -330,12 +347,13 @@ async fn collect(
         let mut on_output = |_| {};
         let artifact = tokio::select! {
             _ = &mut stop => anyhow::bail!("Profiling stopped during build"),
-            artifact = hick_plugins::build::build_selected_project(
+            artifact = hick_plugins::build::build_selected_project_with_configuration(
                 build.language,
                 &build.manifest,
                 root,
                 None,
                 build.framework.as_deref(),
+                plan.configuration.as_deref(),
                 &mut on_output,
             ) => artifact,
         }?;

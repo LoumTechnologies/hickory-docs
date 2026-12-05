@@ -273,6 +273,19 @@ pub async fn build_selected_project(
     framework: Option<&str>,
     on_output: &mut (dyn FnMut(BuildOutput) + Send),
 ) -> Result<PathBuf> {
+    build_selected_project_with_configuration(language, project_file, root, cache_root, framework, None, on_output).await
+}
+
+/// Build the explicitly selected project and resolve its artifact using the same configuration.
+pub async fn build_selected_project_with_configuration(
+    language: &str,
+    project_file: &Path,
+    root: &Path,
+    cache_root: Option<&Path>,
+    framework: Option<&str>,
+    configuration: Option<&str>,
+    on_output: &mut (dyn FnMut(BuildOutput) + Send),
+) -> Result<PathBuf> {
     let Build::Command { argv, artifact, .. } = build_for(language) else {
         bail!("No project build recipe is registered for {language}");
     };
@@ -283,7 +296,7 @@ pub async fn build_selected_project(
     if cache_root.is_none() {
         let out_dir = if language == "rust" { cargo_target_dir(dir).await } else { dir.to_path_buf() };
         on_output(BuildOutput::Cmd(format!("{} ({})", argv.join(" "), display_relative(&project_file, root))));
-        return finish(argv, dir, &BuildEnv::Own, &project_file, root, &out_dir, artifact, framework, on_output).await;
+        return finish(argv, dir, &BuildEnv::Own, &project_file, root, &out_dir, artifact, framework, configuration, on_output).await;
     }
     let cache_root = cache_root.expect("checked above");
 
@@ -344,6 +357,7 @@ pub async fn build_selected_project(
         &out_dir,
         artifact,
         framework,
+        configuration,
         on_output,
     )
     .await
@@ -415,10 +429,19 @@ async fn finish(
     out_dir: &Path,
     artifact: &str,
     framework: Option<&str>,
+    configuration: Option<&str>,
     on_output: &mut (dyn FnMut(BuildOutput) + Send),
 ) -> Result<PathBuf> {
     let dotnet = argv.first() == Some(&"dotnet");
     let mut build_args = argv.to_vec();
+    let configuration_switch = dotnet.then(|| argv.iter().position(|arg| *arg == "--configuration"))
+        .flatten().map(|index| index + 1).filter(|index| *index < argv.len());
+    if let Some(configuration) = configuration {
+        let index = configuration_switch.context("The project build recipe has no configuration option")?;
+        build_args[index] = configuration;
+        on_output(BuildOutput::Note(format!("Build configuration: {configuration}")));
+    }
+    let resolved_configuration = configuration_switch.map_or("Debug", |index| build_args[index]);
     let project_arg = if dotnet {
         let name = project_file.file_name().and_then(|name| name.to_str())
             .context("The .NET project filename is not valid UTF-8")?;
@@ -446,26 +469,30 @@ async fn finish(
         );
     }
 
-    if let Some(project_arg) = project_arg
-        && let Some(assembly) = dotnet_target_path(dir, env, &project_arg, framework).await?
+    if let Some(project_arg) = project_arg.as_deref()
+        && let Some(assembly) = dotnet_target_path(dir, env, project_arg, framework, resolved_configuration).await?
     {
-        let assembly = assembly.canonicalize().context("MSBuild's debug assembly was not produced")?;
+        let assembly = assembly.canonicalize().context("MSBuild's selected assembly was not produced")?;
         anyhow::ensure!(assembly.is_file() && assembly.starts_with(display_root.canonicalize()?),
-            "MSBuild's debug assembly must be a file inside the project");
+            "MSBuild's selected assembly must be a file inside the project");
         return Ok(assembly);
     }
-    anyhow::ensure!(framework.is_none(), "This SDK could not report the selected framework's debug assembly");
+    anyhow::ensure!(
+        framework.is_none() && configuration.is_none(),
+        "This SDK could not report the assembly for the selected build options"
+    );
     locate_artifact(out_dir, artifact, project_file)
 }
 
 
-async fn dotnet_target_path(dir: &Path, env: &BuildEnv, project: &str, framework: Option<&str>) -> Result<Option<PathBuf>> {
+async fn dotnet_target_path(dir: &Path, env: &BuildEnv, project: &str, framework: Option<&str>, configuration: &str) -> Result<Option<PathBuf>> {
     let mut command = build_command("dotnet", dir, env);
-    command.args(["msbuild", project, "-nologo", "-p:Configuration=Debug", "-getProperty:TargetPath,TargetFramework"]);
+    command.args(["msbuild", project, "-nologo", "-getProperty:TargetPath,TargetFramework"]);
+    command.arg(format!("-p:Configuration={configuration}"));
     if let Some(framework) = framework {
         command.arg(format!("-p:TargetFramework={framework}"));
     }
-    let output = command.output().await.context("Could not query MSBuild for the debug assembly")?;
+    let output = command.output().await.context("Could not query MSBuild for the selected assembly")?;
     if !output.status.success() {
         // MSBuild before 17.8 does not recognize -getProperty.
         if [&output.stdout, &output.stderr].iter().any(|bytes| {
@@ -474,7 +501,7 @@ async fn dotnet_target_path(dir: &Path, env: &BuildEnv, project: &str, framework
         }) {
             return Ok(None);
         }
-        bail!("MSBuild could not report the debug assembly: {}", String::from_utf8_lossy(&output.stderr).trim());
+        bail!("MSBuild could not report the selected assembly: {}", String::from_utf8_lossy(&output.stderr).trim());
     }
     dotnet_reported_assembly(&output.stdout, framework).map(Some)
 }
@@ -525,7 +552,7 @@ pub async fn query_dotnet_launch_properties(
 
 fn dotnet_reported_assembly(stdout: &[u8], requested_framework: Option<&str>) -> Result<PathBuf> {
     let reply: serde_json::Value = serde_json::from_slice(stdout)
-        .context("Could not read the debug assembly reported by MSBuild")?;
+        .context("Could not read the assembly reported by MSBuild")?;
     let properties = &reply["Properties"];
     let framework = properties["TargetFramework"].as_str().filter(|value| !value.is_empty())
         .context("The .NET build has no single target framework. Choose a framework in Launch profiles.")?;
@@ -533,7 +560,7 @@ fn dotnet_reported_assembly(stdout: &[u8], requested_framework: Option<&str>) ->
         "MSBuild reported {framework} for a different requested framework");
     let path = properties["TargetPath"].as_str().map(PathBuf::from)
         .filter(|path| path.is_absolute())
-        .context("MSBuild did not report an absolute path to the debug assembly")?;
+        .context("MSBuild did not report an absolute path to the selected assembly")?;
     Ok(path)
 }
 
