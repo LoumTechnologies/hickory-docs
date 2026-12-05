@@ -210,6 +210,7 @@ struct NativeProjectMembership: Decodable {
     let configurations: [Configuration]?
     let manifest_hash: String?
     let can_build: Bool?
+    let can_edit_members: Bool?
     let can_rebuild: Bool?
     let can_clean: Bool?
 
@@ -222,8 +223,11 @@ struct NativeProjectMembership: Decodable {
         }
     }
 
-    var buildHash: String? {
-        guard can_build == true, let manifest_hash, manifest_hash.utf8.count == 64,
+    var editHash: String? { can_edit_members == true ? guardedHash : nil }
+    var buildHash: String? { can_build == true ? guardedHash : nil }
+
+    private var guardedHash: String? {
+        guard let manifest_hash, manifest_hash.utf8.count == 64,
               manifest_hash.range(of: "^[0-9a-f]{64}$", options: .regularExpression) != nil else { return nil }
         return manifest_hash
     }
@@ -450,6 +454,19 @@ struct Engine {
             throw EngineError(message: "The workspace changed. Reopen Projects.")
         }
         return reading
+    }
+
+    func planProjectMemberEdit(_ path: String, workspace: String, reading: NativeProjectMembership,
+                               member: String, removing: Bool) async throws -> NativePackageEdit {
+        guard exactUTF8(reading.workspace_id, workspace), let hash = reading.editHash else {
+            throw EngineError(message: "Membership edits are unavailable for this saved manifest.")
+        }
+        let edit: NativePackageEdit = try await request("POST", "/api/project-members/plan", body: [
+            "manifest": path, "workspace_id": workspace, "manifest_hash": hash,
+            "member": member, "operation": removing ? "remove" : "add"
+        ])
+        try edit.validate(workspace: workspace, hash: hash)
+        return edit
     }
 
     func buildProjectMembers(_ path: String, workspace: String, reading: NativeProjectMembership,

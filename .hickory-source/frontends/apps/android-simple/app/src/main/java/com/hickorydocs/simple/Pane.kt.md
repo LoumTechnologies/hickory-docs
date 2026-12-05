@@ -2870,6 +2870,11 @@ Solutions use the same Files row pattern for provider-owned project membership.
 Open only listed workspace files and submit the inspected hash and selected
 configuration to Build. A confirmed process opens in the existing Terminal.
 
+Membership planning uses the saved SLNX fingerprint even when the solution
+is empty and has no build action. Dismissing Projects cancels preparation.
+Only an acquired editor with the exact saved preimage can enter source review,
+where Apply creates a draft and the ordinary guarded Save writes the file.
+
 Package edit planning takes a saved manifest fingerprint and returns exact
 before and after text. Acquire the ordinary editor only after the response,
 then compare the saved preimage and editor ownership again before offering the
@@ -2889,6 +2894,8 @@ patch. The existing source draft review owns Apply, workspace Undo and Save.
     var selection by remember(reading) { mutableStateOf<NativeBuildConfiguration?>(null) }
     var chooseConfiguration by remember(reading) { mutableStateOf(false) }
     var memberLimit by remember(reading) { mutableStateOf(50) }
+    var memberPath by remember(reading) { mutableStateOf("") }
+    var pendingEdit by remember(reading) { mutableStateOf<Pair<String, Boolean>?>(null) }
     fun current() = workspace.engine === engine && engine?.sourceWorkspaceID == identity &&
         workspace.sourceNavigationEpoch == epoch
     fun saved() = workspace.buffers[node.path]?.let { !it.dirty && !it.saving && !it.resourceDeleted } != false
@@ -2905,6 +2912,49 @@ patch. The existing source draft review owns Apply, workspace Undo and Save.
         }
     }
 
+    // Closing Projects cancels planning and invalidates the lease before it can offer a review.
+    LaunchedEffect(open, reading, pendingEdit) {
+        val (member, removing) = pendingEdit ?: return@LaunchedEffect
+        val result = reading ?: return@LaunchedEffect
+        if (!open || engine == null || identity == null || !saved() || building ||
+            workspace.changes.mode != null) {
+            pendingEdit = null
+            return@LaunchedEffect
+        }
+        failure = null
+        val reviewSnapshot = workspace.changes.actionSnapshot
+        val readingCurrent = { open && current() && reading === result }
+        val lease = workspace.sourceAcquisitionLease(external = {
+            readingCurrent() && workspace.changes.mode == null && workspace.changes.actionSnapshot == reviewSnapshot
+        })
+        try {
+            val (before, after) = engine.planProjectMemberEdit(node.path, identity, result, member, removing)
+            check(lease.current(node.path)) { "The source or current review changed. Reopen Projects." }
+            val buffer = workspace.loadBuffer(node)
+            lease.retain(node.path, buffer)
+            check(lease.current() && !buffer.dirty && !buffer.readOnly && !buffer.resourceDeleted &&
+                !buffer.saving && buffer.state.composition == null && buffer.text == before &&
+                !buffer.saveGuard.isNullOrEmpty()) {
+                "The saved manifest changed or is read-only. Reopen Projects."
+            }
+            val replacement = reviewedSourceReplacement(before, after)
+                ?: error("The saved manifest already matches this membership change.")
+            val range = JSONObject().put("start", languagePosition(before, replacement.from))
+                .put("end", languagePosition(before, replacement.to))
+            val edit = JSONObject().put("changes", JSONObject().put(languageURI(node.path),
+                JSONArray().put(JSONObject().put("range", range).put("newText", replacement.text))))
+            workspace.changes.offer(if (removing) "Remove $member" else "Add $member",
+                edit, mapOf(node.path to before), workspace, ::current)
+            open = false
+        } catch (error: kotlinx.coroutines.CancellationException) {
+            throw error
+        } catch (error: Exception) {
+            if (readingCurrent()) failure = error.message ?: "Could not prepare the membership change."
+        } finally {
+            if (readingCurrent()) pendingEdit = null
+        }
+    }
+
     Box {
         GutterRailIcon("▤", "Projects in ${node.name}", 24.dp) { if (identity != null) open = true }
         DropdownMenu(expanded = open, onDismissRequest = { open = false }) {
@@ -2913,6 +2963,7 @@ patch. The existing source draft review owns Apply, workspace Undo and Save.
                 val result = reading
                 if (result == null) Text(failure ?: "Reading projects…", fontSize = 12.sp)
                 else {
+                    val canPlan = saved() && !building && pendingEdit == null && workspace.changes.mode == null
                     if (result.members.isEmpty()) Text("This manifest declares no projects.", fontSize = 12.sp)
                     result.members.take(memberLimit).forEach { path ->
                         val listed = workspace.workspaceFolder(path.substringBeforeLast('/', ""))?.firstOrNull { it.path == path && !it.dir }
@@ -2922,8 +2973,21 @@ patch. The existing source draft review owns Apply, workspace Undo and Save.
                                 scope.launch { workspace.open(listed) }
                             }
                         }) { Text(path) }
+                        if (result.editHash != null) {
+                            TextButton(enabled = canPlan, onClick = { pendingEdit = path to true }) {
+                                Text("Review removal of $path")
+                            }
+                        }
                     }
                     if (result.members.size > memberLimit) TextButton(onClick = { memberLimit += 50 }) { Text("Show more projects") }
+                    if (result.editHash != null) {
+                        OutlinedTextField(memberPath, { memberPath = it }, label = { Text("Existing project path") },
+                            singleLine = true)
+                        TextButton(enabled = canPlan && memberPath.isNotEmpty(),
+                            onClick = { pendingEdit = memberPath to false }) { Text("Review add project") }
+                        if (pendingEdit != null) Text("Preparing review…", fontSize = 12.sp)
+                        if (!saved()) Text("Save the manifest before editing membership.", fontSize = 12.sp)
+                    }
                     if (result.buildHash != null && identity != null && engine != null) {
                         if (result.configurations.isNotEmpty()) {
                             TextButton(enabled = !building, onClick = { chooseConfiguration = !chooseConfiguration }) {
@@ -2939,8 +3003,8 @@ patch. The existing source draft review owns Apply, workspace Undo and Save.
                             }
                         }
                         NativeProjectOperation.entries.filter(result::supports).forEach { operation ->
-                            TextButton(enabled = !building && !attempted && saved(), onClick = {
-                                if (building || attempted || !saved()) return@TextButton
+                            TextButton(enabled = !building && !attempted && pendingEdit == null && saved(), onClick = {
+                                if (building || attempted || pendingEdit != null || !saved()) return@TextButton
                                 building = true
                                 attempted = true
                                 failure = null

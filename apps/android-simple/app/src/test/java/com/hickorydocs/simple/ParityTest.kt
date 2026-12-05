@@ -222,9 +222,11 @@ class ParityTest {
 
     @Test fun projectBuildSendsTheInspectedManifestConfigurationAndFramework() = kotlinx.coroutines.runBlocking {
         val workspace = "a".repeat(32)
-        val hash = "b".repeat(64)
+        val before = "<Solution />"
+        val after = """<Solution><Project Path="nested/App.csproj" /></Solution>"""
+        val hash = debugHash(before)
         val terminal = "term-" + "c".repeat(32)
-        val manifest = "nested/My App.csproj"
+        val manifest = "nested/My App.slnx"
         val posts = java.util.concurrent.LinkedBlockingQueue<JSONObject>()
         val server = com.sun.net.httpserver.HttpServer.create(java.net.InetSocketAddress("127.0.0.1", 0), 0)
         fun respond(exchange: com.sun.net.httpserver.HttpExchange, value: String) {
@@ -234,12 +236,19 @@ class ParityTest {
         }
         server.createContext("/api/files") {
             respond(it, """{"root":"fixture","workspace_id":"$workspace","tree":[
-                {"name":"My App.csproj","path":"$manifest","dir":false,"project_members":true}
+                {"name":"My App.slnx","path":"$manifest","dir":false,"project_members":true}
             ]}""")
         }
         server.createContext("/api/project-members") {
-            respond(it, """{"workspace_id":"$workspace","manifest_hash":"$hash","can_build":true,"can_rebuild":true,"can_clean":true,
+            respond(it, """{"workspace_id":"$workspace","manifest_hash":"$hash","can_edit_members":true,"can_build":true,"can_rebuild":true,"can_clean":true,
                 "members":["nested/App.csproj"],"configurations":[{"configuration":"Release","platform":"Any CPU"},{"configuration":"Release","platform":"Any CPU","framework":"net10.0"}]}""")
+        }
+        server.createContext("/api/project-members/plan") {
+            val post = JSONObject(it.requestBody.bufferedReader().use { body -> body.readText() })
+            posts.add(post)
+            respond(it, JSONObject().put("workspace_id", workspace)
+                .put("before", if (post.getString("operation") == "add") before else "changed")
+                .put("after", after).toString())
         }
         server.createContext("/api/project-members/build") {
             posts.add(JSONObject(it.requestBody.bufferedReader().use { body -> body.readText() }))
@@ -252,6 +261,20 @@ class ParityTest {
             assertTrue(tree.single().projectMembers)
             val reading = engine.projectMembers(manifest, workspace)
             assertEquals(listOf("nested/App.csproj"), reading.members)
+            assertEquals(before to after, engine.planProjectMemberEdit(manifest, workspace, reading, "nested/App.csproj", false))
+            val plan = posts.remove()
+            assertEquals(manifest, plan.getString("manifest"))
+            assertEquals(workspace, plan.getString("workspace_id"))
+            assertEquals(hash, plan.getString("manifest_hash"))
+            assertEquals("nested/App.csproj", plan.getString("member"))
+            assertEquals("add", plan.getString("operation"))
+            assertTrue(runCatching {
+                engine.planProjectMemberEdit(manifest, workspace, reading, "nested/App.csproj", true)
+            }.isFailure)
+            assertEquals("remove", posts.remove().getString("operation"))
+            assertTrue(runCatching {
+                engine.planProjectMemberEdit(manifest, workspace, reading.copy(editHash = null), "nested/App.csproj", true)
+            }.isFailure)
             assertTrue(runCatching {
                 engine.buildProjectMembers(manifest, workspace, reading, NativeBuildConfiguration("Other", "Any CPU"))
             }.isFailure)

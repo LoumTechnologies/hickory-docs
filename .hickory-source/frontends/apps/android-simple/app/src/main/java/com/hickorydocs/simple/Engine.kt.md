@@ -194,6 +194,7 @@ data class NativeProjectMembership(
     val buildHash: String?,
     val canRebuild: Boolean = false,
     val canClean: Boolean = false,
+    val editHash: String? = null,
 ) {
     fun supports(operation: NativeProjectOperation) = buildHash != null && when (operation) {
         NativeProjectOperation.BUILD -> true
@@ -402,12 +403,26 @@ class Engine(address: String) {
         }
         val members = wire.getJSONArray("members")
         val hash = wire.optional("manifest_hash")
-            ?.takeIf { wire.opt("can_build") == true && it.matches(Regex("[a-f0-9]{64}")) }
+            ?.takeIf { it.matches(Regex("[a-f0-9]{64}")) }
         val configurations = wire.optJSONArray("configurations")?.objects().orEmpty().map {
             NativeBuildConfiguration(it.getString("configuration"), it.getString("platform"), it.optional("framework"))
         }
-        return NativeProjectMembership((0 until members.length()).map(members::getString), configurations, hash,
-            wire.opt("can_rebuild") == true, wire.opt("can_clean") == true)
+        return NativeProjectMembership((0 until members.length()).map(members::getString), configurations,
+            hash.takeIf { wire.opt("can_build") == true },
+            wire.opt("can_rebuild") == true, wire.opt("can_clean") == true,
+            hash.takeIf { wire.opt("can_edit_members") == true })
+    }
+
+    suspend fun planProjectMemberEdit(path: String, workspace: String, reading: NativeProjectMembership,
+                                      member: String, removing: Boolean): Pair<String, String> {
+        check(sourceWorkspaceID == workspace) { "The workspace changed. Reopen Projects." }
+        val hash = checkNotNull(reading.editHash) { "Membership edits are unavailable for this saved manifest." }
+        val body = JSONObject().put("manifest", path).put("workspace_id", workspace).put("manifest_hash", hash)
+            .put("member", member).put("operation", if (removing) "remove" else "add")
+        val wire = request("POST", "/api/project-members/plan", body)
+        val edit = withContext(Dispatchers.Default) { decodeNativePackageEdit(wire, workspace, hash) }
+        check(sourceWorkspaceID == workspace) { "The workspace changed. Reopen Projects." }
+        return edit
     }
 
     suspend fun buildProjectMembers(path: String, workspace: String, reading: NativeProjectMembership,

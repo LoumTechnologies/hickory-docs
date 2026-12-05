@@ -2083,6 +2083,18 @@ private struct FileProjectsButton: View {
 }
 
 private struct FileProjectReading: View {
+    private struct MemberEdit: Equatable {
+        let path: String
+        let removing: Bool
+    }
+    @State private var memberPath = ""
+    @State private var pendingEdit: MemberEdit?
+    @State private var editError: String?
+
+    private var canPlan: Bool {
+        saved && !building && pendingEdit == nil && workspace.changes.mode == nil
+    }
+
     let node: FileNode
     let workspace: Workspace
     let saved: Bool
@@ -2118,8 +2130,20 @@ private struct FileProjectReading: View {
                                 }
                             }
                             .disabled(workspace.workspaceFile(path)?.dir != false)
+                            if reading.editHash != nil {
+                                Button("Review removal of \(path)") { pendingEdit = MemberEdit(path: path, removing: true) }
+                                    .disabled(!canPlan)
+                            }
                         }
                     }
+                }
+                if reading.editHash != nil {
+                    TextField("Existing project path", text: $memberPath)
+                    Button("Review add project") { pendingEdit = MemberEdit(path: memberPath, removing: false) }
+                        .disabled(!canPlan || memberPath.isEmpty)
+                    if pendingEdit != nil { ProgressView("Preparing review…") }
+                    if let editError { Text(editError).font(.caption) }
+                    if !saved { Text("Save the manifest before editing membership.").font(.caption) }
                 }
                 if reading.buildHash != nil {
                     if let configurations = reading.configurations, !configurations.isEmpty {
@@ -2133,7 +2157,7 @@ private struct FileProjectReading: View {
                     }
                     ForEach(NativeProjectOperation.allCases.filter { reading.supports($0) }, id: \.self) { operation in
                         Button(operation.rawValue.capitalized) { build(reading, selection, operation) }
-                            .disabled(building || attempted || !saved)
+                            .disabled(building || attempted || !saved || pendingEdit != nil)
                     }
                     if building { ProgressView("Starting…") }
                     if !saved { Text("Save the manifest before building.").font(.caption) }
@@ -2147,6 +2171,9 @@ private struct FileProjectReading: View {
         }
         .padding()
         .frame(idealWidth: 340, minHeight: 160, idealHeight: 280, maxHeight: 460)
+        .task(id: pendingEdit) {
+            if let pendingEdit { await prepare(pendingEdit) }
+        }
         .task(id: workspace.sourceWorkspaceID) {
             reading = nil
             failure = nil
@@ -2163,6 +2190,43 @@ private struct FileProjectReading: View {
             } catch {
                 if current() { failure = error.localizedDescription }
             }
+        }
+    }
+
+    @MainActor private func prepare(_ intent: MemberEdit) async {
+        defer { if !Task.isCancelled { pendingEdit = nil } }
+        guard saved, !building, workspace.changes.mode == nil, let reading,
+              let engine = workspace.engine, let identity = workspace.sourceWorkspaceID else { return }
+        editError = nil
+        let reviewSnapshot = workspace.changes.actionSnapshot
+        let lease = ResourceAcquisitionLease(workspace, current: {
+            !Task.isCancelled && workspace.changes.mode == nil && workspace.changes.actionSnapshot == reviewSnapshot
+        })
+        do {
+            let edit = try await engine.planProjectMemberEdit(node.path, workspace: identity, reading: reading,
+                                                             member: intent.path, removing: intent.removing)
+            guard lease.current(allowing: node.path) else {
+                throw EngineError(message: "The source or current review changed. Reopen Projects.")
+            }
+            let buffer = try await workspace.loadBuffer(node)
+            guard lease.current(allowing: node.path), workspace.buffers[node.path] === buffer,
+                  !buffer.dirty, !buffer.readOnly, !buffer.resourceDeleted, !buffer.saving,
+                  buffer.sourceEditorState?()?.composing != true,
+                  exactUTF8(buffer.text, edit.before), let saveGuard = buffer.savedGuard, !saveGuard.isEmpty else {
+                throw EngineError(message: "The saved manifest changed or is read-only. Reopen Projects.")
+            }
+            guard let replacement = reviewedSourceReplacement(edit.before, edit.after) else {
+                throw EngineError(message: "The saved manifest already matches this membership change.")
+            }
+            let range = ["start": languagePosition(edit.before, replacement.from),
+                         "end": languagePosition(edit.before, replacement.to)]
+            let patch: [String: Any] = ["range": range, "newText": replacement.text]
+            let title = intent.removing ? "Remove \(intent.path)" : "Add \(intent.path)"
+            try workspace.changes.offer(title, edit: ["changes": [languageURI(node.path): [patch]]],
+                                        expected: [node.path: edit.before], workspace: workspace)
+            close()
+        } catch {
+            if !Task.isCancelled { editError = error.localizedDescription }
         }
     }
 }
