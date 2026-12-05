@@ -3461,6 +3461,7 @@ dependencies = [
  "tree-sitter-python",
  "tree-sitter-rust",
  "tree-sitter-typescript",
+ "url",
 ]
 
 [[package]]

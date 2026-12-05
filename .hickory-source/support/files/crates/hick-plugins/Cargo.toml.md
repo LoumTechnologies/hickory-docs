@@ -36,6 +36,7 @@ regex-lite = "0.1"
 toml = "0.5"
 toml_edit = { version = "0.25", default-features = false, features = ["parse", "display"] }
 semver = "1"
+url = "2"
 hick-project-env = { path = "../hick-project-env" }
 
 [dev-dependencies]

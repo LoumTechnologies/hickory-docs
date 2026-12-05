@@ -37,6 +37,9 @@ Gradle
 uses the selected directory's ordinary wrapper when available. A folder
 with both settings dialects needs an unambiguous choice before starting
 Gradle. Javac's caret provides the column that the terminal header omits.
+Kotlin includes one-based UTF-16 coordinates and can report the source as a
+file URI. Decode the URI before the shared report checks that the file is
+inside the workspace and still matches the saved build source.
 
 <storycode:copy id="f-ce848aea8da3-PLUGIN">
 use super::{dap, dap_install, lsp, lsp_install};
@@ -105,7 +108,7 @@ pub static GRADLE_PLUGIN: Plugin = Plugin {
                 clean: Some(|_, config, _, _| gradle_project_command(config, ProjectBuildOperation::Clean)),
                 rebuild: Some(|_, config, _, _| gradle_project_command(config, ProjectBuildOperation::Rebuild)),
                 diagnostics: gradle_build_diagnostics,
-                source_extensions: &["java"],
+                source_extensions: &["java", "kt", "kts"],
             }),
         },
     ],
@@ -563,29 +566,74 @@ fn gradle_project_command(config: &Path, operation: ProjectBuildOperation) -> an
 }
 
 fn gradle_build_diagnostics(output: &str) -> Vec<BuildDiagnostic> {
+    let mut rows = std::collections::BTreeSet::new();
+    let mut carets = output.lines().skip(2);
+    for header in output.lines() {
+        let caret = carets.next();
+        if let Some(diagnostic) = gradle_kotlin_diagnostic(header)
+            .or_else(|| gradle_javac_diagnostic(header, caret?))
+        {
+            rows.insert(diagnostic);
+            if rows.len() >= 512 { break; }
+        }
+    }
+    rows.into_iter().collect()
+}
+
+fn gradle_javac_diagnostic(header: &str, caret: &str) -> Option<BuildDiagnostic> {
     static JAVAC: std::sync::LazyLock<regex_lite::Regex> = std::sync::LazyLock::new(|| {
         regex_lite::Regex::new(r"^(.+?\.java):(\d+): (error|warning): (.+)$").unwrap()
     });
-    let mut rows = std::collections::BTreeSet::new();
-    for (header, caret) in output.lines().zip(output.lines().skip(2)) {
-        let Some(record) = JAVAC.captures(header) else { continue };
-        let indent = &header[..header.len() - header.trim_start_matches([' ', '\t']).len()];
-        // The compiler header supplies the line. Only a caret beneath the
-        // printed source supplies the position to attach to that line.
-        let Some(prefix) = caret.strip_prefix(indent).and_then(|line| line.strip_suffix('^'))
-            .filter(|prefix| prefix.chars().all(|ch| matches!(ch, ' ' | '\t'))) else { continue };
-        let offset = prefix.chars().fold(0usize, |offset, ch| {
-            if ch == '\t' { (offset + 8) & !7 } else { offset + 1 }
-        });
-        let (Ok(line), Ok(column)) = (record[2].parse(), u32::try_from(offset + 1)) else { continue };
-        if line == 0 { continue; }
-        rows.insert(BuildDiagnostic {
-            path: record[1].trim_start().into(), line, column, column_unit: BuildColumnUnit::Utf16WithTabStops,
-            severity: record[3].into(), code: String::new(), message: record[4].into(),
-        });
-        if rows.len() >= 512 { break; }
-    }
-    rows.into_iter().collect()
+    let record = JAVAC.captures(header)?;
+    let indent = &header[..header.len() - header.trim_start_matches([' ', '\t']).len()];
+    // The compiler header supplies the line. Only a caret beneath the
+    // printed source supplies the position to attach to that line.
+    let prefix = caret.strip_prefix(indent)?.strip_suffix('^')?;
+    if !prefix.chars().all(|ch| matches!(ch, ' ' | '\t')) { return None; }
+    let offset = prefix.chars().fold(0usize, |offset, ch| {
+        if ch == '\t' { (offset + 8) & !7 } else { offset + 1 }
+    });
+    let line = record[2].parse().ok()?;
+    if line == 0 { return None; }
+    Some(BuildDiagnostic {
+        path: record[1].trim_start().into(), line, column: u32::try_from(offset + 1).ok()?,
+        column_unit: BuildColumnUnit::Utf16WithTabStops,
+        severity: record[3].into(), code: String::new(), message: record[4].into(),
+    })
+}
+
+fn gradle_kotlin_diagnostic(header: &str) -> Option<BuildDiagnostic> {
+    static KOTLIN: std::sync::LazyLock<regex_lite::Regex> = std::sync::LazyLock::new(|| {
+        regex_lite::Regex::new(r"^([ew]):\s+(.+?\.kts?):(?:\s*\((\d+),\s*(\d+)\):|(\d+):(\d+):?)\s+(.+)$")
+            .expect("valid Kotlin diagnostic pattern")
+    });
+    let record = KOTLIN.captures(header.trim_start())?;
+    let line = record.get(3).or_else(|| record.get(5))?.as_str().parse().ok()?;
+    let column = record.get(4).or_else(|| record.get(6))?.as_str().parse().ok()?;
+    if line == 0 || column == 0 { return None; }
+
+    // Kotlin emits a file URI in Gradle. Decode it before the shared build
+    // report matches the path and its saved bytes against the workspace.
+    let location = &record[2];
+    let path = if location.starts_with("file:") {
+        let uri = url::Url::parse(location).ok()?;
+        if uri.host_str().is_some_and(|host| host != "localhost")
+            || uri.query().is_some() || uri.fragment().is_some()
+        {
+            return None;
+        }
+        uri.to_file_path().ok()?.into_os_string().into_string().ok()?
+    } else if !location.contains("://") {
+        location.to_owned()
+    } else {
+        return None;
+    };
+    if path.chars().any(char::is_control) { return None; }
+    Some(BuildDiagnostic {
+        path, line, column, column_unit: BuildColumnUnit::Utf16,
+        severity: if &record[1] == "e" { "error".into() } else { "warning".into() },
+        code: String::new(), message: record[7].into(),
+    })
 }
 
 #[cfg(test)]
@@ -768,6 +816,28 @@ mod tests {
         let diagnostic = &reports[0];
         assert_eq!((&*diagnostic.path, diagnostic.line, diagnostic.column), ("/work/source/Bad.java", 7, 5));
         assert_eq!(diagnostic.column_unit, BuildColumnUnit::Utf16WithTabStops);
+    }
+
+    #[test]
+    fn gradle_kotlin_diagnostics_resolve_local_uris_and_keep_utf16_columns() {
+        let fixture = tempfile::tempdir().unwrap();
+        let source = fixture.path().join("Bad path + café%.kt");
+        let uri = url::Url::from_file_path(&source).unwrap();
+        let log = format!(
+            "w: src/Example.kt: (2, 5): An older positioned warning\n\
+             e: settings.gradle.kts:3:7: Unresolved reference 'plugin'.\n\
+             e: file://other.example/outside.kt:1:2 Remote location\n\
+             e: file:///local/Other.kt:0:6 Invalid line\n\
+             e: {uri}:1:41 Unresolved reference 'missing'."
+        );
+        let rows = project_build_diagnostics(Path::new("settings.gradle.kts"), &log).unwrap();
+        assert_eq!(rows.len(), 3);
+        let error = rows.iter().find(|row| row.path == source.to_str().unwrap()).unwrap();
+        assert_eq!((error.line, error.column, &*error.severity), (1, 41, "error"));
+        assert_eq!(error.column_unit, BuildColumnUnit::Utf16);
+        assert!(rows.iter().any(|row| row.path == "settings.gradle.kts" && row.column == 7));
+        assert!(rows.iter().any(|row| row.path == "src/Example.kt" && row.column == 5 && row.severity == "warning"));
+        assert_eq!(project_build_source_extensions(Path::new("settings.gradle")).unwrap(), ["java", "kt", "kts"]);
     }
 
     #[test]

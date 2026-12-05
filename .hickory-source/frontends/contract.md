@@ -171,7 +171,9 @@ arguments, comments and build scripts. A nested include keeps its parent in
 the build. Computed and composite includes or remapped projects are edited
 in the settings file and resolved by Gradle on explicit Build. Gradle runs from the
 selected settings directory, uses its ordinary wrapper when present, and
-shows positioned javac errors in Problems.
+shows positioned javac and Kotlin compiler errors in Problems. Kotlin reports
+can jump through a file URI to the compiler's UTF-16 column when the saved
+source still matches the build observation.
 CMake exposes Projects and Build on `CMakePresets.json` and
 `CMakeUserPresets.json`. Build runs a directly declared configure-and-build
 workflow using CMake 3.25 or newer. Default selects the first eligible
