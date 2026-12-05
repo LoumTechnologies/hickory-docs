@@ -236,8 +236,10 @@ pub struct ProjectPackage {
 #[derive(Debug, serde::Serialize)]
 pub struct ResolvedPackageDependency {
     pub name: String,
-    pub requirement: String,
+    pub requirement: Option<String>,
     pub version: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
 }
 
 #[derive(Debug, serde::Serialize)]
@@ -245,6 +247,8 @@ pub struct ResolvedPackage {
     pub name: String,
     pub version: String,
     pub target: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub dependencies: Option<Vec<ResolvedPackageDependency>>,
 }

@@ -622,13 +622,13 @@ fn restored_packages(
                     anyhow::ensure!(emitted_edges <= 100_000 && emitted_bytes <= 8 * 1024 * 1024,
                         "Resolved package dependencies exceed the inspection limit");
                     dependencies.push(crate::ResolvedPackageDependency {
-                        name: dependency_name.into(), requirement: requirement.into(),
-                        version: dependency_version.map(str::to_owned),
+                        name: dependency_name.into(), requirement: Some(requirement.into()),
+                        version: dependency_version.map(str::to_owned), source: None,
                     });
                 }
             }
             packages.push(ResolvedPackage {
-                name: name.into(), version: version.into(), target: Some(target.into()), dependencies: Some(dependencies),
+                name: name.into(), version: version.into(), target: Some(target.into()), source: None, dependencies: Some(dependencies),
             });
         }
     }
@@ -1000,8 +1000,8 @@ mod source_scope_tests {
         let example = |target| packages.iter().find(|package|
             package.name == "Example" && package.target.as_deref() == Some(target)).unwrap();
         let older = example("net9.0").dependencies.as_ref().unwrap();
-        assert_eq!((&*older[0].name, &*older[0].requirement, older[0].version.as_deref()),
-            ("Helper", "[1.0.0, )", Some("1.0.0")));
+        assert_eq!((&*older[0].name, older[0].requirement.as_deref(), older[0].version.as_deref()),
+            ("Helper", Some("[1.0.0, )"), Some("1.0.0")));
         let newer = example("net10.0/linux-x64").dependencies.as_ref().unwrap();
         assert_eq!(newer[0].version.as_deref(), Some("2.0.0"));
         assert_eq!(newer[1].name, "ProjectRef");

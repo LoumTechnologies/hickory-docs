@@ -241,15 +241,55 @@ fn cargo_locked_packages(
     let Some(entries) = report.get("package") else { return Ok(Some((lock, Vec::new()))) };
     let entries = entries.as_array().context("Cargo.lock has an invalid package list")?;
     anyhow::ensure!(entries.len() <= 20_000, "Cargo.lock contains too many packages");
-    let mut identities = std::collections::BTreeSet::new();
+    // Cargo shortens dependency IDs when name or name/version is unique.
+    // Retain the source on the resolved row so reverse links use the same ID.
+    let mut identities = std::collections::BTreeMap::new();
+    let mut by_name = std::collections::HashMap::new();
+    let mut by_version = std::collections::HashMap::new();
     for entry in entries {
         let name = entry.get("name").and_then(toml::Value::as_str).context("Locked package has no name")?;
         let version = entry.get("version").and_then(toml::Value::as_str).context("Locked package has no version")?;
-        identities.insert((name, version));
+        let source = entry.get("source").map(|value| value.as_str().context("Invalid locked package source")).transpose()?;
+        let identity = (name, version, source);
+        anyhow::ensure!(identities.insert(identity, entry).is_none(), "Duplicate locked package identity");
+        by_name.entry(name).and_modify(|version| *version = None).or_insert(Some(identity));
+        by_version.entry((name, version)).and_modify(|version| *version = None).or_insert(Some(identity));
     }
-    Ok(Some((lock, identities.into_iter().map(|(name, version)| ResolvedPackage {
-        name: name.into(), version: version.into(), target: None, dependencies: None,
-    }).collect())))
+    let mut packages = Vec::with_capacity(identities.len());
+    let mut edges = 0;
+    let mut output_bytes = 0;
+    for (&(name, version, source), entry) in &identities {
+        let mut dependencies = Vec::new();
+        if let Some(declared) = entry.get("dependencies") {
+            for reference in declared.as_array().context("Invalid locked dependency list")? {
+                let reference = reference.as_str().context("Invalid locked dependency identity")?;
+                let mut parts = reference.splitn(3, ' ');
+                let dependency = parts.next().filter(|name| !name.is_empty()).context("Empty locked dependency identity")?;
+                let resolved = match (parts.next(), parts.next()) {
+                    (None, None) => by_name.get(dependency).copied().flatten(),
+                    (Some(version), None) => by_version.get(&(dependency, version)).copied().flatten(),
+                    (Some(version), Some(source)) => source.strip_prefix('(').and_then(|source| source.strip_suffix(')'))
+                        .map(|source| (dependency, version, Some(source)))
+                        .filter(|identity| identities.contains_key(identity)),
+                    (None, Some(_)) => None,
+                };
+                let (version, source) = resolved.map_or((None, None), |(_, version, source)| (Some(version), source));
+                edges += 1;
+                output_bytes += dependency.len() + version.map_or(0, str::len) + source.map_or(0, str::len);
+                anyhow::ensure!(edges <= 100_000 && output_bytes <= LIMIT as usize,
+                    "Locked dependencies exceed the inspection limit");
+                dependencies.push(crate::ResolvedPackageDependency {
+                    name: dependency.into(), requirement: None,
+                    version: version.map(str::to_owned), source: source.map(str::to_owned),
+                });
+            }
+        }
+        packages.push(ResolvedPackage {
+            name: name.into(), version: version.into(), target: None, source: source.map(str::to_owned),
+            dependencies: Some(dependencies),
+        });
+    }
+    Ok(Some((lock, packages)))
 }
 
 #[cfg(test)]
@@ -302,6 +342,46 @@ mod cargo_package_tests {
             assert_eq!(source, if name == "excluded" { "crates/excluded/Cargo.lock" } else { "Cargo.lock" });
             assert_eq!(packages[0].name, if name == "excluded" { "local" } else { "shared" });
         }
+    }
+
+    #[test]
+    fn cargo_lock_edges_resolve_only_unique_package_identities() {
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path().canonicalize().unwrap();
+        let manifest = Path::new("Cargo.toml");
+        std::fs::write(root.join(manifest), "[package]\nname = 'demo'\nversion = '0.1.0'\n").unwrap();
+        std::fs::write(root.join("Cargo.lock"), r#"
+version = 4
+[[package]]
+name = "demo"
+version = "0.1.0"
+dependencies = ["simple", "helper 2.0.0", "helper 1.0.0 (registry+https://example.com/index)", "helper 1.0.0"]
+[[package]]
+name = "simple"
+version = "1.2.3"
+[[package]]
+name = "helper"
+version = "1.0.0"
+source = "registry+https://example.com/index"
+[[package]]
+name = "helper"
+version = "1.0.0"
+source = "git+https://example.com/helper#abc"
+[[package]]
+name = "helper"
+version = "2.0.0"
+"#).unwrap();
+        let reading = project_packages(&root, manifest).unwrap();
+        let Some(PackageRestoreReading::Available { packages, .. }) = reading.restore else {
+            panic!("Expected read-only lockfile dependency relationships");
+        };
+        assert_eq!(packages.len(), 5);
+        let edges = packages.iter().find(|item| item.name == "demo").unwrap().dependencies.as_ref().unwrap();
+        assert_eq!(edges[0].version.as_deref(), Some("1.2.3"));
+        assert_eq!(edges[1].version.as_deref(), Some("2.0.0"));
+        assert_eq!(edges[2].source.as_deref(), Some("registry+https://example.com/index"));
+        assert_eq!(edges[2].version.as_deref(), Some("1.0.0"));
+        assert!(edges[3].version.is_none(), "A version alone cannot pick between sources");
     }
 
     #[test]
