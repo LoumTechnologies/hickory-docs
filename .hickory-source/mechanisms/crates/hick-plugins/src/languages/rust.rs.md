@@ -34,7 +34,7 @@ pub static PLUGIN: Plugin = Plugin {
                 configurations: |_, _| Ok(Vec::new()),
                 command: cargo_manifest_build,
                 rebuild: None,
-                clean: None,
+                clean: Some(cargo_manifest_clean),
                 diagnostics: cargo_build_diagnostics,
                 source_extensions: &["rs"],
             }),
@@ -662,7 +662,7 @@ fn test_command(
 
 The selections below preserve the original byte order. Narrative reading order does not change the output.
 
-<storycode:file path="crates/hick-plugins/src/languages/rust.rs"><storycode:paste select="#f-e752d4988cd1-PLUGIN"/><storycode:paste select="#f-e752d4988cd1-test_command"/><storycode:paste select="#rust-test-debug-provider"/></storycode:file>
+<storycode:file path="crates/hick-plugins/src/languages/rust.rs"><storycode:paste select="#f-e752d4988cd1-PLUGIN"/><storycode:paste select="#f-e752d4988cd1-test_command"/><storycode:paste select="#rust-test-debug-provider"/><storycode:paste select="#cargo-clean-provider"/><storycode:paste select="#cargo-clean-witness"/></storycode:file>
 
 
 The Rust test provider produces a typed compile-and-list request. It never chooses a binary by filename or executes a test body while discovering harnesses. The debugger registry resolves the emitted artifact and qualified name under its retained target ownership before launching LLDB.
@@ -675,6 +675,92 @@ fn test_debug_command(root:&std::path::Path,file:&std::path::Path,name:&str,mani
 
 #[cfg(test)]mod selected_test_debug_plan_tests{use super::*;
  #[test]fn rust_debug_plan_is_typed_and_has_no_build_effects(){let dir=tempfile::tempdir().unwrap();std::fs::write(dir.path().join("Cargo.toml"),"[package]\nname=\"selected\"\nversion=\"0.1.0\"\n").unwrap();let source=dir.path().join("lib.rs");std::fs::write(&source,"#[test]fn chosen(){}").unwrap();let plan=test_debug_command(dir.path(),&source,"chosen",None).unwrap();assert_eq!(plan.framework,"libtest");assert_eq!(plan.program,source);assert!(matches!(plan.preparation,Some(crate::testing::TestDebugPreparation::RustCargo{filter})if filter=="chosen"));assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(),2);assert!(test_debug_command(dir.path(),&source,"",None).is_err());}
+}
+</storycode:copy>
+
+## Remove generated Cargo artifacts from Projects
+
+A package's Projects menu scopes Clean to that package, even when its
+artifacts sit beside sibling outputs in the workspace target directory.
+Opening Projects on the workspace manifest scopes Clean to workspace members.
+The planner always supplies a Cargo package selector and lets Cargo resolve the
+configured artifact locations. The shared operation checks the saved manifest
+and serializes cleanup against other project builds in the open folder.
+
+<storycode:copy id="cargo-clean-provider">
+fn cargo_manifest_clean(
+    root: &Path, path: &Path, source: &str, _: Option<&ProjectBuildConfiguration>,
+) -> anyhow::Result<ManifestCommand> {
+    use anyhow::{Context, ensure};
+    let cwd = cargo_workspace_directory(root, path, source)?;
+    let doc: toml::Value = toml::from_str(source)?;
+    let scope = if doc.get("workspace").is_some() {
+        "--workspace".to_owned()
+    } else {
+        let package = doc.get("package").and_then(|table| table.get("name"))
+            .and_then(toml::Value::as_str).context("The saved Cargo manifest does not name a package")?;
+        ensure!(!package.is_empty() && !package.starts_with('-')
+            && package.chars().all(|c| c.is_alphanumeric() || matches!(c, '-' | '_')),
+            "The Cargo package name cannot be used as a literal selector");
+        format!("--package={package}")
+    };
+    let path = path.to_str().context("The Cargo manifest path is not UTF-8")?;
+    let mut argv = ["cargo", "clean", "--manifest-path", path, "--color=never"].map(str::to_owned).to_vec();
+    argv.push(scope);
+    Ok((cwd, argv).into())
+}
+</storycode:copy>
+
+Build two binaries into one target directory. Cleaning through the member
+manifest must remove only its binary. Changing that manifest invalidates the
+old selection; cleaning through the workspace manifest then removes the
+remaining member binary.
+
+<storycode:copy id="cargo-clean-witness">
+#[cfg(test)]
+#[test]
+fn cargo_clean_preserves_siblings_until_workspace_clean() {
+    let fixture = tempfile::tempdir().unwrap();
+    let root = fixture.path().canonicalize().unwrap();
+    let workspace = Path::new("Cargo.toml");
+    let app = Path::new("app/Cargo.toml");
+    std::fs::write(root.join(workspace), "[workspace]\nmembers = ['app', 'peer']\nresolver = '3'\n").unwrap();
+    for name in ["app", "peer"] {
+        let directory = root.join(name);
+        std::fs::create_dir_all(directory.join("src")).unwrap();
+        std::fs::write(directory.join("Cargo.toml"), format!("[package]\nname = '{name}'\nversion = '0.1.0'\n")).unwrap();
+        std::fs::write(directory.join("src/main.rs"), "fn main() {}\n").unwrap();
+    }
+    let target = root.join("isolated-output");
+    let run = |cwd: &Path, args: &[String]| {
+        let output = std::process::Command::new(env!("CARGO")).args(args)
+            .arg("--offline")
+            .env("CARGO_TARGET_DIR", &target).env("CARGO_BUILD_BUILD_DIR", &target)
+            .env_remove("CARGO_BUILD_TARGET").current_dir(cwd).output().unwrap();
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    };
+    run(&root, &["build".into(), "--workspace".into()]);
+    let binary = |name| target.join("debug").join(format!("{name}{}", std::env::consts::EXE_SUFFIX));
+    let clean = |manifest: &Path, hash: &str| {
+        project_members_build_operation(&root, manifest, hash, None, ProjectBuildOperation::Clean)
+    };
+    let reading = project_membership(&root, app).unwrap();
+    assert!(reading.can_clean && !reading.can_rebuild);
+    assert!(binary("app").is_file() && binary("peer").is_file());
+    let member = clean(app, &reading.manifest_hash).unwrap();
+    assert_eq!(member.cwd, root);
+    assert_eq!(member.argv.last().unwrap(), "--package=app");
+    run(&member.cwd, &member.argv[1..]);
+    assert!(!binary("app").exists() && binary("peer").is_file());
+    let source = std::fs::read_to_string(root.join(app)).unwrap();
+    std::fs::write(root.join(app), format!("{source}# Edited after inspection\n")).unwrap();
+    assert!(clean(app, &reading.manifest_hash).is_err());
+    let reading = project_membership(&root, workspace).unwrap();
+    let workspace = clean(workspace, &reading.manifest_hash).unwrap();
+    assert_eq!(workspace.argv.last().unwrap(), "--workspace");
+    run(&workspace.cwd, &workspace.argv[1..]);
+    assert!(!binary("peer").exists());
+    assert_eq!(std::fs::read_to_string(root.join("peer/src/main.rs")).unwrap(), "fn main() {}\n");
 }
 </storycode:copy>
 </storycode:doc>

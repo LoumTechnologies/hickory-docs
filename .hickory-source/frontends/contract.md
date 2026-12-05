@@ -93,7 +93,9 @@ compiler reports. It prevents a Clean from overlapping a tracked project
 build in the same workspace because references can share output directories.
 The focused `--standalone-clean-only` browser witness checks that the
 selected configuration's library is removed and the Release library and
-saved source remain intact. The focused
+saved source remain intact. For Cargo, Clean on a package removes that package's
+artifacts. Clean on a workspace manifest removes workspace members' artifacts.
+The focused
 Chromium witness selects Checked for `net10.0`, verifies the referenced
 assembly, and jumps to the real CS0103 caret.
 It checks that an unsaved edit removes the marker and rejects the older jump
