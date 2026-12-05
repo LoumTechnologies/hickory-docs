@@ -6482,6 +6482,8 @@ Run and Debug use the same gutter placement and floating inspector. If Run
 resolves directly, it opens the terminal. The inspector appears for profile
 choice or an error only while the gesture still addresses the current source.
 
+Run to Cursor reads the authored selection when invoked from the existing debugger popover. It sends that line through the same captured-source and stopped-session checks as the positional controls.
+
 <ui:copy id="simple-apple-debug-rail">
 struct InlineCellControl: View {
     var cell: InlineCell
@@ -7126,6 +7128,13 @@ struct NativeDebugInspector: View, Identifiable {
             NativeAdapterSourceView(debug:debug,inspection:adapterInspection)
             if showsSession, debug.status == "paused" {
                 threadControls
+                if debug.capabilities["run_to"] as? Bool == true {
+                    Button("Run to cursor") {
+                        let caretLine = languagePosition(buffer.text, buffer.selection.location)["line"] ?? 0
+                        debug.moveToSource(buffer, line: caretLine, how: "run_to")
+                    }.disabled(reason: !debug.canMoveToSource(buffer, how: "run_to")
+                        ? "Select a line in saved source at a current debugger stop." : nil)
+                }
                 HStack {Button("Run to this source line"){debug.moveToSource(buffer,line:line,how:"run_to")}.disabled(reason: !debug.canMoveToSource(buffer,how:"run_to") ? "Select a line in saved source at a current stop with Run to Line support." : nil);Button("Move instruction pointer here"){debug.moveToSource(buffer,line:line,how:"jump")}.disabled(reason: !debug.canMoveToSource(buffer,how:"jump") ? "Select a line in saved source at a current stop with instruction movement support." : nil)}
                 Text("Position movement requires unchanged captured primary source; instruction-pointer movement also requires adapter goto-target support.").font(.caption)
                 Text("Source positions compare captured launch/construction text; loaded runtime inputs are not frozen or proven by those captures.").font(.caption)

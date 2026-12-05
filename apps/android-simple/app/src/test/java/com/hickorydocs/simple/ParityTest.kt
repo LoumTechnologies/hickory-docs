@@ -1855,11 +1855,11 @@ class NativeDebugTest {
         }
     }
 
-    private suspend fun threadDebugger(protocol:Any?=3,adopt:Boolean=true,notices:Any?=null,block:suspend(NativeDebugger,MutableList<JSONObject>)->Unit)=kotlinx.coroutines.coroutineScope{
+    private suspend fun threadDebugger(protocol:Any?=3,adopt:Boolean=true,notices:Any?=null,runTo:Boolean=false,source:String="value = 1\n",block:suspend(NativeDebugger,MutableList<JSONObject>)->Unit)=kotlinx.coroutines.coroutineScope{
         val listener=com.sun.net.httpserver.HttpServer.create(java.net.InetSocketAddress("127.0.0.1",0),0)
         listener.createContext("/api/launch-profiles"){exchange->val payload=JSONObject("""{"profiles":[{"id":"python","name":"Python","can_debug":true,"program":"main.py"}],"fingerprint":"current"}""");if(protocol!=null)payload.put("debug_protocol",protocol);if(notices!=null)payload.put("notices",notices);val bytes=payload.toString().toByteArray();exchange.sendResponseHeaders(200,bytes.size.toLong());exchange.responseBody.use{it.write(bytes)}};listener.start()
         val debug=NativeDebugger(Engine("http://127.0.0.1:${listener.address.port}"),this);val requests=mutableListOf<JSONObject>();debug.emitForTest={requests.add(it)}
-        try{debug.prepare(DocumentBuffer(file(),FileText("value = 1\n","saved")));if(adopt)debug.receive(JSONObject("""{"event":"started","doc":"hick:///main.py","session":"ours","breakpoints":[],"capabilities":{"frame_locals":true}}""").put("request_id",requests.last().getString("request_id")).put("source_hash",requests.last().getString("source_hash")));block(debug,requests)}finally{debug.close();listener.stop(0)}
+        try{debug.prepare(DocumentBuffer(file(),FileText(source,"saved")));if(adopt)debug.receive(JSONObject("""{"event":"started","doc":"hick:///main.py","session":"ours","breakpoints":[],"capabilities":{"frame_locals":true}}""").apply{getJSONObject("capabilities").put("run_to",runTo)}.put("request_id",requests.last().getString("request_id")).put("source_hash",requests.last().getString("source_hash")));block(debug,requests)}finally{debug.close();listener.stop(0)}
     }
     private fun threadStop(stop:Long,thread:Long,frame:Long)=JSONObject("""{"event":"stopped","session":"ours","line":0,"frames":[{"name":"frame","source":"main.py","source_line":0}],"variables":[{"name":"value","value":"retained"}]}""").put("stop",stop).put("thread",thread).apply{getJSONArray("frames").getJSONObject(0).put("id",frame)}
     private fun threadReply(request:String,stop:Long,thread:Long)=JSONObject("""{"event":"threads","session":"ours","threads":[{"id":10,"name":"Main"},{"id":20,"name":"Worker"}]}""").put("stop",stop).put("selected",thread).put("request_id",request)
@@ -1937,6 +1937,29 @@ class NativeDebugTest {
             assertTrue(model.receipts.values.flatMap{it.marks}.none{it.optString("state")=="bound"});for(source in sources)assertTrue(model.notice(source,"ours",hash).contains("Adapter rejected"))
             assertFalse(model.admit(sources[1],bound(),"ours","held-other-source",hash));assertFalse(model.admit(sources[2],bound(),"ours","",hash));assertFalse(model.admit(sources[2],bound(),"ours","bound-2",hash));assertTrue(model.rows(sources[2],"ours",hash).all{it.optString("state")!="bound"})
             model.request(sources[2],"ours","explicit-fresh");assertTrue(model.admit(sources[2],bound(),"ours","explicit-fresh",hash));assertEquals("bound",model.rows(sources[2],"ours",hash).single().getString("state"));assertFalse(model.refuse("ours","failed-update","duplicate failure"))
+        }
+    }
+    @Test fun runToCursorUsesTheCurrentSavedEditorAndStoppedThread() = kotlinx.coroutines.runBlocking {
+        threadDebugger(runTo = true, source = "value = 1\nvalue += 1\n") { debug, requests ->
+            val primary = debug.sourceEditor("main.py")!!
+            debug.receive(threadStop(5, 10, 100))
+            assertNull(debug.movementSourceBlock(primary))
+            primary.state.edit { selection = androidx.compose.ui.text.TextRange(10) }
+            val before = requests.size
+            debug.runToCursor(primary)
+            assertEquals(before + 1, requests.size)
+            val move = requests.last()
+            assertEquals("run_to", move.getString("op"))
+            assertEquals(1, move.getInt("line"))
+            assertEquals(5, move.getInt("stop"))
+            assertEquals(10, move.getInt("thread"))
+            assertEquals(debugHash(primary.text), move.getString("source_hash").removePrefix("sha256:"))
+            debug.receive(threadStop(6, 10, 100))
+            primary.state.edit { append("# edited") }
+            assertNotNull(debug.movementSourceBlock(primary))
+            val beforeRefusal = requests.size
+            debug.runToCursor(primary)
+            assertEquals(beforeRefusal, requests.size)
         }
     }
     @Test fun movementFailureDistinguishesRefusalFromRetiredPause()=kotlinx.coroutines.runBlocking{

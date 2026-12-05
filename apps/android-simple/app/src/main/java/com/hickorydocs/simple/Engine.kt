@@ -993,10 +993,35 @@ class NativeDebugger(private val engine: Engine, private val scope: CoroutineSco
         status = "running"; pausedLine = null; variables = emptyList(); values = emptyMap()
         send(JSONObject().put("op", "step").put("session", id).put("how", how).put("stop",java.math.BigInteger(stop)).put("thread",thread).put("request_id",request).apply { frame?.let { put("frame", it) } })
     }
+    fun movementSourceBlock(buffer: DocumentBuffer, jump: Boolean = false): String? {
+        if (status != "paused" || selectingThread != null || !framesCurrent ||
+            sessionID == null || stoppedGeneration == null || stoppedThread == null) {
+            return "Pause the debugger at a current stop."
+        }
+        if (buffer.file.path != owner || buffer.dirty || buffer.saving ||
+            runSourceHashes[owner] == null || !positionSourceMatches(buffer)) {
+            return "Choose a line in the saved, captured primary source."
+        }
+        if (!capabilities.optBoolean(if (jump) "goto_targets" else "run_to")) {
+            return if (jump) "This adapter does not support moving the instruction pointer."
+                else "This adapter does not support Run to Cursor."
+        }
+        return null
+    }
+    fun runToCursor(buffer: DocumentBuffer) {
+        val line = languagePosition(buffer.text, buffer.state.selection.end).getInt("line")
+        moveTo(buffer, line)
+    }
     fun moveTo(buffer:DocumentBuffer,line:Int,jump:Boolean=false){
-        val session=sessionID;val stop=stoppedGeneration;val thread=stoppedThread;val hash=runSourceHashes[owner]
-        if(status!="paused"||selectingThread!=null||session==null||stop==null||thread==null||hash==null||buffer.file.path!=owner||buffer.dirty||buffer.saving||!positionSourceMatches(buffer)||line<0||languageOffset(buffer.text,JSONObject().put("line",line).put("character",0))==null){message="Move unavailable: choose a line in the saved, captured primary source at this pause. Unbound or edited text supplies no coordinates.";return}
-        if(jump&&!capabilities.optBoolean("goto_targets")){message="This adapter does not support moving the instruction pointer.";return}
+        movementSourceBlock(buffer, jump)?.let { message = it; return }
+        if (languageOffset(buffer.text, JSONObject().put("line", line).put("character", 0)) == null) {
+            message = "Choose a line in the saved source."
+            return
+        }
+        val session = sessionID ?: return
+        val stop = stoppedGeneration ?: return
+        val thread = stoppedThread ?: return
+        val hash = runSourceHashes[owner] ?: return
         val request=UUID.randomUUID().toString();movement=Movement(request,stop,thread,selectedFrame,framesCurrent,variables,threadReading);retireThreads();status="running";variables=emptyList();values=emptyMap()
         send(JSONObject().put("op",if(jump)"jump" else "run_to").put("session",session).put("stop",java.math.BigInteger(stop)).put("thread",thread).put("request_id",request).put("source_hash",hash).put("line",line))
     }

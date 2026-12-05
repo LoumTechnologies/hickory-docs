@@ -3027,12 +3027,17 @@ private class ConstructionDisclosure(val line: Int) {
                                 if (debug.status == "paused") {
                                     listOf("Continue" to "continue", "Step over" to "over", "Step in" to "in", "Step out" to "out").forEach { (label, how) -> TextButton(onClick = { debug.step(how) }) { Text(label) } }
                                     if (debug.capabilities.optBoolean("step_back")) TextButton(onClick = { debug.step("back") }) { Text("↶ Step back") }
+                                    if (debug.capabilities.optBoolean("run_to")) {
+                                        WithDisabledReason(debug.movementSourceBlock(buffer)) { available ->
+                                            TextButton(enabled = available, onClick = { debug.runToCursor(buffer) }) { Text("Run to cursor") }
+                                        }
+                                    }
                                     if(debug.capabilities.optBoolean("run_to")||debug.capabilities.optBoolean("goto_targets")){
                                         var destinationLine by remember(buffer.debugIdentity,line){mutableStateOf((line+1).toString())}
                                         OutlinedTextField(destinationLine,{destinationLine=it},label={Text("Saved source line (1-based)")},singleLine=true)
                                         val destination=destinationLine.toIntOrNull()?.takeIf{it>0}?.minus(1)
-                                        if(debug.capabilities.optBoolean("run_to"))WithDisabledReason(if (destination == null) "The adapter frame has no resolved source location." else null) { available -> TextButton(enabled = available,onClick={destination?.let{debug.moveTo(buffer,it)}}){Text("Run to source line")} }
-                                        if(debug.capabilities.optBoolean("goto_targets"))WithDisabledReason(if (destination == null) "The adapter frame has no resolved source location." else null) { available -> TextButton(enabled = available,onClick={destination?.let{debug.moveTo(buffer,it,true)}}){Text("Move instruction pointer to source line")} }
+                                        if(debug.capabilities.optBoolean("run_to"))WithDisabledReason(debug.movementSourceBlock(buffer) ?: if (destination == null) "Enter a positive source line number." else null) { available -> TextButton(enabled = available,onClick={destination?.let{debug.moveTo(buffer,it)}}){Text("Run to source line")} }
+                                        if(debug.capabilities.optBoolean("goto_targets"))WithDisabledReason(debug.movementSourceBlock(buffer, jump = true) ?: if (destination == null) "Enter a positive source line number." else null) { available -> TextButton(enabled = available,onClick={destination?.let{debug.moveTo(buffer,it,true)}}){Text("Move instruction pointer to source line")} }
                                     }
                                 }
                                 if (debug.status == "running" && debug.supportsPause) {
