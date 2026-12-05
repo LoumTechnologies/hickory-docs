@@ -478,7 +478,11 @@ impl Registry {
             };
             (entry, adapter, program, profile.definition.args.clone(), profile.definition.env.clone())
         };
-        let mut extra = serde_json::json!({"args":args,"env":env});
+        let mut extra = profile.definition.debug.as_ref().map_or_else(
+            || Ok(serde_json::json!({})), |options| options.launch_arguments(adapter.adapter),
+        )?;
+        extra["args"] = serde_json::json!(args);
+        extra["env"] = serde_json::json!(env);
         if adapter.hosted {
             extra["args"] = serde_json::json!(hick_plugins::java_debug::launch_arguments(&profile.definition.args));
         }

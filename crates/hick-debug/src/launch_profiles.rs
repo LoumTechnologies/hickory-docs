@@ -42,11 +42,42 @@ pub fn transient_process_profile(target: AttachProcess) -> Profile {
 }
 
 fn attach_arguments() -> serde_json::Value { serde_json::json!({}) }
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct DebugOptions {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub just_my_code: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stop_at_entry: Option<bool>,
+}
+
+impl DebugOptions {
+    pub(crate) fn launch_arguments(&self, adapter: &str) -> anyhow::Result<serde_json::Value> {
+        let mut args = serde_json::json!({});
+        if let Some(enabled) = self.just_my_code {
+            anyhow::ensure!(matches!(adapter, "netcoredbg" | "debugpy"),
+                "The {adapter} adapter does not expose a Just My Code launch option");
+            args["justMyCode"] = serde_json::json!(enabled);
+        }
+        if let Some(enabled) = self.stop_at_entry {
+            let key = match adapter {
+                "netcoredbg" => "stopAtEntry",
+                "debugpy" => "stopOnEntry",
+                _ => anyhow::bail!("The {adapter} adapter does not expose a Stop at Entry launch option"),
+            };
+            args[key] = serde_json::json!(enabled);
+        }
+        Ok(args)
+    }
+}
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct Definition {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub attach: Option<AttachTarget>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub debug: Option<DebugOptions>,
     pub id: String,
     pub name: String,
     #[serde(default)]
@@ -140,6 +171,7 @@ fn profile(
     Profile {
         definition: Definition {
             attach: None,
+            debug: None,
             id,
             name,
             program,
@@ -992,6 +1024,10 @@ fn validate(p: &Definition, tree: &dyn SourceInventory, origin: &str) -> Result<
     }
     if usize::from(p.program.is_some()) + usize::from(!p.command.is_empty()) + usize::from(p.attach.is_some()) != 1 {
         return Err(fail("specify exactly one of program, command or attach"));
+    }
+    if p.debug.is_some() && p.program.as_deref()
+        .is_none_or(|path| hick_dap::language_of(std::path::Path::new(path)).is_none()) {
+        return Err(fail("debug options require a debuggable program profile"));
     }
     if let Some(attach) = &p.attach {
         match attach {
