@@ -117,6 +117,7 @@ export type DebugEvent =
       source_test: import("../simple/TestSources").SourceTestDebugBinding }
   | {
       event: "started";
+      can_pause?: boolean;
       terminal_id?: string;
       browser_on_listen?: string;
       source_test?:import("../simple/TestSources").SourceTestDebugBinding|null;
@@ -364,6 +365,10 @@ export class DebugClient {
 
   setVariable(session: string, container: number, name: string, value: string) {
     this.send({ op: "set_variable", session, container, name, value });
+  }
+
+  pause(session: string, request_id: string) {
+    this.send({ op: "pause", session, request_id });
   }
 
   stop(session: string) {

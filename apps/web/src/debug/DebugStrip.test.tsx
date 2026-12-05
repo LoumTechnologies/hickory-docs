@@ -273,6 +273,17 @@ describe("the strip on the debugged block", () => {
   });
 });
 
+
+it("shows Pause for a running session and disables it while waiting", () => {
+  const onPause = vi.fn();
+  const {rerender} = render(<DebugStrip {...base({status:"running", onPause})} />);
+  fireEvent.click(screen.getByRole("button", {name:"Pause"}));
+  expect(onPause).toHaveBeenCalledTimes(1);
+  rerender(<DebugStrip {...base({status:"running", onPause, pausePending:true})} />);
+  expect((screen.getByRole("button", {name:"Pausing"}) as HTMLButtonElement).disabled).toBe(true);
+  rerender(<DebugStrip {...base({status:"paused", onPause})} />);
+  expect(screen.queryByRole("button", {name:"Pause"})).toBeNull();
+});
 // Protects docs/guarantees/debugging/an-exception-breakpoint-uses-the-adapters-own-filters.md
 describe("stopping on exceptions", () => {
   afterEach(cleanup);

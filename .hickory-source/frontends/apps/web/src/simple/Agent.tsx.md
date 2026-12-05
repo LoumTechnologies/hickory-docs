@@ -1212,7 +1212,7 @@ function ActiveFenceDebugger({ capture, source, view, current, marks, publish, l
   return <DebugStrip editorView={view} pausedLine={pausedLine} status={debug.status} program={debug.program}
     message={debug.message} capabilities={debug.capabilities} frames={debug.frames} selectedFrame={debug.selectedFrame}
     variables={debug.variables} watches={debug.watches} exitCode={debug.exitCode} buildOutput={debug.buildOutput}
-    onSelectFrame={debug.selectFrame} onStep={debug.step} onStop={debug.stop} onStart={start}
+    onSelectFrame={debug.selectFrame} onStep={debug.step} onStop={debug.stop} onPause={debug.pause} pausePending={debug.pausePending} onStart={start}
     onJumpHere={() => debug.jumpTo(view.state.doc.lineAt(view.state.selection.main.head).number - 1 - lineOffset)}
     onAddWatch={() => { const expression = window.prompt("Expression to watch"); if (expression) debug.addWatch(expression); }}
     exceptionFilters={debug.exceptionFilters} onToggleExceptionFilter={debug.toggleExceptionFilter} onRemoveWatch={debug.removeWatch} />;

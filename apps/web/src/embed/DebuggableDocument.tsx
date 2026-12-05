@@ -125,7 +125,7 @@ export function DebuggableDocument(props: DebuggableDocumentProps) {
     </div>
     <DebugStrip sourceTestIntent={debug.sourceTestIntent} sourceTest={debug.sourceTest} releaseSourceTest={debug.releaseSourceTest} launchNotices={debug.launchNotices} reading={debug.reading} readingChanged={stale} status={debug.status} message={debug.message} capabilities={debug.capabilities}
       frames={debug.frames} selectedFrame={debug.selectedFrame} watches={debug.watches} exitCode={debug.exitCode}
-      onStart={start} onStop={debug.stop} onStep={debug.step} onSelectFrame={debug.selectFrame}
+      onStart={start} onStop={debug.stop} onPause={debug.pause} pausePending={debug.pausePending} onStep={debug.step} onSelectFrame={debug.selectFrame}
       onJumpHere={() => {}} onAddWatch={() => document.getElementById(`watch-${props.path}`)?.focus()}
       exceptionFilters={debug.exceptionFilters} onToggleExceptionFilter={debug.toggleExceptionFilter} onRemoveWatch={debug.removeWatch} />
     <DocumentEmbed {...props} extensions={extensions} onViewReady={ready} />

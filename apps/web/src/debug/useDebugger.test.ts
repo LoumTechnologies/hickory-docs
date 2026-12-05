@@ -901,6 +901,28 @@ it("sends a one-off process target and requires a fresh choice to attach again",
   expect(socket.sent).toHaveLength(count);
   hook.unmount();
 });
+
+it("requests a pause once and adopts only the adapter's stopped event", async () => {
+  const {socket, hook} = open();
+  await settle(() => hook.result.current.start());
+  await settle(() => socket.deliver({...STARTED, can_pause: true}));
+  expect(hook.result.current.status).toBe("running");
+  await settle(() => { hook.result.current.pause?.(); hook.result.current.pause?.(); });
+  const pauses = socket.sent.filter(value => (value as {op: string}).op === "pause");
+  expect(pauses).toHaveLength(1);
+  const request = pauses[0] as {request_id: string};
+  expect(hook.result.current.status).toBe("running");
+  expect(hook.result.current.pausePending).toBe(true);
+  await settle(() => socket.deliver({event:"failed", session:"dbg-0", about:"pause", request_id:"old", message:"Old request"}));
+  expect(hook.result.current.pausePending).toBe(true);
+  await settle(() => socket.deliver({event:"failed", session:"dbg-0", about:"pause", request_id:request.request_id, message:"Adapter refused Pause"}));
+  expect(hook.result.current.pausePending).toBe(false);
+  await settle(() => hook.result.current.pause?.());
+  await settle(() => socket.deliver(STOPPED));
+  expect(hook.result.current.status).toBe("paused");
+  expect(hook.result.current.pausePending).toBe(false);
+  hook.unmount();
+});
 describe("adapter-owned source hook integration",()=>{
  it("reads only the exact current frame reference and retires source authority on motion",async()=>{
   const {socket,hook}=open(),result=hook.result,frames=[{...STOPPED.frames[0],line:null,source:'same-name.py',in_document:false,source_hash:null,source_reference:123,source_line:0}];

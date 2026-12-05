@@ -123,6 +123,8 @@ export interface DebugSession {
   start(program?: string, sources?: Record<string, HeldBreakpoint[]>, project?: string, profile?: import("./launchProfiles").LaunchSelection,origins?:Record<string,CapturedDebugIntent>): void;
   replaceBreakpoints(breakpoints: HeldBreakpoint[],provenance?:string): void;
   stop(): void;
+  pause?(): void;
+  pausePending?: boolean;
   step(how: Step): void;
   jumpTo(line: number): void;
   runTo(line: number): void;
@@ -329,6 +331,9 @@ export function useDebuggerOver(client: DebugClient | null, docPath: string, ini
   const [, renderEventEpoch] = useState(0);
   const [reading, setReading] = useState<import("./observations").ObservationReading | null>(null);
   const [observationScope,setObservationScope]=useState<import("./observations").ObservationScope|null>(null),scopeRef=useRef<import("./observations").ObservationScope|null>(null),pendingReadings=useRef(new Map<string,import("./observations").ObservationReading>());
+  const [canPause, setCanPause] = useState(false);
+  const [pausePending, setPausePending] = useState(false);
+  const pauseTicket = useRef<string | null>(null);
   const [status, setStatus] = useState<DebugStatus>("idle");
   const [message, setMessage] = useState<string | null>(null);
   // A missing tool this machine can fetch, carried out of the failure so the
@@ -402,7 +407,7 @@ export function useDebuggerOver(client: DebugClient | null, docPath: string, ini
 
   const [adapterSourceVersion,paintAdapterSource]=useState(0);
   const adapterSource=useMemo(()=>new AdapterSourceReading(()=>paintAdapterSource(value=>value+1)),[]);
-  function holdStatus(next:DebugStatus){statusRef.current=next;setStatus(next);if(sessionRef.current&&testHistory.current.has(sessionRef.current))publishTest(sessionRef.current,next);}
+  function holdStatus(next:DebugStatus){if(next!=="running"&&pauseTicket.current){pauseTicket.current=null;setPausePending(false);}statusRef.current=next;setStatus(next);if(sessionRef.current&&testHistory.current.has(sessionRef.current))publishTest(sessionRef.current,next);}
   function observationKey(scope:import("./observations").ObservationScope){return JSON.stringify([scope.session??null,scope.run,scope.stop,scope.frame,scope.invocation]);}
   function retireObservationScope(){scopeRef.current=null;setObservationScope(null);pendingReadings.current.clear();}
   function retireFrameRead(){adapterSource.retire();frameRead.current=null;setFrameVariablesPending(false);setFrameVariablesMessage(null);}
@@ -490,6 +495,7 @@ export function useDebuggerOver(client: DebugClient | null, docPath: string, ini
               ...(typeof browserOnListen === "string" ? {browserOnListen} : {}),
             });
           }
+          setCanPause(event.can_pause === true);
           capabilitiesRef.current=event.capabilities;setCapabilities(event.capabilities);
           const prepared=preparedStart.current;runProofs.current=prepared&&prepared.request===event.request_id?new Map(prepared.proofs):new Map();runHashes.current.clear();
           if(typeof event.source_hash==='string')runHashes.current.set(uri,event.source_hash);
@@ -601,6 +607,12 @@ export function useDebuggerOver(client: DebugClient | null, docPath: string, ini
           setWatches((current) => current.map((watch) => ({ ...watch, value: null })));
           break;
         case "failed": {
+          if(event.about==="pause"){
+            if(pauseTicket.current&&event.request_id===pauseTicket.current){
+              pauseTicket.current=null;setPausePending(false);setMessage(event.message);
+            }
+            break;
+          }
           if(event.about==='source'){adapterSource.failed(event.session,event.request_id,event.message);break;}
           if(!event.session&&pendingTest.current?.request===event.request_id)rejectTest(Error(event.message));
           if(event.about==='children'){if(valueTree.fail(event.request_id,event.message))refreshTree();break;}
@@ -781,6 +793,14 @@ export function useDebuggerOver(client: DebugClient | null, docPath: string, ini
     setHistoricalFrames(currentFrames.current);currentFrames.current=[];setFrames([]);holdVariables([]);selectedFrameRef.current=null;setSelectedFrame(null);setPausedLine(null);threadModel.clear();retireObservationScope();retireFrameRead();retireEvaluations();valueTree.retire();refreshTree();refreshThreads();holdStatus('running');
     const ticket={stop:scope.stop,thread:scope.thread,request_id:request};if(kind==='jump')client.jump(session,line!,{...ticket,source_hash:hash!});else if(kind==='run_to')client.runTo(session,line!,{...ticket,source_hash:hash!});else client.step(session,kind,frame?.id,ticket);
   }
+  const pause = useCallback(() => {
+    const session = sessionRef.current;
+    if (!client || !session || !canPause || statusRef.current !== "running" || pauseTicket.current) return;
+    const request = crypto.randomUUID();
+    pauseTicket.current = request;
+    setPausePending(true);
+    client.pause(session, request);
+  }, [client, canPause]);
   const step=useCallback((how:Step)=>moveDebug(how),[client,uri]);
   const jumpTo=useCallback((line:number)=>moveDebug('jump',line),[client,uri]);
   const runTo=useCallback((line:number)=>moveDebug('run_to',line),[client,uri]);
@@ -941,6 +961,8 @@ export function useDebuggerOver(client: DebugClient | null, docPath: string, ini
       exceptionFilters,
       start,
       stop,
+      pause: canPause ? pause : undefined,
+      pausePending,
       step,
       jumpTo,
       runTo,
@@ -977,6 +999,7 @@ export function useDebuggerOver(client: DebugClient | null, docPath: string, ini
       exceptionFilters,
       start,
       stop,
+      canPause, pause, pausePending,
       step,
       jumpTo,
       runTo,

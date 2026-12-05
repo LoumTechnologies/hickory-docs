@@ -325,6 +325,8 @@ export interface DebugStripProps {
   /** Start a new session over the same file — the re-run after "finished". */
   onStart: () => void;
   onStop: () => void;
+  onPause?: () => void;
+  pausePending?: boolean;
   /** Ask the person for an expression to watch (the strip's "+ watch"). */
   onAddWatch: () => void;
   /** The adapter's exception filters that are switched on, by id. */
@@ -454,6 +456,11 @@ export function DebugStrip(props: DebugStripProps) {
       {/* The stepping verbs, only while there is a program to step: after
           the end there is nothing they could act on, and a row of disabled
           buttons next to "finished" reads as a session that still exists. */}
+      {status === "running" && props.onPause && (
+        <IconButton glyph="Ⅱ" label={props.pausePending ? "Pausing" : "Pause"}
+          hint="Pause the running program to inspect its stack"
+          disabled={props.pausePending} onClick={props.onPause} />
+      )}
       {!over && paused && (
         <IconButton
           glyph="▶"
@@ -962,6 +969,17 @@ describe("the strip on the debugged block", () => {
   });
 });
 
+
+it("shows Pause for a running session and disables it while waiting", () => {
+  const onPause = vi.fn();
+  const {rerender} = render(<DebugStrip {...base({status:"running", onPause})} />);
+  fireEvent.click(screen.getByRole("button", {name:"Pause"}));
+  expect(onPause).toHaveBeenCalledTimes(1);
+  rerender(<DebugStrip {...base({status:"running", onPause, pausePending:true})} />);
+  expect((screen.getByRole("button", {name:"Pausing"}) as HTMLButtonElement).disabled).toBe(true);
+  rerender(<DebugStrip {...base({status:"paused", onPause})} />);
+  expect(screen.queryByRole("button", {name:"Pause"})).toBeNull();
+});
 </storycode:copy>
 <a id="f-1063c352c210-expression_statement-4"></a>
 ### `expression_statement`

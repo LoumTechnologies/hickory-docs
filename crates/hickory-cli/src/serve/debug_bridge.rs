@@ -87,6 +87,7 @@ async fn handle_with(
     let request_id = match &request {
         Request::StartTest(value) => Some(value.request_id.clone()),
         Request::Source(value) => Some(value.request_id.clone()),
+        Request::Pause { request_id, .. } => Some(request_id.clone()),
         Request::Start { request_id, .. }
         | Request::Threads { request_id, .. }
         | Request::SelectThread { request_id, .. }
@@ -117,7 +118,9 @@ async fn handle_with(
         None => None,
     };
     let _operation = match &operation_live {
-        Some(_) if matches!(request, Request::Stop { .. } | Request::Source(_)) => None,
+        // Start and Step hold the operation lock while waiting for a stop.
+        // Pause signals that waiter without competing to read the stop event.
+        Some(_) if matches!(request, Request::Stop { .. } | Request::Pause { .. } | Request::Source(_)) => None,
         Some(live)
             if matches!(
                 request,
@@ -281,6 +284,7 @@ fn about_of(request: &Request) -> &'static str {
         Request::SelectThread { .. } => "select_thread",
         Request::Located { .. } => "located",
         Request::Eval { .. } => "eval",
+        Request::Pause { .. } => "pause",
         Request::Step { .. } => "step",
         Request::Jump { .. } => "jump",
         Request::RunTo { .. } => "run_to",
@@ -599,6 +603,7 @@ async fn handle_inner(
                 session: session.clone(),
                 doc,
                 capabilities: live.session.capabilities().clone(),
+                can_pause: true,
                 source_hash: live.session.primary_source_hash(),
                 terminal_id: live.session.terminal_id().map(str::to_owned),
                 browser_on_listen: live.browser_on_listen.clone(),
@@ -848,6 +853,17 @@ async fn handle_inner(
                 reference: value.variables_reference,
             });
             Ok(out)
+        }
+
+        Request::Pause { session, request_id } => {
+            let live = registry.get(&session).await.map_err(|error| (Some(session.clone()), error))?;
+            intent_ticket(Some(&request_id)).map_err(|error| (Some(session.clone()), error))?;
+            let running = live.stopped.lock().await.is_none();
+            if !running {
+                return Err((Some(session), anyhow::anyhow!("The debugger is already stopped")));
+            }
+            live.session.pause().await.map_err(|error| (Some(session), error))?;
+            Ok(Vec::new())
         }
 
         Request::Step {
@@ -1268,7 +1284,7 @@ pub fn describe() -> Value {
     json!({
         "channel": CHANNEL_DEBUG,
         "requests": [
-            "start", "start_test", "breakpoints", "state", "eval", "step", "jump", "run_to",
+            "start", "start_test", "breakpoints", "state", "eval", "step", "pause", "jump", "run_to",
             "children", "exception_breakpoints", "set_variable", "stop", "located", "threads", "select_thread"
         ],
         "responses": [

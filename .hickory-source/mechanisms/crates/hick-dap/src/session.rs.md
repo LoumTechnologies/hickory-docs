@@ -1374,6 +1374,14 @@ impl Session {
         decode_threads(&body)
     }
 
+    /// Interrupt running execution. Only the adapter's stopped event admits a stack.
+    pub async fn pause(&self) -> Result<()> {
+        let thread = self.threads().await?.into_iter().next()
+            .context("The debug adapter reported no runnable threads")?;
+        self.adapter.request("pause", json!({"threadId": thread.id})).await?;
+        Ok(())
+    }
+
     /// The call stack, in document coordinates where it can be.
     pub async fn stack(&self, thread_id: i64) -> Result<Vec<Frame>> {
         let mut frames = Vec::new();
@@ -1885,6 +1893,11 @@ mod source_admission_tests {
         ).await.unwrap();
         assert!(!session.threads().await.unwrap().is_empty());
         assert!(session.primary_source_hash().is_none());
+        session.pause().await.unwrap();
+        let stopped = session.wait_for_stop(std::time::Duration::from_secs(5)).await.unwrap().unwrap();
+        let frames = session.stack(stopped.thread_id).await.unwrap();
+        assert!(!frames.is_empty());
+        assert!(frames.iter().all(|frame| !frame.in_document));
         session.shutdown().await;
         assert!(app.try_wait().unwrap().is_none(), "Detach must leave the app running");
         app.kill().await.unwrap();

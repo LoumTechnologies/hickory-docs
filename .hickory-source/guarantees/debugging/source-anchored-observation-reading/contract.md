@@ -1373,6 +1373,96 @@ fn agent_action_fixture_uses_opaque_handles_without_display_line_arithmetic() {
         _ => panic!("expected located action"),
     }
 }
+
+#[tokio::test]
+async fn pause_interrupts_the_active_start_wait_and_reports_an_adapter_stop() {
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+    let root = tempfile::tempdir().unwrap();
+    let source = "print(1)\n";
+    std::fs::write(root.path().join("app.py"), source).unwrap();
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    std::fs::write(root.path().join(".hick-launch.json"), json!({"version":1,"profiles":[
+        {"id":"external","name":"External","attach":{"port":port}}
+    ]}).to_string()).unwrap();
+    let adapter = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let (read, mut write) = stream.into_split();
+        let mut read = BufReader::new(read);
+        loop {
+            let mut length = String::new();
+            if read.read_line(&mut length).await.unwrap() == 0 { break; }
+            let length: usize = length.trim().strip_prefix("Content-Length: ").unwrap().parse().unwrap();
+            let mut spacer = String::new();
+            read.read_line(&mut spacer).await.unwrap();
+            let mut payload = vec![0; length];
+            read.read_exact(&mut payload).await.unwrap();
+            let packet: Value = serde_json::from_slice(&payload).unwrap();
+            let command = packet["command"].as_str().unwrap();
+            let body = match command {
+                "threads" => json!({"threads":[{"id":7,"name":"worker"}]}),
+                "pause" => { assert_eq!(packet["arguments"]["threadId"], 7); json!({}) }
+                "stackTrace" => json!({"stackFrames":[],"totalFrames":0}),
+                _ => json!({}),
+            };
+            write.write_all(&hick_dap::protocol::frame(&json!({
+                "seq":1,"type":"response","request_seq":packet["seq"],"success":true,"command":command,"body":body
+            }))).await.unwrap();
+            let event = match command {
+                "attach" => Some(json!({"seq":2,"type":"event","event":"initialized"})),
+                "pause" => Some(json!({"seq":3,"type":"event","event":"stopped","body":{"reason":"pause","threadId":7}})),
+                _ => None,
+            };
+            if let Some(event) = event { write.write_all(&hick_dap::protocol::frame(&event)).await.unwrap(); }
+            if command == "disconnect" { break; }
+        }
+    });
+
+    let registry = Arc::new(Registry::new());
+    let doc = "hick:///app.py";
+    let context = registry.launch_context(root.path(), doc, "new", None).unwrap();
+    let start = Request::Start {
+        doc: doc.into(), request_id: Some("start-attached".into()), breakpoints: vec![],
+        program: None, project: None, sources: Default::default(), source_test: None,
+        source_hash: Some(super::super::source_tests::digest(source.as_bytes())), source_hashes: Default::default(),
+        profile: Some(crate::debug_sessions::ProfileSelection {
+            id: "external".into(), fingerprint: context.fingerprint(), attach_process: None,
+        }),
+    };
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let launch_registry = registry.clone();
+    let launch_root = root.path().to_path_buf();
+    let launch_tx = tx.clone();
+    let waiting = tokio::spawn(async move { dispatch(&launch_registry, &launch_root, start, &launch_tx).await; });
+    let receive = async |rx: &mut mpsc::UnboundedReceiver<Vec<u8>>| -> Value {
+        let packet = tokio::time::timeout(Duration::from_secs(5), rx.recv()).await.unwrap().unwrap();
+        serde_json::from_slice(&packet[1..]).unwrap()
+    };
+    let session = loop {
+        let message = receive(&mut rx).await;
+        assert_ne!(message["event"], "failed", "{message}");
+        if message["event"] == "started" {
+            assert_eq!(message["can_pause"], true);
+            break message["session"].as_str().unwrap().to_owned();
+        }
+    };
+    assert!(!waiting.is_finished(), "Start should still be waiting for a stop");
+    tokio::time::timeout(Duration::from_secs(5), dispatch(&registry, root.path(),
+        Request::Pause { session: session.clone(), request_id: "pause-attached".into() }, &tx))
+        .await.unwrap();
+    loop {
+        let message = receive(&mut rx).await;
+        assert_ne!(message["event"], "failed", "{message}");
+        if message["event"] == "stopped" {
+            assert_eq!(message["thread"], 7);
+            assert_eq!(message["reason"], "pause");
+            break;
+        }
+    }
+    waiting.await.unwrap();
+    registry.reap(&session).await;
+    adapter.await.unwrap();
+}
 </storycode:copy>
 <a id="f-83c29f05f862-real_adapter_relocation_and_stale_actions_share_the_reading"></a>
 ### `real_adapter_relocation_and_stale_actions_share_the_reading`

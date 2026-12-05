@@ -95,7 +95,7 @@ export class BrowserRun {
       }
     };
     collect(this.interpreter.ast);
-    this.emit({ event: "started", doc, session, capabilities: BROWSER_CAPABILITIES,source_hash:input.sourceHash, breakpoints: this.bind() });
+    this.emit({ event: "started", doc, session, can_pause:true, capabilities: BROWSER_CAPABILITIES,source_hash:input.sourceHash, breakpoints: this.bind() });
   }
   private bind() {
     return this.breakpoints.map((b) => ({ line: b.line,

@@ -121,6 +121,10 @@ pub enum Request {
         request_id: Option<String>,
     },
     /// Move. `how` is the session API's own verb.
+    Pause {
+        session: String,
+        request_id: String,
+    },
     Step {
         session: String,
         how: Step,
@@ -218,6 +222,7 @@ impl Request {
             | Self::Threads { session, .. }
             | Self::SelectThread { session, .. }
             | Self::Eval { session, .. }
+            | Self::Pause { session, .. }
             | Self::Step { session, .. }
             | Self::Jump { session, .. }
             | Self::RunTo { session, .. }
@@ -294,6 +299,7 @@ pub enum Response {
         /// for; a document's own socket carries it too, harmlessly.
         doc: String,
         capabilities: hick_dap::Capabilities,
+        can_pause: bool,
         breakpoints: Vec<hick_dap::BreakpointStatus>,
         source_hash: Option<String>,
         #[serde(skip_serializing_if = "Option::is_none")]
