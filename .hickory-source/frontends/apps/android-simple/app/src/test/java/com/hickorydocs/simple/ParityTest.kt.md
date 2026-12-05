@@ -140,6 +140,16 @@ class ParityTest {
         }
     }
 
+    @Test fun buildDiagnosticLocationRequiresExactSavedBytesAndValidPosition() {
+        val source = "// header\r\n😀value\r\n"
+        val reading = NativeBuildDiagnostic("Source.cs", 2, 3, "error", "CS0103", "Undefined", debugHash(source))
+        assertEquals(SemanticLocation(languageURI("Source.cs"), 1, 2), buildDiagnosticLocation(reading, source))
+        assertTrue(buildDiagnosticLocation(reading, source.replace("value", "edited")) == null)
+        assertTrue(buildDiagnosticLocation(reading.copy(sourceHash = null), source) == null)
+        assertTrue(buildDiagnosticLocation(reading.copy(column = 2), source) == null)
+        assertTrue(buildDiagnosticLocation(reading.copy(line = 0), source) == null)
+    }
+
     @Test fun solutionBuildSendsTheInspectedManifestAndConfiguration() = kotlinx.coroutines.runBlocking {
         val workspace = "a".repeat(32)
         val hash = "b".repeat(64)

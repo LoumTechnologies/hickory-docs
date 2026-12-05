@@ -126,6 +126,22 @@ data class NativeProjectMembership(
     val buildHash: String?,
 )
 
+data class NativeBuildDiagnostic(
+    val path: String, val line: Int, val column: Int, val severity: String,
+    val code: String, val message: String, val sourceHash: String?,
+)
+
+data class NativeBuildReport(val diagnostics: List<NativeBuildDiagnostic>, val done: Boolean)
+
+internal fun buildDiagnosticLocation(report: NativeBuildDiagnostic, source: String): SemanticLocation? {
+    if (report.line < 1 || report.column < 1 || report.sourceHash == null || report.sourceHash != debugHash(source)) return null
+    val row = source.splitToSequence('\n').drop(report.line - 1).firstOrNull()?.removeSuffix("\r") ?: return null
+    val column = report.column - 1
+    if (column !in 0..row.length ||
+        (column > 0 && column < row.length && row[column - 1].isHighSurrogate() && row[column].isLowSurrogate())) return null
+    return SemanticLocation(languageURI(report.path), report.line - 1, column)
+}
+
 class Engine(address: String) {
     var snippetClipboardReader:(()->String?)?=null
     internal val origin = URI(address).also {
@@ -307,6 +323,22 @@ class Engine(address: String) {
         val id = result.getString("id")
         check(id.matches(Regex("term-[a-f0-9]{32}"))) { "The build response had no valid terminal." }
         return id
+    }
+
+    suspend fun buildDiagnostics(manifest: String, workspace: String, terminal: String): NativeBuildReport {
+        check(sourceWorkspaceID == workspace) { "The build belongs to a different workspace." }
+        val query = listOf("manifest" to manifest, "workspace_id" to workspace, "terminal" to terminal)
+            .joinToString("&") { (key, value) -> "$key=" + URLEncoder.encode(value, "UTF-8") }
+        val wire = request("GET", "/api/project-members/build-diagnostics?$query")
+        return withContext(Dispatchers.Default) {
+            val done = wire.getBoolean("done")
+            val diagnostics = wire.getJSONArray("diagnostics").objects().map {
+                val hash = it.optional("source_hash")?.takeIf { done && it.matches(Regex("[a-f0-9]{64}")) }
+                NativeBuildDiagnostic(it.getString("path"), it.getInt("line"), it.getInt("column"),
+                    it.getString("severity"), it.getString("code"), it.getString("message"), hash)
+            }
+            NativeBuildReport(diagnostics, done)
+        }
     }
 
     suspend fun projectPackages(path: String, workspace: String): NativePackageReading {

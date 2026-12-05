@@ -216,7 +216,7 @@ class MainActivity : ComponentActivity() {
             if (!workspace.windowConnectionLost) {
                 val editCommands = commands.filter { it.group == "Edit" }.map { command ->
                     when {
-                        command.id == "workspace.problems" -> command.copy(label = "Problems (${workspace.problems.size})")
+                        command.id == "workspace.problems" -> command.copy(label = "Problems (${workspace.problems.size + workspace.buildProblems.size})")
                         command.id == "workspace.analysis" && workspace.analysis.running ->
                             command.copy(label = "Workspace analysis · ${workspace.analysis.completed}/${workspace.analysis.scope.files.size}")
                         else -> command
@@ -438,6 +438,10 @@ private fun multipleSelectionCommands(workspace: Workspace): List<WorkspaceComma
     var query by remember { mutableStateOf("") }; var page by remember { mutableStateOf(0) }
     val received = workspace.problems
     val reports = received.filter { (it.path + " " + it.message).contains(query, ignoreCase = true) }
+    val buildReports = workspace.buildProblems.filter {
+        (it.path + " " + it.code + " " + it.message).contains(query, ignoreCase = true)
+    }
+    var buildLimit by remember(query) { mutableStateOf(100) }
     val last = maxOf(0, (reports.size + 99) / 100 - 1); val selected = minOf(page, last)
     Column(Modifier.widthIn(min = 260.dp, max = 380.dp).heightIn(max = 420.dp).verticalScroll(rememberScrollState()).padding(8.dp)) {
         Text("Problems", fontSize = 16.sp)
@@ -457,7 +461,19 @@ private fun multipleSelectionCommands(workspace: Workspace): List<WorkspaceComma
             }, fontSize = 12.sp)
         }
         OutlinedTextField(query, { query = it; page = 0 }, label = { Text("Filter problems") }, singleLine = true)
-        if (reports.isEmpty()) Text(if (query.isEmpty()) "No workspace problems have been reported." else "No received reports match the filter.", fontSize = 12.sp)
+        workspace.buildProblemsNotice?.let { notice ->
+            Text("Build reports", fontSize = 14.sp)
+            Text(notice, fontSize = 11.sp)
+            for (report in buildReports.take(buildLimit)) {
+                val label = "${report.path}:${report.line} · ${report.code} ${report.message}"
+                if (report.sourceHash == null) Text(label, fontSize = 12.sp)
+                else TextButton(onClick = { scope.launch { workspace.openBuildProblem(report) } }) {
+                    Text(label, fontSize = 12.sp)
+                }
+            }
+            if (buildReports.size > buildLimit) TextButton(onClick = { buildLimit += 100 }) { Text("Show more build reports") }
+        }
+        if (reports.isEmpty() && buildReports.isEmpty()) Text(if (query.isEmpty()) "No workspace problems have been reported." else "No received reports match the filter.", fontSize = 12.sp)
         for (problem in reports.drop(selected * 100).take(100)) {
             WithDisabledReason(if (!(problem.current)) "Refresh workspace problems before opening this stale diagnostic." else null) { available -> TextButton(enabled = available, onClick = { scope.launch { workspace.openProblem(problem) } }) { Text(problem.path + " · " + problem.message, fontSize = 12.sp) } }
             if (!problem.current) {

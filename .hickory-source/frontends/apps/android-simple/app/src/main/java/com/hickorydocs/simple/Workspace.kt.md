@@ -54,6 +54,10 @@ A folder open scopes Files immediately. Read its immediate README through the
 ordinary file opener, and check the foreground navigation before applying the
 result. Workspace startup uses the same default when it has no requested file.
 
+Build reports belong to the terminal and workspace that started the build.
+Poll only that build. Before selecting a compiler position, reread the saved
+file, match the source hash and reject changed drafts or delayed navigation.
+
 <ui:copy id="simple-f6fdc8535c-0">
 package com.hickorydocs.simple
 
@@ -491,6 +495,72 @@ class Workspace(private val backgroundScope: kotlinx.coroutines.CoroutineScope? 
         })}
     }
     var showProblems by mutableStateOf(false)
+    private data class BuildOwner(val engine: Engine, val workspace: String, val epoch: java.util.UUID,
+                                  val manifest: String, val terminal: String)
+    private var buildOwner by mutableStateOf<BuildOwner?>(null)
+    private var buildReport by mutableStateOf<NativeBuildReport?>(null)
+    private var buildFailure by mutableStateOf<String?>(null)
+    private var buildJob: kotlinx.coroutines.Job? = null
+    private var buildNavigation = 0L
+
+    private fun ownsBuild(owner: BuildOwner) = buildOwner === owner && engine === owner.engine &&
+        sourceNavigationEpoch == owner.epoch && engine?.sourceWorkspaceID == owner.workspace
+
+    val buildProblems get() = buildOwner?.takeIf(::ownsBuild)?.let { buildReport?.diagnostics }.orEmpty()
+    val buildProblemsNotice: String? get() = buildOwner?.takeIf(::ownsBuild)?.let {
+        buildFailure ?: if (buildReport?.done == true) "Build finished" else "Reading build reports…"
+    }
+
+    fun watchBuild(server: Engine, identity: String, manifest: String, terminal: String) {
+        if (engine !== server || server.sourceWorkspaceID != identity) return
+        val owner = BuildOwner(server, identity, sourceNavigationEpoch, manifest, terminal)
+        buildJob?.cancel()
+        buildOwner = owner
+        buildReport = null
+        buildFailure = null
+        buildJob = workspaceScope.launch {
+            try {
+                while (ownsBuild(owner)) {
+                    val report = server.buildDiagnostics(manifest, identity, terminal)
+                    if (!ownsBuild(owner)) return@launch
+                    buildReport = report
+                    if (report.done) return@launch
+                    kotlinx.coroutines.delay(750)
+                }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: Exception) {
+                if (ownsBuild(owner)) buildFailure = error.message ?: "Could not read build reports."
+            }
+        }
+    }
+
+    suspend fun openBuildProblem(report: NativeBuildDiagnostic) {
+        val owner = buildOwner ?: return
+        if (!ownsBuild(owner) || report.sourceHash == null || report !in buildProblems) return
+        val request = ++buildNavigation
+        val foreground = captureForegroundNavigation()
+        fun current() = request == buildNavigation && ownsBuild(owner) && showProblems && report in buildProblems
+        val file = findFileNode(report.path, rootFiles)?.takeUnless { it.dir } ?: return
+        try {
+            val source = owner.engine.file(file.copy(docID = null)).content
+            val location = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default) {
+                buildDiagnosticLocation(report, source)
+            }
+            if (!current() || !foreground()) return
+            if (location == null || buffers[report.path]?.let { it.text != source || it.resourceDeleted } == true) {
+                buildFailure = "Build source changed. Build again for a current location."
+                return
+            }
+            openSemanticLocation(location, expectedSource = source, isCurrent = ::current,
+                onRevealed = { showProblems = false })
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (error: Exception) {
+            if (current() && foreground()) buildFailure = error.message ?: "Could not open the build location."
+        }
+    }
+
     val problems: List<WorkspaceProblem> get() = buffers.values.sortedBy { it.file.path }.flatMap { buffer ->
         val language = buffer.language ?: return@flatMap emptyList()
         val matchesSource = language.diagnosticSource == buffer.text

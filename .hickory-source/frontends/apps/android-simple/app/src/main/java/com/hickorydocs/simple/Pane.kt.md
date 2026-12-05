@@ -2949,6 +2949,7 @@ patch. The existing source draft review owns Apply, workspace Undo and Save.
                                     if (current()) {
                                         workspace.terminal.id = id
                                         workspace.terminal.error = ""
+                                        workspace.watchBuild(engine, identity, node.path, id)
                                         workspace.show("terminal")
                                         open = false
                                     }
