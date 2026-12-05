@@ -17,6 +17,8 @@ export interface LspLocation {
 
 export interface LspDiagnostic {
   data?: unknown;
+  code?: number | string;
+  codeDescription?: { href: string };
   range: LspRange;
   severity?: number;
   source?: string;

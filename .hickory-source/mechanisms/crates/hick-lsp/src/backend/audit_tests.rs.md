@@ -903,7 +903,7 @@ async fn diagnostic_revisions_bind_child_versions_and_preserve_unknown_messages(
     let mut notice = ChildNotification {
         language_id: "python".into(),
         method: "textDocument/publishDiagnostics".into(),
-        params: json!({"uri":child,"version":7,"diagnostics":[{"range":range,"message":"current report","data":payload}]}),
+        params: json!({"uri":child,"version":7,"diagnostics":[{"range":range,"message":"current report","code":"BC30451","codeDescription":{"href":"https://learn.microsoft.com/example"},"data":payload}]}),
     };
     handle_child_diagnostics(
         &backend.client,
@@ -914,6 +914,8 @@ async fn diagnostic_revisions_bind_child_versions_and_preserve_unknown_messages(
     .await
     .unwrap();
     let current = backend.child_diagnostics.read().await[&authored][&child][0].clone();
+    assert_eq!(current.code, Some(NumberOrString::String("BC30451".into())));
+    assert_eq!(current.code_description.unwrap().href.as_str(), "https://learn.microsoft.com/example");
     assert_eq!(
         current.data.as_ref().unwrap()["hickory"]["source_hash"],
         hash
@@ -945,6 +947,7 @@ async fn diagnostic_revisions_bind_child_versions_and_preserve_unknown_messages(
     );
     notice.params.as_object_mut().unwrap().remove("version");
     notice.params["diagnostics"][0]["message"] = json!("unversioned report");
+    notice.params["diagnostics"][0]["codeDescription"] = json!({"href":"javascript:alert(1)"});
     handle_child_diagnostics(
         &backend.client,
         &backend.vfile_index,
@@ -955,6 +958,8 @@ async fn diagnostic_revisions_bind_child_versions_and_preserve_unknown_messages(
     .unwrap();
     let unknown = backend.child_diagnostics.read().await[&authored][&child][0].clone();
     assert_eq!(unknown.message, "unversioned report");
+    assert_eq!(unknown.code, Some(NumberOrString::String("BC30451".into())));
+    assert!(unknown.code_description.is_none());
     assert!(unknown.data.unwrap()["hickory"]["source_hash"].is_null());
     assert!(
         backend.vfile_index.read().await[&child]

@@ -130,6 +130,10 @@ export interface CmLspOptions {
 <a id="f-0f1f50575dc9-DiagnosticSpan"></a>
 ### `DiagnosticSpan`
 
+The diagnostic hover carries rule IDs and documentation links through the
+existing underline decoration. A link is rendered only for an HTTP or HTTPS
+destination. The rule ID remains readable when the provider supplies no link.
+
 --- diagnostics ------------------------------------------------------------
 One diagnostic, in editor offsets, with the text a person needs to read.
 
@@ -148,6 +152,8 @@ export interface DiagnosticSpan {
   /** Which server said it (`typescript`, `basedpyright`), so a document with
       several languages does not leave you guessing. */
   source?: string;
+  code?: number | string;
+  helpUrl?: string;
 }
 
 </storycode:copy>
@@ -194,6 +200,8 @@ export const lspDiagnosticField = StateField.define<DecorationSet>({
               message: d.message ?? "",
               source: d.source ?? "",
               severity: d.severity,
+              code: d.code,
+              helpUrl: d.helpUrl,
             }),
           );
         }
@@ -230,6 +238,8 @@ export function diagnosticRanges(
       severity: d.severity ?? 1,
       message: d.message,
       source: d.source,
+      code: d.code,
+      helpUrl: d.codeDescription?.href,
     });
   }
   return out;
@@ -246,15 +256,17 @@ The diagnostics under `pos`, outermost first, for the hover.
 export function diagnosticsAt(
   state: { field: (f: typeof lspDiagnosticField) => DecorationSet },
   pos: number,
-): { message: string; source: string; severity: number }[] {
-  const found: { message: string; source: string; severity: number }[] = [];
+): Pick<DiagnosticSpan, "message" | "source" | "severity" | "code" | "helpUrl">[] {
+  const found: Pick<DiagnosticSpan, "message" | "source" | "severity" | "code" | "helpUrl">[] = [];
   state.field(lspDiagnosticField).between(pos, pos, (_from, _to, value) => {
-    const spec = value.spec as { message?: string; source?: string; severity?: number };
+    const spec = value.spec as Partial<DiagnosticSpan>;
     if (spec.message) {
       found.push({
         message: spec.message,
         source: spec.source ?? "",
         severity: spec.severity ?? 1,
+        code: spec.code,
+        helpUrl: spec.helpUrl,
       });
     }
   });
@@ -482,7 +494,21 @@ export function lspSupport(opts: CmLspOptions): Extension[] {
                   : "cm-lsp-hover-note";
             line.textContent = problem.source
               ? `${problem.message}  (${problem.source})`
-              : problem.message;
+              : problem.message ?? "";
+            if (problem.code !== undefined) {
+              line.append(" ");
+              const url = problem.helpUrl && URL.canParse(problem.helpUrl) ? new URL(problem.helpUrl) : null;
+              if (url && (url.protocol === "https:" || url.protocol === "http:")) {
+                const link = document.createElement("a");
+                link.href = url.href;
+                link.target = "_blank";
+                link.rel = "noopener noreferrer";
+                link.textContent = String(problem.code);
+                line.append(link);
+              } else {
+                line.append(String(problem.code));
+              }
+            }
             dom.appendChild(line);
           }
           if (value && identifier) {

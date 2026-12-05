@@ -2622,7 +2622,7 @@ fn child_request_error(error: crate::child_lsp::ChildLspError) -> tower_lsp::jso
 <a id="f-c936496a03c1-handle_child_diagnostics"></a>
 ### `handle_child_diagnostics`
 
-Reject explicit obsolete child versions before replacing a contribution. A matching bridge-owned child counter allows source evidence: hash directly authored text or borrow the exact compiler contributor bytes. The outer publication deliberately has no fabricated editor version, because different windows have different counters. Unversioned messages stay readable with null source evidence and do not become code-action diagnostic authority. Each diagnostic retains its own hash when contributions merge, so a newer report cannot relabel older reports as current.
+Reject explicit obsolete child versions before replacing a contribution. A matching bridge-owned child counter allows source evidence: hash directly authored text or borrow the exact compiler contributor bytes. The outer publication deliberately has no fabricated editor version, because different windows have different counters. Unversioned messages stay readable with null source evidence and do not become code-action diagnostic authority. Each diagnostic retains its own hash when contributions merge, so a newer report cannot relabel older reports as current. Preserve the provider rule ID and HTTP or HTTPS documentation link as display metadata, independently of version evidence.
 
 Process a publishDiagnostics notification from a child LSP.
 Instead of publishing each child's diagnostics independently (which would
@@ -2786,6 +2786,12 @@ fn translate_child_diagnostics(
             .and_then(|s| s.as_str())
             .map(|s| s.to_string());
 
+        let code = diag_val.get("code")
+            .and_then(|value| <NumberOrString as serde::Deserialize>::deserialize(value).ok());
+        let code_description = code.as_ref().and_then(|_| diag_val.get("codeDescription"))
+            .and_then(|value| <CodeDescription as serde::Deserialize>::deserialize(value).ok())
+            .filter(|description| matches!(description.href.scheme(), "https" | "http"));
+
         let diagnostic = Diagnostic {
             range: Range {
                 start: Position {
@@ -2798,6 +2804,8 @@ fn translate_child_diagnostics(
                 },
             },
             severity,
+            code,
+            code_description,
             source,
             message,
             data: diag_val.get("data").cloned(),

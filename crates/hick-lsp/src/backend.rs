@@ -2651,6 +2651,12 @@ fn translate_child_diagnostics(
             .and_then(|s| s.as_str())
             .map(|s| s.to_string());
 
+        let code = diag_val.get("code")
+            .and_then(|value| <NumberOrString as serde::Deserialize>::deserialize(value).ok());
+        let code_description = code.as_ref().and_then(|_| diag_val.get("codeDescription"))
+            .and_then(|value| <CodeDescription as serde::Deserialize>::deserialize(value).ok())
+            .filter(|description| matches!(description.href.scheme(), "https" | "http"));
+
         let diagnostic = Diagnostic {
             range: Range {
                 start: Position {
@@ -2663,6 +2669,8 @@ fn translate_child_diagnostics(
                 },
             },
             severity,
+            code,
+            code_description,
             source,
             message,
             data: diag_val.get("data").cloned(),
