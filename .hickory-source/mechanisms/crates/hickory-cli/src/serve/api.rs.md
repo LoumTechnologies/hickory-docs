@@ -112,6 +112,7 @@ use axum::response::{IntoResponse, Response};
 ### `use_declaration`
 
 <storycode:copy id="f-e71b04ae5298-use_declaration-9">
+use hick_plugins::ProjectBuildOperation;
 use serde::Deserialize;
 </storycode:copy>
 <a id="f-e71b04ae5298-use_declaration-10"></a>
@@ -988,7 +989,7 @@ pub struct SolutionBuildRequest {
     manifest_hash: String,
     configuration: Option<hick_plugins::ProjectBuildConfiguration>,
     #[serde(default)]
-    operation: hick_plugins::ProjectBuildOperation,
+    operation: ProjectBuildOperation,
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -1000,7 +1001,7 @@ struct BuildRun {
     terminal: String,
     manifest: String,
     workspace_id: String,
-    clean: bool,
+    operation: ProjectBuildOperation,
     sources: Option<Arc<HashMap<String, BuildSourceStamp>>>,
 }
 
@@ -1011,20 +1012,24 @@ pub(super) struct BuildSources {
 
 impl BuildSources {
     fn remember(&mut self, run: BuildRun) {
-        if !run.clean {
-            if let Some(oldest) = self.runs.iter_mut().rev().filter(|run| !run.clean).nth(7) {
+        if run.operation != ProjectBuildOperation::Clean {
+            if let Some(oldest) = self.runs.iter_mut().rev().filter(|run| run.operation != ProjectBuildOperation::Clean).nth(7) {
                 oldest.sources = None;
             }
         }
         self.runs.push_back(run);
     }
 
-    fn clean_conflicts(&self, workspace: &str, clean: bool, running: impl Fn(&str) -> bool) -> bool {
-        self.runs.iter().any(|run| run.workspace_id == workspace && (clean || run.clean) && running(&run.terminal))
+    fn operation_conflicts(&self, workspace: &str, operation: ProjectBuildOperation, running: impl Fn(&str) -> bool) -> bool {
+        self.runs.iter().any(|run| {
+            run.workspace_id == workspace
+                && (operation != ProjectBuildOperation::Build || run.operation != ProjectBuildOperation::Build)
+                && running(&run.terminal)
+        })
     }
 
     fn find(&self, query: &BuildDiagnosticQuery) -> Option<&BuildRun> {
-        self.runs.iter().find(|run| !run.clean && run.terminal == query.terminal
+        self.runs.iter().find(|run| run.operation != ProjectBuildOperation::Clean && run.terminal == query.terminal
             && run.manifest == query.manifest && run.workspace_id == query.workspace_id)
     }
 }
@@ -1115,15 +1120,14 @@ pub async fn build_project_members(
         return Err(ApiError::conflict("The workspace changed. Reopen the build action."));
     }
     let title = match request.operation {
-        hick_plugins::ProjectBuildOperation::Build => "Build",
-        hick_plugins::ProjectBuildOperation::Rebuild => "Rebuild",
-        hick_plugins::ProjectBuildOperation::Clean => "Clean",
+        ProjectBuildOperation::Build => "Build",
+        ProjectBuildOperation::Rebuild => "Rebuild",
+        ProjectBuildOperation::Clean => "Clean",
     };
     let plan = |root: &std::path::Path, manifest: &std::path::Path, hash: &str| {
         hick_plugins::project_members_build_operation(root, manifest, hash, request.configuration.as_ref(), request.operation)
     };
-    let clean = matches!(request.operation, hick_plugins::ProjectBuildOperation::Clean);
-    let sources = if clean {
+    let sources = if request.operation == ProjectBuildOperation::Clean {
         None
     } else {
         let extensions = hick_plugins::project_build_source_extensions(std::path::Path::new(&guard.manifest))
@@ -1138,14 +1142,14 @@ pub async fn build_project_members(
     let workspace_id = guard.workspace_id.clone();
     let mut store = store.lock().expect("build source lock");
     store.runs.retain(|run| terminals.get(&run.terminal).is_some());
-    // A clean may remove outputs for a shared dependency of another project.
+    // Clean and Rebuild may remove outputs shared by multiple projects.
     // Hold admission through terminal registration so the two actions cannot race.
-    if store.clean_conflicts(&workspace_id, clean, |id| terminals.get(id).is_some_and(|terminal| !terminal.output_done())) {
-        return Err(ApiError::conflict("Clean and Build can share outputs. Wait for the current project command to finish."));
+    if store.operation_conflicts(&workspace_id, request.operation, |id| terminals.get(id).is_some_and(|terminal| !terminal.output_done())) {
+        return Err(ApiError::conflict("These project actions can share build outputs. Wait for the current project command to finish."));
     }
     let result = start_manifest_command(state, guard, title, plan)?;
     if let Some(id) = result.0["id"].as_str() {
-        store.remember(BuildRun { terminal: id.into(), manifest, workspace_id, clean, sources });
+        store.remember(BuildRun { terminal: id.into(), manifest, workspace_id, operation: request.operation, sources });
     }
     Ok(result)
 }

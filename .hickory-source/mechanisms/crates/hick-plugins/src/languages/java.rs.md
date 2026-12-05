@@ -13,7 +13,10 @@ This page owns the output construction and the explained fragments below. Source
 
 The Maven Projects reading lists authored top-level reactor modules without
 running Maven. The build validates the corresponding POMs recursively in the
-open workspace and starts Maven's compile phase. The parser retains positioned
+open workspace before starting Maven. Clean runs the clean lifecycle and
+Rebuild runs clean followed by the same compile phase as Build. All three
+actions pass the selected POM as a separate argument, including paths with
+spaces. The parser retains positioned
 compiler messages and deduplicates repeated summaries. Javac columns expand
 tabs, so the server resolves them back to source columns when it verifies
 the saved source.
@@ -34,9 +37,9 @@ pub static PLUGIN: Plugin = Plugin {
             read: maven_project_members,
             build: Some(ProjectMembershipBuild {
                 configurations: |_, _| Ok(Vec::new()),
-                command: maven_project_build,
-                rebuild: None,
-                clean: None,
+                command: |root, config, source, _| maven_project_command(root, config, source, ProjectBuildOperation::Build),
+                rebuild: Some(|root, config, source, _| maven_project_command(root, config, source, ProjectBuildOperation::Rebuild)),
+                clean: Some(|root, config, source, _| maven_project_command(root, config, source, ProjectBuildOperation::Clean)),
                 diagnostics: maven_build_diagnostics,
                 source_extensions: &["java"],
             }),
@@ -89,18 +92,21 @@ fn maven_project_members(root: &Path, config: &Path, source: &str) -> anyhow::Re
     Ok(modules)
 }
 
-fn maven_project_build(root: &Path, config: &Path, source: &str, _: Option<&ProjectBuildConfiguration>)
+fn maven_project_command(root: &Path, config: &Path, source: &str, operation: ProjectBuildOperation)
     -> anyhow::Result<ManifestCommand>
 {
     use anyhow::Context;
     check_project_build_members(root, config, source, maven_modules)?;
     let cwd = config.parent().context("Missing Maven project directory")?;
-    Ok((
-        cwd.to_owned(),
-        ["mvn", "--batch-mode", "-Dstyle.color=never", "--file",
-         config.to_str().context("The Maven project path is not UTF-8")?, "compile"]
-            .map(str::to_owned).to_vec(),
-    ).into())
+    let pom = config.to_str().context("The Maven project path is not UTF-8")?;
+    let mut argv = ["mvn", "--batch-mode", "-Dstyle.color=never", "--file", pom].map(str::to_owned).to_vec();
+    let phases: &[&str] = match operation {
+        ProjectBuildOperation::Build => &["compile"],
+        ProjectBuildOperation::Rebuild => &["clean", "compile"],
+        ProjectBuildOperation::Clean => &["clean"],
+    };
+    argv.extend(phases.iter().map(|phase| (*phase).to_owned()));
+    Ok((cwd.to_owned(), argv).into())
 }
 
 fn maven_build_diagnostics(output: &str) -> Vec<BuildDiagnostic> {
@@ -150,11 +156,26 @@ mod tests {
         assert_eq!(plan.cwd, root);
         assert_eq!(plan.argv, ["mvn", "--batch-mode", "-Dstyle.color=never", "--file",
             root.join(selected).to_str().unwrap(), "compile"]);
+        assert!(reading.can_rebuild && reading.can_clean);
+        let command = |operation| project_members_build_operation(&root, selected, &reading.manifest_hash, None, operation);
+        for (operation, phases) in [
+            (ProjectBuildOperation::Clean, &["clean"][..]),
+            (ProjectBuildOperation::Rebuild, &["clean", "compile"][..]),
+        ] {
+            let action = command(operation).unwrap();
+            assert_eq!(action.cwd, root);
+            assert_eq!(action.argv[..5], plan.argv[..5]);
+            assert_eq!(&action.argv[5..], phases);
+        }
         assert_eq!(project_members(&root, Path::new("with spaces/pom.xml")).unwrap(), ["with spaces/pom.xml"]);
         std::fs::write(&child, "<project><modules><module>../../outside</module></modules></project>").unwrap();
-        assert!(project_members_build(&root, selected, &reading.manifest_hash, None).is_err());
+        for operation in [ProjectBuildOperation::Build, ProjectBuildOperation::Clean, ProjectBuildOperation::Rebuild] {
+            assert!(command(operation).is_err());
+        }
         std::fs::write(root.join(selected), format!("{source}\n")).unwrap();
-        assert!(project_members_build(&root, selected, &reading.manifest_hash, None).is_err());
+        for operation in [ProjectBuildOperation::Build, ProjectBuildOperation::Clean, ProjectBuildOperation::Rebuild] {
+            assert!(command(operation).is_err());
+        }
     }
 
     #[test]

@@ -42,25 +42,36 @@ fn build_columns_use_utf16_only_for_valid_saved_positions() {
 }
 
 #[test]
-fn project_clean_cannot_overlap_compilation_or_publish_a_build_report() {
+fn project_output_replacement_cannot_overlap_compilation() {
     let mut store = BuildSources::default();
     let workspace = "workspace";
     store.remember(BuildRun {
         terminal: "build".into(), manifest: "A.csproj".into(), workspace_id: workspace.into(),
-        clean: false, sources: Some(Arc::new(HashMap::new())),
+        operation: ProjectBuildOperation::Build, sources: Some(Arc::new(HashMap::new())),
     });
-    assert!(store.clean_conflicts(workspace, true, |id| id == "build"));
-    assert!(!store.clean_conflicts(workspace, false, |_| true));
-    assert!(!store.clean_conflicts("other", true, |_| true));
+    assert!(store.operation_conflicts(workspace, ProjectBuildOperation::Clean, |id| id == "build"));
+    assert!(!store.operation_conflicts(workspace, ProjectBuildOperation::Build, |_| true));
+    assert!(!store.operation_conflicts("other", ProjectBuildOperation::Clean, |_| true));
     store.remember(BuildRun {
         terminal: "clean".into(), manifest: "B.csproj".into(), workspace_id: workspace.into(),
-        clean: true, sources: None,
+        operation: ProjectBuildOperation::Clean, sources: None,
     });
-    assert!(store.clean_conflicts(workspace, false, |id| id == "clean"));
-    assert!(!store.clean_conflicts(workspace, false, |_| false));
+    assert!(store.operation_conflicts(workspace, ProjectBuildOperation::Build, |id| id == "clean"));
+    assert!(!store.operation_conflicts(workspace, ProjectBuildOperation::Build, |_| false));
     assert!(store.find(&BuildDiagnosticQuery {
         terminal: "clean".into(), manifest: "B.csproj".into(), workspace_id: workspace.into(),
     }).is_none());
+    assert!(store.operation_conflicts(workspace, ProjectBuildOperation::Rebuild, |id| id == "build"));
+    let rebuild = BuildDiagnosticQuery {
+        terminal: "rebuild".into(), manifest: "pom.xml".into(), workspace_id: workspace.into(),
+    };
+    store.remember(BuildRun {
+        terminal: rebuild.terminal.clone(), manifest: rebuild.manifest.clone(),
+        workspace_id: rebuild.workspace_id.clone(), operation: ProjectBuildOperation::Rebuild,
+        sources: Some(Arc::new(HashMap::new())),
+    });
+    assert!(store.operation_conflicts(workspace, ProjectBuildOperation::Build, |id| id == "rebuild"));
+    assert!(store.find(&rebuild).unwrap().sources.is_some());
 }
 
 #[test]
@@ -71,13 +82,13 @@ fn build_reports_require_the_recorded_terminal_manifest_and_workspace() {
     };
     store.remember(BuildRun {
         terminal: query.terminal.clone(), manifest: query.manifest.clone(),
-        workspace_id: query.workspace_id.clone(), clean: false, sources: Some(Arc::new(HashMap::new())),
+        workspace_id: query.workspace_id.clone(), operation: ProjectBuildOperation::Build, sources: Some(Arc::new(HashMap::new())),
     });
     assert!(store.find(&query).unwrap().sources.is_some());
     for id in 0..8 {
         store.remember(BuildRun {
             terminal: format!("registered-{id}"), manifest: query.manifest.clone(),
-            workspace_id: query.workspace_id.clone(), clean: false, sources: Some(Arc::new(HashMap::new())),
+            workspace_id: query.workspace_id.clone(), operation: ProjectBuildOperation::Build, sources: Some(Arc::new(HashMap::new())),
         });
     }
     assert!(store.find(&query).unwrap().sources.is_none());

@@ -966,7 +966,7 @@ pub struct BuildDiagnostic {
     pub message: String,
 }
 
-#[derive(Debug, Clone, Copy, Default, serde::Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ProjectBuildOperation {
     #[default]

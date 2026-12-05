@@ -89,8 +89,9 @@ Problems. The focused `--standalone-rebuild-only` browser witness starts
 with an up-to-date library and checks that the action rewrites its output.
 **Clean** uses the selected build settings and delegates output removal to
 `dotnet clean`. Hickory shows the command in Terminal and retains previous
-compiler reports. It prevents a Clean from overlapping a tracked project
-build in the same workspace because references can share output directories.
+compiler reports. Hickory prevents Clean and Rebuild from overlapping another
+tracked project build action in the same workspace because references can
+share output directories.
 The focused `--standalone-clean-only` browser witness checks that the
 selected configuration's library is removed and the Release library and
 saved source remain intact. For Cargo, Clean on a package removes that package's
@@ -121,8 +122,9 @@ TypeScript and JavaScript configs expose Projects and Build through
 `tsconfig.json`, `jsconfig.json` and their named variants. The build checks
 project references inside the workspace and runs `tsc --build` with the
 installed toolchain. Source diagnostics use the same Problems view.
-Maven exposes Projects and Build on `pom.xml`. The Projects action reads
-declared top-level reactor modules and the build runs Maven's compile phase.
+Maven exposes Build, Clean and Rebuild in Projects on `pom.xml`. Projects reads
+declared top-level reactor modules. Build runs Maven's compile phase, Clean
+runs its clean phase, and Rebuild runs clean then compile.
 Verified javac locations use the same Problems and gutter actions as other
 build providers.
 CMake exposes Projects and Build on `CMakePresets.json` and
