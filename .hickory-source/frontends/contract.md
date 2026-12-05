@@ -231,10 +231,12 @@ that declaration against the saved manifest. Every frontend uses the same
 review target and the guarded edit planner. **Check in Terminal**
 retains npm's table, including the wanted version.
 
-For a uv-managed Python project, **Check for package updates** shows the
-locked dependency tree with newer index versions in Terminal. A workspace
-member checks its own tree. The action requires the saved lockfile to
-remain valid and does not install a Python environment.
+For a uv-managed Python project, **Check for package updates** shows newer
+index versions from the saved dependency graph in the Packages popover.
+A workspace member checks its own tree. A unique, unmarked direct dependency
+with one locked identity can open draft review. The check requires a valid
+saved lockfile and leaves the Python environment untouched. **Check in
+Terminal** shows the full tree.
 
 Go offers **Check for package updates** on `go.mod` and `go.work`. The
 report uses either the selected standalone module or the inspected workspace

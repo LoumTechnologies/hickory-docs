@@ -37,6 +37,7 @@ pub static PLUGIN: Plugin = Plugin {
                 parse: read_cargo_update_report,
                 updates_exit_code: None,
                 report_on_stderr: true,
+                fold_name: None,
                 can_review: Some(|_, _| false),
             }),
             shared_versions: None,

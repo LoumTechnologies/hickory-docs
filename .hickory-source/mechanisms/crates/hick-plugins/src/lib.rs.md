@@ -327,6 +327,8 @@ pub struct PackageUpdateReportProvider {
     pub updates_exit_code: Option<i32>,
     /// Use the status stream for package managers that print reports there.
     pub report_on_stderr: bool,
+    /// Canonical key for case-insensitive package identities.
+    pub fold_name: Option<fn(&str) -> String>,
     /// Interpret declaration metadata when conditions represent ecosystem-specific scopes.
     pub can_review: Option<fn(&PackageUpdate, &ProjectPackage) -> bool>,
 }
@@ -992,16 +994,17 @@ pub fn resolve_package_update_reviews(
     let declarations = read(&path, &source)?;
     let mut exact = HashMap::new();
     let mut folded = HashMap::new();
+    let fold_name = provider.fold_name.unwrap_or(str::to_ascii_lowercase);
     for declaration in &declarations {
         exact.entry(declaration.name.as_str()).and_modify(|entry| *entry = None).or_insert(Some(declaration));
-        folded.entry(declaration.name.to_ascii_lowercase()).and_modify(|entry| *entry = None).or_insert(Some(declaration));
+        folded.entry(fold_name(&declaration.name)).and_modify(|entry| *entry = None).or_insert(Some(declaration));
     }
 
     for update in updates {
         let declaration = if update.case_sensitive_name {
             exact.get(update.name.as_str())
         } else {
-            folded.get(&update.name.to_ascii_lowercase())
+            folded.get(&fold_name(&update.name))
         };
         if let Some(Some(declaration)) = declaration {
             let eligible = provider.can_review.map_or_else(

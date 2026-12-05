@@ -81,6 +81,7 @@ pub static PLUGIN: Plugin = Plugin {
                 parse: read_npm_update_report,
                 updates_exit_code: Some(1),
                 report_on_stderr: false,
+                fold_name: None,
                 can_review: Some(npm_update_can_review),
             }),
             shared_versions: None,

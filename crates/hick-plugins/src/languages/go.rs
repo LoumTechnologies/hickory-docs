@@ -32,6 +32,7 @@ pub static PLUGIN: Plugin = Plugin {
                 parse: |manifest, _, output| read_go_update_report(manifest, output),
                 updates_exit_code: None,
                 report_on_stderr: false,
+                fold_name: None,
                 can_review: None,
             }),
             shared_versions: None,

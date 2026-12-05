@@ -36,7 +36,14 @@ pub static PLUGIN: Plugin = Plugin {
             read_restore: |_| Some(uv_locked_packages),
             restore_command: uv_restore_command,
             check_updates: Some(uv_check_updates),
-            update_report: None,
+            update_report: Some(PackageUpdateReportProvider {
+                command: uv_update_report_command,
+                parse: read_uv_update_report,
+                updates_exit_code: None,
+                report_on_stderr: false,
+                fold_name: Some(|name| python_group_key(name).unwrap_or_else(|_| name.to_ascii_lowercase())),
+                can_review: Some(uv_update_can_review),
+            }),
             shared_versions: None,
             edit: |_| Some(edit_pyproject_dependency),
         },
@@ -466,6 +473,103 @@ fn uv_check_updates(root: &Path, manifest: &Path, source: &str)
     }
     Ok(Some((owner, argv).into()))
 }
+fn uv_update_report_command(root: &Path, manifest: &Path, source: &str)
+    -> anyhow::Result<Option<ManifestCommand>>
+{
+    Ok(uv_check_updates(root, manifest, source)?.map(|mut command| {
+        command.argv.extend(["--format".into(), "json".into()]);
+        command
+    }))
+}
+
+const UV_DIRECT_UPDATE: &str = "Direct uv dependency";
+
+fn uv_update_can_review(update: &PackageUpdate, declaration: &ProjectPackage) -> bool {
+    update.target == UV_DIRECT_UPDATE && declaration.conditions.is_empty()
+        && !declaration.requirement.as_deref().is_some_and(|requirement| requirement.contains(['@', ';']))
+}
+
+// Follow the roots reported by uv. Workspace records and other identities can
+// share a name with a registry package, so names alone cannot bound the graph.
+// Multiple locked variants of a direct dependency are visible but require an
+// explicit source edit to choose a new requirement.
+fn read_uv_update_report(manifest: &Path, cwd: &Path, bytes: &[u8]) -> anyhow::Result<Vec<PackageUpdate>> {
+    use anyhow::Context;
+    use std::collections::{BTreeMap, HashMap, HashSet};
+
+    #[derive(serde::Deserialize)]
+    struct Edge { id: String }
+    #[derive(serde::Deserialize)]
+    struct Member { path: std::path::PathBuf, id: String }
+    #[derive(serde::Deserialize)]
+    struct Node {
+        name: Option<String>,
+        version: Option<String>,
+        latest_version: Option<String>,
+        dependencies: Vec<Edge>,
+    }
+    #[derive(serde::Deserialize)]
+    struct Graph {
+        schema: Schema,
+        workspace_root: std::path::PathBuf,
+        roots: Vec<Edge>,
+        inverted: bool,
+        members: Vec<Member>,
+        resolution: BTreeMap<String, Node>,
+    }
+    #[derive(serde::Deserialize)]
+    struct Schema { version: String }
+
+    let graph: Graph = serde_json::from_slice(bytes)
+        .context("uv did not return a dependency graph. Check in Terminal for details")?;
+    anyhow::ensure!(graph.schema.version == "preview" && !graph.inverted && graph.workspace_root == cwd,
+        "uv returned an unsupported graph or a different workspace");
+    let folder = manifest.parent().context("Missing Python project directory")?;
+    let mut selected = graph.members.iter().filter(|member| member.path == folder);
+    let owner = selected.next();
+    anyhow::ensure!(selected.next().is_none(), "uv reported several projects for the selected manifest");
+    let mut pending = graph.roots.iter().map(|edge| edge.id.as_str()).collect::<Vec<_>>();
+    if folder != cwd {
+        let owner = owner.context("uv did not report the selected workspace member")?;
+        anyhow::ensure!(pending.contains(&owner.id.as_str()), "uv did not root the report at the selected project");
+        pending = vec![owner.id.as_str()];
+    }
+    let node = |id: &str| graph.resolution.get(id).context("uv reported an unresolved graph identity");
+    let mut direct = HashMap::new();
+    if let Some(owner) = owner {
+        for edge in &node(&owner.id)?.dependencies {
+            if let Some(name) = &node(&edge.id)?.name {
+                direct.entry(python_group_key(name)?).and_modify(|id| {
+                    if *id != Some(edge.id.as_str()) { *id = None; }
+                }).or_insert(Some(edge.id.as_str()));
+            }
+        }
+    }
+    let mut seen = HashSet::new();
+    let mut updates = Vec::new();
+    while let Some(id) = pending.pop() {
+        if !seen.insert(id) { continue; }
+        let package = node(id)?;
+        pending.extend(package.dependencies.iter().map(|edge| edge.id.as_str()));
+        let Some(latest) = &package.latest_version else { continue };
+        let name = package.name.as_deref().context("Missing uv package name")?;
+        let key = python_group_key(name)?;
+        let resolved = package.version.as_deref().context("Missing locked Python package version")?;
+        anyhow::ensure!(!resolved.is_empty() && latest.as_bytes().first().is_some_and(u8::is_ascii_digit)
+            && latest.bytes().all(|byte| byte.is_ascii_alphanumeric() || b".+!-_".contains(&byte)),
+            "uv reported an invalid update version");
+        if resolved == latest { continue; }
+        let target = if direct.get(&key) == Some(&Some(id)) { UV_DIRECT_UPDATE } else { "uv locked graph" };
+        updates.push(PackageUpdate {
+            name: name.into(), resolved: resolved.into(), latest: latest.clone(), target: target.into(),
+            case_sensitive_name: false, review_name: None,
+        });
+    }
+    updates.sort_by(|left, right| (&left.name, &left.resolved, &left.latest, &left.target)
+        .cmp(&(&right.name, &right.resolved, &right.latest, &right.target)));
+    Ok(updates)
+}
+
 fn uv_locked_packages(root: &Path, manifest: &Path, source: &str)
     -> anyhow::Result<Option<(std::path::PathBuf, Vec<ResolvedPackage>)>>
 {
@@ -605,6 +709,47 @@ dev = ["pytest", {include-group = "base-tools"}, "ruff<1"]
             .map(|row| (row.name.as_str(), row.requirement.as_deref())).collect();
         assert_eq!(dev, [("pytest", None), ("ruff", Some(">=0.7")), ("ruff", Some("<1"))]);
         assert_eq!(std::fs::read_to_string(folder.path().join(manifest)).unwrap(), source);
+    }
+
+    #[test]
+    fn uv_json_updates_scope_review_to_the_selected_locked_direct_dependency() {
+        let fixture = tempfile::tempdir().unwrap();
+        let cwd = fixture.path().canonicalize().unwrap();
+        let folder = cwd.join("selected");
+        let manifest = folder.join("pyproject.toml");
+        std::fs::create_dir(&folder).unwrap();
+        std::fs::write(cwd.join("pyproject.toml"), "[tool.uv.workspace]\nmembers = ['selected']\n").unwrap();
+        std::fs::write(cwd.join("uv.lock"), "version = 1\n").unwrap();
+        std::fs::write(&manifest, "[project]\nname='selected'\ndependencies=['My_Pkg==1.0']\n").unwrap();
+        let wire = serde_json::json!({
+            "schema":{"version":"preview"}, "workspace_root":cwd, "inverted":false,
+            "members":[{"path":folder,"id":"selected"}], "roots":[{"id":"other"},{"id":"selected"}],
+            "resolution":{
+                "selected":{"dependencies":[{"id":"direct"}]},
+                "direct":{"name":"my-pkg","version":"1.0","latest_version":"2.0","dependencies":[{"id":"child"}]},
+                "child":{"name":"child","version":"1.0","latest_version":"3.0","dependencies":[]},
+                "other":{"name":"peer","version":"1.0","latest_version":"4.0","dependencies":[]}
+            }
+        });
+        let mut updates = super::read_uv_update_report(&manifest, &cwd, &serde_json::to_vec(&wire).unwrap()).unwrap();
+        let relative = Path::new("selected/pyproject.toml");
+        let hash = project_packages(&cwd, relative).unwrap().manifest_hash;
+        let (command, provider) = project_package_update_report(&cwd, relative, &hash).unwrap();
+        assert_eq!(&command.argv[command.argv.len()-4..], ["--package", "selected", "--format", "json"]);
+        resolve_package_update_reviews(&cwd, relative, &hash, provider, &mut updates).unwrap();
+        assert_eq!(updates.len(), 2);
+        assert_eq!(updates[0].name, "child");
+        assert!(updates[0].review_name.is_none());
+        assert_eq!(updates[1].review_name.as_deref(), Some("My_Pkg"));
+        let (_, draft) = project_package_edit(&cwd, relative, &hash,
+            &PackageEdit::Set { name: "My_Pkg".into(), version: updates[1].latest.clone() }).unwrap();
+        assert!(draft.contains("My_Pkg==2.0"));
+        let mut forked = wire.clone();
+        forked["resolution"]["selected"]["dependencies"] = serde_json::json!([{"id":"direct"},{"id":"child"}]);
+        forked["resolution"]["child"]["name"] = serde_json::json!("my-pkg");
+        let mut updates = super::read_uv_update_report(&manifest, &cwd, &serde_json::to_vec(&forked).unwrap()).unwrap();
+        resolve_package_update_reviews(&cwd, relative, &hash, provider, &mut updates).unwrap();
+        assert!(updates.iter().all(|row| row.review_name.is_none()));
     }
 
     #[test]
