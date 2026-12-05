@@ -51,7 +51,7 @@ pub static PLUGIN: Plugin = Plugin {
             extensions: &[],
             file_names: &["pyproject.toml"],
             read: pyproject_dependencies,
-            read_restore: |_| None,
+            read_restore: |_| Some(uv_locked_packages),
             restore_command: |_, _, _| Ok(None),
             shared_versions: None,
             edit: None,
@@ -336,6 +336,124 @@ impl PythonDeclarations {
 }
 </storycode:copy>
 
+### Follow the project graph in a saved uv lockfile
+
+Match the manifest's normalized project name and relative workspace location
+to a local package in the lockfile. Walk only that package's reachable graph.
+A dependency with an explicit version or source narrows the saved candidates.
+Leave ambiguous links unresolved and show markers as recorded, without evaluating
+them against the host. The result describes the saved universal lockfile.
+
+<storycode:copy id="python-uv-package-graph">
+fn uv_locked_packages(root: &Path, manifest: &Path, source: &str)
+    -> anyhow::Result<Option<(std::path::PathBuf, Vec<ResolvedPackage>)>>
+{
+    use anyhow::Context;
+    use std::io::Read;
+    let folder = manifest.parent().context("Missing Python project directory")?;
+    let lock = folder.ancestors().take_while(|path| path.starts_with(root))
+        .map(|path| path.join("uv.lock"))
+        .find(|path| std::fs::symlink_metadata(path).err()
+            .is_none_or(|error| error.kind() != std::io::ErrorKind::NotFound));
+    let Some(lock) = lock else { return Ok(None) };
+    anyhow::ensure!(std::fs::symlink_metadata(&lock)?.is_file() && lock.canonicalize()? == lock,
+        "uv.lock must be an ordinary workspace file");
+    const LOCK_LIMIT: u64 = 16 * 1024 * 1024;
+    let mut text = String::new();
+    std::fs::File::open(&lock)?.take(LOCK_LIMIT + 1).read_to_string(&mut text)?;
+    anyhow::ensure!(text.len() as u64 <= LOCK_LIMIT, "uv.lock exceeds the inspection limit");
+    let saved: toml::Value = toml::from_str(source.trim_start_matches('\u{feff}'))?;
+    let project = saved.get("project").and_then(toml::Value::as_table).context("A named uv project is required")?;
+    let name = python_group_key(project.get("name").and_then(toml::Value::as_str).context("Missing Python project name")?)?;
+    let member = folder.strip_prefix(lock.parent().context("Missing uv lockfile directory")?)?;
+    let member = if member.as_os_str().is_empty() { ".".into() } else {
+        member.to_str().context("Invalid uv member path")?.replace('\\', "/")
+    };
+    let report: toml::Value = toml::from_str(&text)?;
+    anyhow::ensure!(report.get("version").and_then(toml::Value::as_integer) == Some(1),
+        "Unsupported uv.lock version");
+    let entries = report.get("package").and_then(toml::Value::as_array).context("Invalid uv.lock package inventory")?;
+    anyhow::ensure!(entries.len() <= 20_000, "Too many uv.lock packages");
+    let mut by_name = std::collections::HashMap::<String, Vec<usize>>::new();
+    let mut identities = Vec::with_capacity(entries.len());
+    let mut seen = std::collections::HashSet::new();
+    let mut owner = None;
+    for (index, entry) in entries.iter().enumerate() {
+        let package_name = python_group_key(entry.get("name").and_then(toml::Value::as_str).context("Missing locked name")?)?;
+        let version = entry.get("version").and_then(toml::Value::as_str).context("Missing locked version")?;
+        let source = entry.get("source").and_then(toml::Value::as_table).context("Missing locked source")?;
+        let mut label = source.iter().map(|(kind, value)| format!("{kind}: {value}")).collect::<Vec<_>>().join(", ");
+        if let Some(markers) = entry.get("resolution-markers").and_then(toml::Value::as_array) {
+            for marker in markers { label.push_str(&format!(" · {marker}")); }
+        }
+        anyhow::ensure!(seen.insert((package_name.clone(), version, label.clone())), "Duplicate uv.lock identity");
+        if package_name == name && ["editable", "virtual"].iter().any(|key| {
+            source.get(*key).and_then(toml::Value::as_str) == Some(member.as_str())
+        }) {
+            anyhow::ensure!(owner.replace(index).is_none(), "Several uv.lock rows claim this project");
+        }
+        by_name.entry(package_name.clone()).or_default().push(index);
+        identities.push((package_name, version, label));
+    }
+    let owner = owner.context("The nearest uv.lock does not contain this project")?;
+    if let Some(version) = project.get("version").and_then(toml::Value::as_str) {
+        anyhow::ensure!(version == identities[owner].1, "uv.lock belongs to a different project version");
+    }
+    let mut pending = std::collections::VecDeque::from([owner]);
+    let mut visited = std::collections::HashSet::new();
+    let mut packages = Vec::new();
+    let (mut edge_count, mut output_bytes, mut candidates_examined) = (0usize, 0usize, 0usize);
+    while let Some(index) = pending.pop_front() {
+        if !visited.insert(index) { continue }
+        let (name, version, source) = &identities[index];
+        output_bytes += name.len() + version.len() + source.len();
+        let entry = &entries[index];
+        let mut dependencies = Vec::new();
+        let mut collect = |edges: &toml::Value, scope: Option<String>| -> anyhow::Result<()> {
+            for edge in edges.as_array().context("Invalid uv.lock dependency list")? {
+                let target_name = python_group_key(edge.get("name").and_then(toml::Value::as_str).context("Missing locked dependency name")?)?;
+                let mut matches = by_name.get(&target_name).into_iter().flatten().copied().filter(|candidate| {
+                    candidates_examined += 1;
+                    edge.get("version").is_none_or(|value| entries[*candidate].get("version") == Some(value))
+                        && edge.get("source").is_none_or(|value| entries[*candidate].get("source") == Some(value))
+                });
+                let target = matches.next().filter(|_| matches.next().is_none());
+                anyhow::ensure!(candidates_examined <= 500_000, "uv.lock dependency lookup exceeds the inspection limit");
+                if let Some(target) = target { pending.push_back(target); }
+                let notes = scope.iter().cloned().chain(
+                    edge.get("marker").and_then(toml::Value::as_str).map(str::to_owned)
+                ).collect::<Vec<_>>().join(" · ");
+                let resolved = target.map(|target| &identities[target]);
+                edge_count += 1;
+                output_bytes += target_name.len() + notes.len() + resolved.map_or(0, |(_, version, source)| version.len() + source.len());
+                anyhow::ensure!(edge_count <= 40_000 && output_bytes <= 8 * 1024 * 1024,
+                    "uv.lock dependency graph exceeds the inspection limit");
+                dependencies.push(ResolvedPackageDependency {
+                    name: target_name, requirement: (!notes.is_empty()).then_some(notes),
+                    version: resolved.map(|(_, version, _)| (*version).to_owned()),
+                    source: resolved.map(|(_, _, source)| source.clone()),
+                });
+            }
+            Ok(())
+        };
+        if let Some(edges) = entry.get("dependencies") { collect(edges, None)?; }
+        for (key, label) in [("optional-dependencies", "Extra"), ("dev-dependencies", "Group")] {
+            if let Some(groups) = entry.get(key) {
+                for (group, edges) in groups.as_table().context("Invalid uv.lock dependency scopes")? {
+                    collect(edges, Some(format!("{label}: {group}")))?;
+                }
+            }
+        }
+        anyhow::ensure!(output_bytes <= 8 * 1024 * 1024, "uv.lock graph exceeds the inspection limit");
+        packages.push(ResolvedPackage {
+            name: name.clone(), version: (*version).to_owned(), target: None,
+            source: Some(source.clone()), dependencies: Some(dependencies),
+        });
+    }
+    Ok(Some((lock, packages)))
+}
+</storycode:copy>
+
 The focused tests exercise the same registry lookup used by Files, including
 a direct reference, distinct requirement scopes and normalized includes.
 A separate refusal case covers cycles, missing includes and aliases that
@@ -377,6 +495,58 @@ dev = ["pytest", {include-group = "base-tools"}, "ruff<1"]
     }
 
     #[test]
+    fn uv_inventory_follows_workspace_identity_and_leaves_ambiguous_edges_open() {
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path();
+        let manifest = Path::new("members/worker/pyproject.toml");
+        std::fs::create_dir_all(root.join(manifest.parent().unwrap())).unwrap();
+        std::fs::write(root.join(manifest), r#"[project]
+name = "Worker"
+version = "1.2.0"
+dependencies = ["helper"]
+"#).unwrap();
+        let lock = r#"version = 1
+revision = 5
+[[package]]
+name = "worker"
+version = "1.2.0"
+source = { editable = "members/worker" }
+dependencies = [
+    { name = "helper", version = "2", source = { registry = "https://example.invalid/simple" }, marker = "sys_platform == 'linux'" },
+    { name = "helper", marker = "sys_platform == 'win32'" },
+]
+[[package]]
+name = "worker"
+version = "1.2.0"
+source = { virtual = "." }
+[[package]]
+name = "helper"
+version = "2"
+source = { registry = "https://example.invalid/simple" }
+[[package]]
+name = "helper"
+version = "3"
+source = { registry = "https://example.invalid/simple" }
+"#;
+        std::fs::write(root.join("uv.lock"), lock).unwrap();
+        let reading = project_packages(root, manifest).unwrap();
+        let Some(PackageRestoreReading::Available { source, packages }) = reading.restore else { panic!("missing uv graph") };
+        assert_eq!(source, "uv.lock");
+        assert_eq!(packages.len(), 2);
+        let edges = packages[0].dependencies.as_ref().unwrap();
+        assert_eq!(edges[0].version.as_deref(), Some("2"));
+        assert_eq!(edges[0].source, packages[1].source);
+        assert_eq!(edges[0].requirement.as_deref(), Some("sys_platform == 'linux'"));
+        assert_eq!(edges[1].version, None);
+        assert_eq!(std::fs::read_to_string(root.join("uv.lock")).unwrap(), lock);
+        std::fs::write(root.join(manifest), r#"[project]
+name = "Worker"
+version = "9"
+"#).unwrap();
+        assert!(matches!(project_packages(root, manifest).unwrap().restore, Some(PackageRestoreReading::Unavailable { .. })));
+    }
+
+    #[test]
     fn python_inventory_refuses_invalid_group_graphs() {
         for source in [
             r#"[dependency-groups]
@@ -393,6 +563,6 @@ a_b = []"#,
     }
 }
 </storycode:copy>
-<storycode:file path="crates/hick-plugins/src/languages/python.rs"><storycode:paste select="#f-3783720f4686-PLUGIN"/><storycode:paste select="#f-3783720f4686-test_command"/><storycode:paste select="#f-3783720f4686-editor_root"/><storycode:paste select="#f-3783720f4686-editor_settings"/><storycode:paste select="#python-test-debug-plan"/><storycode:paste select="#python-project-packages"/><storycode:paste select="#python-project-package-tests"/></storycode:file>
+<storycode:file path="crates/hick-plugins/src/languages/python.rs"><storycode:paste select="#f-3783720f4686-PLUGIN"/><storycode:paste select="#f-3783720f4686-test_command"/><storycode:paste select="#f-3783720f4686-editor_root"/><storycode:paste select="#f-3783720f4686-editor_settings"/><storycode:paste select="#python-test-debug-plan"/><storycode:paste select="#python-project-packages"/><storycode:paste select="#python-uv-package-graph"/><storycode:paste select="#python-project-package-tests"/></storycode:file>
 
 </storycode:doc>
