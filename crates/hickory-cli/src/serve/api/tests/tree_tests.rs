@@ -13,6 +13,13 @@ fn build_columns_use_utf16_only_for_valid_saved_positions() {
     assert_eq!(build_utf16_column(source, 2, 7, Utf8Byte), None);
     assert_eq!(build_utf16_column(source, 4, 1, Utf8Byte), None);
     assert_eq!(build_utf16_column(source, 0, 1, UnicodeScalar), None);
+    use hick_plugins::BuildColumnUnit::Utf16WithTabStops;
+    let java = "class A {\n\tvoid failure() { String emoji = \"😀\"; missing(); }\n}".as_bytes();
+    assert_eq!(build_utf16_column(java, 2, 47, Utf16WithTabStops), Some(40));
+    assert_eq!(build_utf16_column(java, 2, 2, Utf16WithTabStops), None);
+    let second_tab = "😀\tz".as_bytes();
+    assert_eq!(build_utf16_column(second_tab, 1, 9, Utf16WithTabStops), Some(4));
+    assert_eq!(build_utf16_column(second_tab, 1, 2, Utf16WithTabStops), None);
 }
 
 #[test]

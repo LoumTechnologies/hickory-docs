@@ -948,6 +948,7 @@ pub enum BuildColumnUnit {
     Utf16,
     UnicodeScalar,
     Utf8Byte,
+    Utf16WithTabStops,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, serde::Serialize)]
@@ -995,7 +996,7 @@ fn read_project_membership(root: &Path, relative: &Path, source: &str) -> anyhow
     let (read, build) = membership_provider(relative)?;
     let parent = relative.parent().unwrap_or_else(|| Path::new(""));
     let mut normalized = std::collections::BTreeSet::new();
-    for entry in read(&root.join(relative), source)? {
+    for entry in read(root, &root.join(relative), source)? {
         let path = project_member_path(parent, &entry)?;
         anyhow::ensure!(normalized.insert(path), "The project manifest lists a member twice");
     }
@@ -1029,7 +1030,28 @@ fn project_member_path(parent: &Path, entry: &str) -> anyhow::Result<String> {
         .collect::<anyhow::Result<Vec<_>>>()?.join("/"))
 }
 
-type MembershipReader = fn(&Path, &str) -> anyhow::Result<Vec<String>>;
+type MembershipReader = fn(&Path, &Path, &str) -> anyhow::Result<Vec<String>>;
+
+fn check_project_build_members(root: &Path, config: &Path, source: &str, read: MembershipReader) -> anyhow::Result<()> {
+    use anyhow::Context;
+    let mut visited = std::collections::BTreeSet::from([config.to_owned()]);
+    let mut pending = vec![(config.to_owned(), read(root, config, source)?)];
+    let mut read_bytes = source.len();
+    while let Some((config, references)) = pending.pop() {
+        let parent = config.parent().context("Missing project reference directory")?;
+        for reference in references {
+            let path = root.join(project_member_path(parent.strip_prefix(root)?, &reference)?);
+            if !visited.insert(path.clone()) { continue; }
+            anyhow::ensure!(visited.len() <= 512, "Too many project build manifests");
+            let (_, text) = read_project_manifest(root, &path)?;
+            read_bytes += text.len();
+            anyhow::ensure!(read_bytes <= 16 * 1024 * 1024, "project build manifests exceed the inspection limit");
+            let references = read(root, &path, &text)?;
+            pending.push((path, references));
+        }
+    }
+    Ok(())
+}
 
 fn membership_provider(path: &Path) -> anyhow::Result<(MembershipReader, Option<ProjectMembershipBuild>)> {
     let mut providers = project_member_readers(path);

@@ -95,6 +95,10 @@ TypeScript and JavaScript configs expose Projects and Build through
 `tsconfig.json`, `jsconfig.json` and their named variants. The build checks
 project references inside the workspace and runs `tsc --build` with the
 installed toolchain. Source diagnostics use the same Problems view.
+Maven exposes Projects and Build on `pom.xml`. The Projects action reads
+declared top-level reactor modules and the build runs Maven's compile phase.
+Verified javac locations use the same Problems and gutter actions as other
+build providers.
 
 The same Files popover also shows direct package declarations for C#, F# and
 Visual Basic project files. The .NET reader preserves authored version ranges,

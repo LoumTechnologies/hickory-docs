@@ -46,7 +46,7 @@ pub static PLUGIN: Plugin = Plugin {
         Interface::ProjectMembers {
             extensions: &[],
             matches_name: is_typescript_config,
-            read: typescript_project_members,
+            read: |_, path, source| typescript_project_members(path, source),
             build: Some(ProjectMembershipBuild {
                 configurations: |_, _| Ok(Vec::new()),
                 command: typescript_project_build,
@@ -240,7 +240,7 @@ fn typescript_project_build(
 ) -> anyhow::Result<ManifestCommand> {
     use anyhow::Context;
     let cwd = config.parent().context("Missing TypeScript project directory")?;
-    check_typescript_build_references(root, config, source)?;
+    check_project_build_members(root, config, source, |_, _, source| typescript_references(source))?;
     // Prefer the workspace's installed TypeScript. Build never resolves an npm package or runs a script.
     let compiler = cwd.ancestors().take_while(|directory| directory.starts_with(root))
         .map(|directory| directory.join("node_modules/typescript/bin/tsc"))
@@ -255,26 +255,6 @@ fn typescript_project_build(
     argv.extend(["--build", config.to_str().context("The TypeScript configuration path is not UTF-8")?, "--pretty", "false"]
         .map(str::to_owned));
     Ok((cwd.to_owned(), argv).into())
-}
-
-fn check_typescript_build_references(root: &Path, config: &Path, source: &str) -> anyhow::Result<()> {
-    use anyhow::Context;
-    let mut visited = std::collections::BTreeSet::from([config.to_owned()]);
-    let mut pending = vec![(config.to_owned(), typescript_references(source)?)];
-    let mut read_bytes = source.len();
-    while let Some((config, references)) = pending.pop() {
-        let parent = config.parent().context("Missing TypeScript reference directory")?;
-        for reference in references {
-            let path = root.join(project_member_path(parent.strip_prefix(root)?, &reference)?);
-            if !visited.insert(path.clone()) { continue; }
-            anyhow::ensure!(visited.len() <= 512, "Too many TypeScript build configurations");
-            let (_, text) = read_project_manifest(root, &path)?;
-            read_bytes += text.len();
-            anyhow::ensure!(read_bytes <= 16 * 1024 * 1024, "TypeScript build configurations exceed the inspection limit");
-            pending.push((path, typescript_references(&text)?));
-        }
-    }
-    Ok(())
 }
 
 fn typescript_build_diagnostics(output: &str) -> Vec<BuildDiagnostic> {

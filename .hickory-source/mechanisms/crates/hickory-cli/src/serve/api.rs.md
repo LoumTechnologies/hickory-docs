@@ -1045,6 +1045,16 @@ fn build_utf16_column(source: &[u8], line: u32, column: u32, unit: hick_plugins:
     let index = column.checked_sub(1)? as usize;
     let offset = if unit == BuildColumnUnit::Utf8Byte {
         index
+    } else if unit == BuildColumnUnit::Utf16WithTabStops {
+        let mut displayed = 0;
+        let mut offset = 0;
+        for character in line.chars() {
+            if displayed >= index { break; }
+            displayed += if character == '\t' { 8 - displayed % 8 } else { character.len_utf16() };
+            offset += character.len_utf8();
+        }
+        if displayed != index { return None; }
+        offset
     } else {
         line.char_indices().nth(index).map(|(offset, _)| offset)
             .or_else(|| (line.chars().count() == index).then_some(line.len()))?
