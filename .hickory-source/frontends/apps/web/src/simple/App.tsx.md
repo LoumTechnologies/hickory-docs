@@ -2630,6 +2630,7 @@ function NewProjectDialog({ current, close, started }: {
   const [language, setLanguage] = useState("");
   const [detail, setDetail] = useState<ScaffoldTemplateDetail | null>(null);
   const [name, setName] = useState("");
+  const [folder, setFolder] = useState("");
   const [location, setLocation] = useState("");
   const [values, setValues] = useState<Record<string, string>>({});
   const [initialize, setInitialize] = useState(false);
@@ -2648,9 +2649,7 @@ function NewProjectDialog({ current, close, started }: {
     setCatalog(null);
     setDetail(null);
     setError("");
-    const load = tool ? api.scaffoldTemplates(tool) : api.scaffoldTemplates().catch(() =>
-      Promise.any([api.scaffoldTemplates("uv"), api.scaffoldTemplates("cargo")]));
-    void load.then(result => {
+    void api.scaffoldTemplates(tool || undefined).then(result => {
       if (!live) return;
       setCatalog(result);
       setLocation(previous => previous || result.location);
@@ -2658,9 +2657,7 @@ function NewProjectDialog({ current, close, started }: {
       setTemplate(first?.short_names[0] ?? "");
       setLanguage(first?.default_language ?? first?.languages[0] ?? "");
     }).catch(cause => {
-      if (live) setError(cause instanceof AggregateError
-        ? "No supported project toolchain is available on this server. Install a .NET SDK, uv, or Cargo and reopen New Project."
-        : String(cause));
+      if (live) setError(String(cause));
     });
     return () => { live = false; };
   }, [tool]);
@@ -2684,11 +2681,12 @@ function NewProjectDialog({ current, close, started }: {
     change();
   }
 
+  const output = (catalog?.separate_output ? folder : name).trim();
   async function run() {
-    if (!catalog || !selected || !detail || !name.trim() || !location.trim() || inFlight.current || !current()) return;
+    if (!catalog || !selected || !detail || !name.trim() || !output || !location.trim() || inFlight.current || !current()) return;
     const spec: ScaffoldSpec = {
       toolchain: catalog.kind, title: selected.name, template, language: language || null,
-      name: name.trim(), output: name.trim(), location: location.trim(),
+      name: name.trim(), output, location: location.trim(),
       image: catalog.image, open: "none", init_repository: initialize,
       options: detail.options.flatMap(option => {
         const value = values[option.flag];
@@ -2728,11 +2726,11 @@ function NewProjectDialog({ current, close, started }: {
     {error && <p role="alert">{error}</p>}
     {catalog && <form onSubmit={event => { event.preventDefault(); void run(); }}>
       <fieldset disabled={busy}>
-        <p><label>Toolchain <select aria-label="Toolchain" value={catalog.kind} onChange={event => event.target.value !== catalog.kind && revise(() => {
+        {catalog.toolchains.length > 1 && <p><label>Toolchain <select aria-label="Toolchain" value={catalog.kind} onChange={event => event.target.value !== catalog.kind && revise(() => {
           setTool(event.target.value);
           setCatalog(null);
           setDetail(null);
-        })}>{catalog.toolchains.map(item => <option key={item.id} value={item.id}>{item.label}</option>)}</select></label></p>
+        })}>{catalog.toolchains.map(item => <option key={item.id} value={item.id}>{item.label}</option>)}</select></label></p>}
         <p><label>Template <select aria-label="Template" value={template} onChange={event => event.target.value !== template && revise(() => {
           const next = catalog.templates.find(item => item.short_names[0] === event.target.value);
           setDetail(null);
@@ -2745,7 +2743,10 @@ function NewProjectDialog({ current, close, started }: {
           setDetail(null);
           setLanguage(event.target.value);
         })}>{selected.languages.map(item => <option key={item}>{item}</option>)}</select></label></p>}
-        <p><label>Project name <input required value={name} onChange={event => revise(() => setName(event.target.value))}/></label></p>
+        <p><label>{catalog.name_label ?? "Project name"} <input required value={name}
+          onChange={event => revise(() => setName(event.target.value))}/></label></p>
+        {catalog.separate_output && <p><label>Project folder <input required value={folder}
+          onChange={event => revise(() => setFolder(event.target.value))}/></label></p>}
         <p><label>Parent folder <input required value={location} onChange={event => revise(() => setLocation(event.target.value))}/></label></p>
         {!detail && !error && <p role="status">Reading template options…</p>}
         {!!detail?.options.length && <details><summary>Template options</summary>
@@ -2775,7 +2776,7 @@ function NewProjectDialog({ current, close, started }: {
           <pre style={{ whiteSpace: "pre-wrap", overflowWrap: "anywhere" }}>{preview.report.command}</pre>
           <details><summary>Commit message</summary><pre style={{ whiteSpace: "pre-wrap" }}>{preview.report.message}</pre></details>
         </section>}
-        <button type="submit" disabled={!detail || !name.trim() || !location.trim() || (!!preview && !canCreate)}>
+        <button type="submit" disabled={!detail || !name.trim() || !output || !location.trim() || (!!preview && !canCreate)}>
           {canCreate ? "Create and commit" : "Preview project"}
         </button>
       </fieldset>

@@ -1655,6 +1655,8 @@ export interface ScaffoldToolchain {
 export interface ScaffoldCatalog {
   /** Which scaffolder this catalogue is for. */
   kind: string;
+  name_label?: string;
+  separate_output?: boolean;
   /** Every scaffolder this machine has, measured rather than declared —
    * so the picker can never offer one that would fail after the form is
    * filled in. */

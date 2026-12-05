@@ -734,6 +734,8 @@ private struct NativeScaffoldCatalog: Decodable {
     let toolchains: [Toolchain]
     let image: String
     let location: String
+    let name_label: String?
+    let separate_output: Bool?
     let templates: [Template]
 }
 
@@ -800,6 +802,7 @@ private struct NativeScaffoldResult: Decodable {
     @State private var language = ""
     @State private var detail: NativeScaffoldDetail?
     @State private var name = ""
+    @State private var folder = ""
     @State private var location = ""
     @State private var values: [String: String] = [:]
     @State private var initialize = false
@@ -820,8 +823,12 @@ private struct NativeScaffoldResult: Decodable {
 
     private var selected: NativeScaffoldCatalog.Template? { catalog?.templates.first { $0.id == template } }
 
+    private var output: String {
+        (catalog?.separate_output == true ? folder : name).trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
     private var canSubmit: Bool {
-        !busy && detail != nil && !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        !busy && detail != nil && !output.isEmpty && !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             && !location.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             && (approval?.canCreate ?? true)
     }
@@ -863,14 +870,16 @@ private struct NativeScaffoldResult: Decodable {
 
     private func form(_ catalog: NativeScaffoldCatalog) -> some View {
         Form {
-            Picker("Toolchain", selection: Binding(get: { catalog.kind }, set: { next in
-                guard next != catalog.kind else { return }
-                approval = nil
-                detail = nil
-                self.catalog = nil
-                tool = next
-            })) {
-                ForEach(catalog.toolchains) { Text($0.label).tag($0.id) }
+            if catalog.toolchains.count > 1 {
+                Picker("Toolchain", selection: Binding(get: { catalog.kind }, set: { next in
+                    guard next != catalog.kind else { return }
+                    approval = nil
+                    detail = nil
+                    self.catalog = nil
+                    tool = next
+                })) {
+                    ForEach(catalog.toolchains) { Text($0.label).tag($0.id) }
+                }
             }
             Picker("Template", selection: Binding(get: { template }, set: { next in
                 guard next != template else { return }
@@ -891,7 +900,10 @@ private struct NativeScaffoldResult: Decodable {
                     ForEach(selected.languages, id: \.self) { Text($0).tag($0) }
                 }
             }
-            TextField("Project name", text: editValue($name)).autocorrectionDisabled()
+            TextField(catalog.name_label ?? "Project name", text: editValue($name)).autocorrectionDisabled()
+            if catalog.separate_output == true {
+                TextField("Project folder", text: editValue($folder)).autocorrectionDisabled()
+            }
             TextField("Parent folder", text: editValue($location)).autocorrectionDisabled()
             if let detail, !detail.options.isEmpty {
                 DisclosureGroup("Template options") {
@@ -939,25 +951,19 @@ private struct NativeScaffoldResult: Decodable {
         catalog = nil
         detail = nil
         failure = nil
-        let requested = tool.isEmpty ? ["dotnet", "uv", "cargo"] : [tool]
-        var lastError: String?
-        for candidate in requested {
-            do {
-                let result: NativeScaffoldCatalog = try await engine.request("GET", "/api/scaffold/templates",
-                    query: [URLQueryItem(name: "toolchain", value: candidate)])
-                guard current else { return }
-                let first = result.templates.first { !$0.id.isEmpty }
-                template = first?.id ?? ""
-                language = first?.initialLanguage ?? ""
-                if location.isEmpty { location = result.location }
-                catalog = result
-                return
-            } catch {
-                guard current else { return }
-                lastError = error.localizedDescription
-            }
+        let query = tool.isEmpty ? URLQueryItem(name: "auto", value: "true")
+            : URLQueryItem(name: "toolchain", value: tool)
+        do {
+            let result: NativeScaffoldCatalog = try await engine.request("GET", "/api/scaffold/templates", query: [query])
+            guard current else { return }
+            let first = result.templates.first { !$0.id.isEmpty }
+            template = first?.id ?? ""
+            language = first?.initialLanguage ?? ""
+            if location.isEmpty { location = result.location }
+            catalog = result
+        } catch {
+            if current { failure = error.localizedDescription }
         }
-        failure = requested.count > 1 ? "No supported project toolchain is available on this server." : lastError
     }
 
     private func loadOptions(_ choice: Selection) async {
@@ -1004,7 +1010,7 @@ private struct NativeScaffoldResult: Decodable {
                 let body: [String: Any] = [
                     "toolchain": catalog.kind, "template": template, "title": selected.name,
                     "language": language.isEmpty ? NSNull() as Any : language,
-                    "name": project, "output": project,
+                    "name": project, "output": output,
                     "location": location.trimmingCharacters(in: .whitespacesAndNewlines),
                     "image": catalog.image, "init_repository": initialize, "open": "none", "options": options
                 ]

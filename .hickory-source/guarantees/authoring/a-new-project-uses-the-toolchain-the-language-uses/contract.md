@@ -4,10 +4,13 @@
 For: Authors editing executable documents and the files those documents produce.
 
 Given a machine with more than one scaffolder installed, when File → New
-Project is opened, then it offers each one — `.NET`, `Python (uv)`,
-`Rust (cargo)` — and every entry in that picker is a tool this machine
-actually has, measured by running it, never a list written down. A machine
-with one scaffolder draws no picker and looks exactly as it did.
+Project is opened, then it offers each available provider, including .NET,
+Python (uv), Rust (Cargo) and Go. The server probes the installed tools and
+chooses the initial provider. A machine with one scaffolder draws no picker.
+
+Go takes the module import path independently of the project folder. The
+server prepares the scratch folder before launching Go. The recorded recipe
+creates and enters the destination folder before initializing the module.
 
 The existing requirement is retained. Its original detail is below; implementation evidence has not been renewed merely by reorganizing it.
 
@@ -763,6 +766,8 @@ pub enum OutputArg {
     Flag(&'static str),
     /// The first positional argument.
     Positional,
+    /// The command initializes an existing working directory.
+    WorkingDirectory,
 }
 
 </storycode:copy>
@@ -777,6 +782,7 @@ pub enum Toolchain {
     Dotnet,
     Uv,
     Cargo,
+    Go,
 }
 
 </storycode:copy>
@@ -827,7 +833,7 @@ pub struct Shape {
 
 <storycode:copy id="f-fdab1d9c56f7-impl-Toolchain">
 impl Toolchain {
-    pub const ALL: [Toolchain; 3] = [Toolchain::Dotnet, Toolchain::Uv, Toolchain::Cargo];
+    pub const ALL: [Toolchain; 4] = [Toolchain::Dotnet, Toolchain::Uv, Toolchain::Cargo, Toolchain::Go];
 
     pub fn shape(self) -> Shape {
         match self {
@@ -868,7 +874,27 @@ impl Toolchain {
                 image: "rust:{version}",
                 forced: &[("--vcs", "none")],
             },
+            Toolchain::Go => Shape {
+                id: "go",
+                label: "Go",
+                language: "Go",
+                program: "go",
+                subcommand: "init",
+                templated: false,
+                output: OutputArg::WorkingDirectory,
+                name_flag: "",
+                image: "golang:{version}",
+                forced: &[],
+            },
         }
+    }
+
+    pub fn name_label(self) -> &'static str {
+        if self == Toolchain::Go { "Module path" } else { "Project name" }
+    }
+
+    pub fn output_is_working_directory(self) -> bool {
+        self.shape().output == OutputArg::WorkingDirectory
     }
 
     pub fn id(self) -> &'static str {
@@ -895,13 +921,14 @@ impl Toolchain {
             return scaffold::require_sdk();
         }
         let shape = self.shape();
+        let version_arg = if self == Toolchain::Go { "version" } else { "--version" };
         let output = std::process::Command::new(shape.program)
-            .arg("--version")
+            .arg(version_arg)
             .output()
             .with_context(|| format!("`{}` is not on this machine's PATH", shape.program))?;
         anyhow::ensure!(
             output.status.success(),
-            "`{} --version` failed",
+            "`{} {version_arg}` failed",
             shape.program
         );
         Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
@@ -914,6 +941,7 @@ impl Toolchain {
     pub fn version_number(version: &str) -> Option<String> {
         version
             .split_whitespace()
+            .map(|word| word.strip_prefix("go").unwrap_or(word))
             .find(|word| {
                 word.split('.').count() >= 2
                     && word
@@ -963,6 +991,13 @@ impl Toolchain {
         if self == Toolchain::Dotnet {
             return scaffold::template_detail(template, language);
         }
+        if self == Toolchain::Go {
+            return Ok(TemplateDetail {
+                title: "Go module".into(), author: String::new(),
+                description: "Initialize a Go module in the project folder.".into(),
+                options: Vec::new(), other_languages: Vec::new(),
+            });
+        }
         let shape = self.shape();
         let output = std::process::Command::new(shape.program)
             .args([shape.subcommand, "--help"])
@@ -1002,6 +1037,9 @@ impl Toolchain {
         if self == Toolchain::Dotnet {
             return scaffold::dotnet_new_argv(spec, into);
         }
+        if self == Toolchain::Go {
+            return ["go", "mod", "init", "--", &spec.name].map(str::to_owned).to_vec();
+        }
         let shape = self.shape();
         let mut argv = vec![shape.program.to_string(), shape.subcommand.to_string()];
         if shape.templated && !spec.template.is_empty() {
@@ -1013,6 +1051,7 @@ impl Toolchain {
                 argv.push(into.to_string());
             }
             OutputArg::Positional => argv.push(into.to_string()),
+            OutputArg::WorkingDirectory => {}
         }
         if !spec.name.trim().is_empty() {
             argv.push(shape.name_flag.to_string());
@@ -1045,11 +1084,17 @@ impl Toolchain {
         }
         let output = spec.output.trim().trim_end_matches('/');
         let output = if output.is_empty() { "." } else { output };
-        self.argv(spec, output)
+        let command = self.argv(spec, output)
             .iter()
             .map(|part| shell_quote(part))
             .collect::<Vec<_>>()
-            .join(" ")
+            .join(" ");
+        if self.output_is_working_directory() {
+            let destination = shell_quote(output);
+            format!("mkdir -p -- {destination} && (cd -- {destination} && {command})")
+        } else {
+            command
+        }
     }
 
     /// How a person says what this scaffolder was asked to make.
@@ -1059,7 +1104,9 @@ impl Toolchain {
     /// mistake.
     pub fn phrase(self, template: &str) -> String {
         let shape = self.shape();
-        if shape.templated && !template.trim().is_empty() {
+        if self == Toolchain::Go {
+            "go mod init".into()
+        } else if shape.templated && !template.trim().is_empty() {
             format!("{} {} {}", shape.program, shape.subcommand, template)
         } else {
             format!("{} {}", shape.program, shape.subcommand)
@@ -1146,6 +1193,20 @@ mod tests {
             assert_eq!(Toolchain::parse(toolchain.id()), Some(toolchain));
         }
         assert_eq!(Toolchain::parse("nope"), None);
+    }
+
+    #[test]
+    fn go_uses_a_separate_folder_and_module_path_in_its_recipe() {
+        let spec = ScaffoldSpec {
+            name: "example.org/team/demo".into(),
+            output: "Modules/Demo App".into(),
+            ..spec(Vec::new())
+        };
+        assert!(Toolchain::Go.output_is_working_directory());
+        assert_eq!(Toolchain::Go.argv(&spec, "unused"), ["go", "mod", "init", "--", "example.org/team/demo"]);
+        assert_eq!(Toolchain::Go.command(&spec),
+            "mkdir -p -- 'Modules/Demo App' && (cd -- 'Modules/Demo App' && go mod init -- example.org/team/demo)");
+        assert_eq!(Toolchain::Go.image("go version go1.24.9 linux/amd64"), "golang:1.24.9");
     }
 
     #[test]

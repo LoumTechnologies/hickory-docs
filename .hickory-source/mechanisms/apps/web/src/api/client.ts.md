@@ -384,7 +384,7 @@ export const api = {
     request<ScaffoldCatalog>(
       "GET",
       "/api/scaffold/templates" +
-        (toolchain ? `?toolchain=${encodeURIComponent(toolchain)}` : ""),
+        (toolchain ? `?toolchain=${encodeURIComponent(toolchain)}` : "?auto=true"),
     ),
 
   /** One template's options, as fields. A second `dotnet` process, so it is

@@ -519,6 +519,7 @@ private fun multipleSelectionCommands(workspace: Workspace): List<WorkspaceComma
     var language by remember { mutableStateOf("") }
     var detail by remember { mutableStateOf<JSONObject?>(null) }
     var name by remember { mutableStateOf("") }
+    var folder by remember { mutableStateOf("") }
     var location by remember { mutableStateOf("") }
     var values by remember { mutableStateOf<Map<String, String>>(emptyMap()) }
     var initialize by remember { mutableStateOf(false) }
@@ -538,26 +539,21 @@ private fun multipleSelectionCommands(workspace: Workspace): List<WorkspaceComma
         catalog = null
         detail = null
         failure = ""
-        val requested = if (toolchain.isEmpty()) listOf("dotnet", "uv", "cargo") else listOf(toolchain)
-        var unavailable = ""
-        for (id in requested) {
-            try {
-                val result = engine.request("GET", "/api/scaffold/templates?toolchain=$id")
-                if (!current()) return@LaunchedEffect
-                val first = rows(result, "templates").firstOrNull()
-                template = strings(first, "short_names").firstOrNull().orEmpty()
-                language = defaultLanguage(first)
-                if (location.isEmpty()) location = result.getString("location")
-                catalog = result
-                return@LaunchedEffect
-            } catch (cancelled: kotlinx.coroutines.CancellationException) {
-                throw cancelled
-            } catch (error: Exception) {
-                unavailable = error.message ?: "Could not read project templates."
-            }
+        val query = if (toolchain.isEmpty()) "auto=true"
+            else "toolchain=" + java.net.URLEncoder.encode(toolchain, "UTF-8")
+        try {
+            val result = engine.request("GET", "/api/scaffold/templates?$query")
+            if (!current()) return@LaunchedEffect
+            val first = rows(result, "templates").firstOrNull()
+            template = strings(first, "short_names").firstOrNull().orEmpty()
+            language = defaultLanguage(first)
+            if (location.isEmpty()) location = result.getString("location")
+            catalog = result
+        } catch (cancelled: kotlinx.coroutines.CancellationException) {
+            throw cancelled
+        } catch (error: Exception) {
+            if (current()) failure = error.message ?: "Could not read project templates."
         }
-        if (current()) failure = if (requested.size > 1)
-            "No supported project toolchain is available on this server." else unavailable
     }
     LaunchedEffect(catalog, template, language) {
         detail = null
@@ -586,11 +582,12 @@ private fun multipleSelectionCommands(workspace: Workspace): List<WorkspaceComma
         failure = ""
         change()
     }
+    val output = (if (catalog?.optBoolean("separate_output") == true) folder else name).trim()
     fun submit() {
         val installed = catalog ?: return
         val selectedTemplate = selected ?: return
         val templateDetail = detail ?: return
-        if (busy || name.isBlank() || location.isBlank() || !current()) return
+        if (busy || name.isBlank() || output.isEmpty() || location.isBlank() || !current()) return
         val options = JSONArray()
         for (option in rows(templateDetail, "options")) {
             val flag = option.getString("flag")
@@ -602,7 +599,7 @@ private fun multipleSelectionCommands(workspace: Workspace): List<WorkspaceComma
         val spec = JSONObject().put("toolchain", installed.getString("kind"))
             .put("template", template).put("title", selectedTemplate.getString("name"))
             .put("language", language.takeUnless { it.isEmpty() } ?: JSONObject.NULL)
-            .put("name", name.trim()).put("output", name.trim()).put("location", location.trim())
+            .put("name", name.trim()).put("output", output).put("location", location.trim())
             .put("image", installed.getString("image")).put("options", options)
             .put("init_repository", initialize).put("open", "none")
         val approved = preview?.first.takeIf { canCreate }
@@ -638,8 +635,9 @@ private fun multipleSelectionCommands(workspace: Workspace): List<WorkspaceComma
                 if (failure.isNotEmpty()) Text(failure)
                 if (catalog == null && failure.isEmpty()) Text("Reading project templates…")
                 catalog?.let { installed ->
-                    ScaffoldChoiceField("Toolchain", installed.getString("kind"),
-                        rows(installed, "toolchains").map { it.getString("id") to it.getString("label") }, !busy) { choice ->
+                    val tools = rows(installed, "toolchains")
+                    if (tools.size > 1) ScaffoldChoiceField("Toolchain", installed.getString("kind"),
+                        tools.map { it.getString("id") to it.getString("label") }, !busy) { choice ->
                         if (choice != installed.getString("kind")) revise { toolchain = choice; catalog = null }
                     }
                     ScaffoldChoiceField("Template", template, rows(installed, "templates").mapNotNull { row ->
@@ -657,8 +655,13 @@ private fun multipleSelectionCommands(workspace: Workspace): List<WorkspaceComma
                     if (languages.isNotEmpty()) ScaffoldChoiceField("Language", language, languages.map { it to it }, !busy) {
                         if (it != language) revise { detail = null; language = it }
                     }
-                    OutlinedTextField(name, { revise { name = it } }, label = { Text("Project name") },
+                    OutlinedTextField(name, { revise { name = it } },
+                        label = { Text(installed.optString("name_label", "Project name")) },
                         enabled = !busy, singleLine = true)
+                    if (installed.optBoolean("separate_output")) {
+                        OutlinedTextField(folder, { revise { folder = it } },
+                            label = { Text("Project folder") }, enabled = !busy, singleLine = true)
+                    }
                     OutlinedTextField(location, { revise { location = it } }, label = { Text("Parent folder") },
                         enabled = !busy, singleLine = true)
                     if (detail == null && failure.isEmpty()) Text("Reading template options…")
@@ -701,7 +704,7 @@ private fun multipleSelectionCommands(workspace: Workspace): List<WorkspaceComma
             }
         },
         confirmButton = {
-            TextButton(enabled = !busy && detail != null && name.isNotBlank() && location.isNotBlank() &&
+            TextButton(enabled = !busy && detail != null && name.isNotBlank() && output.isNotEmpty() && location.isNotBlank() &&
                 (preview == null || canCreate), onClick = ::submit) {
                 Text(if (canCreate) "Create and commit" else "Preview project")
             }

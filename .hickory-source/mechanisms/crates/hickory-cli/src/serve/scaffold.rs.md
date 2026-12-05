@@ -223,6 +223,8 @@ more than one — a dialog that has not been updated keeps working.
 pub struct ToolchainQuery {
     #[serde(default)]
     pub toolchain: Option<String>,
+    #[serde(default)]
+    pub auto: bool,
 }
 
 </storycode:copy>
@@ -265,7 +267,15 @@ pub async fn templates(
     State(state): State<LocalState>,
     Query(query): Query<ToolchainQuery>,
 ) -> ApiResult<Json<Value>> {
-    let toolchain = chosen(query.toolchain.as_deref())?;
+    // Keep the original default for older clients. New workspaces ask the
+    // server to choose from the installed providers rather than guessing IDs.
+    let installed = tokio::task::spawn_blocking(Toolchain::installed).await.unwrap_or_default();
+    let toolchain = if query.auto && query.toolchain.is_none() {
+        installed.first().map(|(tool, _)| *tool)
+            .ok_or_else(|| ApiError::unprocessable("No supported project toolchain is available on this server."))?
+    } else {
+        chosen(query.toolchain.as_deref())?
+    };
     // `dotnet new list` is a subprocess that reads a template cache off disk;
     // on a cold cache it rebuilds it, which is seconds rather than
     // milliseconds. Holding a runtime worker for that is what
@@ -278,9 +288,6 @@ pub async fn templates(
     // Measured, never declared: a dialog offering `uv` on a machine without
     // it is a dialog that fails after the person has filled in a form. The
     // same rule `hick lang` follows for every other capability.
-    let installed = tokio::task::spawn_blocking(Toolchain::installed)
-        .await
-        .unwrap_or_default();
     let root = state.index.root().to_path_buf();
     let root = root.canonicalize().unwrap_or(root);
     Ok(Json(json!({
@@ -295,6 +302,8 @@ pub async fn templates(
                 "templated": tool.shape().templated,
             }))
             .collect::<Vec<_>>(),
+        "name_label": toolchain.name_label(),
+        "separate_output": toolchain.output_is_working_directory(),
         "sdk_version": catalog.sdk_version,
         "image": image,
         // The location field opens on the folder the app has open, spelled
@@ -635,11 +644,19 @@ pub async fn create(
         .unwrap_or("out")
         .to_string();
     let argv = toolchain.argv(&spec, &leaf);
+    let cwd = if toolchain.output_is_working_directory() {
+        let folder = scratch.path().join(&leaf);
+        std::fs::create_dir(&folder)
+            .map_err(|error| ApiError::internal(format!("Could not make the scaffold working directory: {error}")))?;
+        folder
+    } else {
+        scratch.path().to_path_buf()
+    };
     let session = state
         .terminals
         .open(hick_term::SessionSpec {
             title: format!("New project: {}", spec.name),
-            cwd: scratch.path().to_path_buf(),
+            cwd,
             argv,
             monitor: false,
         })
