@@ -28,7 +28,7 @@ pub static PLUGIN: Plugin = Plugin {
                 source_extensions: &["java"],
             }),
         },
-        GRADLE_TEST_RUNNER,
+        JVM_TEST_RUNNER,
         Interface::Syntax {
             file_names: &[],
             extensions: &[("java", "java", crate::routing::Highlight::Editor)],
@@ -499,18 +499,18 @@ fn ensure_gradle_settings_selected(config: &Path) -> anyhow::Result<&Path> {
     Ok(directory)
 }
 
-pub(crate) const GRADLE_TEST_RUNNER: Interface = Interface::TestRunner {
+pub(crate) const JVM_TEST_RUNNER: Interface = Interface::TestRunner {
     debug: None,
-    plan: gradle_test_command,
+    plan: jvm_test_command,
     detect: Some(crate::testing::candidates::jvm),
     scope: crate::testing::Scope::Project,
 };
 
-fn gradle_test_command(root: &Path, file: &Path, name: &str) -> Result<crate::testing::TestCommand, String> {
-    plan_gradle_test(root, file, name).map_err(|error| format!("{error:#}"))
+fn jvm_test_command(root: &Path, file: &Path, name: &str) -> Result<crate::testing::TestCommand, String> {
+    plan_jvm_test(root, file, name).map_err(|error| format!("{error:#}"))
 }
 
-fn plan_gradle_test(root: &Path, file: &Path, name: &str) -> anyhow::Result<crate::testing::TestCommand> {
+fn plan_jvm_test(root: &Path, file: &Path, name: &str) -> anyhow::Result<crate::testing::TestCommand> {
     use anyhow::{Context, ensure};
     let source_path = file.strip_prefix(root)?;
     let (_, source) = crate::read_project_manifest(root, source_path)?;
@@ -525,14 +525,63 @@ fn plan_gradle_test(root: &Path, file: &Path, name: &str) -> anyhow::Result<crat
             "The saved source does not declare this JUnit method filter");
     }
 
-    let mut ancestors = file.ancestors().skip(1).take_while(|path| path.starts_with(root));
-    let module = ancestors.find(|path| path.join("build.gradle").is_file() || path.join("build.gradle.kts").is_file())
-        .context("No Gradle build script owns this source")?;
-    let script = ["build.gradle", "build.gradle.kts"].iter().map(|name| module.join(name)).find(|path| path.is_file())
-        .context("No Gradle build script owns this source")?;
-    crate::read_project_manifest(root, &script)?;
-    ensure!(file.strip_prefix(module)?.starts_with(source_set),
-        "Choose a test in the Gradle project's {source_set} source set");
+    let owner = jvm_test_owner(root, file)?;
+    let directory = match &owner {
+        JvmTestOwner::Maven(pom) => pom.parent().context("Missing Maven module directory")?,
+        JvmTestOwner::Gradle(script) => script.parent().context("Missing Gradle project directory")?,
+    };
+    ensure!(file.strip_prefix(directory)?.starts_with(source_set),
+        "Choose a test in the owning project's {source_set} source set");
+    match owner {
+        JvmTestOwner::Maven(pom) => plan_maven_test(root, &pom, name),
+        JvmTestOwner::Gradle(script) => plan_gradle_test(root, &script, name),
+    }
+}
+
+enum JvmTestOwner {
+    Maven(std::path::PathBuf),
+    Gradle(std::path::PathBuf),
+}
+
+fn jvm_test_owner(root: &Path, file: &Path) -> anyhow::Result<JvmTestOwner> {
+    for directory in file.ancestors().skip(1).take_while(|path| path.starts_with(root)) {
+        let pom = directory.join("pom.xml");
+        let has_pom = pom.symlink_metadata().is_ok();
+        let gradle = ["build.gradle", "build.gradle.kts"].iter()
+            .map(|name| directory.join(name)).find(|path| path.symlink_metadata().is_ok());
+        match (has_pom, gradle) {
+            (true, Some(_)) => anyhow::bail!("This test's module has both Maven and Gradle build files"),
+            (true, None) => return Ok(JvmTestOwner::Maven(pom)),
+            (false, Some(script)) => return Ok(JvmTestOwner::Gradle(script)),
+            (false, None) => {}
+        }
+    }
+    anyhow::bail!("No Maven or Gradle build file owns this test source")
+}
+
+fn plan_maven_test(root: &Path, pom: &Path, name: &str) -> anyhow::Result<crate::testing::TestCommand> {
+    use anyhow::Context;
+    let (_, source) = crate::read_project_manifest(root, pom)?;
+    maven_document(&source)?;
+    let cwd = pom.parent().context("Missing Maven module directory")?.to_owned();
+    let path = pom.to_str().context("The Maven POM path is not UTF-8")?;
+    let mut argv = ["mvn", "--batch-mode", "-Dstyle.color=never", "--non-recursive", "--file", path, "test"]
+        .map(str::to_owned).to_vec();
+    let title = if name.is_empty() {
+        "Maven module tests".into()
+    } else {
+        let (class, method) = name.rsplit_once('.').context("Missing the test's JVM class or method")?;
+        argv.push(format!("-Dtest={class}#{method}"));
+        argv.push("-Dsurefire.failIfNoSpecifiedTests=true".into());
+        format!("Maven test: {name}")
+    };
+    Ok(crate::testing::TestCommand { title, cwd, argv })
+}
+
+fn plan_gradle_test(root: &Path, script: &Path, name: &str) -> anyhow::Result<crate::testing::TestCommand> {
+    use anyhow::{Context, ensure};
+    crate::read_project_manifest(root, script)?;
+    let module = script.parent().context("Missing Gradle project directory")?;
     let settings = module.ancestors().take_while(|path| path.starts_with(root))
         .flat_map(|directory| ["settings.gradle", "settings.gradle.kts"].map(|file| directory.join(file)))
         .find(|path| path.is_file()).context("No Gradle settings file owns this test project")?;
@@ -834,6 +883,42 @@ mod tests {
         let diagnostic = &reports[0];
         assert_eq!((&*diagnostic.path, diagnostic.line, diagnostic.column), ("/work/source/Bad.java", 7, 5));
         assert_eq!(diagnostic.column_unit, BuildColumnUnit::Utf16WithTabStops);
+    }
+
+    #[test]
+    fn maven_jvm_test_runs_bind_the_nearest_pom_and_surefire_filter() {
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path().canonicalize().unwrap();
+        let module = root.join("reactor/app");
+        let java = module.join("src/test/java/Demo.java");
+        let kotlin = module.join("src/test/kotlin/Demo.kt");
+        for source in [&java, &kotlin] { std::fs::create_dir_all(source.parent().unwrap()).unwrap(); }
+        std::fs::write(root.join("reactor/pom.xml"), "<project><packaging>pom</packaging></project>").unwrap();
+        let pom = module.join("pom.xml");
+        std::fs::write(&pom, "<project/>").unwrap();
+        std::fs::write(&java, "package witness; import org.junit.Test; class Demo { @Test void chosen() {} }\n").unwrap();
+        std::fs::write(&kotlin, concat!(
+            "package witness\nimport org.junit.Test\nclass Demo {\n",
+            " @Test fun \x60chosen case\x60() {}\n}\n",
+        )).unwrap();
+        for (file, language, method) in [(&java, "java", "chosen"), (&kotlin, "kotlin", "chosen case")] {
+            let candidate = format!("witness.Demo.{method}");
+            let plan = crate::testing::test_command(&root, file, &candidate, language).unwrap();
+            assert_eq!(plan.cwd, module);
+            assert_eq!(&plan.argv[..7], ["mvn", "--batch-mode", "-Dstyle.color=never", "--non-recursive",
+                "--file", pom.to_str().unwrap(), "test"]);
+            assert_eq!(plan.argv[7..], [format!("-Dtest=witness.Demo#{method}"), "-Dsurefire.failIfNoSpecifiedTests=true".into()]);
+            let scope = crate::testing::test_command(&root, file, "", language).unwrap();
+            assert_eq!(scope.argv, plan.argv[..7]);
+            assert!(crate::testing::test_command(&root, file, "witness.Demo.*", language).is_err());
+        }
+        std::fs::write(module.join("build.gradle"), "").unwrap();
+        assert!(crate::testing::test_command(&root, &java, "witness.Demo.chosen", "java")
+            .unwrap_err().contains("both Maven and Gradle"));
+        std::fs::remove_file(module.join("build.gradle")).unwrap();
+        std::fs::remove_file(pom).unwrap();
+        assert!(crate::testing::test_command(&root, &java, "witness.Demo.chosen", "java")
+            .unwrap_err().contains("owning project's src/test/java"));
     }
 
     #[test]

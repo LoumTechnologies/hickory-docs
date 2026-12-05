@@ -174,9 +174,10 @@ selected settings directory, uses its ordinary wrapper when present, and
 shows positioned javac and Kotlin compiler errors in Problems. Kotlin reports
 can jump through a file URI to the compiler's UTF-16 column when the saved
 source still matches the build observation. Java and Kotlin JUnit declarations
-in conventional Gradle test source sets offer saved-source Run by method
-filter or owning project. Nested subprojects use their own test task from the
-identified Gradle root.
+in conventional Gradle or Maven test source sets offer saved-source Run by
+method filter or owning project. Gradle subprojects use their own test task
+from the identified root. Maven uses the nearest owning POM and Surefire
+without traversing sibling modules.
 CMake exposes Projects and Build on `CMakePresets.json` and
 `CMakeUserPresets.json`. Build runs a directly declared configure-and-build
 workflow using CMake 3.25 or newer. Default selects the first eligible
