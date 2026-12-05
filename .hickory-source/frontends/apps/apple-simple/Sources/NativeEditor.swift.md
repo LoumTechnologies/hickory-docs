@@ -6422,6 +6422,10 @@ Derive the width limit from the visible rows and their full action lists. Pass
 that measurement back to the divider. The divider uses the same limit for
 mouse drags and accessibility adjustments, including when actions disappear.
 
+Run and Debug use the same gutter placement and floating inspector. If Run
+resolves directly, it opens the terminal. The inspector appears for profile
+choice or an error only while the gesture still addresses the current source.
+
 <ui:copy id="simple-apple-debug-rail">
 struct InlineCellControl: View {
     var cell: InlineCell
@@ -6541,6 +6545,8 @@ struct NativeDebugRail: View {
     @State private var recordedConstruction = NativeRecordedConstruction()
     @State private var opened: Int?
     @State private var details: Int?
+    @State private var runDetails = false
+    @State private var runRequest: UUID?
     @State private var gitLine: Int?
     @State private var commentLine: Int?
     @State private var pendingLineReading: LineReading?
@@ -6565,7 +6571,8 @@ struct NativeDebugRail: View {
     private var paused: Int? { debug.sourceMatches(buffer) ? debug.line(in: buffer.file.path) : nil }
     private var showsSession: Bool { debug.hasSessionReading && (recordedDebug == nil || exactUTF8(debug.owner, buffer.file.path)) }
     private var recordedFences: [Int: RecordedDebugFence] { recordedDebugFences(buffer, source: recordedDebug) }
-    private func inspect(_ line: Int) {
+    private func inspect(_ line: Int, run: Bool = false) {
+        runDetails = run
         if let presentRecordedInspection {
             presentRecordedInspection(NativeDebugInspector(buffer: buffer, debug: debug, recordedDebug: recordedDebug, line: line))
         } else {
@@ -6614,6 +6621,7 @@ struct NativeDebugRail: View {
         result += (inline.anchors[line] ?? []).map { "source:\($0)" }
         let fileLaunch = recordedDebug == nil && inline.launches.contains(line)
         if (showsSession && line == 0) || fileLaunch { result.append("debug") }
+        if fileLaunch && showRunTerminal != nil { result.append("run") }
         if recordedFences[line] != nil {
             if recordedRunEngine != nil, recordedDebug?.workspace?.isEmpty == false { result.append("recorded-run") }
             if !debug.active { result.append("recorded-debug") }
@@ -6630,7 +6638,7 @@ struct NativeDebugRail: View {
         if action.hasPrefix("coverage:"){return action=="coverage:covered" ? "circle.fill":action=="coverage:uncovered" ? "circle":"circle.lefthalf.filled"}
         if action.hasPrefix("source:") { return "chevron.left.forwardslash.chevron.right" }
         if action == "edit-element" { return "pencil" }
-        switch action { case "tests":return "checklist";case "git-change":return "plus.forwardslash.minus";case "patch-comment":return "text.bubble";case "debug", "recorded-debug", "continue": return "play"; case "recorded-run": return "terminal"; case "recorded-review", "recorded-construction": return "doc.text.magnifyingglass"; case "equation": return "function"; case "output": return "text.alignleft"; case "stop": return "stop.fill"; default: return "eye" }
+        switch action { case "tests":return "checklist";case "git-change":return "plus.forwardslash.minus";case "patch-comment":return "text.bubble";case "debug", "recorded-debug", "continue": return "play"; case "run", "recorded-run": return "play.fill"; case "recorded-review", "recorded-construction": return "doc.text.magnifyingglass"; case "equation": return "function"; case "output": return "text.alignleft"; case "stop": return "stop.fill"; default: return "eye" }
     }
     private func actionLabel(_ action:String,line:Int)->String {
         if action.hasPrefix("coverage:"),let row=buffer.coverageRows().first(where:{$0.line==line}) {return "Coverage \(row.state) · \(row.count.map {"count \($0)"} ?? "count unavailable") · \(row.origins.count) measured location(s)"}
@@ -6648,7 +6656,8 @@ struct NativeDebugRail: View {
         return action == "tests" ? "Inspect source tests" : action.hasPrefix("source:") ? "Toggle source text" : action.capitalized
     }
     @ViewBuilder private func icon(_ action: String, line: Int, fromOverflow: Bool = false) -> some View {
-        let cannotStartDebug = action == "debug" && !debug.hasSessionReading && (buffer.dirty || buffer.saving)
+        let launchesProgram = action == "run" || (action == "debug" && !showsSession)
+        let launchDisabled = launchesProgram && (buffer.dirty || buffer.saving)
         Button {
             if action == "tests" || action.hasPrefix("coverage:") {
                 let reading = LineReading(action: action, line: line, path: buffer.file.path,
@@ -6686,7 +6695,23 @@ struct NativeDebugRail: View {
             case "debug":
                 guard showsSession || (buffer.sourceRevision.matches(buffer.inlineMarkup.source) &&
                                        buffer.inlineMarkup.debug.launch[line] != nil) else { return }
-                inspect(line)
+                if showsSession { inspect(line) }
+                else { Task { await debug.prepare(buffer, line: line); if !debug.active { inspect(line) } } }
+            case "run":
+                guard let showRunTerminal, buffer.sourceRevision.matches(buffer.inlineMarkup.source),
+                      buffer.inlineMarkup.debug.launch[line] != nil else { return }
+                let request = UUID(), revision = buffer.sourceEditIdentity
+                runRequest = request
+                Task {
+                    var launched = false
+                    await debug.prepare(buffer, line: line, run: { id in
+                        launched = true
+                        showRunTerminal(id)
+                    })
+                    if !launched, runRequest == request, buffer.sourceEditIdentity == revision {
+                        inspect(line, run: true)
+                    }
+                }
             case "recorded-run":
                 guard let recordedRunEngine, let recordedDebug, let fence = recordedFences[line] else { return }
                 recordedConstruction.close()
@@ -6717,7 +6742,7 @@ struct NativeDebugRail: View {
         }
         .foregroundStyle(action=="coverage:covered" ? Color.green:action=="coverage:uncovered" ? Color.red:action=="coverage:mixed" ? Color.orange:Color.primary)
         .buttonStyle(SimpleChromeButtonStyle())
-        .disabled(reason: cannotStartDebug ? "Save the current source before starting the debugger." : nil,
+        .disabled(reason: launchDisabled ? "Save the current source before launching." : nil,
                   fallbackHelp: actionLabel(action,line:line)).accessibilityLabel("\(actionLabel(action,line:line)) on line \(line + 1)")
     }
     private var runOutput: some View {
@@ -6868,7 +6893,7 @@ struct NativeDebugRail: View {
         }.background(.quaternary.opacity(0.2))
         .popover(isPresented: Binding(get: { details != nil }, set: { if !$0 { details = nil } })) {
             if let details {
-                NativeDebugInspector(buffer: buffer, debug: debug, recordedDebug: recordedDebug, line: details, showRunTerminal: showRunTerminal)
+                NativeDebugInspector(buffer: buffer, debug: debug, recordedDebug: recordedDebug, line: details, showRunTerminal: showRunTerminal, runOnly: runDetails)
             }
         }.onChange(of:buffer.debugInspection){_,_ in if showsSession{inspect(0)}}
         .onChange(of: recordedDebug?.current() == true) { _, current in
@@ -6887,6 +6912,8 @@ struct NativeDebugInspector: View, Identifiable {
     let recordedDebug: NativeRecordedMessageSource?
     let line: Int
     var showRunTerminal: ((String) -> Void)? = nil
+    var runOnly = false
+    @Environment(\.dismiss) private var dismiss
     @State private var adapterInspection:UUID?
     @State private var expression = ""
     @State private var condition = ""
@@ -6898,13 +6925,42 @@ struct NativeDebugInspector: View, Identifiable {
     private var recordedFences: [Int: RecordedDebugFence] { recordedDebugFences(buffer, source: recordedDebug) }
 
     var body: some View {
-        ScrollView { controls.padding(10) }
+        ScrollView {
+            if runOnly {
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("Run profiles").font(.headline)
+                    runProfiles
+                    if !debug.message.isEmpty { Text(debug.message).font(.caption).textSelection(.enabled) }
+                    ForEach(Array(debug.catalogNotices.enumerated()), id: \.offset) { _, notice in
+                        Text(notice).font(.caption).textSelection(.enabled)
+                    }
+                }.padding(10)
+            } else {
+                controls.padding(10)
+            }
+        }
             .frame(width: 330).frame(maxHeight: 460)
             .onAppear { adapterInspection = debug.adapterSources.open() }
             .onDisappear {
                 if let token = adapterInspection { debug.adapterSources.close(token) }
                 adapterInspection = nil
             }
+    }
+
+    @ViewBuilder private var runProfiles: some View {
+        if let showRunTerminal, exactUTF8(debug.owner, buffer.file.path) {
+            ForEach(debug.commandProfiles, id: \.exactID) { profile in
+                Button("Run \(profile.name)") {
+                    Task {
+                        await debug.runProfile(profile, buffer: buffer) { id in
+                            if runOnly { dismiss() }
+                            showRunTerminal(id)
+                        }
+                    }
+                }
+                .disabled(reason: debug.runningProfile ? "Wait for the current Run request." : debug.active ? "Stop the current debugger session first." : buffer.dirty ? "Save the current source before launching." : buffer.saving ? "Wait for this source to finish saving." : nil)
+            }
+        }
     }
 
     @ViewBuilder private var threadControls:some View {
@@ -6970,12 +7026,7 @@ struct NativeDebugInspector: View, Identifiable {
             ForEach(debug.profiles,id: \.exactID) { profile in
                 Button {debug.launch(profile)} label:{VStack(alignment:.leading){Text(profile.actionLabel);if let notice=profile.attachNotice{Text(notice).font(.caption).fixedSize(horizontal:false,vertical:true)}}}.accessibilityLabel(profile.actionLabel+" · "+(profile.attachNotice ?? ""))
             }
-            if let showRunTerminal {
-                ForEach(debug.commandProfiles, id: \.exactID) { profile in
-                    Button("Run \(profile.name)") { Task { await debug.runProfile(profile, buffer: buffer, terminal: showRunTerminal) } }
-                        .disabled(reason: debug.runningProfile ? "A launch profile is already running." : debug.active ? "Stop the current debugger session first." : buffer.dirty ? "Save the current source before launching." : buffer.saving ? "Wait for this source to finish saving." : nil)
-                }
-            }
+            runProfiles
             if let notice=debug.attachReading{Text(notice).font(.caption).textSelection(.enabled)}
             if debug.offer != nil { Button("Install debugger", systemImage: "arrow.down.to.line") { Task { await debug.install() } } }
             if !debug.message.isEmpty { Text(debug.message).font(.caption).textSelection(.enabled) }

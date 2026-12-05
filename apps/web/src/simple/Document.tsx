@@ -1716,7 +1716,7 @@ import { DebugLaunchRail } from "../debug/DebugRail";
 import { DebugStrip } from "../debug/DebugStrip";
 import { observationSourceChanged } from "../debug/observations";
 import { api, request } from "../api/client";
-import { launchWithProfiles } from "../debug/launchProfiles";
+import { launchWithProfiles, type LaunchMode } from "../debug/launchProfiles";
 import { claimRevealPosition, onRevealLine, openProviderLocation, openCapturedLocation, openDiagramLocation, workspaceLinkTarget } from "../lib/revealLine";
 async function loadCsvGrid() {
   const [{ TablePanel }, css] = await Promise.all([import("../components/TablePanel"), loadCsvGridStyles()]);
@@ -2201,9 +2201,9 @@ function WorkspaceDocument({ buffer, current, renderTools, authorship }: {
     };
     reveal(); return onRevealLine(path => { if (path === buffer.file.path) reveal(); });
   }, [view, buffer]);
-  const start = async (program?: string, choose = false, at?: number) => {
+  const start = async (program?: string, choose = false, at?: number, mode?: LaunchMode) => {
     if(buffer.resourceDeleted){setDebugNotice("This retained source was deleted. Its existing debugger still addresses the captured launch; save a copy before starting a new session.");return;}
-    if (buffer.dirty || buffer.saving) { setDebugNotice("Save this file before debugging so the debugger runs the text shown here."); return; }
+    if (buffer.dirty || buffer.saving) { setDebugNotice("Save this file before launching so the program uses the text shown here."); return; }
     setDebugNotice("");
     const source = buffer.text, revision = buffer.sourceRevision, target = literate ? program : undefined;
     await launchWithProfiles({ uri: documentUri(buffer.file.path), program: target, ...(literate ? { expected_document: source } : { expected_source: source }) },
@@ -2212,7 +2212,7 @@ function WorkspaceDocument({ buffer, current, renderTools, authorship }: {
         view?.dispatch({ effects: setRunOutput.of(null) });
         debugRef.current.start(target, {}, undefined, profile);
       },
-      { choose, preferProgram: true, isCurrent: () => !!view?.dom.isConnected && buffer.sourceRevision === revision && buffer.text === source && !buffer.resourceDeleted && !buffer.dirty && !buffer.saving,
+      { choose, mode, preferProgram: true, isCurrent: () => !!view?.dom.isConnected && buffer.sourceRevision === revision && buffer.text === source && !buffer.resourceDeleted && !buffer.dirty && !buffer.saving,
         onRun: id => {
           if (!literate || !target || at === undefined || !/^term-[0-9a-f]{32}$/.test(id)) return;
           const reading = { id, at, program: target, revision, text: "" };
@@ -2286,7 +2286,8 @@ function WorkspaceDocument({ buffer, current, renderTools, authorship }: {
           if (drag?.pointer === event.pointerId) resizeRail(drag.width + drag.x - event.clientX, railSize(event.currentTarget).maximum);
         }}
         onLostPointerCapture={endRailResize} onPointerUp={endRailResize} onPointerCancel={endRailResize} />
-      <DebugLaunchRail actions={[...authoring.actions,...sourceTestActions,...coverageActions,...gitComparison.actions]} view={view} plainPath={debuggable && !literate ? buffer.file.path : undefined} enabled={["idle", "finished", "failed"].includes(debug.status)} onStart={debuggable && (!literate || parserReady) ? (program, at) => start(program, false, at) : undefined}
+      <DebugLaunchRail actions={[...authoring.actions,...sourceTestActions,...coverageActions,...gitComparison.actions]} view={view} plainPath={debuggable && !literate ? buffer.file.path : undefined} enabled={["idle", "finished", "failed"].includes(debug.status)} onStart={debuggable && (!literate || parserReady) ? (program, at) => start(program, false, at, "debug") : undefined}
+        onRun={debuggable && (!literate || parserReady) ? (program, at) => start(program, false, at, "run") : undefined}
         onProfiles={debuggable && (!literate || parserReady) ? (program, at) => start(program, true, at) : undefined} />
     </div>
     {debuggable && view && (!literate || parserReady) && <DebugStrip editorView={view} pausedLine={positionCurrent?positionLine:null}

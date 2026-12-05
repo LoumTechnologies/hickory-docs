@@ -2278,10 +2278,10 @@ try {
         }
         case "workbook-run":
           const group = debugRail().locator(`.cm-debug-rail__group[data-source-offset="${request.at}"]`);
-          const profiles = group.getByRole("button", { name: "Launch profiles for python fence", exact: true, includeHidden: true });
-          if (await profiles.isVisible()) await profiles.click();
-          else await selectGutterAction(profiles);
-          await page.getByRole("button", { name: "Run fence", exact: true }).click();
+          const run = group.getByRole("button", { name: "Run python fence", exact: true, includeHidden: true });
+          await run.waitFor({ state: "attached" });
+          await selectGutterAction(run);
+          await expect(page.getByRole("dialog", { name: "Run profiles" })).toHaveCount(0);
           await page.getByRole("tab", { name: "Terminal", exact: true }).waitFor();
           await page.getByRole("tab", { name: "workbook.md", exact: true }).click();
           await editor(request.path).waitFor();

@@ -60,6 +60,13 @@ pub async fn list(
     tokio::task::spawn_blocking(move || {
         let context = context(&state, &query).map_err(|e| ApiError::unprocessable(format!("{e:#}")))?;
         let profiles = context.profiles().map_err(|e| ApiError::unprocessable(format!("{e:#}")))?;
+        let profiles = profiles.iter().map(|profile| {
+            let mut value = json!(profile);
+            // Fence execution uses its dedicated command and optional compiler.
+            value["can_run"] = json!(profile.definition.id != "fence-debug"
+                && profile.run_argv(&context.root).is_ok());
+            value
+        }).collect::<Vec<_>>();
         Ok(Json(json!({"debug_protocol":3,"test_debug_protocol":1,"notices":context.notices(),
             "profiles":profiles,"fingerprint":context.fingerprint(),"viewed":context.viewed,
             "workspace":state.index.root(),"configuration":crate::launch_profiles::CONFIG})))

@@ -1447,7 +1447,7 @@ private fun TextLayoutResult.previewBounds(at: Int, length: Int): Pair<Float, Fl
                                     lineHeightStyle = androidx.compose.ui.text.style.LineHeightStyle(
                                         androidx.compose.ui.text.style.LineHeightStyle.Alignment.Center,
                                         androidx.compose.ui.text.style.LineHeightStyle.Trim.None,
-                                        androidx.compose.ui.text.style.LineHeightStyle.Mode.Tight)), start, end)
+                                        androidx.compose.ui.text.style.LineHeightStyle.Mode.Fixed)), start, end)
                             }
                         }
                     }
@@ -2009,6 +2009,10 @@ Build each visible line’s actions once. Use the resulting stacks to cap width
 and find the next occupied line. Both the drag gesture and accessibility
 adjustment use the current cap as the viewport and available actions change.
 
+Run joins the same line action stack and overflow grid. When discovery needs a
+choice, the line's existing floating panel shows Run profiles. A later gesture
+or edit retires the pending panel so it cannot open against a different source.
+
 <ui:copy id="simple-android-debug-rail">
 fun debugLineOffset(source: String, line: Int): Int? {
     if (line < 0) return null
@@ -2084,6 +2088,8 @@ private class ConstructionDisclosure(val line: Int) {
     var gitOpened by remember(buffer, buffer.gitComparison) { mutableStateOf<Int?>(null) }
     var commentOpened by remember(buffer, recorded?.source) { mutableStateOf<Int?>(null) }
     var runOpened by remember(buffer) { mutableStateOf<Int?>(null) }
+    var runProfilesOpened by remember(buffer, buffer.sourceRevision) { mutableStateOf<Int?>(null) }
+    var runRequest by remember(buffer) { mutableLongStateOf(0) }
     var construction by remember(buffer, recordedConstruction) { mutableStateOf<ConstructionDisclosure?>(null) }
     var expression by remember(buffer) { mutableStateOf("") }
     var condition by remember(buffer) { mutableStateOf("") }
@@ -2171,6 +2177,22 @@ private class ConstructionDisclosure(val line: Int) {
                     actions.add(Triple(if (run == null) "▶" else "▤", if (run == null) "Run" else "Run output", {
                         runOpened = line
                         if (run == null) recordedRun.start(line)
+                    }))
+                }
+                if (recorded == null && showRunTerminal != null && line in launchLines) {
+                    actions.add(Triple("▶", "Run", {
+                        val request = ++runRequest
+                        scope.launch {
+                            var launched = false
+                            debug.prepare(buffer, line, run = { id ->
+                                launched = true
+                                showRunTerminal(id)
+                            })
+                            if (!launched && request == runRequest && buffer.sourceRevision == revision) {
+                                opened = null
+                                runProfilesOpened = line
+                            }
+                        }
                     }))
                 }
                 if (line in launchLines) actions.add(Triple(if(ownsInspection)"◎" else "▷",if(ownsInspection)"Inspect debugger" else "Debug", {
@@ -2279,8 +2301,19 @@ private class ConstructionDisclosure(val line: Int) {
                             }
                         }
                     }
-                    DropdownMenu(expanded = opened == line, onDismissRequest = { opened = null }) {
+                    val runOnly = runProfilesOpened == line
+                    DropdownMenu(expanded = opened == line || runOnly, onDismissRequest = {
+                        opened = null
+                        runProfilesOpened = null
+                    }) {
                         Column(Modifier.width(300.dp).heightIn(max = 460.dp).verticalScroll(rememberScrollState()).padding(8.dp)) {
+                            if (runOnly && showRunTerminal != null) {
+                                Text("Run profiles", style = MaterialTheme.typography.titleSmall)
+                                NativeRunProfiles(buffer, debug) { id -> runProfilesOpened = null; showRunTerminal(id) }
+                                if (debug.message.isNotBlank()) Text(debug.message, fontSize = 12.sp)
+                                debug.catalogNotices.forEach { Text(it, fontSize = 12.sp) }
+                                return@Column
+                            }
                             var variableInspection by remember(debug,line){mutableStateOf<String?>(null)}
                             DisposableEffect(debug,line,opened==line){val token=if(opened==line)debug.variableTree.open() else null;variableInspection=token;onDispose{token?.let{debug.variableTree.close(it)}}}
                             var adapterInspection by remember(debug,line){mutableStateOf<String?>(null)}
@@ -2350,12 +2383,7 @@ private class ConstructionDisclosure(val line: Int) {
                             }
                             if (debug.owner == buffer.file.path) debug.targets.forEach { target -> TextButton(onClick = { scope.launch { debug.prepare(buffer, program = target.path) } }) { Text("Debug file ${target.path}") } }
                             debug.profiles.forEach { profile -> TextButton(onClick = { scope.launch{debug.launch(profile); opened = null} }) { Text(nativeDebugProfileLabel(profile)) } }
-                            if (showRunTerminal != null) debug.commandProfiles.forEach { profile ->
-                                WithDisabledReason(if (debug.runningProfile) "A launch profile is already running." else if (debug.active) "Stop the current debugger session first." else if (buffer.dirty) "Save the current source before launching." else if (buffer.saving) "Wait for this source to finish saving." else null) { available -> TextButton(enabled = available,
-                                    onClick = { scope.launch { debug.runProfile(profile, buffer, showRunTerminal) } }) {
-                                    Text("Run ${profile.optString("name")}")
-                                } }
-                            }
+                            if (showRunTerminal != null) NativeRunProfiles(buffer, debug, showRunTerminal)
                             if (debug.offer != null) TextButton(onClick = { scope.launch { debug.install() } }) { Text("⇩ Install debugger") }
                             if (debug.message.isNotBlank()) Text(debug.message, fontSize = 12.sp)
                             debug.catalogNotices.forEach{Text(it,fontSize=12.sp)}
@@ -2406,6 +2434,26 @@ private class ConstructionDisclosure(val line: Int) {
                             modifier = Modifier.offset(x = (-224).dp).width(220.dp).background(MaterialTheme.colorScheme.surfaceContainer).padding(3.dp).semantics { contentDescription = "Paused values" })
                     }
                 }
+            }
+        }
+    }
+}
+
+@Composable
+private fun NativeRunProfiles(buffer: DocumentBuffer, debug: NativeDebugger, terminal: (String) -> Unit) {
+    val scope = rememberCoroutineScope()
+    if (debug.owner != buffer.file.path) return
+    val disabled = when {
+        debug.runningProfile -> "Wait for the current Run request."
+        debug.active -> "Stop the current debugger session first."
+        buffer.dirty -> "Save the current source before launching."
+        buffer.saving -> "Wait for this source to finish saving."
+        else -> null
+    }
+    debug.commandProfiles.forEach { profile ->
+        WithDisabledReason(disabled) { available ->
+            TextButton(enabled = available, onClick = { scope.launch { debug.runProfile(profile, buffer, terminal) } }) {
+                Text("Run ${profile.optString("name")}")
             }
         }
     }

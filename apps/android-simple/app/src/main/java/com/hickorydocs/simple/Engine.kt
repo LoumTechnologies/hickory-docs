@@ -361,9 +361,13 @@ class NativeDebugger(private val engine: Engine, private val scope: CoroutineSco
     private var catalog: JSONObject? by mutableStateOf(null)
     private var commandProfileRevision: Long? by mutableStateOf(null)
     var runningProfile by mutableStateOf(false); private set
+    private var preparingRun by mutableStateOf(false)
     val commandProfiles: List<JSONObject>
         get() = if (commandProfileRevision == null) emptyList()
-        else catalog?.optJSONArray("profiles")?.objects()?.filter { it.isNull("attach") && (it.opt("can_debug") == false || (it.optString("program").endsWith(".py") && it.optString("id") != "fence-debug")) }.orEmpty()
+        else catalog?.optJSONArray("profiles")?.objects()?.filter {
+            it.opt("can_run") as? Boolean ?: (it.isNull("attach") &&
+                (it.opt("can_debug") == false || (it.optString("program").endsWith(".py") && it.optString("id") != "fence-debug")))
+        }.orEmpty()
     private var launchBuffer: DocumentBuffer? = null
     private var pausedLine: Int? = null
     private var selectedFrame by mutableStateOf<Long?>(null)
@@ -376,7 +380,7 @@ class NativeDebugger(private val engine: Engine, private val scope: CoroutineSco
     var emitForTest: ((JSONObject) -> Unit)? = null
     var observeRequestForTest: ((JSONObject) -> Unit)? = null
     val active get() = status in listOf("starting", "running", "paused", "stopping")
-    val hasInspection get()=active||owner.isNotEmpty()&&(status!="idle"||message.isNotBlank()||profiles.isNotEmpty()||offer!=null)
+    val hasInspection get()=active||owner.isNotEmpty()&&(status!="idle"||(!preparingRun&&message.isNotBlank())||profiles.isNotEmpty()||offer!=null)
         ||breakpointModel.intents.isNotEmpty()||adapterSources.reading!=null
     private fun isRecordedSource(buffer: DocumentBuffer): Boolean = recordedMessages && buffer.file.generatedBy == "conversation"
     private fun sourceSnapshot(buffer:DocumentBuffer)=NativeSourceSnapshot(buffer.debugIdentity,buffer.file.path,buffer.text,!buffer.dirty&&!buffer.saving,(!buffer.readOnly||isRecordedSource(buffer))&&!buffer.saving)
@@ -428,13 +432,18 @@ class NativeDebugger(private val engine: Engine, private val scope: CoroutineSco
         val session=sessionID;val stop=stoppedGeneration;val thread=stoppedThread;val frame=selectedFrame;val connection=epoch;val namespace=sourceLineage.epoch
         return {sourceLineage.epoch==namespace&&epoch==connection&&sessionID==session&&status=="paused"&&framesCurrent&&stoppedGeneration==stop&&stoppedThread==thread&&selectedFrame==frame&&this.line(path)==line}
     }
-    suspend fun prepare(buffer: DocumentBuffer, line: Int = 0, program: String? = null,chooseProfile:Boolean=false) {
+    // Run and Debug share saved-source resolution and the catalog fingerprint.
+    suspend fun prepare(buffer: DocumentBuffer, line: Int = 0, program: String? = null,
+                        chooseProfile: Boolean = false, run: ((String) -> Unit)? = null) {
+        if (runningProfile) { message = "Wait for the current Run request."; return }
+        if (buffer.resourceDeleted) { message = "Restore this source or save a copy before launching."; return }
         if (recordedMessages) { message = "Choose Debug on a complete recorded code fence."; return }
         if (buffer.startupObservation) { message = "Refresh Files to confirm this source before debugging."; return }
         if (active) { message = "Stop the current debugger before launching another program."; return }
-        if (buffer.dirty || buffer.saving) { message = "Save this file before debugging so the adapter runs the displayed text."; return }
+        if (buffer.dirty || buffer.saving) { message = "Save this file before launching so the program uses the displayed text."; return }
         close(); val current = epoch;val namespace=sourceLineage.epoch
-        commandProfileRevision = if (chooseProfile) buffer.sourceRevision else null
+        preparingRun = run != null
+        commandProfileRevision = if (chooseProfile || run != null) buffer.sourceRevision else null
         registerSource(buffer)
         owner = buffer.file.path; launchBuffer = buffer; launchSource = buffer.text; sourceSnapshots = mapOf(owner to launchSource); message = "Resolving launch targets…"; targets = emptyList()
         try {
@@ -450,7 +459,7 @@ class NativeDebugger(private val engine: Engine, private val scope: CoroutineSco
                     else NativeDebugTarget(block.getString("path"), bytes.take(span.getInt(0)).count { it == 10.toByte() }, bytes.take(span.getInt(1)).count { it == 10.toByte() })
                 }
                 target = targets.firstOrNull { line in it.line..it.end }?.path
-                if (target == null&&!chooseProfile) { message = if (targets.isEmpty()) "No file blocks to debug. Add a supported file block and save this document." else "Choose the file block to debug."; return }
+                if (target == null && !chooseProfile && run == null) { message = if (targets.isEmpty()) "No file blocks to debug. Add a supported file block and save this document." else "Choose the file block to debug."; return }
             }
             launchProgram = target
             launchAnchor = line.takeIf { target != null && inlineDebugPath(buffer.text, owner, it, true) == target }
@@ -459,9 +468,25 @@ class NativeDebugger(private val engine: Engine, private val scope: CoroutineSco
             val result = engine.request("POST", "/api/launch-profiles", query)
             if (epoch != current || sourceLineage.epoch!=namespace || buffer.file.path!=owner || buffer.resourceDeleted || buffer.text != launchSource || buffer.dirty) return
             catalogNotices=nativeCatalogNotices(result)
+            catalog = result
+            if (run != null) {
+                val candidates = commandProfiles
+                val automatic = candidates.firstOrNull {
+                    it.optString("program") == (target ?: result.optString("viewed", owner)) ||
+                        (it.optString("id") == "fence-run" && target?.startsWith("fence:") == true)
+                } ?: candidates.firstOrNull { it.opt("default") == true }
+                    ?: candidates.filter { !it.isNull("program") }.singleOrNull()
+                    ?: candidates.singleOrNull()
+                if (!chooseProfile && automatic != null) {
+                    runProfile(automatic, buffer, run)
+                    return
+                }
+                message = if (candidates.isEmpty()) "No Run targets. Configure a launch profile in this project and try again." else "Choose a Run target."
+                return
+            }
             val protocol=(result.opt("debug_protocol") as? Number)?.toString()?.toIntOrNull()
             if(protocol==null||protocol<3){catalog=null;profiles=emptyList();offer=null;message="Debug unavailable: this engine does not support source-bound debugger protocol 3. Reconnect with the updated engine before launching; the source editor remains unchanged.";return}
-            catalog = result; profiles = result.getJSONArray("profiles").objects().filter { it.opt("can_debug")==true }.onEach{nativeAttachProfile(it)}
+            profiles = result.getJSONArray("profiles").objects().filter { it.opt("can_debug")==true }.onEach{nativeAttachProfile(it)}
             val automatic = profiles.firstOrNull { it.optString("program") == (target ?: result.optString("viewed", owner)) } ?: profiles.firstOrNull{it.opt("default")==true&&nativeAttachProfile(it)!=null} ?: profiles.singleOrNull()
             if (!chooseProfile&&automatic != null) { launch(automatic); return }
             message = when {
@@ -470,7 +495,7 @@ class NativeDebugger(private val engine: Engine, private val scope: CoroutineSco
                 else -> "Choose a debug target."
             }
         } catch (cancelled: kotlinx.coroutines.CancellationException) { throw cancelled }
-        catch (failure: Exception) { if (epoch == current) message = "${failure.message} Save or refresh this file and try debugging again." }
+        catch (failure: Exception) { if (epoch == current) message = "${failure.message} Save or refresh this file and try launching again." }
     }
     suspend fun launchSourceTest(buffer:DocumentBuffer,body:JSONObject,plan:TestDebugPlan,facts:SourceTestScan,current:()->Boolean,admitted:(String)->Unit,rejected:(String)->Unit,outcome:(String,String,Int?)->Unit) {
         if(active||!current()||!plan.available||buffer.dirty||buffer.saving||buffer.resourceDeleted){rejected("Test Debug context changed or another debugger is active. No Start was sent.");return}
@@ -569,6 +594,7 @@ class NativeDebugger(private val engine: Engine, private val scope: CoroutineSco
             val anchor = launchAnchor
             val id = engine.request("POST", "/api/launch-profiles/run", body).getString("id")
             if (request != epoch || revision != buffer.sourceRevision || buffer.resourceDeleted) return
+            message = ""
             terminal(id)
             if (literate && anchor != null) readInlineTerminal(id, buffer, inlineLaunchEnd(buffer.text, anchor))
         } catch (cancelled: kotlinx.coroutines.CancellationException) {
@@ -692,7 +718,7 @@ class NativeDebugger(private val engine: Engine, private val scope: CoroutineSco
         return true
     }
     private fun fail(detail: String) { releaseRecordedContext();sourceTestDeadline?.cancel();sourceTestDeadline=null;val pending=sourceTestLaunch;sourceTestLaunch=null;pending?.rejected?.invoke(detail);sessionID?.let{sourceTestOutcome?.invoke(it,"failed",null)};sourceTestOutcome=null;sourceLineage.clear();movement=null;retireLaunch();retireThreads(true);breakpointModel.retireSession();runSourceHashes=emptyMap();status = "failed"; message = detail; sessionID = null; pausedLine = null; variables = emptyList(); frames = emptyList(); values = emptyMap() }
-    fun close() { launchAnchor=null;terminalOutputJob?.cancel();terminalOutputJob=null;commandProfileRevision=null;releaseRecordedContext();recordedLaunch=null;attaching=false;attachReading=null;sourceTestDeadline?.cancel();sourceTestDeadline=null;sourceTestLaunch?.rejected?.invoke("Test Debug preparation closed. No replacement was requested.");sourceTestLaunch=null;sessionID?.let{sourceTestOutcome?.invoke(it,"closed",null)};sourceTestOutcome=null;sourceLineage.clear();catalogNotices=emptyList();movement=null;launchTicket++;retireLaunch();retireThreads(true);breakpointModel.retireSession();runSourceHashes=emptyMap();stopPending = false; epoch = UUID.randomUUID(); socket?.cancel(); socket = null; sessionID = null; status = "idle"; pausedLine = null; frames = emptyList(); variables = emptyList(); values = emptyMap(); profiles = emptyList() }
+    fun close() { preparingRun=false;launchAnchor=null;terminalOutputJob?.cancel();terminalOutputJob=null;commandProfileRevision=null;releaseRecordedContext();recordedLaunch=null;attaching=false;attachReading=null;sourceTestDeadline?.cancel();sourceTestDeadline=null;sourceTestLaunch?.rejected?.invoke("Test Debug preparation closed. No replacement was requested.");sourceTestLaunch=null;sessionID?.let{sourceTestOutcome?.invoke(it,"closed",null)};sourceTestOutcome=null;sourceLineage.clear();catalogNotices=emptyList();movement=null;launchTicket++;retireLaunch();retireThreads(true);breakpointModel.retireSession();runSourceHashes=emptyMap();stopPending = false; epoch = UUID.randomUUID(); socket?.cancel(); socket = null; sessionID = null; status = "idle"; pausedLine = null; frames = emptyList(); variables = emptyList(); values = emptyMap(); profiles = emptyList() }
     fun receive(event: JSONObject) {
         val kind = event.optString("event")
         if(kind=="test_preparing"){

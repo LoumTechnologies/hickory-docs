@@ -74,8 +74,8 @@ Source tests, coverage, and Debug contribute individual glyph buttons to one mea
 // Optional line actions share the launch slot instead of creating a second column.
 // A single anchored overflow button opens the floating grid, so opening the grid
 // cannot push the next line's icon down or change the editor's width.
-export function DebugLaunchRail({ view, onStart, onProfiles, plainPath, enabled = true, actions = [] }: {
-  view: EditorView | null; onStart?: (path: string, at?: number) => void; onProfiles?: (path: string, at?: number) => void; plainPath?: string; enabled?: boolean; actions?: { at: number; label: string; run: (anchor?: HTMLElement) => void; glyph: string; tone?: string }[];
+export function DebugLaunchRail({ view, onStart, onRun, onProfiles, plainPath, enabled = true, actions = [] }: {
+  view: EditorView | null; onStart?: (path: string, at?: number) => void; onRun?: (path: string, at?: number) => void; onProfiles?: (path: string, at?: number) => void; plainPath?: string; enabled?: boolean; actions?: { at: number; label: string; run: (anchor?: HTMLElement) => void; glyph: string; tone?: string }[];
 }) {
   const targets: { path: string; at: number; end: number; label?: string }[] = [];
   if (view && onStart && enabled) {
@@ -92,9 +92,12 @@ export function DebugLaunchRail({ view, onStart, onProfiles, plainPath, enabled 
   }
   const controls = useDebugLaunchActions(view, targets.flatMap(target => [
     { key: `start:${target.path}:${target.at}`, label: `Debug ${target.label ?? target.path}`, run: () => onStart?.(target.path, plainPath ? undefined : target.at) },
+    ...(onRun ? [{ key: `run:${target.path}:${target.at}`, label: `Run ${target.label ?? target.path}`, run: () => onRun(target.path, plainPath ? undefined : target.at) }] : []),
     ...(onProfiles ? [{ key: `profiles:${target.path}:${target.at}`, label: `Launch profiles for ${target.label ?? target.path}`, run: () => onProfiles(target.path, plainPath ? undefined : target.at) }] : []),
   ]));
-  const start = (target: typeof targets[number], profiles = false) => { void controls.launch(`${profiles ? "profiles" : "start"}:${target.path}:${target.at}`); };
+  const start = (target: typeof targets[number], action = "start") => {
+    void controls.launch(`${action}:${target.path}:${target.at}`);
+  };
   const current = useRef({ targets, start }); current.current = { targets, start };
   useEffect(() => {
     if (!view) return;
@@ -108,6 +111,17 @@ export function DebugLaunchRail({ view, onStart, onProfiles, plainPath, enabled 
     window.addEventListener("keydown", key);
     return () => window.removeEventListener("keydown", key);
   }, [view, plainPath]);
+  const launchButtons = (target: typeof targets[number]) => {
+    const label = target.label ?? target.path;
+    return <>
+      <button type="button" className="cm-debug-start debug-icon" aria-label={`Debug ${label}`}
+        data-tip={`Debug ${label} · installs the debugger if needed`} onClick={() => start(target)}>▷</button>
+      {onRun && <button type="button" className="debug-icon" aria-label={`Run ${label}`}
+        data-tip={`Run ${label}`} onClick={() => start(target, "run")}>▶</button>}
+      {onProfiles && <button type="button" className="debug-icon" aria-label={`Launch profiles for ${label}`}
+        data-tip="Choose a Run or Debug profile" onClick={() => start(target, "profiles")}>⋯</button>}
+    </>;
+  };
   const lineActions=new Map<number,typeof actions>();for(const action of actions){const rows=lineActions.get(action.at)??[];rows.push(action);lineActions.set(action.at,rows);}
   return <div className="cm-debug-rail" aria-label="Script debugging">
     {controls.error && <p role="alert" style={{position:"absolute",right:"100%",top:0,margin:0,minWidth:"16rem",maxWidth:"24rem",maxHeight:"40vh",overflow:"auto",padding:4,background:"Canvas",border:"1px solid GrayText"}}>{controls.error}</p>}
@@ -116,16 +130,11 @@ export function DebugLaunchRail({ view, onStart, onProfiles, plainPath, enabled 
       return <DebugRailGroup key={`actions:${at}`} view={view} at={at}>
         {items.map(action => <button key={action.label} type="button" className="debug-icon"
           title={action.label} aria-label={action.label} style={{ color: action.tone }} onClick={event=>action.run(event.currentTarget)}>{action.glyph}</button>)}
-        {launch && <button type="button" className="cm-debug-start debug-icon" aria-label={`Debug ${launch.label ?? launch.path}`}
-          data-tip={`Debug ${launch.label ?? launch.path} · installs the debugger if needed`} onClick={() => start(launch)}>▷</button>}
-        {launch && onProfiles && <button type="button" className="debug-icon"
-          aria-label={`Launch profiles for ${launch.label ?? launch.path}`} data-tip="Choose a Run or Debug profile" onClick={() => start(launch, true)}>⋯</button>}
+        {launch && launchButtons(launch)}
       </DebugRailGroup>;
     })}
     {view && targets.filter(target => !actions.some(action => action.at === target.at)).map(target => <DebugRailGroup key={`${target.path}:${target.at}`} view={view} at={target.at}>
-      <button type="button" className="cm-debug-start debug-icon" aria-label={`Debug ${target.label ?? target.path}`}
-        data-tip={`Debug ${target.label ?? target.path} · installs the debugger if needed`} onClick={() => start(target)}>▷</button>
-      {onProfiles && <button type="button" className="debug-icon" aria-label={`Launch profiles for ${target.label ?? target.path}`} data-tip="Choose a Run or Debug profile" onClick={()=>start(target, true)}>⋯</button>}
+      {launchButtons(target)}
     </DebugRailGroup>)}
   </div>;
 }
@@ -154,12 +163,14 @@ export function debugViewFocused(view: EditorView): boolean {
 }
 
 /** Projection editors use the same launch action as ordinary scripts. */
-export function DebugLaunchAction({ view, label, onStart, disabled = false, disabledReason, hint, onProfiles }: {
-  view: EditorView | null; label: string; onStart: () => void; disabled?: boolean; disabledReason?: string; hint?: string; onProfiles?: () => void;
+export function DebugLaunchAction({ view, label, onStart, onRun, disabled = false, disabledReason, hint, onProfiles }: {
+  view: EditorView | null; label: string; onStart: () => void; onRun?: () => void; disabled?: boolean; disabledReason?: string; hint?: string; onProfiles?: () => void;
 }) {
   const rail = view ? debugRailElement(view) : null;
+  const runLabel = label.replace(/^Debug /, "Run ");
   const controls = useDebugLaunchActions(view, view && rail ? [
     { key: "start", label, disabled, run: onStart },
+    ...(onRun ? [{ key: "run", label: runLabel, disabled, run: onRun }] : []),
     ...(onProfiles ? [{ key: "profiles", label: `Launch profiles for ${label}`, disabled, run: onProfiles }] : []),
   ] : []);
   const start = () => { void controls.launch("start"); };
@@ -178,6 +189,8 @@ export function DebugLaunchAction({ view, label, onStart, disabled = false, disa
   return view && rail ? createPortal(<DebugRailGroup view={view} at={0}>
     {controls.error && <p role="alert" style={{position:"absolute",right:"100%",top:0,margin:0,minWidth:"16rem",maxWidth:"24rem",maxHeight:"40vh",overflow:"auto",padding:4,background:"Canvas",border:"1px solid GrayText"}}>{controls.error}</p>}
     <button type="button" className="cm-debug-start debug-icon" aria-label={label} data-tip={disabled ? unavailable : hint ?? `${label} · ${formatBinding(bindingOf("debug.start") || bindingOf("debug.continue"))}`} disabled={disabled} onClick={start}>▷</button>
+    {onRun && <button type="button" className="debug-icon" aria-label={runLabel} data-tip={disabled ? unavailable : runLabel}
+      disabled={disabled} onClick={() => void controls.launch("run")}>▶</button>}
     {onProfiles && <button type="button" className="debug-icon" aria-label={`Launch profiles for ${label}`} data-tip={disabled ? unavailable : "Choose a Run or Debug profile"} disabled={disabled} onClick={() => void controls.launch("profiles")}>⋯</button>}
   </DebugRailGroup>, rail) : null;
 }

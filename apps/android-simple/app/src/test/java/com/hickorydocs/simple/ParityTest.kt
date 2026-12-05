@@ -1815,6 +1815,46 @@ class ParityTest {
 }
 class NativeDebugTest {
     private fun file() = FileNode("main.py", "main.py", false, emptyList(), null, null)
+    @Test fun directRunUsesTheMatchingSavedApplicationWithoutStartingTheDebugger() = kotlinx.coroutines.runBlocking {
+        val listener = com.sun.net.httpserver.HttpServer.create(java.net.InetSocketAddress("127.0.0.1", 0), 0)
+        val requests = java.util.concurrent.LinkedBlockingQueue<JSONObject>()
+        fun route(path: String, reply: JSONObject) {
+            listener.createContext(path) { exchange ->
+                requests.add(JSONObject(exchange.requestBody.bufferedReader().use { it.readText() }))
+                val bytes = reply.toString().toByteArray()
+                exchange.sendResponseHeaders(200, bytes.size.toLong())
+                exchange.responseBody.use { it.write(bytes) }
+            }
+        }
+        val profiles = org.json.JSONArray("""[
+            {"id":"other","name":"Other","program":"other.py","can_run":true,"default":true},
+            {"id":"main","name":"Main","program":"main.py","can_run":true},
+            {"id":"attach","name":"Attach","can_run":false,"can_debug":true}
+        ]""")
+        route("/api/launch-profiles", JSONObject().put("viewed", "main.py").put("profiles", profiles).put("fingerprint", "current"))
+        route("/api/launch-profiles/run", JSONObject().put("id", "run-terminal"))
+        listener.start()
+        val debug = NativeDebugger(Engine("http://127.0.0.1:${listener.address.port}"), this)
+        val sent = mutableListOf<JSONObject>()
+        debug.emitForTest = { sent.add(it) }
+        val buffer = DocumentBuffer(FileNode("main.py", "main.py", false, emptyList(), null, null), FileText("print(42)\n", "saved"))
+        try {
+            var terminal: String? = null
+            debug.prepare(buffer, run = { terminal = it })
+            assertEquals("run-terminal", terminal)
+            assertEquals(buffer.text, requests.remove().getString("expected_source"))
+            val run = requests.remove()
+            assertEquals(buffer.text, run.getString("expected_source"))
+            assertEquals("main", run.getJSONObject("profile").getString("id"))
+            assertEquals("current", run.getJSONObject("profile").getString("fingerprint"))
+            assertTrue(sent.isEmpty())
+            assertEquals("idle", debug.status)
+        } finally {
+            debug.close()
+            listener.stop(0)
+        }
+    }
+
     private suspend fun threadDebugger(protocol:Any?=3,adopt:Boolean=true,notices:Any?=null,block:suspend(NativeDebugger,MutableList<JSONObject>)->Unit)=kotlinx.coroutines.coroutineScope{
         val listener=com.sun.net.httpserver.HttpServer.create(java.net.InetSocketAddress("127.0.0.1",0),0)
         listener.createContext("/api/launch-profiles"){exchange->val payload=JSONObject("""{"profiles":[{"id":"python","name":"Python","can_debug":true,"program":"main.py"}],"fingerprint":"current"}""");if(protocol!=null)payload.put("debug_protocol",protocol);if(notices!=null)payload.put("notices",notices);val bytes=payload.toString().toByteArray();exchange.sendResponseHeaders(200,bytes.size.toLong());exchange.responseBody.use{it.write(bytes)}};listener.start()

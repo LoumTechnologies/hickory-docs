@@ -40,6 +40,47 @@ it("uses the one discovered app while keeping the viewed library as the debug so
   expect(request).toHaveBeenCalledWith("POST","/api/launch-profiles",{uri:"hick-project:///a/library.py"});
 });
 // Guarantee: docs/guarantees/debugging/launch-profiles-choose-targets-within-the-viewed-project.md
+it("runs the clicked source even when a different profile is the default", async () => {
+  vi.mocked(request).mockImplementation(async (_method, path) => path === "/api/launch-profiles"
+    ? catalog([{...profile("other"), program: "other.py", default: true}, {...profile("clicked"), can_run: true}])
+    : { id: "terminal", title: "Run clicked" });
+  const query = { uri: "hick:///source.md", program: "app.py", expected_document: "saved source" };
+  const debug = vi.fn(), output = vi.fn();
+  await launchWithProfiles(query, debug, { mode: "run", onRun: output });
+  expect(request).toHaveBeenCalledWith("POST", "/api/launch-profiles/run", {
+    ...query, profile: { id: "clicked", fingerprint: "one" },
+  });
+  expect(debug).not.toHaveBeenCalled();
+  expect(output).toHaveBeenCalledWith("terminal");
+  expect(showTerminalRequest).toHaveBeenCalledWith("terminal", "Run clicked");
+});
+
+it("offers only runnable profiles and rechecks the source before sending Run", async () => {
+  vi.mocked(request).mockResolvedValue(catalog([
+    {...profile("alpha"), program: "alpha.py", can_run: true},
+    {...profile("beta"), program: "beta.py", can_run: true},
+    {...profile("debug-only"), can_run: false},
+  ]));
+  render(<LaunchProfiles />);
+  let current = true;
+  const debug = vi.fn();
+  let pending!: Promise<void>;
+  act(() => { pending = launchWithProfiles({ uri: "hick:///library.py" }, debug, {
+    mode: "run", isCurrent: () => current,
+  }); });
+  const run = await screen.findByRole("button", { name: "Run beta" });
+  expect(screen.getByRole("dialog", { name: "Run profiles" })).toBeTruthy();
+  expect(screen.queryByText("debug-only")).toBeNull();
+  expect(screen.queryByRole("button", { name: "Debug beta" })).toBeNull();
+  current = false;
+  fireEvent.click(run);
+  expect((await screen.findByRole("alert")).textContent).toContain("displayed code changed");
+  fireEvent.click(screen.getByRole("button", { name: "Close launch profiles" }));
+  await pending;
+  expect(request).toHaveBeenCalledTimes(1);
+  expect(debug).not.toHaveBeenCalled();
+});
+
 it("starts the clicked Simple UI program among several applications without a picker",async()=>{
   vi.mocked(request).mockResolvedValue(catalog([{...profile("other"),program:"other.py",default:true},profile("clicked")]));
   render(<LaunchProfiles/>); const start=vi.fn();

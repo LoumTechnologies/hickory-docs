@@ -39,7 +39,7 @@ import { inlineEvaluationOwner } from "../debug/inlineEval";
 import { CapturedReferences } from "./CapturedReferences";
 import { useUiCommands, useUiRevision } from "../lib/uiActionBridge";
 import { useUiReading } from "../lib/uiReading";
-import { launchWithProfiles } from "../debug/launchProfiles";
+import { launchWithProfiles, type LaunchMode } from "../debug/launchProfiles";
 import { revealPreferredDebugLocation } from "../debug/preferredDebugLocation";
 import { preferCapturedLiterateSurface, registerCapturedComparison, ProjectDebugLinks } from "../debug/projectDebugSurface";
 import { PromptPanel, usePrompt } from "./PromptPanel";
@@ -211,17 +211,17 @@ export function ComparisonTools({path,source,view,children}: {path:string;source
     });
     view.dispatch({effects:setLspDiagnostics.of(spans)});
   },[view,lsp.diagnostics,context,active,local,selected,path,displayed,displayMatches]);
-  const launch = (choose = false) => {
+  const launch = (choose = false, mode?: LaunchMode) => {
     if (!context || !exact || !displayMatches || (view && view.state.doc.toString() !== source.text)) {
-      setError("The displayed code changed. Wait for it to save or reload it before debugging.");
+      setError("The displayed code changed. Wait for it to save or reload it before launching.");
       return;
     }
     const surface = source.debugSurface;
-    if (surface && selected && context) {
+    if (mode !== "run" && surface && selected && context) {
       preferCapturedLiterateSurface(uri, context.uri, selected, {...surface,codeView:view,codeUri:uri,codeText:source.text});
     }
     void launchWithProfiles({uri}, profile=>debug.start(undefined,{},undefined,profile),
-      {choose,contextLabel:selection?.latest?"Completed project":"Earlier compatible atomic project",isCurrent:()=>!view || (view.dom.isConnected && view.state.doc.toString()===source.text)});
+      {choose,mode,contextLabel:selection?.latest?"Completed project":"Earlier compatible atomic project",isCurrent:()=>!view || (view.dom.isConnected && view.state.doc.toString()===source.text)});
   };
   const canDebug = !!active && isDebuggable(languageFromPath(active.path));
   const debugDisabledReason = busy ? "The captured code is being registered with the debugger." :
@@ -236,7 +236,7 @@ export function ComparisonTools({path,source,view,children}: {path:string;source
   useUiReading("captured code tools status", { path, label: source.label, uri: uri || null, exact, display_matches: displayMatches, registering: busy, error: error || selection?.error || null, scope: "Actual captured-code controller state; registration is not execution or verification" }, [source.id, source.text, uri]);
   return <>
     {children?.(context && exact && canDebug ? debug : null)}
-    {canDebug && <DebugLaunchAction view={view} label={`Debug ${path} · ${source.label}`} disabled={!!debugDisabledReason} disabledReason={debugDisabledReason} onStart={()=>launch()} onProfiles={()=>launch(true)} hint={selection?.latest ? "Debug this code · latest project" : "Debug this code · latest project containing this version of the file"} />}
+    {canDebug && <DebugLaunchAction view={view} label={`Debug ${path} · ${source.label}`} disabled={!!debugDisabledReason} disabledReason={debugDisabledReason} onStart={()=>launch(false, "debug")} onRun={()=>launch(false, "run")} onProfiles={()=>launch(true)} hint={selection?.latest ? "Debug this code · latest project" : "Debug this code · latest project containing this version of the file"} />}
     <DebugStrip {...debug} locationActions={<ProjectDebugLinks owner={source.debugOwner ?? uri} debug={debug}/>} editorView={view} pausedLine={exact ? debug.pausedLine : null} program={path}
       onSelectFrame={id=> {
         debug.selectFrame(id);const captured=debug.captureFrame?.(id);if(!captured){setError('This frame reading retired; choose a current frame.');return;}const frame=captured.frame,bound=!!frame.source_hash&&!(frame.source_reference&&frame.source_reference>0);

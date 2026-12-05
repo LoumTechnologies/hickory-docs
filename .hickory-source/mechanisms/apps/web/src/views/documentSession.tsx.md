@@ -51,7 +51,7 @@ import { rememberReadingState, restoreReadingState } from "../lib/contextProject
 ### `import_statement`
 
 <storycode:copy id="f-bfb59577f48b-import_statement-4">
-import { launchWithProfiles } from "../debug/launchProfiles";
+import { launchWithProfiles, type LaunchMode } from "../debug/launchProfiles";
 </storycode:copy>
 <a id="f-bfb59577f48b-import_statement-5"></a>
 ### `import_statement`
@@ -340,7 +340,7 @@ export interface DocSession {
   /** Live text differs from the last confirmed disk bytes. */
   dirty: boolean;
   liveSource: string;
-  startDebugFile: (path: string, at?: number, choose?: boolean) => void;
+  startDebugFile: (path: string, at?: number, choose?: boolean, mode?: LaunchMode) => void;
   savedSource: string | null;
   detachedDraft: boolean;
   retainedResource: boolean;
@@ -1476,10 +1476,10 @@ function useDocumentSession(
   // One LSP session per document, shared by both editors. It is fed the LIVE
   // text (unsaved edits included) so positions always match the screen.
   const liveSource = dirtySource ?? doc?.source ?? "";
-  const startDebugFile = useCallback((path: string, at?: number, choose = false) => {
+  const startDebugFile = useCallback((path: string, at?: number, choose = false, mode?: LaunchMode) => {
     if (!doc) return;
     if (managedDraft.current) {
-      setBanner({kind: "fail", text: "Open the published source to debug a detached draft after saving it explicitly."});
+      setBanner({kind: "fail", text: "Open the published source to launch a detached draft after saving it explicitly."});
       return;
     }
     const source = editorRef.current?.state.doc.toString() ?? liveSource;
@@ -1491,7 +1491,7 @@ function useDocumentSession(
     void menuSave().then(saved => {
       if (saved && (!editorRef.current || editorRef.current.state.doc.toString() === source))
         void launchWithProfiles({uri:`hick:///${doc.path.replace(/^\/+/, "")}`,program:path,project:context,expected_document:source},
-          profile=>debug.start(path, {}, context,profile), {choose,isCurrent:()=>!editorRef.current || editorRef.current.state.doc.toString()===source});
+          profile=>debug.start(path, {}, context,profile), {choose,mode,isCurrent:()=>!editorRef.current || editorRef.current.state.doc.toString()===source});
     });
   }, [doc, liveSource, menuSave, debug.start]);
   const lsp = useLsp(realtime, retainedResource ? "" : doc?.path ?? "", liveSource);

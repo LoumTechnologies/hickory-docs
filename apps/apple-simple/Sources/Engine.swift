@@ -972,7 +972,8 @@ struct NativeDebugAttach:Decodable {
 struct NativeDebugProfile: Decodable, Identifiable {
     var id: String; var name: String; var program: String?; var can_debug: Bool
     var attach:NativeDebugAttach?=nil;var default_profile:Bool?=nil
-    private enum CodingKeys:String,CodingKey{case id,name,program,can_debug,attach;case default_profile="default"}
+    var can_run: Bool? = nil
+    private enum CodingKeys:String,CodingKey{case id,name,program,can_debug,can_run,attach;case default_profile="default"}
     var exactID:Data {Data(id.utf8)}
     var actionLabel:String {attach == nil ? "Debug \(name)":"Attach \(name)"}
     var attachNotice:String? {attach.map{"Attach · loopback port \($0.port) · external source revision unverified"}}
@@ -1149,7 +1150,7 @@ private struct NativeDebugFrameVariables:Decodable {
     var catalog: NativeDebugCatalog?
     var commandProfiles: [NativeDebugProfile] {
         commandProfileRevision == nil ? [] : catalog?.profiles.filter {
-            $0.attach == nil && (!$0.can_debug || ($0.program?.hasSuffix(".py") == true && $0.id != "fence-debug"))
+            $0.can_run ?? ($0.attach == nil && (!$0.can_debug || ($0.program?.hasSuffix(".py") == true && $0.id != "fence-debug")))
         } ?? []
     }
     private var commandProfileRevision: UUID?
@@ -1377,13 +1378,17 @@ private struct NativeDebugFrameVariables:Decodable {
         guard (catalog.debug_protocol ?? 0)>=3 else{self.catalog=nil;profiles=[];status="unavailable";message="Scoped debugging is unavailable from this engine. Update/reconnect an engine with debug protocol 3 before Debug. No Start command was sent.";return false}
         return true
     }
-    func prepare(_ buffer: DocumentBuffer, line: Int = 0, program: String? = nil,chooseProfile:Bool=false) async {
+    // A Run gesture resolves the same saved source, then hands the selected
+    // profile to the terminal only if this preparation still owns that source.
+    func prepare(_ buffer: DocumentBuffer, line: Int = 0, program: String? = nil,
+                 chooseProfile: Bool = false, run: ((String) -> Void)? = nil) async {
+        guard !runningProfile else { message = "Wait for the current Run request."; return }
         guard !active else { message = "Stop the current debugger before launching another program."; return }
         guard buffer.startupObservation == nil else { message = "Wait for this file’s workspace authority before Debug, or reopen it in Files."; return }
         guard !buffer.resourceDeleted else{message="Deleted source is retained history. Restore its proven identity or save a copy before a new launch.";return}
-        guard !buffer.dirty, !buffer.saving else { message = "Save this file before debugging so the adapter runs the displayed text."; return }
+        guard !buffer.dirty, !buffer.saving else { message = "Save this file before launching so the program uses the displayed text."; return }
         close(); let current = epoch;preparationNamespace=sourceNamespace;catalogNotices=[]
-        commandProfileRevision = chooseProfile ? buffer.sourceEditIdentity : nil
+        commandProfileRevision = (chooseProfile || run != nil) ? buffer.sourceEditIdentity : nil
         owner = buffer.file.path; launchBuffer = buffer;breakpointBuffers[Data(owner.utf8)]=NativeDebugBufferRef(buffer); launchSource = buffer.text; sourceHashes = [Data(owner.utf8):nativeSourceHash(launchSource)];ambiguousSources=[]; message = "Resolving launch targets…"; profiles = []; targets = []
         do {
             let literate = buffer.file.doc_id != nil || ["md", "markdown"].contains((owner as NSString).pathExtension.lowercased())
@@ -1392,7 +1397,7 @@ private struct NativeDebugFrameVariables:Decodable {
                 guard let id = buffer.file.doc_id else { message = "Refresh files to discover this document before choosing a file block to debug."; return }
                 let rendered: NativeDebugRender = try await engine.request("GET", "/api/docs/" + id + "/render")
                 guard epoch==current else{return}
-                guard preparationNamespace==sourceNamespace,!buffer.resourceDeleted,exactUTF8(buffer.file.path,owner),exactUTF8(buffer.text,launchSource),!buffer.dirty,!buffer.saving else{message="Source identity or text changed during launch preparation. Choose Debug on the current saved source.";return}
+                guard preparationNamespace==sourceNamespace,!buffer.resourceDeleted,exactUTF8(buffer.file.path,owner),exactUTF8(buffer.text,launchSource),!buffer.dirty,!buffer.saving else{message="Source identity or text changed during launch preparation. Launch from the current saved source.";return}
                 targets = rendered.blocks.compactMap { block in
                     guard block.kind == "file", let path = block.path, let span = block.span, span.count == 2,
                           span[0] >= 0, span[1] >= span[0], span[1] <= launchSource.utf8.count else { return nil }
@@ -1400,7 +1405,7 @@ private struct NativeDebugFrameVariables:Decodable {
                         end: launchSource.utf8.prefix(span[1]).filter { $0 == 10 }.count)
                 }
                 target = targets.first(where: { $0.line <= line && line <= $0.end })?.path
-                guard target != nil || chooseProfile else { message = targets.isEmpty ? "No file blocks to debug. Add a supported file block and save this document." : "Choose the file block to debug."; return }
+                guard target != nil || chooseProfile || run != nil else { message = targets.isEmpty ? "No file blocks to debug. Add a supported file block and save this document." : "Choose the file block to debug."; return }
             }
             launchProgram = target
             launchAnchor = target != nil && inlineDebugPath(buffer.text, path: owner, line: line, launch: true) == target ? line : nil
@@ -1408,13 +1413,31 @@ private struct NativeDebugFrameVariables:Decodable {
             if let target { query["program"] = target }
             let result: NativeDebugCatalog = try await engine.request("POST", "/api/launch-profiles", body: query)
             guard epoch==current else{return}
-                guard preparationNamespace==sourceNamespace,!buffer.resourceDeleted,exactUTF8(buffer.file.path,owner),exactUTF8(buffer.text,launchSource),!buffer.dirty,!buffer.saving else{message="Source identity or text changed during launch preparation. Choose Debug on the current saved source.";return}
-            guard compatibleDebugger(result) else{return}
-            catalogNotices=result.notices ?? [];catalog = result; profiles = result.profiles.filter(\.can_debug)
+                guard preparationNamespace==sourceNamespace,!buffer.resourceDeleted,exactUTF8(buffer.file.path,owner),exactUTF8(buffer.text,launchSource),!buffer.dirty,!buffer.saving else{message="Source identity or text changed during launch preparation. Launch from the current saved source.";return}
+            catalogNotices = result.notices ?? []
+            catalog = result
+            if let run {
+                let candidates = commandProfiles
+                let applications = candidates.filter { $0.program != nil }
+                let automatic = candidates.first {
+                    exactUTF8($0.program, target ?? result.viewed ?? owner)
+                        || ($0.id == "fence-run" && target?.hasPrefix("fence:") == true)
+                } ?? candidates.first { $0.default_profile == true }
+                    ?? (applications.count == 1 ? applications.first : nil)
+                    ?? (candidates.count == 1 ? candidates.first : nil)
+                if !chooseProfile, let automatic {
+                    await runProfile(automatic, buffer: buffer, terminal: run)
+                    return
+                }
+                message = candidates.isEmpty ? "No Run targets. Configure a launch profile in this project and try again." : "Choose a Run target."
+                return
+            }
+            guard compatibleDebugger(result) else { return }
+            profiles = result.profiles.filter(\.can_debug)
             if !chooseProfile,let automatic = profiles.first(where: { exactUTF8($0.program,target ?? result.viewed ?? owner) }) ?? profiles.first(where:{$0.default_profile==true && $0.attach != nil}) ?? (profiles.count == 1 ? profiles.first : nil) { launch(automatic); return }
             if chooseProfile, !commandProfiles.isEmpty { message = "Choose a launch target." }
             else { message = profiles.isEmpty ? "No debug launch targets. Configure a debug profile in this project and try again." : "Choose a debug target." }
-        } catch { if epoch == current { message = "\(error.localizedDescription) Save or refresh this file and try debugging again." } }
+        } catch { if epoch == current { message = "\(error.localizedDescription) Save or refresh this file and try launching again." } }
     }
     func runProfile(_ profile: NativeDebugProfile, buffer: DocumentBuffer, terminal: (String) -> Void) async {
         guard !runningProfile else { return }
@@ -1438,6 +1461,7 @@ private struct NativeDebugFrameVariables:Decodable {
         do {
             let reply: TerminalOpened = try await engine.request("POST", "/api/launch-profiles/run", body: body)
             guard epoch == request, buffer.sourceEditIdentity == revision, !buffer.resourceDeleted else { return }
+            message = ""
             terminal(reply.id)
             if literate, let header { readInlineTerminal(reply.id, buffer: buffer, line: inlineLaunchEnd(buffer.text, header: header)) }
         } catch { message = error.localizedDescription }

@@ -857,10 +857,9 @@ final class ParityTests: XCTestCase {
         XCTAssertTrue(output.contains("literal text</script>"))
         XCTAssertTrue(output.contains("This line is stderr."))
 
-        await debugger.prepare(buffer, line: fence.opening, chooseProfile: true)
-        let run = try XCTUnwrap(debugger.commandProfiles.first { $0.id == "fence-run" })
         var terminal: String?
-        await debugger.runProfile(run, buffer: buffer, terminal: { terminal = $0 })
+        await debugger.prepare(buffer, line: fence.opening, run: { terminal = $0 })
+        XCTAssertEqual(debugger.status, "idle")
         XCTAssertNotNil(terminal)
         try await waitFor { buffer.terminalOutput[fence.closing]?.contains("This line is stderr.") == true }
         XCTAssertEqual(try String(contentsOf: file, encoding: .utf8), source)

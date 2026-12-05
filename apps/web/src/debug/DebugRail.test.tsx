@@ -88,8 +88,8 @@ it("shares launch rail callbacks and refuses stale source before a React rerende
   const { UiActions } = await import("../lib/uiActions");
   const { UiActionContext } = await import("../lib/uiActionBridge");
   const registry = new UiActions({ workspace: "p", window: "w" }, () => true, async () => {});
-  const container = editor("print(1)\n"), first = vi.fn(), second = vi.fn(), profiles = vi.fn();
-  const draw = (start: typeof first) => <UiActionContext.Provider value={registry}><DebugLaunchRail view={view} plainPath="app.py" onStart={start} onProfiles={profiles} /></UiActionContext.Provider>;
+  const container = editor("print(1)\n"), first = vi.fn(), second = vi.fn(), profiles = vi.fn(), launchRun = vi.fn();
+  const draw = (start: typeof first) => <UiActionContext.Provider value={registry}><DebugLaunchRail view={view} plainPath="app.py" onStart={start} onRun={launchRun} onProfiles={profiles} /></UiActionContext.Provider>;
   const rendered = render(draw(first), { container });
   const actions = () => registry.groups().groups.flatMap(group => registry.observe(group, 64).actions);
   const handle = () => actions().find(action => action.label === "Debug app.py")!.handle;
@@ -100,9 +100,16 @@ it("shares launch rail callbacks and refuses stale source before a React rerende
   };
   expect(await run(handle())).toMatchObject({ status: "result", outcome: { value: { launch_callback_completed: true, launch_completed: false } } });
   expect(first).toHaveBeenCalledExactlyOnceWith("app.py", undefined);
+  const runButton = screen.getByRole("button", { name: "Run app.py" });
+  expect(runButton.closest(".cm-debug-rail__group")).toBe(screen.getByRole("button", { name: "Debug app.py" }).closest(".cm-debug-rail__group"));
+  await act(async () => { fireEvent.click(runButton); });
+  expect(launchRun).toHaveBeenCalledExactlyOnceWith("app.py", undefined);
   const stale = handle();
+  const staleRun = actions().find(action => action.label === "Run app.py")!.handle;
   act(() => view.dispatch({ changes: { from: 0, to: 0, insert: "#changed\n" } }));
   expect(await run(stale)).not.toMatchObject({ status: "result" });
+  expect(await run(staleRun)).not.toMatchObject({ status: "result" });
+  expect(launchRun).toHaveBeenCalledTimes(1);
   view.focus(); fireEvent.keyDown(view.contentDOM, { key: "F5" });
   expect(first).toHaveBeenCalledTimes(1);
   rendered.rerender(draw(second));

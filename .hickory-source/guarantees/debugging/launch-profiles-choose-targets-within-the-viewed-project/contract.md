@@ -1,7 +1,7 @@
 <storycode:doc xmlns:storycode="http://www.hickorydocs.com/1.0">
 # Launch profiles choose targets within the viewed project
 
-For: Authors debugging generated code while navigating its document source.
+For authors launching programs from an editor gutter.
 
 Given a Debug gesture beside displayed source, Hickory resolves the latest
 compatible atomic project before discovering launch profiles. The viewed file
@@ -9,7 +9,23 @@ remains the breakpoint coordinate space; a selected application's entry point
 may be another file. Definition-only library modules are not automatically
 applications. Discovery reads project inputs without running them.
 
+Run and Debug have separate controls beside the same launchable source. A
+matching application starts directly. If selection is ambiguous, the same
+floating controls offer the profiles available for the requested action. Both
+operations check the saved source and selected profile fingerprint. Run opens a
+terminal with the program's input, output and process controls. Debug adds
+breakpoints and paused-state inspection.
+
 The existing requirement is retained. Its original detail is below; implementation evidence has not been renewed merely by reorganizing it.
+
+## Focused launch evidence
+
+The browser workbook test invokes Run from the same Python fence where Debug
+pauses. It checks that Run opens the terminal, mirrors stderr beneath the fence
+and leaves the authored source intact. Browser component tests check matching
+target resolution, a Run-only picker and refusal after source edits. The Android
+controller test checks the saved source and profile fingerprint on the terminal
+request and keeps the debugger idle.
 
 ## Read the detailed requirements
 
@@ -2084,6 +2100,13 @@ pub async fn list(
     tokio::task::spawn_blocking(move || {
         let context = context(&state, &query).map_err(|e| ApiError::unprocessable(format!("{e:#}")))?;
         let profiles = context.profiles().map_err(|e| ApiError::unprocessable(format!("{e:#}")))?;
+        let profiles = profiles.iter().map(|profile| {
+            let mut value = json!(profile);
+            // Fence execution uses its dedicated command and optional compiler.
+            value["can_run"] = json!(profile.definition.id != "fence-debug"
+                && profile.run_argv(&context.root).is_ok());
+            value
+        }).collect::<Vec<_>>();
         Ok(Json(json!({"debug_protocol":3,"test_debug_protocol":1,"notices":context.notices(),
             "profiles":profiles,"fingerprint":context.fingerprint(),"viewed":context.viewed,
             "workspace":state.index.root(),"configuration":crate::launch_profiles::CONFIG})))

@@ -66,7 +66,7 @@ import { useUiReading } from "../lib/uiReading";
 import type { usePrompt } from "./PromptPanel";
 import { useEditorActions } from "../editor/uiEditorActions";
 import { observationSourceChanged } from "../debug/observations";
-import { launchWithProfiles } from "../debug/launchProfiles";
+import { launchWithProfiles, type LaunchMode } from "../debug/launchProfiles";
 import { DebugLaunchRail } from "../debug/DebugRail";
 import { RightRail } from "../editor/RightRail";
 import { PaneHeaderContent } from "../shell/PaneHeader";
@@ -1105,12 +1105,12 @@ export function PlainFilePane({
     },
     [saver, path, adoptDiskCopy, putInBuffer],
   );
-  const launchProfile = async (choose=false) => {
+  const launchProfile = async (choose = false, mode?: LaunchMode) => {
     const source=viewRef.current && authoredSource(viewRef.current.state);
     if(source===null || !await saver.flushNow())return;
     if(!viewRef.current || authoredSource(viewRef.current.state)!==source)return;
     await launchWithProfiles({uri:`hick:///${path}`,expected_source:source},
-      profile=>debug.start(undefined,{},undefined,profile),{choose,isCurrent:()=>!!viewRef.current&&authoredSource(viewRef.current.state)===source});
+      profile=>debug.start(undefined,{},undefined,profile),{choose,mode,isCurrent:()=>!!viewRef.current&&authoredSource(viewRef.current.state)===source});
   };
   useUiReading("plain file status", { path, loaded: !!file, loaded_hash: file?.hash ?? null, generated_by: generatedBy, save: saveState, adopting, adoption_error: adoptError, notice, merge_open: !!merge, error: loadError, scope: "Last loaded file metadata plus current UI/save state; loaded_hash may predate later saves. Read editor source separately. Not an edit approval or verification." }, path);
   if (loadError && !startup) {
@@ -1224,7 +1224,7 @@ export function PlainFilePane({
       <div className="output-editor with-right-rail" hidden={merge !== null}>
         <div ref={hostRef} className="editor-cm-host" />
         <RightRail view={railView} />
-        <DebugLaunchRail view={railView} plainPath={path} enabled={!!file && !startupReadOnly && isDebuggable(file.language)} onStart={()=>{void launchProfile();}} onProfiles={()=>{void launchProfile(true);}} />
+        <DebugLaunchRail view={railView} plainPath={path} enabled={!!file && !startupReadOnly && isDebuggable(file.language)} onStart={()=>{void launchProfile(false, "debug");}} onRun={()=>{void launchProfile(false, "run");}} onProfiles={()=>{void launchProfile(true);}} />
       </div>
       {railView && !merge && <footer aria-label="Document status" className="recorded-authorship-status">
         <AuthorshipLegend {...authorship} />

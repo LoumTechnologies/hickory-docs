@@ -10,7 +10,7 @@ export interface LaunchQuery { uri: string; project?: string; program?: string; 
 export interface LaunchProfile {
   attach?: {port:number;arguments:Record<string,unknown>};
   id: string; name: string; origin: string; program: string | null; command: string[];
-  args: string[]; env: Record<string,string>; cwd: string; build: string[]; default: boolean; can_debug: boolean;
+  args: string[]; env: Record<string,string>; cwd: string; build: string[]; default: boolean; can_debug: boolean; can_run?: boolean;
 }
 interface Catalog { notices?:unknown;debug_protocol?: number; profiles: LaunchProfile[]; fingerprint: string; viewed: string; workspace: string; configuration: string }
 /** Inventory notices are readable metadata, bounded independently of launch. */
@@ -23,44 +23,60 @@ export async function withDebugProtocol(query:LaunchQuery,effect:(catalog:{works
   if(!supportsDebugProtocol(catalog))throw new Error(debugProtocolNotice);
   await effect(catalog);
 }
-type Choice = { profile: LaunchProfile; mode: "run" | "debug" };
-interface Picker { notice?: string; contextLabel?: string; catalog?: Catalog; error?: string; settle: (value: Choice | null) => void; anchor: DOMRect | null }
+export type LaunchMode = "run" | "debug";
+type Choice = { profile: LaunchProfile; mode: LaunchMode };
+const canRun = (profile: LaunchProfile) => !profile.attach && (profile.can_run ?? profile.id !== "fence-debug");
+const canChoose = (profile: LaunchProfile, mode: LaunchMode, catalog: Catalog) =>
+  mode === "run" ? canRun(profile) : profile.can_debug && supportsDebugProtocol(catalog);
+interface Picker { mode?: LaunchMode; notice?: string; contextLabel?: string; catalog?: Catalog; error?: string; settle: (value: Choice | null) => void; anchor: DOMRect | null }
 let picker: Picker | null = null;
 const listeners = new Set<() => void>();
 const emit = () => { for (const listener of listeners) listener(); };
 const subscribe = (listener: () => void) => { listeners.add(listener); return () => {listeners.delete(listener);}; };
 const remembered = new Map<string,string>();
 const pending = new Set<string>();
-function choose(catalog?: Catalog, error?: string, contextLabel?: string, notice?:string): Promise<Choice | null> {
+function choose(anchor: DOMRect | null, catalog?: Catalog, error?: string, contextLabel?: string,
+  notice?: string, mode?: LaunchMode): Promise<Choice | null> {
   picker?.settle(null);
-  const active = document.activeElement;
-  const anchor = active instanceof HTMLElement ? active.getBoundingClientRect() : null;
   return new Promise(resolve => {
-    const current: Picker = {catalog,error,anchor,contextLabel,notice,settle:value=>{if(picker===current){picker=null;emit();}resolve(value);}};
+    const current: Picker = {catalog,error,anchor,contextLabel,notice,mode,settle:value=>{if(picker===current){picker=null;emit();}resolve(value);}};
     picker=current;emit();
   });
 }
 
-/** The only frontend Run/Debug profile resolution path. Remember the target, never its version. */
+/** Both gutter buttons resolve profiles from the same source snapshot. Scope remembered choices
+ * to the requested mode so Run cannot inherit an attach target. */
 export async function launchWithProfiles(query: LaunchQuery, onDebug: (selection: LaunchSelection) => void,
-  options: {choose?: boolean; preferProgram?: boolean; isCurrent?: () => boolean; contextLabel?: string; onRun?: (id: string) => void} = {}): Promise<void> {
+  options: {mode?: LaunchMode; choose?: boolean; preferProgram?: boolean; isCurrent?: () => boolean; contextLabel?: string; onRun?: (id: string) => void} = {}): Promise<void> {
   const key = JSON.stringify(query);
   if(pending.has(key))return;
   pending.add(key);
+  const active = document.activeElement;
+  const anchor = active instanceof HTMLElement ? active.getBoundingClientRect() : null;
+  const mode = options.mode ?? "debug";
   try {
     const catalog = await request<Catalog>("POST","/api/launch-profiles",query);
-    const memory = `${catalog.workspace}:${query.uri.replace(/hick-project:\/\/\/[^/]+\//,"captured/")}:${catalog.viewed}`;
-    const candidates = supportsDebugProtocol(catalog)?catalog.profiles.filter(p=>p.can_debug):[];
-    const last=remembered.get(memory), known=catalog.profiles.find(p=>p.id===last);
-    const unavailable=!!last && !known;
+    const memory = `${catalog.workspace}:${query.uri.replace(/hick-project:\/\/\/[^/]+\//,"captured/")}:${catalog.viewed}:`;
+    const candidates = catalog.profiles.filter(profile => canChoose(profile, mode, catalog));
+    const last = remembered.get(memory + mode);
+    const known = candidates.find(profile => profile.id === last);
+    const unavailable = !!last && !known;
     const target = query.program?.startsWith("fence:") ? catalog.viewed : query.program ?? catalog.viewed;
-    const clicked = options.preferProgram ? candidates.find(p=>p.program === target) : undefined;
-    const preferred = clicked ?? known ?? catalog.profiles.find(p=>p.default);
-    const automatic = supportsDebugProtocol(catalog)&&preferred?.can_debug ? preferred : !preferred && candidates.length===1 ? candidates[0] : null;
-    const choice = !options.choose && (!unavailable || clicked) && automatic ? {profile:automatic,mode:"debug" as const} : await choose(catalog,undefined,options.contextLabel,unavailable?"The previous profile is unavailable in this project version. Choose another target.":undefined);
+    const clicked = options.preferProgram || options.mode ? candidates.find(profile =>
+      profile.program === target || (query.program?.startsWith("fence:") && profile.id === "fence-run")) : undefined;
+    const applications = candidates.filter(profile => profile.program);
+    const configured = (options.mode ? candidates : catalog.profiles).find(profile => profile.default);
+    const preferred = clicked ?? known ?? configured
+      ?? (mode === "run" && applications.length === 1 ? applications[0] : undefined)
+      ?? (candidates.length === 1 ? candidates[0] : undefined);
+    const automatic = preferred && canChoose(preferred, mode, catalog) ? preferred : undefined;
+    const choice = !options.choose && (!unavailable || clicked) && automatic ? { profile: automatic, mode }
+      : await choose(anchor, catalog, undefined, options.contextLabel,
+        unavailable ? "The previous profile is unavailable in this project version. Choose another target." : undefined,
+        options.mode);
     if(!choice)return;
     if(options.isCurrent && !options.isCurrent())throw new Error("The displayed code changed. Open Launch profiles again after saving or reloading it.");
-    remembered.set(memory,choice.profile.id);
+    remembered.set(memory + choice.mode, choice.profile.id);
     const selection = {id:choice.profile.id,fingerprint:catalog.fingerprint};
     if(choice.mode==="debug"){if(!supportsDebugProtocol(catalog))throw new Error(debugProtocolNotice);onDebug({...selection,name:choice.profile.name});}
     else {
@@ -69,7 +85,7 @@ export async function launchWithProfiles(query: LaunchQuery, onDebug: (selection
       options.onRun?.(session.id);
       showTerminalRequest(session.id,session.title);
     }
-  } catch(e) { await choose(undefined,e instanceof Error?e.message:String(e)); }
+  } catch(e) { await choose(anchor, undefined, e instanceof Error ? e.message : String(e), options.contextLabel, undefined, options.mode); }
   finally {pending.delete(key);}
 }
 
@@ -77,44 +93,47 @@ export async function launchWithProfiles(query: LaunchQuery, onDebug: (selection
 export function LaunchProfiles() {
   const state = useSyncExternalStore(subscribe,()=>picker,()=>null);
   const panel=useRef<HTMLDivElement>(null);
+  const modes: LaunchMode[] = state?.mode ? [state.mode] : ["run", "debug"];
+  const profiles = state?.catalog?.profiles.filter(profile => !state.mode || canChoose(profile, state.mode, state.catalog!)) ?? [];
+  const title = state?.mode === "run" ? "Run profiles" : state?.mode === "debug" ? "Debug profiles" : "Launch profiles";
   useEffect(()=>{ if(state)panel.current?.querySelector<HTMLButtonElement>("button")?.focus(); },[state]);
   useEffect(()=>()=>{picker?.settle(null);},[]);
   const capture = useMemo(() => crypto.randomUUID(), [state]);
   const revision = useUiRevision(() => capture);
   useUiReading("launch profile picker", state ? { notice: state.notice ?? null, error: state.error ?? null,
     viewed: state.catalog?.viewed ?? null, context: state.contextLabel ?? "Latest compatible project", configuration: state.catalog?.configuration ?? null,
-    profiles: state.catalog?.profiles.map(profile => ({ id: profile.id, name: profile.name, origin: profile.origin, default: profile.default,
-      displayed_command: profile.attach ? `Attach · loopback port ${profile.attach.port} · external source revision unverified` : profile.program ?? profile.command.join(" "), can_debug: profile.can_debug, can_run: !profile.attach })) ?? [],
+    profiles: profiles.map(profile => ({ id: profile.id, name: profile.name, origin: profile.origin, default: profile.default,
+      displayed_command: profile.attach ? `Attach · loopback port ${profile.attach.port} · external source revision unverified` : profile.program ?? profile.command.join(" "), can_debug: profile.can_debug, can_run: canRun(profile) })),
     scope: "Displayed picker metadata only. Selecting a profile requests launch; it does not attest process startup or debugging success." } : { open: false });
   useUiCommands(state ? [
     { key: "launch-picker:close", command: { label: "Close launch profiles", parent: "launch-profiles", subject: "launch-profiles:visibility", parameters: {}, prerequisites: [],
       read: () => ({ revision: revision(), enabled: true }), execute: async () => { state.settle(null); return { status: "completed", value: { dismissal_requested: true, launched: false } }; } } },
-    ...(state.catalog?.profiles.flatMap(profile => (["run", "debug"] as const).map(mode => ({ key: `launch-picker:${profile.id}:${mode}`, command: {
+    ...profiles.flatMap(profile => modes.map(mode => ({ key: `launch-picker:${profile.id}:${mode}`, command: {
       label: `${mode === "run" ? "Run" : "Debug"} ${profile.name}`, parent: "launch-profiles", subject: "launch-profiles:selection", parameters: {}, prerequisites: ["Launch resolves against the captured project and profile fingerprint"],
-      read: () => ({ revision: revision(), enabled: mode === "run" ? !profile.attach : profile.can_debug&&supportsDebugProtocol(state.catalog!), ...(mode === "run"&&profile.attach?{reason:"Attach connects through Debug and cannot launch a Run process."}:mode === "debug"&&!supportsDebugProtocol(state.catalog!)?{reason:debugProtocolNotice}:!profile.can_debug && mode === "debug" ? { reason: "This command profile supports Run; choose an application profile to debug." } : {}) }),
-      execute: async () => { if(mode === "run" && profile.attach)throw new Error("Choose Debug for an attach profile"); state.settle({ profile, mode }); return { status: "completed" as const, value: { selection_requested: true, mode, profile: profile.id, launch_completed: false } }; },
-    } }))) ?? []),
+      read: () => ({ revision: revision(), enabled: canChoose(profile, mode, state.catalog!), ...(mode === "run"&&!canRun(profile)?{reason:"This profile has no Run command."}:mode === "debug"&&!supportsDebugProtocol(state.catalog!)?{reason:debugProtocolNotice}:!profile.can_debug && mode === "debug" ? { reason: "This command profile supports Run; choose an application profile to debug." } : {}) }),
+      execute: async () => { if (!canChoose(profile, mode, state.catalog!)) throw new Error("This launch mode is unavailable."); state.settle({ profile, mode }); return { status: "completed" as const, value: { selection_requested: true, mode, profile: profile.id, launch_completed: false } }; },
+    } }))),
   ] : []);
   if(!state)return null;
   const left=Math.max(8,Math.min((state.anchor?.right ?? window.innerWidth)-400,window.innerWidth-416));
   const top=Math.max(8,Math.min(state.anchor?.top ?? 80,window.innerHeight-300));
   return createPortal(<div className="launch-profile-backdrop" onMouseDown={e=>{if(e.target===e.currentTarget)state.settle(null);}}>
-    <div ref={panel} className="launch-profile-picker" role="dialog" aria-label="Launch profiles" style={{left,top}}
+    <div ref={panel} className="launch-profile-picker" role="dialog" aria-label={title} style={{left,top}}
       onKeyDown={e=>{if(e.key==="Escape"){e.stopPropagation();state.settle(null);}}}>
-      <header><strong>Launch profiles</strong><button type="button" aria-label="Close launch profiles" onClick={()=>state.settle(null)}>×</button></header>
+      <header><strong>{title}</strong><button type="button" aria-label="Close launch profiles" onClick={()=>state.settle(null)}>×</button></header>
       {state.notice && <p role="status">{state.notice}</p>}
       {state.error && <p role="alert">{state.error}</p>}
       {state.catalog && <>
         {!!launchCatalogNotices(state.catalog).length&&<section aria-label="Launch source notices"><strong>Source inventory notices</strong>{launchCatalogNotices(state.catalog).map((notice,index)=><p key={index} role="status">{notice}</p>)}</section>}
-        {!supportsDebugProtocol(state.catalog)&&<p role="status">{debugProtocolNotice}</p>}
+        {state.mode !== "run" && !supportsDebugProtocol(state.catalog)&&<p role="status">{debugProtocolNotice}</p>}
         <p className="muted">For {state.catalog.viewed} · {state.contextLabel ?? "Latest compatible project"}</p>
-        {!state.catalog.profiles.length && <p>No launch targets found. Add a profile in {state.catalog.configuration}.</p>}
-        {state.catalog.profiles.map(profile=><section key={profile.id} className="launch-profile-option">
+        {!profiles.length && <p>No launch targets found. Add a profile in {state.catalog.configuration}.</p>}
+        {profiles.map(profile=><section key={profile.id} className="launch-profile-option">
           <strong>{profile.name}</strong><span className="muted">{profile.origin}{profile.default?" · default":""}</span>
           <code>{profile.attach ? `Attach · loopback port ${profile.attach.port} · external source revision unverified` : profile.program ?? profile.command.join(" ")}</code>
-          <span>{profile.id !== "fence-debug" && <button type="button" disabled={!!profile.attach} title={!!profile.attach ? "This profile attaches a debugger. Use Debug to start it." : undefined} onClick={()=>state.settle({profile,mode:"run"})}>Run {profile.name}</button>}
-          <button type="button" disabled={!profile.can_debug||!supportsDebugProtocol(state.catalog!)} data-tip={!profile.can_debug ? "This profile has no debugger configured." : !supportsDebugProtocol(state.catalog!) ? "The workspace host does not support this debugger protocol." : !profile.can_debug?"This command profile supports Run; choose an application profile to debug.":undefined}
-            onClick={()=>state.settle({profile,mode:"debug"})}>Debug {profile.name}</button></span>
+          <span>{modes.filter(mode => mode !== "run" || profile.id !== "fence-debug").map(mode =>
+            <button key={mode} type="button" disabled={!canChoose(profile, mode, state.catalog!)}
+              onClick={() => state.settle({ profile, mode })}>{mode === "run" ? "Run" : "Debug"} {profile.name}</button>)}</span>
         </section>)}
         <p className="muted">Manual profiles: {state.catalog.configuration} in this project. A declared document must construct this file in its project.</p>
       </>}
