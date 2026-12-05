@@ -1889,6 +1889,9 @@ class ParityTest {
 
 ## Exercise native launch validation and late events
 
+The module witness covers replies from a different session or request, retains
+the last reading on refresh failure, and clears it when the session ends.
+
 The focused Android witnesses use real HTTP requests to a local fixture for profile resolution, then capture only the socket send seam while driving the session state. They check source expectations, conditions carried to moved breakpoints, cross-file stops, stale-session refusal, evaluation frame identity and Stop during pending launch. HICKORY_NATIVE_DEBUG_ORIGIN enables the separate real-engine/adapter witness. These checks do not establish touch geometry or IME behavior.
 
 Thread witnesses bind rows to the exact paused generation and latest request,
@@ -2130,6 +2133,39 @@ class NativeDebugTest {
             assertTrue(debug.functionBreakpoints.isEmpty())
         }
     }
+    @Test fun moduleInventoryBelongsToTheActiveSession() = kotlinx.coroutines.runBlocking {
+        threadDebugger { debug, requests ->
+            debug.capabilities.put("module_inventory", true)
+            debug.readModules()
+            val sent = requests.last()
+            assertEquals("modules", sent.getString("op"))
+            assertEquals("ours", sent.getString("session"))
+            val id = sent.getString("request_id")
+            val entry = JSONObject().put("name", "app.dll").put("symbol_status", "Symbols loaded")
+            val inventory = JSONObject().put("modules", org.json.JSONArray().put(entry))
+                .put("snapshot", false).put("truncated", true)
+            fun reply(request: String, session: String = "ours") = JSONObject().put("event", "modules")
+                .put("session", session).put("request_id", request).put("inventory", inventory)
+            debug.receive(reply("old"))
+            debug.receive(reply(id, "another session"))
+            assertTrue(debug.modulesPending)
+            assertNull(debug.moduleInventory)
+            debug.receive(reply(id))
+            val reading = debug.moduleInventory!!
+            assertEquals(listOf(NativeLoadedModule("app.dll", listOf("Symbols loaded"))), reading.modules)
+            assertFalse(reading.snapshot)
+            assertTrue(reading.truncated)
+            debug.readModules()
+            debug.receive(JSONObject().put("event", "failed").put("about", "modules").put("session", "ours")
+                .put("request_id", requests.last().getString("request_id")).put("message", "Unavailable"))
+            assertFalse(debug.modulesPending)
+            assertEquals(reading, debug.moduleInventory)
+            assertEquals("Unavailable", debug.modulesNotice)
+            debug.receive(JSONObject().put("event", "ended").put("session", "ours"))
+            assertNull(debug.moduleInventory)
+        }
+    }
+
     @Test fun variableEditsUseTheVisibleNodeInTheCurrentInspection() = kotlinx.coroutines.runBlocking {
         threadDebugger { debug, requests ->
             debug.capabilities.put("set_variable", true)

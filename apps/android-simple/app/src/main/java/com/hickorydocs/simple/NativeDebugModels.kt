@@ -131,6 +131,24 @@ class NativeSourceLineage {
  }
 }
 
+data class NativeLoadedModule(val name: String, val details: List<String>)
+data class NativeModuleInventory(val modules: List<NativeLoadedModule>, val snapshot: Boolean, val truncated: Boolean) {
+    companion object {
+        fun decode(wire: JSONObject): NativeModuleInventory {
+            val rows = wire.getJSONArray("modules")
+            require(rows.length() <= 512)
+            val modules = (0 until rows.length()).map { index ->
+                val row = rows.getJSONObject(index)
+                val details = listOf("path", "version", "symbol_status", "symbol_file").mapNotNull { field ->
+                    if (row.isNull(field)) null else row.get(field) as String
+                }
+                NativeLoadedModule(row.get("name") as String, details)
+            }
+            return NativeModuleInventory(modules, wire.get("snapshot") as Boolean, wire.get("truncated") as Boolean)
+        }
+    }
+}
+
 data class NativeFunctionBreakpoint(val name: String, val condition: String? = null, val hitCondition: String? = null) {
  fun wire(): Any = if (condition == null && hitCondition == null) name else JSONObject().put("name", name)
   .put("condition", condition).put("hit_condition", hitCondition)

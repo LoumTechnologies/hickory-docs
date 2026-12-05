@@ -1115,6 +1115,22 @@ struct NativeSmartStepTarget: Identifiable, Equatable {
     let label: String
     let request: String
 }
+struct NativeLoadedModule: Decodable {
+    let name: String
+    let path: String?
+    let version: String?
+    let symbol_status: String?
+    let symbol_file: String?
+
+    var details: [String] { [path, version, symbol_status, symbol_file].compactMap { $0 } }
+}
+
+struct NativeModuleInventory: Decodable {
+    let modules: [NativeLoadedModule]
+    let snapshot: Bool
+    let truncated: Bool
+}
+
 struct NativeFunctionBreakpoint: Equatable {
     let name: String
     var condition: String? = nil
@@ -1362,7 +1378,7 @@ private struct NativeDebugFrameVariables:Decodable {
     private func retireLaunches() {
         pauseRequest = nil
         supportsPause = false
-        resetBreakpointSession()
+        resetSessionControls()
         clearSourceTestDeadline()
         for value in [pendingLaunch,activeLaunch].compactMap({$0}) where !retiredLaunches.contains(where:{$0.id==value.id}) {retiredLaunches.append(value)}
         retiredLaunches=Array(retiredLaunches.suffix(64));pendingLaunch=nil;activeLaunch=nil
@@ -1839,7 +1855,7 @@ private struct NativeDebugFrameVariables:Decodable {
             }
             pauseRequest = nil
             supportsPause = event["can_pause"] as? Bool == true
-            resetBreakpointSession()
+            resetSessionControls()
             functionBreakpoints = NativeFunctionBreakpoint.decode(event["function_breakpoints"]) ?? []
             supportsBreakpointMute = attachReading == nil && event["can_mute_breakpoints"] as? Bool == true
             sessionID = event["session"] as? String; capabilities = event["capabilities"] as? [String: Any] ?? [:]; status = "running"
@@ -1915,6 +1931,17 @@ private struct NativeDebugFrameVariables:Decodable {
             guard status=="paused",let bytes=try? JSONSerialization.data(withJSONObject:event),let value=try? JSONDecoder().decode(NativeDebugValue.self,from:bytes),let request=evaluations[Data(value.expression.utf8)]?.request,value.request_id==request.id,value.stop==request.stop,value.stop==latestThreadStop,value.thread==request.thread,value.thread==selectedThread,value.frame==request.frame,value.frame==selectedFrame else{return}
             evaluations.removeValue(forKey:Data(value.expression.utf8));values[value.expression]=value.value
             if let reference=value.reference,reference>0,reference<=Int64(Int32.max) {let node=variableNode(["name":value.expression,"value":value.value,"variables_reference":reference],depth:0);evaluationRoots[Data(value.expression.utf8)]=node.id;variableNodes[node.id]=node;variableRoots.append(node.id)}
+        case "modules":
+            guard let request = modulesRequest, event["request_id"] as? String == request else { return }
+            modulesRequest = nil
+            guard let raw = event["inventory"], JSONSerialization.isValidJSONObject(raw),
+                  let bytes = try? JSONSerialization.data(withJSONObject: raw),
+                  let reading = try? JSONDecoder().decode(NativeModuleInventory.self, from: bytes),
+                  reading.modules.count <= 512 else {
+                modulesNotice = "The debugger returned an invalid module inventory."
+                return
+            }
+            moduleInventory = reading
         case "function_breakpoints":
             guard let held = functionBreakpointRequest, event["request_id"] as? String == held.id else { return }
             functionBreakpointRequest = nil
@@ -1943,6 +1970,13 @@ private struct NativeDebugFrameVariables:Decodable {
                 launch(restart, restarting: true, functions: functions)
             }
         case "failed":
+            if event["about"] as? String == "modules" {
+                if let request = modulesRequest, event["request_id"] as? String == request {
+                    modulesRequest = nil
+                    modulesNotice = event["message"] as? String ?? "Could not read loaded modules."
+                }
+                return
+            }
             if event["about"] as? String == "function_breakpoints" {
                 if let held = functionBreakpointRequest, event["request_id"] as? String == held.id {
                     functionBreakpointRequest = nil
@@ -2197,6 +2231,23 @@ private struct NativeDebugFrameVariables:Decodable {
         let id=UUID().uuidString;breakpointRequests[key]=NativeDebugBreakpointRequest(id:id,source:text)
         var request:[String:Any]=["op":exactUTF8(path,owner) ? "breakpoints":"source_breakpoints","session":sessionID,"breakpoints":launchBreakpointIntents(path),"source_hash":nativeSourceHash(text),"request_id":id];if !exactUTF8(path,owner){request["source"]=nativeDebugURI(path)};send(request)
     }
+    private var modulesRequest: String?
+    var modulesPending: Bool { modulesRequest != nil }
+    private(set) var moduleInventory: NativeModuleInventory?
+    private(set) var modulesNotice = ""
+    var supportsModules: Bool {
+        sessionID != nil && (status == "paused" || status == "running") &&
+            capabilities["module_inventory"] as? Bool == true
+    }
+
+    func readModules() {
+        guard supportsModules, !modulesPending, let sessionID else { return }
+        let request = UUID().uuidString
+        modulesRequest = request
+        modulesNotice = ""
+        send(["op": "modules", "session": sessionID, "request_id": request])
+    }
+
     private var functionBreakpointRequest: (id: String, names: [NativeFunctionBreakpoint])?
     private(set) var functionBreakpoints: [NativeFunctionBreakpoint] = []
     var functionBreakpointsPending: Bool { functionBreakpointRequest != nil }
@@ -2212,7 +2263,10 @@ private struct NativeDebugFrameVariables:Decodable {
         send(["op": "function_breakpoints", "session": sessionID, "request_id": request, "names": names.map(\.wire)])
     }
 
-    private func resetBreakpointSession() {
+    private func resetSessionControls() {
+        modulesRequest = nil
+        moduleInventory = nil
+        modulesNotice = ""
         functionBreakpointRequest = nil
         functionBreakpoints = []
         supportsBreakpointMute = false

@@ -6462,6 +6462,9 @@ struct LanguageEditor: View {
 
 ## Anchor debug actions to the native text layout
 
+Read loaded modules from the existing debugger popover. Show the source and
+bounds of the adapter inventory, and keep its reported paths as selectable text.
+
 The fixed right rail measures actual visible logical lines, including wrapped text and scroll offset. Each line owns a vertical stack inside the space below its anchor. The last available slot holds ⋯ when actions would reach the next occupied line. Anchor the adaptive grid at that slot, including when earlier controls are visible above it. On compact iPhone layouts the grid stays a popover so a short group of actions can open beside its source. Size the ellipsis label inside its reserved slot and use the rail’s button style. The system bordered style could draw an empty background across adjacent slots on iPhone. Values appear as an overlay beside the stopped line and never enter the editable string. The same SwiftUI rail serves macOS and iOS. Native editor instances, selection and undo are untouched when debug events arrive.
 
 A successful gutter launch leaves the detail popover closed: the clicked line already supplied the target. Open details only when preparation needs a choice or reports a refusal; inspection controls remain explicitly available beside the line.
@@ -7002,6 +7005,7 @@ struct NativeDebugInspector: View, Identifiable {
     @State private var expressionAssignment = false
     @State private var expressionValue = ""
     @State private var breakpointPage = 0
+    @State private var modulePage = 0
 
     var sourceCurrent: Bool { recordedDebug?.current() ?? true }
     private var paused: Int? { debug.sourceMatches(buffer) ? debug.line(in: buffer.file.path) : nil }
@@ -7139,6 +7143,30 @@ struct NativeDebugInspector: View, Identifiable {
             if showsSession, code, debug.capabilities["conditional_breakpoints"] as? Bool == true {
                 TextField("Breakpoint condition", text: $condition)
                 Button("Apply condition", systemImage: "checkmark") { debug.toggle(buffer, line: line, condition: condition) }
+            }
+            if showsSession, debug.supportsModules {
+                Button(debug.modulesPending ? "Reading modules…" : debug.moduleInventory == nil ? "Loaded modules" : "Refresh modules") {
+                    if debug.moduleInventory == nil { modulePage = 0 }
+                    debug.readModules()
+                }.disabled(debug.modulesPending)
+                if !debug.modulesNotice.isEmpty { Text(debug.modulesNotice).font(.caption).textSelection(.enabled) }
+                if let inventory = debug.moduleInventory {
+                    let lastPage = max(0, inventory.modules.count - 1) / 32
+                    let current = min(modulePage, lastPage)
+                    Text("\(inventory.modules.count) modules · " +
+                         (inventory.snapshot ? "adapter snapshot" : "adapter events") +
+                         (inventory.truncated ? " · truncated" : "")).font(.caption)
+                    if lastPage > 0 {
+                        HStack {
+                            Button("Previous") { modulePage = current - 1 }.disabled(current == 0)
+                            Text("\(current + 1) / \(lastPage + 1)").font(.caption)
+                            Button("Next") { modulePage = current + 1 }.disabled(current == lastPage)
+                        }
+                    }
+                    ForEach(Array(inventory.modules.dropFirst(current * 32).prefix(32).enumerated()), id: \.offset) { _, module in
+                        Text(([module.name] + module.details).joined(separator: " · ")).font(.caption).textSelection(.enabled)
+                    }
+                }
             }
             if showsSession, debug.supportsFunctionBreakpoints {
                 let name = functionName.trimmingCharacters(in: .whitespacesAndNewlines)

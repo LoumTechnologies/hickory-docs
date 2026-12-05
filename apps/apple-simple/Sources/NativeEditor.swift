@@ -6472,6 +6472,7 @@ struct NativeDebugInspector: View, Identifiable {
     @State private var expressionAssignment = false
     @State private var expressionValue = ""
     @State private var breakpointPage = 0
+    @State private var modulePage = 0
 
     var sourceCurrent: Bool { recordedDebug?.current() ?? true }
     private var paused: Int? { debug.sourceMatches(buffer) ? debug.line(in: buffer.file.path) : nil }
@@ -6609,6 +6610,30 @@ struct NativeDebugInspector: View, Identifiable {
             if showsSession, code, debug.capabilities["conditional_breakpoints"] as? Bool == true {
                 TextField("Breakpoint condition", text: $condition)
                 Button("Apply condition", systemImage: "checkmark") { debug.toggle(buffer, line: line, condition: condition) }
+            }
+            if showsSession, debug.supportsModules {
+                Button(debug.modulesPending ? "Reading modules…" : debug.moduleInventory == nil ? "Loaded modules" : "Refresh modules") {
+                    if debug.moduleInventory == nil { modulePage = 0 }
+                    debug.readModules()
+                }.disabled(debug.modulesPending)
+                if !debug.modulesNotice.isEmpty { Text(debug.modulesNotice).font(.caption).textSelection(.enabled) }
+                if let inventory = debug.moduleInventory {
+                    let lastPage = max(0, inventory.modules.count - 1) / 32
+                    let current = min(modulePage, lastPage)
+                    Text("\(inventory.modules.count) modules · " +
+                         (inventory.snapshot ? "adapter snapshot" : "adapter events") +
+                         (inventory.truncated ? " · truncated" : "")).font(.caption)
+                    if lastPage > 0 {
+                        HStack {
+                            Button("Previous") { modulePage = current - 1 }.disabled(current == 0)
+                            Text("\(current + 1) / \(lastPage + 1)").font(.caption)
+                            Button("Next") { modulePage = current + 1 }.disabled(current == lastPage)
+                        }
+                    }
+                    ForEach(Array(inventory.modules.dropFirst(current * 32).prefix(32).enumerated()), id: \.offset) { _, module in
+                        Text(([module.name] + module.details).joined(separator: " · ")).font(.caption).textSelection(.enabled)
+                    }
+                }
             }
             if showsSession, debug.supportsFunctionBreakpoints {
                 let name = functionName.trimmingCharacters(in: .whitespacesAndNewlines)

@@ -328,6 +328,10 @@ Both file save forms carry the original baseline. Agent methods use the same wor
 
 ## Share the engine debugger without sharing UI lifetime
 
+The loaded-module inventory belongs to the runtime session. Read it while the
+program runs or pauses, and clear it at session end. A refresh must match the
+latest request before it can replace the current inventory.
+
 OkHttp carries the same binary 0x03 session protocol used by Apple and the browser. The ViewModel owns this controller and its coroutine scope, so hiding a pane cannot cancel its debuggee. Socket callbacks publish on the UI scope only after checking the connection generation. Session identity filters late events, controls are never replayed after failure, and launch profiles bind the request to the displayed saved source. Debugger traffic never edits a buffer.
 
 The gutter has already selected a file block. After validating its saved bytes, launch the matching program immediately; a sole application also needs no confirmation. Keep the picker only when discovery cannot identify that program and several applications remain. Automatic launch goes through the same fingerprint, buffer and session guards as a manual choice.
@@ -898,7 +902,7 @@ class NativeDebugger(private val engine: Engine, private val scope: CoroutineSco
         if (socket?.send((byteArrayOf(3) + request.toString().toByteArray(Charsets.UTF_8)).toByteString()) != true) fail("Debugger command was not sent. Reconnect explicitly; it was not retried.")
     }
     private fun retireThreads(forgetStop:Boolean=false){retireVariableEdit();retireExceptionRead();retireSmartStep();adapterSources.retire();variableTree.clear();threadReading=null;threadNotice="";threadBusy=false;threadRequest=null;selectingThread=null;pendingValues.clear();frameRequest=null;frameNotice="";framesCurrent=false;if(forgetStop){stoppedGeneration=null;stoppedThread=null;selectedFrame=null}}
-    private fun retireLaunch(){pauseRequest=null;supportsPause=false;resetBreakpointSession();sourceTestPreparing=false;val id=launchRequest;val doc=launchDocument;if(id!=null&&doc!=null){retiredLaunches[id]=doc;while(retiredLaunches.size>64)retiredLaunches.remove(retiredLaunches.keys.first())};launchRequest=null;launchDocument=null}
+    private fun retireLaunch(){pauseRequest=null;supportsPause=false;resetSessionControls();sourceTestPreparing=false;val id=launchRequest;val doc=launchDocument;if(id!=null&&doc!=null){retiredLaunches[id]=doc;while(retiredLaunches.size>64)retiredLaunches.remove(retiredLaunches.keys.first())};launchRequest=null;launchDocument=null}
     private fun cleanupRetiredLaunch(event:JSONObject):Boolean {
         val request=event.optional("request_id") ?: return false
         if(retiredLaunches[request]!=event.optString("doc"))return false
@@ -950,7 +954,7 @@ class NativeDebugger(private val engine: Engine, private val scope: CoroutineSco
                 releaseRecordedContext()
                 pauseRequest = null
                 supportsPause = event.opt("can_pause") == true
-                resetBreakpointSession()
+                resetSessionControls()
                 functionBreakpoints = nativeFunctionBreakpoints(event.optJSONArray("function_breakpoints")).orEmpty()
                 supportsBreakpointMute = !attaching && event.opt("can_mute_breakpoints") == true
                 retireThreads(true);message=""; sessionID = event.getString("session");capabilities = event.optJSONObject("capabilities") ?: JSONObject();status = "running"
@@ -1061,6 +1065,13 @@ class NativeDebugger(private val engine: Engine, private val scope: CoroutineSco
                 if(pendingValues[expression]==null||debugStop(event.opt("stop"))!=stoppedGeneration||debugInteger(event.opt("thread"))!=stoppedThread||debugInteger(event.opt("frame"))!=selectedFrame||event.optional("request_id")!=pendingValues[expression])return
                 pendingValues.remove(expression);values = values + (expression to event.getString("value"));variableTree.replace(variableScope(),"eval:$expression",listOf(JSONObject().put("name",expression).put("value",event.getString("value")).put("variables_reference",event.opt("reference"))))
             }
+            "modules" -> {
+                if (modulesRequest == null || event.optional("request_id") != modulesRequest) return
+                modulesRequest = null
+                val reading = runCatching { NativeModuleInventory.decode(event.getJSONObject("inventory")) }.getOrNull()
+                if (reading != null) moduleInventory = reading
+                modulesNotice = if (reading == null) "The debugger returned an invalid module inventory." else ""
+            }
             "function_breakpoints" -> {
                 val held = functionBreakpointRequest ?: return
                 if (event.optional("request_id") != held.first) return
@@ -1083,7 +1094,7 @@ class NativeDebugger(private val engine: Engine, private val scope: CoroutineSco
                 val restart = retainedProgramProfile?.takeIf { restartSession != null && restartSession == sessionID }
                 val functions = functionBreakpoints
                 restartSession = null
-                pauseRequest = null; supportsPause = false; resetBreakpointSession()
+                pauseRequest = null; supportsPause = false; resetSessionControls()
                 sessionID?.let { sourceTestOutcome?.invoke(it, kind, if (event.isNull("exit_code")) null else event.optInt("exit_code")) }
                 sourceTestOutcome = null; movement = null; retireThreads(true)
                 status = "finished"; sessionID = null; pausedLine = null
@@ -1101,6 +1112,13 @@ class NativeDebugger(private val engine: Engine, private val scope: CoroutineSco
                 }
             }
             "failed" -> {
+                if (event.optString("about") == "modules") {
+                    if (modulesRequest != null && event.optional("request_id") == modulesRequest) {
+                        modulesRequest = null
+                        modulesNotice = event.optString("message", "Could not read loaded modules.")
+                    }
+                    return
+                }
                 if (event.optString("about") == "function_breakpoints") {
                     val held = functionBreakpointRequest
                     if (held != null && event.optional("request_id") == held.first) {
@@ -1193,6 +1211,22 @@ class NativeDebugger(private val engine: Engine, private val scope: CoroutineSco
         adapterSources.retire("Thread selection requested; captured adapter source is historical.");variableTree.clear();val request=UUID.randomUUID().toString();threadRequest=request;selectingThread=thread;threadBusy=true;threadNotice="Reading the selected thread's paused stack…"
         send(JSONObject().put("op","select_thread").put("session",reading.session).put("thread",thread).put("stop",java.math.BigInteger(reading.stop)).put("request_id",request))
     }
+    private var modulesRequest by mutableStateOf<String?>(null)
+    val modulesPending get() = modulesRequest != null
+    var moduleInventory by mutableStateOf<NativeModuleInventory?>(null); private set
+    var modulesNotice by mutableStateOf(""); private set
+    val supportsModules get() = sessionID != null && status in listOf("paused", "running") &&
+        capabilities.opt("module_inventory") == true
+
+    fun readModules() {
+        val session = sessionID ?: return
+        if (!supportsModules || modulesPending) return
+        val request = UUID.randomUUID().toString()
+        modulesRequest = request
+        modulesNotice = ""
+        send(JSONObject().put("op", "modules").put("session", session).put("request_id", request))
+    }
+
     private var functionBreakpointRequest: Pair<String, List<NativeFunctionBreakpoint>>? = null
     var functionBreakpoints by mutableStateOf<List<NativeFunctionBreakpoint>>(emptyList()); private set
     var functionBreakpointsPending by mutableStateOf(false); private set
@@ -1209,7 +1243,10 @@ class NativeDebugger(private val engine: Engine, private val scope: CoroutineSco
             .put("request_id", request).put("names", JSONArray(names.map { it.wire() })))
     }
 
-    private fun resetBreakpointSession() {
+    private fun resetSessionControls() {
+        modulesRequest = null
+        moduleInventory = null
+        modulesNotice = ""
         functionBreakpointRequest = null
         functionBreakpoints = emptyList()
         functionBreakpointsPending = false
@@ -2241,6 +2278,24 @@ class NativeSourceLineage {
    if(route==null)source.copy(bound=false) else source.copy(address=route.to,bound=route.to==source.runtime&&route.text==source.text&&route.saved)
   }
  }
+}
+
+data class NativeLoadedModule(val name: String, val details: List<String>)
+data class NativeModuleInventory(val modules: List<NativeLoadedModule>, val snapshot: Boolean, val truncated: Boolean) {
+    companion object {
+        fun decode(wire: JSONObject): NativeModuleInventory {
+            val rows = wire.getJSONArray("modules")
+            require(rows.length() <= 512)
+            val modules = (0 until rows.length()).map { index ->
+                val row = rows.getJSONObject(index)
+                val details = listOf("path", "version", "symbol_status", "symbol_file").mapNotNull { field ->
+                    if (row.isNull(field)) null else row.get(field) as String
+                }
+                NativeLoadedModule(row.get("name") as String, details)
+            }
+            return NativeModuleInventory(modules, wire.get("snapshot") as Boolean, wire.get("truncated") as Boolean)
+        }
+    }
 }
 
 data class NativeFunctionBreakpoint(val name: String, val condition: String? = null, val hitCondition: String? = null) {

@@ -2850,6 +2850,9 @@ explicit actions and do not become overflow content.
 
 ## Measure the rail from the retained Compose editor
 
+Keep the loaded-module inventory in the debugger popover. Page through the
+adapter report there and allow copying module and symbol paths.
+
 BasicTextField reports its real text layout after readable content exists. We use that result and the existing scroll state to position one action per visible logical line, ignoring wrapped continuation rows. A ⋯ popover holds a grid of debug controls instead of stacking icons over later lines. Paused highlighting is an output transformation and values float beside the rail; neither changes the TextFieldState, selection or undo. Source changes hide positional observations until the run and displayed source agree.
 
 A successful gutter launch leaves the detail popover closed: the clicked line already supplied the target. Open details only when preparation needs a choice or reports a refusal; inspection controls remain explicitly available beside the line.
@@ -3267,6 +3270,32 @@ private class ConstructionDisclosure(val line: Int) {
                             }
                             debug.breakpointModel.intents[buffer.debugIdentity]?.let{intent->if(intent.source.text!=buffer.text||intent.source.path!=buffer.file.path){WithDisabledReason(if (debug.active) "Stop the current debugger session first." else null) { available -> TextButton(enabled = available,onClick={debug.discardBreakpointIntentions(buffer)}){Text("Archive earlier intentions")} }}}
                             if (buffer.dirty) Text("Save edited text before launching. Values belong to the source that ran.", fontSize = 12.sp)
+                            if (debug.supportsModules) {
+                                TextButton(enabled = !debug.modulesPending, onClick = { debug.readModules() }) {
+                                    Text(if (debug.modulesPending) "Reading modules…" else if (debug.moduleInventory == null) "Loaded modules" else "Refresh modules")
+                                }
+                                if (debug.modulesNotice.isNotEmpty()) Text(debug.modulesNotice, fontSize = 12.sp)
+                                debug.moduleInventory?.let { inventory ->
+                                    var page by remember(debug.sessionID) { mutableStateOf(0) }
+                                    val lastPage = (inventory.modules.size - 1).coerceAtLeast(0) / 32
+                                    val current = page.coerceIn(0, lastPage)
+                                    Text("${inventory.modules.size} modules · " +
+                                        (if (inventory.snapshot) "adapter snapshot" else "adapter events") +
+                                        (if (inventory.truncated) " · truncated" else ""), fontSize = 12.sp)
+                                    if (lastPage > 0) Row {
+                                        TextButton(enabled = current > 0, onClick = { page = current - 1 }) { Text("Previous") }
+                                        Text("${current + 1} / ${lastPage + 1}", fontSize = 12.sp)
+                                        TextButton(enabled = current < lastPage, onClick = { page = current + 1 }) { Text("Next") }
+                                    }
+                                    androidx.compose.foundation.text.selection.SelectionContainer {
+                                        Column {
+                                            inventory.modules.drop(current * 32).take(32).forEach { module ->
+                                                Text((listOf(module.name) + module.details).joinToString(" · "), fontSize = 12.sp)
+                                            }
+                                        }
+                                    }
+                                }
+                            }
                             if (debug.canReadException) {
                                 TextButton(enabled = !debug.exceptionPending, onClick = { debug.readExceptionDetails() }) {
                                     Text(if (debug.exceptionPending) "Reading exception…" else "Read exception details")
