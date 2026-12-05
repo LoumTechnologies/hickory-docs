@@ -12,12 +12,19 @@ pub static PLUGIN: Plugin = Plugin {
             markers: &["*.csproj", "*.sln", "*.slnx"],
         },
         Interface::ProjectMembers {
-            extensions: &["sln", "slnx"],
+            extensions: &["sln", "slnx", "csproj", "fsproj", "vbproj"],
             matches_name: |_| false,
-            read: |_, path, source| solution_members(manifest_extension(path), source),
+            read: |_, path, source| {
+                let extension = manifest_extension(path);
+                if is_solution_extension(extension) { solution_members(extension, source) }
+                else { managed_project_members(path, source) }
+            },
             build: Some(ProjectMembershipBuild {
-                configurations: solution_configurations,
-                command: build_solution_command,
+                configurations: |extension, source| {
+                    if is_solution_extension(extension) { solution_configurations(extension, source) }
+                    else { managed_project_configurations(extension, source) }
+                },
+                command: build_managed_project_command,
                 diagnostics: solution_build_diagnostics,
                 source_extensions: &["cs", "fs", "vb", "razor"],
             }),
@@ -672,6 +679,10 @@ fn solution_configurations(extension: &str, source: &str) -> anyhow::Result<Vec<
             }
         }
     }
+    Ok(literal_managed_configurations(rows))
+}
+
+fn literal_managed_configurations(mut rows: Vec<ProjectBuildConfiguration>) -> Vec<ProjectBuildConfiguration> {
     // MSBuild interprets delimiters inside property values. Offer literal names
     // only, even when the solution itself declares additional unusual entries.
     rows.retain(|row| [&row.configuration, &row.platform].iter().all(|name| {
@@ -680,7 +691,77 @@ fn solution_configurations(extension: &str, source: &str) -> anyhow::Result<Vec<
     }));
     let mut known = std::collections::BTreeSet::new();
     rows.retain(|row| known.insert((row.configuration.clone(), row.platform.clone())));
-    Ok(rows)
+    rows
+}
+
+fn is_solution_extension(extension: &str) -> bool {
+    matches!(extension, "sln" | "slnx")
+}
+
+fn managed_project_root(source: &str) -> anyhow::Result<roxmltree::Document<'_>> {
+    let document = roxmltree::Document::parse(source.trim_start_matches('\u{feff}'))?;
+    anyhow::ensure!(document.root_element().has_tag_name("Project"), "Expected an MSBuild project element");
+    Ok(document)
+}
+
+fn literal_managed_properties<'a, 'input: 'a>(
+    project: roxmltree::Node<'a, 'input>, tag: &str, defaults: &[&'a str],
+) -> Vec<&'a str> {
+    project.children().filter(|node| node.has_tag_name("PropertyGroup") && node.attribute("Condition").is_none())
+        .flat_map(|group| group.children())
+        .filter(|node| node.has_tag_name(tag) && node.attribute("Condition").is_none())
+        .filter_map(|node| node.text()).last()
+        .map(|text| text.split(';').map(str::trim).collect())
+        .unwrap_or_else(|| defaults.to_vec())
+}
+
+fn managed_project_configurations(_: &str, source: &str) -> anyhow::Result<Vec<ProjectBuildConfiguration>> {
+    let document = managed_project_root(source)?;
+    let project = document.root_element();
+    let configurations = literal_managed_properties(project, "Configurations", &["Debug", "Release"]);
+    let platforms = literal_managed_properties(project, "Platforms", &["AnyCPU"]);
+    anyhow::ensure!(configurations.len().saturating_mul(platforms.len()) <= 1024,
+        "The project declares too many build configurations");
+    let rows = configurations.into_iter().flat_map(|configuration| platforms.iter().map(move |platform| {
+        ProjectBuildConfiguration { configuration: configuration.into(), platform: (*platform).into() }
+    })).collect();
+    Ok(literal_managed_configurations(rows))
+}
+
+fn managed_project_references(source: &str) -> anyhow::Result<Vec<String>> {
+    let document = managed_project_root(source)?;
+    let mut references = std::collections::BTreeSet::new();
+    for include in document.root_element().children()
+        .filter(|node| node.has_tag_name("ItemGroup") && node.attribute("Condition").is_none())
+        .flat_map(|group| group.children())
+        .filter(|node| node.has_tag_name("ProjectReference") && node.attribute("Condition").is_none())
+        .filter_map(|node| node.attribute("Include"))
+    {
+        for entry in include.split(';').map(str::trim).filter(|entry| !entry.is_empty()) {
+            if entry.contains("$(") || entry.contains("@(") || entry.contains(['%', '*', '?']) { continue; }
+            references.insert(entry.to_owned());
+            anyhow::ensure!(references.len() <= 512, "Too many .NET project references");
+        }
+    }
+    Ok(references.into_iter().collect())
+}
+
+fn managed_project_members(path: &Path, source: &str) -> anyhow::Result<Vec<String>> {
+    let mut members = managed_project_references(source)?;
+    if members.is_empty() {
+        members.push(path.file_name().and_then(|name| name.to_str())
+            .ok_or_else(|| anyhow::anyhow!("The .NET project name is not UTF-8"))?.to_owned());
+    }
+    Ok(members)
+}
+
+fn build_managed_project_command(
+    root: &Path, path: &Path, source: &str, configuration: Option<&ProjectBuildConfiguration>,
+) -> anyhow::Result<ManifestCommand> {
+    if !is_solution_extension(manifest_extension(path)) {
+        check_project_build_members(root, path, source, |_, _, source| managed_project_references(source))?;
+    }
+    build_dotnet_manifest(path, configuration)
 }
 
 fn solution_build_diagnostics(output: &str) -> Vec<BuildDiagnostic> {
@@ -710,7 +791,7 @@ fn solution_build_diagnostics(output: &str) -> Vec<BuildDiagnostic> {
     rows
 }
 
-fn build_solution_command(_: &Path, path: &Path, _: &str, configuration: Option<&ProjectBuildConfiguration>) -> anyhow::Result<ManifestCommand> {
+fn build_dotnet_manifest(path: &Path, configuration: Option<&ProjectBuildConfiguration>) -> anyhow::Result<ManifestCommand> {
     let mut argv = ["dotnet", "build", "--nologo"].map(str::to_owned).to_vec();
     if let Some(choice) = configuration {
         // Property switches keep spaces in the chosen platform in one argv
@@ -718,8 +799,8 @@ fn build_solution_command(_: &Path, path: &Path, _: &str, configuration: Option<
         argv.push(format!("-p:Configuration={}", choice.configuration));
         argv.push(format!("-p:Platform={}", choice.platform));
     }
-    argv.push(path.to_str().ok_or_else(|| anyhow::anyhow!("The solution path is not UTF-8"))?.to_owned());
-    let cwd = path.parent().ok_or_else(|| anyhow::anyhow!("Missing solution directory"))?.to_owned();
+    argv.push(path.to_str().ok_or_else(|| anyhow::anyhow!("The .NET build manifest path is not UTF-8"))?.to_owned());
+    let cwd = path.parent().ok_or_else(|| anyhow::anyhow!("Missing .NET build directory"))?.to_owned();
     Ok((cwd, argv).into())
 }
 
@@ -1018,6 +1099,56 @@ mod source_scope_tests {
         let result = crate::project_packages(&root, manifest).unwrap();
         assert_eq!(result.packages[0].name, "Declared");
         assert!(matches!(result.restore, Some(PackageRestoreReading::Unavailable { .. })));
+    }
+
+    #[test]
+    fn standalone_project_build_routes_csharp_fsharp_and_visual_basic() {
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path().canonicalize().unwrap();
+        for name in ["App.csproj", "Library.fsproj", "Tool.vbproj"] {
+            let manifest = std::path::Path::new(name);
+            std::fs::write(root.join(manifest), r#"<Project Sdk="Microsoft.NET.Sdk"/>"#).unwrap();
+            let reading = crate::project_membership(&root, manifest).unwrap();
+            assert_eq!(reading.members, [name]);
+            let choice = reading.configurations.iter().find(|choice| choice.configuration == "Release").unwrap();
+            assert_eq!(choice.platform, "AnyCPU");
+            let command = crate::project_members_build(&root, manifest, &reading.manifest_hash, Some(choice)).unwrap();
+            assert_eq!(command.argv, ["dotnet", "build", "--nologo", "-p:Configuration=Release",
+                "-p:Platform=AnyCPU", root.join(manifest).to_str().unwrap()]);
+            assert_eq!(crate::project_build_diagnostics(manifest,
+                "Source.cs(3,4): error CS0103: Unknown name [App.csproj]").unwrap()[0].code, "CS0103");
+        }
+    }
+
+    #[test]
+    fn standalone_project_build_guards_literal_references_and_configurations() {
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path().canonicalize().unwrap();
+        let manifest = std::path::Path::new("App.csproj");
+        let library = root.join("lib/Lib.fsproj");
+        std::fs::create_dir(library.parent().unwrap()).unwrap();
+        std::fs::write(&library, "<Project/>").unwrap();
+        let source = r#"<Project>
+          <PropertyGroup><Configurations>Debug;Checked;$(Extra)</Configurations><Platforms>x64;AnyCPU</Platforms></PropertyGroup>
+          <PropertyGroup Condition="'$(Platform)' == 'x86'"><Configurations>Conditional</Configurations></PropertyGroup>
+          <ItemGroup><ProjectReference Include="lib\Lib.fsproj"/>
+            <ProjectReference Include="missing.csproj" Condition="'$(Platform)' == 'x86'"/>
+            <ProjectReference Include="$(ExtraProjects)"/>
+          </ItemGroup>
+        </Project>"#;
+        std::fs::write(root.join(manifest), source).unwrap();
+        let reading = crate::project_membership(&root, manifest).unwrap();
+        assert_eq!(reading.members, ["lib/Lib.fsproj"]);
+        assert_eq!(reading.configurations.len(), 4);
+        let choice = crate::ProjectBuildConfiguration { configuration: "Checked".into(), platform: "x64".into() };
+        assert!(crate::project_members_build(&root, manifest, &reading.manifest_hash, Some(&choice)).is_ok());
+        let unoffered = crate::ProjectBuildConfiguration { configuration: "Conditional".into(), ..choice };
+        assert!(crate::project_members_build(&root, manifest, &reading.manifest_hash, Some(&unoffered)).is_err());
+        std::fs::write(&library, r#"<Project><ItemGroup><ProjectReference Include="../../Outside.csproj"/></ItemGroup></Project>"#).unwrap();
+        assert!(crate::project_members_build(&root, manifest, &reading.manifest_hash, None).is_err());
+        std::fs::write(&library, "<Project/>").unwrap();
+        std::fs::write(root.join(manifest), format!("{source}\n")).unwrap();
+        assert!(crate::project_members_build(&root, manifest, &reading.manifest_hash, None).is_err());
     }
 
     #[test]
