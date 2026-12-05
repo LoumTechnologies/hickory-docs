@@ -59,7 +59,8 @@ host still receives exact buffer text with an explicit empty model reading scope
 The package wire fixture gives a dependency three candidate identities.
 Only the row with both the parent's target and the edge's source is a match.
 The restore fixture checks that an inspected guard can be sent only for its
-own workspace and a restorable saved manifest.
+own workspace and a restorable saved manifest. The edit fixture also checks
+that the returned preimage still hashes to the inspected manifest.
 
 <ui:copy id="simple-7d7b2a4b09-0">
 // Contract: .hickory-source/frontends/contract.md
@@ -88,6 +89,21 @@ final class ParityTests: XCTestCase {
         XCTAssertThrowsError(try reading.restoreRequest(manifest: manifest, workspace: "other"))
         XCTAssertThrowsError(try decode(hash: hash, canRestore: false).restoreRequest(manifest: manifest, workspace: workspace))
         XCTAssertThrowsError(try decode(hash: "invalid", canRestore: true).restoreRequest(manifest: manifest, workspace: workspace))
+    }
+
+    func testSavedPackageEditValidatesItsPreimageAndWorkspace() throws {
+        let before = "<Project />"
+        let hash = nativeSourceHash(before)
+        let body: [String: Any] = ["workspace_id": "workspace", "manifest_hash": hash, "can_edit": true, "packages": [String]()]
+        let reading = try JSONDecoder().decode(NativePackageReading.self, from: JSONSerialization.data(withJSONObject: body))
+        let request = try reading.editRequest(manifest: "App.csproj", workspace: "workspace", name: "Example", version: "2")
+        XCTAssertEqual(request["manifest_hash"] as? String, hash)
+        XCTAssertEqual(request["change"] as? [String: String], ["kind": "set", "name": "Example", "version": "2"])
+        XCTAssertThrowsError(try reading.editRequest(manifest: "App.csproj", workspace: "old", name: "Example", version: nil))
+        let edit = NativePackageEdit(workspace_id: "workspace", before: before, after: "<Project></Project>")
+        XCTAssertNoThrow(try edit.validate(workspace: "workspace", hash: hash))
+        XCTAssertThrowsError(try edit.validate(workspace: "old", hash: hash))
+        XCTAssertThrowsError(try edit.validate(workspace: "workspace", hash: nativeSourceHash("altered")))
     }
 
     func testSavedPackageEdgesKeepTargetAndSourceIdentity() throws {

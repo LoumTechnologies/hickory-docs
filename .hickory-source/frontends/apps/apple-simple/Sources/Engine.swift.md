@@ -86,11 +86,25 @@ struct NativePackageReading: Decodable {
     let restore: Restore?
     let manifest_hash: String?
     let can_restore: Bool?
+    let can_edit: Bool?
 
-    var restoreHash: String? {
-        guard can_restore == true, let manifest_hash, manifest_hash.utf8.count == 64,
+    private var checkedManifestHash: String? {
+        guard let manifest_hash, manifest_hash.utf8.count == 64,
               manifest_hash.range(of: "^[0-9a-f]{64}$", options: .regularExpression) != nil else { return nil }
         return manifest_hash
+    }
+
+    var restoreHash: String? { can_restore == true ? checkedManifestHash : nil }
+    var editHash: String? { can_edit == true ? checkedManifestHash : nil }
+
+    func editRequest(manifest: String, workspace: String, name: String, version: String?) throws -> [String: Any] {
+        guard exactUTF8(workspace_id, workspace) else {
+            throw EngineError(message: "The workspace changed. Reopen Packages.")
+        }
+        guard let editHash else { throw EngineError(message: "Package edits are unavailable for this saved manifest.") }
+        var change = ["kind": version == nil ? "remove" : "set", "name": name]
+        if let version { change["version"] = version }
+        return ["manifest": manifest, "workspace_id": workspace, "manifest_hash": editHash, "change": change]
     }
 
     func restoreRequest(manifest: String, workspace: String) throws -> [String: String] {
@@ -99,6 +113,21 @@ struct NativePackageReading: Decodable {
         }
         guard let restoreHash else { throw EngineError(message: "Restore is unavailable for this saved manifest.") }
         return ["manifest": manifest, "workspace_id": workspace, "manifest_hash": restoreHash]
+    }
+}
+
+struct NativePackageEdit: Decodable {
+    let workspace_id: String
+    let before: String
+    let after: String
+
+    func validate(workspace: String, hash: String?) throws {
+        guard exactUTF8(workspace_id, workspace) else {
+            throw EngineError(message: "The workspace changed. Reopen Packages.")
+        }
+        guard let hash, nativeSourceHash(before) == hash else {
+            throw EngineError(message: "The saved manifest changed. Reopen Packages.")
+        }
     }
 }
 
@@ -318,6 +347,14 @@ Save requests carry the exact baseline from the original read. Agent sends selec
             throw EngineError(message: "The restore response had no valid terminal.")
         }
         return terminal.id
+    }
+
+    func planPackageEdit(_ path: String, workspace: String, reading: NativePackageReading,
+                         name: String, version: String?) async throws -> NativePackageEdit {
+        let body = try reading.editRequest(manifest: path, workspace: workspace, name: name, version: version)
+        let edit: NativePackageEdit = try await request("POST", "/api/project-packages/plan", body: body)
+        try edit.validate(workspace: workspace, hash: reading.editHash)
+        return edit
     }
 
     func file(_ file: FileNode) async throws -> FileText {

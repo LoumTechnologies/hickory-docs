@@ -26,6 +26,21 @@ final class ParityTests: XCTestCase {
         XCTAssertThrowsError(try decode(hash: "invalid", canRestore: true).restoreRequest(manifest: manifest, workspace: workspace))
     }
 
+    func testSavedPackageEditValidatesItsPreimageAndWorkspace() throws {
+        let before = "<Project />"
+        let hash = nativeSourceHash(before)
+        let body: [String: Any] = ["workspace_id": "workspace", "manifest_hash": hash, "can_edit": true, "packages": [String]()]
+        let reading = try JSONDecoder().decode(NativePackageReading.self, from: JSONSerialization.data(withJSONObject: body))
+        let request = try reading.editRequest(manifest: "App.csproj", workspace: "workspace", name: "Example", version: "2")
+        XCTAssertEqual(request["manifest_hash"] as? String, hash)
+        XCTAssertEqual(request["change"] as? [String: String], ["kind": "set", "name": "Example", "version": "2"])
+        XCTAssertThrowsError(try reading.editRequest(manifest: "App.csproj", workspace: "old", name: "Example", version: nil))
+        let edit = NativePackageEdit(workspace_id: "workspace", before: before, after: "<Project></Project>")
+        XCTAssertNoThrow(try edit.validate(workspace: "workspace", hash: hash))
+        XCTAssertThrowsError(try edit.validate(workspace: "old", hash: hash))
+        XCTAssertThrowsError(try edit.validate(workspace: "workspace", hash: nativeSourceHash("altered")))
+    }
+
     func testSavedPackageEdgesKeepTargetAndSourceIdentity() throws {
         let wire = Data("""
         {"workspace_id":"workspace","packages":[{"name":"Root","requirement":"1","conditions":[]}],

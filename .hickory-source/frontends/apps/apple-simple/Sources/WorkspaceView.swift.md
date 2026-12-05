@@ -2081,6 +2081,11 @@ submits the inspected manifest hash once per explicit action. The row owns
 the pending state across popover dismissal, and a confirmed terminal is
 adopted only while the originating workspace is still open.
 
+Package changes use the provider's manifest-only plan. Verify the saved
+preimage, acquire its ordinary source editor and offer the patch to the
+workspace review. Dismissing the popover cancels preparation. The review
+owns Apply and Undo, and the ordinary guarded Save publishes the draft.
+
 <ui:copy id="simple-apple-file-rows">
 struct FileRows: View {
     let nodes: [FileNode]
@@ -2162,7 +2167,7 @@ private struct FilePackagesButton: View {
                                    restorePending: restorePending,
                                    restoreAttempted: restoreAttempted,
                                    restoreError: restoreError,
-                                   restore: restore)
+                                   restore: restore, close: { open = false })
                     .presentationCompactAdaptation(.popover)
             }
     }
@@ -2203,6 +2208,7 @@ private struct FilePackageReading: View {
     let restoreAttempted: Bool
     let restoreError: String?
     let restore: (NativePackageReading) -> Void
+    let close: () -> Void
     @State private var reading: NativePackageReading?
     @State private var failure: String?
     @State private var query = ""
@@ -2219,6 +2225,10 @@ private struct FilePackageReading: View {
                 }
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: 6) {
+                        if reading.editHash != nil {
+                            FilePackageEditControls(node: node, workspace: workspace, reading: reading,
+                                                    restoring: restorePending, close: close)
+                        }
                         DisclosureGroup("Declared packages (\(reading.packages.count))") {
                             ForEach(reading.packages.indices, id: \.self) { index in
                                 let package = reading.packages[index]
@@ -2300,6 +2310,86 @@ private struct FilePackageReading: View {
         if matches.isEmpty { Text("No matching resolved packages.") }
         ForEach(matches) { package in
             Button(package.id.label) { trail = [package.id] }
+        }
+    }
+}
+private struct FilePackageEditControls: View {
+    private struct Intent: Hashable {
+        let id = UUID()
+        let name: String
+        let version: String?
+    }
+
+    let node: FileNode
+    let workspace: Workspace
+    let reading: NativePackageReading
+    let restoring: Bool
+    let close: () -> Void
+    @State private var name = ""
+    @State private var version = ""
+    @State private var intent: Intent?
+    @State private var failure: String?
+
+    @MainActor private func writable(_ buffer: DocumentBuffer) -> Bool {
+        !buffer.dirty && !buffer.readOnly && !buffer.resourceDeleted && !buffer.saving
+            && buffer.sourceEditorState?()?.composing != true
+    }
+
+    var body: some View {
+        let packageName = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        let packageVersion = version.trimmingCharacters(in: .whitespacesAndNewlines)
+        let canPlan = !restoring && workspace.changes.mode == nil
+            && (workspace.buffers[node.path].map { writable($0) } ?? true)
+        DisclosureGroup("Edit packages") {
+            TextField("Package name", text: $name).disabled(intent != nil)
+            TextField("Version", text: $version).disabled(intent != nil)
+            Button("Review add or update") { intent = Intent(name: packageName, version: packageVersion) }
+                .disabled(intent != nil || !canPlan || packageName.isEmpty || packageVersion.isEmpty)
+            Button("Review removal") { intent = Intent(name: packageName, version: nil) }
+                .disabled(intent != nil || !canPlan || packageName.isEmpty)
+            if intent != nil { ProgressView("Preparing package change…") }
+            else if !canPlan { Text("Save the manifest and close any open change review before editing packages.").font(.caption) }
+            if let failure { Text(failure).font(.caption) }
+        }
+        .task(id: intent) {
+            guard let intent else { return }
+            await prepare(intent)
+        }
+    }
+
+    @MainActor private func prepare(_ request: Intent) async {
+        defer { if intent == request { intent = nil } }
+        failure = nil
+        guard let engine = workspace.engine, let identity = workspace.sourceWorkspaceID,
+              exactUTF8(reading.workspace_id, identity), workspace.changes.mode == nil else { return }
+        let revision = workspace.changes.actionSnapshot
+        let lease = ResourceAcquisitionLease(workspace, current: {
+            !Task.isCancelled && workspace.changes.mode == nil && workspace.changes.actionSnapshot == revision
+        })
+        do {
+            let edit = try await engine.planPackageEdit(node.path, workspace: identity, reading: reading,
+                                                        name: request.name, version: request.version)
+            guard lease.current(allowing: node.path) else {
+                throw EngineError(message: "The source or current review changed. Open Packages again.")
+            }
+            let buffer = try await workspace.loadBuffer(node)
+            guard lease.current(allowing: node.path), workspace.buffers[node.path] === buffer,
+                  writable(buffer), exactUTF8(buffer.text, edit.before), let guardToken = buffer.savedGuard,
+                  !guardToken.isEmpty else {
+                throw EngineError(message: "The saved manifest changed or is read-only. Refresh Files and reopen Packages.")
+            }
+            guard let replacement = reviewedSourceReplacement(edit.before, edit.after) else {
+                throw EngineError(message: "This package change already matches the saved manifest.")
+            }
+            let range = ["start": languagePosition(edit.before, replacement.from),
+                         "end": languagePosition(edit.before, replacement.to)]
+            let patch: [String: Any] = ["range": range, "newText": replacement.text]
+            let title = request.version.map { "Set \(request.name) to \($0)" } ?? "Remove \(request.name)"
+            try workspace.changes.offer(title, edit: ["changes": [languageURI(node.path): [patch]]],
+                                        expected: [node.path: edit.before], workspace: workspace)
+            close()
+        } catch {
+            if !Task.isCancelled { failure = error.localizedDescription }
         }
     }
 }
