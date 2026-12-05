@@ -741,6 +741,25 @@ export function WorkspaceApp({ connected = true, sendDecision }: {
     const start = buffer && sourceEditorPosition(buffer);
     return buffer && start ? { uri: documentUri(buffer.file.path), range: { start, end: start } } : null;
   }
+  function captureProblemOrigin() {
+    const focus = focusEpoch.current, layout = liveLayout.current;
+    const activity = buffer && sourceEditorActivity(buffer), interaction = activity?.interaction;
+    const revision = buffer?.sourceRevision;
+    const editorCurrent = () => liveLayout.current === layout && buffer?.sourceRevision === revision
+      && (buffer && sourceEditorActivity(buffer)) === activity && activity?.interaction === interaction;
+    return {current: () => focusEpoch.current === focus && editorCurrent(), editorCurrent};
+  }
+  async function revealBuildProblem(path: string, line: number, character: number, source: string,
+    current: () => boolean, originCurrent: () => boolean,
+  ) {
+    const file = findPath(path);
+    if (!file || file.dir) return false;
+    return openLine(file, line, character, { current, originCurrent, foregroundOnly: true, verify: async target => {
+      if (target.text !== source || target.dirty || target.saving || target.resourceDeleted) {
+        throw new Error("Build source changed. Run the build again for a current location.");
+      }
+    } });
+  }
   function recordVisit(departed: SemanticLocation | null, path: string, start: {line: number; character: number}) {
     trail.record(departed, {uri: documentUri(path), range: {start, end: start}});
     refreshTrail(value => value + 1);
@@ -1041,7 +1060,8 @@ reuses the current Files entry and the ordinary editor path.
       return <WorkspaceAnalysisView key={command.id} buffers={buffers} files={workspaceFiles} model={analysis} focusCurrent={focusCurrent} />;
     }
     if (command.id === "workspace.problems") {
-      return <WorkspaceProblems key={command.id} buffers={buffers} source={buffer ?? undefined} visible={showProblems} setVisible={setShowProblems} current={currentLocation} focusCurrent={focusCurrent} />;
+      return <WorkspaceProblems key={command.id} buffers={buffers} source={buffer ?? undefined} visible={showProblems} setVisible={setShowProblems} current={currentLocation} focusCurrent={focusCurrent}
+        captureOrigin={captureProblemOrigin} revealBuildProblem={revealBuildProblem} />;
     }
     return <button key={command.id} disabled={command.reason!==null} data-tip={command.reason??command.label} aria-description={command.reason??undefined} onClick={command.run}>{command.label}</button>;
   });

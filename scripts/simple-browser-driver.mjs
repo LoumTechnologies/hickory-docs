@@ -1704,17 +1704,23 @@ try {
           await jump.click();
           const source = editor("Source.cs");
           await source.waitFor();
-          await page.waitForFunction(() => {
+          const waitForCompilerCaret = name => page.waitForFunction(name => {
             const selection = document.getSelection(), anchor = selection?.anchorNode;
             const element = anchor?.nodeType === Node.ELEMENT_NODE ? anchor : anchor?.parentElement;
             const line = element?.closest('.cm-content[aria-label="Source.cs"] .cm-line');
-            if (!line?.textContent?.includes("Missing")) return false;
+            const column = line?.textContent?.indexOf(`{ ${name}();`) ?? -1;
+            if (column < 0) return false;
             const prefix = document.createRange();
             prefix.selectNodeContents(line);
             prefix.setEnd(anchor, selection.anchorOffset);
-            return prefix.toString().length === line.textContent.indexOf("Missing");
-          });
-          const marker = page.getByRole("button", { name: /Build error CS0103/ });
+            return prefix.toString().length === column + 2;
+          }, name);
+          await waitForCompilerCaret("Missing");
+          await menu("Edit", "Next problem");
+          await waitForCompilerCaret("AnotherMissing");
+          await menu("Edit", "Previous problem");
+          await waitForCompilerCaret("Missing");
+          const marker = page.getByRole("button", { name: /Build error CS0103 at 2:/ });
           await marker.waitFor();
           await source.press(process.platform === "darwin" ? "Meta+ArrowUp" : "Control+Home");
           await page.keyboard.insertText("// unsaved change\n");

@@ -536,7 +536,7 @@ def workspace_analysis_acceptance(driver, folder):
     assert (folder/"background.py").read_text()=='def background():\n    amount: int = "wrong"\n    return amount\n'
 
 
-STANDALONE_BUILD_SOURCE = "public class App {\n    public void Run() { Missing(); }\n}\n"
+STANDALONE_BUILD_SOURCE = "public class App {\n    public void Run() { Missing(); }\n    public void RunAgain() { AnotherMissing(); }\n}\n"
 
 
 def standalone_build_fixture(folder):

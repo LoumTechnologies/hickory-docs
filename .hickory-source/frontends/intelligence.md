@@ -373,12 +373,17 @@ export function reportedProblems(documents: readonly { uri: string; currentSourc
     });
   });
 }
-export function nextWorkspaceProblem(problems: readonly WorkspaceProblem[], current: SemanticLocation | null, direction: -1 | 1): WorkspaceProblem | null {
+export function workspaceProblemNavigationOrder<T extends Pick<WorkspaceProblem, "current" | "location">>(
+  problems: readonly T[], current: SemanticLocation | null, direction: -1 | 1,
+): T[] {
   const compare = (a: SemanticLocation, b: SemanticLocation) => a.uri === b.uri ? a.range.start.line - b.range.start.line || a.range.start.character - b.range.start.character : a.uri < b.uri ? -1 : 1;
   const located = problems.filter(problem => problem.current && problem.location).sort((a, b) => compare(a.location!, b.location!));
-  if (!located.length) return null;
-  if (direction === 1) return (current ? located.find(problem => compare(problem.location!, current) > 0) : null) ?? located[0];
-  return (current ? located.slice().reverse().find(problem => compare(problem.location!, current) < 0) : null) ?? located.at(-1)!;
+  if (direction === -1) located.reverse();
+  const start = current ? located.findIndex(problem => direction * compare(problem.location!, current) > 0) : -1;
+  return start > 0 ? [...located.slice(start), ...located.slice(0, start)] : located;
+}
+export function nextWorkspaceProblem(problems: readonly WorkspaceProblem[], current: SemanticLocation | null, direction: -1 | 1): WorkspaceProblem | null {
+  return workspaceProblemNavigationOrder(problems, current, direction)[0] ?? null;
 }
 </ui:copy>
 

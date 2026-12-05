@@ -4,7 +4,9 @@ import { sourceDigest } from "../lsp/diagnosticRevision";
 import { authoredSource } from "./SourceText";
 import { createPortal } from "react-dom";
 import type { Buffer, Buffers } from "./buffers";
-import { nextWorkspaceProblem, type SemanticLocation, type WorkspaceProblem } from "./Intelligence";
+import { workspaceProblemNavigationOrder, type SemanticLocation, type WorkspaceProblem } from "./Intelligence";
+import { documentUri } from "../lsp/documentUri";
+import { validProblemPosition } from "../shell/nextWorkspaceProblem";
 import { useWorkspaceLanguageLookup, useWorkspaceProblems } from "./WorkspaceLanguages";
 import { openLocation } from "../lib/revealLine";
 import { api, request } from "../api/client";
@@ -102,8 +104,27 @@ export function useBuildProblemLineActions(buffer: Buffer, view: EditorView | nu
 
 const NEXT_PROBLEM = "hickory:simple:next-problem";
 export function requestProblemNavigation(direction: -1 | 1) { window.dispatchEvent(new CustomEvent(NEXT_PROBLEM, { detail: direction })); }
-export function WorkspaceProblems({ buffers, source, visible, setVisible, current, focusCurrent }: { buffers: Buffers; source?: Buffer; visible: boolean; setVisible: (value: boolean) => void; current: () => SemanticLocation | null; focusCurrent: () => void }) {
-  const close = () => { setVisible(false); focusCurrent(); };
+type ProblemNavigationTarget =
+  | { current: boolean; location: SemanticLocation | null; problem: WorkspaceProblem }
+  | { current: true; location: SemanticLocation; buildRow: BuildDiagnostic };
+
+async function readBuildSource(path: string) {
+  const saved = await api.file(path);
+  const hash = (await sourceDigest(saved.content)).slice("sha256:".length);
+  return { saved, hash };
+}
+
+export function WorkspaceProblems({ buffers, source, visible, setVisible, current, focusCurrent, captureOrigin, revealBuildProblem }: {
+  buffers: Buffers;
+  source?: Buffer;
+  visible: boolean;
+  setVisible: (value: boolean) => void;
+  current: () => SemanticLocation | null;
+  focusCurrent: () => void;
+  captureOrigin: () => { current: () => boolean; editorCurrent: () => boolean };
+  revealBuildProblem: (path: string, line: number, character: number, source: string,
+    current: () => boolean, originCurrent: () => boolean) => Promise<boolean>;
+}) {
   const problems = useWorkspaceProblems(buffers), panel = useRef<HTMLDivElement>(null);
   const language = useWorkspaceLanguageLookup();
   const session = source ? language(source) : null;
@@ -112,50 +133,105 @@ export function WorkspaceProblems({ buffers, source, visible, setVisible, curren
   const navigation = useRef({build, visible, serial: 0});
   navigation.current.build = build;
   navigation.current.visible = visible;
-  async function openBuild(row: BuildDiagnostic) {
-    const owner = build;
-    if (!owner || !row.source_hash) return;
-    const serial = ++navigation.current.serial;
+  const close = () => { navigation.current.serial++; setVisible(false); focusCurrent(); };
+
+  function beginNavigation(requirePanel: boolean) {
+    const serial = ++navigation.current.serial, owner = build, workspace = buffers.workspaceId;
+    const {current: origin, editorCurrent} = captureOrigin();
+    let needsPanel = requirePanel;
     const current = () => navigation.current.serial === serial && navigation.current.build === owner
-      && navigation.current.visible && buffers.workspaceId === owner.workspace_id;
-    try {
-      const saved = await api.file(row.path);
-      const editor = buffers.values.get(row.path);
-      if (!current()) return;
-      const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(saved.content));
-      const hash = [...new Uint8Array(digest)].map(byte => byte.toString(16).padStart(2, "0")).join("");
-      if (!current()) return;
-      const lines = saved.content.split("\n");
-      const target = lines[row.line - 1]?.replace(/\r$/, "");
-      if (saved.path !== row.path || hash !== row.source_hash || target === undefined
-          || row.column < 1 || row.column > target.length + 1
-          || editor && (buffers.values.get(row.path) !== editor || editor.text !== saved.content)) {
-        setNotice("Build source changed. Run the build again for a current location.");
-        return;
-      }
-      openLocation(row.path, row.line, row.column - 1, true, saved.content);
+      && (!needsPanel || navigation.current.visible) && buffers.workspaceId === workspace;
+    return { current, origin, editorCurrent, admit: () => { needsPanel = false; } };
+  }
+
+  function cleanBuildDestination(path: string, expected?: string): boolean {
+    const buffer = buffers.values.get(path);
+    return !buffer || (!buffer.dirty && !buffer.saving && !buffer.resourceDeleted && !buffer.transient
+      && (expected === undefined || buffer.text === expected));
+  }
+
+  async function openBuild(
+    row: BuildDiagnostic, navigation: ReturnType<typeof beginNavigation>,
+    cache: Map<string, ReturnType<typeof readBuildSource>> = new Map(),
+  ) {
+    if (!build || build.workspace_id !== buffers.workspaceId || !row.source_hash
+        || !navigation.current() || !navigation.origin() || !cleanBuildDestination(row.path)) return false;
+    let pending = cache.get(row.path);
+    if (!pending) {
+      pending = readBuildSource(row.path);
+      cache.set(row.path, pending);
+    }
+    const {saved, hash} = await pending;
+    if (!navigation.current() || !navigation.origin() || saved.path !== row.path || hash !== row.source_hash
+        || !cleanBuildDestination(row.path, saved.content)
+        || !validProblemPosition(saved.content.split("\n"), {line: row.line - 1, character: row.column - 1})) return false;
+    const revealed = await revealBuildProblem(row.path, row.line, row.column - 1, saved.content, navigation.current, navigation.editorCurrent);
+    if (revealed && navigation.current()) {
+      navigation.admit();
       setVisible(false);
+    }
+    return revealed;
+  }
+
+  async function openBuildFromList(row: BuildDiagnostic) {
+    const navigation = beginNavigation(true);
+    try {
+      if (!await openBuild(row, navigation) && navigation.current() && navigation.origin()) {
+        setNotice("Build source changed. Run the build again for a current location.");
+      }
     } catch (error) {
-      if (current()) setNotice(String(error));
+      if (navigation.current() && navigation.origin()) setNotice(String(error));
+    }
+  }
+
+  async function moveProblem(direction: -1 | 1) {
+    const navigation = beginNavigation(false);
+    const candidates: ProblemNavigationTarget[] = problems.map(problem => ({current: problem.current, location: problem.location, problem}));
+    for (const row of buildRows) {
+      if (!row.source_hash || !cleanBuildDestination(row.path)) continue;
+      const start = {line: row.line - 1, character: row.column - 1};
+      candidates.push({current: true, location: {uri: documentUri(row.path), range: {start, end: start}}, buildRow: row});
+    }
+    const cache = new Map<string, ReturnType<typeof readBuildSource>>();
+    for (const candidate of workspaceProblemNavigationOrder(candidates, current(), direction)) {
+      if (!navigation.current() || !navigation.origin()) return;
+      if ("problem" in candidate) {
+        if (open(candidate.problem)) return;
+      } else {
+        try {
+          if (await openBuild(candidate.buildRow, navigation, cache)) return;
+        } catch {
+          // An unreadable target is still reported in Problems.
+        }
+      }
+    }
+    if (navigation.current() && navigation.origin()) {
+      setNotice("No current source locations. Reports remain available below.");
+      setVisible(true);
     }
   }
   const matching = problems.filter(problem => `${problem.path} ${problem.message}`.toLowerCase().includes(query.toLowerCase()));
   const last = Math.max(0, Math.ceil(matching.length / 100) - 1), selectedPage = Math.min(page, last);
-  const open = (problem: WorkspaceProblem) => {
+  function open(problem: WorkspaceProblem) {
     const location = problem.location;
-    if (!problem.current || !location || problem.source === null || buffers.values.get(problem.path)?.text !== problem.source) { setNotice("Problem source changed or its location is unversioned. Refresh diagnostics."); return; }
-    openLocation(problem.path, location.range.start.line + 1, location.range.start.character, true, problem.source); setVisible(false);
-  };
+    if (!problem.current || !location || problem.source === null || buffers.values.get(problem.path)?.text !== problem.source) {
+      setNotice("Problem source changed or its location is unversioned. Refresh diagnostics.");
+      return false;
+    }
+    navigation.current.serial++;
+    openLocation(problem.path, location.range.start.line + 1, location.range.start.character, true, problem.source);
+    setVisible(false);
+    return true;
+  }
   useEffect(() => { if (visible) panel.current?.focus(); }, [visible]);
   useEffect(() => {
     const move = (event: Event) => {
       const direction = (event as CustomEvent).detail;
       if (direction !== -1 && direction !== 1) return;
-      const target = nextWorkspaceProblem(problems, current(), direction);
-      if (target) open(target); else { setNotice("No current source locations. Provider messages remain available below."); setVisible(true); }
+      void moveProblem(direction);
     };
     window.addEventListener(NEXT_PROBLEM, move); return () => window.removeEventListener(NEXT_PROBLEM, move);
-  }, [problems, current]);
+  });
   const matchingBuild = buildRows.filter(row => `${row.path} ${row.code} ${row.message}`.toLowerCase().includes(query.toLowerCase()));
   const count = problems.length + buildRows.length;
   return <><button type="button" onClick={() => { if (visible) close(); else setVisible(true); }} aria-label={`Problems: ${count} reported`}>Problems ({count})</button>{visible && createPortal(
@@ -179,7 +255,7 @@ export function WorkspaceProblems({ buffers, source, visible, setVisible, curren
       {!!matchingBuild.length && <details open>
         <summary>Build reports ({matchingBuild.length})</summary>
         {matchingBuild.map((row, index) => <div key={index}>
-          {row.source_hash && <button type="button" onClick={() => void openBuild(row)}>
+          {row.source_hash && <button type="button" onClick={() => void openBuildFromList(row)}>
             Go to {row.path}:{row.line}
           </button>}
           <button type="button" onClick={() => { openLocation(row.path, 1); setVisible(false); }}>

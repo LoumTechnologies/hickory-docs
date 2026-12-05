@@ -36,7 +36,12 @@ import { foldedRanges } from "@codemirror/language";
 import { undo, redo, isolateHistory } from "@codemirror/commands";
 import { currentCompletions } from "@codemirror/autocomplete";
 import { Document, semanticPath, semanticLocations, querySemanticLocations, openSemanticQuery, simpleWordOffset, simpleWordMove, simpleFoldRanges, openFind, simpleIndent, simpleTab } from "./Document";
-vi.mock("../debug/launchProfiles", () => ({ launchWithProfiles: vi.fn(async (_query, start, options) => { if (options.isCurrent()) start({ id: "test", fingerprint: "test" }); }) }));
+vi.mock("../debug/launchProfiles", async importOriginal => ({
+  ...await importOriginal<typeof import("../debug/launchProfiles")>(),
+  launchWithProfiles: vi.fn(async (_query, start, options) => {
+    if (options.isCurrent()) start({ id: "test", fingerprint: "test" });
+  }),
+}));
 import { launchWithProfiles } from "../debug/launchProfiles";
 import { IDLE_SESSION } from "../debug/useDebugger";
 import { useFollowingDebugSession } from "../debug/plainDebugHosts";
@@ -1328,8 +1333,9 @@ describe("simple workspace Problems", () => {
       expect(editMenu?.querySelector("summary")?.textContent).toBe("Edit");
       expect(editMenu?.hasAttribute("open")).toBe(false);
       fireEvent.click(screen.getByText("View", { exact: true, selector: "summary" }));
-      expect(screen.getByRole("status", { name: "Workspace status" }).textContent).toContain("problem.py · Saved");
-      expect(screen.getByLabelText("Editor position").textContent).toBe("Ln 1, Col 1");
+      const workspaceStatus = screen.getByRole("status", { name: "Workspace status" });
+      expect(workspaceStatus.textContent).toContain("problem.py · Saved");
+      expect(within(workspaceStatus).getByLabelText("Editor position").textContent).toBe("Ln 1, Col 1");
       fireEvent.click(screen.getByText("View", { exact: true, selector: "summary" }));
       fireEvent.click(screen.getByText("Edit", { exact: true, selector: "summary" }));
       expect(editMenu?.hasAttribute("open")).toBe(true);
