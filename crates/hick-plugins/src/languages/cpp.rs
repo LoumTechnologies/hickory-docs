@@ -5,6 +5,7 @@ pub static PLUGIN: Plugin = Plugin {
     languages: &["cpp"],
     interfaces: &[
         Interface::ProjectMembers {
+            edit: None,
             extensions: &[],
             matches_name: |name| matches!(name, "CMakePresets.json" | "CMakeUserPresets.json"),
             read: |_, _, _| Ok(vec!["CMakeLists.txt".into()]),

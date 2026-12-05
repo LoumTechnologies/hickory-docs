@@ -65,6 +65,12 @@ SLN and SLNX solutions containing C# and F# projects. It opened both lists,
 retained the original editor and its geometry, then opened the F# project
 from the SLNX row.
 
+In the browser, a saved SLNX solution's Projects popover can add an existing
+C#, F#, or Visual Basic project and remove a listed project through the
+workspace draft review. Removal also drops solution-level build dependencies
+that point to that entry. Other solution text stays in place and project files
+remain available in Files.
+
 The solution popover offers **Build** and uses the existing
 terminal for SDK output. The engine checks the inspected solution hash and
 requires its named members to be ordinary saved files. A rendered Chromium

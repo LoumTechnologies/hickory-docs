@@ -12,6 +12,10 @@ pub static PLUGIN: Plugin = Plugin {
             markers: &["*.csproj", "*.sln", "*.slnx"],
         },
         Interface::ProjectMembers {
+            edit: Some(ProjectMembershipEditor {
+                supports: |path| manifest_extension(path) == "slnx",
+                plan: edit_slnx_membership,
+            }),
             extensions: &["sln", "slnx", "csproj", "fsproj", "vbproj"],
             matches_name: |_| false,
             read: |_, path, source| {
@@ -1008,6 +1012,75 @@ fn solution_members(extension: &str, source: &str) -> anyhow::Result<Vec<String>
         .collect()
 }
 
+// Use XML ranges so unrelated solution settings, comments and folder
+// structure stay intact. BuildDependency paths belong to the solution too.
+fn edit_slnx_membership(manifest: &Path, source: &str, member: &str, operation: ProjectMemberOperation)
+    -> anyhow::Result<String>
+{
+    use anyhow::Context;
+    let text = source.trim_start_matches('\u{feff}');
+    let xml = roxmltree::Document::parse(text)?;
+    let solution = xml.root_element();
+    anyhow::ensure!(solution.has_tag_name("Solution") && solution.tag_name().namespace().is_none(),
+        "Expected a .NET Solution root");
+    let parent = manifest.parent().unwrap_or_else(|| Path::new(""));
+    let mut matching = Vec::new();
+    for project in solution.descendants().filter(|node| node.has_tag_name("Project")) {
+        let path = project.attribute("Path").context("A solution project has no Path")?;
+        if project_member_path(parent, path)?.eq_ignore_ascii_case(member) { matching.push(project); }
+    }
+    let mut revised = text.to_owned();
+    match operation {
+        ProjectMemberOperation::Add => {
+            anyhow::ensure!(matching.is_empty(), "The solution already lists this project");
+            anyhow::ensure!(matches!(manifest_extension(Path::new(member)), "csproj" | "fsproj" | "vbproj"),
+                "Choose an existing C#, F#, or Visual Basic project manifest");
+            let common = parent.iter().zip(Path::new(member).iter()).take_while(|(left, right)| left == right).count();
+            let tail = Path::new(member).iter().skip(common).map(|part| part.to_str().context("Invalid project path"))
+                .collect::<anyhow::Result<Vec<_>>>()?.join("/");
+            let relative = format!("{}{tail}", "../".repeat(parent.iter().count() - common));
+            let escaped = relative.replace('&', "&amp;").replace('<', "&lt;").replace('"', "&quot;");
+            let newline = if text.contains("\r\n") { "\r\n" } else { "\n" };
+            let entry = format!("  <Project Path=\"{escaped}\" />{newline}");
+            let range = solution.range();
+            if text[range.clone()].ends_with("/>") {
+                revised.replace_range(range.end - 2..range.end, &format!(">{newline}{entry}</Solution>"));
+            } else {
+                let close = range.start + text[range].rfind("</Solution").context("Missing solution closing tag")?;
+                let line_start = text[..close].rfind('\n').map_or(0, |index| index + 1);
+                if text[line_start..close].trim().is_empty() {
+                    revised.insert_str(line_start, &entry);
+                } else {
+                    revised.insert_str(close, &format!("{newline}{entry}"));
+                }
+            }
+        }
+        ProjectMemberOperation::Remove => {
+            let [project] = matching.as_slice() else {
+                anyhow::bail!("Expected exactly one matching solution project");
+            };
+            let mut remove = vec![project.range()];
+            for edge in solution.descendants().filter(|node| node.has_tag_name("BuildDependency")) {
+                if edge.ancestors().any(|ancestor| ancestor == *project) { continue; }
+                let path = edge.attribute("Project").context("A build dependency has no Project path")?;
+                if project_member_path(parent, path)?.eq_ignore_ascii_case(member) { remove.push(edge.range()); }
+            }
+            for range in &mut remove {
+                let start = text[..range.start].rfind('\n').map_or(0, |index| index + 1);
+                let end = text[range.end..].find('\n').map_or(text.len(), |index| range.end + index + 1);
+                if text[start..range.start].trim().is_empty() && text[range.end..end].trim().is_empty() {
+                    *range = start..end;
+                }
+            }
+            remove.sort_by_key(|range| std::cmp::Reverse(range.start));
+            anyhow::ensure!(remove.windows(2).all(|pair| pair[1].end <= pair[0].start),
+                "Solution entries overlap. Review the solution source directly.");
+            for range in remove { revised.replace_range(range, ""); }
+        }
+    }
+    Ok(format!("{}{revised}", &source[..source.len() - text.len()]))
+}
+
 pub(crate) const MANAGED_TEST_RUNNER: Interface = Interface::TestRunner {
     debug: Some(test_debug_command),
     plan: test_command,
@@ -1467,6 +1540,39 @@ EndGlobalSection
         assert_eq!(clean.argv, ["dotnet", "clean", "--nologo", root.join(manifest).to_str().unwrap()]);
         std::fs::write(root.join(manifest), format!("{source}\n")).unwrap();
         assert!(crate::project_members_build(&root, manifest, &reading.manifest_hash, None).is_err());
+    }
+
+    #[test]
+    fn slnx_membership_edit_preserves_source_and_removes_incoming_build_order_edges() {
+        use crate::{project_membership, project_membership_edit, ProjectMemberOperation};
+        use std::path::Path;
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path();
+        let solution = Path::new("solutions/App.slnx");
+        let member = "library & tools/Tool.fsproj";
+        std::fs::create_dir_all(root.join("solutions")).unwrap();
+        std::fs::create_dir_all(root.join("library & tools")).unwrap();
+        std::fs::write(root.join(member), "<Project />").unwrap();
+        let original = "\u{feff}<Solution />\r\n";
+        std::fs::write(root.join(solution), original).unwrap();
+        let inspected = project_membership(root, solution).unwrap();
+        assert!(inspected.can_edit_members);
+        let (before, after) = project_membership_edit(root, solution, &inspected.manifest_hash,
+            member, ProjectMemberOperation::Add).unwrap();
+        assert_eq!(before, original);
+        assert!(after.starts_with('\u{feff}') && after.contains("../library &amp; tools/Tool.fsproj\" />\r\n"));
+        assert_eq!(std::fs::read_to_string(root.join(solution)).unwrap(), original);
+        let with_edge = after.replace("</Solution>", concat!(
+            "  \r\n", "  <Project Path=\"App.csproj\">\r\n",
+            "    <BuildDependency Project=\"../library &amp; tools/Tool.fsproj\" />\r\n",
+            "  </Project>\r\n", "</Solution>"));
+        std::fs::write(root.join(solution), &with_edge).unwrap();
+        assert!(project_membership_edit(root, solution, &inspected.manifest_hash, member, ProjectMemberOperation::Remove).is_err());
+        let hash = project_membership(root, solution).unwrap().manifest_hash;
+        let (_, after) = project_membership_edit(root, solution, &hash, member, ProjectMemberOperation::Remove).unwrap();
+        assert!(after.contains("  \r\n  <Project Path=\"App.csproj\">"));
+        assert!(!after.contains("Tool.fsproj"));
+        assert_eq!(std::fs::read_to_string(root.join(solution)).unwrap(), with_edge);
     }
 
     #[test]

@@ -13,6 +13,7 @@ pub static PLUGIN: Plugin = Plugin {
             markers: &["Cargo.toml"],
         },
         Interface::ProjectMembers {
+            edit: None,
             extensions: &[],
             matches_name: |name| name == "Cargo.toml",
             read: |_, path, source| cargo_members(path, source),

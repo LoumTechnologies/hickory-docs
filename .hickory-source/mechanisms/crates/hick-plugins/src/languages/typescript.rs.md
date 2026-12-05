@@ -49,6 +49,7 @@ pub static PLUGIN: Plugin = Plugin {
             markers: &["package.json", "tsconfig.json"],
         },
         Interface::ProjectMembers {
+            edit: None,
             extensions: &[],
             matches_name: is_typescript_config,
             read: |_, path, source| typescript_project_members(path, source),

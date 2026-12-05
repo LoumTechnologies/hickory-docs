@@ -600,7 +600,42 @@ pub async fn project_members(
         "workspace_id": workspace, "members": reading.members,
         "manifest_hash": reading.manifest_hash, "can_build": reading.can_build,
         "configurations": reading.configurations, "can_rebuild": reading.can_rebuild, "can_clean": reading.can_clean,
+        "can_edit_members": reading.can_edit_members,
     })))
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PlanProjectMembership {
+    manifest: String,
+    workspace_id: String,
+    manifest_hash: String,
+    member: String,
+    operation: hick_plugins::ProjectMemberOperation,
+}
+
+pub async fn plan_project_membership(
+    State(state): State<LocalState>,
+    Json(request): Json<PlanProjectMembership>,
+) -> ApiResult<Json<Value>> {
+    let root = state.index.root().to_path_buf();
+    let workspace = state.resource_root.check(&root).map_err(ApiError::conflict)?;
+    if !state.folder_open || workspace != request.workspace_id {
+        return Err(ApiError::conflict("The workspace changed. Reopen Projects."));
+    }
+    for path in [&request.manifest, &request.member] {
+        hick_lang::validate_project_path(path).map_err(ApiError::bad_request)?;
+    }
+    let worker_root = root.clone();
+    let (before, after) = tokio::task::spawn_blocking(move || hick_plugins::project_membership_edit(
+        &worker_root, std::path::Path::new(&request.manifest), &request.manifest_hash,
+        &request.member, request.operation,
+    )).await.map_err(|error| ApiError::internal(error.to_string()))?
+        .map_err(|error| ApiError::unprocessable(format!("{error:#}")))?;
+    if state.resource_root.check(&root).map_err(ApiError::conflict)? != workspace {
+        return Err(ApiError::conflict("The workspace changed while preparing the solution edit."));
+    }
+    Ok(Json(json!({ "workspace_id": workspace, "before": before, "after": after })))
 }
 
 pub async fn project_packages(

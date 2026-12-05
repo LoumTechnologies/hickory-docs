@@ -217,6 +217,7 @@ pub enum Interface {
         matches_name: fn(&str) -> bool,
         read: MembershipReader,
         build: Option<ProjectMembershipBuild>,
+        edit: Option<ProjectMembershipEditor>,
     },
     ProjectPackages {
         extensions: &'static [&'static str],
@@ -975,12 +976,23 @@ pub struct ProjectMembershipBuild {
     pub source_extensions: &'static [&'static str],
 }
 
+#[derive(Clone, Copy, Debug)]
+pub struct ProjectMembershipEditor {
+    pub supports: fn(&Path) -> bool,
+    pub plan: fn(&Path, &str, &str, ProjectMemberOperation) -> anyhow::Result<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProjectMemberOperation { Add, Remove }
+
 pub struct ProjectMembership {
     pub members: Vec<String>,
     pub manifest_hash: String,
     pub can_build: bool,
     pub can_rebuild: bool,
     pub can_clean: bool,
+    pub can_edit_members: bool,
     pub configurations: Vec<ProjectBuildConfiguration>,
 }
 
@@ -999,7 +1011,7 @@ pub fn project_membership(root: &Path, manifest: &Path) -> anyhow::Result<Projec
 fn read_project_membership(root: &Path, relative: &Path, source: &str) -> anyhow::Result<ProjectMembership> {
     use sha2::{Digest, Sha256};
     let extension = manifest_extension(&relative);
-    let (read, build) = membership_provider(relative)?;
+    let (read, build, edit) = membership_provider(relative)?;
     let parent = relative.parent().unwrap_or_else(|| Path::new(""));
     let mut normalized = std::collections::BTreeSet::new();
     for entry in read(root, &root.join(relative), source)? {
@@ -1012,11 +1024,45 @@ fn read_project_membership(root: &Path, relative: &Path, source: &str) -> anyhow
         can_build: build.is_some(),
         can_rebuild: build.is_some_and(|build| build.rebuild.is_some()),
         can_clean: build.is_some_and(|build| build.clean.is_some()),
+        can_edit_members: edit.is_some_and(|edit| (edit.supports)(relative)),
         configurations: match build {
             Some(build) => (build.configurations)(extension, source)?,
             None => Vec::new(),
         },
     })
+}
+
+/// Propose a change to a saved membership list without changing any file.
+pub fn project_membership_edit(
+    root: &Path, manifest: &Path, expected_hash: &str, member: &str, operation: ProjectMemberOperation,
+) -> anyhow::Result<(String, String)> {
+    let root = root.canonicalize()?;
+    let (relative, source) = read_project_manifest(&root, manifest)?;
+    let reading = read_project_membership(&root, &relative, &source)?;
+    anyhow::ensure!(reading.manifest_hash == expected_hash,
+        "The saved project manifest changed. Reopen Projects before editing.");
+    anyhow::ensure!(project_member_path(Path::new(""), member)? == member,
+        "Choose a workspace-relative project path");
+    let (_, _, edit) = membership_provider(&relative)?;
+    let edit = edit.filter(|edit| (edit.supports)(&relative))
+        .ok_or_else(|| anyhow::anyhow!("This manifest does not offer project membership editing"))?;
+    let mut expected = reading.members.into_iter().collect::<std::collections::BTreeSet<_>>();
+    match operation {
+        ProjectMemberOperation::Add => {
+            let path = root.join(member);
+            anyhow::ensure!(path.is_file() && path.canonicalize()? == path,
+                "Choose an ordinary saved project inside the workspace");
+            anyhow::ensure!(expected.insert(member.to_owned()), "The solution already lists this project");
+        }
+        ProjectMemberOperation::Remove => {
+            anyhow::ensure!(expected.remove(member), "This project is absent from the saved solution");
+        }
+    }
+    let after = (edit.plan)(&relative, &source, member, operation)?;
+    let actual = read_project_membership(&root, &relative, &after)?.members;
+    anyhow::ensure!(actual.into_iter().eq(expected),
+        "The provider changed unexpected project memberships");
+    Ok((source, after))
 }
 
 fn project_member_path(parent: &Path, entry: &str) -> anyhow::Result<String> {
@@ -1061,13 +1107,15 @@ fn check_project_build_members(root: &Path, config: &Path, source: &str, read: M
     Ok(())
 }
 
-fn membership_provider(path: &Path) -> anyhow::Result<(MembershipReader, Option<ProjectMembershipBuild>)> {
+fn membership_provider(path: &Path)
+    -> anyhow::Result<(MembershipReader, Option<ProjectMembershipBuild>, Option<ProjectMembershipEditor>)>
+{
     let mut providers = project_member_readers(path);
-    let Some(Interface::ProjectMembers { read, build, .. }) = providers.next() else {
+    let Some(Interface::ProjectMembers { read, build, edit, .. }) = providers.next() else {
         anyhow::bail!("No project membership reader for {}", path.display());
     };
     anyhow::ensure!(providers.next().is_none(), "Several providers claim {} project membership", path.display());
-    Ok((*read, *build))
+    Ok((*read, *build, *edit))
 }
 
 pub fn project_members_build(
@@ -1093,7 +1141,7 @@ pub fn project_members_build_operation(
         anyhow::ensure!(path.is_file() && path.canonicalize().ok().as_ref() == Some(&path),
             "The project member {member} must be an ordinary saved file in the workspace");
     }
-    let (_, command) = membership_provider(&relative)?;
+    let (_, command, _) = membership_provider(&relative)?;
     let build = command.ok_or_else(|| anyhow::anyhow!("The manifest provider does not offer Build"))?;
     let plan = match operation {
         ProjectBuildOperation::Build => build.command,
@@ -1111,13 +1159,13 @@ pub fn project_members_build_operation(
 }
 
 pub fn project_build_source_extensions(manifest: &Path) -> anyhow::Result<&'static [&'static str]> {
-    let (_, build) = membership_provider(manifest)?;
+    let (_, build, _) = membership_provider(manifest)?;
     Ok(build.map_or(&[], |build| build.source_extensions))
 }
 
 /// Decode one admitted provider's human build output into reported locations.
 pub fn project_build_diagnostics(manifest: &Path, output: &str) -> anyhow::Result<Vec<BuildDiagnostic>> {
-    let (_, build) = membership_provider(manifest)?;
+    let (_, build, _) = membership_provider(manifest)?;
     let build = build.ok_or_else(|| anyhow::anyhow!("The manifest does not provide build diagnostics"))?;
     Ok((build.diagnostics)(output))
 }

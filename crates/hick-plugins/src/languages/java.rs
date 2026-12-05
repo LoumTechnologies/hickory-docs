@@ -8,6 +8,7 @@ pub static PLUGIN: Plugin = Plugin {
             markers: &["pom.xml", "build.gradle", "build.gradle.kts"],
         },
         Interface::ProjectMembers {
+            edit: None,
             extensions: &[],
             matches_name: |name| name == "pom.xml",
             read: maven_project_members,

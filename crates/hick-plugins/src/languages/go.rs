@@ -8,6 +8,7 @@ pub static PLUGIN: Plugin = Plugin {
             markers: &["go.mod", "go.work"],
         },
         Interface::ProjectMembers {
+            edit: None,
             extensions: &[],
             matches_name: |name| matches!(name, "go.mod" | "go.work"),
             read: |_, path, source| go_project_members(path, source),

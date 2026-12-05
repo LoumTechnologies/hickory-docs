@@ -1318,6 +1318,7 @@ type ProjectReading = {
   can_build?: boolean;
   can_rebuild?: boolean;
   can_clean?: boolean;
+  can_edit_members?: boolean;
   configurations?: {configuration: string; platform: string; framework?: string}[];
   can_edit?: boolean;
   shared_versions?: string | null;
@@ -1460,6 +1461,7 @@ function ProjectFileReading({ file, kind, actions, open }: {
   const [packageUpdates, setPackageUpdates] = useState<PackageUpdate[] | null>(null);
   const [checkingUpdates, setCheckingUpdates] = useState(false);
   const [packageName, setPackageName] = useState("");
+  const [memberPath, setMemberPath] = useState("");
   const [packageVersion, setPackageVersion] = useState("");
   const [planning, setPlanning] = useState(false);
   const [buildChoice, setBuildChoice] = useState("");
@@ -1479,6 +1481,7 @@ function ProjectFileReading({ file, kind, actions, open }: {
     setReading(null);
     setError("");
     setRestoreError("");
+    setMemberPath("");
     setPackageUpdates(null);
     setPackageName("");
     setPackageVersion("");
@@ -1550,29 +1553,47 @@ function ProjectFileReading({ file, kind, actions, open }: {
     const target = update?.manifest ? actions.find(update.manifest.path) : file;
     const manifestHash = update?.manifest?.manifest_hash ?? result.manifest_hash;
     if (!target || target.dir || (update?.manifest && result.shared_versions !== target.path)) return;
-    const popover = panel.current;
-    const choice = sequence.current;
     const name = (update?.name ?? packageName).trim();
     const version = (update?.version ?? packageVersion).trim();
+    if (!name || (kind === "set" && !version)) return;
+    const change = kind === "set" ? {kind, name, version} : {kind, name};
+    await reviewManifestChange(target, manifestHash, "/api/project-packages/plan", {change},
+      kind === "set" ? `Set ${name} to ${version}` : `Remove ${name}`);
+  }
+
+  async function reviewMember(result: ProjectReading, member: string, operation: "add" | "remove") {
+    if (!result.can_edit_members || !member) return;
+    if (operation === "add") {
+      const listed = actions.find(member);
+      if (!listed || listed.dir) return;
+    }
+    await reviewManifestChange(file, result.manifest_hash, "/api/project-members/plan", {member, operation},
+      `${operation === "add" ? "Add" : "Remove"} ${member} ${operation === "add" ? "to" : "from"} ${file.name}`);
+  }
+
+  async function reviewManifestChange(target: FileNode, manifestHash: string | undefined, route: string,
+    operation: Record<string, unknown>, title: string) {
+    const popover = panel.current;
+    const choice = sequence.current;
     if (!popover?.matches(":popover-open") || !actions.current() || !actions.saved(file.path)
-      || !actions.saved(target.path) || !manifestHash || !name || (kind === "set" && !version) || restorePending.current) return;
+      || !actions.saved(target.path) || !manifestHash || restorePending.current) return;
     restorePending.current = true;
     setPlanning(true);
     setRestoreError("");
     const current = () => panel.current === popover && popover.matches(":popover-open")
       && choice === sequence.current && actions.current() && actions.saved(file.path) && actions.saved(target.path);
     try {
-      const proposal = await request<{ workspace_id: string; before: string; after: string }>("POST", "/api/project-packages/plan", {
+      const proposal = await request<{ workspace_id: string; before: string; after: string }>("POST", route, {
         manifest: target.path,
         workspace_id: actions.workspace,
         manifest_hash: manifestHash,
-        change: kind === "set" ? {kind, name, version} : {kind, name},
+        ...operation,
       });
       if (!current() || proposal.workspace_id !== actions.workspace) return;
       const buffer = await actions.acquire(target);
       if (!current() || buffer.text !== proposal.before || buffer.readonly || buffer.resourceDeleted)
         throw new Error("The project changed or is read-only. Reopen the package list before editing.");
-      requestWorkspaceProposal(kind === "set" ? `Set ${name} to ${version}` : `Remove ${name}`, {
+      requestWorkspaceProposal(title, {
         changes: {[documentUri(target.path)]: [{
           range: {start: {line: 0, character: 0}, end: utf16ToPosition(proposal.before, proposal.before.length)},
           newText: proposal.after,
@@ -1644,10 +1665,13 @@ function ProjectFileReading({ file, kind, actions, open }: {
     }
 
     const members = result.members ?? [];
-    if (!members.length) return <p role="status">This manifest declares no projects.</p>;
-    return <>{members.map(path => {
+    const editingDisabled = restoring || planning || !actions.saved(file.path);
+    const candidatePath = memberPath.trim();
+    const candidate = candidatePath ? actions.find(candidatePath) : undefined;
+    return <>{!members.length && <p role="status">This manifest declares no projects.</p>}
+    {members.map(path => {
       const available = actions.find(path);
-      return <button type="button" key={path} disabled={!available || available.dir}
+      return <div key={path}><button type="button" disabled={!available || available.dir}
         title={available && !available.dir ? path : "Project file is absent from Files"}
         onClick={() => {
           if (!actions.current()) return;
@@ -1656,9 +1680,18 @@ function ProjectFileReading({ file, kind, actions, open }: {
             panel.current?.hidePopover();
             open(member);
           }
-        }}>{path}</button>;
+        }}>{path}</button>
+        {result.can_edit_members && <button type="button" disabled={editingDisabled}
+          aria-label={`Review removal of ${path}`} onClick={() => void reviewMember(result, path, "remove")}>Remove…</button>}
+      </div>;
     })}
-      {result.can_build && <>
+      {result.can_edit_members && <div>
+        <label>Existing project path <input value={memberPath} disabled={editingDisabled}
+          onChange={event => setMemberPath(event.target.value)} /></label>
+        <button type="button" disabled={editingDisabled || !candidate || candidate.dir || members.includes(candidatePath)}
+          onClick={() => void reviewMember(result, candidatePath, "add")}>Review add project</button>
+      </div>}
+      {result.can_build && members.length > 0 && <>
         {!!result.configurations?.length && <label>Build configuration <select aria-label="Build configuration" value={buildChoice} disabled={restoring}
           onChange={event => setBuildChoice(event.target.value)}>
           <option value="">Default</option>

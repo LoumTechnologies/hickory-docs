@@ -1295,6 +1295,7 @@ pub(crate) fn router(state: LocalState) -> Router {
         )
         .route("/files", get(api::files))
         .route("/project-members", get(api::project_members))
+        .route("/project-members/plan", post(api::plan_project_membership))
         .route("/project-members/build", post(api::build_project_members))
         .route("/project-members/build-diagnostics", get(api::project_build_diagnostics))
         .route("/project-packages", get(api::project_packages))
