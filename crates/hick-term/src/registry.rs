@@ -71,6 +71,11 @@ impl Terminals {
 
     /// Start a session and keep it.
     pub fn open(&self, spec: SessionSpec) -> Result<Arc<Session>> {
+        self.open_with_env(spec, &[])
+    }
+
+    /// Launch an explicit argv with provider-owned child-only overrides.
+    pub fn open_with_env(&self, spec: SessionSpec, env: &[(String, String)]) -> Result<Arc<Session>> {
         if !spec.cwd.is_dir() {
             bail!(
                 "cannot open a terminal in {}: no such directory. Open a folder that \
@@ -78,7 +83,7 @@ impl Terminals {
                 spec.cwd.display()
             );
         }
-        let session = Session::spawn(Self::allocate_id()?, spec, &self.config)?;
+        let session = Session::spawn_with_env(Self::allocate_id()?, spec, &self.config, env)?;
         self.retain(session.clone());
         Ok(session)
     }

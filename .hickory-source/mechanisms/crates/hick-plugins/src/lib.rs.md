@@ -281,8 +281,21 @@ pub enum PackageEdit {
 pub type PackageRestoreReader =
     fn(&Path, &Path, &str) -> anyhow::Result<Option<(std::path::PathBuf, Vec<ResolvedPackage>)>>;
 
-pub type PackageRestoreCommand =
-    fn(&Path, &Path, &str) -> anyhow::Result<Option<(std::path::PathBuf, Vec<String>)>>;
+/// A provider's argv and child-only environment for a guarded manifest action.
+pub struct ManifestCommand {
+    pub cwd: std::path::PathBuf,
+    pub argv: Vec<String>,
+    pub env: Vec<(String, String)>,
+}
+
+impl From<(std::path::PathBuf, Vec<String>)> for ManifestCommand {
+    fn from((cwd, argv): (std::path::PathBuf, Vec<String>)) -> Self {
+        Self { cwd, argv, env: Vec::new() }
+    }
+}
+
+pub type PackageRestoreCommand = fn(&Path, &Path, &str) -> anyhow::Result<Option<ManifestCommand>>;
+pub type PackageEditPlanner = fn(&Path, &Path, &str, &PackageEdit) -> anyhow::Result<String>;
 
 #[derive(Debug)]
 pub enum Interface {
@@ -310,7 +323,7 @@ pub enum Interface {
         read_restore: fn(&Path) -> Option<PackageRestoreReader>,
         restore_command: PackageRestoreCommand,
         shared_versions: Option<fn(&Path, &Path) -> Option<std::path::PathBuf>>,
-        edit: Option<fn(&Path, &Path, &str, &PackageEdit) -> anyhow::Result<String>>,
+        edit: fn(&Path) -> Option<PackageEditPlanner>,
     },
     /// A scratch command that reads input.txt and prints JSON LSP text edits.
     ImportOrganizer {
@@ -849,7 +862,7 @@ pub fn project_packages(root: &Path, manifest: &Path) -> anyhow::Result<ProjectP
         restore,
         manifest_hash: format!("{:x}", Sha256::digest(source.as_bytes())),
         can_restore,
-        can_edit: edit.is_some(),
+        can_edit: edit(&path).is_some(),
         shared_versions: shared_versions.and_then(|find| find(&root, &path))
             .filter(|path| path.is_file() && path.canonicalize().ok().as_ref() == Some(path))
             .and_then(|path| path.strip_prefix(&root).ok()?.to_str().map(|text| text.replace('\\', "/"))),
@@ -870,11 +883,13 @@ pub fn project_package_edit(
         "The saved project changed. Reopen the package list before reviewing a change.");
     let extension = manifest_extension(&relative);
     let mut readers = project_package_readers(&relative);
-    let Some(Interface::ProjectPackages { edit: Some(edit), .. }) = readers.next() else {
+    let Some(Interface::ProjectPackages { edit, .. }) = readers.next() else {
         anyhow::bail!("No package editor is available for .{extension}");
     };
     anyhow::ensure!(readers.next().is_none(), "Several providers claim .{extension} package editing");
-    let after = edit(&root, &root.join(&relative), &source, change)?;
+    let path = root.join(&relative);
+    let edit = edit(&path).ok_or_else(|| anyhow::anyhow!("No package editor is available for this manifest"))?;
+    let after = edit(&root, &path, &source, change)?;
     anyhow::ensure!(after != source, "The package declaration already has the requested version");
     Ok((source, after))
 }
@@ -885,7 +900,7 @@ pub fn project_package_restore(
     root: &Path,
     manifest: &Path,
     expected_hash: &str,
-) -> anyhow::Result<(std::path::PathBuf, Vec<String>)> {
+) -> anyhow::Result<ManifestCommand> {
     use sha2::{Digest, Sha256};
     let root = root.canonicalize()?;
     let (relative, source) = read_project_manifest(&root, manifest)?;
@@ -900,20 +915,21 @@ pub fn project_package_restore(
     };
     anyhow::ensure!(readers.next().is_none(), "Several providers claim .{extension} package restore");
     let path = root.join(&relative);
-    let (cwd, argv) = restore_command(&root, &path, &source)?
+    let command = restore_command(&root, &path, &source)?
         .ok_or_else(|| anyhow::anyhow!("Choose a project file that supports package restore"))?;
-    anyhow::ensure!(cwd.starts_with(&root) && cwd.is_dir() && cwd.canonicalize()? == cwd && !argv.is_empty(),
+    let cwd = &command.cwd;
+    anyhow::ensure!(cwd.starts_with(&root) && cwd.is_dir() && cwd.canonicalize()? == *cwd && !command.argv.is_empty(),
         "Restore must use a command and an ordinary working directory inside the workspace");
-    Ok((cwd, argv))
+    Ok(command)
 }
 
 fn restore_with_manifest(path: &Path, command: &[&str])
-    -> anyhow::Result<(std::path::PathBuf, Vec<String>)>
+    -> anyhow::Result<ManifestCommand>
 {
     let cwd = path.parent().ok_or_else(|| anyhow::anyhow!("Missing manifest directory"))?.to_owned();
     let mut argv = command.iter().map(|arg| (*arg).to_owned()).collect::<Vec<_>>();
     argv.push(path.to_str().ok_or_else(|| anyhow::anyhow!("The project path is not UTF-8"))?.to_owned());
-    Ok((cwd, argv))
+    Ok((cwd, argv).into())
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize, serde::Serialize)]

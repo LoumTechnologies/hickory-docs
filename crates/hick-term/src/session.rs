@@ -141,6 +141,11 @@ fn now_ms() -> u64 {
 impl Session {
     /// Start a session: open a PTY, spawn the command, and begin reading.
     pub fn spawn(id: String, spec: SessionSpec, config: &TermConfig) -> Result<Arc<Session>> {
+        Self::spawn_with_env(id, spec, config, &[])
+    }
+
+    pub(crate) fn spawn_with_env(id: String, spec: SessionSpec, config: &TermConfig,
+                                 env: &[(String, String)]) -> Result<Arc<Session>> {
         let pty = native_pty_system();
         let pair = pty
             .openpty(PtySize {
@@ -161,6 +166,7 @@ impl Session {
             c
         };
         cmd.cwd(&spec.cwd);
+        for (key, value) in env { cmd.env(key, value); }
         // macOS terminal shells read login profiles, where Homebrew's PATH
         // is commonly installed. Keep explicit argv exactly as requested.
         #[cfg(target_os = "macos")]

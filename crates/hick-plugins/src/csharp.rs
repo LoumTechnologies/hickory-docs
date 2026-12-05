@@ -28,7 +28,7 @@ pub static PLUGIN: Plugin = Plugin {
             read_restore: |path| (!is_central_package_file(path)).then_some(restored_packages),
             restore_command: package_restore_command,
             shared_versions: Some(central_package_file),
-            edit: Some(edit_package_reference),
+            edit: |_| Some(edit_package_reference),
         },
         managed_import_organizer(Some("CS8019")),
         managed_build("*.csproj", "a `hick:file path=\"app/app.csproj\"` block, or `hick ingest` the one `dotnet new` writes"),
@@ -446,7 +446,7 @@ fn central_package_file(root: &std::path::Path, project: &std::path::Path) -> Op
 }
 
 fn package_restore_command(_: &Path, path: &Path, _: &str)
-    -> anyhow::Result<Option<(std::path::PathBuf, Vec<String>)>>
+    -> anyhow::Result<Option<ManifestCommand>>
 {
     if is_central_package_file(path) { return Ok(None) }
     restore_with_manifest(path, &["dotnet", "restore"]).map(Some)
@@ -965,7 +965,7 @@ mod source_scope_tests {
         std::fs::write(&project, "<Project />").unwrap();
         let reading = crate::project_packages(&root, manifest).unwrap();
         assert!(reading.can_restore);
-        let (cwd, argv) = crate::project_package_restore(&root, manifest, &reading.manifest_hash).unwrap();
+        let crate::ManifestCommand { cwd, argv, .. } = crate::project_package_restore(&root, manifest, &reading.manifest_hash).unwrap();
         assert_eq!(cwd, root);
         assert_eq!(argv, ["dotnet", "restore", project.to_str().unwrap()]);
         std::fs::write(project, "<Project> </Project>").unwrap();

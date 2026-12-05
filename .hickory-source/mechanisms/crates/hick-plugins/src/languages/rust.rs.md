@@ -33,7 +33,7 @@ pub static PLUGIN: Plugin = Plugin {
             read_restore: |_| Some(cargo_locked_packages),
             restore_command: |_, path, _| restore_with_manifest(path, &["cargo", "fetch", "--manifest-path"]).map(Some),
             shared_versions: None,
-            edit: Some(edit_cargo_dependency),
+            edit: |_| Some(edit_cargo_dependency),
         },
         Interface::Build {
             recipe: crate::build::Build::Command {
@@ -458,7 +458,7 @@ version = "1.2.3"
         assert_eq!(packages[0].name, "actual");
         assert_eq!(packages[0].version, "1.2.3");
         assert!(packages[0].target.is_none());
-        let (_, argv) = project_package_restore(&root, path, &reading.manifest_hash).unwrap();
+        let crate::ManifestCommand { cwd: _, argv, .. } = project_package_restore(&root, path, &reading.manifest_hash).unwrap();
         assert_eq!(argv, ["cargo", "fetch", "--manifest-path", root.join(path).to_str().unwrap()]);
     }
 }

@@ -63,7 +63,7 @@ pub static PLUGIN: Plugin = Plugin {
             read_restore: |_| Some(npm_locked_packages),
             restore_command: npm_restore_command,
             shared_versions: None,
-            edit: Some(edit_npm_dependency),
+            edit: |_| Some(edit_npm_dependency),
         },
         Interface::TypedClient {
             languages: &["typescript"],
@@ -153,7 +153,7 @@ fn npm_declarations(_: &Path, source: &str) -> anyhow::Result<Vec<ProjectPackage
 }
 
 fn npm_restore_command(root: &Path, manifest: &Path, source: &str)
-    -> anyhow::Result<Option<(std::path::PathBuf, Vec<String>)>>
+    -> anyhow::Result<Option<ManifestCommand>>
 {
     use anyhow::Context;
     use hick_project_env::{Provider, providers::node};
@@ -172,7 +172,7 @@ fn npm_restore_command(root: &Path, manifest: &Path, source: &str)
     let prefix = cwd.to_str().context("The npm project directory is not UTF-8")?;
     let argv = ["npm", "install", "--prefix", prefix, "--global=false", "--ignore-scripts", "--no-audit", "--no-fund"]
         .into_iter().map(str::to_owned).collect();
-    Ok(Some((cwd.to_owned(), argv)))
+    Ok(Some((cwd.to_owned(), argv).into()))
 }
 
 fn npm_locked_packages(root: &Path, manifest: &Path, source: &str)
@@ -416,7 +416,7 @@ mod npm_package_tests {
         std::fs::write(root.join(manifest), source).unwrap();
         let inventory = project_packages(&root, manifest).unwrap();
         assert!(inventory.can_restore);
-        let (cwd, argv) = project_package_restore(&root, manifest, &inventory.manifest_hash).unwrap();
+        let ManifestCommand { cwd, argv, .. } = project_package_restore(&root, manifest, &inventory.manifest_hash).unwrap();
         assert_eq!(cwd, dir);
         assert_eq!(argv, ["npm", "install", "--prefix", dir.to_str().unwrap(), "--global=false",
                           "--ignore-scripts", "--no-audit", "--no-fund"]);

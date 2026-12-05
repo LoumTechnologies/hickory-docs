@@ -1053,7 +1053,7 @@ pub async fn build_project_members(
         .await.map_err(|error| ApiError::internal(error.to_string()))?;
     let store = state.build_sources.clone();
     let result = start_manifest_command(state, guard, "Build", |root, manifest, hash| {
-        hick_plugins::project_members_build(root, manifest, hash, request.configuration.as_ref())
+        hick_plugins::project_members_build(root, manifest, hash, request.configuration.as_ref()).map(Into::into)
     })?;
     if let Some(id) = result.0["id"].as_str() {
         let mut store = store.lock().expect("build source lock");
@@ -1116,7 +1116,7 @@ pub async fn project_build_diagnostics(
 
 fn start_manifest_command(
     state: LocalState, request: GuardedManifestCommand, action: &str,
-    plan: impl FnOnce(&std::path::Path, &std::path::Path, &str) -> anyhow::Result<(std::path::PathBuf, Vec<String>)>,
+    plan: impl FnOnce(&std::path::Path, &std::path::Path, &str) -> anyhow::Result<hick_plugins::ManifestCommand>,
 ) -> ApiResult<Json<Value>> {
     let root = state.index.root().to_path_buf();
     let workspace = state.resource_root.check(&root).map_err(ApiError::conflict)?;
@@ -1124,13 +1124,13 @@ fn start_manifest_command(
         return Err(ApiError::conflict("The workspace changed. Reopen the manifest action."));
     }
     hick_lang::validate_project_path(&request.manifest).map_err(ApiError::bad_request)?;
-    let (cwd, argv) = plan(&root, std::path::Path::new(&request.manifest), &request.manifest_hash)
+    let hick_plugins::ManifestCommand { cwd, argv, env } = plan(&root, std::path::Path::new(&request.manifest), &request.manifest_hash)
         .map_err(|error| ApiError::conflict(format!("{error:#}")))?;
     if state.resource_root.check(&root).map_err(ApiError::conflict)? != workspace {
         return Err(ApiError::conflict("The workspace changed before starting the command."));
     }
     let title = format!("{action} · {}", request.manifest);
-    let session = state.terminals.open(hick_term::SessionSpec { title, cwd, argv, monitor: false })
+    let session = state.terminals.open_with_env(hick_term::SessionSpec { title, cwd, argv, monitor: false }, &env)
         .map_err(|error| ApiError::unprocessable(format!("{error:#}")))?;
     Ok(Json(json!(session.summary())))
 }

@@ -23,12 +23,12 @@ pub static PLUGIN: Plugin = Plugin {
         },
         Interface::ProjectPackages {
             extensions: &[],
-            file_names: &["go.mod"],
-            read: go_module_declarations,
+            file_names: &["go.mod", "go.work"],
+            read: go_packages,
             read_restore: |_| None,
-            restore_command: go_module_download,
+            restore_command: go_download,
             shared_versions: None,
-            edit: Some(edit_go_requirement),
+            edit: |path| (!is_go_workspace(path)).then_some(edit_go_requirement),
         },
         Interface::TypedClient {
             languages: &["go"],
@@ -309,7 +309,7 @@ and adjacent checksum file can change as part of the explicit Terminal action.
 
 <storycode:copy id="go-package-download">
 fn go_module_download(_: &Path, manifest: &Path, _: &str)
-    -> anyhow::Result<Option<(std::path::PathBuf, Vec<String>)>>
+    -> anyhow::Result<Option<ManifestCommand>>
 {
     use anyhow::Context;
     let cwd = manifest.parent().context("Missing Go module directory")?;
@@ -321,7 +321,82 @@ fn go_module_download(_: &Path, manifest: &Path, _: &str)
     anyhow::ensure!(!cwd.join("go.sum").symlink_metadata().is_ok_and(|metadata| metadata.is_symlink()),
         "Go module download cannot use a linked go.sum");
     let manifest = manifest.to_str().context("The Go manifest path is not UTF-8")?;
-    Ok(Some((cwd.to_owned(), vec!["go".into(), "mod".into(), "download".into(), format!("-modfile={manifest}")])))
+    Ok(Some((cwd.to_owned(), vec!["go".into(), "mod".into(), "download".into(), format!("-modfile={manifest}")]).into()))
+}
+</storycode:copy>
+
+### Restore modules from a selected Go workspace
+
+A saved go.work lists local workspace modules. Check that every used module
+has a manifest inside the open folder before starting the download. Pass the
+exact inspected workspace file to Go through the terminal child's environment.
+The engine's environment and ordinary terminal launches keep their existing
+settings. The explicit download can populate the cache and workspace checksums.
+
+<storycode:copy id="go-workspace-package-download">
+fn is_go_workspace(path: &Path) -> bool {
+    path.file_name().is_some_and(|name| name == "go.work")
+}
+
+fn go_packages(path: &Path, source: &str) -> anyhow::Result<Vec<ProjectPackage>> {
+    if is_go_workspace(path) { go_workspace_packages(path, source) } else { go_module_declarations(path, source) }
+}
+
+fn go_download(root: &Path, path: &Path, source: &str) -> anyhow::Result<Option<ManifestCommand>> {
+    if is_go_workspace(path) { go_workspace_download(root, path, source) } else { go_module_download(root, path, source) }
+}
+
+fn go_workspace_members(source: &str) -> anyhow::Result<Vec<String>> {
+    let mut members = Vec::new();
+    let mut block = None;
+    for line in source.trim_start_matches('\u{feff}').lines() {
+        let (tokens, _) = go_module_line(line)?;
+        let Some(first) = tokens.first() else { continue };
+        let head = &line[first.clone()];
+        if head == ")" {
+            anyhow::ensure!(block.take().is_some() && tokens.len() == 1, "Unexpected Go workspace block end");
+        } else if block.is_none() && tokens.get(1).is_some_and(|token| &line[token.clone()] == "(") {
+            anyhow::ensure!(tokens.len() == 2, "Invalid Go workspace block start");
+            block = Some(head);
+        } else if block.unwrap_or(head) == "use" {
+            let args = if block.is_some() { &tokens[..] } else { &tokens[1..] };
+            anyhow::ensure!(args.len() == 1 && members.len() < 4096, "Invalid Go workspace module list");
+            members.push(go_module_value(&line[args[0].clone()])?);
+        }
+    }
+    anyhow::ensure!(block.is_none(), "Incomplete Go workspace block");
+    Ok(members)
+}
+
+fn go_workspace_packages(_: &Path, source: &str) -> anyhow::Result<Vec<ProjectPackage>> {
+    Ok(go_workspace_members(source)?.into_iter().map(|name| ProjectPackage {
+        name, requirement: None, conditions: vec!["Workspace module".into()],
+    }).collect())
+}
+
+fn go_workspace_download(root: &Path, manifest: &Path, source: &str)
+    -> anyhow::Result<Option<ManifestCommand>>
+{
+    use anyhow::Context;
+    let cwd = manifest.parent().context("Missing Go workspace directory")?;
+    let members = go_workspace_members(source)?;
+    if members.is_empty() { return Ok(None); }
+    for member in members {
+        let directory = cwd.join(&member).canonicalize()
+            .with_context(|| format!("Go workspace module is unavailable: {member}"))?;
+        let module = directory.join("go.mod");
+        anyhow::ensure!(directory.starts_with(root) && module.is_file() && module.canonicalize()? == module,
+            "Go workspace module must have an ordinary go.mod inside the workspace: {member}");
+    }
+    let sum = cwd.join("go.work.sum");
+    anyhow::ensure!(!sum.symlink_metadata().is_ok_and(|metadata| metadata.is_symlink()),
+        "Go workspace download cannot use a linked go.work.sum");
+    let workfile = manifest.to_str().context("The Go workspace path is not UTF-8")?;
+    Ok(Some(ManifestCommand {
+        cwd: cwd.to_owned(),
+        argv: ["go", "mod", "download"].into_iter().map(str::to_owned).collect(),
+        env: vec![("GOWORK".into(), workfile.into())],
+    }))
 }
 </storycode:copy>
 
@@ -345,7 +420,7 @@ mod go_package_tests {
         std::fs::write(root.join(manifest), source).unwrap();
         let reading = project_packages(&root, manifest).unwrap();
         assert!(reading.can_restore);
-        let (folder, argv) = project_package_restore(&root, manifest, &reading.manifest_hash).unwrap();
+        let ManifestCommand { cwd: folder, argv, .. } = project_package_restore(&root, manifest, &reading.manifest_hash).unwrap();
         assert_eq!(folder, cwd);
         assert_eq!(&argv[..3], ["go", "mod", "download"]);
         assert_eq!(argv[3], format!("-modfile={}", root.join(manifest).display()));
@@ -355,6 +430,36 @@ mod go_package_tests {
         std::fs::write(root.join(manifest), source).unwrap();
         std::fs::write(root.join("go.work"), "go 1.24.0\n").unwrap();
         assert!(!project_packages(&cwd, Path::new("go.mod")).unwrap().can_restore);
+        assert!(project_package_restore(&root, manifest, &reading.manifest_hash).is_err());
+    }
+
+    #[test]
+    fn go_workspace_download_binds_the_inspected_file_and_rejects_external_members() {
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path().canonicalize().unwrap().join("project");
+        let outside = root.parent().unwrap().join("outside");
+        let member = root.join("module with spaces");
+        std::fs::create_dir_all(&member).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        for directory in [&member, &outside] {
+            std::fs::write(directory.join("go.mod"), "module example.com/demo\n").unwrap();
+        }
+        let manifest = Path::new("go.work");
+        let source = "go 1.24.0\nuse (\n    \"./module with spaces\"\n)\n";
+        std::fs::write(root.join(manifest), source).unwrap();
+        let reading = project_packages(&root, manifest).unwrap();
+        assert!(reading.can_restore);
+        assert!(!reading.can_edit);
+        assert_eq!(reading.packages[0].name, "./module with spaces");
+        let command = project_package_restore(&root, manifest, &reading.manifest_hash).unwrap();
+        assert_eq!(command.cwd, root);
+        assert_eq!(command.argv, ["go", "mod", "download"]);
+        assert_eq!(command.env, [("GOWORK".to_owned(), root.join(manifest).to_str().unwrap().to_owned())]);
+        assert!(!root.join("go.work.sum").exists());
+        std::fs::write(root.join(manifest), "go 1.24.0\nuse ../outside\n").unwrap();
+        let next = project_packages(&root, manifest).unwrap();
+        assert!(!next.can_restore);
+        assert!(project_package_restore(&root, manifest, &next.manifest_hash).is_err());
         assert!(project_package_restore(&root, manifest, &reading.manifest_hash).is_err());
     }
 
@@ -399,6 +504,6 @@ mod go_package_tests {
 }
 </storycode:copy>
 
-<storycode:file path="crates/hick-plugins/src/languages/go.rs"><storycode:paste select="#f-9b16480d1289-PLUGIN"/><storycode:paste select="#f-9b16480d1289-test_command"/><storycode:paste select="#go-package-reading"/><storycode:paste select="#go-package-edit"/><storycode:paste select="#go-package-download"/><storycode:paste select="#go-package-tests"/></storycode:file>
+<storycode:file path="crates/hick-plugins/src/languages/go.rs"><storycode:paste select="#f-9b16480d1289-PLUGIN"/><storycode:paste select="#f-9b16480d1289-test_command"/><storycode:paste select="#go-package-reading"/><storycode:paste select="#go-package-edit"/><storycode:paste select="#go-package-download"/><storycode:paste select="#go-workspace-package-download"/><storycode:paste select="#go-package-tests"/></storycode:file>
 
 </storycode:doc>

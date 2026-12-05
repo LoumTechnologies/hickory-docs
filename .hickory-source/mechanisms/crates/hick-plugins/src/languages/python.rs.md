@@ -54,7 +54,7 @@ pub static PLUGIN: Plugin = Plugin {
             read_restore: |_| Some(uv_locked_packages),
             restore_command: uv_restore_command,
             shared_versions: None,
-            edit: Some(edit_pyproject_dependency),
+            edit: |_| Some(edit_pyproject_dependency),
         },
         Interface::RuntimeObservation {
             provider: "cpython-hooks-v1",
@@ -486,7 +486,7 @@ declaration reading without a restore action.
 
 <storycode:copy id="python-uv-package-restore">
 fn uv_restore_command(root: &Path, manifest: &Path, _: &str)
-    -> anyhow::Result<Option<(std::path::PathBuf, Vec<String>)>>
+    -> anyhow::Result<Option<ManifestCommand>>
 {
     use anyhow::Context;
     use hick_project_env::providers::uv;
@@ -505,7 +505,7 @@ fn uv_restore_command(root: &Path, manifest: &Path, _: &str)
     let project = folder.to_str().context("The uv project path is not UTF-8")?;
     let argv = ["uv", "sync", "--inexact", "--no-active", "--project", project]
         .into_iter().map(str::to_owned).collect();
-    Ok(Some((folder.to_owned(), argv)))
+    Ok(Some((folder.to_owned(), argv).into()))
 }
 </storycode:copy>
 
@@ -720,7 +720,7 @@ package = false
         let reading = project_packages(&root, manifest).unwrap();
         let hash = &reading.manifest_hash;
         assert!(reading.can_restore);
-        let (cwd, argv) = project_package_restore(&root, manifest, hash).unwrap();
+        let ManifestCommand { cwd, argv, .. } = project_package_restore(&root, manifest, hash).unwrap();
         assert_eq!(cwd, folder);
         assert_eq!(argv, ["uv", "sync", "--inexact", "--no-active", "--project", folder.to_str().unwrap()]);
         assert!(!folder.join("uv.lock").exists());
