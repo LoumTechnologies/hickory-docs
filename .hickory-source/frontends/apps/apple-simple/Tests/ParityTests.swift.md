@@ -58,6 +58,8 @@ host still receives exact buffer text with an explicit empty model reading scope
 
 The package wire fixture gives a dependency three candidate identities.
 Only the row with both the parent's target and the edge's source is a match.
+The restore fixture checks that an inspected guard can be sent only for its
+own workspace and a restorable saved manifest.
 
 <ui:copy id="simple-7d7b2a4b09-0">
 // Contract: .hickory-source/frontends/contract.md
@@ -70,6 +72,24 @@ import WebKit
 @testable import HickorySimple
 
 final class ParityTests: XCTestCase {
+    func testSavedPackageRestoreUsesTheInspectedManifestGuard() throws {
+        let workspace = "workspace"
+        let manifest = "nested/My App.csproj"
+        let hash = String(repeating: "a", count: 64)
+        func decode(hash: String, canRestore: Bool) throws -> NativePackageReading {
+            let data = try JSONSerialization.data(withJSONObject: [
+                "workspace_id": workspace, "manifest_hash": hash, "can_restore": canRestore, "packages": [String]()
+            ])
+            return try JSONDecoder().decode(NativePackageReading.self, from: data)
+        }
+        let reading = try decode(hash: hash, canRestore: true)
+        XCTAssertEqual(try reading.restoreRequest(manifest: manifest, workspace: workspace),
+                       ["manifest": manifest, "workspace_id": workspace, "manifest_hash": hash])
+        XCTAssertThrowsError(try reading.restoreRequest(manifest: manifest, workspace: "other"))
+        XCTAssertThrowsError(try decode(hash: hash, canRestore: false).restoreRequest(manifest: manifest, workspace: workspace))
+        XCTAssertThrowsError(try decode(hash: "invalid", canRestore: true).restoreRequest(manifest: manifest, workspace: workspace))
+    }
+
     func testSavedPackageEdgesKeepTargetAndSourceIdentity() throws {
         let wire = Data("""
         {"workspace_id":"workspace","packages":[{"name":"Root","requirement":"1","conditions":[]}],

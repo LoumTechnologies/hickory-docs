@@ -53,6 +53,22 @@ struct NativePackageReading: Decodable {
     let workspace_id: String
     let packages: [Declaration]
     let restore: Restore?
+    let manifest_hash: String?
+    let can_restore: Bool?
+
+    var restoreHash: String? {
+        guard can_restore == true, let manifest_hash, manifest_hash.utf8.count == 64,
+              manifest_hash.range(of: "^[0-9a-f]{64}$", options: .regularExpression) != nil else { return nil }
+        return manifest_hash
+    }
+
+    func restoreRequest(manifest: String, workspace: String) throws -> [String: String] {
+        guard exactUTF8(workspace_id, workspace) else {
+            throw EngineError(message: "The workspace changed. Reopen Packages.")
+        }
+        guard let restoreHash else { throw EngineError(message: "Restore is unavailable for this saved manifest.") }
+        return ["manifest": manifest, "workspace_id": workspace, "manifest_hash": restoreHash]
+    }
 }
 
 struct FileTree: Decodable { var root: String; var root_path: String? = nil; var workspace_id: String? = nil; var tree: [FileNode] }
@@ -256,6 +272,16 @@ struct Engine {
             throw EngineError(message: "The workspace changed. Reopen Packages.")
         }
         return reading
+    }
+
+    func restoreProjectPackages(_ path: String, workspace: String, reading: NativePackageReading) async throws -> String {
+        let body = try reading.restoreRequest(manifest: path, workspace: workspace)
+        let terminal: TerminalOpened = try await request("POST", "/api/project-packages/restore", body: body)
+        guard terminal.id.utf8.count == 37,
+              terminal.id.range(of: "^term-[0-9a-f]{32}$", options: .regularExpression) != nil else {
+            throw EngineError(message: "The restore response had no valid terminal.")
+        }
+        return terminal.id
     }
 
     func file(_ file: FileNode) async throws -> FileText {

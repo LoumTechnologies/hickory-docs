@@ -2076,7 +2076,10 @@ SwiftUI keeps its native disclosure and buttons. A noninteractive overlay occupi
 Manifest rows host package inspection beside the file button. Opening the
 popover requests the saved workspace inventory independently of file opening.
 Bind the result to the session, workspace and source navigation epoch so a
-late reply cannot describe the same row in a newly opened workspace.
+late reply cannot describe the same row in a newly opened workspace. Restore
+submits the inspected manifest hash once per explicit action. The row owns
+the pending state across popover dismissal, and a confirmed terminal is
+adopted only while the originating workspace is still open.
 
 <ui:copy id="simple-apple-file-rows">
 struct FileRows: View {
@@ -2115,6 +2118,7 @@ struct FileRows: View {
                         .accessibilityIdentifier(node.path)
                         if node.project_packages == true {
                             FilePackagesButton(node: node, workspace: workspace)
+                                .id(workspace.sourceNavigationEpoch)
                         }
                     }
                 }
@@ -2140,24 +2144,65 @@ private struct FilePackagesButton: View {
     let node: FileNode
     let workspace: Workspace
     @State private var open = false
+    @State private var restorePending = false
+    @State private var restoreAttempted = false
+    @State private var restoreError: String?
 
     var body: some View {
-        Button { open = true } label: { Image(systemName: "shippingbox") }
+        Button {
+            restoreAttempted = false
+            open = true
+        } label: { Image(systemName: "shippingbox") }
             .buttonStyle(.plain)
             .help("Packages in \(node.name)")
             .accessibilityLabel("Packages in \(node.name)")
             .disabled(workspace.engine == nil || workspace.sourceWorkspaceID == nil)
             .popover(isPresented: $open) {
-                FilePackageReading(node: node, workspace: workspace)
-                    .id(workspace.sourceNavigationEpoch)
+                FilePackageReading(node: node, workspace: workspace,
+                                   restorePending: restorePending,
+                                   restoreAttempted: restoreAttempted,
+                                   restoreError: restoreError,
+                                   restore: restore)
                     .presentationCompactAdaptation(.popover)
             }
+    }
+
+    @MainActor private func restore(_ reading: NativePackageReading) {
+        guard !restorePending, !restoreAttempted, let engine = workspace.engine,
+              let identity = workspace.sourceWorkspaceID, exactUTF8(reading.workspace_id, identity) else { return }
+        let epoch = workspace.sourceNavigationEpoch
+        restorePending = true
+        restoreAttempted = true
+        restoreError = nil
+        Task { @MainActor in
+            defer { restorePending = false }
+            func isCurrent() -> Bool {
+                workspace.engine?.session === engine.session
+                    && workspace.sourceNavigationEpoch == epoch && exactUTF8(workspace.sourceWorkspaceID, identity)
+            }
+            guard isCurrent() else { return }
+            do {
+                let id = try await engine.restoreProjectPackages(node.path, workspace: identity, reading: reading)
+                guard isCurrent() else { return }
+                workspace.terminal.id = id
+                workspace.terminal.error = ""
+                workspace.showUtility(.terminal)
+                open = false
+            } catch {
+                guard isCurrent() else { return }
+                restoreError = error.localizedDescription
+            }
+        }
     }
 }
 
 private struct FilePackageReading: View {
     let node: FileNode
     let workspace: Workspace
+    let restorePending: Bool
+    let restoreAttempted: Bool
+    let restoreError: String?
+    let restore: (NativePackageReading) -> Void
     @State private var reading: NativePackageReading?
     @State private var failure: String?
     @State private var query = ""
@@ -2167,6 +2212,11 @@ private struct FilePackageReading: View {
         VStack(alignment: .leading) {
             Text(node.name).font(.headline)
             if let reading {
+                if reading.restoreHash != nil {
+                    Button(restorePending ? "Starting restore…" : "Restore packages") { restore(reading) }
+                        .disabled(restorePending || restoreAttempted)
+                    if let restoreError { Text(restoreError).font(.caption) }
+                }
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: 6) {
                         DisclosureGroup("Declared packages (\(reading.packages.count))") {
