@@ -40,7 +40,7 @@ pub static PLUGIN: Plugin = Plugin {
             read: go_packages,
             read_restore: |_| Some(go_vendored_packages),
             restore_command: go_download,
-            check_updates: None,
+            check_updates: Some(go_check_updates),
             shared_versions: None,
             edit: |path| (!is_go_workspace(path)).then_some(edit_go_requirement),
         },
@@ -522,6 +522,11 @@ exact inspected workspace file to Go through the terminal child's environment.
 The engine's environment and ordinary terminal launches keep their existing
 settings. The explicit download can populate the cache and workspace checksums.
 
+The update check pins the same workfile and reads its selected module graph.
+For a selected `go.mod`, use standalone mode and pass its exact path as the
+module file. The module-list update mode reports available versions through
+Terminal while leaving module declarations and checksums alone.
+
 The Projects action reads Go's authored module paths without calling the
 toolchain. Build and Rebuild pin the selected workfile in `GOWORK` and
 supplies package patterns for every admitted module. A standalone module
@@ -540,6 +545,32 @@ fn go_packages(path: &Path, source: &str) -> anyhow::Result<Vec<ProjectPackage>>
 
 fn go_download(root: &Path, path: &Path, source: &str) -> anyhow::Result<Option<ManifestCommand>> {
     if is_go_workspace(path) { go_workspace_download(root, path, source) } else { go_module_download(root, path, source) }
+}
+
+fn go_check_updates(root: &Path, manifest: &Path, source: &str)
+    -> anyhow::Result<Option<ManifestCommand>>
+{
+    use anyhow::Context;
+    let cwd = manifest.parent().context("Missing Go manifest directory")?;
+    let path = manifest.to_str().context("The Go manifest path is not UTF-8")?;
+    let mut argv = vec!["go".into(), "list".into(), "-m".into(), "-u".into(), "-mod=readonly".into()];
+    let workfile = if is_go_workspace(manifest) {
+        let members = go_workspace_members(source)?;
+        if members.is_empty() { return Ok(None); }
+        let modules = go_workspace_manifests(root, cwd, members)?;
+        for checksum in modules.iter().map(|path| path.with_file_name("go.sum")).chain([cwd.join("go.work.sum")]) {
+            anyhow::ensure!(!checksum.symlink_metadata().is_ok_and(|metadata| metadata.is_symlink()),
+                "Go update checks cannot use a linked checksum file");
+        }
+        path
+    } else {
+        anyhow::ensure!(!cwd.join("go.sum").symlink_metadata().is_ok_and(|metadata| metadata.is_symlink()),
+            "Go update checks cannot use a linked go.sum");
+        argv.push(format!("-modfile={path}"));
+        "off"
+    };
+    argv.push("all".into());
+    Ok(Some(ManifestCommand { cwd: cwd.to_owned(), argv, env: vec![("GOWORK".into(), workfile.into())] }))
 }
 
 fn go_project_members(path: &Path, source: &str) -> anyhow::Result<Vec<String>> {
@@ -829,12 +860,27 @@ mod go_package_tests {
         assert_eq!(command.cwd, root);
         assert_eq!(command.argv, ["go", "mod", "download"]);
         assert_eq!(command.env, [("GOWORK".to_owned(), root.join(manifest).to_str().unwrap().to_owned())]);
+        assert!(reading.can_check_updates);
+        let updates = project_package_check_updates(&root, manifest, &reading.manifest_hash).unwrap();
+        assert_eq!(updates.cwd, root);
+        assert_eq!(updates.argv, ["go", "list", "-m", "-u", "-mod=readonly", "all"]);
+        assert_eq!(updates.env, command.env);
+        let member_manifest = Path::new("module with spaces/go.mod");
+        let member_reading = project_packages(&root, member_manifest).unwrap();
+        assert!(member_reading.can_check_updates && !member_reading.can_restore);
+        let updates = project_package_check_updates(&root, member_manifest, &member_reading.manifest_hash).unwrap();
+        assert_eq!(updates.cwd, member);
+        assert_eq!(updates.argv[5], format!("-modfile={}", root.join(member_manifest).display()));
+        assert_eq!(updates.env, [("GOWORK".into(), "off".into())]);
         assert!(!root.join("go.work.sum").exists());
         std::fs::write(root.join(manifest), "go 1.24.0\nuse ../outside\n").unwrap();
         let next = project_packages(&root, manifest).unwrap();
         assert!(!next.can_restore);
         assert!(project_package_restore(&root, manifest, &next.manifest_hash).is_err());
         assert!(project_package_restore(&root, manifest, &reading.manifest_hash).is_err());
+        assert!(!next.can_check_updates);
+        assert!(project_package_check_updates(&root, manifest, &next.manifest_hash).is_err());
+        assert!(project_package_check_updates(&root, manifest, &reading.manifest_hash).is_err());
     }
 
     #[test]

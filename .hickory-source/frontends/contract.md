@@ -220,6 +220,12 @@ locked dependency tree with newer index versions in Terminal. A workspace
 member checks its own tree. The action requires the saved lockfile to
 remain valid and does not install a Python environment.
 
+Go offers **Check for package updates** on `go.mod` and `go.work`. The
+report uses either the selected standalone module or the inspected workspace
+graph and reports available updates in Terminal. The check does not update
+module declarations or checksum files.
+
+
 
 
 Development launches expose the running UI's build commit under View, or Panes on macOS.
