@@ -43,6 +43,7 @@ import Darwin
         let buffer=DocumentBuffer(file:FileNode(name:"main.py",path:"main.py",dir:false),text:FileText(path:"main.py",content:"value = 41\n",hash:"loaded"));var sent:[[String:Any]]=[];debug.emitForTest={sent.append($0)}
         await debug.prepare(buffer);let start=try XCTUnwrap(sent.first{$0["op"] as? String=="start"}),selection=try XCTUnwrap(start["profile"] as? [String:Any]);XCTAssertEqual(selection["id"] as? String,"external");XCTAssertEqual(selection["fingerprint"] as? String,String(repeating:"a",count:64));XCTAssertNil(start["attach"]);XCTAssertNil(start["arguments"]);XCTAssertNil(start["program"]);XCTAssertTrue(debug.attachReading!.contains("source revision unverified"));XCTAssertEqual(buffer.text,"value = 41\n")
         debug.receive(["event":"started","doc": start["doc"]!, "request_id":start["request_id"]!, "session":"external-session","source_hash":NSNull(),"can_pause":true])
+        XCTAssertFalse(debug.canRestart)
         XCTAssertTrue(debug.canPause)
         debug.pause(); debug.pause()
         let pauses = sent.filter{$0["op"] as? String == "pause"}
@@ -65,6 +66,54 @@ import Darwin
         let buffer=DocumentBuffer(file:FileNode(name:"main.py",path:"main.py",dir:false),text:FileText(path:"main.py",content:"value = 41\n",hash:"loaded"));var sent:[[String:Any]]=[];debug.emitForTest={sent.append($0)}
         await debug.prepare(buffer);XCTAssertEqual((sent.first?["profile"] as? [String:Any])?["id"] as? String,"app:main.py");XCTAssertNil(debug.attachReading)
         debug.close();sent=[];await debug.prepare(buffer,chooseProfile:true);XCTAssertTrue(sent.isEmpty);XCTAssertEqual(debug.profiles.count,2);debug.launch(try XCTUnwrap(debug.profiles.first{$0.attach != nil}));XCTAssertEqual((sent.first?["profile"] as? [String:Any])?["id"] as? String,"external");XCTAssertTrue(debug.attachReading?.contains("loopback port 5678")==true)
+    }
+    func testOwnedProgramRestartsAfterItsSessionEnds() async throws {
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [ResponseProtocol.self]
+        let debug = NativeDebugger(engine: try Engine(address: "http://attach.invalid", session: URLSession(configuration: configuration)))
+        defer { debug.close(); ResponseProtocol.beforeResponse = nil; ResponseProtocol.responsesByPath = [:] }
+        ResponseProtocol.status = 200
+        ResponseProtocol.beforeResponse = nil
+        ResponseProtocol.responsesByPath = [:]
+        ResponseProtocol.response = try JSONSerialization.data(withJSONObject: [
+            "debug_protocol": 3, "fingerprint": String(repeating: "c", count: 64), "viewed": "main.py",
+            "profiles": [["id": "app:main.py", "name": "App", "program": "main.py", "can_debug": true]]
+        ])
+        let buffer = DocumentBuffer(file: FileNode(name: "main.py", path: "main.py", dir: false),
+                                    text: FileText(path: "main.py", content: "value = 41\n", hash: "loaded"))
+        var sent: [[String: Any]] = []
+        debug.emitForTest = { sent.append($0) }
+        debug.toggle(buffer, line: 0)
+        await debug.prepare(buffer, program: "main.py")
+        func starts() -> [[String: Any]] { sent.filter { $0["op"] as? String == "start" } }
+        func started(_ session: String) throws {
+            let start = try XCTUnwrap(starts().last)
+            debug.receive(["event": "started", "doc": try XCTUnwrap(start["doc"]),
+                           "request_id": try XCTUnwrap(start["request_id"]), "session": session,
+                           "source_hash": try XCTUnwrap(start["source_hash"])])
+        }
+
+        try started("first")
+        XCTAssertTrue(debug.canRestart)
+        debug.restart()
+        XCTAssertEqual(debug.status, "stopping")
+        XCTAssertEqual(sent.last?["session"] as? String, "first")
+        debug.receive(["event": "ended", "session": "unrelated"])
+        XCTAssertEqual(starts().count, 1)
+        debug.receive(["event": "ended", "session": "first"])
+        XCTAssertEqual(starts().count, 2)
+        let first = try XCTUnwrap(starts().first), replacement = try XCTUnwrap(starts().last)
+        for key in ["doc", "program", "profile", "breakpoints", "source_hash"] {
+            XCTAssertEqual(try XCTUnwrap(first[key] as? NSObject), try XCTUnwrap(replacement[key] as? NSObject), key)
+        }
+        XCTAssertEqual((replacement["breakpoints"] as? [[String: Any]])?.first?["line"] as? Int, 0)
+        XCTAssertNotEqual(first["request_id"] as? String, replacement["request_id"] as? String)
+        try started("replacement")
+        debug.restart()
+        debug.stop()
+        debug.receive(["event": "ended", "session": "replacement"])
+        XCTAssertEqual(debug.status, "finished")
+        XCTAssertEqual(starts().count, 2)
     }
     func testProtocolNumericAliasRefusesBeforeAnyStart()async throws {
         let configuration=URLSessionConfiguration.ephemeral;configuration.protocolClasses=[ResponseProtocol.self];let debug=NativeDebugger(engine:try Engine(address:"http://attach.invalid",session:URLSession(configuration:configuration)))

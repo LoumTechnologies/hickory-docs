@@ -7069,6 +7069,9 @@ struct NativeDebugInspector: View, Identifiable {
                     Button(debug.pausePending ? "Pausing" : "Pause", systemImage: "pause.fill") { debug.pause() }
                         .disabled(!debug.canPause)
                 }
+                if showsSession, debug.canRestart {
+                    Button("Restart", systemImage: "arrow.clockwise") { debug.restart() }
+                }
                 if showsSession, debug.active {
                     Button(debug.attachReading == nil ? "Stop" : "Detach", systemImage: "stop.fill") { debug.stop() }
                 }

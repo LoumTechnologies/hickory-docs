@@ -1219,6 +1219,16 @@ private struct NativeDebugFrameVariables:Decodable {
     private var topVariables: [[String: Any]] = []
     private var stopPending = false
     private var pendingLaunch:NativeDebugLaunch?
+    private var retainedProgramProfile: NativeDebugProfile?
+    private var restartSession: String?
+    var canRestart: Bool {
+        guard sessionID != nil, status == "paused" || status == "running",
+              retainedProgramProfile != nil, attachReading == nil, recordedLaunch == nil,
+              let buffer = launchBuffer else { return false }
+        return preparationNamespace == sourceNamespace
+            && buffer.startupObservation == nil && !buffer.resourceDeleted && !buffer.dirty && !buffer.saving
+            && exactUTF8(buffer.file.path, owner) && exactUTF8(buffer.text, launchSource)
+    }
     private var pendingSourceTest:(plan:SourceTestDebugPlan,facts:SourceTestScan,current:()->Bool,admitted:(String)->Void,rejected:(String)->Void,outcome:(String,String,Int?)->Void)?
     private var sourceTestDeadline:Task<Void,Never>?
     private var sourceTestPreparing=false
@@ -1526,13 +1536,21 @@ private struct NativeDebugFrameVariables:Decodable {
     }
 
     func launch(_ profile: NativeDebugProfile) {
+        launch(profile, restarting: false)
+    }
+    private func launch(_ profile: NativeDebugProfile, restarting: Bool) {
         guard let catalog else{message="Resolve a current scoped launch profile before Debug. No Start command was sent.";return}
         guard compatibleDebugger(catalog) else{return}
-        guard let buffer = launchBuffer, profiles.contains(where: { exactUTF8($0.id,profile.id) && exactUTF8($0.program,profile.program) }),
+        let selected = restarting ? retainedProgramProfile : profiles.first {
+            exactUTF8($0.id, profile.id) && exactUTF8($0.program, profile.program)
+        }
+        guard let selected, exactUTF8(selected.id, profile.id), exactUTF8(selected.program, profile.program),
+              let buffer = launchBuffer, !restarting || buffer.startupObservation == nil,
               preparationNamespace==sourceNamespace,!buffer.resourceDeleted,exactUTF8(buffer.file.path,owner),exactUTF8(buffer.text,launchSource), !buffer.dirty, !buffer.saving, !active else {
             message = "The source or launch target changed. Save and choose Debug again."; return
         }
-        attachReading=profiles.first(where:{exactUTF8($0.id,profile.id)})?.attachNotice
+        attachReading = selected.attachNotice
+        retainedProgramProfile = selected.attach == nil ? selected : nil
         let launch=beginLaunchRequest();message = ""; profiles = []; values = [:]; variables = []; frames = []; pausedLine = nil; offer = nil
         openTransport()
         var request: [String: Any] = ["op": "start", "request_id":launch,"doc": nativeDebugURI(owner), "breakpoints": breakpoints[owner] ?? [],
@@ -1629,8 +1647,10 @@ private struct NativeDebugFrameVariables:Decodable {
         }
     }
     private func retireTestReadings(_ notice:String){let readings=testOutcomes;testOutcomes=[:];for (session,callback) in readings{callback(session,notice,nil)}}
-    private func fail(_ detail: String) { retireRecordedCapture();retireTestReadings("debugger reading failed / process outcome unknown");let test=pendingSourceTest;pendingSourceTest=nil;test?.rejected(detail);retireLaunches();resetThreads();status = "failed"; message = detail; sessionID = nil; pausedLine = nil; variables = []; frames = []; values = [:] }
+    private func fail(_ detail: String) { restartSession=nil;retainedProgramProfile=nil;retireRecordedCapture();retireTestReadings("debugger reading failed / process outcome unknown");let test=pendingSourceTest;pendingSourceTest=nil;test?.rejected(detail);retireLaunches();resetThreads();status = "failed"; message = detail; sessionID = nil; pausedLine = nil; variables = []; frames = []; values = [:] }
     func close() {
+        restartSession = nil
+        retainedProgramProfile = nil
         commandProfileRevision = nil
         launchAnchor = nil
         terminalOutputTask?.cancel()
@@ -1665,6 +1685,7 @@ private struct NativeDebugFrameVariables:Decodable {
             if kind=="build" || event["session"] is NSNull {guard event["doc"] as? String==held.doc else{return}}
             else {guard event["session"] as? String==sessionID else{return}}
         }else {guard let id=event["session"] as? String,id==sessionID else{return}}
+        if restartSession != nil, !["ended", "finished", "failed"].contains(kind) { return }
         if kind=="adapter_source" {Task{[weak self] in guard let self else{return};_ = await self.adapterSources.receive(event,binding:{self.adapterSourceBinding})};return}
         if kind=="failed",event["about"] as? String=="source" {if let request=event["request_id"] as? String{_ = adapterSources.refuse(request,event["message"] as? String ?? "Adapter source request refused.")};return}
         switch kind {
@@ -1740,9 +1761,18 @@ private struct NativeDebugFrameVariables:Decodable {
             evaluations.removeValue(forKey:Data(value.expression.utf8));values[value.expression]=value.value
             if let reference=value.reference,reference>0,reference<=Int64(Int32.max) {let node=variableNode(["name":value.expression,"value":value.value,"variables_reference":reference],depth:0);evaluationRoots[Data(value.expression.utf8)]=node.id;variableNodes[node.id]=node;variableRoots.append(node.id)}
         case "finished", "ended":
+            let restart = restartSession != nil && restartSession == sessionID ? retainedProgramProfile : nil
+            restartSession = nil
             if let session=sessionID{testOutcomes.removeValue(forKey:session)?(session,kind=="finished" ? "process finished":"debugger ended / process verdict uncollected",nativeDebugID(event["exit_code"]))}
             releaseOwnedRecordedCapture()
             retireLaunches();resetThreads();status = "finished"; sessionID = nil; pausedLine = nil; variables = []; frames = []; values = [:]
+            if let restart {
+                epoch = UUID()
+                receiver?.cancel(); receiver = nil
+                sender?.cancel(); sender = nil
+                socket?.cancel(with: .normalClosure, reason: nil); socket = nil
+                launch(restart, restarting: true)
+            }
         case "failed":
             if event["about"] as? String == "pause" {
                 if let request = pauseRequest, event["request_id"] as? String == request {
@@ -1946,7 +1976,16 @@ private struct NativeDebugFrameVariables:Decodable {
         let request:[String:Any]=["op":how,"session":sessionID,"line":line,"stop":stop,"thread":thread,"request_id":ticket,"source_hash":nativeSourceHash(buffer.text)]
         retireThreadChoices();status="running";pausedLine=nil;variables=[];values=[:];send(request)
     }
+    func restart() {
+        guard canRestart, let sessionID else { return }
+        restartSession = sessionID
+        requestStop()
+    }
     func stop() {
+        restartSession = nil
+        requestStop()
+    }
+    private func requestStop() {
         pauseRequest = nil
         movementRequest=nil
         guard let sessionID else {
