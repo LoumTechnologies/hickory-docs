@@ -2025,7 +2025,31 @@ try {
         assert_eq!(caught.reason, "exception");
         let details = restarted.exception_info(caught.thread_id).await.unwrap();
         assert_eq!(details.id.rsplit('/').next(), Some("System.InvalidOperationException"));
+        let capabilities = restarted.capabilities().clone();
         restarted.shutdown().await;
+
+        let mut unsupported = Vec::new();
+        if !capabilities.log_points {
+            unsupported.push(Breakpoint {
+                line: 2, condition: None, hit_condition: None, log_message: Some("reached".into()),
+            });
+        }
+        if !capabilities.hit_conditional_breakpoints {
+            unsupported.push(Breakpoint {
+                line: 7, condition: None, hit_condition: Some("3".into()), log_message: None,
+            });
+        }
+        if !unsupported.is_empty() {
+            let (session, statuses) = Session::start_with_sources(start(ExceptionSelection::default()),
+                Arc::new(Mapping::identity(&source)), &unsupported, &[]).await.unwrap();
+            assert_eq!(statuses.len(), unsupported.len());
+            assert!(statuses.iter().all(|status| status.state == BindState::Refused));
+            let stopped = tokio::time::timeout(std::time::Duration::from_secs(10), session.wait_until_stop())
+                .await.expect("adapter reports clean exit").unwrap();
+            assert!(stopped.is_none(), "unsupported options must never create an ordinary breakpoint");
+            assert_eq!(session.exit().and_then(|exit| exit.code), Some(0));
+            session.shutdown().await;
+        }
     }
 
     async fn assert_endpoint_attach(multi_session: bool, owned: bool, external_pid: bool) {

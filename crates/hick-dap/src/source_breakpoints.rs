@@ -282,6 +282,18 @@ impl Session {
                     });
                     continue;
                 };
+                let unsupported = [
+                    (bp.condition.is_some() && !self.capabilities.conditional_breakpoints, "line breakpoint conditions"),
+                    (bp.hit_condition.is_some() && !self.capabilities.hit_conditional_breakpoints, "hit conditions"),
+                    (bp.log_message.is_some() && !self.capabilities.log_points, "logpoints"),
+                ];
+                if let Some((_, feature)) = unsupported.into_iter().find(|(missing, _)| *missing) {
+                    held.push(BreakpointStatus {
+                        line: bp.line, moved_to: None, state: BindState::Refused,
+                        message: Some(format!("This debugger does not support {feature}.")),
+                    });
+                    continue;
+                }
                 let location = set.document.as_ref().map_or_else(
                     || self.mapping.to_generated(bp.line),
                     |document| self.mapping.to_generated_in(document, bp.line),
@@ -313,19 +325,13 @@ impl Session {
                 .iter()
                 .map(|(_, bp, line)| {
                     let mut item = json!({"line":line+1});
-                    if self.capabilities.conditional_breakpoints
-                        && let Some(value) = &bp.condition
-                    {
+                    if let Some(value) = &bp.condition {
                         item["condition"] = json!(value);
                     }
-                    if self.capabilities.hit_conditional_breakpoints
-                        && let Some(value) = &bp.hit_condition
-                    {
+                    if let Some(value) = &bp.hit_condition {
                         item["hitCondition"] = json!(value);
                     }
-                    if self.capabilities.log_points
-                        && let Some(value) = &bp.log_message
-                    {
+                    if let Some(value) = &bp.log_message {
                         item["logMessage"] = json!(value);
                     }
                     item
@@ -795,6 +801,20 @@ while True:
             .map(|call| call["breakpoints"][0]["condition"].as_str().unwrap())
             .collect::<HashSet<_>>();
         assert_eq!(restored, HashSet::from(["edited-while-muted", "live-side"]));
+
+        let before_unsupported = calls(&trace).len();
+        let logpoint = Breakpoint {
+            line: 0, condition: None, hit_condition: None, log_message: Some("value={value}".into()),
+        };
+        let statuses = session.set_breakpoints(std::slice::from_ref(&logpoint)).await.unwrap();
+        assert_eq!(statuses[0].state, BindState::Refused);
+        assert!(statuses[0].message.as_deref().unwrap().contains("logpoints"));
+        let changed = calls(&trace);
+        assert!(changed[before_unsupported..].iter().any(|call|
+            call["source"] == json!(root) && call["breakpoints"] == json!([])));
+        assert!(changed[before_unsupported..].iter().all(|call|
+            call["source"] != json!(root) || call["breakpoints"] == json!([])));
+        assert_eq!(session.sources.desired.lock().unwrap()[""].breakpoints[0].log_message, logpoint.log_message);
 
         let function_trace = || std::fs::read_to_string(trace.with_extension("functions")).unwrap();
         session.set_function_breakpoints(&["Module.First".into()]).await.unwrap();
