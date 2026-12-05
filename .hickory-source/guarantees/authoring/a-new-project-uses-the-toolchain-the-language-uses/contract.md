@@ -14,7 +14,9 @@ creates and enters the destination folder before initializing the module.
 The npm provider initializes a package named for its folder. It calls npm's
 built-in initializer offline and records explicit version, license, module
 type and privacy settings. User initializer scripts and workspace configuration
-cannot redirect creation.
+cannot redirect creation. The scaffold seeds `packageManager` from the running
+npm version before initialization. That declaration makes guarded restore
+available even before the first lockfile exists.
 
 The existing requirement is retained. Its original detail is below; implementation evidence has not been renewed merely by reorganizing it.
 
@@ -956,6 +958,26 @@ impl Toolchain {
         self.shape().output == OutputArg::WorkingDirectory
     }
 
+    /// Prepare a working-directory provider's empty scratch destination.
+    /// npm preserves the package manager declaration while initializing the remaining fields.
+    pub fn prepare_project_dir(self, scratch: &std::path::Path, leaf: &str, version: &str)
+        -> Result<std::path::PathBuf>
+    {
+        if !self.output_is_working_directory() { return Ok(scratch.to_owned()); }
+        let directory = scratch.join(leaf);
+        std::fs::create_dir(&directory).context("Could not make the scaffold working directory")?;
+        if self == Toolchain::Npm {
+            let npm = version.rsplit_once(" npm ").map(|(_, npm)| npm)
+                .filter(|npm| npm.as_bytes().first().is_some_and(u8::is_ascii_digit)
+                    && npm.bytes().all(|byte| byte.is_ascii_alphanumeric() || b".+-".contains(&byte)))
+                .context("Could not identify the npm version")?;
+            let file = std::fs::File::create_new(directory.join("package.json"))
+                .context("Could not seed the npm project manifest")?;
+            serde_json::to_writer(file, &serde_json::json!({ "packageManager": format!("npm@{npm}") }))?;
+        }
+        Ok(directory)
+    }
+
     pub fn id(self) -> &'static str {
         self.shape().id
     }
@@ -1192,7 +1214,12 @@ impl Toolchain {
             .map(|part| shell_quote(part))
             .collect::<Vec<_>>()
             .join(" ");
-        if self.output_is_working_directory() {
+        if self == Toolchain::Npm {
+            let destination = shell_quote(output);
+            let parent = output.rsplit_once('/').map_or(".", |(parent, _)| parent);
+            let parent = shell_quote(parent);
+            format!(r#"mkdir -p -- {parent} && mkdir -- {destination} && (cd -- {destination} && npm_version=$(npm --version) && case "$npm_version" in [0-9]*) case "$npm_version" in *[!0-9A-Za-z.+-]*) exit 1;; esac;; *) exit 1;; esac && printf '{{"packageManager":"npm@%s"}}' "$npm_version" > package.json && {command})"#)
+        } else if self.output_is_working_directory() {
             let destination = shell_quote(output);
             format!("mkdir -p -- {destination} && (cd -- {destination} && {command})")
         } else {
@@ -1308,6 +1335,14 @@ mod tests {
         assert!(argv.contains(&"--workspaces=false".into()));
         assert!(argv.contains(&"--init-module=./.hickory-unused-npm-init.cjs".into()));
         assert_eq!(Toolchain::Npm.image("node v26.14.0 npm 11.21.3"), "node:26.14.0");
+        let scratch = tempfile::tempdir().unwrap();
+        let directory = Toolchain::Npm.prepare_project_dir(scratch.path(), "orders", "node v26.14.0 npm 11.21.3").unwrap();
+        let seed: serde_json::Value = serde_json::from_slice(&std::fs::read(directory.join("package.json")).unwrap()).unwrap();
+        assert_eq!(seed, serde_json::json!({"packageManager":"npm@11.21.3"}));
+        let recipe = Toolchain::Npm.command(&spec);
+        assert!(recipe.contains("mkdir -- services/orders"));
+        assert!(recipe.contains(r#"npm_version=$(npm --version)"#));
+        assert!(recipe.contains(r#""packageManager":"npm@%s""#));
         spec.options.push(ChosenOption { flag: "--workspace".into(), value: Some("elsewhere".into()) });
         assert!(Toolchain::Npm.validate_project(&spec).is_err());
         assert!(!Toolchain::Npm.argv(&spec, "orders").iter().any(|value| value.contains("elsewhere")));

@@ -50,7 +50,9 @@ In connected workspaces, **File → New Project…** offers the installed
 scaffold providers for .NET, Python, Rust, Go and Node.js. Select a template, language
 and destination to preview the command and recipe commit before creation.
 For Go, enter the module import path and the project folder separately.
-For Node.js, npm creates the package manifest without installing dependencies. The
+For Node.js, npm creates the package manifest without installing dependencies.
+The manifest records the npm version, so the Packages popover can restore the
+project before its first lockfile exists. The
 command runs in Terminal, and Files refreshes after the provider commits the
 project.
 

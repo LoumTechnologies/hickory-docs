@@ -619,14 +619,14 @@ pub async fn create(
     // The cheap refusals first, and all of them before a terminal exists: a
     // session that opens only to print "that folder is not empty" is a tab
     // the person has to close for a mistake a field could have caught.
-    let (target, spec) =
-        tokio::task::spawn_blocking(move || -> anyhow::Result<(Target, ScaffoldSpec)> {
+    let (target, spec, version) =
+        tokio::task::spawn_blocking(move || -> anyhow::Result<(Target, ScaffoldSpec, String)> {
             scaffold_commit::refuse_occupied(&target.repo_root, &target.output)?;
             // Before a terminal exists: "the tool is not installed" must stay
             // a typed refusal rather than arriving as a shell's "command not
             // found" in a tab nobody asked for.
-            toolchain.version()?;
-            Ok((target, spec))
+            let version = toolchain.version()?;
+            Ok((target, spec, version))
         })
         .await
         .map_err(|e| ApiError::internal(format!("checking the scaffold did not finish: {e}")))?
@@ -646,14 +646,8 @@ pub async fn create(
         .unwrap_or("out")
         .to_string();
     let argv = toolchain.argv(&spec, &leaf);
-    let cwd = if toolchain.output_is_working_directory() {
-        let folder = scratch.path().join(&leaf);
-        std::fs::create_dir(&folder)
-            .map_err(|error| ApiError::internal(format!("Could not make the scaffold working directory: {error}")))?;
-        folder
-    } else {
-        scratch.path().to_path_buf()
-    };
+    let cwd = toolchain.prepare_project_dir(scratch.path(), &leaf, &version)
+        .map_err(|error| ApiError::internal(format!("{error:#}")))?;
     let session = state
         .terminals
         .open(hick_term::SessionSpec {
