@@ -7144,6 +7144,18 @@ struct NativeDebugInspector: View, Identifiable {
                 TextField("Breakpoint condition", text: $condition)
                 Button("Apply condition", systemImage: "checkmark") { debug.toggle(buffer, line: line, condition: condition) }
             }
+            if showsSession, !debug.exceptionFilterChoices.isEmpty {
+                Text("Break on exceptions").font(.caption)
+                ForEach(Array(debug.exceptionFilterChoices.enumerated()), id: \.offset) { _, filter in
+                    Toggle(filter.label, isOn: Binding(
+                        get: { debug.activeExceptionFilters?.contains(filter.id) == true },
+                        set: { _ in debug.toggleExceptionFilter(filter.id) }
+                    )).disabled(debug.exceptionFiltersPending)
+                }
+                if !debug.exceptionFilterNotice.isEmpty {
+                    Text(debug.exceptionFilterNotice).font(.caption).textSelection(.enabled)
+                }
+            }
             if showsSession, debug.supportsModules {
                 Button(debug.modulesPending ? "Reading modules…" : debug.moduleInventory == nil ? "Loaded modules" : "Refresh modules") {
                     if debug.moduleInventory == nil { modulePage = 0 }

@@ -3270,6 +3270,20 @@ private class ConstructionDisclosure(val line: Int) {
                             }
                             debug.breakpointModel.intents[buffer.debugIdentity]?.let{intent->if(intent.source.text!=buffer.text||intent.source.path!=buffer.file.path){WithDisabledReason(if (debug.active) "Stop the current debugger session first." else null) { available -> TextButton(enabled = available,onClick={debug.discardBreakpointIntentions(buffer)}){Text("Archive earlier intentions")} }}}
                             if (buffer.dirty) Text("Save edited text before launching. Values belong to the source that ran.", fontSize = 12.sp)
+                            val exceptionChoices = debug.exceptionFilterChoices
+                            if (exceptionChoices.isNotEmpty()) {
+                                Text("Break on exceptions", fontSize = 12.sp)
+                                exceptionChoices.forEach { (id, label) ->
+                                    Row(verticalAlignment = Alignment.CenterVertically) {
+                                        Checkbox(checked = debug.activeExceptionFilters?.contains(id) == true,
+                                            modifier = Modifier.semantics { contentDescription = label },
+                                            enabled = !debug.exceptionFiltersPending,
+                                            onCheckedChange = { debug.toggleExceptionFilter(id) })
+                                        Text(label, fontSize = 12.sp)
+                                    }
+                                }
+                                if (debug.exceptionFilterNotice.isNotEmpty()) Text(debug.exceptionFilterNotice, fontSize = 12.sp)
+                            }
                             if (debug.supportsModules) {
                                 TextButton(enabled = !debug.modulesPending, onClick = { debug.readModules() }) {
                                     Text(if (debug.modulesPending) "Reading modules…" else if (debug.moduleInventory == null) "Loaded modules" else "Refresh modules")

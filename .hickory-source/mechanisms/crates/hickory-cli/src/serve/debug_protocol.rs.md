@@ -228,6 +228,8 @@ pub enum Request {
     SetExceptionBreakpoints {
         session: String,
         #[serde(default)]
+        request_id: Option<String>,
+        #[serde(default)]
         filters: Vec<String>,
     },
     /// Assign to an expression in the observed paused frame.
@@ -379,6 +381,7 @@ pub enum Response {
         capabilities: hick_dap::Capabilities,
         can_pause: bool,
         can_mute_breakpoints: bool,
+        exception_filters: Vec<String>,
         #[serde(skip_serializing_if = "Vec::is_empty")]
         function_breakpoints: Vec<hick_dap::session::FunctionBreakpoint>,
         breakpoints: Vec<hick_dap::BreakpointStatus>,
@@ -424,6 +427,11 @@ pub enum Response {
         frame: i64,
         request_id: Option<String>,
         variable: hick_dap::Variable,
+    },
+    ExceptionBreakpoints {
+        session: String,
+        request_id: String,
+        filters: Vec<String>,
     },
     Disassembly {
         session: String,

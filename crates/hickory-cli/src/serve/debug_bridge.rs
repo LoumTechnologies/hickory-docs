@@ -99,6 +99,7 @@ async fn handle_with(
         | Request::Step { request_id, .. }
         | Request::Jump { request_id, .. }
         | Request::RunTo { request_id, .. }
+        | Request::SetExceptionBreakpoints { request_id, .. }
         | Request::SetVariable { request_id, .. } => request_id.clone(),
         _ => None,
     };
@@ -618,6 +619,7 @@ async fn handle_inner(
                 can_pause: true,
                 can_mute_breakpoints: live.session.can_mute_breakpoints(),
                 function_breakpoints,
+                exception_filters: live.session.active_exception_filters().await,
                 source_hash: live.session.primary_source_hash(),
                 terminal_id: live.session.terminal_id().map(str::to_owned),
                 browser_on_listen: live.browser_on_listen.clone(),
@@ -1158,7 +1160,10 @@ async fn handle_inner(
             Ok(vec![Response::FunctionBreakpoints { session, request_id, names }])
         }
 
-        Request::SetExceptionBreakpoints { session, filters } => {
+        Request::SetExceptionBreakpoints { session, filters, request_id } => {
+            if request_id.is_some() {
+                intent_ticket(request_id.as_deref()).map_err(|error| (Some(session.clone()), error))?;
+            }
             let live = registry
                 .get(&session)
                 .await
@@ -1167,7 +1172,9 @@ async fn handle_inner(
                 .set_exception_breakpoints(&filters)
                 .await
                 .map_err(|e| (Some(session.clone()), e))?;
-            Ok(Vec::new())
+            Ok(request_id.into_iter().map(|request_id| Response::ExceptionBreakpoints {
+                session: session.clone(), request_id, filters: filters.clone(),
+            }).collect())
         }
 
         Request::Stop { session } => {
@@ -1429,7 +1436,7 @@ pub fn describe() -> Value {
         ],
         "responses": [
             "started", "stopped", "breakpoints", "breakpoints_muted", "value", "children",
-            "finished", "ended", "failed", "build", "test_preparing", "reading", "threads", "frame_variables", "step_targets", "function_breakpoints", "exception_info", "variable_set", "modules", "disassembly"
+            "finished", "ended", "failed", "build", "test_preparing", "reading", "threads", "frame_variables", "step_targets", "function_breakpoints", "exception_info", "variable_set", "modules", "disassembly", "exception_breakpoints"
         ],
     })
 }

@@ -1940,8 +1940,17 @@ impl Session {
         })
     }
 
+    pub async fn active_exception_filters(&self) -> Vec<String> {
+        self.exception_filters.lock().await.clone().unwrap_or_default()
+    }
+
     /// Break where an exception is raised rather than where it surfaced.
     pub async fn set_exception_breakpoints(&self, filters: &[String]) -> Result<()> {
+        let mut seen = std::collections::HashSet::new();
+        anyhow::ensure!(filters.len() <= self.capabilities.exception_filters.len() &&
+            filters.iter().all(|id| seen.insert(id) &&
+                self.capabilities.exception_filters.iter().any(|filter| &filter.id == id)),
+            "Choose distinct exception filters reported by this debugger");
         let _transition = self.breakpoint_transition.lock().await;
         if !self.breakpoint_suppression_active() {
             self.deliver_exception_breakpoints(filters).await?;

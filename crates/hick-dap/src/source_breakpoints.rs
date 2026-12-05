@@ -449,7 +449,8 @@ while True:
     request = json.loads(sys.stdin.buffer.read(int(headers['content-length'])))
     command = request['command']
     if command == 'initialize':
-        respond(request, {'supportsConfigurationDoneRequest':True, 'supportsConditionalBreakpoints':True, 'supportsFunctionBreakpoints':True, 'supportsHitConditionalBreakpoints':True})
+        respond(request, {'supportsConfigurationDoneRequest':True, 'supportsConditionalBreakpoints':True, 'supportsFunctionBreakpoints':True, 'supportsHitConditionalBreakpoints':True,
+            'exceptionBreakpointFilters':[{'filter':'raised','label':'Raised'},{'filter':'uncaught','label':'Uncaught'}]})
     elif command == 'launch':
         emit({'type':'event', 'event':'initialized', 'body':{}})
         respond(request)
@@ -789,7 +790,10 @@ while True:
         session.set_function_breakpoints(&["Module.First".into()]).await.unwrap();
         assert_eq!(function_trace().lines().last(), Some(r#"[{"name":"Module.First"}]"#));
         assert!(session.set_function_breakpoints(&["Module.First".into(), "Module.First".into()]).await.is_err());
+        assert!(session.active_exception_filters().await.is_empty());
+        assert!(session.set_exception_breakpoints(&["unknown".into()]).await.is_err());
         session.set_exception_breakpoints(&["raised".into()]).await.unwrap();
+        assert_eq!(session.active_exception_filters().await, ["raised"]);
         let before_force = calls(&trace).len();
         session.step(Step::ForceOver, 1, None).await.unwrap();
         assert!(session.breakpoint_suppression_active());

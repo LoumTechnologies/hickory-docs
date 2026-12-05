@@ -1872,6 +1872,7 @@ private struct NativeDebugFrameVariables:Decodable {
             functionBreakpoints = NativeFunctionBreakpoint.decode(event["function_breakpoints"]) ?? []
             supportsBreakpointMute = attachReading == nil && event["can_mute_breakpoints"] as? Bool == true
             sessionID = event["session"] as? String; capabilities = event["capabilities"] as? [String: Any] ?? [:]; status = "running"
+            activeExceptionFilters = (event["exception_filters"] as? [String]).map { Set($0) }
             retainedSessionID=sessionID
             if let terminalID, !stopPending { onTerminal?(terminalID) }
             if let pending=pendingSourceTest,let session=sessionID {pendingSourceTest=nil;testOutcomes[session]=pending.outcome;pending.admitted(session)}
@@ -1959,6 +1960,12 @@ private struct NativeDebugFrameVariables:Decodable {
             guard status=="paused",let bytes=try? JSONSerialization.data(withJSONObject:event),let value=try? JSONDecoder().decode(NativeDebugValue.self,from:bytes),let request=evaluations[Data(value.expression.utf8)]?.request,value.request_id==request.id,value.stop==request.stop,value.stop==latestThreadStop,value.thread==request.thread,value.thread==selectedThread,value.frame==request.frame,value.frame==selectedFrame else{return}
             evaluations.removeValue(forKey:Data(value.expression.utf8));values[value.expression]=value.value
             if let reference=value.reference,reference>0,reference<=Int64(Int32.max) {let node=variableNode(["name":value.expression,"value":value.value,"variables_reference":reference],depth:0);evaluationRoots[Data(value.expression.utf8)]=node.id;variableNodes[node.id]=node;variableRoots.append(node.id)}
+        case "exception_breakpoints":
+            guard let request = exceptionFilterRequest, event["request_id"] as? String == request.id else { return }
+            exceptionFilterRequest = nil
+            if let filters = event["filters"] as? [String], Set(filters) == request.filters {
+                activeExceptionFilters = request.filters
+            } else { exceptionFilterNotice = "The debugger did not confirm the exception filters." }
         case "modules":
             guard let request = modulesRequest, event["request_id"] as? String == request else { return }
             modulesRequest = nil
@@ -2003,6 +2010,13 @@ private struct NativeDebugFrameVariables:Decodable {
                    event["request_id"] as? String == request.id {
                     disassemblyRequest = nil
                     disassemblyNotice = event["message"] as? String ?? "Could not read disassembly."
+                }
+                return
+            }
+            if event["about"] as? String == "exception_breakpoints" {
+                if let request = exceptionFilterRequest, event["request_id"] as? String == request.id {
+                    exceptionFilterRequest = nil
+                    exceptionFilterNotice = event["message"] as? String ?? "Could not change exception filters."
                 }
                 return
             }
@@ -2292,6 +2306,31 @@ private struct NativeDebugFrameVariables:Decodable {
               "frame": frame, "request_id": request])
     }
 
+    private(set) var activeExceptionFilters: Set<String>?
+    private var exceptionFilterRequest: (id: String, filters: Set<String>)?
+    var exceptionFiltersPending: Bool { exceptionFilterRequest != nil }
+    private(set) var exceptionFilterNotice = ""
+    var exceptionFilterChoices: [(id: String, label: String)] {
+        guard activeExceptionFilters != nil, ["paused", "running"].contains(status),
+              let rows = capabilities["exception_filters"] as? [[String: Any]] else { return [] }
+        var seen = Set<String>()
+        return rows.compactMap { row in
+            guard let id = row["id"] as? String, let label = row["label"] as? String,
+                  seen.insert(id).inserted else { return nil }
+            return (id, label)
+        }
+    }
+
+    func toggleExceptionFilter(_ id: String) {
+        guard let sessionID, var filters = activeExceptionFilters,
+              !exceptionFiltersPending, exceptionFilterChoices.contains(where: { $0.id == id }) else { return }
+        if filters.remove(id) == nil { filters.insert(id) }
+        let request = UUID().uuidString
+        exceptionFilterNotice = ""
+        exceptionFilterRequest = (request, filters)
+        send(["op": "exception_breakpoints", "session": sessionID, "request_id": request, "filters": filters.sorted()])
+    }
+
     private var modulesRequest: String?
     var modulesPending: Bool { modulesRequest != nil }
     private(set) var moduleInventory: NativeModuleInventory?
@@ -2325,6 +2364,9 @@ private struct NativeDebugFrameVariables:Decodable {
     }
 
     private func resetSessionControls() {
+        activeExceptionFilters = nil
+        exceptionFilterRequest = nil
+        exceptionFilterNotice = ""
         modulesRequest = nil
         moduleInventory = nil
         modulesNotice = ""

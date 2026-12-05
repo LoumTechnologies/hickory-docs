@@ -1889,6 +1889,9 @@ class ParityTest {
 
 ## Exercise native launch validation and late events
 
+The exception filter witness confirms the initial adapter choice and accepts
+only the session’s matching edit receipt. Rejection retains the prior choice.
+
 The disassembly witness sends an exact pause and frame identity, ignores a
 reply for a different frame, and rejects a late reply after the next stop.
 
@@ -2136,6 +2139,34 @@ class NativeDebugTest {
             assertTrue(debug.functionBreakpoints.isEmpty())
         }
     }
+    @Test fun exceptionFiltersChangeOnConfirmedSessionReceipt() = kotlinx.coroutines.runBlocking {
+        threadDebugger(adopt = false) { debug, requests ->
+            val launch = requests.last()
+            debug.receive(JSONObject("""{"event":"started","doc":"hick:///main.py","session":"ours",
+                "breakpoints":[],"exception_filters":["user-unhandled"],"capabilities":{"exception_filters":[
+                {"id":"user-unhandled","label":"User-unhandled"},{"id":"all","label":"Thrown"}]}}""")
+                .put("request_id", launch.getString("request_id")).put("source_hash", launch.getString("source_hash")))
+            assertEquals(setOf("user-unhandled"), debug.activeExceptionFilters)
+            assertEquals("Thrown", debug.exceptionFilterChoices["all"])
+            debug.toggleExceptionFilter("all")
+            val sent = requests.last()
+            assertEquals("exception_breakpoints", sent.getString("op"))
+            val reply = JSONObject(sent.toString()).put("event", "exception_breakpoints")
+            debug.receive(JSONObject(reply.toString()).put("session", "old"))
+            assertTrue(debug.exceptionFiltersPending)
+            assertEquals(setOf("user-unhandled"), debug.activeExceptionFilters)
+            debug.receive(reply)
+            val active = setOf("user-unhandled", "all")
+            assertEquals(active, debug.activeExceptionFilters)
+            debug.toggleExceptionFilter("all")
+            debug.receive(JSONObject().put("event", "failed").put("about", "exception_breakpoints")
+                .put("session", "ours").put("request_id", requests.last().getString("request_id")).put("message", "Refused"))
+            assertFalse(debug.exceptionFiltersPending)
+            assertEquals(active, debug.activeExceptionFilters)
+            assertEquals("Refused", debug.exceptionFilterNotice)
+        }
+    }
+
     @Test fun disassemblyFollowsTheSelectedStoppedFrame() = kotlinx.coroutines.runBlocking {
         threadDebugger { debug, requests ->
             debug.capabilities.put("disassemble", true)
