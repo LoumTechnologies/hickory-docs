@@ -1939,6 +1939,42 @@ class NativeDebugTest {
             model.request(sources[2],"ours","explicit-fresh");assertTrue(model.admit(sources[2],bound(),"ours","explicit-fresh",hash));assertEquals("bound",model.rows(sources[2],"ours",hash).single().getString("state"));assertFalse(model.refuse("ours","failed-update","duplicate failure"))
         }
     }
+    @Test fun smartStepChoosesOnlyTheLatestReportedTarget() = kotlinx.coroutines.runBlocking {
+        threadDebugger { debug, requests ->
+            debug.capabilities.put("step_in_targets", true)
+            debug.receive(threadStop(5, 10, 100))
+            debug.readSmartStep()
+            val malformedRequest = requests.last()
+            fun reply(request: JSONObject) = JSONObject()
+                .put("event", "step_targets").put("session", "ours").put("stop", 5)
+                .put("thread", 10).put("frame", 100).put("request_id", request.getString("request_id"))
+                .put("targets", org.json.JSONArray().put(JSONObject().put("id", 22).put("label", "chosen()")))
+            debug.receive(reply(malformedRequest).put("targets", org.json.JSONArray().put("invalid")))
+            assertFalse(debug.smartStepPending)
+            assertNull(debug.smartStepTargets)
+            debug.readSmartStep()
+            val first = requests.last()
+            debug.receive(reply(first))
+            val oldTarget = debug.smartStepTargets!!.single()
+            debug.readSmartStep()
+            val latest = requests.last()
+            debug.receive(reply(first))
+            assertTrue(debug.smartStepPending)
+            assertNull(debug.smartStepTargets)
+            debug.receive(reply(latest))
+            val count = requests.size
+            debug.chooseSmartStep(oldTarget)
+            assertEquals(count, requests.size)
+            debug.chooseSmartStep(debug.smartStepTargets!!.single())
+            val step = requests.last()
+            assertEquals("smart_step", step.getString("op"))
+            assertEquals(5, step.getInt("stop"))
+            assertEquals(100, step.getInt("frame"))
+            assertEquals(latest.getString("request_id"), step.getJSONObject("selection").getString("request_id"))
+            assertEquals(22, step.getJSONObject("selection").getInt("target"))
+            assertNull(debug.smartStepTargets)
+        }
+    }
     @Test fun runToCursorUsesTheCurrentSavedEditorAndStoppedThread() = kotlinx.coroutines.runBlocking {
         threadDebugger(runTo = true, source = "value = 1\nvalue += 1\n") { debug, requests ->
             val primary = debug.sourceEditor("main.py")!!

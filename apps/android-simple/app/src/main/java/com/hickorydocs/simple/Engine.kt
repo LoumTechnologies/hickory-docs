@@ -365,6 +365,17 @@ class NativeDebugger(private val engine: Engine, private val scope: CoroutineSco
     private var selectingThread:Long?=null
     private val pendingValues=mutableMapOf<String,String>()
     private var frameRequest:String?=null
+    data class SmartStepTarget(val id: Long, val label: String)
+    private var smartStepRequest: String? = null
+    var smartStepPending by mutableStateOf(false); private set
+    var smartStepTargets by mutableStateOf<List<SmartStepTarget>?>(null); private set
+    val canSmartStep get() = status == "paused" && framesCurrent && selectedFrame != null &&
+        selectingThread == null && capabilities.optBoolean("step_in_targets")
+    private fun retireSmartStep() {
+        smartStepRequest = null
+        smartStepTargets = null
+        smartStepPending = false
+    }
     private data class Movement(val request:String,val stop:String,val thread:Long,val frame:Long?,val current:Boolean,val variables:List<JSONObject>,val reading:NativeThreadReading?)
     private var movement:Movement?=null
     private data class SourceTestLaunch(val body:JSONObject,val plan:TestDebugPlan,val facts:SourceTestScan,val current:()->Boolean,val admitted:(String)->Unit,val rejected:(String)->Unit,val outcome:(String,String,Int?)->Unit)
@@ -761,7 +772,7 @@ class NativeDebugger(private val engine: Engine, private val scope: CoroutineSco
         emitForTest?.let { it(request); return }
         if (socket?.send((byteArrayOf(3) + request.toString().toByteArray(Charsets.UTF_8)).toByteString()) != true) fail("Debugger command was not sent. Reconnect explicitly; it was not retried.")
     }
-    private fun retireThreads(forgetStop:Boolean=false){adapterSources.retire();variableTree.clear();threadReading=null;threadNotice="";threadBusy=false;threadRequest=null;selectingThread=null;pendingValues.clear();frameRequest=null;frameNotice="";framesCurrent=false;if(forgetStop){stoppedGeneration=null;stoppedThread=null;selectedFrame=null}}
+    private fun retireThreads(forgetStop:Boolean=false){retireSmartStep();adapterSources.retire();variableTree.clear();threadReading=null;threadNotice="";threadBusy=false;threadRequest=null;selectingThread=null;pendingValues.clear();frameRequest=null;frameNotice="";framesCurrent=false;if(forgetStop){stoppedGeneration=null;stoppedThread=null;selectedFrame=null}}
     private fun retireLaunch(){pauseRequest=null;supportsPause=false;resetBreakpointMute();sourceTestPreparing=false;val id=launchRequest;val doc=launchDocument;if(id!=null&&doc!=null){retiredLaunches[id]=doc;while(retiredLaunches.size>64)retiredLaunches.remove(retiredLaunches.keys.first())};launchRequest=null;launchDocument=null}
     private fun cleanupRetiredLaunch(event:JSONObject):Boolean {
         val request=event.optional("request_id") ?: return false
@@ -828,6 +839,7 @@ class NativeDebugger(private val engine: Engine, private val scope: CoroutineSco
                 val stop=debugStop(event.opt("stop"));val thread=debugInteger(event.opt("thread"));val previous=stoppedGeneration
                 if(previous!=null&&(stop==null||java.math.BigInteger(stop)<java.math.BigInteger(previous)||(stop==previous&&status!="paused")))return
                 pauseRequest = null
+                retireSmartStep()
                 val previousAdapterSource=adapterSourceBinding()
                 val changed=stop!=previous||thread!=stoppedThread
                 val selectedReply=stop!=null&&thread!=null&&selectingThread==thread&&threadRequest!=null&&threadBusy
@@ -858,6 +870,27 @@ class NativeDebugger(private val engine: Engine, private val scope: CoroutineSco
                 try{threadReading=nativeThreadReading(event,sessionID!!,stoppedGeneration ?: return,stoppedThread ?: return,threadRequest!!);threadNotice="${threadReading!!.threads.size} reported threads for this pause."}
                 catch(error:IllegalArgumentException){threadNotice=error.message.orEmpty()}
                 threadRequest=null;selectingThread=null;threadBusy=false
+            }
+            "step_targets" -> {
+                val pending = smartStepRequest ?: return
+                if (!smartStepPending || !canSmartStep || event.optional("request_id") != pending ||
+                    debugStop(event.opt("stop")) != stoppedGeneration || debugInteger(event.opt("thread")) != stoppedThread ||
+                    debugInteger(event.opt("frame")) != selectedFrame) return
+                val rows = event.optJSONArray("targets")
+                val targets = rows?.takeIf { it.length() <= 256 }?.let { array ->
+                    (0 until array.length()).mapNotNull(array::optJSONObject)
+                }?.mapNotNull { row ->
+                    val id = debugInteger(row.opt("id"))
+                    val label = (row.opt("label") as? String)?.takeIf { it.isNotBlank() }
+                    if (id == null || label == null) null else SmartStepTarget(id, label)
+                }
+                if (targets == null || targets.size != rows?.length() || targets.map { it.id }.toSet().size != targets.size) {
+                    retireSmartStep()
+                    message = "The adapter returned invalid Smart Step Into targets."
+                    return
+                }
+                smartStepTargets = targets
+                smartStepPending = false
             }
             "frame_variables" -> {
                 val request=frameRequest ?: return
@@ -916,6 +949,12 @@ class NativeDebugger(private val engine: Engine, private val scope: CoroutineSco
                     }
                     return
                 }
+                if (event.optString("about") == "smart_step" && smartStepRequest != null &&
+                    event.optional("request_id") == smartStepRequest) {
+                    retireSmartStep()
+                    message = event.optString("message")
+                    return
+                }
                 val request=event.optional("request_id");if(request!=null&&adapterSources.refuse(request,event.optString("message")))return;if(request!=null&&sessionID?.let{breakpointModel.refuse(it,request,event.optString("message"))}==true){message="Breakpoint update refused: "+event.optString("message")+" Review the current source before applying again.";return};if(request!=null&&variableTree.refuse(request,event.optString("message")+" Expand again explicitly; the paused stack is retained."))return;val expression=pendingValues.entries.firstOrNull{it.value==request}?.key
                 movement?.takeIf{request==it.request}?.let{old->if(event.optBoolean("scope_retired")){movement=null;retireThreads(true);status="running";variables=emptyList();values=emptyMap();message=event.optString("message")+" Movement resumed execution, but a new pause is not confirmed. Historical frames are readable; positions and evaluation are unavailable. Stop remains available.";return};movement=null;status="paused";stoppedGeneration=old.stop;stoppedThread=old.thread;selectedFrame=old.frame;framesCurrent=old.current;variables=old.variables;threadReading=old.reading;syncVariableTree();message=event.optString("message")+" The move was refused; the prior reported pause is retained. Inspect it before another move.";return}
                 if(request!=null&&request!=threadRequest&&request!=frameRequest&&request!=launchRequest&&expression==null)return
@@ -958,6 +997,7 @@ class NativeDebugger(private val engine: Engine, private val scope: CoroutineSco
     fun selectThread(reading:NativeThreadReading,thread:Long) {
         if(threadBusy||status!="paused"||threadReading!==reading||reading.session!=sessionID||reading.stop!=stoppedGeneration||reading.selected!=stoppedThread||reading.threads.none{it.id==thread}){threadNotice="Thread selection changed. Read the current thread list and choose again.";return}
         if(thread==reading.selected)return
+        retireSmartStep()
         adapterSources.retire("Thread selection requested; captured adapter source is historical.");variableTree.clear();val request=UUID.randomUUID().toString();threadRequest=request;selectingThread=thread;threadBusy=true;threadNotice="Reading the selected thread's paused stack…"
         send(JSONObject().put("op","select_thread").put("session",reading.session).put("thread",thread).put("stop",java.math.BigInteger(reading.stop)).put("request_id",request))
     }
@@ -983,7 +1023,29 @@ class NativeDebugger(private val engine: Engine, private val scope: CoroutineSco
         pauseRequest = request
         send(JSONObject().put("op", "pause").put("session", session).put("request_id", request))
     }
-    fun step(how: String) {
+    fun readSmartStep() {
+        if (!canSmartStep) return
+        val session = sessionID ?: return
+        val stop = stoppedGeneration ?: return
+        val thread = stoppedThread ?: return
+        val frame = selectedFrame ?: return
+        val request = UUID.randomUUID().toString()
+        smartStepRequest = request
+        smartStepTargets = null
+        smartStepPending = true
+        send(JSONObject().put("op", "smart_step").put("session", session).put("stop", java.math.BigInteger(stop))
+            .put("thread", thread).put("frame", frame).put("request_id", request))
+    }
+
+    fun chooseSmartStep(target: SmartStepTarget) {
+        val reading = smartStepRequest ?: return
+        if (!canSmartStep || smartStepTargets?.any { it === target } != true) return
+        dispatchStep("in", JSONObject().put("request_id", reading).put("target", target.id))
+    }
+
+    fun step(how: String) = dispatchStep(how)
+
+    private fun dispatchStep(how: String, selection: JSONObject? = null) {
         val id = sessionID ?: return; if (status != "paused") return
         if(selectingThread!=null){message="Wait for the selected thread's paused stack before stepping, or inspect a reported selection failure.";return}
         val stop=stoppedGeneration;val thread=stoppedThread
@@ -991,7 +1053,12 @@ class NativeDebugger(private val engine: Engine, private val scope: CoroutineSco
         val request=UUID.randomUUID().toString();val frame=selectedFrame.takeIf{framesCurrent};movement=Movement(request,stop,thread,frame,framesCurrent,variables,threadReading)
         retireThreads()
         status = "running"; pausedLine = null; variables = emptyList(); values = emptyMap()
-        send(JSONObject().put("op", "step").put("session", id).put("how", how).put("stop",java.math.BigInteger(stop)).put("thread",thread).put("request_id",request).apply { frame?.let { put("frame", it) } })
+        send(JSONObject().put("op", if (selection == null) "step" else "smart_step")
+            .put("session", id).put("stop", java.math.BigInteger(stop)).put("thread", thread).put("request_id", request)
+            .apply {
+                frame?.let { put("frame", it) }
+                if (selection == null) put("how", how) else put("selection", selection)
+            })
     }
     fun movementSourceBlock(buffer: DocumentBuffer, jump: Boolean = false): String? {
         if (status != "paused" || selectingThread != null || !framesCurrent ||
@@ -1056,6 +1123,7 @@ class NativeDebugger(private val engine: Engine, private val scope: CoroutineSco
     fun select(frame: JSONObject) {
         if(selectingThread!=null){message="Wait for the selected thread's paused stack before choosing a frame.";return}
         if(status!="paused"||!framesCurrent||frames.none{it===frame}){message="Frame observation changed. Select a frame from the current paused stack.";return}
+        retireSmartStep()
         adapterSources.retire("Frame selection changed; captured adapter source is historical.")
         selectedFrame = debugInteger(frame.opt("id")) ?: return
         variableTree.clear()

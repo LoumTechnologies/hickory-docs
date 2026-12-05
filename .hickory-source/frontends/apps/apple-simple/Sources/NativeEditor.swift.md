@@ -6484,6 +6484,8 @@ choice or an error only while the gesture still addresses the current source.
 
 Run to Cursor reads the authored selection when invoked from the existing debugger popover. It sends that line through the same captured-source and stopped-session checks as the positional controls.
 
+Smart Step Into requests the adapter’s calls for the selected stopped frame. Each item in the existing debugger popover carries the identity of its call list. New pauses, thread or frame selections, and execution movement retire that list.
+
 <ui:copy id="simple-apple-debug-rail">
 struct InlineCellControl: View {
     var cell: InlineCell
@@ -7128,6 +7130,18 @@ struct NativeDebugInspector: View, Identifiable {
             NativeAdapterSourceView(debug:debug,inspection:adapterInspection)
             if showsSession, debug.status == "paused" {
                 threadControls
+                if debug.capabilities["step_in_targets"] as? Bool == true {
+                    Button(debug.smartStepPending ? "Reading calls…" : "Smart Step Into") { debug.readSmartStep() }
+                        .disabled(reason: !debug.canSmartStep ? "Select a current stopped frame." :
+                            debug.smartStepPending ? "Wait for the adapter to report its calls." : nil)
+                    if let targets = debug.smartStepTargets {
+                        if targets.isEmpty { Text("No calls reported for this frame.").font(.caption) }
+                        ForEach(targets) { target in
+                            Button(target.label) { debug.chooseSmartStep(target) }
+                                .disabled(reason: !debug.canSmartStep ? "Read calls from the current stopped frame." : nil)
+                        }
+                    }
+                }
                 if debug.capabilities["force_step_over"] as? Bool == true {
                     Button("Force step over") { debug.step("force_over") }
                         .disabled(reason: !debug.canInspectFrame ? "Select a frame at the current debugger stop." : nil)

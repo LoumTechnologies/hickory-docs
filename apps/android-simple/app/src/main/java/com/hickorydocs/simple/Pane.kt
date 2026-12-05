@@ -3026,6 +3026,20 @@ private class ConstructionDisclosure(val line: Int) {
                                 if (codeHere) TextButton(onClick = { debug.toggle(buffer, line) }) { Text("● Breakpoint") }
                                 if (debug.status == "paused") {
                                     listOf("Continue" to "continue", "Step over" to "over", "Step in" to "in", "Step out" to "out").forEach { (label, how) -> TextButton(onClick = { debug.step(how) }) { Text(label) } }
+                                    if (debug.capabilities.optBoolean("step_in_targets")) {
+                                        TextButton(enabled = debug.canSmartStep && !debug.smartStepPending,
+                                            onClick = { debug.readSmartStep() }) {
+                                            Text(if (debug.smartStepPending) "Reading calls…" else "Smart Step Into")
+                                        }
+                                        debug.smartStepTargets?.let { targets ->
+                                            if (targets.isEmpty()) Text("No calls reported for this frame.")
+                                            targets.forEach { target ->
+                                                TextButton(enabled = debug.canSmartStep, onClick = { debug.chooseSmartStep(target) }) {
+                                                    Text(target.label)
+                                                }
+                                            }
+                                        }
+                                    }
                                     if (debug.capabilities.optBoolean("force_step_over")) {
                                         TextButton(enabled = debug.framesCurrent && !debug.threadBusy,
                                             onClick = { debug.step("force_over") }) { Text("Force step over") }

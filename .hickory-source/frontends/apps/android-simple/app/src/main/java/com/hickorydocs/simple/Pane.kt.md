@@ -2895,6 +2895,8 @@ or edit retires the pending panel so it cannot open against a different source.
 
 Run to Cursor reads the authored selection when invoked from the existing debugger popover. It sends that line through the same captured-source and stopped-session checks as the positional controls.
 
+Smart Step Into requests the adapter’s calls for the selected stopped frame. Each item in the existing debugger popover carries the identity of its call list. New pauses, thread or frame selections, and execution movement retire that list.
+
 <ui:copy id="simple-android-debug-rail">
 fun debugLineOffset(source: String, line: Int): Int? {
     if (line < 0) return null
@@ -3261,6 +3263,20 @@ private class ConstructionDisclosure(val line: Int) {
                                 if (codeHere) TextButton(onClick = { debug.toggle(buffer, line) }) { Text("● Breakpoint") }
                                 if (debug.status == "paused") {
                                     listOf("Continue" to "continue", "Step over" to "over", "Step in" to "in", "Step out" to "out").forEach { (label, how) -> TextButton(onClick = { debug.step(how) }) { Text(label) } }
+                                    if (debug.capabilities.optBoolean("step_in_targets")) {
+                                        TextButton(enabled = debug.canSmartStep && !debug.smartStepPending,
+                                            onClick = { debug.readSmartStep() }) {
+                                            Text(if (debug.smartStepPending) "Reading calls…" else "Smart Step Into")
+                                        }
+                                        debug.smartStepTargets?.let { targets ->
+                                            if (targets.isEmpty()) Text("No calls reported for this frame.")
+                                            targets.forEach { target ->
+                                                TextButton(enabled = debug.canSmartStep, onClick = { debug.chooseSmartStep(target) }) {
+                                                    Text(target.label)
+                                                }
+                                            }
+                                        }
+                                    }
                                     if (debug.capabilities.optBoolean("force_step_over")) {
                                         TextButton(enabled = debug.framesCurrent && !debug.threadBusy,
                                             onClick = { debug.step("force_over") }) { Text("Force step over") }

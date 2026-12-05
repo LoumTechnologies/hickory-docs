@@ -1254,6 +1254,11 @@ private struct NativeDebugThreadsEvent:Decodable {
     var session:String;var stop:UInt64;private var runtimeSelected:NativeDebugID;var selected:Int64 {Int64(runtimeSelected.value)};var threads:[NativeDebugThread];var request_id:String?
     private enum CodingKeys:String,CodingKey {case session,stop,runtimeSelected="selected",threads,request_id}
 }
+struct NativeSmartStepTarget: Identifiable, Equatable {
+    let id: Int
+    let label: String
+    let request: String
+}
 private struct NativeDebugThreadRequest {var id:String;var stop:UInt64;var thread:Int64?}
 private struct NativeDebugLaunch {var id:String;var doc:String}
 private struct NativeDebugEvaluation {var id:String;var stop:UInt64;var thread:Int64;var frame:Int?}
@@ -1311,6 +1316,17 @@ Keep renderer handles out of the runtime model. It retains exact source relation
     private(set) var refreshingPause=false
     private(set) var threadNotice=""
     private(set) var evaluationNotice=""
+    private var smartStepRequest: String?
+    private(set) var smartStepPending = false
+    private(set) var smartStepTargets: [NativeSmartStepTarget]?
+    var canSmartStep: Bool {
+        canInspectFrame && selectedFrame != nil && capabilities["step_in_targets"] as? Bool == true
+    }
+    private func retireSmartStep() {
+        smartStepRequest = nil
+        smartStepTargets = nil
+        smartStepPending = false
+    }
     private(set) var frameNotice=""
     private(set) var stackNotice=""
     private(set) var frameBusy=false
@@ -1936,6 +1952,7 @@ Session, launch, stopped generation, thread, selected frame and latest request i
             guard status != "stopping" else{return}
             if let latestThreadStop {guard pause.stop>=latestThreadStop,!["running","unconfirmed"].contains(status) || pause.stop>latestThreadStop else{return}}
             pauseRequest = nil
+            retireSmartStep()
             adapterSources.retire();pauseUnconfirmed=false;movementRequest=nil
             let previousFrames=frames,samePause=pause.stop==latestThreadStop && pause.thread==selectedThread
             pauseIdentityKnown=true;refreshingPause=false;admitThreadPause(pause);values=[:];evaluations=[:];evaluationNotice="";frameRequest=nil;frameBusy=false;frameSnapshot=UUID()
@@ -1960,6 +1977,7 @@ Session, launch, stopped generation, thread, selected frame and latest request i
             resetVariableTree()
             for expression in watches { evaluate(expression, watch: true) }
         case "threads":receiveThreads(event)
+        case "step_targets": receiveSmartStep(event)
         case "frame_variables":receiveFrameVariables(event)
         case "children":receiveChildren(event)
         case "breakpoints":receiveBreakpointReceipt(event,path:owner)
@@ -2005,7 +2023,13 @@ Session, launch, stopped generation, thread, selected frame and latest request i
             }
             if let pending=pendingSourceTest,event["request_id"] as? String==pendingLaunch?.id {pendingSourceTest=nil;pending.rejected(event["message"] as? String ?? "Test Debug admission refused.")}
             if ["breakpoints","source_breakpoints"].contains(event["about"] as? String ?? "") {guard let id=event["request_id"] as? String,let key=breakpointRequests.first(where:{$0.value.id==id})?.key else{return};breakpointRequests.removeValue(forKey:key);boundSources=[:];breakpointNotice="Breakpoint binding refused: "+(event["message"] as? String ?? "Provider could not bind current source.");return}
-            if ["step","jump","run_to"].contains(event["about"] as? String ?? "") {guard status=="running",let id=event["request_id"] as? String,let request=movementRequest,id==request.id else{return};movementRequest=nil
+            if event["about"] as? String == "smart_step", let request = smartStepRequest,
+               event["request_id"] as? String == request {
+                retireSmartStep()
+                message = event["message"] as? String ?? "The adapter refused Smart Step Into."
+                return
+            }
+            if ["step","jump","run_to","smart_step"].contains(event["about"] as? String ?? "") {guard status=="running",let id=event["request_id"] as? String,let request=movementRequest,id==request.id else{return};movementRequest=nil
                 let retired=event["scope_retired"].map{raw->Bool in guard let number=raw as? NSNumber,CFGetTypeID(number)==CFBooleanGetTypeID() else{return true};return number.boolValue} ?? false
                 if retired {retireThreadChoices();pauseIdentityKnown=false;pauseUnconfirmed=true;status="unconfirmed";pausedLine=nil;variables=[];values=[:];stackNotice="Pause not confirmed after movement. Earlier stack frames are historical; positions, evaluation and further movement are unavailable until an actual newer stop is reported.";message=(event["message"] as? String ?? "Next stop could not be observed.")+" The current session and Stop remain available."}
                 else {stackNotice=request.stackNotice;status="paused";message=(event["message"] as? String ?? "Runtime movement refused.")+" The previous paused observation is retained; refresh it before another movement."};return}
@@ -2052,10 +2076,10 @@ Read-only thread and local-variable requests retain separate tickets. New select
         guard let children=event["variables"] as? [[String:Any]],children.count<=10000-variableNodes.count,children.allSatisfy({$0["name"] is String && $0["value"] is String && ($0["variables_reference"]==nil || nativeDebugID($0["variables_reference"]).map{$0>=0}==true)}) else{node.notice="Expansion is malformed or exceeds the 10,000-variable display limit.";variableNodes[node.id]=node;return}
         for value in children {let child=variableNode(value,depth:node.depth+1);variableNodes[child.id]=child;node.children.append(child.id)};node.notice=children.isEmpty ? "No child variables reported.":"";variableNodes[node.id]=node
     }
-    private func resetThreads() {adapterSources.retire();
+    private func resetThreads() {retireSmartStep();adapterSources.retire();
         pauseUnconfirmed=false;clearVariableTree();threads=[];threadStop=nil;selectedThread=nil;threadRequest=nil;threadBusy=false;refreshingPause=false;threadNotice="";pauseIdentityKnown=false;latestThreadStop=nil;threadSnapshot=UUID();frameSnapshot=UUID();evaluations=[:];evaluationNotice="";frameRequest=nil;frameBusy=false;frameVariablesCurrent=false;frameNotice="";stackNotice="";threadPage=0
     }
-    private func retireThreadChoices() {adapterSources.retire();
+    private func retireThreadChoices() {retireSmartStep();adapterSources.retire();
         clearVariableTree();threads=[];threadStop=nil;threadRequest=nil;threadBusy=false;refreshingPause=false;threadSnapshot=UUID();frameSnapshot=UUID();evaluations=[:];evaluationNotice="";frameRequest=nil;frameBusy=false;frameVariablesCurrent=false;frameNotice="";stackNotice="";threadPage=0
     }
     private func admitThreadPause(_ pause:NativeDebugThreadPause?) {
@@ -2103,6 +2127,7 @@ Read-only thread and local-variable requests retain separate tickets. New select
     func selectThread(_ thread:Int64,snapshot:UUID) {
         guard canSelectThreads,let sessionID,let stop=threadStop,snapshot==threadSnapshot,threads.contains(where:{$0.id==thread}) else{threadNotice="Thread choices changed. Read the current stopped threads again.";return}
         guard thread != selectedThread else{return}
+        retireSmartStep()
         adapterSources.retire();let id=UUID().uuidString;threadRequest=NativeDebugThreadRequest(id:id,stop:stop,thread:thread);threadBusy=true;threadNotice="Requesting the selected thread’s stopped stack…"
         send(["op":"select_thread","session":sessionID,"thread":thread,"stop":stop,"request_id":id])
     }
@@ -2216,11 +2241,53 @@ A breakpoint setter receipt must cover every requested source line exactly once 
         send(["op": "pause", "session": sessionID, "request_id": request])
     }
 
-    func step(_ how: String) {
+    func readSmartStep() {
+        guard canSmartStep, let sessionID, let stop = latestThreadStop,
+              let thread = selectedThread, let frame = selectedFrame else { return }
+        let request = UUID().uuidString
+        smartStepRequest = request
+        smartStepTargets = nil
+        smartStepPending = true
+        send(["op": "smart_step", "session": sessionID, "stop": stop, "thread": thread,
+              "frame": frame, "request_id": request])
+    }
+
+    private func receiveSmartStep(_ event: [String: Any]) {
+        guard smartStepPending, canSmartStep, let request = smartStepRequest,
+              event["request_id"] as? String == request,
+              let bytes = try? JSONSerialization.data(withJSONObject: event),
+              let scope = try? JSONDecoder().decode(NativeDebugThreadPause.self, from: bytes),
+              scope.stop == latestThreadStop, scope.thread == selectedThread,
+              nativeDebugID(event["frame"]) == selectedFrame else { return }
+        let rows = event["targets"] as? [[String: Any]]
+        let targets = rows.flatMap { $0.count <= 256 ? $0 : nil }?.compactMap { row -> NativeSmartStepTarget? in
+            guard let id = nativeDebugID(row["id"]), let label = row["label"] as? String,
+                  !label.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
+            return NativeSmartStepTarget(id: id, label: label, request: request)
+        }
+        guard let targets, targets.count == rows?.count, Set(targets.map(\.id)).count == targets.count else {
+            retireSmartStep()
+            message = "The adapter returned invalid Smart Step Into targets."
+            return
+        }
+        smartStepTargets = targets
+        smartStepPending = false
+    }
+
+    func chooseSmartStep(_ target: NativeSmartStepTarget) {
+        guard canSmartStep, target.request == smartStepRequest, smartStepTargets?.contains(target) == true else { return }
+        dispatchStep("in", selection: ["request_id": target.request, "target": target.id])
+    }
+
+    func step(_ how: String) { dispatchStep(how) }
+
+    private func dispatchStep(_ how: String, selection: [String: Any]? = nil) {
         guard canResume,let sessionID,stackNotice.isEmpty || how=="continue" else { return }
         guard let stop=latestThreadStop,let thread=selectedThread else{return}
         let ticket=UUID().uuidString;movementRequest=(ticket,stackNotice)
-        var request: [String: Any] = ["op": "step", "session": sessionID, "how": how,"stop":stop,"thread":thread,"request_id":ticket]
+        var request: [String: Any] = ["op": selection == nil ? "step" : "smart_step", "session": sessionID,
+            "stop": stop, "thread": thread, "request_id": ticket]
+        if let selection { request["selection"] = selection } else { request["how"] = how }
         if stackNotice.isEmpty,let selectedFrame { request["frame"] = selectedFrame }
         retireThreadChoices();status = "running"; pausedLine = nil; variables = []; values = [:]; send(request)
     }
@@ -2260,6 +2327,7 @@ A breakpoint setter receipt must cover every requested source line exactly once 
     }
     func select(_ frame:[String:Any],snapshot:UUID?=nil) {
         guard status=="paused",snapshot==nil || snapshot==frameSnapshot,let id=nativeDebugID(frame["id"]),frames.contains(where:{nativeDebugID($0["id"])==id}),threadRequest?.thread==nil,!refreshingPause,stackNotice.isEmpty else{return}
+        retireSmartStep()
         adapterSources.retire();clearVariableTree();selectedFrame=id;evaluations=[:];evaluationNotice="";frameRequest=nil;frameBusy=false;frameVariablesCurrent=false
         variables = selectedFrame == nativeDebugID(frames.first?["id"]) ? topVariables : []; values = [:]
         if let path=frame["source"] as? String,let hash=frame["source_hash"] as? String{confirmKnownSource(path,hash:hash)}
