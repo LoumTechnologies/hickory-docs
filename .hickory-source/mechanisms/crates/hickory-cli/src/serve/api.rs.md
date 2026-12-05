@@ -903,6 +903,11 @@ whole tree just to tell the frontend that no folder is open.
 `GET /api/files` — the served root's file tree, for the folder pane.
 Names only, gitignore-aware; excludes the same hidden and cached files as search.
 
+Build diagnostics use the terminal identity recorded by the guarded manifest
+action. The terminal title and argument layout carry no authority. Keep recent
+source observations bounded, while older retained build terminals can still
+supply compiler messages without verified positions.
+
 <storycode:copy id="f-e71b04ae5298-files">
 /// Read membership for one manifest after the user opens its file-row action.
 pub async fn project_members(
@@ -989,9 +994,31 @@ pub(super) struct BuildSourceStamp {
     hash: String,
     modified: std::time::SystemTime,
 }
-pub(super) type BuildSources = std::collections::VecDeque<(
-    String, Arc<HashMap<String, BuildSourceStamp>>,
-)>;
+struct BuildRun {
+    terminal: String,
+    manifest: String,
+    workspace_id: String,
+    sources: Option<Arc<HashMap<String, BuildSourceStamp>>>,
+}
+
+#[derive(Default)]
+pub(super) struct BuildSources {
+    runs: std::collections::VecDeque<BuildRun>,
+}
+
+impl BuildSources {
+    fn remember(&mut self, run: BuildRun) {
+        if let Some(oldest) = self.runs.iter_mut().rev().nth(7) {
+            oldest.sources = None;
+        }
+        self.runs.push_back(run);
+    }
+
+    fn find(&self, query: &BuildDiagnosticQuery) -> Option<&BuildRun> {
+        self.runs.iter().find(|run| run.terminal == query.terminal && run.manifest == query.manifest
+            && run.workspace_id == query.workspace_id)
+    }
+}
 
 fn build_source_stamp(path: &std::path::Path) -> Option<BuildSourceStamp> {
     use std::io::Read;
@@ -1052,13 +1079,18 @@ pub async fn build_project_members(
     let observed = tokio::task::spawn_blocking(move || build_source_snapshot(&root, extensions))
         .await.map_err(|error| ApiError::internal(error.to_string()))?;
     let store = state.build_sources.clone();
+    let terminals = state.terminals.clone();
+    let manifest = guard.manifest.clone();
+    let workspace_id = guard.workspace_id.clone();
     let result = start_manifest_command(state, guard, "Build", |root, manifest, hash| {
-        hick_plugins::project_members_build(root, manifest, hash, request.configuration.as_ref()).map(Into::into)
+        hick_plugins::project_members_build(root, manifest, hash, request.configuration.as_ref())
     })?;
     if let Some(id) = result.0["id"].as_str() {
         let mut store = store.lock().expect("build source lock");
-        if store.len() >= 8 { store.pop_front(); }
-        store.push_back((id.into(), Arc::new(observed)));
+        store.runs.retain(|run| terminals.get(&run.terminal).is_some());
+        store.remember(BuildRun {
+            terminal: id.into(), manifest, workspace_id, sources: Some(Arc::new(observed)),
+        });
     }
     Ok(result)
 }
@@ -1082,13 +1114,11 @@ pub async fn project_build_diagnostics(
     hick_lang::validate_project_path(&query.manifest).map_err(ApiError::bad_request)?;
     let root = root.canonicalize().map_err(|error| ApiError::unprocessable(error.to_string()))?;
     let manifest = root.join(&query.manifest);
+    let sources = state.build_sources.lock().expect("build source lock").find(&query)
+        .ok_or_else(|| ApiError::not_found("The project build report is unavailable"))?.sources.clone();
     let terminal = state.terminals.get(&query.terminal)
-        .filter(|terminal| terminal.spec.title == format!("Build · {}", query.manifest)
-            && terminal.spec.argv.last().is_some_and(|argument| std::path::Path::new(argument) == manifest))
-        .ok_or_else(|| ApiError::not_found("The solution build terminal is unavailable"))?;
+        .ok_or_else(|| ApiError::not_found("The project build terminal is unavailable"))?;
     let done = terminal.output_done();
-    let sources = state.build_sources.lock().expect("build source lock").iter()
-        .find(|(id, _)| id == &query.terminal).map(|(_, sources)| sources.clone());
     let rows = tokio::task::spawn_blocking(move || {
         let replay = terminal.attach().0;
         let mut rows = hick_plugins::project_build_diagnostics(&manifest, &String::from_utf8_lossy(&replay))?;

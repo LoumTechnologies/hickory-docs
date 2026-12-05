@@ -15,6 +15,34 @@ This page owns the output construction and the explained fragments below. Source
 use super::*;
 
 #[test]
+fn build_reports_require_the_recorded_terminal_manifest_and_workspace() {
+    let mut store = BuildSources::default();
+    let mut query = BuildDiagnosticQuery {
+        terminal: "registered".into(), manifest: "Build.slnx".into(), workspace_id: "workspace".into(),
+    };
+    store.remember(BuildRun {
+        terminal: query.terminal.clone(), manifest: query.manifest.clone(),
+        workspace_id: query.workspace_id.clone(), sources: Some(Arc::new(HashMap::new())),
+    });
+    assert!(store.find(&query).unwrap().sources.is_some());
+    for id in 0..8 {
+        store.remember(BuildRun {
+            terminal: format!("registered-{id}"), manifest: query.manifest.clone(),
+            workspace_id: query.workspace_id.clone(), sources: Some(Arc::new(HashMap::new())),
+        });
+    }
+    assert!(store.find(&query).unwrap().sources.is_none());
+    query.manifest = "Different.slnx".into();
+    assert!(store.find(&query).is_none());
+    query.manifest = "Build.slnx".into();
+    query.workspace_id = "other".into();
+    assert!(store.find(&query).is_none());
+    query.workspace_id = "workspace".into();
+    query.terminal = "unregistered".into();
+    assert!(store.find(&query).is_none());
+}
+
+#[test]
 fn a_documents_weave_target_is_one_of_its_outputs() {
     // An explicitly declared rendering is a generated output.
     let outputs = declared_outputs(

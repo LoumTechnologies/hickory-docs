@@ -709,7 +709,7 @@ fn solution_build_diagnostics(output: &str) -> Vec<BuildDiagnostic> {
     rows
 }
 
-fn build_solution_command(configuration: Option<&ProjectBuildConfiguration>) -> Vec<String> {
+fn build_solution_command(path: &Path, configuration: Option<&ProjectBuildConfiguration>) -> anyhow::Result<ManifestCommand> {
     let mut argv = ["dotnet", "build", "--nologo"].map(str::to_owned).to_vec();
     if let Some(choice) = configuration {
         // Property switches keep spaces in the chosen platform in one argv
@@ -717,7 +717,9 @@ fn build_solution_command(configuration: Option<&ProjectBuildConfiguration>) -> 
         argv.push(format!("-p:Configuration={}", choice.configuration));
         argv.push(format!("-p:Platform={}", choice.platform));
     }
-    argv
+    argv.push(path.to_str().ok_or_else(|| anyhow::anyhow!("The solution path is not UTF-8"))?.to_owned());
+    let cwd = path.parent().ok_or_else(|| anyhow::anyhow!("Missing solution directory"))?.to_owned();
+    Ok((cwd, argv).into())
 }
 
 fn solution_members(extension: &str, source: &str) -> anyhow::Result<Vec<String>> {
@@ -1030,8 +1032,8 @@ mod source_scope_tests {
         let reading = crate::project_membership(&root, manifest).unwrap();
         assert_eq!(reading.configurations.len(), 2);
         let choice = ProjectBuildConfiguration { configuration: "Production".into(), platform: "Any CPU".into() };
-        let (_, argv) = crate::project_members_build(&root, manifest, &reading.manifest_hash, Some(&choice)).unwrap();
-        assert_eq!(&argv[3..5], ["-p:Configuration=Production", "-p:Platform=Any CPU"]);
+        let command = crate::project_members_build(&root, manifest, &reading.manifest_hash, Some(&choice)).unwrap();
+        assert_eq!(&command.argv[3..5], ["-p:Configuration=Production", "-p:Platform=Any CPU"]);
         let invalid = ProjectBuildConfiguration { configuration: "Debug".into(), ..choice };
         assert!(crate::project_members_build(&root, manifest, &reading.manifest_hash, Some(&invalid)).is_err());
         let legacy = super::solution_configurations("sln", r#"
@@ -1063,9 +1065,9 @@ EndGlobalSection
         assert!(reading.can_build);
         assert!(crate::project_members_build(&root, manifest, &reading.manifest_hash, None).is_err());
         std::fs::write(root.join("App.csproj"), "<Project />").unwrap();
-        let (cwd, argv) = crate::project_members_build(&root, manifest, &reading.manifest_hash, None).unwrap();
-        assert_eq!(cwd, root);
-        assert_eq!(argv, ["dotnet", "build", "--nologo", root.join(manifest).to_str().unwrap()]);
+        let command = crate::project_members_build(&root, manifest, &reading.manifest_hash, None).unwrap();
+        assert_eq!(command.cwd, root);
+        assert_eq!(command.argv, ["dotnet", "build", "--nologo", root.join(manifest).to_str().unwrap()]);
         std::fs::write(root.join(manifest), format!("{source}\n")).unwrap();
         assert!(crate::project_members_build(&root, manifest, &reading.manifest_hash, None).is_err());
     }

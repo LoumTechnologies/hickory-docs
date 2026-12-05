@@ -762,7 +762,7 @@ pub struct BuildDiagnostic {
 #[derive(Debug, Clone, Copy)]
 pub struct ProjectMembershipBuild {
     pub configurations: fn(&str, &str) -> anyhow::Result<Vec<ProjectBuildConfiguration>>,
-    pub command: fn(Option<&ProjectBuildConfiguration>) -> Vec<String>,
+    pub command: fn(&Path, Option<&ProjectBuildConfiguration>) -> anyhow::Result<ManifestCommand>,
     pub diagnostics: fn(&str) -> Vec<BuildDiagnostic>,
     pub source_extensions: &'static [&'static str],
 }
@@ -830,7 +830,7 @@ fn membership_provider(extension: &str) -> anyhow::Result<(MembershipReader, Opt
 
 pub fn project_members_build(
     root: &Path, manifest: &Path, expected_hash: &str, configuration: Option<&ProjectBuildConfiguration>,
-) -> anyhow::Result<(std::path::PathBuf, Vec<String>)> {
+) -> anyhow::Result<ManifestCommand> {
     let root = root.canonicalize()?;
     let inventory = project_membership(&root, manifest)?;
     anyhow::ensure!(inventory.manifest_hash == expected_hash,
@@ -846,10 +846,11 @@ pub fn project_members_build(
     let (_, command) = membership_provider(manifest_extension(manifest))?;
     let build = command.ok_or_else(|| anyhow::anyhow!("The manifest provider does not offer Build"))?;
     let path = root.join(manifest);
-    let cwd = path.parent().expect("a saved solution has a parent").to_owned();
-    let mut argv = (build.command)(configuration);
-    argv.push(path.into_os_string().into_string().map_err(|_| anyhow::anyhow!("The solution path is not UTF-8"))?);
-    Ok((cwd, argv))
+    let command = (build.command)(&path, configuration)?;
+    anyhow::ensure!(!command.argv.is_empty() && command.cwd.starts_with(&root)
+        && command.cwd.is_dir() && command.cwd.canonicalize()? == command.cwd,
+        "Build must use a command and an ordinary working directory inside the workspace");
+    Ok(command)
 }
 
 pub fn project_build_source_extensions(manifest: &Path) -> anyhow::Result<&'static [&'static str]> {
