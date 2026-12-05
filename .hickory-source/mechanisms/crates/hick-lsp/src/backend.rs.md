@@ -505,18 +505,42 @@ impl HickBackend {
             .map(|entry| entry.staged_imports.clone()).unwrap_or_default();
         let import_bytes_changed = imports.len() != previous.files.len()
             || imports.iter().any(|(name, (target, _))| previous.files.get(name) != Some(target));
-        let refresh_languages: std::collections::HashSet<_> = service_files.iter()
+        let mut refresh_languages: std::collections::HashSet<_> = service_files.iter()
             .filter_map(|(vf, _)| vf.language_id)
             .filter(|language| matches!(*language, "typescript" | "typescriptreact" | "javascript" | "javascriptreact"))
             .filter(|language| repair_staged_imports || import_bytes_changed || previous.retry.contains(language))
             .collect();
+        let projected_files: Vec<_> = service_files.iter().map(|(file, (text, _))| {
+            (file.path.as_str(), file.language_id, text.as_str())
+        }).collect();
+        let evaluated = state.evaluated_project.is_some();
+        let leaving_evaluated_project = !evaluated
+            && previous.analysis_projects.values().any(|plan| plan.evaluated);
+        for project in hick_plugins::lsp_discovery::STANDALONE_PROJECTS {
+            let language = project.language;
+            let plan = plan_analysis_project(project, &projected_files, evaluated);
+            let old = previous.analysis_projects.get(language);
+            if old.is_some_and(|old| *old != plan) || previous.retry.contains(language) {
+                refresh_languages.insert(language);
+            }
+            if evaluated || !plan.files.is_empty() {
+                projection.analysis_projects.insert(language, plan);
+            }
+        }
         let mut retired = Vec::new();
         let mut startups = Vec::new();
-        if !refresh_languages.is_empty() && let Ok(root_uri) = self.staging.document_root_uri(hick_uri) {
+        if (leaving_evaluated_project || !refresh_languages.is_empty())
+            && let Ok(root_uri) = self.staging.document_root_uri(hick_uri)
+        {
             let mut dispatcher = self.dispatcher.lock().await;
+            if leaving_evaluated_project {
+                retired.extend(dispatcher.detach_root(&root_uri));
+            }
             for &language in &refresh_languages {
                 retired.extend(dispatcher.detach_child(language, &root_uri));
-                if let Some(start) = dispatcher.reserve_child_start(language, &root_uri, true) {
+                if service_files.iter().any(|(file, _)| file.language_id == Some(language))
+                    && let Some(start) = dispatcher.reserve_child_start(language, &root_uri, true)
+                {
                     startups.push((language, start));
                 }
             }
@@ -595,6 +619,9 @@ impl HickBackend {
                 }
             }
         } else {
+            if leaving_evaluated_project {
+                self.staging.forget(hick_uri);
+            }
             copy_manifests(&self.staging, hick_uri);
         }
         let stage_root = self.staging.document_dir(hick_uri).ok();
@@ -615,6 +642,28 @@ impl HickBackend {
                     let _ = std::fs::remove_file(path);
                 }
                 projection.missing.insert(name);
+            }
+        }
+        for (&language, plan) in &previous.analysis_projects {
+            let current = projection.analysis_projects.get(language);
+            for path in plan.files.keys().map(String::as_str).chain(plan.fallback) {
+                let retained = current.is_some_and(|current| current.files.contains_key(path) || current.fallback == Some(path));
+                if !retained && !projected_files.iter().any(|(name, _, _)| *name == path)
+                    && state.evaluated_project.is_none()
+                    && let Ok(path) = self.staging.vfile_path(hick_uri, path)
+                {
+                    let _ = std::fs::remove_file(path);
+                }
+            }
+        }
+        for project in hick_plugins::lsp_discovery::STANDALONE_PROJECTS {
+            if projection.analysis_projects.get(project.language).is_some_and(|plan| plan.fallback.is_some())
+                && !self.staging.vfile_path(hick_uri, project.file_name).ok()
+                    .and_then(|path| std::fs::read_to_string(path).ok())
+                    .is_some_and(|current| current == project.content)
+                && let Err(error) = self.staging.write_vfile(hick_uri, project.file_name, project.content)
+            {
+                self.report_staging_failure(hick_uri, &error).await;
             }
         }
         for (vf, (content, _)) in &service_files {
@@ -639,7 +688,10 @@ impl HickBackend {
                 Err(error) => tracing::warn!(language, %error, "staged provider restart failed"),
             }
         }
-        projection.retry.extend(refresh_languages.iter().filter(|language| !refreshed_children.contains_key(*language)).copied());
+        projection.retry.extend(refresh_languages.iter().filter(|language| {
+            !refreshed_children.contains_key(*language)
+                && service_files.iter().any(|(file, _)| file.language_id == Some(**language))
+        }).copied());
 
         // 6. For each virtual file with a known language, forward to child LSP.
         let mut new_open_vfiles = Vec::new();
@@ -2189,6 +2241,12 @@ staging before startup and publish the replacement after initialization,
 with no dispatcher lock held during either process transition. Retry a
 failed startup on a later location read.
 
+A provider that needs a project to bind symbols can supply a minimal project
+for loose blocks. Stage it beside the extracted files. Explicit manifests and
+evaluated projects take precedence. Source membership and authored manifest
+bytes determine when to reload the provider. Ordinary source edits reuse the
+same project and replace its open buffers.
+
 <storycode:copy id="typescript-saved-import-projection">
 #[derive(Clone, PartialEq, Eq)]
 struct StagedImport {
@@ -2196,8 +2254,62 @@ struct StagedImport {
     hash: String,
 }
 
+#[derive(Clone, Default, PartialEq, Eq)]
+struct AnalysisProjectPlan {
+    files: std::collections::BTreeMap<String, Option<String>>,
+    fallback: Option<&'static str>,
+    evaluated: bool,
+}
+
+fn plan_analysis_project(
+    project: &hick_plugins::lsp_discovery::StandaloneProject,
+    files: &[(&str, Option<&str>, &str)],
+    evaluated: bool,
+) -> AnalysisProjectPlan {
+    let mut plan = AnalysisProjectPlan { evaluated, ..Default::default() };
+    let mut authored_manifest = false;
+    let mut has_sources = false;
+    for &(name, language, text) in files {
+        if std::path::Path::new(name).extension().and_then(|extension| extension.to_str())
+            .is_some_and(|extension| extension.eq_ignore_ascii_case(project.extension))
+        {
+            authored_manifest = true;
+            plan.files.insert(name.into(), Some(diagnostic_source_digest(text)));
+        } else if language == Some(project.language) {
+            has_sources = true;
+            plan.files.insert(name.into(), None);
+        }
+    }
+    if has_sources && !authored_manifest && !evaluated {
+        plan.fallback = Some(project.file_name);
+    }
+    plan
+}
+
+#[cfg(test)]
+#[test]
+fn standalone_analysis_project_yields_to_authored_and_evaluated_projects() {
+    let project = hick_plugins::lsp_discovery::STANDALONE_PROJECTS.iter()
+        .find(|project| project.language == "vb").unwrap();
+    let first = plan_analysis_project(project, &[("Main.vb", Some("vb"), "first")], false);
+    assert_eq!(first.fallback, Some(project.file_name));
+    let edited = plan_analysis_project(project, &[("Main.vb", Some("vb"), "edited")], false);
+    assert!(first == edited, "text edits reuse the same analysis project");
+    let renamed = plan_analysis_project(project, &[("Renamed.vb", Some("vb"), "edited")], false);
+    assert!(first != renamed, "membership changes reload the provider");
+
+    let explicit = |manifest| plan_analysis_project(project, &[
+        ("Main.vb", Some("vb"), "first"),
+        ("App.vbproj", None, manifest),
+    ], false);
+    assert_eq!(explicit("first manifest").fallback, None);
+    assert!(explicit("first manifest") != explicit("changed manifest"));
+    assert_eq!(plan_analysis_project(project, &[("Main.vb", Some("vb"), "first")], true).fallback, None);
+}
+
 #[derive(Clone, Default)]
 struct StagedImportProjection {
+    analysis_projects: HashMap<&'static str, AnalysisProjectPlan>,
     workspace: Option<std::path::PathBuf>,
     files: HashMap<String, StagedImport>,
     missing: std::collections::HashSet<String>,

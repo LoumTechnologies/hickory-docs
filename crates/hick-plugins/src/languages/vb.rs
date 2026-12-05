@@ -26,6 +26,20 @@ pub static PLUGIN: Plugin = Plugin {
     ],
 };
 
+pub(crate) const ANALYSIS_PROJECT: crate::lsp_discovery::StandaloneProject =
+    crate::lsp_discovery::StandaloneProject {
+        language: "vb",
+        extension: "vbproj",
+        file_name: "Hickory.Analysis.vbproj",
+        content: r#"<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <RootNamespace></RootNamespace>
+  </PropertyGroup>
+</Project>
+"#,
+    };
+
 const LSP_INSTALLER: Installer = Installer {
     language: "vb",
     tool: "curl",

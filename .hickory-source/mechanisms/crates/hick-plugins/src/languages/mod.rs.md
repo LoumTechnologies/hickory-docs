@@ -223,7 +223,7 @@ pub use typescript::relative_ecmascript_imports;
 ### `vb`
 
 <storycode:copy id="f-0786fc45b7c7-vb">
-mod vb;
+pub(crate) mod vb;
 </storycode:copy>
 <a id="f-0786fc45b7c7-xml"></a>
 ### `xml`

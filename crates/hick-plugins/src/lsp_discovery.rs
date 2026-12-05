@@ -358,6 +358,16 @@ fn fsautocomplete_options() -> serde_json::Value {
     serde_json::json!({"AutomaticWorkspaceInit": true})
 }
 
+/// A provider's minimal project for loose sources in a private analysis root.
+pub struct StandaloneProject {
+    pub language: &'static str,
+    pub extension: &'static str,
+    pub file_name: &'static str,
+    pub content: &'static str,
+}
+
+pub const STANDALONE_PROJECTS: &[StandaloneProject] = &[crate::languages::vb::ANALYSIS_PROJECT];
+
 fn is_vbnet_server(path: &Path) -> bool {
     let Some(file_name) = path.file_name().and_then(|name| name.to_str()) else {
         return false;

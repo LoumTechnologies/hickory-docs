@@ -34,7 +34,7 @@ mod terraform;
 mod toml;
 mod typescript;
 pub use typescript::relative_ecmascript_imports;
-mod vb;
+pub(crate) mod vb;
 mod xml;
 mod yaml;
 mod zig;

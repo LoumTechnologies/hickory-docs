@@ -11,7 +11,7 @@ This page owns the output construction and the explained fragments below. Source
 <a id="f-6420a98a0a58-PLUGIN"></a>
 ### `PLUGIN`
 
-The language registers its own `*.vbproj` project discovery and reuses the CoreCLR build and debugger declarations. The launch engine keeps the selected manifest and source path through the session. The pinned Visual Basic language server loads projects in the background so slow project discovery can run independently of stdio message handling.
+The language registers its own `*.vbproj` project discovery and reuses the CoreCLR build and debugger declarations. The launch engine keeps the selected manifest and source path through the session. The pinned Visual Basic language server loads projects in the background so slow project discovery can run independently of stdio message handling. The .NET 10 SDK project below gives loose Visual Basic blocks a Roslyn compilation inside the private analysis directory.
 
 <storycode:copy id="f-6420a98a0a58-PLUGIN">
 use crate::*;
@@ -41,6 +41,20 @@ pub static PLUGIN: Plugin = Plugin {
         crate::csharp::managed_profiler("vbproj"),
     ],
 };
+
+pub(crate) const ANALYSIS_PROJECT: crate::lsp_discovery::StandaloneProject =
+    crate::lsp_discovery::StandaloneProject {
+        language: "vb",
+        extension: "vbproj",
+        file_name: "Hickory.Analysis.vbproj",
+        content: r#"<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <RootNamespace></RootNamespace>
+  </PropertyGroup>
+</Project>
+"#,
+    };
 
 const LSP_INSTALLER: Installer = Installer {
     language: "vb",
