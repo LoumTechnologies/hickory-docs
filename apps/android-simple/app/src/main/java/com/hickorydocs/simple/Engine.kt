@@ -1161,13 +1161,15 @@ internal fun validateNativeSourcePreparation(raw:JSONObject,source:String,requir
  val count=(raw.opt("open_files") as? Number)?.toString();val countValid=count!=null&&count.matches(Regex("0|[1-9][0-9]{0,19}"))&&java.math.BigInteger(count)<=java.math.BigInteger("18446744073709551615")
  check(processed==true&&current==true&&parsed!=null&&modified==false&&(!requireParsed||parsed)&&countValid&&raw.opt("source_hash")=="sha256:"+debugHash(source)&&(raw.opt("source_revision") as? String)?.matches(Regex("[a-f0-9]{64}"))==true){"Source preparation is unsupported, superseded or incomplete. Retry language services and prepare again."}
 }
+data class NativeDependencyReading(val title: String, val lines: List<String>, val definitionLine: Int?)
+
 class NativeLanguage(private val engine: Engine, private val buffer: DocumentBuffer, private val scope: CoroutineScope, sharedConnection: NativeLanguageConnection? = null) {
     val connection = sharedConnection ?: NativeLanguageConnection(engine,scope)
     private val ownsConnection = sharedConnection == null
     private var subscription: UUID? = null
     var symbolQuery by mutableStateOf("")
     var locations by mutableStateOf<List<SemanticLocation>>(emptyList())
-    private var dependencyReading by mutableStateOf<Pair<String, String>?>(null)
+    private var dependencyReading by mutableStateOf<NativeDependencyReading?>(null)
     val currentDependencyReading get() = dependencyReading?.takeIf {
         buffer.text == locationSource && buffer.state.selection == locationSelection
     }
@@ -1358,7 +1360,10 @@ class NativeLanguage(private val engine: Engine, private val buffer: DocumentBuf
                 val title = reading?.opt("title") as? String
                 val content = reading?.opt("source") as? String
                 if (title != null && content != null) {
-                    dependencyReading = title to content
+                    val lines = content.split('\n')
+                    val definitionLine = reading?.optJSONObject("range")?.optJSONObject("start")
+                        ?.optInt("line", -1)?.takeIf { it in lines.indices }
+                    dependencyReading = NativeDependencyReading(title, lines, definitionLine)
                     locations = targets.drop(1)
                     locationStatus = ""
                     return

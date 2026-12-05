@@ -396,12 +396,18 @@ struct NativeSourcePreparationAck:Decodable {
 func validateNativeSourcePreparation(_ raw:Any,source:String,requireParsed:Bool=false)throws {
  guard JSONSerialization.isValidJSONObject(raw),let bytes=try? JSONSerialization.data(withJSONObject:raw),let value=try? JSONDecoder().decode(NativeSourcePreparationAck.self,from:bytes),value.processed,value.current,!value.source_files_modified,!requireParsed||value.parsed,value.source_hash=="sha256:"+nativeSourceHash(source),let revision=value.source_revision,revision.range(of:"^[a-f0-9]{64}$",options:.regularExpression) != nil else{throw EngineError(message:"Source preparation is unsupported, superseded or incomplete. Retry language services and prepare again.")}
 }
+struct NativeDependencyReading: Equatable {
+    let title: String
+    let lines: [String]
+    let definitionLine: Int?
+}
+
 @MainActor @Observable final class NativeLanguage {
     private var symbolQueryRevision=ExactSourceText("")
     var symbolQuery:String {get {symbolQueryRevision.text} set {symbolQueryRevision=ExactSourceText(newValue)}}
     var locations: [SemanticLocation] = []
-    private var dependencyReading: (title: String, source: String)?
-    var currentDependencyReading: (title: String, source: String)? {
+    private var dependencyReading: NativeDependencyReading?
+    var currentDependencyReading: NativeDependencyReading? {
         guard let buffer, exactUTF8(buffer.text, locationSource), buffer.selection == locationSelection else { return nil }
         return dependencyReading
     }
@@ -624,7 +630,10 @@ func validateNativeSourcePreparation(_ raw:Any,source:String,requireParsed:Bool=
                     return
                 }
                 if let title = reading?["title"] as? String, let content = reading?["source"] as? String {
-                    dependencyReading = (title: title, source: content)
+                    let lines = content.components(separatedBy: "\n")
+                    let start = (reading?["range"] as? [String: Any])?["start"] as? [String: Any]
+                    let line = (start?["line"] as? Int).flatMap { lines.indices.contains($0) ? $0 : nil }
+                    dependencyReading = NativeDependencyReading(title: title, lines: lines, definitionLine: line)
                     locations = Array(targets.dropFirst())
                     locationStatus = ""
                     return

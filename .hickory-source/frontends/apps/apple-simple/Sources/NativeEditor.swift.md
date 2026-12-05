@@ -5066,6 +5066,8 @@ private struct RustWorkspaceSource: NSViewRepresentable {
 
 AppKit and UIKit keep their own text views above. The language session supplies semantic ranges only for the unchanged source snapshot. The shell reserves a narrow minimap and anchors a server completion popover beside it. Insertion calls back into the cached native view, checking source, selection, read-only state and marked-text composition before its normal edit API. This preserves native undo instead of replacing the entire buffer from SwiftUI.
 
+The dependency preview opens at the provider’s declaration inside the existing language popover. Its scrolling is local to the read-only preview, leaving the authored selection and viewport in place.
+
 The left number gutter consumes the same TextKit line rectangles as the right debugger rail. Only the first visual fragment of each logical line receives a number; wrapped continuations stay blank. TextKit's extra fragment accounts for an empty document and the line after a final newline. Drawing numbers beside the cached native view leaves selection, undo and scrolling in the editor. The gutter reserves at least three digits, expanding only when the document needs more.
 
 Executable rows use a button with the same TextKit rectangle as the displayed
@@ -6379,7 +6381,23 @@ struct LanguageEditor: View {
                             if !language.locationStatus.isEmpty { Text(language.locationStatus).font(.caption).textSelection(.enabled) }
                             if let reading = language.currentDependencyReading {
                                 Text(reading.title).font(.headline)
-                                Text(reading.source).font(.system(.caption, design: .monospaced)).textSelection(.enabled)
+                                ScrollViewReader { proxy in
+                                    ScrollView {
+                                        LazyVStack(alignment: .leading, spacing: 0) {
+                                            ForEach(reading.lines.indices, id: \.self) { index in
+                                                Text(reading.lines[index].isEmpty ? " " : reading.lines[index])
+                                                    .font(.system(.caption, design: .monospaced))
+                                                    .fontWeight(index == reading.definitionLine ? .bold : .regular)
+                                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                                    .background(index == reading.definitionLine ? Color.accentColor.opacity(0.18) : .clear)
+                                                    .id(index)
+                                            }
+                                        }.textSelection(.enabled)
+                                    }.frame(maxHeight: 224)
+                                        .task(id: reading) {
+                                            proxy.scrollTo(max(0, (reading.definitionLine ?? 0) - 2), anchor: .top)
+                                        }
+                                }
                             }
                             ForEach(language.locations) { location in
                                 Button(location.label) { language.open(location) }

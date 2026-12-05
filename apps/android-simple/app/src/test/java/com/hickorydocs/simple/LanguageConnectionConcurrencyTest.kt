@@ -36,7 +36,9 @@ class LanguageConnectionConcurrencyTest {
   val position = JSONObject().put("line", 0).put("character", 0)
   val range = JSONObject().put("start", position).put("end", position)
   val definition = JSONObject().put("uri", target).put("range", range)
-  val reading = JSONObject().put("title", "Console").put("source", "public class Console {}").put("range", range)
+  val definitionStart = JSONObject().put("line", 1).put("character", 13)
+  val reading = JSONObject().put("title", "Console").put("source", "// library\npublic class Console {}")
+   .put("range", JSONObject().put("start", definitionStart).put("end", definitionStart))
   suspend fun next(method: String): JSONObject {
    until("Expected " + method) { wire.messages.any { it.optString("method") == method } }
    return wire.messages.first { it.optString("method") == method }.also { wire.messages.remove(it) }
@@ -55,7 +57,10 @@ class LanguageConnectionConcurrencyTest {
     read.getJSONObject("params").getJSONObject("position").toString())
    wire.reply(read.getInt("id"), reading)
    query.await()
-   assertEquals("Console" to "public class Console {}", language.currentDependencyReading)
+   assertEquals(
+    NativeDependencyReading("Console", listOf("// library", "public class Console {}"), 1),
+    language.currentDependencyReading
+   )
    val lateQuery = async { language.navigate(SemanticQuery.Definition) }
    wire.reply(next("textDocument/definition").getInt("id"), definition)
    val lateRead = next("hick/definitionReading")

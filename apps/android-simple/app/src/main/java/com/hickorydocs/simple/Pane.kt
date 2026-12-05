@@ -1681,10 +1681,21 @@ private fun TextLayoutResult.previewBounds(at: Int, length: Int): Pair<Float, Fl
                         else Text(item.message + " (server message; source version unavailable)", fontSize = 12.sp)
                     }
                     if (!service?.locationStatus.isNullOrEmpty()) Text(service?.locationStatus.orEmpty(), fontSize = 12.sp)
-                    service?.currentDependencyReading?.let { (title, content) ->
-                        Text(title, fontSize = 14.sp)
-                        androidx.compose.foundation.text.selection.SelectionContainer {
-                            Text(content, fontFamily = FontFamily.Monospace, fontSize = 12.sp)
+                    service?.currentDependencyReading?.let { reading ->
+                        Text(reading.title, fontSize = 14.sp)
+                        androidx.compose.runtime.key(reading) {
+                            val list = rememberLazyListState(initialFirstVisibleItemIndex = maxOf(0, (reading.definitionLine ?: 0) - 2))
+                            androidx.compose.foundation.text.selection.SelectionContainer {
+                                LazyColumn(Modifier.fillMaxWidth().heightIn(max = 224.dp), state = list) {
+                                    itemsIndexed(reading.lines) { index, line ->
+                                        val definition = index == reading.definitionLine
+                                        Text(line.ifEmpty { " " }, Modifier.fillMaxWidth().then(
+                                            if (definition) Modifier.background(MaterialTheme.colorScheme.secondaryContainer) else Modifier
+                                        ), fontFamily = FontFamily.Monospace, fontSize = 12.sp,
+                                            fontWeight = if (definition) FontWeight.Bold else FontWeight.Normal)
+                                    }
+                                }
+                            }
                         }
                     }
                     service?.locations?.forEach { location ->

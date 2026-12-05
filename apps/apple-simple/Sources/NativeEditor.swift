@@ -5886,7 +5886,23 @@ struct LanguageEditor: View {
                             if !language.locationStatus.isEmpty { Text(language.locationStatus).font(.caption).textSelection(.enabled) }
                             if let reading = language.currentDependencyReading {
                                 Text(reading.title).font(.headline)
-                                Text(reading.source).font(.system(.caption, design: .monospaced)).textSelection(.enabled)
+                                ScrollViewReader { proxy in
+                                    ScrollView {
+                                        LazyVStack(alignment: .leading, spacing: 0) {
+                                            ForEach(reading.lines.indices, id: \.self) { index in
+                                                Text(reading.lines[index].isEmpty ? " " : reading.lines[index])
+                                                    .font(.system(.caption, design: .monospaced))
+                                                    .fontWeight(index == reading.definitionLine ? .bold : .regular)
+                                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                                    .background(index == reading.definitionLine ? Color.accentColor.opacity(0.18) : .clear)
+                                                    .id(index)
+                                            }
+                                        }.textSelection(.enabled)
+                                    }.frame(maxHeight: 224)
+                                        .task(id: reading) {
+                                            proxy.scrollTo(max(0, (reading.definitionLine ?? 0) - 2), anchor: .top)
+                                        }
+                                }
                             }
                             ForEach(language.locations) { location in
                                 Button(location.label) { language.open(location) }

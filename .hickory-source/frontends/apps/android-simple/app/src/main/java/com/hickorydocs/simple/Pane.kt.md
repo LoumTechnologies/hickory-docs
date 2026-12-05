@@ -351,6 +351,8 @@ The four edge drop targets use the same twenty-percent regions as the shared cla
 
 Compute keyword ranges on a background dispatcher and tag them with their source snapshot. OutputTransformation paints only matching results and never changes backing text. Document-word suggestions are an explicit fallback preview; connected language tools use server results. Selection replacement uses TextFieldState.edit, while minimap navigation changes only its retained scroll state. Neither capability grants permission to edit generated files.
 
+A dependency preview scrolls its own list to the provider’s declaration and highlights that line. The surrounding source stays available in the same menu.
+
 The left line-number canvas reads the text field's actual layout and scroll state, so wrapped continuations do not receive a second number. Draw at the measured baseline with the same font size and top padding. A stale layout is ignored until the current text is measured; the editable text remains available. The gutter reserves three digits and grows for larger documents without mounting a second scrolling view.
 
 Native search runs against an immutable source/options request on Dispatchers.Default. The Rust mount supplies its own snapshot and guarded actions to the same floating panel. A changed request cancels publication, while the floating panel leaves the editor mounted and stationary. Each result proposes source edits; DocumentBuffer validates source, permissions, composition and non-overlapping ranges and applies all replacements in one TextFieldState.edit undo transaction. Search navigation unfolds before selecting original UTF-16 offsets. Invalid patterns and more than 10,000 matches refuse replacement instead of using a partial list.
@@ -1819,10 +1821,21 @@ private fun TextLayoutResult.previewBounds(at: Int, length: Int): Pair<Float, Fl
                         else Text(item.message + " (server message; source version unavailable)", fontSize = 12.sp)
                     }
                     if (!service?.locationStatus.isNullOrEmpty()) Text(service?.locationStatus.orEmpty(), fontSize = 12.sp)
-                    service?.currentDependencyReading?.let { (title, content) ->
-                        Text(title, fontSize = 14.sp)
-                        androidx.compose.foundation.text.selection.SelectionContainer {
-                            Text(content, fontFamily = FontFamily.Monospace, fontSize = 12.sp)
+                    service?.currentDependencyReading?.let { reading ->
+                        Text(reading.title, fontSize = 14.sp)
+                        androidx.compose.runtime.key(reading) {
+                            val list = rememberLazyListState(initialFirstVisibleItemIndex = maxOf(0, (reading.definitionLine ?: 0) - 2))
+                            androidx.compose.foundation.text.selection.SelectionContainer {
+                                LazyColumn(Modifier.fillMaxWidth().heightIn(max = 224.dp), state = list) {
+                                    itemsIndexed(reading.lines) { index, line ->
+                                        val definition = index == reading.definitionLine
+                                        Text(line.ifEmpty { " " }, Modifier.fillMaxWidth().then(
+                                            if (definition) Modifier.background(MaterialTheme.colorScheme.secondaryContainer) else Modifier
+                                        ), fontFamily = FontFamily.Monospace, fontSize = 12.sp,
+                                            fontWeight = if (definition) FontWeight.Bold else FontWeight.Normal)
+                                    }
+                                }
+                            }
                         }
                     }
                     service?.locations?.forEach { location ->
