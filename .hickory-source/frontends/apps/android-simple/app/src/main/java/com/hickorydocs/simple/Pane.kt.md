@@ -3044,7 +3044,7 @@ private class ConstructionDisclosure(val line: Int) {
                     buffer.openElementForm(line, with(density) { top.toDp().value })
                 }))
                 if (line in breakpointLines) {
-                    actions.add(Triple(if (held == null) "○" else "●", if (held == null) "Set breakpoint" else "Remove breakpoint", { debug.toggle(buffer, line) }))
+                    actions.add(Triple(if (held == null) "○" else if (held.opt("enabled") == false) "◌" else "●", if (held == null) "Set breakpoint" else if (held.opt("enabled") == false) "Remove disabled breakpoint" else "Remove breakpoint", { debug.toggle(buffer, line) }))
                 }
                 if (reviewPatch != null && line in patchLines) {
                     actions.add(Triple("±", "Review recorded patch", { reviewPatch(line) }))
@@ -3462,6 +3462,14 @@ private class ConstructionDisclosure(val line: Int) {
                                 var historyPage by remember(debug.frames){mutableStateOf(0)}
                                 if(debug.frames.size>64)Row{WithDisabledReason(if (historyPage <= 0) "You’re on the first page." else null) { available -> TextButton(enabled = available,onClick={historyPage--}){Text("Previous historical frames")} };WithDisabledReason(if ((historyPage+1)*64 >= debug.frames.size) "You’re on the last page." else null) { available -> TextButton(enabled = available,onClick={historyPage++}){Text("Next historical frames")} }}
                                 debug.frames.drop(historyPage*64).take(64).forEach{Text(it.optString("name","Frame"),fontSize=12.sp)}
+                            }
+                            if (recorded == null || codeHere) {
+                                debug.breakpointRows(buffer).firstOrNull { it.optInt("line", -1) == line }?.let { mark ->
+                                    val enabled = mark.opt("enabled") != false
+                                    TextButton(onClick = { debug.toggle(buffer, line, enabled = !enabled) }) {
+                                        Text(if (enabled) "Disable breakpoint" else "Enable breakpoint")
+                                    }
+                                }
                             }
                             if (debug.capabilities.optBoolean("conditional_breakpoints") && (recorded == null || codeHere)) {
                                 OutlinedTextField(value = condition, onValueChange = { condition = it }, label = { Text("Breakpoint condition") })

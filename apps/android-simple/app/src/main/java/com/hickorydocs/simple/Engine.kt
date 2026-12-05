@@ -750,7 +750,7 @@ class NativeDebugger(private val engine: Engine, private val scope: CoroutineSco
             }
             if (functions.isNotEmpty()) request.put("function_breakpoints", JSONArray(functions.map { it.wire() }))
             val sources=JSONObject();val sourceHashes=JSONObject();var primary=JSONArray()
-            for(intent in candidates){val source=currentBreakpointSource(intent.source.identity) ?: continue;breakpointModel.request(source,"pending-start",requestID);if(source.path==owner)primary=JSONArray(intent.marks) else {sources.put(debugURI(source.path),JSONArray(intent.marks));sourceHashes.put(debugURI(source.path),hashes.first.getValue(source.identity))}}
+            for(intent in candidates){val source=currentBreakpointSource(intent.source.identity) ?: continue;breakpointModel.request(source,"pending-start",requestID);if(source.path==owner)primary=JSONArray(intent.enabledMarks) else {sources.put(debugURI(source.path),JSONArray(intent.enabledMarks));sourceHashes.put(debugURI(source.path),hashes.first.getValue(source.identity))}}
             request.put("breakpoints",primary).put("sources",sources).put("source_hashes",sourceHashes)
             if(test!=null){request.put("op","start_test").put("source_test",test.body);request.remove("profile");request.remove("program")}
             if(test!=null)waitForSourceTest(requestID,30_000,preparing=false)
@@ -1129,9 +1129,9 @@ class NativeDebugger(private val engine: Engine, private val scope: CoroutineSco
         if(runSourceHashes[path]!=hash)return
         breakpointModel.admit(source,event,session,request,hash)
     }
-    fun toggle(buffer:DocumentBuffer,line:Int,condition:String?=null,hitCondition:String?=null,logMessage:String?=null){
+    fun toggle(buffer:DocumentBuffer,line:Int,condition:String?=null,hitCondition:String?=null,logMessage:String?=null,enabled:Boolean?=null){
         registerSource(buffer);val source=sourceSnapshot(buffer)
-        val intent=try{breakpointModel.toggle(source,line,condition,hitCondition,logMessage)}catch(error:Exception){message=error.message.orEmpty();return}
+        val intent=try{breakpointModel.toggle(source,line,condition,hitCondition,logMessage,enabled)}catch(error:Exception){message=error.message.orEmpty();return}
         val connection=epoch;val session=sessionID
         scope.launch{
             val hash=kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default){debugHash(source.text)}
@@ -1140,7 +1140,7 @@ class NativeDebugger(private val engine: Engine, private val scope: CoroutineSco
             breakpointModel.stamp(source.identity,intent.revision,hash)
             if(session==null||sessionID!=session||!current.saved||runSourceHashes[source.path]!=hash||!sourceMatches(buffer))return@launch
             val id=UUID.randomUUID().toString();val request=breakpointModel.request(current,session,id) ?: return@launch
-            send(JSONObject().put("op",if(source.path==owner)"breakpoints" else "source_breakpoints").put("session",session).put("source",debugURI(source.path)).put("source_hash",hash).put("request_id",id).put("breakpoints",JSONArray(breakpointModel.intents.getValue(request.identity).marks)))
+            send(JSONObject().put("op",if(source.path==owner)"breakpoints" else "source_breakpoints").put("session",session).put("source",debugURI(source.path)).put("source_hash",hash).put("request_id",id).put("breakpoints",JSONArray(breakpointModel.intents.getValue(request.identity).enabledMarks)))
         }
     }
     fun readThreads() {

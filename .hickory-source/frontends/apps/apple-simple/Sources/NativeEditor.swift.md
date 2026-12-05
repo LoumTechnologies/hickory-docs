@@ -6172,7 +6172,7 @@ struct LanguageEditor: View {
         return ZStack {
             if let marker {
                 Text(marker == "refused" ? "○" : marker == "bound" ? "●" : "◌")
-                    .font(.system(size: 11)).foregroundStyle(.red)
+                    .font(.system(size: 11)).foregroundStyle(marker == "disabled" ? Color.secondary : Color.red)
                     .frame(maxWidth: .infinity, alignment: .leading).padding(.leading, 2)
             }
             Text(String(line + 1)).font(.system(size: 13, weight: specification == nil ? .regular : .semibold, design: .monospaced))
@@ -7147,9 +7147,15 @@ struct NativeDebugInspector: View, Identifiable {
                 TextField("Breakpoint condition", text: $condition)
                 Button("Apply condition", systemImage: "checkmark") { debug.toggle(buffer, line: line, condition: condition) }
             }
-            if showsSession, code {
+            if code {
                 let mark = debug.breakpointMarkers(buffer).first { ($0["line"] as? Int) == line }
-                if debug.capabilities["hit_conditional_breakpoints"] as? Bool == true {
+                if let mark {
+                    let enabled = mark["enabled"] as? Bool != false
+                    Button(enabled ? "Disable breakpoint" : "Enable breakpoint") {
+                        debug.toggle(buffer, line: line, enabled: !enabled)
+                    }
+                }
+                if showsSession, debug.capabilities["hit_conditional_breakpoints"] as? Bool == true {
                     let active = mark?["hit_condition"] as? String
                     let value = sourceHitCondition ?? active ?? ""
                     TextField("Breakpoint hit condition", text: Binding(
@@ -7159,7 +7165,7 @@ struct NativeDebugInspector: View, Identifiable {
                         .disabled(value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && active == nil)
                         .onChange(of: active) { _, _ in sourceHitCondition = nil }
                 }
-                if debug.capabilities["log_points"] as? Bool == true {
+                if showsSession, debug.capabilities["log_points"] as? Bool == true {
                     let active = mark?["log_message"] as? String
                     let value = sourceLogMessage ?? active ?? ""
                     TextField("Breakpoint log message", text: Binding(

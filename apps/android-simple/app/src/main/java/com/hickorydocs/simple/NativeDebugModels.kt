@@ -20,7 +20,9 @@ data class NativeDebugScope(val session:String,val stop:String,val thread:Long,v
  fun put(body:JSONObject):JSONObject=body.put("session",session).put("stop",java.math.BigInteger(stop)).put("thread",thread).put("frame",frame)
 }
 data class NativeSourceSnapshot(val identity:String,val path:String,val text:String,val saved:Boolean,val writable:Boolean)
-data class NativeBreakpointIntent(val source:NativeSourceSnapshot,val revision:Long,val marks:List<JSONObject>,val hash:String?=null)
+data class NativeBreakpointIntent(val source:NativeSourceSnapshot,val revision:Long,val marks:List<JSONObject>,val hash:String?=null) {
+    val enabledMarks get() = marks.filter { it.opt("enabled") != false }
+}
 data class NativeBreakpointRequest(val identity:String,val path:String,val text:String,val revision:Long,val hash:String,val session:String,val request:String)
 data class NativeBreakpointReceipt(val request:NativeBreakpointRequest,val marks:List<JSONObject>)
 data class NativeBreakpointReading(val identity:String,val path:String,val revision:Long,val hash:String?,val marks:List<JSONObject>,val historical:Boolean)
@@ -46,13 +48,14 @@ class NativeBreakpointModel {
   for(group in groups){val first=maxOf(0,page*64-offset);val last=minOf(group.marks.size,(page+1)*64-offset);for(index in first until last){val mark=group.marks[index];rows.add(NativeBreakpointReadingLine(group.identity,group.path,group.revision,group.hash,group.historical,mark.optInt("line"),mark.opt("condition") as? String,mark.opt("hit_condition") as? String,mark.opt("log_message") as? String))};offset+=group.marks.size;if(offset>=(page+1)*64)break};return NativeBreakpointReadingPage(total,page,rows)
  }
  fun matches(intent:NativeBreakpointIntent,source:NativeSourceSnapshot)=intent.source.identity==source.identity&&intent.source.path==source.path&&intent.source.text==source.text&&source.writable
- fun toggle(source:NativeSourceSnapshot,line:Int,condition:String?=null,hitCondition:String?=null,logMessage:String?=null):NativeBreakpointIntent {
+ fun toggle(source:NativeSourceSnapshot,line:Int,condition:String?=null,hitCondition:String?=null,logMessage:String?=null,enabled:Boolean?=null):NativeBreakpointIntent {
   require(source.writable&&line>=0&&line<source.text.split('\n').size){"Choose a writable source line before setting a breakpoint."}
   val original=intents[source.identity];val previous=original?.takeIf{matches(it,source)}
   if(original!=null&&previous==null)archive(original)
   val requested=receipts[source.identity]?.takeIf{it.request.revision==previous?.revision}?.marks?.firstOrNull{it.optInt("line",-1)==line}?.optInt("requested_line",line) ?: line
   val marks=previous?.marks.orEmpty().map{JSONObject(it.toString())}.toMutableList();val index=marks.indexOfFirst{it.optInt("line",-1)==requested}
-  if(index>=0 && condition==null && hitCondition==null && logMessage==null) {
+  require(enabled == null || index >= 0) { "Choose an existing breakpoint before changing whether it is enabled." }
+  if(index>=0 && condition==null && hitCondition==null && logMessage==null && enabled==null) {
       marks.removeAt(index)
   } else {
       val mark = marks.getOrNull(index) ?: JSONObject().put("line", requested)
@@ -61,6 +64,8 @@ class NativeBreakpointModel {
               if (value.isBlank()) mark.remove(key) else mark.put(key, value)
           }
       }
+      if (enabled == false) mark.put("enabled", false)
+      if (enabled == true) mark.remove("enabled")
       if (index < 0) marks.add(mark)
   }
   require(marks.size<=4096){"Too many breakpoint intentions for one source; earlier wishes are retained."}
@@ -80,12 +85,13 @@ class NativeBreakpointModel {
   val expected=pending[source.identity] ?: return false;val intent=intents[source.identity] ?: return false
   if(!matches(intent,source)||!source.saved||intent.revision!=expected.revision||expected.session!=session||expected.request!=request||expected.hash!=hash||expected.path!=source.path)return false
   val rows=event.optJSONArray("breakpoints") ?: return false
-  if(rows.length()>4096||rows.length()!=intent.marks.size)return false
+  val sent = intent.enabledMarks
+  if(rows.length()>4096||rows.length()!=sent.size)return false
   val marks=(0 until rows.length()).map{rows.optJSONObject(it) ?: return false}
   if(marks.any{debugInteger(it.opt("line"))?.let{line->line<0}!=false||it.has("moved_to")&&!it.isNull("moved_to")&&debugInteger(it.opt("moved_to"))?.let{line->line<0}!=false})return false
-  val requested=intent.marks.map{it.getInt("line")}.toSet()
-  if(requested.size!=intent.marks.size||marks.map{it.getInt("line")}.toSet()!=requested||marks.size!=requested.size||marks.any{it.opt("state") !in listOf("pending","bound","refused")||!it.isNull("message")&&it.opt("message") !is String||it.optInt("moved_to",it.getInt("line"))>=source.text.split('\n').size})return false
-  val merged=marks.map{state->JSONObject(intent.marks.firstOrNull{it.optInt("line",-1)==state.optInt("line",-2)}?.toString() ?: "{}").also{mark->mark.put("requested_line",state.getInt("line"));state.keys().forEach{key->mark.put(key,state.get(key))};if(!state.isNull("moved_to"))mark.put("line",state.getInt("moved_to"))}}
+  val requested=sent.map{it.getInt("line")}.toSet()
+  if(requested.size!=sent.size||marks.map{it.getInt("line")}.toSet()!=requested||marks.size!=requested.size||marks.any{it.opt("state") !in listOf("pending","bound","refused")||!it.isNull("message")&&it.opt("message") !is String||it.optInt("moved_to",it.getInt("line"))>=source.text.split('\n').size})return false
+  val merged=marks.map{state->JSONObject(sent.firstOrNull{it.optInt("line",-1)==state.optInt("line",-2)}?.toString() ?: "{}").also{mark->mark.put("requested_line",state.getInt("line"));state.keys().forEach{key->mark.put(key,state.get(key))};if(!state.isNull("moved_to"))mark.put("line",state.getInt("moved_to"))}}
   receipts=receipts+(source.identity to NativeBreakpointReceipt(expected,merged));pending.remove(source.identity);return true
  }
  fun refuse(session:String,request:String,message:String):Boolean {
@@ -93,13 +99,14 @@ class NativeBreakpointModel {
   val intent=intents[expected.identity]?.takeIf{it.revision==expected.revision} ?: return false
   // A provider failure leaves the applied set uncertain. Other held receipts
   // cannot grant authority again, even if their source text still matches.
-  pending.clear();refusals=intents.keys.associateWith{message};receipts=mapOf(expected.identity to NativeBreakpointReceipt(expected,intent.marks.map{JSONObject(it.toString()).put("state","refused").put("message",message)}));return true
+  pending.clear();refusals=intents.keys.associateWith{message};receipts=mapOf(expected.identity to NativeBreakpointReceipt(expected,intent.enabledMarks.map{JSONObject(it.toString()).put("state","refused").put("message",message)}));return true
  }
  fun rows(source:NativeSourceSnapshot,session:String?,runHash:String?):List<JSONObject> {
   val intent=intents[source.identity]?.takeIf{matches(it,source)&&source.saved} ?: return emptyList()
   if(session!=null&&intent.hash!=runHash)return emptyList()
   val receipt=receipts[source.identity]?.takeIf{session!=null&&it.request.session==session&&it.request.revision==intent.revision&&it.request.hash==runHash}
-  return receipt?.marks ?: intent.marks.map{JSONObject(it.toString()).put("state","pending")}
+  val enabled = receipt?.marks ?: intent.enabledMarks.map{JSONObject(it.toString()).put("state","pending")}
+  return enabled + intent.marks.filter { it.opt("enabled") == false }.map { JSONObject(it.toString()).put("state", "disabled") }
  }
  fun notice(source:NativeSourceSnapshot,session:String?,runHash:String?):String {
   val intent=intents[source.identity] ?: return ""

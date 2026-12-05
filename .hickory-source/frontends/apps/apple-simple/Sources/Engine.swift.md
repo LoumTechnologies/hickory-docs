@@ -1470,7 +1470,8 @@ Keep renderer handles out of the runtime model. It retains exact source relation
             let line = (mark["line"] as? Int ?? 0) + 1
             let details = [("condition", " if "), ("hit_condition", " · hit "), ("log_message", " · log ")]
                 .compactMap { key, prefix in (mark[key] as? String).map { prefix + $0 } }.joined()
-            return "\(label) source \(hash): line \(line)" + details
+            let disabled = mark["enabled"] as? Bool == false ? " · disabled" : ""
+            return "\(label) source \(hash): line \(line)" + disabled + details
         }
         let previous=(retainedBreakpointIntents[key] ?? []).map{render($0,earlier:true)}
         let same=breakpointBuffers[key]?.buffer.map{buffer in intentOwners[key]==buffer.id&&intentSources[key].map{exactUTF8($0,buffer.text)}==true} ?? false
@@ -1888,7 +1889,7 @@ Keep renderer handles out of the runtime model. It retains exact source relation
         if (primaryOwned || breakpointIntents(owner).isEmpty) && intentSources[primaryKey].map({exactUTF8($0,launchSource)})==true{breakpointRequests[primaryKey]=NativeDebugBreakpointRequest(id:launch,source:launchSource)}
         if recordedLaunch != nil { return }
         var sources:[String:[[String:Any]]]=[:],hashes:[String:String]=[:]
-        for (path,_) in breakpoints where !exactUTF8(path,owner) {let key=Data(path.utf8);if let source=intentSources[key],let buffer=breakpointBuffers[key]?.buffer,buffer.file.generated_by != "conversation",!buffer.dirty,!buffer.saving,!buffer.resourceDeleted,exactUTF8(buffer.file.path,path),intentOwners[key]==buffer.id,exactUTF8(source,buffer.text){sources[nativeDebugURI(path)]=breakpointIntents(path);hashes[nativeDebugURI(path)]=nativeSourceHash(source);breakpointRequests[key]=NativeDebugBreakpointRequest(id:launch,source:source)}}
+        for (path,_) in breakpoints where !exactUTF8(path,owner) {let key=Data(path.utf8);if let source=intentSources[key],let buffer=breakpointBuffers[key]?.buffer,buffer.file.generated_by != "conversation",!buffer.dirty,!buffer.saving,!buffer.resourceDeleted,exactUTF8(buffer.file.path,path),intentOwners[key]==buffer.id,exactUTF8(source,buffer.text){sources[nativeDebugURI(path)]=launchBreakpointIntents(path);hashes[nativeDebugURI(path)]=nativeSourceHash(source);breakpointRequests[key]=NativeDebugBreakpointRequest(id:launch,source:source)}}
         request["sources"]=sources;request["source_hashes"]=hashes
     }
     // The initial deadline waits for the engine to read the saved choice. One
@@ -2400,7 +2401,8 @@ Read-only thread and local-variable requests retain separate tickets. New select
 
 A line breakpoint keeps its other attributes when editing one of its conditions
 or its log message. Provider relocation changes the marker position and leaves
-the requested source line and the full intention intact.
+the requested source line and the full intention intact. Disabled marks stay at
+that requested line and stay out of the adapter’s breakpoint set.
 
 Breakpoint intentions retain their exact captured source independently of adapter receipts. Path-only callers retain unbound intentions; a later launch must never supply a source snapshot for earlier unknown coordinates. Buffer callers capture current text explicitly, and the model independently rechecks live editor ownership, dirty state and bytes before sends or receipts. Each live update binds a fresh ticket and source hash; a later same-line condition edit retires the earlier receipt. Edits hide positional markers and prevent sending coordinates until the user saves and explicitly updates the intention. Moved adapter positions affect only admitted display receipts, never overwrite intention coordinates. Receipts route by exact pending request and encoded URI identity, preserving literal percent signs, Unicode and query/fragment characters in physical names. The existing native String-keyed breakpoint collection cannot represent canonical-equivalent distinct paths: such aliases explicitly refuse before effects, instead of sharing intentions. Runtime movement carries the observed stop/thread plus a fresh causal ticket. A pre-effect refusal restores only that ticket’s prior stack authority. A post-effect observation failure retires pause authority while retaining readable historical frames and Stop; an old held stop cannot re-confirm it.
 
@@ -2409,9 +2411,9 @@ Breakpoint changes, stepping, stopping and evaluation remain explicit model oper
 A breakpoint setter receipt must cover every requested source line exactly once with a known status and an in-source moved coordinate. Matching only a hash or one row is not complete binding evidence. Retained intentions remain source readings after edits and replacement; current and earlier wishes are never projected onto changed source until a fresh saved launch and complete receipt agree.
 
 <ui:copy id="native-debug-session-commands-apple">
-    private func breakpointIntents(_ path:String)->[[String:Any]] {(breakpoints[path] ?? []).map{mark in var clean:[String:Any]=["line":mark["line"] ?? 0];for key in ["condition", "hit_condition", "log_message"] {clean[key]=mark[key] as? String};return clean}}
+    private func breakpointIntents(_ path:String)->[[String:Any]] {(breakpoints[path] ?? []).map{mark in var clean:[String:Any]=["line":mark["line"] ?? 0];for key in ["condition", "hit_condition", "log_message"] {clean[key]=mark[key] as? String};if mark["enabled"] as? Bool == false { clean["enabled"] = false };return clean}}
     private func launchBreakpointIntents(_ path: String) -> [[String: Any]] {
-        let intentions = breakpointIntents(path)
+        let intentions = breakpointIntents(path).filter { $0["enabled"] as? Bool != false }
         guard let recordedLaunch, exactUTF8(path, owner) else { return intentions }
         return intentions.filter { nativeDebugLine($0["line"]).map(recordedLaunch.fence.contains) == true }
     }
@@ -2429,7 +2431,9 @@ A breakpoint setter receipt must cover every requested source line exactly once 
         return (breakpoints[path] ?? []).map { mark in
             var item = mark
             let applicable = fence.map { selected in nativeDebugLine(mark["line"]).map(selected.contains) == true } ?? true
-            if bound && applicable {
+            if mark["enabled"] as? Bool == false {
+                item["state"] = "disabled"
+            } else if bound && applicable {
                 item["line"] = item["display_line"] ?? item["line"]
             } else { item["state"] = "pending" }
             return item
@@ -2457,16 +2461,16 @@ A breakpoint setter receipt must cover every requested source line exactly once 
         }
         return true
     }
-    func toggle(_ buffer:DocumentBuffer,line:Int,condition:String?=nil,hitCondition:String?=nil,logMessage:String?=nil) {
+    func toggle(_ buffer:DocumentBuffer,line:Int,condition:String?=nil,hitCondition:String?=nil,logMessage:String?=nil,enabled:Bool?=nil) {
         guard acceptsBreakpointPath(buffer.file.path) else { return }
         guard line>=0,line<buffer.text.components(separatedBy:"\n").count else{breakpointNotice="Breakpoint position is outside current source.";return}
         let key=Data(buffer.file.path.utf8)
         if intentOwners[key] != buffer.id,!breakpointIntents(buffer.file.path).isEmpty {retainedBreakpointIntents[key]=Array(((retainedBreakpointIntents[key] ?? [])+breakpointIntents(buffer.file.path).map{mark in var item=mark;item["source_hash"]=intentSources[key].map(nativeSourceHash) ?? "unknown";return item}).suffix(4096));breakpoints[buffer.file.path]=[];intentSources.removeValue(forKey:key)}
         intentOwners[key]=buffer.id;breakpointBuffers[key]=NativeDebugBufferRef(buffer)
         if sourceIdentities[key]==nil,sourceNamespace==launchNamespace,let proof=exactUTF8(buffer.file.path,owner) ? launchBoundHash:sourceHashes[key] {_ = admitSourceReading(buffer,path:buffer.file.path,proof:proof)}
-        toggle(buffer.file.path,line:line,condition:condition,source:buffer.text,writable:!buffer.dirty && !buffer.saving && !buffer.resourceDeleted,hitCondition:hitCondition,logMessage:logMessage)
+        toggle(buffer.file.path,line:line,condition:condition,source:buffer.text,writable:!buffer.dirty && !buffer.saving && !buffer.resourceDeleted,hitCondition:hitCondition,logMessage:logMessage,enabled:enabled)
     }
-    func toggle(_ path:String,line:Int,condition:String?=nil,source:String?=nil,writable:Bool=true,hitCondition:String?=nil,logMessage:String?=nil) {
+    func toggle(_ path:String,line:Int,condition:String?=nil,source:String?=nil,writable:Bool=true,hitCondition:String?=nil,logMessage:String?=nil,enabled:Bool?=nil) {
         guard acceptsBreakpointPath(path) else { return }
         guard line>=0,line<=Int(Int32.max) else{breakpointNotice="Invalid breakpoint coordinate refused; current intentions are retained.";return};let key=Data(path.utf8);let text=source
         if text==nil {var unknown:[String:Any]=["line":line,"source_hash":"unknown"];if let condition{unknown["condition"]=condition};if let hitCondition{unknown["hit_condition"]=hitCondition};if let logMessage{unknown["log_message"]=logMessage};retainedBreakpointIntents[key]=Array(((retainedBreakpointIntents[key] ?? [])+[unknown]).suffix(4096));breakpointNotice="Unbound path-only intention retained. Place it explicitly on current source; no coordinates were sent.";return}
@@ -2476,12 +2480,22 @@ A breakpoint setter receipt must cover every requested source line exactly once 
         let bound=boundSources[key].flatMap{saved in text.map{exactUTF8(saved,$0)}} ?? false
         let index=(breakpoints[path] ?? []).firstIndex{$0["line"] as? Int==line} ?? (bound ? (breakpoints[path] ?? []).firstIndex{$0["display_line"] as? Int==line}:nil)
         var held = breakpoints[path] ?? []
-        if let index, condition == nil, hitCondition == nil, logMessage == nil {
+        if enabled != nil && index == nil {
+            breakpointNotice = "Choose an existing breakpoint before changing whether it is enabled."
+            return
+        }
+        if let index, condition == nil, hitCondition == nil, logMessage == nil, enabled == nil {
             held.remove(at: index)
         } else {
             var mark: [String: Any] = index.map { held[$0] } ?? ["line": line]
             for (key, value) in [("condition", condition), ("hit_condition", hitCondition), ("log_message", logMessage)] {
                 if let value { mark[key] = value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : value }
+            }
+            if let enabled {
+                mark["enabled"] = enabled ? nil : false
+                mark["display_line"] = nil
+                mark["state"] = "pending"
+                mark["message"] = nil
             }
             if let index { held[index] = mark } else { held.append(mark) }
         }

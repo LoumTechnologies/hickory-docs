@@ -1951,6 +1951,23 @@ class NativeDebugTest {
             val cleared = requests.last().getJSONArray("breakpoints").getJSONObject(0)
             assertEquals("3", cleared.getString("hit_condition"))
             assertFalse(cleared.has("log_message"))
+
+            val beforeDisable = requests.last()
+            debug.toggle(buffer, 0, enabled = false)
+            withTimeout(3000) { while (requests.last() === beforeDisable) delay(10) }
+            val disabled = requests.last()
+            assertEquals(0, disabled.getJSONArray("breakpoints").length())
+            debug.receive(JSONObject(disabled.toString()).put("event", "breakpoints"))
+            val marker = debug.breakpointRows(buffer).single()
+            assertEquals("disabled", marker.getString("state"))
+            assertEquals("3", marker.getString("hit_condition"))
+
+            debug.toggle(buffer, 0, enabled = true)
+            withTimeout(3000) { while (requests.last() === disabled) delay(10) }
+            val enabled = requests.last().getJSONArray("breakpoints").getJSONObject(0)
+            assertEquals(0, enabled.getInt("line"))
+            assertEquals("value > 0", enabled.getString("condition"))
+            assertEquals("3", enabled.getString("hit_condition"))
         }
     }
 
