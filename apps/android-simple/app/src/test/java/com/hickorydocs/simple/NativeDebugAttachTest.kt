@@ -22,10 +22,62 @@ class NativeDebugAttachTest {
  @Test fun controllerOmitsProgramAndNeverBindsExternalPositions()=runBlocking{
   val listener=com.sun.net.httpserver.HttpServer.create(java.net.InetSocketAddress("127.0.0.1",0),0);listener.createContext("/api/launch-profiles"){exchange->val bytes=JSONObject().put("debug_protocol",3).put("fingerprint","catalog").put("profiles",JSONArray().put(profile(endpoint()))).toString().toByteArray();exchange.sendResponseHeaders(200,bytes.size.toLong());exchange.responseBody.use{it.write(bytes)}};listener.start();val debug=NativeDebugger(Engine("http://127.0.0.1:${listener.address.port}"),this);val sent=mutableListOf<JSONObject>();debug.emitForTest={sent.add(it)};val b=DocumentBuffer(FileNode("main.py","main.py",false,emptyList(),null,null),FileText("value = 41\n","saved"))
   try{debug.prepare(b,chooseProfile=true);assertTrue(sent.isEmpty());assertEquals(1,debug.profiles.size);debug.launch(debug.profiles.single());val start=sent.single();assertFalse(start.has("program"));assertFalse(start.has("attach"));assertEquals(debugHash(b.text),start.getString("source_hash"));assertEquals("external",start.getJSONObject("profile").getString("id"));debug.receive(JSONObject().put("event","started").put("doc",languageURI("main.py")).put("request_id",start.getString("request_id")).put("session","ours").put("source_hash",start.getString("source_hash")).put("capabilities",JSONObject()).put("can_pause",true));assertEquals("running",debug.status)
-  assertTrue(debug.canPause);debug.pause();debug.pause();val pauses=sent.filter{it.optString("op")=="pause"};assertEquals(1,pauses.size);assertTrue(debug.pausePending)
+  assertFalse(debug.canRestart);assertTrue(debug.canPause);debug.pause();debug.pause();val pauses=sent.filter{it.optString("op")=="pause"};assertEquals(1,pauses.size);assertTrue(debug.pausePending)
   debug.receive(JSONObject().put("event","failed").put("session","ours").put("about","pause").put("request_id","stale"));assertTrue(debug.pausePending)
   debug.receive(JSONObject().put("event","failed").put("session","ours").put("about","pause").put("request_id",pauses.single().getString("request_id")));assertTrue(debug.canPause)
   debug.pause();debug.receive(JSONObject().put("event","stopped").put("session","ours").put("stop",1).put("thread",1).put("line",0).put("frames",JSONArray().put(JSONObject().put("id",1).put("name","external").put("source","main.py").put("source_line",0).put("line",0).put("in_document",true))).put("variables",JSONArray()));assertEquals("paused",debug.status);assertFalse(debug.pausePending);assertFalse(debug.sourceMatches(b));assertNull(debug.line("main.py"));debug.rememberSource(b);assertFalse(debug.sourceMatches(b));assertTrue(debug.attachReading!!.contains("loopback port 5678"));val count=sent.size;debug.toggle(b,0);assertEquals(count,sent.size);debug.step("over");assertEquals("step",sent.last().getString("op"));debug.stop();assertEquals("stop",sent.last().getString("op"))}finally{debug.close();listener.stop(0)}
+ }
+ @Test fun controllerRestartsOnlyItsOwnedProgram() = runBlocking {
+  val listener = com.sun.net.httpserver.HttpServer.create(java.net.InetSocketAddress("127.0.0.1", 0), 0)
+  listener.createContext("/api/launch-profiles") { exchange ->
+   val body = JSONObject().put("debug_protocol", 3).put("fingerprint", "catalog")
+       .put("profiles", JSONArray().put(profile().put("id", "app").put("program", "main.py")))
+   val bytes = body.toString().toByteArray()
+   exchange.sendResponseHeaders(200, bytes.size.toLong())
+   exchange.responseBody.use { it.write(bytes) }
+  }
+  listener.start()
+  val debug = NativeDebugger(Engine("http://127.0.0.1:${listener.address.port}"), this)
+  val sent = mutableListOf<JSONObject>()
+  debug.emitForTest = { sent.add(it) }
+  val buffer = DocumentBuffer(FileNode("main.py", "main.py", false, emptyList(), null, null), FileText("value = 41\n", "saved"))
+  fun starts() = sent.filter { it.optString("op") == "start" }
+  fun started(session: String) {
+   val start = starts().last()
+   debug.receive(JSONObject().put("event", "started").put("doc", start.getString("doc"))
+       .put("request_id", start.getString("request_id")).put("session", session)
+       .put("source_hash", start.getString("source_hash")))
+  }
+  fun ended(session: String) = debug.receive(JSONObject().put("event", "ended").put("session", session))
+  try {
+   debug.toggle(buffer, 0)
+   debug.prepare(buffer, program = "main.py", chooseProfile = true)
+   debug.launch(debug.profiles.single())
+   started("first")
+   assertTrue(debug.canRestart)
+   debug.restart()
+   assertEquals("stopping", debug.status)
+   assertEquals("first", sent.last().getString("session"))
+   ended("unrelated")
+   assertEquals(1, starts().size)
+   ended("first")
+   withTimeout(5000) { while (starts().size != 2) delay(10) }
+   val (first, replacement) = starts()
+   for (key in listOf("doc", "program", "profile", "breakpoints", "source_hash")) {
+    assertEquals(key,first.get(key).toString(),replacement.get(key).toString())
+   }
+   assertNotEquals(first.getString("request_id"), replacement.getString("request_id"))
+   started("replacement")
+   debug.restart()
+   debug.stop()
+   ended("replacement")
+   yield()
+   assertEquals("finished", debug.status)
+   assertEquals(2, starts().size)
+  } finally {
+   debug.close()
+   listener.stop(0)
+  }
  }
  @Test(timeout=180000) fun liveOwnedLoopbackAttachRetainsEditorAndExternalTarget()=runBlocking{
   val origin=System.getenv("HICKORY_NATIVE_ATTACH_ORIGIN");org.junit.Assume.assumeNotNull(origin);val root=java.io.File(System.getenv("HICKORY_NATIVE_ATTACH_WORKSPACE") ?: error("Use scripts/test-debug-attach.py --serve-only"));val endpoint=System.getenv("HICKORY_NATIVE_ATTACH_ENDPOINT")!!.toInt();val pid=System.getenv("HICKORY_NATIVE_ATTACH_TARGET_PID")!!.toLong();check(pid>0&&java.lang.ProcessHandle.of(pid).orElseThrow().isAlive)

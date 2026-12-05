@@ -3021,6 +3021,7 @@ private class ConstructionDisclosure(val line: Int) {
                                 if (debug.status == "running" && debug.supportsPause) {
                                     TextButton(enabled = debug.canPause, onClick = { debug.pause() }) { Text(if (debug.pausePending) "Pausing" else "Pause") }
                                 }
+                                if (debug.canRestart) TextButton(onClick = { debug.restart() }) { Text("Restart") }
                                 if (debug.active) TextButton(onClick = { debug.stop() }) { Text(if (debug.attachReading == null) "■ Stop" else "Detach") }
                             }
                             if (debug.owner == buffer.file.path) debug.targets.forEach { target -> TextButton(onClick = { scope.launch { debug.prepare(buffer, program = target.path) } }) { Text("Debug file ${target.path}") } }

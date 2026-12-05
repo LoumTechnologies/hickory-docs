@@ -384,6 +384,12 @@ class NativeDebugger(private val engine: Engine, private val scope: CoroutineSco
     private val breakpointPaths=mutableMapOf<String,String>()
     private var launchHash:String?=null
     private var launchTicket=0L
+    private var retainedProgramProfile: JSONObject? = null
+    private var restartSession: String? = null
+    val canRestart get() = sessionID != null && (status == "paused" || status == "running")
+        && retainedProgramProfile != null && !attaching && !recordedMessages
+        && launchBuffer?.let { !it.dirty && !it.saving && !it.resourceDeleted && !it.startupObservation
+            && it.file.path == owner && it.text == launchSource } == true
     private var runSourceHashes by mutableStateOf<Map<String,String>>(emptyMap())
     private var launchSourceBindings=emptyMap<String,Pair<NativeSourceSnapshot,String>>()
     val breakpoints get()=breakpointModel.intents.values.associate{intent->val buffer=breakpointBuffers[intent.source.identity]?.get();intent.source.path to (buffer?.let{breakpointRows(it)} ?: if(active)emptyList() else breakpointModel.rows(intent.source,null,null))}
@@ -674,9 +680,12 @@ class NativeDebugger(private val engine: Engine, private val scope: CoroutineSco
     }
 
     suspend fun launch(profile:JSONObject)=launch(profile,null)
-    private suspend fun launch(profile: JSONObject,test:SourceTestLaunch?) {
+    private suspend fun launch(profile: JSONObject, test: SourceTestLaunch?, restarting: Boolean = false) {
         val buffer = launchBuffer; val catalog = catalog
-        if (buffer == null || catalog == null || (test==null&&profiles.none { it.optString("id") == profile.optString("id") }) || buffer.text != launchSource || buffer.file.path!=owner || buffer.resourceDeleted || buffer.dirty || buffer.saving || active) {
+        val ownedProfile = if (restarting) retainedProgramProfile === profile
+            else profiles.any { it.optString("id") == profile.optString("id") }
+        if (buffer == null || catalog == null || (test == null && !ownedProfile)
+            || (restarting && buffer.startupObservation) || buffer.text != launchSource || buffer.file.path!=owner || buffer.resourceDeleted || buffer.dirty || buffer.saving || active) {
             message = "The source or launch target changed. Save and choose Debug again."; return
         }
         if(test!=null&&!test.current()){sourceTestLaunch=null;test.rejected("Test Debug context changed before launch. No Start was sent.");return}
@@ -689,6 +698,7 @@ class NativeDebugger(private val engine: Engine, private val scope: CoroutineSco
         launchHash=hashes.second
         launchSourceBindings=candidates.associate{it.source.identity to (it.source to hashes.first.getValue(it.source.identity))}+(buffer.debugIdentity to (sourceSnapshot(buffer) to hashes.second))
         if(attaching){launchSourceBindings=emptyMap();sourceLineage.clear()}else sourceLineage.begin(launchSourceBindings.values.toList())
+        retainedProgramProfile = profile.takeIf { test == null && !attaching && !recordedMessages }
         val address = test?.plan?.sourceURI ?: debugURI(owner)
         startWire(address) { requestID ->
             val request = JSONObject().put("op", "start").put("request_id",requestID).put("source_hash",launchHash).put("doc", address)
@@ -757,8 +767,8 @@ class NativeDebugger(private val engine: Engine, private val scope: CoroutineSco
         if(emit!=null)emit(stop) else if(socket?.send((byteArrayOf(3)+stop.toString().toByteArray(Charsets.UTF_8)).toByteString())!=true)message="Cleanup of retired owned debugger session $session was not confirmed. Inspect it before further debug work; no cleanup command was retried."
         return true
     }
-    private fun fail(detail: String) { releaseRecordedContext();sourceTestDeadline?.cancel();sourceTestDeadline=null;val pending=sourceTestLaunch;sourceTestLaunch=null;pending?.rejected?.invoke(detail);sessionID?.let{sourceTestOutcome?.invoke(it,"failed",null)};sourceTestOutcome=null;sourceLineage.clear();movement=null;retireLaunch();retireThreads(true);breakpointModel.retireSession();runSourceHashes=emptyMap();status = "failed"; message = detail; sessionID = null; pausedLine = null; variables = emptyList(); frames = emptyList(); values = emptyMap() }
-    fun close() { preparingRun=false;launchAnchor=null;terminalOutputJob?.cancel();terminalOutputJob=null;commandProfileRevision=null;releaseRecordedContext();recordedLaunch=null;attaching=false;attachReading=null;sourceTestDeadline?.cancel();sourceTestDeadline=null;sourceTestLaunch?.rejected?.invoke("Test Debug preparation closed. No replacement was requested.");sourceTestLaunch=null;sessionID?.let{sourceTestOutcome?.invoke(it,"closed",null)};sourceTestOutcome=null;sourceLineage.clear();catalogNotices=emptyList();movement=null;launchTicket++;retireLaunch();retireThreads(true);breakpointModel.retireSession();runSourceHashes=emptyMap();stopPending = false; epoch = UUID.randomUUID(); socket?.cancel(); socket = null; sessionID = null; status = "idle"; pausedLine = null; frames = emptyList(); variables = emptyList(); values = emptyMap(); profiles = emptyList() }
+    private fun fail(detail: String) { restartSession=null;retainedProgramProfile=null; releaseRecordedContext();sourceTestDeadline?.cancel();sourceTestDeadline=null;val pending=sourceTestLaunch;sourceTestLaunch=null;pending?.rejected?.invoke(detail);sessionID?.let{sourceTestOutcome?.invoke(it,"failed",null)};sourceTestOutcome=null;sourceLineage.clear();movement=null;retireLaunch();retireThreads(true);breakpointModel.retireSession();runSourceHashes=emptyMap();status = "failed"; message = detail; sessionID = null; pausedLine = null; variables = emptyList(); frames = emptyList(); values = emptyMap() }
+    fun close() { restartSession=null;retainedProgramProfile=null;preparingRun=false;launchAnchor=null;terminalOutputJob?.cancel();terminalOutputJob=null;commandProfileRevision=null;releaseRecordedContext();recordedLaunch=null;attaching=false;attachReading=null;sourceTestDeadline?.cancel();sourceTestDeadline=null;sourceTestLaunch?.rejected?.invoke("Test Debug preparation closed. No replacement was requested.");sourceTestLaunch=null;sessionID?.let{sourceTestOutcome?.invoke(it,"closed",null)};sourceTestOutcome=null;sourceLineage.clear();catalogNotices=emptyList();movement=null;launchTicket++;retireLaunch();retireThreads(true);breakpointModel.retireSession();runSourceHashes=emptyMap();stopPending = false; epoch = UUID.randomUUID(); socket?.cancel(); socket = null; sessionID = null; status = "idle"; pausedLine = null; frames = emptyList(); variables = emptyList(); values = emptyMap(); profiles = emptyList() }
     fun receive(event: JSONObject) {
         val kind = event.optString("event")
         if(kind=="test_preparing"){
@@ -784,6 +794,7 @@ class NativeDebugger(private val engine: Engine, private val scope: CoroutineSco
             if(event.optional("request_id")==null||event.optional("request_id")!=launchRequest||event.optString("doc")!=launchDocument)return
             if(kind=="build"&&!active||kind=="failed"&&status !in listOf("starting","stopping"))return
         } else if (event.optional("session") == null || event.optional("session") != sessionID) return
+        if (restartSession != null && kind !in listOf("ended", "finished", "failed")) return
         when (kind) {
             "started" -> {
                 val test=sourceTestLaunch
@@ -855,7 +866,26 @@ class NativeDebugger(private val engine: Engine, private val scope: CoroutineSco
                 if(pendingValues[expression]==null||debugStop(event.opt("stop"))!=stoppedGeneration||debugInteger(event.opt("thread"))!=stoppedThread||debugInteger(event.opt("frame"))!=selectedFrame||event.optional("request_id")!=pendingValues[expression])return
                 pendingValues.remove(expression);values = values + (expression to event.getString("value"));variableTree.replace(variableScope(),"eval:$expression",listOf(JSONObject().put("name",expression).put("value",event.getString("value")).put("variables_reference",event.opt("reference"))))
             }
-            "finished", "ended" -> { pauseRequest=null;supportsPause=false;sessionID?.let{sourceTestOutcome?.invoke(it,kind,if(event.isNull("exit_code"))null else event.optInt("exit_code"))};sourceTestOutcome=null;movement=null;retireThreads(true);status = "finished"; sessionID = null; pausedLine = null; frames = emptyList(); variables = emptyList(); values = emptyMap() }
+            "finished", "ended" -> {
+                val restart = retainedProgramProfile?.takeIf { restartSession != null && restartSession == sessionID }
+                restartSession = null
+                pauseRequest = null; supportsPause = false
+                sessionID?.let { sourceTestOutcome?.invoke(it, kind, if (event.isNull("exit_code")) null else event.optInt("exit_code")) }
+                sourceTestOutcome = null; movement = null; retireThreads(true)
+                status = "finished"; sessionID = null; pausedLine = null
+                frames = emptyList(); variables = emptyList(); values = emptyMap()
+                if (restart != null) {
+                    retireLaunch()
+                    val connection = UUID.randomUUID()
+                    val ticket = launchTicket
+                    epoch = connection
+                    socket?.cancel()
+                    socket = null
+                    scope.launch {
+                        if (epoch == connection && launchTicket == ticket && retainedProgramProfile === restart) launch(restart, null, restarting = true)
+                    }
+                }
+            }
             "failed" -> {
                 if (event.optString("about") == "pause") {
                     if (pauseRequest != null && event.optional("request_id") == pauseRequest) {
@@ -933,7 +963,19 @@ class NativeDebugger(private val engine: Engine, private val scope: CoroutineSco
         val request=UUID.randomUUID().toString();movement=Movement(request,stop,thread,selectedFrame,framesCurrent,variables,threadReading);retireThreads();status="running";variables=emptyList();values=emptyMap()
         send(JSONObject().put("op",if(jump)"jump" else "run_to").put("session",session).put("stop",java.math.BigInteger(stop)).put("thread",thread).put("request_id",request).put("source_hash",hash).put("line",line))
     }
+    fun restart() {
+        if (!canRestart) return
+        restartSession = sessionID
+        requestStop()
+    }
+
     fun stop() {
+        restartSession = null
+        launchTicket++
+        requestStop()
+    }
+
+    private fun requestStop() {
         pauseRequest = null
         val id = sessionID ?: run { if (status in listOf("starting", "stopping")) { stopPending = true; status = "stopping"; message = "Stopping as soon as the adapter acknowledges launch…" }; return }
         movement=null;retireThreads();status = "stopping"; pausedLine = null; variables = emptyList(); values = emptyMap(); send(JSONObject().put("op", "stop").put("session", id))
