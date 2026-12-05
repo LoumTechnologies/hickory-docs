@@ -187,7 +187,10 @@ async fn acp_records_exact_final_tokens_tools_and_resumes_after_restart() {
     let (_dir, app) = fixture(vec![]).await;
     let connected = app.connect(None).await;
     assert_eq!(connected["ready"], true);
-    let id = app.send("hello", None).await;
+    let (status, started) = app.request("POST", &app.route(""),
+        json!({"backend":"fixture","prompt":"hello","goal_assigned":true})).await;
+    assert_eq!(status, 202, "{started}");
+    let id = started["session_id"].as_str().unwrap().to_string();
     let turn = app.wait(&id).await;
     assert_eq!(turn["status"], "ok", "{turn}");
     assert_eq!(
@@ -200,6 +203,7 @@ async fn acp_records_exact_final_tokens_tools_and_resumes_after_restart() {
     assert!(source.ends_with("</hick:session>\n"));
     assert!(source.contains("Checking the document."));
     assert!(source.contains("Read successfully"));
+    assert!(source.contains(r#"goal="established""#));
     let (_, settings) = app
         .request(
             "POST",
@@ -220,6 +224,8 @@ async fn acp_records_exact_final_tokens_tools_and_resumes_after_restart() {
     assert_eq!(branched["status"], "ok", "{branched}");
     assert_eq!(branched["parent_id"], id);
     assert_eq!(branched["session"], session);
+    let replayed = std::fs::read_to_string(root.join(session)).unwrap();
+    assert_eq!(replayed.matches(r#"goal="established""#).count(), 1);
 }
 
 </storycode:copy>

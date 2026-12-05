@@ -262,7 +262,7 @@ async fn instruction_trace_binds_to_saved_text_and_mount() {
         )
     };
     std::fs::write(session_root.join("owned.md"), receipt("notes.txt")).unwrap();
-    std::fs::write(session_root.join("origin.md"), "<hick:session>\n<hick:user turn=\"a\">Start</hick:user>\n</hick:session>\n").unwrap();
+    std::fs::write(session_root.join("origin.md"), "<hick:session>\n<hick:user turn=\"a\" goal=\"established\">Start</hick:user>\n</hick:session>\n").unwrap();
     let foreign_dir = outer.path().join("sessions");
     std::fs::create_dir(&foreign_dir).unwrap();
     let foreign = foreign_dir.join("foreign.md");
@@ -281,7 +281,7 @@ async fn instruction_trace_binds_to_saved_text_and_mount() {
     assert_eq!(traces[0]["immediate_prompt"]["session"], "sessions/owned.md");
     assert_eq!(traces[0]["branch_prompt"]["turn"], "a");
     assert_eq!(traces[0]["branch_prompt"]["session"], "sessions/origin.md");
-    assert!(traces[0]["originating_goal"].is_null());
+    assert_eq!(traces[0]["originating_goal"], traces[0]["branch_prompt"]);
     assert_eq!(traces[0]["ambiguous"], false);
 
     std::fs::write(session_root.join("origin.md"), "<hick:session>\n<hick:user turn=\"a\" parent=\"b\">Cycle</hick:user>\n</hick:session>\n").unwrap();

@@ -1034,6 +1034,7 @@ pub async fn get_context(
                 write.session = std::path::Path::new(&write.session).strip_prefix(&root).ok()?.to_str()?.to_owned();
                 write.immediate_prompt = mounted_prompt(&root, write.immediate_prompt.take());
                 write.branch_prompt = mounted_prompt(&root, write.branch_prompt.take());
+                write.originating_goal = mounted_prompt(&root, write.originating_goal.take());
                 Some(entry)
             })
             .collect::<Vec<_>>()
@@ -1598,7 +1599,7 @@ fn recorded_authorship(root: &std::path::Path, path: &std::path::Path, source: &
                         "lines": [first, last],
                         "immediate_prompt": mounted_prompt(root, write.write.immediate_prompt),
                         "branch_prompt": mounted_prompt(root, write.write.branch_prompt),
-                        "originating_goal": null,
+                        "originating_goal": mounted_prompt(root, write.write.originating_goal),
                     })));
                 }
             }

@@ -142,7 +142,11 @@ private struct NativeInstructionInspection: View {
                                     if let prompt = trace.branch_prompt {
                                         Button("Open branch opening prompt") { Task { await open(prompt) } }
                                     }
-                                    Text("Originating goal unknown.")
+                                    if let prompt = trace.originating_goal {
+                                        Button("Open originating goal") { Task { await open(prompt) } }
+                                    } else {
+                                        Text("Originating goal unknown.")
+                                    }
                                 }
                             }
                         }

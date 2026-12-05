@@ -45,7 +45,7 @@ internal data class RecordedPrompt(val session: String, val line: Int, val start
 
 internal data class RecordedInstructionTrace(
     val session: String, val first: Int, val last: Int, val immediate: RecordedPrompt?,
-    val branch: RecordedPrompt?, val ambiguous: Boolean,
+    val branch: RecordedPrompt?, val goal: RecordedPrompt?, val ambiguous: Boolean,
 )
 
 private fun promptRef(raw: JSONObject, key: String): RecordedPrompt? {
@@ -85,7 +85,7 @@ internal fun recordedAuthorship(raw: JSONObject, path: String, source: String): 
             val last = lines.optInt(1, -1)
             if (lines.length() != 2 || first !in 1..total || last !in first..total) return null
             RecordedInstructionTrace(session, first, last, promptRef(item, "immediate_prompt"),
-                promptRef(item, "branch_prompt"), item.getBoolean("ambiguous"))
+                promptRef(item, "branch_prompt"), promptRef(item, "originating_goal"), item.getBoolean("ambiguous"))
         }
     }
     return RecordedAuthorship(total, human, agent, ranges, trace)

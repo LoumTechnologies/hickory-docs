@@ -472,6 +472,9 @@ pub struct AgentRequest {
     #[serde(default)]
     pub backend: Option<String>,
     pub prompt: String,
+    /// Explicitly assign this user instruction as the goal for subsequent writes on its branch.
+    #[serde(default)]
+    pub goal_assigned: bool,
     #[serde(default)]
     pub context: super::agent_context::EditorContext,
     /// The turn this one continues from. Naming an older turn forks a
@@ -562,7 +565,7 @@ pub async fn save_assistant_branch(
     // existing path, including a dangling symlink or another publisher's file.
     let pending = tempfile::NamedTempFile::new_in(&directory).map_err(|error| ApiError::unprocessable(error.to_string()))?;
     let record = HickSessionLog::create_for(pending.path(), Some(&subject)).map_err(|error| ApiError::unprocessable(error.to_string()))?;
-    record.record(SessionEvent::UserTurn { text: &source.prompt, turn: &turn_id, parent: source.parent_id.as_deref(), parent_is_user: source.parent_is_user, provider: "human-edited", model: "Edited answer" });
+    record.record(SessionEvent::UserTurn { text: &source.prompt, turn: &turn_id, parent: source.parent_id.as_deref(), parent_is_user: source.parent_is_user, goal_assigned: false, provider: "human-edited", model: "Edited answer" });
     record.record(SessionEvent::Context {kind: "python-runtime", data: &json!({"backend":"python","turn":turn_id,"context":null,"prior_turns":[]})});
     record.record(SessionEvent::Assistant {prose: &body.answer, action: None, reasoning: None});
     record.record(SessionEvent::Context {kind: "acp-turn-status", data: &json!({"turn":turn_id,"status":"ok","source_turn":source.id,"source_hash":body.source_hash,"actor":"user","verification":"none","request_id":body.request_id})});
@@ -877,6 +880,7 @@ pub async fn start_turn(
                     turn: run_key.clone(),
                     parent: parent_for_run.clone(),
                     parent_is_user: body.parent_is_user,
+                    goal_assigned: body.goal_assigned,
                     cancel,
                     context,
                     primary,
@@ -1084,6 +1088,7 @@ pub(super) struct TurnIdentity {
     pub(super) turn: String,
     pub(super) parent: Option<String>,
     pub(super) parent_is_user: bool,
+    pub(super) goal_assigned: bool,
     /// The stop button's flag for this run — travels with the identity
     /// because a run without its cord is the bug this exists to fix.
     pub(super) cancel: Arc<std::sync::atomic::AtomicBool>,
@@ -1890,7 +1895,7 @@ mod tests {
             ("fork", Some("origin"), true, "The other approach"),
         ] {
             let log = HickSessionLog::create_for(&root.join("sessions").join(format!("{id}.md")), Some(&subject)).unwrap();
-            log.record(SessionEvent::UserTurn { text: id, turn: id, parent, parent_is_user, provider: "anthropic", model: "test" });
+            log.record(SessionEvent::UserTurn { text: id, turn: id, parent, parent_is_user, goal_assigned: false, provider: "anthropic", model: "test" });
             log.record(SessionEvent::Assistant { prose: answer, action: None, reasoning: None });
             log.record(SessionEvent::End);
             log.check().unwrap();

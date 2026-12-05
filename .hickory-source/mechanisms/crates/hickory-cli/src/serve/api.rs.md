@@ -1479,6 +1479,7 @@ pub async fn get_context(
                 write.session = std::path::Path::new(&write.session).strip_prefix(&root).ok()?.to_str()?.to_owned();
                 write.immediate_prompt = mounted_prompt(&root, write.immediate_prompt.take());
                 write.branch_prompt = mounted_prompt(&root, write.branch_prompt.take());
+                write.originating_goal = mounted_prompt(&root, write.originating_goal.take());
                 Some(entry)
             })
             .collect::<Vec<_>>()
@@ -2073,8 +2074,8 @@ whether a human or an agent wrote a line.
 Inspection may request instruction candidates in the same saved-source
 snapshot, for plain files as well as literate documents. Keep their session
 anchors project-relative and mark overlaps as ambiguous. A branch opening
-prompt is reported in its own field. The goal stays unknown until a goal
-assignment can be resolved.
+prompt is reported in its own field. The originating goal requires a recorded
+assignment on the current branch.
 
 <storycode:copy id="f-e71b04ae5298-blame">
 /// `GET /api/blame?path=…` — who last touched each line.
@@ -2224,7 +2225,7 @@ fn recorded_authorship(root: &std::path::Path, path: &std::path::Path, source: &
                         "lines": [first, last],
                         "immediate_prompt": mounted_prompt(root, write.write.immediate_prompt),
                         "branch_prompt": mounted_prompt(root, write.write.branch_prompt),
-                        "originating_goal": null,
+                        "originating_goal": mounted_prompt(root, write.write.originating_goal),
                     })));
                 }
             }

@@ -746,6 +746,7 @@ pub async fn start_turn(
                 body.parent_id.as_deref(),
                 &prompt,
                 &context,
+                body.goal_assigned,
                 cancel.clone(),
             )
             .await;

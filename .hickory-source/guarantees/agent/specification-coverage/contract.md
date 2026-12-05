@@ -16,6 +16,12 @@ subtask can be precise even when the human assignment is exploratory. Where
 records are missing, ambiguous or unresolvable, show unknown and keep the source
 readable.
 
+Use **Send as goal** in the Agent pane to establish the current message as the
+goal for its branch. Use the same action on a later message to reassign that
+branch. A sibling branch and earlier writes retain their recorded assignment.
+The goal link in **Inspect instructions** opens the exact recorded message,
+including when the goal and the write are in separate session files.
+
 Assess immediate and originating goals separately. Explain the classification
 using the desired outcome, reference artifacts, acceptance criteria, scope,
 decision authority and independent evaluation. Let readers challenge the
@@ -102,10 +108,19 @@ relocation. A mounted Chromium walkthrough exercised keyboard entry,
 unchanged editor geometry, Escape and focus restoration, and navigation to
 the exact recorded prompt in the session file.
 
-The originating assignment remains unknown in the current inspector.
-Specificity assessment, a graph of behavioral relationships, decision
-review, directional metrics and their incremental updates still need
-implementation and end-to-end evidence. The instruction witnesses alone
-do not establish any of those behaviors.
+`assignments_follow_the_selected_branch_and_survive_specific_followups`
+checks that a detailed follow-up and a replayed provider request preserve
+the prior assignment. It also covers edited assistant branches, reassignment
+on one branch, nested model markup and stale assignment markers. The
+confinement-backed Python witness opens a real turn, applies a reviewed write
+and finds the retained assignment on a follow-up write. The controlled ACP
+witness confirms that an assignment is retained while ordinary sends across a
+restart leave it unchanged. Chromium exercised the explicit submission
+control and opened the immediate, branch-opening and goal references at
+their respective recorded lines.
+
+Specificity assessment, a graph of behavioral relationships, decision review,
+directional metrics and their incremental updates still need implementation
+and end-to-end evidence.
 
 </book:doc>

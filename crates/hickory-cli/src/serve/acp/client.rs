@@ -243,6 +243,7 @@ impl Client {
         parent: Option<&str>,
         prompt: &str,
         context: &str,
+        goal_assigned: bool,
         cancel: Arc<std::sync::atomic::AtomicBool>,
     ) -> Result<String> {
         let _operation = self.operation.lock().await;
@@ -259,6 +260,7 @@ impl Client {
             turn,
             parent,
             parent_is_user: false,
+            goal_assigned,
             provider: &format!("acp:{}", self.agent),
             model: &model,
         })?;

@@ -493,6 +493,7 @@ export const api = {
     experiment?: { features: string[]; timeout_seconds?: number },
     effort?: string,
     fork?: "user" | "assistant",
+    goalAssigned = false,
   ) =>
     request<{ session_id: string }>("POST", `/api/docs/${docId}/agent`, {
       backend,
@@ -502,6 +503,7 @@ export const api = {
       prompt,
       parent_id: parentId ?? null,
       ...(fork ? { fork: true, parent_is_user: fork === "user" } : {}),
+      ...(goalAssigned ? { goal_assigned: true } : {}),
       ...(provider !== undefined ? { provider } : {}),
       ...(model !== undefined ? { model } : {}),
     }),

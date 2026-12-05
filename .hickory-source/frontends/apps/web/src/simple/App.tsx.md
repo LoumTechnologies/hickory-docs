@@ -1408,7 +1408,8 @@ function RecordedInstructionInspection({ buffer, path, current, navigate }: {
         {trace.immediate_prompt ? <button type="button" onClick={() => void openPrompt(trace.immediate_prompt!)}>Open recorded instruction</button>
           : <p>Immediate instruction unknown.</p>}
         {trace.branch_prompt && <button type="button" onClick={() => void openPrompt(trace.branch_prompt!)}>Open branch opening prompt</button>}
-        <p>Originating goal unknown.</p>
+        {trace.originating_goal ? <button type="button" onClick={() => void openPrompt(trace.originating_goal!)}>Open originating goal</button>
+          : <p>Originating goal unknown.</p>}
       </div>)}
       {traces.length > 10 && <nav aria-label="Recorded instruction pages">
         <button type="button" disabled={page === 0} onClick={() => setPage(page - 1)}>Previous</button>

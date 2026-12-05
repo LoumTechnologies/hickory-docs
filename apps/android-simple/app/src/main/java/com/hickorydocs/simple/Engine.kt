@@ -252,8 +252,8 @@ class Engine(address: String) {
         })
         awaitClose { socket.cancel() }
     }
-    suspend fun send(prompt: String, parent: String?, provider: String, model: String, effort: String, context:JSONObject?=null, fork: Boolean? = null): String = request("POST", "/api/docs/workspace/agent",
-        JSONObject().put("prompt", prompt).put("context",context ?: JSONObject()).put("parent_id", parent ?: JSONObject.NULL).put("backend", "python").put("provider", provider).put("model", model).put("effort", effort.ifEmpty { null }).put("fork", fork != null).put("parent_is_user", fork == true)).getString("session_id")
+    suspend fun send(prompt: String, parent: String?, provider: String, model: String, effort: String, context:JSONObject?=null, fork: Boolean? = null, goalAssigned: Boolean = false): String = request("POST", "/api/docs/workspace/agent",
+        JSONObject().put("prompt", prompt).put("context",context ?: JSONObject()).put("parent_id", parent ?: JSONObject.NULL).put("backend", "python").put("provider", provider).put("model", model).put("effort", effort.ifEmpty { null }).put("fork", fork != null).put("parent_is_user", fork == true).put("goal_assigned", goalAssigned)).getString("session_id")
     suspend fun stop() { request("POST", "/api/docs/workspace/agent/stop", JSONObject()) }
     suspend fun openTerminal(): String = request("POST", "/api/terminals", JSONObject().put("title", "Terminal")).getString("id")
     suspend fun terminalInput(id: String, data: String) { request("POST", "/api/terminals/$id/input", JSONObject().put("data", data)) }

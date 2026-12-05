@@ -162,6 +162,7 @@ fn seed_guarded_routes(root: &Path) -> String {
         turn: "guard-turn",
         parent: None,
         parent_is_user: false,
+        goal_assigned: false,
         provider: "fixture",
         model: "fixture",
     });

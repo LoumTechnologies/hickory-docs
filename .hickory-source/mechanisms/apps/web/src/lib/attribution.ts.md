@@ -150,7 +150,7 @@ export interface RecordedInstructionTrace {
   lines: [number, number];
   immediate_prompt: RecordedPrompt | null;
   branch_prompt: RecordedPrompt | null;
-  originating_goal: null;
+  originating_goal: RecordedPrompt | null;
   ambiguous: boolean;
 }
 
@@ -188,7 +188,8 @@ function validTrace(trace: RecordedInstructionTrace, total: number): boolean {
     && trace.lines[0] <= trace.lines[1]
     && (trace.immediate_prompt === null || validPrompt(trace.immediate_prompt))
     && (trace.branch_prompt === null || validPrompt(trace.branch_prompt))
-    && typeof trace.ambiguous === "boolean" && trace.originating_goal === null;
+    && (trace.originating_goal === null || validPrompt(trace.originating_goal))
+    && typeof trace.ambiguous === "boolean";
 }
 
 export function sourceLineCount(source: string): number {

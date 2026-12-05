@@ -713,6 +713,7 @@ pub(super) async fn run_turn(
         turn: Some(identity.turn.clone()),
         parent: identity.parent,
         parent_is_user: identity.parent_is_user,
+        goal_assigned: identity.goal_assigned,
         provider,
         context: identity.context,
         prior_turns,

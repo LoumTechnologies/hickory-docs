@@ -85,6 +85,7 @@ pub struct Conversation {
     pub turn: Option<String>,
     pub parent: Option<String>,
     pub parent_is_user: bool,
+    pub goal_assigned: bool,
     pub provider: String,
     pub context: String,
     pub prior_turns: Vec<PriorTurn>,
@@ -518,6 +519,7 @@ pub async fn run_conversation(
             turn,
             parent: conversation.parent.as_deref(),
             parent_is_user: conversation.parent_is_user,
+            goal_assigned: conversation.goal_assigned,
             provider: &conversation.provider,
             model: client.model_name(),
         });

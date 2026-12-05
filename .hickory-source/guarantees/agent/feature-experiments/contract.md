@@ -519,7 +519,7 @@ async fn arm(
             observation["supplied_context"] = json!(described);
             observation["setup_seconds"] = json!(started.elapsed().as_secs_f64());
             let query_started = Instant::now();
-            let result = client.prompt("comparison", None, plan.record["prompt"].as_str().unwrap_or_default(), &described, cancel.clone()).await;
+            let result = client.prompt("comparison", None, plan.record["prompt"].as_str().unwrap_or_default(), &described, false, cancel.clone()).await;
             observation["wall_seconds"] = json!(query_started.elapsed().as_secs_f64());
             observation["observed"] = client.last_observation.lock().unwrap().clone();
             observation["tools"] = observation["observed"]["tool_calls"].clone();

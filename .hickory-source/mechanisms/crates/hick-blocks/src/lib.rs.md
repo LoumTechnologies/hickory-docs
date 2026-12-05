@@ -289,6 +289,7 @@ fn accepted_attributes(element: &str) -> Option<&'static [&'static str]> {
             "turn",
             "parent",
             "parent-side",
+            "goal",
             "provider",
             "model",
             "at",

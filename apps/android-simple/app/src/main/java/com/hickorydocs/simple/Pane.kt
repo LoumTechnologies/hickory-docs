@@ -1774,7 +1774,8 @@ private inline fun List<IntRange>.partitionPoint(before: (IntRange) -> Boolean):
                     if (trace.immediate != null) TextButton(onClick = { open(trace.immediate) }) { Text("Open recorded instruction") }
                     else Text("Immediate instruction unknown.")
                     if (trace.branch != null) TextButton(onClick = { open(trace.branch) }) { Text("Open branch opening prompt") }
-                    Text("Originating goal unknown.")
+                    if (trace.goal != null) TextButton(onClick = { open(trace.goal) }) { Text("Open originating goal") }
+                    else Text("Originating goal unknown.")
                 }
                 if (traces.size > 10) Row {
                     TextButton(onClick = { page-- }, enabled = page > 0) { Text("Previous") }

@@ -219,6 +219,7 @@ mod tests {
                 turn: "turn-1",
                 parent: None,
                 parent_is_user: false,
+                goal_assigned: false,
                 provider: "acp:codex",
                 model: "default",
             })

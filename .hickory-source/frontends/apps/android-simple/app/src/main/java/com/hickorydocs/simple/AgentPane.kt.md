@@ -321,7 +321,7 @@ request or an active composition. Only an unchanged, settled draft clears on
 acknowledgment. A refusal leaves the draft available for inspection.
 
 <ui:copy id="simple-android-agent-send">
-    internal suspend fun send(engine: Engine, current: () -> Boolean = { true }, captureContext: () -> JSONObject) {
+    internal suspend fun send(engine: Engine, current: () -> Boolean = { true }, goalAssigned: Boolean = false, captureContext: () -> JSONObject) {
         if (!current() || sending) return
         val edit = branchEdit
         if (edit != null && !edit.user) {
@@ -356,7 +356,7 @@ acknowledgment. A refusal leaves the draft available for inspection.
         error = ""
         mutation++
         try {
-            val id = engine.send(submitted, parent, provider, model, effort, liveAgentContext(captureContext()), fork)
+            val id = engine.send(submitted, parent, provider, model, effort, liveAgentContext(captureContext()), fork, goalAssigned)
             if (!current()) return
             liveTurn = id
             conversationKey = if (fork == null) conversationKey ?: turns.firstOrNull { it.id == parent }?.session else null
@@ -867,6 +867,13 @@ Branch copies are composer drafts, never editable recorded cards. An assistant-a
                         Text("■", Modifier.semantics { contentDescription = "Stop" })
                     } }
                 } else {
+                    if (session.branchEdit?.user != false) {
+                        TextButton(enabled = engine != null && !running && session.prompt.isNotBlank(), onClick = {
+                            if (engine != null && session.draft.state.composition == null) scope.launch(start = CoroutineStart.UNDISPATCHED) {
+                                session.send(engine, current = { workspace.engine === engine }, goalAssigned = true) { simpleAgentContext(workspace) }
+                            }
+                        }) { Text("Send as goal") }
+                    }
                     WithDisabledReason(if (engine == null) "Connect to a workspace server first." else if (running) "Wait for the current agent turn to finish." else if (session.branchEdit?.user != false && !(session.prompt.isNotBlank())) "Enter a message first." else null) { available -> FilledIconButton(enabled = available, onClick = {
                         if (engine != null) scope.launch(start = CoroutineStart.UNDISPATCHED) {
                             session.send(engine, current = { workspace.engine === engine }) { simpleAgentContext(workspace) }

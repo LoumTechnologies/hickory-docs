@@ -355,7 +355,7 @@ export class AgentSession {
     } catch (reason) { if (this.workspaceCurrent()) this.error = `${String(reason)} Your edited answer is retained. Refresh history before retrying.`; }
     finally { this.busy = false; this.mutation++; this.publish(); }
   }
-  async send() {
+  async send(goalAssigned = false) {
     if (this.branchEdit?.side === 'assistant') return this.saveAssistantBranch();
     if (!this.workspaceCurrent() || !this.prompt.trim() || this.running) return;
     const text = this.prompt, parent = this.tip, fork = this.selection?.fork;
@@ -374,7 +374,8 @@ export class AgentSession {
     try {
       const context = this.liveAgentContext();
       const args = ["workspace", text, this.selection ? parent : parent ?? undefined, this.provider, this.model, "python", context, undefined, this.effort || undefined] as const;
-      const started = await (fork ? api.agent(...args, fork) : api.agent(...args));
+      const started = await (goalAssigned ? api.agent(...args, fork, true)
+        : fork ? api.agent(...args, fork) : api.agent(...args));
       if (!this.workspaceCurrent()) return;
       this.liveTurn = context ? started.session_id : null;
       this.conversationKey = fork ? undefined : this.conversationKey ?? this.turns.find(turn => turn.id === parent)?.session;
@@ -715,6 +716,8 @@ actions.
       <label className="message-label">{session.branchEdit ? `Edit ${session.branchEdit.side} message · The original stays unchanged.` : 'Your message · Paste any source excerpts you want the model to read.'}</label>
       <Document buffer={session.draft} />
       <div className="agent-send">
+        {!session.canStop && session.branchEdit?.side !== "assistant" && <button type="button"
+          disabled={running || !prompt.trim()} onClick={() => void session.send(true)}>Send as goal</button>}
         {session.canStop
           ? <button type="button" aria-label="Stop" title={session.stopPending ? "A stop request is in progress." : "Stop"} disabled={session.stopPending} onClick={() => void session.stop()}>■</button>
           : <button aria-label={session.branchEdit?.side === "assistant" ? "Save assistant branch" : "Send"} title={session.branchEdit?.side === "assistant" ? "Save this edited answer on the new branch without calling a model" : running ? "Wait for the current operation to finish." : !prompt.trim() ? "Enter a message first." : "Send"} disabled={running || session.branchEdit?.side !== "assistant" && !prompt.trim()}>{session.branchEdit?.side === "assistant" ? "✓" : "↑"}</button>}

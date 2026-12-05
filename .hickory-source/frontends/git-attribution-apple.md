@@ -85,12 +85,14 @@ struct NativeInstructionTrace: Decodable {
     let lines: [Int]
     let immediate_prompt: NativeRecordedPrompt?
     let branch_prompt: NativeRecordedPrompt?
+    let originating_goal: NativeRecordedPrompt?
     let ambiguous: Bool
 
     func valid(lineCount: Int) -> Bool {
         SemanticLocation(uri: languageURI(session), line: 0, character: 0).path.map { exactUTF8($0, session) } == true
             && lines.count == 2 && lines[0] >= 1 && lines[0] <= lines[1] && lines[1] <= lineCount
             && immediate_prompt?.validSession != false && branch_prompt?.validSession != false
+            && originating_goal?.validSession != false
     }
 }
 

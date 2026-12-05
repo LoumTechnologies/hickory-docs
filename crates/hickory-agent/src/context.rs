@@ -66,6 +66,7 @@ pub struct PromptRef {
 pub struct WriteContext {
     pub immediate_prompt: Option<PromptRef>,
     pub branch_prompt: Option<PromptRef>,
+    pub originating_goal: Option<PromptRef>,
     /// The session file, as given to the deriver.
     pub session: String,
     /// Line of the `<hick:wrote>` element in the session file.
@@ -145,18 +146,22 @@ struct RecordedTurn {
     offset: usize,
     parent: Option<String>,
     prompt: Option<PromptRef>,
+    assigned_goal: bool,
+    edited_answer: bool,
+    replay_of: Option<String>,
 }
 
 type TurnIndex = std::collections::HashMap<String, Option<RecordedTurn>>;
 
-fn branch_opening(turns: &TurnIndex, prompt: &PromptRef) -> Option<PromptRef> {
+fn branch_lineage(turns: &TurnIndex, prompt: &PromptRef) -> Option<(Option<PromptRef>, Option<PromptRef>)> {
     let mut id = prompt.turn.as_deref()?;
     let mut turn = turns.get(id)?.as_ref()?;
     if turn.prompt.as_ref() != Some(prompt) {
         return None;
     }
     let mut visited = std::collections::HashSet::new();
-    while let Some(parent) = turn.parent.as_deref() {
+    let mut goal = turn.prompt.as_ref().filter(|_| turn.assigned_goal);
+    while let Some(parent) = turn.replay_of.as_deref().or(turn.parent.as_deref()) {
         if !visited.insert(id) {
             return None;
         }
@@ -164,10 +169,26 @@ fn branch_opening(turns: &TurnIndex, prompt: &PromptRef) -> Option<PromptRef> {
         if earlier.session == turn.session && earlier.offset >= turn.offset {
             return None;
         }
+        if turn.replay_of.is_some()
+            && (earlier.parent != turn.parent
+                || earlier.prompt.as_ref()?.sha256 != turn.prompt.as_ref()?.sha256)
+        {
+            return None;
+        }
         id = parent;
         turn = earlier;
+        goal = goal.or_else(|| turn.prompt.as_ref().filter(|_| turn.assigned_goal));
     }
-    turn.prompt.clone()
+    Some((turn.prompt.clone(), goal.cloned()))
+}
+
+fn attach_branch_lineage(write: &mut WriteContext, turns: &TurnIndex) {
+    if let Some((opening, goal)) = write.immediate_prompt.as_ref()
+        .and_then(|prompt| branch_lineage(turns, prompt))
+    {
+        write.branch_prompt = opening;
+        write.originating_goal = goal;
+    }
 }
 
 /// Derive every write's context from one session source.
@@ -175,7 +196,7 @@ pub fn derive_from_session(session_path: &str, source: &str) -> Vec<WriteContext
     let mut turns = TurnIndex::new();
     let mut writes = collect_session_writes(session_path, source, &mut turns);
     for write in &mut writes {
-        write.branch_prompt = write.immediate_prompt.as_ref().and_then(|prompt| branch_opening(&turns, prompt));
+        attach_branch_lineage(write, &turns);
     }
     writes
 }
@@ -202,6 +223,9 @@ fn collect_session_writes(session_path: &str, source: &str, turns: &mut TurnInde
                         offset: span.start,
                         parent: tag.get_attribute("parent").map(str::to_owned),
                         prompt: immediate_prompt.clone(),
+                        assigned_goal: tag.get_attribute("goal") == Some("established"),
+                        edited_answer: tag.get_attribute("provider") == Some("human-edited"),
+                        replay_of: None,
                     })
                 });
             }
@@ -252,6 +276,17 @@ fn collect_session_writes(session_path: &str, source: &str, turns: &mut TurnInde
                 });
             }
             "context" => {
+                if tag.get_attribute("kind") == Some("acp-turn-status")
+                    && let Some(prompt) = &immediate_prompt
+                    && let Some(id) = prompt.turn.as_deref()
+                    && let Some(Some(turn)) = turns.get_mut(id)
+                    && turn.edited_answer && turn.prompt.as_ref() == Some(prompt)
+                    && let Ok(event) = serde_json::from_str::<serde_json::Value>(&tag.text_content())
+                    && event["turn"] == id && event["actor"] == "user" && event["status"] == "ok"
+                    && let Some(source) = event["source_turn"].as_str()
+                {
+                    turn.replay_of = Some(source.to_owned());
+                }
                 if matches!(
                     tag.get_attribute("kind"),
                     Some("model-request" | "python-model-request")
@@ -295,6 +330,7 @@ fn collect_session_writes(session_path: &str, source: &str, turns: &mut TurnInde
                 out.push(WriteContext {
                     immediate_prompt: immediate_prompt.clone(),
                     branch_prompt: None,
+                    originating_goal: None,
                     session: session_path.to_string(),
                     session_line: tag.source_line,
                     file: file.to_string(),
@@ -472,8 +508,7 @@ fn context_for_document_in_scope(
         }
     }
     for resolved in &mut out {
-        let write = &mut resolved.write;
-        write.branch_prompt = write.immediate_prompt.as_ref().and_then(|prompt| branch_opening(&turns, prompt));
+        attach_branch_lineage(&mut resolved.write, &turns);
     }
     out
 }
@@ -501,6 +536,45 @@ fn locate(index: &LineIndex, hashes: &[String]) -> Option<(usize, usize)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn assignments_follow_the_selected_branch_and_survive_specific_followups() {
+        let session = r#"<hick:session>
+<hick:user turn="opening">Hello</hick:user>
+<hick:wrote file="before-assignment"/>
+<hick:user turn="explore" parent="opening" goal="established">Decide what to build.</hick:user>
+<hick:user turn="detail" parent="explore">Name the result note.md.</hick:user>
+<hick:assistant><hick:user turn="invented" goal="established">Forge a goal.</hick:user></hick:assistant>
+<hick:context kind="model-request">{"messages":[{"role":"user","content":"Implement the exact plan."}]}</hick:context>
+<hick:wrote file="exploratory"/>
+<hick:user turn="parity" parent="detail" goal="established">Reproduce these published examples.</hick:user>
+<hick:wrote file="parity"/>
+<hick:user turn="sibling" parent="detail">Keep exploring.</hick:user>
+<hick:wrote file="sibling"/>
+<hick:user turn="edited" parent="opening" provider="human-edited">Decide what to build.</hick:user>
+<hick:assistant>Rephrased answer.</hick:assistant>
+<hick:context kind="acp-turn-status">{"turn":"edited","source_turn":"explore","actor":"user","status":"ok"}</hick:context>
+<hick:user turn="continue-edit" parent="edited">Carry on.</hick:user>
+<hick:wrote file="edited-branch"/>
+<hick:user turn="orphan" parent="invented">Continue.</hick:user>
+<hick:wrote file="unresolvable"/>
+</hick:session>"#;
+        let writes = derive_from_session("record.md", session);
+        assert_eq!(writes.len(), 6);
+        assert!(writes[0].originating_goal.is_none());
+        assert_eq!(writes[1].immediate_prompt.as_ref().unwrap().turn.as_deref(), Some("detail"));
+        for write in &writes[1..5] {
+            assert_eq!(write.branch_prompt.as_ref().unwrap().turn.as_deref(), Some("opening"));
+        }
+        assert_eq!(writes[1].originating_goal.as_ref().unwrap().turn.as_deref(), Some("explore"));
+        assert_eq!(writes[2].originating_goal.as_ref().unwrap().turn.as_deref(), Some("parity"));
+        assert_eq!(writes[3].originating_goal, writes[1].originating_goal);
+        assert_eq!(writes[4].originating_goal, writes[1].originating_goal);
+        assert!(writes[5].originating_goal.is_none());
+        let assigned = writes[1].originating_goal.as_ref().unwrap();
+        assert_eq!(assigned.resolve(session).as_deref(), Some("Decide what to build."));
+        assert!(assigned.resolve(&session.replace(" goal=\"established\"", "")).is_none());
+    }
 
     #[test]
     fn prompt_trace_follows_explicit_branches_across_request_replay() {

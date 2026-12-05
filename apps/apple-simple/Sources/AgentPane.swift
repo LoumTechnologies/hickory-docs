@@ -978,6 +978,10 @@ struct AgentPane: View {
                             Image(systemName: "stop.fill").frame(width: 24, height: 24)
                         }.accessibilityLabel("Stop").disabled(reason: session.stopPending ? "A stop request is in progress." : nil)
                     } else {
+                        if session.branchEdit?.user != false {
+                            Button("Send as goal") { Task { await send(goalAssigned: true) } }
+                                .buttonStyle(.borderless).disabled(reason: sendDisabled)
+                        }
                         Button { Task { await send() } } label: {
                             Image(systemName: session.branchEdit?.user == false ? "checkmark" : "arrow.up").frame(width: 24, height: 24)
                         }.accessibilityLabel(session.branchEdit?.user == false ? "Save assistant branch" : "Send")
@@ -1084,7 +1088,7 @@ struct AgentPane: View {
             .accessibilityElement(children: .contain)
             .accessibilityLabel(side == .user ? "Recorded user message" : "Recorded assistant message")
     }
-    private func send() async {
+    private func send(goalAssigned: Bool = false) async {
         guard let engine, workspaceCurrent(), sendDisabled == nil,
               session.draft.sourceEditorState?()?.composing != true else { return }
         if let edit = session.branchEdit, !edit.user {
@@ -1115,7 +1119,7 @@ struct AgentPane: View {
         defer { if workspaceCurrent() { session.replayEarlyEvents(for: ""); session.sending = false; session.mutation += 1 } }
         do {
             let context = try session.liveAgentContext()
-            let started = try await engine.send(submitted, parent: parent, provider: session.provider, model: session.model, effort: session.effort, context: context, fork: fork)
+            let started = try await engine.send(submitted, parent: parent, provider: session.provider, model: session.model, effort: session.effort, context: context, fork: fork, goalAssigned: goalAssigned)
             guard workspaceCurrent() else { return }
             session.liveTurn = context == nil ? nil : started.session_id
             session.conversationKey = fork == nil ? session.conversationKey ?? session.turns.first(where: { $0.id == parent })?.session : nil

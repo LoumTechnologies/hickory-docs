@@ -355,7 +355,7 @@ async fn assistant_branch_saves_an_immutable_idempotent_human_answer() {
     let app = App::start().await;
     let original = app.root.join("sessions/original.md");
     let record = HickSessionLog::create_for(&original, Some(&app.root.join("note.md"))).unwrap();
-    record.record(SessionEvent::UserTurn {text:"Original prompt",turn:"original",parent:None,parent_is_user:false,provider:"codex-subscription",model:"original-model"});
+    record.record(SessionEvent::UserTurn {text:"Original prompt",turn:"original",parent:None,parent_is_user:false,goal_assigned:false,provider:"codex-subscription",model:"original-model"});
     record.record(SessionEvent::Context {kind:"python-runtime",data:&json!({"backend":"python"})});
     record.record(SessionEvent::Assistant {prose:"Original answer",action:None,reasoning:None});
     record.record(SessionEvent::Context {kind:"acp-turn-status",data:&json!({"turn":"original","status":"ok"})});
@@ -627,7 +627,13 @@ async fn python_turn_requires_review_streams_receipts_and_rehydrates_its_branch(
         ))
         .await
         .unwrap();
-        let turn_id = app.send("Propose a note", None).await;
+        let (status, started) = app.request("POST", &app.route(""), json!({
+            "backend":"python","prompt":"Propose a note","goal_assigned":true,
+            "context":{"live":true,"buffers":[{"id":"note-editor","name":"Meeting note",
+                "path":"note.md","content":"Editor context to retain","focused":true}]}
+        })).await;
+        assert_eq!(status, 202, "{started}");
+        let turn_id = started["session_id"].as_str().unwrap().to_string();
         let change = app.pending().await;
         assert_eq!(change["oldText"], "");
         assert_eq!(change["newText"], "AI proposal\n");
@@ -759,6 +765,11 @@ async fn python_turn_requires_review_streams_receipts_and_rehydrates_its_branch(
         // Keep submitted messages for exact manifest comparison below.
         let path = app.root.join(turn["session"].as_str().unwrap());
         let source = std::fs::read_to_string(&path).unwrap();
+        let writes = hickory_agent::context::derive_from_session(path.to_str().unwrap(), &source);
+        let followup = writes.iter().find(|write| write.file.ends_with("second.md"))
+            .expect("a continued write is retained");
+        assert_eq!(followup.immediate_prompt.as_ref().unwrap().turn.as_deref(), Some(child_id.as_str()));
+        assert_eq!(followup.originating_goal.as_ref().unwrap().turn.as_deref(), Some(turn_id.as_str()));
         assert!(
             source.contains("Stopped without verification."),
             "The declaration remains historical session evidence"

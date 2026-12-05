@@ -262,8 +262,8 @@ Save requests carry the exact baseline from the original read. Agent sends selec
         return result.hash
     }
     func turns() async throws -> AgentHistory { try await request("GET", "/api/docs/workspace/agent/turns") }
-    func send(_ prompt: String, parent: String?, provider: String, model: String, effort: String, context:[String:Any]?=nil, fork: Bool? = nil) async throws -> StartedTurn {
-        try await request("POST", "/api/docs/workspace/agent", body: ["prompt": prompt, "parent_id": parent as Any? ?? NSNull(), "backend": "python", "provider": provider, "model": model, "effort": effort.isEmpty ? NSNull() : effort as Any,"context":context as Any? ?? ["live":false,"buffers":[]], "fork": fork != nil, "parent_is_user": fork ?? false])
+    func send(_ prompt: String, parent: String?, provider: String, model: String, effort: String, context:[String:Any]?=nil, fork: Bool? = nil, goalAssigned: Bool = false) async throws -> StartedTurn {
+        try await request("POST", "/api/docs/workspace/agent", body: ["prompt": prompt, "parent_id": parent as Any? ?? NSNull(), "backend": "python", "provider": provider, "model": model, "effort": effort.isEmpty ? NSNull() : effort as Any,"context":context as Any? ?? ["live":false,"buffers":[]], "fork": fork != nil, "parent_is_user": fork ?? false, "goal_assigned": goalAssigned])
     }
     func stop() async throws {
         struct Stopped: Decodable { var stopping: String }
