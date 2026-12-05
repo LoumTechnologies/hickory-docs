@@ -151,6 +151,15 @@ pub enum Request {
         #[serde(default)]
         source_hash: Option<String>,
     },
+    /// Read or choose a call in the current stopped frame.
+    SmartStep {
+        session: String,
+        stop: u64,
+        thread: i64,
+        frame: i64,
+        request_id: String,
+        selection: Option<StepTargetSelection>,
+    },
     /// Expand one composite value.
     Children {
         session: String,
@@ -210,6 +219,7 @@ impl Request {
             | Self::Step { session, .. }
             | Self::Jump { session, .. }
             | Self::RunTo { session, .. }
+            | Self::SmartStep { session, .. }
             | Self::Children { session, .. }
             | Self::SetExceptionBreakpoints { session, .. }
             | Self::SetVariable { session, .. }
@@ -223,6 +233,18 @@ pub enum LocatedAction {
     RunTo,
     Jump,
 }
+#[derive(Debug, Deserialize)]
+pub struct StepTargetSelection {
+    pub request_id: String,
+    pub target: i64,
+}
+
+#[derive(Debug, Serialize)]
+pub struct StepTarget {
+    pub id: i64,
+    pub label: String,
+}
+
 fn repl() -> String {
     "repl".to_string()
 }
@@ -299,6 +321,14 @@ pub enum Response {
         /// The top frame's document line, hoisted so the editor need not
         /// hunt for it.
         line: Option<u32>,
+    },
+    StepTargets {
+        session: String,
+        stop: u64,
+        thread: i64,
+        frame: i64,
+        request_id: String,
+        targets: Vec<StepTarget>,
     },
     FrameVariables {
         session: String,

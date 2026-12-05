@@ -1075,7 +1075,14 @@ while line := sys.stdin.buffer.readline():
     with open(trace, "a", encoding="utf-8") as out:
         print(json.dumps([command, args]), file=out)
     body = {}
-    if command == "stackTrace":
+    if command == "initialize":
+        body = {"supportsStepInTargetsRequest": True, "supportsConfigurationDoneRequest": True}
+    elif command == "stepInTargets":
+        assert args["frameId"] == top, args
+        body = {"targets": [{"id": 22, "label": "chosen()"}, {"id": 23, "label": "other()"}]}
+    elif command == "stepIn":
+        assert args == {"threadId": 8, "targetId": 22}, args
+    elif command == "stackTrace":
         stack_reads += 1
         top = 1000 + stack_reads
         body = {"stackFrames": [
@@ -1104,6 +1111,9 @@ while line := sys.stdin.buffer.readline():
     elif command == "configurationDone":
         send(type="event", event="stopped",
              body={"reason":"breakpoint", "threadId":7, "allThreadsStopped":True})
+    elif command == "stepIn":
+        send(type="event", event="stopped",
+             body={"reason":"step", "threadId":8, "allThreadsStopped":True})
     elif command == "disconnect":
         break
 "#;
@@ -1189,5 +1199,22 @@ while line := sys.stdin.buffer.readline():
     assert!(selected["stop"].as_u64().unwrap() > second_stop);
     assert_eq!(selected["frames"][0]["id"], 1003);
     assert_eq!(stacks(), 3);
+    let smart = |request_id: &str, selection: Option<(&str, i64)>| json!({
+        "op": "smart_step", "session": id, "stop": selected["stop"], "thread": 8, "frame": 1003,
+        "request_id": request_id,
+        "selection": selection.map(|(request_id, target)| json!({"request_id": request_id, "target": target})),
+    });
+    let targets = event(&registry, root.path(), smart("first-list", None), "step_targets").await;
+    assert_eq!(targets["targets"][0], json!({"id":22,"label":"chosen()"}));
+    event(&registry, root.path(), smart("second-list", None), "step_targets").await;
+    let before = wire();
+    event(&registry, root.path(), smart("stale", Some(("first-list", 22))), "failed").await;
+    event(&registry, root.path(), smart("forged", Some(("second-list", 999))), "failed").await;
+    assert_eq!(wire(), before, "unpublished selections never reach the adapter");
+    let stepped = event(&registry, root.path(), smart("choose", Some(("second-list", 22))), "stopped").await;
+    assert_eq!(stepped["reason"], "step");
+    let before = wire();
+    event(&registry, root.path(), smart("replayed", Some(("second-list", 22))), "failed").await;
+    assert_eq!(wire(), before, "movement retires its target inventory");
     assert!(registry.reap(&id).await);
 }

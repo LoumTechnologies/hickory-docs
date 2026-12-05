@@ -161,7 +161,7 @@ async fn handle_with(
     let request_id = match &request {
         Request::StartTest(value) => Some(value.request_id.clone()),
         Request::Source(value) => Some(value.request_id.clone()),
-        Request::Pause { request_id, .. } | Request::MuteBreakpoints { request_id, .. } => Some(request_id.clone()),
+        Request::Pause { request_id, .. } | Request::MuteBreakpoints { request_id, .. } | Request::SmartStep { request_id, .. } => Some(request_id.clone()),
         Request::Start { request_id, .. }
         | Request::Threads { request_id, .. }
         | Request::SelectThread { request_id, .. }
@@ -378,6 +378,7 @@ fn about_of(request: &Request) -> &'static str {
         Request::Pause { .. } => "pause",
         Request::MuteBreakpoints { .. } => "mute_breakpoints",
         Request::Step { .. } => "step",
+        Request::SmartStep { .. } => "smart_step",
         Request::Jump { .. } => "jump",
         Request::RunTo { .. } => "run_to",
         Request::Children { .. } => "children",
@@ -1008,6 +1009,49 @@ async fn handle_inner(
             Ok(out)
         }
 
+        Request::SmartStep { session, stop, thread, frame, request_id, selection } => {
+            let scoped = |error| (Some(session.clone()), error);
+            let live = registry.get(&session).await.map_err(scoped)?;
+            observed_scope(&live, Some(stop), Some(thread), Some(&request_id)).await.map_err(scoped)?;
+            observed_frame(&live, stop, thread, Some(frame)).await.map_err(scoped)?;
+            if !live.session.capabilities().step_in_targets {
+                return Err(scoped(anyhow::anyhow!("This adapter does not support Smart Step Into")));
+            }
+            if let Some(selection) = selection {
+                let reported = live.published_stack.lock().await.as_ref()
+                    .and_then(|stack| stack.step_targets.as_ref())
+                    .is_some_and(|targets| targets.contains(frame, &selection.request_id, selection.target));
+                if !reported {
+                    return Err(scoped(anyhow::anyhow!("Read the current frame's Smart Step Into targets before choosing a call")));
+                }
+                live.session.step_into_target(thread, selection.target).await.map_err(scoped)?;
+                retire_observation(&live).await;
+                *live.stopped.lock().await = None;
+                return Ok(settle(registry, root, &session, &live).await);
+            }
+            // The operation lock keeps the stack current during the adapter read.
+            // A failed refresh must retire the previous selection inventory too.
+            if let Some(stack) = live.published_stack.lock().await.as_mut() {
+                stack.step_targets = None;
+            }
+            let reported = live.session.step_in_targets(frame).await.map_err(scoped)?;
+            let mut ids = std::collections::HashSet::new();
+            let mut targets = Vec::new();
+            for (id, label) in reported.into_iter().take(256) {
+                if label.trim().is_empty() || !ids.insert(id) {
+                    return Err(scoped(anyhow::anyhow!("The adapter reported malformed Smart Step Into targets")));
+                }
+                targets.push(protocol::StepTarget { id, label: label.chars().take(256).collect() });
+            }
+            let mut stack = live.published_stack.lock().await;
+            let published = stack.as_mut().ok_or_else(|| scoped(anyhow::anyhow!("The stopped stack is no longer available")))?;
+            published.step_targets = Some(crate::debug_sessions::PublishedStepTargets {
+                frame, request_id: request_id.clone(), ids,
+            });
+            drop(stack);
+            Ok(vec![Response::StepTargets { session, stop, thread, frame, request_id, targets }])
+        }
+
         Request::Pause { session, request_id } => {
             let live = registry.get(&session).await.map_err(|error| (Some(session.clone()), error))?;
             intent_ticket(Some(&request_id)).map_err(|error| (Some(session.clone()), error))?;
@@ -1443,6 +1487,7 @@ async fn publish_position(
             stop,
             thread,
             frame_ids: frames.iter().map(|frame| frame.id).collect(),
+            step_targets: None,
         });
     }
     out.push(Response::Stopped {
@@ -1528,11 +1573,11 @@ pub fn describe() -> Value {
         "channel": CHANNEL_DEBUG,
         "requests": [
             "start", "start_test", "breakpoints", "state", "eval", "step", "pause", "mute_breakpoints", "jump", "run_to",
-            "children", "exception_breakpoints", "set_variable", "stop", "located", "threads", "select_thread"
+            "children", "exception_breakpoints", "set_variable", "stop", "located", "threads", "select_thread", "smart_step"
         ],
         "responses": [
             "started", "stopped", "breakpoints", "breakpoints_muted", "value", "children",
-            "finished", "ended", "failed", "build", "test_preparing", "reading", "threads", "frame_variables"
+            "finished", "ended", "failed", "build", "test_preparing", "reading", "threads", "frame_variables", "step_targets"
         ],
     })
 }

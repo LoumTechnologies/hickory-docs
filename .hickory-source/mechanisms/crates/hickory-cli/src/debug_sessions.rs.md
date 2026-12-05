@@ -107,6 +107,19 @@ pub struct PublishedStack {
     pub stop: u64,
     pub thread: i64,
     pub frame_ids: Vec<i64>,
+    pub step_targets: Option<PublishedStepTargets>,
+}
+
+pub struct PublishedStepTargets {
+    pub frame: i64,
+    pub request_id: String,
+    pub ids: std::collections::HashSet<i64>,
+}
+
+impl PublishedStepTargets {
+    pub fn contains(&self, frame: i64, request_id: &str, target: i64) -> bool {
+        self.frame == frame && self.request_id == request_id && self.ids.contains(&target)
+    }
 }
 
 pub struct Live {

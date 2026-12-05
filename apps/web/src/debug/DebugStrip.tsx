@@ -215,6 +215,7 @@ export interface DebugStripProps {
   launchNotices?:string[];
   breakpointNotice?:string|null;
   breakpointIntentions?:{source:string;marks:import('./client').DebugBreakpoint[];namespace:string|null;hash?:string|null;historical?:boolean}[];
+  smartStep?: import("./useDebugger").SmartStepControl;
   onRunTo?:(line:number,force?:boolean)=>void;onJumpTo?:(line:number)=>void;
   threads?:import("./client").DebugThread[];
   selectedThread?:number|null;
@@ -465,6 +466,17 @@ export function DebugStrip(props: DebugStripProps) {
       <span>{props.launchTarget ?? props.program ?? ""} · {statusWord(props.status, props.exitCode)}</span>
       {testChoice&&<section aria-label="Test debug process"><strong>{testChoice.candidateName} · {testChoice.selection.kind}</strong><p>Process-only debugger state: {props.sourceTest?.phase??props.status}. Collected test verdicts are unavailable.</p>{!['starting','running','paused','unconfirmed','stopping'].includes(props.status)&&<button type="button" onClick={props.releaseSourceTest}>Release retained test selection</button>}<p>Use Source tests to prepare a fresh Debug choice. This session does not restart as an ordinary program.</p></section>}
       {!over && <>
+      {paused && props.smartStep && (
+        <section aria-label="Smart Step Into">
+          <button type="button" disabled={props.threadSelecting || props.smartStep.pending}
+            onClick={props.smartStep.read}>{props.smartStep.pending ? "Reading calls…" : "Smart Step Into"}</button>
+          {props.smartStep.targets?.length === 0 && <p>No calls reported for this frame.</p>}
+          {props.smartStep.targets?.map(target => (
+            <button type="button" key={target.id} disabled={props.threadSelecting}
+              onClick={() => props.smartStep?.choose(target.id)}>{target.label}</button>
+          ))}
+        </section>
+      )}
       {paused && props.capabilities?.force_step_over && (
         <button type="button" disabled={props.threadSelecting} onClick={() => props.onStep("force_over")}>Force step over</button>
       )}

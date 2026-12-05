@@ -209,6 +209,34 @@ describe("the debugger, over the socket", () => {
     expect(hook.result.current.selectedFrame).toBe(2);
   });
 
+  it("binds Smart Step Into to the latest call list and retires it on movement", async () => {
+    const { socket, hook } = open();
+    await settle(() => hook.result.current.start());
+    await settle(() => socket.deliver(STARTED));
+    await settle(() => socket.deliver(STOPPED));
+    await settle(() => hook.result.current.smartStep?.read());
+    const stale = socket.sent.at(-1) as { request_id: string };
+    await settle(() => hook.result.current.smartStep?.read());
+    const current = socket.sent.at(-1) as { request_id: string };
+    const call = { id: 52, label: "line_total()" };
+    await settle(() => socket.deliver({ ...stale, event: "step_targets", targets: [call] }));
+    expect(hook.result.current.smartStep?.targets).toBeNull();
+    await settle(() => socket.deliver({ ...current, event: "step_targets", targets: [call] }));
+    expect(hook.result.current.smartStep?.targets).toEqual([call]);
+    const size = socket.sent.length;
+    await settle(() => hook.result.current.smartStep?.choose(99));
+    expect(socket.sent).toHaveLength(size);
+    await settle(() => hook.result.current.smartStep?.choose(call.id));
+    expect(socket.sent.at(-1)).toMatchObject({
+      op: "smart_step", frame: 2, stop: 1, thread: 1,
+      selection: { request_id: current.request_id, target: call.id },
+    });
+    expect(hook.result.current.smartStep).toBeUndefined();
+    await settle(() => socket.deliver({ ...STOPPED, stop: 2 }));
+    await settle(() => socket.deliver({ ...current, event: "step_targets", targets: [call] }));
+    expect(hook.result.current.smartStep?.targets).toBeNull();
+  });
+
   it("sends the session and exact current scope with every admitted request",async()=>{
     const {socket,hook}=open();await settle(()=>hook.result.current.start());await settle(()=>socket.deliver({...STARTED, capabilities: {...STARTED.capabilities, run_to: true, force_run_to: true}}));await settle(()=>socket.deliver(STOPPED));
     await settle(()=>hook.result.current.step('over'));expect(socket.sent.at(-1)).toMatchObject({op:'step',session:'dbg-0',how:'over',frame:2,stop:1,thread:1,request_id:expect.any(String)});

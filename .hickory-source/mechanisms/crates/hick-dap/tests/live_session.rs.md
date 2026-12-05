@@ -127,10 +127,14 @@ Write the document, weave its file by hand, and find an adapter.
 <storycode:copy id="f-7cb62902a4d7-fixture">
 /// Write the document, weave its file by hand, and find an adapter.
 fn fixture() -> Option<Fixture> {
+    fixture_for(DOC)
+}
+
+fn fixture_for(doc: &str) -> Option<Fixture> {
     let dir = tempfile::tempdir().ok()?;
     let root = dir.path();
     std::fs::create_dir_all(root.join(".git")).ok()?;
-    std::fs::write(root.join("doc.md"), DOC).ok()?;
+    std::fs::write(root.join("doc.md"), doc).ok()?;
 
     // The generated file, as a run would produce it — through `weave_into`,
     // which is the one place that decides what those bytes are. This used to
@@ -138,8 +142,8 @@ fn fixture() -> Option<Fixture> {
     // disagree with the mapping the moment the bytes changed: the fixture's
     // own comment claimed the two could not drift, while the code made sure
     // they could.
-    let mapping = Mapping::for_document(Path::new("doc.md"), DOC, root).ok()?;
-    hick_dap::weave_into(DOC, root).ok()?;
+    let mapping = Mapping::for_document(Path::new("doc.md"), doc, root).ok()?;
+    hick_dap::weave_into(doc, root).ok()?;
 
     borrow_this_repos_adapters(root);
     let adapter = hick_dap::discover("python", root)?;
@@ -207,6 +211,8 @@ fn skip(why: &str) {
 <a id="f-7cb62902a4d7-a_breakpoint_on_a_document_line_stops_the_program_there"></a>
 ### `a_breakpoint_on_a_document_line_stops_the_program_there`
 
+The Smart Step Into fixture puts two calls on one authored line and chooses the second. The resulting parameter value distinguishes that call from the earlier indirect call to the same function.
+
 <storycode:copy id="f-7cb62902a4d7-a_breakpoint_on_a_document_line_stops_the_program_there">
 #[tokio::test(flavor = "multi_thread")]
 async fn a_breakpoint_on_a_document_line_stops_the_program_there() {
@@ -259,6 +265,33 @@ async fn a_breakpoint_on_a_document_line_stops_the_program_there() {
     session.shutdown().await;
 }
 
+
+#[tokio::test(flavor = "multi_thread")]
+async fn choosing_a_smart_step_target_skips_the_other_calls_in_a_literate_line() {
+    let call = "print(cart_total(LINES), line_total(4, 1.25))";
+    let doc = DOC.replace(r#"print(f"total {cart_total(LINES):.2f}")"#, call);
+    let line = doc.lines().position(|row| row == call).unwrap() as u32;
+    let Some(fixture) = fixture_for(&doc) else {
+        skip("no Python debug adapter on this machine");
+        return;
+    };
+    let (session, _) = Session::start(fixture.launch, fixture.mapping, &[Breakpoint {
+        line, condition: None, hit_condition: None, log_message: None,
+    }]).await.unwrap();
+    assert!(session.capabilities().step_in_targets);
+    let stopped = session.wait_for_stop(Duration::from_secs(20)).await.unwrap().unwrap();
+    let top = &session.stack(stopped.thread_id).await.unwrap()[0];
+    assert_eq!(top.line, Some(line));
+    let targets = session.step_in_targets(top.id).await.unwrap();
+    assert!(targets.iter().any(|(_, label)| label.contains("cart_total")), "{targets:?}");
+    let (id, _) = targets.iter().find(|(_, label)| label.contains("line_total")).expect("second call target");
+    session.step_into_target(stopped.thread_id, *id).await.unwrap();
+    let stop = session.wait_for_stop(Duration::from_secs(20)).await.unwrap().unwrap();
+    let top = &session.stack(stop.thread_id).await.unwrap()[0];
+    assert!(top.name.contains("line_total"), "{top:?}");
+    assert_eq!(top.line, Some(SUBTOTAL_LINE));
+    assert_eq!(session.evaluate("quantity", Some(top.id), "watch").await.unwrap().value, "4");
+}
 </storycode:copy>
 <a id="f-7cb62902a4d7-evaluating_in_a_frame_sees_that_frames_values"></a>
 ### `evaluating_in_a_frame_sees_that_frames_values`

@@ -1759,6 +1759,14 @@ impl Session {
         Ok(())
     }
 
+    /// Step into a target selected from the current frame's adapter response.
+    pub async fn step_into_target(&self, thread_id: i64, target_id: i64) -> Result<()> {
+        anyhow::ensure!(self.capabilities.step_in_targets, "This adapter does not support Smart Step Into");
+        anyhow::ensure!(!self.breakpoint_suppression_active(), "Wait for the forced movement to finish");
+        self.adapter.request("stepIn", json!({ "threadId": thread_id, "targetId": target_id })).await?;
+        Ok(())
+    }
+
     /// Which calls on this line could be stepped into.
     pub async fn step_in_targets(&self, frame_id: i64) -> Result<Vec<(i64, String)>> {
         if !self.capabilities.step_in_targets {

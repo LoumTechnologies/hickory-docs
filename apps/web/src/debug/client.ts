@@ -111,7 +111,10 @@ export interface DebugCapabilities {
  */
 export type BindState = "bound" | "pending" | "refused";
 
+export interface StepTarget { id: number; label: string }
+
 export type DebugEvent =
+  | { event: "step_targets"; session: string; stop: number; thread: number; frame: number; request_id: string; targets: StepTarget[] }
   | import("./AdapterSourceReading").AdapterSourceEvent
   | DebugThreadEvent
   | {event:"frame_variables";session:string;stop:number;thread:number;frame:number;request_id?:string|null;variables:Variable[]}
@@ -355,6 +358,11 @@ export class DebugClient {
 
   step(session: string, how: Step, frame?: number,scope?:{stop:number;thread:number;request_id:string}) {
     this.send({ op: "step", session, how, frame,...scope });
+  }
+
+  smartStep(session: string, frame: number, scope: { stop: number; thread: number; request_id: string },
+    selection?: { request_id: string; target: number }) {
+    this.send({ op: "smart_step", session, frame, ...scope, selection });
   }
 
   /** Move the instruction pointer to a line in the current frame. */
