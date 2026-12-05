@@ -150,7 +150,9 @@ checks as Cargo and .NET.
 TypeScript and JavaScript offer Build, Clean and Rebuild in Projects through
 `tsconfig.json`, `jsconfig.json` and their named variants. The actions check
 project references inside the workspace and use the installed TypeScript
-compiler. Clean uses `tsc --build --clean` to remove generated outputs.
+compiler. Projects can add and remove references through a guarded JSONC
+draft, preserving comments and unrelated settings. Add rejects cycles in the
+saved reference graph. Configurations with an empty reference list can build. Clean uses `tsc --build --clean` to remove generated outputs.
 Rebuild uses `tsc --build --force` to compile the graph again. Source
 diagnostics use the shared Problems view.
 Maven exposes Build, Clean and Rebuild in Projects on `pom.xml`. Projects reads

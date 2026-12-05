@@ -49,12 +49,15 @@ pub static PLUGIN: Plugin = Plugin {
             markers: &["package.json", "tsconfig.json"],
         },
         Interface::ProjectMembers {
-            edit: None,
+            edit: Some(ProjectMembershipEditor {
+                supports: |_, _| true,
+                plan: edit_typescript_references,
+            }),
             extensions: &[],
             matches_name: is_typescript_config,
-            read: |_, path, source| typescript_project_members(path, source),
+            read: |_, _, source| typescript_references(source),
             build: Some(ProjectMembershipBuild {
-                requires_members: |_| true,
+                requires_members: |_| false,
                 configurations: |_, _| Ok(Vec::new()),
                 command: |root, path, source, _| typescript_project_command(root, path, source, ProjectBuildOperation::Build),
                 rebuild: Some(|root, path, source, _| typescript_project_command(root, path, source, ProjectBuildOperation::Rebuild)),
@@ -217,7 +220,10 @@ A TypeScript build can start at a project or a solution config. The Projects
 reading exposes direct references with the compiler's directory-to-config
 rule. The build checks transitive references against the open workspace,
 then runs the installed compiler in build mode so TypeScript determines
-order, incremental state and outputs.
+order, incremental state and outputs. A configuration can build with no
+references. Add validates saved configurations and refuses cycles in the
+literal reference graph. The review uses JSONC ranges to add or remove an
+entry without rewriting comments or unrelated settings.
 
 The structured check asks npm for the declaring package's tree location.
 Hoisted dependencies can share one installation across several manifests, so
@@ -254,14 +260,98 @@ fn typescript_references(source: &str) -> anyhow::Result<Vec<String>> {
     }).collect()
 }
 
-fn typescript_project_members(path: &Path, source: &str) -> anyhow::Result<Vec<String>> {
-    use anyhow::Context;
-    let mut references = typescript_references(source)?;
-    if references.is_empty() {
-        references.push(path.file_name().and_then(|name| name.to_str())
-            .context("The TypeScript configuration name is not UTF-8")?.to_owned());
+// JSONC validation establishes the saved values. The syntax tree serves only
+// as an offset map so the draft can retain comments and trailing commas.
+fn edit_typescript_references(
+    root: &Path, config: &Path, source: &str, change: ProjectMembershipChange<'_>,
+) -> anyhow::Result<String> {
+    use anyhow::{Context, ensure};
+    let parent = config.parent().context("Missing TypeScript project directory")?;
+    let member = change.member();
+    let json = source.trim_start_matches('\u{feff}');
+    typescript_references(json)?;
+    let mut wrapped = format!("({json}\n)");
+    let tree = json_object_tree(&wrapped)?;
+    let object = json_object_node(&tree)?;
+    let properties = json_object_members(object, &wrapped)?;
+    let references = properties.iter().find(|(key, _)| key == "references")
+        .and_then(|(_, pair)| pair.child_by_field_name("value"));
+    let mut cursor = object.walk();
+    let items = references.map(|array| {
+        let mut cursor = array.walk();
+        array.named_children(&mut cursor).filter(|node| node.kind() != "comment").collect::<Vec<_>>()
+    }).unwrap_or_default();
+    match change {
+        ProjectMembershipChange::Add { project_source, .. } => {
+            let name = Path::new(member).file_name().and_then(|name| name.to_str()).context("Missing project configuration name")?;
+            let target: serde_json::Value = serde_json::from_str(&strip_jsonc(project_source.trim_start_matches('\u{feff}')))?;
+            ensure!(name.ends_with(".json") && target.is_object()
+                && (is_typescript_config(name) || ["compilerOptions", "extends", "files", "include", "exclude", "references"]
+                    .iter().any(|key| target.get(key).is_some())),
+                "Choose a saved TypeScript or JavaScript project configuration");
+            ensure!(Path::new(member) != config, "A TypeScript project cannot reference itself");
+            let visited = check_project_build_members(root, &root.join(member), project_source,
+                |_, _, source| typescript_references(source))?;
+            ensure!(!visited.contains(&root.join(config)), "This reference would create a project cycle");
+            let path = manifest_relative_member(parent, member);
+            let path = if path.starts_with("../") { path } else { format!("./{path}") };
+            let value = format!("{{\"path\": {}}}", serde_json::to_string(&path)?);
+            if let Some(array) = references {
+                append_jsonc_entry(&mut wrapped, array, &items, &value);
+            } else {
+                let entries = object.named_children(&mut cursor).filter(|node| node.kind() != "comment").collect::<Vec<_>>();
+                append_jsonc_entry(&mut wrapped, object, &entries, &format!("\"references\": [{value}]"));
+            }
+        }
+        ProjectMembershipChange::Remove { .. } => {
+            let array = references.context("The configuration has no references")?;
+            let paths = typescript_references(json)?;
+            ensure!(items.len() == paths.len(), "Cannot locate the exact TypeScript references");
+            let (_, item) = paths.iter().zip(&items).find(|(path, _)| {
+                project_member_path(parent, path).is_ok_and(|path| path == member)
+            }).context("The saved configuration does not list this reference")?;
+            // Delete the selected object and a delimiter separately. The
+            // intervening trivia can contain comments owned by other entries.
+            let mut cursor = array.walk();
+            let commas = array.children(&mut cursor).filter(|node| node.kind() == ",").collect::<Vec<_>>();
+            let comma = commas.iter().find(|node| node.start_byte() >= item.end_byte())
+                .or_else(|| commas.iter().rfind(|node| node.end_byte() <= item.start_byte()));
+            let mut ranges = vec![item.byte_range()];
+            if let Some(comma) = comma { ranges.push(comma.byte_range()); }
+            ranges.sort_unstable_by_key(|range| std::cmp::Reverse(range.start));
+            for range in ranges { wrapped.replace_range(range, ""); }
+        }
     }
-    Ok(references)
+    Ok(format!("{}{}", &source[..source.len() - json.len()], &wrapped[1..wrapped.len() - 2]))
+}
+
+fn append_jsonc_entry(
+    text: &mut String, container: tree_sitter::Node<'_>, items: &[tree_sitter::Node<'_>], entry: &str,
+) {
+    let close = container.end_byte() - 1;
+    let suffix = &text[container.start_byte()..close];
+    let last_end = items.last().map(|item| item.end_byte());
+    let mut cursor = container.walk();
+    let trailing_comma = last_end.is_some_and(|end| {
+        container.children(&mut cursor).any(|token| token.kind() == "," && token.start_byte() >= end)
+    });
+    let delimiter = if trailing_comma { "," } else { "" };
+    let close_line = text[..close].rfind('\n').map_or(0, |offset| offset + 1);
+    if suffix.contains('\n') && text[close_line..close].trim().is_empty() {
+        let indent = items.first().and_then(|item| {
+            let start = text[..item.start_byte()].rfind('\n')? + 1;
+            let indent = &text[start..item.start_byte()];
+            indent.trim().is_empty().then(|| indent.to_owned())
+        }).unwrap_or_else(|| format!("{}  ", &text[close_line..close]));
+        let newline = if suffix.contains("\r\n") { "\r\n" } else { "\n" };
+        text.insert_str(close_line, &format!("{indent}{entry}{delimiter}{newline}"));
+    } else {
+        let gap = if items.is_empty() { "" } else { " " };
+        text.insert_str(close, &format!("{gap}{entry}{delimiter}"));
+    }
+    if let Some(end) = last_end.filter(|_| !trailing_comma) {
+        text.insert(end, ',');
+    }
 }
 
 fn typescript_project_command(
@@ -616,20 +706,15 @@ fn edit_npm_dependency(_: &Path, _: &Path, source: &str, change: &PackageEdit) -
     // Parentheses select the object-expression grammar. All byte positions
     // refer to this wrapper, which is discarded after replacing one range.
     let mut parsed = format!("({json})");
-    let mut parser = tree_sitter::Parser::new();
-    parser.set_language(&tree_sitter_javascript::LANGUAGE.into())?;
-    let tree = parser.parse(&parsed, None).context("Cannot locate npm manifest members")?;
-    let root = tree.root_node();
-    anyhow::ensure!(!root.has_error(), "Cannot safely locate npm manifest members");
-    let object = root.named_child(0).and_then(|node| node.named_child(0))
-        .and_then(|node| node.named_child(0)).context("Expected an npm manifest object")?;
-    let members = npm_object_members(object, &parsed)?;
+    let tree = json_object_tree(&parsed)?;
+    let object = json_object_node(&tree)?;
+    let members = json_object_members(object, &parsed)?;
     let mut existing = None;
     let mut regular = None;
     for (key, _) in NPM_GROUPS {
         let Some((_, pair)) = members.iter().find(|(member, _)| member == key) else { continue };
         let group = pair.child_by_field_name("value").context("Missing npm dependency group")?;
-        let declarations = npm_object_members(group, &parsed)?;
+        let declarations = json_object_members(group, &parsed)?;
         if let Some(index) = declarations.iter().position(|(candidate, _)| candidate == name) {
             anyhow::ensure!(existing.is_none(), "This dependency is declared in multiple npm groups");
             let node = declarations[index].1;
@@ -668,17 +753,38 @@ fn edit_npm_dependency(_: &Path, _: &Path, source: &str, change: &PackageEdit) -
     Ok(result)
 }
 
-fn npm_object_members<'tree>(object: tree_sitter::Node<'tree>, source: &str)
+fn json_object_tree(wrapped: &str) -> anyhow::Result<tree_sitter::Tree> {
+    use anyhow::Context;
+    let mut parser = tree_sitter::Parser::new();
+    parser.set_language(&tree_sitter_javascript::LANGUAGE.into())?;
+    let tree = parser.parse(wrapped, None).context("Cannot locate manifest members")?;
+    anyhow::ensure!(!tree.root_node().has_error(), "Cannot safely locate manifest members");
+    Ok(tree)
+}
+
+fn json_object_node(tree: &tree_sitter::Tree) -> anyhow::Result<tree_sitter::Node<'_>> {
+    use anyhow::Context;
+    fn child<'a>(node: tree_sitter::Node<'a>, kind: &str) -> Option<tree_sitter::Node<'a>> {
+        let mut cursor = node.walk();
+        node.named_children(&mut cursor).find(|child| child.kind() == kind)
+    }
+    child(tree.root_node(), "expression_statement")
+        .and_then(|node| child(node, "parenthesized_expression"))
+        .and_then(|node| child(node, "object"))
+        .context("Expected a JSON manifest object")
+}
+
+fn json_object_members<'tree>(object: tree_sitter::Node<'tree>, source: &str)
     -> anyhow::Result<Vec<(String, tree_sitter::Node<'tree>)>>
 {
     use anyhow::Context;
-    anyhow::ensure!(object.kind() == "object", "Expected an npm manifest object");
+    anyhow::ensure!(object.kind() == "object", "Expected a JSON manifest object");
     let mut seen = std::collections::HashSet::new();
     let mut cursor = object.walk();
-    object.named_children(&mut cursor).map(|pair| {
-        let key = pair.child_by_field_name("key").context("Missing npm manifest member name")?;
+    object.named_children(&mut cursor).filter(|node| node.kind() != "comment").map(|pair| {
+        let key = pair.child_by_field_name("key").context("Missing JSON manifest member name")?;
         let name: String = serde_json::from_str(&source[key.byte_range()])?;
-        anyhow::ensure!(seen.insert(name.clone()), "Duplicate npm manifest member: {name}");
+        anyhow::ensure!(seen.insert(name.clone()), "Duplicate JSON manifest member: {name}");
         Ok((name, pair))
     }).collect()
 }
@@ -713,6 +819,58 @@ config or a nested reference that leaves the open folder.
 #[cfg(test)]
 mod npm_package_tests {
     use super::*;
+
+    #[test]
+    fn typescript_membership_edit_preserves_jsonc_and_refuses_cycles() {
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path();
+        let manifest = Path::new("apps/jsconfig.json");
+        let reference = "lib & tools/tsconfig.build.json";
+        for folder in ["apps", "lib & tools", "keep"] {
+            std::fs::create_dir(root.join(folder)).unwrap();
+        }
+        let source = concat!(
+            "\u{feff}// keep header\r\n",
+            "{\r\n",
+            "  \"references\": [\r\n",
+            "    {\"path\": \"../keep\"}, // keep this dependency\r\n",
+            "  ],\r\n",
+            "  \"compilerOptions\": {\"outDir\": \"build//keep\"},\r\n",
+            "} // keep footer",
+        );
+        std::fs::write(root.join(manifest), source).unwrap();
+        std::fs::write(root.join("keep/tsconfig.json"), "{}").unwrap();
+        std::fs::write(root.join(reference), r#"{"references":[{"path":"../apps/jsconfig.json"}]}"#).unwrap();
+        let read = project_membership(root, manifest).unwrap();
+        assert!(read.can_edit_members);
+        assert!(project_membership_edit(root, manifest, &read.manifest_hash, reference, ProjectMemberOperation::Add)
+            .unwrap_err().to_string().contains("project cycle"));
+        std::fs::write(root.join(reference), r#"{"compilerOptions":{"composite":true}}"#).unwrap();
+        let (before, added) = project_membership_edit(root, manifest, &read.manifest_hash, reference,
+            ProjectMemberOperation::Add).unwrap();
+        assert_eq!(before, source);
+        assert_eq!(added, source.replace("  ],", "    {\"path\": \"../lib & tools/tsconfig.build.json\"},\r\n  ],"));
+        assert_eq!(std::fs::read_to_string(root.join(manifest)).unwrap(), source);
+        std::fs::write(root.join(manifest), &added).unwrap();
+        assert!(project_membership_edit(root, manifest, &read.manifest_hash, reference, ProjectMemberOperation::Remove).is_err());
+        let updated = project_membership(root, manifest).unwrap();
+        assert_eq!(updated.members, ["keep/tsconfig.json", reference]);
+        std::fs::remove_file(root.join(reference)).unwrap();
+        let (_, removed) = project_membership_edit(root, manifest, &updated.manifest_hash, reference,
+            ProjectMemberOperation::Remove).unwrap();
+        assert_eq!(removed, source.replace("  ],", "    \r\n  ],"));
+        assert!(root.join("keep/tsconfig.json").is_file());
+
+        for empty in ["{}", r#"{"files":[]}"#, r#"{"references":[/* keep */]}"#] {
+            std::fs::write(root.join(manifest), empty).unwrap();
+            std::fs::write(root.join(reference), "{}").unwrap();
+            let saved = project_membership(root, manifest).unwrap();
+            let (_, after) = project_membership_edit(root, manifest, &saved.manifest_hash, reference,
+                ProjectMemberOperation::Add).unwrap();
+            assert_eq!(typescript_references(&after).unwrap(), [format!("../{reference}")]);
+            if empty.contains("/* keep */") { assert!(after.contains("/* keep */")); }
+        }
+    }
 
     #[test]
     fn typescript_project_build_routes_named_configs_and_checks_saved_references() {
@@ -756,7 +914,10 @@ mod npm_package_tests {
         for action in [ProjectBuildOperation::Build, ProjectBuildOperation::Clean, ProjectBuildOperation::Rebuild] {
             assert!(operation(action).is_err());
         }
-        assert_eq!(project_members(&root, selected).unwrap(), ["tsconfig.build.json"]);
+        assert!(project_members(&root, selected).unwrap().is_empty());
+        let reading = project_membership(&root, selected).unwrap();
+        assert!(reading.can_build);
+        assert!(project_members_build(&root, selected, &reading.manifest_hash, None).is_ok());
     }
 
     #[test]
