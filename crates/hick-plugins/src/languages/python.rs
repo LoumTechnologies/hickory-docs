@@ -34,7 +34,7 @@ pub static PLUGIN: Plugin = Plugin {
             file_names: &["pyproject.toml"],
             read: pyproject_dependencies,
             read_restore: |_| Some(uv_locked_packages),
-            restore_command: |_, _, _| Ok(None),
+            restore_command: uv_restore_command,
             shared_versions: None,
             edit: Some(edit_pyproject_dependency),
         },
@@ -401,6 +401,28 @@ fn python_version_input(raw: &str) -> anyhow::Result<String> {
     }), "Enter a Python version or comma-separated version specifiers");
     Ok(version)
 }
+fn uv_restore_command(root: &Path, manifest: &Path, _: &str)
+    -> anyhow::Result<Option<(std::path::PathBuf, Vec<String>)>>
+{
+    use anyhow::Context;
+    use hick_project_env::providers::uv;
+    let folder = manifest.parent().context("Missing Python project directory")?;
+    anyhow::ensure!(folder.starts_with(root), "Choose a Python project inside this workspace");
+    // uv also discovers parent projects above the selected Hickory folder.
+    // Check that discovery boundary so a member cannot launch an outer sync.
+    let boundary = folder.ancestors().last().context("Missing Python project path")?;
+    if uv::owner(folder, boundary).as_deref() != Some(folder) {
+        return Ok(None);
+    }
+    for entry in ["uv.lock", "uv.toml", ".venv"] {
+        anyhow::ensure!(!folder.join(entry).symlink_metadata().is_ok_and(|metadata| metadata.is_symlink()),
+            "uv restore cannot use a linked {entry}");
+    }
+    let project = folder.to_str().context("The uv project path is not UTF-8")?;
+    let argv = ["uv", "sync", "--inexact", "--no-active", "--project", project]
+        .into_iter().map(str::to_owned).collect();
+    Ok(Some((folder.to_owned(), argv)))
+}
 fn uv_locked_packages(root: &Path, manifest: &Path, source: &str)
     -> anyhow::Result<Option<(std::path::PathBuf, Vec<ResolvedPackage>)>>
 {
@@ -569,6 +591,42 @@ dev = ["pytest", {include-group = "base-tools"}, "ruff<1"]
         assert!(edit_pyproject_dependency(root, manifest, ambiguous, &update).is_err());
         std::fs::write(root.join(manifest), empty).unwrap();
         assert!(project_package_edit(root, manifest, &reading.manifest_hash, &add).is_err());
+    }
+
+    #[test]
+    fn uv_restore_is_guarded_and_uses_only_the_owning_project_root() {
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path().canonicalize().unwrap();
+        let folder = root.join("project with spaces");
+        let manifest = Path::new("project with spaces/pyproject.toml");
+        let member_dir = folder.join("members/worker");
+        std::fs::create_dir_all(&member_dir).unwrap();
+        let source = r#"[project]
+name = "root-project"
+version = "0.1.0"
+[tool.uv.workspace]
+members = ["members/*"]
+"#;
+        std::fs::write(root.join(manifest), source).unwrap();
+        std::fs::write(member_dir.join("pyproject.toml"), r#"[project]
+name = "worker"
+version = "0.1.0"
+[tool.uv]
+package = false
+"#).unwrap();
+        let reading = project_packages(&root, manifest).unwrap();
+        let hash = &reading.manifest_hash;
+        assert!(reading.can_restore);
+        let (cwd, argv) = project_package_restore(&root, manifest, hash).unwrap();
+        assert_eq!(cwd, folder);
+        assert_eq!(argv, ["uv", "sync", "--inexact", "--no-active", "--project", folder.to_str().unwrap()]);
+        assert!(!folder.join("uv.lock").exists());
+        assert!(!folder.join(".venv").exists());
+        assert!(!project_packages(&member_dir, Path::new("pyproject.toml")).unwrap().can_restore);
+        std::fs::write(root.join(manifest), format!("{source}\n# Changed")).unwrap();
+        assert!(project_package_restore(&root, manifest, hash).is_err());
+        std::fs::write(root.join(manifest), format!("{source}\n[tool.uv]\nmanaged = false\n")).unwrap();
+        assert!(!project_packages(&root, manifest).unwrap().can_restore);
     }
 
     #[test]
