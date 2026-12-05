@@ -3117,6 +3117,105 @@ final class RecordedRunUITests: XCTestCase {
         NSLog("HickoryUIKitParity specification-freshness-open-reading")
     }
 
+    @MainActor func testHickoryContextEvidenceKeepsGoalVerificationAndReviewIndependent() async throws {
+        let environment = ProcessInfo.processInfo.environment
+        try XCTSkipUnless(environment["HICKORY_IOS_HICKORY_EVAL"] == "1",
+                          "Use the owned Hickory context-protocol evaluation workspace.")
+        continueAfterFailure = false
+        let origin = try XCTUnwrap(environment["HICKORY_IOS_PARITY_ORIGIN"])
+        let path = "apps/agent/src/hickory_agent_worker/context_protocol.py"
+        let app = XCUIApplication()
+        app.launchEnvironment["HICKORY_API_ORIGIN"] = origin
+        app.launchEnvironment["HICKORY_OPEN_FILE"] = path
+        app.launch()
+
+        let editor = app.textViews[path].firstMatch
+        XCTAssertTrue(editor.waitForExistence(timeout: 25), app.debugDescription)
+        let frame = editor.frame
+        let instructions = app.buttons["Inspect instructions"].firstMatch
+        XCTAssertTrue(instructions.waitForExistence(timeout: 15))
+        instructions.tap()
+        func button(_ label: String, timeout: TimeInterval = 12) -> XCUIElement {
+            let element = app.buttons[label].firstMatch
+            XCTAssertTrue(element.waitForExistence(timeout: timeout), app.debugDescription)
+            return element
+        }
+        button("Originating goal specificity").tap()
+        XCTAssertTrue(app.staticTexts["Exploratory"].firstMatch.waitForExistence(timeout: 12), app.debugDescription)
+        button("Back to instructions").tap()
+        button("Immediate specificity").tap()
+        XCTAssertTrue(app.staticTexts["Constrained"].firstMatch.waitForExistence(timeout: 12), app.debugDescription)
+        button("Close").tap()
+        XCTAssertEqual(editor.frame, frame)
+
+        button("Specification coverage").tap()
+        button("Specification 1/3").tap()
+        XCTAssertTrue(button("Map Unicode offsets · uncovered").exists)
+        XCTAssertTrue(button("Validate shared frames · covered").exists)
+        button("Map Unicode offsets · uncovered").tap()
+        button("Open Authored Unicode fragment").tap()
+        let owner = ".hickory-source/guarantees/agent/context-protocol-validates-lineage/contract.md"
+        XCTAssertTrue(app.textViews[owner].firstMatch.waitForExistence(timeout: 15), app.debugDescription)
+        button("context_protocol.py").tap()
+        XCTAssertTrue(editor.waitForExistence(timeout: 12))
+        button("Specification coverage").tap()
+        button("Verification 2/4").tap()
+        button("Map Unicode offsets · covered").tap()
+        let collector = app.staticTexts.containing(NSPredicate(format: "label CONTAINS %@", "test_shared_conformance")).firstMatch
+        XCTAssertTrue(collector.waitForExistence(timeout: 12))
+        button("Provenance 1/3 · 2 unknown").tap()
+        button("Validate shared frames · unknown").tap()
+        XCTAssertTrue(app.staticTexts.containing(NSPredicate(format: "label CONTAINS %@", "ambiguous")).firstMatch.waitForExistence(timeout: 12))
+        button("Back to coverage results").tap()
+        button("Read handle descriptors · unknown").tap()
+        XCTAssertTrue(app.staticTexts.containing(NSPredicate(format: "label CONTAINS %@", "missing")).firstMatch.waitForExistence(timeout: 12))
+
+        button("Human review 0/1").tap()
+        button("Keep the fixtures as the compatibility check · unreviewed").tap()
+        button("Review decision").tap()
+        button("Review action · Request justification").tap()
+        button("Approve").tap()
+        let reason = app.textViews["Review reason"].exists ? app.textViews["Review reason"] : app.textFields["Review reason"]
+        XCTAssertTrue(reason.waitForExistence(timeout: 10))
+        reason.tap()
+        reason.typeText("Keep the context fixtures as the compatibility check for this evaluation.")
+        button("Record review").tap()
+        XCTAssertTrue(button("Human review 1/1").exists)
+
+        func exchange(_ route: String, body: [String: Any]? = nil) async throws -> [String: Any] {
+            var request = URLRequest(url: try XCTUnwrap(URL(string: origin + route)), timeoutInterval: 10)
+            if let body {
+                request.httpMethod = "PUT"
+                request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+                request.httpBody = try JSONSerialization.data(withJSONObject: body)
+            }
+            let (data, response) = try await URLSession.shared.data(for: request)
+            XCTAssertEqual((response as? HTTPURLResponse)?.statusCode, 200, String(decoding: data, as: UTF8.self))
+            return try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+        }
+        let requirement = "evaluation/independent-requirement.txt"
+        let original = "Require the Python worker to pass the shared fixtures for UTF-8 conversion and frame admission.\n"
+        let changed = original.replacingOccurrences(of: "the Python worker", with: "both the Python and Rust workers")
+        func replace(_ expected: String, with text: String) async throws {
+            let state = try await exchange("/api/file?path=" + requirement)
+            XCTAssertEqual(state["content"] as? String, expected)
+            _ = try await exchange("/api/source-history/file", body: [
+                "path": requirement, "content": text, "version": 1,
+                "request_id": UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased(),
+                "base_hash": try XCTUnwrap(state["hash"] as? String),
+                "save_guard": try XCTUnwrap(state["save_guard"] as? String),
+            ])
+        }
+        try await replace(original, with: changed)
+        let retired = app.buttons["Human review 0/0 · 1 unknown"].firstMatch
+        let retiredInPlace = retired.waitForExistence(timeout: 12)
+        try await replace(changed, with: original)
+        XCTAssertTrue(retiredInPlace, app.debugDescription)
+        button("Close").tap()
+        XCTAssertEqual(editor.frame, frame)
+        NSLog("HickoryUIKitParity context-protocol-self-evaluation")
+    }
+
     @MainActor func testViewTogglePreservesEditorAndItsDraft() throws {
         continueAfterFailure = false
         let environment = ProcessInfo.processInfo.environment
@@ -4051,6 +4150,14 @@ to keep the inspector open as the runner changes and restores the fixture
 through guarded saves. The replay checks both readings, the selected
 evidence, and the underlying editor's text and frame.
 
+The Hickory coverage workflow copies the real Python context-protocol
+implementation, its literate owner, its versioned cross-language fixtures and
+one focused test. It supplies controlled task and decision histories so the
+test can distinguish absent provenance from overlapping receipts. Those
+histories are evaluation inputs. The test execution and compiler byte origins
+come from the copied Hickory source. Use a Python environment with pytest,
+pytest-cov and the worker's jsonschema dependency.
+
 <ui:copy id="ios-mounted-parity-runner">
 """Owned mounted UIKit parity witness. Requires an explicitly selected simulator."""
 import argparse,hashlib,importlib.util,json,os,plistlib,shutil,socket,subprocess,sys,tempfile,urllib.error,urllib.parse,urllib.request,uuid
@@ -4095,6 +4202,7 @@ WORKFLOWS = {
     'specification-decision': ('testSpecificationDecisionRecordsReviewFromTouch', ['specification-decision-retained-review']),
     'specification-evidence': ('testSpecificationVerificationAndRecordedProvenance', ['specification-retained-case-and-provenance']),
     'specification-freshness': ('testSpecificationCoverageRefreshesWhileOpen', ['specification-freshness-open-reading']),
+    'specification-hickory': ('testHickoryContextEvidenceKeepsGoalVerificationAndReviewIndependent', ['context-protocol-self-evaluation']),
     'editing': ('testMountedUIKitEditingAndSelectedRustDebug', ['native-paste-history-passed', 'coordinated-cleanup-history-passed', 'debug-paused', 'completed']),
     'workspace': ('testMountedSearchProblemsAndCollectedTests', ['workspace-navigation-problems-passed', 'workspace-tests-coverage-passed']),
     'quickfix': ('testMountedClangdQuickFixReviewsAndReplaysDraft', ['clangd-quickfix-preview-passed', 'clangd-quickfix-history-passed']),
@@ -4155,7 +4263,7 @@ def recorded_fixture_path(folder, workflow, path):
     return folder/fixture/path
 
 def workflow_target(workflow):
-    ui_workflows = {'recorded-run', 'proposal-native-send', 'python-definition', 'dirty-tab-close', 'specification-coverage', 'specification-decision', 'specification-evidence', 'specification-freshness'} | RECORDED_CONSTRUCTION_SIDES.keys() | RECORDED_DEBUG_UI_SIDES.keys() | GIT_WORKFLOWS
+    ui_workflows = {'recorded-run', 'proposal-native-send', 'python-definition', 'dirty-tab-close', 'specification-coverage', 'specification-decision', 'specification-evidence', 'specification-freshness', 'specification-hickory'} | RECORDED_CONSTRUCTION_SIDES.keys() | RECORDED_DEBUG_UI_SIDES.keys() | GIT_WORKFLOWS
     return RECORDED_RUN_TARGET if workflow in ui_workflows else TARGET
 
 DEFINITION_TRACE = r'''
@@ -4524,7 +4632,172 @@ def retained_coverage_files():
     files['specification-coverage.json'] = json.dumps(dict(version=1,nodes=nodes,edges=edges))
     return files
 
-def collect_coverage_fixture(origin):
+HICKORY_CONTEXT_OWNER = '.hickory-source/guarantees/agent/context-protocol-validates-lineage/contract.md'
+HICKORY_CONTEXT_REQUIREMENT = str(Path(HICKORY_CONTEXT_OWNER).with_name('requirements') / '01.md')
+HICKORY_CONTEXT_CODE = 'apps/agent/src/hickory_agent_worker/context_protocol.py'
+HICKORY_CONTEXT_CASE_FILE = 'apps/agent/tests/test_context_protocol.py'
+HICKORY_CONTEXT_INDEPENDENT = 'protocols/context-v1/fixtures.json'
+HICKORY_CONTEXT_CASE = HICKORY_CONTEXT_CASE_FILE + '::ContextProtocolTests::test_shared_conformance'
+
+def prepare_hickory_context_coverage(workspace, python_env):
+    workspace.mkdir()
+    owner = HICKORY_CONTEXT_OWNER
+    requirement = HICKORY_CONTEXT_REQUIREMENT
+    code = HICKORY_CONTEXT_CODE
+    case_file = HICKORY_CONTEXT_CASE_FILE
+    independent = HICKORY_CONTEXT_INDEPENDENT
+    case = HICKORY_CONTEXT_CASE
+    def digest(text):
+        return hashlib.sha256(text.encode()).hexdigest()
+
+    files = subprocess.check_output(['git','ls-files','-z','--',owner,requirement,
+        'apps/agent/src/hickory_agent_worker', case_file, independent], cwd=ROOT).decode().strip('\x00').split('\x00')
+    original = {}
+    (workspace/'.venv').symlink_to(python_env.resolve(), target_is_directory=True)
+    for relative in files:
+        source = ROOT/relative
+        assert source.is_file() and not source.is_symlink(), relative
+        destination = workspace/relative
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(source,destination)
+        original[relative] = destination.read_bytes().decode()
+
+    def put(relative, text):
+        destination=workspace/relative
+        destination.parent.mkdir(parents=True,exist_ok=True)
+        destination.write_text(text)
+        original[relative]=text
+
+    def anchor(relative, first, last):
+        text = ''.join((workspace/relative).read_text().splitlines(keepends=True)[first-1:last])
+        return dict(type='passage',path=relative,lines=[first,last],sha256=digest(text))
+
+    def row(relative, needle):
+        return next(i for i,line in enumerate((workspace/relative).read_text().splitlines(),1) if needle in line)
+
+    def receipt(relative, first, last):
+        hashes=' '.join(digest(line) for line in (workspace/relative).read_text().splitlines()[first-1:last])
+        return f'<hick:wrote file="{relative}" lines="{first}-{last}" sha256-lines="{hashes}"/>\n'
+
+    def session(path, turn, text, writes, immediate=None):
+        opening='<hick:session>\n'
+        element=f'<hick:user turn="{turn}" goal="established">{text}</hick:user>'
+        prefix=opening+element+'\n'
+        immediate_ref=None
+        if immediate:
+            immediate_element=f'<hick:user turn="{turn}-subtask" parent="{turn}">{immediate}</hick:user>'
+            immediate_ref=dict(session=path,turn=turn+'-subtask',session_line=3,start_byte=len(prefix.encode()),
+                               end_byte=len((prefix+immediate_element).encode()),element_sha256=digest(immediate_element),
+                               sha256=digest(immediate))
+            prefix+=immediate_element+'\n'
+        put(path, prefix+''.join(writes)+'</hick:session>\n')
+        prompt=dict(session=path,turn=turn,session_line=2,start_byte=len(opening.encode()),
+                    end_byte=len((opening+element).encode()),element_sha256=digest(element),sha256=digest(text))
+        return prompt, immediate_ref
+
+    def node(id,kind,title,anchor,**other):
+        return dict(id=id,kind=kind,title=title,anchor=anchor,**other)
+
+    def edge(source,to,relation,reason,claim='explicit'):
+        return dict(**{'from':source,'to':to},relationship=relation,reason=reason,claim=claim)
+
+    put('project.md',
+        '<h:doc xmlns:h="http://www.hickorydocs.com/1.0">\n'
+        f'<h:project sources="{owner}" />\n'
+        '</h:doc>\n')
+    put('pyproject.toml','[tool.pytest.ini_options]\n')
+    put('.hick-tests.json',json.dumps({'groups':{'selected':{'selectors':[case]}}}))
+
+    exploration_spec='evaluation/exploration.md'
+    put(exploration_spec,
+        '# Agent-proposed specification for the evaluation\n'
+        'Match the protocol fixture behavior for Unicode offsets.\n'
+        'Verify the transformation from UTF-16 positions to UTF-8 bytes.\n'
+        'An additional convenience report was never requested.\n')
+    review_source='evaluation/assumption.md'
+    put(review_source,
+        '# Evaluation decision\n'
+        'Use the shared context fixtures as a required compatibility check for the Python worker.\n')
+    raw_requirement='evaluation/independent-requirement.txt'
+    put(raw_requirement,'Require the Python worker to pass the shared fixtures for UTF-8 conversion and frame admission.\n')
+
+    unicode_from=row(code,'def utf16_to_utf8(')
+    unicode_to=unicode_from+7
+    frame_from=row(code,'def validate_frame(')
+    frame_to=frame_from+7
+    unrecorded_from=row(code,'def validate_handle(')
+    unicode_owner=row(owner,'def utf16_to_utf8(')
+    frame_owner=row(owner,'def validate_frame(')
+    test_from=row(case_file,'def test_shared_conformance(')
+    exploratory, immediate = session('sessions/exploratory.md','explore','What should we improve about agent context?',[
+        receipt(code,unicode_from,unicode_to),
+        receipt(owner,unicode_owner,unicode_owner+7),
+        receipt(exploration_spec,2,3),
+    ], 'Implement the UTF-16 offset cases in the shared context fixtures and run the exact conformance test.')
+    parity, _ = session('sessions/parity.md','parity',
+        'Match the independent shared context protocol fixtures for Unicode offsets and frame admission.',[
+        receipt(code,frame_from,frame_to),receipt(owner,frame_owner,frame_owner+7),
+    ])
+    session('sessions/overlap.md','overlap','Review frame admission.',[
+        receipt(code,frame_from,frame_to),receipt(owner,frame_owner,frame_owner+7),
+    ])
+    nodes=[
+        node('goal-explore','instruction','Exploratory assignment',dict(type='prompt',prompt=exploratory)),
+        node('goal-parity','instruction','Constrained parity assignment',dict(type='prompt',prompt=parity)),
+        node('requirements','requirement','Independent fixture requirement',anchor(raw_requirement,1,1)),
+        node('agent-prose','prose','Agent-proposed Unicode specification',anchor(exploration_spec,2,2)),
+        node('exploratory-behavior','behavior','Map Unicode offsets',anchor(exploration_spec,3,3)),
+        node('parity-behavior','behavior','Validate shared frames',anchor(owner,frame_owner,frame_owner)),
+        node('unexplained-behavior','behavior','Read handle descriptors',anchor(code,unrecorded_from,unrecorded_from)),
+        node('unicode-owner','implementation','Authored Unicode fragment',anchor(owner,unicode_owner,unicode_owner+7)),
+        node('unicode-output','implementation','Generated Unicode implementation',anchor(code,unicode_from,unicode_to)),
+        node('frame-owner','implementation','Authored frame fragment',anchor(owner,frame_owner,frame_owner+7)),
+        node('frame-output','implementation','Generated frame implementation',anchor(code,frame_from,frame_to)),
+        node('unknown-output','implementation','Handle descriptor implementation',anchor(code,unrecorded_from,unrecorded_from+3)),
+        node('cases','reference','Independent protocol fixtures',anchor(independent,1,8)),
+        node('parity-test','test','Existing Hickory context conformance test',anchor(case_file,test_from,test_from+8),test_case=case),
+        node('compatibility-decision','decision','Keep the fixtures as the compatibility check',anchor(review_source,2,2)),
+    ]
+    edges=[
+        edge('agent-prose','goal-explore','derives-from','The agent shaped the exploratory assignment into a proposal.','derived'),
+        edge('agent-prose','exploratory-behavior','specifies','The agent-authored document narrows the task to offset conversion.'),
+        edge('goal-parity','requirements','specifies','The evaluation assignment cites the independent fixtures.'),
+        edge('cases','requirements','specifies','Expected outcomes are fixed in the versioned fixtures.'),
+        edge('requirements','parity-behavior','specifies','Frame admissions must match those outcomes.'),
+        edge('unicode-owner','exploratory-behavior','implements','This is the authored implementation fragment.'),
+        edge('unicode-output','exploratory-behavior','implements','The generated copy implements the same behavior.'),
+        edge('unicode-output','unicode-owner','derives-from','Hickory constructs its Python worker from this fragment.','derived'),
+        edge('frame-owner','parity-behavior','implements','The worker validates submitted frames in this fragment.'),
+        edge('frame-output','parity-behavior','implements','The generated copy implements the same behavior.'),
+        edge('frame-output','frame-owner','derives-from','Hickory constructs its Python worker from this fragment.','derived'),
+        edge('unknown-output','unexplained-behavior','implements','The actual worker validates a handle descriptor.'),
+        edge('parity-test','exploratory-behavior','verifies','The retained conformance test runs the Unicode fixtures.'),
+        edge('parity-test','parity-behavior','verifies','The same conformance test runs the frame fixtures.'),
+        edge('compatibility-decision','parity-behavior','specifies','The decision sets fixture compatibility for this behavior.'),
+    ]
+    put('specification-coverage.json',json.dumps(dict(version=1,project_entry='project.md',nodes=nodes,edges=edges)))
+    return original, exploratory, immediate, parity
+
+def assess_hickory_context_coverage(origin, prompts):
+    def assess(prompt, authority, **evidence):
+        fields = dict(outcome='', reference='', criteria='', scope='', decision='', evaluation='')
+        fields.update(evidence, authority=authority)
+        body = dict(prompt=prompt, change=dict(action='assess', evidence=fields))
+        message = urllib.request.Request(origin+'/api/goal-specificity', data=json.dumps(body).encode(),
+                                         headers={'Content-Type':'application/json'})
+        with urllib.request.urlopen(message, timeout=15) as response:
+            return json.load(response)['specificity']
+
+    exploratory, immediate, parity = prompts
+    assert assess(exploratory, 'choose-problem-and-solution',
+                  decision='The evaluation prompt delegates the problem and the approach.') == 'Exploratory'
+    evidence = dict(outcome='Match expected Unicode offsets and admitted frames.', reference=HICKORY_CONTEXT_INDEPENDENT,
+                    criteria='The versioned expectations determine outcomes.', scope=HICKORY_CONTEXT_CODE,
+                    evaluation=HICKORY_CONTEXT_CASE, decision='Implementation choices remain delegated inside these criteria.')
+    assert assess(parity, 'satisfy-criteria', **evidence) == 'Constrained'
+    assert assess(immediate, 'satisfy-criteria', **evidence) == 'Constrained'
+
+def collect_coverage_fixture(origin, case='test_app.py::test_reading'):
     def request(body):
         message = urllib.request.Request(origin+'/api/tests/coverage', data=json.dumps(body).encode(),
                                          headers={'Content-Type':'application/json'})
@@ -4536,7 +4809,7 @@ def collect_coverage_fixture(origin):
     while time.monotonic()<deadline:
         record = request(dict(action='get',id=selected['id']))
         if record['status'] != 'running':
-            assert record['status']=='completed' and any(result['id']=='test_app.py::test_reading'
+            assert record['status']=='completed' and any(result['id']==case
                 and result['status']=='passed' for result in record['tests']), record
             return record
         time.sleep(.2)
@@ -4706,8 +4979,16 @@ def run_workflow(workflow, device, seed, temporary_device, candidate, derived, d
     with tempfile.TemporaryDirectory(prefix='ios-parity-') as temporary, ExitStack() as cleanup:
         folder = Path(temporary)
         workspace, state = folder/'workspace', folder/'state'
-        files, sentinel = prepare_workflow(workflow, workspace, python_env, slow_debug, recorded_fixtures)
         environment = {**os.environ, 'HICKORY_STATE_DIR': str(state)}
+        if workflow == 'specification-hickory':
+            files, *prompts = prepare_hickory_context_coverage(workspace, python_env)
+            sentinel = None
+            paths = [str(workspace/'apps/agent/src')]
+            if environment.get('PYTHONPATH'):
+                paths.append(environment['PYTHONPATH'])
+            environment['PYTHONPATH'] = os.pathsep.join(paths)
+        else:
+            files, sentinel = prepare_workflow(workflow, workspace, python_env, slow_debug, recorded_fixtures)
         recorded = workflow in RECORDED_FILES or workflow in RECORDED_CONSTRUCTION_SIDES
         if workflow in ('recorded-debug', 'recorded-run') or workflow in RECORDED_DEBUG_UI_SIDES:
             environment['PATH'] = str(python_env.resolve()/'bin') + os.pathsep + environment['PATH']
@@ -4738,6 +5019,8 @@ def run_workflow(workflow, device, seed, temporary_device, candidate, derived, d
         metadata = {}
         if workflow == 'specification-freshness':
             metadata['HICKORY_IOS_COVERAGE_FRESHNESS'] = '1'
+        if workflow == 'specification-hickory':
+            metadata['HICKORY_IOS_HICKORY_EVAL'] = '1'
         if workflow == 'specification-evidence':
             metadata['HICKORY_IOS_RETAINED_EVIDENCE'] = '1'
         if workflow in {'specification-coverage', 'specification-decision'}:
@@ -4771,6 +5054,9 @@ def run_workflow(workflow, device, seed, temporary_device, candidate, derived, d
             upstream = fixture.origin(engine) if engine else None
             if workflow == 'specification-evidence':
                 collect_coverage_fixture(upstream)
+            if workflow == 'specification-hickory':
+                assess_hickory_context_coverage(upstream, prompts)
+                collect_coverage_fixture(upstream, HICKORY_CONTEXT_CASE)
             if authority_mode:
                 origin, controls, authority_calls, authority_wire = cleanup.enter_context(
                     startup_authority_fixture(workspace.resolve(), authority_mode, upstream))

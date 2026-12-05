@@ -198,8 +198,35 @@ The mounted compiler test keeps the fragment and output bytes fixed while
 switching the assembly to a different copy. The original anchor stays readable,
 the relationship becomes stale and the output remains on disk. Restoring the
 assembly makes the byte proof current.
+
 Collectors that cannot supply an exact test file and case identity leave the
 verification reading unknown for that declaration.
+
+### Evaluate the Hickory context protocol
+
+The evaluation copies Hickory's Python context-protocol implementation, its
+literate owner, its independently versioned fixtures and the existing
+`test_shared_conformance` case. The goal histories and compatibility-decision
+exercise are controlled inputs. The test receipt comes from a real pytest-cov
+run on those copied files.
+
+The originating goal is Exploratory even though the immediate instruction
+sets exact fixture criteria. The agent's proposed Unicode behavior passes the
+test and remains uncovered by the human specification. The separately
+constrained frame behavior has established justification and also passes.
+Overlapping writes make the frame's recorded provenance ambiguous. The
+handle-descriptor implementation has no matching recording. Both observations
+remain independent of the test verdict.
+
+A reviewer approves the compatibility decision in the isolated workspace.
+Changing the linked requirement makes the approval historical and keeps its
+reason. The browser follows the compiler relationship to the exact hidden
+literate owner. The
+[AppKit coverage witness](../../../frontends/coverage-view-apple.md#simple-coverage-webkit-witness)
+checks the actual editor binding and workspace review transport. The
+[UIKit `specification-hickory` workflow](../../../mechanisms/ios-mounted-parity-acceptance.md#ios-mounted-parity-runner)
+drives the reader controls, verifies the hidden owner and protects the
+editor frame. The Android walkthrough uses the same source and transcripts.
 
 The open inspector refreshes on all four frontends. The focused mounted
 tests cover a quiet probe, a requirement edit that preserves length and

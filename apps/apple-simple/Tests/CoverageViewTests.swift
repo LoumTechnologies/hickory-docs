@@ -94,6 +94,115 @@ import AppKit
     }
 
     #if os(macOS)
+    func testHickoryContextCoverageBindsToMountedAppKitEditor() async throws {
+        let environment = ProcessInfo.processInfo.environment
+        guard let origin = environment["HICKORY_APPKIT_SPECIFICATION_ORIGIN"],
+              let root = environment["HICKORY_APPKIT_SPECIFICATION_WORKSPACE"] else {
+            throw XCTSkip("Use the owned Hickory context-protocol evaluation workspace.")
+        }
+        let directory = URL(fileURLWithPath: root, isDirectory: true).resolvingSymlinksInPath()
+        let requirement = directory.appendingPathComponent("evaluation/independent-requirement.txt")
+        let original = "Require the Python worker to pass the shared fixtures for UTF-8 conversion and frame admission.\n"
+        guard try String(contentsOf: requirement, encoding: .utf8) == original else {
+            throw EngineError(message: "The owned Hickory requirement fixture does not match.")
+        }
+
+        _ = NSApplication.shared
+        let workspace = Workspace(exclusiveWindow: true)
+        workspace.address = origin
+        let code = "apps/agent/src/hickory_agent_worker/context_protocol.py"
+        guard await workspace.connect(opening: code), let mounted = workspace.sourceRootAddress,
+              URL(fileURLWithPath: mounted, isDirectory: true).resolvingSymlinksInPath().path == directory.path else {
+            throw EngineError(message: "The Hickory evaluation workspace did not mount: " + workspace.status)
+        }
+        let engine = try XCTUnwrap(workspace.engine)
+        let buffer = try XCTUnwrap(workspace.buffers[code])
+        let source = buffer.text
+        let host = NSHostingView(rootView: WorkspaceView(workspace: workspace))
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 970, height: 720), styleMask: [.titled],
+                              backing: .buffered, defer: false)
+        window.contentView = host
+        window.makeKeyAndOrderFront(nil)
+        defer {
+            try? original.write(to: requirement, atomically: true, encoding: .utf8)
+            workspace.debugger?.close()
+            workspace.editorRecovery.close()
+            workspace.sourceTestIndex?.stop()
+            for value in workspace.buffers.values { value.language?.close() }
+            window.orderOut(nil)
+            window.contentView = nil
+        }
+
+        func wait(_ failure: String, until condition: () -> Bool) async throws {
+            for _ in 0..<400 {
+                host.layoutSubtreeIfNeeded()
+                if condition() { return }
+                try await Task.sleep(for: .milliseconds(25))
+            }
+            throw EngineError(message: failure)
+        }
+        try await wait("AppKit source did not attach") { buffer.sourceEditorState?()?.attached == true }
+        let identity = try XCTUnwrap(buffer.sourceEditorState?()?.identity)
+        let selection = buffer.selection
+        let viewport = buffer.captureRecoveryViewport?()
+        let frame = host.bounds
+
+        func shows(_ statuses: [String: String]) -> Bool {
+            statuses.allSatisfy { id, status in
+                buffer.currentSpecificationPassages.contains { $0.entry == id && $0.status == status }
+            }
+        }
+        workspace.specificationMeasure = .specification
+        try await wait("AppKit did not distinguish implemented behavior and established justification") {
+            shows(["exploratory-behavior": "uncovered", "parity-behavior": "covered"])
+        }
+        workspace.specificationMeasure = .verification
+        try await wait("AppKit did not bind the retained context test to both passages") {
+            shows(["exploratory-behavior": "covered", "parity-behavior": "covered", "unexplained-behavior": "uncovered"])
+        }
+        workspace.specificationMeasure = .provenance
+        try await wait("AppKit did not retain unknown provenance alongside verified evidence") {
+            shows(["exploratory-behavior": "covered", "parity-behavior": "unknown", "unexplained-behavior": "unknown"])
+        }
+
+        let blame: NativeRecordedAuthorshipResponse = try await engine.request("GET", "/api/blame", query: [
+            URLQueryItem(name: "path", value: code),
+            URLQueryItem(name: "recorded_only", value: "true"),
+            URLQueryItem(name: "instruction_trace", value: "true"),
+        ])
+        let trace = try XCTUnwrap(blame.authorship?.instruction_trace?.first(where: { !$0.ambiguous }))
+        let originPrompt = try XCTUnwrap(trace.originating_goal)
+        let immediate = try XCTUnwrap(trace.immediate_prompt)
+        let twoGoals = [(originPrompt, "Exploratory"), (immediate, "Constrained")]
+        struct Goal: Decodable { let specificity: String }
+        for (prompt, expected) in twoGoals {
+            let result: Goal = try await engine.request("POST", "/api/goal-specificity", body: ["prompt": prompt.wire])
+            XCTAssertEqual(result.specificity, expected)
+        }
+
+        let graph: NativeSpecificationCoverage = try await engine.request("GET", "/api/specification-coverage",
+                                                                          query: [URLQueryItem(name: "path", value: code)])
+        let decision = try XCTUnwrap(graph.decisions?.first)
+        XCTAssertTrue(decision.eligible)
+        workspace.specificationMeasure = .review
+        let id = UUID().uuidString
+        try await workspace.recordCoverageDecision([
+            "expected_head": decision.head as Any? ?? NSNull(),
+            "change": ["request_id": id, "decision": decision.id, "fingerprint": decision.fingerprint,
+                       "action": "approve", "rationale": "Keep the versioned context fixtures as the compatibility check.",
+                       "revision": NSNull()],
+        ], request: id)
+        try await wait("AppKit did not attach the current approval") { shows([decision.id: "covered"]) }
+        let revised = original.replacingOccurrences(of: "the Python worker", with: "both the Python and Rust workers")
+        try revised.write(to: requirement, atomically: true, encoding: .utf8)
+        try await wait("AppKit did not retire the changed review") { shows([decision.id: "unknown"]) }
+        XCTAssertEqual(buffer.text, source)
+        XCTAssertEqual(buffer.sourceEditorState?()?.identity, identity)
+        XCTAssertEqual(buffer.selection, selection)
+        XCTAssertEqual(buffer.captureRecoveryViewport?(), viewport)
+        XCTAssertEqual(host.bounds, frame)
+    }
+
     func testLiveOwnedCollectorSurfaceResultsRerunAndSourceGuards()async throws {
         guard let origin=ProcessInfo.processInfo.environment["HICKORY_COLLECTOR_ORIGIN"],let root=ProcessInfo.processInfo.environment["HICKORY_COLLECTOR_WORKSPACE"] else{throw XCTSkip("Use the maintained owned collector-host fixture.")}
         let directory=URL(fileURLWithPath:root);guard try String(contentsOf:directory.appendingPathComponent(".hickory-collector-fixture"),encoding:.utf8)=="owned-collector-v1\n" else{throw EngineError(message:"An owned disposable collector workspace is required.")}

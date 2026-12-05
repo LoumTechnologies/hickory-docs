@@ -181,6 +181,105 @@ final class RecordedRunUITests: XCTestCase {
         NSLog("HickoryUIKitParity specification-freshness-open-reading")
     }
 
+    @MainActor func testHickoryContextEvidenceKeepsGoalVerificationAndReviewIndependent() async throws {
+        let environment = ProcessInfo.processInfo.environment
+        try XCTSkipUnless(environment["HICKORY_IOS_HICKORY_EVAL"] == "1",
+                          "Use the owned Hickory context-protocol evaluation workspace.")
+        continueAfterFailure = false
+        let origin = try XCTUnwrap(environment["HICKORY_IOS_PARITY_ORIGIN"])
+        let path = "apps/agent/src/hickory_agent_worker/context_protocol.py"
+        let app = XCUIApplication()
+        app.launchEnvironment["HICKORY_API_ORIGIN"] = origin
+        app.launchEnvironment["HICKORY_OPEN_FILE"] = path
+        app.launch()
+
+        let editor = app.textViews[path].firstMatch
+        XCTAssertTrue(editor.waitForExistence(timeout: 25), app.debugDescription)
+        let frame = editor.frame
+        let instructions = app.buttons["Inspect instructions"].firstMatch
+        XCTAssertTrue(instructions.waitForExistence(timeout: 15))
+        instructions.tap()
+        func button(_ label: String, timeout: TimeInterval = 12) -> XCUIElement {
+            let element = app.buttons[label].firstMatch
+            XCTAssertTrue(element.waitForExistence(timeout: timeout), app.debugDescription)
+            return element
+        }
+        button("Originating goal specificity").tap()
+        XCTAssertTrue(app.staticTexts["Exploratory"].firstMatch.waitForExistence(timeout: 12), app.debugDescription)
+        button("Back to instructions").tap()
+        button("Immediate specificity").tap()
+        XCTAssertTrue(app.staticTexts["Constrained"].firstMatch.waitForExistence(timeout: 12), app.debugDescription)
+        button("Close").tap()
+        XCTAssertEqual(editor.frame, frame)
+
+        button("Specification coverage").tap()
+        button("Specification 1/3").tap()
+        XCTAssertTrue(button("Map Unicode offsets · uncovered").exists)
+        XCTAssertTrue(button("Validate shared frames · covered").exists)
+        button("Map Unicode offsets · uncovered").tap()
+        button("Open Authored Unicode fragment").tap()
+        let owner = ".hickory-source/guarantees/agent/context-protocol-validates-lineage/contract.md"
+        XCTAssertTrue(app.textViews[owner].firstMatch.waitForExistence(timeout: 15), app.debugDescription)
+        button("context_protocol.py").tap()
+        XCTAssertTrue(editor.waitForExistence(timeout: 12))
+        button("Specification coverage").tap()
+        button("Verification 2/4").tap()
+        button("Map Unicode offsets · covered").tap()
+        let collector = app.staticTexts.containing(NSPredicate(format: "label CONTAINS %@", "test_shared_conformance")).firstMatch
+        XCTAssertTrue(collector.waitForExistence(timeout: 12))
+        button("Provenance 1/3 · 2 unknown").tap()
+        button("Validate shared frames · unknown").tap()
+        XCTAssertTrue(app.staticTexts.containing(NSPredicate(format: "label CONTAINS %@", "ambiguous")).firstMatch.waitForExistence(timeout: 12))
+        button("Back to coverage results").tap()
+        button("Read handle descriptors · unknown").tap()
+        XCTAssertTrue(app.staticTexts.containing(NSPredicate(format: "label CONTAINS %@", "missing")).firstMatch.waitForExistence(timeout: 12))
+
+        button("Human review 0/1").tap()
+        button("Keep the fixtures as the compatibility check · unreviewed").tap()
+        button("Review decision").tap()
+        button("Review action · Request justification").tap()
+        button("Approve").tap()
+        let reason = app.textViews["Review reason"].exists ? app.textViews["Review reason"] : app.textFields["Review reason"]
+        XCTAssertTrue(reason.waitForExistence(timeout: 10))
+        reason.tap()
+        reason.typeText("Keep the context fixtures as the compatibility check for this evaluation.")
+        button("Record review").tap()
+        XCTAssertTrue(button("Human review 1/1").exists)
+
+        func exchange(_ route: String, body: [String: Any]? = nil) async throws -> [String: Any] {
+            var request = URLRequest(url: try XCTUnwrap(URL(string: origin + route)), timeoutInterval: 10)
+            if let body {
+                request.httpMethod = "PUT"
+                request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+                request.httpBody = try JSONSerialization.data(withJSONObject: body)
+            }
+            let (data, response) = try await URLSession.shared.data(for: request)
+            XCTAssertEqual((response as? HTTPURLResponse)?.statusCode, 200, String(decoding: data, as: UTF8.self))
+            return try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+        }
+        let requirement = "evaluation/independent-requirement.txt"
+        let original = "Require the Python worker to pass the shared fixtures for UTF-8 conversion and frame admission.\n"
+        let changed = original.replacingOccurrences(of: "the Python worker", with: "both the Python and Rust workers")
+        func replace(_ expected: String, with text: String) async throws {
+            let state = try await exchange("/api/file?path=" + requirement)
+            XCTAssertEqual(state["content"] as? String, expected)
+            _ = try await exchange("/api/source-history/file", body: [
+                "path": requirement, "content": text, "version": 1,
+                "request_id": UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased(),
+                "base_hash": try XCTUnwrap(state["hash"] as? String),
+                "save_guard": try XCTUnwrap(state["save_guard"] as? String),
+            ])
+        }
+        try await replace(original, with: changed)
+        let retired = app.buttons["Human review 0/0 · 1 unknown"].firstMatch
+        let retiredInPlace = retired.waitForExistence(timeout: 12)
+        try await replace(changed, with: original)
+        XCTAssertTrue(retiredInPlace, app.debugDescription)
+        button("Close").tap()
+        XCTAssertEqual(editor.frame, frame)
+        NSLog("HickoryUIKitParity context-protocol-self-evaluation")
+    }
+
     @MainActor func testViewTogglePreservesEditorAndItsDraft() throws {
         continueAfterFailure = false
         let environment = ProcessInfo.processInfo.environment
