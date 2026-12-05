@@ -2858,8 +2858,13 @@ private fun specificationCoverage(raw: org.json.JSONObject): SpecificationCovera
     val canPlan = reading.editHash != null && !planning && !restoring && workspace.changes.mode == null &&
         workspace.buffers[node.path]?.let(::writable) != false
 
-    fun review(name: String, version: String?) {
+    fun review(name: String, version: String?, shared: NativePackageReviewManifest? = null) {
         if (!canPlan || name.isEmpty()) return
+        val target = if (shared == null) node else {
+            if (reading.sharedVersions != shared.path) return
+            workspace.workspaceFile(shared.path)?.takeUnless { it.dir } ?: return
+        }
+        if (workspace.buffers[target.path]?.let(::writable) == false) return
         val epoch = workspace.sourceNavigationEpoch
         val reviewSnapshot = workspace.changes.actionSnapshot
         val readingCurrent = {
@@ -2874,10 +2879,17 @@ private fun specificationCoverage(raw: org.json.JSONObject): SpecificationCovera
         failure = null
         scope.launch {
             try {
-                val (before, after) = engine.planPackageEdit(node.path, identity, reading, name, version)
-                check(lease.current(node.path)) { "The source or current review changed. Open Packages again." }
-                val buffer = workspace.loadBuffer(node)
-                lease.retain(node.path, buffer)
+                val targetReading = if (shared == null) reading else {
+                    engine.projectPackages(target.path, identity).also {
+                        check(lease.current(target.path) && it.editHash == shared.hash) {
+                            "The shared manifest changed. Reopen Packages."
+                        }
+                    }
+                }
+                val (before, after) = engine.planPackageEdit(target.path, identity, targetReading, name, version)
+                check(lease.current(target.path)) { "The source or current review changed. Open Packages again." }
+                val buffer = workspace.loadBuffer(target)
+                lease.retain(target.path, buffer)
                 check(lease.current() && writable(buffer) && buffer.text == before && !buffer.saveGuard.isNullOrEmpty()) {
                     "The saved manifest changed or is read-only. Refresh Files and reopen Packages."
                 }
@@ -2885,11 +2897,11 @@ private fun specificationCoverage(raw: org.json.JSONObject): SpecificationCovera
                     ?: error("This package change already matches the saved manifest.")
                 val range = JSONObject().put("start", languagePosition(before, replacement.from))
                     .put("end", languagePosition(before, replacement.to))
-                val edit = JSONObject().put("changes", JSONObject().put(languageURI(node.path),
+                val edit = JSONObject().put("changes", JSONObject().put(languageURI(target.path),
                     JSONArray().put(JSONObject().put("range", range).put("newText", replacement.text))))
                 workspace.changes.offer(
                     if (version == null) "Remove $name" else "Set $name to $version",
-                    edit, mapOf(node.path to before), workspace, readingCurrent,
+                    edit, mapOf(target.path to before), workspace, readingCurrent,
                 )
                 closeMenu()
             } catch (error: kotlinx.coroutines.CancellationException) {
@@ -2934,8 +2946,14 @@ private fun specificationCoverage(raw: org.json.JSONObject): SpecificationCovera
                 Text(update.summary)
                 val reviewName = update.reviewName
                 if (reading.editHash != null && reviewName != null) {
-                    TextButton(enabled = canPlan && !checking, onClick = { review(reviewName, update.latest) }) {
-                        Text("Review ${update.name} ${update.latest}")
+                    val shared = update.reviewManifest
+                    val targetAvailable = shared == null ||
+                        (shared.path == reading.sharedVersions && workspace.workspaceFile(shared.path)?.dir == false &&
+                            workspace.buffers[shared.path]?.let(::writable) != false)
+                    val destination = shared?.let { " in ${it.path}" }.orEmpty()
+                    TextButton(enabled = canPlan && !checking && targetAvailable,
+                        onClick = { review(reviewName, update.latest, shared) }) {
+                        Text("Review ${update.name} ${update.latest}$destination")
                     }
                 }
             }

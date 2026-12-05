@@ -61,6 +61,7 @@ pub static PLUGIN: Plugin = Plugin {
                 report_on_stderr: false,
                 fold_name: Some(|name| python_group_key(name).unwrap_or_else(|_| name.to_ascii_lowercase())),
                 can_review: Some(|_, declaration| uv_update_can_review(declaration)),
+                can_review_shared: None,
             }),
             shared_versions: None,
             edit: |_| Some(edit_pyproject_dependency),
@@ -664,7 +665,7 @@ fn read_uv_update_report(manifest: &Path, cwd: &Path, bytes: &[u8]) -> anyhow::R
         let target = if transitive { "uv locked graph" } else { UV_DIRECT_UPDATE };
         updates.push(PackageUpdate {
             name: name.into(), resolved: resolved.into(), latest: latest.clone(), target: target.into(),
-            case_sensitive_name: false, transitive, review_name: None,
+            case_sensitive_name: false, transitive, review_name: None, review_manifest: None,
         });
     }
     updates.sort_by(|left, right| (&left.name, &left.resolved, &left.latest, &left.target)

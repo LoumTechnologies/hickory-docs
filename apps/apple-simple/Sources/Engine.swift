@@ -27,12 +27,18 @@ enum NativePackageCommand: String, CaseIterable {
     }
 }
 
+struct NativePackageReviewManifest: Decodable, Hashable {
+    let path: String
+    let manifest_hash: String
+}
+
 struct NativePackageUpdate: Decodable {
     let name: String
     let resolved: String
     let latest: String
     let target: String
     let review_name: String?
+    let review_manifest: NativePackageReviewManifest?
 
     var summary: String { "\(name) \(resolved) → \(latest) · \(target)" }
 }
@@ -85,6 +91,7 @@ struct NativePackageReading: Decodable {
     let can_restore: Bool?
     let can_check_updates: Bool?
     let can_read_updates: Bool?
+    let shared_versions: String?
     let can_edit: Bool?
 
     private var checkedManifestHash: String? {

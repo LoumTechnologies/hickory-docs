@@ -1406,7 +1406,9 @@ export function RestorePackages({ reading }: { reading: RestoreReading }) {
   </details>;
 }
 
-type PackageUpdate = {name: string; resolved: string; latest: string; target: string; review_name?: string};
+type PackageReviewManifest = {path: string; manifest_hash: string};
+type PackageUpdate = {name: string; resolved: string; latest: string; target: string;
+  review_name?: string; review_manifest?: PackageReviewManifest};
 
 function ProjectFileReading({ file, kind, actions, open }: {
   file: FileNode;
@@ -1509,35 +1511,39 @@ function ProjectFileReading({ file, kind, actions, open }: {
     }
   }
 
-  async function reviewPackage(result: ProjectReading, kind: "set" | "remove", update?: {name: string; version: string}) {
+  async function reviewPackage(result: ProjectReading, kind: "set" | "remove",
+    update?: {name: string; version: string; manifest?: PackageReviewManifest}) {
+    const target = update?.manifest ? actions.find(update.manifest.path) : file;
+    const manifestHash = update?.manifest?.manifest_hash ?? result.manifest_hash;
+    if (!target || target.dir || (update?.manifest && result.shared_versions !== target.path)) return;
     const popover = panel.current;
     const choice = sequence.current;
     const name = (update?.name ?? packageName).trim();
     const version = (update?.version ?? packageVersion).trim();
     if (!popover?.matches(":popover-open") || !actions.current() || !actions.saved(file.path)
-      || !result.manifest_hash || !name || (kind === "set" && !version) || restorePending.current) return;
+      || !actions.saved(target.path) || !manifestHash || !name || (kind === "set" && !version) || restorePending.current) return;
     restorePending.current = true;
     setPlanning(true);
     setRestoreError("");
     const current = () => panel.current === popover && popover.matches(":popover-open")
-      && choice === sequence.current && actions.current() && actions.saved(file.path);
+      && choice === sequence.current && actions.current() && actions.saved(file.path) && actions.saved(target.path);
     try {
       const proposal = await request<{ workspace_id: string; before: string; after: string }>("POST", "/api/project-packages/plan", {
-        manifest: file.path,
+        manifest: target.path,
         workspace_id: actions.workspace,
-        manifest_hash: result.manifest_hash,
+        manifest_hash: manifestHash,
         change: kind === "set" ? {kind, name, version} : {kind, name},
       });
       if (!current() || proposal.workspace_id !== actions.workspace) return;
-      const buffer = await actions.acquire(file);
+      const buffer = await actions.acquire(target);
       if (!current() || buffer.text !== proposal.before || buffer.readonly || buffer.resourceDeleted)
         throw new Error("The project changed or is read-only. Reopen the package list before editing.");
       requestWorkspaceProposal(kind === "set" ? `Set ${name} to ${version}` : `Remove ${name}`, {
-        changes: {[documentUri(file.path)]: [{
+        changes: {[documentUri(target.path)]: [{
           range: {start: {line: 0, character: 0}, end: utf16ToPosition(proposal.before, proposal.before.length)},
           newText: proposal.after,
         }]},
-      }, new Map([[file.path, proposal.before]]));
+      }, new Map([[target.path, proposal.before]]));
       popover.hidePopover();
     } catch (cause) {
       if (current()) setRestoreError(String(cause));
@@ -1582,9 +1588,10 @@ function ProjectFileReading({ file, kind, actions, open }: {
             return <li key={index}>
               <strong>{update.name}</strong> {update.resolved} → {update.latest} · {update.target}
               {result.can_edit && reviewName && <button type="button"
-                disabled={restoring || planning}
-                onClick={() => void reviewPackage(result, "set", {name: reviewName, version: update.latest})}>
-                Review {update.name} {update.latest}
+                disabled={restoring || planning || (!!update.review_manifest
+                  && (!shared || shared.dir || !actions.saved(shared.path)))}
+                onClick={() => void reviewPackage(result, "set", {name: reviewName, version: update.latest, manifest: update.review_manifest})}>
+                Review {update.name} {update.latest}{update.review_manifest && ` in ${update.review_manifest.path}`}
               </button>}
             </li>;
           })}</ul>}

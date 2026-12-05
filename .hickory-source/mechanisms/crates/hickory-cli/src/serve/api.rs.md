@@ -1002,6 +1002,7 @@ pub async fn read_project_package_updates(
     let plan = || hick_plugins::project_package_update_report(&root, manifest, &request.manifest_hash)
         .map_err(|error| ApiError::conflict(format!("{error:#}")));
     let (command, provider) = plan()?;
+    let shared_manifest = hick_plugins::shared_package_review_manifest(&root, manifest);
     if state.resource_root.check(&root).map_err(ApiError::conflict)? != workspace {
         return Err(ApiError::conflict("The workspace changed before checking package updates."));
     }
@@ -1020,6 +1021,11 @@ pub async fn read_project_package_updates(
         .map_err(|error| ApiError::unprocessable(format!("{error:#}")))?;
     hick_plugins::resolve_package_update_reviews(&root, manifest, &request.manifest_hash, provider, &mut updates)
         .map_err(|error| ApiError::conflict(format!("{error:#}")))?;
+    if hick_plugins::shared_package_review_manifest(&root, manifest) != shared_manifest
+        || updates.iter().filter_map(|row| row.review_manifest.as_ref()).any(|target| Some(target) != shared_manifest.as_ref())
+    {
+        return Err(ApiError::conflict("The shared package versions changed. Reopen Packages."));
+    }
     Ok(Json(json!({ "workspace_id": workspace, "updates": updates })))
 }
 

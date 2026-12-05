@@ -318,6 +318,14 @@ pub struct PackageUpdate {
     /// The engine sets this after matching an editable declaration in the saved manifest.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub review_name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub review_manifest: Option<PackageReviewManifest>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+pub struct PackageReviewManifest {
+    pub path: String,
+    pub manifest_hash: String,
 }
 
 pub type PackageUpdateParser = fn(&Path, &Path, &[u8]) -> anyhow::Result<Vec<PackageUpdate>>;
@@ -334,6 +342,7 @@ pub struct PackageUpdateReportProvider {
     pub fold_name: Option<fn(&str) -> String>,
     /// Interpret declaration metadata when conditions represent ecosystem-specific scopes.
     pub can_review: Option<fn(&PackageUpdate, &ProjectPackage) -> bool>,
+    pub can_review_shared: Option<fn(&str, &str) -> bool>,
 }
 pub type PackageEditPlanner = fn(&Path, &Path, &str, &PackageEdit) -> anyhow::Result<String>;
 
@@ -970,6 +979,24 @@ pub fn project_package_update_report(
     Ok((command, *provider))
 }
 
+/// Bind the shared version file to the update observation, when it is an ordinary workspace source.
+pub fn shared_package_review_manifest(root: &Path, manifest: &Path) -> Option<PackageReviewManifest> {
+    let root = root.canonicalize().ok()?;
+    let Interface::ProjectPackages { shared_versions: Some(find), .. } = project_package_readers(manifest).next()? else {
+        return None;
+    };
+    let path = find(&root, &root.join(manifest))?;
+    shared_package_review_source(&root, &path).ok().map(|(target, _)| target)
+}
+
+fn shared_package_review_source(root: &Path, path: &Path) -> anyhow::Result<(PackageReviewManifest, String)> {
+    use sha2::{Digest, Sha256};
+    let (relative, source) = read_project_manifest(root, path.strip_prefix(root)?)?;
+    let path = relative.to_str().ok_or_else(|| anyhow::anyhow!("The shared manifest path is not UTF-8"))?
+        .replace('\\', "/");
+    Ok((PackageReviewManifest { path, manifest_hash: format!("{:x}", Sha256::digest(source.as_bytes())) }, source))
+}
+
 /// Offer review only for a single declaration in the inspected saved file.
 pub fn resolve_package_update_reviews(
     root: &Path, manifest: &Path, expected_hash: &str,
@@ -990,17 +1017,35 @@ pub fn resolve_package_update_reviews(
     let path = root.join(&relative);
     for update in updates.iter_mut() {
         update.review_name = None;
+        update.review_manifest = None;
     }
-    if updates.is_empty() || edit(&path).is_none() || shared_versions.and_then(|find| find(&root, &path)).is_some() {
+    if updates.is_empty() || edit(&path).is_none() {
         return Ok(());
     }
     let declarations = read(&path, &source)?;
+    let shared_path = shared_versions.and_then(|find| find(&root, &path));
+    let shared = if let Some(path) = shared_path {
+        let Some(can_review) = provider.can_review_shared else { return Ok(()) };
+        let Ok((target, shared_source)) = shared_package_review_source(&root, &path) else { return Ok(()) };
+        if !can_review(&source, &shared_source) { return Ok(()) }
+        Some((target, read(&path, &shared_source)?))
+    } else {
+        None
+    };
     let mut exact = HashMap::new();
     let mut folded = HashMap::new();
     let fold_name = provider.fold_name.unwrap_or(str::to_ascii_lowercase);
     for declaration in &declarations {
         exact.entry(declaration.name.as_str()).and_modify(|entry| *entry = None).or_insert(Some(declaration));
         folded.entry(fold_name(&declaration.name)).and_modify(|entry| *entry = None).or_insert(Some(declaration));
+    }
+
+    let mut shared_declarations = HashMap::new();
+    if let Some((_, versions)) = &shared {
+        for declaration in versions {
+            shared_declarations.entry(fold_name(&declaration.name))
+                .and_modify(|entry| *entry = None).or_insert(Some(declaration));
+        }
     }
 
     for update in updates {
@@ -1013,7 +1058,17 @@ pub fn resolve_package_update_reviews(
         if let Some(Some(declaration)) = declaration {
             let eligible = provider.can_review.map_or_else(
                 || declaration.conditions.is_empty(), |allows| allows(update, declaration));
-            if eligible && declaration.requirement.as_deref() != Some(update.latest.as_str()) {
+            if !eligible { continue; }
+            if let Some((target, _)) = &shared {
+                let Some(Some(version)) = shared_declarations.get(&fold_name(&update.name)) else { continue };
+                if declaration.requirement.is_none() && version.conditions.is_empty()
+                    && version.requirement.as_deref() == Some(update.resolved.as_str())
+                    && update.resolved != update.latest
+                {
+                    update.review_name = Some(version.name.clone());
+                    update.review_manifest = Some(target.clone());
+                }
+            } else if declaration.requirement.as_deref() != Some(update.latest.as_str()) {
                 update.review_name = Some(declaration.name.clone());
             }
         }

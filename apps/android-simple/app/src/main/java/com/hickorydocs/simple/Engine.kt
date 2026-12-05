@@ -68,9 +68,12 @@ enum class NativePackageCommand(val route: String, val title: String) {
     CHECK_UPDATES("check-updates", "Check for package updates"),
 }
 
+data class NativePackageReviewManifest(val path: String, val hash: String)
+
 data class NativePackageUpdate(
     val name: String, val resolved: String, val latest: String, val target: String,
     val reviewName: String? = null,
+    val reviewManifest: NativePackageReviewManifest? = null,
 ) {
     val summary: String get() = "$name $resolved → $latest · $target"
 }
@@ -85,6 +88,7 @@ data class NativePackageReading(
     val editHash: String?,
     val updatesHash: String?,
     val updateReportHash: String?,
+    val sharedVersions: String?,
 ) {
     fun commandHash(action: NativePackageCommand): String? = when (action) {
         NativePackageCommand.RESTORE -> restoreHash
@@ -127,7 +131,7 @@ internal fun decodeNativePackages(wire: JSONObject, workspace: String): NativePa
         manifestHash.takeIf { wire.opt("can_restore") == true },
         manifestHash.takeIf { wire.opt("can_edit") == true },
         manifestHash.takeIf { wire.opt("can_check_updates") == true },
-        manifestHash.takeIf { wire.opt("can_read_updates") == true })
+        manifestHash.takeIf { wire.opt("can_read_updates") == true }, wire.optional("shared_versions"))
 }
 
 internal fun decodeNativePackageEdit(wire: JSONObject, workspace: String, hash: String): Pair<String, String> {
@@ -431,8 +435,11 @@ class Engine(address: String) {
             "The workspace changed. Reopen Packages."
         }
         return wire.getJSONArray("updates").objects().map {
+            val manifest = it.optJSONObject("review_manifest")?.let { target ->
+                NativePackageReviewManifest(target.getString("path"), target.getString("manifest_hash"))
+            }
             NativePackageUpdate(it.getString("name"), it.getString("resolved"), it.getString("latest"),
-                it.getString("target"), it.optional("review_name"))
+                it.getString("target"), it.optional("review_name"), manifest)
         }
     }
 

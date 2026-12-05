@@ -51,6 +51,7 @@ pub static PLUGIN: Plugin = Plugin {
                 report_on_stderr: false,
                 fold_name: None,
                 can_review: None,
+                can_review_shared: Some(nuget_shared_review_enabled),
             }),
             shared_versions: Some(central_package_file),
             edit: |_| Some(edit_package_reference),
@@ -486,6 +487,26 @@ fn central_package_file(root: &std::path::Path, project: &std::path::Path) -> Op
         .find(|candidate| std::fs::symlink_metadata(candidate).is_ok())
 }
 
+// Require explicit central management before offering a cross-file review.
+// Projects with an override can still open and edit the shared file directly.
+fn nuget_shared_review_enabled(project: &str, shared: &str) -> bool {
+    fn settings(source: &str) -> Option<(usize, bool)> {
+        let xml = roxmltree::Document::parse(source.trim_start_matches('\u{feff}')).ok()?;
+        let root = xml.root_element();
+        let mut count = 0;
+        let mut enabled = false;
+        for setting in root.descendants().filter(|node| node.has_tag_name("ManagePackageVersionsCentrally")) {
+            count += 1;
+            enabled = setting.text().is_some_and(|text| text.trim().eq_ignore_ascii_case("true"))
+                && setting.attribute("Condition").is_none()
+                && setting.parent().is_some_and(|group| group.has_tag_name("PropertyGroup")
+                    && group.attribute("Condition").is_none() && group.parent() == Some(root));
+        }
+        Some((count, enabled))
+    }
+    settings(project) == Some((0, false)) && settings(shared) == Some((1, true))
+}
+
 fn package_restore_command(_: &Path, path: &Path, _: &str)
     -> anyhow::Result<Option<ManifestCommand>>
 {
@@ -560,6 +581,7 @@ fn read_package_update_report(project: &Path, bytes: &[u8]) -> anyhow::Result<Ve
                 case_sensitive_name: false,
                 transitive,
                 review_name: None,
+                review_manifest: None,
             });
         }
     }
@@ -1235,6 +1257,21 @@ mod source_scope_tests {
         std::fs::write(root.join("Directory.Packages.props"), "<Project />").unwrap();
         crate::resolve_package_update_reviews(root, project, &hash, provider, &mut rows).unwrap();
         assert!(rows.iter().all(|row| row.review_name.is_none()));
+        std::fs::write(root.join(project),
+            "<Project><ItemGroup><PackageReference Include='fixture' /></ItemGroup></Project>").unwrap();
+        std::fs::write(root.join("Directory.Packages.props"), "<Project>
+            <PropertyGroup><ManagePackageVersionsCentrally>true</ManagePackageVersionsCentrally></PropertyGroup>
+            <ItemGroup><PackageVersion Include='Fixture' Version='1.0' /></ItemGroup></Project>").unwrap();
+        let hash = crate::project_packages(root, project).unwrap().manifest_hash;
+        crate::resolve_package_update_reviews(root, project, &hash, provider, &mut rows).unwrap();
+        assert_eq!(rows[0].review_name.as_deref(), Some("Fixture"));
+        let shared = rows[0].review_manifest.as_ref().unwrap();
+        assert_eq!(shared.path, "Directory.Packages.props");
+        assert_eq!(Some(shared.clone()), crate::shared_package_review_manifest(root, project));
+        assert!(rows[1].review_name.is_none());
+        std::fs::write(root.join(&shared.path), "<Project />").unwrap();
+        assert!(crate::project_package_edit(root, std::path::Path::new(&shared.path), &shared.manifest_hash,
+            &crate::PackageEdit::Set { name: "Fixture".into(), version: "2.0".into() }).is_err());
         assert!(super::read_package_update_report(project, br#"{"version":1,"projects":[{"path":"My App.csproj"}]}"#).unwrap().is_empty());
         assert!(super::read_package_update_report(project, br#"{"version":1,"projects":[{"path":"Other.csproj"}]}"#).is_err());
     }

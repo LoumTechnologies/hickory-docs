@@ -745,6 +745,8 @@ Provider acquisition and resource publication share the same retained owner leas
         workspaceScope.launch{resourceChanges.openHistory(this@Workspace,record,workspace,current,published)}
     }
     fun bufferForTab(tab:String?):DocumentBuffer? {if(tab==null)return null;val identity=tabIdentity(tab);return if(identity is SourceTabIdentity.Source)buffers[identity.path] ?: retainedResourceTabs[tab] else null}
+    internal fun workspaceFile(path: String): FileNode? = findFileNode(path, rootFiles)
+
     private fun findFileNode(path: String, tree: List<FileNode>): FileNode? =
         tree.firstNotNullOfOrNull { if (it.path == path) it else findFileNode(path, it.children) }
 

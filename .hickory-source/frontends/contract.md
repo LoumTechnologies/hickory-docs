@@ -197,8 +197,10 @@ to a draft after review. Conditional declarations need their own edit path.
 A Chromium check reviewed an xUnit version change, applied it to the draft,
 and confirmed the saved manifest and restore artifacts had not changed.
 When a project has an ordinary nearest `Directory.Packages.props` in the
-workspace, its package list links to that shared file. Use the shared file's
-Files action to review changes to its direct package versions. A second
+workspace, its package list links to that shared file. When the shared file
+explicitly enables central management and one unconditional version matches
+the resolved direct dependency, the update row can open review of the shared
+file's draft. The report and review use the shared file's saved fingerprint. A second
 Chromium check followed the link and applied an xUnit version change to the
 shared file's draft. Both saved files stayed byte-identical.
 

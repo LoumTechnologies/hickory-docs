@@ -34,6 +34,7 @@ pub static PLUGIN: Plugin = Plugin {
                 report_on_stderr: false,
                 fold_name: None,
                 can_review: None,
+                can_review_shared: None,
             }),
             shared_versions: None,
             edit: |path| (!is_go_workspace(path)).then_some(edit_go_requirement),
@@ -538,7 +539,7 @@ fn read_go_update_report(manifest: &Path, bytes: &[u8]) -> anyhow::Result<Vec<Pa
                 "Go reported invalid module update metadata");
             updates.push(PackageUpdate {
                 name: module.path, resolved, latest: update.version, target: target.into(),
-                case_sensitive_name: true, transitive: false, review_name: None,
+                case_sensitive_name: true, transitive: false, review_name: None, review_manifest: None,
             });
         }
     }

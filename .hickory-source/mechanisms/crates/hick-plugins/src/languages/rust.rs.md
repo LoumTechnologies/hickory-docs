@@ -53,6 +53,7 @@ pub static PLUGIN: Plugin = Plugin {
                 report_on_stderr: true,
                 fold_name: None,
                 can_review: Some(|_, _| false),
+                can_review_shared: None,
             }),
             shared_versions: None,
             edit: |_| Some(edit_cargo_dependency),
@@ -423,7 +424,7 @@ fn read_cargo_update_report(_: &Path, _: &Path, bytes: &[u8]) -> anyhow::Result<
         };
         updates.push(PackageUpdate {
             name: name.into(), resolved: resolved.into(), latest: latest.into(), target: target.into(),
-            case_sensitive_name: true, transitive: false, review_name: None,
+            case_sensitive_name: true, transitive: false, review_name: None, review_manifest: None,
         });
     }
     Ok(updates)

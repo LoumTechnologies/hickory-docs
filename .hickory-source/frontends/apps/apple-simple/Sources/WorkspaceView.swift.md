@@ -2477,6 +2477,7 @@ private struct FilePackageEditControls: View {
         let id = UUID()
         let name: String
         let version: String?
+        var manifest: NativePackageReviewManifest? = nil
     }
 
     let node: FileNode
@@ -2527,10 +2528,17 @@ private struct FilePackageEditControls: View {
                     let update = updates[index]
                     Text(update.summary)
                     if reading.editHash != nil, let reviewName = update.review_name {
-                        Button("Review \(update.name) \(update.latest)") {
-                            intent = Intent(name: reviewName, version: update.latest)
+                        let manifest = update.review_manifest
+                        let destination = manifest.map { " in " + $0.path } ?? ""
+                        let targetAvailable = manifest.map {
+                            exactUTF8(reading.shared_versions, $0.path)
+                                && workspace.workspaceFile($0.path).map { !$0.dir } == true
+                                && (workspace.buffers[$0.path].map { writable($0) } ?? true)
+                        } ?? true
+                        Button("Review \(update.name) \(update.latest)\(destination)") {
+                            intent = Intent(name: reviewName, version: update.latest, manifest: manifest)
                         }
-                        .disabled(!canPlan || intent != nil || reportRequest != nil)
+                        .disabled(!canPlan || !targetAvailable || intent != nil || reportRequest != nil)
                     }
                 }
             }
@@ -2582,13 +2590,29 @@ private struct FilePackageEditControls: View {
             !Task.isCancelled && workspace.changes.mode == nil && workspace.changes.actionSnapshot == revision
         })
         do {
-            let edit = try await engine.planPackageEdit(node.path, workspace: identity, reading: reading,
+            let target: FileNode
+            let targetReading: NativePackageReading
+            if let shared = request.manifest {
+                guard exactUTF8(reading.shared_versions, shared.path),
+                      let file = workspace.workspaceFile(shared.path), !file.dir else {
+                    throw EngineError(message: "The shared manifest is unavailable. Reopen Packages.")
+                }
+                target = file
+                targetReading = try await engine.projectPackages(file.path, workspace: identity)
+                guard lease.current(allowing: file.path), targetReading.editHash == shared.manifest_hash else {
+                    throw EngineError(message: "The shared manifest changed. Reopen Packages.")
+                }
+            } else {
+                target = node
+                targetReading = reading
+            }
+            let edit = try await engine.planPackageEdit(target.path, workspace: identity, reading: targetReading,
                                                         name: request.name, version: request.version)
-            guard lease.current(allowing: node.path) else {
+            guard lease.current(allowing: target.path) else {
                 throw EngineError(message: "The source or current review changed. Open Packages again.")
             }
-            let buffer = try await workspace.loadBuffer(node)
-            guard lease.current(allowing: node.path), workspace.buffers[node.path] === buffer,
+            let buffer = try await workspace.loadBuffer(target)
+            guard lease.current(allowing: target.path), workspace.buffers[target.path] === buffer,
                   writable(buffer), exactUTF8(buffer.text, edit.before), let guardToken = buffer.savedGuard,
                   !guardToken.isEmpty else {
                 throw EngineError(message: "The saved manifest changed or is read-only. Refresh Files and reopen Packages.")
@@ -2600,8 +2624,8 @@ private struct FilePackageEditControls: View {
                          "end": languagePosition(edit.before, replacement.to)]
             let patch: [String: Any] = ["range": range, "newText": replacement.text]
             let title = request.version.map { "Set \(request.name) to \($0)" } ?? "Remove \(request.name)"
-            try workspace.changes.offer(title, edit: ["changes": [languageURI(node.path): [patch]]],
-                                        expected: [node.path: edit.before], workspace: workspace)
+            try workspace.changes.offer(title, edit: ["changes": [languageURI(target.path): [patch]]],
+                                        expected: [target.path: edit.before], workspace: workspace)
             close()
         } catch {
             if !Task.isCancelled { failure = error.localizedDescription }

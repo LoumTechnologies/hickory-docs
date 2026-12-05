@@ -75,6 +75,7 @@ pub static PLUGIN: Plugin = Plugin {
                 report_on_stderr: false,
                 fold_name: None,
                 can_review: Some(npm_update_can_review),
+                can_review_shared: None,
             }),
             shared_versions: None,
             edit: |_| Some(edit_npm_dependency),
@@ -444,6 +445,7 @@ fn read_npm_update_report(manifest: &Path, cwd: &Path, bytes: &[u8]) -> anyhow::
                 case_sensitive_name: true,
                 transitive: false,
                 review_name: None,
+                review_manifest: None,
             });
         }
     }
