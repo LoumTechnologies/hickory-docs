@@ -13,7 +13,11 @@ pub static PLUGIN: Plugin = Plugin {
             markers: &["Cargo.toml"],
         },
         Interface::ProjectMembers {
-            edit: None,
+            edit: Some(ProjectMembershipEditor {
+                supports: |_, source| toml::from_str::<toml::Value>(source)
+                    .is_ok_and(|manifest| manifest.get("workspace").is_some_and(toml::Value::is_table)),
+                plan: edit_cargo_members,
+            }),
             extensions: &[],
             matches_name: |name| name == "Cargo.toml",
             read: |_, path, source| cargo_members(path, source),
@@ -84,32 +88,16 @@ fn cargo_members(path: &Path, source: &str) -> anyhow::Result<Vec<String>> {
     let mut rows = std::collections::BTreeSet::new();
     if manifest.get("package").is_some() { rows.insert("Cargo.toml".to_owned()); }
     let Some(workspace) = manifest.get("workspace") else { return Ok(rows.into_iter().collect()) };
-    let patterns = |key: &str| -> anyhow::Result<Vec<(&str, glob::Pattern)>> {
-        let Some(values) = workspace.get(key) else { return Ok(Vec::new()) };
-        let values = values.as_array().context("Expected Cargo workspace path patterns")?;
-        ensure!(values.len() <= 512, "Too many Cargo workspace path patterns");
-        values.iter().map(|value| {
-            let entry = value.as_str().context("Expected a Cargo workspace path pattern")?;
-            let entry = entry.trim_start_matches("./").trim_end_matches('/');
-            ensure!(!entry.is_empty() && !entry.contains(['\\', ':'])
-                && Path::new(entry).components().all(|part| matches!(part, Component::Normal(_))),
-                "Cargo workspace member patterns must stay in the workspace directory");
-            Ok((entry, glob::Pattern::new(entry)?))
-        }).collect()
-    };
-    let members = patterns("members")?;
-    let excludes = patterns("exclude")?;
-    let options = glob::MatchOptions { require_literal_separator: true, ..glob::MatchOptions::new() };
-    let excluded = |relative: &Path| excludes.iter().any(|(_, pattern)| pattern.matches_path_with(relative, options));
-    let patterned = |entry: &str| entry.contains(['*', '?', '[']);
-    for (entry, _) in members.iter().filter(|(entry, _)| !patterned(entry)) {
-        if !excluded(Path::new(entry)) { rows.insert(format!("{entry}/Cargo.toml")); }
+    let members = cargo_workspace_patterns(workspace, "members")?;
+    let excludes = cargo_workspace_patterns(workspace, "exclude")?;
+    for (entry, _) in members.iter().filter(|(entry, _)| !cargo_member_pattern(entry)) {
+        rows.insert(format!("{entry}/Cargo.toml"));
     }
-    let globs: Vec<_> = members.iter().filter(|(entry, _)| patterned(entry)).collect();
+    let globs: Vec<_> = members.iter().filter(|(entry, _)| cargo_member_pattern(entry)).collect();
     if !globs.is_empty() {
         let parent = path.parent().context("Cargo manifest has no parent")?;
         let prefixes: Vec<std::path::PathBuf> = globs.iter().map(|(entry, _)| {
-            entry.split('/').take_while(|part| !patterned(part)).collect()
+            entry.split('/').take_while(|part| !cargo_member_pattern(part)).collect()
         }).collect();
         let mut directories = vec![parent.to_path_buf()];
         let mut inspected = 0;
@@ -127,7 +115,8 @@ fn cargo_members(path: &Path, source: &str) -> anyhow::Result<Vec<String>> {
             }
             if directory == parent { continue; }
             let relative = directory.strip_prefix(parent)?;
-            if globs.iter().any(|(_, pattern)| pattern.matches_path_with(relative, options)) && !excluded(relative) {
+            if globs.iter().any(|(_, pattern)| cargo_pattern_matches(pattern, relative))
+                && !excludes.iter().any(|(_, pattern)| cargo_excluded(pattern, relative)) {
                 let relative = relative.to_str().context("Non-UTF-8 Cargo member directory")?;
                 rows.insert(format!("{relative}/Cargo.toml"));
             }
@@ -135,6 +124,199 @@ fn cargo_members(path: &Path, source: &str) -> anyhow::Result<Vec<String>> {
     }
     ensure!(rows.len() <= 512, "Too many Cargo workspace members");
     Ok(rows.into_iter().collect())
+}
+
+fn cargo_workspace_patterns<'a>(workspace: &'a toml::Value, key: &str) -> anyhow::Result<Vec<(&'a str, glob::Pattern)>> {
+    use anyhow::{Context, ensure};
+    let Some(values) = workspace.get(key) else { return Ok(Vec::new()) };
+    let values = values.as_array().context("Expected Cargo workspace path patterns")?;
+    ensure!(values.len() <= 512, "Too many Cargo workspace path patterns");
+    values.iter().map(|value| {
+        let entry = value.as_str().context("Expected a Cargo workspace path pattern")?;
+        let entry = cargo_member_directory(entry);
+        ensure!(!entry.is_empty() && !entry.contains(['\\', ':'])
+            && Path::new(entry).components().all(|part| matches!(part, Component::Normal(_))),
+            "Cargo workspace member patterns must stay in the workspace directory");
+        Ok((entry, glob::Pattern::new(entry)?))
+    }).collect()
+}
+
+fn cargo_member_directory(entry: &str) -> &str {
+    entry.trim_start_matches("./").trim_end_matches('/')
+}
+
+fn cargo_member_pattern(entry: &str) -> bool {
+    entry.contains(['*', '?', '['])
+}
+
+fn cargo_pattern_matches(pattern: &glob::Pattern, path: &Path) -> bool {
+    pattern.matches_path_with(path, glob::MatchOptions {
+        require_literal_separator: true, ..glob::MatchOptions::new()
+    })
+}
+
+fn cargo_excluded(pattern: &glob::Pattern, path: &Path) -> bool {
+    path.ancestors().any(|ancestor| !ancestor.as_os_str().is_empty() && cargo_pattern_matches(pattern, ancestor))
+}
+
+fn edit_cargo_members(
+    root: &Path, manifest: &Path, source: &str, change: ProjectMembershipChange<'_>,
+) -> anyhow::Result<String> {
+    use anyhow::{Context, ensure};
+    let parent = manifest.parent().context("Cargo manifest has no parent")?;
+    let member = Path::new(change.member()).strip_prefix(parent).context("Choose a project below this Cargo workspace")?;
+    ensure!(member.file_name().is_some_and(|name| name == "Cargo.toml"),
+        "Choose the Cargo.toml file of a workspace member");
+    let directory = member.parent().filter(|path| !path.as_os_str().is_empty())
+        .context("The root package belongs to its workspace")?;
+    let name = directory.to_str().context("Non-UTF-8 Cargo member path")?;
+    ensure!(!cargo_member_pattern(name) && !name.contains(['\\', ':']),
+        "Choose a Cargo package directory without glob characters");
+
+    let saved: toml::Value = toml::from_str(source)?;
+    let workspace = saved.get("workspace").context("This manifest has no Cargo workspace")?;
+    let mut edited = source.parse::<toml_edit::DocumentMut>()?;
+    let table = edited.get_mut("workspace").and_then(toml_edit::Item::as_table_like_mut)
+        .context("Expected a Cargo workspace table")?;
+    let remove_literal = |table: &mut dyn toml_edit::TableLike, key: &str| {
+        if let Some(values) = table.get_mut(key).and_then(toml_edit::Item::as_array_mut) {
+            values.retain(|value| !value.as_str().is_some_and(|entry| cargo_member_directory(entry) == name));
+        }
+    };
+
+    match change {
+        ProjectMembershipChange::Add { project_source, .. } => {
+            validate_cargo_member_package(root, parent, directory, project_source)?;
+            ensure!(!cargo_workspace_patterns(workspace, "exclude")?.iter().any(|(entry, pattern)| {
+                *entry != name && cargo_excluded(pattern, directory)
+            }), "This package is covered by a workspace exclusion. Review exclude in Cargo.toml.");
+            remove_literal(table, "exclude");
+            if !cargo_workspace_patterns(workspace, "members")?.iter()
+                .any(|(_, pattern)| cargo_pattern_matches(pattern, directory))
+            {
+                push_cargo_member(table, "members", name)?;
+            }
+        }
+        ProjectMembershipChange::Remove { .. } => {
+            let covered_by_glob = cargo_workspace_patterns(workspace, "members")?.iter()
+                .any(|(entry, pattern)| cargo_member_pattern(entry) && cargo_pattern_matches(pattern, directory));
+            let defaults = cargo_workspace_patterns(workspace, "default-members")?;
+            ensure!(covered_by_glob || !defaults.iter().any(|(entry, pattern)| {
+                cargo_member_pattern(entry) && cargo_pattern_matches(pattern, directory)
+            }), "A default-members glob selects this package. Review it in Cargo.toml.");
+            remove_literal(table, "members");
+            remove_literal(table, "default-members");
+            // Exclude it even when there was an explicit entry: Cargo can also
+            // enrol an in-tree package through another member's path dependency.
+            if !cargo_workspace_patterns(workspace, "exclude")?.iter()
+                .any(|(_, pattern)| cargo_excluded(pattern, directory))
+            {
+                push_cargo_member(table, "exclude", name)?;
+            }
+        }
+    }
+    Ok(edited.to_string())
+}
+
+fn push_cargo_member(table: &mut dyn toml_edit::TableLike, key: &str, name: &str) -> anyhow::Result<()> {
+    use anyhow::Context;
+    if !table.contains_key(key) {
+        table.insert(key, toml_edit::value(toml_edit::Array::new()));
+    }
+    table.get_mut(key).and_then(toml_edit::Item::as_array_mut)
+        .context("Expected a Cargo workspace path array")?.push(name);
+    Ok(())
+}
+
+fn validate_cargo_member_package(root: &Path, workspace: &Path, directory: &Path, source: &str) -> anyhow::Result<()> {
+    use anyhow::{Context, ensure};
+    let candidate: toml::Value = toml::from_str(source)?;
+    let package = candidate.get("package").and_then(toml::Value::as_table)
+        .context("The selected Cargo manifest does not declare a package")?;
+    ensure!(package.get("name").and_then(toml::Value::as_str).is_some() && candidate.get("workspace").is_none(),
+        "Choose a package that does not own a separate Cargo workspace");
+    let local = root.join(workspace).join(directory);
+    if let Some(owner) = package.get("workspace") {
+        let owner = owner.as_str().context("Expected a Cargo package workspace path")?;
+        ensure!(local.join(owner).canonicalize()? == root.join(workspace),
+            "This package belongs to a different Cargo workspace");
+    } else {
+        for ancestor in directory.ancestors().skip(1).take_while(|dir| !dir.as_os_str().is_empty()) {
+            let manifest = workspace.join(ancestor).join("Cargo.toml");
+            match std::fs::symlink_metadata(root.join(&manifest)) {
+                Ok(_) => {
+                    let (_, text) = crate::read_project_manifest(root, &manifest)?;
+                    ensure!(toml::from_str::<toml::Value>(&text)?.get("workspace").is_none(),
+                        "This package is inside a different Cargo workspace");
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error.into()),
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn cargo_membership_edit_matches_cargo_and_preserves_projects() {
+    let fixture = tempfile::tempdir().unwrap();
+    let root = fixture.path();
+    let manifest = Path::new("ws/Cargo.toml");
+    let source = concat!(
+        "# workspace notes\n[workspace]\n",
+        "members = ['crates/*', './crates/first/'] # keep this rule\n",
+        "exclude = ['crates/first']\n",
+        "default-members = ['crates/first', 'crates/second']\n",
+        "resolver = '3'\n",
+    );
+    std::fs::create_dir(root.join("ws")).unwrap();
+    std::fs::write(root.join(manifest), source).unwrap();
+    for name in ["first", "second"] {
+        let directory = root.join("ws/crates").join(name);
+        std::fs::create_dir_all(directory.join("src")).unwrap();
+        std::fs::write(directory.join("Cargo.toml"), format!("[package]\nname = '{name}'\nversion = '0.1.0'\n")).unwrap();
+        std::fs::write(directory.join("src/lib.rs"), "").unwrap();
+    }
+    let cargo_members = || {
+        let output = std::process::Command::new(env!("CARGO"))
+            .current_dir(root)
+            .args(["metadata", "--offline", "--no-deps", "--format-version=1", "--manifest-path", "ws/Cargo.toml"])
+            .output().unwrap();
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        let metadata: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        metadata["workspace_members"].as_array().unwrap().clone()
+    };
+    let member = "ws/crates/first/Cargo.toml";
+    let read = project_membership(root, manifest).unwrap();
+    assert!(read.can_edit_members);
+    assert!(!project_membership(root, Path::new(member)).unwrap().can_edit_members);
+    assert_eq!(read.members.len(), 2);
+    assert_eq!(cargo_members().len(), read.members.len());
+    let source_of_member = std::fs::read_to_string(root.join(member)).unwrap();
+    assert_eq!(cargo_workspace_directory(root, &root.join(member), &source_of_member).unwrap(), root.join("ws"));
+    let (before, after) = project_membership_edit(root, manifest, &read.manifest_hash, member,
+        ProjectMemberOperation::Remove).unwrap();
+    assert_eq!(before, source);
+    assert!(after.contains("members = ['crates/*'] # keep this rule"));
+    assert!(after.contains("exclude = ['crates/first']"));
+    assert!(after.contains("default-members = [ 'crates/second']"));
+    assert!(after.starts_with("# workspace notes"));
+    assert_eq!(std::fs::read_to_string(root.join(manifest)).unwrap(), source);
+    std::fs::write(root.join(manifest), after).unwrap();
+    let updated = project_membership(root, manifest).unwrap();
+    assert_eq!(updated.members, ["ws/crates/second/Cargo.toml"]);
+    let actual = cargo_members();
+    assert_eq!(actual.len(), 1);
+    assert!(actual[0].as_str().unwrap().contains("/second#"));
+    assert!(project_membership_edit(root, manifest, &read.manifest_hash, member,
+        ProjectMemberOperation::Add).is_err());
+    let (_, restored) = project_membership_edit(root, manifest, &updated.manifest_hash, member,
+        ProjectMemberOperation::Add).unwrap();
+    std::fs::write(root.join(manifest), restored).unwrap();
+    assert_eq!(project_membership(root, manifest).unwrap().members, read.members);
+    assert_eq!(cargo_members().len(), 2);
+    assert!(root.join("ws/crates/first/src/lib.rs").is_file());
 }
 
 fn cargo_manifest_build(root: &Path, path: &Path, source: &str, _: Option<&ProjectBuildConfiguration>) -> anyhow::Result<ManifestCommand> {
@@ -310,19 +492,16 @@ fn cargo_workspace_directory(
         let doc: toml::Value = toml::from_str(&text)?;
         let Some(workspace) = doc.get("workspace") else { continue };
         let member = local.strip_prefix(directory)?;
-        let matches = |key| -> anyhow::Result<bool> {
-            let Some(patterns) = workspace.get(key).and_then(toml::Value::as_array) else { return Ok(false) };
-            for pattern in patterns {
-                let pattern = pattern.as_str().context("Expected a Cargo workspace path pattern")?;
-                let pattern = pattern.trim_start_matches("./").trim_end_matches('/');
-                let options = glob::MatchOptions { require_literal_separator: true, ..glob::MatchOptions::new() };
-                if glob::Pattern::new(pattern)?.matches_path_with(member, options) {
-                    return Ok(true);
-                }
-            }
-            Ok(false)
-        };
-        if !matches("exclude")? && matches("members")? {
+        let entries = cargo_workspace_patterns(workspace, "members")?;
+        let explicitly_listed = entries.iter().any(|(entry, _)| {
+            !cargo_member_pattern(entry) && Path::new(entry) == member
+        });
+        let matched_by_pattern = entries.iter().any(|(entry, pattern)| {
+            cargo_member_pattern(entry) && cargo_pattern_matches(pattern, member)
+        });
+        let excluded = cargo_workspace_patterns(workspace, "exclude")?.iter()
+            .any(|(_, pattern)| cargo_excluded(pattern, member));
+        if explicitly_listed || (matched_by_pattern && !excluded) {
             return Ok(directory.to_owned());
         }
         break;

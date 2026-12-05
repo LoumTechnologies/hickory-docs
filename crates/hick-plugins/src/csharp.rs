@@ -13,7 +13,7 @@ pub static PLUGIN: Plugin = Plugin {
         },
         Interface::ProjectMembers {
             edit: Some(ProjectMembershipEditor {
-                supports: |_| true,
+                supports: |_, _| true,
                 plan: |root, path, source, change| match manifest_extension(path) {
                     "sln" => edit_sln_membership(path, source, change),
                     "slnx" => edit_slnx_membership(path, source, change),

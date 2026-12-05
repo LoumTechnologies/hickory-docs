@@ -1170,7 +1170,7 @@ pub struct ProjectMembershipBuild {
 
 #[derive(Clone, Copy, Debug)]
 pub struct ProjectMembershipEditor {
-    pub supports: fn(&Path) -> bool,
+    pub supports: fn(&Path, &str) -> bool,
     pub plan: fn(&Path, &Path, &str, ProjectMembershipChange<'_>) -> anyhow::Result<String>,
 }
 
@@ -1234,7 +1234,7 @@ fn read_project_membership(root: &Path, relative: &Path, source: &str) -> anyhow
         can_build: available_build.is_some(),
         can_rebuild: available_build.is_some_and(|build| build.rebuild.is_some()),
         can_clean: available_build.is_some_and(|build| build.clean.is_some()),
-        can_edit_members: edit.is_some_and(|edit| (edit.supports)(relative)),
+        can_edit_members: edit.is_some_and(|edit| (edit.supports)(relative, source)),
         configurations: match build {
             Some(build) => (build.configurations)(extension, source)?,
             None => Vec::new(),
@@ -1254,7 +1254,7 @@ pub fn project_membership_edit(
     anyhow::ensure!(project_member_path(Path::new(""), member)? == member,
         "Choose a workspace-relative project path");
     let (_, _, edit) = membership_provider(&relative)?;
-    let edit = edit.filter(|edit| (edit.supports)(&relative))
+    let edit = edit.filter(|edit| (edit.supports)(&relative, &source))
         .ok_or_else(|| anyhow::anyhow!("This manifest does not offer project membership editing"))?;
     let mut expected = reading.members.into_iter().collect::<std::collections::BTreeSet<_>>();
     let project_source;

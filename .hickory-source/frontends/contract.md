@@ -134,6 +134,9 @@ bound to the current clean editor source. The action opens Problems using the
 same gutter stack and overflow as test, debugger and coverage actions.
 Cargo uses the same Projects and Build actions on `Cargo.toml`. Inspection
 reads the authored members and expands their patterns without invoking Cargo.
+The workspace manifest offers guarded review to add or remove a package.
+Removal preserves the package files and updates its literal default selection
+and exclusion. The editor reviews the TOML draft before the ordinary Save.
 Build uses Cargo's default package selection, and short rustc errors and
 warnings appear in Problems. A precise jump converts the compiler's column
 against the saved bytes that established the build location.
