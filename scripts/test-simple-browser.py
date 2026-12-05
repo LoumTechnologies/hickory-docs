@@ -536,6 +536,38 @@ def workspace_analysis_acceptance(driver, folder):
     assert (folder/"background.py").read_text()=='def background():\n    amount: int = "wrong"\n    return amount\n'
 
 
+STANDALONE_BUILD_SOURCE = "public class App {\n    public void Run() { Missing(); }\n}\n"
+
+
+def standalone_build_fixture(folder):
+    (folder / "Source.cs").write_text(STANDALONE_BUILD_SOURCE)
+    (folder / "lib").mkdir()
+    (folder / "lib/Lib.csproj").write_text("""<Project Sdk="Microsoft.NET.Sdk">
+      <PropertyGroup><TargetFramework>net10.0</TargetFramework></PropertyGroup>
+    </Project>""")
+    (folder / "App.csproj").write_text("""<Project Sdk="Microsoft.NET.Sdk">
+      <PropertyGroup>
+        <TargetFramework>net10.0</TargetFramework><Configurations>Debug;Checked</Configurations>
+      </PropertyGroup>
+      <ItemGroup><Compile Remove="lib/**/*.cs"/><ProjectReference Include="lib/Lib.csproj"/></ItemGroup>
+    </Project>""")
+
+
+def standalone_build_acceptance(driver, folder):
+    artifacts = os.environ.get("HICKORY_SIMPLE_RICH_ARTIFACTS")
+    if artifacts:
+        artifacts = str(Path(artifacts).resolve())
+        Path(artifacts).mkdir(parents=True, exist_ok=True)
+    try:
+        driver.act("standalone-project-build", url=driver.url, artifacts=artifacts)
+        assert (folder / "lib/bin/Checked/net10.0/Lib.dll").stat().st_size > 0
+        assert (folder / "Source.cs").read_text() == STANDALONE_BUILD_SOURCE
+    except Exception:
+        if artifacts:
+            driver.act("screenshot", path=str(Path(artifacts) / "standalone-build-failure.png"))
+        raise
+
+
 def problems_acceptance(driver, folder):
     # Contract: .hickory-source/frontends/contract.md. Real provider messages and UI geometry.
     path = "problem.py"; original = (folder / path).read_text()
@@ -1584,6 +1616,8 @@ if __name__ == "__main__":
         table_source = table_source.replace('order = table("Order")', f'from pathlib import Path\nPath({str(folder / "table-producer-ran")!r}).write_text("ran")\norder = table("Order")')
         (folder / "tables.md").write_text(table_source)
         (folder / "notes.txt").write_text("before")
+        if "--standalone-build-only" in sys.argv:
+            standalone_build_fixture(folder)
         package_fixture = None
         if "--npm-packages-only" in sys.argv:
             package_fixture = npm_package_fixture(folder)
@@ -1940,6 +1974,9 @@ raise RuntimeError('wrong assistant fence')
             elif "--workspace-analysis-only" in sys.argv:
                 workspace_analysis_acceptance(driver,folder)
                 print("Browser: workspace acquisition, unopened-source diagnostics, unchanged active editor/draft/geometry, floating Edit menu report and unchanged disk passed")
+            elif "--standalone-build-only" in sys.argv:
+                standalone_build_acceptance(driver, folder)
+                print("Browser: standalone .NET Build, configured project reference, compiler caret and dirty-source refusal passed")
             elif "--problems-only" in sys.argv:
                 problems_acceptance(driver, folder)
                 print("Browser: source-hash-bound provider Problems, precise next-problem navigation, Edit menu access, stationary geometry, retained draft and unchanged disk passed")

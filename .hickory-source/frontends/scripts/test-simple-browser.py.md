@@ -3,6 +3,13 @@
 
 For maintainers iterating on the equivalent Apple, Android and browser editor frontends.
 
+The focused `--standalone-build-only` witness uses the .NET 10 SDK on
+`PATH`. It selects a custom configuration in Files, checks the referenced
+assembly on disk, and follows a real compiler diagnostic to its exact
+caret. An unsaved edit retires the gutter marker and makes the same jump
+refuse while retaining the draft. Set `HICKORY_SIMPLE_RICH_ARTIFACTS` to
+save a browser screenshot.
+
 The acceptance flow launches an isolated real engine on an ephemeral port, then a Vite process and a browser adapter. No agent prompt is sent. Computed browser styles verify Markdown heading size, bold weight and italics on an opened literate document. Run `python3 scripts/test-simple-browser.py --markdown-only` for the focused formatting witness. Chat formatting and HTML safety have component witnesses; this real-engine flow does not claim provider-message coverage. Disk assertions cover successful plain/literate saves and conflict refusal; UI assertions cover moved document undo and moved agent drafts.
 
 The recorded-fence flow selects its saved conversation from Agent History before
@@ -677,6 +684,38 @@ def workspace_analysis_acceptance(driver, folder):
     driver.act("analysis-close")
     assert (folder/path).read_text()==original,"Analysis saved a draft"
     assert (folder/"background.py").read_text()=='def background():\n    amount: int = "wrong"\n    return amount\n'
+
+
+STANDALONE_BUILD_SOURCE = "public class App {\n    public void Run() { Missing(); }\n}\n"
+
+
+def standalone_build_fixture(folder):
+    (folder / "Source.cs").write_text(STANDALONE_BUILD_SOURCE)
+    (folder / "lib").mkdir()
+    (folder / "lib/Lib.csproj").write_text("""<Project Sdk="Microsoft.NET.Sdk">
+      <PropertyGroup><TargetFramework>net10.0</TargetFramework></PropertyGroup>
+    </Project>""")
+    (folder / "App.csproj").write_text("""<Project Sdk="Microsoft.NET.Sdk">
+      <PropertyGroup>
+        <TargetFramework>net10.0</TargetFramework><Configurations>Debug;Checked</Configurations>
+      </PropertyGroup>
+      <ItemGroup><Compile Remove="lib/**/*.cs"/><ProjectReference Include="lib/Lib.csproj"/></ItemGroup>
+    </Project>""")
+
+
+def standalone_build_acceptance(driver, folder):
+    artifacts = os.environ.get("HICKORY_SIMPLE_RICH_ARTIFACTS")
+    if artifacts:
+        artifacts = str(Path(artifacts).resolve())
+        Path(artifacts).mkdir(parents=True, exist_ok=True)
+    try:
+        driver.act("standalone-project-build", url=driver.url, artifacts=artifacts)
+        assert (folder / "lib/bin/Checked/net10.0/Lib.dll").stat().st_size > 0
+        assert (folder / "Source.cs").read_text() == STANDALONE_BUILD_SOURCE
+    except Exception:
+        if artifacts:
+            driver.act("screenshot", path=str(Path(artifacts) / "standalone-build-failure.png"))
+        raise
 
 
 def problems_acceptance(driver, folder):
@@ -1727,6 +1766,8 @@ if __name__ == "__main__":
         table_source = table_source.replace('order = table("Order")', f'from pathlib import Path\nPath({str(folder / "table-producer-ran")!r}).write_text("ran")\norder = table("Order")')
         (folder / "tables.md").write_text(table_source)
         (folder / "notes.txt").write_text("before")
+        if "--standalone-build-only" in sys.argv:
+            standalone_build_fixture(folder)
         package_fixture = None
         if "--npm-packages-only" in sys.argv:
             package_fixture = npm_package_fixture(folder)
@@ -2083,6 +2124,9 @@ raise RuntimeError('wrong assistant fence')
             elif "--workspace-analysis-only" in sys.argv:
                 workspace_analysis_acceptance(driver,folder)
                 print("Browser: workspace acquisition, unopened-source diagnostics, unchanged active editor/draft/geometry, floating Edit menu report and unchanged disk passed")
+            elif "--standalone-build-only" in sys.argv:
+                standalone_build_acceptance(driver, folder)
+                print("Browser: standalone .NET Build, configured project reference, compiler caret and dirty-source refusal passed")
             elif "--problems-only" in sys.argv:
                 problems_acceptance(driver, folder)
                 print("Browser: source-hash-bound provider Problems, precise next-problem navigation, Edit menu access, stationary geometry, retained draft and unchanged disk passed")

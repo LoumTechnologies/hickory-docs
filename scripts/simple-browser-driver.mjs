@@ -1677,6 +1677,55 @@ try {
           const panel=page.getByRole("dialog",{name:"Workspace analysis",exact:true});
           value={text:await panel.innerText(),finished:await panel.getByRole("button",{name:"Read workspace",exact:true}).isEnabled(),source:await editor(request.path).innerText(),size:await editor(request.path).locator("..").evaluate(node=>({width:node.clientWidth,height:node.clientHeight}))};break;
         }
+        case "standalone-project-build": {
+          const url = new URL(request.url);
+          url.searchParams.set("path", "notes.txt");
+          await page.goto(url.href);
+          await editor("notes.txt").waitFor();
+          await page.getByRole("button", { name: "Show projects in App.csproj", exact: true }).click();
+          await page.getByRole("button", { name: "lib/Lib.csproj", exact: true }).waitFor();
+          await page.getByRole("combobox", { name: "Build configuration" }).selectOption({ label: "Checked · AnyCPU" });
+          const [response] = await Promise.all([
+            page.waitForResponse(response => new URL(response.url()).pathname === "/api/project-members/build"
+              && response.request().method() === "POST"),
+            page.getByRole("button", { name: "Build", exact: true }).click(),
+          ]);
+          if (!response.ok()) throw new Error(await response.text());
+          expect(response.request().postDataJSON().configuration).toEqual({configuration: "Checked", platform: "AnyCPU"});
+          const showProblems = async () => {
+            await page.locator("nav").getByText("Edit", { exact: true }).click();
+            await page.getByRole("button", { name: /^Problems: \d+ reported$/ }).click();
+          };
+          await showProblems();
+          const panel = page.getByRole("dialog", { name: "Workspace Problems" });
+          const jump = panel.getByRole("button", { name: "Go to Source.cs:2", exact: true });
+          await jump.waitFor({ timeout: 30000 });
+          await expect(panel).toContainText("CS0103");
+          await jump.click();
+          const source = editor("Source.cs");
+          await source.waitFor();
+          await page.waitForFunction(() => {
+            const selection = document.getSelection(), anchor = selection?.anchorNode;
+            const element = anchor?.nodeType === Node.ELEMENT_NODE ? anchor : anchor?.parentElement;
+            const line = element?.closest('.cm-content[aria-label="Source.cs"] .cm-line');
+            if (!line?.textContent?.includes("Missing")) return false;
+            const prefix = document.createRange();
+            prefix.selectNodeContents(line);
+            prefix.setEnd(anchor, selection.anchorOffset);
+            return prefix.toString().length === line.textContent.indexOf("Missing");
+          });
+          const marker = page.getByRole("button", { name: /Build error CS0103/ });
+          await marker.waitFor();
+          await source.press(process.platform === "darwin" ? "Meta+ArrowUp" : "Control+Home");
+          await page.keyboard.insertText("// unsaved change\n");
+          await marker.waitFor({ state: "hidden" });
+          await showProblems();
+          await jump.click();
+          await expect(panel).toContainText("Build source changed. Run the build again for a current location.");
+          await expect(source).toContainText("// unsaved change");
+          if (request.artifacts) await page.screenshot({ path: `${request.artifacts}/standalone-build.png` });
+          break;
+        }
         case "problems-open": {
           await page.locator("nav").getByText("Edit", { exact: true }).click();
           const name = request.reported ? /^Problems: [1-9]\d* reported$/ : /^Problems: \d+ reported$/;

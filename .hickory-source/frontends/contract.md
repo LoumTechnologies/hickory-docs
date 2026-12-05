@@ -79,6 +79,10 @@ literal unconditional project references and the project’s literal
 configuration and platform choices. The SDK default leaves evaluated
 configuration and references to MSBuild. Compiler diagnostics use the shared
 Problems view and saved-source checks.
+The focused Chromium witness selects the custom Checked configuration in
+Files, verifies the referenced assembly and jumps to the real CS0103 caret.
+It checks that an unsaved edit removes the marker and rejects the older jump
+without overwriting the draft.
 Apple reads the latest solution build within the workspace in its existing
 Problems popover. Messages appear as the terminal runs. A precise jump requires
 a completed report, a fresh read of the matching saved bytes and a clean
