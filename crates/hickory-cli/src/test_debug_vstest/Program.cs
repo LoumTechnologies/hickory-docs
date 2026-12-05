@@ -6,7 +6,8 @@ using Microsoft.VisualStudio.TestPlatform.ObjectModel.Client;
 using Microsoft.VisualStudio.TestPlatform.ObjectModel.Client.Interfaces;
 using Microsoft.VisualStudio.TestPlatform.ObjectModel.Logging;
 
-if (args.Length != 6
+bool runOnly = args.Length == 7 && args[6] == "--run";
+if ((args.Length != 6 && !runOnly)
     || !int.TryParse(args[3], out int firstLine) || firstLine < 1
     || !int.TryParse(args[4], out int lastLine) || lastLine < firstLine
     || string.IsNullOrWhiteSpace(args[5]))
@@ -41,15 +42,22 @@ try
     if (selected.Length != 1)
         throw new InvalidOperationException("Expected one VSTest case at the selected source declaration.");
 
-    using var host = new Host();
-    var run = new Run();
-    wrapper.RunTestsWithCustomTestHost(selected, settings, run, host);
+    var run = new Run(runOnly);
+    if (runOnly)
+    {
+        wrapper.RunTests(selected, settings, run);
+    }
+    else
+    {
+        using var host = new Host();
+        wrapper.RunTestsWithCustomTestHost(selected, settings, run, host);
+    }
     if (run.Complete is not { IsAborted: false, IsCanceled: false } complete
         || complete.TestRunStatistics is not { ExecutedTests: 1 } statistics)
         throw new InvalidOperationException("VSTest did not complete exactly one test.");
     Console.WriteLine(JsonSerializer.Serialize(new { kind = "finished", executed = 1,
         failed = statistics[TestOutcome.Failed] }));
-    return 0;
+    return runOnly && statistics[TestOutcome.Failed] != 0 ? 1 : 0;
 }
 catch (Exception error)
 {
@@ -172,13 +180,31 @@ sealed class Host : ITestHostLauncher2, IDisposable
     }
 }
 
-sealed class Run : ITestRunEventsHandler
+sealed class Run(bool reportFailures) : ITestRunEventsHandler
 {
+    private bool reportedFailure;
     public TestRunCompleteEventArgs? Complete { get; private set; }
     public int LaunchProcessWithDebuggerAttached(TestProcessStartInfo info) => throw new NotSupportedException();
-    public void HandleTestRunStatsChange(TestRunChangedEventArgs? change) {}
+    public void HandleTestRunStatsChange(TestRunChangedEventArgs? change)
+    {
+        if (!reportFailures || reportedFailure || change?.NewTestResults is null)
+            return;
+        foreach (var result in change.NewTestResults)
+        {
+            if (result.Outcome != TestOutcome.Failed)
+                continue;
+            reportedFailure = true;
+            Console.Error.WriteLine(result.DisplayName);
+            Console.Error.WriteLine(result.ErrorMessage);
+            Console.Error.WriteLine(result.ErrorStackTrace);
+        }
+    }
     public void HandleTestRunComplete(TestRunCompleteEventArgs complete, TestRunChangedEventArgs? last,
-        ICollection<AttachmentSet>? attachments, ICollection<string>? executors) => Complete = complete;
+        ICollection<AttachmentSet>? attachments, ICollection<string>? executors)
+    {
+        HandleTestRunStatsChange(last);
+        Complete = complete;
+    }
     public void HandleLogMessage(TestMessageLevel level, string? message) => Console.Error.WriteLine(message);
     public void HandleRawMessage(string message) {}
 }

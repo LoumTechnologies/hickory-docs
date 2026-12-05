@@ -60,58 +60,16 @@ pub(crate) async fn start_test_with_sources(
     registry.ensure_session_namespace()?;
     require_saved_test_workspace(&launch.workspace, &launch.workspace_id)?;
     let root_identity = launch.workspace_id.clone();
-    let (root, mut scratch, program, mapping) =
-        if let Some((state, entry)) = &launch.construction {
-            let scratch = tempfile::tempdir()?;
-            let tree = if let Some(tree) = &state.selected_project {
-                tree.clone()
-            } else {
-                let mut tree = hick_lang::ProjectTree::default();
-                for file in &state.virtual_files {
-                    tree.insert(
-                        &file.path,
-                        hick_lang::ProjectEntry::file(file.written_content().into_bytes()),
-                    )
-                    .map_err(anyhow::Error::msg)?;
-                }
-                tree
-            };
-            let base = entry.parent().unwrap_or(&launch.workspace);
-            let target = launch
-                .workspace
-                .join(&launch.target)
-                .strip_prefix(base)?
-                .to_path_buf();
-            anyhow::ensure!(
-                tree.get(target.to_str().context("Test target is not UTF-8")?)
-                    .is_some_and(|entry| entry.kind == hick_lang::EntryKind::File),
-                "Selected test target is absent or is not a regular constructed file"
-            );
-            hick_lsp::write_tree(scratch.path(), &tree).map_err(anyhow::Error::msg)?;
-            let program = scratch.path().join(target);
-            let mapping = Mapping::for_state(entry, &state, scratch.path())?
-                .with_primary_source(&launch.input, &launch.input_source)?;
-            (
-                scratch.path().to_path_buf(),
-                Some(scratch),
-                program,
-                mapping,
-            )
-        } else {
-            let program = launch.workspace.join(&launch.target).canonicalize()?;
-            anyhow::ensure!(
-                program.starts_with(&launch.workspace),
-                "Test target escaped the open workspace"
-            );
-            let mapping = Mapping::identity(&launch.input).with_plain_sources(
-                &launch.workspace,
-                launch
-                    .source_texts
-                    .iter()
-                    .map(|(path, text)| (path.as_str(), text.as_bytes())),
-            );
-            (launch.workspace.clone(), None, program, mapping)
-        };
+    let (root, mut scratch, program) = prepare_test_target(&launch)?;
+    let mapping = if let Some((state, entry)) = &launch.construction {
+        Mapping::for_state(entry, state, &root)?
+            .with_primary_source(&launch.input, &launch.input_source)?
+    } else {
+        Mapping::identity(&launch.input).with_plain_sources(
+            &launch.workspace,
+            launch.source_texts.iter().map(|(path, text)| (path.as_str(), text.as_bytes())),
+        )
+    };
     if let Some((relative, expected)) = &launch.runtime_manifest {
         let manifest = root.join(relative);
         let bytes = std::fs::read(&manifest)?;
@@ -241,6 +199,76 @@ pub(crate) async fn start_test_with_sources(
     let (session, statuses) = registry.start_runtime(runtime, mapping, &[], sources).await?;
     registry.register(session, scratch, statuses).await
 }
+/// Materialize the admitted construction once. Plain tests keep their workspace source.
+fn prepare_test_target(launch: &TestLaunch) -> Result<(PathBuf, Option<tempfile::TempDir>, PathBuf)> {
+    let Some((state, entry)) = &launch.construction else {
+        let program = launch.workspace.join(&launch.target).canonicalize()?;
+        anyhow::ensure!(program.starts_with(&launch.workspace), "Test target escaped the open workspace");
+        return Ok((launch.workspace.clone(), None, program));
+    };
+    let scratch = tempfile::tempdir()?;
+    let tree = if let Some(tree) = &state.selected_project {
+        tree.clone()
+    } else {
+        let mut tree = hick_lang::ProjectTree::default();
+        for file in &state.virtual_files {
+            tree.insert(&file.path, hick_lang::ProjectEntry::file(file.written_content().into_bytes()))
+                .map_err(anyhow::Error::msg)?;
+        }
+        tree
+    };
+    let base = entry.parent().unwrap_or(&launch.workspace);
+    let target = launch.workspace.join(&launch.target).strip_prefix(base)?.to_path_buf();
+    anyhow::ensure!(
+        tree.get(target.to_str().context("Test target is not UTF-8")?)
+            .is_some_and(|entry| entry.kind == hick_lang::EntryKind::File),
+        "Selected test target is absent or is not a regular constructed file"
+    );
+    hick_lsp::write_tree(scratch.path(), &tree).map_err(anyhow::Error::msg)?;
+    let root = scratch.path().to_path_buf();
+    Ok((root.clone(), Some(scratch), root.join(target)))
+}
+
+#[cfg(unix)]
+pub(crate) struct PreparedVstestRun {
+    pub root: PathBuf,
+    pub scratch: tempfile::TempDir,
+    pub profile: crate::launch_profiles::Profile,
+}
+
+/// Prepare the same VSTest source-bound case as Test Debug, without starting an adapter.
+#[cfg(unix)]
+pub(crate) async fn prepare_vstest_run(launch: TestLaunch) -> Result<PreparedVstestRun> {
+    require_saved_test_workspace(&launch.workspace, &launch.workspace_id)?;
+    let (root, scratch, program) = prepare_test_target(&launch)?;
+    let manifest = launch.construction.as_ref().and_then(|_| launch.runtime_manifest.as_ref())
+        .map(|(path, _)| root.join(path));
+    let plan = hick_plugins::testing::test_debug_command_with_manifest(
+        &root, &program, &launch.filter, &launch.language, manifest.as_deref(),
+    ).map_err(anyhow::Error::msg)?;
+    let Some(hick_plugins::testing::TestDebugPreparation::DotnetVSTest { project }) = &plan.preparation else {
+        anyhow::bail!("No managed VSTest runner for this source test");
+    };
+    let scratch = match scratch { Some(directory) => directory, None => tempfile::tempdir()? };
+    let mut argv = prepare_dotnet_argv(
+        project, &program, launch.target_line, &launch.filter, &launch.target_hash, scratch.path(),
+    ).await?;
+    argv.push("--run".into());
+    crate::serve::source_tests::check_saved_sources(&launch.workspace, &launch.expected_sources)
+        .map_err(|error| anyhow::anyhow!("{}", error.detail()))?;
+    require_saved_test_workspace(&launch.workspace, &launch.workspace_id)?;
+    if let Some((relative, expected)) = &launch.runtime_manifest {
+        anyhow::ensure!(crate::serve::source_tests::digest(&std::fs::read(root.join(relative))?) == *expected,
+            "The test project manifest changed during compiler preparation");
+    }
+    let relative_cwd = plan.cwd.strip_prefix(&root)?.to_str().context("Test directory must be UTF-8")?;
+    let profile = crate::launch_profiles::command_profile(
+        format!("vstest:{}", launch.target), format!("Test {}", launch.filter), argv,
+        if relative_cwd.is_empty() { "." } else { relative_cwd }.into(), "VSTest source selection",
+    );
+    Ok(PreparedVstestRun { root, scratch, profile })
+}
+
 fn require_saved_test_workspace(path: &Path, expected: &str) -> Result<()> {
     let actual = crate::serve::resource_inputs::RootIdentity::fingerprint(path)
         .map_err(anyhow::Error::msg)?;
@@ -260,6 +288,22 @@ async fn prepare_dotnet_runner(
     expected_hash: &str,
     scratch: &Path,
 ) -> Result<PendingRunner> {
+    let argv = prepare_dotnet_argv(project, source, line, method, expected_hash, scratch).await?;
+    let mut runner = tokio::process::Command::new(&argv[0]);
+    runner.args(&argv[1..]).current_dir(project.parent().context(".NET project directory unavailable")?)
+        .env("DOTNET_CLI_TELEMETRY_OPTOUT", "1").env("DOTNET_NOLOGO", "1");
+    PendingRunner::start(runner).await
+}
+
+#[cfg(unix)]
+async fn prepare_dotnet_argv(
+    project: &Path,
+    source: &Path,
+    line: u32,
+    method: &str,
+    expected_hash: &str,
+    scratch: &Path,
+) -> Result<Vec<String>> {
     let cwd = project.parent().context(".NET project directory unavailable")?;
     let artifacts = scratch.join("vstest-project");
     let helper_dir = scratch.join("vstest-helper");
@@ -324,11 +368,13 @@ async fn prepare_dotnet_runner(
     });
     let last = line.checked_add(u32::from(next_line_is_in_method))
         .context("Invalid .NET test source range")?;
-    let mut runner = dotnet("exec");
-    runner.arg(helper_output.join("Hickory.TestDebug.VSTest.dll"))
-        .arg(console).arg(assembly).arg(source)
-        .arg(line.to_string()).arg(last.to_string()).arg(method);
-    PendingRunner::start(runner).await
+    let helper = helper_output.join("Hickory.TestDebug.VSTest.dll");
+    let mut argv = vec!["dotnet".into(), "exec".into()];
+    for path in [&helper, &console, &assembly, source] {
+        argv.push(path.to_str().context("VSTest input path must be UTF-8")?.into());
+    }
+    argv.extend([line.to_string(), last.to_string(), method.into()]);
+    Ok(argv)
 }
 
 #[cfg(unix)]
@@ -464,6 +510,20 @@ mod owned_runner_witness {
             candidate_id: candidate.id.clone(),
             selection: Selection::NameFilter {},
         };
+        let run_admission = crate::serve::test_debug::admit(&workspace, &request).unwrap();
+        let prepared = prepare_vstest_run(run_admission.launch).await.unwrap();
+        let argv = prepared.profile.run_argv(&prepared.root).unwrap();
+        let run_output = tokio::process::Command::new(&argv[0]).args(&argv[1..])
+            .current_dir(prepared.root.join(&prepared.profile.definition.cwd))
+            .output().await.unwrap();
+        assert_eq!(run_output.status.code(), Some(1));
+        let stdout = String::from_utf8_lossy(&run_output.stdout);
+        let stderr = String::from_utf8_lossy(&run_output.stderr);
+        assert!(stdout.lines().any(|line| serde_json::from_str::<serde_json::Value>(line).ok()
+            .is_some_and(|row| row["kind"] == "finished" && row["executed"] == 1 && row["failed"] == 1)), "{stdout}\n{stderr}");
+        assert!(stderr.contains("Assert.Equal"), "{stderr}");
+        assert!(!stderr.contains("selection widened"), "{stderr}");
+        drop(prepared);
         let admitted = crate::serve::test_debug::admit(&workspace, &request).unwrap();
         assert!(admitted.plan.available, "{:?}", admitted.plan.reason);
         let sources = [hick_dap::SourceBreakpoints {
@@ -592,6 +652,18 @@ End Class
                 version: 1, input: RunInput::Saved {}, analysis, fingerprint: scan.fingerprint,
                 candidate_id: candidate.id.clone(), selection: Selection::NameFilter {},
             };
+            let run_admission = crate::serve::test_debug::admit(root.path(), &request).unwrap();
+            let prepared = prepare_vstest_run(run_admission.launch).await.unwrap();
+            let argv = prepared.profile.run_argv(&prepared.root).unwrap();
+            let output = tokio::process::Command::new(&argv[0]).args(&argv[1..])
+                .current_dir(prepared.root.join(&prepared.profile.definition.cwd))
+                .output().await.unwrap();
+            assert!(output.status.success(), "{source_extension}: {}\n{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(stdout.lines().any(|line| serde_json::from_str::<serde_json::Value>(line).ok()
+                .is_some_and(|row| row["kind"] == "finished" && row["executed"] == 1 && row["failed"] == 0)), "{stdout}");
+            drop(prepared);
+            assert!(!root.path().join("app").exists());
             let admitted = crate::serve::test_debug::admit(root.path(), &request).unwrap();
             assert!(admitted.plan.available, "{:?}", admitted.plan.reason);
             let sources = [hick_dap::SourceBreakpoints {
@@ -1564,7 +1636,8 @@ using Microsoft.VisualStudio.TestPlatform.ObjectModel.Client;
 using Microsoft.VisualStudio.TestPlatform.ObjectModel.Client.Interfaces;
 using Microsoft.VisualStudio.TestPlatform.ObjectModel.Logging;
 
-if (args.Length != 6
+bool runOnly = args.Length == 7 && args[6] == "--run";
+if ((args.Length != 6 && !runOnly)
     || !int.TryParse(args[3], out int firstLine) || firstLine < 1
     || !int.TryParse(args[4], out int lastLine) || lastLine < firstLine
     || string.IsNullOrWhiteSpace(args[5]))
@@ -1599,15 +1672,22 @@ try
     if (selected.Length != 1)
         throw new InvalidOperationException("Expected one VSTest case at the selected source declaration.");
 
-    using var host = new Host();
-    var run = new Run();
-    wrapper.RunTestsWithCustomTestHost(selected, settings, run, host);
+    var run = new Run(runOnly);
+    if (runOnly)
+    {
+        wrapper.RunTests(selected, settings, run);
+    }
+    else
+    {
+        using var host = new Host();
+        wrapper.RunTestsWithCustomTestHost(selected, settings, run, host);
+    }
     if (run.Complete is not { IsAborted: false, IsCanceled: false } complete
         || complete.TestRunStatistics is not { ExecutedTests: 1 } statistics)
         throw new InvalidOperationException("VSTest did not complete exactly one test.");
     Console.WriteLine(JsonSerializer.Serialize(new { kind = "finished", executed = 1,
         failed = statistics[TestOutcome.Failed] }));
-    return 0;
+    return runOnly && statistics[TestOutcome.Failed] != 0 ? 1 : 0;
 }
 catch (Exception error)
 {
@@ -1751,13 +1831,31 @@ sealed class Host : ITestHostLauncher2, IDisposable
 Collect completion from VSTest itself. An assertion failure is a test outcome, while cancellation and abort leave the run incomplete.
 
 <ui:copy id="vstest-run-completion">
-sealed class Run : ITestRunEventsHandler
+sealed class Run(bool reportFailures) : ITestRunEventsHandler
 {
+    private bool reportedFailure;
     public TestRunCompleteEventArgs? Complete { get; private set; }
     public int LaunchProcessWithDebuggerAttached(TestProcessStartInfo info) => throw new NotSupportedException();
-    public void HandleTestRunStatsChange(TestRunChangedEventArgs? change) {}
+    public void HandleTestRunStatsChange(TestRunChangedEventArgs? change)
+    {
+        if (!reportFailures || reportedFailure || change?.NewTestResults is null)
+            return;
+        foreach (var result in change.NewTestResults)
+        {
+            if (result.Outcome != TestOutcome.Failed)
+                continue;
+            reportedFailure = true;
+            Console.Error.WriteLine(result.DisplayName);
+            Console.Error.WriteLine(result.ErrorMessage);
+            Console.Error.WriteLine(result.ErrorStackTrace);
+        }
+    }
     public void HandleTestRunComplete(TestRunCompleteEventArgs complete, TestRunChangedEventArgs? last,
-        ICollection<AttachmentSet>? attachments, ICollection<string>? executors) => Complete = complete;
+        ICollection<AttachmentSet>? attachments, ICollection<string>? executors)
+    {
+        HandleTestRunStatsChange(last);
+        Complete = complete;
+    }
     public void HandleLogMessage(TestMessageLevel level, string? message) => Console.Error.WriteLine(message);
     public void HandleRawMessage(string message) {}
 }

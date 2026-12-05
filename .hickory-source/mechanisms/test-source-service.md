@@ -642,6 +642,45 @@ pub async fn run(
     .map_err(ApiError::unprocessable)?;
     if state.resource_root.check(state.index.root()).map_err(ApiError::conflict)?!=root_lease{return Err(ApiError::conflict("Workspace changed during source-test acquisition; no process was started."));}
     let (candidate, name) = select_saved_candidate(&scan, &request)?;
+    #[cfg(unix)]
+    if matches!(request.selection, Selection::NameFilter {})
+        && hick_plugins::dotnet_project_extension(&candidate.language).is_some()
+    {
+        let candidate_id = candidate.id.clone();
+        let candidate_name = candidate.name.clone();
+        let target_hash = candidate.target.hash.clone();
+        let fingerprint = scan.fingerprint.clone();
+        let admitted = tokio::task::spawn_blocking({
+            let root = state.index.root().to_path_buf();
+            let request = request.clone();
+            move || super::test_debug::admit(&root, &request)
+        }).await.map_err(|error| ApiError::internal(error.to_string()))??;
+        if !admitted.plan.available {
+            return Err(ApiError::unprocessable(admitted.plan.reason.unwrap_or_else(|| "The selected VSTest case is unavailable".into())));
+        }
+        let checked_sources = admitted.binding.checked_sources;
+        let workspace = admitted.launch.workspace.clone();
+        let prepared = crate::test_debug_sessions::prepare_vstest_run(admitted.launch).await
+            .map_err(|error| ApiError::unprocessable(format!("{error:#}")))?;
+        if state.resource_root.check(state.index.root()).map_err(ApiError::conflict)? != root_lease {
+            return Err(ApiError::conflict("Workspace changed before test launch; no test was started."));
+        }
+        let summary = super::launch_profiles::open_run(
+            &state, &prepared.profile, &workspace, &prepared.root, Some(prepared.scratch),
+            Some(prepared.profile.definition.name.clone()),
+        ).map_err(|error| ApiError::unprocessable(format!("{error:#}")))?;
+        let mut result = json!(summary);
+        result["version"] = json!(1);
+        result["analysis_fingerprint"] = json!(fingerprint);
+        result["candidate_id"] = json!(candidate_id);
+        result["candidate_name"] = json!(candidate_name);
+        result["selection"] = json!(request.selection);
+        result["source_hash"] = json!(target_hash);
+        result["source_checked_at_admission"] = json!(true);
+        result["source_frozen"] = json!(false);
+        result["checked_sources"] = json!(checked_sources);
+        return Ok(Json(result));
+    }
     let body = super::test_run::RunBody {
         path: candidate.target.path.clone(),
         name,
