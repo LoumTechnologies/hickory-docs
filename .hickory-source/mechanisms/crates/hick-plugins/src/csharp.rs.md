@@ -29,8 +29,11 @@ pub static PLUGIN: Plugin = Plugin {
         },
         Interface::ProjectMembers {
             edit: Some(ProjectMembershipEditor {
-                supports: |path| manifest_extension(path) == "slnx",
-                plan: edit_slnx_membership,
+                supports: |path| is_solution_extension(manifest_extension(path)),
+                plan: |path, source, member, operation| match manifest_extension(path) {
+                    "sln" => edit_sln_membership(path, source, member, operation),
+                    _ => edit_slnx_membership(path, source, member, operation),
+                },
             }),
             extensions: &["sln", "slnx", "csproj", "fsproj", "vbproj"],
             matches_name: |_| false,
@@ -506,6 +509,11 @@ The solution reader recognizes the two on-disk .NET solution formats.
 SLNX supplies project paths as XML attributes. SLN uses quoted project
 records, where a display name may contain a comma. Solution folders have no
 buildable project path and do not create entries in the physical member list.
+The legacy membership planner inserts a project block and its solution build
+mappings. A removal uses the entry's GUID to find the project block and its
+configuration, folder and dependency rows. It returns a draft plan without
+running MSBuild. The membership tests exercise CRLF and BOM preservation,
+a comma in the project name, unrelated configuration rows and stale reviews.
 An explicit Build uses the saved solution inspected by the editor. Confirm
 each listed project still has an ordinary file before handing the solution
 path to the SDK in a terminal. Read configuration and platform pairs from
@@ -1082,25 +1090,153 @@ fn solution_members(extension: &str, source: &str) -> anyhow::Result<Vec<String>
         "Expected a Visual Studio solution header"
     );
     source.lines().filter(|line| line.trim_start().starts_with("Project("))
-        .map(|line| {
-            let quoted = |text: &str| -> anyhow::Result<(String, String)> {
-                let (field, rest) = text.trim_start().strip_prefix('"')
-                    .and_then(|text| text.split_once('"'))
-                    .ok_or_else(|| anyhow::anyhow!("Malformed solution project field"))?;
-                Ok((field.to_owned(), rest.to_owned()))
-            };
-            let (_, fields) = line.split_once('=')
-                .ok_or_else(|| anyhow::anyhow!("Malformed solution project entry"))?;
-            let (_, remainder) = quoted(fields)?;
-            let path_field = remainder.trim_start().strip_prefix(',')
-                .ok_or_else(|| anyhow::anyhow!("A solution project has no path field"))?;
-            let (path, _) = quoted(path_field)?;
-            Ok(path)
-        })
+        .map(|line| sln_project_fields(line.trim()).map(|(path, _)| path.to_owned()))
         .filter(|result| result.as_ref().is_err() || result.as_ref().is_ok_and(|path| {
             path.rsplit_once('.').is_some_and(|(_, extension)| extension.to_ascii_lowercase().ends_with("proj"))
         }))
         .collect()
+}
+
+fn sln_project_fields(line: &str) -> anyhow::Result<(&str, &str)> {
+    use anyhow::Context;
+    fn quoted(text: &str) -> anyhow::Result<(&str, &str)> {
+        text.trim_start().strip_prefix('"').and_then(|text| text.split_once('"'))
+            .context("Malformed solution project field")
+    }
+    let (_, fields) = line.split_once('=').context("Malformed solution project entry")?;
+    let (_, rest) = quoted(fields)?;
+    let (path, rest) = quoted(rest.trim_start().strip_prefix(',').context("Missing solution project path")?)?;
+    let (id, _) = quoted(rest.trim_start().strip_prefix(',').context("Missing solution project identity")?)?;
+    Ok((path, id))
+}
+
+// Legacy solutions refer to project instances by GUID. Remove only the
+// matching block and known GUID-indexed rows, keeping the other bytes intact.
+fn edit_sln_membership(manifest: &Path, source: &str, member: &str, operation: ProjectMemberOperation)
+    -> anyhow::Result<String>
+{
+    use anyhow::Context;
+    use std::ops::Range;
+
+    let parent = manifest.parent().unwrap_or_else(|| Path::new(""));
+    let mut projects = Vec::new();
+    let mut project = None;
+    let mut global = None;
+    let mut global_end = None;
+    let mut configuration_end = None;
+    let mut section = "";
+    let mut lines = Vec::new();
+    let mut offset = 0;
+    for raw in source.split_inclusive('\n') {
+        let line = raw.trim();
+        let span = offset..offset + raw.len();
+        offset = span.end;
+        if line.starts_with("Project(") {
+            anyhow::ensure!(project.is_none() && global.is_none(), "Unexpected solution project block");
+            let (path, id) = sln_project_fields(line)?;
+            let guid = id.strip_prefix('{').and_then(|value| value.strip_suffix('}'));
+            anyhow::ensure!(guid.is_some_and(|value| value.len() == 36 && value.bytes().enumerate().all(|(index, byte)| {
+                if matches!(index, 8 | 13 | 18 | 23) { byte == b'-' } else { byte.is_ascii_hexdigit() }
+            })), "Invalid solution project identity");
+            project = Some((span.start, path, id));
+        } else if line == "EndProject" {
+            let (start, path, id) = project.take().context("Unexpected EndProject")?;
+            projects.push((start..span.end, path, id));
+        } else if line == "Global" {
+            anyhow::ensure!(global.is_none() && project.is_none(), "Unexpected Global section");
+            global = Some(span.start);
+        } else if line == "EndGlobal" {
+            anyhow::ensure!(global.is_some() && global_end.is_none() && section.is_empty(), "Unexpected EndGlobal");
+            global_end = Some(span.start);
+        } else if let Some((name, _)) = line.strip_prefix("GlobalSection(")
+            .or_else(|| line.strip_prefix("ProjectSection(")).and_then(|tail| tail.split_once(')')) {
+            anyhow::ensure!(section.is_empty(), "Overlapping solution sections");
+            section = name;
+        } else if matches!(line, "EndGlobalSection" | "EndProjectSection") {
+            if section == "ProjectConfigurationPlatforms" && line == "EndGlobalSection" {
+                anyhow::ensure!(configuration_end.replace(span.start).is_none(), "Duplicate project configuration section");
+            }
+            section = "";
+        } else if let Some((key, value)) = line.split_once('=') {
+            lines.push((span, section, key.trim(), value.trim()));
+        }
+    }
+    let end = global_end.context("Expected EndGlobal in the solution")?;
+    let start = global.context("Expected Global in the solution")?;
+    anyhow::ensure!(project.is_none() && section.is_empty() && start < end, "Incomplete solution block");
+
+    let is_member = |path: &str| path.rsplit_once('.').is_some_and(|(_, extension)| {
+        extension.to_ascii_lowercase().ends_with("proj")
+    });
+    let matching = projects.iter().filter(|(_, path, _)| {
+        is_member(path) && project_member_path(parent, path).is_ok_and(|path| path.eq_ignore_ascii_case(member))
+    }).collect::<Vec<_>>();
+    let mut revised = source.to_owned();
+    match operation {
+        ProjectMemberOperation::Add => {
+            use sha2::{Digest, Sha256};
+            let kind = match manifest_extension(Path::new(member)) {
+                "csproj" => "FAE04EC0-301F-11D3-BF4B-00C04F79EFBC",
+                "fsproj" => "F2A71F9B-5D33-465A-A702-920D77279786",
+                "vbproj" => "F184B08F-C81C-45F6-A57F-5ABD9991F28F",
+                _ => anyhow::bail!("Choose an existing C#, F#, or Visual Basic project manifest"),
+            };
+            anyhow::ensure!(matching.is_empty(), "The solution already lists this project");
+            let name = Path::new(member).file_stem().and_then(|stem| stem.to_str()).context("Invalid project name")?;
+            anyhow::ensure!(!member.contains('"') && !member.chars().any(char::is_control),
+                "This path cannot be quoted in a legacy solution");
+            let path = relative_solution_member(parent, member).replace('/', "\\");
+            let digest = format!("{:X}", Sha256::digest(member));
+            let id = format!("{{{}-{}-{}-{}-{}}}", &digest[..8], &digest[8..12], &digest[12..16],
+                &digest[16..20], &digest[20..32]);
+            anyhow::ensure!(!source.to_ascii_uppercase().contains(&id), "The generated project identity already exists");
+            let newline = if source.contains("\r\n") { "\r\n" } else { "\n" };
+            let mut mappings = String::new();
+            for row in solution_configurations("sln", source)? {
+                let identity = format!("{}|{}", row.configuration, row.platform);
+                let platform = match row.platform.as_str() { "x86" | "x64" => "Any CPU", platform => platform };
+                let target = format!("{}|{platform}", row.configuration);
+                for key in ["ActiveCfg", "Build.0"] {
+                    mappings.push_str(&format!("\t\t{id}.{identity}.{key} = {target}{newline}"));
+                }
+            }
+            if !mappings.is_empty() {
+                if let Some(at) = configuration_end {
+                    revised.insert_str(at, &mappings);
+                } else {
+                    revised.insert_str(end, &format!("\tGlobalSection(ProjectConfigurationPlatforms) = postSolution{newline}{mappings}\tEndGlobalSection{newline}"));
+                }
+            }
+            revised.insert_str(start, &format!("Project(\"{{{kind}}}\") = \"{name}\", \"{path}\", \"{id}\"{newline}EndProject{newline}"));
+        }
+        ProjectMemberOperation::Remove => {
+            let [(block, _, id)] = matching.as_slice() else {
+                anyhow::bail!("Expected exactly one matching solution project");
+            };
+            anyhow::ensure!(projects.iter().filter(|(_, _, candidate)| candidate.eq_ignore_ascii_case(id)).count() == 1,
+                "The solution repeats the selected project's identity");
+            let mut remove: Vec<Range<usize>> = vec![block.clone()];
+            for (span, section, key, value) in lines {
+                if block.contains(&span.start) { continue; }
+                let belongs_to_project = match section {
+                    "ProjectConfigurationPlatforms" => key.split_once('.').is_some_and(|(guid, _)| guid.eq_ignore_ascii_case(id)),
+                    "ProjectDependencies" | "NestedProjects" => key.eq_ignore_ascii_case(id) || value.eq_ignore_ascii_case(id),
+                    "SharedMSBuildProjectFiles" => key.split('*').any(|part| part.eq_ignore_ascii_case(id)),
+                    _ => false,
+                };
+                if belongs_to_project { remove.push(span); }
+            }
+            remove.sort_unstable_by_key(|span| std::cmp::Reverse(span.start));
+            for span in remove { revised.replace_range(span, ""); }
+        }
+    }
+    Ok(revised)
+}
+
+fn relative_solution_member(parent: &Path, member: &str) -> String {
+    let common = parent.iter().zip(Path::new(member).iter()).take_while(|(left, right)| left == right).count();
+    let tail = member.split('/').skip(common).collect::<Vec<_>>().join("/");
+    format!("{}{tail}", "../".repeat(parent.iter().count() - common))
 }
 
 // Use XML ranges so unrelated solution settings, comments and folder
@@ -1126,10 +1262,7 @@ fn edit_slnx_membership(manifest: &Path, source: &str, member: &str, operation: 
             anyhow::ensure!(matching.is_empty(), "The solution already lists this project");
             anyhow::ensure!(matches!(manifest_extension(Path::new(member)), "csproj" | "fsproj" | "vbproj"),
                 "Choose an existing C#, F#, or Visual Basic project manifest");
-            let common = parent.iter().zip(Path::new(member).iter()).take_while(|(left, right)| left == right).count();
-            let tail = Path::new(member).iter().skip(common).map(|part| part.to_str().context("Invalid project path"))
-                .collect::<anyhow::Result<Vec<_>>>()?.join("/");
-            let relative = format!("{}{tail}", "../".repeat(parent.iter().count() - common));
+            let relative = relative_solution_member(parent, member);
             let escaped = relative.replace('&', "&amp;").replace('<', "&lt;").replace('"', "&quot;");
             let newline = if text.contains("\r\n") { "\r\n" } else { "\n" };
             let entry = format!("  <Project Path=\"{escaped}\" />{newline}");
@@ -1642,6 +1775,57 @@ EndGlobalSection
         assert_eq!(clean.argv, ["dotnet", "clean", "--nologo", root.join(manifest).to_str().unwrap()]);
         std::fs::write(root.join(manifest), format!("{source}\n")).unwrap();
         assert!(crate::project_members_build(&root, manifest, &reading.manifest_hash, None).is_err());
+    }
+
+    #[test]
+    fn sln_membership_edit_preserves_other_projects_and_solution_settings() {
+        use crate::{project_membership, project_membership_edit, ProjectMemberOperation};
+        use std::path::Path;
+
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path();
+        let solution = Path::new("solutions/App.sln");
+        let member = "tools/More, Tools.fsproj";
+        let old = "{2F816204-A120-43E8-A24C-C77F722D09C1}";
+        let keep = "{0A7183FB-04B3-4F45-B69F-DAB9B56AB054}";
+        std::fs::create_dir_all(root.join("solutions")).unwrap();
+        std::fs::create_dir_all(root.join("tools")).unwrap();
+        std::fs::write(root.join(member), "<Project />").unwrap();
+        let source = format!(concat!(
+            "\u{feff}Microsoft Visual Studio Solution File, Format Version 12.00\n",
+            "# keep this comment\n",
+            "Project(\"{{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}}\") = \"App\", \"App.csproj\", \"{0}\"\n",
+            "\tProjectSection(ProjectDependencies) = postProject\n\t\t{1} = {1}\n\tEndProjectSection\nEndProject\n",
+            "Project(\"{{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}}\") = \"Old\", \"Old.csproj\", \"{1}\"\nEndProject\n",
+            "Global\n",
+            "\tGlobalSection(SolutionConfigurationPlatforms) = preSolution\n\t\tRelease|x64 = Release|x64\n\tEndGlobalSection\n",
+            "\tGlobalSection(ProjectConfigurationPlatforms) = postSolution\n\t\t{0}.Release|x64.Build.0 = Release|Any CPU\n",
+            "\t\t{1}.Release|x64.Build.0 = Release|Any CPU\n\tEndGlobalSection\n",
+            "\tGlobalSection(NestedProjects) = preSolution\n\t\t{1} = {{FOLDER}}\n\tEndGlobalSection\nEndGlobal\n",
+        ), keep, old).replace('\n', "\r\n");
+        std::fs::write(root.join(solution), &source).unwrap();
+        let reading = project_membership(root, solution).unwrap();
+        assert!(reading.can_edit_members);
+        let (before, added) = project_membership_edit(root, solution, &reading.manifest_hash,
+            member, ProjectMemberOperation::Add).unwrap();
+        assert_eq!(before, source);
+        assert!(added.contains(r#""More, Tools", "..\tools\More, Tools.fsproj""#));
+        assert!(added.contains(".Release|x64.ActiveCfg = Release|Any CPU\r\n"));
+        assert!(added.starts_with('\u{feff}'));
+        assert_eq!(std::fs::read_to_string(root.join(solution)).unwrap(), source);
+
+        std::fs::write(root.join(solution), &added).unwrap();
+        let old_path = "solutions/Old.csproj";
+        assert!(project_membership_edit(root, solution, &reading.manifest_hash,
+            old_path, ProjectMemberOperation::Remove).is_err());
+        let hash = project_membership(root, solution).unwrap().manifest_hash;
+        let (_, removed) = project_membership_edit(root, solution, &hash,
+            old_path, ProjectMemberOperation::Remove).unwrap();
+        assert!(!removed.contains(old));
+        assert!(removed.contains(&format!("{keep}.Release|x64.Build.0 = Release|Any CPU\r\n")));
+        assert!(removed.contains("# keep this comment\r\n"));
+        assert!(removed.contains("More, Tools.fsproj"));
+        assert_eq!(std::fs::read_to_string(root.join(solution)).unwrap(), added);
     }
 
     #[test]

@@ -2098,7 +2098,7 @@ fingerprint and an optional saved configuration. The row retains an outstanding
 build across dismissal and adopts the returned Terminal only in the original
 workspace.
 
-Membership planning uses the saved SLNX fingerprint even when the solution
+Membership planning uses the saved solution fingerprint even when the solution
 is empty and has no build action. Dismissing Projects cancels preparation.
 Only an acquired editor with the exact saved preimage can enter source review,
 where Apply creates a draft and the ordinary guarded Save writes the file.

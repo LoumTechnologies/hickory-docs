@@ -2870,7 +2870,7 @@ Solutions use the same Files row pattern for provider-owned project membership.
 Open only listed workspace files and submit the inspected hash and selected
 configuration to Build. A confirmed process opens in the existing Terminal.
 
-Membership planning uses the saved SLNX fingerprint even when the solution
+Membership planning uses the saved solution fingerprint even when the solution
 is empty and has no build action. Dismissing Projects cancels preparation.
 Only an acquired editor with the exact saved preimage can enter source review,
 where Apply creates a draft and the ordinary guarded Save writes the file.
