@@ -776,10 +776,21 @@ pub struct BuildDiagnostic {
     pub message: String,
 }
 
+#[derive(Debug, Clone, Copy, Default, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProjectBuildOperation {
+    #[default]
+    Build,
+    Rebuild,
+}
+
+type BuildManifestCommand = fn(&Path, &Path, &str, Option<&ProjectBuildConfiguration>) -> anyhow::Result<ManifestCommand>;
+
 #[derive(Debug, Clone, Copy)]
 pub struct ProjectMembershipBuild {
     pub configurations: fn(&str, &str) -> anyhow::Result<Vec<ProjectBuildConfiguration>>,
-    pub command: fn(&Path, &Path, &str, Option<&ProjectBuildConfiguration>) -> anyhow::Result<ManifestCommand>,
+    pub command: BuildManifestCommand,
+    pub rebuild: Option<BuildManifestCommand>,
     pub diagnostics: fn(&str) -> Vec<BuildDiagnostic>,
     pub source_extensions: &'static [&'static str],
 }
@@ -788,6 +799,7 @@ pub struct ProjectMembership {
     pub members: Vec<String>,
     pub manifest_hash: String,
     pub can_build: bool,
+    pub can_rebuild: bool,
     pub configurations: Vec<ProjectBuildConfiguration>,
 }
 
@@ -817,6 +829,7 @@ fn read_project_membership(root: &Path, relative: &Path, source: &str) -> anyhow
         members: normalized.into_iter().collect(),
         manifest_hash: format!("{:x}", Sha256::digest(source.as_bytes())),
         can_build: build.is_some(),
+        can_rebuild: build.is_some_and(|build| build.rebuild.is_some()),
         configurations: match build {
             Some(build) => (build.configurations)(extension, source)?,
             None => Vec::new(),
@@ -878,6 +891,13 @@ fn membership_provider(path: &Path) -> anyhow::Result<(MembershipReader, Option<
 pub fn project_members_build(
     root: &Path, manifest: &Path, expected_hash: &str, configuration: Option<&ProjectBuildConfiguration>,
 ) -> anyhow::Result<ManifestCommand> {
+    project_members_build_operation(root, manifest, expected_hash, configuration, ProjectBuildOperation::Build)
+}
+
+pub fn project_members_build_operation(
+    root: &Path, manifest: &Path, expected_hash: &str, configuration: Option<&ProjectBuildConfiguration>,
+    operation: ProjectBuildOperation,
+) -> anyhow::Result<ManifestCommand> {
     let root = root.canonicalize()?;
     let (relative, source) = read_project_manifest(&root, manifest)?;
     let inventory = read_project_membership(&root, &relative, &source)?;
@@ -893,8 +913,13 @@ pub fn project_members_build(
     }
     let (_, command) = membership_provider(&relative)?;
     let build = command.ok_or_else(|| anyhow::anyhow!("The manifest provider does not offer Build"))?;
+    let plan = match operation {
+        ProjectBuildOperation::Build => build.command,
+        ProjectBuildOperation::Rebuild => build.rebuild
+            .ok_or_else(|| anyhow::anyhow!("The manifest provider does not offer Rebuild"))?,
+    };
     let path = root.join(relative);
-    let command = (build.command)(&root, &path, &source, configuration)?;
+    let command = plan(&root, &path, &source, configuration)?;
     anyhow::ensure!(!command.argv.is_empty() && command.cwd.starts_with(&root)
         && command.cwd.is_dir() && command.cwd.canonicalize()? == command.cwd,
         "Build must use a command and an ordinary working directory inside the workspace");

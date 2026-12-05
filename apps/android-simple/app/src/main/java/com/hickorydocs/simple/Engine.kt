@@ -124,6 +124,7 @@ data class NativeProjectMembership(
     val members: List<String>,
     val configurations: List<NativeBuildConfiguration>,
     val buildHash: String?,
+    val canRebuild: Boolean = false,
 )
 
 data class NativeBuildDiagnostic(
@@ -320,15 +321,18 @@ class Engine(address: String) {
         val configurations = wire.optJSONArray("configurations")?.objects().orEmpty().map {
             NativeBuildConfiguration(it.getString("configuration"), it.getString("platform"), it.optional("framework"))
         }
-        return NativeProjectMembership((0 until members.length()).map(members::getString), configurations, hash)
+        return NativeProjectMembership((0 until members.length()).map(members::getString), configurations, hash,
+            wire.opt("can_rebuild") == true)
     }
 
     suspend fun buildProjectMembers(path: String, workspace: String, reading: NativeProjectMembership,
-                                    configuration: NativeBuildConfiguration?): String {
+                                    configuration: NativeBuildConfiguration?, rebuild: Boolean = false): String {
         check(sourceWorkspaceID == workspace) { "The workspace changed. Reopen Projects." }
         check(configuration == null || configuration in reading.configurations) { "Choose a saved solution configuration." }
         val hash = checkNotNull(reading.buildHash) { "Build is unavailable for this saved manifest." }
+        check(!rebuild || reading.canRebuild) { "Rebuild is unavailable for this saved manifest." }
         val body = JSONObject().put("manifest", path).put("workspace_id", workspace).put("manifest_hash", hash)
+        if (rebuild) body.put("operation", "rebuild")
         if (configuration != null) body.put("configuration", JSONObject()
             .put("configuration", configuration.configuration).put("platform", configuration.platform)
             .put("framework", configuration.framework))

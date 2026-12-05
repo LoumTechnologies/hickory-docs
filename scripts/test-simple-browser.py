@@ -553,14 +553,23 @@ def standalone_build_fixture(folder):
     </Project>""")
 
 
-def standalone_build_acceptance(driver, folder):
+def standalone_build_acceptance(driver, folder, *, rebuild=False):
+    library = folder / "lib/bin/Checked/net10.0/Lib.dll"
+    previous_build = None
+    if rebuild:
+        subprocess.run(["dotnet", "build", "--nologo", "-p:Configuration=Checked", "-p:Platform=AnyCPU", "Lib.csproj"],
+                       cwd=folder / "lib", check=True)
+        previous_build = library.stat().st_mtime_ns
     artifacts = os.environ.get("HICKORY_SIMPLE_RICH_ARTIFACTS")
     if artifacts:
         artifacts = str(Path(artifacts).resolve())
         Path(artifacts).mkdir(parents=True, exist_ok=True)
     try:
-        driver.act("standalone-project-build", url=driver.url, artifacts=artifacts)
-        assert (folder / "lib/bin/Checked/net10.0/Lib.dll").stat().st_size > 0
+        driver.act("standalone-project-build", url=driver.url, artifacts=artifacts, rebuild=rebuild)
+        artifact = library.stat()
+        assert artifact.st_size > 0
+        if previous_build is not None:
+            assert artifact.st_mtime_ns > previous_build
         assert not (folder / "obj/Checked/net10.0-browser").exists()
         assert (folder / "Source.cs").read_text() == STANDALONE_BUILD_SOURCE
     except Exception:
@@ -1617,7 +1626,7 @@ if __name__ == "__main__":
         table_source = table_source.replace('order = table("Order")', f'from pathlib import Path\nPath({str(folder / "table-producer-ran")!r}).write_text("ran")\norder = table("Order")')
         (folder / "tables.md").write_text(table_source)
         (folder / "notes.txt").write_text("before")
-        if "--standalone-build-only" in sys.argv:
+        if {"--standalone-build-only", "--standalone-rebuild-only"}.intersection(sys.argv):
             standalone_build_fixture(folder)
         package_fixture = None
         if "--npm-packages-only" in sys.argv:
@@ -1975,9 +1984,10 @@ raise RuntimeError('wrong assistant fence')
             elif "--workspace-analysis-only" in sys.argv:
                 workspace_analysis_acceptance(driver,folder)
                 print("Browser: workspace acquisition, unopened-source diagnostics, unchanged active editor/draft/geometry, floating Edit menu report and unchanged disk passed")
-            elif "--standalone-build-only" in sys.argv:
-                standalone_build_acceptance(driver, folder)
-                print("Browser: standalone .NET Build, configured project reference, compiler caret and dirty-source refusal passed")
+            elif {"--standalone-build-only", "--standalone-rebuild-only"}.intersection(sys.argv):
+                rebuild = "--standalone-rebuild-only" in sys.argv
+                standalone_build_acceptance(driver, folder, rebuild=rebuild)
+                print(f"Browser: standalone .NET {'Rebuild' if rebuild else 'Build'}, configured project reference, compiler caret and dirty-source refusal passed")
             elif "--problems-only" in sys.argv:
                 problems_acceptance(driver, folder)
                 print("Browser: source-hash-bound provider Problems, precise next-problem navigation, Edit menu access, stationary geometry, retained draft and unchanged disk passed")

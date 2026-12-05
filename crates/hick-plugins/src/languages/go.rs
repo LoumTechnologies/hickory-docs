@@ -14,6 +14,7 @@ pub static PLUGIN: Plugin = Plugin {
             build: Some(ProjectMembershipBuild {
                 configurations: |_, _| Ok(Vec::new()),
                 command: go_project_build,
+                rebuild: None,
                 diagnostics: go_build_diagnostics,
                 source_extensions: &["go"],
             }),

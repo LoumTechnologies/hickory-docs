@@ -119,13 +119,14 @@ final class ParityTests: XCTestCase {
     func testStandaloneBuildRequestKeepsTheInspectedFramework() throws {
         let hash = String(repeating: "a", count: 64)
         let wire = Data("""
-        {"workspace_id":"current","manifest_hash":"\(hash)","can_build":true,"members":["App.csproj"],
+        {"workspace_id":"current","manifest_hash":"\(hash)","can_build":true,"can_rebuild":true,"members":["App.csproj"],
          "configurations":[{"configuration":"Release","platform":"AnyCPU","framework":"net10.0"}]}
         """.utf8)
         let reading = try JSONDecoder().decode(NativeProjectMembership.self, from: wire)
         let selection = try XCTUnwrap(reading.configurations?.first)
         XCTAssertEqual(selection.label, "Release · AnyCPU · net10.0")
-        let body = try reading.buildRequest(manifest: "App.csproj", workspace: "current", selection: selection)
+        let body = try reading.buildRequest(manifest: "App.csproj", workspace: "current", selection: selection, rebuild: true)
+        XCTAssertEqual(body["operation"] as? String, "rebuild")
         XCTAssertEqual(body["configuration"] as? [String: String],
                        ["configuration": "Release", "platform": "AnyCPU", "framework": "net10.0"])
         XCTAssertThrowsError(try reading.buildRequest(manifest: "App.csproj", workspace: "current",

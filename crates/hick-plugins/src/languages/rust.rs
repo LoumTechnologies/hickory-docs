@@ -19,6 +19,7 @@ pub static PLUGIN: Plugin = Plugin {
             build: Some(ProjectMembershipBuild {
                 configurations: |_, _| Ok(Vec::new()),
                 command: cargo_manifest_build,
+                rebuild: None,
                 diagnostics: cargo_build_diagnostics,
                 source_extensions: &["rs"],
             }),

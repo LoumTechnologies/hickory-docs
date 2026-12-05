@@ -2729,32 +2729,35 @@ private fun specificationCoverage(raw: org.json.JSONObject): SpecificationCovera
                                 }
                             }
                         }
-                        TextButton(enabled = !building && !attempted && saved(), onClick = {
-                            if (building || attempted || !saved()) return@TextButton
-                            building = true
-                            attempted = true
-                            failure = null
-                            val configuration = selection
-                            scope.launch {
-                                try {
-                                    if (!current() || !saved()) return@launch
-                                    val id = engine.buildProjectMembers(node.path, identity, result, configuration)
-                                    if (current()) {
-                                        workspace.terminal.id = id
-                                        workspace.terminal.error = ""
-                                        workspace.watchBuild(engine, identity, node.path, id)
-                                        workspace.show("terminal")
-                                        open = false
+                        val operations = if (result.canRebuild) listOf(false, true) else listOf(false)
+                        operations.forEach { rebuild ->
+                            TextButton(enabled = !building && !attempted && saved(), onClick = {
+                                if (building || attempted || !saved()) return@TextButton
+                                building = true
+                                attempted = true
+                                failure = null
+                                val configuration = selection
+                                scope.launch {
+                                    try {
+                                        if (!current() || !saved()) return@launch
+                                        val id = engine.buildProjectMembers(node.path, identity, result, configuration, rebuild)
+                                        if (current()) {
+                                            workspace.terminal.id = id
+                                            workspace.terminal.error = ""
+                                            workspace.watchBuild(engine, identity, node.path, id)
+                                            workspace.show("terminal")
+                                            open = false
+                                        }
+                                    } catch (error: kotlinx.coroutines.CancellationException) {
+                                        throw error
+                                    } catch (error: Exception) {
+                                        if (current()) failure = error.message ?: "Could not confirm solution build."
+                                    } finally {
+                                        building = false
                                     }
-                                } catch (error: kotlinx.coroutines.CancellationException) {
-                                    throw error
-                                } catch (error: Exception) {
-                                    if (current()) failure = error.message ?: "Could not confirm solution build."
-                                } finally {
-                                    building = false
                                 }
-                            }
-                        }) { Text(if (building) "Starting build…" else "Build") }
+                            }) { Text(if (rebuild) "Rebuild" else if (building) "Starting build…" else "Build") }
+                        }
                         if (!saved()) Text("Save the manifest before building.", fontSize = 12.sp)
                     }
                     failure?.let { Text(it, fontSize = 12.sp) }

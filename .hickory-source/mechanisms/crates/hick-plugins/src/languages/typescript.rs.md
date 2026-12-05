@@ -50,6 +50,7 @@ pub static PLUGIN: Plugin = Plugin {
             build: Some(ProjectMembershipBuild {
                 configurations: |_, _| Ok(Vec::new()),
                 command: typescript_project_build,
+                rebuild: None,
                 diagnostics: typescript_build_diagnostics,
                 source_extensions: &["ts", "tsx", "mts", "cts", "js", "jsx", "mjs", "cjs"],
             }),

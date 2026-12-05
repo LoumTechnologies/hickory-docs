@@ -32,6 +32,7 @@ pub static PLUGIN: Plugin = Plugin {
             build: Some(ProjectMembershipBuild {
                 configurations: cmake_build_configurations,
                 command: cmake_project_build,
+                rebuild: None,
                 diagnostics: cmake_build_diagnostics,
                 source_extensions: &["c", "C", "cc", "cpp", "cxx", "h", "hh", "hpp", "hxx", "inl", "ixx", "cppm"],
             }),
@@ -166,6 +167,9 @@ mod tests {
         let default = project_members_build(&root, manifest, &reading.manifest_hash, None).unwrap();
         assert_eq!(default.cwd, root);
         assert_eq!(default.argv, ["cmake", "--workflow", "--preset", "debug build"]);
+        assert!(!reading.can_rebuild);
+        assert!(project_members_build_operation(&root, manifest, &reading.manifest_hash,
+            None, ProjectBuildOperation::Rebuild).err().unwrap().to_string().contains("does not offer Rebuild"));
         let release = project_members_build(&root, manifest, &reading.manifest_hash, reading.configurations.get(1)).unwrap();
         assert_eq!(release.argv, ["cmake", "--workflow", "--preset", "release"]);
         std::fs::write(root.join(manifest), format!("{PRESETS}\n")).unwrap();

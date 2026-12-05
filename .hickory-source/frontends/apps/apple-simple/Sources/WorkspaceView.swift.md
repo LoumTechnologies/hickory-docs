@@ -2184,7 +2184,7 @@ private struct FileProjectsButton: View {
             }
     }
 
-    @MainActor private func build(_ reading: NativeProjectMembership, _ selection: NativeProjectMembership.Configuration?) {
+    @MainActor private func build(_ reading: NativeProjectMembership, _ selection: NativeProjectMembership.Configuration?, _ rebuild: Bool) {
         guard !building, !attempted, saved, let engine = workspace.engine,
               let identity = workspace.sourceWorkspaceID, exactUTF8(reading.workspace_id, identity) else { return }
         let epoch = workspace.sourceNavigationEpoch
@@ -2200,7 +2200,7 @@ private struct FileProjectsButton: View {
             guard current(), saved else { return }
             do {
                 let id = try await engine.buildProjectMembers(node.path, workspace: identity, reading: reading,
-                                                              configuration: selection)
+                                                              configuration: selection, rebuild: rebuild)
                 guard current() else { return }
                 workspace.terminal.id = id
                 workspace.terminal.error = ""
@@ -2221,7 +2221,7 @@ private struct FileProjectReading: View {
     let building: Bool
     let attempted: Bool
     let buildError: String?
-    let build: @MainActor (NativeProjectMembership, NativeProjectMembership.Configuration?) -> Void
+    let build: @MainActor (NativeProjectMembership, NativeProjectMembership.Configuration?, Bool) -> Void
     let close: () -> Void
     @State private var reading: NativeProjectMembership?
     @State private var failure: String?
@@ -2263,8 +2263,12 @@ private struct FileProjectReading: View {
                         }
                         .disabled(building)
                     }
-                    Button(building ? "Starting build…" : "Build") { build(reading, selection) }
+                    Button(building ? "Starting build…" : "Build") { build(reading, selection, false) }
                         .disabled(building || attempted || !saved)
+                    if reading.can_rebuild == true {
+                        Button("Rebuild") { build(reading, selection, true) }
+                            .disabled(building || attempted || !saved)
+                    }
                     if !saved { Text("Save the manifest before building.").font(.caption) }
                     if let buildError { Text(buildError).font(.caption) }
                 }

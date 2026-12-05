@@ -176,7 +176,7 @@ class ParityTest {
             ]}""")
         }
         server.createContext("/api/project-members") {
-            respond(it, """{"workspace_id":"$workspace","manifest_hash":"$hash","can_build":true,
+            respond(it, """{"workspace_id":"$workspace","manifest_hash":"$hash","can_build":true,"can_rebuild":true,
                 "members":["nested/App.csproj"],"configurations":[{"configuration":"Release","platform":"Any CPU"},{"configuration":"Release","platform":"Any CPU","framework":"net10.0"}]}""")
         }
         server.createContext("/api/project-members/build") {
@@ -206,6 +206,15 @@ class ParityTest {
             assertEquals("Release · Any CPU · net10.0", selected.label)
             assertEquals(terminal, engine.buildProjectMembers(manifest, workspace, reading, selected))
             assertEquals("net10.0", posts.remove().getJSONObject("configuration").getString("framework"))
+            assertTrue(reading.canRebuild)
+            assertEquals(terminal, engine.buildProjectMembers(manifest, workspace, reading, selected, rebuild = true))
+            val rebuild = posts.remove()
+            assertEquals("rebuild", rebuild.getString("operation"))
+            assertEquals("net10.0", rebuild.getJSONObject("configuration").getString("framework"))
+            assertTrue(runCatching {
+                engine.buildProjectMembers(manifest, workspace, reading.copy(canRebuild = false), selected, rebuild = true)
+            }.isFailure)
+            assertTrue(posts.isEmpty())
             assertEquals(terminal, engine.buildProjectMembers(manifest, workspace, reading, null))
             assertTrue(!posts.remove().has("configuration"))
         } finally {

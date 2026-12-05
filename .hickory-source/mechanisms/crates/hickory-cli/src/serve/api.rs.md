@@ -918,7 +918,7 @@ pub async fn project_members(
     Ok(Json(json!({
         "workspace_id": workspace, "members": reading.members,
         "manifest_hash": reading.manifest_hash, "can_build": reading.can_build,
-        "configurations": reading.configurations,
+        "configurations": reading.configurations, "can_rebuild": reading.can_rebuild,
     })))
 }
 
@@ -987,6 +987,8 @@ pub struct SolutionBuildRequest {
     workspace_id: String,
     manifest_hash: String,
     configuration: Option<hick_plugins::ProjectBuildConfiguration>,
+    #[serde(default)]
+    operation: hick_plugins::ProjectBuildOperation,
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -1113,8 +1115,12 @@ pub async fn build_project_members(
     let terminals = state.terminals.clone();
     let manifest = guard.manifest.clone();
     let workspace_id = guard.workspace_id.clone();
-    let result = start_manifest_command(state, guard, "Build", |root, manifest, hash| {
-        hick_plugins::project_members_build(root, manifest, hash, request.configuration.as_ref())
+    let title = match request.operation {
+        hick_plugins::ProjectBuildOperation::Build => "Build",
+        hick_plugins::ProjectBuildOperation::Rebuild => "Rebuild",
+    };
+    let result = start_manifest_command(state, guard, title, |root, manifest, hash| {
+        hick_plugins::project_members_build_operation(root, manifest, hash, request.configuration.as_ref(), request.operation)
     })?;
     if let Some(id) = result.0["id"].as_str() {
         let mut store = store.lock().expect("build source lock");

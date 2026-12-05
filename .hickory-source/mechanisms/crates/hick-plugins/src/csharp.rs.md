@@ -40,7 +40,8 @@ pub static PLUGIN: Plugin = Plugin {
                     if is_solution_extension(extension) { solution_configurations(extension, source) }
                     else { managed_project_configurations(extension, source) }
                 },
-                command: build_managed_project_command,
+                command: |root, path, source, configuration| build_managed_project_command(root, path, source, configuration, false),
+                rebuild: Some(|root, path, source, configuration| build_managed_project_command(root, path, source, configuration, true)),
                 diagnostics: solution_build_diagnostics,
                 source_extensions: &["cs", "fs", "vb", "razor"],
             }),
@@ -855,12 +856,12 @@ fn managed_project_members(path: &Path, source: &str) -> anyhow::Result<Vec<Stri
 }
 
 fn build_managed_project_command(
-    root: &Path, path: &Path, source: &str, configuration: Option<&ProjectBuildConfiguration>,
+    root: &Path, path: &Path, source: &str, configuration: Option<&ProjectBuildConfiguration>, rebuild: bool,
 ) -> anyhow::Result<ManifestCommand> {
     if !is_solution_extension(manifest_extension(path)) {
         check_project_build_members(root, path, source, |_, _, source| managed_project_references(source))?;
     }
-    build_dotnet_manifest(path, configuration)
+    build_dotnet_manifest(path, configuration, rebuild)
 }
 
 fn solution_build_diagnostics(output: &str) -> Vec<BuildDiagnostic> {
@@ -890,8 +891,9 @@ fn solution_build_diagnostics(output: &str) -> Vec<BuildDiagnostic> {
     rows
 }
 
-fn build_dotnet_manifest(path: &Path, configuration: Option<&ProjectBuildConfiguration>) -> anyhow::Result<ManifestCommand> {
+fn build_dotnet_manifest(path: &Path, configuration: Option<&ProjectBuildConfiguration>, rebuild: bool) -> anyhow::Result<ManifestCommand> {
     let mut argv = ["dotnet", "build", "--nologo"].map(str::to_owned).to_vec();
+    if rebuild { argv.push("--no-incremental".into()); }
     if let Some(choice) = configuration {
         // Property switches keep spaces in the chosen platform in one argv
         // item and avoid the dotnet -c short flag's option parsing.
@@ -1234,6 +1236,12 @@ mod source_scope_tests {
         let browser = reading.configurations.iter().find(|choice| choice.framework.as_deref() == Some("net10.0-browser")).unwrap();
         let build = crate::project_members_build(&root, manifest, &reading.manifest_hash, Some(browser)).unwrap();
         assert!(build.argv.windows(2).any(|args| args == ["--framework", "net10.0-browser"]));
+        assert!(!build.argv.iter().any(|argument| argument == "--no-incremental"));
+        assert!(reading.can_rebuild);
+        let rebuild = crate::project_members_build_operation(&root, manifest, &reading.manifest_hash,
+            Some(browser), crate::ProjectBuildOperation::Rebuild).unwrap();
+        assert_eq!(rebuild.argv[3], "--no-incremental");
+        assert!(rebuild.argv.windows(2).any(|args| args == ["--framework", "net10.0-browser"]));
         let unoffered = crate::ProjectBuildConfiguration { framework: Some("net8.0".into()), ..browser.clone() };
         assert!(crate::project_members_build(&root, manifest, &reading.manifest_hash, Some(&unoffered)).is_err());
         std::fs::write(root.join(manifest), source.replace(";net10.0-browser", "")).unwrap();
@@ -1339,6 +1347,10 @@ EndGlobalSection
         let command = crate::project_members_build(&root, manifest, &reading.manifest_hash, None).unwrap();
         assert_eq!(command.cwd, root);
         assert_eq!(command.argv, ["dotnet", "build", "--nologo", root.join(manifest).to_str().unwrap()]);
+        assert!(reading.can_rebuild);
+        let rebuild = crate::project_members_build_operation(&root, manifest, &reading.manifest_hash,
+            None, crate::ProjectBuildOperation::Rebuild).unwrap();
+        assert_eq!(rebuild.argv, ["dotnet", "build", "--nologo", "--no-incremental", root.join(manifest).to_str().unwrap()]);
         std::fs::write(root.join(manifest), format!("{source}\n")).unwrap();
         assert!(crate::project_members_build(&root, manifest, &reading.manifest_hash, None).is_err());
     }

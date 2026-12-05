@@ -1687,12 +1687,15 @@ try {
           const configuration = page.getByRole("combobox", { name: "Build configuration" });
           await expect(configuration.getByRole("option", { name: "Checked · AnyCPU", exact: true })).toHaveCount(1);
           await configuration.selectOption({ label: "Checked · AnyCPU · net10.0" });
+          const operation = request.rebuild ? "Rebuild" : "Build";
           const [response] = await Promise.all([
             page.waitForResponse(response => new URL(response.url()).pathname === "/api/project-members/build"
               && response.request().method() === "POST"),
-            page.getByRole("button", { name: "Build", exact: true }).click(),
+            page.getByRole("button", { name: operation, exact: true }).click(),
           ]);
           if (!response.ok()) throw new Error(await response.text());
+          expect(response.request().postDataJSON().operation).toBe(request.rebuild ? "rebuild" : undefined);
+          expect((await response.json()).title).toBe(`${operation} · App.csproj`);
           expect(response.request().postDataJSON().configuration).toEqual({configuration: "Checked", platform: "AnyCPU", framework: "net10.0"});
           const showProblems = async () => {
             await page.locator("nav").getByText("Edit", { exact: true }).click();

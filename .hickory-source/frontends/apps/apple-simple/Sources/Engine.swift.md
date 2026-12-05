@@ -196,6 +196,7 @@ struct NativeProjectMembership: Decodable {
     let configurations: [Configuration]?
     let manifest_hash: String?
     let can_build: Bool?
+    let can_rebuild: Bool?
 
     var buildHash: String? {
         guard can_build == true, let manifest_hash, manifest_hash.utf8.count == 64,
@@ -203,11 +204,15 @@ struct NativeProjectMembership: Decodable {
         return manifest_hash
     }
 
-    func buildRequest(manifest: String, workspace: String, selection: Configuration?) throws -> [String: Any] {
+    func buildRequest(manifest: String, workspace: String, selection: Configuration?, rebuild: Bool = false) throws -> [String: Any] {
         guard exactUTF8(workspace_id, workspace), let buildHash else {
             throw EngineError(message: "The saved solution or workspace changed. Reopen Projects.")
         }
         var body: [String: Any] = ["manifest": manifest, "workspace_id": workspace, "manifest_hash": buildHash]
+        if rebuild {
+            guard can_rebuild == true else { throw EngineError(message: "Rebuild is unavailable for this saved manifest.") }
+            body["operation"] = "rebuild"
+        }
         if let selection {
             guard configurations?.contains(selection) == true else {
                 throw EngineError(message: "Choose a saved solution configuration.")
@@ -429,8 +434,8 @@ Save requests carry the exact baseline from the original read. Agent sends selec
     }
 
     func buildProjectMembers(_ path: String, workspace: String, reading: NativeProjectMembership,
-                             configuration: NativeProjectMembership.Configuration?) async throws -> String {
-        let body = try reading.buildRequest(manifest: path, workspace: workspace, selection: configuration)
+                             configuration: NativeProjectMembership.Configuration?, rebuild: Bool = false) async throws -> String {
+        let body = try reading.buildRequest(manifest: path, workspace: workspace, selection: configuration, rebuild: rebuild)
         let terminal: TerminalOpened = try await request("POST", "/api/project-members/build", body: body)
         guard terminal.id.utf8.count == 37,
               terminal.id.range(of: "^term-[0-9a-f]{32}$", options: .regularExpression) != nil else {
