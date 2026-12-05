@@ -7,6 +7,7 @@ pub static PLUGIN: Plugin = Plugin {
         Interface::Project {
             markers: &["build.gradle.kts"],
         },
+        super::java::GRADLE_TEST_RUNNER,
         Interface::Syntax {
             file_names: &[],
             extensions: &[

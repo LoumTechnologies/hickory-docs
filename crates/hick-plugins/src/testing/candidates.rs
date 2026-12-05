@@ -73,10 +73,21 @@ fn finish(
         notices,
     })
 }
-fn syntax(language: &str, source: &str, extract: Extractor) -> Result<CandidateScan, String> {
+fn parse_candidate_tree(source: &str, grammar: &tree_sitter::Language) -> Result<tree_sitter::Tree, String> {
     if source.len() > 2 * 1024 * 1024 {
         return Err("Source test analysis supports up to 2 MiB. Use project runner discovery for this file.".into());
     }
+    let mut parser = Parser::new();
+    parser
+        .set_language(grammar)
+        .map_err(|e| format!("Source grammar unavailable: {e}. Reinstall language support."))?;
+    #[allow(deprecated)]
+    parser.set_timeout_micros(1_000_000);
+    parser
+        .parse(source, None)
+        .ok_or_else(|| "Source test analysis timed out. Use runner discovery or narrow the file.".into())
+}
+fn syntax(language: &str, source: &str, extract: Extractor) -> Result<CandidateScan, String> {
     let Some(crate::Interface::Structure { grammar, .. }) =
         crate::registry().interface(language, crate::InterfaceKind::Structure)
     else {
@@ -86,15 +97,7 @@ fn syntax(language: &str, source: &str, extract: Extractor) -> Result<CandidateS
     };
     let grammar = grammar(language)
         .ok_or_else(|| format!("No source grammar for {language}. Use runner discovery."))?;
-    let mut parser = Parser::new();
-    parser
-        .set_language(&grammar)
-        .map_err(|e| format!("Source grammar unavailable: {e}. Reinstall language support."))?;
-    #[allow(deprecated)]
-    parser.set_timeout_micros(1_000_000);
-    let tree = parser
-        .parse(source, None)
-        .ok_or("Source test analysis timed out. Use runner discovery or narrow the file.")?;
+    let tree = parse_candidate_tree(source, &grammar)?;
     let complete = !tree.root_node().has_error();
     let mut stack = vec![tree.root_node()];
     let mut found = vec![];
@@ -428,6 +431,107 @@ pub fn managed(language: &str, source: &str) -> Result<CandidateScan, String> {
 pub fn go(_language: &str, source: &str) -> Result<CandidateScan, String> {
     heuristic(source, false)
 }
+pub fn jvm(language: &str, source: &str) -> Result<CandidateScan, String> {
+    let (grammar, package_node, import_node, method_node) = match language {
+        "java" => (tree_sitter_java::LANGUAGE.into(), "package_declaration", "import_declaration", "method_declaration"),
+        "kotlin" => (tree_sitter_kotlin_ng::LANGUAGE.into(), "package_header", "import", "function_declaration"),
+        _ => return Err("Choose a Java or Kotlin test source".into()),
+    };
+    let tree = parse_candidate_tree(source, &grammar)?;
+    let root = tree.root_node();
+    let mut cursor = root.walk();
+    let package = root.named_children(&mut cursor).find(|node| node.kind() == package_node)
+        .and_then(|node| node.named_child(0)).and_then(|node| text(node, source)).unwrap_or("");
+    let imports = root.named_children(&mut cursor).filter(|node| node.kind() == import_node)
+        .filter_map(|node| text(node, source)).filter_map(|declaration| declaration.strip_prefix("import"))
+        .map(|name| name.trim().trim_end_matches(';')).collect::<Vec<_>>();
+    let mut found = Vec::new();
+    let mut stack = vec![root];
+    while let Some(node) = stack.pop() {
+        if node.kind() == method_node && let Some(item) = jvm_test_method(node, source, package, &imports) {
+            found.push(item);
+            if found.len() > 10000 { break; }
+        }
+        let mut cursor = node.walk();
+        stack.extend(node.named_children(&mut cursor));
+    }
+    let complete = !root.has_error();
+    finish(source, found, complete, if complete { Vec::new() } else {
+        vec!["Source has syntax errors; JUnit candidates may be incomplete.".into()]
+    })
+}
+
+fn jvm_test_method(node: Node<'_>, source: &str, package: &str, imports: &[&str]) -> Option<Found> {
+    let mut cursor = node.walk();
+    let modifiers = node.named_children(&mut cursor).find(|node| node.kind() == "modifiers")?;
+    let mut modifiers_cursor = modifiers.walk();
+    let annotations = modifiers.named_children(&mut modifiers_cursor)
+        .filter(|node| matches!(node.kind(), "annotation" | "marker_annotation"))
+        .filter_map(|node| text(node, source))
+        .filter_map(|name| name.strip_prefix('@'))
+        .filter_map(|name| name.split(|ch: char| ch.is_whitespace() || ch == '(').next())
+        .collect::<Vec<_>>();
+    if annotations.iter().any(|name| matches!(*name, "JvmName" | "kotlin.jvm.JvmName"))
+        || !annotations.iter().any(|name| jvm_test_annotation(name, imports))
+    {
+        return None;
+    }
+    let mut item = named(node, source)?;
+    let method = item.name.trim_matches('\x60');
+    let mut classes = Vec::new();
+    let mut owner = node.parent();
+    while let Some(body) = owner.filter(|node| node.kind() == "class_body") {
+        let class = body.parent().filter(|node| node.kind() == "class_declaration")?;
+        let name = text(class.child_by_field_name("name")?, source)?;
+        if !jvm_identifier(name) { return None; }
+        classes.push(name);
+        owner = class.parent();
+    }
+    if classes.is_empty() || !owner.is_some_and(|node| matches!(node.kind(), "program" | "source_file"))
+        || !package.is_empty() && !package.split('.').all(jvm_identifier)
+    {
+        return None;
+    }
+    // Gradle uses '*' as a glob. A backtick-quoted Kotlin name can be
+    // literal text, but a selector that cannot be literal stays unavailable.
+    let literal = !method.is_empty() && method.chars().all(|ch| ch.is_alphanumeric() || matches!(ch, '_' | '$' | ' '));
+    classes.reverse();
+    let class = classes.join("$");
+    let prefix = if package.is_empty() { class } else { format!("{package}.{class}") };
+    item.name = format!("{prefix}.{method}");
+    item.filter = literal.then(|| item.name.clone());
+    Some(item)
+}
+
+fn jvm_identifier(name: &str) -> bool {
+    !name.is_empty() && name.chars().all(|ch| ch.is_alphanumeric() || matches!(ch, '_' | '$'))
+}
+
+fn jvm_test_annotation(annotation: &str, imports: &[&str]) -> bool {
+    const TESTS: &[&str] = &[
+        "org.junit.Test", "org.junit.jupiter.api.Test", "org.junit.jupiter.api.RepeatedTest",
+        "org.junit.jupiter.api.TestFactory", "org.junit.jupiter.api.TestTemplate",
+        "org.junit.jupiter.params.ParameterizedTest", "kotlin.test.Test",
+    ];
+    if annotation.contains('.') {
+        return TESTS.contains(&annotation);
+    }
+    let mut explicit = imports.iter().filter_map(|import| {
+        let (path, name) = import.split_once(" as ").or_else(|| {
+            let (_, name) = import.rsplit_once('.')?;
+            Some((*import, name))
+        })?;
+        (name == annotation).then_some(path)
+    });
+    if let Some(path) = explicit.next() {
+        return explicit.next().is_none() && TESTS.contains(&path);
+    }
+    TESTS.iter().any(|test| {
+        let (module, name) = test.rsplit_once('.').unwrap();
+        name == annotation && imports.iter().any(|import| import.strip_suffix(".*") == Some(module))
+    })
+}
+
 /// Dispatch through the same language capability that plans an explicit run.
 pub fn detect(language: &str, source: &str) -> Result<CandidateScan, String> {
     let language = crate::routing::language_id(language).unwrap_or(language);
@@ -572,7 +676,7 @@ mod tests {
         );
         assert!(!go.syntax_complete);
         assert!(
-            detect("java", "")
+            detect("lua", "")
                 .unwrap_err()
                 .contains("supported language")
         );

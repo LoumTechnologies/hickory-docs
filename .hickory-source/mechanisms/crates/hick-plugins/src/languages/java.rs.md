@@ -41,6 +41,11 @@ Kotlin includes one-based UTF-16 coordinates and can report the source as a
 file URI. Decode the URI before the shared report checks that the file is
 inside the workspace and still matches the saved build source.
 
+Java and Kotlin test runs share the selected Gradle root and wrapper.
+The saved settings must identify the owning subproject before the runner
+can select its test task. Name filters come from the saved source and pass
+through Gradle as one argument, including spaces in Kotlin method names.
+
 <storycode:copy id="f-ce848aea8da3-PLUGIN">
 use super::{dap, dap_install, lsp, lsp_install};
 use crate::*;
@@ -72,6 +77,7 @@ pub static PLUGIN: Plugin = Plugin {
                 source_extensions: &["java"],
             }),
         },
+        GRADLE_TEST_RUNNER,
         Interface::Syntax {
             file_names: &[],
             extensions: &[("java", "java", crate::routing::Highlight::Editor)],
@@ -542,9 +548,65 @@ fn ensure_gradle_settings_selected(config: &Path) -> anyhow::Result<&Path> {
     Ok(directory)
 }
 
-fn gradle_project_command(config: &Path, operation: ProjectBuildOperation) -> anyhow::Result<ManifestCommand> {
+pub(crate) const GRADLE_TEST_RUNNER: Interface = Interface::TestRunner {
+    debug: None,
+    plan: gradle_test_command,
+    detect: Some(crate::testing::candidates::jvm),
+    scope: crate::testing::Scope::Project,
+};
+
+fn gradle_test_command(root: &Path, file: &Path, name: &str) -> Result<crate::testing::TestCommand, String> {
+    plan_gradle_test(root, file, name).map_err(|error| format!("{error:#}"))
+}
+
+fn plan_gradle_test(root: &Path, file: &Path, name: &str) -> anyhow::Result<crate::testing::TestCommand> {
+    use anyhow::{Context, ensure};
+    let source_path = file.strip_prefix(root)?;
+    let (_, source) = crate::read_project_manifest(root, source_path)?;
+    let (language, source_set) = match file.extension().and_then(|extension| extension.to_str()) {
+        Some("java") => ("java", "src/test/java"),
+        Some("kt") => ("kotlin", "src/test/kotlin"),
+        _ => anyhow::bail!("Choose a Java or Kotlin test file"),
+    };
+    if !name.is_empty() {
+        let scan = crate::testing::candidates::jvm(language, &source).map_err(anyhow::Error::msg)?;
+        ensure!(scan.candidates.iter().any(|item| item.name_filter.as_deref() == Some(name)),
+            "The saved source does not declare this JUnit method filter");
+    }
+
+    let mut ancestors = file.ancestors().skip(1).take_while(|path| path.starts_with(root));
+    let module = ancestors.find(|path| path.join("build.gradle").is_file() || path.join("build.gradle.kts").is_file())
+        .context("No Gradle build script owns this source")?;
+    let script = ["build.gradle", "build.gradle.kts"].iter().map(|name| module.join(name)).find(|path| path.is_file())
+        .context("No Gradle build script owns this source")?;
+    crate::read_project_manifest(root, &script)?;
+    ensure!(file.strip_prefix(module)?.starts_with(source_set),
+        "Choose a test in the Gradle project's {source_set} source set");
+    let settings = module.ancestors().take_while(|path| path.starts_with(root))
+        .flat_map(|directory| ["settings.gradle", "settings.gradle.kts"].map(|file| directory.join(file)))
+        .find(|path| path.is_file()).context("No Gradle settings file owns this test project")?;
+    let directory = ensure_gradle_settings_selected(&settings)?;
+    let (_, settings_source) = crate::read_project_manifest(root, &settings)?;
+    let mut argv = gradle_command_prefix(directory)?;
+    let task = if module == directory {
+        ":test".to_owned()
+    } else {
+        let relative = module.strip_prefix(directory)?;
+        let parsed = read_gradle_settings(settings_source.trim_start_matches('\u{feff}'));
+        ensure!(parsed.editable && parsed.includes.iter().flat_map(|entry| &entry.arguments)
+            .any(|(path, _)| Path::new(path) == relative),
+            "The saved Gradle settings do not identify this literal subproject");
+        let path = relative.to_str().context("Non-UTF-8 Gradle project path")?;
+        format!(":{}:test", path.replace('/', ":"))
+    };
+    argv.push(task);
+    if !name.is_empty() { argv.extend(["--tests".into(), name.into()]); }
+    let title = if name.is_empty() { "Gradle project tests".into() } else { format!("Gradle test: {name}") };
+    Ok(crate::testing::TestCommand { title, cwd: directory.to_owned(), argv })
+}
+
+fn gradle_command_prefix(directory: &Path) -> anyhow::Result<Vec<String>> {
     use anyhow::Context;
-    let directory = ensure_gradle_settings_selected(config)?;
     let wrapper = directory.join(if cfg!(windows) { "gradlew.bat" } else { "gradlew" });
     let runner = match std::fs::symlink_metadata(&wrapper) {
         Ok(metadata) => {
@@ -556,7 +618,12 @@ fn gradle_project_command(config: &Path, operation: ProjectBuildOperation) -> an
         Err(error) => return Err(error.into()),
     };
     let path = directory.to_str().context("The Gradle project path is not UTF-8")?;
-    let mut argv = vec![runner, "--project-dir".into(), path.into(), "--console=plain".into()];
+    Ok(vec![runner, "--project-dir".into(), path.into(), "--console=plain".into()])
+}
+
+fn gradle_project_command(config: &Path, operation: ProjectBuildOperation) -> anyhow::Result<ManifestCommand> {
+    let directory = ensure_gradle_settings_selected(config)?;
+    let mut argv = gradle_command_prefix(directory)?;
     match operation {
         ProjectBuildOperation::Build => argv.push("build".into()),
         ProjectBuildOperation::Clean => argv.push("clean".into()),
@@ -816,6 +883,48 @@ mod tests {
         let diagnostic = &reports[0];
         assert_eq!((&*diagnostic.path, diagnostic.line, diagnostic.column), ("/work/source/Bad.java", 7, 5));
         assert_eq!(diagnostic.column_unit, BuildColumnUnit::Utf16WithTabStops);
+    }
+
+    #[test]
+    fn gradle_jvm_test_runs_bind_a_saved_method_and_one_subproject() {
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path().canonicalize().unwrap();
+        let settings = root.join("settings.gradle.kts");
+        std::fs::write(&settings, "include(\":services:app\")\n").unwrap();
+        let module = root.join("services/app");
+        std::fs::create_dir_all(module.join("src/test/java")).unwrap();
+        std::fs::create_dir_all(module.join("src/test/kotlin")).unwrap();
+        std::fs::write(module.join("build.gradle.kts"), "").unwrap();
+        let java = module.join("src/test/java/Demo.java");
+        let kotlin = module.join("src/test/kotlin/Demo.kt");
+        std::fs::write(&java, concat!(
+            "package witness;\nimport org.junit.Test;\n",
+            "class Demo { @Test void selected() {} void unrelated() {} }\n",
+        )).unwrap();
+        std::fs::write(&kotlin, concat!(
+            "package witness\nimport kotlin.test.Test as Check\n",
+            "class Demo {\n @Check fun \x60selected case\x60() {}\n fun fake() {}\n}\n",
+        )).unwrap();
+        for (file, language, filter) in [
+            (&java, "java", "witness.Demo.selected"),
+            (&kotlin, "kotlin", "witness.Demo.selected case"),
+        ] {
+            let source = std::fs::read_to_string(file).unwrap();
+            let scan = crate::testing::candidates::detect(language, &source).unwrap();
+            assert!(scan.syntax_complete, "{scan:?}");
+            assert_eq!(scan.candidates.len(), 1);
+            assert_eq!(scan.candidates[0].name_filter.as_deref(), Some(filter));
+            let run = crate::testing::test_command(&root, file, filter, language).unwrap();
+            assert_eq!(run.cwd, root);
+            assert_eq!(run.argv[4..], [":services:app:test", "--tests", filter]);
+            let project = crate::testing::test_command(&root, file, "", language).unwrap();
+            assert_eq!(project.argv[4..], [":services:app:test"]);
+            assert!(crate::testing::test_command(&root, file, "witness.Demo.*", language).is_err());
+        }
+        let shadowed = "import org.junit.*; import other.Test; class Demo { @Test void unrelated() {} }";
+        assert!(crate::testing::candidates::detect("java", shadowed).unwrap().candidates.is_empty());
+        std::fs::write(&settings, "include(appModule)\n").unwrap();
+        assert!(crate::testing::test_command(&root, &java, "witness.Demo.selected", "java").is_err());
     }
 
     #[test]
