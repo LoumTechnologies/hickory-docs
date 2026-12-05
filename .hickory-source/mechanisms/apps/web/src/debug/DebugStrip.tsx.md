@@ -280,6 +280,7 @@ export interface DebugStripProps {
   capabilities: DebugCapabilities | null;
   frames: Frame[];
   variables?:Variable[];
+  query?: (expression: string) => Promise<string | null>;
   editVariable?: (id: string, value: string) => void;
   setExpression?: (expression: string, value: string) => void;
   variableEditPending?: boolean;
@@ -390,6 +391,10 @@ export function statusWord(status: DebugStripProps["status"], exitCode?: number 
 <a id="f-09306f4ec1a5-DebugStrip"></a>
 ### `DebugStrip`
 
+Evaluate submits an explicit expression in the paused frame. Suggestions
+come from already reported locals and never send requests. Changing the pause,
+thread or frame retires the popover’s evaluation result.
+
 Thread inspection lives inside the existing floating Debug options menu. It adds no gutter slot or content-space reservation. The selector shows only the admitted current list, keeps the confirmed selection while a request is pending, and explicitly distinguishes an unavailable stop identity from an unread or failed provider capability.
 
 The stepping buttons use a down arrow for movement within the current frame and a vertical bar for the call boundary. The arrows toward and away from that boundary distinguish entering a call from leaving it. The debugger’s reported stop still determines where the group appears.
@@ -444,6 +449,48 @@ export function breakpointReadingPage(groups:NonNullable<DebugStripProps['breakp
  for(const group of groups){const first=Math.max(0,page*64-offset),last=Math.min(group.marks.length,(page+1)*64-offset);for(let index=first;index<last;index++){const mark=group.marks[index];rows.push(`${group.historical?'Earlier':'Retained'} source ${group.source} · ${group.hash?.slice(0,8)??'hash unconfirmed'} · ${group.namespace??'namespace unconfirmed'}\n  line ${mark.line+1}${mark.enabled===false?" · disabled":""}${mark.condition?` if ${mark.condition}`:''}${mark.hit_condition?` hit ${mark.hit_condition}`:''}${mark.log_message?` log ${mark.log_message}`:''}`);}offset+=group.marks.length;if(offset>=(page+1)*64)break;}
  return {total,page,rows};
 }
+function EvaluateExpression({ query, variables }: {
+  query: NonNullable<DebugStripProps["query"]>;
+  variables: readonly Variable[];
+}) {
+  const suggestions = useId();
+  const [expression, setExpression] = useState("");
+  const [pending, setPending] = useState(false);
+  const [reading, setReading] = useState<{ expression: string; value: string | null } | null>(null);
+  const names = [...new Set(variables.map(variable => variable.name).filter(Boolean))].slice(0, 100);
+
+  async function evaluate() {
+    const text = expression.trim();
+    if (!text || pending) return;
+    setPending(true);
+    setReading(null);
+    try {
+      setReading({ expression: text, value: await query(text) });
+    } catch {
+      setReading({ expression: text, value: null });
+    } finally {
+      setPending(false);
+    }
+  }
+
+  return <details>
+    <summary>Evaluate expression</summary>
+    <form onSubmit={event => { event.preventDefault(); void evaluate(); }}>
+      <label>Expression <input value={expression} onChange={event => setExpression(event.target.value)}
+        list={names.length ? suggestions : undefined} disabled={pending} maxLength={4096} /></label>
+      {names.length > 0 && <datalist id={suggestions}>
+        {names.map(name => <option key={name} value={name} />)}
+      </datalist>}
+      <button type="submit" disabled={pending || !expression.trim()}>
+        {pending ? "Evaluating…" : "Evaluate"}
+      </button>
+    </form>
+    {reading && <p role="status" aria-label="Evaluation result"><code>{reading.expression}</code>{" · "}
+      {reading.value === null ? "No value returned." : <code>{reading.value}</code>}
+    </p>}
+  </details>;
+}
+
 export function DebugStrip(props: DebugStripProps) {
   const attemptedInstallations = useRef(new Set<string>());
   useEffect(() => {
@@ -638,6 +685,10 @@ export function DebugStrip(props: DebugStripProps) {
       {testChoice&&<section aria-label="Test debug process"><strong>{testChoice.candidateName} · {testChoice.selection.kind}</strong><p>Process-only debugger state: {props.sourceTest?.phase??props.status}. Collected test verdicts are unavailable.</p>{!['starting','running','paused','unconfirmed','stopping'].includes(props.status)&&<button type="button" onClick={props.releaseSourceTest}>Release retained test selection</button>}<p>Use Source tests to prepare a fresh Debug choice. This session does not restart as an ordinary program.</p></section>}
       {!over && <>
       {props.modules && <LoadedModules model={props.modules} />}
+      {paused && props.query && props.selectedFrame !== null && !props.threadSelecting && (
+        <EvaluateExpression key={JSON.stringify([props.threadStop, props.selectedThread, props.selectedFrame])}
+          query={props.query} variables={props.frameVariablesPending ? [] : props.variables ?? []} />
+      )}
       {paused && props.setExpression && props.selectedFrame !== null && (
         <details>
           <summary>Set expression value</summary>
@@ -1397,6 +1448,28 @@ it("reads complete selected-frame locals only while current, distinguishing pend
  rendered.rerender(<DebugStrip {...base({variables,status:"running"})}/>);expect(locals()).toBeNull();
 });
 it('retains test process identity without program restart or automatic tool setup',()=>{const start=vi.fn(),release=vi.fn();const rendered=render(<DebugStrip {...base({status:'failed',message:'Provider unavailable',onStart:start,offerInstall:{kind:'debugger',language:'python'},sourceTestIntent:{choice:{candidateName:'TestChoice.test_selected',selection:{kind:'name_filter'}}} as never,releaseSourceTest:release})}/>);try{fireEvent.click(rendered.container.querySelector('[aria-label="Debug options"]')!);expect(screen.queryByRole('button',{name:'Debug again'})).toBeNull();expect(screen.queryByText(/Install.*debugger/)).toBeNull();expect(rendered.container.querySelector('[aria-label="Test debug process"]')?.textContent).toContain('Collected test verdicts are unavailable');fireEvent.click(screen.getByRole('button',{name:'Release retained test selection'}));expect(release).toHaveBeenCalledOnce();expect(start).not.toHaveBeenCalled();}finally{rendered.unmount();}});
+it("evaluates only on submit and retires results on a frame change", async () => {
+  let resolve!: (value: string | null) => void;
+  const query = vi.fn(() => new Promise<string | null>(done => { resolve = done; }));
+  const props = base({ query, threadStop: 1, selectedThread: 7,
+    variables: [{ name: "quantity", value: "3", variables_reference: 0 }] });
+  const rendered = render(<DebugStrip {...props} />);
+  fireEvent.click(screen.getByLabelText("Debug options"));
+  fireEvent.click(screen.getByText("Evaluate expression"));
+  const field = screen.getByLabelText("Expression");
+  const list = document.getElementById(field.getAttribute("list")!);
+  expect(list?.querySelector("option")?.value).toBe("quantity");
+  fireEvent.change(field, { target: { value: "quantity * 2" } });
+  expect(query).not.toHaveBeenCalled();
+  fireEvent.click(screen.getByRole("button", { name: "Evaluate" }));
+  expect(query).toHaveBeenCalledWith("quantity * 2");
+  await act(async () => resolve("6"));
+  expect(screen.getByRole("status", { name: "Evaluation result" }).textContent).toContain("quantity * 2 · 6");
+  fireEvent.click(screen.getByRole("button", { name: "Evaluate" }));
+  rendered.rerender(<DebugStrip {...props} selectedFrame={9} />);
+  await act(async () => resolve("old frame value"));
+  expect(screen.queryByText("old frame value")).toBeNull();
+});
 it('keeps automatic launch inventory notices readable in the existing floating options',()=>{const rendered=render(<DebugStrip {...base({launchNotices:['Unreadable source remains unsupported.']})}/>);try{const options=rendered.container.querySelector('[aria-label="Debug options"]')!;fireEvent.click(options);expect(rendered.container.querySelector('[aria-label="Launch source notices"]')?.textContent).toContain('Unreadable source remains unsupported.');}finally{rendered.unmount();}});
 it("runs to the current editor cursor from a source-bound stop", async () => {
   const { EditorView } = await import("@codemirror/view");

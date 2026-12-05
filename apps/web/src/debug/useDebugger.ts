@@ -1301,7 +1301,7 @@ export function useDebuggerOver(client: DebugClient | null, docPath: string, ini
       // variables are the static analysis that matters here, and they are
       // already in hand.
       const root = expression.split(/[.[]/)[0];
-      if (!variables.some((variable) => variable.name === root)) {
+      if (pendingValues.current.has(expression) || !variables.some((variable) => variable.name === root)) {
         return Promise.resolve(null);
       }
       return new Promise((resolve) => {
@@ -1319,14 +1319,14 @@ export function useDebuggerOver(client: DebugClient | null, docPath: string, ini
 
   const query = useCallback(
     (expression: string): Promise<string | null> => {
-      if (!client || !sessionRef.current || statusRef.current !== "paused"||threadModel.selecting||selectedFrame===null||!debugAdapterId(selectedFrame)) {
-        return Promise.resolve(null);
-      }
+      const scope = valueScope();
+      if (!client || !scope) return Promise.resolve(null);
+      pendingValues.current.get(expression)?.(null);
       return new Promise((resolve) => {
         pendingValues.current.set(expression, resolve);
         // `repl` context: the person typed this, so a side effect is their
         // business — unlike a hover, which must never have one.
-        askValue(sessionRef.current!, expression, "repl", selectedFrame ?? undefined);
+        askValue(scope.session, expression, "repl", scope.frame);
         setTimeout(() => {
           if (pendingValues.current.get(expression)===resolve){pendingValues.current.delete(expression);resolve(null);}
         }, 5000);

@@ -449,6 +449,28 @@ it("reads complete selected-frame locals only while current, distinguishing pend
  rendered.rerender(<DebugStrip {...base({variables,status:"running"})}/>);expect(locals()).toBeNull();
 });
 it('retains test process identity without program restart or automatic tool setup',()=>{const start=vi.fn(),release=vi.fn();const rendered=render(<DebugStrip {...base({status:'failed',message:'Provider unavailable',onStart:start,offerInstall:{kind:'debugger',language:'python'},sourceTestIntent:{choice:{candidateName:'TestChoice.test_selected',selection:{kind:'name_filter'}}} as never,releaseSourceTest:release})}/>);try{fireEvent.click(rendered.container.querySelector('[aria-label="Debug options"]')!);expect(screen.queryByRole('button',{name:'Debug again'})).toBeNull();expect(screen.queryByText(/Install.*debugger/)).toBeNull();expect(rendered.container.querySelector('[aria-label="Test debug process"]')?.textContent).toContain('Collected test verdicts are unavailable');fireEvent.click(screen.getByRole('button',{name:'Release retained test selection'}));expect(release).toHaveBeenCalledOnce();expect(start).not.toHaveBeenCalled();}finally{rendered.unmount();}});
+it("evaluates only on submit and retires results on a frame change", async () => {
+  let resolve!: (value: string | null) => void;
+  const query = vi.fn(() => new Promise<string | null>(done => { resolve = done; }));
+  const props = base({ query, threadStop: 1, selectedThread: 7,
+    variables: [{ name: "quantity", value: "3", variables_reference: 0 }] });
+  const rendered = render(<DebugStrip {...props} />);
+  fireEvent.click(screen.getByLabelText("Debug options"));
+  fireEvent.click(screen.getByText("Evaluate expression"));
+  const field = screen.getByLabelText("Expression");
+  const list = document.getElementById(field.getAttribute("list")!);
+  expect(list?.querySelector("option")?.value).toBe("quantity");
+  fireEvent.change(field, { target: { value: "quantity * 2" } });
+  expect(query).not.toHaveBeenCalled();
+  fireEvent.click(screen.getByRole("button", { name: "Evaluate" }));
+  expect(query).toHaveBeenCalledWith("quantity * 2");
+  await act(async () => resolve("6"));
+  expect(screen.getByRole("status", { name: "Evaluation result" }).textContent).toContain("quantity * 2 · 6");
+  fireEvent.click(screen.getByRole("button", { name: "Evaluate" }));
+  rendered.rerender(<DebugStrip {...props} selectedFrame={9} />);
+  await act(async () => resolve("old frame value"));
+  expect(screen.queryByText("old frame value")).toBeNull();
+});
 it('keeps automatic launch inventory notices readable in the existing floating options',()=>{const rendered=render(<DebugStrip {...base({launchNotices:['Unreadable source remains unsupported.']})}/>);try{const options=rendered.container.querySelector('[aria-label="Debug options"]')!;fireEvent.click(options);expect(rendered.container.querySelector('[aria-label="Launch source notices"]')?.textContent).toContain('Unreadable source remains unsupported.');}finally{rendered.unmount();}});
 it("runs to the current editor cursor from a source-bound stop", async () => {
   const { EditorView } = await import("@codemirror/view");

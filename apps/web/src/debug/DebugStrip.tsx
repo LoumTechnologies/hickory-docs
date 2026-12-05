@@ -205,6 +205,7 @@ export interface DebugStripProps {
   capabilities: DebugCapabilities | null;
   frames: Frame[];
   variables?:Variable[];
+  query?: (expression: string) => Promise<string | null>;
   editVariable?: (id: string, value: string) => void;
   setExpression?: (expression: string, value: string) => void;
   variableEditPending?: boolean;
@@ -344,6 +345,48 @@ export function breakpointReadingPage(groups:NonNullable<DebugStripProps['breakp
  for(const group of groups){const first=Math.max(0,page*64-offset),last=Math.min(group.marks.length,(page+1)*64-offset);for(let index=first;index<last;index++){const mark=group.marks[index];rows.push(`${group.historical?'Earlier':'Retained'} source ${group.source} · ${group.hash?.slice(0,8)??'hash unconfirmed'} · ${group.namespace??'namespace unconfirmed'}\n  line ${mark.line+1}${mark.enabled===false?" · disabled":""}${mark.condition?` if ${mark.condition}`:''}${mark.hit_condition?` hit ${mark.hit_condition}`:''}${mark.log_message?` log ${mark.log_message}`:''}`);}offset+=group.marks.length;if(offset>=(page+1)*64)break;}
  return {total,page,rows};
 }
+function EvaluateExpression({ query, variables }: {
+  query: NonNullable<DebugStripProps["query"]>;
+  variables: readonly Variable[];
+}) {
+  const suggestions = useId();
+  const [expression, setExpression] = useState("");
+  const [pending, setPending] = useState(false);
+  const [reading, setReading] = useState<{ expression: string; value: string | null } | null>(null);
+  const names = [...new Set(variables.map(variable => variable.name).filter(Boolean))].slice(0, 100);
+
+  async function evaluate() {
+    const text = expression.trim();
+    if (!text || pending) return;
+    setPending(true);
+    setReading(null);
+    try {
+      setReading({ expression: text, value: await query(text) });
+    } catch {
+      setReading({ expression: text, value: null });
+    } finally {
+      setPending(false);
+    }
+  }
+
+  return <details>
+    <summary>Evaluate expression</summary>
+    <form onSubmit={event => { event.preventDefault(); void evaluate(); }}>
+      <label>Expression <input value={expression} onChange={event => setExpression(event.target.value)}
+        list={names.length ? suggestions : undefined} disabled={pending} maxLength={4096} /></label>
+      {names.length > 0 && <datalist id={suggestions}>
+        {names.map(name => <option key={name} value={name} />)}
+      </datalist>}
+      <button type="submit" disabled={pending || !expression.trim()}>
+        {pending ? "Evaluating…" : "Evaluate"}
+      </button>
+    </form>
+    {reading && <p role="status" aria-label="Evaluation result"><code>{reading.expression}</code>{" · "}
+      {reading.value === null ? "No value returned." : <code>{reading.value}</code>}
+    </p>}
+  </details>;
+}
+
 export function DebugStrip(props: DebugStripProps) {
   const attemptedInstallations = useRef(new Set<string>());
   useEffect(() => {
@@ -538,6 +581,10 @@ export function DebugStrip(props: DebugStripProps) {
       {testChoice&&<section aria-label="Test debug process"><strong>{testChoice.candidateName} · {testChoice.selection.kind}</strong><p>Process-only debugger state: {props.sourceTest?.phase??props.status}. Collected test verdicts are unavailable.</p>{!['starting','running','paused','unconfirmed','stopping'].includes(props.status)&&<button type="button" onClick={props.releaseSourceTest}>Release retained test selection</button>}<p>Use Source tests to prepare a fresh Debug choice. This session does not restart as an ordinary program.</p></section>}
       {!over && <>
       {props.modules && <LoadedModules model={props.modules} />}
+      {paused && props.query && props.selectedFrame !== null && !props.threadSelecting && (
+        <EvaluateExpression key={JSON.stringify([props.threadStop, props.selectedThread, props.selectedFrame])}
+          query={props.query} variables={props.frameVariablesPending ? [] : props.variables ?? []} />
+      )}
       {paused && props.setExpression && props.selectedFrame !== null && (
         <details>
           <summary>Set expression value</summary>
