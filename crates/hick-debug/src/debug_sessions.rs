@@ -581,6 +581,22 @@ impl Registry {
         self.register_runtime(session, scratch, statuses, Some(Box::new(runner)), None).await
     }
 
+    pub async fn attach_java_runner(
+        &self,
+        launch: Launch,
+        adapter: hick_plugins::java_debug::Prepared,
+        debuggee_port: std::num::NonZeroU16,
+        runner: impl Send + 'static,
+        mapping: Arc<Mapping>,
+        sources: &[hick_dap::SourceBreakpoints],
+    ) -> Result<(String, Arc<Live>, Vec<BreakpointStatus>)> {
+        self.ensure_session_namespace()?;
+        let (session, statuses) = Session::attach_java_test(
+            launch, adapter, debuggee_port, mapping, sources, self.terminals.clone(),
+        ).await?;
+        self.register_runtime(session, None, statuses, Some(Box::new(runner)), None).await
+    }
+
     /// Retain an adapter session and the scratch directory owned by its launch.
     pub async fn register(
         &self,

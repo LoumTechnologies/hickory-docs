@@ -1042,6 +1042,7 @@ impl Drop for LaunchTerminal {
 enum Startup {
     Launch,
     OwnedProcess(std::num::NonZeroU32),
+    OwnedJvm,
     ExternalAttach,
 }
 
@@ -1122,6 +1123,25 @@ impl Session {
         launch.adapter_extra = prepared.launch.clone();
         launch.adapter_extra["cwd"] = json!(launch.cwd);
         let (session, statuses) = Self::start_with_terminal(launch, mapping, breakpoints, sources, terminals).await?;
+        *session.java_host.lock().await = Some(prepared);
+        Ok((session, statuses))
+    }
+
+    /// Attach to a suspended JVM owned by an admitted test runner.
+    pub async fn attach_java_test(
+        mut launch: Launch,
+        prepared: hick_plugins::java_debug::Prepared,
+        debuggee_port: std::num::NonZeroU16,
+        mapping: Arc<Mapping>,
+        sources: &[SourceBreakpoints],
+        terminals: Option<Arc<hick_term::Terminals>>,
+    ) -> Result<(Self, Vec<BreakpointStatus>)> {
+        launch.transport = crate::adapter::Transport::Attached(prepared.port);
+        launch.extra = prepared.launch.clone();
+        launch.extra["port"] = json!(debuggee_port.get());
+        let (session, statuses) = Self::start_workspace(
+            launch, mapping, &[], sources, terminals, Startup::OwnedJvm,
+        ).await?;
         *session.java_host.lock().await = Some(prepared);
         Ok((session, statuses))
     }
@@ -1290,7 +1310,7 @@ impl Session {
                 launch_args["processId"] = json!(process_id.get());
                 "attach"
             }
-            Startup::ExternalAttach => "attach",
+            Startup::OwnedJvm | Startup::ExternalAttach => "attach",
         };
         adapter
             .notify(request, launch_args)

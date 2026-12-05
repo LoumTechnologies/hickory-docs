@@ -551,11 +551,46 @@ fn ensure_gradle_settings_selected(config: &Path) -> anyhow::Result<&Path> {
 }
 
 pub(crate) const JVM_TEST_RUNNER: Interface = Interface::TestRunner {
-    debug: None,
+    debug: Some(jvm_test_debug),
     plan: jvm_test_command,
     detect: Some(crate::testing::candidates::jvm),
     scope: crate::testing::Scope::Project,
 };
+
+fn jvm_test_debug(
+    root: &Path, file: &Path, name: &str, _manifest: Option<&Path>,
+) -> Result<crate::testing::TestDebugCommand, String> {
+    plan_jvm_test_debug(root, file, name).map_err(|error| format!("{error:#}"))
+}
+
+fn plan_jvm_test_debug(root: &Path, file: &Path, name: &str) -> anyhow::Result<crate::testing::TestDebugCommand> {
+    use anyhow::{Context, ensure};
+    ensure!(cfg!(unix), "Maven test debugging currently requires a Unix runner");
+    ensure!(!name.is_empty(), "Choose a JUnit method filter to debug with Maven");
+    let JvmTestOwner::Maven(pom) = jvm_test_owner(root, file)? else {
+        anyhow::bail!("Gradle test Debug is unavailable; the source test can still Run");
+    };
+    let mut command = plan_jvm_test(root, file, name)?;
+    let cwd = command.cwd.clone();
+    let source_root = cwd.join(match file.extension().and_then(|extension| extension.to_str()) {
+        Some("java") => "src/test/java",
+        Some("kt") => "src/test/kotlin",
+        _ => anyhow::bail!("Choose a Java or Kotlin test file"),
+    });
+    ensure!(file.strip_prefix(&source_root).is_ok(), "The test source is outside its JVM test source set");
+    command.argv.extend([
+        "-DforkCount=1".into(),
+        "-DreuseForks=true".into(),
+    ]);
+    Ok(crate::testing::TestDebugCommand {
+        title: format!("Debug Maven test: {name}"),
+        cwd,
+        program: file.canonicalize().context("The saved JVM test source is unavailable")?,
+        launch: serde_json::json!({}),
+        framework: "maven-surefire",
+        preparation: Some(crate::testing::TestDebugPreparation::MavenJvm { pom, command, source_root }),
+    })
+}
 
 fn jvm_test_command(root: &Path, file: &Path, name: &str) -> Result<crate::testing::TestCommand, String> {
     plan_jvm_test(root, file, name).map_err(|error| format!("{error:#}"))

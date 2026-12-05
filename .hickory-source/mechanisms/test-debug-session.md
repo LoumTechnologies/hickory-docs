@@ -50,6 +50,13 @@ pub(crate) struct TestLaunch {
 
 Plain tests run in their source-side project. Compiler outputs are materialized only in an owned scratch runtime. Keep compiler origin roots independent from the chosen observed author, use the provider module launch, and recheck every saved contributor after adapter preparation. The existing registry retains Stop, scope and cleanup authority.
 
+A selected Maven method uses the existing Surefire filter in a forked JVM.
+The JDWP callback supplies the dynamic loopback port through a private
+handoff file. The engine verifies the callback's JVM still belongs to the
+owned Maven process group, then rechecks the selected POM and saved sources
+before configuring breakpoints. The retained debugger owns the Maven group
+and the Java adapter host until Stop or cleanup.
+
 <ui:copy id="test-debug-session-launch">
 pub(crate) async fn start_test_with_sources(
     registry: &Registry,
@@ -88,6 +95,11 @@ pub(crate) async fn start_test_with_sources(
         manifest.as_deref(),
     )
     .map_err(anyhow::Error::msg)?;
+    #[cfg(unix)]
+    if matches!(plan.preparation, Some(hick_plugins::testing::TestDebugPreparation::MavenJvm { .. })) {
+        anyhow::ensure!(scratch.is_none(), "Maven test Debug requires a saved physical project");
+        return start_maven_jvm_test(registry, &launch, plan, Arc::new(mapping), sources, on_build).await;
+    }
     // Discover against the source-side project environment, including a
     // generated target whose host path does not exist. Language selection
     // remains based on the selected runtime target, not Markdown input.
@@ -201,6 +213,150 @@ pub(crate) async fn start_test_with_sources(
     let (session, statuses) = registry.start_runtime(runtime, mapping, &[], sources).await?;
     registry.register(session, scratch, statuses).await
 }
+#[cfg(unix)]
+async fn start_maven_jvm_test(
+    registry: &Registry,
+    launch: &TestLaunch,
+    plan: hick_plugins::testing::TestDebugCommand,
+    mapping: Arc<Mapping>,
+    breakpoints: &[hick_dap::SourceBreakpoints],
+    on_build: &mut (dyn FnMut(BuildOutput) + Send),
+) -> Result<(String, Arc<Live>, Vec<BreakpointStatus>)> {
+    use hick_plugins::testing::TestDebugPreparation;
+    let Some(TestDebugPreparation::MavenJvm { command, source_root, .. }) = plan.preparation else {
+        anyhow::bail!("Missing Maven JVM test preparation");
+    };
+    let current = || -> Result<()> {
+        require_saved_test_workspace(&launch.workspace, &launch.workspace_id)?;
+        crate::serve::source_tests::check_saved_sources(&launch.workspace, &launch.expected_sources)
+            .map_err(|error| anyhow::anyhow!("{}", error.detail()))?;
+        if let Some((relative, hash)) = &launch.runtime_manifest {
+            anyhow::ensure!(&crate::serve::source_tests::digest(&std::fs::read(launch.workspace.join(relative))?) == hash,
+                "The Maven test POM changed during preparation");
+        }
+        Ok(())
+    };
+    current()?;
+    let prepared = hick_plugins::java_debug::prepare_attach(
+        &plan.program, &plan.cwd, &launch.workspace, &source_root, on_build,
+    ).await?;
+    current()?;
+    on_build(BuildOutput::Note("Starting the selected Surefire method in a suspended JVM".into()));
+    let (port, mut runner) = MavenJvmRunner::start(command, on_build).await?;
+    current()?;
+    runner.check_host()?;
+    let runtime = Launch {
+        function_breakpoints: Vec::new(),
+        exception_filters: None,
+        adapter: Vec::new(),
+        transport: hick_dap::Transport::Attached(prepared.port),
+        adapter_extra: serde_json::json!({}),
+        multi_session: false,
+        program: plan.program,
+        cwd: plan.cwd,
+        extra: serde_json::json!({}),
+    };
+    registry.attach_java_runner(runtime, prepared, port, runner, mapping, breakpoints).await
+}
+
+#[cfg(unix)]
+struct MavenJvmRunner {
+    process: TestProcess,
+    host: u32,
+    output: tokio::task::JoinHandle<()>,
+    _handoff: tempfile::TempDir,
+}
+#[cfg(unix)]
+impl Drop for MavenJvmRunner {
+    fn drop(&mut self) { self.output.abort(); }
+}
+
+#[cfg(unix)]
+impl MavenJvmRunner {
+    async fn start(
+        command: hick_plugins::testing::TestCommand,
+        on_build: &mut (dyn FnMut(BuildOutput) + Send),
+    ) -> Result<(std::num::NonZeroU16, Self)> {
+        use std::os::unix::fs::PermissionsExt;
+        use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
+        let handoff = tempfile::tempdir()?;
+        let helper = handoff.path().join("jdwp-ready");
+        let helper_path = helper.to_str().context("The JVM handoff path is not UTF-8")?;
+        anyhow::ensure!(helper_path.bytes().all(|byte| byte.is_ascii_alphanumeric() || b"/_-.".contains(&byte)),
+            "The JVM handoff path must be a literal executable path in the temporary directory");
+        // Surefire consumes its fork's raw output. The JDWP launch callback
+        // receives the actual OS-assigned port without relying on Maven logs.
+        std::fs::write(&helper, r#"#!/bin/sh
+umask 077
+printf '%s\n' "$PPID" "$@" >"$0.tmp" &&
+mv "$0.tmp" "$0.record"
+"#)?;
+        std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o700))?;
+        let record = helper.with_extension("record");
+        let option = format!(
+            "-Dmaven.surefire.debug=-agentlib:jdwp=transport=dt_socket,server=y,suspend=y,address=127.0.0.1:0,launch={helper_path}"
+        );
+        let (program, arguments) = command.argv.split_first().context("Missing Maven test command")?;
+        let mut child = tokio::process::Command::new(program).args(arguments).arg(option)
+            .current_dir(command.cwd)
+            .stdin(std::process::Stdio::null()).stderr(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped()).kill_on_drop(true).process_group(0)
+            .spawn().context("Starting the selected Maven test")?;
+        let pid = child.id().context("Missing Maven runner process ID")?;
+        let mut stdout = BufReader::new(child.stdout.take().context("Missing Surefire output")?);
+        let mut process = TestProcess { child, pid };
+        let (sender, mut lines) = tokio::sync::mpsc::channel(64);
+        let output = tokio::spawn(async move {
+            let mut line = Vec::new();
+            loop {
+                line.clear();
+                match (&mut stdout).take(65536).read_until(b'\n', &mut line).await {
+                    Ok(0) | Err(_) => break,
+                    _ => { let _ = sender.try_send(String::from_utf8_lossy(&line).into_owned()); }
+                }
+            }
+        });
+        let admitted = tokio::time::timeout(std::time::Duration::from_secs(120), async {
+            loop {
+                while let Ok(line) = lines.try_recv() { on_build(BuildOutput::Out(line)); }
+                match std::fs::read_to_string(&record) {
+                    Ok(text) => return parse_maven_jdwp_record(&text),
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(error) => return Err(error.into()),
+                }
+                anyhow::ensure!(process.child.try_wait()?.is_none(), "Surefire ended without starting a suspended JVM");
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+        }).await.context("Surefire did not start a suspended test JVM in time").and_then(|value| value);
+        let (host, port) = match admitted {
+            Ok(pair) => pair,
+            Err(error) => { output.abort(); return Err(error); }
+        };
+        let mut runner = Self { process, host, output, _handoff: handoff };
+        runner.check_host()?;
+        Ok((port, runner))
+    }
+
+    fn check_host(&mut self) -> Result<()> {
+        let host = i32::try_from(self.host).context("JVM process ID is out of range")?;
+        let group = i32::try_from(self.process.pid).context("Maven process group is out of range")?;
+        anyhow::ensure!(host > 0 && host != group && self.process.child.try_wait()?.is_none()
+            && unsafe { libc::getpgid(host) } == group,
+            "The test JVM is not a live member of the owned Maven process group");
+        Ok(())
+    }
+}
+
+#[cfg(unix)]
+fn parse_maven_jdwp_record(text: &str) -> Result<(u32, std::num::NonZeroU16)> {
+    let mut fields = text.lines();
+    let host = fields.next().context("Missing JVM process ID")?.parse()?;
+    anyhow::ensure!(fields.next() == Some("dt_socket"), "Unexpected JVM transport");
+    let port = fields.next().context("Missing JVM port")?.parse()?;
+    anyhow::ensure!(fields.next().is_none(), "Unexpected trailing JVM handoff data");
+    Ok((host, port))
+}
+
 /// Materialize the admitted construction once. Plain tests keep their workspace source.
 fn prepare_test_target(launch: &TestLaunch) -> Result<(PathBuf, Option<tempfile::TempDir>, PathBuf)> {
     let Some((state, entry)) = &launch.construction else {
@@ -478,6 +634,57 @@ Cargo JSON identifies each emitted test executable under a retained owned target
 #[cfg(all(test, unix))]
 mod owned_runner_witness {
     use super::*;
+
+    #[test]
+    fn maven_jdwp_handoff_requires_exact_worker_coordinates() {
+        let (pid, port) = parse_maven_jdwp_record("321\ndt_socket\n54217\n").unwrap();
+        assert_eq!((pid, port.get()), (321, 54217));
+        assert!(parse_maven_jdwp_record("321\ndt_socket\n0\n").is_err());
+        assert!(parse_maven_jdwp_record("321\ndt_shmem\n54217\n").is_err());
+        assert!(parse_maven_jdwp_record("321\ndt_socket\n54217\nextra\n").is_err());
+    }
+
+    #[tokio::test]
+    #[ignore = "requires the Java debug adapter, Maven, and an installed JUnit fixture"]
+    async fn live_maven_junit_debug_stops_at_the_saved_method() {
+        let workspace = PathBuf::from(std::env::var_os("HICK_MAVEN_DEBUG_WITNESS").unwrap()).canonicalize().unwrap();
+        maven_junit_stop(&workspace, "src/test/java/witness/JavaChecks.java", "witness.JavaChecks.chosen").await;
+        maven_junit_stop(&workspace, "src/test/kotlin/witness/KotlinChecks.kt", "witness.KotlinChecks.chosen").await;
+    }
+
+    async fn maven_junit_stop(workspace: &Path, path: &str, selected: &str) {
+        use crate::serve::source_tests::{self, Request, RunInput, RunRequest, Selection};
+        let document = workspace.join(path);
+        let source = std::fs::read_to_string(&document).unwrap();
+        let line = source.lines().position(|line| line.contains("marker =")).unwrap() as u32 + 1;
+        let analysis = Request {
+            path: path.into(), source, project_entry: None, sources: BTreeMap::new(), capture: false,
+        };
+        let scan = source_tests::scan(workspace, &analysis).unwrap();
+        let candidate = scan.candidates.iter().find(|case| case.name == selected).unwrap();
+        let request = RunRequest {
+            version: 1, input: RunInput::Saved {}, analysis, fingerprint: scan.fingerprint.clone(),
+            candidate_id: candidate.id.clone(), selection: Selection::NameFilter {},
+        };
+        let admitted = crate::serve::test_debug::admit(workspace, &request).unwrap();
+        assert!(admitted.plan.available, "{:?}", admitted.plan.reason);
+        assert_eq!(admitted.plan.framework, "maven-surefire");
+        let sources = [hick_dap::SourceBreakpoints {
+            source: String::new(), source_hash: None, document,
+            breakpoints: vec![hick_dap::Breakpoint { line, condition: None, hit_condition: None, log_message: None }],
+        }];
+        let registry = Registry::new();
+        let (id, live, _) = start_test_with_sources(&registry, admitted.launch, &sources, &mut |row| {
+            eprintln!("{row:?}");
+        }).await.unwrap();
+        let stop = live.session.wait_for_stop(std::time::Duration::from_secs(30)).await.unwrap().unwrap();
+        let frames = live.session.stack(stop.thread_id).await.unwrap();
+        assert_eq!(frames[0].line, Some(line), "{frames:?}");
+        assert!(frames[0].in_document, "{frames:?}");
+        registry.stop(&id).await.unwrap();
+        assert!(registry.is_empty().await);
+    }
+
 
     #[tokio::test]
     async fn an_attach_record_cannot_name_the_runner_itself() {

@@ -397,6 +397,45 @@ pub async fn prepare(
     cache_root: &Path,
     on_output: &mut (dyn FnMut(BuildOutput) + Send),
 ) -> Result<Prepared> {
+    let (server, lsp) = start_host(source, project_dir, cache_root, on_output).await?;
+    let main_class = main_class(&lsp, source).await?;
+    let class_paths = class_paths(&lsp, source).await?;
+    let port = adapter_port(&lsp).await?;
+    on_output(BuildOutput::Exit(0));
+    Ok(Prepared {
+        port,
+        launch: json!({
+            "mainClass": main_class, "classPaths": class_paths,
+            "cwd": project_dir.to_string_lossy(), "console": "internalConsole",
+        }),
+        server,
+        _lsp: lsp,
+    })
+}
+
+pub async fn prepare_attach(
+    source: &Path,
+    project_dir: &Path,
+    cache_root: &Path,
+    source_root: &Path,
+    on_output: &mut (dyn FnMut(BuildOutput) + Send),
+) -> Result<Prepared> {
+    let (server, lsp) = start_host(source, project_dir, cache_root, on_output).await?;
+    let port = adapter_port(&lsp).await?;
+    Ok(Prepared {
+        port,
+        launch: json!({ "hostName": "127.0.0.1", "sourcePaths": [source_root] }),
+        server,
+        _lsp: lsp,
+    })
+}
+
+async fn start_host(
+    source: &Path,
+    project_dir: &Path,
+    cache_root: &Path,
+    on_output: &mut (dyn FnMut(BuildOutput) + Send),
+) -> Result<(Child, Lsp)> {
     let found = installed(cache_root).with_context(|| {
         "Java needs the language server and the debug plugin, and one of them is missing.\n  \
          Next step: run `hick lsp install java` and `hick dap install java`. The debugger runs \
@@ -480,50 +519,34 @@ pub async fn prepare(
     )
     .await?;
     lsp.notify("initialized", json!({})).await?;
-    lsp.notify(
-        "textDocument/didOpen",
-        json!({ "textDocument": {
-            "uri": file_uri(source),
-            "languageId": "java",
-            "version": 1,
-            "text": std::fs::read_to_string(source).unwrap_or_default(),
-        }}),
-    )
-    .await?;
+    if source.extension().is_some_and(|extension| extension == "java") {
+        lsp.notify(
+            "textDocument/didOpen",
+            json!({ "textDocument": {
+                "uri": file_uri(source),
+                "languageId": "java",
+                "version": 1,
+                "text": std::fs::read_to_string(source).unwrap_or_default(),
+            }}),
+        )
+        .await?;
+    }
     lsp.wait_ready().await?;
     on_output(BuildOutput::Note("project imported".into()));
 
-    let main_class = main_class(&lsp, source).await?;
-    let class_paths = class_paths(&lsp, source).await?;
-    let port = lsp
-        .request(
-            "workspace/executeCommand",
-            json!({
-                "command": "vscode.java.startDebugSession"
-            }),
-            COMMAND_TIMEOUT,
-        )
-        .await?
+    Ok((server, lsp))
+}
+
+async fn adapter_port(lsp: &Lsp) -> Result<u16> {
+    lsp.request(
+        "workspace/executeCommand",
+        json!({ "command": "vscode.java.startDebugSession" }),
+        COMMAND_TIMEOUT,
+    ).await?
         .as_u64()
         .and_then(|port| u16::try_from(port).ok())
         .filter(|port| *port != 0)
-        .context("the language server did not answer `startDebugSession` with a valid port")?;
-
-    on_output(BuildOutput::Exit(0));
-    Ok(Prepared {
-        port,
-        // java-debug does not take a `program`. It takes the class to run and
-        // the classpath to find it on, both of which only the language server
-        // knows — which is the other half of why this seam exists.
-        launch: json!({
-            "mainClass": main_class,
-            "classPaths": class_paths,
-            "cwd": project_dir.to_string_lossy(),
-            "console": "internalConsole",
-        }),
-        server,
-        _lsp: lsp,
-    })
+        .context("the language server did not answer startDebugSession with a valid port")
 }
 
 </storycode:copy>
