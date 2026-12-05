@@ -97,6 +97,13 @@ export interface ExceptionControl {
   failure: string | null;
 }
 
+export interface DisassemblyControl {
+  read(): void;
+  pending: boolean;
+  instructions: import("./client").DisassembledInstruction[] | null;
+  failure: string | null;
+}
+
 export interface ModuleControl {
   read(): void;
   pending: boolean;
@@ -106,6 +113,7 @@ export interface ModuleControl {
 
 export interface DebugSession {
   modules?: ModuleControl;
+  disassembly?: DisassemblyControl;
   exceptionInfo?: ExceptionControl;
   functionBreakpoints?: FunctionBreakpointControl;
   smartStep?: SmartStepControl;
@@ -502,6 +510,10 @@ export function useWorkspaceDebugger(path: string,uiSource?:unknown,launchCurren
 <a id="f-597e991b795b-useDebuggerOver"></a>
 ### `useDebuggerOver`
 
+Disassembly belongs to the selected frame in the current stop. The client
+sends its identity and matches the reply against the same scope before showing
+the adapter’s bounded instruction list in Debug options.
+
 Thread reads share the document session controller but fail independently of paused frames and locals. Source/frame changes invalidate held callbacks. Retire thread scope immediately when execution resumes; a late list must not attach to a later pause. Confirmed thread changes clear old evaluation values and re-evaluate watches for the new stop. Evidence uses an opaque scope tuple rather than the numeric debugger pause generation: hold early readings by their complete scope and promote only the exact Stopped scope. Startup preflights the read-only protocol catalog even for direct action-search requests; a caller-owned launch ticket and captured owner/project/profile retire delayed replies before they can send Start.
 
 Restart holds the selected program and launch profile until the owned
@@ -524,6 +536,12 @@ export function useDebuggerOver(client: DebugClient | null, docPath: string, ini
   const variableEdit = useRef<(DebugValueScope & { id: string; name: string }) | null>(null);
   const [variableEditPending, setVariableEditPending] = useState(false);
   function retireVariableEdit() { variableEdit.current = null; setVariableEditPending(false); }
+  const disassemblyRequest = useRef<(DebugValueScope & { request_id: string }) | null>(null);
+  const [disassembly, setDisassembly] = useState<Omit<DisassemblyControl, "read"> | null>(null);
+  function retireDisassembly() {
+    disassemblyRequest.current = null;
+    setDisassembly(null);
+  }
   const moduleRequest = useRef<string | null>(null);
   const [moduleInventory, setModuleInventory] = useState<ModuleInventory | null>(null);
   const [modulePending, setModulePending] = useState(false);
@@ -635,7 +653,7 @@ export function useDebuggerOver(client: DebugClient | null, docPath: string, ini
     if(next!=="running"&&pauseTicket.current){pauseTicket.current=null;setPausePending(false);}statusRef.current=next;setStatus(next);if(sessionRef.current&&testHistory.current.has(sessionRef.current))publishTest(sessionRef.current,next);}
   function observationKey(scope:import("./observations").ObservationScope){return JSON.stringify([scope.session??null,scope.run,scope.stop,scope.frame,scope.invocation]);}
   function retireObservationScope(){scopeRef.current=null;setObservationScope(null);pendingReadings.current.clear();}
-  function retireFrameRead(){retireVariableEdit();retireExceptionRead();retireSmartStep();adapterSource.retire();frameRead.current=null;setFrameVariablesPending(false);setFrameVariablesMessage(null);}
+  function retireFrameRead(){retireDisassembly();retireVariableEdit();retireExceptionRead();retireSmartStep();adapterSource.retire();frameRead.current=null;setFrameVariablesPending(false);setFrameVariablesMessage(null);}
   function retireEvaluations(){evaluationRequests.current.clear();latestEvaluation.current.clear();for(const resolve of pendingValues.current.values())resolve(null);pendingValues.current.clear();setLastValue(null);}
   const currentRows=(source=uri)=>breakpointModel.rows(source,sourceReadings.current.get(source)??null,sessionRef.current,runHashes.current.get(source)??null) as HeldBreakpoint[];
   function repaintBreakpoints(){setBreakpoints(currentRows());holdSources(Object.fromEntries(breakpointModel.sources().filter(source=>source!==uri).map(source=>[source,currentRows(source)])));paintPolicy(value=>value+1);}
@@ -775,7 +793,7 @@ export function useDebuggerOver(client: DebugClient | null, docPath: string, ini
           exceptionStop.current = stopped.exception_stop === true;
           const samePause=!!previousThreadScope&&previousThreadScope===threadModel.scope,reportedFrame=stopped.selected_frame??stopped.frames[0]?.id??null;
           const chosenFrame=samePause&&stopped.frames.some(frame=>frame.id===selectedFrameRef.current)?selectedFrameRef.current:reportedFrame;
-          if(!samePause||!!frameRead.current&&frameRead.current.frame!==chosenFrame)retireFrameRead();setStackMessage(stopped.stack_error??null);if(!samePause||chosenFrame===reportedFrame)setFrameVariablesMessage(stopped.variables_error??null);
+          if(!samePause||chosenFrame!==selectedFrameRef.current||!!frameRead.current&&frameRead.current.frame!==chosenFrame)retireFrameRead();setStackMessage(stopped.stack_error??null);if(!samePause||chosenFrame===reportedFrame)setFrameVariablesMessage(stopped.variables_error??null);
           if(!samePause)localsByFrame.current.clear();if(reportedFrame!==null&&!stopped.variables_error)localsByFrame.current.set(reportedFrame,stopped.variables);
           if(previousThreadScope!==threadModel.scope){retireEvaluations();setWatches(current=>current.map(watch=>({...watch,value:null})));}
           const observed=stopped.observation_scope??(samePause?scopeRef.current:null);scopeRef.current=observed;setObservationScope(observed);
@@ -838,6 +856,22 @@ export function useDebuggerOver(client: DebugClient | null, docPath: string, ini
             break;
           }
           setModuleInventory(result);
+          break;
+        }
+        case "disassembly": {
+          const held = disassemblyRequest.current, scope = valueScope();
+          if (!held || !scope || event.request_id !== held.request_id ||
+              event.session !== held.session || event.session !== scope.session ||
+              event.stop !== held.stop || event.stop !== scope.stop ||
+              event.thread !== held.thread || event.thread !== scope.thread ||
+              event.frame !== held.frame || event.frame !== scope.frame) break;
+          disassemblyRequest.current = null;
+          const rows = event.instructions;
+          const valid = Array.isArray(rows) && rows.length <= 48 && rows.every(row =>
+            row && typeof row.address === "string" && typeof row.instruction === "string" &&
+            [row.symbol, row.bytes].every(value => value == null || typeof value === "string"));
+          setDisassembly({ pending: false, instructions: valid ? rows : null,
+            failure: valid ? null : "The adapter returned invalid instructions." });
           break;
         }
         case "exception_info": {
@@ -974,6 +1008,14 @@ export function useDebuggerOver(client: DebugClient | null, docPath: string, ini
               moduleRequest.current = null;
               setModulePending(false);
               setModuleFailure(event.message);
+            }
+            break;
+          }
+          if (event.about === "disassemble") {
+            const held = disassemblyRequest.current;
+            if (held && event.session === held.session && event.request_id === held.request_id) {
+              disassemblyRequest.current = null;
+              setDisassembly({ pending: false, instructions: null, failure: event.message });
             }
             break;
           }
@@ -1197,6 +1239,15 @@ export function useDebuggerOver(client: DebugClient | null, docPath: string, ini
     setModuleFailure(null);
     client.modules(session, id);
   }, [client]);
+
+  const readDisassembly = useCallback(() => {
+    const scope = valueScope();
+    if (!client || !scope || disassemblyRequest.current || !capabilitiesRef.current?.disassemble) return;
+    const request_id = crypto.randomUUID();
+    disassemblyRequest.current = { ...scope, request_id };
+    setDisassembly({ pending: true, instructions: null, failure: null });
+    client.disassemble(scope.session, { stop: scope.stop, thread: scope.thread, frame: scope.frame, request_id });
+  }, [client, threadModel]);
 
   const readExceptionInfo = useCallback(() => {
     const session = sessionRef.current, scope = threadModel.scope;
@@ -1449,6 +1500,9 @@ export function useDebuggerOver(client: DebugClient | null, docPath: string, ini
       pausePending,
       modules: capabilities?.module_inventory && (status === "paused" || status === "running")
         ? { read: readModules, pending: modulePending, inventory: moduleInventory, failure: moduleFailure } : undefined,
+      disassembly: status === "paused" && selectedFrame !== null && capabilities?.disassemble
+        ? { read: readDisassembly, pending: disassembly?.pending ?? false,
+            instructions: disassembly?.instructions ?? null, failure: disassembly?.failure ?? null } : undefined,
       exceptionInfo: status === "paused" && exceptionStop.current && capabilities?.exception_info
         ? { read: readExceptionInfo, pending: exception?.pending ?? false,
             details: exception?.details ?? null, failure: exception?.failure ?? null } : undefined,
@@ -1472,7 +1526,7 @@ export function useDebuggerOver(client: DebugClient | null, docPath: string, ini
       removeWatch,
     }),
     [
-      moduleInventory,modulePending,moduleFailure,readModules,exception,readExceptionInfo,functionNames,functionPending,replaceFunctionBreakpoints,
+      disassembly,readDisassembly,moduleInventory,modulePending,moduleFailure,readModules,exception,readExceptionInfo,functionNames,functionPending,replaceFunctionBreakpoints,
       adapterSourceVersion,adapterSource,readAdapterSource,readSmartStep,chooseSmartStep,smartTargets,smartPending,
       testEpoch,startSourceTest,cancelSourceTestStart,releaseSourceTest,launchNotices,treeRevision,editVariable,setExpression,variableEditPending,expandValue,collapseValue,closeValues,refreshState,threadRevision,readThreads,selectThread,frameVariablesPending,frameVariablesMessage,stackMessage,historicalFrames,observationScope,captureFrame,
       reading,
@@ -1868,6 +1922,29 @@ describe("the debugger, over the socket", () => {
     expect(hook.result.current.modules?.inventory).toEqual(inventory);
     await settle(() => socket.deliver({ event: "ended", session: "dbg-0" }));
     expect(hook.result.current.modules).toBeUndefined();
+  });
+
+  it("binds disassembly to the selected stopped frame", async () => {
+    const { socket, hook } = open();
+    await settle(() => hook.result.current.start());
+    await settle(() => socket.deliver({
+      ...STARTED, capabilities: { ...STARTED.capabilities, disassemble: true },
+    }));
+    expect(hook.result.current.disassembly).toBeUndefined();
+    await settle(() => socket.deliver(STOPPED));
+    await settle(() => hook.result.current.disassembly?.read());
+    const request = socket.sent.at(-1) as { request_id: string };
+    expect(request).toMatchObject({op: "disassemble", session: "dbg-0", stop: 1, thread: 1, frame: 2});
+    const instructions = [{ address: "0x42", instruction: "ret" }];
+    await settle(() => socket.deliver({ ...request, event: "disassembly", frame: 9, instructions }));
+    expect(hook.result.current.disassembly?.pending).toBe(true);
+    await settle(() => socket.deliver({ ...request, event: "disassembly", instructions }));
+    expect(hook.result.current.disassembly?.instructions).toEqual(instructions);
+    await settle(() => hook.result.current.step("continue"));
+    expect(hook.result.current.disassembly).toBeUndefined();
+    await settle(() => socket.deliver({ ...STOPPED, stop: 2 }));
+    await settle(() => socket.deliver({ ...request, event: "disassembly", instructions }));
+    expect(hook.result.current.disassembly?.instructions).toBeNull();
   });
 
   it("reads exception details only for the current exception pause", async () => {

@@ -311,6 +311,29 @@ describe("the debugger, over the socket", () => {
     expect(hook.result.current.modules).toBeUndefined();
   });
 
+  it("binds disassembly to the selected stopped frame", async () => {
+    const { socket, hook } = open();
+    await settle(() => hook.result.current.start());
+    await settle(() => socket.deliver({
+      ...STARTED, capabilities: { ...STARTED.capabilities, disassemble: true },
+    }));
+    expect(hook.result.current.disassembly).toBeUndefined();
+    await settle(() => socket.deliver(STOPPED));
+    await settle(() => hook.result.current.disassembly?.read());
+    const request = socket.sent.at(-1) as { request_id: string };
+    expect(request).toMatchObject({op: "disassemble", session: "dbg-0", stop: 1, thread: 1, frame: 2});
+    const instructions = [{ address: "0x42", instruction: "ret" }];
+    await settle(() => socket.deliver({ ...request, event: "disassembly", frame: 9, instructions }));
+    expect(hook.result.current.disassembly?.pending).toBe(true);
+    await settle(() => socket.deliver({ ...request, event: "disassembly", instructions }));
+    expect(hook.result.current.disassembly?.instructions).toEqual(instructions);
+    await settle(() => hook.result.current.step("continue"));
+    expect(hook.result.current.disassembly).toBeUndefined();
+    await settle(() => socket.deliver({ ...STOPPED, stop: 2 }));
+    await settle(() => socket.deliver({ ...request, event: "disassembly", instructions }));
+    expect(hook.result.current.disassembly?.instructions).toBeNull();
+  });
+
   it("reads exception details only for the current exception pause", async () => {
     const { socket, hook } = open();
     await settle(() => hook.result.current.start());

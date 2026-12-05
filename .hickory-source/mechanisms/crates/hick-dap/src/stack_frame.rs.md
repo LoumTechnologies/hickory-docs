@@ -46,6 +46,9 @@ pub struct Frame {
     /// Positive adapter-owned source references cannot borrow filesystem proof.
     #[serde(default)]
     pub source_reference: Option<i64>,
+    /// Opaque adapter handle. Keep it on the host for the stopped stack.
+    #[serde(skip)]
+    pub instruction_reference: Option<String>,
     pub in_document: bool,
     /// Raw adapter coordinates, before document mapping; private capture binds
     /// these independently from the human-facing document coordinates.
@@ -129,6 +132,10 @@ impl Frame {
                     line,
                     source_hash,
                     source_reference,
+                    instruction_reference: row.get("instructionPointerReference")
+                        .and_then(Value::as_str)
+                        .filter(|reference| !reference.is_empty() && reference.len() <= 4096)
+                        .map(str::to_owned),
                     source_line: location
                         .as_ref()
                         .map(|(_, line)| *line)
@@ -151,6 +158,9 @@ impl Frame {
 
 ### Check signed identities and absent source authority
 
+The instruction handle stays on the host. Invalid optional handles leave the
+rest of the stopped frame readable.
+
 These focused cases retain zero/negative handles while rejecting duplicate or malformed identities. Unavailable lines and adapter source references cannot acquire the first line or a captured disk digest.
 
 <storycode:copy id="debug-frame-decoding-tests">
@@ -159,6 +169,15 @@ These focused cases retain zero/negative handles while rejecting duplicate or ma
 mod tests {
     use super::*;
     use serde_json::json;
+    #[test]
+    fn disassembly_reference_is_host_only() {
+        let mapping = Mapping::identity(std::path::Path::new("main.cs"));
+        let row = json!({"id":1,"name":"main","instructionPointerReference":"opaque-handle"});
+        let frames = Frame::from_response(&mapping, &json!({"stackFrames":[row]})).unwrap();
+        assert_eq!(frames[0].instruction_reference.as_deref(), Some("opaque-handle"));
+        assert!(serde_json::to_value(&frames[0]).unwrap().get("instruction_reference").is_none());
+    }
+
     #[test]
     fn frame_identity_and_unavailable_source_are_not_invented() {
         let root = tempfile::tempdir().unwrap();

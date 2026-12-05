@@ -61,6 +61,13 @@ export interface ExceptionControl {
   failure: string | null;
 }
 
+export interface DisassemblyControl {
+  read(): void;
+  pending: boolean;
+  instructions: import("./client").DisassembledInstruction[] | null;
+  failure: string | null;
+}
+
 export interface ModuleControl {
   read(): void;
   pending: boolean;
@@ -70,6 +77,7 @@ export interface ModuleControl {
 
 export interface DebugSession {
   modules?: ModuleControl;
+  disassembly?: DisassemblyControl;
   exceptionInfo?: ExceptionControl;
   functionBreakpoints?: FunctionBreakpointControl;
   smartStep?: SmartStepControl;
@@ -375,6 +383,12 @@ export function useDebuggerOver(client: DebugClient | null, docPath: string, ini
   const variableEdit = useRef<(DebugValueScope & { id: string; name: string }) | null>(null);
   const [variableEditPending, setVariableEditPending] = useState(false);
   function retireVariableEdit() { variableEdit.current = null; setVariableEditPending(false); }
+  const disassemblyRequest = useRef<(DebugValueScope & { request_id: string }) | null>(null);
+  const [disassembly, setDisassembly] = useState<Omit<DisassemblyControl, "read"> | null>(null);
+  function retireDisassembly() {
+    disassemblyRequest.current = null;
+    setDisassembly(null);
+  }
   const moduleRequest = useRef<string | null>(null);
   const [moduleInventory, setModuleInventory] = useState<ModuleInventory | null>(null);
   const [modulePending, setModulePending] = useState(false);
@@ -486,7 +500,7 @@ export function useDebuggerOver(client: DebugClient | null, docPath: string, ini
     if(next!=="running"&&pauseTicket.current){pauseTicket.current=null;setPausePending(false);}statusRef.current=next;setStatus(next);if(sessionRef.current&&testHistory.current.has(sessionRef.current))publishTest(sessionRef.current,next);}
   function observationKey(scope:import("./observations").ObservationScope){return JSON.stringify([scope.session??null,scope.run,scope.stop,scope.frame,scope.invocation]);}
   function retireObservationScope(){scopeRef.current=null;setObservationScope(null);pendingReadings.current.clear();}
-  function retireFrameRead(){retireVariableEdit();retireExceptionRead();retireSmartStep();adapterSource.retire();frameRead.current=null;setFrameVariablesPending(false);setFrameVariablesMessage(null);}
+  function retireFrameRead(){retireDisassembly();retireVariableEdit();retireExceptionRead();retireSmartStep();adapterSource.retire();frameRead.current=null;setFrameVariablesPending(false);setFrameVariablesMessage(null);}
   function retireEvaluations(){evaluationRequests.current.clear();latestEvaluation.current.clear();for(const resolve of pendingValues.current.values())resolve(null);pendingValues.current.clear();setLastValue(null);}
   const currentRows=(source=uri)=>breakpointModel.rows(source,sourceReadings.current.get(source)??null,sessionRef.current,runHashes.current.get(source)??null) as HeldBreakpoint[];
   function repaintBreakpoints(){setBreakpoints(currentRows());holdSources(Object.fromEntries(breakpointModel.sources().filter(source=>source!==uri).map(source=>[source,currentRows(source)])));paintPolicy(value=>value+1);}
@@ -626,7 +640,7 @@ export function useDebuggerOver(client: DebugClient | null, docPath: string, ini
           exceptionStop.current = stopped.exception_stop === true;
           const samePause=!!previousThreadScope&&previousThreadScope===threadModel.scope,reportedFrame=stopped.selected_frame??stopped.frames[0]?.id??null;
           const chosenFrame=samePause&&stopped.frames.some(frame=>frame.id===selectedFrameRef.current)?selectedFrameRef.current:reportedFrame;
-          if(!samePause||!!frameRead.current&&frameRead.current.frame!==chosenFrame)retireFrameRead();setStackMessage(stopped.stack_error??null);if(!samePause||chosenFrame===reportedFrame)setFrameVariablesMessage(stopped.variables_error??null);
+          if(!samePause||chosenFrame!==selectedFrameRef.current||!!frameRead.current&&frameRead.current.frame!==chosenFrame)retireFrameRead();setStackMessage(stopped.stack_error??null);if(!samePause||chosenFrame===reportedFrame)setFrameVariablesMessage(stopped.variables_error??null);
           if(!samePause)localsByFrame.current.clear();if(reportedFrame!==null&&!stopped.variables_error)localsByFrame.current.set(reportedFrame,stopped.variables);
           if(previousThreadScope!==threadModel.scope){retireEvaluations();setWatches(current=>current.map(watch=>({...watch,value:null})));}
           const observed=stopped.observation_scope??(samePause?scopeRef.current:null);scopeRef.current=observed;setObservationScope(observed);
@@ -689,6 +703,22 @@ export function useDebuggerOver(client: DebugClient | null, docPath: string, ini
             break;
           }
           setModuleInventory(result);
+          break;
+        }
+        case "disassembly": {
+          const held = disassemblyRequest.current, scope = valueScope();
+          if (!held || !scope || event.request_id !== held.request_id ||
+              event.session !== held.session || event.session !== scope.session ||
+              event.stop !== held.stop || event.stop !== scope.stop ||
+              event.thread !== held.thread || event.thread !== scope.thread ||
+              event.frame !== held.frame || event.frame !== scope.frame) break;
+          disassemblyRequest.current = null;
+          const rows = event.instructions;
+          const valid = Array.isArray(rows) && rows.length <= 48 && rows.every(row =>
+            row && typeof row.address === "string" && typeof row.instruction === "string" &&
+            [row.symbol, row.bytes].every(value => value == null || typeof value === "string"));
+          setDisassembly({ pending: false, instructions: valid ? rows : null,
+            failure: valid ? null : "The adapter returned invalid instructions." });
           break;
         }
         case "exception_info": {
@@ -825,6 +855,14 @@ export function useDebuggerOver(client: DebugClient | null, docPath: string, ini
               moduleRequest.current = null;
               setModulePending(false);
               setModuleFailure(event.message);
+            }
+            break;
+          }
+          if (event.about === "disassemble") {
+            const held = disassemblyRequest.current;
+            if (held && event.session === held.session && event.request_id === held.request_id) {
+              disassemblyRequest.current = null;
+              setDisassembly({ pending: false, instructions: null, failure: event.message });
             }
             break;
           }
@@ -1048,6 +1086,15 @@ export function useDebuggerOver(client: DebugClient | null, docPath: string, ini
     setModuleFailure(null);
     client.modules(session, id);
   }, [client]);
+
+  const readDisassembly = useCallback(() => {
+    const scope = valueScope();
+    if (!client || !scope || disassemblyRequest.current || !capabilitiesRef.current?.disassemble) return;
+    const request_id = crypto.randomUUID();
+    disassemblyRequest.current = { ...scope, request_id };
+    setDisassembly({ pending: true, instructions: null, failure: null });
+    client.disassemble(scope.session, { stop: scope.stop, thread: scope.thread, frame: scope.frame, request_id });
+  }, [client, threadModel]);
 
   const readExceptionInfo = useCallback(() => {
     const session = sessionRef.current, scope = threadModel.scope;
@@ -1300,6 +1347,9 @@ export function useDebuggerOver(client: DebugClient | null, docPath: string, ini
       pausePending,
       modules: capabilities?.module_inventory && (status === "paused" || status === "running")
         ? { read: readModules, pending: modulePending, inventory: moduleInventory, failure: moduleFailure } : undefined,
+      disassembly: status === "paused" && selectedFrame !== null && capabilities?.disassemble
+        ? { read: readDisassembly, pending: disassembly?.pending ?? false,
+            instructions: disassembly?.instructions ?? null, failure: disassembly?.failure ?? null } : undefined,
       exceptionInfo: status === "paused" && exceptionStop.current && capabilities?.exception_info
         ? { read: readExceptionInfo, pending: exception?.pending ?? false,
             details: exception?.details ?? null, failure: exception?.failure ?? null } : undefined,
@@ -1323,7 +1373,7 @@ export function useDebuggerOver(client: DebugClient | null, docPath: string, ini
       removeWatch,
     }),
     [
-      moduleInventory,modulePending,moduleFailure,readModules,exception,readExceptionInfo,functionNames,functionPending,replaceFunctionBreakpoints,
+      disassembly,readDisassembly,moduleInventory,modulePending,moduleFailure,readModules,exception,readExceptionInfo,functionNames,functionPending,replaceFunctionBreakpoints,
       adapterSourceVersion,adapterSource,readAdapterSource,readSmartStep,chooseSmartStep,smartTargets,smartPending,
       testEpoch,startSourceTest,cancelSourceTestStart,releaseSourceTest,launchNotices,treeRevision,editVariable,setExpression,variableEditPending,expandValue,collapseValue,closeValues,refreshState,threadRevision,readThreads,selectThread,frameVariablesPending,frameVariablesMessage,stackMessage,historicalFrames,observationScope,captureFrame,
       reading,

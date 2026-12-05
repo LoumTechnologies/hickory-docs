@@ -87,7 +87,7 @@ async fn handle_with(
     let request_id = match &request {
         Request::StartTest(value) => Some(value.request_id.clone()),
         Request::Source(value) => Some(value.request_id.clone()),
-        Request::Pause { request_id, .. } | Request::MuteBreakpoints { request_id, .. } | Request::SmartStep { request_id, .. } | Request::FunctionBreakpoints { request_id, .. } | Request::ExceptionInfo { request_id, .. } | Request::SetExpression { request_id, .. } | Request::Modules { request_id, .. } => Some(request_id.clone()),
+        Request::Pause { request_id, .. } | Request::MuteBreakpoints { request_id, .. } | Request::SmartStep { request_id, .. } | Request::FunctionBreakpoints { request_id, .. } | Request::ExceptionInfo { request_id, .. } | Request::SetExpression { request_id, .. } | Request::Modules { request_id, .. } | Request::Disassemble { request_id, .. } => Some(request_id.clone()),
         Request::Start { request_id, .. }
         | Request::Threads { request_id, .. }
         | Request::SelectThread { request_id, .. }
@@ -292,6 +292,7 @@ fn about_of(request: &Request) -> &'static str {
         Request::SmartStep { .. } => "smart_step",
         Request::ExceptionInfo { .. } => "exception_info",
         Request::Modules { .. } => "modules",
+        Request::Disassemble { .. } => "disassemble",
         Request::Jump { .. } => "jump",
         Request::RunTo { .. } => "run_to",
         Request::Children { .. } => "children",
@@ -887,6 +888,21 @@ async fn handle_inner(
             Ok(vec![Response::Modules { session, request_id, inventory }])
         }
 
+        // Resolve the handle from the published stack under the stopped-operation lock.
+        // The client selects a frame and cannot supply a different memory reference.
+        Request::Disassemble { session, stop, thread, frame, request_id } => {
+            let scoped = |error| (Some(session.clone()), error);
+            let live = registry.get(&session).await.map_err(scoped)?;
+            observed_scope(&live, Some(stop), Some(thread), Some(&request_id)).await.map_err(scoped)?;
+            let reference = live.published_stack.lock().await.as_ref()
+                .filter(|stack| stack.stop == stop && stack.thread == thread)
+                .and_then(|stack| stack.instruction_references.get(&frame).cloned())
+                .context("The current stopped frame has no reported instruction reference")
+                .map_err(scoped)?;
+            let instructions = live.session.disassemble(&reference).await.map_err(scoped)?;
+            Ok(vec![Response::Disassembly { session, stop, thread, frame, request_id, instructions }])
+        }
+
         Request::ExceptionInfo { session, stop, thread, request_id } => {
             let scoped = |error| (Some(session.clone()), error);
             let live = registry.get(&session).await.map_err(scoped)?;
@@ -1354,6 +1370,9 @@ async fn publish_position(
             stop,
             thread,
             frame_ids: frames.iter().map(|frame| frame.id).collect(),
+            instruction_references: frames.iter().filter_map(|frame| {
+                frame.instruction_reference.clone().map(|reference| (frame.id, reference))
+            }).collect(),
             step_targets: None,
         });
     }
@@ -1406,11 +1425,11 @@ pub fn describe() -> Value {
         "channel": CHANNEL_DEBUG,
         "requests": [
             "start", "start_test", "breakpoints", "state", "eval", "step", "pause", "mute_breakpoints", "jump", "run_to",
-            "children", "exception_breakpoints", "set_variable", "set_expression", "stop", "located", "threads", "select_thread", "smart_step", "function_breakpoints", "exception_info", "modules"
+            "children", "exception_breakpoints", "set_variable", "set_expression", "stop", "located", "threads", "select_thread", "smart_step", "function_breakpoints", "exception_info", "modules", "disassemble"
         ],
         "responses": [
             "started", "stopped", "breakpoints", "breakpoints_muted", "value", "children",
-            "finished", "ended", "failed", "build", "test_preparing", "reading", "threads", "frame_variables", "step_targets", "function_breakpoints", "exception_info", "variable_set", "modules"
+            "finished", "ended", "failed", "build", "test_preparing", "reading", "threads", "frame_variables", "step_targets", "function_breakpoints", "exception_info", "variable_set", "modules", "disassembly"
         ],
     })
 }

@@ -158,6 +158,13 @@ pub enum Request {
         session: String,
         request_id: String,
     },
+    Disassemble {
+        session: String,
+        stop: u64,
+        thread: i64,
+        frame: i64,
+        request_id: String,
+    },
     /// Read adapter exception details from the current exception stop.
     ExceptionInfo {
         session: String,
@@ -252,6 +259,7 @@ impl Request {
             | Self::SmartStep { session, .. }
             | Self::ExceptionInfo { session, .. }
             | Self::Modules { session, .. }
+            | Self::Disassemble { session, .. }
             | Self::Children { session, .. }
             | Self::FunctionBreakpoints { session, .. }
             | Self::SetExceptionBreakpoints { session, .. }
@@ -376,6 +384,14 @@ pub enum Response {
         frame: i64,
         request_id: Option<String>,
         variable: hick_dap::Variable,
+    },
+    Disassembly {
+        session: String,
+        stop: u64,
+        thread: i64,
+        frame: i64,
+        request_id: String,
+        instructions: Vec<hick_dap::session::DisassembledInstruction>,
     },
     ExceptionInfo {
         session: String,

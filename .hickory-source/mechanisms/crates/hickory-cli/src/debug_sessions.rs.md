@@ -107,6 +107,7 @@ pub struct PublishedStack {
     pub stop: u64,
     pub thread: i64,
     pub frame_ids: Vec<i64>,
+    pub instruction_references: std::collections::HashMap<i64, String>,
     pub step_targets: Option<PublishedStepTargets>,
 }
 

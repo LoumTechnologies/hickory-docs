@@ -296,6 +296,7 @@ export interface DebugStripProps {
   breakpointIntentions?:{source:string;marks:import('./client').DebugBreakpoint[];namespace:string|null;hash?:string|null;historical?:boolean}[];
   functionBreakpoints?: import("./useDebugger").FunctionBreakpointControl;
   smartStep?: import("./useDebugger").SmartStepControl;
+  disassembly?: import("./useDebugger").DisassemblyControl;
   exceptionInfo?: import("./useDebugger").ExceptionControl;
   modules?: import("./useDebugger").ModuleControl;
   onRunTo?:(line:number,force?:boolean)=>void;onJumpTo?:(line:number)=>void;
@@ -644,6 +645,19 @@ export function DebugStrip(props: DebugStripProps) {
           <button type="button" disabled={props.threadSelecting || props.variableEditPending || !expressionTarget.trim()}
             onClick={() => props.setExpression?.(expressionTarget, expressionValue)}>Set expression value</button>
         </details>
+      )}
+      {paused && props.disassembly && (
+        <section aria-label="Disassembly">
+          <button type="button" disabled={props.threadSelecting || props.disassembly.pending}
+            onClick={props.disassembly.read}>{props.disassembly.pending ? "Reading instructions…" : "Read disassembly"}</button>
+          {props.disassembly.failure && <p role="status">{props.disassembly.failure}</p>}
+          {props.disassembly.instructions && (
+            props.disassembly.instructions.length === 0 ? <p>No instructions reported.</p> :
+              <pre tabIndex={0} aria-label="Instructions" style={{ maxHeight: "min(16rem, 40vh)", overflow: "auto" }}>
+                {props.disassembly.instructions.map(row =>
+                [row.address, row.bytes, row.symbol, row.instruction].filter(Boolean).join("  ")).join("\n")}</pre>
+          )}
+        </section>
       )}
       {paused && props.exceptionInfo && (
         <section aria-label="Exception details">

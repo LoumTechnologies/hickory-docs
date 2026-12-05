@@ -88,6 +88,7 @@ export interface DebugCapabilities {
   function_breakpoints?: boolean;
   exception_info?: boolean;
   module_inventory?: boolean;
+  disassemble?: boolean;
   conditional_breakpoints: boolean;
   hit_conditional_breakpoints: boolean;
   log_points: boolean;
@@ -149,6 +150,13 @@ export interface DebugModule {
   symbol_status?: string | null;
   symbol_file?: string | null;
 }
+export interface DisassembledInstruction {
+  address: string;
+  instruction: string;
+  symbol?: string | null;
+  bytes?: string | null;
+}
+
 export interface ModuleInventory {
   modules: DebugModule[];
   snapshot: boolean;
@@ -158,6 +166,7 @@ export interface ModuleInventory {
 export type DebugEvent =
   | { event: "modules"; session: string; request_id: string; inventory: ModuleInventory }
   | { event: "variable_set"; session: string; stop: number; thread: number; frame: number; request_id: string; variable: Variable }
+  | { event: "disassembly"; session: string; stop: number; thread: number; frame: number; request_id: string; instructions: DisassembledInstruction[] }
   | { event: "exception_info"; session: string; stop: number; thread: number; request_id: string; details: ExceptionDetails }
   | { event: "function_breakpoints"; session: string; request_id: string; names: FunctionBreakpoint[] }
   | { event: "step_targets"; session: string; stop: number; thread: number; frame: number; request_id: string; targets: StepTarget[] }
@@ -410,6 +419,10 @@ export class DebugClient {
 
   modules(session: string, request_id: string) {
     this.send({ op: "modules", session, request_id });
+  }
+
+  disassemble(session: string, scope: { stop: number; thread: number; frame: number; request_id: string }) {
+    this.send({ op: "disassemble", session, ...scope });
   }
 
   exceptionInfo(session: string, scope: { stop: number; thread: number; request_id: string }) {

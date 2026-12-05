@@ -133,6 +133,8 @@ pub struct Capabilities {
     pub module_inventory: bool,
     #[serde(default)]
     pub modules_request: bool,
+    #[serde(default)]
+    pub disassemble: bool,
     pub exception_filters: Vec<ExceptionFilter>,
 }
 </storycode:copy>
@@ -173,6 +175,7 @@ impl Capabilities {
             exception_info: flag("supportsExceptionInfoRequest"),
             module_inventory: true,
             modules_request: flag("supportsModulesRequest"),
+            disassemble: flag("supportsDisassembleRequest"),
             exception_filters: body
                 .get("exceptionBreakpointFilters")
                 .and_then(Value::as_array)
@@ -491,6 +494,10 @@ pub struct Exit {
 <a id="f-3c41c22e0551-Stopped"></a>
 ### `Stopped`
 
+A disassembly read starts at the adapter’s opaque instruction reference and
+asks for a fixed window. Normalize only the display fields so the UI can show
+addresses and symbols without interpreting references as addresses.
+
 <storycode:copy id="f-3c41c22e0551-Stopped">
 const MODULE_LIMIT: usize = 512;
 
@@ -508,6 +515,33 @@ pub struct ModuleInventory {
     pub modules: Vec<DebugModule>,
     pub snapshot: bool,
     pub truncated: bool,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct DisassembledInstruction {
+    pub address: String,
+    pub instruction: String,
+    pub symbol: Option<String>,
+    pub bytes: Option<String>,
+}
+
+const DISASSEMBLY_WINDOW: usize = 48;
+
+fn decode_disassembly(body: &Value) -> Result<Vec<DisassembledInstruction>> {
+    let rows = body.get("instructions").and_then(Value::as_array)
+        .context("The adapter omitted the instruction list")?;
+    anyhow::ensure!(rows.len() <= DISASSEMBLY_WINDOW, "The adapter exceeded the instruction window");
+    rows.iter().map(|row| {
+        let text = |key, limit| row.get(key).and_then(Value::as_str)
+            .map(|text| text.chars().take(limit).collect::<String>());
+        Ok(DisassembledInstruction {
+            address: text("address", 128).filter(|address| !address.is_empty())
+                .context("The adapter omitted an instruction address")?,
+            instruction: text("instruction", 2048).context("The adapter omitted instruction text")?,
+            symbol: text("symbol", 512),
+            bytes: text("instructionBytes", 512),
+        })
+    }).collect()
 }
 
 fn module_id(row: &Value) -> Option<String> {
@@ -1946,6 +1980,17 @@ impl Session {
         Ok(ModuleInventory { modules: events.rows.values().cloned().collect(), snapshot: false, truncated: events.truncated })
     }
 
+    pub async fn disassemble(&self, reference: &str) -> Result<Vec<DisassembledInstruction>> {
+        anyhow::ensure!(self.capabilities.disassemble, "This adapter does not report disassembly");
+        let body = self.adapter.request("disassemble", json!({
+            "memoryReference": reference,
+            "instructionOffset": 0,
+            "instructionCount": DISASSEMBLY_WINDOW,
+            "resolveSymbols": true,
+        })).await?;
+        decode_disassembly(&body)
+    }
+
     pub async fn exception_info(&self, thread_id: i64) -> Result<ExceptionInfo> {
         anyhow::ensure!(self.capabilities.exception_info, "This adapter does not report exception details");
         let response = self.adapter.request("exceptionInfo", json!({ "threadId": thread_id })).await?;
@@ -2052,6 +2097,10 @@ fn merge(base: &mut Value, extra: &Value) {
 <a id="debug-source-admission-tests"></a>
 ### Exercise source admission without starting a provider
 
+The disassembly decoder checks required display fields and rejects responses
+that exceed the requested window. The owned-process witness also verifies the
+DAP request and confirms the opaque handle comes from the stopped stack.
+
 These checks change physical source after capture and demand refusal before
 the adapter-start call. They also demonstrate that a late disk change cannot
 replace the hash retained by a launch mapping. Actual adapter and host flows
@@ -2070,6 +2119,18 @@ asks the adapter to terminate it.
 #[cfg(test)]
 mod source_admission_tests {
     use super::*;
+    #[test]
+    fn disassembly_decodes_only_bounded_display_rows() {
+        let row = json!({"address":"0x1234","instruction":"ret","instructionBytes":"c3","symbol":"return_here"});
+        let reading = decode_disassembly(&json!({"instructions":[row.clone()]})).unwrap();
+        assert_eq!(reading[0].address, "0x1234");
+        assert_eq!(reading[0].instruction, "ret");
+        assert_eq!(reading[0].bytes.as_deref(), Some("c3"));
+        assert_eq!(reading[0].symbol.as_deref(), Some("return_here"));
+        assert!(decode_disassembly(&json!({"instructions":[{"instruction":"ret"}]})).is_err());
+        assert!(decode_disassembly(&json!({"instructions":vec![row; DISASSEMBLY_WINDOW + 1]})).is_err());
+    }
+
     // A real TCP exchange checks the attach ordering and the disconnect bit;
     // matching path text must not confer source authority on an external target.
     #[tokio::test]
@@ -2184,6 +2245,15 @@ mod source_admission_tests {
                     assert_eq!(request["arguments"], attach_arguments);
                 }
                 let body = match command {
+                    "initialize" if owned => json!({"supportsDisassembleRequest":true}),
+                    "disassemble" => {
+                        assert!(owned);
+                        assert_eq!(request["arguments"], json!({
+                            "memoryReference":"opaque-ip", "instructionOffset":0,
+                            "instructionCount":DISASSEMBLY_WINDOW, "resolveSymbols":true,
+                        }));
+                        json!({"instructions":[{"address":"0x42","instruction":"ret"}]})
+                    }
                     "setBreakpoints" => {
                         assert!(owned);
                         assert_eq!(request["arguments"]["source"]["path"], json!(path));
@@ -2191,7 +2261,7 @@ mod source_admission_tests {
                         json!({"breakpoints":[{"id":9,"line":1,"verified":true}]})
                     }
                     "stackTrace" => json!({"totalFrames":1,"stackFrames":[{
-                        "id":7,"name":"external","line":1,
+                        "id":7,"name":"external","line":1,"instructionPointerReference":"opaque-ip",
                         "source":{"path":path,"sourceReference":if owned { 0 } else { 12 }}
                     }]}),
                     _ => json!({}),
@@ -2255,9 +2325,12 @@ mod source_admission_tests {
             let frames = session.stack(1).await.unwrap();
             assert!(frames[0].in_document);
             assert_eq!(frames[0].source_hash.as_deref(), Some(source_hash.as_str()));
+            let reference = frames[0].instruction_reference.as_deref().unwrap();
+            let instructions = session.disassemble(reference).await.unwrap();
+            assert_eq!(instructions[0].instruction, "ret");
             session.shutdown().await;
             let (commands, _) = server.await.unwrap();
-            assert_eq!(commands, ["initialize", "attach", "setBreakpoints", "configurationDone", "stackTrace", "disconnect"]);
+            assert_eq!(commands, ["initialize", "attach", "setBreakpoints", "configurationDone", "stackTrace", "disassemble", "disconnect"]);
             return;
         }
         let session = if external_pid {
