@@ -49,21 +49,24 @@ pub static GRADLE_PLUGIN: Plugin = Plugin {
     id: "gradle",
     languages: &[],
     interfaces: &[
-    Interface::ProjectMembers {
-        edit: None,
-        extensions: &[],
-        matches_name: is_gradle_settings,
-        read: gradle_project_members,
-        build: Some(ProjectMembershipBuild {
-            requires_members: |_| false,
-            configurations: |_, _| Ok(Vec::new()),
-            command: |_, config, _, _| gradle_project_command(config, ProjectBuildOperation::Build),
-            clean: Some(|_, config, _, _| gradle_project_command(config, ProjectBuildOperation::Clean)),
-            rebuild: Some(|_, config, _, _| gradle_project_command(config, ProjectBuildOperation::Rebuild)),
-            diagnostics: gradle_build_diagnostics,
-            source_extensions: &["java"],
-        }),
-    },
+        Interface::ProjectMembers {
+            edit: Some(ProjectMembershipEditor {
+                supports: |_, source| read_gradle_settings(source.trim_start_matches('\u{feff}')).editable,
+                plan: edit_gradle_includes,
+            }),
+            extensions: &[],
+            matches_name: is_gradle_settings,
+            read: gradle_project_members,
+            build: Some(ProjectMembershipBuild {
+                requires_members: |_| false,
+                configurations: |_, _| Ok(Vec::new()),
+                command: |_, config, _, _| gradle_project_command(config, ProjectBuildOperation::Build),
+                clean: Some(|_, config, _, _| gradle_project_command(config, ProjectBuildOperation::Clean)),
+                rebuild: Some(|_, config, _, _| gradle_project_command(config, ProjectBuildOperation::Rebuild)),
+                diagnostics: gradle_build_diagnostics,
+                source_extensions: &["java"],
+            }),
+        },
     ],
 };
 
@@ -165,7 +168,7 @@ fn edit_maven_modules(
             });
             let (node, _) = matches.next().context("This POM does not list the module")?;
             ensure!(matches.next().is_none(), "This POM lists the module more than once");
-            after.replace_range(whole_xml_line(text, node.range()), "");
+            after.replace_range(whole_source_line(text, node.range()), "");
         }
     }
     Ok(format!("{}{after}", &source[..source.len() - text.len()]))
@@ -225,9 +228,20 @@ enum GradleToken<'a> {
 
 // Tokenize only what can identify a literal top-level include call. Skip
 // comments and quoted text before recognizing a name or a scope separator.
-fn gradle_settings_tokens(mut text: &str) -> Vec<GradleToken<'_>> {
-    let mut tokens = Vec::new();
+struct GradleLexeme<'a> {
+    kind: GradleToken<'a>,
+    span: std::ops::Range<usize>,
+}
+
+fn gradle_settings_tokens(source: &str) -> Vec<GradleLexeme<'_>> {
+    let mut text = source;
+    let mut tokens: Vec<GradleLexeme<'_>> = Vec::new();
     while let Some(first) = text.chars().next() {
+        let start = source.len() - text.len();
+        let prior = tokens.last().map(|token| token.kind);
+        let mut push = |kind, remaining: &str| {
+            tokens.push(GradleLexeme { kind, span: start..source.len() - remaining.len() });
+        };
         if let Some(comment) = text.strip_prefix("//") {
             text = comment.find('\n').map_or("", |end| &comment[end..]);
         } else if let Some(comment) = text.strip_prefix("/*") {
@@ -248,12 +262,12 @@ fn gradle_settings_tokens(mut text: &str) -> Vec<GradleToken<'_>> {
                     _ => remaining = "",
                 }
             }
-            if text[..text.len() - remaining.len()].contains('\n') { tokens.push(GradleToken::Line); }
+            if text[..text.len() - remaining.len()].contains('\n') { push(GradleToken::Line, remaining); }
             text = remaining;
         } else if let Some(rest) = text.strip_prefix("$/") {
             text = rest.find("/$").map_or("", |end| &rest[end + 2..]);
-            tokens.push(GradleToken::Opaque);
-        } else if first == '/' && tokens.last().is_some_and(|token| {
+            push(GradleToken::Opaque, text);
+        } else if first == '/' && prior.is_some_and(|token| {
             matches!(token, GradleToken::Symbol('=' | '~' | '(' | ',') | GradleToken::Word("return"))
         }) {
             let rest = &text[1..];
@@ -264,12 +278,12 @@ fn gradle_settings_tokens(mut text: &str) -> Vec<GradleToken<'_>> {
                 (ch == '/').then_some(at)
             });
             text = end.map_or("", |end| &rest[end + 1..]);
-            tokens.push(GradleToken::Opaque);
+            push(GradleToken::Opaque, text);
         } else if matches!(first, '"' | '\'') {
             let triple = if first == '"' { "\"\"\"" } else { "'''" };
             if let Some(rest) = text.strip_prefix(triple) {
                 text = rest.find(triple).map_or("", |end| &rest[end + triple.len()..]);
-                tokens.push(GradleToken::Opaque);
+                push(GradleToken::Opaque, text);
                 continue;
             }
             let mut escaped = false;
@@ -281,101 +295,212 @@ fn gradle_settings_tokens(mut text: &str) -> Vec<GradleToken<'_>> {
             });
             let Some(end) = end else { break };
             let value = &rest[..end];
-            tokens.push(if value.contains(['\\', '$', '\n', '\r']) { GradleToken::Opaque }
-                else { GradleToken::Literal(value) });
             text = &rest[end + 1..];
+            push(if value.contains(['\\', '$', '\n', '\r']) { GradleToken::Opaque }
+                else { GradleToken::Literal(value) }, text);
         } else if first.is_alphabetic() || first == '_' {
             let end = text.find(|ch: char| !ch.is_alphanumeric() && ch != '_').unwrap_or(text.len());
-            tokens.push(GradleToken::Word(&text[..end]));
+            let word = &text[..end];
             text = &text[end..];
+            push(GradleToken::Word(word), text);
         } else {
-            if first == '\n' {
-                tokens.push(GradleToken::Line);
-            } else if !first.is_whitespace() {
-                tokens.push(GradleToken::Symbol(first));
-            }
             text = &text[first.len_utf8()..];
+            if first == '\n' {
+                push(GradleToken::Line, text);
+            } else if !first.is_whitespace() {
+                push(GradleToken::Symbol(first), text);
+            }
         }
     }
     tokens
 }
 
-fn gradle_include_arguments(tokens: &[GradleToken<'_>]) -> Option<Vec<String>> {
+struct GradleInclude {
+    arguments: Vec<(String, usize)>,
+    syntax: std::ops::Range<usize>,
+}
+
+fn gradle_project_path(path: &str) -> Option<String> {
+    let path = path.strip_prefix(':').unwrap_or(path);
+    (!path.split(':').any(|part| {
+        part.trim() != part || part.is_empty() || part.starts_with('.') || part.ends_with('.')
+            || part.contains(['/', '\\', '<', '>', '"', '?', '*', '|', '$'])
+            || part.chars().any(char::is_control)
+    })).then(|| path.replace(':', "/"))
+}
+
+fn gradle_include_arguments(tokens: &[GradleLexeme<'_>], start: usize) -> Option<GradleInclude> {
     use GradleToken::{Line, Literal, Symbol};
-    let mut tokens = tokens.iter().copied();
-    let first = tokens.next()?;
-    let parenthesized = first == Symbol('(');
-    let mut next = if parenthesized { tokens.find(|token| *token != Line) } else { Some(first) };
-    let mut paths = Vec::new();
+    let parenthesized = tokens.get(start + 1)?.kind == Symbol('(');
+    let mut index = start + if parenthesized { 2 } else { 1 };
+    let skip_lines = |index: &mut usize| {
+        while tokens.get(*index).is_some_and(|token| token.kind == Line) { *index += 1; }
+    };
+    if parenthesized { skip_lines(&mut index); }
+    let mut arguments = Vec::new();
     loop {
-        match next {
-            Some(Literal(path)) => {
-                let path = path.strip_prefix(':').unwrap_or(path);
-                if path.split(':').any(|part| part.trim() != part || matches!(part, "" | "." | "..")
-                    || part.contains(['/', '\\']) || part.chars().any(char::is_control)) {
-                    return None;
-                }
-                paths.push(path.replace(':', "/"));
+        match tokens.get(index)?.kind {
+            Literal(path) => {
+                arguments.push((gradle_project_path(path)?, index));
+                index += 1;
             }
-            Some(Symbol(')')) if parenthesized => return Some(paths),
+            Symbol(')') if parenthesized => break,
             _ => return None,
         }
-        let delimiter = if parenthesized { tokens.find(|token| *token != Line) } else { tokens.next() };
-        match delimiter {
-            Some(Symbol(',')) => next = tokens.find(|token| *token != Line),
-            Some(Symbol(')')) if parenthesized => return Some(paths),
-            Some(Line | Symbol(';')) | None if !parenthesized => return Some(paths),
+        if parenthesized { skip_lines(&mut index); }
+        match tokens.get(index).map(|token| token.kind) {
+            Some(Symbol(',')) => {
+                index += 1;
+                skip_lines(&mut index);
+            }
+            Some(Symbol(')')) if parenthesized => break,
+            Some(Line | Symbol(';')) | None if !parenthesized => break,
             _ => return None,
         }
     }
+    if parenthesized {
+        index += 1;
+        if !matches!(tokens.get(index).map(|token| token.kind), Some(Line | Symbol(';')) | None) {
+            return None;
+        }
+    }
+    if tokens.get(index).is_some_and(|token| token.kind == Symbol(';')) { index += 1; }
+    Some(GradleInclude { arguments, syntax: start..index })
 }
 
-fn gradle_project_members(_: &Path, settings: &Path, source: &str) -> anyhow::Result<Vec<String>> {
-    use anyhow::Context;
+struct GradleSettings<'a> {
+    tokens: Vec<GradleLexeme<'a>>,
+    includes: Vec<GradleInclude>,
+    editable: bool,
+}
+
+fn read_gradle_settings(source: &str) -> GradleSettings<'_> {
     use GradleToken::{Line, Symbol, Word};
-    let directory = settings.parent().context("Missing Gradle project directory")?;
-    let tokens = gradle_settings_tokens(source.trim_start_matches('\u{feff}'));
+    let tokens = gradle_settings_tokens(source);
     // A computed or remapped path is resolved only by the explicit Gradle run.
     // Guessing a default script here could open a different project.
-    if tokens.iter().any(|token| matches!(token, Word("projectDir" | "buildFileName"))) {
-        return Ok(Vec::new());
+    if tokens.iter().any(|token| matches!(token.kind, Word("projectDir" | "buildFileName"))) {
+        return GradleSettings { tokens, includes: Vec::new(), editable: false };
     }
     let mut depth = 0usize;
     let mut statement_start = true;
-    let mut paths = std::collections::BTreeSet::new();
+    let mut editable = true;
+    let mut includes = Vec::new();
     for (index, token) in tokens.iter().enumerate() {
-        if depth == 0 && statement_start && *token == Word("include")
-            && let Some(includes) = gradle_include_arguments(&tokens[index + 1..])
-        {
-            paths.extend(includes);
-            anyhow::ensure!(paths.len() <= 512, "Too many Gradle subprojects");
+        if token.kind == Word("include") {
+            if depth == 0 && statement_start
+                && let Some(include) = gradle_include_arguments(&tokens, index)
+            {
+                includes.push(include);
+            } else {
+                editable = false;
+            }
         }
-        match token {
+        if matches!(token.kind, Word("includeFlat" | "includeBuild")) { editable = false; }
+        match token.kind {
             Symbol('(' | '{' | '[') => depth += 1,
             Symbol(')' | '}' | ']') => depth = depth.saturating_sub(1),
             _ => {}
         }
-        statement_start = matches!(token, Line | Symbol(';'));
+        statement_start = matches!(token.kind, Line | Symbol(';'));
     }
-    let mut members = Vec::new();
-    for path in paths {
-        for script in ["build.gradle", "build.gradle.kts"] {
-            let entry = format!("{path}/{script}");
-            if directory.join(&entry).is_file() {
-                members.push(entry);
-                break;
-            }
-        }
-    }
-    Ok(members)
+    GradleSettings { tokens, includes, editable: editable && depth == 0 }
 }
 
-fn gradle_project_command(config: &Path, operation: ProjectBuildOperation) -> anyhow::Result<ManifestCommand> {
+fn gradle_project_members(_: &Path, settings: &Path, source: &str) -> anyhow::Result<Vec<String>> {
+    use anyhow::Context;
+    let directory = settings.parent().context("Missing Gradle project directory")?;
+    let settings = read_gradle_settings(source.trim_start_matches('\u{feff}'));
+    let paths = settings.includes.iter().flat_map(|include| include.arguments.iter().map(|(path, _)| path))
+        .collect::<std::collections::BTreeSet<_>>();
+    anyhow::ensure!(paths.len() <= 512, "Too many Gradle subprojects");
+    Ok(paths.into_iter().filter_map(|path| gradle_project_script(directory, path)).collect())
+}
+
+fn gradle_project_script(directory: &Path, path: &str) -> Option<String> {
+    ["build.gradle", "build.gradle.kts"].iter().map(|script| format!("{path}/{script}"))
+        .find(|entry| directory.join(entry).is_file())
+}
+
+fn edit_gradle_includes(
+    root: &Path, settings: &Path, source: &str, change: ProjectMembershipChange<'_>,
+) -> anyhow::Result<String> {
+    use anyhow::{Context, ensure};
+    let directory = settings.parent().context("Missing Gradle project directory")?;
+    ensure_gradle_settings_selected(&root.join(settings))?;
+    let member = Path::new(change.member()).strip_prefix(directory)
+        .context("Choose a build script below this Gradle settings file")?;
+    let parent = member.parent().filter(|path| !path.as_os_str().is_empty())
+        .context("The root build script belongs to its settings file")?;
+    let path = parent.to_str().context("Non-UTF-8 Gradle project directory")?;
+    let gradle_path = path.replace('/', ":");
+    ensure!(gradle_project_path(&gradle_path).as_deref() == Some(path),
+        "Choose a literal Gradle project path");
+    ensure!(gradle_project_script(&root.join(directory), path).as_deref().map(Path::new) == Some(member),
+        "Choose the active build.gradle or build.gradle.kts for this subproject");
+    let text = source.trim_start_matches('\u{feff}');
+    let parsed = read_gradle_settings(text);
+    ensure!(parsed.editable, "Review computed, composite or remapped projects directly in settings");
+    let mut revised = text.to_owned();
+    let has_descendant = parsed.includes.iter().flat_map(|include| &include.arguments).any(|(included, _)| {
+        Path::new(included) != parent && Path::new(included).starts_with(parent)
+    });
+    ensure!(!has_descendant, "Gradle includes this parent through a nested project");
+    match change {
+        ProjectMembershipChange::Add { .. } => {
+            let newline = if text.contains("\r\n") { "\r\n" } else { "\n" };
+            if !text.is_empty() && !text.ends_with('\n') { revised.push_str(newline); }
+            revised.push_str(&format!("include(\":{gradle_path}\"){newline}"));
+        }
+        ProjectMembershipChange::Remove { .. } => {
+            let mut matches = parsed.includes.iter().flat_map(|include| {
+                include.arguments.iter().filter(|(entry, _)| entry == path).map(move |(_, index)| (include, *index))
+            });
+            let (include, index) = matches.next().context("This settings file does not list the subproject")?;
+            ensure!(matches.next().is_none(), "This settings file includes the subproject more than once");
+            remove_gradle_argument(&mut revised, &parsed.tokens, include, index);
+        }
+    }
+    Ok(format!("{}{revised}", &source[..source.len() - text.len()]))
+}
+
+fn remove_gradle_argument(
+    text: &mut String, tokens: &[GradleLexeme<'_>], include: &GradleInclude, argument: usize,
+) {
+    use GradleToken::{Line, Symbol};
+    let statement = &tokens[include.syntax.clone()];
+    let mut ranges = if include.arguments.len() == 1 {
+        let range = statement.first().unwrap().span.start..statement.last().unwrap().span.end;
+        if text[range.clone()].contains("//") || text[range.clone()].contains("/*") {
+            statement.iter().filter(|token| token.kind != Line).map(|token| token.span.clone()).collect()
+        } else {
+            vec![whole_source_line(text, range)]
+        }
+    } else {
+        let comma = statement.iter().filter(|token| token.kind == Symbol(','))
+            .find(|comma| comma.span.start >= tokens[argument].span.end)
+            .or_else(|| statement.iter().rev().find(|token| token.kind == Symbol(',')
+                && token.span.end <= tokens[argument].span.start));
+        let mut ranges = vec![tokens[argument].span.clone()];
+        if let Some(comma) = comma { ranges.push(comma.span.clone()); }
+        ranges
+    };
+    ranges.sort_unstable_by_key(|range| std::cmp::Reverse(range.start));
+    for range in ranges { text.replace_range(range, ""); }
+}
+
+fn ensure_gradle_settings_selected(config: &Path) -> anyhow::Result<&Path> {
     use anyhow::Context;
     let directory = config.parent().context("Missing Gradle project directory")?;
     let alternate = if config.ends_with("settings.gradle") { "settings.gradle.kts" } else { "settings.gradle" };
     anyhow::ensure!(!directory.join(alternate).exists(),
         "Both Gradle settings dialects exist in this folder; Gradle could select a different file");
+    Ok(directory)
+}
+
+fn gradle_project_command(config: &Path, operation: ProjectBuildOperation) -> anyhow::Result<ManifestCommand> {
+    use anyhow::Context;
+    let directory = ensure_gradle_settings_selected(config)?;
     let wrapper = directory.join(if cfg!(windows) { "gradlew.bat" } else { "gradlew" });
     let runner = match std::fs::symlink_metadata(&wrapper) {
         Ok(metadata) => {
@@ -519,6 +644,71 @@ mod tests {
         assert!(project_members_build(&root, settings, &reading.manifest_hash, None).is_err());
         let remapped = project_membership(&root, settings).unwrap();
         assert!(remapped.members.is_empty() && remapped.can_build);
+    }
+
+    #[test]
+    fn gradle_membership_edit_preserves_other_arguments_and_refuses_dynamic_settings() {
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path();
+        let settings = Path::new("workspace/settings.gradle.kts");
+        let member = "workspace/tools/new tool/build.gradle.kts";
+        for script in ["workspace/app/build.gradle", "workspace/tools/build.gradle", member,
+            "workspace/dormant/build.gradle"] {
+            let path = root.join(script);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, "").unwrap();
+        }
+        let source = concat!(
+            "\u{feff}rootProject.name = \"fixture\"\r\n",
+            "include(\r\n",
+            "    \":app\", // keep with app\r\n",
+            "    \":tools\", // preserve comment even on removal\r\n",
+            ")\r\n",
+            "// another note",
+        );
+        std::fs::write(root.join(settings), source).unwrap();
+        let reading = project_membership(root, settings).unwrap();
+        assert!(reading.can_edit_members);
+        let hidden = "workspace/.hidden/build.gradle";
+        std::fs::create_dir(root.join("workspace/.hidden")).unwrap();
+        std::fs::write(root.join(hidden), "").unwrap();
+        assert!(project_membership_edit(root, settings, &reading.manifest_hash, hidden,
+            ProjectMemberOperation::Add).unwrap_err().to_string().contains("literal Gradle project path"));
+        let (before, added) = project_membership_edit(root, settings, &reading.manifest_hash,
+            member, ProjectMemberOperation::Add).unwrap();
+        assert_eq!(before, source);
+        assert_eq!(added, format!("{source}\r\ninclude(\":tools:new tool\")\r\n"));
+        assert_eq!(std::fs::read_to_string(root.join(settings)).unwrap(), source);
+        std::fs::write(root.join(settings), &added).unwrap();
+        let updated = project_membership(root, settings).unwrap();
+        assert_eq!(updated.members, ["workspace/app/build.gradle", "workspace/tools/build.gradle", member]);
+        assert!(project_membership_edit(root, settings, &reading.manifest_hash,
+            member, ProjectMemberOperation::Remove).is_err());
+        assert!(project_membership_edit(root, settings, &updated.manifest_hash,
+            "workspace/tools/build.gradle", ProjectMemberOperation::Remove).unwrap_err().to_string().contains("nested project"));
+        let (_, removed) = project_membership_edit(root, settings, &updated.manifest_hash,
+            member, ProjectMemberOperation::Remove).unwrap();
+        assert_eq!(removed, format!("{source}\r\n"));
+        std::fs::write(root.join(settings), &removed).unwrap();
+        let saved = project_membership(root, settings).unwrap();
+        let (_, removed) = project_membership_edit(root, settings, &saved.manifest_hash,
+            "workspace/tools/build.gradle", ProjectMemberOperation::Remove).unwrap();
+        assert_eq!(removed, format!("{}\r\n", source.replace("\":tools\",", "")));
+        assert!(root.join(member).is_file());
+
+        for script in [r#"include(moduleName)"#, r#"includeBuild("outside")"#,
+            r#"include(":app"); project(":app").projectDir = file("dormant")"#] {
+            std::fs::write(root.join(settings), script).unwrap();
+            let saved = project_membership(root, settings).unwrap();
+            assert!(!saved.can_edit_members && saved.can_build);
+        }
+        let groovy = Path::new("workspace/settings.gradle");
+        std::fs::remove_file(root.join(settings)).unwrap();
+        std::fs::write(root.join(groovy), "include ':app', ':tools' // keep\r\n").unwrap();
+        let saved = project_membership(root, groovy).unwrap();
+        let (_, removed) = project_membership_edit(root, groovy, &saved.manifest_hash,
+            "workspace/app/build.gradle", ProjectMemberOperation::Remove).unwrap();
+        assert_eq!(removed, "include  ':tools' // keep\r\n");
     }
 
     #[test]

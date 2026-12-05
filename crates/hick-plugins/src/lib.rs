@@ -1090,7 +1090,7 @@ fn escape_xml_path(path: &str) -> String {
     path.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;")
 }
 
-fn whole_xml_line(text: &str, range: std::ops::Range<usize>) -> std::ops::Range<usize> {
+fn whole_source_line(text: &str, range: std::ops::Range<usize>) -> std::ops::Range<usize> {
     let start = text[..range.start].rfind('\n').map_or(0, |index| index + 1);
     let end = text[range.end..].find('\n').map_or(text.len(), |index| range.end + index + 1);
     if text[start..range.start].trim().is_empty() && text[range.end..end].trim().is_empty() { start..end }

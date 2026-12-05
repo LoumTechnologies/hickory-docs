@@ -1087,7 +1087,7 @@ fn edit_managed_project_references(
             }) && node.attribute("Condition").is_none()
                 && node.attribute("Include").is_some_and(|path| !path.contains(';')),
                 "Review conditional or multi-path references in the project file");
-            revised.replace_range(whole_xml_line(text, node.range()), "");
+            revised.replace_range(whole_source_line(text, node.range()), "");
         }
     }
     Ok(format!("{}{revised}", &source[..source.len() - text.len()]))
@@ -1384,7 +1384,7 @@ fn edit_slnx_membership(manifest: &Path, source: &str, change: ProjectMembership
                 if project_member_path(parent, path)?.eq_ignore_ascii_case(member) { remove.push(edge.range()); }
             }
             for range in &mut remove {
-                *range = whole_xml_line(text, range.clone());
+                *range = whole_source_line(text, range.clone());
             }
             remove.sort_by_key(|range| std::cmp::Reverse(range.start));
             anyhow::ensure!(remove.windows(2).all(|pair| pair[1].end <= pair[0].start),
