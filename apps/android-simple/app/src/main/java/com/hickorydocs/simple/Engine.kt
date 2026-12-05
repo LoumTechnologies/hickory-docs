@@ -343,6 +343,12 @@ class NativeDebugger(private val engine: Engine, private val scope: CoroutineSco
     private var pauseRequest by mutableStateOf<String?>(null)
     val pausePending get() = pauseRequest != null
     val canPause get() = supportsPause && status == "running" && sessionID != null && !pausePending
+    var supportsBreakpointMute by mutableStateOf(false); private set
+    var breakpointsMuted by mutableStateOf(false); private set
+    private var muteRequest by mutableStateOf<String?>(null)
+    val breakpointMutePending get() = muteRequest != null
+    val canMuteBreakpoints get() = supportsBreakpointMute && sessionID != null
+        && (status == "running" || status == "paused") && !breakpointMutePending
     var message by mutableStateOf(""); private set
     var owner by mutableStateOf(""); private set
     var sessionID: String? = null; private set
@@ -756,7 +762,7 @@ class NativeDebugger(private val engine: Engine, private val scope: CoroutineSco
         if (socket?.send((byteArrayOf(3) + request.toString().toByteArray(Charsets.UTF_8)).toByteString()) != true) fail("Debugger command was not sent. Reconnect explicitly; it was not retried.")
     }
     private fun retireThreads(forgetStop:Boolean=false){adapterSources.retire();variableTree.clear();threadReading=null;threadNotice="";threadBusy=false;threadRequest=null;selectingThread=null;pendingValues.clear();frameRequest=null;frameNotice="";framesCurrent=false;if(forgetStop){stoppedGeneration=null;stoppedThread=null;selectedFrame=null}}
-    private fun retireLaunch(){pauseRequest=null;supportsPause=false;sourceTestPreparing=false;val id=launchRequest;val doc=launchDocument;if(id!=null&&doc!=null){retiredLaunches[id]=doc;while(retiredLaunches.size>64)retiredLaunches.remove(retiredLaunches.keys.first())};launchRequest=null;launchDocument=null}
+    private fun retireLaunch(){pauseRequest=null;supportsPause=false;resetBreakpointMute();sourceTestPreparing=false;val id=launchRequest;val doc=launchDocument;if(id!=null&&doc!=null){retiredLaunches[id]=doc;while(retiredLaunches.size>64)retiredLaunches.remove(retiredLaunches.keys.first())};launchRequest=null;launchDocument=null}
     private fun cleanupRetiredLaunch(event:JSONObject):Boolean {
         val request=event.optional("request_id") ?: return false
         if(retiredLaunches[request]!=event.optString("doc"))return false
@@ -808,6 +814,8 @@ class NativeDebugger(private val engine: Engine, private val scope: CoroutineSco
                 releaseRecordedContext()
                 pauseRequest = null
                 supportsPause = event.opt("can_pause") == true
+                resetBreakpointMute()
+                supportsBreakpointMute = !attaching && event.opt("can_mute_breakpoints") == true
                 retireThreads(true);message=""; sessionID = event.getString("session");capabilities = event.optJSONObject("capabilities") ?: JSONObject();status = "running"
                 runSourceHashes=launchSourceBindings.values.associate{it.first.path to it.second};sourceSnapshots=launchSourceBindings.values.associate{it.first.path to it.first.text};breakpointModel.adoptStart(launchRequest!!,sessionID!!);bind(event,owner)
                 if(test!=null){sourceTestDeadline?.cancel();sourceTestDeadline=null;sourceTestPreparing=false;sourceTestLaunch=null;sourceTestOutcome=test.outcome;test.admitted(sessionID!!)}
@@ -866,10 +874,17 @@ class NativeDebugger(private val engine: Engine, private val scope: CoroutineSco
                 if(pendingValues[expression]==null||debugStop(event.opt("stop"))!=stoppedGeneration||debugInteger(event.opt("thread"))!=stoppedThread||debugInteger(event.opt("frame"))!=selectedFrame||event.optional("request_id")!=pendingValues[expression])return
                 pendingValues.remove(expression);values = values + (expression to event.getString("value"));variableTree.replace(variableScope(),"eval:$expression",listOf(JSONObject().put("name",expression).put("value",event.getString("value")).put("variables_reference",event.opt("reference"))))
             }
+            "breakpoints_muted" -> {
+                val request = muteRequest ?: return
+                if (event.optional("request_id") != request) return
+                val muted = event.opt("muted") as? Boolean ?: return
+                muteRequest = null
+                breakpointsMuted = muted
+            }
             "finished", "ended" -> {
                 val restart = retainedProgramProfile?.takeIf { restartSession != null && restartSession == sessionID }
                 restartSession = null
-                pauseRequest = null; supportsPause = false
+                pauseRequest = null; supportsPause = false; resetBreakpointMute()
                 sessionID?.let { sourceTestOutcome?.invoke(it, kind, if (event.isNull("exit_code")) null else event.optInt("exit_code")) }
                 sourceTestOutcome = null; movement = null; retireThreads(true)
                 status = "finished"; sessionID = null; pausedLine = null
@@ -887,6 +902,13 @@ class NativeDebugger(private val engine: Engine, private val scope: CoroutineSco
                 }
             }
             "failed" -> {
+                if (event.optString("about") == "mute_breakpoints") {
+                    if (muteRequest != null && event.optional("request_id") == muteRequest) {
+                        muteRequest = null
+                        message = event.optString("message", "The debugger could not change breakpoint mute.")
+                    }
+                    return
+                }
                 if (event.optString("about") == "pause") {
                     if (pauseRequest != null && event.optional("request_id") == pauseRequest) {
                         pauseRequest = null
@@ -939,6 +961,21 @@ class NativeDebugger(private val engine: Engine, private val scope: CoroutineSco
         adapterSources.retire("Thread selection requested; captured adapter source is historical.");variableTree.clear();val request=UUID.randomUUID().toString();threadRequest=request;selectingThread=thread;threadBusy=true;threadNotice="Reading the selected thread's paused stack…"
         send(JSONObject().put("op","select_thread").put("session",reading.session).put("thread",thread).put("stop",java.math.BigInteger(reading.stop)).put("request_id",request))
     }
+    private fun resetBreakpointMute() {
+        supportsBreakpointMute = false
+        breakpointsMuted = false
+        muteRequest = null
+    }
+
+    fun toggleBreakpointMute() {
+        if (!canMuteBreakpoints) return
+        val session = sessionID ?: return
+        val request = UUID.randomUUID().toString()
+        muteRequest = request
+        send(JSONObject().put("op", "mute_breakpoints").put("session", session)
+            .put("request_id", request).put("muted", !breakpointsMuted))
+    }
+
     fun pause() {
         val session = sessionID ?: return
         if (!canPause) return
@@ -977,6 +1014,7 @@ class NativeDebugger(private val engine: Engine, private val scope: CoroutineSco
 
     private fun requestStop() {
         pauseRequest = null
+        muteRequest = null
         val id = sessionID ?: run { if (status in listOf("starting", "stopping")) { stopPending = true; status = "stopping"; message = "Stopping as soon as the adapter acknowledges launch…" }; return }
         movement=null;retireThreads();status = "stopping"; pausedLine = null; variables = emptyList(); values = emptyMap(); send(JSONObject().put("op", "stop").put("session", id))
     }

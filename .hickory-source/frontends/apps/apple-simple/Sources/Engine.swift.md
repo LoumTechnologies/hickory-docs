@@ -24,6 +24,10 @@ ordinary launch checks and captures breakpoint intentions again. The
 floating control is available while the saved source is current. Attach
 and test sessions require a fresh choice, and Stop cancels a pending restart.
 
+Breakpoint mute belongs to the current debugger session. Display the mode
+only after the engine acknowledges the exact request. A new debugger
+session starts with ordinary breakpoint behavior.
+
 <ui:copy id="simple-ff9425b170-0">
 import Foundation
 import CryptoKit
@@ -1279,6 +1283,13 @@ Keep renderer handles out of the runtime model. It retains exact source relation
     private var pauseRequest: String?
     var pausePending: Bool { pauseRequest != nil }
     var canPause: Bool { supportsPause && status == "running" && sessionID != nil && !pausePending }
+    private(set) var supportsBreakpointMute = false
+    private(set) var breakpointsMuted = false
+    private var muteRequest: String?
+    var breakpointMutePending: Bool { muteRequest != nil }
+    var canMuteBreakpoints: Bool {
+        supportsBreakpointMute && sessionID != nil && (status == "running" || status == "paused") && !breakpointMutePending
+    }
     var canResume:Bool {status=="paused" && pauseIdentityKnown && !refreshingPause && threadRequest?.thread==nil}
     var stoppedObservation:UInt64? {status=="paused" && pauseIdentityKnown ? latestThreadStop:nil}
     var canInspectFrame:Bool {canResume && stackNotice.isEmpty}
@@ -1387,6 +1398,7 @@ Keep renderer handles out of the runtime model. It retains exact source relation
     private func retireLaunches() {
         pauseRequest = nil
         supportsPause = false
+        resetBreakpointMute()
         clearSourceTestDeadline()
         for value in [pendingLaunch,activeLaunch].compactMap({$0}) where !retiredLaunches.contains(where:{$0.id==value.id}) {retiredLaunches.append(value)}
         retiredLaunches=Array(retiredLaunches.suffix(64));pendingLaunch=nil;activeLaunch=nil
@@ -1869,6 +1881,8 @@ Session, launch, stopped generation, thread, selected frame and latest request i
             }
             pauseRequest = nil
             supportsPause = event["can_pause"] as? Bool == true
+            resetBreakpointMute()
+            supportsBreakpointMute = attachReading == nil && event["can_mute_breakpoints"] as? Bool == true
             sessionID = event["session"] as? String; capabilities = event["capabilities"] as? [String: Any] ?? [:]; status = "running"
             retainedSessionID=sessionID
             if let terminalID, !stopPending { onTerminal?(terminalID) }
@@ -1914,6 +1928,11 @@ Session, launch, stopped generation, thread, selected frame and latest request i
             guard status=="paused",let bytes=try? JSONSerialization.data(withJSONObject:event),let value=try? JSONDecoder().decode(NativeDebugValue.self,from:bytes),let request=evaluations[Data(value.expression.utf8)]?.request,value.request_id==request.id,value.stop==request.stop,value.stop==latestThreadStop,value.thread==request.thread,value.thread==selectedThread,value.frame==request.frame,value.frame==selectedFrame else{return}
             evaluations.removeValue(forKey:Data(value.expression.utf8));values[value.expression]=value.value
             if let reference=value.reference,reference>0,reference<=Int64(Int32.max) {let node=variableNode(["name":value.expression,"value":value.value,"variables_reference":reference],depth:0);evaluationRoots[Data(value.expression.utf8)]=node.id;variableNodes[node.id]=node;variableRoots.append(node.id)}
+        case "breakpoints_muted":
+            guard let request = muteRequest, event["request_id"] as? String == request,
+                  let muted = event["muted"] as? Bool else { return }
+            muteRequest = nil
+            breakpointsMuted = muted
         case "finished", "ended":
             let restart = restartSession != nil && restartSession == sessionID ? retainedProgramProfile : nil
             restartSession = nil
@@ -1928,6 +1947,13 @@ Session, launch, stopped generation, thread, selected frame and latest request i
                 launch(restart, restarting: true)
             }
         case "failed":
+            if event["about"] as? String == "mute_breakpoints" {
+                if let request = muteRequest, event["request_id"] as? String == request {
+                    muteRequest = nil
+                    message = event["message"] as? String ?? "The debugger could not change breakpoint mute."
+                }
+                return
+            }
             if event["about"] as? String == "pause" {
                 if let request = pauseRequest, event["request_id"] as? String == request {
                     pauseRequest = nil
@@ -2130,6 +2156,17 @@ A breakpoint setter receipt must cover every requested source line exactly once 
         let id=UUID().uuidString;breakpointRequests[key]=NativeDebugBreakpointRequest(id:id,source:text)
         var request:[String:Any]=["op":exactUTF8(path,owner) ? "breakpoints":"source_breakpoints","session":sessionID,"breakpoints":launchBreakpointIntents(path),"source_hash":nativeSourceHash(text),"request_id":id];if !exactUTF8(path,owner){request["source"]=nativeDebugURI(path)};send(request)
     }
+    private func resetBreakpointMute() {
+        supportsBreakpointMute = false
+        breakpointsMuted = false
+        muteRequest = nil
+    }
+    func toggleBreakpointMute() {
+        guard canMuteBreakpoints, let sessionID else { return }
+        let request = UUID().uuidString
+        muteRequest = request
+        send(["op": "mute_breakpoints", "session": sessionID, "request_id": request, "muted": !breakpointsMuted])
+    }
     func pause() {
         guard canPause, let sessionID else { return }
         let request = UUID().uuidString
@@ -2161,6 +2198,7 @@ A breakpoint setter receipt must cover every requested source line exactly once 
     }
     private func requestStop() {
         pauseRequest = nil
+        muteRequest = nil
         movementRequest=nil
         guard let sessionID else {
             if status == "starting" || status == "stopping" { stopPending = true; status = "stopping"; message = "Stopping as soon as the adapter acknowledges launch…" }

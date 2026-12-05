@@ -46,7 +46,7 @@ class NativeDebugAttachTest {
    val start = starts().last()
    debug.receive(JSONObject().put("event", "started").put("doc", start.getString("doc"))
        .put("request_id", start.getString("request_id")).put("session", session)
-       .put("source_hash", start.getString("source_hash")))
+       .put("source_hash", start.getString("source_hash")).put("can_mute_breakpoints", true))
   }
   fun ended(session: String) = debug.receive(JSONObject().put("event", "ended").put("session", session))
   try {
@@ -54,6 +54,19 @@ class NativeDebugAttachTest {
    debug.prepare(buffer, program = "main.py", chooseProfile = true)
    debug.launch(debug.profiles.single())
    started("first")
+   assertTrue(debug.canMuteBreakpoints)
+   debug.toggleBreakpointMute()
+   debug.toggleBreakpointMute()
+   val mute = sent.single { it.optString("op") == "mute_breakpoints" }
+   assertTrue(mute.getBoolean("muted"))
+   assertTrue(debug.breakpointMutePending)
+   debug.receive(JSONObject().put("event", "breakpoints_muted").put("session", "unrelated")
+       .put("request_id", mute.getString("request_id")).put("muted", true))
+   assertFalse(debug.breakpointsMuted)
+   debug.receive(JSONObject().put("event", "breakpoints_muted").put("session", "first")
+       .put("request_id", mute.getString("request_id")).put("muted", true))
+   assertTrue(debug.breakpointsMuted)
+   assertFalse(debug.breakpointMutePending)
    assertTrue(debug.canRestart)
    debug.restart()
    assertEquals("stopping", debug.status)
@@ -68,6 +81,7 @@ class NativeDebugAttachTest {
    }
    assertNotEquals(first.getString("request_id"), replacement.getString("request_id"))
    started("replacement")
+   assertFalse(debug.breakpointsMuted)
    debug.restart()
    debug.stop()
    ended("replacement")

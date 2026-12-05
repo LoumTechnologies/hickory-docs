@@ -90,10 +90,24 @@ import Darwin
             let start = try XCTUnwrap(starts().last)
             debug.receive(["event": "started", "doc": try XCTUnwrap(start["doc"]),
                            "request_id": try XCTUnwrap(start["request_id"]), "session": session,
-                           "source_hash": try XCTUnwrap(start["source_hash"])])
+                           "source_hash": try XCTUnwrap(start["source_hash"]), "can_mute_breakpoints": true])
         }
 
         try started("first")
+        XCTAssertTrue(debug.canMuteBreakpoints)
+        debug.toggleBreakpointMute()
+        debug.toggleBreakpointMute()
+        let mutes = sent.filter { $0["op"] as? String == "mute_breakpoints" }
+        XCTAssertEqual(mutes.count, 1)
+        let mute = try XCTUnwrap(mutes.first)
+        XCTAssertEqual(mute["muted"] as? Bool, true)
+        let ticket = try XCTUnwrap(mute["request_id"] as? String)
+        debug.receive(["event": "breakpoints_muted", "session": "unrelated", "request_id": ticket, "muted": true])
+        XCTAssertFalse(debug.breakpointsMuted)
+        XCTAssertTrue(debug.breakpointMutePending)
+        debug.receive(["event": "breakpoints_muted", "session": "first", "request_id": ticket, "muted": true])
+        XCTAssertTrue(debug.breakpointsMuted)
+        XCTAssertFalse(debug.breakpointMutePending)
         XCTAssertTrue(debug.canRestart)
         debug.restart()
         XCTAssertEqual(debug.status, "stopping")
@@ -109,6 +123,7 @@ import Darwin
         XCTAssertEqual((replacement["breakpoints"] as? [[String: Any]])?.first?["line"] as? Int, 0)
         XCTAssertNotEqual(first["request_id"] as? String, replacement["request_id"] as? String)
         try started("replacement")
+        XCTAssertFalse(debug.breakpointsMuted)
         debug.restart()
         debug.stop()
         debug.receive(["event": "ended", "session": "replacement"])

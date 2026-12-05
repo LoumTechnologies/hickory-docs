@@ -6551,6 +6551,11 @@ struct NativeDebugInspector: View, Identifiable {
                     Button(debug.pausePending ? "Pausing" : "Pause", systemImage: "pause.fill") { debug.pause() }
                         .disabled(!debug.canPause)
                 }
+                if showsSession, debug.supportsBreakpointMute, debug.status == "running" || debug.status == "paused" {
+                    Button(debug.breakpointsMuted ? "Unmute breakpoints" : "Mute breakpoints",
+                           systemImage: debug.breakpointsMuted ? "circle" : "circle.fill") { debug.toggleBreakpointMute() }
+                        .disabled(!debug.canMuteBreakpoints)
+                }
                 if showsSession, debug.canRestart {
                     Button("Restart", systemImage: "arrow.clockwise") { debug.restart() }
                 }

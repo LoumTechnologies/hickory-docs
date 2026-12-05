@@ -3021,6 +3021,11 @@ private class ConstructionDisclosure(val line: Int) {
                                 if (debug.status == "running" && debug.supportsPause) {
                                     TextButton(enabled = debug.canPause, onClick = { debug.pause() }) { Text(if (debug.pausePending) "Pausing" else "Pause") }
                                 }
+                                if (debug.supportsBreakpointMute && (debug.status == "running" || debug.status == "paused")) {
+                                    TextButton(enabled = debug.canMuteBreakpoints, onClick = { debug.toggleBreakpointMute() }) {
+                                        Text(if (debug.breakpointsMuted) "Unmute breakpoints" else "Mute breakpoints")
+                                    }
+                                }
                                 if (debug.canRestart) TextButton(onClick = { debug.restart() }) { Text("Restart") }
                                 if (debug.active) TextButton(onClick = { debug.stop() }) { Text(if (debug.attachReading == null) "■ Stop" else "Detach") }
                             }
