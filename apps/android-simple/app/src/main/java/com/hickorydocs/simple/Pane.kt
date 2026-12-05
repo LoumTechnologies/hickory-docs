@@ -2653,6 +2653,7 @@ private fun specificationCoverage(raw: org.json.JSONObject): SpecificationCovera
                 }) {
                     val prefix = if (node.dir) { if (expanded) "▾ " else "▸ " } else ""
                     Text(prefix + node.name, fontSize = 13.sp, modifier = Modifier.weight(1f))
+                    if (!node.dir && node.projectPackages) PackageReadingMenu(node, workspace)
                     Text(count?.toString().orEmpty(), color = MaterialTheme.colorScheme.onSurfaceVariant,
                         fontSize = 12.sp, modifier = Modifier.width(20.dp).clearAndSetSemantics {}, textAlign = TextAlign.End)
                 }
@@ -2660,6 +2661,96 @@ private fun specificationCoverage(raw: org.json.JSONObject): SpecificationCovera
             }
         }
     }
+}
+@Composable private fun PackageReadingMenu(node: FileNode, workspace: Workspace) {
+    val engine = workspace.engine
+    val identity = engine?.sourceWorkspaceID
+    var open by remember(engine, identity, node.path) { mutableStateOf(false) }
+    var reading by remember(engine, identity, node.path, open) { mutableStateOf<NativePackageReading?>(null) }
+    var failure by remember(engine, identity, node.path, open) { mutableStateOf<String?>(null) }
+    LaunchedEffect(engine, identity, node.path, open) {
+        if (!open || engine == null || identity == null) return@LaunchedEffect
+        try {
+            val result = engine.projectPackages(node.path, identity)
+            if (workspace.engine === engine && engine.sourceWorkspaceID == identity) reading = result
+        } catch (error: kotlinx.coroutines.CancellationException) {
+            throw error
+        } catch (error: Exception) {
+            failure = error.message ?: "Could not read project packages."
+        }
+    }
+    Box {
+        GutterRailIcon("▤", "Packages in ${node.name}", 24.dp) { if (identity != null) open = true }
+        DropdownMenu(expanded = open, onDismissRequest = { open = false }) {
+            Column(Modifier.width(310.dp).heightIn(max = 460.dp).verticalScroll(rememberScrollState()).padding(8.dp)) {
+                Text(node.name, style = MaterialTheme.typography.titleSmall)
+                val result = reading
+                if (result == null) Text(failure ?: "Reading packages…", fontSize = 12.sp)
+                else PackageReadingContent(result)
+            }
+        }
+    }
+}
+
+@Composable private fun PackageReadingContent(reading: NativePackageReading) {
+    var showDeclared by remember(reading) { mutableStateOf(false) }
+    var declaredLimit by remember(reading) { mutableStateOf(50) }
+    var showResolved by remember(reading) { mutableStateOf(false) }
+    TextButton(onClick = { showDeclared = !showDeclared }) { Text("Declared packages (${reading.declared.size})") }
+    if (showDeclared) reading.declared.take(declaredLimit).forEach { declaration ->
+        Text(listOfNotNull(declaration.name, declaration.requirement, declaration.conditions.joinToString(" · ").ifEmpty { null })
+            .joinToString(" · "), fontSize = 12.sp)
+    }
+    if (showDeclared && reading.declared.size > declaredLimit) {
+        TextButton(onClick = { declaredLimit += 50 }) { Text("Show more declarations") }
+    }
+    reading.restoreNotice?.let { Text(it, fontSize = 12.sp) }
+    if (reading.restoreSource != null) {
+        TextButton(onClick = { showResolved = !showResolved }) { Text("Resolved packages (${reading.restored.size})") }
+        if (showResolved) ResolvedPackageReading(reading)
+    }
+}
+
+@Composable private fun ResolvedPackageReading(reading: NativePackageReading) {
+    var query by remember(reading) { mutableStateOf("") }
+    var shown by remember(reading) { mutableStateOf(50) }
+    var trail by remember(reading) { mutableStateOf<List<NativePackageID>>(emptyList()) }
+    var relationshipLimit by remember(reading, trail.lastOrNull()) { mutableStateOf(50) }
+    val matches = remember(reading, query) {
+        val tokens = query.trim().split(Regex("\\s+")).filter { it.isNotEmpty() }
+        reading.restored.keys.filter { item -> tokens.all { item.label.contains(it, ignoreCase = true) } }
+    }
+    OutlinedTextField(query, { query = it; shown = 50 }, label = { Text("Search packages or targets") }, singleLine = true)
+    val selected = trail.lastOrNull()
+    if (selected != null) {
+        Text(selected.label, style = MaterialTheme.typography.titleSmall)
+        Row {
+            if (trail.size > 1) TextButton(onClick = { trail = trail.dropLast(1) }) { Text("Back to package") }
+            TextButton(onClick = { trail = emptyList() }) { Text("Close dependencies") }
+        }
+        val children = reading.restored[selected].orEmpty()
+        val parents = reading.requiredBy[selected].orEmpty()
+        if (children.isNotEmpty()) Text("Requires", fontSize = 12.sp)
+        children.take(relationshipLimit).forEach { edge ->
+            val related = edge.resolved?.takeIf { it in reading.restored }
+            if (related == null) Text(listOfNotNull(edge.name, edge.requirement, "unresolved").joinToString(" · "), fontSize = 12.sp)
+            else TextButton(onClick = { trail = trail.takeLast(99) + related }) {
+                Text(listOfNotNull(related.label, edge.requirement?.let { "requires $it" }).joinToString(" · "))
+            }
+        }
+        if (parents.isNotEmpty()) Text("Required by", fontSize = 12.sp)
+        parents.take(relationshipLimit).forEach { parent ->
+            TextButton(onClick = { trail = trail.takeLast(99) + parent }) { Text(parent.label) }
+        }
+        if (maxOf(children.size, parents.size) > relationshipLimit) {
+            TextButton(onClick = { relationshipLimit += 50 }) { Text("Show more dependencies") }
+        }
+    }
+    if (matches.isEmpty()) Text("No matching resolved packages.", fontSize = 12.sp)
+    matches.take(shown).forEach { item ->
+        TextButton(onClick = { trail = listOf(item) }) { Text(item.label) }
+    }
+    if (matches.size > shown) TextButton(onClick = { shown += 50 }) { Text("Show more packages") }
 }
 fun debugLineOffset(source: String, line: Int): Int? {
     if (line < 0) return null

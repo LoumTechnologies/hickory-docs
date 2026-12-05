@@ -82,6 +82,22 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.withTimeout
 
 class ParityTest {
+    @Test fun packageReadingsKeepReverseLinksInTheRestoreTarget() {
+        val wire = JSONObject("""{"workspace_id":"ours","packages":[{"name":"App","requirement":"1","conditions":[]}],
+            "restore":{"state":"available","source":"obj/project.assets.json","packages":[
+            {"name":"App","version":"1","target":"net9.0","dependencies":[{"name":"Helper","requirement":"2","version":"2"}]},
+            {"name":"App","version":"1","target":"net10.0","dependencies":[{"name":"Helper","requirement":"3","version":"3"}]},
+            {"name":"Helper","version":"2","target":"net9.0"},{"name":"Helper","version":"3","target":"net10.0"}
+        ]}}""")
+        val reading = decodeNativePackages(wire, "ours")
+        val helper = NativePackageID("net10.0", "Helper", "3", null)
+        val parent = reading.requiredBy.getValue(helper).single()
+        assertEquals(NativePackageID("net10.0", "App", "1", null), parent)
+        assertEquals(helper, reading.restored.getValue(parent).single().resolved)
+        assertEquals("App", reading.declared.single().name)
+        assertTrue(runCatching { decodeNativePackages(wire, "older") }.isFailure)
+    }
+
     @Test fun answerReplacementRetainsTheReadingAndDraft() {
         val session = AgentSession()
         session.prompt = "Unsent response"

@@ -34,7 +34,7 @@ import java.net.HttpURLConnection
 import java.net.URI
 import java.net.URLEncoder
 
-data class FileNode(val name: String, val path: String, val dir: Boolean, val children: List<FileNode>, val docID: String?, val generatedBy: String?, val language: String? = null)
+data class FileNode(val name: String, val path: String, val dir: Boolean, val children: List<FileNode>, val docID: String?, val generatedBy: String?, val language: String? = null, val projectPackages: Boolean = false)
 data class StartupSource(val path: String, val content: String, val rootPath: String, val workspaceID: String?, val docID: String? = null)
 data class FileText(val content: String, val hash: String, val saveGuard:String?=null, val saveGuardReason:String?=null)
 data class AgentTurn(val id: String, val prompt: String, val answer: String?, val error: String?, val status: String, val model: String? = null,
@@ -55,6 +55,55 @@ internal fun decodedAgentTurn(it: JSONObject): AgentTurn = AgentTurn(it.getStrin
 data class AgentTotals(val tokens: Long, val usd: Double?)
 private fun JSONObject.optional(key: String) = if (isNull(key)) null else optString(key).takeIf { it.isNotEmpty() }
 private fun JSONArray.objects() = (0 until length()).map { getJSONObject(it) }
+data class NativePackageDeclaration(val name: String, val requirement: String?, val conditions: List<String>)
+
+data class NativePackageID(val target: String?, val name: String, val version: String, val source: String?) {
+    val label get() = listOfNotNull("$name $version", target, source).joinToString(" · ")
+}
+
+data class NativePackageDependency(val name: String, val requirement: String?, val resolved: NativePackageID?)
+
+data class NativePackageReading(
+    val declared: List<NativePackageDeclaration>,
+    val restored: Map<NativePackageID, List<NativePackageDependency>>,
+    val requiredBy: Map<NativePackageID, List<NativePackageID>>,
+    val restoreSource: String?,
+    val restoreNotice: String?,
+)
+
+internal fun decodeNativePackages(wire: JSONObject, workspace: String): NativePackageReading {
+    check(wire.opt("workspace_id") == workspace) { "The workspace changed. Reopen Packages." }
+    val declared = wire.getJSONArray("packages").objects().map {
+        val conditions = it.getJSONArray("conditions")
+        NativePackageDeclaration(it.getString("name"), it.optional("requirement"),
+            (0 until conditions.length()).map(conditions::getString))
+    }
+    val restore = wire.optJSONObject("restore")
+    val restored = linkedMapOf<NativePackageID, List<NativePackageDependency>>()
+    val requiredBy = mutableMapOf<NativePackageID, MutableList<NativePackageID>>()
+    var notice: String? = null
+    var source: String? = null
+    when (restore?.optString("state")) {
+        "available" -> {
+            source = restore.optional("source")
+            for (row in restore.getJSONArray("packages").objects()) {
+                val id = NativePackageID(row.optional("target"), row.getString("name"),
+                    row.getString("version"), row.optional("source"))
+                check(id !in restored) { "The saved restore output repeats a package identity." }
+                restored[id] = row.optJSONArray("dependencies")?.objects().orEmpty().map { edge ->
+                    val name = edge.getString("name")
+                    val resolved = edge.optional("version")?.let { NativePackageID(id.target, name, it, edge.optional("source")) }
+                    if (resolved != null) requiredBy.getOrPut(resolved) { mutableListOf() }.add(id)
+                    NativePackageDependency(name, edge.optional("requirement"), resolved)
+                }
+            }
+        }
+        "missing" -> notice = "No saved restore output found."
+        "unavailable" -> notice = restore.getString("reason")
+    }
+    return NativePackageReading(declared, restored, requiredBy, source, notice)
+}
+
 class Engine(address: String) {
     var snippetClipboardReader:(()->String?)?=null
     internal val origin = URI(address).also {
@@ -198,12 +247,22 @@ class Engine(address: String) {
     suspend fun files(): Pair<String, List<FileNode>> {
         val response = request("GET", "/api/files")
         fun decode(array: JSONArray): List<FileNode> = array.objects().map {
-            FileNode(it.getString("name"), it.getString("path"), it.getBoolean("dir"), decode(it.optJSONArray("children") ?: JSONArray()), it.optional("doc_id"), it.optional("generated_by"), it.optional("language"))
+            FileNode(it.getString("name"), it.getString("path"), it.getBoolean("dir"), decode(it.optJSONArray("children") ?: JSONArray()), it.optional("doc_id"), it.optional("generated_by"), it.optional("language"), it.opt("project_packages") == true)
         }
         sourceRootAddress=response.optional("root_path")
         sourceWorkspaceID=response.optional("workspace_id")?.takeIf{it.matches(Regex("[a-f0-9]{32}"))}
         return response.getString("root") to decode(response.getJSONArray("tree"))
     }
+    suspend fun projectPackages(path: String, workspace: String): NativePackageReading {
+        check(sourceWorkspaceID == workspace) { "The workspace changed. Reopen Packages." }
+        val query = "/api/project-packages?manifest=" + URLEncoder.encode(path, "UTF-8") +
+            "&workspace_id=" + URLEncoder.encode(workspace, "UTF-8")
+        val result = request("GET", query)
+        val reading = withContext(Dispatchers.Default) { decodeNativePackages(result, workspace) }
+        check(sourceWorkspaceID == workspace) { "The workspace changed. Reopen Packages." }
+        return reading
+    }
+
     suspend fun startupSource(path: String): StartupSource {
         val (reply, text) = sourceRequest("/api/startup-source?path=" + URLEncoder.encode(path, "UTF-8"), "content")
         val root = reply.getString("root_path")

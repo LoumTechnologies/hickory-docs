@@ -1864,6 +1864,10 @@ Compose text state is owned by the document buffer rather than remembered inside
 
 ## Read full filenames inside the split
 
+Manifest rows can open package inspection in a floating menu. Fetch the
+workspace-scoped reading when the menu opens, and keep the package search
+and target filter in place while following dependencies and their callers.
+
 Give file labels the measured pane width so they wrap on a narrow phone.
 Scroll vertically through the resulting rows. Preserve the path as the
 row key and use the same file-opening action when any line of a label is tapped.
@@ -2830,6 +2834,7 @@ private fun specificationCoverage(raw: org.json.JSONObject): SpecificationCovera
                 }) {
                     val prefix = if (node.dir) { if (expanded) "▾ " else "▸ " } else ""
                     Text(prefix + node.name, fontSize = 13.sp, modifier = Modifier.weight(1f))
+                    if (!node.dir && node.projectPackages) PackageReadingMenu(node, workspace)
                     Text(count?.toString().orEmpty(), color = MaterialTheme.colorScheme.onSurfaceVariant,
                         fontSize = 12.sp, modifier = Modifier.width(20.dp).clearAndSetSemantics {}, textAlign = TextAlign.End)
                 }
@@ -2847,6 +2852,105 @@ The right divider changes the number of columns. Free rows below an action are
 usable until the next populated row; only then reserve an overflow slot.
 Overflow opens just an icon grid. Equation and debugger details have their own
 explicit actions and do not become overflow content.
+
+## Inspect saved package dependencies from Files
+
+Package results belong to the engine and workspace that opened the menu. Group
+resolved packages by their saved target identity so following a dependency stays
+in the correct target. Page long lists within the same floating menu.
+
+<ui:copy id="simple-android-package-reading">
+@Composable private fun PackageReadingMenu(node: FileNode, workspace: Workspace) {
+    val engine = workspace.engine
+    val identity = engine?.sourceWorkspaceID
+    var open by remember(engine, identity, node.path) { mutableStateOf(false) }
+    var reading by remember(engine, identity, node.path, open) { mutableStateOf<NativePackageReading?>(null) }
+    var failure by remember(engine, identity, node.path, open) { mutableStateOf<String?>(null) }
+    LaunchedEffect(engine, identity, node.path, open) {
+        if (!open || engine == null || identity == null) return@LaunchedEffect
+        try {
+            val result = engine.projectPackages(node.path, identity)
+            if (workspace.engine === engine && engine.sourceWorkspaceID == identity) reading = result
+        } catch (error: kotlinx.coroutines.CancellationException) {
+            throw error
+        } catch (error: Exception) {
+            failure = error.message ?: "Could not read project packages."
+        }
+    }
+    Box {
+        GutterRailIcon("▤", "Packages in ${node.name}", 24.dp) { if (identity != null) open = true }
+        DropdownMenu(expanded = open, onDismissRequest = { open = false }) {
+            Column(Modifier.width(310.dp).heightIn(max = 460.dp).verticalScroll(rememberScrollState()).padding(8.dp)) {
+                Text(node.name, style = MaterialTheme.typography.titleSmall)
+                val result = reading
+                if (result == null) Text(failure ?: "Reading packages…", fontSize = 12.sp)
+                else PackageReadingContent(result)
+            }
+        }
+    }
+}
+
+@Composable private fun PackageReadingContent(reading: NativePackageReading) {
+    var showDeclared by remember(reading) { mutableStateOf(false) }
+    var declaredLimit by remember(reading) { mutableStateOf(50) }
+    var showResolved by remember(reading) { mutableStateOf(false) }
+    TextButton(onClick = { showDeclared = !showDeclared }) { Text("Declared packages (${reading.declared.size})") }
+    if (showDeclared) reading.declared.take(declaredLimit).forEach { declaration ->
+        Text(listOfNotNull(declaration.name, declaration.requirement, declaration.conditions.joinToString(" · ").ifEmpty { null })
+            .joinToString(" · "), fontSize = 12.sp)
+    }
+    if (showDeclared && reading.declared.size > declaredLimit) {
+        TextButton(onClick = { declaredLimit += 50 }) { Text("Show more declarations") }
+    }
+    reading.restoreNotice?.let { Text(it, fontSize = 12.sp) }
+    if (reading.restoreSource != null) {
+        TextButton(onClick = { showResolved = !showResolved }) { Text("Resolved packages (${reading.restored.size})") }
+        if (showResolved) ResolvedPackageReading(reading)
+    }
+}
+
+@Composable private fun ResolvedPackageReading(reading: NativePackageReading) {
+    var query by remember(reading) { mutableStateOf("") }
+    var shown by remember(reading) { mutableStateOf(50) }
+    var trail by remember(reading) { mutableStateOf<List<NativePackageID>>(emptyList()) }
+    var relationshipLimit by remember(reading, trail.lastOrNull()) { mutableStateOf(50) }
+    val matches = remember(reading, query) {
+        val tokens = query.trim().split(Regex("\\s+")).filter { it.isNotEmpty() }
+        reading.restored.keys.filter { item -> tokens.all { item.label.contains(it, ignoreCase = true) } }
+    }
+    OutlinedTextField(query, { query = it; shown = 50 }, label = { Text("Search packages or targets") }, singleLine = true)
+    val selected = trail.lastOrNull()
+    if (selected != null) {
+        Text(selected.label, style = MaterialTheme.typography.titleSmall)
+        Row {
+            if (trail.size > 1) TextButton(onClick = { trail = trail.dropLast(1) }) { Text("Back to package") }
+            TextButton(onClick = { trail = emptyList() }) { Text("Close dependencies") }
+        }
+        val children = reading.restored[selected].orEmpty()
+        val parents = reading.requiredBy[selected].orEmpty()
+        if (children.isNotEmpty()) Text("Requires", fontSize = 12.sp)
+        children.take(relationshipLimit).forEach { edge ->
+            val related = edge.resolved?.takeIf { it in reading.restored }
+            if (related == null) Text(listOfNotNull(edge.name, edge.requirement, "unresolved").joinToString(" · "), fontSize = 12.sp)
+            else TextButton(onClick = { trail = trail.takeLast(99) + related }) {
+                Text(listOfNotNull(related.label, edge.requirement?.let { "requires $it" }).joinToString(" · "))
+            }
+        }
+        if (parents.isNotEmpty()) Text("Required by", fontSize = 12.sp)
+        parents.take(relationshipLimit).forEach { parent ->
+            TextButton(onClick = { trail = trail.takeLast(99) + parent }) { Text(parent.label) }
+        }
+        if (maxOf(children.size, parents.size) > relationshipLimit) {
+            TextButton(onClick = { relationshipLimit += 50 }) { Text("Show more dependencies") }
+        }
+    }
+    if (matches.isEmpty()) Text("No matching resolved packages.", fontSize = 12.sp)
+    matches.take(shown).forEach { item ->
+        TextButton(onClick = { trail = listOf(item) }) { Text(item.label) }
+    }
+    if (matches.size > shown) TextButton(onClick = { shown += 50 }) { Text("Show more packages") }
+}
+</ui:copy>
 
 ## Measure the rail from the retained Compose editor
 
@@ -3672,6 +3776,6 @@ private const val SIMPLE_REVEAL_MS = 120
 
 Keep construction order explicit; the explanations above describe the decisions at each boundary.
 
-<ui:file path="apps/android-simple/app/src/main/java/com/hickorydocs/simple/Pane.kt"><ui:paste select="#simple-0d1e071614-0"/><ui:paste select="#simple-android-pane-edges"/><ui:paste select="#simple-android-search-model"/><ui:paste select="#simple-android-language-preview"/><ui:paste select="#simple-android-table-grid"/><ui:paste select="#simple-android-table-editor"/><ui:paste select="#simple-0d1e071614-1"/><ui:paste select="#simple-android-debug-rail"/><ui:paste select="#simple-android-motion"/></ui:file>
+<ui:file path="apps/android-simple/app/src/main/java/com/hickorydocs/simple/Pane.kt"><ui:paste select="#simple-0d1e071614-0"/><ui:paste select="#simple-android-pane-edges"/><ui:paste select="#simple-android-search-model"/><ui:paste select="#simple-android-language-preview"/><ui:paste select="#simple-android-table-grid"/><ui:paste select="#simple-android-table-editor"/><ui:paste select="#simple-0d1e071614-1"/><ui:paste select="#simple-android-package-reading"/><ui:paste select="#simple-android-debug-rail"/><ui:paste select="#simple-android-motion"/></ui:file>
 
 </ui:doc>
