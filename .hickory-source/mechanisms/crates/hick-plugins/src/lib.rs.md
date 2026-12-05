@@ -312,6 +312,9 @@ pub struct PackageUpdate {
     pub target: String,
     /// Compare declarations using the ecosystem's package identity rules.
     pub case_sensitive_name: bool,
+    /// A resolved dependency without a direct edit target in this report scope.
+    #[serde(skip)]
+    pub transitive: bool,
     /// The engine sets this after matching an editable declaration in the saved manifest.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub review_name: Option<String>,
@@ -1001,6 +1004,7 @@ pub fn resolve_package_update_reviews(
     }
 
     for update in updates {
+        if update.transitive { continue; }
         let declaration = if update.case_sensitive_name {
             exact.get(update.name.as_str())
         } else {

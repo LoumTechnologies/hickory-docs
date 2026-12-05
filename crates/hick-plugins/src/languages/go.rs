@@ -538,7 +538,7 @@ fn read_go_update_report(manifest: &Path, bytes: &[u8]) -> anyhow::Result<Vec<Pa
                 "Go reported invalid module update metadata");
             updates.push(PackageUpdate {
                 name: module.path, resolved, latest: update.version, target: target.into(),
-                case_sensitive_name: true, review_name: None,
+                case_sensitive_name: true, transitive: false, review_name: None,
             });
         }
     }

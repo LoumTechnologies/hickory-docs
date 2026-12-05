@@ -450,6 +450,7 @@ fn read_npm_update_report(manifest: &Path, cwd: &Path, bytes: &[u8]) -> anyhow::
                 latest: row.latest.clone(),
                 target: row.dependency_group.clone(),
                 case_sensitive_name: true,
+                transitive: false,
                 review_name: None,
             });
         }

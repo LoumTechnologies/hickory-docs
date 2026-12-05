@@ -497,7 +497,8 @@ fn package_updates_command(_: &Path, path: &Path, _: &str)
     -> anyhow::Result<Option<ManifestCommand>>
 {
     if is_central_package_file(path) { return Ok(None); }
-    restore_with_manifest(path, &["dotnet", "package", "list", "--outdated", "--no-restore", "--project"]).map(Some)
+    restore_with_manifest(path, &["dotnet", "package", "list", "--outdated", "--include-transitive",
+        "--no-restore", "--project"]).map(Some)
 }
 
 fn package_update_report_command(root: &Path, path: &Path, source: &str)
@@ -528,6 +529,8 @@ fn read_package_update_report(project: &Path, bytes: &[u8]) -> anyhow::Result<Ve
         framework: String,
         #[serde(default)]
         top_level_packages: Vec<Package>,
+        #[serde(default)]
+        transitive_packages: Vec<Package>,
     }
     #[derive(serde::Deserialize)]
     #[serde(rename_all = "camelCase")]
@@ -544,14 +547,23 @@ fn read_package_update_report(project: &Path, bytes: &[u8]) -> anyhow::Result<Ve
     anyhow::ensure!(listed.path == project || listed.path.is_absolute()
         && listed.path.canonicalize().is_ok_and(|reported| reported == project),
         "NuGet reported a different project");
-    Ok(listed.frameworks.iter().flat_map(|framework| framework.top_level_packages.iter().map(|package| PackageUpdate {
-        name: package.id.clone(),
-        resolved: package.resolved_version.clone(),
-        latest: package.latest_version.clone(),
-        target: framework.framework.clone(),
-        case_sensitive_name: false,
-        review_name: None,
-    })).collect())
+    let mut updates = Vec::new();
+    for framework in &listed.frameworks {
+        let packages = framework.top_level_packages.iter().map(|package| (package, false))
+            .chain(framework.transitive_packages.iter().map(|package| (package, true)));
+        for (package, transitive) in packages {
+            updates.push(PackageUpdate {
+                name: package.id.clone(),
+                resolved: package.resolved_version.clone(),
+                latest: package.latest_version.clone(),
+                target: if transitive { format!("{} · Transitive", framework.framework) } else { framework.framework.clone() },
+                case_sensitive_name: false,
+                transitive,
+                review_name: None,
+            });
+        }
+    }
+    Ok(updates)
 }
 
 fn package_element(path: &std::path::Path) -> &'static str {
@@ -1184,8 +1196,8 @@ mod source_scope_tests {
         assert!(reading.can_check_updates);
         let updates = crate::project_package_check_updates(&root, manifest, &reading.manifest_hash).unwrap();
         assert_eq!(updates.cwd, root);
-        assert_eq!(updates.argv, ["dotnet", "package", "list", "--outdated", "--no-restore", "--project",
-            project.to_str().unwrap()]);
+        assert_eq!(updates.argv, ["dotnet", "package", "list", "--outdated", "--include-transitive",
+            "--no-restore", "--project", project.to_str().unwrap()]);
         let central = std::path::Path::new("Directory.Packages.props");
         std::fs::write(root.join(central), "<Project />").unwrap();
         let shared = crate::project_packages(&root, central).unwrap();
@@ -1202,13 +1214,13 @@ mod source_scope_tests {
         let mut rows = super::read_package_update_report(project, br#"{
           "version":1, "projects":[{"path":"My App.csproj","frameworks":[
             {"framework":"net10.0","topLevelPackages":[{"id":"Fixture","resolvedVersion":"1.0","latestVersion":"2.0"}]},
-            {"framework":"net9.0","topLevelPackages":[{"id":"Fixture","resolvedVersion":"1.1","latestVersion":"2.0"}]}
+            {"framework":"net9.0","transitivePackages":[{"id":"Fixture","resolvedVersion":"1.1","latestVersion":"2.0"}]}
           ]}]
         }"#).unwrap();
         assert_eq!(rows.len(), 2);
         assert_eq!((&*rows[0].name, &*rows[0].target, &*rows[0].resolved, &*rows[0].latest),
             ("Fixture", "net10.0", "1.0", "2.0"));
-        assert_eq!(rows[1].target, "net9.0");
+        assert_eq!(rows[1].target, "net9.0 · Transitive");
         let fixture = tempfile::tempdir().unwrap();
         let root = fixture.path();
         std::fs::write(root.join(project),
@@ -1216,7 +1228,10 @@ mod source_scope_tests {
         let hash = crate::project_packages(root, project).unwrap().manifest_hash;
         let (_, provider) = crate::project_package_update_report(root, project, &hash).unwrap();
         crate::resolve_package_update_reviews(root, project, &hash, provider, &mut rows).unwrap();
-        assert!(rows.iter().all(|row| row.review_name.as_deref() == Some("fixture")));
+        assert_eq!(rows[0].review_name.as_deref(), Some("fixture"));
+        // A matching declaration for another framework must not make this
+        // framework's transitive result into a direct edit.
+        assert!(rows[1].review_name.is_none());
         std::fs::write(root.join("Directory.Packages.props"), "<Project />").unwrap();
         crate::resolve_package_update_reviews(root, project, &hash, provider, &mut rows).unwrap();
         assert!(rows.iter().all(|row| row.review_name.is_none()));

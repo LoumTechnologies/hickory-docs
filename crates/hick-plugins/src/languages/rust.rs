@@ -381,7 +381,7 @@ fn read_cargo_update_report(_: &Path, _: &Path, bytes: &[u8]) -> anyhow::Result<
         };
         updates.push(PackageUpdate {
             name: name.into(), resolved: resolved.into(), latest: latest.into(), target: target.into(),
-            case_sensitive_name: true, review_name: None,
+            case_sensitive_name: true, transitive: false, review_name: None,
         });
     }
     Ok(updates)

@@ -178,8 +178,10 @@ Terminal and skips restore. Shared package-version files keep their edit
 actions, since a project supplies the graph needed to check versions. The
 update check uses the same workspace and saved-manifest guard as restore.
 In the browser, Apple, and Android Packages popovers, the structured NuGet report shows the
-resolved and latest versions per framework. A row for an unambiguous,
-unconditional local declaration can open the shared package-edit draft review.
+resolved and latest versions per framework, with transitive packages labeled.
+Only a reported direct reference with an unambiguous, unconditional local
+declaration can open the shared package-edit draft review. A transitive result
+in one framework stays read-only even when the same package is direct in another.
 Terminal remains available for tool output. Go uses the same popover for
 module and workspace graph updates, with exact-case names for draft review.
 Replaced modules and Go toolchain upgrades stay out of the package report.

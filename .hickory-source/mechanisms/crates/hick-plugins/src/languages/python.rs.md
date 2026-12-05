@@ -60,7 +60,7 @@ pub static PLUGIN: Plugin = Plugin {
                 updates_exit_code: None,
                 report_on_stderr: false,
                 fold_name: Some(|name| python_group_key(name).unwrap_or_else(|_| name.to_ascii_lowercase())),
-                can_review: Some(uv_update_can_review),
+                can_review: Some(|_, declaration| uv_update_can_review(declaration)),
             }),
             shared_versions: None,
             edit: |_| Some(edit_pyproject_dependency),
@@ -585,8 +585,8 @@ fn uv_update_report_command(root: &Path, manifest: &Path, source: &str)
 
 const UV_DIRECT_UPDATE: &str = "Direct uv dependency";
 
-fn uv_update_can_review(update: &PackageUpdate, declaration: &ProjectPackage) -> bool {
-    update.target == UV_DIRECT_UPDATE && declaration.conditions.is_empty()
+fn uv_update_can_review(declaration: &ProjectPackage) -> bool {
+    declaration.conditions.is_empty()
         && !declaration.requirement.as_deref().is_some_and(|requirement| requirement.contains(['@', ';']))
 }
 
@@ -660,10 +660,11 @@ fn read_uv_update_report(manifest: &Path, cwd: &Path, bytes: &[u8]) -> anyhow::R
             && latest.bytes().all(|byte| byte.is_ascii_alphanumeric() || b".+!-_".contains(&byte)),
             "uv reported an invalid update version");
         if resolved == latest { continue; }
-        let target = if direct.get(&key) == Some(&Some(id)) { UV_DIRECT_UPDATE } else { "uv locked graph" };
+        let transitive = direct.get(&key) != Some(&Some(id));
+        let target = if transitive { "uv locked graph" } else { UV_DIRECT_UPDATE };
         updates.push(PackageUpdate {
             name: name.into(), resolved: resolved.into(), latest: latest.clone(), target: target.into(),
-            case_sensitive_name: false, review_name: None,
+            case_sensitive_name: false, transitive, review_name: None,
         });
     }
     updates.sort_by(|left, right| (&left.name, &left.resolved, &left.latest, &left.target)
