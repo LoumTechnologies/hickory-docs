@@ -163,6 +163,8 @@ export interface DebugSession {
    * exceptions" is a standing preference, not a property of one session.
    */
   exceptionFilters: string[];
+  exceptionFiltersPending?: boolean;
+  exceptionFilterFailure?: string | null;
 
   /** Debug one generated file. Omitted means the first debuggable one. */
   launchTarget?: string | null;
@@ -457,7 +459,7 @@ export function useDebuggerOver(client: DebugClient | null, docPath: string, ini
   const [testEpoch,paintTest]=useState(0);
   function publishTest(session:string,phase:string,exitCode:number|null=null,message:string|null=null){const before=testHistory.current.get(session);if(before){testHistory.current.set(session,{...before,phase,exitCode,message});paintTest(value=>value+1);}}
   function rejectTest(error:Error){const held=pendingTest.current;if(held){pendingTest.current=null;held.reject(error);}}
-  const sourceReadings=useRef(new Map<string,DebugSourceReading>()),sourceReadRequests=useRef(new Map<string,number>()),runProofs=useRef(new Map<string,DebugSourceProof>()),runHashes=useRef(new Map<string,string>()),sourceOperations=useRef(new Map<string,number>()),preparedStart=useRef<{request:string;proofs:Map<string,DebugSourceProof>;functions:FunctionBreakpoint[]}|null>(null);
+  const sourceReadings=useRef(new Map<string,DebugSourceReading>()),sourceReadRequests=useRef(new Map<string,number>()),runProofs=useRef(new Map<string,DebugSourceProof>()),runHashes=useRef(new Map<string,string>()),sourceOperations=useRef(new Map<string,number>()),preparedStart=useRef<{request:string;proofs:Map<string,DebugSourceProof>;functions:FunctionBreakpoint[];filterTarget:string}|null>(null);
   const [valueTree]=useState(()=>new DebugValueTree()),[treeRevision,paintTree]=useState(0),refreshTree=()=>paintTree(value=>value+1);
   const movement=useRef<{request:string;session:string;scope:{session:string;stop:number;thread:number};frames:Frame[];variables:Variable[];selected:number|null;observation:import("./observations").ObservationScope|null;roots:DebugValueNode[]}|null>(null),refreshTicket=useRef<string|null>(null);
   const [launchNotices,setLaunchNotices]=useState<string[]>([]);
@@ -470,12 +472,35 @@ export function useDebuggerOver(client: DebugClient | null, docPath: string, ini
   const [lastValue, setLastValue] =
     useState<{ expression: string; value: string; type: string | null } | null>(null);
   const [watches, setWatches] = useState<Watch[]>([]);
-  // Kept across runs, like breakpoints: "stop on uncaught exceptions" is a
-  // standing preference, not a property of one session.
   const [exceptionFilters, setExceptionFilters] = useState<string[]>([]);
-  // Read from the `started` handler, which is not re-created per render.
+  const [exceptionFiltersPending, setExceptionFiltersPending] = useState(false);
+  const [exceptionFilterFailure, setExceptionFilterFailure] = useState<string | null>(null);
   const exceptionFiltersRef = useRef<string[]>([]);
-  exceptionFiltersRef.current = exceptionFilters;
+  const filterPreferences = useRef(new Map<string, string[]>());
+  const legacyFilters = useRef<string[]>([]);
+  const filterScope = useRef<{ target: string; offered: Set<string> } | null>(null);
+  const filterRequest = useRef<{ id: string; filters: string[] } | null>(null);
+
+  function showExceptionFilters(filters: string[]) {
+    exceptionFiltersRef.current = filters;
+    setExceptionFilters(filters);
+  }
+
+  function retireFilterRequest() {
+    filterScope.current = null;
+    filterRequest.current = null;
+    setExceptionFiltersPending(false);
+    setExceptionFilterFailure(null);
+  }
+
+  function sendExceptionFilters(session: string, filters: string[]) {
+    if (!client || filterRequest.current) return;
+    const id = crypto.randomUUID();
+    filterRequest.current = { id, filters };
+    setExceptionFiltersPending(true);
+    setExceptionFilterFailure(null);
+    client.setExceptionBreakpoints(session, filters, id);
+  }
   const [exitCode, setExitCode] = useState<number | null>(null);
   const [buildOutput, setBuildOutput] = useState<TranscriptEvent[]>([]);
 
@@ -615,12 +640,21 @@ export function useDebuggerOver(client: DebugClient | null, docPath: string, ini
           clearFailure();if(!primaryBound())setMessage("The engine did not confirm the captured primary source hash. Session controls remain available, but source positions and breakpoint effects are unbound.");
           if (!functionsConfirmed) setMessage("The engine did not confirm function breakpoints for this launch.");
           setExitCode(null);
-          // Re-applied to the new session. A standing "stop on uncaught"
-          // that quietly stopped applying on the second run would be worse
-          // than never having offered it.
-          const standing = exceptionFiltersRef.current;
-          if (client && standing.length > 0) {
-            client.setExceptionBreakpoints(event.session, standing);
+          retireFilterRequest();
+          const offered = new Set((event.capabilities.exception_filters ?? []).map(filter => filter.id));
+          if (Array.isArray(event.exception_filters)) {
+            const target = JSON.stringify([uri, prepared?.filterTarget, [...offered].sort()]);
+            filterScope.current = { target, offered };
+            const defaults = [...new Set(event.exception_filters.filter(id => offered.has(id)))];
+            showExceptionFilters(defaults);
+            const standing = filterPreferences.current.get(target);
+            if (standing && (standing.length !== defaults.length || standing.some(id => !defaults.includes(id)))) {
+              sendExceptionFilters(event.session, standing);
+            }
+          } else {
+            const standing = legacyFilters.current.filter(id => offered.has(id));
+            showExceptionFilters(standing);
+            if (standing.length > 0) client?.setExceptionBreakpoints(event.session, standing);
           }
           break;
         }
@@ -705,6 +739,21 @@ export function useDebuggerOver(client: DebugClient | null, docPath: string, ini
           setModuleInventory(result);
           break;
         }
+        case "exception_breakpoints": {
+          const request = filterRequest.current, scope = filterScope.current;
+          if (!request || !scope || event.request_id !== request.id) break;
+          filterRequest.current = null;
+          setExceptionFiltersPending(false);
+          if (!Array.isArray(event.filters) || event.filters.length !== request.filters.length ||
+              new Set(event.filters).size !== request.filters.length ||
+              event.filters.some(id => !request.filters.includes(id))) {
+            setExceptionFilterFailure("The debugger did not confirm the exception filters.");
+            break;
+          }
+          showExceptionFilters(request.filters);
+          filterPreferences.current.set(scope.target, request.filters);
+          break;
+        }
         case "disassembly": {
           const held = disassemblyRequest.current, scope = valueScope();
           if (!held || !scope || event.request_id !== held.request_id ||
@@ -786,6 +835,7 @@ export function useDebuggerOver(client: DebugClient | null, docPath: string, ini
         case "children":
           if(valueTree.admit(event))refreshTree();break;
         case "finished":
+          retireFilterRequest();
           publishTest(event.session,"process exited",event.exit_code??null);
           rejectTest(Error("Test-debug preparation stopped."));launches.retire();movement.current=null;refreshTicket.current=null;valueTree.retire();refreshTree();
           // The server reaped the session with the program: the id no longer
@@ -804,6 +854,7 @@ export function useDebuggerOver(client: DebugClient | null, docPath: string, ini
           finishRestart(event.session);
           break;
         case "ended":
+          retireFilterRequest();
           publishTest(event.session,"stopped");
           movement.current=null;refreshTicket.current=null;valueTree.retire();refreshTree();
           launches.retire();
@@ -818,6 +869,15 @@ export function useDebuggerOver(client: DebugClient | null, docPath: string, ini
           finishRestart(event.session);
           break;
         case "failed": {
+          if (event.about === "exception_breakpoints" && filterScope.current) {
+            const request = filterRequest.current;
+            if (request && event.request_id === request.id && event.session === sessionRef.current) {
+              filterRequest.current = null;
+              setExceptionFiltersPending(false);
+              setExceptionFilterFailure(event.message);
+            }
+            break;
+          }
           if (event.about === "function_breakpoints") {
             if (event.request_id === functionTicket.current?.id) {
               functionTicket.current = null;
@@ -939,25 +999,20 @@ export function useDebuggerOver(client: DebugClient | null, docPath: string, ini
   },[client,uri]);
   const setSourceBreakpoints=useCallback((source:string,next:HeldBreakpoint[])=>editIntent(source,()=>breakpointIntents(next)),[client,uri]);
 
-  const toggleExceptionFilter = useCallback(
-    (id: string) => {
-      setExceptionFilters((current) => {
-        const next = current.includes(id)
-          ? current.filter((one) => one !== id)
-          : [...current, id];
-        const session = sessionRef.current;
-        if (
-          client &&
-          session &&
-          (statusRef.current === "paused" || statusRef.current === "running")
-        ) {
-          client.setExceptionBreakpoints(session, next);
-        }
-        return next;
-      });
-    },
-    [client],
-  );
+  const toggleExceptionFilter = useCallback((id: string) => {
+    const session = sessionRef.current, scope = filterScope.current;
+    if (!session || !["paused", "running"].includes(statusRef.current) ||
+        !capabilitiesRef.current?.exception_filters?.some(filter => filter.id === id)) return;
+    const current = exceptionFiltersRef.current;
+    const next = current.includes(id) ? current.filter(one => one !== id) : [...current, id];
+    if (scope) {
+      if (scope.offered.has(id)) sendExceptionFilters(session, next);
+    } else {
+      legacyFilters.current = next;
+      showExceptionFilters(next);
+      client?.setExceptionBreakpoints(session, next);
+    }
+  }, [client]);
 
   const setBreakpointCondition=useCallback((line:number,patch:{condition?:string;hit_condition?:string;log_message?:string;enabled?:boolean})=>{
     const held=currentRows().find(row=>row.line===line),requested=held?.requested_line??line;
@@ -982,7 +1037,7 @@ export function useDebuggerOver(client: DebugClient | null, docPath: string, ini
     pendingRestart.current = null;
     const previous=sessionRef.current,request_id=launches.begin(),lifetime=ownerLifetime.current;launchContext.current=selection??launchContext.current;launchProfile.current=profile??(selection!==undefined?undefined:launchProfile.current);
     if(test){testContext.current=null;testIntent.current=test.prepared;test.request=request_id;pendingTest.current=test;launchContext.current='new';launchProfile.current=undefined;}
-    const context=launchContext.current,chosen=launchProfile.current;threadModel.clear();retireObservationScope();retireFrameRead();retireEvaluations();valueTree.retire();refreshTree();refreshThreads();holdStatus('starting');clearFailure();setProgram(program??null);setLaunchTarget(test?.prepared.plan.name??chosen?.name??null);
+    const context=launchContext.current,chosen=launchProfile.current;retireFilterRequest();threadModel.clear();retireObservationScope();retireFrameRead();retireEvaluations();valueTree.retire();refreshTree();refreshThreads();holdStatus('starting');clearFailure();setProgram(program??null);setLaunchTarget(test?.prepared.plan.name??chosen?.name??null);
     for(const [source,marks] of Object.entries(sources))if(source!==uri)breakpointModel.unknown(source,breakpointIntents(marks));
     const candidates=new Set([...breakpointModel.sources(),...Object.keys(origins)]);candidates.delete(uri);
     let primary:DebugSourceReading|Promise<DebugSourceReading>;const additional=new Map<string,DebugSourceReading|Promise<DebugSourceReading>>();
@@ -1014,7 +1069,7 @@ export function useDebuggerOver(client: DebugClient | null, docPath: string, ini
       if(!ownerMounted.current||ownerLifetime.current!==lifetime||launchContext.current!==context||launchProfile.current!==chosen||!launches.matches(request_id))return;
       if(test&&(!test.current()||proof.hash!==test.prepared.choice.inputHash||uri!==test.prepared.choice.sourceUri))throw Error('Test-debug source or selection changed during preparation.');
       if(launchAdmission.current?.()===false||[...proofs.values()].some(value=>!value.current()))throw Error('Source ownership changed during debugger preparation. Observe it again.');
-      preparedStart.current={request:request_id,proofs,functions};runHashes.current.clear();runProofs.current.clear();repaintBreakpoints();sessionRef.current=null;if(previous)client.stop(previous);
+      preparedStart.current={request:request_id,proofs,functions,filterTarget:chosen?.id ?? program ?? ""};runHashes.current.clear();runProofs.current.clear();repaintBreakpoints();sessionRef.current=null;if(previous)client.stop(previous);
       if(test){test.sent=true;client.startTest(uri,root?.marks??[],sets,request_id,proof.hash,hashes,test.prepared.choice.request);}else client.start(uri,root?.marks??[],program,context,sets,chosen,request_id,proof.hash,hashes,functions);
     }).catch(error=>{if(!ownerMounted.current||!launches.matches(request_id))return;launches.retire();holdStatus('failed');setMessage(error instanceof Error?error.message:String(error));rejectTest(error instanceof Error?error:Error(String(error)));});
   },[client,uri,projectContext]);
@@ -1029,6 +1084,7 @@ export function useDebuggerOver(client: DebugClient | null, docPath: string, ini
     pendingRestart.current = restart ?? null;
     if(pendingTest.current){cancelSourceTestStart(pendingTest.current.prepared);return;}
     if(!sessionRef.current&&(canceledTestRequests.current.size||testCleanup.current.size)){for(const owned of testCleanup.current)client?.stop(owned);client?.cancelStart(uri);holdStatus(testCleanup.current.size?'stopping':'unconfirmed');setMessage('Waiting for positively owned test-debug cleanup; no current process or test verdict was adopted.');return;}
+    retireFilterRequest();
     launches.retire();movement.current=null;refreshTicket.current=null;
     if(sessionRef.current){setHistoricalFrames(currentFrames.current);currentFrames.current=[];setFrames([]);holdVariables([]);selectedFrameRef.current=null;setSelectedFrame(null);setPausedLine(null);threadModel.clear();retireObservationScope();retireFrameRead();retireEvaluations();valueTree.retire();refreshTree();refreshThreads();holdStatus('stopping');setMessage('Stopping debugger…');}
     if (client && statusRef.current === "starting") client.cancelStart(uri);
@@ -1339,6 +1395,8 @@ export function useDebuggerOver(client: DebugClient | null, docPath: string, ini
       lastValue,
       watches,
       exceptionFilters,
+      exceptionFiltersPending,
+      exceptionFilterFailure,
       start,
       stop,
       restart: !launchProfile.current?.attach_process && !testIntent.current
@@ -1394,6 +1452,8 @@ export function useDebuggerOver(client: DebugClient | null, docPath: string, ini
       lastValue,
       watches,
       exceptionFilters,
+      exceptionFiltersPending,
+      exceptionFilterFailure,
       start,
       stop, restart,
       canPause, pause, pausePending, canMuteBreakpoints, breakpointsMuted, mutePending, toggleBreakpointMute,

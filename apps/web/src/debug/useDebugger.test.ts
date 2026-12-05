@@ -935,10 +935,49 @@ describe("a breakpoint carries what the person attached to it", () => {
 
 // Protects docs/guarantees/debugging/an-exception-breakpoint-uses-the-adapters-own-filters.md
 describe("exception breakpoints", () => {
+  const withFilters = { ...STARTED, capabilities: { ...STARTED.capabilities, exception_filters: [
+    { id: "uncaught", label: "Uncaught" }, { id: "raised", label: "Raised" },
+  ] } };
+  it("confirms a cleared default and replays it only to the same target", async () => {
+    const { socket, hook } = open();
+    const defaults = ["uncaught"];
+    await settle(() => hook.result.current.start("orders.py"));
+    await settle(() => socket.deliver({ ...withFilters, exception_filters: defaults }));
+    expect(hook.result.current.exceptionFilters).toEqual(defaults);
+
+    await settle(() => hook.result.current.toggleExceptionFilter("uncaught"));
+    const rejected = socket.sent.at(-1) as { request_id: string };
+    expect(rejected).toMatchObject({ op: "exception_breakpoints", filters: [] });
+    expect(hook.result.current.exceptionFiltersPending).toBe(true);
+    expect(hook.result.current.exceptionFilters).toEqual(defaults);
+    await settle(() => socket.deliver({ ...rejected, event: "failed", about: "exception_breakpoints", message: "Refused" }));
+    expect(hook.result.current.exceptionFilterFailure).toBe("Refused");
+    expect(hook.result.current.exceptionFilters).toEqual(defaults);
+
+    await settle(() => hook.result.current.toggleExceptionFilter("uncaught"));
+    const accepted = socket.sent.at(-1) as { request_id: string };
+    await settle(() => socket.deliver({ ...accepted, event: "exception_breakpoints", session: "old" }));
+    await settle(() => socket.deliver({ ...accepted, event: "exception_breakpoints", request_id: rejected.request_id }));
+    expect(hook.result.current.exceptionFiltersPending).toBe(true);
+    await settle(() => socket.deliver({ ...accepted, event: "exception_breakpoints" }));
+    expect(hook.result.current.exceptionFilters).toEqual([]);
+
+    await settle(() => socket.deliver({ event: "finished", session: "dbg-0", exit_code: 0 }));
+    await settle(() => hook.result.current.start("orders.py"));
+    await settle(() => socket.deliver({ ...withFilters, session: "dbg-1", exception_filters: defaults }));
+    expect(socket.sent.at(-1)).toMatchObject({ op: "exception_breakpoints", session: "dbg-1", filters: [] });
+    expect(hook.result.current.exceptionFilters).toEqual(defaults);
+
+    await settle(() => socket.deliver({ event: "finished", session: "dbg-1", exit_code: 0 }));
+    await settle(() => hook.result.current.start("another.py"));
+    await settle(() => socket.deliver({ ...withFilters, session: "dbg-2", exception_filters: defaults }));
+    expect(hook.result.current.exceptionFiltersPending).toBe(false);
+    expect(hook.result.current.exceptionFilters).toEqual(defaults);
+  });
   it("sends the filters that are on, by id", async () => {
     const { socket, hook } = open();
     await settle(() => hook.result.current.start());
-    await settle(() => socket.deliver(STARTED));
+    await settle(() => socket.deliver(withFilters));
     await waitFor(() => expect(hook.result.current.status).toBe("running"));
 
     await settle(() => hook.result.current.toggleExceptionFilter("uncaught"));
@@ -961,7 +1000,7 @@ describe("exception breakpoints", () => {
     // second run would be worse than never having offered it.
     const { socket, hook } = open();
     await settle(() => hook.result.current.start());
-    await settle(() => socket.deliver(STARTED));
+    await settle(() => socket.deliver(withFilters));
     await waitFor(() => expect(hook.result.current.status).toBe("running"));
     await settle(() => hook.result.current.toggleExceptionFilter("uncaught"));
 
@@ -970,7 +1009,7 @@ describe("exception breakpoints", () => {
     expect(hook.result.current.exceptionFilters).toEqual(["uncaught"]);
 
     await settle(() => hook.result.current.start());
-    await settle(() => socket.deliver({ ...STARTED, session: "dbg-1" }));
+    await settle(() => socket.deliver({ ...withFilters, session: "dbg-1" }));
     await waitFor(() =>
       expect(socket.sent).toContainEqual({
         op: "exception_breakpoints",

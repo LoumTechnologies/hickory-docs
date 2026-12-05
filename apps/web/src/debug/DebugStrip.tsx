@@ -267,6 +267,8 @@ export interface DebugStripProps {
   onAddWatch: () => void;
   /** The adapter's exception filters that are switched on, by id. */
   exceptionFilters: string[];
+  exceptionFiltersPending?: boolean;
+  exceptionFilterFailure?: string | null;
   onToggleExceptionFilter: (id: string) => void;
   onRemoveWatch: (expression: string) => void;
 }
@@ -685,6 +687,7 @@ export function DebugStrip(props: DebugStripProps) {
             type="button"
             role="switch"
             aria-checked={on}
+            disabled={props.exceptionFiltersPending || (props.status !== "paused" && props.status !== "running")}
             className={`debug-strip__exception${on ? " on" : ""}`}
             data-tip={`Stop when an exception is ${filter.label.toLowerCase()}`}
             onClick={() => props.onToggleExceptionFilter(filter.id)}
@@ -693,6 +696,7 @@ export function DebugStrip(props: DebugStripProps) {
           </button>
         );
       })}
+      {props.exceptionFilterFailure && <p role="status">{props.exceptionFilterFailure}</p>}
       <button
         type="button"
         className="debug-strip__watch-add"

@@ -227,6 +227,7 @@ export interface ModuleInventory {
 export type DebugEvent =
   | { event: "modules"; session: string; request_id: string; inventory: ModuleInventory }
   | { event: "variable_set"; session: string; stop: number; thread: number; frame: number; request_id: string; variable: Variable }
+  | { event: "exception_breakpoints"; session: string; request_id: string; filters: string[] }
   | { event: "disassembly"; session: string; stop: number; thread: number; frame: number; request_id: string; instructions: DisassembledInstruction[] }
   | { event: "exception_info"; session: string; stop: number; thread: number; request_id: string; details: ExceptionDetails }
   | { event: "function_breakpoints"; session: string; request_id: string; names: FunctionBreakpoint[] }
@@ -244,6 +245,7 @@ export type DebugEvent =
       can_pause?: boolean;
       can_mute_breakpoints?: boolean;
       function_breakpoints?: FunctionBreakpoint[];
+      exception_filters?: string[];
       terminal_id?: string;
       browser_on_listen?: string;
       source_test?:import("../simple/TestSources").SourceTestDebugBinding|null;
@@ -495,8 +497,8 @@ export class DebugClient {
     this.send({ op: "function_breakpoints", session, request_id, names });
   }
 
-  setExceptionBreakpoints(session: string, filters: string[]) {
-    this.send({ op: "exception_breakpoints", session, filters });
+  setExceptionBreakpoints(session: string, filters: string[], request_id?: string) {
+    this.send({ op: "exception_breakpoints", session, filters, ...(request_id ? { request_id } : {}) });
   }
 
   setExpression(session: string, expression: string, value: string,
