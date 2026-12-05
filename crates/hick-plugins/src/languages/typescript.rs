@@ -63,7 +63,7 @@ pub static PLUGIN: Plugin = Plugin {
             read_restore: |_| Some(npm_locked_packages),
             restore_command: |_| None,
             shared_versions: None,
-            edit: None,
+            edit: Some(edit_npm_dependency),
         },
         Interface::TypedClient {
             languages: &["typescript"],
@@ -234,14 +234,17 @@ fn npm_locked_packages(root: &Path, manifest: &Path, source: &str)
     Ok(Some((lock, packages)))
 }
 
+fn npm_dependency_name(name: &str) -> bool {
+    let plain = |part: &str| !part.is_empty() && part != "." && part != ".." && !part.contains(['/', '\\']);
+    if name.starts_with('@') {
+        name.split_once('/').is_some_and(|(scope, name)| scope.len() > 1 && plain(scope) && plain(name))
+    } else { plain(name) }
+}
+
 fn npm_installation<'a>(entries: &'a serde_json::Map<String, serde_json::Value>, folder: &str, name: &str)
     -> Option<(&'a str, &'a str)>
 {
-    let plain = |part: &str| !part.is_empty() && part != "." && part != ".." && !part.contains(['/', '\\']);
-    let valid = if name.starts_with('@') {
-        name.split_once('/').is_some_and(|(scope, name)| scope.len() > 1 && plain(scope) && plain(name))
-    } else { plain(name) };
-    if !valid { return None }
+    if !npm_dependency_name(name) { return None }
     for directory in Path::new(folder).ancestors() {
         if directory.file_name().is_some_and(|name| name == "node_modules") { continue }
         let candidate = directory.join("node_modules").join(name);
@@ -253,9 +256,133 @@ fn npm_installation<'a>(entries: &'a serde_json::Map<String, serde_json::Value>,
     }
     None
 }
+fn edit_npm_dependency(_: &Path, _: &Path, source: &str, change: &PackageEdit) -> anyhow::Result<String> {
+    use anyhow::Context;
+    let (name, version) = match change {
+        PackageEdit::Set { name, version } => (name, Some(version)),
+        PackageEdit::Remove { name } => (name, None),
+    };
+    anyhow::ensure!(name.len() <= 214 && npm_dependency_name(name)
+        && !name.chars().any(|ch| ch.is_whitespace() || ch.is_control()),
+        "Enter a literal npm dependency name");
+    if let Some(version) = version {
+        anyhow::ensure!(!version.trim().is_empty() && version.len() <= 1024
+            && !version.chars().any(char::is_control), "Enter an npm package requirement");
+    }
+    let json = source.trim_start_matches('\u{feff}');
+    let _: serde_json::Value = serde_json::from_str(json)?;
+    // Parentheses select the object-expression grammar. All byte positions
+    // refer to this wrapper, which is discarded after replacing one range.
+    let mut parsed = format!("({json})");
+    let mut parser = tree_sitter::Parser::new();
+    parser.set_language(&tree_sitter_javascript::LANGUAGE.into())?;
+    let tree = parser.parse(&parsed, None).context("Cannot locate npm manifest members")?;
+    let root = tree.root_node();
+    anyhow::ensure!(!root.has_error(), "Cannot safely locate npm manifest members");
+    let object = root.named_child(0).and_then(|node| node.named_child(0))
+        .and_then(|node| node.named_child(0)).context("Expected an npm manifest object")?;
+    let members = npm_object_members(object, &parsed)?;
+    let mut existing = None;
+    let mut regular = None;
+    for (key, _) in NPM_GROUPS {
+        let Some((_, pair)) = members.iter().find(|(member, _)| member == key) else { continue };
+        let group = pair.child_by_field_name("value").context("Missing npm dependency group")?;
+        let declarations = npm_object_members(group, &parsed)?;
+        if let Some(index) = declarations.iter().position(|(candidate, _)| candidate == name) {
+            anyhow::ensure!(existing.is_none(), "This dependency is declared in multiple npm groups");
+            let node = declarations[index].1;
+            let removal = if index > 0 {
+                declarations[index - 1].1.end_byte()..node.end_byte()
+            } else if let Some((_, next)) = declarations.get(1) {
+                node.start_byte()..next.start_byte()
+            } else {
+                node.byte_range()
+            };
+            existing = Some((node, removal));
+        }
+        if key == "dependencies" { regular = Some((group, declarations)); }
+    }
+    let (range, replacement) = match (existing, version) {
+        (Some((pair, _)), Some(version)) => {
+            let value = pair.child_by_field_name("value").context("Missing npm requirement")?;
+            anyhow::ensure!(value.kind() == "string", "Expected a string npm requirement");
+            (value.byte_range(), serde_json::to_string(version)?)
+        }
+        (Some((_, removal)), None) => (removal, String::new()),
+        (None, None) => anyhow::bail!("This npm dependency is not declared"),
+        (None, Some(version)) => {
+            let key = serde_json::to_string(name)?;
+            let value = serde_json::to_string(version)?;
+            if let Some((group, declarations)) = regular {
+                npm_member_insertion(group, &declarations, &parsed, &key, &value)
+            } else {
+                npm_member_insertion(object, &members, &parsed, "\"dependencies\"", &format!("{{{key}: {value}}}"))
+            }
+        }
+    };
+    parsed.replace_range(range, &replacement);
+    let result = format!("{}{}", &source[..source.len() - json.len()], &parsed[1..parsed.len() - 1]);
+    npm_declarations(Path::new("package.json"), &result)?;
+    Ok(result)
+}
+
+fn npm_object_members<'tree>(object: tree_sitter::Node<'tree>, source: &str)
+    -> anyhow::Result<Vec<(String, tree_sitter::Node<'tree>)>>
+{
+    use anyhow::Context;
+    anyhow::ensure!(object.kind() == "object", "Expected an npm manifest object");
+    let mut seen = std::collections::HashSet::new();
+    let mut cursor = object.walk();
+    object.named_children(&mut cursor).map(|pair| {
+        let key = pair.child_by_field_name("key").context("Missing npm manifest member name")?;
+        let name: String = serde_json::from_str(&source[key.byte_range()])?;
+        anyhow::ensure!(seen.insert(name.clone()), "Duplicate npm manifest member: {name}");
+        Ok((name, pair))
+    }).collect()
+}
+
+fn npm_member_insertion(
+    object: tree_sitter::Node<'_>, members: &[(String, tree_sitter::Node<'_>)],
+    source: &str, key: &str, value: &str,
+) -> (std::ops::Range<usize>, String) {
+    let start = object.start_byte() + 1;
+    let Some((_, first)) = members.first() else {
+        return (start..start, format!("{key}: {value}"));
+    };
+    let last = members.last().expect("nonempty members").1.end_byte();
+    let gap = &source[start..first.start_byte()];
+    let style = first.child_by_field_name("key").zip(first.child_by_field_name("value"))
+        .map_or(": ", |(key, value)| &source[key.end_byte()..value.start_byte()]);
+    (last..last, format!(",{gap}{key}{style}{value}"))
+}
 #[cfg(test)]
 mod npm_package_tests {
     use super::*;
+
+    #[test]
+    fn npm_edits_preserve_other_bytes_and_refuse_ambiguous_names() {
+        let manifest = Path::new("package.json");
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path();
+        let source = "{\r\n  \"scripts\": { \"test\": \"node test.js\" },\r\n  \"devDependencies\": { \"escaped\\u002dname\": \"^1\", \"other\": \"2\" }\r\n}\r\n";
+        std::fs::write(root.join(manifest), source).unwrap();
+        let inventory = project_packages(root, manifest).unwrap();
+        assert!(inventory.can_edit);
+        let set = |name: &str, version: &str| PackageEdit::Set { name: name.into(), version: version.into() };
+        let (before, after) = project_package_edit(root, manifest, &inventory.manifest_hash, &set("escaped-name", "^3")).unwrap();
+        assert_eq!(before, source);
+        assert_eq!(after, source.replace("\"^1\"", "\"^3\""));
+        let remove = PackageEdit::Remove { name: "escaped-name".into() };
+        let (_, after) = project_package_edit(root, manifest, &inventory.manifest_hash, &remove).unwrap();
+        assert_eq!(after, source.replace("\"escaped\\u002dname\": \"^1\", ", ""));
+        let (_, after) = project_package_edit(root, manifest, &inventory.manifest_hash, &set("@scope/new", "npm:existing@^2")).unwrap();
+        assert_eq!(after, source.replace(" }\r\n}", " },\r\n  \"dependencies\": {\"@scope/new\": \"npm:existing@^2\"}\r\n}"));
+        assert_eq!(std::fs::read_to_string(root.join(manifest)).unwrap(), source);
+        let ambiguous = r#"{"dependencies":{"same":"1"},"optionalDependencies":{"same":"2"}}"#;
+        assert!(edit_npm_dependency(root, manifest, ambiguous, &set("same", "3")).is_err());
+        let duplicate = r#"{"dependencies":{"a":"1","\u0061":"2"}}"#;
+        assert!(edit_npm_dependency(root, manifest, duplicate, &set("a", "3")).is_err());
+    }
 
     #[test]
     fn npm_member_packages_follow_nested_installations_and_refuse_stale_locks() {
@@ -273,7 +400,7 @@ mod npm_package_tests {
         std::fs::write(root.join("package-lock.json"), lock).unwrap();
         let inventory = project_packages(root, manifest).unwrap();
         assert!(!inventory.can_restore);
-        assert!(!inventory.can_edit);
+        assert!(inventory.can_edit);
         assert_eq!(inventory.packages[1].conditions, ["Development"]);
         let Some(PackageRestoreReading::Available { source, packages }) = inventory.restore else { panic!("missing npm graph") };
         assert_eq!(source, "package-lock.json");
