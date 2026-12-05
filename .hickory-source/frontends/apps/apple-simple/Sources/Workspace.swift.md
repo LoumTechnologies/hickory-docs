@@ -50,6 +50,12 @@ The latest solution build owns its report within the current engine and
 workspace lifetime. A source jump rechecks the saved text independently of the
 open buffer and yields if the user interacts with another pane while it reads.
 
+Apple's Next and Previous commands visit verified compiler positions and
+current provider reports in one path-and-position order. A compiler jump
+checks the saved destination, then hands it to the existing pane reveal.
+Unreadable and stale locations stay available in Problems while traversal
+continues.
+
 <ui:copy id="simple-230bbf9308-0">
 import SwiftUI
 import Observation
@@ -649,7 +655,7 @@ struct StartupSourceObservation {
     private var buildReport: NativeBuildReport?
     private var buildReadError: String?
     @ObservationIgnored private var buildReportTask: Task<Void, Never>?
-    @ObservationIgnored private var buildReveal = UUID()
+    @ObservationIgnored private var problemNavigation = UUID()
 
     private func ownsBuildProblems(_ owner: BuildProblemsOwner) -> Bool {
         buildProblemsOwner?.ticket == owner.ticket && generation == owner.epoch
@@ -696,39 +702,78 @@ struct StartupSourceObservation {
         }
     }
 
+    private struct SavedBuildSource: Sendable {
+        let text: String
+        let hash: String
+    }
+
+    private func cleanBuildDestination(_ path: String, expectedSource: String? = nil) -> Bool {
+        guard let buffer = buffers[path] else { return true }
+        return !buffer.dirty && !buffer.saving && !buffer.resourceDeleted && !buffer.isUntitledDraft
+            && (expectedSource == nil || exactUTF8(buffer.text, expectedSource))
+    }
+
+    private func captureProblemEditor() -> () -> Bool {
+        let origin = currentBuffer
+        let revision = origin?.sourceEditIdentity
+        let selection = origin?.selection
+        let viewport = origin?.captureRecoveryViewport?()
+        return {
+            origin?.sourceEditIdentity == revision && origin?.selection == selection
+                && (viewport == nil || origin?.sourceEditorState?()?.attached != true
+                    || origin?.captureRecoveryViewport?() == viewport)
+        }
+    }
+
+    private func revealBuildProblem(
+        _ problem: NativeBuildDiagnostic, owner: BuildProblemsOwner, current: @escaping () -> Bool,
+        foreground: () -> Bool, editorCurrent: @escaping () -> Bool, cache: inout [NativeSourceKey: SavedBuildSource]
+    ) async throws -> Bool {
+        func ownsRequest() -> Bool {
+            current() && ownsBuildProblems(owner) && editorCurrent() && !Task.isCancelled
+        }
+        guard problem.hasLocationProof, ownsRequest(), foreground(), cleanBuildDestination(problem.path),
+              var file = workspaceFile(problem.path), !file.dir, exactUTF8(file.path, problem.path) else { return false }
+        let key = NativeSourceKey(problem.path)
+        if cache[key] == nil {
+            file.doc_id = nil
+            let saved = try await owner.engine.file(file)
+            guard exactUTF8(saved.path, problem.path) else { return false }
+            let source = saved.content
+            cache[key] = await Task.detached { SavedBuildSource(text: source, hash: nativeSourceHash(source)) }.value
+        }
+        guard let saved = cache[key], ownsRequest(), foreground() else { return false }
+        let matches = await Task.detached { problem.matches(saved.text, hash: saved.hash) }.value
+        guard matches, ownsRequest(), foreground(), cleanBuildDestination(problem.path, expectedSource: saved.text) else { return false }
+        let location = SemanticLocation(uri: languageURI(problem.path), line: problem.line - 1, character: problem.column - 1)
+        guard exactUTF8(location.path, problem.path) else { return false }
+        var revealed = false
+        await openSemanticLocation(location, expectedSource: saved.text,
+            isCurrent: { ownsRequest() && self.cleanBuildDestination(problem.path, expectedSource: saved.text) },
+            onRevealed: { revealed = true; showProblems = false })
+        return revealed
+    }
+
     func openBuildProblem(_ problem: NativeBuildDiagnostic, build: UUID?) async {
         guard let owner = buildProblemsOwner, owner.ticket == build, ownsBuildProblems(owner), buildReport?.done == true,
               problem.hasLocationProof else { return }
-        guard var file = workspaceFile(problem.path), !file.dir, exactUTF8(file.path, problem.path) else {
-            buildReadError = "Build source is unavailable. Refresh Files and try again."
-            return
-        }
         let interaction = paneInteraction, ticket = UUID()
-        buildReveal = ticket
+        problemNavigation = ticket
         buildReadError = nil
-        file.doc_id = nil
-        let location = SemanticLocation(uri: languageURI(problem.path), line: problem.line - 1, character: problem.column - 1)
-        func current() -> Bool {
-            ownsBuildProblems(owner) && buildReveal == ticket && showProblems && !Task.isCancelled
-        }
+        let editorCurrent = captureProblemEditor()
+        func foreground() -> Bool { paneInteraction == interaction }
+        func current() -> Bool { problemNavigation == ticket && ownsBuildProblems(owner) && showProblems && !Task.isCancelled }
+        var cache: [NativeSourceKey: SavedBuildSource] = [:]
         do {
-            let saved = try await owner.engine.file(file)
-            let source = saved.content
-            let matches = await Task.detached { problem.matches(source) }.value
-            guard current(), paneInteraction == interaction else { return }
-            func bufferMatches() -> Bool {
-                buffers[problem.path].map {
-                    !$0.dirty && !$0.saving && !$0.resourceDeleted && exactUTF8($0.text, source)
-                } ?? true
+            let revealed = try await revealBuildProblem(problem, owner: owner, current: current,
+                foreground: foreground, editorCurrent: editorCurrent, cache: &cache)
+            if !revealed, current(), foreground(), editorCurrent() {
+                buildReadError = "Build source changed or is unavailable. Run the build again for a current location."
             }
-            guard matches, bufferMatches(), exactUTF8(saved.path, problem.path), exactUTF8(location.path, problem.path) else {
-                buildReadError = "Build source changed. Run the build again for a current location."
-                return
-            }
-            await openSemanticLocation(location, expectedSource: source, isCurrent: { current() && bufferMatches() },
-                                       onRevealed: { showProblems = false })
         } catch {
-            if current(), paneInteraction == interaction { buildReadError = "Couldn’t read saved build source. Refresh Files and try again." }
+            if current(), foreground(), editorCurrent() {
+                buildReadError = "Couldn’t read saved build source. Refresh Files and try again."
+            }
         }
     }
 
@@ -744,18 +789,78 @@ struct StartupSourceObservation {
             }
         }
     }
-    func openProblem(_ problem: WorkspaceProblem, precise: Bool = true) async {
-        if !precise { if let buffer = buffers[problem.path] { await open(buffer.file) }; return }
-        guard problem.current, let location = problem.location, let source = problem.source, exactUTF8(buffers[problem.path]?.text,source) else {
-            status = "Problem source changed or its location is unversioned. Refresh diagnostics."; showProblems = true; return
-        }
-        await openSemanticLocation(location, allowDirty: true, expectedSource: source); showProblems = false
+    private func revealProviderProblem(_ problem: WorkspaceProblem, current: @escaping () -> Bool) async -> Bool {
+        guard current(), problem.current, let location = problem.location, let source = problem.source,
+              exactUTF8(buffers[problem.path]?.text, source) else { return false }
+        var revealed = false
+        await openSemanticLocation(location, allowDirty: true, expectedSource: source,
+            isCurrent: { current() && exactUTF8(self.buffers[problem.path]?.text, source) },
+            onRevealed: { revealed = true; showProblems = false })
+        return revealed
     }
-    func navigateProblem(_ direction: Int) async {
-        guard let problem = nextWorkspaceProblem(problems, current: currentSemanticLocation(), direction: direction) else {
-            status = "No current source locations. Open Problems to read provider messages."; showProblems = true; return
+
+    func openProblem(_ problem: WorkspaceProblem, precise: Bool = true) async {
+        let ticket = UUID()
+        problemNavigation = ticket
+        if !precise { if let buffer = buffers[problem.path] { await open(buffer.file) }; return }
+        let revealed = await revealProviderProblem(problem, current: { self.problemNavigation == ticket })
+        if !revealed, problemNavigation == ticket {
+            status = "Problem source changed or its location is unversioned. Refresh diagnostics."
+            showProblems = true
         }
-        await openProblem(problem)
+    }
+
+    private enum ProblemTarget {
+        case provider(WorkspaceProblem, SemanticLocation)
+        case build(NativeBuildDiagnostic, SemanticLocation)
+        var location: SemanticLocation {
+            switch self {
+            case .provider(_, let location), .build(_, let location): return location
+            }
+        }
+    }
+
+    func navigateProblem(_ direction: Int) async {
+        guard direction == -1 || direction == 1 else { return }
+        let ticket = UUID(), epoch = generation, interaction = paneInteraction, build = buildProblemsIdentity
+        problemNavigation = ticket
+        let editorCurrent = captureProblemEditor()
+        func current() -> Bool {
+            problemNavigation == ticket && generation == epoch && buildProblemsIdentity == build
+                && !Task.isCancelled && !windowConnectionLost
+        }
+        func foreground() -> Bool { paneInteraction == interaction }
+        let candidates = problems.compactMap { problem -> ProblemTarget? in
+            guard problem.current, let location = problem.location else { return nil }
+            return .provider(problem, location)
+        } + completedBuildProblems.compactMap { report -> ProblemTarget? in
+            guard report.hasLocationProof, cleanBuildDestination(report.path) else { return nil }
+            return .build(report, SemanticLocation(uri: languageURI(report.path),
+                line: report.line - 1, character: report.column - 1))
+        }
+        var cache: [NativeSourceKey: SavedBuildSource] = [:]
+        var unavailable: Set<NativeSourceKey> = []
+        for candidate in workspaceProblemNavigationOrder(candidates, current: currentSemanticLocation(),
+                                                         direction: direction, location: { $0.location }) {
+            guard current(), foreground(), editorCurrent() else { return }
+            switch candidate {
+            case .provider(let problem, _):
+                if await revealProviderProblem(problem, current: { current() && editorCurrent() }) { return }
+            case .build(let report, _):
+                let path = NativeSourceKey(report.path)
+                guard let owner = buildProblemsOwner, !unavailable.contains(path) else { continue }
+                do {
+                    if try await revealBuildProblem(report, owner: owner, current: current,
+                        foreground: foreground, editorCurrent: editorCurrent, cache: &cache) { return }
+                } catch {
+                    unavailable.insert(path)
+                }
+            }
+        }
+        if current(), foreground(), editorCurrent() {
+            status = "No current source locations. Open Problems to read reports."
+            showProblems = true
+        }
     }
     var navigationTrail = NavigationTrail()
     var layout = PaneLayout.workspaceDefault()

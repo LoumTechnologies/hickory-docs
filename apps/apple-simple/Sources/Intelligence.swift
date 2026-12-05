@@ -92,16 +92,25 @@ struct WorkspaceProblem: Identifiable {
     var id: String; var path: String; var message: String; var severity: Int
     var location: SemanticLocation?; var source: String?; var current: Bool
 }
+func workspaceProblemNavigationOrder<T>(
+    _ problems: [T], current: SemanticLocation?, direction: Int, location: (T) -> SemanticLocation?
+) -> [T] {
+    guard direction == -1 || direction == 1 else { return [] }
+    func point(_ location: SemanticLocation) -> (String, Int, Int) {
+        (location.uri, location.line, location.character)
+    }
+    let ascending = problems.compactMap { item in location(item).map { (item, $0) } }
+        .sorted { point($0.1) < point($1.1) }
+    let located = direction == 1 ? ascending : Array(ascending.reversed())
+    guard let current, let start = located.firstIndex(where: {
+        direction == 1 ? point($0.1) > point(current) : point($0.1) < point(current)
+    }), start > 0 else { return located.map { $0.0 } }
+    return (Array(located[start...]) + Array(located[..<start])).map { $0.0 }
+}
 func nextWorkspaceProblem(_ problems: [WorkspaceProblem], current: SemanticLocation?, direction: Int) -> WorkspaceProblem? {
-    guard direction == -1 || direction == 1 else { return nil }
-    let located = problems.filter { $0.current && $0.location != nil }.sorted {
-        let a = $0.location!, b = $1.location!; return (a.uri, a.line, a.character) < (b.uri, b.line, b.character)
-    }
-    guard !located.isEmpty else { return nil }
-    if direction == 1 {
-        return current.flatMap { point in located.first { let at = $0.location!; return (at.uri, at.line, at.character) > (point.uri, point.line, point.character) } } ?? located.first
-    }
-    return current.flatMap { point in located.last { let at = $0.location!; return (at.uri, at.line, at.character) < (point.uri, point.line, point.character) } } ?? located.last
+    workspaceProblemNavigationOrder(problems, current: current, direction: direction) {
+        $0.current ? $0.location : nil
+    }.first
 }
 struct WorkspaceSearchHit: Identifiable {
     var path: String; var line: Int; var text: String; var column: Int; var sourceHash: String?; var generatedBy: String?

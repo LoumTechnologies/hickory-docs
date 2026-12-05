@@ -221,6 +221,88 @@ final class ParityTests: XCTestCase {
         XCTAssertEqual(buffer.text, "é😀 target changed"); XCTAssertTrue(buffer.dirty)
     }
 
+    @MainActor func testNextProblemCombinesBuildAndProviderReportsAndRetainsStaleSource() async throws {
+        let path = "Source.cs", source = "first\nprovider\nthird\n"
+        let identity = String(repeating: "a", count: 32)
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [ResponseProtocol.self]
+        let session = URLSession(configuration: config)
+        let engine = try Engine(address: "http://127.0.0.1:1", session: session)
+        let previousResponses = ResponseProtocol.responsesByPath
+        let previousStatus = ResponseProtocol.status
+        let previousHeaders = ResponseProtocol.responseHeaders
+        let previousHook = ResponseProtocol.beforeResponse
+        defer {
+            session.invalidateAndCancel()
+            ResponseProtocol.responsesByPath = previousResponses
+            ResponseProtocol.status = previousStatus
+            ResponseProtocol.responseHeaders = previousHeaders
+            ResponseProtocol.beforeResponse = previousHook
+            ResponseProtocol.resetRequests()
+        }
+        func report(_ line: Int) -> [String: Any] {
+            ["path": path, "line": line, "column": 2, "severity": "error", "code": "CS0103",
+             "message": "Compiler error", "source_hash": nativeSourceHash(source)]
+        }
+        func saved(_ text: String) throws -> Data {
+            try JSONSerialization.data(withJSONObject: ["path": path, "content": text, "hash": "saved"])
+        }
+        ResponseProtocol.status = 200
+        ResponseProtocol.responseHeaders = ["Content-Type": "application/json"]
+        ResponseProtocol.beforeResponse = nil
+        ResponseProtocol.responsesByPath = [
+            "/api/file": try saved(source),
+            "/api/project-members/build-diagnostics": try JSONSerialization.data(withJSONObject: [
+                "done": true, "diagnostics": [report(1), report(3)]
+            ])
+        ]
+        let workspace = Workspace()
+        let file = FileNode(name: path, path: path, dir: false)
+        let buffer = DocumentBuffer(file: file, text: FileText(path: path, content: source, hash: "saved"))
+        buffer.selectSourceRange = { [weak buffer] range, text in
+            guard let buffer, exactUTF8(buffer.text, text) else { return false }
+            buffer.selection = range
+            return true
+        }
+        workspace.engine = engine
+        workspace.sourceWorkspaceID = identity
+        workspace.rootFiles = [file]
+        workspace.buffers[path] = buffer
+        let language = NativeLanguage(engine: engine, buffer: buffer)
+        buffer.language = language
+        defer { language.close() }
+        let range = ["start": ["line": 1, "character": 1], "end": ["line": 1, "character": 2]]
+        language.diagnostics = decodeNativeDiagnostics(["uri": languageURI(path), "version": 1,
+            "diagnostics": [["message": "Provider report", "severity": 2, "range": range]]],
+            source: source, expectedVersion: 1)
+        language.diagnosticSource = source
+        workspace.readBuildProblems(manifest: "App.csproj", terminal: "term-" + String(repeating: "b", count: 32),
+                                    engine: engine, workspace: identity)
+        for _ in 0..<80 {
+            if workspace.completedBuildProblems.count == 2 { break }
+            try await Task.sleep(for: .milliseconds(25))
+        }
+        XCTAssertEqual(workspace.completedBuildProblems.count, 2)
+        await workspace.navigateProblem(1)
+        XCTAssertEqual(workspace.currentSemanticLocation(), SemanticLocation(uri: languageURI(path), line: 0, character: 1))
+        await workspace.navigateProblem(1)
+        XCTAssertEqual(workspace.currentSemanticLocation(), SemanticLocation(uri: languageURI(path), line: 1, character: 1))
+        await workspace.navigateProblem(1)
+        XCTAssertEqual(workspace.currentSemanticLocation(), SemanticLocation(uri: languageURI(path), line: 2, character: 1))
+        await workspace.navigateProblem(-1)
+        XCTAssertEqual(workspace.currentSemanticLocation(), SemanticLocation(uri: languageURI(path), line: 1, character: 1))
+
+        language.diagnosticSource = ""
+        let selection = buffer.selection
+        ResponseProtocol.responsesByPath["/api/file"] = try saved(source + "// changed externally")
+        ResponseProtocol.resetRequests()
+        await workspace.navigateProblem(1)
+        XCTAssertTrue(workspace.showProblems)
+        XCTAssertEqual(ResponseProtocol.requestCount("/api/file"), 1)
+        XCTAssertEqual(buffer.selection, selection)
+        XCTAssertEqual(buffer.text, source)
+    }
+
     @MainActor func testSemanticProblemsRetirePositionsWhenSourceChanges() throws {
         // Contract: .hickory-source/frontends/contract.md
         let file = FileNode(name: "problem.py", path: "problem.py", dir: false)

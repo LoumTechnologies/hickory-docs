@@ -24,6 +24,9 @@ editor interaction takes precedence.
 Android uses the same ordering and source checks for both Edit commands.
 A loopback witness traverses provider and compiler reports, then verifies
 that a changed saved file is skipped without replacing the retained editor.
+Apple routes the same commands through its native source reveal. The
+XCTest fixture supplies both kinds of report, then replaces the saved bytes
+and checks that traversal preserves the editor text and caret.
 
 Use the same report for the editor's right gutter. Compare the source hash
 asynchronously, then check the buffer revision, authored editor text and

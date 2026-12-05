@@ -115,8 +115,8 @@ struct NativeBuildDiagnostic: Decodable, Sendable {
 
     // The engine only supplies a hash for a completed build with matching saved-source stamps.
     // Check the reread bytes and the UTF-16 boundary before the workspace may reveal the position.
-    func matches(_ source: String) -> Bool {
-        hasLocationProof && source_hash == nativeSourceHash(source) && positionFits(source)
+    func matches(_ source: String, hash: String? = nil) -> Bool {
+        hasLocationProof && source_hash == (hash ?? nativeSourceHash(source)) && positionFits(source)
     }
 
     static func gutterLines(path: String, source: String, reports: [Self]) -> Set<Int> {
