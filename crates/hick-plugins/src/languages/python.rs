@@ -36,7 +36,7 @@ pub static PLUGIN: Plugin = Plugin {
             read_restore: |_| Some(uv_locked_packages),
             restore_command: |_, _, _| Ok(None),
             shared_versions: None,
-            edit: None,
+            edit: Some(edit_pyproject_dependency),
         },
         Interface::RuntimeObservation {
             provider: "cpython-hooks-v1",
@@ -212,6 +212,11 @@ fn python_group_key(name: &str) -> anyhow::Result<String> {
         .collect::<Vec<_>>().join("-").to_ascii_lowercase())
 }
 
+fn python_requirement_parts(raw: &str) -> (&str, &str) {
+    let end = raw.bytes().take_while(|byte| byte.is_ascii_alphanumeric() || b"-_.".contains(byte)).count();
+    raw.split_at(end)
+}
+
 #[derive(Default)]
 struct PythonDeclarations {
     rows: Vec<ProjectPackage>,
@@ -222,8 +227,7 @@ struct PythonDeclarations {
 impl PythonDeclarations {
     fn requirement(&mut self, raw: &str, usage: Option<&str>) -> anyhow::Result<()> {
         let raw = raw.trim();
-        let end = raw.bytes().take_while(|byte| byte.is_ascii_alphanumeric() || b"-_.".contains(byte)).count();
-        let (name, rest) = raw.split_at(end);
+        let (name, rest) = python_requirement_parts(raw);
         let requirement = rest.trim_start();
         anyhow::ensure!(name.as_bytes().first().is_some_and(u8::is_ascii_alphanumeric)
             && name.as_bytes().last().is_some_and(u8::is_ascii_alphanumeric)
@@ -273,6 +277,129 @@ impl PythonDeclarations {
         active.pop();
         Ok(())
     }
+}
+fn edit_pyproject_dependency(_: &Path, path: &Path, source: &str, change: &PackageEdit) -> anyhow::Result<String> {
+    use anyhow::Context;
+    let (name, requested) = match change {
+        PackageEdit::Set { name, version } => (name, Some(python_version_input(version)?)),
+        PackageEdit::Remove { name } => (name, None),
+    };
+    anyhow::ensure!(name.len() <= 256, "Python distribution name is too long");
+    let key = python_group_key(name)?;
+    let source_body = source.trim_start_matches('\u{feff}');
+    let doc = toml_edit::Document::parse(source_body)?;
+    let project = doc.get("project").and_then(toml_edit::Item::as_table_like)
+        .context("Choose a Python manifest with a project table")?;
+    anyhow::ensure!(!project.get("dynamic").and_then(toml_edit::Item::as_array)
+        .is_some_and(|fields| fields.iter().any(|field| field.as_str() == Some("dependencies"))),
+        "Edit the source of dynamic Python dependencies directly");
+    let dependencies = project.get("dependencies").map(|item| {
+        item.as_array().context("Expected a Python project dependency array")
+    }).transpose()?;
+    let mut spans = Vec::new();
+    let mut matching = None;
+    if let Some(array) = dependencies {
+        for (index, item) in array.iter().enumerate() {
+            let range = item.span().context("Missing Python requirement source range")?;
+            spans.push(range);
+            let raw = item.as_str().context("Expected a Python requirement string")?;
+            if python_group_key(python_requirement_parts(raw.trim_start()).0)? == key {
+                anyhow::ensure!(matching.replace((index, raw)).is_none(), "Several Python project dependencies use this name");
+            }
+        }
+    }
+    let mut after = source_body.to_owned();
+    let newline = if source_body.contains("\r\n") { "\r\n" } else { "\n" };
+    match (matching, requested) {
+        (Some((index, raw)), Some(version)) => {
+            let (spelling, rest) = python_requirement_parts(raw.trim_start());
+            let extras_end = if rest.trim_start().starts_with('[') {
+                rest.find(']').context("Finish the Python extras list first")? + 1
+            } else { 0 };
+            let (extras, rest) = rest.split_at(extras_end);
+            let requirement = rest.trim_start();
+            anyhow::ensure!(!requirement.starts_with('@'), "Edit this direct Python reference in source");
+            let marker = requirement.find(';').map(|at| &requirement[at..]);
+            let next = format!("{spelling}{extras}{version}{}", marker.map_or(String::new(), |marker| format!(" {marker}")));
+            after.replace_range(spans[index].clone(), &toml::Value::String(next).to_string());
+        }
+        (Some((index, _)), None) => {
+            let item = &spans[index];
+            let start = dependencies.and_then(toml_edit::Array::span).context("Missing Python dependency array span")?;
+            let next = spans.get(index + 1).map_or(start.end - 1, |range| range.start);
+            let comma = python_array_comma(source_body, item.end..next)
+                .or_else(|| index.checked_sub(1).and_then(|previous| python_array_comma(source_body, spans[previous].end..item.start)));
+            if let Some(comma) = comma.filter(|comma| *comma >= item.end) {
+                after.remove(comma);
+                after.replace_range(item.clone(), "");
+            } else {
+                after.replace_range(item.clone(), "");
+                if let Some(comma) = comma { after.remove(comma); }
+            }
+        }
+        (None, None) => anyhow::bail!("This name has no direct Python project dependency"),
+        (None, Some(version)) => {
+            // An existing extra or group declaration is a separate scope.
+            let known = pyproject_dependencies(path, source)?;
+            anyhow::ensure!(!known.iter().any(|row| python_group_key(&row.name).is_ok_and(|candidate| candidate == key)),
+                "This name is already declared in another Python dependency scope");
+            let value = toml::Value::String(format!("{name}{version}")).to_string();
+            if let Some(array) = dependencies {
+                let location = array.span().context("Missing Python dependency array span")?;
+                let close = location.end - 1;
+                let close_line = source_body[..close].rfind('\n').map_or(0, |index| index + 1);
+                if close_line > location.start && source_body[close_line..close].trim().is_empty() {
+                    let indent = spans.first().and_then(|first| {
+                        let line = source_body[..first.start].rfind('\n')? + 1;
+                        let indent = &source_body[line..first.start];
+                        (line > location.start && indent.trim().is_empty()).then_some(indent)
+                    }).unwrap_or("  ");
+                    after.insert_str(close_line, &format!("{indent}{value},{newline}"));
+                    if let Some(last) = spans.last()
+                        && python_array_comma(source_body, last.end..close).is_none()
+                    {
+                        after.insert(last.end, ',');
+                    }
+                } else if let Some(last) = spans.last() {
+                    after.insert_str(last.end, &format!(", {value}"));
+                } else {
+                    after.insert_str(location.start + 1, &value);
+                }
+            } else {
+                let start = doc.get("project").and_then(toml_edit::Item::span).context("Missing project table source range")?.start;
+                anyhow::ensure!(source_body[start..].starts_with("[project]"), "Add dependencies directly to this Python project table");
+                let at = source_body[start..].find('\n').map_or(source_body.len(), |offset| start + offset + 1);
+                let gap = if source_body[..at].ends_with('\n') { "" } else { newline };
+                after.insert_str(at, &format!("{gap}dependencies = [{value}]{newline}"));
+            }
+        }
+    }
+    pyproject_dependencies(path, &after).context("The proposed Python manifest is invalid")?;
+    Ok(format!("{}{after}", &source[..source.len() - source_body.len()]))
+}
+
+fn python_array_comma(source: &str, span: std::ops::Range<usize>) -> Option<usize> {
+    let mut at = span.start;
+    for line in source[span].split_inclusive('\n') {
+        let tokens = line.split_once('#').map_or(line, |(tokens, _)| tokens);
+        if let Some(offset) = tokens.find(',') { return Some(at + offset); }
+        at += line.len();
+    }
+    None
+}
+
+fn python_version_input(raw: &str) -> anyhow::Result<String> {
+    let raw = raw.trim();
+    let version = if raw.as_bytes().first().is_some_and(u8::is_ascii_digit) {
+        format!("=={raw}")
+    } else { raw.to_owned() };
+    let operators = ["===", "~=", "==", "!=", "<=", ">=", "<", ">"];
+    anyhow::ensure!(version.len() <= 1024 && version.split(',').all(|clause| {
+        operators.iter().find_map(|operator| clause.trim().strip_prefix(operator))
+            .map(str::trim).is_some_and(|value| !value.is_empty() && value.bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || b".-_+!*".contains(&byte)))
+    }), "Enter a Python version or comma-separated version specifiers");
+    Ok(version)
 }
 fn uv_locked_packages(root: &Path, manifest: &Path, source: &str)
     -> anyhow::Result<Option<(std::path::PathBuf, Vec<ResolvedPackage>)>>
@@ -413,6 +540,35 @@ dev = ["pytest", {include-group = "base-tools"}, "ruff<1"]
             .map(|row| (row.name.as_str(), row.requirement.as_deref())).collect();
         assert_eq!(dev, [("pytest", None), ("ruff", Some(">=0.7")), ("ruff", Some("<1"))]);
         assert_eq!(std::fs::read_to_string(folder.path().join(manifest)).unwrap(), source);
+    }
+
+    #[test]
+    fn python_package_edits_keep_qualifiers_comments_and_guard_saved_bytes() {
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path();
+        let manifest = Path::new("pyproject.toml");
+        let source = "[project]\r\nname = \"demo\"\r\ndependencies = [\r\n  'Some_Pkg[cli]>=1; sys_platform == \"linux\"', # keep, trailing comment\r\n  \"other>=1\", # retain\r\n]\r\n";
+        std::fs::write(root.join(manifest), source).unwrap();
+        let reading = project_packages(root, manifest).unwrap();
+        let update = PackageEdit::Set { name: "some-pkg".into(), version: ">=2,<3".into() };
+        let (before, after) = project_package_edit(root, manifest, &reading.manifest_hash, &update).unwrap();
+        assert_eq!(before, source);
+        assert!(after.contains("Some_Pkg[cli]>=2,<3"));
+        assert_eq!(after.split_once(", # keep").unwrap().1, source.split_once(", # keep").unwrap().1);
+        let remove = PackageEdit::Remove { name: "some.pkg".into() };
+        let (_, removed) = project_package_edit(root, manifest, &reading.manifest_hash, &remove).unwrap();
+        assert_eq!(removed, source.replace("'Some_Pkg[cli]>=1; sys_platform == \"linux\"',", ""));
+        let add = PackageEdit::Set { name: "new-package".into(), version: "2.0".into() };
+        let (_, added) = project_package_edit(root, manifest, &reading.manifest_hash, &add).unwrap();
+        assert!(added.contains("\"other>=1\", # retain\r\n  \"new-package==2.0\",\r\n"));
+        assert_eq!(pyproject_dependencies(manifest, &added).unwrap().last().unwrap().requirement.as_deref(), Some("==2.0"));
+        let empty = "[project]\nname = \"empty\"\n";
+        assert!(edit_pyproject_dependency(root, manifest, empty, &add).unwrap().contains("dependencies = [\"new-package==2.0\"]"));
+        assert_eq!(std::fs::read_to_string(root.join(manifest)).unwrap(), source);
+        let ambiguous = "[project]\nname='demo'\ndependencies=['some-pkg>=1','Some_Pkg<2']";
+        assert!(edit_pyproject_dependency(root, manifest, ambiguous, &update).is_err());
+        std::fs::write(root.join(manifest), empty).unwrap();
+        assert!(project_package_edit(root, manifest, &reading.manifest_hash, &add).is_err());
     }
 
     #[test]
