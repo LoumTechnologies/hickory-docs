@@ -6465,6 +6465,8 @@ struct NativeDebugInspector: View, Identifiable {
     @State private var expression = ""
     @State private var condition = ""
     @State private var functionName = ""
+    @State private var editingVariable: UUID?
+    @State private var variableDraft = ""
     @State private var breakpointPage = 0
 
     var sourceCurrent: Bool { recordedDebug?.current() ?? true }
@@ -6684,6 +6686,19 @@ struct NativeDebugInspector: View, Identifiable {
                         ForEach(debug.visibleVariableRows) { row in
                             VStack(alignment:.leading,spacing:2) {
                                 HStack {if row.reference>0 {Button(row.expanded ? "−":"+"){debug.toggleVariable(row.id)}.accessibilityLabel("\(row.expanded ? "Collapse":"Expand") variable \(row.name)").disabled(reason: !debug.canInspectFrame ? "Select a frame at the current debugger stop." : nil)};Text("\(row.name) = \(row.value)").textSelection(.enabled)}
+                                if row.writableContainer != nil, debug.capabilities["set_variable"] as? Bool == true {
+                                    if editingVariable == row.id {
+                                        TextField("New value for \(row.name)", text: $variableDraft)
+                                        HStack {
+                                            Button("Set value") { debug.editVariable(row.id, value: variableDraft) }
+                                                .disabled(debug.variableEditPending || !debug.canInspectFrame)
+                                            Button("Cancel") { editingVariable = nil }
+                                        }
+                                    } else {
+                                        Button("Edit \(row.name)") { editingVariable = row.id; variableDraft = row.value }
+                                            .disabled(debug.variableEditPending || !debug.canInspectFrame)
+                                    }
+                                }
                                 if row.pending {Text("Reading child variables…").font(.caption)}
                                 if !row.notice.isEmpty {Text(row.notice).font(.caption);if row.retryable {Button("Retry expansion"){debug.readChildren(row.id)}.accessibilityLabel("Retry expansion of \(row.name)").disabled(reason: !debug.canInspectFrame ? "Select a frame at the current debugger stop." : nil)}}
                             }.padding(.leading,CGFloat(row.depth)*10)

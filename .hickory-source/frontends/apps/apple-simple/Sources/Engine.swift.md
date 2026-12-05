@@ -1290,7 +1290,7 @@ private struct NativeDebugValue:Decodable {
     var expression:String;var value:String;var stop:UInt64;private var runtimeThread:NativeDebugID?;private var runtimeFrame:NativeDebugID?;var thread:Int64? {runtimeThread.map{Int64($0.value)}};var frame:Int? {runtimeFrame.map{Int($0.value)}};var request_id:String?;var reference:Int64?
     private enum CodingKeys:String,CodingKey {case expression,value,stop,runtimeThread="thread",runtimeFrame="frame",request_id,reference}
 }
-struct NativeDebugVariableRow:Identifiable {var id:UUID;var depth:Int;var name:String;var value:String;var reference:Int64;var expanded=false;var pending=false;var retryable=false;var notice="";var children:[UUID]=[]}
+struct NativeDebugVariableRow:Identifiable {var id:UUID;var depth:Int;var name:String;var value:String;var reference:Int64;var writableContainer:Int?=nil;var expanded=false;var pending=false;var retryable=false;var notice="";var children:[UUID]=[]}
 private struct NativeDebugExpansion {var request:NativeDebugEvaluation;var node:UUID;var reference:Int64}
 private struct NativeDebugSourceIdentity {var buffer:NativeDebugBufferRef;var id:UUID;var path:String;var confirmed:Bool}
 private struct NativeDebugBreakpointRequest {var id:String;var source:String}
@@ -1324,6 +1324,8 @@ Keep renderer handles out of the runtime model. It retains exact source relation
     private(set) var refreshingPause=false
     private(set) var threadNotice=""
     private(set) var evaluationNotice=""
+    private var variableEdit: (scope: NativeDebugEvaluation, name: String)?
+    var variableEditPending: Bool { variableEdit != nil }
     private var exceptionStop = false
     private var exceptionRequest: String?
     var exceptionPending: Bool { exceptionRequest != nil }
@@ -2001,6 +2003,16 @@ Session, launch, stopped generation, thread, selected frame and latest request i
             resetVariableTree()
             for expression in watches { evaluate(expression, watch: true) }
         case "threads":receiveThreads(event)
+        case "variable_set":
+            guard let held = variableEdit, event["request_id"] as? String == held.scope.id,
+                  scopeCurrent(held.scope),
+                  let bytes = try? JSONSerialization.data(withJSONObject: event),
+                  let scope = try? JSONDecoder().decode(NativeDebugThreadPause.self, from: bytes),
+                  scope.stop == held.scope.stop, scope.thread == held.scope.thread,
+                  nativeDebugID(event["frame"]) == held.scope.frame,
+                  let variable = event["variable"] as? [String: Any],
+                  exactUTF8(variable["name"] as? String, held.name) else { return }
+            variableEdit = nil
         case "exception_info":
             guard canReadException, let request = exceptionRequest, event["request_id"] as? String == request,
                   let bytes = try? JSONSerialization.data(withJSONObject: event),
@@ -2078,6 +2090,13 @@ Session, launch, stopped generation, thread, selected frame and latest request i
             }
             if let pending=pendingSourceTest,event["request_id"] as? String==pendingLaunch?.id {pendingSourceTest=nil;pending.rejected(event["message"] as? String ?? "Test Debug admission refused.")}
             if ["breakpoints","source_breakpoints"].contains(event["about"] as? String ?? "") {guard let id=event["request_id"] as? String,let key=breakpointRequests.first(where:{$0.value.id==id})?.key else{return};breakpointRequests.removeValue(forKey:key);boundSources=[:];breakpointNotice="Breakpoint binding refused: "+(event["message"] as? String ?? "Provider could not bind current source.");return}
+            if event["about"] as? String == "set_variable" {
+                if let held = variableEdit, event["request_id"] as? String == held.scope.id {
+                    variableEdit = nil
+                    message = event["message"] as? String ?? "The adapter refused the variable edit."
+                }
+                return
+            }
             if event["about"] as? String == "exception_info" {
                 if let request = exceptionRequest, event["request_id"] as? String == request {
                     retireExceptionRead()
@@ -2126,10 +2145,21 @@ Read-only thread and local-variable requests retain separate tickets. New select
 
 <ui:copy id="native-debug-inspection-requests-apple">
     private func scopeCurrent(_ request:NativeDebugEvaluation)->Bool {status=="paused" && request.stop==latestThreadStop && request.thread==selectedThread && request.frame==selectedFrame && canInspectFrame}
-    private func clearVariableTree(){variableNodes=[:];variableRoots=[];evaluationRoots=[:];expansions=[:]}
+    private func clearVariableTree(){variableEdit=nil;variableNodes=[:];variableRoots=[];evaluationRoots=[:];expansions=[:]}
     private func retireExpressionRoot(_ expression:String){guard let id=evaluationRoots.removeValue(forKey:Data(expression.utf8)) else{return};func remove(_ id:UUID){if let node=variableNodes.removeValue(forKey:id){for child in node.children{remove(child)}};expansions=expansions.filter{$0.value.node != id}};remove(id);variableRoots.removeAll{$0==id}}
-    private func variableNode(_ value:[String:Any],depth:Int)->NativeDebugVariableRow {NativeDebugVariableRow(id:UUID(),depth:depth,name:value["name"] as? String ?? "",value:value["value"] as? String ?? "",reference:nativeDebugID(value["variables_reference"]).map(Int64.init) ?? 0)}
+    private func variableNode(_ value:[String:Any],depth:Int)->NativeDebugVariableRow {NativeDebugVariableRow(id:UUID(),depth:depth,name:value["name"] as? String ?? "",value:value["value"] as? String ?? "",reference:nativeDebugID(value["variables_reference"]).map(Int64.init) ?? 0,writableContainer:nativeDebugID(value["writable_container"]).flatMap{$0>0 ? $0 : nil})}
     private func resetVariableTree(){clearVariableTree();for value in variables.prefix(10000){let node=variableNode(value,depth:0);variableNodes[node.id]=node;variableRoots.append(node.id)}}
+    func editVariable(_ id: UUID, value: String) {
+        guard canInspectFrame, variableEdit == nil, capabilities["set_variable"] as? Bool == true,
+              let sessionID, let stop = latestThreadStop, let thread = selectedThread, let frame = selectedFrame,
+              let node = visibleVariableRows.first(where: { $0.id == id }),
+              let container = node.writableContainer else { return }
+        guard value.utf8.count <= 16_384 else { message = "Variable edit exceeds 16 KiB."; return }
+        let request = UUID().uuidString
+        variableEdit = (scope: NativeDebugEvaluation(id: request, stop: stop, thread: thread, frame: frame), name: node.name)
+        send(["op": "set_variable", "session": sessionID, "stop": stop, "thread": thread, "frame": frame,
+              "request_id": request, "container": container, "name": node.name, "value": value])
+    }
     func toggleVariable(_ id:UUID){guard canInspectFrame,var node=variableNodes[id],node.reference>0 else{return};if node.expanded {node.expanded=false;variableNodes[id]=node;return};node.expanded=true;variableNodes[id]=node;if !node.children.isEmpty || node.notice=="No child variables reported."{return};if node.depth>=32 || variableNodes.count>=10000 {node.notice="Expansion display limit reached (32 levels / 10,000 variables).";variableNodes[id]=node;return};readChildren(id)}
     func readChildren(_ id:UUID){guard canInspectFrame,let sessionID,let stop=latestThreadStop,let thread=selectedThread,let frame=selectedFrame,var node=variableNodes[id],node.reference>0,!node.pending,node.depth<32,variableNodes.count<10000 else{return};let ticket=UUID().uuidString;node.pending=true;node.retryable=false;node.notice="";variableNodes[id]=node;expansions[ticket]=NativeDebugExpansion(request:NativeDebugEvaluation(id:ticket,stop:stop,thread:thread,frame:frame),node:id,reference:node.reference);send(["op":"children","session":sessionID,"stop":stop,"thread":thread,"frame":frame,"reference":node.reference,"request_id":ticket])}
     private func receiveChildren(_ event:[String:Any]) {guard let ticket=event["request_id"] as? String,let request=expansions[ticket],scopeCurrent(request.request),var node=variableNodes[request.node] else{return}
@@ -2189,6 +2219,7 @@ Read-only thread and local-variable requests retain separate tickets. New select
     func selectThread(_ thread:Int64,snapshot:UUID) {
         guard canSelectThreads,let sessionID,let stop=threadStop,snapshot==threadSnapshot,threads.contains(where:{$0.id==thread}) else{threadNotice="Thread choices changed. Read the current stopped threads again.";return}
         guard thread != selectedThread else{return}
+        variableEdit = nil
         retireExceptionRead()
         retireSmartStep()
         adapterSources.retire();let id=UUID().uuidString;threadRequest=NativeDebugThreadRequest(id:id,stop:stop,thread:thread);threadBusy=true;threadNotice="Requesting the selected thread’s stopped stack…"

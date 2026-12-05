@@ -3192,6 +3192,22 @@ private fun NativeRunProfiles(buffer: DocumentBuffer, debug: NativeDebugger, ter
         Column(Modifier.padding(start=if(node.depth==0)0.dp else 8.dp)){
             if(node.reference==null)Text("${node.name} = ${node.value}",fontSize=12.sp)
             else WithDisabledReason(if (expanded?.pending != null) "A read of this value is already in progress." else null) { available -> TextButton(enabled = available,onClick={if(expanded!=null)debug.variableTree.collapse(node,inspection) else debug.expandVariable(node,inspection)},modifier=Modifier.semantics{contentDescription=if(expanded!=null)"Collapse ${node.name}" else "Expand ${node.name}"}){Text("${if(expanded!=null)"▾" else "▸"} ${node.name} = ${node.value}")} }
+            if (node.writableContainer != null && debug.capabilities.optBoolean("set_variable")) {
+                var draft by remember(node.id) { mutableStateOf<String?>(null) }
+                val value = draft
+                if (value == null) {
+                    TextButton(enabled = !debug.variableEditPending, onClick = { draft = node.value }) {
+                        Text("Edit ${node.name}")
+                    }
+                } else {
+                    OutlinedTextField(value, { draft = it.take(16_384) }, label = { Text("New value for ${node.name}") })
+                    Row {
+                        TextButton(enabled = !debug.variableEditPending,
+                            onClick = { debug.editVariable(node, inspection, value) }) { Text("Set value") }
+                        TextButton(onClick = { draft = null }) { Text("Cancel") }
+                    }
+                }
+            }
             expanded?.let{reading->
                 if(reading.message.isNotEmpty())Text(reading.message,fontSize=12.sp)
                 NativeVariableRows(debug,reading.children,inspection)

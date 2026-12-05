@@ -468,6 +468,13 @@ class NativeDebugger(private val engine: Engine, private val scope: CoroutineSco
     private var frameRequest:String?=null
     data class SmartStepTarget(val id: Long, val label: String)
     private var smartStepRequest: String? = null
+    private var variableEdit: NativeVariableRequest? = null
+    var variableEditPending by mutableStateOf(false); private set
+
+    private fun retireVariableEdit() {
+        variableEdit = null
+        variableEditPending = false
+    }
     data class ExceptionDetails(val title: String, val message: String?, val mode: String, val stack: String?)
     private var exceptionRequest: String? = null
     private var exceptionStop by mutableStateOf(false)
@@ -889,7 +896,7 @@ class NativeDebugger(private val engine: Engine, private val scope: CoroutineSco
         emitForTest?.let { it(request); return }
         if (socket?.send((byteArrayOf(3) + request.toString().toByteArray(Charsets.UTF_8)).toByteString()) != true) fail("Debugger command was not sent. Reconnect explicitly; it was not retried.")
     }
-    private fun retireThreads(forgetStop:Boolean=false){retireExceptionRead();retireSmartStep();adapterSources.retire();variableTree.clear();threadReading=null;threadNotice="";threadBusy=false;threadRequest=null;selectingThread=null;pendingValues.clear();frameRequest=null;frameNotice="";framesCurrent=false;if(forgetStop){stoppedGeneration=null;stoppedThread=null;selectedFrame=null}}
+    private fun retireThreads(forgetStop:Boolean=false){retireVariableEdit();retireExceptionRead();retireSmartStep();adapterSources.retire();variableTree.clear();threadReading=null;threadNotice="";threadBusy=false;threadRequest=null;selectingThread=null;pendingValues.clear();frameRequest=null;frameNotice="";framesCurrent=false;if(forgetStop){stoppedGeneration=null;stoppedThread=null;selectedFrame=null}}
     private fun retireLaunch(){pauseRequest=null;supportsPause=false;resetBreakpointSession();sourceTestPreparing=false;val id=launchRequest;val doc=launchDocument;if(id!=null&&doc!=null){retiredLaunches[id]=doc;while(retiredLaunches.size>64)retiredLaunches.remove(retiredLaunches.keys.first())};launchRequest=null;launchDocument=null}
     private fun cleanupRetiredLaunch(event:JSONObject):Boolean {
         val request=event.optional("request_id") ?: return false
@@ -962,6 +969,7 @@ class NativeDebugger(private val engine: Engine, private val scope: CoroutineSco
                 pauseRequest = null
                 retireSmartStep()
                 retireExceptionRead()
+                retireVariableEdit()
                 exceptionStop = event.opt("exception_stop") == true
                 val previousAdapterSource=adapterSourceBinding()
                 val changed=stop!=previous||thread!=stoppedThread
@@ -993,6 +1001,12 @@ class NativeDebugger(private val engine: Engine, private val scope: CoroutineSco
                 try{threadReading=nativeThreadReading(event,sessionID!!,stoppedGeneration ?: return,stoppedThread ?: return,threadRequest!!);threadNotice="${threadReading!!.threads.size} reported threads for this pause."}
                 catch(error:IllegalArgumentException){threadNotice=error.message.orEmpty()}
                 threadRequest=null;selectingThread=null;threadBusy=false
+            }
+            "variable_set" -> {
+                val edit = variableEdit ?: return
+                if (event.optional("request_id") != edit.request || !edit.node.scope.matches(event) ||
+                    event.optJSONObject("variable")?.opt("name") != edit.node.name) return
+                retireVariableEdit()
             }
             "exception_info" -> {
                 val request = exceptionRequest ?: return
@@ -1114,6 +1128,14 @@ class NativeDebugger(private val engine: Engine, private val scope: CoroutineSco
                     }
                     return
                 }
+                if (event.optString("about") == "set_variable") {
+                    val edit = variableEdit
+                    if (edit != null && event.optional("request_id") == edit.request) {
+                        retireVariableEdit()
+                        message = event.optString("message")
+                    }
+                    return
+                }
                 if (event.optString("about") == "exception_info") {
                     if (exceptionRequest != null && event.optional("request_id") == exceptionRequest) {
                         retireExceptionRead()
@@ -1169,6 +1191,7 @@ class NativeDebugger(private val engine: Engine, private val scope: CoroutineSco
     fun selectThread(reading:NativeThreadReading,thread:Long) {
         if(threadBusy||status!="paused"||threadReading!==reading||reading.session!=sessionID||reading.stop!=stoppedGeneration||reading.selected!=stoppedThread||reading.threads.none{it.id==thread}){threadNotice="Thread selection changed. Read the current thread list and choose again.";return}
         if(thread==reading.selected)return
+        retireVariableEdit()
         retireExceptionRead()
         retireSmartStep()
         adapterSources.retire("Thread selection requested; captured adapter source is historical.");variableTree.clear();val request=UUID.randomUUID().toString();threadRequest=request;selectingThread=thread;threadBusy=true;threadNotice="Reading the selected thread's paused stack…"
@@ -1328,6 +1351,7 @@ class NativeDebugger(private val engine: Engine, private val scope: CoroutineSco
     fun select(frame: JSONObject) {
         if(selectingThread!=null){message="Wait for the selected thread's paused stack before choosing a frame.";return}
         if(status!="paused"||!framesCurrent||frames.none{it===frame}){message="Frame observation changed. Select a frame from the current paused stack.";return}
+        retireVariableEdit()
         retireSmartStep()
         adapterSources.retire("Frame selection changed; captured adapter source is historical.")
         selectedFrame = debugInteger(frame.opt("id")) ?: return
@@ -1349,6 +1373,20 @@ class NativeDebugger(private val engine: Engine, private val scope: CoroutineSco
     fun readAdapterSource(inspection:String){adapterSources.begin(adapterSourceBinding(),capabilities.opt("source_content"),inspection)?.let{send(it)}}
     private fun variableScope():NativeDebugScope? {val session=sessionID ?: return null;val stop=stoppedGeneration ?: return null;val thread=stoppedThread ?: return null;val frame=selectedFrame ?: return null;return if(status=="paused"&&framesCurrent&&selectingThread==null)NativeDebugScope(session,stop,thread,frame) else null}
     private fun syncVariableTree(){variableTree.replace(variableScope(),"locals",variables)}
+    fun editVariable(node: NativeVariableNode, inspection: String, value: String) {
+        if (!capabilities.optBoolean("set_variable") || variableEditPending || variableScope() != node.scope) return
+        val container = variableTree.writable(node, inspection) ?: return
+        if (value.toByteArray(Charsets.UTF_8).size > 16_384) {
+            message = "Variable edit exceeds 16 KiB."
+            return
+        }
+        val id = UUID.randomUUID().toString()
+        variableEdit = NativeVariableRequest(node, id, inspection)
+        variableEditPending = true
+        send(node.scope.put(JSONObject().put("op", "set_variable").put("request_id", id)
+            .put("container", container).put("name", node.name).put("value", value)))
+    }
+
     fun expandVariable(node:NativeVariableNode,inspection:String){
         if(variableScope()!=node.scope){message="Variable scope changed. Read the current frame before expanding.";return}
         val request=variableTree.expand(node,inspection) ?: return
@@ -2191,7 +2229,7 @@ class NativeSourceLineage {
  }
 }
 
-data class NativeVariableNode(val id:String,val scope:NativeDebugScope,val name:String,val value:String,val reference:Long?,val depth:Int)
+data class NativeVariableNode(val id:String,val scope:NativeDebugScope,val name:String,val value:String,val reference:Long?,val depth:Int,val writableContainer:Long?=null)
 data class NativeVariableExpansion(val pending:String?=null,val children:List<NativeVariableNode> = emptyList(),val message:String="")
 data class NativeVariableRequest(val node:NativeVariableNode,val request:String,val inspection:String)
 class NativeVariableTree {
@@ -2204,13 +2242,16 @@ class NativeVariableTree {
  fun open():String=UUID.randomUUID().toString().also{inspection=it;pending.clear();expansions=emptyMap()}
  fun close(token:String){if(inspection==token){inspection=null;pending.clear();expansions=emptyMap()}}
  fun clear(){notice="";scope=null;groups=emptyMap();expansions=emptyMap();pending.clear()}
- private fun nodes(scope:NativeDebugScope,rows:List<JSONObject>,depth:Int)=rows.map{row->NativeVariableNode(UUID.randomUUID().toString(),scope,row.optString("name"),row.optString("value"),debugInteger(row.opt("variables_reference"))?.takeIf{it>0},depth)}
+ private fun nodes(scope:NativeDebugScope,rows:List<JSONObject>,depth:Int)=rows.map{row->NativeVariableNode(UUID.randomUUID().toString(),scope,row.optString("name"),row.optString("value"),debugInteger(row.opt("variables_reference"))?.takeIf{it>0},depth,debugInteger(row.opt("writable_container"))?.takeIf{it>0})}
  fun replace(scope:NativeDebugScope?,key:String,rows:List<JSONObject>){if(scope==null){clear();return};if(this.scope!=scope)clear();this.scope=scope;if(rows.size>4096||groups.filterKeys{it!=key}.values.sumOf{it.size}+rows.size>16384){groups=groups-key;pending.clear();expansions=emptyMap();notice="Too many variables; evaluate a named value.";return};notice="";groups=groups+(key to nodes(scope,rows,0));pending.clear();expansions=emptyMap()}
  fun remove(key:String){groups=groups-key;pending.clear();expansions=emptyMap()}
  private fun visible(node:NativeVariableNode):Boolean {
   fun has(rows:List<NativeVariableNode>):Boolean=rows.any{it===node||expansions[it.id]?.children?.let{children->has(children)}==true}
   return groups.values.any{has(it)}
  }
+ fun writable(node: NativeVariableNode, token: String): Long? =
+  node.writableContainer?.takeIf { inspection == token && node.scope == scope && visible(node) }
+
  fun expand(node:NativeVariableNode,token:String):NativeVariableRequest? {
   if(token!=inspection||node.scope!=scope||!visible(node)||node.reference==null)return null
   if(node.depth>=12||groups.values.sumOf{it.size}+expansions.values.sumOf{it.children.size}>=16384){expansions=expansions+(node.id to NativeVariableExpansion(message="Expansion limit reached. Evaluate a narrower expression."));return null}

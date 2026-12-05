@@ -367,6 +367,13 @@ class NativeDebugger(private val engine: Engine, private val scope: CoroutineSco
     private var frameRequest:String?=null
     data class SmartStepTarget(val id: Long, val label: String)
     private var smartStepRequest: String? = null
+    private var variableEdit: NativeVariableRequest? = null
+    var variableEditPending by mutableStateOf(false); private set
+
+    private fun retireVariableEdit() {
+        variableEdit = null
+        variableEditPending = false
+    }
     data class ExceptionDetails(val title: String, val message: String?, val mode: String, val stack: String?)
     private var exceptionRequest: String? = null
     private var exceptionStop by mutableStateOf(false)
@@ -788,7 +795,7 @@ class NativeDebugger(private val engine: Engine, private val scope: CoroutineSco
         emitForTest?.let { it(request); return }
         if (socket?.send((byteArrayOf(3) + request.toString().toByteArray(Charsets.UTF_8)).toByteString()) != true) fail("Debugger command was not sent. Reconnect explicitly; it was not retried.")
     }
-    private fun retireThreads(forgetStop:Boolean=false){retireExceptionRead();retireSmartStep();adapterSources.retire();variableTree.clear();threadReading=null;threadNotice="";threadBusy=false;threadRequest=null;selectingThread=null;pendingValues.clear();frameRequest=null;frameNotice="";framesCurrent=false;if(forgetStop){stoppedGeneration=null;stoppedThread=null;selectedFrame=null}}
+    private fun retireThreads(forgetStop:Boolean=false){retireVariableEdit();retireExceptionRead();retireSmartStep();adapterSources.retire();variableTree.clear();threadReading=null;threadNotice="";threadBusy=false;threadRequest=null;selectingThread=null;pendingValues.clear();frameRequest=null;frameNotice="";framesCurrent=false;if(forgetStop){stoppedGeneration=null;stoppedThread=null;selectedFrame=null}}
     private fun retireLaunch(){pauseRequest=null;supportsPause=false;resetBreakpointSession();sourceTestPreparing=false;val id=launchRequest;val doc=launchDocument;if(id!=null&&doc!=null){retiredLaunches[id]=doc;while(retiredLaunches.size>64)retiredLaunches.remove(retiredLaunches.keys.first())};launchRequest=null;launchDocument=null}
     private fun cleanupRetiredLaunch(event:JSONObject):Boolean {
         val request=event.optional("request_id") ?: return false
@@ -861,6 +868,7 @@ class NativeDebugger(private val engine: Engine, private val scope: CoroutineSco
                 pauseRequest = null
                 retireSmartStep()
                 retireExceptionRead()
+                retireVariableEdit()
                 exceptionStop = event.opt("exception_stop") == true
                 val previousAdapterSource=adapterSourceBinding()
                 val changed=stop!=previous||thread!=stoppedThread
@@ -892,6 +900,12 @@ class NativeDebugger(private val engine: Engine, private val scope: CoroutineSco
                 try{threadReading=nativeThreadReading(event,sessionID!!,stoppedGeneration ?: return,stoppedThread ?: return,threadRequest!!);threadNotice="${threadReading!!.threads.size} reported threads for this pause."}
                 catch(error:IllegalArgumentException){threadNotice=error.message.orEmpty()}
                 threadRequest=null;selectingThread=null;threadBusy=false
+            }
+            "variable_set" -> {
+                val edit = variableEdit ?: return
+                if (event.optional("request_id") != edit.request || !edit.node.scope.matches(event) ||
+                    event.optJSONObject("variable")?.opt("name") != edit.node.name) return
+                retireVariableEdit()
             }
             "exception_info" -> {
                 val request = exceptionRequest ?: return
@@ -1013,6 +1027,14 @@ class NativeDebugger(private val engine: Engine, private val scope: CoroutineSco
                     }
                     return
                 }
+                if (event.optString("about") == "set_variable") {
+                    val edit = variableEdit
+                    if (edit != null && event.optional("request_id") == edit.request) {
+                        retireVariableEdit()
+                        message = event.optString("message")
+                    }
+                    return
+                }
                 if (event.optString("about") == "exception_info") {
                     if (exceptionRequest != null && event.optional("request_id") == exceptionRequest) {
                         retireExceptionRead()
@@ -1068,6 +1090,7 @@ class NativeDebugger(private val engine: Engine, private val scope: CoroutineSco
     fun selectThread(reading:NativeThreadReading,thread:Long) {
         if(threadBusy||status!="paused"||threadReading!==reading||reading.session!=sessionID||reading.stop!=stoppedGeneration||reading.selected!=stoppedThread||reading.threads.none{it.id==thread}){threadNotice="Thread selection changed. Read the current thread list and choose again.";return}
         if(thread==reading.selected)return
+        retireVariableEdit()
         retireExceptionRead()
         retireSmartStep()
         adapterSources.retire("Thread selection requested; captured adapter source is historical.");variableTree.clear();val request=UUID.randomUUID().toString();threadRequest=request;selectingThread=thread;threadBusy=true;threadNotice="Reading the selected thread's paused stack…"
@@ -1227,6 +1250,7 @@ class NativeDebugger(private val engine: Engine, private val scope: CoroutineSco
     fun select(frame: JSONObject) {
         if(selectingThread!=null){message="Wait for the selected thread's paused stack before choosing a frame.";return}
         if(status!="paused"||!framesCurrent||frames.none{it===frame}){message="Frame observation changed. Select a frame from the current paused stack.";return}
+        retireVariableEdit()
         retireSmartStep()
         adapterSources.retire("Frame selection changed; captured adapter source is historical.")
         selectedFrame = debugInteger(frame.opt("id")) ?: return
@@ -1248,6 +1272,20 @@ class NativeDebugger(private val engine: Engine, private val scope: CoroutineSco
     fun readAdapterSource(inspection:String){adapterSources.begin(adapterSourceBinding(),capabilities.opt("source_content"),inspection)?.let{send(it)}}
     private fun variableScope():NativeDebugScope? {val session=sessionID ?: return null;val stop=stoppedGeneration ?: return null;val thread=stoppedThread ?: return null;val frame=selectedFrame ?: return null;return if(status=="paused"&&framesCurrent&&selectingThread==null)NativeDebugScope(session,stop,thread,frame) else null}
     private fun syncVariableTree(){variableTree.replace(variableScope(),"locals",variables)}
+    fun editVariable(node: NativeVariableNode, inspection: String, value: String) {
+        if (!capabilities.optBoolean("set_variable") || variableEditPending || variableScope() != node.scope) return
+        val container = variableTree.writable(node, inspection) ?: return
+        if (value.toByteArray(Charsets.UTF_8).size > 16_384) {
+            message = "Variable edit exceeds 16 KiB."
+            return
+        }
+        val id = UUID.randomUUID().toString()
+        variableEdit = NativeVariableRequest(node, id, inspection)
+        variableEditPending = true
+        send(node.scope.put(JSONObject().put("op", "set_variable").put("request_id", id)
+            .put("container", container).put("name", node.name).put("value", value)))
+    }
+
     fun expandVariable(node:NativeVariableNode,inspection:String){
         if(variableScope()!=node.scope){message="Variable scope changed. Read the current frame before expanding.";return}
         val request=variableTree.expand(node,inspection) ?: return

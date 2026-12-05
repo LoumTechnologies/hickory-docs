@@ -131,7 +131,7 @@ class NativeSourceLineage {
  }
 }
 
-data class NativeVariableNode(val id:String,val scope:NativeDebugScope,val name:String,val value:String,val reference:Long?,val depth:Int)
+data class NativeVariableNode(val id:String,val scope:NativeDebugScope,val name:String,val value:String,val reference:Long?,val depth:Int,val writableContainer:Long?=null)
 data class NativeVariableExpansion(val pending:String?=null,val children:List<NativeVariableNode> = emptyList(),val message:String="")
 data class NativeVariableRequest(val node:NativeVariableNode,val request:String,val inspection:String)
 class NativeVariableTree {
@@ -144,13 +144,16 @@ class NativeVariableTree {
  fun open():String=UUID.randomUUID().toString().also{inspection=it;pending.clear();expansions=emptyMap()}
  fun close(token:String){if(inspection==token){inspection=null;pending.clear();expansions=emptyMap()}}
  fun clear(){notice="";scope=null;groups=emptyMap();expansions=emptyMap();pending.clear()}
- private fun nodes(scope:NativeDebugScope,rows:List<JSONObject>,depth:Int)=rows.map{row->NativeVariableNode(UUID.randomUUID().toString(),scope,row.optString("name"),row.optString("value"),debugInteger(row.opt("variables_reference"))?.takeIf{it>0},depth)}
+ private fun nodes(scope:NativeDebugScope,rows:List<JSONObject>,depth:Int)=rows.map{row->NativeVariableNode(UUID.randomUUID().toString(),scope,row.optString("name"),row.optString("value"),debugInteger(row.opt("variables_reference"))?.takeIf{it>0},depth,debugInteger(row.opt("writable_container"))?.takeIf{it>0})}
  fun replace(scope:NativeDebugScope?,key:String,rows:List<JSONObject>){if(scope==null){clear();return};if(this.scope!=scope)clear();this.scope=scope;if(rows.size>4096||groups.filterKeys{it!=key}.values.sumOf{it.size}+rows.size>16384){groups=groups-key;pending.clear();expansions=emptyMap();notice="Too many variables; evaluate a named value.";return};notice="";groups=groups+(key to nodes(scope,rows,0));pending.clear();expansions=emptyMap()}
  fun remove(key:String){groups=groups-key;pending.clear();expansions=emptyMap()}
  private fun visible(node:NativeVariableNode):Boolean {
   fun has(rows:List<NativeVariableNode>):Boolean=rows.any{it===node||expansions[it.id]?.children?.let{children->has(children)}==true}
   return groups.values.any{has(it)}
  }
+ fun writable(node: NativeVariableNode, token: String): Long? =
+  node.writableContainer?.takeIf { inspection == token && node.scope == scope && visible(node) }
+
  fun expand(node:NativeVariableNode,token:String):NativeVariableRequest? {
   if(token!=inspection||node.scope!=scope||!visible(node)||node.reference==null)return null
   if(node.depth>=12||groups.values.sumOf{it.size}+expansions.values.sumOf{it.children.size}>=16384){expansions=expansions+(node.id to NativeVariableExpansion(message="Expansion limit reached. Evaluate a narrower expression."));return null}

@@ -1966,6 +1966,38 @@ class NativeDebugTest {
             assertTrue(debug.functionBreakpointNames.isEmpty())
         }
     }
+    @Test fun variableEditsUseTheVisibleNodeInTheCurrentInspection() = kotlinx.coroutines.runBlocking {
+        threadDebugger { debug, requests ->
+            debug.capabilities.put("set_variable", true)
+            fun paused(stop: Long, currentValue: String) = threadStop(stop, 10, 100)
+                .put("variables", org.json.JSONArray().put(JSONObject().put("name", "value")
+                    .put("value", currentValue).put("writable_container", 19)))
+            debug.receive(paused(5, "41"))
+            val inspection = debug.variableTree.open()
+            val node = debug.variableTree.groups.getValue("locals").single()
+            val count = requests.size
+            debug.editVariable(node, "stale-inspection", "83")
+            assertEquals(count, requests.size)
+            debug.editVariable(node, inspection, "83")
+            val sent = requests.last()
+            assertEquals("set_variable", sent.getString("op"))
+            assertEquals(5, sent.getInt("stop"))
+            assertEquals(19, sent.getInt("container"))
+            assertEquals("83", sent.getString("value"))
+            val response = JSONObject().put("event", "variable_set").put("session", "ours")
+                .put("request_id", sent.getString("request_id")).put("stop", 5)
+                .put("thread", 10).put("frame", 100).put("variable", JSONObject().put("name", "value"))
+            debug.receive(JSONObject(response.toString()).put("thread", 11))
+            assertTrue(debug.variableEditPending)
+            debug.receive(response)
+            assertFalse(debug.variableEditPending)
+            debug.receive(paused(6, "83"))
+            assertEquals("83", debug.variableTree.groups.getValue("locals").single().value)
+            val current = requests.size
+            debug.editVariable(node, inspection, "42")
+            assertEquals(current, requests.size)
+        }
+    }
     @Test fun exceptionDetailsBelongToTheReportingPause() = kotlinx.coroutines.runBlocking {
         threadDebugger { debug, requests ->
             debug.capabilities.put("exception_info", true)
