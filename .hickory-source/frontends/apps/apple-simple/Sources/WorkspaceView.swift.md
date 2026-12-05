@@ -1418,6 +1418,12 @@ struct WorkspaceView: View {
             }.padding().frame(minWidth: 320)
         }
         .sheet(isPresented: Binding(get: { workspace.changes.mode != nil }, set: { if !$0 { workspace.changes.close(workspace) } })) { WorkspaceChangesView(workspace:workspace) }
+        .sheet(isPresented: $workspace.showProviderProject) {
+            if let engine = workspace.engine, let identity = workspace.sourceWorkspaceID {
+                ProviderProjectView(workspace: workspace, engine: engine, identity: identity, epoch: epoch)
+                    .id(epoch)
+            }
+        }
         .sheet(isPresented: $workspace.showWorkspaceSearch, onDismiss: { workspace.search.revision = UUID(); workspace.currentBuffer?.focusSource?() }) { WorkspaceSearchView(workspace: workspace) }
         .sheet(isPresented: Binding(get: { directoryPicker != nil }, set: { if !$0 { directoryPicker = nil } })) {
             let folder = directoryPicker ?? ""

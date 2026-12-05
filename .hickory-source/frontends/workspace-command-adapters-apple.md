@@ -28,6 +28,9 @@ extension Workspace {
             "view.files":{self.showUtility(.files)},"view.toggleFiles":{self.toggleFilesPane()},"view.agent":{self.showUtility(.agent)},"view.agentHistory":{self.showUtility(.agentHistory)},"view.terminal":{Task {await self.openTerminal()}},"view.splitRight":{self.split("horizontal")},"view.splitBelow":{self.split("vertical")},"view.move":{self.moveToNext()}
         ]
         for query in SemanticQuery.allCases {handlers["semantic."+query.rawValue]={Task {await self.currentBuffer?.language?.navigate(query)}}}
+        if engine != nil && sourceWorkspaceID != nil && !windowConnectionLost {
+            handlers["file.newProject"] = { self.showProviderProject = true }
+        }
         handlers.merge(ui){_,new in new}
         return workspaceCommands({CommandContext(editor:self.currentBuffer != nil,writable:self.currentBuffer?.readOnly==false,dirty:self.currentBuffer?.dirty ?? false,saving:self.currentBuffer?.saving ?? false,back:self.navigationTrail.canBack,forward:self.navigationTrail.canForward,tab:self.active != nil,groups:self.layout.groups().count,snippet:self.currentBuffer?.snippets.isActive==true,snippetChoices:self.currentBuffer?.snippets.choices.isEmpty==false,sourceUndo:self.currentBuffer?.canUndoSource?()==true,sourceRedo:self.currentBuffer?.canRedoSource?()==true,separateFiles:self.separateFilesPane != nil)},handlers:handlers)
     }

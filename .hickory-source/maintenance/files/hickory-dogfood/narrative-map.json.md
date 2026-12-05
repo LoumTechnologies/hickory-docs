@@ -143854,6 +143854,13 @@ The entry below owns this output. Its metadata is separate from semantic verific
       "basis": "explained-behavior"
     },
     {
+      "id": "apple-workspace-provider-project-view",
+      "output": "apps/apple-simple/Sources/ProviderProjectView.swift",
+      "page": ".hickory-source/frontends/project-scaffolding.md",
+      "symbol": "Preview and create a project from its installed provider",
+      "basis": "explained-behavior"
+    },
+    {
       "id": "scaffold-view-state",
       "output": "apps/apple-simple/Sources/ScaffoldProjectView.swift",
       "page": ".hickory-source/frontends/project-scaffolding.md",

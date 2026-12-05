@@ -69117,6 +69117,17 @@
         "scaffold-dotnet-witness"
       ]
     },
+    "apps/apple-simple/Sources/ProviderProjectView.swift": {
+      "source": ".hickory-source/frontends/project-scaffolding.md",
+      "owner": "simple-frontends",
+      "used_by": [],
+      "role": "implementation",
+      "sha256": "6edb97de2ce888431917e15266d088892823b1550c49ce8dce0d5b1e829433b7",
+      "construction": "fragments",
+      "fragments": [
+        "apple-workspace-provider-project-view"
+      ]
+    },
     "apps/apple-simple/Sources/ScaffoldProjectView.swift": {
       "source": ".hickory-source/frontends/project-scaffolding.md",
       "owner": "simple-frontends",

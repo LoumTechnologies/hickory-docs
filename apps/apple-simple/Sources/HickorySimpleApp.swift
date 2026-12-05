@@ -42,7 +42,7 @@ struct SimpleWindowLaunch: Codable, Hashable, Identifiable {
         }.commands {
             CommandGroup(replacing: .newItem) {
                 Menu("New") {
-                    ForEach(menuCommands.filter { ["file.new", "file.window"].contains($0.id) }) {
+                    ForEach(menuCommands.filter { ["file.new", "file.newProject", "file.window"].contains($0.id) }) {
                         WorkspaceCommandButton(command: $0)
                     }
                     Divider()
