@@ -163,6 +163,12 @@ declarations available in the POM. Build runs Maven's compile phase, Clean
 runs its clean phase, and Rebuild runs clean then compile.
 Verified javac locations use the same Problems and gutter actions as other
 build providers.
+Gradle settings in either the Groovy or Kotlin dialect offer Build, Rebuild
+and Clean in Projects. The popover links to existing build scripts for literal
+top-level includes with default locations. Computed includes and remappings
+are resolved by Gradle when the user starts a build. Gradle runs from the
+selected settings directory, uses its ordinary wrapper when present, and
+shows positioned javac errors in Problems.
 CMake exposes Projects and Build on `CMakePresets.json` and
 `CMakeUserPresets.json`. Build runs a directly declared configure-and-build
 workflow using CMake 3.25 or newer. Default selects the first eligible

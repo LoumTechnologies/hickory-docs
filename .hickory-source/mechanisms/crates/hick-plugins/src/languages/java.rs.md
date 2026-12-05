@@ -25,6 +25,15 @@ compiler messages and deduplicates repeated summaries. Javac columns expand
 tabs, so the server resolves them back to source columns when it verifies
 the saved source.
 
+Gradle settings have a separate reader and command. The Files popover can
+open existing scripts from plain top-level include calls in either settings
+dialect. Settings scripts can compute the build graph and change where its
+projects live. The read deliberately limits itself to literal paths and
+leaves evaluation to the explicit Build, Rebuild or Clean process. Gradle
+uses the selected directory's ordinary wrapper when available. A folder
+with both settings dialects needs an unambiguous choice before starting
+Gradle. Javac's caret provides the column that the terminal header omits.
+
 <storycode:copy id="f-ce848aea8da3-PLUGIN">
 use super::{dap, dap_install, lsp, lsp_install};
 use crate::*;
@@ -33,7 +42,7 @@ pub static PLUGIN: Plugin = Plugin {
     languages: &["java"],
     interfaces: &[
         Interface::Project {
-            markers: &["pom.xml", "build.gradle", "build.gradle.kts"],
+            markers: &["pom.xml", "settings.gradle", "settings.gradle.kts", "build.gradle", "build.gradle.kts"],
         },
         Interface::ProjectMembers {
             edit: Some(ProjectMembershipEditor {
@@ -70,6 +79,28 @@ pub static PLUGIN: Plugin = Plugin {
             project_dirs: &[],
             installer: Some(&dap_install::JAVA),
         },
+    ],
+};
+
+pub static GRADLE_PLUGIN: Plugin = Plugin {
+    id: "gradle",
+    languages: &[],
+    interfaces: &[
+    Interface::ProjectMembers {
+        edit: None,
+        extensions: &[],
+        matches_name: is_gradle_settings,
+        read: gradle_project_members,
+        build: Some(ProjectMembershipBuild {
+            requires_members: |_| false,
+            configurations: |_, _| Ok(Vec::new()),
+            command: |_, config, _, _| gradle_project_command(config, ProjectBuildOperation::Build),
+            clean: Some(|_, config, _, _| gradle_project_command(config, ProjectBuildOperation::Clean)),
+            rebuild: Some(|_, config, _, _| gradle_project_command(config, ProjectBuildOperation::Rebuild)),
+            diagnostics: gradle_build_diagnostics,
+            source_extensions: &["java"],
+        }),
+    },
     ],
 };
 
@@ -216,6 +247,218 @@ fn maven_build_diagnostics(output: &str) -> Vec<BuildDiagnostic> {
     rows.into_iter().collect()
 }
 
+fn is_gradle_settings(name: &str) -> bool {
+    matches!(name, "settings.gradle" | "settings.gradle.kts")
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum GradleToken<'a> {
+    Word(&'a str),
+    Literal(&'a str),
+    Symbol(char),
+    Line,
+    Opaque,
+}
+
+// Tokenize only what can identify a literal top-level include call. Skip
+// comments and quoted text before recognizing a name or a scope separator.
+fn gradle_settings_tokens(mut text: &str) -> Vec<GradleToken<'_>> {
+    let mut tokens = Vec::new();
+    while let Some(first) = text.chars().next() {
+        if let Some(comment) = text.strip_prefix("//") {
+            text = comment.find('\n').map_or("", |end| &comment[end..]);
+        } else if let Some(comment) = text.strip_prefix("/*") {
+            let mut remaining = comment;
+            let mut depth = 1;
+            while depth != 0 && !remaining.is_empty() {
+                let open = remaining.find("/*");
+                let close = remaining.find("*/");
+                match (open, close) {
+                    (Some(open), Some(close)) if open < close => {
+                        depth += 1;
+                        remaining = &remaining[open + 2..];
+                    }
+                    (_, Some(close)) => {
+                        depth -= 1;
+                        remaining = &remaining[close + 2..];
+                    }
+                    _ => remaining = "",
+                }
+            }
+            if text[..text.len() - remaining.len()].contains('\n') { tokens.push(GradleToken::Line); }
+            text = remaining;
+        } else if let Some(rest) = text.strip_prefix("$/") {
+            text = rest.find("/$").map_or("", |end| &rest[end + 2..]);
+            tokens.push(GradleToken::Opaque);
+        } else if first == '/' && tokens.last().is_some_and(|token| {
+            matches!(token, GradleToken::Symbol('=' | '~' | '(' | ',') | GradleToken::Word("return"))
+        }) {
+            let rest = &text[1..];
+            let mut escaped = false;
+            let end = rest.char_indices().find_map(|(at, ch)| {
+                if escaped { escaped = false; return None; }
+                escaped = ch == '\\';
+                (ch == '/').then_some(at)
+            });
+            text = end.map_or("", |end| &rest[end + 1..]);
+            tokens.push(GradleToken::Opaque);
+        } else if matches!(first, '"' | '\'') {
+            let triple = if first == '"' { "\"\"\"" } else { "'''" };
+            if let Some(rest) = text.strip_prefix(triple) {
+                text = rest.find(triple).map_or("", |end| &rest[end + triple.len()..]);
+                tokens.push(GradleToken::Opaque);
+                continue;
+            }
+            let mut escaped = false;
+            let rest = &text[1..];
+            let end = rest.char_indices().find_map(|(at, ch)| {
+                if escaped { escaped = false; return None; }
+                escaped = ch == '\\';
+                (ch == first).then_some(at)
+            });
+            let Some(end) = end else { break };
+            let value = &rest[..end];
+            tokens.push(if value.contains(['\\', '$', '\n', '\r']) { GradleToken::Opaque }
+                else { GradleToken::Literal(value) });
+            text = &rest[end + 1..];
+        } else if first.is_alphabetic() || first == '_' {
+            let end = text.find(|ch: char| !ch.is_alphanumeric() && ch != '_').unwrap_or(text.len());
+            tokens.push(GradleToken::Word(&text[..end]));
+            text = &text[end..];
+        } else {
+            if first == '\n' {
+                tokens.push(GradleToken::Line);
+            } else if !first.is_whitespace() {
+                tokens.push(GradleToken::Symbol(first));
+            }
+            text = &text[first.len_utf8()..];
+        }
+    }
+    tokens
+}
+
+fn gradle_include_arguments(tokens: &[GradleToken<'_>]) -> Option<Vec<String>> {
+    use GradleToken::{Line, Literal, Symbol};
+    let mut tokens = tokens.iter().copied();
+    let first = tokens.next()?;
+    let parenthesized = first == Symbol('(');
+    let mut next = if parenthesized { tokens.find(|token| *token != Line) } else { Some(first) };
+    let mut paths = Vec::new();
+    loop {
+        match next {
+            Some(Literal(path)) => {
+                let path = path.strip_prefix(':').unwrap_or(path);
+                if path.split(':').any(|part| part.trim() != part || matches!(part, "" | "." | "..")
+                    || part.contains(['/', '\\']) || part.chars().any(char::is_control)) {
+                    return None;
+                }
+                paths.push(path.replace(':', "/"));
+            }
+            Some(Symbol(')')) if parenthesized => return Some(paths),
+            _ => return None,
+        }
+        let delimiter = if parenthesized { tokens.find(|token| *token != Line) } else { tokens.next() };
+        match delimiter {
+            Some(Symbol(',')) => next = tokens.find(|token| *token != Line),
+            Some(Symbol(')')) if parenthesized => return Some(paths),
+            Some(Line | Symbol(';')) | None if !parenthesized => return Some(paths),
+            _ => return None,
+        }
+    }
+}
+
+fn gradle_project_members(_: &Path, settings: &Path, source: &str) -> anyhow::Result<Vec<String>> {
+    use anyhow::Context;
+    use GradleToken::{Line, Symbol, Word};
+    let directory = settings.parent().context("Missing Gradle project directory")?;
+    let tokens = gradle_settings_tokens(source.trim_start_matches('\u{feff}'));
+    // A computed or remapped path is resolved only by the explicit Gradle run.
+    // Guessing a default script here could open a different project.
+    if tokens.iter().any(|token| matches!(token, Word("projectDir" | "buildFileName"))) {
+        return Ok(Vec::new());
+    }
+    let mut depth = 0usize;
+    let mut statement_start = true;
+    let mut paths = std::collections::BTreeSet::new();
+    for (index, token) in tokens.iter().enumerate() {
+        if depth == 0 && statement_start && *token == Word("include")
+            && let Some(includes) = gradle_include_arguments(&tokens[index + 1..])
+        {
+            paths.extend(includes);
+            anyhow::ensure!(paths.len() <= 512, "Too many Gradle subprojects");
+        }
+        match token {
+            Symbol('(' | '{' | '[') => depth += 1,
+            Symbol(')' | '}' | ']') => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+        statement_start = matches!(token, Line | Symbol(';'));
+    }
+    let mut members = Vec::new();
+    for path in paths {
+        for script in ["build.gradle", "build.gradle.kts"] {
+            let entry = format!("{path}/{script}");
+            if directory.join(&entry).is_file() {
+                members.push(entry);
+                break;
+            }
+        }
+    }
+    Ok(members)
+}
+
+fn gradle_project_command(config: &Path, operation: ProjectBuildOperation) -> anyhow::Result<ManifestCommand> {
+    use anyhow::Context;
+    let directory = config.parent().context("Missing Gradle project directory")?;
+    let alternate = if config.ends_with("settings.gradle") { "settings.gradle.kts" } else { "settings.gradle" };
+    anyhow::ensure!(!directory.join(alternate).exists(),
+        "Both Gradle settings dialects exist in this folder; Gradle could select a different file");
+    let wrapper = directory.join(if cfg!(windows) { "gradlew.bat" } else { "gradlew" });
+    let runner = match std::fs::symlink_metadata(&wrapper) {
+        Ok(metadata) => {
+            anyhow::ensure!(metadata.is_file() && wrapper.canonicalize()? == wrapper,
+                "The Gradle wrapper must be an ordinary workspace file");
+            wrapper.to_str().context("The Gradle wrapper path is not UTF-8")?.to_owned()
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => "gradle".into(),
+        Err(error) => return Err(error.into()),
+    };
+    let path = directory.to_str().context("The Gradle project path is not UTF-8")?;
+    let mut argv = vec![runner, "--project-dir".into(), path.into(), "--console=plain".into()];
+    match operation {
+        ProjectBuildOperation::Build => argv.push("build".into()),
+        ProjectBuildOperation::Clean => argv.push("clean".into()),
+        ProjectBuildOperation::Rebuild => argv.extend(["--rerun-tasks".into(), "build".into()]),
+    }
+    Ok((directory.to_owned(), argv).into())
+}
+
+fn gradle_build_diagnostics(output: &str) -> Vec<BuildDiagnostic> {
+    static JAVAC: std::sync::LazyLock<regex_lite::Regex> = std::sync::LazyLock::new(|| {
+        regex_lite::Regex::new(r"^(.+?\.java):(\d+): (error|warning): (.+)$").unwrap()
+    });
+    let mut rows = std::collections::BTreeSet::new();
+    for (header, caret) in output.lines().zip(output.lines().skip(2)) {
+        let Some(record) = JAVAC.captures(header) else { continue };
+        let indent = &header[..header.len() - header.trim_start_matches([' ', '\t']).len()];
+        // The compiler header supplies the line. Only a caret beneath the
+        // printed source supplies the position to attach to that line.
+        let Some(prefix) = caret.strip_prefix(indent).and_then(|line| line.strip_suffix('^'))
+            .filter(|prefix| prefix.chars().all(|ch| matches!(ch, ' ' | '\t'))) else { continue };
+        let offset = prefix.chars().fold(0usize, |offset, ch| {
+            if ch == '\t' { (offset + 8) & !7 } else { offset + 1 }
+        });
+        let (Ok(line), Ok(column)) = (record[2].parse(), u32::try_from(offset + 1)) else { continue };
+        if line == 0 { continue; }
+        rows.insert(BuildDiagnostic {
+            path: record[1].trim_start().into(), line, column, column_unit: BuildColumnUnit::Utf16WithTabStops,
+            severity: record[3].into(), code: String::new(), message: record[4].into(),
+        });
+        if rows.len() >= 512 { break; }
+    }
+    rows.into_iter().collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -264,6 +507,73 @@ mod tests {
         for operation in [ProjectBuildOperation::Build, ProjectBuildOperation::Clean, ProjectBuildOperation::Rebuild] {
             assert!(command(operation).is_err());
         }
+    }
+
+    #[test]
+    fn gradle_projects_reads_literal_settings_and_binds_the_selected_root() {
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path().canonicalize().unwrap();
+        let settings = Path::new("workspace/settings.gradle.kts");
+        for (dir, script) in [
+            ("app", "build.gradle.kts"), ("libs/core", "build.gradle"), ("ignored", "build.gradle"),
+        ] {
+            let folder = root.join("workspace").join(dir);
+            std::fs::create_dir_all(&folder).unwrap();
+            std::fs::write(folder.join(script), "").unwrap();
+        }
+        let source = concat!(
+            "rootProject.name = \"fixture\"\n",
+            "/* include(\":ignored\") */\n",
+            "val notes = \"\"\"\ninclude(\":ignored\")\n\"\"\"\n",
+            "if (false) { include(\":ignored\") }\n",
+            "include(\n  \":app\", // use the local project\n  \":libs:core\",\n  \":empty\",\n)\n",
+        );
+        std::fs::write(root.join(settings), source).unwrap();
+        let reading = project_membership(&root, settings).unwrap();
+        assert_eq!(reading.members, ["workspace/app/build.gradle.kts", "workspace/libs/core/build.gradle"]);
+        let directory = root.join("workspace");
+        for (operation, args) in [
+            (ProjectBuildOperation::Build, &["build"][..]),
+            (ProjectBuildOperation::Clean, &["clean"][..]),
+            (ProjectBuildOperation::Rebuild, &["--rerun-tasks", "build"][..]),
+        ] {
+            let plan = project_members_build_operation(&root, settings, &reading.manifest_hash, None, operation).unwrap();
+            assert_eq!(plan.cwd, directory);
+            assert_eq!(plan.argv[..4], ["gradle", "--project-dir", directory.to_str().unwrap(), "--console=plain"]);
+            assert_eq!(&plan.argv[4..], args);
+        }
+        let alternate = Path::new("workspace/settings.gradle");
+        std::fs::write(root.join(alternate), "include ':app', ':libs:core'\n").unwrap();
+        assert_eq!(project_membership(&root, alternate).unwrap().members, reading.members);
+        assert!(project_members_build(&root, settings, &reading.manifest_hash, None).is_err());
+        std::fs::remove_file(root.join(alternate)).unwrap();
+
+        let wrapper = directory.join(if cfg!(windows) { "gradlew.bat" } else { "gradlew" });
+        std::fs::write(&wrapper, "").unwrap();
+        let plan = project_members_build(&root, settings, &reading.manifest_hash, None).unwrap();
+        assert_eq!(plan.argv[0], wrapper.to_str().unwrap());
+        std::fs::write(root.join(settings), "include(\":app\")\nproject(\":app\").projectDir = file(\"ignored\")\n").unwrap();
+        assert!(project_members_build(&root, settings, &reading.manifest_hash, None).is_err());
+        let remapped = project_membership(&root, settings).unwrap();
+        assert!(remapped.members.is_empty() && remapped.can_build);
+    }
+
+    #[test]
+    fn gradle_javac_diagnostics_keep_exact_caret_columns() {
+        let text = concat!(
+            "/work/source/Bad.java:7: error: cannot find symbol\n",
+            "    missing();\n",
+            "    ^\n",
+            "  /work/source/Bad.java:7: error: cannot find symbol\n",
+            "      missing();\n",
+            "      ^\n",
+            "/work/source/Bad.java:9: warning: incomplete report\n",
+        );
+        let reports = project_build_diagnostics(Path::new("settings.gradle"), text).unwrap();
+        assert_eq!(reports.len(), 1);
+        let diagnostic = &reports[0];
+        assert_eq!((&*diagnostic.path, diagnostic.line, diagnostic.column), ("/work/source/Bad.java", 7, 5));
+        assert_eq!(diagnostic.column_unit, BuildColumnUnit::Utf16WithTabStops);
     }
 
     #[test]

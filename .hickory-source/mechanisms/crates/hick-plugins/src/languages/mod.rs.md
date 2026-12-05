@@ -266,6 +266,9 @@ static LATEX_FORMULA: crate::Plugin = crate::Plugin {
 <a id="f-0786fc45b7c7-PLUGINS"></a>
 ### `PLUGINS`
 
+Gradle registers by settings filename across JVM languages. Its build
+provider can coexist with Maven's separate POM provider.
+
 <storycode:copy id="f-0786fc45b7c7-PLUGINS">
 pub static PLUGINS: &[&crate::Plugin] = &[
     &rust::PLUGIN,
@@ -277,6 +280,7 @@ pub static PLUGINS: &[&crate::Plugin] = &[
     &c::PLUGIN,
     &cpp::PLUGIN,
     &java::PLUGIN,
+    &java::GRADLE_PLUGIN,
     &ruby::PLUGIN,
     &php::PLUGIN,
     &kotlin::PLUGIN,
