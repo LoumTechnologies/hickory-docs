@@ -1529,7 +1529,9 @@ A saved `.hick-launch.json` program profile can choose debugger behavior with
 declares supported keys in its language module. Omitted values keep the debugger defaults. The Run
 command and process attachment keep their existing behavior. Entry-stop tests
 check a .NET call into another assembly and verify that JavaScript and Python
-stop before writing a file on their first source line.
+stop before writing a file on their first source line. Go checks the process
+entry before its first write. The Python stepping test compares both settings
+of Just My Code on a call into the standard library.
 
 An attach profile names either a running loopback DAP endpoint or a local
 process already selected by the user. On hosts with a discovery provider, an
@@ -3422,6 +3424,72 @@ async fn script_profiles_pause_before_the_first_statement() {
             .await.unwrap_or_else(|_| panic!("{name} did not finish")).unwrap();
         assert!(stopped_again.is_none(), "{name}");
         assert_eq!(std::fs::read_to_string(root.join("entered")).unwrap(), "yes", "{name}");
+        registry.reap(&id).await;
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+#[ignore = "requires Go and Delve"]
+async fn go_profile_pauses_at_process_entry() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path();
+    if let Some(cache) = std::env::var_os("HICKORY_TEST_ADAPTER_CACHE") {
+        std::os::unix::fs::symlink(cache, root.join(".hick-cache")).unwrap();
+    }
+    std::fs::write(root.join("go.mod"), "module example.com/entry\n\ngo 1.24\n").unwrap();
+    std::fs::write(root.join("main.go"), r#"package main
+import "os"
+func main() {
+    if err := os.WriteFile("entered", []byte("yes"), 0600); err != nil { panic(err) }
+}
+"#).unwrap();
+    std::fs::write(root.join(launch_profiles::CONFIG), r#"{"version":1,"profiles":[{
+        "id":"entry","name":"Debug at entry","program":"main.go","debug":{"stop_at_entry":true}
+    }]}"#).unwrap();
+    let registry = hickory_cli::debug_sessions::Registry::new();
+    let context = registry.launch_context(root, "hick:///main.go", "new", None).unwrap();
+    let selection = hickory_cli::debug_sessions::ProfileSelection {
+        id: "entry".into(), fingerprint: context.fingerprint(), attach_process: None,
+    };
+    let (id, live, statuses) = registry.start_profile(context, &selection, &[], &[], &[], None, &mut |_| {}).await.unwrap();
+    assert!(statuses.is_empty());
+    let stopped = live.session.wait_for_stop(std::time::Duration::from_secs(15)).await.unwrap().unwrap();
+    assert_eq!(stopped.reason, "entry");
+    assert!(!root.join("entered").exists());
+    live.session.step(hick_dap::Step::Continue, stopped.thread_id, None).await.unwrap();
+    assert!(tokio::time::timeout(std::time::Duration::from_secs(15), live.session.wait_until_stop())
+        .await.unwrap().unwrap().is_none());
+    assert_eq!(std::fs::read_to_string(root.join("entered")).unwrap(), "yes");
+    registry.reap(&id).await;
+}
+
+#[tokio::test]
+#[ignore = "requires Python with debugpy"]
+async fn python_profiles_honor_just_my_code_when_stepping_into_the_standard_library() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path();
+    std::fs::write(root.join("app.py"), "import json\nvalue = json.loads('42')\nprint(value)\n").unwrap();
+    std::fs::write(root.join(launch_profiles::CONFIG), r#"{"version":1,"profiles":[
+        {"id":"all-code","name":"Debug dependency","program":"app.py","debug":{"just_my_code":false,"stop_at_entry":true}},
+        {"id":"user-code","name":"Debug user code","program":"app.py","debug":{"just_my_code":true,"stop_at_entry":true}}
+    ]}"#).unwrap();
+    let registry = hickory_cli::debug_sessions::Registry::new();
+    for (profile, expect_dependency) in [("all-code", true), ("user-code", false)] {
+        let context = registry.launch_context(root, "hick:///app.py", "new", None).unwrap();
+        let selection = hickory_cli::debug_sessions::ProfileSelection {
+            id: profile.into(), fingerprint: context.fingerprint(), attach_process: None,
+        };
+        let (id, live, statuses) = registry.start_profile(context, &selection, &[], &[], &[], None, &mut |_| {}).await.unwrap();
+        assert!(statuses.is_empty());
+        let stopped = live.session.wait_for_stop(std::time::Duration::from_secs(10)).await.unwrap().unwrap();
+        assert_eq!(stopped.reason, "entry");
+        live.session.step(hick_dap::Step::Over, stopped.thread_id, None).await.unwrap();
+        let at_call = live.session.wait_for_stop(std::time::Duration::from_secs(10)).await.unwrap().unwrap();
+        live.session.step(hick_dap::Step::In, at_call.thread_id, None).await.unwrap();
+        let stepped = live.session.wait_for_stop(std::time::Duration::from_secs(10)).await.unwrap().unwrap();
+        let stack = live.session.stack(stepped.thread_id).await.unwrap();
+        assert_eq!(stack[0].name == "loads", expect_dependency, "{profile}: {stack:?}");
         registry.reap(&id).await;
     }
 }

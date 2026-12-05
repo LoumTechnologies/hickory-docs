@@ -35,7 +35,7 @@ pub const C_NODE: &[Candidate] = &[Candidate {
 // and tells nobody; given one, it is an ordinary DAP server.
 pub const C_GO: &[Candidate] = &[Candidate {
     adapter: "delve",
-    launch_keys: crate::DebugLaunchKeys::NONE,
+    launch_keys: crate::DebugLaunchKeys { just_my_code: None, stop_at_entry: Some("stopOnEntry") },
     recipe: Recipe::Binary {
         bin: "dlv",
         args: &["dap", "--listen=127.0.0.1:{port}"],
