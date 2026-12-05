@@ -12,7 +12,7 @@ pub static PLUGIN: Plugin = Plugin {
             file_names: &["go.mod"],
             read: go_module_declarations,
             read_restore: |_| None,
-            restore_command: |_, _, _| Ok(None),
+            restore_command: go_module_download,
             shared_versions: None,
             edit: Some(edit_go_requirement),
         },
@@ -256,9 +256,48 @@ fn go_version_matches_path(name: &str, version: &semver::Version, raw: &str) -> 
     }
     version.major <= 1 || version.build.as_str() == "incompatible"
 }
+fn go_module_download(_: &Path, manifest: &Path, _: &str)
+    -> anyhow::Result<Option<(std::path::PathBuf, Vec<String>)>>
+{
+    use anyhow::Context;
+    let cwd = manifest.parent().context("Missing Go module directory")?;
+    if cwd.ancestors().any(|folder| std::fs::symlink_metadata(folder.join("go.work"))
+        .is_ok())
+    {
+        return Ok(None);
+    }
+    anyhow::ensure!(!cwd.join("go.sum").symlink_metadata().is_ok_and(|metadata| metadata.is_symlink()),
+        "Go module download cannot use a linked go.sum");
+    let manifest = manifest.to_str().context("The Go manifest path is not UTF-8")?;
+    Ok(Some((cwd.to_owned(), vec!["go".into(), "mod".into(), "download".into(), format!("-modfile={manifest}")])))
+}
 #[cfg(test)]
 mod go_package_tests {
     use super::*;
+
+    #[test]
+    fn go_download_requires_the_saved_standalone_manifest() {
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path().canonicalize().unwrap();
+        let manifest = Path::new("module with spaces/go.mod");
+        let cwd = root.join(manifest.parent().unwrap());
+        let source = "module example.com/demo\n\ngo 1.24.0\n\nrequire example.com/helper v1.2.3\n";
+        std::fs::create_dir_all(&cwd).unwrap();
+        std::fs::write(root.join(manifest), source).unwrap();
+        let reading = project_packages(&root, manifest).unwrap();
+        assert!(reading.can_restore);
+        let (folder, argv) = project_package_restore(&root, manifest, &reading.manifest_hash).unwrap();
+        assert_eq!(folder, cwd);
+        assert_eq!(&argv[..3], ["go", "mod", "download"]);
+        assert_eq!(argv[3], format!("-modfile={}", root.join(manifest).display()));
+        assert!(!cwd.join("go.sum").exists());
+        std::fs::write(root.join(manifest), format!("{source}\n// changed")).unwrap();
+        assert!(project_package_restore(&root, manifest, &reading.manifest_hash).is_err());
+        std::fs::write(root.join(manifest), source).unwrap();
+        std::fs::write(root.join("go.work"), "go 1.24.0\n").unwrap();
+        assert!(!project_packages(&cwd, Path::new("go.mod")).unwrap().can_restore);
+        assert!(project_package_restore(&root, manifest, &reading.manifest_hash).is_err());
+    }
 
     #[test]
     fn go_packages_show_indirect_and_replacements_and_prepare_guarded_edits() {
