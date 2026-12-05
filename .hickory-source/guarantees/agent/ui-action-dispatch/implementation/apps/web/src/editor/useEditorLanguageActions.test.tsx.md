@@ -170,6 +170,40 @@ it("reveals only a current authored Structure position", async () => {
   } finally { view.destroy(); host.remove(); }
 });
 
+it("previews a provider definition without navigating away or applying late replies", async () => {
+  const { editorLanguageActions } = await import("./languageActions");
+  const host = document.body.appendChild(document.createElement("div"));
+  const uri = "hick:///example.md";
+  const range = { start: { line: 1, character: 6 }, end: { line: 1, character: 13 } };
+  const external = { uri: "csharp:/example.csproj/decompiled/Console.cs", range };
+  const reading = { title: "System.Console", source: "namespace System;\nclass Console {}\n", range };
+  const read = vi.fn().mockResolvedValue(reading);
+  const client = { definition: vi.fn().mockResolvedValue([external]), definitionReading: read } as unknown as LspClient;
+  const onNavigate = vi.fn();
+  const view = new EditorView({ parent: host, state: EditorState.create({ doc: "Console", extensions: lspSupport({
+    client, uri, positionAt: offset => ({ line: 0, character: offset }), onNavigate, navigationIntent: true,
+  }) }) });
+  try {
+    const action = view.state.facet(editorLanguageActions).find(action => action.id.endsWith(":definition"))!;
+    const run = () => action.execute(view, {}, new AbortController().signal);
+    expect(await run()).toMatchObject({ status: "completed", value: { dependency_reading_opened: true } });
+    expect(read).toHaveBeenCalledWith(uri, { line: 0, character: 0 }, external.uri);
+    const preview = host.querySelector('[aria-label="Read-only dependency source"]');
+    expect(preview?.querySelector("mark")?.textContent).toBe("Console");
+    expect(onNavigate).not.toHaveBeenCalled();
+    expect(view.state.doc.toString()).toBe("Console");
+
+    let release!: (value: typeof reading) => void;
+    read.mockImplementationOnce(() => new Promise(resolve => { release = resolve; }));
+    const pending = run();
+    await waitFor(() => expect(read).toHaveBeenCalledTimes(2));
+    view.dispatch({changes: { from: 0, to: 7, insert: "Other" }});
+    release(reading);
+    expect(await pending).toMatchObject({ status: "unavailable" });
+    expect(host.querySelector('[aria-label="Read-only dependency source"]')).toBeNull();
+  } finally { view.destroy(); host.remove(); }
+});
+
 it("uses the mapped hierarchy item and skips follow-up after the editor moves", async () => {
   const {editorLanguageActions} = await import("./languageActions");
   const host = document.body.appendChild(document.createElement("div"));

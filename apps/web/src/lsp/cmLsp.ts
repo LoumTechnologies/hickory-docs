@@ -18,10 +18,11 @@ import { cmKeyOf } from "../lib/keymap";
 
 import { RangeSetBuilder, StateEffect, StateField } from "@codemirror/state";
 import type { Extension, Text } from "@codemirror/state";
-import { Decoration, EditorView, hoverTooltip, keymap } from "@codemirror/view";
+import { Decoration, EditorView, hoverTooltip, keymap, showTooltip } from "@codemirror/view";
 import { renderHoverMarkdown } from "./hoverMarkdown";
 import type { DecorationSet, Tooltip } from "@codemirror/view";
-import type { LspClient, LspDiagnostic, LspLocation } from "./client";
+import type { DefinitionReading, LspClient, LspDiagnostic, LspLocation } from "./client";
+import { positionToUtf16 } from "./positions";
 import type { LspPosition } from "./positions";
 import { sameDocumentUri } from "./documentUri";
 import { querySemanticLocations, semanticLocations, semanticQueries, type SemanticLocation, type SemanticQuery } from "../simple/Intelligence";
@@ -219,6 +220,49 @@ export function identifierAt(text: string, offset: number): string | null {
   return /^[A-Za-z_$]/.test(word) ? word : null;
 }
 
+const openDefinitionReading = StateEffect.define<{ pos: number; reading: DefinitionReading } | null>();
+const definitionReadingField = StateField.define<Tooltip | null>({
+  create: () => null,
+  update(value, tr) {
+    if (tr.docChanged || tr.selection) value = null;
+    for (const effect of tr.effects) {
+      if (!effect.is(openDefinitionReading)) continue;
+      const capture = effect.value;
+      value = capture ? { pos: capture.pos, above: false, create(view) {
+        const { reading } = capture;
+        const dom = document.createElement("div");
+        dom.className = "cm-lsp-hover";
+        dom.setAttribute("role", "region");
+        dom.setAttribute("aria-label", "Read-only dependency source");
+        dom.style.maxWidth = "min(56rem, 80vw)";
+        const title = dom.appendChild(document.createElement("strong"));
+        title.textContent = reading.title;
+        const close = dom.appendChild(document.createElement("button"));
+        close.type = "button";
+        close.textContent = "Close";
+        close.setAttribute("aria-label", "Close dependency source");
+        close.onclick = () => { view.dispatch({ effects: openDefinitionReading.of(null) }); view.focus(); };
+        const code = dom.appendChild(document.createElement("pre"));
+        code.tabIndex = 0;
+        code.setAttribute("aria-label", "Dependency source");
+        code.style.maxHeight = "min(24rem, 50vh)";
+        code.style.maxWidth = "100%";
+        code.style.overflow = "auto";
+        code.style.position = "relative";
+        const from = positionToUtf16(reading.source, reading.range.start);
+        const to = Math.max(from, positionToUtf16(reading.source, reading.range.end));
+        code.append(reading.source.slice(0, from));
+        const definition = code.appendChild(document.createElement("mark"));
+        definition.textContent = reading.source.slice(from, to);
+        code.append(reading.source.slice(to));
+        return { dom, mount: () => { code.scrollTop = definition.offsetTop; } };
+      } } : null;
+    }
+    return value;
+  },
+  provide: field => showTooltip.from(field),
+});
+
 export function lspSupport(opts: CmLspOptions): Extension[] {
   const { client, uri, positionAt, targetAt, onNavigate, onReferences, runtimeValue } = opts;
   let navigationRevision = 0;
@@ -253,8 +297,17 @@ export function lspSupport(opts: CmLspOptions): Extension[] {
       const locations = await (what === "definition" ? client.definition(uri, position) : client.references(uri, position));
       if (!current()) return { status: "unavailable", reason: "Navigation source changed, editor closed or request cancelled" };
       if (what === "definition" && locations.length) {
-        if (opts.navigationIntent) onNavigate(locations[0], current, view);
-        else onNavigate(locations[0]);
+        const first = locations[0];
+        if (!/^(?:file|hick|hick-output|hick-project):/.test(first.uri) && first.uri.includes(":")) {
+          const reading = await client.definitionReading(uri, position, first.uri).catch(() => null);
+          if (!current()) return { status: "unavailable", reason: "Navigation source changed during the dependency read" };
+          if (reading) {
+            view.dispatch({ effects: openDefinitionReading.of({ pos: offset, reading }) });
+            return { status: "completed", value: { kind: what, dependency_reading_opened: true } };
+          }
+        }
+        if (opts.navigationIntent) onNavigate(first, current, view);
+        else onNavigate(first);
       }
       if (what === "references") onReferences?.(locations, from, current);
       return { status: "completed", value: { kind: what, total: locations.length, navigation_requested: what === "definition" && locations.length > 0, references_requested: what === "references" && !!onReferences, scope: "Actual language-provider response and shared navigation callback; navigation is not an execution witness" } };
@@ -321,6 +374,12 @@ export function lspSupport(opts: CmLspOptions): Extension[] {
 
   return [
     lspDiagnosticField,
+    definitionReadingField,
+    keymap.of([{ key: "Escape", run(view) {
+      if (!view.state.field(definitionReadingField)) return false;
+      view.dispatch({ effects: openDefinitionReading.of(null) });
+      return true;
+    } }]),
     ...(opts.onRelatedLocations ? relatedQueries.map(({kind, label}) => editorLanguageActions.of({
       id: `${uri}:related:${kind}`, label: `${label} at editor cursor (${uri.slice(0, 200)})`, parameters: {},
       enabled: view => !!target(view.state.selection.main.head, view),

@@ -285,6 +285,16 @@ record OrganizerConfig([property: JsonPropertyName("path")] string Path,
     [property: JsonPropertyName("text")] string Text);
 "#;
 
+pub(crate) const DEFINITION_READING: crate::lsp_discovery::DefinitionReading =
+    crate::lsp_discovery::DefinitionReading {
+        language: "csharp",
+        scheme: "csharp",
+        request: "csharp/metadata",
+        source_field: "source",
+        title_field: "symbolName",
+        experimental: || serde_json::json!({"csharp": {"metadataUris": true}}),
+    };
+
 pub(crate) const ANALYSIS_PROJECT: crate::lsp_discovery::StandaloneProject =
     crate::lsp_discovery::StandaloneProject {
         language: "csharp",

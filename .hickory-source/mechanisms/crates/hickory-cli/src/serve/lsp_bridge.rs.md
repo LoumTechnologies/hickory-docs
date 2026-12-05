@@ -557,6 +557,7 @@ fn initialize_request(root_uri: &str) -> Value {
             // gate a feature on the client claiming it, so under-declaring
             // here silently removes the feature from the editor.
             "capabilities": {
+                "experimental": { "hickoryDefinitionReading": true },
                 "textDocument": {
                     "publishDiagnostics": { "relatedInformation": false },
                     "hover": { "contentFormat": ["markdown", "plaintext"] },

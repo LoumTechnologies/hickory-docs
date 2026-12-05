@@ -530,6 +530,18 @@ pub const STANDALONE_PROJECTS: &[StandaloneProject] = &[
     crate::languages::vb::ANALYSIS_PROJECT,
 ];
 
+/// A source document that a language provider can read through its own protocol.
+pub struct DefinitionReading {
+    pub language: &'static str,
+    pub scheme: &'static str,
+    pub request: &'static str,
+    pub source_field: &'static str,
+    pub title_field: &'static str,
+    pub experimental: fn() -> serde_json::Value,
+}
+
+pub const DEFINITION_READINGS: &[DefinitionReading] = &[crate::csharp::DEFINITION_READING];
+
 fn is_vbnet_server(path: &Path) -> bool {
     let Some(file_name) = path.file_name().and_then(|name| name.to_str()) else {
         return false;

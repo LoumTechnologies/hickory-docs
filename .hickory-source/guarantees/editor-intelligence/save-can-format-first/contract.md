@@ -95,6 +95,12 @@ export interface LspLocation {
   uri: string;
   range: LspRange;
 }
+export interface DefinitionReading {
+  title: string;
+  source: string;
+  range: LspRange;
+}
+
 
 </storycode:copy>
 <a id="f-6bc953112fd0-LspDiagnostic"></a>
@@ -431,6 +437,11 @@ export class LspClient {
       position,
     });
     return normalizeLocations(result);
+  }
+
+  async definitionReading(uri: string, position: LspPosition, targetUri: string): Promise<DefinitionReading | null> {
+    const result = await this.request("hick/definitionReading", { textDocument: { uri }, position, targetUri });
+    return (result as DefinitionReading | null) ?? null;
   }
 
   async references(

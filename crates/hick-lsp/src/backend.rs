@@ -1258,6 +1258,63 @@ impl HickBackend {
             .is_some_and(|entry| !entry.preparing && entry.source_revision == revision)
     }
 
+    /// Read a virtual definition only when the same live provider still
+    /// resolves the current authored position to that exact URI.
+    pub async fn definition_reading(&self, params: serde_json::Value) -> Result<Option<serde_json::Value>> {
+        #[derive(serde::Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct ReadingRequest {
+            text_document: TextDocumentIdentifier,
+            position: Position,
+            target_uri: Url,
+        }
+
+        let request: ReadingRequest = serde_json::from_value(params)
+            .map_err(|_| tower_lsp::jsonrpc::Error::invalid_params("Invalid definition reading request"))?;
+        Ok(self.fetch_definition_reading(&request.text_document.uri, request.position, &request.target_uri).await)
+    }
+
+    async fn fetch_definition_reading(&self, uri: &Url, pos: Position, target: &Url) -> Option<serde_json::Value> {
+        let revision = self.location_revision(uri).await?;
+        let (vf_uri, language, vpos) = self.virtual_read_target(uri, pos).await?;
+        let reading = hick_plugins::lsp_discovery::DEFINITION_READINGS.iter()
+            .find(|reading| reading.language == language && reading.scheme == target.scheme())?;
+        let (root, mapping_revision) = {
+            let index = self.vfile_index.read().await;
+            let mapping = index.get(&vf_uri)?;
+            if mapping.position_map.is_inspection() { return None; }
+            (mapping.root_uri.clone(), mapping.source_revision)
+        };
+        let handle = self.dispatcher.lock().await.get_child(&language, &root).ok()?.clone();
+        let current = || async {
+            if !self.location_revision_current(uri, revision).await { return false; }
+            let same_mapping = self.vfile_index.read().await.get(&vf_uri)
+                .is_some_and(|mapping| mapping.source_revision == mapping_revision);
+            same_mapping && self.dispatcher.lock().await.get_child(&language, &root)
+                .is_ok_and(|child| child.same_connection(&handle))
+        };
+        if !current().await { return None; }
+        let response = handle.request_with_reply_timeout("textDocument/definition", serde_json::json!({
+            "textDocument": { "uri": vf_uri }, "position": vpos,
+        }), std::time::Duration::from_secs(8)).await.ok()?;
+        let range = match serde_json::from_value::<GotoDefinitionResponse>(response).ok()? {
+            GotoDefinitionResponse::Scalar(location) => (location.uri == *target).then_some(location.range),
+            GotoDefinitionResponse::Array(locations) => locations.into_iter()
+                .find(|location| location.uri == *target).map(|location| location.range),
+            GotoDefinitionResponse::Link(links) => links.into_iter()
+                .find(|link| link.target_uri == *target).map(|link| link.target_selection_range),
+        }?;
+        if !current().await { return None; }
+        let response = handle.request_with_reply_timeout(reading.request, serde_json::json!({
+            "textDocument": { "uri": target },
+        }), std::time::Duration::from_secs(8)).await.ok()?;
+        let source = response.get(reading.source_field)?.as_str()?;
+        if source.len() > 1024 * 1024 || !current().await { return None; }
+        let title = response.get(reading.title_field).and_then(|value| value.as_str())
+            .unwrap_or("Dependency source").chars().take(180).collect::<String>();
+        Some(serde_json::json!({ "title": title, "source": source, "range": range }))
+    }
+
     /// Resolve locations against the captured source. A provider that explicitly
     /// declines the Declaration method can still locate the symbol's definition.
     /// An empty reply from a supported method and other errors keep their meaning.
@@ -3156,6 +3213,10 @@ mod static_diagnostics {
 #[tower_lsp::async_trait]
 impl LanguageServer for HickBackend {
     async fn initialize(&self, params: InitializeParams) -> Result<InitializeResult> {
+        let definition_readings = params.capabilities.experimental.as_ref()
+            .and_then(|value| value.get("hickoryDefinitionReading"))
+            .and_then(serde_json::Value::as_bool) == Some(true);
+        self.dispatcher.lock().await.set_definition_readings(definition_readings);
         #[allow(deprecated)]
         let root = params
             .workspace_folders

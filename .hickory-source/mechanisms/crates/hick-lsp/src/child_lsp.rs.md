@@ -71,6 +71,7 @@ pub struct ChildLspHandle {
     language_id: String,
     /// What this server must be told at `initialize` to work here.
     init_options: Option<Value>,
+    definition_readings: bool,
     is_typescript_language_server: bool,
     environment_kind: Option<&'static str>,
     settings: Arc<Mutex<Value>>,
@@ -220,6 +221,7 @@ impl ChildLspHandle {
         Ok(Self {
             language_id: language_id.to_string(),
             init_options,
+            definition_readings: false,
             is_typescript_language_server: launches_typescript_language_server(&cmd_parts),
             environment_kind,
             settings,
@@ -313,6 +315,10 @@ impl ChildLspHandle {
     }
 
     /// Initialize the child LSP server with the given workspace root.
+    pub(crate) fn set_definition_readings(&mut self, enabled: bool) {
+        self.definition_readings = enabled;
+    }
+
     pub async fn initialize(&self, root_uri: &str) -> Result<Value, ChildLspError> {
         self.initialize_with_document_diagnostics(root_uri, false).await
     }
@@ -407,6 +413,12 @@ impl ChildLspHandle {
                 }
             }
         });
+
+        if self.definition_readings
+            && let Some(reading) = hick_plugins::lsp_discovery::DEFINITION_READINGS.iter().find(|reading| reading.language == self.language_id)
+        {
+            params["capabilities"]["experimental"] = (reading.experimental)();
+        }
 
         if document_diagnostics {
             params["capabilities"]["textDocument"]["diagnostic"] = serde_json::json!({

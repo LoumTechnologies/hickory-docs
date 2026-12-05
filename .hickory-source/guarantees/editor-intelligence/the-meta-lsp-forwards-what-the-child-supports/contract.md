@@ -86,6 +86,7 @@ pub struct Dispatcher {
     /// failing visibly.
     legends: HashMap<(String, String), (Vec<String>, Vec<String>)>,
     starting: HashMap<(String, String), Weak<()>>,
+    definition_readings: bool,
     stopped: watch::Sender<bool>,
 }
 
@@ -95,6 +96,7 @@ pub(crate) struct ChildStartup {
     notification_tx: mpsc::UnboundedSender<ChildNotification>,
     stopped: watch::Receiver<bool>,
     semantic_only: bool,
+    definition_readings: bool,
 }
 
 pub(crate) struct StartedChild {
@@ -131,7 +133,8 @@ impl ChildStartup {
             _ = self.stopped.wait_for(|stopped| *stopped) => return Err(ChildLspError::DispatcherStopped),
             ready = async {
                 let (language, root) = &self.key;
-                let child = ChildLspHandle::spawn(language, root, self.notification_tx.clone()).await?;
+                let mut child = ChildLspHandle::spawn(language, root, self.notification_tx.clone()).await?;
+                child.set_definition_readings(self.definition_readings);
                 let initialized = child.initialize_replacement(root, self.semantic_only).await?;
                 Ok::<_, ChildLspError>((child, initialized))
             } => ready?,
@@ -152,8 +155,13 @@ impl Dispatcher {
             notification_tx,
             legends: HashMap::new(),
             starting: HashMap::new(),
+            definition_readings: false,
             stopped: watch::channel(false).0,
         }
+    }
+
+    pub(crate) fn set_definition_readings(&mut self, enabled: bool) {
+        self.definition_readings = enabled;
     }
 
     /// Get or spawn a child LSP for the given language and root.
@@ -183,8 +191,9 @@ impl Dispatcher {
             if self.starting.get(&k).is_some_and(|token| token.strong_count() > 0) {
                 return Err(ChildLspError::ProviderStarting);
             }
-            let handle =
+            let mut handle =
                 ChildLspHandle::spawn(language_id, root_uri, self.notification_tx.clone()).await?;
+            handle.set_definition_readings(self.definition_readings);
             let result = if document_diagnostics {
                 handle.initialize_with_document_diagnostics(root_uri, true).await?
             } else {
@@ -237,6 +246,7 @@ impl Dispatcher {
             notification_tx: self.notification_tx.clone(),
             stopped: self.stopped.subscribe(),
             semantic_only,
+            definition_readings: self.definition_readings,
         })
     }
 
