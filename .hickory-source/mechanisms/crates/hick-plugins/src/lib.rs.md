@@ -278,6 +278,9 @@ pub enum PackageEdit {
     Remove { name: String },
 }
 
+pub type PackageRestoreReader =
+    fn(&Path, &Path, &str) -> anyhow::Result<Option<(std::path::PathBuf, Vec<ResolvedPackage>)>>;
+
 #[derive(Debug)]
 pub enum Interface {
     SessionWrites {
@@ -301,7 +304,7 @@ pub enum Interface {
         extensions: &'static [&'static str],
         file_names: &'static [&'static str],
         read: fn(&Path, &str) -> anyhow::Result<Vec<ProjectPackage>>,
-        read_restore: Option<fn(&Path, &Path, &str) -> anyhow::Result<Option<(std::path::PathBuf, Vec<ResolvedPackage>)>>>,
+        read_restore: fn(&Path) -> Option<PackageRestoreReader>,
         restore_command: fn(&Path) -> Option<&'static [&'static str]>,
         shared_versions: Option<fn(&Path, &Path) -> Option<std::path::PathBuf>>,
         edit: Option<fn(&Path, &Path, &str, &PackageEdit) -> anyhow::Result<String>>,
@@ -828,7 +831,8 @@ pub fn project_packages(root: &Path, manifest: &Path) -> anyhow::Result<ProjectP
     let path = root.join(&relative);
     let packages = read(&path, &source)?;
     let can_restore = restore_command(&path).is_some();
-    let restore = read_restore.filter(|_| can_restore).map(|read| match read(&root, &path, &source) {
+    // Saved output can be inspected independently of command availability.
+    let restore = read_restore(&path).map(|read| match read(&root, &path, &source) {
         Ok(Some((path, packages))) => PackageRestoreReading::Available {
             source: path.strip_prefix(&root).unwrap_or(&path).to_string_lossy().replace('\\', "/"),
             packages,

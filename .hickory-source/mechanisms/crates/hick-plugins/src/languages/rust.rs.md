@@ -30,7 +30,7 @@ pub static PLUGIN: Plugin = Plugin {
             extensions: &[],
             file_names: &["Cargo.toml"],
             read: cargo_dependencies,
-            read_restore: Some(cargo_locked_packages),
+            read_restore: |_| Some(cargo_locked_packages),
             restore_command: |_| Some(&["cargo", "fetch", "--manifest-path"]),
             shared_versions: None,
             edit: Some(edit_cargo_dependency),

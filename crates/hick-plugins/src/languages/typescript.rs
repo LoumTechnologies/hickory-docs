@@ -56,6 +56,15 @@ pub static PLUGIN: Plugin = Plugin {
         Interface::Project {
             markers: &["package.json", "tsconfig.json"],
         },
+        Interface::ProjectPackages {
+            extensions: &[],
+            file_names: &["package.json"],
+            read: npm_declarations,
+            read_restore: |_| Some(npm_locked_packages),
+            restore_command: |_| None,
+            shared_versions: None,
+            edit: None,
+        },
         Interface::TypedClient {
             languages: &["typescript"],
             target: crate::typed_client::emit::Target::TypeScript,
@@ -116,4 +125,167 @@ pub(super) fn test_command(root:&std::path::Path,file:&std::path::Path,name:&str
  #[cfg(not(unix))]let(dev,ino):(String,String)={return Err("Native JavaScript source Run physical project binding is unavailable on this host".into())};
  let spec=serde_json::json!({"mode":"source","provider":provider,"project":dir,"project_dev":dev,"project_ino":ino,"file":file,"source_hash":hash,"pattern":if name.is_empty(){None}else{Some(name)}});
  Ok(TestCommand{title:if name.is_empty(){format!("test: {rel}")}else{format!("test name filter: {name} · {rel}")},cwd:dir,argv:vec!["node".into(),"--input-type=module".into(),"--eval".into(),crate::testing::JAVASCRIPT_TEST_DRIVER.into(),spec.to_string()]})
+}
+const NPM_GROUPS: [(&str, Option<&str>); 4] = [
+    ("dependencies", None),
+    ("devDependencies", Some("Development")),
+    ("peerDependencies", Some("Peer")),
+    ("optionalDependencies", Some("Optional")),
+];
+
+fn npm_declarations(_: &Path, source: &str) -> anyhow::Result<Vec<ProjectPackage>> {
+    use anyhow::Context;
+    let manifest: serde_json::Value = serde_json::from_str(source.trim_start_matches('\u{feff}'))?;
+    anyhow::ensure!(manifest.is_object(), "Invalid package.json");
+    let mut packages = Vec::new();
+    for (key, usage) in NPM_GROUPS {
+        let Some(group) = manifest.get(key) else { continue };
+        for (name, value) in group.as_object().context("Invalid npm dependency group")? {
+            anyhow::ensure!(packages.len() < 4096, "Too many npm declarations");
+            packages.push(ProjectPackage {
+                name: name.clone(),
+                requirement: Some(value.as_str().context("Invalid npm requirement")?.to_owned()),
+                conditions: usage.into_iter().map(str::to_owned).collect(),
+            });
+        }
+    }
+    Ok(packages)
+}
+
+fn npm_locked_packages(root: &Path, manifest: &Path, source: &str)
+    -> anyhow::Result<Option<(std::path::PathBuf, Vec<ResolvedPackage>)>>
+{
+    use anyhow::Context;
+    use serde_json::Value;
+    use std::io::Read;
+    let folder = manifest.parent().context("Missing npm package directory")?;
+    let lock = folder.ancestors().take_while(|dir| dir.starts_with(root))
+        .map(|dir| dir.join("package-lock.json"))
+        .find(|path| std::fs::symlink_metadata(path).err()
+            .is_none_or(|error| error.kind() != std::io::ErrorKind::NotFound));
+    let Some(lock) = lock else { return Ok(None) };
+    anyhow::ensure!(std::fs::symlink_metadata(&lock)?.is_file() && lock.canonicalize()? == lock,
+        "package-lock.json must be an ordinary workspace file");
+    const LIMIT: u64 = 8 * 1024 * 1024;
+    let mut bytes = Vec::new();
+    std::fs::File::open(&lock)?.take(LIMIT + 1).read_to_end(&mut bytes)?;
+    anyhow::ensure!(bytes.len() as u64 <= LIMIT, "package-lock.json exceeds the inspection limit");
+    let report: Value = serde_json::from_slice(&bytes)?;
+    anyhow::ensure!(matches!(report["lockfileVersion"].as_u64(), Some(2 | 3)),
+        "npm lockfile inspection requires version 2 or 3");
+    let entries = report["packages"].as_object().context("Invalid npm installation inventory")?;
+    anyhow::ensure!(entries.len() <= 20_000, "Too many npm lockfile entries");
+    let member = folder.strip_prefix(lock.parent().context("Missing npm lockfile directory")?)?
+        .to_str().context("Invalid npm member path")?.replace('\\', "/");
+    let owner = entries.get(&member).filter(|entry| entry.is_object())
+        .context("The nearest package-lock.json does not include this manifest")?;
+    let saved: Value = serde_json::from_str(source.trim_start_matches('\u{feff}'))?;
+    for key in ["name", "version"] {
+        if let (Some(saved), Some(locked)) = (saved.get(key), owner.get(key)) {
+            anyhow::ensure!(saved == locked, "package-lock.json belongs to a different package");
+        }
+    }
+    for (key, _) in NPM_GROUPS {
+        let group = |value: &Value| value.as_object().is_some_and(|items| items.is_empty());
+        anyhow::ensure!(saved.get(key).filter(|value| !group(value)) == owner.get(key).filter(|value| !group(value)),
+            "package-lock.json dependency declarations differ from the saved manifest");
+    }
+    let mut pending = std::collections::VecDeque::new();
+    for declaration in npm_declarations(manifest, source)? {
+        if let Some((path, _)) = npm_installation(entries, &member, &declaration.name) {
+            pending.push_back(path);
+        }
+    }
+    let mut visited = std::collections::HashSet::new();
+    let mut packages = Vec::new();
+    let (mut output_bytes, mut edge_count) = (0, 0);
+    while let Some(path) = pending.pop_front() {
+        if !visited.insert(path) { continue }
+        let entry = &entries[path];
+        let name = path.rsplit_once("/node_modules/").map(|(_, name)| name)
+            .or_else(|| path.strip_prefix("node_modules/")).context("Invalid npm installation path")?;
+        let version = entry["version"].as_str().context("Missing npm package version")?;
+        output_bytes += path.len() + name.len() + version.len();
+        let mut dependencies = Vec::new();
+        for key in ["dependencies", "optionalDependencies"] {
+            let Some(group) = entry.get(key) else { continue };
+            for (dependency, value) in group.as_object().context("Invalid npm locked dependency group")? {
+                if key == "dependencies" && entry["optionalDependencies"].get(dependency).is_some() { continue }
+                let requirement = value.as_str().context("Invalid npm locked requirement")?;
+                let child = npm_installation(entries, path, dependency);
+                if let Some((location, _)) = child { pending.push_back(location); }
+                edge_count += 1;
+                output_bytes += dependency.len() + requirement.len()
+                    + child.map_or(0, |(path, version)| path.len() + version.len());
+                anyhow::ensure!(edge_count <= 40_000 && output_bytes <= LIMIT as usize, "npm graph exceeds the inspection limit");
+                dependencies.push(ResolvedPackageDependency {
+                    name: dependency.clone(), requirement: Some(requirement.to_owned()),
+                    version: child.map(|(_, version)| version.to_owned()),
+                    source: child.map(|(path, _)| path.to_owned()),
+                });
+            }
+        }
+        anyhow::ensure!(output_bytes <= LIMIT as usize, "npm graph exceeds the inspection limit");
+        packages.push(ResolvedPackage {
+            name: name.to_owned(), version: version.to_owned(), target: None,
+            source: Some(path.to_owned()), dependencies: Some(dependencies),
+        });
+    }
+    Ok(Some((lock, packages)))
+}
+
+fn npm_installation<'a>(entries: &'a serde_json::Map<String, serde_json::Value>, folder: &str, name: &str)
+    -> Option<(&'a str, &'a str)>
+{
+    let plain = |part: &str| !part.is_empty() && part != "." && part != ".." && !part.contains(['/', '\\']);
+    let valid = if name.starts_with('@') {
+        name.split_once('/').is_some_and(|(scope, name)| scope.len() > 1 && plain(scope) && plain(name))
+    } else { plain(name) };
+    if !valid { return None }
+    for directory in Path::new(folder).ancestors() {
+        if directory.file_name().is_some_and(|name| name == "node_modules") { continue }
+        let candidate = directory.join("node_modules").join(name);
+        if let Some((key, entry)) = entries.get_key_value(candidate.to_str()?.replace('\\', "/").as_str()) {
+            // A workspace or local link shadows outer installations.
+            if entry["link"].as_bool() == Some(true) { return None }
+            return Some((key, entry["version"].as_str()?));
+        }
+    }
+    None
+}
+#[cfg(test)]
+mod npm_package_tests {
+    use super::*;
+
+    #[test]
+    fn npm_member_packages_follow_nested_installations_and_refuse_stale_locks() {
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path();
+        let manifest = Path::new("apps/web/package.json");
+        std::fs::create_dir_all(root.join(manifest.parent().unwrap())).unwrap();
+        std::fs::write(root.join(manifest), r#"{"dependencies":{"parent":"^1"},"devDependencies":{"other":"2"}}"#).unwrap();
+        let lock = r#"{"lockfileVersion":3,"packages":{"":{},
+            "apps/web":{"dependencies":{"parent":"^1"},"devDependencies":{"other":"2"}},
+            "node_modules/parent":{"version":"1","dependencies":{"@scope/child":"1","missing":"2"}},
+            "node_modules/parent/node_modules/@scope/child":{"version":"1"},
+            "node_modules/@scope/child":{"version":"2"},
+            "node_modules/other":{"version":"2"}}}"#;
+        std::fs::write(root.join("package-lock.json"), lock).unwrap();
+        let inventory = project_packages(root, manifest).unwrap();
+        assert!(!inventory.can_restore);
+        assert!(!inventory.can_edit);
+        assert_eq!(inventory.packages[1].conditions, ["Development"]);
+        let Some(PackageRestoreReading::Available { source, packages }) = inventory.restore else { panic!("missing npm graph") };
+        assert_eq!(source, "package-lock.json");
+        assert_eq!(packages.len(), 3);
+        let edges = packages.iter().find(|row| row.name == "parent").unwrap().dependencies.as_ref().unwrap();
+        assert_eq!(edges[0].version.as_deref(), Some("1"));
+        assert_eq!(edges[0].source.as_deref(), Some("node_modules/parent/node_modules/@scope/child"));
+        assert_eq!(edges[1].version, None);
+        std::fs::write(root.join(manifest), r#"{"dependencies":{"parent":"^3"}}"#).unwrap();
+        let changed = project_packages(root, manifest).unwrap();
+        assert_eq!(changed.packages[0].requirement.as_deref(), Some("^3"));
+        assert!(matches!(changed.restore, Some(PackageRestoreReading::Unavailable { .. })));
+        assert_eq!(std::fs::read_to_string(root.join("package-lock.json")).unwrap(), lock);
+    }
 }

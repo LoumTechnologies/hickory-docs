@@ -41,7 +41,7 @@ pub static PLUGIN: Plugin = Plugin {
             extensions: &["csproj", "fsproj", "vbproj"],
             file_names: &["Directory.Packages.props"],
             read: package_references,
-            read_restore: Some(restored_packages),
+            read_restore: |path| (!is_central_package_file(path)).then_some(restored_packages),
             restore_command: package_restore_command,
             shared_versions: Some(central_package_file),
             edit: Some(edit_package_reference),
