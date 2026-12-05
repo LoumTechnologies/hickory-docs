@@ -133,7 +133,10 @@ The focused npm witness uses a local tarball and verifies the package review,
 draft application, exact saved manifest, stale restore refusal, Terminal
 handoff, and the resolved inventory read from the new lockfile. The fixture
 requires no package registry and gives both manifests lifecycle scripts whose
-markers would reveal unintended execution.
+markers would reveal unintended execution. The uv witness exercises the same
+guarded review and Terminal handoff with an offline wheel. It verifies that
+the resulting app is installed and appears in the saved graph under its
+requiring project.
 
 <ui:copy id="simple-0799b7d31b-0">
 # Contract: .hickory-source/frontends/contract.md
@@ -153,6 +156,7 @@ import tarfile
 import tempfile
 import threading
 import time
+import zipfile
 from urllib.parse import urlencode
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -1422,40 +1426,75 @@ def npm_package_fixture(folder):
         manifest = tarfile.TarInfo("package/package.json")
         manifest.size = len(dependency)
         archive.addfile(manifest, io.BytesIO(dependency))
-    return source.encode()
+    return (
+        {"manifest": "package.json", "version": "file:./fixture-dep.tgz", "resolvedCount": 1,
+         "sourceFragment": "node_modules/fixture-dep"},
+        source.encode(),
+        source.replace('"dependencies": {}', '"dependencies": {"fixture-dep": "file:./fixture-dep.tgz"}').encode(),
+        folder / "package-lock.json",
+        lambda: (folder / "node_modules/fixture-dep/package.json").is_file(),
+    )
 
 
-def npm_package_acceptance(driver, folder, source):
-    manifest = folder / "package.json"
-    lock = folder / "package-lock.json"
-    installed = folder / "node_modules/fixture-dep"
-    driver.act("npm-open-packages")
-    driver.act("npm-review-add")
+def uv_package_fixture(folder):
+    wheel = "fixture_dep-1.2.3-py3-none-any.whl"
+    source = (
+        '[project]\nname = "hickory-python-fixture"\nversion = "1.0.0"\n'
+        'requires-python = ">=3.11"\ndependencies = []\n\n'
+        '[tool.uv]\npackage = false\n\n'
+        f'[tool.uv.sources]\nfixture-dep = {{ path = "{wheel}" }}\n'
+    )
+    (folder / "pyproject.toml").write_bytes(source.encode())
+    dist = "fixture_dep-1.2.3.dist-info"
+    files = {
+        "fixture_dep/__init__.py": '__version__ = "1.2.3"\n',
+        f"{dist}/METADATA": "Metadata-Version: 2.1\nName: fixture-dep\nVersion: 1.2.3\n",
+        f"{dist}/WHEEL": "Wheel-Version: 1.0\nRoot-Is-Purelib: true\nTag: py3-none-any\n",
+    }
+    files[f"{dist}/RECORD"] = "".join(f"{name},,\n" for name in [*files, f"{dist}/RECORD"])
+    with zipfile.ZipFile(folder / wheel, "w") as archive:
+        for name, content in files.items():
+            archive.writestr(name, content)
+    return (
+        {"manifest": "pyproject.toml", "version": "1.2.3", "resolvedCount": 2,
+         "sourceFragment": wheel, "requiredBy": "hickory-python-fixture 1.0.0"},
+        source.encode(),
+        source.replace("dependencies = []", 'dependencies = ["fixture-dep==1.2.3"]').encode(),
+        folder / "uv.lock",
+        lambda: any((folder / ".venv").rglob(f"{dist}/METADATA")),
+    )
+
+
+def package_acceptance(driver, folder, fixture):
+    options, source, expected, lock, installed = fixture
+    manifest = folder / options["manifest"]
+    driver.act("package-open", **options)
+    driver.act("package-review-add", **options)
     assert manifest.read_bytes() == source
     driver.act("change-apply")
     assert manifest.read_bytes() == source
     assert not lock.exists()
     driver.act("change-close")
     driver.act("file-command", command="Save All")
-    expected = source.replace(b'"dependencies": {}', b'"dependencies": {"fixture-dep": "file:./fixture-dep.tgz"}')
     eventually(manifest.read_bytes, expected)
 
-    driver.act("npm-open-packages")
+    driver.act("package-open", **options)
     changed = expected + b"\n"
     manifest.write_bytes(changed)
-    driver.act("npm-restore", stale=True)
+    driver.act("package-restore", stale=True, **options)
     assert not lock.exists()
-    assert not installed.exists()
+    assert not installed()
 
-    driver.act("npm-open-packages")
-    driver.act("npm-restore", stale=False)
+    driver.act("package-open", **options)
+    driver.act("package-restore", stale=False, **options)
     eventually(lock.is_file, True)
-    eventually(lambda: (installed / "package.json").is_file(), True)
+    eventually(installed, True)
     assert manifest.read_bytes() == changed
-    assert not (folder / "lifecycle-ran").exists()
-    assert not (installed / "lifecycle-ran").exists()
-    driver.act("npm-open-packages")
-    driver.act("npm-read-restored")
+    if manifest.name == "package.json":
+        assert not (folder / "lifecycle-ran").exists()
+        assert not (folder / "node_modules/fixture-dep/lifecycle-ran").exists()
+    driver.act("package-open", **options)
+    driver.act("package-read-restored", **options)
 
 
 def terminal_acceptance(driver):
@@ -1660,7 +1699,11 @@ if __name__ == "__main__":
         table_source = table_source.replace('order = table("Order")', f'from pathlib import Path\nPath({str(folder / "table-producer-ran")!r}).write_text("ran")\norder = table("Order")')
         (folder / "tables.md").write_text(table_source)
         (folder / "notes.txt").write_text("before")
-        npm_source = npm_package_fixture(folder) if "--npm-packages-only" in sys.argv else None
+        package_fixture = None
+        if "--npm-packages-only" in sys.argv:
+            package_fixture = npm_package_fixture(folder)
+        elif "--uv-packages-only" in sys.argv:
+            package_fixture = uv_package_fixture(folder)
         rust_built = "--rust-source-built-only" in sys.argv
         rust_source = rust_built or "--rust-source-only" in sys.argv
         rust_opening = "--rust-opening-markdown-only" in sys.argv
@@ -1874,6 +1917,8 @@ raise RuntimeError('wrong assistant fence')
 </hick:session>
 ''')
             environment["PATH"] = str(ROOT / "target/thread-debug-env/bin") + os.pathsep + environment["PATH"]
+        if "--uv-packages-only" in sys.argv:
+            environment.update(UV_OFFLINE="1", UV_PYTHON_DOWNLOADS="never")
         try:
             with socket.socket() as reservation:
                 reservation.bind(("127.0.0.1", 0)); ui_port = reservation.getsockname()[1]
@@ -1928,9 +1973,9 @@ raise RuntimeError('wrong assistant fence')
             elif "--workspace-welcome-only" in sys.argv:
                 welcome_acceptance(driver)
                 print("Browser: direct workspace opening, explicit server address, directory browsing and cancellation passed")
-            elif npm_source is not None:
-                npm_package_acceptance(driver, folder, npm_source)
-                print("Browser: npm package review, guarded save, stale restore refusal, Terminal and saved inventory passed")
+            elif package_fixture is not None:
+                package_acceptance(driver, folder, package_fixture)
+                print(f"Browser: {package_fixture[0]['manifest']} package review, guarded save, stale restore refusal, Terminal and saved inventory passed")
             elif "--new-window-only" in sys.argv:
                 exclusive_new_window_acceptance(driver, folder)
                 print("Browser: disconnected New Window, duplicate workspace refusal, preserved draft and release on close passed")

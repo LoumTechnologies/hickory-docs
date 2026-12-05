@@ -1552,27 +1552,27 @@ try {
           await page.getByRole("dialog").getByRole("button", { name: request.label, exact: true }).click();
           await page.getByRole("dialog").waitFor({ state: "detached" });
           break;
-        case "npm-open-packages": {
+        case "package-open": {
           await page.getByRole("tab", { name: "Files", exact: true }).click();
-          await page.getByRole("button", { name: "Show packages in package.json", exact: true }).click();
-          const panel = page.getByRole("dialog", { name: "Packages in package.json", exact: true });
+          await page.getByRole("button", { name: `Show packages in ${request.manifest}`, exact: true }).click();
+          const panel = page.getByRole("dialog", { name: `Packages in ${request.manifest}`, exact: true });
           await expect(panel.getByRole("button", { name: "Restore packages", exact: true })).toBeVisible();
           break;
         }
-        case "npm-review-add": {
-          const panel = page.getByRole("dialog", { name: "Packages in package.json", exact: true });
+        case "package-review-add": {
+          const panel = page.getByRole("dialog", { name: `Packages in ${request.manifest}`, exact: true });
           await panel.getByText("Edit package references", { exact: true }).click();
           await panel.getByRole("textbox", { name: "Package ID", exact: true }).fill("fixture-dep");
-          await panel.getByRole("textbox", { name: "Version", exact: true }).fill("file:./fixture-dep.tgz");
+          await panel.getByRole("textbox", { name: "Version", exact: true }).fill(request.version);
           await panel.getByRole("button", { name: "Review add or update", exact: true }).click();
           const review = page.getByRole("dialog", { name: "Workspace change preview", exact: true });
           await expect(review.getByRole("button", { name: "Apply to source drafts", exact: true })).toBeVisible();
-          await expect(review).toContainText("Set fixture-dep to file:./fixture-dep.tgz");
+          await expect(review).toContainText(`Set fixture-dep to ${request.version}`);
           await expect(panel).toBeHidden();
           break;
         }
-        case "npm-restore": {
-          const panel = page.getByRole("dialog", { name: "Packages in package.json", exact: true });
+        case "package-restore": {
+          const panel = page.getByRole("dialog", { name: `Packages in ${request.manifest}`, exact: true });
           const response = page.waitForResponse(reply => new URL(reply.url()).pathname === "/api/project-packages/restore"
             && reply.request().method() === "POST");
           await panel.getByRole("button", { name: "Restore packages", exact: true }).click();
@@ -1584,18 +1584,24 @@ try {
           } else {
             expect(reply.status()).toBe(200);
             const receipt = await reply.json();
-            expect(receipt.title).toBe("Restore packages · package.json");
+            expect(receipt.title).toBe(`Restore packages · ${request.manifest}`);
             await expect(panel).toBeHidden();
             await expect(page.locator(".terminal-screen .xterm-rows")).toBeVisible();
           }
           break;
         }
-        case "npm-read-restored": {
-          const panel = page.getByRole("dialog", { name: "Packages in package.json", exact: true });
-          await panel.getByText("Resolved packages from saved restore output (1)", { exact: true }).click();
+        case "package-read-restored": {
+          const panel = page.getByRole("dialog", { name: `Packages in ${request.manifest}`, exact: true });
+          await panel.getByText(`Resolved packages from saved restore output (${request.resolvedCount})`, { exact: true }).click();
           await panel.getByRole("searchbox", { name: "Search resolved packages" }).fill("fixture-dep");
           await expect(panel).toContainText("fixture-dep 1.2.3");
-          await expect(panel).toContainText("node_modules/fixture-dep");
+          await expect(panel).toContainText(request.sourceFragment);
+          if (request.requiredBy) {
+            await panel.getByRole("button", {name: /^Dependencies for fixture-dep 1\.2\.3/}).click();
+            const dependencies = panel.getByRole("region", {name: "Selected package dependencies"});
+            await expect(dependencies).toContainText("Required by");
+            await expect(dependencies.getByRole("button", {name: request.requiredBy, exact: true})).toBeVisible();
+          }
           break;
         }
         case "change-open": await menu("Edit", request.command || "Rename symbol"); await page.getByRole("dialog",{name:"Workspace change preview",exact:true}).waitFor(); break;
