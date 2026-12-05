@@ -138,6 +138,15 @@ impl Dispatcher {
         self.children.remove(&key)
     }
 
+    pub(crate) fn detach_root(&mut self, root_uri: &str) -> Vec<ChildLspHandle> {
+        self.starting.retain(|(_, root), _| root != root_uri);
+        let languages: Vec<_> = self.children.keys()
+            .filter(|(_, root)| root == root_uri)
+            .map(|(language, _)| language.clone())
+            .collect();
+        languages.iter().filter_map(|language| self.detach_child(language, root_uri)).collect()
+    }
+
     pub(crate) fn reserve_child_start(
         &mut self,
         language_id: &str,
@@ -272,6 +281,23 @@ fn semantic_legend(result: &serde_json::Value) -> Option<(Vec<String>, Vec<Strin
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn detaching_a_document_root_invalidates_only_its_pending_starts() {
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let mut dispatcher = Dispatcher::new(tx);
+        let root = "file:///private/document/";
+        let sibling = "file:///private/sibling/";
+        let pending = dispatcher.reserve_child_start("vb", root, false).unwrap();
+        let sibling_pending = dispatcher.reserve_child_start("vb", sibling, false).unwrap();
+
+        assert!(dispatcher.detach_root(root).is_empty());
+        let replacement = dispatcher.reserve_child_start("vb", root, false).unwrap();
+        let current = dispatcher.starting[&replacement.key].upgrade().unwrap();
+        assert!(Arc::ptr_eq(&current, &replacement.token));
+        assert!(!Arc::ptr_eq(&current, &pending.token));
+        assert!(Arc::ptr_eq(&dispatcher.starting[&sibling_pending.key].upgrade().unwrap(), &sibling_pending.token));
+    }
 
     #[tokio::test]
     async fn abandoned_start_unblocks_its_slot_and_shutdown_refuses_late_processes() {

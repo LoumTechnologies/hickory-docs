@@ -3151,6 +3151,14 @@ impl LanguageServer for HickBackend {
             return;
         }
         self.close_vfiles_for(&uri, &[]).await;
+        if let Ok(root_uri) = self.staging.document_root_uri(&uri) {
+            let children = self.dispatcher.lock().await.detach_root(&root_uri);
+            let mut retiring = tokio::task::JoinSet::new();
+            for child in children {
+                retiring.spawn(child.retire());
+            }
+            while retiring.join_next().await.is_some() {}
+        }
         self.staging.forget(&uri);
         let mut documents = self.documents.write().await;
         if documents

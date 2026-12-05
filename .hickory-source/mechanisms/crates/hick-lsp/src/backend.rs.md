@@ -3133,6 +3133,12 @@ mod static_diagnostics {
 <a id="f-c936496a03c1-impl-LanguageServer-for-HickBackend"></a>
 ### `impl-LanguageServer for HickBackend`
 
+Closing a literate document releases the providers bound to its private analysis
+root before removing that root. A reopened document can then load its current
+project from disk. Plain files use shared workspace roots, so closing one file
+leaves its workspace providers available to other files.
+
+
 <storycode:copy id="f-c936496a03c1-impl-LanguageServer-for-HickBackend">
 #[tower_lsp::async_trait]
 impl LanguageServer for HickBackend {
@@ -3299,6 +3305,14 @@ impl LanguageServer for HickBackend {
             return;
         }
         self.close_vfiles_for(&uri, &[]).await;
+        if let Ok(root_uri) = self.staging.document_root_uri(&uri) {
+            let children = self.dispatcher.lock().await.detach_root(&root_uri);
+            let mut retiring = tokio::task::JoinSet::new();
+            for child in children {
+                retiring.spawn(child.retire());
+            }
+            while retiring.join_next().await.is_some() {}
+        }
         self.staging.forget(&uri);
         let mut documents = self.documents.write().await;
         if documents
