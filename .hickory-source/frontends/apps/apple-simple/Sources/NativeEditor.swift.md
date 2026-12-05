@@ -7065,7 +7065,13 @@ struct NativeDebugInspector: View, Identifiable {
                     Button("Step in", systemImage: "arrow.down") { debug.step("in") }.disabled(reason: !debug.canInspectFrame ? "Select a frame at the current debugger stop." : nil); Button("Step out", systemImage: "arrow.up") { debug.step("out") }.disabled(reason: !debug.canInspectFrame ? "Select a frame at the current debugger stop." : nil)
                     if debug.capabilities["step_back"] as? Bool == true { Button("Step back", systemImage: "arrow.uturn.backward") { debug.step("back") }.disabled(reason: !debug.canInspectFrame ? "Select a frame at the current debugger stop." : nil) }
                 }
-                if showsSession, debug.active { Button("Stop", systemImage: "stop.fill") { debug.stop() } }
+                if showsSession, debug.status == "running", debug.supportsPause {
+                    Button(debug.pausePending ? "Pausing" : "Pause", systemImage: "pause.fill") { debug.pause() }
+                        .disabled(!debug.canPause)
+                }
+                if showsSession, debug.active {
+                    Button(debug.attachReading == nil ? "Stop" : "Detach", systemImage: "stop.fill") { debug.stop() }
+                }
             }
             if exactUTF8(debug.owner,buffer.file.path) { ForEach(debug.targets) { target in Button("Debug file \(target.path)") { Task { await debug.prepare(buffer, program: target.path) } } } }
             ForEach(debug.profiles,id: \.exactID) { profile in

@@ -1097,12 +1097,38 @@ An optional endpoint profile is a declared loopback attachment, separate from la
 <ui:copy id="simple-apple-debug-session">
 func nativeDebugURI(_ path:String)->String {path.hasPrefix("hick://") ? path:languageURI(path)}
 struct DebugLine: Equatable { var line: Int; var y: Double; var height: Double }
-struct NativeDebugAttach:Decodable {
-    var port:UInt16;var arguments:ResourceJSON
-    private enum CodingKeys:String,CodingKey{case port,arguments}
-    init(from decoder:Decoder)throws{
-        let values=try decoder.container(keyedBy:CodingKeys.self);port=try values.decode(UInt16.self,forKey:.port);arguments=try values.decode(ResourceJSON.self,forKey:.arguments)
-        guard port>0,case .object=arguments else{throw DecodingError.dataCorruptedError(forKey:.port,in:values,debugDescription:"Attach requires a nonzero loopback port and object arguments.")}
+enum NativeDebugAttach: Decodable {
+    case endpoint(UInt16)
+    case localProcess(UInt32, String)
+
+    var port: UInt16? {
+        if case .endpoint(let port) = self { return port }
+        return nil
+    }
+    var targetLabel: String {
+        switch self {
+        case .endpoint(let port): return "loopback port \(port)"
+        case .localProcess(let pid, let language): return "local PID \(pid) · \(language)"
+        }
+    }
+    private enum CodingKeys: String, CodingKey { case port, arguments, pid, language }
+    init(from decoder: Decoder) throws {
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        if values.contains(.pid) {
+            let pid = try values.decode(UInt32.self, forKey: .pid)
+            let language = try values.decode(String.self, forKey: .language)
+            guard pid > 0, !language.isEmpty, !values.contains(.port), !values.contains(.arguments) else {
+                throw DecodingError.dataCorruptedError(forKey: .pid, in: values, debugDescription: "Attach requires a local PID and language.")
+            }
+            self = .localProcess(pid, language)
+        } else {
+            let port = try values.decode(UInt16.self, forKey: .port)
+            let arguments = try values.decode(ResourceJSON.self, forKey: .arguments)
+            guard port > 0, !values.contains(.language), case .object = arguments else {
+                throw DecodingError.dataCorruptedError(forKey: .port, in: values, debugDescription: "Attach requires a nonzero loopback port and object arguments.")
+            }
+            self = .endpoint(port)
+        }
     }
 }
 struct NativeDebugProfile: Decodable, Identifiable {
@@ -1112,8 +1138,8 @@ struct NativeDebugProfile: Decodable, Identifiable {
     private enum CodingKeys:String,CodingKey{case id,name,program,can_debug,can_run,attach;case default_profile="default"}
     var exactID:Data {Data(id.utf8)}
     var actionLabel:String {attach == nil ? "Debug \(name)":"Attach \(name)"}
-    var attachNotice:String? {attach.map{"Attach · loopback port \($0.port) · external source revision unverified"}}
-    var runUnavailableReason:String? {attach == nil ? nil:"Attach profiles connect an existing loopback process; Run is unavailable."}
+    var attachNotice:String? {attach.map{"Attach · \($0.targetLabel) · external source revision unverified"}}
+    var runUnavailableReason:String? {attach == nil ? nil:"Use Debug to attach to an existing process."}
 }
 struct NativeDebugTarget: Identifiable { var path: String; var line: Int; var end: Int; var id: NativeSourceKey {NativeSourceKey("\(path):\(line)")} }
 struct NativeDebugRender: Decodable {
@@ -1244,6 +1270,10 @@ Keep renderer handles out of the runtime model. It retains exact source relation
     var visibleThreads:[NativeDebugThread] {Array(threads.dropFirst(min(max(0,threadPage),threadPages-1)*100).prefix(100))}
     var canReadThreads:Bool {status=="paused" && pauseIdentityKnown && latestThreadStop != nil && !threadBusy && !refreshingPause}
     var canSelectThreads:Bool {status=="paused" && pauseIdentityKnown && !threadBusy && !refreshingPause && threadStop != nil && threadStop==latestThreadStop}
+    private(set) var supportsPause = false
+    private var pauseRequest: String?
+    var pausePending: Bool { pauseRequest != nil }
+    var canPause: Bool { supportsPause && status == "running" && sessionID != nil && !pausePending }
     var canResume:Bool {status=="paused" && pauseIdentityKnown && !refreshingPause && threadRequest?.thread==nil}
     var stoppedObservation:UInt64? {status=="paused" && pauseIdentityKnown ? latestThreadStop:nil}
     var canInspectFrame:Bool {canResume && stackNotice.isEmpty}
@@ -1340,6 +1370,8 @@ Keep renderer handles out of the runtime model. It retains exact source relation
     private var retiredLaunches:[NativeDebugLaunch]=[]
     var launchRequestID:String? {pendingLaunch?.id ?? activeLaunch?.id}
     private func retireLaunches() {
+        pauseRequest = nil
+        supportsPause = false
         clearSourceTestDeadline()
         for value in [pendingLaunch,activeLaunch].compactMap({$0}) where !retiredLaunches.contains(where:{$0.id==value.id}) {retiredLaunches.append(value)}
         retiredLaunches=Array(retiredLaunches.suffix(64));pendingLaunch=nil;activeLaunch=nil
@@ -1809,6 +1841,8 @@ Session, launch, stopped generation, thread, selected frame and latest request i
             terminalID = (event["terminal_id"] as? String).flatMap {
                 $0.range(of: "^term-[0-9a-f]{32}$", options: .regularExpression) == nil ? nil : $0
             }
+            pauseRequest = nil
+            supportsPause = event["can_pause"] as? Bool == true
             sessionID = event["session"] as? String; capabilities = event["capabilities"] as? [String: Any] ?? [:]; status = "running"
             retainedSessionID=sessionID
             if let terminalID, !stopPending { onTerminal?(terminalID) }
@@ -1819,6 +1853,7 @@ Session, launch, stopped generation, thread, selected frame and latest request i
             guard let bytes=try? JSONSerialization.data(withJSONObject:event),let pause=try? JSONDecoder().decode(NativeDebugThreadPause.self,from:bytes) else{adapterSources.retire("Stopped identity is unavailable. Captured adapter text is historical.");clearVariableTree();pauseIdentityKnown=false;stackNotice="Stopped response has no valid integer thread/stop identity. Earlier frames are historical; refresh through a current engine.";threadNotice=stackNotice;values=[:];evaluations=[:];frameRequest=nil;frameBusy=false;frameVariablesCurrent=false;threadRequest=nil;threadBusy=false;return}
             guard status != "stopping" else{return}
             if let latestThreadStop {guard pause.stop>=latestThreadStop,!["running","unconfirmed"].contains(status) || pause.stop>latestThreadStop else{return}}
+            pauseRequest = nil
             adapterSources.retire();pauseUnconfirmed=false;movementRequest=nil
             let previousFrames=frames,samePause=pause.stop==latestThreadStop && pause.thread==selectedThread
             pauseIdentityKnown=true;refreshingPause=false;admitThreadPause(pause);values=[:];evaluations=[:];evaluationNotice="";frameRequest=nil;frameBusy=false;frameSnapshot=UUID()
@@ -1858,6 +1893,13 @@ Session, launch, stopped generation, thread, selected frame and latest request i
             releaseOwnedRecordedCapture()
             retireLaunches();resetThreads();status = "finished"; sessionID = nil; pausedLine = nil; variables = []; frames = []; values = [:]
         case "failed":
+            if event["about"] as? String == "pause" {
+                if let request = pauseRequest, event["request_id"] as? String == request {
+                    pauseRequest = nil
+                    message = event["message"] as? String ?? "The adapter refused Pause."
+                }
+                return
+            }
             if let pending=pendingSourceTest,event["request_id"] as? String==pendingLaunch?.id {pendingSourceTest=nil;pending.rejected(event["message"] as? String ?? "Test Debug admission refused.")}
             if ["breakpoints","source_breakpoints"].contains(event["about"] as? String ?? "") {guard let id=event["request_id"] as? String,let key=breakpointRequests.first(where:{$0.value.id==id})?.key else{return};breakpointRequests.removeValue(forKey:key);boundSources=[:];breakpointNotice="Breakpoint binding refused: "+(event["message"] as? String ?? "Provider could not bind current source.");return}
             if ["step","jump","run_to"].contains(event["about"] as? String ?? "") {guard status=="running",let id=event["request_id"] as? String,let request=movementRequest,id==request.id else{return};movementRequest=nil
@@ -2053,6 +2095,13 @@ A breakpoint setter receipt must cover every requested source line exactly once 
         let id=UUID().uuidString;breakpointRequests[key]=NativeDebugBreakpointRequest(id:id,source:text)
         var request:[String:Any]=["op":exactUTF8(path,owner) ? "breakpoints":"source_breakpoints","session":sessionID,"breakpoints":launchBreakpointIntents(path),"source_hash":nativeSourceHash(text),"request_id":id];if !exactUTF8(path,owner){request["source"]=nativeDebugURI(path)};send(request)
     }
+    func pause() {
+        guard canPause, let sessionID else { return }
+        let request = UUID().uuidString
+        pauseRequest = request
+        send(["op": "pause", "session": sessionID, "request_id": request])
+    }
+
     func step(_ how: String) {
         guard canResume,let sessionID,stackNotice.isEmpty || how=="continue" else { return }
         guard let stop=latestThreadStop,let thread=selectedThread else{return}
@@ -2067,6 +2116,7 @@ A breakpoint setter receipt must cover every requested source line exactly once 
         retireThreadChoices();status="running";pausedLine=nil;variables=[];values=[:];send(request)
     }
     func stop() {
+        pauseRequest = nil
         movementRequest=nil
         guard let sessionID else {
             if status == "starting" || status == "stopping" { stopPending = true; status = "stopping"; message = "Stopping as soon as the adapter acknowledges launch…" }

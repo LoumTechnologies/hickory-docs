@@ -2849,7 +2849,7 @@ private class ConstructionDisclosure(val line: Int) {
                     actions.add(Triple("↓", "Step over", { debug.step("over") }))
                     actions.add(Triple("⇥", "Step in", { debug.step("in") }))
                     actions.add(Triple("↤", "Step out", { debug.step("out") }))
-                    actions.add(Triple("■", "Stop", { debug.stop() })); actions.add(Triple("◎", "Inspect", { opened = line }))
+                    actions.add(Triple("■", if (debug.attachReading == null) "Stop" else "Detach", { debug.stop() })); actions.add(Triple("◎", "Inspect", { opened = line }))
                 }
                 if (actions.isNotEmpty()) add(Triple(line, top, actions))
             }
@@ -3018,7 +3018,10 @@ private class ConstructionDisclosure(val line: Int) {
                                         if(debug.capabilities.optBoolean("goto_targets"))WithDisabledReason(if (destination == null) "The adapter frame has no resolved source location." else null) { available -> TextButton(enabled = available,onClick={destination?.let{debug.moveTo(buffer,it,true)}}){Text("Move instruction pointer to source line")} }
                                     }
                                 }
-                                if (debug.active) TextButton(onClick = { debug.stop() }) { Text("■ Stop") }
+                                if (debug.status == "running" && debug.supportsPause) {
+                                    TextButton(enabled = debug.canPause, onClick = { debug.pause() }) { Text(if (debug.pausePending) "Pausing" else "Pause") }
+                                }
+                                if (debug.active) TextButton(onClick = { debug.stop() }) { Text(if (debug.attachReading == null) "■ Stop" else "Detach") }
                             }
                             if (debug.owner == buffer.file.path) debug.targets.forEach { target -> TextButton(onClick = { scope.launch { debug.prepare(buffer, program = target.path) } }) { Text("Debug file ${target.path}") } }
                             debug.profiles.forEach { profile -> TextButton(onClick = { scope.launch{debug.launch(profile); opened = null} }) { Text(nativeDebugProfileLabel(profile)) } }

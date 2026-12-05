@@ -26,6 +26,15 @@ import Darwin
         for invalid:Any in [0,-1,65536,true,3.5,"5678"]{XCTAssertThrowsError(try JSONDecoder().decode(NativeDebugProfile.self,from:JSONSerialization.data(withJSONObject:profile(["port":invalid,"arguments":[:]]))))}
         XCTAssertThrowsError(try JSONDecoder().decode(NativeDebugProfile.self,from:JSONSerialization.data(withJSONObject:profile(["port":5678,"arguments":[]]))))
     }
+    func testLocalPIDProfileDecodesAsDebugOnly() throws {
+        let raw = profile(["pid":UInt32(4_000_000_000),"language":"csharp"])
+        let decoded = try JSONDecoder().decode(NativeDebugProfile.self, from: JSONSerialization.data(withJSONObject: raw))
+        XCTAssertEqual(decoded.attachNotice, "Attach · local PID 4000000000 · csharp · external source revision unverified")
+        XCTAssertNotNil(decoded.runUnavailableReason)
+        for invalid: [String:Any] in [["pid":0,"language":"csharp"], ["pid":"42","language":"csharp"], ["pid":42,"language":""], ["pid":42,"language":"csharp","port":5678]] {
+            XCTAssertThrowsError(try JSONDecoder().decode(NativeDebugProfile.self, from: JSONSerialization.data(withJSONObject: profile(invalid))))
+        }
+    }
     func testDefaultEndpointSelectionSendsOnlyCurrentProfileAuthority()async throws {
         let configuration=URLSessionConfiguration.ephemeral;configuration.protocolClasses=[ResponseProtocol.self];let engine=try Engine(address:"http://attach.invalid",session:URLSession(configuration:configuration)),debug=NativeDebugger(engine:engine)
         defer{debug.close();ResponseProtocol.beforeResponse=nil;ResponseProtocol.responsesByPath=[:]}
@@ -33,6 +42,21 @@ import Darwin
         ResponseProtocol.status=200;ResponseProtocol.responsesByPath=[:];ResponseProtocol.beforeResponse=nil;ResponseProtocol.response=try JSONSerialization.data(withJSONObject:["debug_protocol":3,"profiles":[ordinary,external],"fingerprint":String(repeating:"a",count:64),"viewed":"main.py"])
         let buffer=DocumentBuffer(file:FileNode(name:"main.py",path:"main.py",dir:false),text:FileText(path:"main.py",content:"value = 41\n",hash:"loaded"));var sent:[[String:Any]]=[];debug.emitForTest={sent.append($0)}
         await debug.prepare(buffer);let start=try XCTUnwrap(sent.first{$0["op"] as? String=="start"}),selection=try XCTUnwrap(start["profile"] as? [String:Any]);XCTAssertEqual(selection["id"] as? String,"external");XCTAssertEqual(selection["fingerprint"] as? String,String(repeating:"a",count:64));XCTAssertNil(start["attach"]);XCTAssertNil(start["arguments"]);XCTAssertNil(start["program"]);XCTAssertTrue(debug.attachReading!.contains("source revision unverified"));XCTAssertEqual(buffer.text,"value = 41\n")
+        debug.receive(["event":"started","doc": start["doc"]!, "request_id":start["request_id"]!, "session":"external-session","source_hash":NSNull(),"can_pause":true])
+        XCTAssertTrue(debug.canPause)
+        debug.pause(); debug.pause()
+        let pauses = sent.filter{$0["op"] as? String == "pause"}
+        XCTAssertEqual(pauses.count, 1)
+        XCTAssertTrue(debug.pausePending)
+        XCTAssertEqual(debug.status, "running")
+        debug.receive(["event":"failed","session":"external-session","about":"pause","request_id":"stale","message":"Stale failure"])
+        XCTAssertTrue(debug.pausePending)
+        debug.receive(["event":"failed","session":"external-session","about":"pause","request_id":try XCTUnwrap(pauses.first?["request_id"]),"message":"Refused"])
+        XCTAssertTrue(debug.canPause)
+        debug.pause()
+        debug.receive(["event":"stopped","session":"external-session","stop":1,"thread":1,"frames":[],"variables":[]])
+        XCTAssertEqual(debug.status, "paused")
+        XCTAssertFalse(debug.pausePending)
     }
     func testClickedApplicationPrecedenceAndExplicitEndpointChooser()async throws{
         let configuration=URLSessionConfiguration.ephemeral;configuration.protocolClasses=[ResponseProtocol.self];let engine=try Engine(address:"http://attach.invalid",session:URLSession(configuration:configuration)),debug=NativeDebugger(engine:engine)

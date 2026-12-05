@@ -339,6 +339,10 @@ class SimpleWindowClaim(val origin: URI) {
 private val debugHTTP = OkHttpClient.Builder().retryOnConnectionFailure(false).build()
 class NativeDebugger(private val engine: Engine, private val scope: CoroutineScope, private val recordedMessages: Boolean = false) {
     var status by mutableStateOf("idle"); private set
+    var supportsPause by mutableStateOf(false); private set
+    private var pauseRequest by mutableStateOf<String?>(null)
+    val pausePending get() = pauseRequest != null
+    val canPause get() = supportsPause && status == "running" && sessionID != null && !pausePending
     var message by mutableStateOf(""); private set
     var owner by mutableStateOf(""); private set
     var sessionID: String? = null; private set
@@ -742,7 +746,7 @@ class NativeDebugger(private val engine: Engine, private val scope: CoroutineSco
         if (socket?.send((byteArrayOf(3) + request.toString().toByteArray(Charsets.UTF_8)).toByteString()) != true) fail("Debugger command was not sent. Reconnect explicitly; it was not retried.")
     }
     private fun retireThreads(forgetStop:Boolean=false){adapterSources.retire();variableTree.clear();threadReading=null;threadNotice="";threadBusy=false;threadRequest=null;selectingThread=null;pendingValues.clear();frameRequest=null;frameNotice="";framesCurrent=false;if(forgetStop){stoppedGeneration=null;stoppedThread=null;selectedFrame=null}}
-    private fun retireLaunch(){sourceTestPreparing=false;val id=launchRequest;val doc=launchDocument;if(id!=null&&doc!=null){retiredLaunches[id]=doc;while(retiredLaunches.size>64)retiredLaunches.remove(retiredLaunches.keys.first())};launchRequest=null;launchDocument=null}
+    private fun retireLaunch(){pauseRequest=null;supportsPause=false;sourceTestPreparing=false;val id=launchRequest;val doc=launchDocument;if(id!=null&&doc!=null){retiredLaunches[id]=doc;while(retiredLaunches.size>64)retiredLaunches.remove(retiredLaunches.keys.first())};launchRequest=null;launchDocument=null}
     private fun cleanupRetiredLaunch(event:JSONObject):Boolean {
         val request=event.optional("request_id") ?: return false
         if(retiredLaunches[request]!=event.optString("doc"))return false
@@ -791,6 +795,8 @@ class NativeDebugger(private val engine: Engine, private val scope: CoroutineSco
                 }
                 if((!attaching&&event.optString("source_hash")!=launchHash)||(attaching&&!event.isNull("source_hash")&&event.optString("source_hash")!=launchHash)){fail("Debugger source receipt does not match this launch. Its owned session was not adopted; review source and launch again.");cleanupRetiredLaunch(event);return}
                 releaseRecordedContext()
+                pauseRequest = null
+                supportsPause = event.opt("can_pause") == true
                 retireThreads(true);message=""; sessionID = event.getString("session");capabilities = event.optJSONObject("capabilities") ?: JSONObject();status = "running"
                 runSourceHashes=launchSourceBindings.values.associate{it.first.path to it.second};sourceSnapshots=launchSourceBindings.values.associate{it.first.path to it.first.text};breakpointModel.adoptStart(launchRequest!!,sessionID!!);bind(event,owner)
                 if(test!=null){sourceTestDeadline?.cancel();sourceTestDeadline=null;sourceTestPreparing=false;sourceTestLaunch=null;sourceTestOutcome=test.outcome;test.admitted(sessionID!!)}
@@ -802,6 +808,7 @@ class NativeDebugger(private val engine: Engine, private val scope: CoroutineSco
                 if(status=="stopping")return
                 val stop=debugStop(event.opt("stop"));val thread=debugInteger(event.opt("thread"));val previous=stoppedGeneration
                 if(previous!=null&&(stop==null||java.math.BigInteger(stop)<java.math.BigInteger(previous)||(stop==previous&&status!="paused")))return
+                pauseRequest = null
                 val previousAdapterSource=adapterSourceBinding()
                 val changed=stop!=previous||thread!=stoppedThread
                 val selectedReply=stop!=null&&thread!=null&&selectingThread==thread&&threadRequest!=null&&threadBusy
@@ -848,8 +855,15 @@ class NativeDebugger(private val engine: Engine, private val scope: CoroutineSco
                 if(pendingValues[expression]==null||debugStop(event.opt("stop"))!=stoppedGeneration||debugInteger(event.opt("thread"))!=stoppedThread||debugInteger(event.opt("frame"))!=selectedFrame||event.optional("request_id")!=pendingValues[expression])return
                 pendingValues.remove(expression);values = values + (expression to event.getString("value"));variableTree.replace(variableScope(),"eval:$expression",listOf(JSONObject().put("name",expression).put("value",event.getString("value")).put("variables_reference",event.opt("reference"))))
             }
-            "finished", "ended" -> { sessionID?.let{sourceTestOutcome?.invoke(it,kind,if(event.isNull("exit_code"))null else event.optInt("exit_code"))};sourceTestOutcome=null;movement=null;retireThreads(true);status = "finished"; sessionID = null; pausedLine = null; frames = emptyList(); variables = emptyList(); values = emptyMap() }
+            "finished", "ended" -> { pauseRequest=null;supportsPause=false;sessionID?.let{sourceTestOutcome?.invoke(it,kind,if(event.isNull("exit_code"))null else event.optInt("exit_code"))};sourceTestOutcome=null;movement=null;retireThreads(true);status = "finished"; sessionID = null; pausedLine = null; frames = emptyList(); variables = emptyList(); values = emptyMap() }
             "failed" -> {
+                if (event.optString("about") == "pause") {
+                    if (pauseRequest != null && event.optional("request_id") == pauseRequest) {
+                        pauseRequest = null
+                        message = event.optString("message", "The adapter refused Pause.")
+                    }
+                    return
+                }
                 val request=event.optional("request_id");if(request!=null&&adapterSources.refuse(request,event.optString("message")))return;if(request!=null&&sessionID?.let{breakpointModel.refuse(it,request,event.optString("message"))}==true){message="Breakpoint update refused: "+event.optString("message")+" Review the current source before applying again.";return};if(request!=null&&variableTree.refuse(request,event.optString("message")+" Expand again explicitly; the paused stack is retained."))return;val expression=pendingValues.entries.firstOrNull{it.value==request}?.key
                 movement?.takeIf{request==it.request}?.let{old->if(event.optBoolean("scope_retired")){movement=null;retireThreads(true);status="running";variables=emptyList();values=emptyMap();message=event.optString("message")+" Movement resumed execution, but a new pause is not confirmed. Historical frames are readable; positions and evaluation are unavailable. Stop remains available.";return};movement=null;status="paused";stoppedGeneration=old.stop;stoppedThread=old.thread;selectedFrame=old.frame;framesCurrent=old.current;variables=old.variables;threadReading=old.reading;syncVariableTree();message=event.optString("message")+" The move was refused; the prior reported pause is retained. Inspect it before another move.";return}
                 if(request!=null&&request!=threadRequest&&request!=frameRequest&&request!=launchRequest&&expression==null)return
@@ -895,6 +909,13 @@ class NativeDebugger(private val engine: Engine, private val scope: CoroutineSco
         adapterSources.retire("Thread selection requested; captured adapter source is historical.");variableTree.clear();val request=UUID.randomUUID().toString();threadRequest=request;selectingThread=thread;threadBusy=true;threadNotice="Reading the selected thread's paused stack…"
         send(JSONObject().put("op","select_thread").put("session",reading.session).put("thread",thread).put("stop",java.math.BigInteger(reading.stop)).put("request_id",request))
     }
+    fun pause() {
+        val session = sessionID ?: return
+        if (!canPause) return
+        val request = UUID.randomUUID().toString()
+        pauseRequest = request
+        send(JSONObject().put("op", "pause").put("session", session).put("request_id", request))
+    }
     fun step(how: String) {
         val id = sessionID ?: return; if (status != "paused") return
         if(selectingThread!=null){message="Wait for the selected thread's paused stack before stepping, or inspect a reported selection failure.";return}
@@ -913,6 +934,7 @@ class NativeDebugger(private val engine: Engine, private val scope: CoroutineSco
         send(JSONObject().put("op",if(jump)"jump" else "run_to").put("session",session).put("stop",java.math.BigInteger(stop)).put("thread",thread).put("request_id",request).put("source_hash",hash).put("line",line))
     }
     fun stop() {
+        pauseRequest = null
         val id = sessionID ?: run { if (status in listOf("starting", "stopping")) { stopPending = true; status = "stopping"; message = "Stopping as soon as the adapter acknowledges launch…" }; return }
         movement=null;retireThreads();status = "stopping"; pausedLine = null; variables = emptyList(); values = emptyMap(); send(JSONObject().put("op", "stop").put("session", id))
     }
