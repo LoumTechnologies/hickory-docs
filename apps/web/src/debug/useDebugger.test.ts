@@ -109,7 +109,14 @@ describe("the debugger, over the socket", () => {
     const profile = { id: "app-profile", fingerprint: "fixture-profile", name: "Local app" };
     await settle(() => hook.result.current.toggleBreakpoint(25));
     await settle(() => hook.result.current.start("app.py", {}, "old", profile));
-    await settle(() => socket.deliver(STARTED));
+    const capabilities = { ...STARTED.capabilities, function_breakpoints: true };
+    await settle(() => socket.deliver({ ...STARTED, capabilities }));
+    const names = ["Module.Entry"];
+    await settle(() => hook.result.current.functionBreakpoints?.replace(names));
+    const functionRequest = socket.sent.at(-1) as { request_id: string };
+    await settle(() => socket.deliver({
+      ...functionRequest, event: "function_breakpoints", session: "dbg-0", names,
+    }));
     await settle(() => hook.result.current.restart?.());
     expect(hook.result.current.status).toBe("stopping");
     expect(socket.sent.at(-1)).toEqual({ op: "stop", session: "dbg-0" });
@@ -123,9 +130,11 @@ describe("the debugger, over the socket", () => {
     expect(starts[1]).toMatchObject({
       program: "app.py", project: "old", profile: { id: profile.id, fingerprint: profile.fingerprint },
       breakpoints: [{ line: 25 }],
+      function_breakpoints: names,
     });
     expect(starts[1]).not.toMatchObject({ request_id: (starts[0] as { request_id: string }).request_id });
-    await settle(() => socket.deliver({ ...STARTED, session: "dbg-1" }));
+    await settle(() => socket.deliver({ ...STARTED, session: "dbg-1", capabilities, function_breakpoints: names }));
+    expect(hook.result.current.functionBreakpoints?.names).toEqual(names);
     expect(hook.result.current.status).toBe("running");
   });
 

@@ -350,7 +350,7 @@ impl Registry {
         on_build: &mut (dyn FnMut(BuildOutput) + Send),
     ) -> Result<(String, Arc<Live>, Vec<BreakpointStatus>)> {
         self.ensure_session_namespace()?;
-        self.start_captured_with_sources(uri, None, breakpoints, &[], on_build)
+        self.start_captured_with_sources(uri, None, breakpoints, &[], &[], on_build)
             .await
     }
     pub async fn start_captured_with_sources(
@@ -359,6 +359,7 @@ impl Registry {
         requested_program: Option<&str>,
         breakpoints: &[Breakpoint],
         sources: &[hick_dap::SourceBreakpoints],
+        function_breakpoints: &[String],
         on_build: &mut (dyn FnMut(BuildOutput) + Send),
     ) -> Result<(String, Arc<Live>, Vec<BreakpointStatus>)> {
         self.ensure_session_namespace()?;
@@ -390,6 +391,7 @@ impl Registry {
         let program = hick_dap::build(&entry, scratch.path(), scratch.path(), on_build).await?;
         let (session, statuses) = self.start_discovered_session(
             Launch {
+                function_breakpoints: function_breakpoints.to_vec(),
                 transport: adapter.transport,
                 multi_session: adapter.multi_session,
                 adapter_extra: adapter.launch_extra.clone(),
@@ -447,7 +449,7 @@ impl Registry {
         on_build: &mut (dyn FnMut(BuildOutput) + Send),
     ) -> Result<(String, Arc<Live>, Vec<BreakpointStatus>)> {
         self.ensure_session_namespace()?;
-        self.start_at_with_sources(document, breakpoints, program, endpoint, &[], on_build)
+        self.start_at_with_sources(document, breakpoints, program, endpoint, &[], &[], on_build)
             .await
     }
     pub async fn start_at_with_sources(
@@ -457,6 +459,7 @@ impl Registry {
         program: Option<&str>,
         endpoint: &hick_lsp::ProjectEndpoint,
         sources: &[hick_dap::SourceBreakpoints],
+        function_breakpoints: &[String],
         on_build: &mut (dyn FnMut(BuildOutput) + Send),
     ) -> Result<(String, Arc<Live>, Vec<BreakpointStatus>)> {
         self.ensure_session_namespace()?;
@@ -466,7 +469,7 @@ impl Registry {
             // falls back to.
             let root = repository_of(document);
             return self
-                .start_plain_with_sources(document, &root, breakpoints, sources, on_build)
+                .start_plain_with_sources(document, &root, breakpoints, sources, function_breakpoints, on_build)
                 .await;
         }
         let source = std::fs::read_to_string(document)
@@ -521,6 +524,7 @@ impl Registry {
 
         let (session, statuses) = self.start_discovered_session(
             Launch {
+                function_breakpoints: function_breakpoints.to_vec(),
                 transport: adapter.transport,
                 multi_session: adapter.multi_session,
                 adapter_extra: adapter.launch_extra.clone(),
@@ -564,7 +568,7 @@ impl Registry {
         on_build: &mut (dyn FnMut(BuildOutput) + Send),
     ) -> Result<(String, Arc<Live>, Vec<BreakpointStatus>)> {
         self.ensure_session_namespace()?;
-        self.start_plain_with_sources(file, root, breakpoints, &[], on_build)
+        self.start_plain_with_sources(file, root, breakpoints, &[], &[], on_build)
             .await
     }
     pub async fn start_plain_with_sources(
@@ -573,6 +577,7 @@ impl Registry {
         root: &Path,
         breakpoints: &[Breakpoint],
         sources: &[hick_dap::SourceBreakpoints],
+        function_breakpoints: &[String],
         on_build: &mut (dyn FnMut(BuildOutput) + Send),
     ) -> Result<(String, Arc<Live>, Vec<BreakpointStatus>)> {
         self.ensure_session_namespace()?;
@@ -595,6 +600,7 @@ impl Registry {
         };
         let (session, statuses) = self.start_discovered_session(
             Launch {
+                function_breakpoints: function_breakpoints.to_vec(),
                 transport: adapter.transport,
                 multi_session: adapter.multi_session,
                 adapter_extra: adapter.launch_extra.clone(),
@@ -955,6 +961,7 @@ mod tests {
         std::fs::write(&program, "class Test {}").unwrap();
         let mapping = Arc::new(Mapping::identity(&program));
         let launch = Launch {
+            function_breakpoints: Vec::new(),
             adapter: Vec::new(),
             transport: hick_dap::Transport::Stdio,
             adapter_extra: serde_json::json!({}),

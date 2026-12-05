@@ -190,6 +190,7 @@ export type DebugEvent =
       event: "started";
       can_pause?: boolean;
       can_mute_breakpoints?: boolean;
+      function_breakpoints?: string[];
       terminal_id?: string;
       browser_on_listen?: string;
       source_test?:import("../simple/TestSources").SourceTestDebugBinding|null;
@@ -343,11 +344,11 @@ export class DebugClient {
     return Object.fromEntries(Object.entries(sources).map(([source, marks]) => [source, this.enabledBreakpoints(marks)]));
   }
 
-  start(doc: string, breakpoints: DebugBreakpoint[], program?: string, project?: string, sources?: Record<string, DebugBreakpoint[]>, profile?: import("./launchProfiles").LaunchSelection,request_id?:string,source_hash?:string,source_hashes?:Record<string,string>) {
+  start(doc: string, breakpoints: DebugBreakpoint[], program?: string, project?: string, sources?: Record<string, DebugBreakpoint[]>, profile?: import("./launchProfiles").LaunchSelection,request_id?:string,source_hash?:string,source_hashes?:Record<string,string>, functionBreakpoints: string[] = []) {
     // `program` names which generated file to run. A document with two
     // Python files has two answers, and picking the first is right only by
     // accident.
-    this.send({ op: "start", doc, breakpoints: this.enabledBreakpoints(breakpoints), program,source_hash,source_hashes,...(request_id?{request_id}:{}), ...(profile ? {profile:{id:profile.id,fingerprint:profile.fingerprint,...(profile.attach_process ? {attach_process:profile.attach_process} : {})}} : {}), ...(project && project !== "new" ? {project} : {}), ...(sources && Object.keys(sources).length ? {sources: this.enabledSourceBreakpoints(sources)} : {}) });
+    this.send({ op: "start", doc, breakpoints: this.enabledBreakpoints(breakpoints), program,source_hash,source_hashes, ...(functionBreakpoints.length ? { function_breakpoints: functionBreakpoints } : {}),...(request_id?{request_id}:{}), ...(profile ? {profile:{id:profile.id,fingerprint:profile.fingerprint,...(profile.attach_process ? {attach_process:profile.attach_process} : {})}} : {}), ...(project && project !== "new" ? {project} : {}), ...(sources && Object.keys(sources).length ? {sources: this.enabledSourceBreakpoints(sources)} : {}) });
   }
 
   /** A distinct verb prevents an older engine from ignoring test selection. */

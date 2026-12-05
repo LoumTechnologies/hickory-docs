@@ -553,7 +553,7 @@ export function useDebuggerOver(client: DebugClient | null, docPath: string, ini
   const [testEpoch,paintTest]=useState(0);
   function publishTest(session:string,phase:string,exitCode:number|null=null,message:string|null=null){const before=testHistory.current.get(session);if(before){testHistory.current.set(session,{...before,phase,exitCode,message});paintTest(value=>value+1);}}
   function rejectTest(error:Error){const held=pendingTest.current;if(held){pendingTest.current=null;held.reject(error);}}
-  const sourceReadings=useRef(new Map<string,DebugSourceReading>()),sourceReadRequests=useRef(new Map<string,number>()),runProofs=useRef(new Map<string,DebugSourceProof>()),runHashes=useRef(new Map<string,string>()),sourceOperations=useRef(new Map<string,number>()),preparedStart=useRef<{request:string;proofs:Map<string,DebugSourceProof>}|null>(null);
+  const sourceReadings=useRef(new Map<string,DebugSourceReading>()),sourceReadRequests=useRef(new Map<string,number>()),runProofs=useRef(new Map<string,DebugSourceProof>()),runHashes=useRef(new Map<string,string>()),sourceOperations=useRef(new Map<string,number>()),preparedStart=useRef<{request:string;proofs:Map<string,DebugSourceProof>;functions:string[]}|null>(null);
   const [valueTree]=useState(()=>new DebugValueTree()),[treeRevision,paintTree]=useState(0),refreshTree=()=>paintTree(value=>value+1);
   const movement=useRef<{request:string;session:string;scope:{session:string;stop:number;thread:number};frames:Frame[];variables:Variable[];selected:number|null;observation:import("./observations").ObservationScope|null;roots:DebugValueNode[]}|null>(null),refreshTicket=useRef<string|null>(null);
   const [launchNotices,setLaunchNotices]=useState<string[]>([]);
@@ -692,7 +692,12 @@ export function useDebuggerOver(client: DebugClient | null, docPath: string, ini
           setCanPause(event.can_pause === true);
           functionTicket.current = null;
           setFunctionPending(false);
-          setFunctionNames([]);
+          const launch = preparedStart.current;
+          const functions = launch && launch.request === event.request_id ? launch.functions : [];
+          const installed = event.function_breakpoints ?? [];
+          const functionsConfirmed = Array.isArray(installed) && installed.length === functions.length &&
+            functions.every((name, index) => name === installed[index]);
+          setFunctionNames(functionsConfirmed ? functions : []);
           setCanMuteBreakpoints(event.can_mute_breakpoints === true);
           setBreakpointsMuted(false);
           muteTicket.current = null;
@@ -704,6 +709,7 @@ export function useDebuggerOver(client: DebugClient | null, docPath: string, ini
           valueTree.retire();refreshTree();movement.current=null;refreshTicket.current=null;
           threadModel.reset();retireObservationScope();currentFrames.current=[];setFrames([]);setHistoricalFrames([]);holdVariables([]);selectedFrameRef.current=null;setSelectedFrame(null);setPausedLine(null);retireFrameRead();retireEvaluations();refreshThreads();holdStatus("running");
           clearFailure();if(!primaryBound())setMessage("The engine did not confirm the captured primary source hash. Session controls remain available, but source positions and breakpoint effects are unbound.");
+          if (!functionsConfirmed) setMessage("The engine did not confirm function breakpoints for this launch.");
           setExitCode(null);
           // Re-applied to the new session. A standing "stop on uncaught"
           // that quietly stopped applying on the second run would be worse
@@ -973,7 +979,7 @@ export function useDebuggerOver(client: DebugClient | null, docPath: string, ini
   const launchProfile = useRef<import("./launchProfiles").LaunchSelection>();
   const launchContext = useRef(projectContext);
   useEffect(() => { launchContext.current = projectContext; launchProfile.current = undefined; }, [uri, projectContext]);
-  const start=useCallback((program?:string,sources:Record<string,HeldBreakpoint[]>={},selection?:string,profile?:import('./launchProfiles').LaunchSelection,origins:Record<string,CapturedDebugIntent>={},test?:TestPending)=>{
+  const start=useCallback((program?:string,sources:Record<string,HeldBreakpoint[]>={},selection?:string,profile?:import('./launchProfiles').LaunchSelection,origins:Record<string,CapturedDebugIntent>={},test?:TestPending,functions: string[] = [])=>{
     if (!test && !profile && selection === undefined && launchProfile.current?.attach_process) {
       setMessage("Choose the process again in Debug profiles before attaching.");
       return;
@@ -1016,8 +1022,8 @@ export function useDebuggerOver(client: DebugClient | null, docPath: string, ini
       if(!ownerMounted.current||ownerLifetime.current!==lifetime||launchContext.current!==context||launchProfile.current!==chosen||!launches.matches(request_id))return;
       if(test&&(!test.current()||proof.hash!==test.prepared.choice.inputHash||uri!==test.prepared.choice.sourceUri))throw Error('Test-debug source or selection changed during preparation.');
       if(launchAdmission.current?.()===false||[...proofs.values()].some(value=>!value.current()))throw Error('Source ownership changed during debugger preparation. Observe it again.');
-      preparedStart.current={request:request_id,proofs};runHashes.current.clear();runProofs.current.clear();repaintBreakpoints();sessionRef.current=null;if(previous)client.stop(previous);
-      if(test){test.sent=true;client.startTest(uri,root?.marks??[],sets,request_id,proof.hash,hashes,test.prepared.choice.request);}else client.start(uri,root?.marks??[],program,context,sets,chosen,request_id,proof.hash,hashes);
+      preparedStart.current={request:request_id,proofs,functions};runHashes.current.clear();runProofs.current.clear();repaintBreakpoints();sessionRef.current=null;if(previous)client.stop(previous);
+      if(test){test.sent=true;client.startTest(uri,root?.marks??[],sets,request_id,proof.hash,hashes,test.prepared.choice.request);}else client.start(uri,root?.marks??[],program,context,sets,chosen,request_id,proof.hash,hashes,functions);
     }).catch(error=>{if(!ownerMounted.current||!launches.matches(request_id))return;launches.retire();holdStatus('failed');setMessage(error instanceof Error?error.message:String(error));rejectTest(error instanceof Error?error:Error(String(error)));});
   },[client,uri,projectContext]);
 
@@ -1058,9 +1064,9 @@ export function useDebuggerOver(client: DebugClient | null, docPath: string, ini
     stopSession({ session, launch: () => {
       if (!ownerMounted.current || ownerLifetime.current !== lifetime
           || context !== launchContext.current || profile !== launchProfile.current) return;
-      start(program ?? undefined, {}, context, profile);
+      start(program ?? undefined, {}, context, profile, {}, undefined, functionNames);
     } });
-  }, [client, program, start, stopSession]);
+  }, [client, program, start, stopSession, functionNames]);
 
   function moveDebug(kind:Step|'jump'|'run_to'|'smart_step',line?:number, force = false,
     selection?: { request_id: string; target: number }) {
@@ -1504,7 +1510,14 @@ describe("the debugger, over the socket", () => {
     const profile = { id: "app-profile", fingerprint: "fixture-profile", name: "Local app" };
     await settle(() => hook.result.current.toggleBreakpoint(25));
     await settle(() => hook.result.current.start("app.py", {}, "old", profile));
-    await settle(() => socket.deliver(STARTED));
+    const capabilities = { ...STARTED.capabilities, function_breakpoints: true };
+    await settle(() => socket.deliver({ ...STARTED, capabilities }));
+    const names = ["Module.Entry"];
+    await settle(() => hook.result.current.functionBreakpoints?.replace(names));
+    const functionRequest = socket.sent.at(-1) as { request_id: string };
+    await settle(() => socket.deliver({
+      ...functionRequest, event: "function_breakpoints", session: "dbg-0", names,
+    }));
     await settle(() => hook.result.current.restart?.());
     expect(hook.result.current.status).toBe("stopping");
     expect(socket.sent.at(-1)).toEqual({ op: "stop", session: "dbg-0" });
@@ -1518,9 +1531,11 @@ describe("the debugger, over the socket", () => {
     expect(starts[1]).toMatchObject({
       program: "app.py", project: "old", profile: { id: profile.id, fingerprint: profile.fingerprint },
       breakpoints: [{ line: 25 }],
+      function_breakpoints: names,
     });
     expect(starts[1]).not.toMatchObject({ request_id: (starts[0] as { request_id: string }).request_id });
-    await settle(() => socket.deliver({ ...STARTED, session: "dbg-1" }));
+    await settle(() => socket.deliver({ ...STARTED, session: "dbg-1", capabilities, function_breakpoints: names }));
+    expect(hook.result.current.functionBreakpoints?.names).toEqual(names);
     expect(hook.result.current.status).toBe("running");
   });
 

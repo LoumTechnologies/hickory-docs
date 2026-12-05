@@ -102,6 +102,7 @@ async fn a_breakpoint_on_a_javascript_document_line_stops() {
     }];
     let (session, statuses) = Session::start(
         Launch {
+            function_breakpoints: Vec::new(),
             transport: adapter.transport,
             multi_session: adapter.multi_session,
             adapter_extra: adapter.launch_extra.clone(),

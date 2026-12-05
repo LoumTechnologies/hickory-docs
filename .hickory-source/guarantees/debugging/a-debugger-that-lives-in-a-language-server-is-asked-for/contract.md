@@ -232,6 +232,7 @@ async fn a_breakpoint_on_a_java_document_line_stops_in_the_jvm() {
     }];
     let (session, statuses) = Session::start(
         Launch {
+            function_breakpoints: Vec::new(),
             // Nothing is spawned: the port came from the language server.
             transport: hick_dap::Transport::Attached(prepared.port),
             multi_session: false,

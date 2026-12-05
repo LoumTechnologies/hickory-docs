@@ -155,6 +155,8 @@ fn have(program: &str) -> bool {
 
 The live test also runs toward a conditional breakpoint in the Markdown document. It observes an intervening breakpoint, continues through the restored conditional target, and then runs to the target during the program’s second call. Force Step Over skips a breakpoint inside the third call and restores it before the fourth call.
 
+The launch installs a function breakpoint on the entry method before configuration completes. The first pause witnesses that the program can stop at a named method before a line breakpoint later in the program.
+
 A final resume clears the source breakpoints and stops at a named method through the adapter’s function breakpoint request. Inspecting the argument distinguishes that stop from the earlier calls.
 
 <storycode:copy id="f-095fece59d06-a_breakpoint_on_a_csharp_document_line_stops_inside_the_assembly">
@@ -205,6 +207,7 @@ async fn a_breakpoint_on_a_csharp_document_line_stops_inside_the_assembly() {
     }];
     let (session, statuses) = Session::start(
         Launch {
+            function_breakpoints: vec!["Program.Main".into()],
             transport: adapter.transport,
             multi_session: adapter.multi_session,
             adapter_extra: adapter.launch_extra.clone(),
@@ -239,6 +242,12 @@ async fn a_breakpoint_on_a_csharp_document_line_stops_inside_the_assembly() {
         "netcoredbg confirmed at set time — if this now happens, the promotion \
          below is dead code rather than the fix: {statuses:?}"
     );
+
+    let entry = session.wait_for_stop(Duration::from_secs(10)).await.unwrap().expect("entry method breakpoint stopped");
+    let stack = session.stack(entry.thread_id).await.unwrap();
+    assert!(stack[0].name.contains("Main"), "{stack:?}");
+    session.set_function_breakpoints(&[]).await.unwrap();
+    session.step(hick_dap::Step::Continue, entry.thread_id, None).await.unwrap();
 
     let stopped = session
         .wait_for_stop(Duration::from_secs(60))

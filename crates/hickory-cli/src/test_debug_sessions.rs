@@ -152,6 +152,7 @@ pub(crate) async fn start_test_with_sources(
         plan.title, plan.framework
     )));
     let runtime = Launch {
+        function_breakpoints: Vec::new(),
         adapter: adapter.command,
         transport: adapter.transport,
         adapter_extra: adapter.launch_extra,

@@ -659,6 +659,7 @@ while True:
             std::time::Duration::from_secs(5),
             Session::start(
                 Launch {
+                    function_breakpoints: Vec::new(),
                     transport: crate::Transport::Stdio,
                     multi_session: false,
                     adapter_extra: json!({}),

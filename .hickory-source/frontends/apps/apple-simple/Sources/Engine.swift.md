@@ -1755,7 +1755,7 @@ Keep renderer handles out of the runtime model. It retains exact source relation
     func launch(_ profile: NativeDebugProfile) {
         launch(profile, restarting: false)
     }
-    private func launch(_ profile: NativeDebugProfile, restarting: Bool) {
+    private func launch(_ profile: NativeDebugProfile, restarting: Bool, functions: [String] = []) {
         guard let catalog else{message="Resolve a current scoped launch profile before Debug. No Start command was sent.";return}
         guard compatibleDebugger(catalog) else{return}
         let selected = restarting ? retainedProgramProfile : profiles.first {
@@ -1773,6 +1773,7 @@ Keep renderer handles out of the runtime model. It retains exact source relation
         var request: [String: Any] = ["op": "start", "request_id":launch,"doc": nativeDebugURI(owner), "breakpoints": breakpoints[owner] ?? [],
             "profile": ["id": profile.id, "fingerprint": catalog.fingerprint]]
         if let launchProgram,attachReading==nil { request["program"] = launchProgram }
+        if !functions.isEmpty { request["function_breakpoints"] = functions }
         appendLaunchBreakpoints(launch,to:&request)
         send(request)
     }
@@ -1940,6 +1941,7 @@ Session, launch, stopped generation, thread, selected frame and latest request i
             pauseRequest = nil
             supportsPause = event["can_pause"] as? Bool == true
             resetBreakpointSession()
+            functionBreakpointNames = event["function_breakpoints"] as? [String] ?? []
             supportsBreakpointMute = attachReading == nil && event["can_mute_breakpoints"] as? Bool == true
             sessionID = event["session"] as? String; capabilities = event["capabilities"] as? [String: Any] ?? [:]; status = "running"
             retainedSessionID=sessionID
@@ -2004,6 +2006,7 @@ Session, launch, stopped generation, thread, selected frame and latest request i
             breakpointsMuted = muted
         case "finished", "ended":
             let restart = restartSession != nil && restartSession == sessionID ? retainedProgramProfile : nil
+            let functions = functionBreakpointNames
             restartSession = nil
             if let session=sessionID{testOutcomes.removeValue(forKey:session)?(session,kind=="finished" ? "process finished":"debugger ended / process verdict uncollected",nativeDebugID(event["exit_code"]))}
             releaseOwnedRecordedCapture()
@@ -2013,7 +2016,7 @@ Session, launch, stopped generation, thread, selected frame and latest request i
                 receiver?.cancel(); receiver = nil
                 sender?.cancel(); sender = nil
                 socket?.cancel(with: .normalClosure, reason: nil); socket = nil
-                launch(restart, restarting: true)
+                launch(restart, restarting: true, functions: functions)
             }
         case "failed":
             if event["about"] as? String == "function_breakpoints" {

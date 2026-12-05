@@ -91,7 +91,9 @@ class NativeDebugAttachTest {
    val start = starts().last()
    debug.receive(JSONObject().put("event", "started").put("doc", start.getString("doc"))
        .put("request_id", start.getString("request_id")).put("session", session)
-       .put("source_hash", start.getString("source_hash")).put("can_mute_breakpoints", true))
+       .put("source_hash", start.getString("source_hash")).put("can_mute_breakpoints", true)
+       .put("capabilities", JSONObject().put("function_breakpoints", true))
+       .put("function_breakpoints", start.optJSONArray("function_breakpoints") ?: JSONArray()))
   }
   fun ended(session: String) = debug.receive(JSONObject().put("event", "ended").put("session", session))
   try {
@@ -99,6 +101,11 @@ class NativeDebugAttachTest {
    debug.prepare(buffer, program = "main.py", chooseProfile = true)
    debug.launch(debug.profiles.single())
    started("first")
+   val functions = listOf("Module.Entry")
+   debug.replaceFunctionBreakpoints(functions)
+   val pendingFunction = sent.last()
+   debug.receive(JSONObject().put("event", "function_breakpoints").put("session", "first")
+       .put("request_id", pendingFunction.getString("request_id")).put("names", JSONArray(functions)))
    assertTrue(debug.canMuteBreakpoints)
    debug.toggleBreakpointMute()
    debug.toggleBreakpointMute()
@@ -125,7 +132,9 @@ class NativeDebugAttachTest {
     assertEquals(key,first.get(key).toString(),replacement.get(key).toString())
    }
    assertNotEquals(first.getString("request_id"), replacement.getString("request_id"))
+   assertEquals("Module.Entry", replacement.getJSONArray("function_breakpoints").getString(0))
    started("replacement")
+   assertEquals(functions, debug.functionBreakpointNames)
    assertFalse(debug.breakpointsMuted)
    debug.restart()
    debug.stop()

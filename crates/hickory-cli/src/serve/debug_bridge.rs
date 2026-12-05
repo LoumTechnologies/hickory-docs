@@ -377,6 +377,7 @@ async fn handle_inner(
                 doc: value.doc,
                 request_id: Some(value.request_id),
                 breakpoints: value.breakpoints,
+                function_breakpoints: Vec::new(),
                 program: None,
                 project: None,
                 profile: None,
@@ -468,6 +469,7 @@ async fn handle_inner(
             sources,
             source_hash,
             source_hashes,
+            function_breakpoints,
             source_test: _,
         } => {
             let launch_request = intent_ticket(request_id.as_deref())
@@ -557,12 +559,12 @@ async fn handle_inner(
                     )
                     .map_err(|e| (None, e))?;
                 registry
-                    .start_profile(context, &profile, &[], &sources, &mut on_build)
+                    .start_profile(context, &profile, &[], &sources, &function_breakpoints, &mut on_build)
                     .await
             } else if doc.starts_with("hick-project:///") {
                 let uri = tower_lsp::lsp_types::Url::parse(&doc).map_err(|e| (None, e.into()))?;
                 registry
-                    .start_captured_with_sources(&uri, program.as_deref(), &[], &sources, &mut on_build)
+                    .start_captured_with_sources(&uri, program.as_deref(), &[], &sources, &function_breakpoints, &mut on_build)
                     .await
             } else if crate::debug_sessions::is_document(&path) {
                 registry
@@ -572,12 +574,13 @@ async fn handle_inner(
                         program.as_deref(),
                         &endpoint,
                         &sources,
+                        &function_breakpoints,
                         &mut on_build,
                     )
                     .await
             } else {
                 registry
-                    .start_plain_with_sources(&path, root, &[], &sources, &mut on_build)
+                    .start_plain_with_sources(&path, root, &[], &sources, &function_breakpoints, &mut on_build)
                     .await
             };
             let (session, live, statuses) = started.map_err(|e| (None, e))?;
@@ -610,6 +613,7 @@ async fn handle_inner(
                 capabilities: live.session.capabilities().clone(),
                 can_pause: true,
                 can_mute_breakpoints: live.session.can_mute_breakpoints(),
+                function_breakpoints,
                 source_hash: live.session.primary_source_hash(),
                 terminal_id: live.session.terminal_id().map(str::to_owned),
                 browser_on_listen: live.browser_on_listen.clone(),

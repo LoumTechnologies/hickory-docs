@@ -267,7 +267,7 @@ async fn process_attach_refuses_stale_discovery_before_starting_an_adapter() {
         }),
     };
     let mut output = Vec::new();
-    let result = registry.start_profile(context, &selection, &[], &[], &mut |line| output.push(line)).await;
+    let result = registry.start_profile(context, &selection, &[], &[], &[], &mut |line| output.push(line)).await;
     assert!(matches!(result, Err(error) if error.to_string().contains("Refresh the list")));
     assert!(output.is_empty());
 }

@@ -81,6 +81,7 @@ async fn pause_interrupts_the_active_start_wait_and_reports_an_adapter_stop() {
     let doc = "hick:///app.py";
     let context = registry.launch_context(root.path(), doc, "new", None).unwrap();
     let start = Request::Start {
+        function_breakpoints: Vec::new(),
         doc: doc.into(), request_id: Some("start-attached".into()), breakpoints: vec![],
         program: None, project: None, sources: Default::default(), source_test: None,
         source_hash: Some(super::super::source_tests::digest(source.as_bytes())), source_hashes: Default::default(),
@@ -145,6 +146,7 @@ async fn real_adapter_relocation_and_stale_actions_share_the_reading() {
         &registry,
         dir.path(),
         Request::Start {
+            function_breakpoints: Vec::new(),
             request_id: Some("reading-start".into()),
             source_hash: Some(super::super::source_tests::digest(source.as_bytes())),
             source_hashes: Default::default(),
@@ -274,6 +276,7 @@ async fn a_failed_build_reaches_the_client_before_the_failure() {
         &registry,
         dir.path(),
         Request::Start {
+            function_breakpoints: Vec::new(),
             request_id: Some("failure-start".into()),
             source_hash: Some(super::super::source_tests::digest(
                 &std::fs::read(dir.path().join("a.md")).unwrap(),
@@ -1119,6 +1122,7 @@ while line := sys.stdin.buffer.readline():
 "#;
     let (session, _) = Session::start_with_sources(
         Launch {
+            function_breakpoints: Vec::new(),
             adapter: vec![
                 "python3".into(), "-u".into(), "-c".into(), adapter.into(),
                 trace.to_string_lossy().into_owned(), path.to_string_lossy().into_owned(),

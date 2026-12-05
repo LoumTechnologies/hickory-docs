@@ -16,6 +16,8 @@ pub enum Request {
         request_id: Option<String>,
         #[serde(default)]
         breakpoints: Vec<Breakpoint>,
+        #[serde(default)]
+        function_breakpoints: Vec<String>,
         /// Which generated file to run. Omitted means "the first one that can
         /// be debugged", which is only ever right by accident once a document
         /// generates two.
@@ -304,6 +306,8 @@ pub enum Response {
         capabilities: hick_dap::Capabilities,
         can_pause: bool,
         can_mute_breakpoints: bool,
+        #[serde(skip_serializing_if = "Vec::is_empty")]
+        function_breakpoints: Vec<String>,
         breakpoints: Vec<hick_dap::BreakpointStatus>,
         source_hash: Option<String>,
         #[serde(skip_serializing_if = "Option::is_none")]

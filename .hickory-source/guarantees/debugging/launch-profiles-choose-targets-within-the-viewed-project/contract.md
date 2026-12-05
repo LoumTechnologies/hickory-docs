@@ -1208,6 +1208,7 @@ impl Registry {
         selection: &ProfileSelection,
         breakpoints: &[Breakpoint],
         sources: &[hick_dap::SourceBreakpoints],
+        function_breakpoints: &[String],
         on_build: &mut (dyn FnMut(BuildOutput) + Send),
     ) -> Result<(String, Arc<Live>, Vec<BreakpointStatus>)> {
         self.ensure_session_namespace()?;
@@ -1218,6 +1219,7 @@ impl Registry {
             profile.definition.name
         );
         if let Some(attach) = &profile.definition.attach {
+            anyhow::ensure!(function_breakpoints.is_empty(), "Function breakpoints at launch require an owned program");
             // External sessions own neither a program nor a captured source revision.
             let mapping = Arc::new(context.mapping(&context.root)?);
             let session = match attach {
@@ -1344,6 +1346,7 @@ impl Registry {
         let mapping = context.mapping(&root)?;
         let (session, statuses) = self.start_discovered_session(
             Launch {
+                function_breakpoints: function_breakpoints.to_vec(),
                 transport: adapter.transport,
                 multi_session: adapter.multi_session,
                 adapter_extra: adapter.launch_extra.clone(),
@@ -3301,7 +3304,7 @@ async fn process_attach_refuses_stale_discovery_before_starting_an_adapter() {
         }),
     };
     let mut output = Vec::new();
-    let result = registry.start_profile(context, &selection, &[], &[], &mut |line| output.push(line)).await;
+    let result = registry.start_profile(context, &selection, &[], &[], &[], &mut |line| output.push(line)).await;
     assert!(matches!(result, Err(error) if error.to_string().contains("Refresh the list")));
     assert!(output.is_empty());
 }
