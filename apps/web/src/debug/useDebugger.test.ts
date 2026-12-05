@@ -104,6 +104,44 @@ describe("the debugger, over the socket", () => {
     await settle(()=>hook.result.current.setSourceBreakpoints('hick:///helpers.py',[{line:25,state:'pending',condition:'x > 2'}]));expect(socket.sent.at(-1)).toMatchObject({op:'source_breakpoints',source:'hick:///helpers.py',source_hash:start.source_hashes['hick:///helpers.py'],breakpoints:[{line:25,condition:'x > 2'}]});
   });
 
+  it("restarts the owned launch after Stop is confirmed, with its profile and current breakpoints", async () => {
+    const { socket, hook } = open();
+    const profile = { id: "app-profile", fingerprint: "fixture-profile", name: "Local app" };
+    await settle(() => hook.result.current.toggleBreakpoint(25));
+    await settle(() => hook.result.current.start("app.py", {}, "old", profile));
+    await settle(() => socket.deliver(STARTED));
+    await settle(() => hook.result.current.restart?.());
+    expect(hook.result.current.status).toBe("stopping");
+    expect(socket.sent.at(-1)).toEqual({ op: "stop", session: "dbg-0" });
+    expect(socket.sent.filter(item => (item as { op: string }).op === "start")).toHaveLength(1);
+    await settle(() => socket.deliver({ event: "ended", session: "another-session" }));
+    expect(hook.result.current.status).toBe("stopping");
+
+    await settle(() => socket.deliver({ event: "ended", session: "dbg-0" }));
+    const starts = socket.sent.filter(item => (item as { op: string }).op === "start");
+    expect(starts).toHaveLength(2);
+    expect(starts[1]).toMatchObject({
+      program: "app.py", project: "old", profile: { id: profile.id, fingerprint: profile.fingerprint },
+      breakpoints: [{ line: 25 }],
+    });
+    expect(starts[1]).not.toMatchObject({ request_id: (starts[0] as { request_id: string }).request_id });
+    await settle(() => socket.deliver({ ...STARTED, session: "dbg-1" }));
+    expect(hook.result.current.status).toBe("running");
+  });
+
+  it("cancels a pending restart when Stop is requested again", async () => {
+    const { socket, hook } = open();
+    await settle(() => hook.result.current.start("app.py"));
+    await settle(() => socket.deliver(STARTED));
+    await settle(() => hook.result.current.restart?.());
+    await settle(() => socket.deliver(STOPPED));
+    expect(hook.result.current.status).toBe("stopping");
+    await settle(() => hook.result.current.stop());
+    await settle(() => socket.deliver({ event: "ended", session: "dbg-0" }));
+    expect(hook.result.current.status).toBe("idle");
+    expect(socket.sent.filter(item => (item as { op: string }).op === "start")).toHaveLength(1);
+  });
+
   it("leaves 'starting' when the engine answers", async () => {
     const { socket, hook } = open();
     await settle(() => hook.result.current.start());

@@ -186,7 +186,7 @@ export function ComparisonTools({path,source,view,children}: {path:string;source
         if(frame.source?.startsWith('hick-project:///')&&frame.source!==uri)void openCapturedCode({uri:frame.source,range:{start:{line:frame.source_line??0,character:0},end:{line:frame.source_line??0,character:0}}},source.debugOwner??uri,captured.current,bound).catch(error=>setError(String(error)));
         else if(bound&&captured.current()&&view&&frame.line!==null&&frame.line!==undefined)revealLine(view,frame.line);
         if(!bound)setError('Captured file remains readable; this frame has no confirmed source position.');
-      }} onStep={debug.step} onStart={()=>launch()} onStop={debug.stop} onPause={debug.pause} pausePending={debug.pausePending}
+      }} onStep={debug.step} onStart={()=>launch()} onStop={debug.stop} onRestart={debug.restart} onPause={debug.pause} pausePending={debug.pausePending}
       onRunTo={debug.runTo} onJumpTo={debug.jumpTo} onJumpHere={()=> {if(view && exact) debug.jumpTo(view.state.doc.lineAt(view.state.selection.main.head).number-1);}}
       onAddWatch={()=>{void prompt.askText("Expression to watch:", "", { agent: true }).then(expression=>{if(expression)debug.addWatch(expression);});}}
       onToggleExceptionFilter={debug.toggleExceptionFilter} onRemoveWatch={debug.removeWatch}

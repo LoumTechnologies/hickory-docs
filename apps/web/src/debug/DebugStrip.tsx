@@ -250,6 +250,7 @@ export interface DebugStripProps {
   /** Start a new session over the same file — the re-run after "finished". */
   onStart: () => void;
   onStop: () => void;
+  onRestart?: () => void;
   onPause?: () => void;
   pausePending?: boolean;
   /** Ask the person for an expression to watch (the strip's "+ watch"). */
@@ -358,6 +359,11 @@ export function DebugStrip(props: DebugStripProps) {
       {/* The stepping verbs, only while there is a program to step: after
           the end there is nothing they could act on, and a row of disabled
           buttons next to "finished" reads as a session that still exists. */}
+      {props.onRestart && (status === "running" || paused) && (
+        <IconButton glyph="↻" label="Restart debugger"
+          hint="Stop and relaunch the selected program with its breakpoints"
+          onClick={props.onRestart} />
+      )}
       {status === "running" && props.onPause && (
         <IconButton glyph="Ⅱ" label={props.pausePending ? "Pausing" : "Pause"}
           hint="Pause the running program to inspect its stack"

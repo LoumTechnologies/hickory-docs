@@ -78,6 +78,8 @@ export function useDebugActions(path: string, debug: DebugSession, epoch: () => 
   add("start", "Debug saved program", { program: text }, () => fresh() && ["idle", "finished", "failed"].includes(debug.status), async args => { debug.start(String(args.program) || undefined); return requested(); });
   if (debug.pause) add("pause", "Pause debugger", {}, () => fresh() && debug.status === "running" && !debug.pausePending,
     async () => { debug.pause?.(); return requested(); });
+  if (debug.restart) add("restart", "Restart debugger", {}, () => fresh() && ["running", "paused"].includes(debug.status),
+    async () => { debug.restart?.(); return requested(); });
   add("stop", "Stop debugger", {}, () => fresh() && debug.status !== "idle", async () => { debug.stop(); return requested(); });
   for (const [how, label] of [["continue", "Continue"], ["over", "Step over"], ["in", "Step into"], ["out", "Step out"], ["back", "Reverse step"], ["drop_frame", "Restart frame"]] as [Step, string][]) {
     add(how, label, {}, () => positionReady() && (how !== "back" || !!debug.capabilities?.step_back) && (how !== "drop_frame" || !!debug.capabilities?.restart_frame), async () => { debug.step(how); return requested(); });

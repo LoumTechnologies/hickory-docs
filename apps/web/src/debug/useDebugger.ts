@@ -123,6 +123,7 @@ export interface DebugSession {
   start(program?: string, sources?: Record<string, HeldBreakpoint[]>, project?: string, profile?: import("./launchProfiles").LaunchSelection,origins?:Record<string,CapturedDebugIntent>): void;
   replaceBreakpoints(breakpoints: HeldBreakpoint[],provenance?:string): void;
   stop(): void;
+  restart?(): void;
   pause?(): void;
   pausePending?: boolean;
   step(how: Step): void;
@@ -396,6 +397,8 @@ export function useDebuggerOver(client: DebugClient | null, docPath: string, ini
   const [exitCode, setExitCode] = useState<number | null>(null);
   const [buildOutput, setBuildOutput] = useState<TranscriptEvent[]>([]);
 
+  // A restart may launch only after the engine has reaped this exact session.
+  const pendingRestart = useRef<{ session: string; launch: () => void } | null>(null);
   const sessionRef = useRef<string | null>(null);
   // The status as of right now, for callbacks that must not close over a
   // stale one — a breakpoint toggled a moment after the program ended would
@@ -455,6 +458,8 @@ export function useDebuggerOver(client: DebugClient | null, docPath: string, ini
       }
       if(event.event==='failed'&&event.request_id&&canceledTestRequests.current.delete(event.request_id)){if(!canceledTestRequests.current.size&&!testCleanup.current.size&&!sessionRef.current&&!launches.current){holdStatus('idle');setMessage('Canceled test-debug Start was refused; no session was adopted.');}return;}
       if (!eventIsOurs(event, uri, sessionRef.current)) return;
+      if (pendingRestart.current && "session" in event && event.session === pendingRestart.current.session
+          && event.event !== "ended" && event.event !== "finished" && event.event !== "failed") return;
       if(event.event==="test_preparing"){
         const test=pendingTest.current;
         if(!test?.sent||test.preparing||!launches.matches(event.request_id)||test.request!==event.request_id||
@@ -473,6 +478,12 @@ export function useDebuggerOver(client: DebugClient | null, docPath: string, ini
       }
       eventEpoch.current++;
       renderEventEpoch(eventEpoch.current);
+      const finishRestart = (session: string) => {
+        const pending = pendingRestart.current;
+        if (pending?.session !== session) return;
+        pendingRestart.current = null;
+        pending.launch();
+      };
       switch (event.event) {
         case "reading": {
           const key=observationKey(event.reading.scope);pendingReadings.current.set(key,event.reading);while(pendingReadings.current.size>16)pendingReadings.current.delete(pendingReadings.current.keys().next().value!);
@@ -592,6 +603,7 @@ export function useDebuggerOver(client: DebugClient | null, docPath: string, ini
           // The expressions survive — they are for the next run — but their
           // values belonged to a process that no longer exists.
           setWatches((current) => current.map((watch) => ({ ...watch, value: null })));
+          finishRestart(event.session);
           break;
         case "ended":
           publishTest(event.session,"stopped");
@@ -605,6 +617,7 @@ export function useDebuggerOver(client: DebugClient | null, docPath: string, ini
           holdVariables([]);
           setCapabilities(null);
           setWatches((current) => current.map((watch) => ({ ...watch, value: null })));
+          finishRestart(event.session);
           break;
         case "failed": {
           if(event.about==="pause"){
@@ -666,7 +679,7 @@ export function useDebuggerOver(client: DebugClient | null, docPath: string, ini
   useEffect(() => {
     ownerMounted.current=true;ownerLifetime.current++;
     return () => {
-      ownerMounted.current=false;ownerLifetime.current++;adapterSource.retire();rejectTest(Error("Debugger owner closed before test admission."));movement.current=null;refreshTicket.current=null;valueTree.retire();scopeRef.current=null;pendingReadings.current.clear();launches.retire();const session=sessionRef.current;sessionRef.current=null;statusRef.current="idle";currentFrames.current=[];frameRead.current=null;evaluationRequests.current.clear();latestEvaluation.current.clear();for(const resolve of pendingValues.current.values())resolve(null);pendingValues.current.clear();
+      ownerMounted.current=false;ownerLifetime.current++;pendingRestart.current=null;adapterSource.retire();rejectTest(Error("Debugger owner closed before test admission."));movement.current=null;refreshTicket.current=null;valueTree.retire();scopeRef.current=null;pendingReadings.current.clear();launches.retire();const session=sessionRef.current;sessionRef.current=null;statusRef.current="idle";currentFrames.current=[];frameRead.current=null;evaluationRequests.current.clear();latestEvaluation.current.clear();for(const resolve of pendingValues.current.values())resolve(null);pendingValues.current.clear();
       if (client && session) client.stop(session);
     };
   }, [client,uri]);
@@ -717,6 +730,7 @@ export function useDebuggerOver(client: DebugClient | null, docPath: string, ini
     if(!test&&testIntent.current){setMessage('This debugger retains a test selection. Release that context in Debug options before ordinary program Debug, or prepare a fresh test Debug choice.');return;}
     if(test&&(!test.current()||['starting','running','paused','unconfirmed','stopping'].includes(statusRef.current))){test.reject(Error('The source changed or this editor already owns an active debugger. No test launch was sent.'));return;}
     if(!client){test?.reject(Error('Debugger transport unavailable.'));return;}if(launchAdmission.current?.()===false){setMessage('This source address is no longer owned by this editor. Existing controls still address its captured launch.');test?.reject(Error('Test source ownership changed.'));return;}
+    pendingRestart.current = null;
     const previous=sessionRef.current,request_id=launches.begin(),lifetime=ownerLifetime.current;launchContext.current=selection??launchContext.current;launchProfile.current=profile??(selection!==undefined?undefined:launchProfile.current);
     if(test){testContext.current=null;testIntent.current=test.prepared;test.request=request_id;pendingTest.current=test;launchContext.current='new';launchProfile.current=undefined;}
     const context=launchContext.current,chosen=launchProfile.current;threadModel.clear();retireObservationScope();retireFrameRead();retireEvaluations();valueTree.retire();refreshTree();refreshThreads();holdStatus('starting');clearFailure();setProgram(program??null);setLaunchTarget(test?.prepared.plan.name??chosen?.name??null);
@@ -762,7 +776,8 @@ export function useDebuggerOver(client: DebugClient | null, docPath: string, ini
   const cancelSourceTestStart=useCallback((prepared:PreparedSourceTestDebug)=>{const held=pendingTest.current;if(!held||held.prepared!==prepared)return;pendingTest.current=null;launches.retire();client?.cancelStart(uri);held.reject(Error(held.sent?'Test-debug admission canceled after dispatch; the owned late session will be stopped without adoption.':'Test-debug preparation canceled; no Start was sent.'));if(held.sent&&held.request){canceledTestRequests.current.add(held.request);holdStatus('unconfirmed');setMessage('Canceled test-debug request awaits its owned session cleanup.');}else {if(!testContext.current)testIntent.current=null;holdStatus('idle');paintTest(value=>value+1);}},[client,uri]);
   const releaseSourceTest=useCallback(()=>{if(['starting','running','paused','unconfirmed','stopping'].includes(statusRef.current))return;testContext.current=null;testIntent.current=null;paintTest(value=>value+1);},[]);
 
-  const stop = useCallback(() => {
+  const stopSession = useCallback((restart?: { session: string; launch: () => void }) => {
+    pendingRestart.current = restart ?? null;
     if(pendingTest.current){cancelSourceTestStart(pendingTest.current.prepared);return;}
     if(!sessionRef.current&&(canceledTestRequests.current.size||testCleanup.current.size)){for(const owned of testCleanup.current)client?.stop(owned);client?.cancelStart(uri);holdStatus(testCleanup.current.size?'stopping':'unconfirmed');setMessage('Waiting for positively owned test-debug cleanup; no current process or test verdict was adopted.');return;}
     launches.retire();movement.current=null;refreshTicket.current=null;
@@ -780,6 +795,21 @@ export function useDebuggerOver(client: DebugClient | null, docPath: string, ini
     setCapabilities(null);
     setExitCode(null);
   }, [client, uri,cancelSourceTestStart]);
+
+  const stop = useCallback(() => stopSession(), [stopSession]);
+  const restart = useCallback(() => {
+    const session = sessionRef.current;
+    const profile = launchProfile.current;
+    if (!client || !session || !["paused", "running"].includes(statusRef.current)
+        || testIntent.current || profile?.attach_process || launchAdmission.current?.() === false) return;
+    const context = launchContext.current;
+    const lifetime = ownerLifetime.current;
+    stopSession({ session, launch: () => {
+      if (!ownerMounted.current || ownerLifetime.current !== lifetime
+          || context !== launchContext.current || profile !== launchProfile.current) return;
+      start(program ?? undefined, {}, context, profile);
+    } });
+  }, [client, program, start, stopSession]);
 
   function moveDebug(kind:Step|'jump'|'run_to',line?:number){
     const session=sessionRef.current,scope=threadModel.scope;if(!client||!session||statusRef.current!=='paused'||!scope||threadModel.selecting||movement.current)return;
@@ -961,6 +991,8 @@ export function useDebuggerOver(client: DebugClient | null, docPath: string, ini
       exceptionFilters,
       start,
       stop,
+      restart: !launchProfile.current?.attach_process && !testIntent.current
+        && (status === "paused" || status === "running") ? restart : undefined,
       pause: canPause ? pause : undefined,
       pausePending,
       step,
@@ -998,7 +1030,7 @@ export function useDebuggerOver(client: DebugClient | null, docPath: string, ini
       watches,
       exceptionFilters,
       start,
-      stop,
+      stop, restart,
       canPause, pause, pausePending,
       step,
       jumpTo,

@@ -157,6 +157,15 @@ describe("the strip on the debugged block", () => {
     expect(onSelectFrame).toHaveBeenCalledWith(3);
   });
 
+  it("offers Restart only for an active launch with a restart handler", () => {
+    const onRestart = vi.fn();
+    const { rerender } = render(<DebugStrip {...base({ onRestart })} />);
+    fireEvent.click(screen.getByRole("button", { name: "Restart debugger" }));
+    expect(onRestart).toHaveBeenCalledOnce();
+    rerender(<DebugStrip {...base({ onRestart, status: "stopping" })} />);
+    expect(screen.queryByRole("button", { name: "Restart debugger" })).toBeNull();
+  });
+
   it("steps on F10 while paused, and never while running", () => {
     const onStep = vi.fn();
     const { rerender } = render(<DebugStrip {...base({ onStep })} />);

@@ -233,6 +233,7 @@ impl Live {
 #[derive(Default)]
 pub struct Registry {
     sessions: Mutex<HashMap<String, Arc<Live>>>,
+    reaping: Arc<Mutex<HashMap<String, tokio::sync::watch::Receiver<()>>>>,
     next_id: AtomicU64,
     session_namespace: std::sync::OnceLock<Result<String, String>>,
     projects: Arc<hick_lsp::ProjectContexts>,
@@ -270,6 +271,18 @@ impl Registry {
 #[cfg(test)]
 mod session_identity_tests {
     use super::*;
+    #[tokio::test]
+    async fn a_concurrent_reaper_waits_for_the_owned_shutdown() {
+        let registry = Registry::new();
+        let (finished, pending) = tokio::sync::watch::channel(());
+        registry.reaping.lock().await.insert("owned".to_owned(), pending);
+        let mut reap = std::pin::pin!(registry.reap("owned"));
+        assert!(tokio::time::timeout(Duration::from_millis(10), &mut reap).await.is_err());
+        assert!(!registry.reap("unrelated").await);
+        drop(finished);
+        assert!(!reap.await);
+    }
+
     #[test]
     fn delayed_owned_cleanup_cannot_name_a_restarted_engines_session() {
         let previous = Registry::new();
@@ -739,18 +752,34 @@ impl Registry {
     /// app reaps the session the moment the program ends, and the person may
     /// press Stop a beat later. Whoever gets here second must find "already
     /// gone", not an error, so this is the idempotent form `stop` and the
-    /// finished-program path both stand on. The adapter process is killed by
+    /// finished-program path both stand on. Concurrent requests wait for
+    /// the same cleanup before confirming that the session has ended. The adapter process is killed by
     /// the shutdown, and the scratch clone is deleted when the last handle to
     /// the session drops.
     pub async fn reap(&self, id: &str) -> bool {
-        let live = self.sessions.lock().await.remove(id);
-        match live {
-            Some(live) => {
-                live.shutdown().await;
-                true
+        let (mut pending, initiated) = {
+            let mut reaping = self.reaping.lock().await;
+            if let Some(pending) = reaping.get(id) {
+                (pending.clone(), false)
+            } else if let Some(live) = self.sessions.lock().await.remove(id) {
+                let (finished, pending) = tokio::sync::watch::channel(());
+                reaping.insert(id.into(), pending.clone());
+                let reaping = Arc::clone(&self.reaping);
+                let id = id.to_owned();
+                tokio::spawn(async move {
+                    live.shutdown().await;
+                    drop(live);
+                    drop(finished);
+                    reaping.lock().await.remove(&id);
+                });
+                (pending, true)
+            } else {
+                return false;
             }
-            None => false,
-        }
+        };
+        // The task closes the channel after the adapter and owned runner finish.
+        let _ = pending.changed().await;
+        initiated
     }
 
     /// End every session. Called when the process that owns them is going
@@ -774,9 +803,8 @@ impl Registry {
             }
         }
         for id in expired {
-            if let Some(live) = self.sessions.lock().await.remove(&id) {
-                tracing::info!(session = %id, "closing an idle debug session");
-                live.shutdown().await;
+            if self.reap(&id).await {
+                tracing::info!(session = %id, "closed an idle debug session");
             }
         }
     }
