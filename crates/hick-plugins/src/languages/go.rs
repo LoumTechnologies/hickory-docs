@@ -13,8 +13,8 @@ pub static PLUGIN: Plugin = Plugin {
             read: |_, path, source| go_project_members(path, source),
             build: Some(ProjectMembershipBuild {
                 configurations: |_, _| Ok(Vec::new()),
-                command: go_project_build,
-                rebuild: None,
+                command: |root, path, source, _| go_project_build(root, path, source, false),
+                rebuild: Some(|root, path, source, _| go_project_build(root, path, source, true)),
                 clean: None,
                 diagnostics: go_build_diagnostics,
                 source_extensions: &["go"],
@@ -469,12 +469,15 @@ fn go_project_members(path: &Path, source: &str) -> anyhow::Result<Vec<String>> 
     }).collect()
 }
 
-fn go_project_build(root: &Path, path: &Path, source: &str, _: Option<&ProjectBuildConfiguration>)
+fn go_project_build(root: &Path, path: &Path, source: &str, force: bool)
     -> anyhow::Result<ManifestCommand>
 {
     use anyhow::Context;
     let cwd = path.parent().context("Missing Go manifest directory")?;
     let mut argv = vec!["go".into(), "build".into()];
+    if force {
+        argv.push("-a".into());
+    }
     let workfile = if is_go_workspace(path) {
         let members = go_workspace_members(source)?;
         go_workspace_manifests(root, cwd, members.clone())?;
@@ -572,6 +575,11 @@ mod go_package_tests {
         assert_eq!(plan.cwd, root.join("work"));
         assert_eq!(plan.argv, ["go", "build", "./../app/...", "./../other module/..."]);
         assert_eq!(plan.env, [("GOWORK".into(), root.join(workfile).to_str().unwrap().into())]);
+        assert!(reading.can_rebuild);
+        let rebuild = project_members_build_operation(&root, workfile, &reading.manifest_hash, None, ProjectBuildOperation::Rebuild).unwrap();
+        assert_eq!(rebuild.argv, ["go", "build", "-a", "./../app/...", "./../other module/..."]);
+        assert_eq!(rebuild.cwd, plan.cwd);
+        assert_eq!(rebuild.env, plan.env);
 
         let module = Path::new("app/go.mod");
         let reading = project_membership(&root, module).unwrap();
@@ -579,10 +587,16 @@ mod go_package_tests {
         let plan = project_members_build(&root, module, &reading.manifest_hash, None).unwrap();
         assert_eq!(plan.argv, ["go", "build", "./..."]);
         assert_eq!(plan.env, [("GOWORK".into(), "off".into())]);
+        let rebuild = project_members_build_operation(&root, module, &reading.manifest_hash, None, ProjectBuildOperation::Rebuild).unwrap();
+        assert_eq!(rebuild.argv, ["go", "build", "-a", "./..."]);
+        assert_eq!(rebuild.cwd, plan.cwd);
+        assert_eq!(rebuild.env, plan.env);
 
         let initial = project_membership(&root, workfile).unwrap();
         std::fs::write(root.join(workfile), format!("{work}\n")).unwrap();
         assert!(project_members_build(&root, workfile, &initial.manifest_hash, None).is_err());
+        assert!(project_members_build_operation(&root, workfile, &initial.manifest_hash,
+            None, ProjectBuildOperation::Rebuild).is_err());
         std::fs::write(root.join(workfile), "go 1.24.0\nuse ../../outside\n").unwrap();
         assert!(project_membership(&root, workfile).is_err());
     }
