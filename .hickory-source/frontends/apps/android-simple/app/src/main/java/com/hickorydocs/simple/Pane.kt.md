@@ -2897,7 +2897,7 @@ Run to Cursor reads the authored selection when invoked from the existing debugg
 
 Smart Step Into requests the adapter’s calls for the selected stopped frame. Each item in the existing debugger popover carries the identity of its call list. New pauses, thread or frame selections, and execution movement retire that list.
 
-The debugger popover can replace the current session’s function breakpoint names when the adapter exposes support. It publishes names after a matching receipt and leaves earlier names readable if the adapter refuses the replacement.
+The debugger popover keeps each function name with its condition and hit condition. It offers each option when the adapter advertises support and carries the acknowledged configuration into Restart. It publishes names after a matching receipt and leaves earlier names readable if the adapter refuses the replacement.
 
 Exception details are a separate read from the owning stopped thread. The popover keeps the readable stack while the request is pending, and changing the pause retires its receipt.
 
@@ -2984,6 +2984,8 @@ private class ConstructionDisclosure(val line: Int) {
     var expression by remember(buffer) { mutableStateOf("") }
     var condition by remember(buffer) { mutableStateOf("") }
     var functionName by remember(buffer, debug.sessionID) { mutableStateOf("") }
+    var functionCondition by remember(buffer, debug.sessionID) { mutableStateOf("") }
+    var functionHit by remember(buffer, debug.sessionID) { mutableStateOf("") }
     val source = buffer.text
     val starts = buffer.inlineMarkup.takeIf { it.source == source }?.lineStarts
     val debugContext = buffer.inlineMarkup.takeIf { it.source == source }?.debug
@@ -3331,18 +3333,41 @@ private class ConstructionDisclosure(val line: Int) {
                                 }
                                 if (debug.supportsFunctionBreakpoints) {
                                     val name = functionName.trim()
+                                    val supportsCondition = debug.capabilities.optBoolean("conditional_breakpoints")
+                                    val supportsHit = debug.capabilities.optBoolean("hit_conditional_breakpoints")
+                                    val condition = functionCondition.trim().takeIf { supportsCondition && it.isNotEmpty() }
+                                    val hit = functionHit.trim().takeIf { supportsHit && it.isNotEmpty() }
+                                    val entries = debug.functionBreakpoints
+                                    val updating = entries.any { it.name == name }
                                     OutlinedTextField(functionName, { functionName = it.take(512) },
                                         label = { Text("Function name") }, singleLine = true)
+                                    if (supportsCondition) OutlinedTextField(functionCondition, { functionCondition = it.take(4096) },
+                                        label = { Text("Condition") }, singleLine = true)
+                                    if (supportsHit) OutlinedTextField(functionHit, { functionHit = it.take(4096) },
+                                        label = { Text("Hit condition") }, singleLine = true)
                                     TextButton(enabled = !debug.functionBreakpointsPending && name.isNotEmpty() &&
-                                        name !in debug.functionBreakpointNames && debug.functionBreakpointNames.size < 128,
-                                        onClick = {
-                                            debug.replaceFunctionBreakpoints(debug.functionBreakpointNames + name)
-                                            functionName = ""
-                                        }) { Text("Add function breakpoint") }
-                                    debug.functionBreakpointNames.forEach { held ->
-                                        TextButton(enabled = !debug.functionBreakpointsPending,
-                                            onClick = { debug.replaceFunctionBreakpoints(debug.functionBreakpointNames - held) }) {
-                                            Text("Remove function breakpoint $held")
+                                        (updating || entries.size < 128), onClick = {
+                                            val entry = NativeFunctionBreakpoint(name, condition, hit)
+                                            debug.replaceFunctionBreakpoints(if (updating) entries.map { if (it.name == name) entry else it }
+                                                else entries + entry)
+                                            functionName = ""; functionCondition = ""; functionHit = ""
+                                        }) { Text(if (updating) "Update function breakpoint" else "Add function breakpoint") }
+                                    entries.forEach { held ->
+                                        Column {
+                                            Text(buildString {
+                                                append(held.name)
+                                                held.condition?.let { append(" if $it") }
+                                                held.hitCondition?.let { append(" hit $it") }
+                                            })
+                                            TextButton(enabled = !debug.functionBreakpointsPending, onClick = {
+                                                functionName = held.name
+                                                functionCondition = held.condition.orEmpty()
+                                                functionHit = held.hitCondition.orEmpty()
+                                            }) { Text("Edit function breakpoint ${held.name}") }
+                                            TextButton(enabled = !debug.functionBreakpointsPending,
+                                                onClick = { debug.replaceFunctionBreakpoints(entries - held) }) {
+                                                Text("Remove function breakpoint ${held.name}")
+                                            }
                                         }
                                     }
                                 }

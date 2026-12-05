@@ -1259,6 +1259,43 @@ struct NativeSmartStepTarget: Identifiable, Equatable {
     let label: String
     let request: String
 }
+struct NativeFunctionBreakpoint: Equatable {
+    let name: String
+    var condition: String? = nil
+    var hitCondition: String? = nil
+
+    var wire: Any {
+        if condition == nil && hitCondition == nil { return name }
+        var row = ["name": name]
+        row["condition"] = condition
+        row["hit_condition"] = hitCondition
+        return row
+    }
+
+    static func == (first: Self, second: Self) -> Bool {
+        exactUTF8(first.name, second.name) && exactUTF8(first.condition, second.condition) &&
+            exactUTF8(first.hitCondition, second.hitCondition)
+    }
+
+    static func decode(_ raw: Any?) -> [Self]? {
+        guard let rows = raw as? [Any], rows.count <= 128 else { return nil }
+        var result: [Self] = []
+        for row in rows {
+            if let name = row as? String {
+                result.append(Self(name: name))
+            } else if let fields = row as? [String: Any], let name = fields["name"] as? String {
+                guard ["condition", "hit_condition"].allSatisfy({ key in
+                    guard let value = fields[key] else { return true }
+                    return value is String || value is NSNull
+                }) else { return nil }
+                result.append(Self(name: name, condition: fields["condition"] as? String,
+                                   hitCondition: fields["hit_condition"] as? String))
+            } else { return nil }
+        }
+        return result
+    }
+}
+
 struct NativeExceptionDetails: Decodable {
     var id: String
     var break_mode: String
@@ -1777,7 +1814,7 @@ Keep renderer handles out of the runtime model. It retains exact source relation
     func launch(_ profile: NativeDebugProfile) {
         launch(profile, restarting: false)
     }
-    private func launch(_ profile: NativeDebugProfile, restarting: Bool, functions: [String] = []) {
+    private func launch(_ profile: NativeDebugProfile, restarting: Bool, functions: [NativeFunctionBreakpoint] = []) {
         guard let catalog else{message="Resolve a current scoped launch profile before Debug. No Start command was sent.";return}
         guard compatibleDebugger(catalog) else{return}
         let selected = restarting ? retainedProgramProfile : profiles.first {
@@ -1795,7 +1832,7 @@ Keep renderer handles out of the runtime model. It retains exact source relation
         var request: [String: Any] = ["op": "start", "request_id":launch,"doc": nativeDebugURI(owner), "breakpoints": breakpoints[owner] ?? [],
             "profile": ["id": profile.id, "fingerprint": catalog.fingerprint]]
         if let launchProgram,attachReading==nil { request["program"] = launchProgram }
-        if !functions.isEmpty { request["function_breakpoints"] = functions }
+        if !functions.isEmpty { request["function_breakpoints"] = functions.map(\.wire) }
         appendLaunchBreakpoints(launch,to:&request)
         send(request)
     }
@@ -1963,7 +2000,7 @@ Session, launch, stopped generation, thread, selected frame and latest request i
             pauseRequest = nil
             supportsPause = event["can_pause"] as? Bool == true
             resetBreakpointSession()
-            functionBreakpointNames = event["function_breakpoints"] as? [String] ?? []
+            functionBreakpoints = NativeFunctionBreakpoint.decode(event["function_breakpoints"]) ?? []
             supportsBreakpointMute = attachReading == nil && event["can_mute_breakpoints"] as? Bool == true
             sessionID = event["session"] as? String; capabilities = event["capabilities"] as? [String: Any] ?? [:]; status = "running"
             retainedSessionID=sessionID
@@ -2041,12 +2078,11 @@ Session, launch, stopped generation, thread, selected frame and latest request i
         case "function_breakpoints":
             guard let held = functionBreakpointRequest, event["request_id"] as? String == held.id else { return }
             functionBreakpointRequest = nil
-            guard let names = event["names"] as? [String], names.count == held.names.count,
-                  zip(names, held.names).allSatisfy({ exactUTF8($0.0, $0.1) }) else {
+            guard NativeFunctionBreakpoint.decode(event["names"]) == held.names else {
                 message = "The debugger did not confirm the requested function breakpoints."
                 return
             }
-            functionBreakpointNames = held.names
+            functionBreakpoints = held.names
         case "breakpoints_muted":
             guard let request = muteRequest, event["request_id"] as? String == request,
                   let muted = event["muted"] as? Bool else { return }
@@ -2054,7 +2090,7 @@ Session, launch, stopped generation, thread, selected frame and latest request i
             breakpointsMuted = muted
         case "finished", "ended":
             let restart = restartSession != nil && restartSession == sessionID ? retainedProgramProfile : nil
-            let functions = functionBreakpointNames
+            let functions = functionBreakpoints
             restartSession = nil
             if let session=sessionID{testOutcomes.removeValue(forKey:session)?(session,kind=="finished" ? "process finished":"debugger ended / process verdict uncollected",nativeDebugID(event["exit_code"]))}
             releaseOwnedRecordedCapture()
@@ -2317,24 +2353,24 @@ A breakpoint setter receipt must cover every requested source line exactly once 
         let id=UUID().uuidString;breakpointRequests[key]=NativeDebugBreakpointRequest(id:id,source:text)
         var request:[String:Any]=["op":exactUTF8(path,owner) ? "breakpoints":"source_breakpoints","session":sessionID,"breakpoints":launchBreakpointIntents(path),"source_hash":nativeSourceHash(text),"request_id":id];if !exactUTF8(path,owner){request["source"]=nativeDebugURI(path)};send(request)
     }
-    private var functionBreakpointRequest: (id: String, names: [String])?
-    private(set) var functionBreakpointNames: [String] = []
+    private var functionBreakpointRequest: (id: String, names: [NativeFunctionBreakpoint])?
+    private(set) var functionBreakpoints: [NativeFunctionBreakpoint] = []
     var functionBreakpointsPending: Bool { functionBreakpointRequest != nil }
     var supportsFunctionBreakpoints: Bool {
         sessionID != nil && (status == "paused" || status == "running") &&
             capabilities["function_breakpoints"] as? Bool == true
     }
 
-    func replaceFunctionBreakpoints(_ names: [String]) {
+    func replaceFunctionBreakpoints(_ names: [NativeFunctionBreakpoint]) {
         guard supportsFunctionBreakpoints, !functionBreakpointsPending, let sessionID else { return }
         let request = UUID().uuidString
         functionBreakpointRequest = (id: request, names: names)
-        send(["op": "function_breakpoints", "session": sessionID, "request_id": request, "names": names])
+        send(["op": "function_breakpoints", "session": sessionID, "request_id": request, "names": names.map(\.wire)])
     }
 
     private func resetBreakpointSession() {
         functionBreakpointRequest = nil
-        functionBreakpointNames = []
+        functionBreakpoints = []
         supportsBreakpointMute = false
         breakpointsMuted = false
         muteRequest = nil

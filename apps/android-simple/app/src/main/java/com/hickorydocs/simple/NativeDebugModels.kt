@@ -131,6 +131,28 @@ class NativeSourceLineage {
  }
 }
 
+data class NativeFunctionBreakpoint(val name: String, val condition: String? = null, val hitCondition: String? = null) {
+ fun wire(): Any = if (condition == null && hitCondition == null) name else JSONObject().put("name", name)
+  .put("condition", condition).put("hit_condition", hitCondition)
+}
+
+internal fun nativeFunctionBreakpoints(rows: JSONArray?): List<NativeFunctionBreakpoint>? {
+ if (rows == null || rows.length() > 128) return null
+ return (0 until rows.length()).map { index ->
+  when (val row = rows.opt(index)) {
+   is String -> NativeFunctionBreakpoint(row)
+   is JSONObject -> {
+    if (listOf("condition", "hit_condition").any { !row.isNull(it) && row.opt(it) !is String }) return null
+    NativeFunctionBreakpoint(
+     row.opt("name") as? String ?: return null,
+     row.opt("condition") as? String, row.opt("hit_condition") as? String
+    )
+   }
+   else -> return null
+  }
+ }
+}
+
 data class NativeVariableNode(val id:String,val scope:NativeDebugScope,val name:String,val value:String,val reference:Long?,val depth:Int,val writableContainer:Long?=null)
 data class NativeVariableExpansion(val pending:String?=null,val children:List<NativeVariableNode> = emptyList(),val message:String="")
 data class NativeVariableRequest(val node:NativeVariableNode,val request:String,val inspection:String)

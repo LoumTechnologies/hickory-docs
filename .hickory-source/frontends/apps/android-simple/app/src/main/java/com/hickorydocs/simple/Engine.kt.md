@@ -820,7 +820,7 @@ class NativeDebugger(private val engine: Engine, private val scope: CoroutineSco
     }
 
     suspend fun launch(profile:JSONObject)=launch(profile,null)
-    private suspend fun launch(profile: JSONObject, test: SourceTestLaunch?, restarting: Boolean = false, functions: List<String> = emptyList()) {
+    private suspend fun launch(profile: JSONObject, test: SourceTestLaunch?, restarting: Boolean = false, functions: List<NativeFunctionBreakpoint> = emptyList()) {
         val buffer = launchBuffer; val catalog = catalog
         val ownedProfile = if (restarting) retainedProgramProfile === profile
             else profiles.any { it.optString("id") == profile.optString("id") }
@@ -844,7 +844,7 @@ class NativeDebugger(private val engine: Engine, private val scope: CoroutineSco
             val request = JSONObject().put("op", "start").put("request_id",requestID).put("source_hash",launchHash).put("doc", address)
                 .put("profile", JSONObject().put("id", profile.getString("id")).put("fingerprint", catalog.getString("fingerprint")))
             if(!attaching)launchProgram?.let { request.put("program", it) }
-            if (functions.isNotEmpty()) request.put("function_breakpoints", JSONArray(functions))
+            if (functions.isNotEmpty()) request.put("function_breakpoints", JSONArray(functions.map { it.wire() }))
             val sources=JSONObject();val sourceHashes=JSONObject();var primary=JSONArray()
             for(intent in candidates){val source=currentBreakpointSource(intent.source.identity) ?: continue;breakpointModel.request(source,"pending-start",requestID);if(source.path==owner)primary=JSONArray(intent.marks) else {sources.put(debugURI(source.path),JSONArray(intent.marks));sourceHashes.put(debugURI(source.path),hashes.first.getValue(source.identity))}}
             request.put("breakpoints",primary).put("sources",sources).put("source_hashes",sourceHashes)
@@ -950,10 +950,7 @@ class NativeDebugger(private val engine: Engine, private val scope: CoroutineSco
                 pauseRequest = null
                 supportsPause = event.opt("can_pause") == true
                 resetBreakpointSession()
-                val installedFunctions = event.optJSONArray("function_breakpoints")
-                if (installedFunctions != null) {
-                    functionBreakpointNames = (0 until installedFunctions.length()).mapNotNull { installedFunctions.opt(it) as? String }
-                }
+                functionBreakpoints = nativeFunctionBreakpoints(event.optJSONArray("function_breakpoints")).orEmpty()
                 supportsBreakpointMute = !attaching && event.opt("can_mute_breakpoints") == true
                 retireThreads(true);message=""; sessionID = event.getString("session");capabilities = event.optJSONObject("capabilities") ?: JSONObject();status = "running"
                 runSourceHashes=launchSourceBindings.values.associate{it.first.path to it.second};sourceSnapshots=launchSourceBindings.values.associate{it.first.path to it.first.text};breakpointModel.adoptStart(launchRequest!!,sessionID!!);bind(event,owner)
@@ -1068,13 +1065,11 @@ class NativeDebugger(private val engine: Engine, private val scope: CoroutineSco
                 if (event.optional("request_id") != held.first) return
                 functionBreakpointRequest = null
                 functionBreakpointsPending = false
-                val rows = event.optJSONArray("names")
-                if (rows == null || rows.length() != held.second.size ||
-                    held.second.indices.any { rows.opt(it) != held.second[it] }) {
+                if (nativeFunctionBreakpoints(event.optJSONArray("names")) != held.second) {
                     message = "The debugger did not confirm the requested function breakpoints."
                     return
                 }
-                functionBreakpointNames = held.second
+                functionBreakpoints = held.second
             }
             "breakpoints_muted" -> {
                 val request = muteRequest ?: return
@@ -1085,7 +1080,7 @@ class NativeDebugger(private val engine: Engine, private val scope: CoroutineSco
             }
             "finished", "ended" -> {
                 val restart = retainedProgramProfile?.takeIf { restartSession != null && restartSession == sessionID }
-                val functions = functionBreakpointNames
+                val functions = functionBreakpoints
                 restartSession = null
                 pauseRequest = null; supportsPause = false; resetBreakpointSession()
                 sessionID?.let { sourceTestOutcome?.invoke(it, kind, if (event.isNull("exit_code")) null else event.optInt("exit_code")) }
@@ -1197,25 +1192,25 @@ class NativeDebugger(private val engine: Engine, private val scope: CoroutineSco
         adapterSources.retire("Thread selection requested; captured adapter source is historical.");variableTree.clear();val request=UUID.randomUUID().toString();threadRequest=request;selectingThread=thread;threadBusy=true;threadNotice="Reading the selected thread's paused stack…"
         send(JSONObject().put("op","select_thread").put("session",reading.session).put("thread",thread).put("stop",java.math.BigInteger(reading.stop)).put("request_id",request))
     }
-    private var functionBreakpointRequest: Pair<String, List<String>>? = null
-    var functionBreakpointNames by mutableStateOf<List<String>>(emptyList()); private set
+    private var functionBreakpointRequest: Pair<String, List<NativeFunctionBreakpoint>>? = null
+    var functionBreakpoints by mutableStateOf<List<NativeFunctionBreakpoint>>(emptyList()); private set
     var functionBreakpointsPending by mutableStateOf(false); private set
     val supportsFunctionBreakpoints get() = sessionID != null && (status == "paused" || status == "running") &&
         capabilities.optBoolean("function_breakpoints")
 
-    fun replaceFunctionBreakpoints(names: List<String>) {
+    fun replaceFunctionBreakpoints(names: List<NativeFunctionBreakpoint>) {
         val session = sessionID ?: return
         if (!supportsFunctionBreakpoints || functionBreakpointsPending) return
         val request = UUID.randomUUID().toString()
         functionBreakpointRequest = request to names.toList()
         functionBreakpointsPending = true
         send(JSONObject().put("op", "function_breakpoints").put("session", session)
-            .put("request_id", request).put("names", JSONArray(names)))
+            .put("request_id", request).put("names", JSONArray(names.map { it.wire() })))
     }
 
     private fun resetBreakpointSession() {
         functionBreakpointRequest = null
-        functionBreakpointNames = emptyList()
+        functionBreakpoints = emptyList()
         functionBreakpointsPending = false
         supportsBreakpointMute = false
         breakpointsMuted = false
@@ -2225,6 +2220,28 @@ class NativeSourceLineage {
   sources=sources.mapValues{(_,source)->
    val route=routes.firstOrNull{it.identity==source.identity}
    if(route==null)source.copy(bound=false) else source.copy(address=route.to,bound=route.to==source.runtime&&route.text==source.text&&route.saved)
+  }
+ }
+}
+
+data class NativeFunctionBreakpoint(val name: String, val condition: String? = null, val hitCondition: String? = null) {
+ fun wire(): Any = if (condition == null && hitCondition == null) name else JSONObject().put("name", name)
+  .put("condition", condition).put("hit_condition", hitCondition)
+}
+
+internal fun nativeFunctionBreakpoints(rows: JSONArray?): List<NativeFunctionBreakpoint>? {
+ if (rows == null || rows.length() > 128) return null
+ return (0 until rows.length()).map { index ->
+  when (val row = rows.opt(index)) {
+   is String -> NativeFunctionBreakpoint(row)
+   is JSONObject -> {
+    if (listOf("condition", "hit_condition").any { !row.isNull(it) && row.opt(it) !is String }) return null
+    NativeFunctionBreakpoint(
+     row.opt("name") as? String ?: return null,
+     row.opt("condition") as? String, row.opt("hit_condition") as? String
+    )
+   }
+   else -> return null
   }
  }
 }
