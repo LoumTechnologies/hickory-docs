@@ -100,6 +100,8 @@ pub struct Capabilities {
     /// A source-guarded temporary breakpoint implements primary-source run-to.
     #[serde(default)]
     pub run_to: bool,
+    #[serde(default)]
+    pub force_step_over: bool,
     pub conditional_breakpoints: bool,
     pub hit_conditional_breakpoints: bool,
     pub log_points: bool,
@@ -143,6 +145,7 @@ impl Capabilities {
             frame_locals: true,
             source_content: true,
             run_to: true,
+            force_step_over: false,
             conditional_breakpoints: flag("supportsConditionalBreakpoints"),
             hit_conditional_breakpoints: flag("supportsHitConditionalBreakpoints"),
             log_points: flag("supportsLogPoints"),
@@ -492,6 +495,7 @@ pub struct Stopped {
 #[serde(rename_all = "snake_case")]
 pub enum Step {
     Over,
+    ForceOver,
     In,
     Out,
     Continue,
@@ -508,7 +512,7 @@ pub enum Step {
 impl Step {
     fn command(self) -> &'static str {
         match self {
-            Step::Over => "next",
+            Step::Over | Step::ForceOver => "next",
             Step::In => "stepIn",
             Step::Out => "stepOut",
             Step::Continue => "continue",
@@ -569,6 +573,7 @@ pub struct Session {
     /// Set while a one-shot "run to" breakpoint is in the adapter, so the
     /// next stop can take it out again.
     running_to: tokio::sync::Mutex<Option<u32>>,
+    exception_filters: tokio::sync::Mutex<Option<Vec<String>>>,
     /// Serializes temporary breakpoint delivery with user replacements and stop cleanup.
     breakpoint_transition: tokio::sync::Mutex<()>,
     /// Stops, queued from the moment the session exists.
@@ -990,7 +995,14 @@ impl Session {
             )
             .await
             .context("the adapter refused to initialize")?;
-        let capabilities = Capabilities::from_initialize(&body);
+        let mut capabilities = Capabilities::from_initialize(&body);
+        capabilities.force_step_over = !attached;
+        let exception_filters = body.get("exceptionBreakpointFilters").and_then(Value::as_array)
+            .filter(|filters| !filters.is_empty())
+            .map(|filters| filters.iter()
+                .filter(|filter| filter.get("default").and_then(Value::as_bool) == Some(true))
+                .filter_map(|filter| filter.get("filter").and_then(Value::as_str).map(str::to_owned))
+                .collect());
 
         let mut launch_args = json!({
             "program": launch.program.to_string_lossy(),
@@ -1195,6 +1207,7 @@ impl Session {
             desired: tokio::sync::Mutex::new(Vec::new()),
             running_to: tokio::sync::Mutex::new(None),
             breakpoint_transition: tokio::sync::Mutex::new(()),
+            exception_filters: tokio::sync::Mutex::new(exception_filters),
             stops: tokio::sync::Mutex::new(stops),
             exit,
         };
@@ -1328,6 +1341,7 @@ impl Session {
     async fn accept_stop(&self, received: Option<Option<Stopped>>) -> Result<Option<Stopped>> {
         match received {
             Some(Some(mut stopped)) => {
+                self.clear_force_step().await?;
                 if !stopped.thread_id_known {
                     if !stopped.all_threads_stopped {
                         bail!("The adapter stopped without identifying a stopped thread");
@@ -1531,7 +1545,9 @@ impl Session {
 
     /// Move.
     pub async fn step(&self, step: Step, thread_id: i64, frame_id: Option<i64>) -> Result<()> {
+        anyhow::ensure!(!self.force_step_active(), "Wait for Force Step Over and breakpoint restoration to finish");
         match step {
+            Step::ForceOver => self.force_step_over(thread_id).await?,
             Step::DropFrame => {
                 if !self.capabilities.restart_frame {
                     if self.capabilities.goto_targets {
@@ -1580,6 +1596,9 @@ impl Session {
     pub async fn run_to(&self, line: u32, thread_id: i64) -> Result<()> {
         anyhow::ensure!(!self.attached, "External process source revision is unverified; source-coordinate execution is unavailable");
         let _transition = self.breakpoint_transition.lock().await;
+        if self.force_step_active() {
+            bail!("Wait for Force Step Over to finish before running to a line");
+        }
         if self.running_to.lock().await.is_some() {
             bail!("A run-to breakpoint is still pending; wait for its stop or reconcile breakpoints");
         }
@@ -1706,9 +1725,11 @@ impl Session {
 
     /// Break where an exception is raised rather than where it surfaced.
     pub async fn set_exception_breakpoints(&self, filters: &[String]) -> Result<()> {
-        self.adapter
-            .request("setExceptionBreakpoints", json!({ "filters": filters }))
-            .await?;
+        let _transition = self.breakpoint_transition.lock().await;
+        if !self.force_step_active() {
+            self.deliver_exception_breakpoints(filters).await?;
+        }
+        *self.exception_filters.lock().await = Some(filters.to_vec());
         Ok(())
     }
 

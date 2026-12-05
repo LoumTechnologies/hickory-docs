@@ -84,8 +84,8 @@ export function useDebugActions(path: string, debug: DebugSession, epoch: () => 
     () => fresh() && !!debug.breakpointMute && !debug.breakpointMute.pending,
     async () => { debug.breakpointMute?.toggle(); return requested(); });
   add("stop", "Stop debugger", {}, () => fresh() && debug.status !== "idle", async () => { debug.stop(); return requested(); });
-  for (const [how, label] of [["continue", "Continue"], ["over", "Step over"], ["in", "Step into"], ["out", "Step out"], ["back", "Reverse step"], ["drop_frame", "Restart frame"]] as [Step, string][]) {
-    add(how, label, {}, () => positionReady() && (how !== "back" || !!debug.capabilities?.step_back) && (how !== "drop_frame" || !!debug.capabilities?.restart_frame), async () => { debug.step(how); return requested(); });
+  for (const [how, label] of [["continue", "Continue"], ["over", "Step over"], ["force_over", "Force step over"], ["in", "Step into"], ["out", "Step out"], ["back", "Reverse step"], ["drop_frame", "Restart frame"]] as [Step, string][]) {
+    add(how, label, {}, () => positionReady() && (how !== "back" || !!debug.capabilities?.step_back) && (how !== "drop_frame" || !!debug.capabilities?.restart_frame) && (how !== "force_over" || !!debug.capabilities?.force_step_over), async () => { debug.step(how); return requested(); });
   }
   add("threads-read","Read stopped debugger threads",{},()=>positionReady()&&debug.threadStop!=null&&!!debug.readThreads,async()=>{debug.readThreads?.();return requested();});
   add("thread-select","Select stopped debugger thread",{thread:debugId},()=>paused()&&!debug.threadPending&&!!debug.selectThread,async args=>{const thread=Number(args.thread);if(!debug.threads?.some(item=>item.id===thread))return {status:"unavailable",reason:"Thread is not in the current observed list"};debug.selectThread?.(thread);return requested();});

@@ -74,6 +74,8 @@ class Program
     {
         System.Console.WriteLine(LineTotal(3, 1.25m));
         System.Console.WriteLine(LineTotal(4, 1.25m));
+        System.Console.WriteLine(LineTotal(5, 1.25m));
+        System.Console.WriteLine(LineTotal(6, 1.25m));
     }
 }
 </hick:file>
@@ -149,7 +151,7 @@ fn have(program: &str) -> bool {
 <a id="f-095fece59d06-a_breakpoint_on_a_csharp_document_line_stops_inside_the_assembly"></a>
 ### `a_breakpoint_on_a_csharp_document_line_stops_inside_the_assembly`
 
-The live test also runs toward a conditional breakpoint in the Markdown document. It observes an intervening breakpoint, continues through the restored conditional target, and then runs to the target during the program’s second call.
+The live test also runs toward a conditional breakpoint in the Markdown document. It observes an intervening breakpoint, continues through the restored conditional target, and then runs to the target during the program’s second call. Force Step Over skips a breakpoint inside the third call and restores it before the fourth call.
 
 <storycode:copy id="f-095fece59d06-a_breakpoint_on_a_csharp_document_line_stops_inside_the_assembly">
 #[tokio::test(flavor = "multi_thread")]
@@ -301,8 +303,21 @@ async fn a_breakpoint_on_a_csharp_document_line_stops_inside_the_assembly() {
     assert_eq!(line, Some(SUBTOTAL_LINE), "continuing past the conditional target reaches the second call");
     session.set_breakpoints(&[breakpoints[0].clone(), conditional]).await.unwrap();
     session.run_to(target, thread).await.unwrap();
-    let (_, line) = stop_line().await;
+    let (thread, line) = stop_line().await;
     assert_eq!(line, Some(target), "Run to Cursor overrides the false condition for this resume");
+
+    let third_call = DOC.lines().position(|line| line.contains("LineTotal(5,")).unwrap() as u32;
+    let at_call = Breakpoint { line: third_call, ..breakpoints[0].clone() };
+    session.set_breakpoints(&[breakpoints[0].clone(), at_call]).await.unwrap();
+    session.step(hick_dap::Step::Continue, thread, None).await.unwrap();
+    let (thread, line) = stop_line().await;
+    assert_eq!(line, Some(third_call));
+    session.step(hick_dap::Step::ForceOver, thread, None).await.unwrap();
+    let (thread, line) = stop_line().await;
+    assert_eq!(line, Some(third_call + 1), "Force Step Over skips the breakpoint inside the third call");
+    session.step(hick_dap::Step::Continue, thread, None).await.unwrap();
+    let (_, line) = stop_line().await;
+    assert_eq!(line, Some(SUBTOTAL_LINE), "the same breakpoint stops the fourth call");
 }
 </storycode:copy>
 

@@ -13,6 +13,7 @@ struct SourceSet {
 pub(super) struct Sources {
     serial: tokio::sync::Mutex<()>,
     muted: AtomicBool,
+    force_step: AtomicBool,
     desired: std::sync::Mutex<HashMap<String, SourceSet>>,
     files: std::sync::Mutex<HashSet<PathBuf>>,
     statuses: std::sync::Mutex<HashMap<String, Vec<BreakpointStatus>>>,
@@ -57,9 +58,65 @@ impl Session {
         self.sources.muted.load(Ordering::Relaxed)
     }
 
+    pub(super) fn force_step_active(&self) -> bool {
+        self.sources.force_step.load(Ordering::Relaxed)
+    }
+
+    pub(super) async fn deliver_exception_breakpoints(&self, filters: &[String]) -> Result<()> {
+        self.adapter.request("setExceptionBreakpoints", json!({ "filters": filters })).await?;
+        Ok(())
+    }
+
+    pub(super) async fn force_step_over(&self, thread: i64) -> Result<()> {
+        anyhow::ensure!(self.capabilities.force_step_over, "Force Step Over requires an owned debugger session");
+        let _transition = self.breakpoint_transition.lock().await;
+        anyhow::ensure!(!self.force_step_active() && self.running_to.lock().await.is_none(),
+            "Wait for the current temporary breakpoint operation to finish");
+        self.sources.force_step.store(true, Ordering::Relaxed);
+        let operation = async {
+            self.deliver_source_mask(true).await?;
+            if self.exception_filters.lock().await.as_ref().is_some_and(|filters| !filters.is_empty()) {
+                self.deliver_exception_breakpoints(&[]).await?;
+            }
+            self.adapter.request("next", json!({ "threadId": thread })).await?;
+            Ok::<(), anyhow::Error>(())
+        }.await;
+        if let Err(error) = operation {
+            if let Err(restore) = self.restore_force_step().await {
+                bail!("Force Step Over failed: {error:#}. Breakpoint restoration failed: {restore:#}");
+            }
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    pub(super) async fn clear_force_step(&self) -> Result<()> {
+        let _transition = self.breakpoint_transition.lock().await;
+        self.restore_force_step().await
+    }
+
+    async fn restore_force_step(&self) -> Result<()> {
+        if self.force_step_active() {
+            self.deliver_source_mask(self.breakpoints_muted()).await?;
+            if let Some(filters) = self.exception_filters.lock().await.as_ref() {
+                self.deliver_exception_breakpoints(filters).await?;
+            }
+            self.sources.force_step.store(false, Ordering::Relaxed);
+        }
+        Ok(())
+    }
+
+    async fn deliver_source_mask(&self, muted: bool) -> Result<()> {
+        let _serial = self.sources.serial.lock().await;
+        let sets = self.sources.desired.lock().unwrap().clone();
+        self.apply_sets("", sets, muted, None).await?;
+        Ok(())
+    }
+
     pub async fn set_breakpoints_muted(&self, muted: bool) -> Result<()> {
         anyhow::ensure!(self.can_mute_breakpoints(), "Mapped breakpoints are unavailable for attached processes");
         let _transition = self.breakpoint_transition.lock().await;
+        anyhow::ensure!(!self.force_step_active(), "Wait for Force Step Over to stop before changing breakpoint mute");
         anyhow::ensure!(self.running_to.lock().await.is_none(), "Wait for the current Run to Cursor to stop before changing breakpoint mute");
         let _serial = self.sources.serial.lock().await;
         let sets = self.sources.desired.lock().unwrap().clone();
@@ -129,7 +186,7 @@ impl Session {
             );
             desired
         };
-        self.apply_sets(key, sets, self.breakpoints_muted(), temporary).await
+        self.apply_sets(key, sets, self.breakpoints_muted() || self.force_step_active(), temporary).await
     }
 
     async fn apply_sets(
@@ -362,6 +419,10 @@ while True:
             settled.write_text('partial replacement answered')
         else:
             respond(request, {'breakpoints':[{'id':identity+i,'verified':True,'line':mark['line']} for i,mark in enumerate(marks)]})
+    elif command == 'setExceptionBreakpoints':
+        with trace.with_suffix('.exceptions').open('a') as output:
+            output.write(json.dumps(request['arguments']['filters']) + '\n')
+        respond(request)
     elif command == 'source':
         mode = fault.read_text() if fault.exists() else ''
         content = ('x' * (8 * 1024 * 1024 + 1)) if mode == 'source-too-large' else '<b>literal source</b>\n😀'
@@ -657,6 +718,20 @@ while True:
             .map(|call| call["breakpoints"][0]["condition"].as_str().unwrap())
             .collect::<HashSet<_>>();
         assert_eq!(restored, HashSet::from(["edited-while-muted", "live-side"]));
+
+        session.set_exception_breakpoints(&["raised".into()]).await.unwrap();
+        let before_force = calls(&trace).len();
+        session.step(Step::ForceOver, 1, None).await.unwrap();
+        assert!(session.force_step_active());
+        assert!(!session.breakpoints_muted());
+        assert!(calls(&trace)[before_force..].iter().all(|call| call["breakpoints"] == json!([])));
+        session.set_exception_breakpoints(&["uncaught".into()]).await.unwrap();
+        session.clear_force_step().await.unwrap();
+        assert!(!session.force_step_active());
+        assert_eq!(
+            std::fs::read_to_string(trace.with_extension("exceptions")).unwrap().lines().collect::<Vec<_>>(),
+            vec![r#"["raised"]"#, "[]", r#"["uncaught"]"#]
+        );
 
         let stack = session.stack(1).await.unwrap();
         assert_eq!(stack.len(), 123);

@@ -844,6 +844,7 @@ export function useDebuggerOver(client: DebugClient | null, docPath: string, ini
   function moveDebug(kind:Step|'jump'|'run_to',line?:number){
     const session=sessionRef.current,scope=threadModel.scope;if(!client||!session||statusRef.current!=='paused'||!scope||threadModel.selecting||movement.current)return;
     const selected=selectedFrameRef.current,frame=currentFrames.current.find(value=>value.id===selected);
+    if (kind === "force_over" && !capabilitiesRef.current?.force_step_over) return;
     if(kind==='drop_frame'&&(!frame||!capabilitiesRef.current?.restart_frame)){setMessage('A current reported frame is required to restart it.');return;}
     let hash:string|undefined;if(kind==='jump'||kind==='run_to'){
       const proof=runProofs.current.get(uri);if(!frame?.in_document||!primaryBound()||!proof||line===undefined||!Number.isInteger(line)||line<0||line>=proof.lines){setMessage('Choose a current captured primary-source frame and exact source line before positional movement.');return;}

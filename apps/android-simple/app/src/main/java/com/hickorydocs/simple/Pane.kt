@@ -3026,6 +3026,10 @@ private class ConstructionDisclosure(val line: Int) {
                                 if (codeHere) TextButton(onClick = { debug.toggle(buffer, line) }) { Text("● Breakpoint") }
                                 if (debug.status == "paused") {
                                     listOf("Continue" to "continue", "Step over" to "over", "Step in" to "in", "Step out" to "out").forEach { (label, how) -> TextButton(onClick = { debug.step(how) }) { Text(label) } }
+                                    if (debug.capabilities.optBoolean("force_step_over")) {
+                                        TextButton(enabled = debug.framesCurrent && !debug.threadBusy,
+                                            onClick = { debug.step("force_over") }) { Text("Force step over") }
+                                    }
                                     if (debug.capabilities.optBoolean("step_back")) TextButton(onClick = { debug.step("back") }) { Text("↶ Step back") }
                                     if (debug.capabilities.optBoolean("run_to")) {
                                         WithDisabledReason(debug.movementSourceBlock(buffer)) { available ->

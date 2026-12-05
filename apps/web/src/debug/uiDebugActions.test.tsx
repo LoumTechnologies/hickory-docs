@@ -32,6 +32,11 @@ it("uses the real debugger controller for stepping, frame selection and evaluati
   expect(await f.invoke("Read debugger detail bytes", { collection: "variables", offset: 0, limit: 4 })).toMatchObject({ outcome: { value: { span: [0, 4], bytes: [91, 123, 34, 110], next: 4 } } });
   await act(async () => { expect(await f.invoke("Step over")).toMatchObject({ status: "result", outcome: { value: { dispatch: "requested" } } }); });
   expect(f.debug.step).toHaveBeenCalledWith("over");
+  expect(await f.invoke("Force step over")).toMatchObject({ status: "disabled" });
+  f.debug.capabilities!.force_step_over = true;
+  f.hook.rerender();
+  await act(async () => { expect(await f.invoke("Force step over")).toMatchObject({ status: "result" }); });
+  expect(f.debug.step).toHaveBeenCalledWith("force_over");
   await f.invoke("Select stack frame", { frame: 7 }); expect(f.debug.selectFrame).toHaveBeenCalledWith(7);
   expect(await f.invoke("Select stack frame", { frame: 999 })).toMatchObject({ status: "result", outcome: { status: "unavailable" } });
   expect(await f.invoke("Evaluate expression in selected frame", { expression: "total" })).toMatchObject({ status: "result", outcome: { value: { value: "80", requested_scope: { stop: "stop-1" } } } });

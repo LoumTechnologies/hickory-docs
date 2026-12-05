@@ -464,6 +464,9 @@ export function DebugStrip(props: DebugStripProps) {
       <span>{props.launchTarget ?? props.program ?? ""} · {statusWord(props.status, props.exitCode)}</span>
       {testChoice&&<section aria-label="Test debug process"><strong>{testChoice.candidateName} · {testChoice.selection.kind}</strong><p>Process-only debugger state: {props.sourceTest?.phase??props.status}. Collected test verdicts are unavailable.</p>{!['starting','running','paused','unconfirmed','stopping'].includes(props.status)&&<button type="button" onClick={props.releaseSourceTest}>Release retained test selection</button>}<p>Use Source tests to prepare a fresh Debug choice. This session does not restart as an ordinary program.</p></section>}
       {!over && <>
+      {paused && props.capabilities?.force_step_over && (
+        <button type="button" disabled={props.threadSelecting} onClick={() => props.onStep("force_over")}>Force step over</button>
+      )}
       {paused&&props.capabilities?.source_content===true&&(selectedSourceFrame?.source_reference??0)>0&&props.readAdapterSource&&<button onClick={()=>props.readAdapterSource?.(props.selectedFrame??undefined)}>Read adapter source</button>}
       {props.adapterSource&&<AdapterSourcePanel model={props.adapterSource}/>}
       {paused&&props.frames.length>0&&<p>{(selectedSourceFrame?.source_reference??0)>0?"The adapter owns this frame source; workspace text is not its source bytes.":selectedSourceFrame?.source_hash?"Source identities come from captured mappings and are checked before navigation; they do not prove the executed runtime revision.":"Frame source identity is unbound; locations open readable text without a precise source position."}</p>}

@@ -136,6 +136,7 @@ export interface DebugCapabilities {
   /** Re-enter the current function from its first line. */
   restart_frame: boolean;
   step_in_targets: boolean;
+  force_step_over?: boolean;
   /** True reverse execution. Almost nothing has it. */
   step_back: boolean;
   /** Move the instruction pointer within the frame — the other way back. */
@@ -271,7 +272,7 @@ and is its own request rather than a step.
  * re-enters the current function. `jump` is not here because it takes a line
  * and is its own request rather than a step.
  */
-export type Step = "over" | "in" | "out" | "continue" | "drop_frame" | "back";
+export type Step = "over" | "force_over" | "in" | "out" | "continue" | "drop_frame" | "back";
 
 </storycode:copy>
 <a id="f-9c2c3f79dace-DebugWire"></a>

@@ -7128,6 +7128,10 @@ struct NativeDebugInspector: View, Identifiable {
             NativeAdapterSourceView(debug:debug,inspection:adapterInspection)
             if showsSession, debug.status == "paused" {
                 threadControls
+                if debug.capabilities["force_step_over"] as? Bool == true {
+                    Button("Force step over") { debug.step("force_over") }
+                        .disabled(reason: !debug.canInspectFrame ? "Select a frame at the current debugger stop." : nil)
+                }
                 if debug.capabilities["run_to"] as? Bool == true {
                     Button("Run to cursor") {
                         let caretLine = languagePosition(buffer.text, buffer.selection.location)["line"] ?? 0
