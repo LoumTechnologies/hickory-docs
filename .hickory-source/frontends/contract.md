@@ -141,7 +141,9 @@ Build uses Cargo's default package selection, and short rustc errors and
 warnings appear in Problems. A precise jump converts the compiler's column
 against the saved bytes that established the build location.
 Go offers Build and Rebuild in Projects on `go.work` and `go.mod`. A workfile
-build compiles the declared modules, while a module build uses that module's
+build compiles the declared modules. Projects can add and remove saved modules
+through draft review on go.work. Add raises the workspace's Go version when a
+module requires it. Remove retains the module files. A module build uses that module's
 standalone context. Rebuild uses `go build -a` to compile even up-to-date
 packages. Compiler messages use the same Problems view and saved-source
 checks as Cargo and .NET.

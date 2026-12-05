@@ -947,7 +947,7 @@ fn edit_managed_project_references(
                 "Choose an existing C#, F#, or Visual Basic project manifest");
             anyhow::ensure!(!manifest.to_str().is_some_and(|path| path.eq_ignore_ascii_case(member)),
                 "A project cannot reference itself");
-            let path = relative_solution_member(parent, member);
+            let path = manifest_relative_member(parent, member);
             anyhow::ensure!(literal_managed_reference_path(&path) && !path.contains(';') && !path.chars().any(char::is_control),
                 "The project path cannot be expressed as a single literal MSBuild reference");
             let visited = check_project_build_members(root, &root.join(member), project_source,
@@ -1172,7 +1172,7 @@ fn edit_sln_membership(manifest: &Path, source: &str, change: ProjectMembershipC
             let name = Path::new(member).file_stem().and_then(|stem| stem.to_str()).context("Invalid project name")?;
             anyhow::ensure!(!member.contains('"') && !member.chars().any(char::is_control),
                 "This path cannot be quoted in a legacy solution");
-            let path = relative_solution_member(parent, member).replace('/', "\\");
+            let path = manifest_relative_member(parent, member).replace('/', "\\");
             let digest = format!("{:X}", Sha256::digest(member));
             let id = format!("{{{}-{}-{}-{}-{}}}", &digest[..8], &digest[8..12], &digest[12..16],
                 &digest[16..20], &digest[20..32]);
@@ -1238,12 +1238,6 @@ fn sln_project_mapping<'a>(values: &[&'a str], requested: &str) -> anyhow::Resul
         .unwrap_or(first))
 }
 
-fn relative_solution_member(parent: &Path, member: &str) -> String {
-    let common = parent.iter().zip(Path::new(member).iter()).take_while(|(left, right)| left == right).count();
-    let tail = member.split('/').skip(common).collect::<Vec<_>>().join("/");
-    format!("{}{tail}", "../".repeat(parent.iter().count() - common))
-}
-
 // Use XML ranges so unrelated solution settings, comments and folder
 // structure stay intact. BuildDependency paths belong to the solution too.
 fn edit_slnx_membership(manifest: &Path, source: &str, change: ProjectMembershipChange<'_>)
@@ -1268,7 +1262,7 @@ fn edit_slnx_membership(manifest: &Path, source: &str, change: ProjectMembership
             anyhow::ensure!(matching.is_empty(), "The solution already lists this project");
             anyhow::ensure!(matches!(manifest_extension(Path::new(member)), "csproj" | "fsproj" | "vbproj"),
                 "Choose an existing C#, F#, or Visual Basic project manifest");
-            let relative = relative_solution_member(parent, member);
+            let relative = manifest_relative_member(parent, member);
             let escaped = xml_project_path(&relative);
             let newline = if text.contains("\r\n") { "\r\n" } else { "\n" };
             let entry = format!("  <Project Path=\"{escaped}\" />{newline}");

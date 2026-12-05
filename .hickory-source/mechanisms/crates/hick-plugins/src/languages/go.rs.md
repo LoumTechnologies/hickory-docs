@@ -22,7 +22,10 @@ pub static PLUGIN: Plugin = Plugin {
             markers: &["go.mod", "go.work"],
         },
         Interface::ProjectMembers {
-            edit: None,
+            edit: Some(ProjectMembershipEditor {
+                supports: |path, _| is_go_workspace(path),
+                plan: edit_go_workspace_members,
+            }),
             extensions: &[],
             matches_name: |name| matches!(name, "go.mod" | "go.work"),
             read: |_, path, source| go_project_members(path, source),
@@ -146,12 +149,24 @@ struct GoRequirement {
 
 type GoReplacements = std::collections::HashMap<(String, Option<String>), String>;
 
+struct GoWorkspaceMember {
+    directory: String,
+    line_span: std::ops::Range<usize>,
+}
+
+struct GoVersion {
+    text: String,
+    order: GoVersionOrder,
+    span: std::ops::Range<usize>,
+}
+
 #[derive(Default)]
 struct GoManifest {
     module: Option<String>,
     requirements: Vec<GoRequirement>,
     replacements: GoReplacements,
-    members: Vec<String>,
+    members: Vec<GoWorkspaceMember>,
+    version: Option<GoVersion>,
 }
 
 fn go_module_declarations(_: &Path, source: &str) -> anyhow::Result<Vec<ProjectPackage>> {
@@ -204,9 +219,20 @@ fn go_directives(source: &str) -> anyhow::Result<GoManifest> {
                 anyhow::ensure!(args.len() == 1 && manifest.module.is_none(), "Invalid Go module declaration");
                 manifest.module = Some(go_module_value(&body[args[0].clone()])?);
             }
+            "go" if block.is_none() => {
+                anyhow::ensure!(args.len() == 1 && manifest.version.is_none(), "Invalid Go version declaration");
+                let span = args[0].clone();
+                let text = body[span.clone()].to_owned();
+                manifest.version = Some(GoVersion {
+                    order: go_version_order(&text)?, text, span: at + span.start..at + span.end,
+                });
+            }
             "use" => {
                 anyhow::ensure!(args.len() == 1 && manifest.members.len() < 4096, "Invalid Go workspace module list");
-                manifest.members.push(go_module_value(&body[args[0].clone()])?);
+                manifest.members.push(GoWorkspaceMember {
+                    directory: go_module_value(&body[args[0].clone()])?,
+                    line_span: at..lines_at,
+                });
             }
             "require" => {
                 anyhow::ensure!(args.len() == 2, "Invalid Go require declaration");
@@ -381,7 +407,7 @@ fn go_vendored_packages(root: &Path, manifest: &Path, source: &str)
         let workfile = go_directives(source)?;
         let mut manifests = Vec::new();
         let mut bytes = 0u64;
-        for module in go_workspace_manifests(root, folder, workfile.members)? {
+        for module in go_workspace_manifests(root, folder, workfile.members.into_iter().map(|entry| entry.directory).collect())? {
             let mut content = String::new();
             std::fs::File::open(&module)?.take(2 * 1024 * 1024 + 1).read_to_string(&mut content)?;
             bytes += content.len() as u64;
@@ -527,7 +553,12 @@ fn go_module_download(_: &Path, manifest: &Path, _: &str)
 
 ### Restore modules from a selected Go workspace
 
-A saved go.work lists local workspace modules. Check that every used module
+A saved go.work lists local workspace modules. The membership review uses the
+same directive parser to locate an exact use line, including a quoted path
+inside a use block. Add verifies the saved module identities and raises the
+workspace's Go version if a member requires it. Remove leaves the module on
+disk. The draft carries the changes to the workfile, with surrounding
+comments, replacements and toolchain settings retained. Check that every used module
 has a manifest inside the open folder before starting the download. Pass the
 exact inspected workspace file to Go through the terminal child's environment.
 The engine's environment and ordinary terminal launches keep their existing
@@ -695,8 +726,101 @@ fn go_build_diagnostics(output: &str) -> Vec<BuildDiagnostic> {
     rows.into_iter().collect()
 }
 
+fn edit_go_workspace_members(
+    root: &Path, manifest: &Path, source: &str, change: ProjectMembershipChange<'_>,
+) -> anyhow::Result<String> {
+    use anyhow::{Context, ensure};
+    let parent = manifest.parent().context("Missing Go workspace directory")?;
+    let member = change.member();
+    ensure!(Path::new(member).file_name().is_some_and(|name| name == "go.mod"),
+        "Choose the go.mod file for a workspace module");
+    let workfile = go_directives(source)?;
+    let mut after = source.to_owned();
+    match change {
+        ProjectMembershipChange::Add { project_source, .. } => {
+            let module = go_manifest(project_source)?;
+            let mut version = module.version;
+            let mut module_names = std::collections::BTreeSet::from([module.module.unwrap()]);
+            let existing = workfile.members.iter().map(|member| member.directory.clone()).collect();
+            for path in go_workspace_manifests(root, &root.join(parent), existing)? {
+                let (_, text) = crate::read_project_manifest(root, &path)?;
+                let saved = go_manifest(&text)?;
+                ensure!(module_names.insert(saved.module.unwrap()),
+                    "The Go workspace would contain duplicate module paths");
+                if let Some(candidate) = saved.version
+                    && version.as_ref().is_none_or(|version| version.order < candidate.order)
+                {
+                    version = Some(candidate);
+                }
+            }
+            let newline = if source.contains("\r\n") { "\r\n" } else { "\n" };
+            if let Some(version) = version {
+                if let Some(current) = workfile.version {
+                    if current.order < version.order {
+                        after.replace_range(current.span, &version.text);
+                    }
+                } else if go_version_order("1.18")? < version.order {
+                    let start = source.len() - source.trim_start_matches('\u{feff}').len();
+                    after.insert_str(start, &format!("go {}{newline}{newline}", version.text));
+                }
+            }
+            let relative = manifest_relative_member(parent, member);
+            let directory = relative.strip_suffix("go.mod").context("Missing Go module file")?.trim_end_matches('/');
+            let directory = match directory {
+                "" => ".".into(),
+                ".." => "..".into(),
+                path if path.starts_with("../") => path.to_owned(),
+                path => format!("./{path}"),
+            };
+            ensure!(!directory.chars().any(char::is_control), "Go module paths cannot contain control characters");
+            if !after.is_empty() && !after.ends_with('\n') { after.push_str(newline); }
+            let path = serde_json::to_string(&directory)?;
+            after.push_str(&format!("use {path}{newline}"));
+        }
+        ProjectMembershipChange::Remove { .. } => {
+            let mut selected = workfile.members.into_iter().filter(|entry| {
+                project_member_path(parent, &format!("{}/go.mod", entry.directory.trim_end_matches('/')))
+                    .is_ok_and(|path| path == member)
+            });
+            let entry = selected.next().context("The workspace does not declare this module")?;
+            ensure!(selected.next().is_none(), "The workspace lists the module more than once");
+            after.replace_range(entry.line_span, "");
+        }
+    }
+    Ok(after)
+}
+
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+struct GoVersionOrder {
+    major: u32,
+    minor: u32,
+    // A language version precedes prereleases, and final releases follow them.
+    stage: u8,
+    label: String,
+    number: u32,
+}
+
+fn go_version_order(text: &str) -> anyhow::Result<GoVersionOrder> {
+    use anyhow::Context;
+    static VERSION: std::sync::LazyLock<regex_lite::Regex> = std::sync::LazyLock::new(|| {
+        regex_lite::Regex::new(r"^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(?:\.(0|[1-9][0-9]*)|([a-z]+)(0|[1-9][0-9]*))?$")
+            .expect("valid Go version pattern")
+    });
+    let fields = VERSION.captures(text).context("Expected a Go version such as 1.24.0")?;
+    let major = fields[1].parse()?;
+    let minor = fields[2].parse()?;
+    let (stage, label, number) = if let Some(patch) = fields.get(3) {
+        (2, "", patch.as_str().parse()?)
+    } else if let Some(label) = fields.get(4) {
+        (1, label.as_str(), fields[5].parse()?)
+    } else {
+        (if minor < 21 { 2 } else { 0 }, "", 0)
+    };
+    Ok(GoVersionOrder { major, minor, stage, label: label.into(), number })
+}
+
 fn go_workspace_members(source: &str) -> anyhow::Result<Vec<String>> {
-    Ok(go_directives(source)?.members)
+    Ok(go_directives(source)?.members.into_iter().map(|entry| entry.directory).collect())
 }
 
 fn go_workspace_manifests(root: &Path, cwd: &Path, members: Vec<String>) -> anyhow::Result<Vec<std::path::PathBuf>> {
@@ -794,6 +918,47 @@ mod go_package_tests {
             None, ProjectBuildOperation::Rebuild).is_err());
         std::fs::write(root.join(workfile), "go 1.24.0\nuse ../../outside\n").unwrap();
         assert!(project_membership(&root, workfile).is_err());
+    }
+
+    #[test]
+    fn go_workspace_membership_edit_preserves_source_and_adjusts_go_version() {
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path();
+        let manifest = Path::new("work/go.work");
+        let member = "library & helpers/go.mod";
+        let source = concat!(
+            "\u{feff}go 1.23.0 // minimum\r\n",
+            "\r\nuse (\r\n\t../app // application\r\n)\r\n",
+            "\r\nreplace example.test/replace => ../replacement",
+        );
+        std::fs::create_dir(root.join("work")).unwrap();
+        std::fs::create_dir(root.join("app")).unwrap();
+        std::fs::create_dir(root.join("library & helpers")).unwrap();
+        std::fs::write(root.join(manifest), source).unwrap();
+        std::fs::write(root.join("app/go.mod"), "module example.test/app\ngo 1.23.0\n").unwrap();
+        std::fs::write(root.join(member), "module example.test/app\ngo 1.24.0\n").unwrap();
+        let reading = project_membership(root, manifest).unwrap();
+        assert!(reading.can_edit_members);
+        assert!(!project_membership(root, Path::new("app/go.mod")).unwrap().can_edit_members);
+        assert!(project_membership_edit(root, manifest, &reading.manifest_hash, member, ProjectMemberOperation::Add)
+            .unwrap_err().to_string().contains("duplicate module paths"));
+        std::fs::write(root.join(member), "module example.test/library\ngo 1.24.0\n").unwrap();
+        let (before, added) = project_membership_edit(root, manifest, &reading.manifest_hash,
+            member, ProjectMemberOperation::Add).unwrap();
+        assert_eq!(before, source);
+        assert_eq!(added, source.replace("1.23.0", "1.24.0") + "\r\nuse \"../library & helpers\"\r\n");
+        assert_eq!(std::fs::read_to_string(root.join(manifest)).unwrap(), source);
+        std::fs::write(root.join(manifest), &added).unwrap();
+        assert!(project_membership_edit(root, manifest, &reading.manifest_hash, member, ProjectMemberOperation::Remove).is_err());
+        let updated = project_membership(root, manifest).unwrap();
+        assert_eq!(updated.members, ["app/go.mod", member]);
+        std::fs::remove_file(root.join("app/go.mod")).unwrap();
+        let (_, removed) = project_membership_edit(root, manifest, &updated.manifest_hash,
+            "app/go.mod", ProjectMemberOperation::Remove).unwrap();
+        assert_eq!(removed, added.replace("\t../app // application\r\n", ""));
+        assert!(root.join(member).is_file());
+        assert!(go_version_order("1.24").unwrap() < go_version_order("1.24rc1").unwrap());
+        assert!(go_version_order("1.24rc1").unwrap() < go_version_order("1.24.0").unwrap());
     }
 
     #[test]

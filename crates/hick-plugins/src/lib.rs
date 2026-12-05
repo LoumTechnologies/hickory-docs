@@ -1086,6 +1086,12 @@ pub fn project_membership_edit(
     Ok((source, after))
 }
 
+fn manifest_relative_member(parent: &Path, member: &str) -> String {
+    let common = parent.iter().zip(Path::new(member).iter()).take_while(|(left, right)| left == right).count();
+    let tail = member.split('/').skip(common).collect::<Vec<_>>().join("/");
+    format!("{}{tail}", "../".repeat(parent.iter().count() - common))
+}
+
 fn project_member_path(parent: &Path, entry: &str) -> anyhow::Result<String> {
     let entry = entry.replace('\\', "/");
     anyhow::ensure!(!entry.starts_with('/') && !entry.contains([':', '\0']),
