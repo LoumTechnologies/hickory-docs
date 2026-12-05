@@ -237,6 +237,18 @@ it("reuses a chosen Run profile before an inferred application and requires a ch
   fireEvent.click(screen.getByRole("button", {name: "Close launch profiles"}));
   await pending;
 });
+it("uses a saved profile from a fresh catalog on the first Run action", async () => {
+  const query = {uri: "hick:///app.py", program: "app.py"};
+  const explicit = {...profile("persisted"), program: null, command: ["runner"]};
+  const reading = {...catalog([profile("inferred"), explicit]), previous_profiles: {run: "persisted"}};
+  vi.mocked(request).mockImplementation(async (_method, path) => path === "/api/launch-profiles"
+    ? reading : {id: "term1", title: "Run persisted"});
+  render(<LaunchProfiles />);
+  await launchWithProfiles(query, vi.fn(), {mode: "run"});
+  expect(request).toHaveBeenLastCalledWith("POST", "/api/launch-profiles/run", {
+    ...query, profile: {id: "persisted", fingerprint: "one"},
+  });
+});
 it("runs command profiles through the terminal route and does not pretend they support Debug",async()=>{
   vi.mocked(request).mockImplementation(async(_method,path)=>path==="/api/launch-profiles"?catalog([profile("tests",false)]):{id:"term1",title:"Run tests"});
   render(<LaunchProfiles/>);const start=vi.fn();let pending!:Promise<void>;

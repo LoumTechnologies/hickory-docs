@@ -2095,6 +2095,15 @@ class NativeDebugTest {
             requests.remove()
             assertTrue(requests.isEmpty())
             assertTrue(debug.message.contains("previous Run profile is unavailable"))
+
+            profiles.put(JSONObject().put("id", "persisted").put("name", "Persisted").put("can_run", true))
+            catalog.put("workspace", "/reopened-fixture")
+                .put("previous_profiles", JSONObject().put("run", "persisted"))
+            debug.prepare(buffer, run = { terminal = it })
+            requests.remove()
+            val fromEngine = requests.remove().getJSONObject("profile")
+            assertEquals("persisted", fromEngine.getString("id"))
+            assertEquals("fresh", fromEngine.getString("fingerprint"))
         } finally {
             debug.close()
             listener.stop(0)

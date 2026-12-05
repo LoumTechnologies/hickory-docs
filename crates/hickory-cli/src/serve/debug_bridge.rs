@@ -575,9 +575,14 @@ async fn handle_inner(
                         program.as_deref(),
                     )
                     .map_err(|e| (None, e))?;
-                registry
+                let result = registry
                     .start_profile(context, &profile, &[], &sources, &function_breakpoints, exception_filters.as_ref(), &mut on_build)
-                    .await
+                    .await;
+                if result.as_ref().is_ok_and(|(_, live, _)| live.session.primary_source_hash().is_some()) {
+                    super::launch_profiles::remember_profile(root, &doc, project.as_deref().unwrap_or("new"),
+                        program.as_deref(), super::launch_profiles::PreferenceMode::Debug, &profile.id);
+                }
+                result
             } else if doc.starts_with("hick-project:///") {
                 let uri = tower_lsp::lsp_types::Url::parse(&doc).map_err(|e| (None, e.into()))?;
                 registry

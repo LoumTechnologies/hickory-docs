@@ -18,7 +18,7 @@ export interface LaunchProfile {
   id: string; name: string; origin: string; program: string | null; command: string[];
   args: string[]; env: Record<string,string>; cwd: string; build: string[]; default: boolean; can_debug: boolean; can_run?: boolean;
 }
-interface Catalog { origin?: string; notices?:unknown;debug_protocol?: number; profiles: LaunchProfile[]; process_attach_languages?: string[]; process_discovery_languages?: string[]; processes?: RunningProcess[] | null; fingerprint: string; viewed: string; workspace: string; configuration: string }
+interface Catalog { previous_profiles?: Partial<Record<LaunchMode, string | null>>; origin?: string; notices?:unknown;debug_protocol?: number; profiles: LaunchProfile[]; process_attach_languages?: string[]; process_discovery_languages?: string[]; processes?: RunningProcess[] | null; fingerprint: string; viewed: string; workspace: string; configuration: string }
 /** Inventory notices are readable metadata, bounded independently of launch. */
 export const launchCatalogNotices=(catalog:{notices?:unknown}):string[]=>Array.isArray(catalog.notices)?catalog.notices.filter((value):value is string=>typeof value==='string').slice(0,64).map(value=>value.slice(0,4096)):[];
 export const debugProtocolNotice="This engine does not advertise debugger protocol 3. Restart or update the engine to debug safely. Run remains available.";
@@ -149,7 +149,8 @@ export async function launchWithProfiles(query: LaunchQuery, onDebug: (selection
       catalog.viewed, query.program ?? null, options.origin ?? null, mode,
     ]);
     const candidates = catalog.profiles.filter(profile => canChoose(profile, mode, catalog));
-    const last = remembered.get(memory(mode));
+    const prior = options.origin === undefined ? catalog.previous_profiles?.[mode] : undefined;
+    const last = typeof prior === "string" ? prior : remembered.get(memory(mode));
     const known = candidates.find(profile => profile.id === last && !profile.attach);
     const unavailable = !!last && !known;
     const target = query.program?.startsWith("fence:") ? catalog.viewed : query.program ?? catalog.viewed;

@@ -21,6 +21,95 @@ pub struct Query {
 fn current() -> String {
     "new".into()
 }
+
+fn preference_key(uri: &str, project: &str, program: Option<&str>) -> Option<String> {
+    use sha2::{Digest, Sha256};
+    if project != "new" || !uri.starts_with("hick:///") {
+        return None;
+    }
+    let key = serde_json::to_vec(&(uri, program)).ok()?;
+    Some(format!("{:x}", Sha256::digest(key)))
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum PreferenceMode {
+    Run,
+    Debug,
+}
+
+fn preference_path(directory: &std::path::Path, key: &str, mode: PreferenceMode) -> std::path::PathBuf {
+    let suffix = match mode {
+        PreferenceMode::Run => "run",
+        PreferenceMode::Debug => "debug",
+    };
+    directory.join("launch-preferences").join(format!("{key}.{suffix}"))
+}
+
+fn read_preference(path: &std::path::Path) -> Option<String> {
+    use std::io::Read;
+    let mut bytes = Vec::new();
+    std::fs::File::open(path).ok()?.take(65_537).read_to_end(&mut bytes).ok()?;
+    if bytes.is_empty() || bytes.len() > 65_536 {
+        return None;
+    }
+    serde_json::from_slice(&bytes).ok()
+}
+
+fn write_preference(path: &std::path::Path, id: &str) -> anyhow::Result<()> {
+    let bytes = serde_json::to_vec(id)?;
+    if bytes.len() <= 65_536 {
+        super::store::write_atomic(path, &bytes)?;
+    }
+    Ok(())
+}
+
+pub(super) fn remember_profile(
+    workspace: &std::path::Path, uri: &str, project: &str, program: Option<&str>,
+    mode: PreferenceMode, id: &str,
+) {
+    let Some(key) = preference_key(uri, project, program) else { return; };
+    let result = hickory_workspace::WorkspaceStore::project_directory(workspace)
+        .and_then(|directory| write_preference(&preference_path(&directory, &key, mode), id));
+    if let Err(error) = result {
+        log::warn!("could not remember launch profile: {error}");
+    }
+}
+
+fn previous_profiles(root: &std::path::Path, query: &Query) -> Value {
+    let Some(key) = preference_key(&query.uri, &query.project, query.program.as_deref()) else {
+        return Value::Null;
+    };
+    let Ok(directory) = hickory_workspace::WorkspaceStore::project_directory(root) else {
+        return Value::Null;
+    };
+    json!({
+        "run": read_preference(&preference_path(&directory, &key, PreferenceMode::Run)),
+        "debug": read_preference(&preference_path(&directory, &key, PreferenceMode::Debug)),
+    })
+}
+
+#[cfg(test)]
+#[test]
+fn saved_launch_preferences_keep_source_program_and_mode_separate() {
+    let fixture = tempfile::tempdir().unwrap();
+    let uri = "hick:///chapter.md";
+    let key = preference_key(uri, "new", Some("app.cs")).unwrap();
+    let run = preference_path(fixture.path(), &key, PreferenceMode::Run);
+    let debug = preference_path(fixture.path(), &key, PreferenceMode::Debug);
+    assert!(read_preference(&run).is_none());
+    write_preference(&run, "run-id").unwrap();
+    write_preference(&debug, "debug-id").unwrap();
+    write_preference(&run, "new-run").unwrap();
+    assert_eq!(read_preference(&run).as_deref(), Some("new-run"));
+    assert_eq!(read_preference(&debug).as_deref(), Some("debug-id"));
+    assert_ne!(preference_key(uri, "new", Some("second.cs")).unwrap(), key);
+    assert_ne!(preference_key("hick:///other.md", "new", Some("app.cs")).unwrap(), key);
+    assert!(preference_key("hick-project:///capture/app.cs", "new", None).is_none());
+    assert!(preference_key(uri, "old", None).is_none());
+    std::fs::write(&run, b"partial").unwrap();
+    assert!(read_preference(&run).is_none());
+}
+
 fn context(
     state: &LocalState,
     query: &Query,
@@ -80,7 +169,8 @@ pub async fn list(
         } else {
             None
         };
-        Ok(Json(json!({"debug_protocol":3,"test_debug_protocol":1,"notices":context.notices(),
+        let previous = previous_profiles(&context.root, &query);
+        Ok(Json(json!({"debug_protocol":3,"test_debug_protocol":1,"notices":context.notices(),"previous_profiles":previous,
             "profiles":profiles,"process_attach_languages":languages,"process_discovery_languages":discovery_languages,"processes":processes,"fingerprint":context.fingerprint(),"viewed":context.viewed,
             "workspace":state.index.root(),"configuration":crate::launch_profiles::CONFIG})))
     })
@@ -95,13 +185,13 @@ pub struct Run {
 }
 pub async fn run(State(state): State<LocalState>, Json(body): Json<Run>) -> ApiResult<Json<Value>> {
     let prep_state = state.clone();
-    let (workspace, profile, root, scratch, root_lease) = tokio::task::spawn_blocking(move || {
+    let (workspace, profile, root, scratch, root_lease, query) = tokio::task::spawn_blocking(move || {
         let root_lease = prep_state.resource_root.check(prep_state.index.root()).map_err(anyhow::Error::msg)?.to_owned();
         let context = context(&prep_state, &body.context)?;
         let profile = context.selected(&body.profile)?;
         anyhow::ensure!(profile.definition.attach.is_none(), "Use Debug to attach to a running process");
         let (root, scratch) = context.prepare()?;
-        Ok::<_, anyhow::Error>((context.root, profile, root, scratch, root_lease))
+        Ok::<_, anyhow::Error>((context.root, profile, root, scratch, root_lease, body.context))
     })
     .await
     .map_err(|error| ApiError::internal(error.to_string()))?
@@ -109,9 +199,13 @@ pub async fn run(State(state): State<LocalState>, Json(body): Json<Run>) -> ApiR
     if state.resource_root.check(state.index.root()).map_err(ApiError::conflict)? != root_lease {
         return Err(ApiError::conflict("Workspace changed during launch preparation. Choose the profile again."));
     }
-    open_run(&state, &profile, &workspace, &root, scratch, None)
-        .map(|session| Json(json!(session)))
-        .map_err(|error| ApiError::unprocessable(format!("{error:#}")))
+    let session = open_run(&state, &profile, &workspace, &root, scratch, None)
+        .map_err(|error| ApiError::unprocessable(format!("{error:#}")))?;
+    if state.resource_root.check(state.index.root()).is_ok_and(|lease| lease == root_lease) {
+        remember_profile(&workspace, &query.uri, &query.project, query.program.as_deref(),
+            PreferenceMode::Run, &profile.definition.id);
+    }
+    Ok(Json(json!(session)))
 }
 /// A terminal is the single Run mechanism for both profiles and test gutters.
 pub(super) fn open_run(

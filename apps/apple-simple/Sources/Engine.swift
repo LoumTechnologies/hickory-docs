@@ -1305,7 +1305,8 @@ struct NativeDebugRender: Decodable {
     struct Block: Decodable { var kind: String; var path: String?; var span: [Int]? }
     var blocks: [Block]
 }
-struct NativeDebugCatalog: Decodable {var profiles:[NativeDebugProfile];var fingerprint:String;var viewed:String?;var workspace:String?;var debug_protocol:Int?;var notices:[String]?}
+struct NativeLaunchPreferences: Decodable { let run: String?; let debug: String? }
+struct NativeDebugCatalog: Decodable {var profiles:[NativeDebugProfile];var fingerprint:String;var viewed:String?;var workspace:String?;var previous_profiles:NativeLaunchPreferences?;var debug_protocol:Int?;var notices:[String]?}
 enum RecordedMessageSide: String {
     case user, assistant
     var bufferSuffix: String { self == .user ? "user" : "agent" }
@@ -1891,7 +1892,7 @@ private struct NativeDebugFrameVariables:Decodable {
             if let run {
                 let candidates = commandProfiles
                 let applications = candidates.filter { $0.program != nil }
-                let previous = launchPreferenceKey(result, run: true).flatMap { launchPreferences[$0] }
+                let previous = result.previous_profiles?.run ?? launchPreferenceKey(result, run: true).flatMap { launchPreferences[$0] }
                 let remembered = previous.flatMap { id in candidates.first { exactUTF8($0.id, id) } }
                 if !chooseProfile, previous != nil, remembered == nil {
                     message = "The previous Run profile is unavailable. Choose another target."
@@ -1912,7 +1913,7 @@ private struct NativeDebugFrameVariables:Decodable {
             }
             guard compatibleDebugger(result) else { return }
             profiles = result.profiles.filter(\.can_debug)
-            let previous = launchPreferenceKey(result, run: false).flatMap { launchPreferences[$0] }
+            let previous = result.previous_profiles?.debug ?? launchPreferenceKey(result, run: false).flatMap { launchPreferences[$0] }
             let remembered = previous.flatMap { id in profiles.first { exactUTF8($0.id, id) && $0.attach == nil } }
             if !chooseProfile, previous != nil, remembered == nil {
                 message = "The previous Debug profile is unavailable. Choose another target."

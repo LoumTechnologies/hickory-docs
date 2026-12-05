@@ -892,7 +892,8 @@ class NativeDebugger(private val engine: Engine, private val scope: CoroutineSco
             catalog = result
             if (run != null) {
                 val candidates = commandProfiles
-                val previous = launchPreferenceKey(result, run = true)?.let(launchPreferences::get)
+                val previous = (result.optJSONObject("previous_profiles")?.opt("run") as? String)
+                    ?: launchPreferenceKey(result, run = true)?.let(launchPreferences::get)
                 val remembered = candidates.firstOrNull { it.optString("id") == previous }
                 if (!chooseProfile && previous != null && remembered == null) {
                     message = "The previous Run profile is unavailable. Choose another target."
@@ -914,7 +915,8 @@ class NativeDebugger(private val engine: Engine, private val scope: CoroutineSco
             val protocol=(result.opt("debug_protocol") as? Number)?.toString()?.toIntOrNull()
             if(protocol==null||protocol<3){catalog=null;profiles=emptyList();offer=null;message="Debug unavailable: this engine does not support source-bound debugger protocol 3. Reconnect with the updated engine before launching; the source editor remains unchanged.";return}
             profiles = result.getJSONArray("profiles").objects().filter { it.opt("can_debug")==true }.onEach{nativeAttachProfile(it)}
-            val previous = launchPreferenceKey(result, run = false)?.let(launchPreferences::get)
+            val previous = (result.optJSONObject("previous_profiles")?.opt("debug") as? String)
+                ?: launchPreferenceKey(result, run = false)?.let(launchPreferences::get)
             val remembered = profiles.firstOrNull { it.optString("id") == previous && nativeAttachProfile(it) == null }
             if (!chooseProfile && previous != null && remembered == null) {
                 message = "The previous Debug profile is unavailable. Choose another target."
