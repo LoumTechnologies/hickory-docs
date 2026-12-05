@@ -1419,10 +1419,13 @@ class NativeDebugger(private val engine: Engine, private val scope: CoroutineSco
         dispatchStep("in", JSONObject().put("request_id", reading).put("target", target.id))
     }
 
+    val canRestartFrame get() = capabilities.opt("restart_frame") == true && variableScope() != null
+
     fun step(how: String) = dispatchStep(how)
 
     private fun dispatchStep(how: String, selection: JSONObject? = null) {
         val id = sessionID ?: return; if (status != "paused") return
+        if (how == "drop_frame" && !canRestartFrame) return
         if(selectingThread!=null){message="Wait for the selected thread's paused stack before stepping, or inspect a reported selection failure.";return}
         val stop=stoppedGeneration;val thread=stoppedThread
         if(stop==null||thread==null){message="A current paused thread observation is required before moving.";return}

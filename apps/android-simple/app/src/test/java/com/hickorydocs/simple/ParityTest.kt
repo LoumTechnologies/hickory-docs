@@ -2075,6 +2075,29 @@ class NativeDebugTest {
         }
     }
 
+    @Test fun restartFrameUsesTheSelectedPausedFrame() = kotlinx.coroutines.runBlocking {
+        threadDebugger { debug, requests ->
+            val stop = threadStop(5, 10, 100)
+            stop.getJSONArray("frames").put(JSONObject().put("id", 200).put("name", "caller"))
+            debug.receive(stop)
+            val before = requests.size
+            debug.step("drop_frame")
+            assertEquals(before, requests.size)
+            debug.capabilities.put("restart_frame", true)
+            debug.select(debug.frames[1])
+            assertTrue(debug.canRestartFrame)
+            debug.step("drop_frame")
+            val sent = requests.last()
+            assertEquals("step", sent.getString("op"))
+            assertEquals("drop_frame", sent.getString("how"))
+            assertEquals("ours", sent.getString("session"))
+            assertEquals(5L, sent.getLong("stop"))
+            assertEquals(10L, sent.getLong("thread"))
+            assertEquals(200L, sent.getLong("frame"))
+            assertFalse(debug.canRestartFrame)
+        }
+    }
+
     @Test fun expressionSuggestionsUseTheStoppedFrameAndCurrentDraft() = kotlinx.coroutines.runBlocking {
         threadDebugger { debug, requests ->
             debug.capabilities.put("expression_completions", true)

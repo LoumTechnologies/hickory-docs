@@ -2427,6 +2427,10 @@ Read-only thread and local-variable requests retain separate tickets. New select
 
 ## Guard explicit runtime commands and expression identity
 
+Restart Frame sends the selected frame from the current paused stack through
+the shared movement path. It starts that function again, so previously
+performed side effects remain in the program.
+
 A line breakpoint keeps its other attributes when editing one of its conditions
 or its log message. Provider relocation changes the marker position and leaves
 the requested source line and the full intention intact. Disabled marks stay at
@@ -2794,10 +2798,15 @@ A breakpoint setter receipt must cover every requested source line exactly once 
         dispatchStep("in", selection: ["request_id": target.request, "target": target.id])
     }
 
+    var canRestartFrame: Bool {
+        canInspectFrame && selectedFrame != nil && capabilities["restart_frame"] as? Bool == true
+    }
+
     func step(_ how: String) { dispatchStep(how) }
 
     private func dispatchStep(_ how: String, selection: [String: Any]? = nil) {
         guard canResume,let sessionID,stackNotice.isEmpty || how=="continue" else { return }
+        if how == "drop_frame", !canRestartFrame { return }
         guard let stop=latestThreadStop,let thread=selectedThread else{return}
         let ticket=UUID().uuidString;movementRequest=(ticket,stackNotice)
         var request: [String: Any] = ["op": selection == nil ? "step" : "smart_step", "session": sessionID,

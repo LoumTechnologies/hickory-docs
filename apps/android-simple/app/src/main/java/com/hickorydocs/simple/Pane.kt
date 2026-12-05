@@ -3137,6 +3137,12 @@ private class ConstructionDisclosure(val line: Int) {
                                         TextButton(enabled = debug.framesCurrent && !debug.threadBusy,
                                             onClick = { debug.step("force_over") }) { Text("Force step over") }
                                     }
+                                    if (debug.capabilities.optBoolean("restart_frame")) {
+                                        TextButton(enabled = debug.canRestartFrame, onClick = { debug.step("drop_frame") }) {
+                                            Text("Restart frame")
+                                        }
+                                        Text("Re-enter the selected function. Prior side effects remain.", fontSize = 12.sp)
+                                    }
                                     if (debug.capabilities.optBoolean("step_back")) TextButton(onClick = { debug.step("back") }) { Text("↶ Step back") }
                                     if (debug.capabilities.optBoolean("run_to")) {
                                         WithDisabledReason(debug.movementSourceBlock(buffer)) { available ->

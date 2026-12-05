@@ -2595,10 +2595,15 @@ private struct NativeDebugFrameVariables:Decodable {
         dispatchStep("in", selection: ["request_id": target.request, "target": target.id])
     }
 
+    var canRestartFrame: Bool {
+        canInspectFrame && selectedFrame != nil && capabilities["restart_frame"] as? Bool == true
+    }
+
     func step(_ how: String) { dispatchStep(how) }
 
     private func dispatchStep(_ how: String, selection: [String: Any]? = nil) {
         guard canResume,let sessionID,stackNotice.isEmpty || how=="continue" else { return }
+        if how == "drop_frame", !canRestartFrame { return }
         guard let stop=latestThreadStop,let thread=selectedThread else{return}
         let ticket=UUID().uuidString;movementRequest=(ticket,stackNotice)
         var request: [String: Any] = ["op": selection == nil ? "step" : "smart_step", "session": sessionID,

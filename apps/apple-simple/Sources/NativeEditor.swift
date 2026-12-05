@@ -6576,6 +6576,11 @@ struct NativeDebugInspector: View, Identifiable {
                 if showsSession, debug.status == "paused" {
                     Button("Continue", systemImage: "play.fill") { debug.step("continue") }.disabled(reason: !debug.canResume ? "Wait for a confirmed paused debugger session." : nil); Button("Step over", systemImage: "arrow.turn.down.right") { debug.step("over") }.disabled(reason: !debug.canInspectFrame ? "Select a frame at the current debugger stop." : nil)
                     Button("Step in", systemImage: "arrow.down") { debug.step("in") }.disabled(reason: !debug.canInspectFrame ? "Select a frame at the current debugger stop." : nil); Button("Step out", systemImage: "arrow.up") { debug.step("out") }.disabled(reason: !debug.canInspectFrame ? "Select a frame at the current debugger stop." : nil)
+                    if debug.capabilities["restart_frame"] as? Bool == true {
+                        Button("Restart frame", systemImage: "arrow.counterclockwise") { debug.step("drop_frame") }
+                            .disabled(reason: !debug.canRestartFrame ? "Select a frame at the current debugger stop." : nil)
+                            .help("Re-enter the selected function. Prior side effects remain.")
+                    }
                     if debug.capabilities["step_back"] as? Bool == true { Button("Step back", systemImage: "arrow.uturn.backward") { debug.step("back") }.disabled(reason: !debug.canInspectFrame ? "Select a frame at the current debugger stop." : nil) }
                 }
                 if showsSession, debug.status == "running", debug.supportsPause {
