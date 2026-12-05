@@ -54,6 +54,7 @@ pub static PLUGIN: Plugin = Plugin {
             matches_name: is_typescript_config,
             read: |_, path, source| typescript_project_members(path, source),
             build: Some(ProjectMembershipBuild {
+                requires_members: |_| true,
                 configurations: |_, _| Ok(Vec::new()),
                 command: |root, path, source, _| typescript_project_command(root, path, source, ProjectBuildOperation::Build),
                 rebuild: Some(|root, path, source, _| typescript_project_command(root, path, source, ProjectBuildOperation::Rebuild)),

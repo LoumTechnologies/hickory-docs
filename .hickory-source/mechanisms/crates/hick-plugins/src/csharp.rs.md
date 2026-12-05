@@ -29,10 +29,11 @@ pub static PLUGIN: Plugin = Plugin {
         },
         Interface::ProjectMembers {
             edit: Some(ProjectMembershipEditor {
-                supports: |path| is_solution_extension(manifest_extension(path)),
-                plan: |path, source, change| match manifest_extension(path) {
+                supports: |_| true,
+                plan: |root, path, source, change| match manifest_extension(path) {
                     "sln" => edit_sln_membership(path, source, change),
-                    _ => edit_slnx_membership(path, source, change),
+                    "slnx" => edit_slnx_membership(path, source, change),
+                    _ => edit_managed_project_references(root, path, source, change),
                 },
             }),
             extensions: &["sln", "slnx", "csproj", "fsproj", "vbproj"],
@@ -40,9 +41,10 @@ pub static PLUGIN: Plugin = Plugin {
             read: |_, path, source| {
                 let extension = manifest_extension(path);
                 if is_solution_extension(extension) { solution_members(extension, source) }
-                else { managed_project_members(path, source) }
+                else { managed_project_references(source) }
             },
             build: Some(ProjectMembershipBuild {
+                requires_members: |path| is_solution_extension(manifest_extension(path)),
                 configurations: |extension, source| {
                     if is_solution_extension(extension) { solution_configurations(extension, source) }
                     else { managed_project_configurations(extension, source) }
@@ -533,6 +535,11 @@ build command and compiler reports. The Projects reading lists unconditional
 literal references and literal configuration choices. The engine validates
 the same references recursively against the workspace before building.
 The SDK default still evaluates imports, conditions and computed properties.
+For reference edits, the Projects list shows actual dependencies, so a project
+with no references has an empty list and can still build. The draft planner
+uses XML ranges to preserve unrelated declarations. Add walks the same saved
+literal dependency graph used to guard builds so it can catch a cycle before
+review. Complex removals need a direct edit to the project file.
 
 <storycode:copy id="f-e6a9a65f387a-test_command">
 /// Recognize an SDK executable without evaluating MSBuild during discovery.
@@ -993,14 +1000,17 @@ fn managed_project_configurations(_: &str, source: &str) -> anyhow::Result<Vec<P
 fn managed_project_references(source: &str) -> anyhow::Result<Vec<String>> {
     let document = managed_project_root(source)?;
     let mut references = std::collections::BTreeSet::new();
-    for include in document.root_element().children()
-        .filter(|node| node.has_tag_name("ItemGroup") && node.attribute("Condition").is_none())
+    let project = document.root_element();
+    let namespace = project.tag_name().namespace();
+    for include in project.children()
+        .filter(|node| node.has_tag_name("ItemGroup") && node.tag_name().namespace() == namespace
+            && node.attribute("Condition").is_none())
         .flat_map(|group| group.children())
-        .filter(|node| node.has_tag_name("ProjectReference") && node.attribute("Condition").is_none())
+        .filter(|node| node.has_tag_name("ProjectReference") && node.tag_name().namespace() == namespace
+            && node.attribute("Condition").is_none())
         .filter_map(|node| node.attribute("Include"))
     {
-        for entry in include.split(';').map(str::trim).filter(|entry| !entry.is_empty()) {
-            if entry.contains("$(") || entry.contains("@(") || entry.contains(['%', '*', '?']) { continue; }
+        for entry in include.split(';').map(str::trim).filter(|entry| literal_managed_reference_path(entry)) {
             references.insert(entry.to_owned());
             anyhow::ensure!(references.len() <= 512, "Too many .NET project references");
         }
@@ -1008,13 +1018,90 @@ fn managed_project_references(source: &str) -> anyhow::Result<Vec<String>> {
     Ok(references.into_iter().collect())
 }
 
-fn managed_project_members(path: &Path, source: &str) -> anyhow::Result<Vec<String>> {
-    let mut members = managed_project_references(source)?;
-    if members.is_empty() {
-        members.push(path.file_name().and_then(|name| name.to_str())
-            .ok_or_else(|| anyhow::anyhow!("The .NET project name is not UTF-8"))?.to_owned());
+fn literal_managed_reference_path(path: &str) -> bool {
+    !path.is_empty() && !path.contains("$(") && !path.contains("@(") && !path.contains(['%', '*', '?'])
+}
+
+// Reference edits use the same literal path rules as the Projects reading.
+// Retain namespace prefixes and XML bytes outside the selected declaration.
+fn edit_managed_project_references(
+    root: &Path, manifest: &Path, source: &str, change: ProjectMembershipChange<'_>,
+) -> anyhow::Result<String> {
+    use anyhow::Context;
+    let member = change.member();
+    let parent = manifest.parent().unwrap_or_else(|| Path::new(""));
+    let text = source.trim_start_matches('\u{feff}');
+    let document = managed_project_root(text)?;
+    let project = document.root_element();
+    let namespace = project.tag_name().namespace();
+    let mut matches = project.descendants().filter(|node| {
+        node.has_tag_name("ProjectReference") && node.tag_name().namespace() == namespace
+            && node.attribute("Include").is_some_and(|include| {
+                include.split(';').map(str::trim).filter(|path| literal_managed_reference_path(path))
+                    .any(|path| project_member_path(parent, path).is_ok_and(|path| path.eq_ignore_ascii_case(member)))
+            })
+    });
+    let existing = matches.next();
+    anyhow::ensure!(matches.next().is_none(), "This reference has multiple declarations. Review the project file directly.");
+
+    let mut revised = text.to_owned();
+    match change {
+        ProjectMembershipChange::Add { project_source, .. } => {
+            anyhow::ensure!(existing.is_none(), "The project already declares this reference");
+            anyhow::ensure!(matches!(manifest_extension(Path::new(member)), "csproj" | "fsproj" | "vbproj"),
+                "Choose an existing C#, F#, or Visual Basic project manifest");
+            anyhow::ensure!(!manifest.to_str().is_some_and(|path| path.eq_ignore_ascii_case(member)),
+                "A project cannot reference itself");
+            let path = relative_solution_member(parent, member);
+            anyhow::ensure!(literal_managed_reference_path(&path) && !path.contains(';') && !path.chars().any(char::is_control),
+                "The project path cannot be expressed as a single literal MSBuild reference");
+            let visited = check_project_build_members(root, &root.join(member), project_source,
+                |_, _, source| managed_project_references(source))?;
+            anyhow::ensure!(!visited.contains(&root.join(manifest)), "This reference would create a project cycle");
+
+            let range = project.range();
+            let qualified = text[range.start + 1..].split(|ch: char| ch.is_whitespace() || matches!(ch, '/' | '>'))
+                .next().context("Missing Project element name")?;
+            let prefix = qualified.split_once(':').map_or(String::new(), |(prefix, _)| format!("{prefix}:"));
+            let newline = if text.contains("\r\n") { "\r\n" } else { "\n" };
+            let escaped = xml_project_path(&path);
+            let group = format!("  <{prefix}ItemGroup>{newline}    <{prefix}ProjectReference Include=\"{escaped}\" />{newline}  </{prefix}ItemGroup>{newline}");
+            if text[range.clone()].ends_with("/>") {
+                revised.replace_range(range.end - 2..range.end, &format!(">{newline}{group}</{qualified}>"));
+            } else {
+                let close = text[range].rfind("</").context("Missing Project closing tag")? + project.range().start;
+                let line_start = text[..close].rfind('\n').map_or(0, |offset| offset + 1);
+                if text[line_start..close].trim().is_empty() {
+                    revised.insert_str(line_start, &group);
+                } else {
+                    revised.insert_str(close, &format!("{newline}{group}"));
+                }
+            }
+        }
+        ProjectMembershipChange::Remove { .. } => {
+            let node = existing.context("The project does not declare this reference")?;
+            anyhow::ensure!(node.parent().is_some_and(|group| {
+                group.has_tag_name("ItemGroup") && group.tag_name().namespace() == namespace
+                    && group.parent() == Some(project)
+                    && group.attribute("Condition").is_none()
+            }) && node.attribute("Condition").is_none()
+                && node.attribute("Include").is_some_and(|path| !path.contains(';')),
+                "Review conditional or multi-path references in the project file");
+            revised.replace_range(whole_xml_line(text, node.range()), "");
+        }
     }
-    Ok(members)
+    Ok(format!("{}{revised}", &source[..source.len() - text.len()]))
+}
+
+fn xml_project_path(path: &str) -> String {
+    path.replace('&', "&amp;").replace('<', "&lt;").replace('"', "&quot;")
+}
+
+fn whole_xml_line(text: &str, range: std::ops::Range<usize>) -> std::ops::Range<usize> {
+    let start = text[..range.start].rfind('\n').map_or(0, |index| index + 1);
+    let end = text[range.end..].find('\n').map_or(text.len(), |index| range.end + index + 1);
+    if text[start..range.start].trim().is_empty() && text[range.end..end].trim().is_empty() { start..end }
+    else { range }
 }
 
 fn build_managed_project_command(
@@ -1287,7 +1374,7 @@ fn edit_slnx_membership(manifest: &Path, source: &str, change: ProjectMembership
             anyhow::ensure!(matches!(manifest_extension(Path::new(member)), "csproj" | "fsproj" | "vbproj"),
                 "Choose an existing C#, F#, or Visual Basic project manifest");
             let relative = relative_solution_member(parent, member);
-            let escaped = relative.replace('&', "&amp;").replace('<', "&lt;").replace('"', "&quot;");
+            let escaped = xml_project_path(&relative);
             let newline = if text.contains("\r\n") { "\r\n" } else { "\n" };
             let entry = format!("  <Project Path=\"{escaped}\" />{newline}");
             let range = solution.range();
@@ -1314,11 +1401,7 @@ fn edit_slnx_membership(manifest: &Path, source: &str, change: ProjectMembership
                 if project_member_path(parent, path)?.eq_ignore_ascii_case(member) { remove.push(edge.range()); }
             }
             for range in &mut remove {
-                let start = text[..range.start].rfind('\n').map_or(0, |index| index + 1);
-                let end = text[range.end..].find('\n').map_or(text.len(), |index| range.end + index + 1);
-                if text[start..range.start].trim().is_empty() && text[range.end..end].trim().is_empty() {
-                    *range = start..end;
-                }
+                *range = whole_xml_line(text, range.clone());
             }
             remove.sort_by_key(|range| std::cmp::Reverse(range.start));
             anyhow::ensure!(remove.windows(2).all(|pair| pair[1].end <= pair[0].start),
@@ -1698,7 +1781,7 @@ mod source_scope_tests {
             let manifest = std::path::Path::new(name);
             std::fs::write(root.join(manifest), r#"<Project Sdk="Microsoft.NET.Sdk"/>"#).unwrap();
             let reading = crate::project_membership(&root, manifest).unwrap();
-            assert_eq!(reading.members, [name]);
+            assert!(reading.members.is_empty());
             let choice = reading.configurations.iter().find(|choice| choice.configuration == "Release").unwrap();
             assert_eq!(choice.platform, "AnyCPU");
             let command = crate::project_members_build(&root, manifest, &reading.manifest_hash, Some(choice)).unwrap();
@@ -1799,6 +1882,55 @@ EndGlobalSection
         assert_eq!(clean.argv, ["dotnet", "clean", "--nologo", root.join(manifest).to_str().unwrap()]);
         std::fs::write(root.join(manifest), format!("{source}\n")).unwrap();
         assert!(crate::project_members_build(&root, manifest, &reading.manifest_hash, None).is_err());
+    }
+
+    #[test]
+    fn managed_reference_membership_edit_preserves_xml_and_rejects_cycles() {
+        use crate::{project_membership, project_membership_edit, ProjectMemberOperation};
+        use std::path::Path;
+
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path();
+        let manifest = Path::new("app/App.csproj");
+        let member = "library/More & Tools.csproj";
+        std::fs::create_dir_all(root.join("app")).unwrap();
+        std::fs::create_dir_all(root.join("library")).unwrap();
+        let source = concat!(
+            "\u{feff}<m:Project xmlns:m=\"http://schemas.microsoft.com/developer/msbuild/2003\">\r\n",
+            "  <!-- keep -->\r\n",
+            "  <m:ItemGroup Condition=\"false\"><m:ProjectReference Include=\"Other.csproj\" /></m:ItemGroup>\r\n",
+            "</m:Project>\r\n",
+        );
+        std::fs::write(root.join(manifest), source).unwrap();
+        std::fs::write(root.join(member),
+            r#"<Project><ItemGroup><ProjectReference Include="Bridge.csproj" /></ItemGroup></Project>"#).unwrap();
+        std::fs::write(root.join("library/Bridge.csproj"),
+            r#"<Project><ItemGroup><ProjectReference Include="../app/App.csproj" /></ItemGroup></Project>"#).unwrap();
+        let reading = project_membership(root, manifest).unwrap();
+        assert!(reading.can_edit_members && reading.members.is_empty());
+        assert!(project_membership_edit(root, manifest, &reading.manifest_hash, member, ProjectMemberOperation::Add)
+            .unwrap_err().to_string().contains("project cycle"));
+
+        std::fs::write(root.join(member), "<Project />").unwrap();
+        let (before, added) = project_membership_edit(root, manifest, &reading.manifest_hash,
+            member, ProjectMemberOperation::Add).unwrap();
+        assert_eq!(before, source);
+        assert_eq!(added, source.replace("</m:Project>", concat!(
+            "  <m:ItemGroup>\r\n",
+            "    <m:ProjectReference Include=\"../library/More &amp; Tools.csproj\" />\r\n",
+            "  </m:ItemGroup>\r\n",
+            "</m:Project>",
+        )));
+        assert_eq!(std::fs::read_to_string(root.join(manifest)).unwrap(), source);
+        std::fs::write(root.join(manifest), &added).unwrap();
+        assert_eq!(project_membership(root, manifest).unwrap().members, [member]);
+        assert!(project_membership_edit(root, manifest, &reading.manifest_hash,
+            member, ProjectMemberOperation::Remove).is_err());
+        std::fs::remove_file(root.join(member)).unwrap();
+        let hash = project_membership(root, manifest).unwrap().manifest_hash;
+        let (_, removed) = project_membership_edit(root, manifest, &hash, member, ProjectMemberOperation::Remove).unwrap();
+        assert_eq!(removed, source.replace("</m:Project>", "  <m:ItemGroup>\r\n  </m:ItemGroup>\r\n</m:Project>"));
+        assert_eq!(std::fs::read_to_string(root.join(manifest)).unwrap(), added);
     }
 
     #[test]

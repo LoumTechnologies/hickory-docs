@@ -37,6 +37,7 @@ pub static PLUGIN: Plugin = Plugin {
             matches_name: |name| name == "pom.xml",
             read: maven_project_members,
             build: Some(ProjectMembershipBuild {
+                requires_members: |_| true,
                 configurations: |_, _| Ok(Vec::new()),
                 command: |root, config, source, _| maven_project_command(root, config, source, ProjectBuildOperation::Build),
                 rebuild: Some(|root, config, source, _| maven_project_command(root, config, source, ProjectBuildOperation::Rebuild)),

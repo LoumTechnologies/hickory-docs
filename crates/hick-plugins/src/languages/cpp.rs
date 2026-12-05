@@ -10,6 +10,7 @@ pub static PLUGIN: Plugin = Plugin {
             matches_name: |name| matches!(name, "CMakePresets.json" | "CMakeUserPresets.json"),
             read: |_, _, _| Ok(vec!["CMakeLists.txt".into()]),
             build: Some(ProjectMembershipBuild {
+                requires_members: |_| true,
                 configurations: cmake_build_configurations,
                 command: cmake_project_build,
                 rebuild: None,

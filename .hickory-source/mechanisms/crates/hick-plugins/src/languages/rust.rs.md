@@ -32,6 +32,7 @@ pub static PLUGIN: Plugin = Plugin {
             matches_name: |name| name == "Cargo.toml",
             read: |_, path, source| cargo_members(path, source),
             build: Some(ProjectMembershipBuild {
+                requires_members: |_| true,
                 configurations: |_, _| Ok(Vec::new()),
                 command: cargo_manifest_build,
                 rebuild: None,

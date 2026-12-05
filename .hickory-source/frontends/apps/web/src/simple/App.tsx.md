@@ -1691,7 +1691,7 @@ function ProjectFileReading({ file, kind, actions, open }: {
         <button type="button" disabled={editingDisabled || !candidate || candidate.dir || members.includes(candidatePath)}
           onClick={() => void reviewMember(result, candidatePath, "add")}>Review add project</button>
       </div>}
-      {result.can_build && members.length > 0 && <>
+      {result.can_build && <>
         {!!result.configurations?.length && <label>Build configuration <select aria-label="Build configuration" value={buildChoice} disabled={restoring}
           onChange={event => setBuildChoice(event.target.value)}>
           <option value="">Default</option>

@@ -953,7 +953,7 @@ pub async fn plan_project_membership(
     )).await.map_err(|error| ApiError::internal(error.to_string()))?
         .map_err(|error| ApiError::unprocessable(format!("{error:#}")))?;
     if state.resource_root.check(&root).map_err(ApiError::conflict)? != workspace {
-        return Err(ApiError::conflict("The workspace changed while preparing the solution edit."));
+        return Err(ApiError::conflict("The workspace changed while preparing the project edit."));
     }
     Ok(Json(json!({ "workspace_id": workspace, "before": before, "after": after })))
 }

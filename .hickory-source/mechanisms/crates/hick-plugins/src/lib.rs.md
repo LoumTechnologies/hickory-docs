@@ -1158,6 +1158,8 @@ type BuildManifestCommand = fn(&Path, &Path, &str, Option<&ProjectBuildConfigura
 
 #[derive(Debug, Clone, Copy)]
 pub struct ProjectMembershipBuild {
+    /// A manifest that builds itself can have zero declared dependencies.
+    pub requires_members: fn(&Path) -> bool,
     pub configurations: fn(&str, &str) -> anyhow::Result<Vec<ProjectBuildConfiguration>>,
     pub command: BuildManifestCommand,
     pub rebuild: Option<BuildManifestCommand>,
@@ -1169,7 +1171,7 @@ pub struct ProjectMembershipBuild {
 #[derive(Clone, Copy, Debug)]
 pub struct ProjectMembershipEditor {
     pub supports: fn(&Path) -> bool,
-    pub plan: fn(&Path, &str, ProjectMembershipChange<'_>) -> anyhow::Result<String>,
+    pub plan: fn(&Path, &Path, &str, ProjectMembershipChange<'_>) -> anyhow::Result<String>,
 }
 
 /// An addition includes the admitted project's saved text so a provider can
@@ -1225,12 +1227,13 @@ fn read_project_membership(root: &Path, relative: &Path, source: &str) -> anyhow
         let path = project_member_path(parent, &entry)?;
         anyhow::ensure!(normalized.insert(path), "The project manifest lists a member twice");
     }
+    let available_build = build.filter(|build| !normalized.is_empty() || !(build.requires_members)(relative));
     Ok(ProjectMembership {
         members: normalized.into_iter().collect(),
         manifest_hash: format!("{:x}", Sha256::digest(source.as_bytes())),
-        can_build: build.is_some(),
-        can_rebuild: build.is_some_and(|build| build.rebuild.is_some()),
-        can_clean: build.is_some_and(|build| build.clean.is_some()),
+        can_build: available_build.is_some(),
+        can_rebuild: available_build.is_some_and(|build| build.rebuild.is_some()),
+        can_clean: available_build.is_some_and(|build| build.clean.is_some()),
         can_edit_members: edit.is_some_and(|edit| (edit.supports)(relative)),
         configurations: match build {
             Some(build) => (build.configurations)(extension, source)?,
@@ -1257,16 +1260,16 @@ pub fn project_membership_edit(
     let project_source;
     let change = match operation {
         ProjectMemberOperation::Add => {
-            anyhow::ensure!(expected.insert(member.to_owned()), "The solution already lists this project");
+            anyhow::ensure!(expected.insert(member.to_owned()), "The manifest already lists this project");
             (_, project_source) = read_project_manifest(&root, Path::new(member))?;
             ProjectMembershipChange::Add { member, project_source: &project_source }
         }
         ProjectMemberOperation::Remove => {
-            anyhow::ensure!(expected.remove(member), "This project is absent from the saved solution");
+            anyhow::ensure!(expected.remove(member), "This project is absent from the saved manifest");
             ProjectMembershipChange::Remove { member }
         }
     };
-    let after = (edit.plan)(&relative, &source, change)?;
+    let after = (edit.plan)(&root, &relative, &source, change)?;
     let actual = read_project_membership(&root, &relative, &after)?.members;
     anyhow::ensure!(actual.into_iter().eq(expected),
         "The provider changed unexpected project memberships");
@@ -1294,7 +1297,9 @@ fn project_member_path(parent: &Path, entry: &str) -> anyhow::Result<String> {
 
 type MembershipReader = fn(&Path, &Path, &str) -> anyhow::Result<Vec<String>>;
 
-fn check_project_build_members(root: &Path, config: &Path, source: &str, read: MembershipReader) -> anyhow::Result<()> {
+fn check_project_build_members(root: &Path, config: &Path, source: &str, read: MembershipReader)
+    -> anyhow::Result<std::collections::BTreeSet<std::path::PathBuf>>
+{
     use anyhow::Context;
     let mut visited = std::collections::BTreeSet::from([config.to_owned()]);
     let mut pending = vec![(config.to_owned(), read(root, config, source)?)];
@@ -1312,7 +1317,7 @@ fn check_project_build_members(root: &Path, config: &Path, source: &str, read: M
             pending.push((path, references));
         }
     }
-    Ok(())
+    Ok(visited)
 }
 
 fn membership_provider(path: &Path)
@@ -1341,7 +1346,10 @@ pub fn project_members_build_operation(
     let inventory = read_project_membership(&root, &relative, &source)?;
     anyhow::ensure!(inventory.manifest_hash == expected_hash,
         "The saved project manifest changed. Reopen its project list before building.");
-    anyhow::ensure!(!inventory.members.is_empty(), "The manifest has no projects to build");
+    let (_, command, _) = membership_provider(&relative)?;
+    let build = command.ok_or_else(|| anyhow::anyhow!("The manifest provider does not offer Build"))?;
+    anyhow::ensure!(!inventory.members.is_empty() || !(build.requires_members)(&relative),
+        "The manifest has no projects to build");
     anyhow::ensure!(configuration.is_none_or(|choice| inventory.configurations.contains(choice)),
         "The manifest does not offer the selected build configuration");
     for member in inventory.members {
@@ -1349,8 +1357,6 @@ pub fn project_members_build_operation(
         anyhow::ensure!(path.is_file() && path.canonicalize().ok().as_ref() == Some(&path),
             "The project member {member} must be an ordinary saved file in the workspace");
     }
-    let (_, command, _) = membership_provider(&relative)?;
-    let build = command.ok_or_else(|| anyhow::anyhow!("The manifest provider does not offer Build"))?;
     let plan = match operation {
         ProjectBuildOperation::Build => build.command,
         ProjectBuildOperation::Rebuild => build.rebuild

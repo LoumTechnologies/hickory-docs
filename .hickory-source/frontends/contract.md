@@ -96,7 +96,10 @@ opened Problems from the marker without resizing the editor. An unsaved
 source edit removed the marker while the saved source stayed exact.
 C#, F# and Visual Basic project files also offer **Build**. Projects lists
 literal unconditional project references and the project’s literal
-configuration and platform choices. The SDK default leaves evaluated
+configuration and platform choices. The Projects review can add a saved
+project reference or remove one unconditional, single-path declaration.
+Adding a reference checks the saved literal dependency graph for cycles.
+An empty reference list still offers Build. The SDK default leaves evaluated
 configuration and references to MSBuild. Compiler diagnostics use the shared
 Problems view and saved-source checks.
 For a standalone project with a literal `TargetFrameworks` list, Build
