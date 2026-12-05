@@ -867,6 +867,8 @@ private struct NativeInstructionInspection: View {
     @State private var traces: [NativeInstructionTrace] = []
     @State private var notice = ""
     @State private var readingRevision: UUID?
+    @State private var selectedGoal: NativeRecordedPrompt?
+    @State private var goalLabel = ""
 
     private var ready: Bool {
         !buffer.dirty && !buffer.isUntitledDraft && !buffer.resourceDeleted
@@ -889,6 +891,11 @@ private struct NativeInstructionInspection: View {
                 }
                 if readingRevision != buffer.sourceEditIdentity || !ready {
                     Text("Source changed. Reopen inspection on the saved revision.")
+                } else if let selectedGoal, let engine = workspace.engine, let revision = readingRevision {
+                    NativeGoalSpecificityReview(prompt: selectedGoal, title: goalLabel, engine: engine,
+                        current: { active(revision) && self.selectedGoal == selectedGoal },
+                        back: { self.selectedGoal = nil })
+                        .id(selectedGoal.session + ":" + String(selectedGoal.start_byte) + ":" + goalLabel)
                 } else {
                     if !notice.isEmpty { Text(notice) }
                     ScrollView {
@@ -900,6 +907,9 @@ private struct NativeInstructionInspection: View {
                                     if trace.ambiguous { Text("Overlapping write receipts. Instruction attribution is unknown.") }
                                     if let prompt = trace.immediate_prompt {
                                         Button("Open recorded instruction") { Task { await open(prompt) } }
+                                        Button("Immediate specificity") {
+                                            goalLabel = "Immediate specificity"; selectedGoal = prompt
+                                        }
                                     } else {
                                         Text("Immediate instruction unknown.")
                                     }
@@ -908,6 +918,9 @@ private struct NativeInstructionInspection: View {
                                     }
                                     if let prompt = trace.originating_goal {
                                         Button("Open originating goal") { Task { await open(prompt) } }
+                                        Button("Originating goal specificity") {
+                                            goalLabel = "Originating goal specificity"; selectedGoal = prompt
+                                        }
                                     } else {
                                         Text("Originating goal unknown.")
                                     }
@@ -918,7 +931,7 @@ private struct NativeInstructionInspection: View {
                 }
             }
             .padding()
-            .frame(idealWidth: 340, idealHeight: 310)
+            .frame(width: 320, height: 310)
             #if os(iOS)
             .presentationCompactAdaptation(.popover)
             #endif
@@ -930,6 +943,7 @@ private struct NativeInstructionInspection: View {
         guard ready, current(), let engine = workspace.engine else { return }
         let revision = buffer.sourceEditIdentity, path = buffer.file.path, source = buffer.text
         readingRevision = revision
+        selectedGoal = nil
         traces = []
         notice = "Reading the saved instruction trace…"
         do {
@@ -974,6 +988,123 @@ private struct NativeInstructionInspection: View {
             )
         } catch {
             if active(revision) { notice = error.localizedDescription }
+        }
+    }
+}
+
+private struct NativeGoalSpecificityReview: View {
+    struct Reading: Decodable {
+        struct Event: Decodable, Identifiable {
+            struct Change: Decodable {
+                let reason: String?
+                let evidence: [String: String]?
+            }
+            let id: String
+            let change: Change
+        }
+        let prompt_text: String
+        let head: String?
+        let specificity: String
+        let rationale: String
+        let challenged: Bool
+        let evidence: [String: String]?
+        let history: [Event]
+    }
+
+    var prompt: NativeRecordedPrompt
+    var title: String
+    var engine: Engine
+    var current: () -> Bool
+    var back: () -> Void
+    @State private var reading: Reading?
+    @State private var evidence: [String: String] = [:]
+    @State private var reason = ""
+    @State private var notice = ""
+    @State private var busy = false
+    private let fields = [
+        ("decision", "Decision authority evidence"), ("outcome", "Desired outcome"),
+        ("reference", "Reference artifacts"), ("criteria", "Acceptance criteria"),
+        ("scope", "Scope"), ("evaluation", "Independent evaluation evidence"),
+    ]
+    private let authorities = [
+        ("unknown", "Unknown"),
+        ("reproduce", "Reproduce a defined result"),
+        ("satisfy-criteria", "Match behavior or satisfy explicit criteria"),
+        ("choose-solution", "Choose how to reach a defined outcome"),
+        ("define-outcome", "Choose a result and solution for a broad problem"),
+        ("choose-problem-and-solution", "Choose the problem and solution"),
+    ]
+
+    private func field(_ name: String, default value: String = "") -> Binding<String> {
+        Binding(get: { evidence[name] ?? value }, set: { evidence[name] = $0 })
+    }
+
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 8) {
+                Button("Back to instructions", action: back)
+                Text(title).font(.headline)
+                if !notice.isEmpty { Text(notice) }
+                if let reading {
+                    Text(reading.prompt_text).textSelection(.enabled)
+                    Text(reading.specificity + (reading.challenged ? " · Challenged" : "")).font(.headline)
+                    Text(reading.rationale)
+                    DisclosureGroup("Review specificity evidence") {
+                        DisclosureGroup("Decisions delegated by the prompt") {
+                            ForEach(authorities, id: \.0) { key, label in
+                                let selected = (evidence["authority"] ?? "unknown") == key
+                                Button { evidence["authority"] = key } label: {
+                                    Label(label, systemImage: selected ? "checkmark.circle.fill" : "circle")
+                                        .frame(maxWidth: .infinity, alignment: .leading)
+                                }.buttonStyle(.plain)
+                                    .accessibilityAddTraits(selected ? .isSelected : [])
+                            }
+                        }
+                        ForEach(fields, id: \.0) { key, label in
+                            TextField(label, text: field(key), axis: .vertical).accessibilityLabel(label)
+                        }
+                        Button("Save assessment") {
+                            var captured = Dictionary(uniqueKeysWithValues: fields.map { ($0.0, evidence[$0.0] ?? "") })
+                            captured["authority"] = evidence["authority"] ?? "unknown"
+                            Task { await exchange(["action": "assess", "evidence": captured]) }
+                        }.disabled(busy || !fields.contains { !(evidence[$0.0] ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty })
+                    }
+                    if reading.head != nil {
+                        DisclosureGroup("Challenge assessment") {
+                            TextField("Reason for challenge", text: $reason, axis: .vertical)
+                            Button("Record challenge") { Task { await exchange(["action": "challenge", "reason": reason]) } }
+                                .disabled(busy || reason.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                        }
+                    }
+                    if !reading.history.isEmpty {
+                        DisclosureGroup("Review history") {
+                            ForEach(reading.history) { event in
+                                Text(event.change.reason ?? "Assessment · " + (event.change.evidence?["decision"] ?? ""))
+                            }
+                        }
+                    }
+                }
+            }
+        }.task { await exchange(nil) }
+    }
+
+    private func exchange(_ change: [String: Any]?) async {
+        guard current(), !busy else { return }
+        busy = true
+        notice = change == nil ? "Reading specificity evidence…" : "Saving review…"
+        defer { busy = false }
+        do {
+            let result: Reading = try await engine.request("POST", "/api/goal-specificity", body: [
+                "prompt": prompt.wire, "expected_head": reading?.head as Any? ?? NSNull(),
+                "change": change as Any? ?? NSNull(),
+            ])
+            guard !Task.isCancelled, current() else { return }
+            reading = result
+            if let captured = result.evidence { evidence = captured }
+            if change?["action"] as? String == "challenge" { reason = "" }
+            notice = ""
+        } catch {
+            if !Task.isCancelled, current() { notice = error.localizedDescription }
         }
     }
 }

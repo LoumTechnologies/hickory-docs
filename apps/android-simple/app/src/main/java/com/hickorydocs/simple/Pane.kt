@@ -1708,6 +1708,7 @@ private inline fun List<IntRange>.partitionPoint(before: (IntRange) -> Boolean):
     var traces by remember { mutableStateOf<List<RecordedInstructionTrace>>(emptyList()) }
     var notice by remember { mutableStateOf("") }
     var page by remember { mutableIntStateOf(0) }
+    var selectedGoal by remember(buffer, server, path, revision, mount) { mutableStateOf<Pair<RecordedPrompt, String>?>(null) }
     fun active() = showing && workspace.engine === server && workspace.sourceNavigationEpoch == mount &&
         workspace.bufferForTab(tab) === buffer && buffer.sourceRevision == revision && buffer.file.path == path && !buffer.dirty
 
@@ -1762,10 +1763,19 @@ private inline fun List<IntRange>.partitionPoint(before: (IntRange) -> Boolean):
             traces = emptyList()
             notice = "Reading the saved instruction trace…"
             page = 0
+            selectedGoal = null
             showing = true
         }
         DropdownMenu(expanded = showing && ready, onDismissRequest = { showing = false }) {
             Column(Modifier.widthIn(max = 320.dp).padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                val selected = selectedGoal
+                if (selected != null && server != null) {
+                    key(selected) {
+                        GoalSpecificityReview(server, selected.first, selected.second,
+                            current = { active() && selectedGoal == selected },
+                            back = { selectedGoal = null })
+                    }
+                } else {
                 Text("Recorded instructions", style = MaterialTheme.typography.titleSmall)
                 if (notice.isNotEmpty()) Text(notice)
                 for (trace in traces.drop(page * 10).take(10)) {
@@ -1773,13 +1783,116 @@ private inline fun List<IntRange>.partitionPoint(before: (IntRange) -> Boolean):
                     if (trace.ambiguous) Text("Overlapping write receipts. Instruction attribution is unknown.")
                     if (trace.immediate != null) TextButton(onClick = { open(trace.immediate) }) { Text("Open recorded instruction") }
                     else Text("Immediate instruction unknown.")
+                    if (trace.immediate != null) TextButton(onClick = { selectedGoal = trace.immediate to "Immediate specificity" }) {
+                        Text("Immediate specificity")
+                    }
                     if (trace.branch != null) TextButton(onClick = { open(trace.branch) }) { Text("Open branch opening prompt") }
                     if (trace.goal != null) TextButton(onClick = { open(trace.goal) }) { Text("Open originating goal") }
                     else Text("Originating goal unknown.")
+                    if (trace.goal != null) TextButton(onClick = { selectedGoal = trace.goal to "Originating goal specificity" }) {
+                        Text("Originating goal specificity")
+                    }
                 }
                 if (traces.size > 10) Row {
                     TextButton(onClick = { page-- }, enabled = page > 0) { Text("Previous") }
                     TextButton(onClick = { page++ }, enabled = (page + 1) * 10 < traces.size) { Text("Next") }
+                }
+                }
+            }
+        }
+    }
+}
+
+@Composable private fun GoalSpecificityReview(
+    server: Engine, prompt: RecordedPrompt, title: String, current: () -> Boolean, back: () -> Unit,
+) {
+    val scope = rememberCoroutineScope()
+    var reading by remember { mutableStateOf<org.json.JSONObject?>(null) }
+    var evidence by remember { mutableStateOf<Map<String, String>>(emptyMap()) }
+    var reason by remember { mutableStateOf("") }
+    var notice by remember { mutableStateOf("") }
+    var busy by remember { mutableStateOf(false) }
+    var form by remember { mutableStateOf(false) }
+    var challenge by remember { mutableStateOf(false) }
+    var history by remember { mutableStateOf(false) }
+    val fields = listOf("decision" to "Decision authority evidence", "outcome" to "Desired outcome",
+        "reference" to "Reference artifacts", "criteria" to "Acceptance criteria",
+        "scope" to "Scope", "evaluation" to "Independent evaluation evidence")
+    val choices = listOf("unknown" to "Unknown", "reproduce" to "Reproduce a defined result",
+        "satisfy-criteria" to "Match behavior or satisfy explicit criteria",
+        "choose-solution" to "Choose how to reach a defined outcome",
+        "define-outcome" to "Choose a result and solution for a broad problem",
+        "choose-problem-and-solution" to "Choose the problem and solution")
+
+    suspend fun exchange(change: org.json.JSONObject? = null) {
+        if (!current() || busy) return
+        busy = true
+        notice = if (change == null) "Reading specificity evidence…" else "Saving review…"
+        try {
+            val body = org.json.JSONObject().put("prompt", prompt.wire())
+                .put("expected_head", reading?.opt("head") ?: org.json.JSONObject.NULL)
+                .put("change", change ?: org.json.JSONObject.NULL)
+            val next = server.request("POST", "/api/goal-specificity", body)
+            if (!current()) return
+            reading = next
+            next.optJSONObject("evidence")?.let { saved ->
+                evidence = saved.keys().asSequence().associateWith { saved.getString(it) }
+            }
+            if (change?.optString("action") == "challenge") reason = ""
+            notice = ""
+        } catch (error: kotlinx.coroutines.CancellationException) {
+            throw error
+        } catch (error: Exception) {
+            if (current()) notice = error.message ?: "Specificity review unavailable."
+        } finally {
+            busy = false
+        }
+    }
+
+    LaunchedEffect(prompt) { exchange() }
+    TextButton(onClick = back) { Text("Back to instructions") }
+    Text(title, style = MaterialTheme.typography.titleSmall)
+    if (notice.isNotEmpty()) Text(notice)
+    reading?.let { value ->
+        Text(value.getString("prompt_text"))
+        Text(value.getString("specificity") + if (value.getBoolean("challenged")) " · Challenged" else "")
+        Text(value.getString("rationale"))
+        TextButton(onClick = { form = !form }) { Text("Review specificity evidence") }
+        if (form) {
+            Text("Decisions delegated by the prompt")
+            for ((key, label) in choices) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    RadioButton(selected = (evidence["authority"] ?: "unknown") == key,
+                        onClick = { evidence = evidence + ("authority" to key) })
+                    Text(label)
+                }
+            }
+            for ((key, label) in fields) OutlinedTextField(
+                value = evidence[key].orEmpty(), onValueChange = { evidence = evidence + (key to it) },
+                label = { Text(label) }, modifier = Modifier.fillMaxWidth(),
+            )
+            TextButton(enabled = !busy && fields.any { !evidence[it.first].isNullOrBlank() },
+                onClick = { scope.launch {
+                    val captured = fields.associate { (key, _) -> key to evidence[key].orEmpty() } +
+                        ("authority" to (evidence["authority"] ?: "unknown"))
+                    exchange(org.json.JSONObject().put("action", "assess").put("evidence", org.json.JSONObject(captured)))
+                } }) { Text("Save assessment") }
+        }
+        if (!value.isNull("head")) {
+            TextButton(onClick = { challenge = !challenge }) { Text("Challenge assessment") }
+            if (challenge) {
+                OutlinedTextField(reason, { reason = it }, label = { Text("Reason for challenge") })
+                TextButton(enabled = !busy && reason.isNotBlank(), onClick = {
+                    scope.launch { exchange(org.json.JSONObject().put("action", "challenge").put("reason", reason)) }
+                }) { Text("Record challenge") }
+            }
+            TextButton(onClick = { history = !history }) { Text("Review history") }
+            if (history) {
+                val events = value.getJSONArray("history")
+                for (index in 0 until events.length()) {
+                    val change = events.getJSONObject(index).getJSONObject("change")
+                    Text(if (change.optString("action") == "challenge") change.getString("reason")
+                        else "Assessment · " + change.getJSONObject("evidence").getString("decision"))
                 }
             }
         }

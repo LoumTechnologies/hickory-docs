@@ -91,7 +91,8 @@ instruction before opening it. Appending turns can leave that anchor intact.
 
 <storycode:copy id="f-92769b9184f8-WriteContext">
 /// A user element in the write's session, independent of provider context.
-#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, serde::Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
 pub struct PromptRef {
     pub session: String,
     pub turn: Option<String>,

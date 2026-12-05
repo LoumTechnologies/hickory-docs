@@ -31,6 +31,14 @@ discretion, Open-ended for a broad problem with a delegated solution, and
 Exploratory when both problem and solution are delegated. Use Unknown when the
 evidence cannot support a classification.
 
+In **Inspect instructions**, open **Immediate specificity** or
+**Originating goal specificity**. Record the evidence and the decisions the
+prompt delegates. Hickory applies the rubric to the recorded evidence and
+shows why it chose the category. Adding a challenge preserves the prior
+assessment and its evidence. A new review can address that challenge by
+recording its own assessment. The category records the specificity of the
+instruction. Test execution and human approval have their own records.
+
 The [write context mechanism](../../../mechanisms/crates/hickory-agent/src/context.rs.md#f-92769b9184f8-derive_from_session)
 separates recorded user elements from provider request envelopes. Its
 branching witness covers a provider switch, a replayed request, a repeated
@@ -119,8 +127,15 @@ restart leave it unchanged. Chromium exercised the explicit submission
 control and opened the immediate, branch-opening and goal references at
 their respective recorded lines.
 
-Specificity assessment, a graph of behavioral relationships, decision review,
-directional metrics and their incremental updates still need implementation
-and end-to-end evidence.
+The [specificity review mechanism](../../authoring/review-threads-preserve-the-questioned-target/contract.md#f-d6fdd4358dcb-create)
+uses six recorded evidence fields and a shared rubric. Missing evidence
+produces Unknown. The rubric witness exercises each decision category and
+required decision evidence. The mounted HTTP witness exercises distinct
+immediate and originating evidence, challenge history, prompt anchors
+that survive appended turns, and refusal after a competing review or a
+changed prompt. The record keeps assessment and test execution separate.
+
+A graph of behavioral relationships, decision review, directional metrics
+and incremental updates still need implementation and end-to-end evidence.
 
 </book:doc>

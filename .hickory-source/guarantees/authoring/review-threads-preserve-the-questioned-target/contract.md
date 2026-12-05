@@ -379,6 +379,14 @@ pub async fn list(State(state): State<LocalState>) -> ApiResult<Json<Value>> {
 <a id="f-d6fdd4358dcb-create"></a>
 ### `create`
 
+Reviewers assess a recorded prompt against the choices it leaves open.
+The engine calculates specificity from the stated decision authority and
+its supporting evidence. Review claims about an independent evaluation
+stay separate from an executed test result. Consecutive assessments and
+challenges append to the audit under the exact prompt anchor. Later messages
+can grow the session without invalidating that anchor. A changed prompt
+or a newer review must be reinspected before saving.
+
 <storycode:copy id="f-d6fdd4358dcb-create">
 pub async fn create(
     State(state): State<LocalState>,
@@ -391,8 +399,188 @@ pub async fn create(
             "The workspace changed. Reopen review threads before saving.",
         ));
     }
+    if body.target.as_ref().is_some_and(|target| target.kind == "goal-specificity") {
+        return Err(ApiError::bad_request("Open the recorded instruction inspector to review goal specificity."));
+    }
     let event = append(&dir, body).map_err(|e| ApiError::unprocessable(e.to_string()))?;
     Ok(Json(event))
+}
+
+const GOAL_REVIEW: &str = "goal-specificity";
+use hickory_agent::context::PromptRef;
+
+#[derive(Clone, Copy, Deserialize, Serialize)]
+#[serde(rename_all = "kebab-case")]
+enum DecisionAuthority {
+    Unknown,
+    Reproduce,
+    SatisfyCriteria,
+    ChooseSolution,
+    DefineOutcome,
+    ChooseProblemAndSolution,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct SpecificityEvidence {
+    authority: DecisionAuthority,
+    decision: String,
+    outcome: String,
+    reference: String,
+    criteria: String,
+    scope: String,
+    evaluation: String,
+}
+
+impl SpecificityEvidence {
+    fn fields(&self) -> [&str; 6] {
+        [&self.decision, &self.outcome, &self.reference, &self.criteria, &self.scope, &self.evaluation]
+    }
+
+    fn finding(&self) -> (&'static str, &'static str) {
+        let present = |value: &str| !value.trim().is_empty();
+        if !present(&self.decision) {
+            return ("Unknown", "Record what the instruction decides or delegates.");
+        }
+        match self.authority {
+            DecisionAuthority::Reproduce if present(&self.reference) && present(&self.outcome) =>
+                ("Exact", "The instruction identifies a defined result and asks for its reproduction."),
+            DecisionAuthority::SatisfyCriteria if present(&self.criteria) || present(&self.reference) =>
+                ("Constrained", "Explicit criteria or a behavioral reference constrain the result."),
+            DecisionAuthority::ChooseSolution if present(&self.outcome) =>
+                ("Directed", "The instruction defines the outcome and delegates substantial solution choices."),
+            DecisionAuthority::DefineOutcome if present(&self.scope) =>
+                ("Open-ended", "The instruction identifies a broad problem and delegates the result and solution."),
+            DecisionAuthority::ChooseProblemAndSolution =>
+                ("Exploratory", "The instruction delegates both the choice of problem and the solution."),
+            _ => ("Unknown", "The recorded evidence is insufficient for the selected decision authority."),
+        }
+    }
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(tag = "action", rename_all = "kebab-case", deny_unknown_fields)]
+enum SpecificityChange {
+    Assess { evidence: SpecificityEvidence },
+    Challenge { reason: String },
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GoalSpecificityRequest {
+    prompt: PromptRef,
+    expected_head: Option<String>,
+    change: Option<SpecificityChange>,
+}
+
+fn goal_history(dir: &Path, prompt: &PromptRef) -> ApiResult<Vec<(String, SpecificityChange)>> {
+    let anchor = json!(prompt);
+    let mut history = Vec::new();
+    for event in events(dir).map_err(|error| ApiError::unprocessable(error.to_string()))? {
+        let Some(target) = event.target else { continue };
+        if target.kind == GOAL_REVIEW && event.actor == "user-declared"
+            && let Some(mut relationship) = target.relationship
+            && relationship["prompt"] == anchor
+        {
+            let change = serde_json::from_value(relationship["change"].take())
+                .map_err(|error| ApiError::unprocessable(format!("Goal review history is unreadable: {error}")))?;
+            history.push((event.id, change));
+        }
+    }
+    Ok(history)
+}
+
+fn current_goal_prompt(root: &Path, prompt: &PromptRef) -> ApiResult<(String, String)> {
+    let relative = Path::new(&prompt.session);
+    if relative.parent().and_then(Path::file_name).and_then(|name| name.to_str()) != Some("sessions")
+        || !relative.components().all(|part| matches!(part, std::path::Component::Normal(_))) {
+        return Err(ApiError::bad_request("Select a recorded prompt inside the workspace sessions folder."));
+    }
+    let file = root.join(relative);
+    let stale = || ApiError::conflict("The recorded prompt changed or is unavailable. Reopen instruction inspection.");
+    if file.canonicalize().ok().as_ref() != Some(&file) || !file.is_file() {
+        return Err(stale());
+    }
+    let mut saved = std::io::Read::take(std::fs::File::open(&file).map_err(|_| stale())?, 32 * 1024 * 1024 + 1);
+    let mut source = String::new();
+    std::io::Read::read_to_string(&mut saved, &mut source).map_err(|_| stale())?;
+    if source.len() > 32 * 1024 * 1024 || !hick_lang::is_session_source(&source) {
+        return Err(stale());
+    }
+    let text = prompt.resolve(&source).ok_or_else(stale)?;
+    Ok((text.trim().chars().take(4000).collect(), format!("{:x}", Sha256::digest(source.as_bytes()))))
+}
+
+fn specificity_reading(quote: String, history: &[(String, SpecificityChange)]) -> Value {
+    let evidence = history.iter().rev().find_map(|(_, change)| match change {
+        SpecificityChange::Assess { evidence } => Some(evidence),
+        SpecificityChange::Challenge { .. } => None,
+    });
+    let (specificity, rationale) = evidence.map(SpecificityEvidence::finding)
+        .unwrap_or(("Unknown", "No specificity evidence has been recorded for this prompt."));
+    json!({
+        "prompt_text": quote,
+        "head": history.last().map(|(id, _)| id),
+        "specificity": specificity, "rationale": rationale, "evidence": evidence,
+        "challenged": matches!(history.last(), Some((_, SpecificityChange::Challenge { .. }))),
+        "history": history.iter().rev().take(20).map(|(id, change)| json!({"id":id,"change":change})).collect::<Vec<_>>(),
+    })
+}
+
+pub async fn goal_specificity(
+    State(state): State<LocalState>,
+    Json(request): Json<GoalSpecificityRequest>,
+) -> ApiResult<Json<Value>> {
+    tokio::task::spawn_blocking(move || {
+        let root = state.index.root().canonicalize().map_err(|error| ApiError::conflict(error.to_string()))?;
+        let quote;
+        let dir = directory(&root)?;
+        let mut history = goal_history(&dir, &request.prompt)?;
+        if let Some(change) = request.change {
+            let lock = std::fs::OpenOptions::new().create(true).truncate(false).read(true).write(true)
+                .open(dir.join(".specificity-lock"))
+                .map_err(|error| ApiError::unprocessable(error.to_string()))?;
+            lock.lock().map_err(|error| ApiError::unprocessable(error.to_string()))?;
+            history = goal_history(&dir, &request.prompt)?;
+            if request.expected_head.as_ref() != history.last().map(|(id, _)| id) {
+                return Err(ApiError::conflict("The assessment changed. Reopen it before submitting your review."));
+            }
+            let (current_quote, source_hash) = current_goal_prompt(&root, &request.prompt)?;
+            quote = current_quote;
+            let description = match &change {
+                SpecificityChange::Assess { evidence } => {
+                    if evidence.fields().iter().all(|field| field.trim().is_empty())
+                        || evidence.fields().iter().any(|field| field.len() > 4000)
+                    {
+                        return Err(ApiError::bad_request("Provide evidence using at most 4000 bytes in each field."));
+                    }
+                    let (rating, reason) = evidence.finding();
+                    format!("{rating}. {reason}")
+                }
+                SpecificityChange::Challenge { reason } => {
+                    if history.is_empty() || reason.trim().is_empty() || reason.len() > 4000 {
+                        return Err(ApiError::bad_request("Select an existing assessment and explain your challenge."));
+                    }
+                    format!("Specificity challenged. {}", reason.trim())
+                }
+            };
+            state.resource_root.check(state.index.root()).map_err(ApiError::conflict)?;
+            let anchor_line = request.prompt.session_line;
+            let event = append(&dir, NewEvent {
+                agent: false, scope: None, thread: None,
+                target: Some(ReviewTarget {
+                    kind: GOAL_REVIEW.into(), path: request.prompt.session.clone(), quote: quote.clone(),
+                    source_hash, lines: [anchor_line, anchor_line],
+                    relationship: Some(json!({"prompt": request.prompt, "change": change})),
+                }),
+                action: "comment".into(), body: description,
+            }).map_err(|error| ApiError::unprocessable(error.to_string()))?;
+            history.push((event.id, change));
+        } else {
+            quote = current_goal_prompt(&root, &request.prompt)?.0;
+        }
+        Ok(Json(specificity_reading(quote, &history)))
+    }).await.map_err(|error| ApiError::internal(error.to_string()))?
 }
 
 </storycode:copy>
@@ -403,6 +591,28 @@ pub async fn create(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn specificity_requires_evidence_of_what_the_instruction_decides_or_delegates() {
+        let cases = [
+            (DecisionAuthority::Unknown, "Unknown"),
+            (DecisionAuthority::Reproduce, "Exact"),
+            (DecisionAuthority::SatisfyCriteria, "Constrained"),
+            (DecisionAuthority::ChooseSolution, "Directed"),
+            (DecisionAuthority::DefineOutcome, "Open-ended"),
+            (DecisionAuthority::ChooseProblemAndSolution, "Exploratory"),
+        ];
+        for (authority, expected) in cases {
+            let mut evidence = SpecificityEvidence {
+                authority, decision: "Recorded decision".into(), outcome: "Desired result".into(),
+                reference: "Captured sample".into(), criteria: "Valid behavior".into(),
+                scope: "Workspace".into(), evaluation: "Independent evaluation retained separately".into(),
+            };
+            assert_eq!(evidence.finding().0, expected);
+            evidence.decision.clear();
+            assert_eq!(evidence.finding().0, "Unknown");
+        }
+    }
     // Guarantee: docs/guarantees/authoring/review-threads-preserve-the-questioned-target.md
     #[test]
     fn agent_comments_are_attributed_and_cannot_declare_human_resolution() {

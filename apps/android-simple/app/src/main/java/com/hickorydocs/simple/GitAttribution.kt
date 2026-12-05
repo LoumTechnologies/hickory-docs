@@ -32,7 +32,14 @@ internal data class RecordedAuthorship(
     val instructionTrace: List<RecordedInstructionTrace>? = null,
 )
 
-internal data class RecordedPrompt(val session: String, val line: Int, val start: Int, val end: Int, val digest: String) {
+internal data class RecordedPrompt(
+    val session: String, val line: Int, val start: Int, val end: Int, val digest: String,
+    val turn: String?, val sha256: String,
+) {
+    fun wire(): JSONObject = JSONObject().put("session", session).put("session_line", line)
+        .put("start_byte", start).put("end_byte", end).put("element_sha256", digest)
+        .put("turn", turn ?: JSONObject.NULL).put("sha256", sha256)
+
     fun matches(source: String): Boolean {
         val bytes = source.toByteArray(Charsets.UTF_8)
         if (line <= 0 || start < 0 || end <= start || end > bytes.size) return false
@@ -55,7 +62,8 @@ private fun promptRef(raw: JSONObject, key: String): RecordedPrompt? {
     val session = value.getString("session")
     require(SemanticLocation(languageURI(session), 0, 0).path == session) { "Invalid recorded session path." }
     return RecordedPrompt(session, value.getInt("session_line"), value.getInt("start_byte"),
-        value.getInt("end_byte"), value.getString("element_sha256"))
+        value.getInt("end_byte"), value.getString("element_sha256"),
+        if (value.isNull("turn")) null else value.getString("turn"), value.getString("sha256"))
 }
 
 internal fun recordedAuthorship(raw: JSONObject, path: String, source: String): RecordedAuthorship? {

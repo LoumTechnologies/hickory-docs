@@ -284,6 +284,41 @@ async fn instruction_trace_binds_to_saved_text_and_mount() {
     assert_eq!(traces[0]["originating_goal"], traces[0]["branch_prompt"]);
     assert_eq!(traces[0]["ambiguous"], false);
 
+    let client = reqwest::Client::new();
+    let evaluate = async |body: Value| {
+        let reply = client.post(format!("{}/api/goal-specificity", session.base))
+            .json(&body).send().await.unwrap();
+        (reply.status().as_u16(), reply.json::<Value>().await.unwrap())
+    };
+    let goal = &traces[0]["originating_goal"];
+    let immediate = &traces[0]["immediate_prompt"];
+    let (status, first) = evaluate(serde_json::json!({"prompt":goal})).await;
+    assert_eq!(status, 200, "{first}");
+    assert_eq!(first["specificity"], "Unknown");
+    let assess = serde_json::json!({"prompt":goal,"change":{"action":"assess","evidence":{
+        "authority":"choose-problem-and-solution","decision":"The request leaves both choices open.",
+        "outcome":"","reference":"","criteria":"","scope":"","evaluation":""
+    }}});
+    let (status, saved) = evaluate(assess.clone()).await;
+    assert_eq!(status, 200, "{saved}");
+    assert_eq!(saved["specificity"], "Exploratory");
+    assert_eq!(evaluate(serde_json::json!({"prompt":immediate})).await.1["specificity"], "Unknown");
+    assert_eq!(evaluate(assess.clone()).await.0, 409);
+
+    let original = std::fs::read_to_string(session_root.join("origin.md")).unwrap();
+    let extended = original.replace("</hick:session>", "<hick:user>Later message.</hick:user>\n</hick:session>");
+    std::fs::write(session_root.join("origin.md"), &extended).unwrap();
+    let (status, challenged) = evaluate(serde_json::json!({"prompt":goal,"expected_head":saved["head"],
+        "change":{"action":"challenge","reason":"The task brief contains an independent reference."}})).await;
+    assert_eq!(status, 200, "{challenged}");
+    assert_eq!(challenged["challenged"], true);
+    assert_eq!(challenged["history"].as_array().unwrap().len(), 2);
+    assert_eq!(std::fs::read_to_string(session_root.join("origin.md")).unwrap(), extended);
+    std::fs::write(session_root.join("origin.md"), extended.replace(">Start<", ">Changed goal<")).unwrap();
+    assert_eq!(evaluate(serde_json::json!({"prompt":goal})).await.0, 409);
+    assert_eq!(evaluate(serde_json::json!({"prompt":goal,"expected_head":challenged["head"],
+        "change":{"action":"challenge","reason":"Obsolete."}})).await.0, 409);
+
     std::fs::write(session_root.join("origin.md"), "<hick:session>\n<hick:user turn=\"a\" parent=\"b\">Cycle</hick:user>\n</hick:session>\n").unwrap();
     let (_, body) = get(&session, route).await;
     assert!(body["authorship"]["instruction_trace"][0]["branch_prompt"].is_null());

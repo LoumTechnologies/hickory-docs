@@ -142,6 +142,7 @@ export interface RecordedPrompt {
   start_byte: number;
   end_byte: number;
   element_sha256: string;
+  sha256: string;
 }
 
 export interface RecordedInstructionTrace {

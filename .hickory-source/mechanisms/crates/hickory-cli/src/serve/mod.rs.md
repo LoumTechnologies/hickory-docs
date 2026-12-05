@@ -1201,6 +1201,7 @@ pub(crate) fn router(state: LocalState) -> Router {
         .route("/sessions/view", get(api::session_view))
         .route("/sessions/audit", post(sessions::annotate))
         .route("/reviews", get(reviews::list).post(reviews::create))
+        .route("/goal-specificity", post(reviews::goal_specificity))
         .route("/docs/{id}/refactor/begin", post(refactor::begin))
         .route("/docs/{id}/refactor/status", get(refactor::status))
         .route("/docs/{id}/refactor/end", post(refactor::end))

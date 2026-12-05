@@ -60,12 +60,19 @@ struct NativeRecordedAuthorship: Decodable {
     var ranges: [Range<Int>] { agent_ranges.map { $0[0]..<$0[1] } }
 }
 
-struct NativeRecordedPrompt: Decodable {
+struct NativeRecordedPrompt: Decodable, Equatable {
     let session: String
+    let turn: String?
     let session_line: Int
     let start_byte: Int
     let end_byte: Int
     let element_sha256: String
+    let sha256: String
+
+    var wire: [String: Any] {
+        ["session": session, "turn": turn as Any? ?? NSNull(), "session_line": session_line,
+         "start_byte": start_byte, "end_byte": end_byte, "element_sha256": element_sha256, "sha256": sha256]
+    }
 
     var validSession: Bool {
         SemanticLocation(uri: languageURI(session), line: 0, character: 0).path.map { exactUTF8($0, session) } == true

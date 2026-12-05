@@ -1317,6 +1317,11 @@ only on demand. The current editor revision owns the request, and a guarded
 session reveal checks the exact prompt element before navigating. Neither
 operation remounts the editor to insert analysis.
 
+Review the immediate instruction and the originating goal independently by
+selecting their evidence. A review writes to history with the prompt anchor
+and the latest event the reader saw. A pending read or write cannot replace
+the view after the reader switches prompts or changes the source.
+
 <ui:copy id="dev-browser-status-view">
 
 type DevBuildReading = { backend: string; checkout: string; verdict: string };
@@ -1355,6 +1360,7 @@ function RecordedInstructionInspection({ buffer, path, current, navigate }: {
   const [result, setResult] = useState<{ revision: typeof revision; traces: RecordedInstructionTrace[] }>();
   const [notice, setNotice] = useState("");
   const [page, setPage] = useState(0);
+  const [assessment, setAssessment] = useState<{ prompt: RecordedPrompt; label: string; request: number; revision: typeof revision }>();
   const active = (request: number, sourceRevision: typeof revision) => ticket.current === request
     && panel.current?.matches(":popover-open") === true && current()
     && buffer.sourceRevision === sourceRevision && !buffer.dirty;
@@ -1372,6 +1378,7 @@ function RecordedInstructionInspection({ buffer, path, current, navigate }: {
     surface.showPopover();
     surface.focus();
     const request = ++ticket.current;
+    setAssessment(undefined);
     setResult(undefined);
     setPage(0);
     setNotice("Reading the saved instruction trace…");
@@ -1402,21 +1409,125 @@ function RecordedInstructionInspection({ buffer, path, current, navigate }: {
       onKeyDown={event => { if (event.key === "Escape") { event.preventDefault(); close(); } }}>
       <header><strong>Recorded instructions</strong><button type="button" onClick={close}>Close</button></header>
       <p role="status">{path === null || result && result.revision !== revision ? "Source changed. Reopen inspection on the saved revision." : notice}</p>
-      {traces.slice(page * 10, page * 10 + 10).map((trace, index) => <div key={index}>
+      {assessment && active(assessment.request, assessment.revision)
+        ? <GoalSpecificityReview key={assessment.prompt.element_sha256 + assessment.label}
+            prompt={assessment.prompt} label={assessment.label}
+            current={() => active(assessment.request, assessment.revision)}
+            back={() => setAssessment(undefined)} />
+        : traces.slice(page * 10, page * 10 + 10).map((trace, index) => <div key={index}>
         <strong>{trace.lines[0] === trace.lines[1] ? `Line ${trace.lines[0]}` : `Lines ${trace.lines.join("–")}`}</strong>
         {trace.ambiguous && <p>Overlapping write receipts. Instruction attribution is unknown.</p>}
         {trace.immediate_prompt ? <button type="button" onClick={() => void openPrompt(trace.immediate_prompt!)}>Open recorded instruction</button>
           : <p>Immediate instruction unknown.</p>}
+        {trace.immediate_prompt && <button type="button" onClick={() => setAssessment({
+          prompt: trace.immediate_prompt!, label: "Immediate specificity", request: ticket.current, revision,
+        })}>Immediate specificity</button>}
         {trace.branch_prompt && <button type="button" onClick={() => void openPrompt(trace.branch_prompt!)}>Open branch opening prompt</button>}
         {trace.originating_goal ? <button type="button" onClick={() => void openPrompt(trace.originating_goal!)}>Open originating goal</button>
           : <p>Originating goal unknown.</p>}
+        {trace.originating_goal && <button type="button" onClick={() => setAssessment({
+          prompt: trace.originating_goal!, label: "Originating goal specificity", request: ticket.current, revision,
+        })}>Originating goal specificity</button>}
       </div>)}
-      {traces.length > 10 && <nav aria-label="Recorded instruction pages">
+      {!assessment && traces.length > 10 && <nav aria-label="Recorded instruction pages">
         <button type="button" disabled={page === 0} onClick={() => setPage(page - 1)}>Previous</button>
         <button type="button" disabled={(page + 1) * 10 >= traces.length} onClick={() => setPage(page + 1)}>Next</button>
       </nav>}
     </section>
   </>;
+}
+
+const specificityFields = [
+  ["decision", "Decision authority evidence"], ["outcome", "Desired outcome"],
+  ["reference", "Reference artifacts"], ["criteria", "Acceptance criteria"],
+  ["scope", "Scope"], ["evaluation", "Independent evaluation evidence"],
+] as const;
+type SpecificityEvidence = Record<typeof specificityFields[number][0], string> & { authority: string };
+type SpecificityChange = { action: "assess"; evidence: SpecificityEvidence } | { action: "challenge"; reason: string };
+type SpecificityReading = {
+  prompt_text: string;
+  head: string | null;
+  specificity: string;
+  rationale: string;
+  challenged: boolean;
+  evidence: SpecificityEvidence | null;
+  history: { id: string; change: SpecificityChange }[];
+};
+
+function GoalSpecificityReview({ prompt, label, current, back }: {
+  prompt: RecordedPrompt; label: string; current: () => boolean; back: () => void;
+}) {
+  const [reading, setReading] = useState<SpecificityReading>();
+  const [evidence, setEvidence] = useState<SpecificityEvidence>({
+    authority: "unknown", decision: "", outcome: "", reference: "", criteria: "", scope: "", evaluation: "",
+  });
+  const [reason, setReason] = useState("");
+  const [notice, setNotice] = useState("Reading specificity evidence…");
+  const [busy, setBusy] = useState(true);
+  const lifetime = useRef(0);
+  async function exchange(change?: SpecificityChange) {
+    if (!current() || (change && (busy || !reading))) return;
+    const requestId = ++lifetime.current;
+    setBusy(true);
+    setNotice(change ? "Saving review…" : "Reading specificity evidence…");
+    const active = () => lifetime.current === requestId && current();
+    try {
+      const result = await request<SpecificityReading>("POST", "/api/goal-specificity", {
+        prompt, expected_head: reading?.head ?? null, change,
+      });
+      if (!active()) return;
+      setReading(result);
+      if (result.evidence) setEvidence(result.evidence);
+      if (change?.action === "challenge") setReason("");
+      setNotice("");
+    } catch (error) {
+      if (active()) setNotice(error instanceof Error ? error.message : "Specificity review unavailable.");
+    } finally {
+      if (active()) setBusy(false);
+    }
+  }
+  useEffect(() => {
+    void exchange();
+    return () => { lifetime.current++; };
+  }, [prompt]);
+  return <div aria-label={label}>
+    <button type="button" onClick={back}>Back to instructions</button>
+    <h3>{label}</h3>
+    <p role="status">{notice}</p>
+    {reading && <>
+      <blockquote>{reading.prompt_text}</blockquote>
+      <p><strong>{reading.specificity}</strong>{reading.challenged && " · Challenged"}</p>
+      <p>{reading.rationale}</p>
+      <details>
+        <summary>Review specificity evidence</summary>
+        <label>Decisions delegated by the prompt
+          <select value={evidence.authority} onChange={event => setEvidence({ ...evidence, authority: event.target.value })}>
+            <option value="unknown">Unknown</option>
+            <option value="reproduce">Reproduce a defined result</option>
+            <option value="satisfy-criteria">Match behavior or satisfy explicit criteria</option>
+            <option value="choose-solution">Choose how to reach a defined outcome</option>
+            <option value="define-outcome">Choose a result and solution for a broad problem</option>
+            <option value="choose-problem-and-solution">Choose the problem and solution</option>
+          </select>
+        </label>
+        {specificityFields.map(([key, title]) => <label key={key}>{title}
+          <textarea value={evidence[key]} onChange={event => setEvidence({ ...evidence, [key]: event.target.value })} rows={2} />
+        </label>)}
+        <button type="button" disabled={busy || !specificityFields.some(([key]) => evidence[key].trim())}
+          onClick={() => void exchange({ action: "assess", evidence })}>Save assessment</button>
+      </details>
+      {reading.head && <details>
+        <summary>Challenge assessment</summary>
+        <label>Reason for challenge<textarea value={reason} onChange={event => setReason(event.target.value)} rows={2} /></label>
+        <button type="button" disabled={busy || !reason.trim()} onClick={() => void exchange({ action: "challenge", reason })}>Record challenge</button>
+      </details>}
+      {reading.history.length > 0 && <details>
+        <summary>Review history</summary>
+        {reading.history.map(({ id, change }) => <p key={id}>{change.action === "challenge"
+          ? change.reason : `Assessment · ${change.evidence.decision}`}</p>)}
+      </details>}
+    </>}
+  </div>;
 }
 
 function EditorStatus({ buffer, notice }: { buffer: Buffer; notice?: string }) {

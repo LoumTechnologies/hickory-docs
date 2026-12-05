@@ -37,6 +37,7 @@ it("matches only the exact recorded prompt at its UTF-8 anchor", async () => {
     const hash = new Uint8Array(await crypto.subtle.digest("SHA-256", encode(element)));
     const anchor = {
       session: "sessions/example.md",
+      sha256: "0".repeat(64),
       turn: "first",
       session_line: 3,
       start_byte: encode(prefix).length,
