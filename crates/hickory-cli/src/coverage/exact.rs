@@ -23,7 +23,7 @@ pub(super) fn plan(root:&Path,project:&Path,current:&mut Record,previous:&Record
 pub(super) async fn prepare(root:&Path,project:&Path,current:&mut Record,previous:&Record)->Result<commands::Plan>{
  let scope=crate::serve::resource_inputs::RootIdentity::bind(root);scope.check(root).map_err(anyhow::Error::msg)?;same_workspace(previous,current)?;
  ensure!(current.workspace_id==crate::serve::resource_inputs::RootIdentity::fingerprint(root).ok(),"Original failed-test workspace changed before selection");
- let provider=match current.language.as_str(){"python"=>"pytest-cov","rust"=>"cargo-llvm-cov","csharp"=>"coverlet","typescript"|"javascript"|"tsx"|"jsx"|"typescriptreact"|"javascriptreact"=>commands::js_runner(project)?,_=>bail!("No supported native provider for this failed-test selection")};ensure!(provider==previous.identity.collector,"Native test provider changed since the failed run");
+ let provider=match current.language.as_str(){"python"=>"pytest-cov","rust"=>"cargo-llvm-cov",language if uses_vstest_coverlet(language)=>"coverlet","typescript"|"javascript"|"tsx"|"jsx"|"typescriptreact"|"javascriptreact"=>commands::js_runner(project)?,_=>bail!("No supported native provider for this failed-test selection")};ensure!(provider==previous.identity.collector,"Native test provider changed since the failed run");
  let result={
   let mut captured=None;
   for _ in 0..3{
@@ -35,9 +35,9 @@ pub(super) async fn prepare(root:&Path,project:&Path,current:&mut Record,previou
    let sources:BTreeMap<String,String>=serde_json::from_value(observation["source_hashes"].clone())?;
    let metadata=config(project)?;if snapshot(root)?!=sources{continue;}
    let cases:Vec<TestResult>=serde_json::from_value(observation["tests"].clone())?;let selection=select(previous,cases)?;
-   if current.language=="csharp"{
-    let filtered=discovery::inspect_filtered_csharp(root,project,&selection.wanted.iter().cloned().collect::<Vec<_>>(),&scope).await?;scope.check(root).map_err(anyhow::Error::msg)?;
-    ensure!(filtered["version"]==1&&filtered["workspace_id"].as_str()==current.workspace_id.as_deref()&&filtered["project"]==current.project,"Native filtered discovery belongs to another scope");
+   if uses_vstest_coverlet(&current.language){
+    let filtered=discovery::inspect_filtered_vstest(root,project,&current.language,&selection.wanted.iter().cloned().collect::<Vec<_>>(),&scope).await?;scope.check(root).map_err(anyhow::Error::msg)?;
+    ensure!(filtered["version"]==1&&filtered["workspace_id"].as_str()==current.workspace_id.as_deref()&&filtered["project"]==current.project&&filtered["language"]==current.language,"Native filtered discovery belongs to another scope");
     if filtered["source_state"]!="current"||serde_json::from_value::<BTreeMap<String,String>>(filtered["source_hashes"].clone())?!=sources{continue;}
     let matches:Vec<TestResult>=serde_json::from_value(filtered["tests"].clone())?;let ids=matches.iter().map(|case|case.id.clone()).collect::<std::collections::BTreeSet<_>>();ensure!(ids.len()==matches.len()&&ids==selection.wanted,"Native .NET filter cannot express these exact failed identities without additional cases; run the current suite instead");
    }

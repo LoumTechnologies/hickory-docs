@@ -476,6 +476,92 @@ async fn real_csharp_new_harness_ambiguity_refuses_before_any_rerun_bodies(){
  for name in ["A","B"]{std::fs::create_dir(root.join(name)).unwrap();let project=r#"<Project Sdk="Microsoft.NET.Sdk"><PropertyGroup><TargetFramework>net10.0</TargetFramework><IsTestProject>true</IsTestProject></PropertyGroup><ItemGroup><ProjectReference Include="../Product/Product.csproj"/><PackageReference Include="Microsoft.NET.Test.Sdk" Version="17.14.1"/><PackageReference Include="xunit" Version="2.9.3"/><PackageReference Include="xunit.runner.visualstudio" Version="3.1.1"/><PackageReference Include="coverlet.collector" Version="6.0.4"/></ItemGroup></Project>"#;std::fs::write(root.join(name).join(format!("{name}.Tests.csproj")),project).unwrap();let events=root.join(format!(".hick-cache/{name}-events"));let source=r#"using Xunit;using System.IO;public class App {static void Record(string name){var path=@"__EVENTS__";Directory.CreateDirectory(Path.GetDirectoryName(path)!);File.AppendAllText(path,name+"\n");}[Fact]public void Positive(){Record("positive");Assert.Equal(1,Product.Classify(1));}[Fact]public void Negative(){Record("negative");Assert.Equal(1,Product.Classify(-1));}}"#.replace("__EVENTS__",&events.to_str().unwrap().replace('"',"\"\""));std::fs::write(root.join(name).join("App.cs"),source).unwrap();}
  std::fs::write(root.join("Cases.slnx"),"<Solution><Project Path=\"A/A.Tests.csproj\"/></Solution>").unwrap();let started=dispatch(&root,req(json!({"action":"run","path":".","language":"csharp"}))).await.unwrap();let failed=finished(&root,started["id"].as_str().unwrap()).await;assert_eq!(failed["status"],"failed","{failed}");assert!(!failed["evidence"].is_null());let before=std::fs::read(root.join(".hick-cache/A-events")).unwrap();assert!(!root.join(".hick-cache/B-events").exists());std::fs::write(root.join("Cases.slnx"),"<Solution><Project Path=\"A/A.Tests.csproj\"/><Project Path=\"B/B.Tests.csproj\"/></Solution>").unwrap();let expected=snapshot(&root).unwrap();let error=dispatch(&root,req(json!({"action":"rerun-failed","id":failed["id"]}))).await.unwrap_err();assert!(error.to_string().contains("harness"),"{error:#}");assert_eq!(std::fs::read(root.join(".hick-cache/A-events")).unwrap(),before);assert!(!root.join(".hick-cache/B-events").exists());assert_eq!(snapshot(&root).unwrap(),expected);assert_eq!(store::list(&root).unwrap()["runs"].as_array().unwrap().len(),1);assert_eq!(store::view(&root,failed["id"].as_str().unwrap()).unwrap()["source_state"],"historical");
 }
+
+#[tokio::test]
+#[ignore = "requires .NET SDK, xUnit, and Coverlet"]
+async fn shared_vstest_coverage_maps_fsharp_and_vb_to_literate_source() {
+    let fixtures = [
+        ("fsharp", "fs", "fsproj", r#"module Product
+let classify value =
+    if value < 0 then -1 else 1
+"#, r#"module Checks
+open Xunit
+[<Fact>]
+let Positive () = Assert.Equal(1, Product.classify 1)
+[<Fact>]
+let Negative () = Assert.Equal(1, Product.classify -1)
+"#),
+        ("vb", "vb", "vbproj", r#"Public Module Product
+    Public Function Classify(value As Integer) As Integer
+        If value < 0 Then Return -1
+        Return 1
+    End Function
+End Module
+"#, r#"Imports Xunit
+Public Class Checks
+    <Fact>
+    Public Sub Positive()
+        Assert.Equal(1, Product.Classify(1))
+    End Sub
+
+    <Fact>
+    Public Sub Negative()
+        Assert.Equal(1, Product.Classify(-1))
+    End Sub
+End Class
+"#),
+    ];
+    for (language, extension, manifest, code, cases) in fixtures {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        std::fs::create_dir(root.join("Product")).unwrap();
+        let path = format!("Product/Code.{extension}");
+        let source = format!("# Product\n<hick:file path=\"{path}\">\n{code}</hick:file>\n");
+        std::fs::write(root.join(&path), code).unwrap();
+        std::fs::write(root.join("Product.md"), source).unwrap();
+        std::fs::write(root.join(format!("Checks.{extension}")), cases).unwrap();
+        let product_items = if language == "fsharp" { r#"<Compile Include="Code.fs" />"# } else { "" };
+        let test_items = if language == "fsharp" { r#"<Compile Include="Checks.fs" />"# }
+            else { r#"<Compile Remove="Product/**/*.vb" />"# };
+        std::fs::write(root.join(format!("Product/Product.{manifest}")), format!(
+            r#"<Project Sdk="Microsoft.NET.Sdk">
+                <PropertyGroup><TargetFramework>net10.0</TargetFramework><RootNamespace></RootNamespace></PropertyGroup>
+                <ItemGroup>{product_items}</ItemGroup>
+            </Project>"#
+        )).unwrap();
+        std::fs::write(root.join(format!("Checks.{manifest}")), format!(
+            r#"<Project Sdk="Microsoft.NET.Sdk">
+                <PropertyGroup><TargetFramework>net10.0</TargetFramework><IsTestProject>true</IsTestProject></PropertyGroup>
+                <ItemGroup>{test_items}
+                    <ProjectReference Include="Product/Product.{manifest}"/>
+                    <PackageReference Include="Microsoft.NET.Test.Sdk" Version="17.14.1"/>
+                    <PackageReference Include="xunit" Version="2.9.3"/>
+                    <PackageReference Include="xunit.runner.visualstudio" Version="3.1.1"/>
+                    <PackageReference Include="coverlet.collector" Version="6.0.4"/>
+                </ItemGroup>
+            </Project>"#
+        )).unwrap();
+
+        let discovery = dispatch(&root, req(json!({"action":"discover","path":".","language":language}))).await.unwrap();
+        assert_eq!(discovery["language"], language);
+        assert_eq!(discovery["tests"].as_array().unwrap().len(), 2, "{discovery}");
+        let start = dispatch(&root, req(json!({"action":"run","path":".","language":language}))).await.unwrap();
+        let run = finished(&root, start["id"].as_str().unwrap()).await;
+        assert_eq!(run["status"], "failed", "{run}");
+        let tests = run["tests"].as_array().unwrap();
+        assert_eq!(tests.len(), 2, "{run}");
+        let failing = tests.iter().find(|test| test["status"] == "failed").unwrap();
+        assert!(failing["id"].as_str().unwrap().ends_with(".Negative"));
+        let mappings = run["mappings"][&path].as_object().unwrap();
+        assert!(mappings.values().any(|location| location["path"] == "Product.md"), "{run}");
+
+        let start = dispatch(&root, req(json!({"action":"rerun-failed","id":run["id"]}))).await.unwrap();
+        let rerun = finished(&root, start["id"].as_str().unwrap()).await;
+        assert_eq!(rerun["language"], language);
+        assert_eq!(rerun["tests"].as_array().unwrap().len(), 1, "{rerun}");
+        assert_eq!(rerun["tests"][0]["id"], failing["id"]);
+    }
+}
 </storycode:copy>
 
 The opt-in `real_csharp_discovery_failed_coverage_and_failed_only_rerun` is the canonical replay for the genuine .NET receipt. It pins installed SDK10.0.401 and all four NuGet versions, then checks that discovery executes no bodies, a failed run still retains real product coverage, only the failed identity reruns, history keeps both records, and authored bytes remain unchanged. Run the exact ignored test with `DOTNET_CLI_TELEMETRY_OPTOUT=1 DOTNET_GENERATE_ASPNET_CERTIFICATE=false NUGET_PACKAGES="$PWD/target/collector-nuget-packages" CARGO_INCREMENTAL=0 CARGO_TARGET_DIR=target/source-edit-focus cargo test -p hickory-cli --lib coverage::real_tests::real_csharp_discovery_failed_coverage_and_failed_only_rerun -- --exact --ignored`. Package restore must be reachable or already cached; other collector installations are not implied.

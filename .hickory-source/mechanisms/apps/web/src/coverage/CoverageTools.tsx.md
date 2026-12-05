@@ -47,7 +47,7 @@ a source link. Closing the surface retires request authority.
 
 <storycode:copy id="f-3a1d89696711-CoveragePanel">
 const browserSurface:CoverageSurfaceClient={call:coverageCall,select:selectCoverage,navigate:()=>false};
-const coverageRunners = ["python", "csharp", "typescript", "rust"];
+const coverageRunners = ["python", "csharp", "fsharp", "vb", "typescript", "rust"];
 export function CoveragePanel({ initialPath = ".", initialLanguage="python", initialSelectedId, close, client=browserSurface, embedded=false }: { initialPath?: string;initialLanguage?:string;initialSelectedId?:string|null; close: (navigated?: boolean) => void;client?:CoverageSurfaceClient;embedded?:boolean }) {
   const coverageCall=client.call,selectCoverage=client.select,retireNavigation=client.retireNavigation;
   const live=useRef(true),ticket=useRef(0),selectedId=useRef<string|null>(null),listPending=useRef<Promise<void>|null>(null),listTicket=useRef(0);

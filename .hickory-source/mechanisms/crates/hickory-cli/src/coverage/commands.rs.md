@@ -53,7 +53,7 @@ pub(super) struct Plan {
 fn strings(parts: &[&str]) -> Vec<String> {
     parts.iter().map(|s| s.to_string()).collect()
 }
-pub(super) fn csharp_filter(selectors:&[String])->String{selectors.iter().map(|name|format!("FullyQualifiedName={name}")).collect::<Vec<_>>().join("|")}
+pub(super) fn vstest_filter(selectors:&[String])->String{selectors.iter().map(|name|format!("FullyQualifiedName={name}")).collect::<Vec<_>>().join("|")}
 pub(super) fn native_vitest_discovery(project:&Path)->Result<Vec<String>>{
  let project=project.canonicalize()?;
  #[cfg(unix)]let(dev,ino)={use std::os::unix::fs::MetadataExt;let metadata=std::fs::metadata(&project)?;(metadata.dev().to_string(),metadata.ino().to_string())};
@@ -104,7 +104,7 @@ pub(super) fn discovery(project: &Path, language: &str) -> Result<Vec<String>> {
             "-q".into(),
         ],
         "rust" => strings(&["cargo", "test", "--", "--list"]),
-        "csharp" => strings(&["dotnet", "test", "--list-tests"]),
+        language if uses_vstest_coverlet(language) => strings(&["dotnet", "test", "--list-tests"]),
         "typescript" | "javascript" | "tsx" | "jsx" | "typescriptreact" | "javascriptreact" => {
             let runner = js_runner(project)?;
             if runner == "vitest" {
@@ -121,7 +121,7 @@ pub(super) fn discovery(project: &Path, language: &str) -> Result<Vec<String>> {
                 ])
             }
         }
-        _ => bail!("Coverage supports Python, Rust, C# and TypeScript/JavaScript"),
+        _ => bail!("No coverage collector is registered for this language"),
     })
 }
 </storycode:copy>
@@ -253,7 +253,7 @@ pub(super) fn automated(
             "cargo-llvm-cov",
             strings(&["cargo", "llvm-cov", "--version"]),
         ),
-        "csharp" => (
+        language if uses_vstest_coverlet(language) => (
             strings(&[
                 "dotnet",
                 "test",
@@ -318,11 +318,11 @@ pub(super) fn automated(
                 }
             }
         }
-        "csharp" => {
+        language if uses_vstest_coverlet(language) => {
             if !selectors.is_empty() {
                 argv.extend([
                     "--filter".into(),
-                    csharp_filter(selectors),
+                    vstest_filter(selectors),
                 ]);
             }
         }

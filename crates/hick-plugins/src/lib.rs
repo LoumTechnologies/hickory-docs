@@ -48,6 +48,7 @@ pub enum InterfaceKind {
     EditorEnvironment,
     RuntimeObservation,
     Profiling,
+    TestCoverage,
     Coverage,
 }
 #[derive(Debug, Clone, Copy)]
@@ -210,6 +211,7 @@ pub enum Interface {
         script: &'static str,
     },
     ProjectProfiling(ProjectProfiler),
+    TestCoverage(CoverageProvider),
     Profiling {
         provider: &'static str,
         script: &'static str,
@@ -249,6 +251,7 @@ impl Interface {
             Self::EditorEnvironment { .. } => InterfaceKind::EditorEnvironment,
             Self::RuntimeObservation { .. } => InterfaceKind::RuntimeObservation,
             Self::Profiling { .. } | Self::ProjectProfiling(_) => InterfaceKind::Profiling,
+            Self::TestCoverage(_) => InterfaceKind::TestCoverage,
         }
     }
     pub fn project_dirs(&self) -> &'static [&'static str] {
@@ -823,6 +826,18 @@ pub struct RunningProcess {
 }
 
 pub type ProcessDiscovery = fn(Option<std::num::NonZeroU32>) -> std::io::Result<Vec<RunningProcess>>;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CoverageProvider {
+    VstestCoverlet,
+}
+
+pub fn coverage_provider(language: &str) -> Option<CoverageProvider> {
+    match registry().interface(language, InterfaceKind::TestCoverage)? {
+        Interface::TestCoverage(provider) => Some(*provider),
+        _ => None,
+    }
+}
 
 pub fn process_discovery(language: &str) -> Option<ProcessDiscovery> {
     match registry().interface(language, InterfaceKind::ProcessAttach)? {

@@ -84,6 +84,17 @@ it.each([false,true])("reads directory settings without a Kotlin runner (embedde
   fireEvent.click(screen.getByRole("button",{name:"Read project groups and profiles"}));
   await waitFor(()=>expect(surface.call).toHaveBeenCalledWith({action:"inspect",path:".",language:"kotlin"}));
 });
+it.each([["fsharp", "src/Checks.fs"], ["vb", "src/Checks.vb"]])(
+  "discovers project coverage without replacing the viewed %s source path", async (language, path) => {
+    const metadata = {groups:{}, manual:{}, tests:{}};
+    const surface = client(async body => body.action === "list" ? {runs:[]} : {metadata, tests:[]});
+    render(<CoveragePanel close={() => {}} client={surface} initialLanguage={language} initialPath={path}/>);
+    const discover = screen.getByRole("button", {name:"Discover runner cases"}) as HTMLButtonElement;
+    expect(discover.disabled).toBe(false);
+    fireEvent.click(discover);
+    await waitFor(() => expect(surface.call).toHaveBeenCalledWith({action:"discover", path, language}));
+  },
+);
 it("a newer selected run retires an older response and editor-selection effect",async()=>{
   const first=record("a"),second=record("b"),held=deferred<CoverageRun>();
   const surface=client(async body=>body.action==="list"?{runs:[first,second]}:body.id===first.id?held.promise:second);

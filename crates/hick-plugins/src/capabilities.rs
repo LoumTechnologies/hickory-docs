@@ -47,6 +47,7 @@ impl Interface {
             | Self::RuntimeObservation { .. }
             | Self::Profiling { .. }
             | Self::ProjectProfiling(_)
+            | Self::TestCoverage(_)
             | Self::CodeModel { .. } => Activation::OnRequest,
             _ => Activation::Background,
         }
@@ -281,6 +282,7 @@ mod tests {
                     | Interface::RuntimeObservation { .. }
                     | Interface::Profiling { .. }
                     | Interface::ProjectProfiling(_)
+                    | Interface::TestCoverage(_)
                     | Interface::Indexer { .. }
                     | Interface::CodeModel { .. }
             ) {

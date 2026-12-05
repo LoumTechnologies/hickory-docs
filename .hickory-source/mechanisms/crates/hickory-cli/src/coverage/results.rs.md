@@ -64,7 +64,7 @@ pub(super) fn discover(language: &str, text: &str, metadata: &Config) -> Vec<Tes
             })
             .collect();
     }
-    if language == "csharp" {
+    if uses_vstest_coverlet(language) {
         return text
             .split("The following Tests are available:")
             .skip(1)
@@ -191,9 +191,9 @@ pub(super) fn parse(
             })
             .collect());
     }
-    if language == "python" || language == "csharp" {
+    if language == "python" || uses_vstest_coverlet(language) {
         let doc = roxmltree::Document::parse(raw)?;
-        if language == "csharp" {
+        if uses_vstest_coverlet(language) {
             let definitions: BTreeMap<_, _> = doc
                 .descendants()
                 .filter(|n| n.has_tag_name("UnitTest"))

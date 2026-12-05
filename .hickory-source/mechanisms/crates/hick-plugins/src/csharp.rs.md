@@ -80,6 +80,7 @@ pub static PLUGIN: Plugin = Plugin {
         },
         MANAGED_DEBUGGER,
         MANAGED_PROCESS_ATTACH,
+        MANAGED_COVERAGE,
         managed_profiler("csproj"),
         Interface::CodeModel {
             bin: "hick-model-csharp",
@@ -140,6 +141,8 @@ fn managed_profile_artifact(artifact: &std::path::Path) -> anyhow::Result<String
     artifact.to_str().map(str::to_owned)
         .ok_or_else(|| anyhow::anyhow!("Profiling artifact path must be UTF-8"))
 }
+
+pub(crate) const MANAGED_COVERAGE: Interface = Interface::TestCoverage(CoverageProvider::VstestCoverlet);
 
 pub(crate) const MANAGED_PROCESS_ATTACH: Interface = Interface::ProcessAttach {
     adapter: "netcoredbg",

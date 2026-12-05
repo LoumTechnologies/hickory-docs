@@ -277,9 +277,9 @@ async fn collect(
         ensure!(output.code == Some(0), "Collector export failed");
     }
     if let Some(artifacts)=&plan.artifacts{artifacts.check()?;}
-    let mut csharp_result=None;
+    let mut trx_result=None;
     if record.mode == "automated" {
-        let result_path = if record.language == "csharp" {
+        let result_path = if uses_vstest_coverlet(&record.language) {
             find_report(plan.report.parent().unwrap(), "results")?.unwrap_or(plan.result.clone())
         } else {
             plan.result.clone()
@@ -313,11 +313,11 @@ async fn collect(
             Err(e) => record.error = Some(format!("Test result import incomplete: {e:#}")),
         }
         if plan.exact_results {ensure!(serde_json::from_str::<Value>(&raw).ok().is_some_and(|value|value["hickory_exact_complete"]==true),"Exact failed-only collector did not complete every requested source/name group; partial observed results are retained");}
-        if record.language=="csharp"{csharp_result=Some(raw); }
+        if uses_vstest_coverlet(&record.language){trx_result=Some(raw); }
     }
-    let report = if record.language == "csharp" && record.mode == "automated" {
+    let report = if uses_vstest_coverlet(&record.language) && record.mode == "automated" {
         let all = find_reports(plan.report.parent().unwrap(), "coverage.cobertura.xml")?;
-        let copies=csharp_logger_copies(plan.report.parent().unwrap(),csharp_result.as_deref().context("Native TRX attachment metadata required")?)?;
+        let copies=vstest_logger_copies(plan.report.parent().unwrap(),trx_result.as_deref().context("Native TRX attachment metadata required")?)?;
         let paths=all.into_iter().filter(|path|!copies.contains(path)).collect::<Vec<_>>();
         ensure!(
             paths.len() == 1,
@@ -376,7 +376,7 @@ fn find_reports(dir: &Path, name: &str) -> Result<Vec<PathBuf>> {
 
 /// VSTest's TRX logger copies declared collector attachments under its deployment
 /// directory. That is one producer-declared copy, not another target report.
-fn csharp_logger_copies(root:&Path,trx:&str)->Result<std::collections::BTreeSet<PathBuf>>{
+fn vstest_logger_copies(root:&Path,trx:&str)->Result<std::collections::BTreeSet<PathBuf>>{
  let document=roxmltree::Document::parse(trx)?;let mut copies=std::collections::BTreeSet::new();let deployments=document.descendants().filter(|node|node.has_tag_name("Deployment")).filter_map(|node|node.attribute("runDeploymentRoot")).collect::<Vec<_>>();ensure!(deployments.len()<=1,"Unknown native TRX deployment scope");let Some(deployment)=deployments.first() else{return Ok(copies)};
  let relative=|value:&str|->Result<PathBuf>{let path=Path::new(value);ensure!(!value.is_empty()&&!path.is_absolute()&&path.components().all(|part|matches!(part,std::path::Component::Normal(_))),"Unsafe native TRX attachment path");Ok(path.to_path_buf())};let base=root.join(relative(deployment)?).join("In");
  for collector in document.descendants().filter(|node|node.has_tag_name("Collector")&&node.attribute("uri").is_some_and(|uri|uri.to_ascii_lowercase().contains("coverletcodecoverage"))){for attachment in collector.descendants().filter(|node|node.has_tag_name("A")){if let Some(href)=attachment.attribute("href"){let path=relative(href)?;if path.file_name().is_some_and(|name|name=="coverage.cobertura.xml"){copies.insert(base.join(path));}}}}
@@ -384,8 +384,8 @@ fn csharp_logger_copies(root:&Path,trx:&str)->Result<std::collections::BTreeSet<
 }
 #[cfg(test)]mod csharp_copy_tests{
  use super::*;
- #[test]fn native_logger_copies_do_not_merge_distinct_target_reports(){let root=Path::new("/private-artifacts");let trx=r#"<TestRun><TestSettings><Deployment runDeploymentRoot="run"/></TestSettings><Collector uri="datacollector://microsoft/CoverletCodeCoverage/1.0"><UriAttachment><A href="machine/coverage.cobertura.xml"/></UriAttachment></Collector></TestRun>"#;let copies=csharp_logger_copies(root,trx).unwrap();let original=root.join("guid/coverage.cobertura.xml");let copy=root.join("run/In/machine/coverage.cobertura.xml");assert_eq!(copies,std::collections::BTreeSet::from([copy.clone()]));let all=vec![original.clone(),copy,root.join("another-target/coverage.cobertura.xml")];assert_eq!(all.into_iter().filter(|path|!copies.contains(path)).collect::<Vec<_>>(),vec![original,root.join("another-target/coverage.cobertura.xml")],"Equal bytes never collapse distinct original attachments");}
- #[test]fn native_attachment_metadata_cannot_escape_private_parent(){for path in ["../foreign/coverage.cobertura.xml","/foreign/coverage.cobertura.xml"]{let trx=format!(r#"<TestRun><Deployment runDeploymentRoot="run"/><Collector uri="CoverletCodeCoverage"><A href="{path}"/></Collector></TestRun>"#);assert!(csharp_logger_copies(Path::new("/private-artifacts"),&trx).is_err());}}
+ #[test]fn native_logger_copies_do_not_merge_distinct_target_reports(){let root=Path::new("/private-artifacts");let trx=r#"<TestRun><TestSettings><Deployment runDeploymentRoot="run"/></TestSettings><Collector uri="datacollector://microsoft/CoverletCodeCoverage/1.0"><UriAttachment><A href="machine/coverage.cobertura.xml"/></UriAttachment></Collector></TestRun>"#;let copies=vstest_logger_copies(root,trx).unwrap();let original=root.join("guid/coverage.cobertura.xml");let copy=root.join("run/In/machine/coverage.cobertura.xml");assert_eq!(copies,std::collections::BTreeSet::from([copy.clone()]));let all=vec![original.clone(),copy,root.join("another-target/coverage.cobertura.xml")];assert_eq!(all.into_iter().filter(|path|!copies.contains(path)).collect::<Vec<_>>(),vec![original,root.join("another-target/coverage.cobertura.xml")],"Equal bytes never collapse distinct original attachments");}
+ #[test]fn native_attachment_metadata_cannot_escape_private_parent(){for path in ["../foreign/coverage.cobertura.xml","/foreign/coverage.cobertura.xml"]{let trx=format!(r#"<TestRun><Deployment runDeploymentRoot="run"/><Collector uri="CoverletCodeCoverage"><A href="{path}"/></Collector></TestRun>"#);assert!(vstest_logger_copies(Path::new("/private-artifacts"),&trx).is_err());}}
 }
 </storycode:copy>
 <a id="f-6da46651825b-find_report"></a>

@@ -42,7 +42,7 @@ pub(super) async fn inspect(root: &Path, project: &Path, language: &str) -> Resu
     inspect_scoped(root,project,language,&scope).await
 }
 pub(super) async fn inspect_scoped(root:&Path,project:&Path,language:&str,scope:&crate::serve::resource_inputs::RootIdentity)->Result<Value>{observe(root,project,language,scope,None).await}
-pub(super) async fn inspect_filtered_csharp(root:&Path,project:&Path,selectors:&[String],scope:&crate::serve::resource_inputs::RootIdentity)->Result<Value>{observe(root,project,"csharp",scope,Some(selectors)).await}
+pub(super) async fn inspect_filtered_vstest(root:&Path,project:&Path,language:&str,selectors:&[String],scope:&crate::serve::resource_inputs::RootIdentity)->Result<Value>{observe(root,project,language,scope,Some(selectors)).await}
 async fn observe(root:&Path,project:&Path,language:&str,scope:&crate::serve::resource_inputs::RootIdentity,selectors:Option<&[String]>)->Result<Value>{
     scope.check(root).map_err(anyhow::Error::msg)?;
     let workspace=crate::serve::resource_inputs::RootIdentity::fingerprint(root).map_err(anyhow::Error::msg)?;
@@ -50,7 +50,7 @@ async fn observe(root:&Path,project:&Path,language:&str,scope:&crate::serve::res
     ensure!(same_file::Handle::from_file(held.try_clone()?)?==same_file::Handle::from_path(project)?,"Discovery directory changed");
     let metadata = config(project)?;
     let mut command = commands::discovery(project, language)?;
-    if let Some(selectors)=selectors{command.extend(["--filter".into(),commands::csharp_filter(selectors)]);}
+    if let Some(selectors)=selectors{command.extend(["--filter".into(),commands::vstest_filter(selectors)]);}
     let artifacts=commands::PrivateArtifacts::new()?;
     if language=="python" {command.extend(["-o".into(),format!("cache_dir={}",artifacts.path().join("pytest-cache").display())]);}
     let before = snapshot(root)?;
