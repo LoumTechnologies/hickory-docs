@@ -754,7 +754,7 @@ fn solution_configurations(extension: &str, source: &str) -> anyhow::Result<Vec<
             "The solution declares too many build configurations");
         for configuration in configurations {
             for platform in &platforms {
-                rows.push(ProjectBuildConfiguration { configuration: configuration.into(), platform: (*platform).into() });
+                rows.push(ProjectBuildConfiguration { configuration: configuration.into(), platform: (*platform).into(), framework: None });
             }
         }
     } else {
@@ -766,7 +766,7 @@ fn solution_configurations(extension: &str, source: &str) -> anyhow::Result<Vec<
                 && let Some((configuration, platform)) = identity.trim().split_once('|')
             {
                 anyhow::ensure!(rows.len() < 1024, "The solution declares too many build configurations");
-                rows.push(ProjectBuildConfiguration { configuration: configuration.into(), platform: platform.into() });
+                rows.push(ProjectBuildConfiguration { configuration: configuration.into(), platform: platform.into(), framework: None });
             }
         }
     }
@@ -781,7 +781,7 @@ fn literal_managed_configurations(mut rows: Vec<ProjectBuildConfiguration>) -> V
             && name.chars().all(|character| character.is_alphanumeric() || matches!(character, ' ' | '-' | '_' | '.'))
     }));
     let mut known = std::collections::BTreeSet::new();
-    rows.retain(|row| known.insert((row.configuration.clone(), row.platform.clone())));
+    rows.retain(|row| known.insert((row.configuration.clone(), row.platform.clone(), row.framework.clone())));
     rows
 }
 
@@ -811,11 +811,19 @@ fn managed_project_configurations(_: &str, source: &str) -> anyhow::Result<Vec<P
     let project = document.root_element();
     let configurations = literal_managed_properties(project, "Configurations", &["Debug", "Release"]);
     let platforms = literal_managed_properties(project, "Platforms", &["AnyCPU"]);
-    anyhow::ensure!(configurations.len().saturating_mul(platforms.len()) <= 1024,
-        "The project declares too many build configurations");
-    let rows = configurations.into_iter().flat_map(|configuration| platforms.iter().map(move |platform| {
-        ProjectBuildConfiguration { configuration: configuration.into(), platform: (*platform).into() }
-    })).collect();
+    let frameworks = declared_launch_frameworks(source);
+    anyhow::ensure!(configurations.len().saturating_mul(platforms.len())
+        .saturating_mul(frameworks.len() + 1) <= 1024, "The project declares too many build combinations");
+    let mut rows = Vec::new();
+    for configuration in configurations {
+        for platform in &platforms {
+            let all = ProjectBuildConfiguration { configuration: configuration.into(), platform: (*platform).into(), framework: None };
+            rows.push(all.clone());
+            rows.extend(frameworks.iter().map(|framework| ProjectBuildConfiguration {
+                framework: Some(framework.clone()), ..all.clone()
+            }));
+        }
+    }
     Ok(literal_managed_configurations(rows))
 }
 
@@ -889,6 +897,9 @@ fn build_dotnet_manifest(path: &Path, configuration: Option<&ProjectBuildConfigu
         // item and avoid the dotnet -c short flag's option parsing.
         argv.push(format!("-p:Configuration={}", choice.configuration));
         argv.push(format!("-p:Platform={}", choice.platform));
+        if let Some(framework) = &choice.framework {
+            argv.extend(["--framework".into(), framework.clone()]);
+        }
     }
     argv.push(path.to_str().ok_or_else(|| anyhow::anyhow!("The .NET build manifest path is not UTF-8"))?.to_owned());
     let cwd = path.parent().ok_or_else(|| anyhow::anyhow!("Missing .NET build directory"))?.to_owned();
@@ -1204,6 +1215,32 @@ mod source_scope_tests {
     }
 
     #[test]
+    fn standalone_project_build_binds_the_declared_framework_selection() {
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path().canonicalize().unwrap();
+        let manifest = std::path::Path::new("App.csproj");
+        let source = r#"<Project Sdk="Microsoft.NET.Sdk"><PropertyGroup>
+          <TargetFrameworks>net10.0;net10.0-browser</TargetFrameworks>
+        </PropertyGroup></Project>"#;
+        std::fs::write(root.join(manifest), source).unwrap();
+        let reading = crate::project_membership(&root, manifest).unwrap();
+        let choices = reading.configurations.iter().filter(|choice| choice.configuration == "Release")
+            .map(|choice| choice.framework.as_deref()).collect::<Vec<_>>();
+        assert_eq!(choices, [None, Some("net10.0"), Some("net10.0-browser")]);
+        let all = reading.configurations.iter().find(|choice| choice.framework.is_none()).unwrap();
+        assert!(serde_json::to_value(all).unwrap().get("framework").is_none());
+        let full = crate::project_members_build(&root, manifest, &reading.manifest_hash, Some(all)).unwrap();
+        assert!(!full.argv.iter().any(|argument| argument == "--framework"));
+        let browser = reading.configurations.iter().find(|choice| choice.framework.as_deref() == Some("net10.0-browser")).unwrap();
+        let build = crate::project_members_build(&root, manifest, &reading.manifest_hash, Some(browser)).unwrap();
+        assert!(build.argv.windows(2).any(|args| args == ["--framework", "net10.0-browser"]));
+        let unoffered = crate::ProjectBuildConfiguration { framework: Some("net8.0".into()), ..browser.clone() };
+        assert!(crate::project_members_build(&root, manifest, &reading.manifest_hash, Some(&unoffered)).is_err());
+        std::fs::write(root.join(manifest), source.replace(";net10.0-browser", "")).unwrap();
+        assert!(crate::project_members_build(&root, manifest, &reading.manifest_hash, Some(browser)).is_err());
+    }
+
+    #[test]
     fn standalone_project_build_routes_csharp_fsharp_and_visual_basic() {
         let fixture = tempfile::tempdir().unwrap();
         let root = fixture.path().canonicalize().unwrap();
@@ -1242,7 +1279,7 @@ mod source_scope_tests {
         let reading = crate::project_membership(&root, manifest).unwrap();
         assert_eq!(reading.members, ["lib/Lib.fsproj"]);
         assert_eq!(reading.configurations.len(), 4);
-        let choice = crate::ProjectBuildConfiguration { configuration: "Checked".into(), platform: "x64".into() };
+        let choice = crate::ProjectBuildConfiguration { configuration: "Checked".into(), platform: "x64".into(), framework: None };
         assert!(crate::project_members_build(&root, manifest, &reading.manifest_hash, Some(&choice)).is_ok());
         let unoffered = crate::ProjectBuildConfiguration { configuration: "Conditional".into(), ..choice };
         assert!(crate::project_members_build(&root, manifest, &reading.manifest_hash, Some(&unoffered)).is_err());
@@ -1265,7 +1302,7 @@ mod source_scope_tests {
 </Configurations><Project Path="App.csproj" /></Solution>"#).unwrap();
         let reading = crate::project_membership(&root, manifest).unwrap();
         assert_eq!(reading.configurations.len(), 2);
-        let choice = ProjectBuildConfiguration { configuration: "Production".into(), platform: "Any CPU".into() };
+        let choice = ProjectBuildConfiguration { configuration: "Production".into(), platform: "Any CPU".into(), framework: None };
         let command = crate::project_members_build(&root, manifest, &reading.manifest_hash, Some(&choice)).unwrap();
         assert_eq!(&command.argv[3..5], ["-p:Configuration=Production", "-p:Platform=Any CPU"]);
         let invalid = ProjectBuildConfiguration { configuration: "Debug".into(), ..choice };
@@ -1275,7 +1312,7 @@ GlobalSection(SolutionConfigurationPlatforms) = preSolution
   Release|Any CPU = Release|Any CPU
 EndGlobalSection
 "#).unwrap();
-        assert_eq!(legacy, [ProjectBuildConfiguration { configuration: "Release".into(), platform: "Any CPU".into() }]);
+        assert_eq!(legacy, [ProjectBuildConfiguration { configuration: "Release".into(), platform: "Any CPU".into(), framework: None }]);
     }
 
     #[test]

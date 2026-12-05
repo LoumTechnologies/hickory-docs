@@ -180,7 +180,15 @@ struct NativeProjectMembership: Decodable {
     struct Configuration: Codable, Hashable {
         let configuration: String
         let platform: String
-        var label: String { "\(configuration) · \(platform)" }
+        let framework: String?
+
+        init(configuration: String, platform: String, framework: String? = nil) {
+            self.configuration = configuration
+            self.platform = platform
+            self.framework = framework
+        }
+
+        var label: String { [configuration, platform, framework].compactMap { $0 }.joined(separator: " · ") }
     }
 
     let workspace_id: String
@@ -204,7 +212,9 @@ struct NativeProjectMembership: Decodable {
             guard configurations?.contains(selection) == true else {
                 throw EngineError(message: "Choose a saved solution configuration.")
             }
-            body["configuration"] = ["configuration": selection.configuration, "platform": selection.platform]
+            var choice = ["configuration": selection.configuration, "platform": selection.platform]
+            if let framework = selection.framework { choice["framework"] = framework }
+            body["configuration"] = choice
         }
         return body
     }

@@ -158,11 +158,11 @@ class ParityTest {
         assertTrue(buildDiagnosticLocation(reading.copy(line = 0), source) == null)
     }
 
-    @Test fun solutionBuildSendsTheInspectedManifestAndConfiguration() = kotlinx.coroutines.runBlocking {
+    @Test fun projectBuildSendsTheInspectedManifestConfigurationAndFramework() = kotlinx.coroutines.runBlocking {
         val workspace = "a".repeat(32)
         val hash = "b".repeat(64)
         val terminal = "term-" + "c".repeat(32)
-        val manifest = "nested/My App.slnx"
+        val manifest = "nested/My App.csproj"
         val posts = java.util.concurrent.LinkedBlockingQueue<JSONObject>()
         val server = com.sun.net.httpserver.HttpServer.create(java.net.InetSocketAddress("127.0.0.1", 0), 0)
         fun respond(exchange: com.sun.net.httpserver.HttpExchange, value: String) {
@@ -172,12 +172,12 @@ class ParityTest {
         }
         server.createContext("/api/files") {
             respond(it, """{"root":"fixture","workspace_id":"$workspace","tree":[
-                {"name":"My App.slnx","path":"$manifest","dir":false,"project_members":true}
+                {"name":"My App.csproj","path":"$manifest","dir":false,"project_members":true}
             ]}""")
         }
         server.createContext("/api/project-members") {
             respond(it, """{"workspace_id":"$workspace","manifest_hash":"$hash","can_build":true,
-                "members":["nested/App.csproj"],"configurations":[{"configuration":"Release","platform":"Any CPU"}]}""")
+                "members":["nested/App.csproj"],"configurations":[{"configuration":"Release","platform":"Any CPU"},{"configuration":"Release","platform":"Any CPU","framework":"net10.0"}]}""")
         }
         server.createContext("/api/project-members/build") {
             posts.add(JSONObject(it.requestBody.bufferedReader().use { body -> body.readText() }))
@@ -194,13 +194,18 @@ class ParityTest {
                 engine.buildProjectMembers(manifest, workspace, reading, NativeBuildConfiguration("Other", "Any CPU"))
             }.isFailure)
             assertTrue(posts.isEmpty())
-            assertEquals(terminal, engine.buildProjectMembers(manifest, workspace, reading, reading.configurations.single()))
+            assertEquals(terminal, engine.buildProjectMembers(manifest, workspace, reading, reading.configurations.first()))
             val post = posts.remove()
             assertEquals(manifest, post.getString("manifest"))
             assertEquals(workspace, post.getString("workspace_id"))
             assertEquals(hash, post.getString("manifest_hash"))
             assertEquals("Release", post.getJSONObject("configuration").getString("configuration"))
             assertEquals("Any CPU", post.getJSONObject("configuration").getString("platform"))
+            assertFalse(post.getJSONObject("configuration").has("framework"))
+            val selected = reading.configurations.last()
+            assertEquals("Release · Any CPU · net10.0", selected.label)
+            assertEquals(terminal, engine.buildProjectMembers(manifest, workspace, reading, selected))
+            assertEquals("net10.0", posts.remove().getJSONObject("configuration").getString("framework"))
             assertEquals(terminal, engine.buildProjectMembers(manifest, workspace, reading, null))
             assertTrue(!posts.remove().has("configuration"))
         } finally {

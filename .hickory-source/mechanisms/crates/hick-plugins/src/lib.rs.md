@@ -941,6 +941,8 @@ fn restore_with_manifest(path: &Path, command: &[&str])
 pub struct ProjectBuildConfiguration {
     pub configuration: String,
     pub platform: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub framework: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]

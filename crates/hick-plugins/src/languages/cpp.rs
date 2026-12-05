@@ -77,7 +77,7 @@ fn cmake_build_configurations(_: &str, source: &str) -> anyhow::Result<Vec<Proje
         }
         anyhow::ensure!(!workflow.name.is_empty() && !workflow.name.starts_with('-')
             && !workflow.name.chars().any(char::is_control), "Invalid CMake workflow name");
-        choices.push(ProjectBuildConfiguration { configuration: workflow.name, platform: "Workflow".into() });
+        choices.push(ProjectBuildConfiguration { configuration: workflow.name, platform: "Workflow".into(), framework: None });
     }
     anyhow::ensure!(!choices.is_empty(), "Declare a CMake workflow with configure and build steps to use Build.");
     Ok(choices)

@@ -686,7 +686,7 @@ def workspace_analysis_acceptance(driver, folder):
     assert (folder/"background.py").read_text()=='def background():\n    amount: int = "wrong"\n    return amount\n'
 
 
-STANDALONE_BUILD_SOURCE = "public class App {\n    public void Run() { Missing(); }\n    public void RunAgain() { AnotherMissing(); }\n}\n"
+STANDALONE_BUILD_SOURCE = "public class App {\n    public void Run() { Missing(); }\n    public void RunAgain() { AnotherMissing(); }\n}\n#if BROWSER\n#error BrowserOnly\n#endif\n"
 
 
 def standalone_build_fixture(folder):
@@ -697,7 +697,7 @@ def standalone_build_fixture(folder):
     </Project>""")
     (folder / "App.csproj").write_text("""<Project Sdk="Microsoft.NET.Sdk">
       <PropertyGroup>
-        <TargetFramework>net10.0</TargetFramework><Configurations>Debug;Checked</Configurations>
+        <TargetFrameworks>net10.0;net10.0-browser</TargetFrameworks><Configurations>Debug;Checked</Configurations>
       </PropertyGroup>
       <ItemGroup><Compile Remove="lib/**/*.cs"/><ProjectReference Include="lib/Lib.csproj"/></ItemGroup>
     </Project>""")
@@ -711,6 +711,7 @@ def standalone_build_acceptance(driver, folder):
     try:
         driver.act("standalone-project-build", url=driver.url, artifacts=artifacts)
         assert (folder / "lib/bin/Checked/net10.0/Lib.dll").stat().st_size > 0
+        assert not (folder / "obj/Checked/net10.0-browser").exists()
         assert (folder / "Source.cs").read_text() == STANDALONE_BUILD_SOURCE
     except Exception:
         if artifacts:

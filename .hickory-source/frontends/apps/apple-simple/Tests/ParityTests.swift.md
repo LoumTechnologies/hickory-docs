@@ -116,6 +116,22 @@ final class ParityTests: XCTestCase {
                                                        selection: .init(configuration: "Unknown", platform: "Any CPU")))
     }
 
+    func testStandaloneBuildRequestKeepsTheInspectedFramework() throws {
+        let hash = String(repeating: "a", count: 64)
+        let wire = Data("""
+        {"workspace_id":"current","manifest_hash":"\(hash)","can_build":true,"members":["App.csproj"],
+         "configurations":[{"configuration":"Release","platform":"AnyCPU","framework":"net10.0"}]}
+        """.utf8)
+        let reading = try JSONDecoder().decode(NativeProjectMembership.self, from: wire)
+        let selection = try XCTUnwrap(reading.configurations?.first)
+        XCTAssertEqual(selection.label, "Release · AnyCPU · net10.0")
+        let body = try reading.buildRequest(manifest: "App.csproj", workspace: "current", selection: selection)
+        XCTAssertEqual(body["configuration"] as? [String: String],
+                       ["configuration": "Release", "platform": "AnyCPU", "framework": "net10.0"])
+        XCTAssertThrowsError(try reading.buildRequest(manifest: "App.csproj", workspace: "current",
+                                                       selection: .init(configuration: "Release", platform: "AnyCPU", framework: "net8.0")))
+    }
+
     func testSavedPackageRestoreUsesTheInspectedManifestGuard() throws {
         let workspace = "workspace"
         let manifest = "nested/My App.csproj"

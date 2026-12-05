@@ -153,8 +153,8 @@ internal fun decodeNativePackageEdit(wire: JSONObject, workspace: String, hash: 
     return before to wire.getString("after")
 }
 
-data class NativeBuildConfiguration(val configuration: String, val platform: String) {
-    val label get() = "$configuration · $platform"
+data class NativeBuildConfiguration(val configuration: String, val platform: String, val framework: String? = null) {
+    val label get() = listOfNotNull(configuration, platform, framework).joinToString(" · ")
 }
 
 data class NativeProjectMembership(
@@ -355,7 +355,7 @@ class Engine(address: String) {
         val hash = wire.optional("manifest_hash")
             ?.takeIf { wire.opt("can_build") == true && it.matches(Regex("[a-f0-9]{64}")) }
         val configurations = wire.optJSONArray("configurations")?.objects().orEmpty().map {
-            NativeBuildConfiguration(it.getString("configuration"), it.getString("platform"))
+            NativeBuildConfiguration(it.getString("configuration"), it.getString("platform"), it.optional("framework"))
         }
         return NativeProjectMembership((0 until members.length()).map(members::getString), configurations, hash)
     }
@@ -367,7 +367,8 @@ class Engine(address: String) {
         val hash = checkNotNull(reading.buildHash) { "Build is unavailable for this saved manifest." }
         val body = JSONObject().put("manifest", path).put("workspace_id", workspace).put("manifest_hash", hash)
         if (configuration != null) body.put("configuration", JSONObject()
-            .put("configuration", configuration.configuration).put("platform", configuration.platform))
+            .put("configuration", configuration.configuration).put("platform", configuration.platform)
+            .put("framework", configuration.framework))
         val result = exchange("POST", "/api/project-members/build", writeBody = { it.write(body.toString()) }) { _, stream ->
             JSONObject(stream.bufferedReader(Charsets.UTF_8).use { it.readText() })
         }

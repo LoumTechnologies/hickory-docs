@@ -1171,7 +1171,7 @@ type ProjectReading = {
   manifest_hash?: string;
   can_restore?: boolean;
   can_build?: boolean;
-  configurations?: {configuration: string; platform: string}[];
+  configurations?: {configuration: string; platform: string; framework?: string}[];
   can_edit?: boolean;
   shared_versions?: string | null;
 };
@@ -1468,7 +1468,7 @@ function ProjectFileReading({ file, kind, actions, open }: {
           onChange={event => setBuildChoice(event.target.value)}>
           <option value="">Default</option>
           {result.configurations.map((choice, index) => <option key={index} value={index}>
-            {choice.configuration} · {choice.platform}
+            {[choice.configuration, choice.platform, choice.framework].filter(Boolean).join(" · ")}
           </option>)}
         </select></label>}
         <button type="button" disabled={restoring || !actions.saved(file.path)}

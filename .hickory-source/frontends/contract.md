@@ -79,8 +79,11 @@ literal unconditional project references and the project’s literal
 configuration and platform choices. The SDK default leaves evaluated
 configuration and references to MSBuild. Compiler diagnostics use the shared
 Problems view and saved-source checks.
-The focused Chromium witness selects the custom Checked configuration in
-Files, verifies the referenced assembly and jumps to the real CS0103 caret.
+For a standalone project with a literal `TargetFrameworks` list, Build
+offers each framework alongside the configuration and platform choices.
+Choices without a framework leave target selection to the SDK. The focused
+Chromium witness selects Checked for `net10.0`, verifies the referenced
+assembly, and jumps to the real CS0103 caret.
 It checks that an unsaved edit removes the marker and rejects the older jump
 without overwriting the draft.
 Apple reads the latest solution build within the workspace in its existing

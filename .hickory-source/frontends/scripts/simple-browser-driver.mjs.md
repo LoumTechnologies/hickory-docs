@@ -1731,14 +1731,16 @@ try {
           await editor("notes.txt").waitFor();
           await page.getByRole("button", { name: "Show projects in App.csproj", exact: true }).click();
           await page.getByRole("button", { name: "lib/Lib.csproj", exact: true }).waitFor();
-          await page.getByRole("combobox", { name: "Build configuration" }).selectOption({ label: "Checked · AnyCPU" });
+          const configuration = page.getByRole("combobox", { name: "Build configuration" });
+          await expect(configuration.getByRole("option", { name: "Checked · AnyCPU", exact: true })).toHaveCount(1);
+          await configuration.selectOption({ label: "Checked · AnyCPU · net10.0" });
           const [response] = await Promise.all([
             page.waitForResponse(response => new URL(response.url()).pathname === "/api/project-members/build"
               && response.request().method() === "POST"),
             page.getByRole("button", { name: "Build", exact: true }).click(),
           ]);
           if (!response.ok()) throw new Error(await response.text());
-          expect(response.request().postDataJSON().configuration).toEqual({configuration: "Checked", platform: "AnyCPU"});
+          expect(response.request().postDataJSON().configuration).toEqual({configuration: "Checked", platform: "AnyCPU", framework: "net10.0"});
           const showProblems = async () => {
             await page.locator("nav").getByText("Edit", { exact: true }).click();
             await page.getByRole("button", { name: /^Problems: \d+ reported$/ }).click();
@@ -1748,6 +1750,7 @@ try {
           const jump = panel.getByRole("button", { name: "Go to Source.cs:2", exact: true });
           await jump.waitFor({ timeout: 30000 });
           await expect(panel).toContainText("CS0103");
+          await expect(panel).not.toContainText("BrowserOnly");
           await jump.click();
           const source = editor("Source.cs");
           await source.waitFor();
