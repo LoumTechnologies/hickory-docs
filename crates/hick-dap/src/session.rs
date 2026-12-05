@@ -58,6 +58,8 @@ pub struct Capabilities {
     pub force_step_over: bool,
     #[serde(default)]
     pub force_run_to: bool,
+    #[serde(default)]
+    pub function_breakpoints: bool,
     pub conditional_breakpoints: bool,
     pub hit_conditional_breakpoints: bool,
     pub log_points: bool,
@@ -93,6 +95,7 @@ impl Capabilities {
             run_to: true,
             force_step_over: false,
             force_run_to: false,
+            function_breakpoints: flag("supportsFunctionBreakpoints"),
             conditional_breakpoints: flag("supportsConditionalBreakpoints"),
             hit_conditional_breakpoints: flag("supportsHitConditionalBreakpoints"),
             log_points: flag("supportsLogPoints"),

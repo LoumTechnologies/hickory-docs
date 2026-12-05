@@ -14,6 +14,7 @@ pub(super) struct Sources {
     serial: tokio::sync::Mutex<()>,
     muted: AtomicBool,
     suppressed_for_move: AtomicBool,
+    functions: tokio::sync::Mutex<Vec<String>>,
     desired: std::sync::Mutex<HashMap<String, SourceSet>>,
     files: std::sync::Mutex<HashSet<PathBuf>>,
     statuses: std::sync::Mutex<HashMap<String, Vec<BreakpointStatus>>>,
@@ -87,8 +88,42 @@ impl Session {
         Ok(())
     }
 
+    pub async fn set_function_breakpoints(&self, names: &[String]) -> Result<()> {
+        anyhow::ensure!(self.capabilities.function_breakpoints, "The adapter does not support function breakpoints");
+        let mut unique = HashSet::new();
+        anyhow::ensure!(names.len() <= 128 && names.iter().all(|name|
+            !name.trim().is_empty() && name.len() <= 512 && !name.chars().any(char::is_control)
+                && unique.insert(name)), "Use at most 128 distinct nonempty function names");
+        let _transition = self.breakpoint_transition.lock().await;
+        let mut desired = self.sources.functions.lock().await;
+        if !self.breakpoints_muted() && !self.breakpoint_suppression_active() {
+            if let Err(error) = self.deliver_function_breakpoints(names).await {
+                self.deliver_function_breakpoints(&desired).await
+                    .with_context(|| format!("Function breakpoints were refused: {error:#}. Restoration failed"))?;
+                return Err(error);
+            }
+        }
+        *desired = names.to_vec();
+        Ok(())
+    }
+
+    async fn deliver_function_breakpoints(&self, names: &[String]) -> Result<()> {
+        let breakpoints: Vec<_> = names.iter().map(|name| json!({ "name": name })).collect();
+        self.adapter.request("setFunctionBreakpoints", json!({ "breakpoints": breakpoints })).await?;
+        Ok(())
+    }
+
+    async fn deliver_function_mask(&self, muted: bool) -> Result<()> {
+        let names = self.sources.functions.lock().await;
+        if self.capabilities.function_breakpoints {
+            self.deliver_function_breakpoints(if muted { &[] } else { names.as_slice() }).await?;
+        }
+        Ok(())
+    }
+
     pub(super) async fn begin_breakpoint_suppression(&self) -> Result<()> {
         self.sources.suppressed_for_move.store(true, Ordering::Relaxed);
+        if !self.breakpoints_muted() { self.deliver_function_mask(true).await?; }
         if self.exception_filters.lock().await.as_ref().is_some_and(|filters| !filters.is_empty()) {
             self.deliver_exception_breakpoints(&[]).await?;
         }
@@ -98,6 +133,7 @@ impl Session {
     pub(super) async fn restore_breakpoint_suppression(&self) -> Result<()> {
         if self.breakpoint_suppression_active() {
             self.deliver_source_mask(self.breakpoints_muted()).await?;
+            if !self.breakpoints_muted() { self.deliver_function_mask(false).await?; }
             if let Some(filters) = self.exception_filters.lock().await.as_ref() {
                 self.deliver_exception_breakpoints(filters).await?;
             }
@@ -121,8 +157,16 @@ impl Session {
         let _serial = self.sources.serial.lock().await;
         let sets = self.sources.desired.lock().unwrap().clone();
         let before = self.breakpoints_muted();
-        if let Err(error) = self.apply_sets("", sets.clone(), muted, None).await {
-            if let Err(recovery) = self.apply_sets("", sets, before, None).await {
+        let delivery = async {
+            self.apply_sets("", sets.clone(), muted, None).await?;
+            self.deliver_function_mask(muted).await
+        }.await;
+        if let Err(error) = delivery {
+            let recovery = async {
+                self.apply_sets("", sets, before, None).await?;
+                self.deliver_function_mask(before).await
+            }.await;
+            if let Err(recovery) = recovery {
                 bail!("Breakpoint mute could not be confirmed: {error:#}. Restoring the previous set also failed: {recovery:#}");
             }
             return Err(error);
@@ -388,7 +432,7 @@ while True:
     request = json.loads(sys.stdin.buffer.read(int(headers['content-length'])))
     command = request['command']
     if command == 'initialize':
-        respond(request, {'supportsConfigurationDoneRequest':True, 'supportsConditionalBreakpoints':True})
+        respond(request, {'supportsConfigurationDoneRequest':True, 'supportsConditionalBreakpoints':True, 'supportsFunctionBreakpoints':True})
     elif command == 'launch':
         emit({'type':'event', 'event':'initialized', 'body':{}})
         respond(request)
@@ -419,6 +463,10 @@ while True:
             settled.write_text('partial replacement answered')
         else:
             respond(request, {'breakpoints':[{'id':identity+i,'verified':True,'line':mark['line']} for i,mark in enumerate(marks)]})
+    elif command == 'setFunctionBreakpoints':
+        with trace.with_suffix('.functions').open('a') as output:
+            output.write(json.dumps(request['arguments']['breakpoints'], separators=(',', ':')) + '\n')
+        respond(request)
     elif command == 'setExceptionBreakpoints':
         with trace.with_suffix('.exceptions').open('a') as output:
             output.write(json.dumps(request['arguments']['filters']) + '\n')
@@ -719,6 +767,10 @@ while True:
             .collect::<HashSet<_>>();
         assert_eq!(restored, HashSet::from(["edited-while-muted", "live-side"]));
 
+        let function_trace = || std::fs::read_to_string(trace.with_extension("functions")).unwrap();
+        session.set_function_breakpoints(&["Module.First".into()]).await.unwrap();
+        assert_eq!(function_trace().lines().last(), Some(r#"[{"name":"Module.First"}]"#));
+        assert!(session.set_function_breakpoints(&["Module.First".into(), "Module.First".into()]).await.is_err());
         session.set_exception_breakpoints(&["raised".into()]).await.unwrap();
         let before_force = calls(&trace).len();
         session.step(Step::ForceOver, 1, None).await.unwrap();
@@ -726,7 +778,10 @@ while True:
         assert!(!session.breakpoints_muted());
         assert!(calls(&trace)[before_force..].iter().all(|call| call["breakpoints"] == json!([])));
         session.set_exception_breakpoints(&["uncaught".into()]).await.unwrap();
+        session.set_function_breakpoints(&["Module.Latest".into()]).await.unwrap();
+        assert_eq!(function_trace().lines().last(), Some("[]"));
         session.clear_temporary_breakpoints().await.unwrap();
+        assert_eq!(function_trace().lines().last(), Some(r#"[{"name":"Module.Latest"}]"#));
         assert!(!session.breakpoint_suppression_active());
         assert_eq!(
             std::fs::read_to_string(trace.with_extension("exceptions")).unwrap().lines().collect::<Vec<_>>(),

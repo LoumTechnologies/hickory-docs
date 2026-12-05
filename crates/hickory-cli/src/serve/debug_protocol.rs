@@ -173,6 +173,12 @@ pub enum Request {
         #[serde(default)]
         frame: Option<i64>,
     },
+    /// Replace named function breakpoints for this session.
+    FunctionBreakpoints {
+        session: String,
+        request_id: String,
+        names: Vec<String>,
+    },
     /// Stop when an exception is thrown, by the adapter's own filter ids.
     ///
     /// The ids are never invented here: they come from the adapter's
@@ -221,6 +227,7 @@ impl Request {
             | Self::RunTo { session, .. }
             | Self::SmartStep { session, .. }
             | Self::Children { session, .. }
+            | Self::FunctionBreakpoints { session, .. }
             | Self::SetExceptionBreakpoints { session, .. }
             | Self::SetVariable { session, .. }
             | Self::Stop { session } => Some(session),
@@ -321,6 +328,11 @@ pub enum Response {
         /// The top frame's document line, hoisted so the editor need not
         /// hunt for it.
         line: Option<u32>,
+    },
+    FunctionBreakpoints {
+        session: String,
+        request_id: String,
+        names: Vec<String>,
     },
     StepTargets {
         session: String,

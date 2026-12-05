@@ -129,6 +129,7 @@ export interface DebugCapabilities {
   source_content?:boolean;
   /** Transport can return another frame's locals through state(frame). */
   frame_locals?: boolean;
+  function_breakpoints?: boolean;
   conditional_breakpoints: boolean;
   hit_conditional_breakpoints: boolean;
   log_points: boolean;
@@ -175,6 +176,7 @@ export type BindState = "bound" | "pending" | "refused";
 export interface StepTarget { id: number; label: string }
 
 export type DebugEvent =
+  | { event: "function_breakpoints"; session: string; request_id: string; names: string[] }
   | { event: "step_targets"; session: string; stop: number; thread: number; frame: number; request_id: string; targets: StepTarget[] }
   | import("./AdapterSourceReading").AdapterSourceEvent
   | DebugThreadEvent
@@ -422,6 +424,10 @@ export class DebugClient {
    * invented here: "raised" and "uncaught" are Python's words, and another
    * adapter's are its own.
    */
+  setFunctionBreakpoints(session: string, request_id: string, names: string[]) {
+    this.send({ op: "function_breakpoints", session, request_id, names });
+  }
+
   setExceptionBreakpoints(session: string, filters: string[]) {
     this.send({ op: "exception_breakpoints", session, filters });
   }

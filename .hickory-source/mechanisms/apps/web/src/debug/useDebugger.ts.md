@@ -81,7 +81,14 @@ export interface SmartStepControl {
   targets: StepTarget[] | null;
 }
 
+export interface FunctionBreakpointControl {
+  names: string[];
+  pending: boolean;
+  replace(names: string[]): void;
+}
+
 export interface DebugSession {
+  functionBreakpoints?: FunctionBreakpointControl;
   smartStep?: SmartStepControl;
   adapterSource?:AdapterSourceReading;
   readAdapterSource?(id?:number):void;
@@ -496,6 +503,9 @@ export function useDebuggerOver(client: DebugClient | null, docPath: string, ini
   const [smartTargets, setSmartTargets] = useState<{ request: string; targets: StepTarget[] } | null>(null);
   const [smartPending, setSmartPending] = useState(false);
   function retireSmartStep() { smartStepRequest.current = null; setSmartTargets(null); setSmartPending(false); }
+  const functionTicket = useRef<{ id: string; names: string[] } | null>(null);
+  const [functionNames, setFunctionNames] = useState<string[]>([]);
+  const [functionPending, setFunctionPending] = useState(false);
   const [canMuteBreakpoints, setCanMuteBreakpoints] = useState(false);
   const [breakpointsMuted, setBreakpointsMuted] = useState(false);
   const [mutePending, setMutePending] = useState(false);
@@ -680,6 +690,9 @@ export function useDebuggerOver(client: DebugClient | null, docPath: string, ini
             });
           }
           setCanPause(event.can_pause === true);
+          functionTicket.current = null;
+          setFunctionPending(false);
+          setFunctionNames([]);
           setCanMuteBreakpoints(event.can_mute_breakpoints === true);
           setBreakpointsMuted(false);
           muteTicket.current = null;
@@ -728,6 +741,19 @@ export function useDebuggerOver(client: DebugClient | null, docPath: string, ini
           setSelectedFrame(selectedFrameRef.current);
           movement.current=null;refreshTicket.current=null;valueTree.retire();if(!stopped.variables_error)replaceTreeLocals(variablesRef.current);else refreshTree();
           clearFailure();
+          break;
+        }
+        case "function_breakpoints": {
+          const held = functionTicket.current;
+          if (!held || event.request_id !== held.id) break;
+          functionTicket.current = null;
+          setFunctionPending(false);
+          if (!Array.isArray(event.names) || event.names.length !== held.names.length ||
+              held.names.some((name, index) => event.names[index] !== name)) {
+            setMessage("The debugger did not confirm the requested function breakpoints.");
+            break;
+          }
+          setFunctionNames(held.names);
           break;
         }
         case "breakpoints_muted":
@@ -824,6 +850,14 @@ export function useDebuggerOver(client: DebugClient | null, docPath: string, ini
           finishRestart(event.session);
           break;
         case "failed": {
+          if (event.about === "function_breakpoints") {
+            if (event.request_id === functionTicket.current?.id) {
+              functionTicket.current = null;
+              setFunctionPending(false);
+              setMessage(event.message);
+            }
+            break;
+          }
           if (event.about === "mute_breakpoints") {
             if (event.request_id === muteTicket.current) {
               muteTicket.current = null;
@@ -1063,6 +1097,16 @@ export function useDebuggerOver(client: DebugClient | null, docPath: string, ini
     moveDebug("smart_step", undefined, false, { request_id: held.request_id, target });
   }, [client, uri, threadModel, smartTargets]);
 
+  const replaceFunctionBreakpoints = useCallback((names: string[]) => {
+    const session = sessionRef.current;
+    if (!client || !session || functionTicket.current || !capabilitiesRef.current?.function_breakpoints ||
+        !["paused", "running"].includes(statusRef.current)) return;
+    const id = crypto.randomUUID();
+    functionTicket.current = { id, names: names.slice() };
+    setFunctionPending(true);
+    client.setFunctionBreakpoints(session, id, names);
+  }, [client]);
+
   const toggleBreakpointMute = useCallback(() => {
     const session = sessionRef.current;
     if (!client || !session || !canMuteBreakpoints || muteTicket.current
@@ -1244,6 +1288,8 @@ export function useDebuggerOver(client: DebugClient | null, docPath: string, ini
         && (status === "paused" || status === "running") ? restart : undefined,
       pause: canPause ? pause : undefined,
       pausePending,
+      functionBreakpoints: capabilities?.function_breakpoints && (status === "paused" || status === "running")
+        ? { names: functionNames, pending: functionPending, replace: replaceFunctionBreakpoints } : undefined,
       smartStep: capabilities?.step_in_targets && selectedFrame !== null
         ? { read: readSmartStep, choose: chooseSmartStep, targets: smartTargets?.targets ?? null, pending: smartPending } : undefined,
       breakpointMute: canMuteBreakpoints && (status === "paused" || status === "running")
@@ -1262,6 +1308,7 @@ export function useDebuggerOver(client: DebugClient | null, docPath: string, ini
       removeWatch,
     }),
     [
+      functionNames,functionPending,replaceFunctionBreakpoints,
       adapterSourceVersion,adapterSource,readAdapterSource,readSmartStep,chooseSmartStep,smartTargets,smartPending,
       testEpoch,startSourceTest,cancelSourceTestStart,releaseSourceTest,launchNotices,treeRevision,expandValue,collapseValue,closeValues,refreshState,threadRevision,readThreads,selectThread,frameVariablesPending,frameVariablesMessage,stackMessage,historicalFrames,observationScope,captureFrame,
       reading,
@@ -1555,6 +1602,24 @@ describe("the debugger, over the socket", () => {
     expect(hook.result.current.variables[0].value).toBe("2");
     // The top frame is selected, so evaluating goes to the right one.
     expect(hook.result.current.selectedFrame).toBe(2);
+  });
+
+  it("adopts function breakpoint names only after the matching session receipt", async () => {
+    const { socket, hook } = open();
+    await settle(() => hook.result.current.start());
+    await settle(() => socket.deliver({
+      ...STARTED, capabilities: { ...STARTED.capabilities, function_breakpoints: true },
+    }));
+    const names = ["Program.LineTotal"];
+    await settle(() => hook.result.current.functionBreakpoints?.replace(names));
+    const wire = socket.sent.at(-1) as { session: string; request_id: string };
+    expect(wire).toMatchObject({ op: "function_breakpoints", names, session: "dbg-0" });
+    expect(hook.result.current.functionBreakpoints?.names).toEqual([]);
+    await settle(() => socket.deliver({ ...wire, event: "function_breakpoints", request_id: "stale", names }));
+    expect(hook.result.current.functionBreakpoints?.pending).toBe(true);
+    await settle(() => socket.deliver({ ...wire, event: "function_breakpoints", names }));
+    expect(hook.result.current.functionBreakpoints?.names).toEqual(names);
+    expect(hook.result.current.functionBreakpoints?.pending).toBe(false);
   });
 
   it("binds Smart Step Into to the latest call list and retires it on movement", async () => {

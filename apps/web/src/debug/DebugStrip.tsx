@@ -215,6 +215,7 @@ export interface DebugStripProps {
   launchNotices?:string[];
   breakpointNotice?:string|null;
   breakpointIntentions?:{source:string;marks:import('./client').DebugBreakpoint[];namespace:string|null;hash?:string|null;historical?:boolean}[];
+  functionBreakpoints?: import("./useDebugger").FunctionBreakpointControl;
   smartStep?: import("./useDebugger").SmartStepControl;
   onRunTo?:(line:number,force?:boolean)=>void;onJumpTo?:(line:number)=>void;
   threads?:import("./client").DebugThread[];
@@ -301,6 +302,7 @@ export function DebugStrip(props: DebugStripProps) {
     if (["idle", "paused", "running", "finished"].includes(props.status)) attemptedInstallations.current.clear();
   }, [props.status]);
   const [targetLine,setTargetLine]=useState("1");
+  const [functionName, setFunctionName] = useState("");
   const [breakpointPage,setBreakpointPage]=useState(0),retained=breakpointReadingPage(props.breakpointIntentions??[],breakpointPage);
   const testChoice=props.sourceTestIntent?.choice??props.sourceTest?.choice;
   const paused = props.status === "paused",selectedSourceFrame=props.frames.find(frame=>frame.id===props.selectedFrame);
@@ -466,6 +468,25 @@ export function DebugStrip(props: DebugStripProps) {
       <span>{props.launchTarget ?? props.program ?? ""} · {statusWord(props.status, props.exitCode)}</span>
       {testChoice&&<section aria-label="Test debug process"><strong>{testChoice.candidateName} · {testChoice.selection.kind}</strong><p>Process-only debugger state: {props.sourceTest?.phase??props.status}. Collected test verdicts are unavailable.</p>{!['starting','running','paused','unconfirmed','stopping'].includes(props.status)&&<button type="button" onClick={props.releaseSourceTest}>Release retained test selection</button>}<p>Use Source tests to prepare a fresh Debug choice. This session does not restart as an ordinary program.</p></section>}
       {!over && <>
+      {props.functionBreakpoints && (
+        <section aria-label="Function breakpoints">
+          <label>Function name <input value={functionName} maxLength={512}
+            onChange={event => setFunctionName(event.target.value)} /></label>
+          <button type="button" disabled={props.functionBreakpoints.pending || !functionName.trim() ||
+            props.functionBreakpoints.names.includes(functionName.trim()) || props.functionBreakpoints.names.length >= 128}
+            onClick={() => {
+              const control = props.functionBreakpoints;
+              if (!control) return;
+              control.replace([...control.names, functionName.trim()]);
+              setFunctionName("");
+            }}>Add function breakpoint</button>
+          {props.functionBreakpoints.names.map(name => (
+            <div key={name}><code>{name}</code> <button type="button" aria-label={`Remove function breakpoint ${name}`}
+              disabled={props.functionBreakpoints?.pending}
+              onClick={() => props.functionBreakpoints?.replace(props.functionBreakpoints.names.filter(item => item !== name))}>Remove</button></div>
+          ))}
+        </section>
+      )}
       {paused && props.smartStep && (
         <section aria-label="Smart Step Into">
           <button type="button" disabled={props.threadSelecting || props.smartStep.pending}

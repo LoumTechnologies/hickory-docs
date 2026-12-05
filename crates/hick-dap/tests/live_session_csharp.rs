@@ -50,6 +50,7 @@ class Program
         System.Console.WriteLine(LineTotal(5, 1.25m));
         System.Console.WriteLine(LineTotal(6, 1.25m));
         System.Console.WriteLine(LineTotal(7, 1.25m));
+        System.Console.WriteLine(LineTotal(8, 1.25m));
     }
 }
 </hick:file>
@@ -261,6 +262,15 @@ async fn a_breakpoint_on_a_csharp_document_line_stops_inside_the_assembly() {
     let (thread, line) = stop_line().await;
     assert_eq!(line, Some(target), "Force Run to Cursor passes the intervening breakpoint");
     session.step(hick_dap::Step::Continue, thread, None).await.unwrap();
-    let (_, line) = stop_line().await;
+    let (thread, line) = stop_line().await;
     assert_eq!(line, Some(SUBTOTAL_LINE), "the original breakpoints are active again");
+
+    assert!(session.capabilities().function_breakpoints);
+    session.set_breakpoints(&[]).await.unwrap();
+    session.set_function_breakpoints(&["Program.LineTotal".into()]).await.unwrap();
+    session.step(hick_dap::Step::Continue, thread, None).await.unwrap();
+    let stop = session.wait_for_stop(Duration::from_secs(10)).await.unwrap().expect("function breakpoint stopped");
+    let stack = session.stack(stop.thread_id).await.unwrap();
+    assert!(stack[0].name.contains("LineTotal"), "{stack:?}");
+    assert_eq!(session.evaluate("quantity", Some(stack[0].id), "watch").await.unwrap().value, "8");
 }

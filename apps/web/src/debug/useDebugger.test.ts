@@ -209,6 +209,24 @@ describe("the debugger, over the socket", () => {
     expect(hook.result.current.selectedFrame).toBe(2);
   });
 
+  it("adopts function breakpoint names only after the matching session receipt", async () => {
+    const { socket, hook } = open();
+    await settle(() => hook.result.current.start());
+    await settle(() => socket.deliver({
+      ...STARTED, capabilities: { ...STARTED.capabilities, function_breakpoints: true },
+    }));
+    const names = ["Program.LineTotal"];
+    await settle(() => hook.result.current.functionBreakpoints?.replace(names));
+    const wire = socket.sent.at(-1) as { session: string; request_id: string };
+    expect(wire).toMatchObject({ op: "function_breakpoints", names, session: "dbg-0" });
+    expect(hook.result.current.functionBreakpoints?.names).toEqual([]);
+    await settle(() => socket.deliver({ ...wire, event: "function_breakpoints", request_id: "stale", names }));
+    expect(hook.result.current.functionBreakpoints?.pending).toBe(true);
+    await settle(() => socket.deliver({ ...wire, event: "function_breakpoints", names }));
+    expect(hook.result.current.functionBreakpoints?.names).toEqual(names);
+    expect(hook.result.current.functionBreakpoints?.pending).toBe(false);
+  });
+
   it("binds Smart Step Into to the latest call list and retires it on movement", async () => {
     const { socket, hook } = open();
     await settle(() => hook.result.current.start());

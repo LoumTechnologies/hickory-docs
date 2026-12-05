@@ -161,7 +161,7 @@ async fn handle_with(
     let request_id = match &request {
         Request::StartTest(value) => Some(value.request_id.clone()),
         Request::Source(value) => Some(value.request_id.clone()),
-        Request::Pause { request_id, .. } | Request::MuteBreakpoints { request_id, .. } | Request::SmartStep { request_id, .. } => Some(request_id.clone()),
+        Request::Pause { request_id, .. } | Request::MuteBreakpoints { request_id, .. } | Request::SmartStep { request_id, .. } | Request::FunctionBreakpoints { request_id, .. } => Some(request_id.clone()),
         Request::Start { request_id, .. }
         | Request::Threads { request_id, .. }
         | Request::SelectThread { request_id, .. }
@@ -201,6 +201,7 @@ async fn handle_with(
                 Request::Breakpoints { .. }
                     | Request::SourceBreakpoints { .. }
                     | Request::MuteBreakpoints { .. }
+                    | Request::FunctionBreakpoints { .. }
                     | Request::SetExceptionBreakpoints { .. }
             ) =>
         {
@@ -383,6 +384,7 @@ fn about_of(request: &Request) -> &'static str {
         Request::RunTo { .. } => "run_to",
         Request::Children { .. } => "children",
         Request::SetExceptionBreakpoints { .. } => "exception_breakpoints",
+        Request::FunctionBreakpoints { .. } => "function_breakpoints",
         Request::SetVariable { .. } => "set_variable",
         Request::Stop { .. } => "stop",
     }
@@ -1224,6 +1226,14 @@ async fn handle_inner(
             Ok(position(root, &session, &live).await)
         }
 
+        Request::FunctionBreakpoints { session, request_id, names } => {
+            let scoped = |error| (Some(session.clone()), error);
+            intent_ticket(Some(&request_id)).map_err(scoped)?;
+            let live = registry.get(&session).await.map_err(scoped)?;
+            live.session.set_function_breakpoints(&names).await.map_err(scoped)?;
+            Ok(vec![Response::FunctionBreakpoints { session, request_id, names }])
+        }
+
         Request::SetExceptionBreakpoints { session, filters } => {
             let live = registry
                 .get(&session)
@@ -1573,11 +1583,11 @@ pub fn describe() -> Value {
         "channel": CHANNEL_DEBUG,
         "requests": [
             "start", "start_test", "breakpoints", "state", "eval", "step", "pause", "mute_breakpoints", "jump", "run_to",
-            "children", "exception_breakpoints", "set_variable", "stop", "located", "threads", "select_thread", "smart_step"
+            "children", "exception_breakpoints", "set_variable", "stop", "located", "threads", "select_thread", "smart_step", "function_breakpoints"
         ],
         "responses": [
             "started", "stopped", "breakpoints", "breakpoints_muted", "value", "children",
-            "finished", "ended", "failed", "build", "test_preparing", "reading", "threads", "frame_variables", "step_targets"
+            "finished", "ended", "failed", "build", "test_preparing", "reading", "threads", "frame_variables", "step_targets", "function_breakpoints"
         ],
     })
 }
