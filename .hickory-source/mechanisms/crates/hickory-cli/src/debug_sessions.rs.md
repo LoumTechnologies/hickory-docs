@@ -380,7 +380,7 @@ impl Registry {
         requested_program: Option<&str>,
         breakpoints: &[Breakpoint],
         sources: &[hick_dap::SourceBreakpoints],
-        function_breakpoints: &[String],
+        function_breakpoints: &[hick_dap::session::FunctionBreakpoint],
         on_build: &mut (dyn FnMut(BuildOutput) + Send),
     ) -> Result<(String, Arc<Live>, Vec<BreakpointStatus>)> {
         self.ensure_session_namespace()?;
@@ -480,7 +480,7 @@ impl Registry {
         program: Option<&str>,
         endpoint: &hick_lsp::ProjectEndpoint,
         sources: &[hick_dap::SourceBreakpoints],
-        function_breakpoints: &[String],
+        function_breakpoints: &[hick_dap::session::FunctionBreakpoint],
         on_build: &mut (dyn FnMut(BuildOutput) + Send),
     ) -> Result<(String, Arc<Live>, Vec<BreakpointStatus>)> {
         self.ensure_session_namespace()?;
@@ -598,7 +598,7 @@ impl Registry {
         root: &Path,
         breakpoints: &[Breakpoint],
         sources: &[hick_dap::SourceBreakpoints],
-        function_breakpoints: &[String],
+        function_breakpoints: &[hick_dap::session::FunctionBreakpoint],
         on_build: &mut (dyn FnMut(BuildOutput) + Send),
     ) -> Result<(String, Arc<Live>, Vec<BreakpointStatus>)> {
         self.ensure_session_namespace()?;

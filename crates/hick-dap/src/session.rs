@@ -443,10 +443,38 @@ pub struct Session {
     exit: Arc<std::sync::Mutex<Option<Exit>>>,
 }
 use crate::mapping::Mapping;
+/// Function names alone remain valid alongside conditional entries on the wire.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(untagged)]
+pub enum FunctionBreakpoint {
+    Name(String),
+    Conditional {
+        name: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        condition: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        hit_condition: Option<String>,
+    },
+}
+
+impl From<&str> for FunctionBreakpoint {
+    fn from(name: &str) -> Self { Self::Name(name.to_owned()) }
+}
+
+impl FunctionBreakpoint {
+    fn parts(&self) -> (&str, Option<&str>, Option<&str>) {
+        match self {
+            Self::Name(name) => (name, None, None),
+            Self::Conditional { name, condition, hit_condition } =>
+                (name, condition.as_deref(), hit_condition.as_deref()),
+        }
+    }
+}
+
 /// How the program under test is started.
 pub struct Launch {
     /// Adapter function names installed before the program can execute.
-    pub function_breakpoints: Vec<String>,
+    pub function_breakpoints: Vec<FunctionBreakpoint>,
     /// The adapter command, from discovery.
     pub adapter: Vec<String>,
     /// How that adapter is talked to. `Transport::Stdio` is the default,

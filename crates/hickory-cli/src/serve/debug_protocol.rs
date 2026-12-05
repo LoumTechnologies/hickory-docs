@@ -17,7 +17,7 @@ pub enum Request {
         #[serde(default)]
         breakpoints: Vec<Breakpoint>,
         #[serde(default)]
-        function_breakpoints: Vec<String>,
+        function_breakpoints: Vec<hick_dap::session::FunctionBreakpoint>,
         /// Which generated file to run. Omitted means "the first one that can
         /// be debugged", which is only ever right by accident once a document
         /// generates two.
@@ -186,7 +186,7 @@ pub enum Request {
     FunctionBreakpoints {
         session: String,
         request_id: String,
-        names: Vec<String>,
+        names: Vec<hick_dap::session::FunctionBreakpoint>,
     },
     /// Stop when an exception is thrown, by the adapter's own filter ids.
     ///
@@ -315,7 +315,7 @@ pub enum Response {
         can_pause: bool,
         can_mute_breakpoints: bool,
         #[serde(skip_serializing_if = "Vec::is_empty")]
-        function_breakpoints: Vec<String>,
+        function_breakpoints: Vec<hick_dap::session::FunctionBreakpoint>,
         breakpoints: Vec<hick_dap::BreakpointStatus>,
         source_hash: Option<String>,
         #[serde(skip_serializing_if = "Option::is_none")]
@@ -345,7 +345,7 @@ pub enum Response {
     FunctionBreakpoints {
         session: String,
         request_id: String,
-        names: Vec<String>,
+        names: Vec<hick_dap::session::FunctionBreakpoint>,
     },
     VariableSet {
         session: String,

@@ -78,6 +78,7 @@ class Program
         System.Console.WriteLine(LineTotal(6, 1.25m));
         System.Console.WriteLine(LineTotal(7, 1.25m));
         System.Console.WriteLine(LineTotal(8, 1.25m));
+        System.Console.WriteLine(LineTotal(9, 1.25m));
         try { throw new System.InvalidOperationException("pricing fixture exception"); }
         catch (System.InvalidOperationException) { System.Console.WriteLine("recovered"); }
     }
@@ -353,12 +354,14 @@ async fn a_breakpoint_on_a_csharp_document_line_stops_inside_the_assembly() {
 
     assert!(session.capabilities().function_breakpoints);
     session.set_breakpoints(&[]).await.unwrap();
-    session.set_function_breakpoints(&["Program.LineTotal".into()]).await.unwrap();
+    session.set_function_breakpoints(&[hick_dap::session::FunctionBreakpoint::Conditional {
+        name: "Program.LineTotal".into(), condition: Some("quantity == 9".into()), hit_condition: None,
+    }]).await.unwrap();
     session.step(hick_dap::Step::Continue, thread, None).await.unwrap();
     let stop = session.wait_for_stop(Duration::from_secs(10)).await.unwrap().expect("function breakpoint stopped");
     let stack = session.stack(stop.thread_id).await.unwrap();
     assert!(stack[0].name.contains("LineTotal"), "{stack:?}");
-    assert_eq!(session.evaluate("quantity", Some(stack[0].id), "watch").await.unwrap().value, "8");
+    assert_eq!(session.evaluate("quantity", Some(stack[0].id), "watch").await.unwrap().value, "9");
 
     assert!(session.capabilities().exception_info);
     session.set_function_breakpoints(&[]).await.unwrap();

@@ -20,6 +20,7 @@ import { DebugGutterControls, debugViewFocused } from "./DebugRail";
 import type { EditorView } from "@codemirror/view";
 import { PaneHeaderContent } from "../shell/PaneHeader";
 import { bindingOf, formatBinding, isAction } from "../lib/keymap";
+import { functionBreakpointName, type FunctionBreakpoint } from "./client";
 import { useEffect, useId, useRef, useState, type ReactNode } from "react";
 import type { TranscriptEvent } from "../api/types";
 import { WatchingTerminal } from "../terminal/WatchingTerminal";
@@ -314,6 +315,25 @@ export function DebugStrip(props: DebugStripProps) {
   }, [props.status]);
   const [targetLine,setTargetLine]=useState("1");
   const [functionName, setFunctionName] = useState("");
+  const [functionCondition, setFunctionCondition] = useState("");
+  const [functionHitCondition, setFunctionHitCondition] = useState("");
+  const name = functionName.trim();
+  const condition = props.capabilities?.conditional_breakpoints ? functionCondition.trim() : "";
+  const hitCondition = props.capabilities?.hit_conditional_breakpoints ? functionHitCondition.trim() : "";
+  const functionEntry: FunctionBreakpoint = condition || hitCondition
+    ? { name, ...(condition ? { condition } : {}), ...(hitCondition ? { hit_condition: hitCondition } : {}) }
+    : name;
+  const editingFunction = props.functionBreakpoints?.names.some(entry => functionBreakpointName(entry) === name);
+  const saveFunctionBreakpoint = () => {
+    const control = props.functionBreakpoints;
+    if (!control || !name) return;
+    control.replace(editingFunction
+      ? control.names.map(entry => functionBreakpointName(entry) === name ? functionEntry : entry)
+      : [...control.names, functionEntry]);
+    setFunctionName("");
+    setFunctionCondition("");
+    setFunctionHitCondition("");
+  };
   const [breakpointPage,setBreakpointPage]=useState(0),retained=breakpointReadingPage(props.breakpointIntentions??[],breakpointPage);
   const testChoice=props.sourceTestIntent?.choice??props.sourceTest?.choice;
   const paused = props.status === "paused",selectedSourceFrame=props.frames.find(frame=>frame.id===props.selectedFrame);
@@ -498,19 +518,31 @@ export function DebugStrip(props: DebugStripProps) {
         <section aria-label="Function breakpoints">
           <label>Function name <input value={functionName} maxLength={512}
             onChange={event => setFunctionName(event.target.value)} /></label>
-          <button type="button" disabled={props.functionBreakpoints.pending || !functionName.trim() ||
-            props.functionBreakpoints.names.includes(functionName.trim()) || props.functionBreakpoints.names.length >= 128}
-            onClick={() => {
-              const control = props.functionBreakpoints;
-              if (!control) return;
-              control.replace([...control.names, functionName.trim()]);
-              setFunctionName("");
-            }}>Add function breakpoint</button>
-          {props.functionBreakpoints.names.map(name => (
-            <div key={name}><code>{name}</code> <button type="button" aria-label={`Remove function breakpoint ${name}`}
-              disabled={props.functionBreakpoints?.pending}
-              onClick={() => props.functionBreakpoints?.replace(props.functionBreakpoints.names.filter(item => item !== name))}>Remove</button></div>
-          ))}
+          {props.capabilities?.conditional_breakpoints && (
+            <label>Condition <input value={functionCondition} maxLength={4096}
+              onChange={event => setFunctionCondition(event.target.value)} /></label>
+          )}
+          {props.capabilities?.hit_conditional_breakpoints && (
+            <label>Hit condition <input value={functionHitCondition} maxLength={4096}
+              onChange={event => setFunctionHitCondition(event.target.value)} /></label>
+          )}
+          <button type="button" disabled={props.functionBreakpoints.pending || !name ||
+            (!editingFunction && props.functionBreakpoints.names.length >= 128)}
+            onClick={saveFunctionBreakpoint}>{editingFunction ? "Update function breakpoint" : "Add function breakpoint"}</button>
+          {props.functionBreakpoints.names.map(entry => {
+            const name = functionBreakpointName(entry);
+            const condition = typeof entry === "string" ? undefined : entry.condition;
+            const hit = typeof entry === "string" ? undefined : entry.hit_condition;
+            return <div key={name}>
+              <code>{name}{condition && ` if ${condition}`}{hit && ` hit ${hit}`}</code>{" "}
+              <button type="button" aria-label={`Edit function breakpoint ${name}`}
+                disabled={props.functionBreakpoints?.pending}
+                onClick={() => { setFunctionName(name); setFunctionCondition(condition ?? ""); setFunctionHitCondition(hit ?? ""); }}>Edit</button>
+              <button type="button" aria-label={`Remove function breakpoint ${name}`}
+                disabled={props.functionBreakpoints?.pending}
+                onClick={() => props.functionBreakpoints?.replace(props.functionBreakpoints.names.filter(item => functionBreakpointName(item) !== name))}>Remove</button>
+            </div>;
+          })}
         </section>
       )}
       {paused && props.smartStep && (

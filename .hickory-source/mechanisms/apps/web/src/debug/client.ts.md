@@ -177,6 +177,21 @@ export type BindState = "bound" | "pending" | "refused";
 <storycode:copy id="f-9c2c3f79dace-DebugEvent">
 export interface StepTarget { id: number; label: string }
 
+export type FunctionBreakpoint = string | { name: string; condition?: string; hit_condition?: string };
+
+export function functionBreakpointName(entry: FunctionBreakpoint): string {
+  return typeof entry === "string" ? entry : entry.name;
+}
+
+export function sameFunctionBreakpoints(expected: FunctionBreakpoint[], actual: unknown): boolean {
+  return Array.isArray(actual) && actual.length === expected.length && expected.every((entry, index) => {
+    const candidate = actual[index];
+    if (typeof entry === "string") return candidate === entry;
+    return candidate != null && candidate.name === entry.name &&
+      candidate.condition === entry.condition && candidate.hit_condition === entry.hit_condition;
+  });
+}
+
 export interface ExceptionDetails {
   id: string;
   break_mode: string;
@@ -189,7 +204,7 @@ export interface ExceptionDetails {
 export type DebugEvent =
   | { event: "variable_set"; session: string; stop: number; thread: number; frame: number; request_id: string; variable: Variable }
   | { event: "exception_info"; session: string; stop: number; thread: number; request_id: string; details: ExceptionDetails }
-  | { event: "function_breakpoints"; session: string; request_id: string; names: string[] }
+  | { event: "function_breakpoints"; session: string; request_id: string; names: FunctionBreakpoint[] }
   | { event: "step_targets"; session: string; stop: number; thread: number; frame: number; request_id: string; targets: StepTarget[] }
   | import("./AdapterSourceReading").AdapterSourceEvent
   | DebugThreadEvent
@@ -203,7 +218,7 @@ export type DebugEvent =
       event: "started";
       can_pause?: boolean;
       can_mute_breakpoints?: boolean;
-      function_breakpoints?: string[];
+      function_breakpoints?: FunctionBreakpoint[];
       terminal_id?: string;
       browser_on_listen?: string;
       source_test?:import("../simple/TestSources").SourceTestDebugBinding|null;
@@ -358,7 +373,7 @@ export class DebugClient {
     return Object.fromEntries(Object.entries(sources).map(([source, marks]) => [source, this.enabledBreakpoints(marks)]));
   }
 
-  start(doc: string, breakpoints: DebugBreakpoint[], program?: string, project?: string, sources?: Record<string, DebugBreakpoint[]>, profile?: import("./launchProfiles").LaunchSelection,request_id?:string,source_hash?:string,source_hashes?:Record<string,string>, functionBreakpoints: string[] = []) {
+  start(doc: string, breakpoints: DebugBreakpoint[], program?: string, project?: string, sources?: Record<string, DebugBreakpoint[]>, profile?: import("./launchProfiles").LaunchSelection,request_id?:string,source_hash?:string,source_hashes?:Record<string,string>, functionBreakpoints: FunctionBreakpoint[] = []) {
     // `program` names which generated file to run. A document with two
     // Python files has two answers, and picking the first is right only by
     // accident.
@@ -443,7 +458,7 @@ export class DebugClient {
    * invented here: "raised" and "uncaught" are Python's words, and another
    * adapter's are its own.
    */
-  setFunctionBreakpoints(session: string, request_id: string, names: string[]) {
+  setFunctionBreakpoints(session: string, request_id: string, names: FunctionBreakpoint[]) {
     this.send({ op: "function_breakpoints", session, request_id, names });
   }
 

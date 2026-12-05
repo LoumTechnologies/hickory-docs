@@ -35,6 +35,7 @@ import { useDebugActions } from "./uiDebugActions";
 import { retainDebugReading } from "./readingCapture";
 import { getWorkspaceRealtime, type Realtime } from "../api/realtime";
 import type { TranscriptEvent } from "../api/types";
+import { sameFunctionBreakpoints, type FunctionBreakpoint } from "./client";
 import { DebugClient,DebugThreads,DebugLaunches,debugAdapterId } from "./client";
 import {AdapterSourceReading} from "./AdapterSourceReading";
 import {documentUri} from "../lsp/documentUri";
@@ -83,9 +84,9 @@ export interface SmartStepControl {
 }
 
 export interface FunctionBreakpointControl {
-  names: string[];
+  names: FunctionBreakpoint[];
   pending: boolean;
-  replace(names: string[]): void;
+  replace(names: FunctionBreakpoint[]): void;
 }
 
 export interface ExceptionControl {
@@ -521,8 +522,8 @@ export function useDebuggerOver(client: DebugClient | null, docPath: string, ini
   const [smartTargets, setSmartTargets] = useState<{ request: string; targets: StepTarget[] } | null>(null);
   const [smartPending, setSmartPending] = useState(false);
   function retireSmartStep() { smartStepRequest.current = null; setSmartTargets(null); setSmartPending(false); }
-  const functionTicket = useRef<{ id: string; names: string[] } | null>(null);
-  const [functionNames, setFunctionNames] = useState<string[]>([]);
+  const functionTicket = useRef<{ id: string; names: FunctionBreakpoint[] } | null>(null);
+  const [functionNames, setFunctionNames] = useState<FunctionBreakpoint[]>([]);
   const [functionPending, setFunctionPending] = useState(false);
   const [canMuteBreakpoints, setCanMuteBreakpoints] = useState(false);
   const [breakpointsMuted, setBreakpointsMuted] = useState(false);
@@ -571,7 +572,7 @@ export function useDebuggerOver(client: DebugClient | null, docPath: string, ini
   const [testEpoch,paintTest]=useState(0);
   function publishTest(session:string,phase:string,exitCode:number|null=null,message:string|null=null){const before=testHistory.current.get(session);if(before){testHistory.current.set(session,{...before,phase,exitCode,message});paintTest(value=>value+1);}}
   function rejectTest(error:Error){const held=pendingTest.current;if(held){pendingTest.current=null;held.reject(error);}}
-  const sourceReadings=useRef(new Map<string,DebugSourceReading>()),sourceReadRequests=useRef(new Map<string,number>()),runProofs=useRef(new Map<string,DebugSourceProof>()),runHashes=useRef(new Map<string,string>()),sourceOperations=useRef(new Map<string,number>()),preparedStart=useRef<{request:string;proofs:Map<string,DebugSourceProof>;functions:string[]}|null>(null);
+  const sourceReadings=useRef(new Map<string,DebugSourceReading>()),sourceReadRequests=useRef(new Map<string,number>()),runProofs=useRef(new Map<string,DebugSourceProof>()),runHashes=useRef(new Map<string,string>()),sourceOperations=useRef(new Map<string,number>()),preparedStart=useRef<{request:string;proofs:Map<string,DebugSourceProof>;functions:FunctionBreakpoint[]}|null>(null);
   const [valueTree]=useState(()=>new DebugValueTree()),[treeRevision,paintTree]=useState(0),refreshTree=()=>paintTree(value=>value+1);
   const movement=useRef<{request:string;session:string;scope:{session:string;stop:number;thread:number};frames:Frame[];variables:Variable[];selected:number|null;observation:import("./observations").ObservationScope|null;roots:DebugValueNode[]}|null>(null),refreshTicket=useRef<string|null>(null);
   const [launchNotices,setLaunchNotices]=useState<string[]>([]);
@@ -713,8 +714,7 @@ export function useDebuggerOver(client: DebugClient | null, docPath: string, ini
           const launch = preparedStart.current;
           const functions = launch && launch.request === event.request_id ? launch.functions : [];
           const installed = event.function_breakpoints ?? [];
-          const functionsConfirmed = Array.isArray(installed) && installed.length === functions.length &&
-            functions.every((name, index) => name === installed[index]);
+          const functionsConfirmed = sameFunctionBreakpoints(functions, installed);
           setFunctionNames(functionsConfirmed ? functions : []);
           setCanMuteBreakpoints(event.can_mute_breakpoints === true);
           setBreakpointsMuted(false);
@@ -774,8 +774,7 @@ export function useDebuggerOver(client: DebugClient | null, docPath: string, ini
           if (!held || event.request_id !== held.id) break;
           functionTicket.current = null;
           setFunctionPending(false);
-          if (!Array.isArray(event.names) || event.names.length !== held.names.length ||
-              held.names.some((name, index) => event.names[index] !== name)) {
+          if (!sameFunctionBreakpoints(held.names, event.names)) {
             setMessage("The debugger did not confirm the requested function breakpoints.");
             break;
           }
@@ -1038,7 +1037,7 @@ export function useDebuggerOver(client: DebugClient | null, docPath: string, ini
   const launchProfile = useRef<import("./launchProfiles").LaunchSelection>();
   const launchContext = useRef(projectContext);
   useEffect(() => { launchContext.current = projectContext; launchProfile.current = undefined; }, [uri, projectContext]);
-  const start=useCallback((program?:string,sources:Record<string,HeldBreakpoint[]>={},selection?:string,profile?:import('./launchProfiles').LaunchSelection,origins:Record<string,CapturedDebugIntent>={},test?:TestPending,functions: string[] = [])=>{
+  const start=useCallback((program?:string,sources:Record<string,HeldBreakpoint[]>={},selection?:string,profile?:import('./launchProfiles').LaunchSelection,origins:Record<string,CapturedDebugIntent>={},test?:TestPending,functions: FunctionBreakpoint[] = [])=>{
     if (!test && !profile && selection === undefined && launchProfile.current?.attach_process) {
       setMessage("Choose the process again in Debug profiles before attaching.");
       return;
@@ -1172,7 +1171,7 @@ export function useDebuggerOver(client: DebugClient | null, docPath: string, ini
     moveDebug("smart_step", undefined, false, { request_id: held.request_id, target });
   }, [client, uri, threadModel, smartTargets]);
 
-  const replaceFunctionBreakpoints = useCallback((names: string[]) => {
+  const replaceFunctionBreakpoints = useCallback((names: FunctionBreakpoint[]) => {
     const session = sessionRef.current;
     if (!client || !session || functionTicket.current || !capabilitiesRef.current?.function_breakpoints ||
         !["paused", "running"].includes(statusRef.current)) return;
@@ -1597,7 +1596,7 @@ describe("the debugger, over the socket", () => {
     await settle(() => hook.result.current.start("app.py", {}, "old", profile));
     const capabilities = { ...STARTED.capabilities, function_breakpoints: true };
     await settle(() => socket.deliver({ ...STARTED, capabilities }));
-    const names = ["Module.Entry"];
+    const names = [{ name: "Module.Entry", condition: "ready" }];
     await settle(() => hook.result.current.functionBreakpoints?.replace(names));
     const functionRequest = socket.sent.at(-1) as { request_id: string };
     await settle(() => socket.deliver({
@@ -1710,14 +1709,20 @@ describe("the debugger, over the socket", () => {
     await settle(() => socket.deliver({
       ...STARTED, capabilities: { ...STARTED.capabilities, function_breakpoints: true },
     }));
-    const names = ["Program.LineTotal"];
+    const names = [{ name: "Program.LineTotal", condition: "quantity > 5" }];
     await settle(() => hook.result.current.functionBreakpoints?.replace(names));
     const wire = socket.sent.at(-1) as { session: string; request_id: string };
     expect(wire).toMatchObject({ op: "function_breakpoints", names, session: "dbg-0" });
     expect(hook.result.current.functionBreakpoints?.names).toEqual([]);
     await settle(() => socket.deliver({ ...wire, event: "function_breakpoints", request_id: "stale", names }));
     expect(hook.result.current.functionBreakpoints?.pending).toBe(true);
-    await settle(() => socket.deliver({ ...wire, event: "function_breakpoints", names }));
+    await settle(() => socket.deliver({
+      ...wire, event: "function_breakpoints", names: [{ name: "Program.LineTotal", condition: "false" }],
+    }));
+    expect(hook.result.current.functionBreakpoints?.names).toEqual([]);
+    await settle(() => hook.result.current.functionBreakpoints?.replace(names));
+    const retry = socket.sent.at(-1) as { session: string; request_id: string };
+    await settle(() => socket.deliver({ ...retry, event: "function_breakpoints", names }));
     expect(hook.result.current.functionBreakpoints?.names).toEqual(names);
     expect(hook.result.current.functionBreakpoints?.pending).toBe(false);
   });

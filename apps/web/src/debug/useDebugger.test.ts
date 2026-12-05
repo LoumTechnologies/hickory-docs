@@ -111,7 +111,7 @@ describe("the debugger, over the socket", () => {
     await settle(() => hook.result.current.start("app.py", {}, "old", profile));
     const capabilities = { ...STARTED.capabilities, function_breakpoints: true };
     await settle(() => socket.deliver({ ...STARTED, capabilities }));
-    const names = ["Module.Entry"];
+    const names = [{ name: "Module.Entry", condition: "ready" }];
     await settle(() => hook.result.current.functionBreakpoints?.replace(names));
     const functionRequest = socket.sent.at(-1) as { request_id: string };
     await settle(() => socket.deliver({
@@ -224,14 +224,20 @@ describe("the debugger, over the socket", () => {
     await settle(() => socket.deliver({
       ...STARTED, capabilities: { ...STARTED.capabilities, function_breakpoints: true },
     }));
-    const names = ["Program.LineTotal"];
+    const names = [{ name: "Program.LineTotal", condition: "quantity > 5" }];
     await settle(() => hook.result.current.functionBreakpoints?.replace(names));
     const wire = socket.sent.at(-1) as { session: string; request_id: string };
     expect(wire).toMatchObject({ op: "function_breakpoints", names, session: "dbg-0" });
     expect(hook.result.current.functionBreakpoints?.names).toEqual([]);
     await settle(() => socket.deliver({ ...wire, event: "function_breakpoints", request_id: "stale", names }));
     expect(hook.result.current.functionBreakpoints?.pending).toBe(true);
-    await settle(() => socket.deliver({ ...wire, event: "function_breakpoints", names }));
+    await settle(() => socket.deliver({
+      ...wire, event: "function_breakpoints", names: [{ name: "Program.LineTotal", condition: "false" }],
+    }));
+    expect(hook.result.current.functionBreakpoints?.names).toEqual([]);
+    await settle(() => hook.result.current.functionBreakpoints?.replace(names));
+    const retry = socket.sent.at(-1) as { session: string; request_id: string };
+    await settle(() => socket.deliver({ ...retry, event: "function_breakpoints", names }));
     expect(hook.result.current.functionBreakpoints?.names).toEqual(names);
     expect(hook.result.current.functionBreakpoints?.pending).toBe(false);
   });

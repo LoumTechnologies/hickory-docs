@@ -36,7 +36,7 @@ pub(super) struct Sources {
     serial: tokio::sync::Mutex<()>,
     muted: AtomicBool,
     suppressed_for_move: AtomicBool,
-    functions: tokio::sync::Mutex<Vec<String>>,
+    functions: tokio::sync::Mutex<Vec<FunctionBreakpoint>>,
     desired: std::sync::Mutex<HashMap<String, SourceSet>>,
     files: std::sync::Mutex<HashSet<PathBuf>>,
     statuses: std::sync::Mutex<HashMap<String, Vec<BreakpointStatus>>>,
@@ -68,7 +68,7 @@ Run to Cursor delivers an unconditional breakpoint for the target line even if t
 
 Force Step Over and Force Run to Cursor mask source breakpoints and configured exception filters until the next stop. Force Run to Cursor delivers one unconditional breakpoint at the guarded source target through that mask. The session retains edits to those intentions during the move and restores the current set before publishing the next pause. A refused step restores the mask while it still owns the breakpoint transition.
 
-Function breakpoints use an adapter's own function names and live in the owned session. Breakpoint mute and forced movement share the delivery lock, so edits to function names during suppression take effect when breakpoints are restored.
+Function breakpoints keep the adapter’s function name and any condition or hit condition together. An unsupported condition is refused before sending the replacement so it cannot turn into an unconditional stop. Breakpoint mute and forced movement share the delivery lock, so edits to function names during suppression take effect when breakpoints are restored.
 
 <storycode:copy id="f-41b419af990c-impl-Session">
 impl Session {
@@ -139,12 +139,23 @@ impl Session {
         Ok(())
     }
 
-    pub async fn set_function_breakpoints(&self, names: &[String]) -> Result<()> {
+    pub async fn set_function_breakpoints(&self, names: &[FunctionBreakpoint]) -> Result<()> {
         anyhow::ensure!(self.capabilities.function_breakpoints, "The adapter does not support function breakpoints");
+        anyhow::ensure!(names.len() <= 128, "Use at most 128 distinct function breakpoints");
         let mut unique = HashSet::new();
-        anyhow::ensure!(names.len() <= 128 && names.iter().all(|name|
-            !name.trim().is_empty() && name.len() <= 512 && !name.chars().any(char::is_control)
-                && unique.insert(name)), "Use at most 128 distinct nonempty function names");
+        for entry in names {
+            let (name, condition, hit_condition) = entry.parts();
+            anyhow::ensure!(!name.trim().is_empty() && name.len() <= 512 &&
+                !name.chars().any(char::is_control) && unique.insert(name),
+                "Use distinct nonempty function names");
+            anyhow::ensure!(condition.is_none() || self.capabilities.conditional_breakpoints,
+                "The adapter does not support breakpoint conditions");
+            anyhow::ensure!(hit_condition.is_none() || self.capabilities.hit_conditional_breakpoints,
+                "The adapter does not support breakpoint hit conditions");
+            anyhow::ensure!([condition, hit_condition].into_iter().flatten().all(|value|
+                !value.trim().is_empty() && value.len() <= 4096),
+                "Use nonempty breakpoint conditions up to 4 KiB");
+        }
         let _transition = self.breakpoint_transition.lock().await;
         let mut desired = self.sources.functions.lock().await;
         if !self.breakpoints_muted() && !self.breakpoint_suppression_active() {
@@ -158,8 +169,14 @@ impl Session {
         Ok(())
     }
 
-    async fn deliver_function_breakpoints(&self, names: &[String]) -> Result<()> {
-        let breakpoints: Vec<_> = names.iter().map(|name| json!({ "name": name })).collect();
+    async fn deliver_function_breakpoints(&self, names: &[FunctionBreakpoint]) -> Result<()> {
+        let breakpoints: Vec<_> = names.iter().map(|entry| {
+            let (name, condition, hit_condition) = entry.parts();
+            let mut breakpoint = json!({ "name": name });
+            if let Some(condition) = condition { breakpoint["condition"] = json!(condition); }
+            if let Some(hit_condition) = hit_condition { breakpoint["hitCondition"] = json!(hit_condition); }
+            breakpoint
+        }).collect();
         self.adapter.request("setFunctionBreakpoints", json!({ "breakpoints": breakpoints })).await?;
         Ok(())
     }
@@ -522,7 +539,7 @@ while True:
     request = json.loads(sys.stdin.buffer.read(int(headers['content-length'])))
     command = request['command']
     if command == 'initialize':
-        respond(request, {'supportsConfigurationDoneRequest':True, 'supportsConditionalBreakpoints':True, 'supportsFunctionBreakpoints':True})
+        respond(request, {'supportsConfigurationDoneRequest':True, 'supportsConditionalBreakpoints':True, 'supportsFunctionBreakpoints':True, 'supportsHitConditionalBreakpoints':True})
     elif command == 'launch':
         emit({'type':'event', 'event':'initialized', 'body':{}})
         respond(request)
@@ -869,10 +886,12 @@ while True:
         assert!(!session.breakpoints_muted());
         assert!(calls(&trace)[before_force..].iter().all(|call| call["breakpoints"] == json!([])));
         session.set_exception_breakpoints(&["uncaught".into()]).await.unwrap();
-        session.set_function_breakpoints(&["Module.Latest".into()]).await.unwrap();
+        session.set_function_breakpoints(&[FunctionBreakpoint::Conditional {
+            name: "Module.Latest".into(), condition: Some("x > 2".into()), hit_condition: Some("3".into()),
+        }]).await.unwrap();
         assert_eq!(function_trace().lines().last(), Some("[]"));
         session.clear_temporary_breakpoints().await.unwrap();
-        assert_eq!(function_trace().lines().last(), Some(r#"[{"name":"Module.Latest"}]"#));
+        assert_eq!(function_trace().lines().last(), Some(r#"[{"condition":"x > 2","hitCondition":"3","name":"Module.Latest"}]"#));
         assert!(!session.breakpoint_suppression_active());
         assert_eq!(
             std::fs::read_to_string(trace.with_extension("exceptions")).unwrap().lines().collect::<Vec<_>>(),

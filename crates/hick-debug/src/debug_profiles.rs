@@ -356,7 +356,7 @@ impl Registry {
         selection: &ProfileSelection,
         breakpoints: &[Breakpoint],
         sources: &[hick_dap::SourceBreakpoints],
-        function_breakpoints: &[String],
+        function_breakpoints: &[hick_dap::session::FunctionBreakpoint],
         on_build: &mut (dyn FnMut(BuildOutput) + Send),
     ) -> Result<(String, Arc<Live>, Vec<BreakpointStatus>)> {
         self.ensure_session_namespace()?;
