@@ -1966,6 +1966,34 @@ class NativeDebugTest {
             assertTrue(debug.functionBreakpointNames.isEmpty())
         }
     }
+    @Test fun exceptionDetailsBelongToTheReportingPause() = kotlinx.coroutines.runBlocking {
+        threadDebugger { debug, requests ->
+            debug.capabilities.put("exception_info", true)
+            debug.receive(threadStop(1, 10, 100))
+            assertFalse(debug.canReadException)
+            debug.receive(threadStop(2, 10, 100).put("exception_stop", true))
+            debug.readExceptionDetails()
+            val first = requests.last()
+            assertEquals("exception_info", first.getString("op"))
+            assertEquals(2, first.getInt("stop"))
+            assertEquals(10, first.getInt("thread"))
+            val details = JSONObject().put("id", "FixtureError").put("break_mode", "always")
+                .put("message", "fixture message")
+            fun reply(request: JSONObject) = JSONObject().put("event", "exception_info").put("session", "ours")
+                .put("request_id", request.getString("request_id")).put("stop", request.getInt("stop"))
+                .put("thread", 10).put("details", details)
+            debug.receive(reply(first).put("thread", 11))
+            assertTrue(debug.exceptionPending)
+            assertNull(debug.exceptionDetails)
+            debug.receive(reply(first))
+            assertEquals("fixture message", debug.exceptionDetails?.message)
+            debug.step("continue")
+            assertNull(debug.exceptionDetails)
+            debug.receive(threadStop(3, 10, 100).put("exception_stop", true))
+            debug.receive(reply(first))
+            assertNull(debug.exceptionDetails)
+        }
+    }
     @Test fun smartStepChoosesOnlyTheLatestReportedTarget() = kotlinx.coroutines.runBlocking {
         threadDebugger { debug, requests ->
             debug.capabilities.put("step_in_targets", true)

@@ -468,6 +468,21 @@ class NativeDebugger(private val engine: Engine, private val scope: CoroutineSco
     private var frameRequest:String?=null
     data class SmartStepTarget(val id: Long, val label: String)
     private var smartStepRequest: String? = null
+    data class ExceptionDetails(val title: String, val message: String?, val mode: String, val stack: String?)
+    private var exceptionRequest: String? = null
+    private var exceptionStop by mutableStateOf(false)
+    var exceptionPending by mutableStateOf(false); private set
+    var exceptionDetails by mutableStateOf<ExceptionDetails?>(null); private set
+    var exceptionNotice by mutableStateOf(""); private set
+    val canReadException get() = status == "paused" && exceptionStop && selectingThread == null &&
+        stoppedGeneration != null && stoppedThread != null && capabilities.optBoolean("exception_info")
+
+    private fun retireExceptionRead() {
+        exceptionRequest = null
+        exceptionPending = false
+        exceptionDetails = null
+        exceptionNotice = ""
+    }
     var smartStepPending by mutableStateOf(false); private set
     var smartStepTargets by mutableStateOf<List<SmartStepTarget>?>(null); private set
     val canSmartStep get() = status == "paused" && framesCurrent && selectedFrame != null &&
@@ -874,7 +889,7 @@ class NativeDebugger(private val engine: Engine, private val scope: CoroutineSco
         emitForTest?.let { it(request); return }
         if (socket?.send((byteArrayOf(3) + request.toString().toByteArray(Charsets.UTF_8)).toByteString()) != true) fail("Debugger command was not sent. Reconnect explicitly; it was not retried.")
     }
-    private fun retireThreads(forgetStop:Boolean=false){retireSmartStep();adapterSources.retire();variableTree.clear();threadReading=null;threadNotice="";threadBusy=false;threadRequest=null;selectingThread=null;pendingValues.clear();frameRequest=null;frameNotice="";framesCurrent=false;if(forgetStop){stoppedGeneration=null;stoppedThread=null;selectedFrame=null}}
+    private fun retireThreads(forgetStop:Boolean=false){retireExceptionRead();retireSmartStep();adapterSources.retire();variableTree.clear();threadReading=null;threadNotice="";threadBusy=false;threadRequest=null;selectingThread=null;pendingValues.clear();frameRequest=null;frameNotice="";framesCurrent=false;if(forgetStop){stoppedGeneration=null;stoppedThread=null;selectedFrame=null}}
     private fun retireLaunch(){pauseRequest=null;supportsPause=false;resetBreakpointSession();sourceTestPreparing=false;val id=launchRequest;val doc=launchDocument;if(id!=null&&doc!=null){retiredLaunches[id]=doc;while(retiredLaunches.size>64)retiredLaunches.remove(retiredLaunches.keys.first())};launchRequest=null;launchDocument=null}
     private fun cleanupRetiredLaunch(event:JSONObject):Boolean {
         val request=event.optional("request_id") ?: return false
@@ -946,6 +961,8 @@ class NativeDebugger(private val engine: Engine, private val scope: CoroutineSco
                 if(previous!=null&&(stop==null||java.math.BigInteger(stop)<java.math.BigInteger(previous)||(stop==previous&&status!="paused")))return
                 pauseRequest = null
                 retireSmartStep()
+                retireExceptionRead()
+                exceptionStop = event.opt("exception_stop") == true
                 val previousAdapterSource=adapterSourceBinding()
                 val changed=stop!=previous||thread!=stoppedThread
                 val selectedReply=stop!=null&&thread!=null&&selectingThread==thread&&threadRequest!=null&&threadBusy
@@ -976,6 +993,25 @@ class NativeDebugger(private val engine: Engine, private val scope: CoroutineSco
                 try{threadReading=nativeThreadReading(event,sessionID!!,stoppedGeneration ?: return,stoppedThread ?: return,threadRequest!!);threadNotice="${threadReading!!.threads.size} reported threads for this pause."}
                 catch(error:IllegalArgumentException){threadNotice=error.message.orEmpty()}
                 threadRequest=null;selectingThread=null;threadBusy=false
+            }
+            "exception_info" -> {
+                val request = exceptionRequest ?: return
+                if (!canReadException || event.optional("request_id") != request ||
+                    debugStop(event.opt("stop")) != stoppedGeneration ||
+                    debugInteger(event.opt("thread")) != stoppedThread) return
+                retireExceptionRead()
+                val details = event.optJSONObject("details")
+                val id = details?.opt("id") as? String
+                val mode = details?.opt("break_mode") as? String
+                if (details == null || id.isNullOrBlank() || mode.isNullOrBlank()) {
+                    exceptionNotice = "The adapter returned invalid exception details."
+                    return
+                }
+                exceptionDetails = ExceptionDetails(
+                    (details.opt("type_name") as? String) ?: id,
+                    (details.opt("message") as? String) ?: (details.opt("description") as? String),
+                    mode, details.opt("stack_trace") as? String
+                )
             }
             "step_targets" -> {
                 val pending = smartStepRequest ?: return
@@ -1078,6 +1114,13 @@ class NativeDebugger(private val engine: Engine, private val scope: CoroutineSco
                     }
                     return
                 }
+                if (event.optString("about") == "exception_info") {
+                    if (exceptionRequest != null && event.optional("request_id") == exceptionRequest) {
+                        retireExceptionRead()
+                        exceptionNotice = event.optString("message")
+                    }
+                    return
+                }
                 if (event.optString("about") == "smart_step" && smartStepRequest != null &&
                     event.optional("request_id") == smartStepRequest) {
                     retireSmartStep()
@@ -1126,6 +1169,7 @@ class NativeDebugger(private val engine: Engine, private val scope: CoroutineSco
     fun selectThread(reading:NativeThreadReading,thread:Long) {
         if(threadBusy||status!="paused"||threadReading!==reading||reading.session!=sessionID||reading.stop!=stoppedGeneration||reading.selected!=stoppedThread||reading.threads.none{it.id==thread}){threadNotice="Thread selection changed. Read the current thread list and choose again.";return}
         if(thread==reading.selected)return
+        retireExceptionRead()
         retireSmartStep()
         adapterSources.retire("Thread selection requested; captured adapter source is historical.");variableTree.clear();val request=UUID.randomUUID().toString();threadRequest=request;selectingThread=thread;threadBusy=true;threadNotice="Reading the selected thread's paused stack…"
         send(JSONObject().put("op","select_thread").put("session",reading.session).put("thread",thread).put("stop",java.math.BigInteger(reading.stop)).put("request_id",request))
@@ -1171,6 +1215,19 @@ class NativeDebugger(private val engine: Engine, private val scope: CoroutineSco
         pauseRequest = request
         send(JSONObject().put("op", "pause").put("session", session).put("request_id", request))
     }
+    fun readExceptionDetails() {
+        if (!canReadException || exceptionPending) return
+        val session = sessionID ?: return
+        val stop = stoppedGeneration ?: return
+        val thread = stoppedThread ?: return
+        val request = UUID.randomUUID().toString()
+        retireExceptionRead()
+        exceptionRequest = request
+        exceptionPending = true
+        send(JSONObject().put("op", "exception_info").put("session", session).put("stop", java.math.BigInteger(stop))
+            .put("thread", thread).put("request_id", request))
+    }
+
     fun readSmartStep() {
         if (!canSmartStep) return
         val session = sessionID ?: return

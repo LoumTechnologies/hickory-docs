@@ -1115,6 +1115,14 @@ struct NativeSmartStepTarget: Identifiable, Equatable {
     let label: String
     let request: String
 }
+struct NativeExceptionDetails: Decodable {
+    var id: String
+    var break_mode: String
+    var type_name: String?
+    var message: String?
+    var description: String?
+    var stack_trace: String?
+}
 private struct NativeDebugThreadRequest {var id:String;var stop:UInt64;var thread:Int64?}
 private struct NativeDebugLaunch {var id:String;var doc:String}
 private struct NativeDebugEvaluation {var id:String;var stop:UInt64;var thread:Int64;var frame:Int?}
@@ -1163,6 +1171,18 @@ private struct NativeDebugFrameVariables:Decodable {
     private(set) var refreshingPause=false
     private(set) var threadNotice=""
     private(set) var evaluationNotice=""
+    private var exceptionStop = false
+    private var exceptionRequest: String?
+    var exceptionPending: Bool { exceptionRequest != nil }
+    private(set) var exceptionDetails: NativeExceptionDetails?
+    private(set) var exceptionNotice = ""
+    var canReadException: Bool { canResume && exceptionStop && capabilities["exception_info"] as? Bool == true }
+
+    private func retireExceptionRead() {
+        exceptionRequest = nil
+        exceptionDetails = nil
+        exceptionNotice = ""
+    }
     private var smartStepRequest: String?
     private(set) var smartStepPending = false
     private(set) var smartStepTargets: [NativeSmartStepTarget]?
@@ -1795,6 +1815,8 @@ private struct NativeDebugFrameVariables:Decodable {
             if let latestThreadStop {guard pause.stop>=latestThreadStop,!["running","unconfirmed"].contains(status) || pause.stop>latestThreadStop else{return}}
             pauseRequest = nil
             retireSmartStep()
+            retireExceptionRead()
+            exceptionStop = event["exception_stop"] as? Bool == true
             adapterSources.retire();pauseUnconfirmed=false;movementRequest=nil
             let previousFrames=frames,samePause=pause.stop==latestThreadStop && pause.thread==selectedThread
             pauseIdentityKnown=true;refreshingPause=false;admitThreadPause(pause);values=[:];evaluations=[:];evaluationNotice="";frameRequest=nil;frameBusy=false;frameSnapshot=UUID()
@@ -1819,6 +1841,20 @@ private struct NativeDebugFrameVariables:Decodable {
             resetVariableTree()
             for expression in watches { evaluate(expression, watch: true) }
         case "threads":receiveThreads(event)
+        case "exception_info":
+            guard canReadException, let request = exceptionRequest, event["request_id"] as? String == request,
+                  let bytes = try? JSONSerialization.data(withJSONObject: event),
+                  let scope = try? JSONDecoder().decode(NativeDebugThreadPause.self, from: bytes),
+                  scope.stop == latestThreadStop, scope.thread == selectedThread else { return }
+            retireExceptionRead()
+            guard let raw = event["details"], JSONSerialization.isValidJSONObject(raw),
+                  let payload = try? JSONSerialization.data(withJSONObject: raw),
+                  let details = try? JSONDecoder().decode(NativeExceptionDetails.self, from: payload),
+                  !details.id.isEmpty, !details.break_mode.isEmpty else {
+                exceptionNotice = "The adapter returned invalid exception details."
+                return
+            }
+            exceptionDetails = details
         case "step_targets": receiveSmartStep(event)
         case "frame_variables":receiveFrameVariables(event)
         case "children":receiveChildren(event)
@@ -1882,6 +1918,13 @@ private struct NativeDebugFrameVariables:Decodable {
             }
             if let pending=pendingSourceTest,event["request_id"] as? String==pendingLaunch?.id {pendingSourceTest=nil;pending.rejected(event["message"] as? String ?? "Test Debug admission refused.")}
             if ["breakpoints","source_breakpoints"].contains(event["about"] as? String ?? "") {guard let id=event["request_id"] as? String,let key=breakpointRequests.first(where:{$0.value.id==id})?.key else{return};breakpointRequests.removeValue(forKey:key);boundSources=[:];breakpointNotice="Breakpoint binding refused: "+(event["message"] as? String ?? "Provider could not bind current source.");return}
+            if event["about"] as? String == "exception_info" {
+                if let request = exceptionRequest, event["request_id"] as? String == request {
+                    retireExceptionRead()
+                    exceptionNotice = event["message"] as? String ?? "The adapter refused exception details."
+                }
+                return
+            }
             if event["about"] as? String == "smart_step", let request = smartStepRequest,
                event["request_id"] as? String == request {
                 retireSmartStep()
@@ -1926,10 +1969,10 @@ private struct NativeDebugFrameVariables:Decodable {
         guard let children=event["variables"] as? [[String:Any]],children.count<=10000-variableNodes.count,children.allSatisfy({$0["name"] is String && $0["value"] is String && ($0["variables_reference"]==nil || nativeDebugID($0["variables_reference"]).map{$0>=0}==true)}) else{node.notice="Expansion is malformed or exceeds the 10,000-variable display limit.";variableNodes[node.id]=node;return}
         for value in children {let child=variableNode(value,depth:node.depth+1);variableNodes[child.id]=child;node.children.append(child.id)};node.notice=children.isEmpty ? "No child variables reported.":"";variableNodes[node.id]=node
     }
-    private func resetThreads() {retireSmartStep();adapterSources.retire();
+    private func resetThreads() {exceptionStop=false;retireExceptionRead();retireSmartStep();adapterSources.retire();
         pauseUnconfirmed=false;clearVariableTree();threads=[];threadStop=nil;selectedThread=nil;threadRequest=nil;threadBusy=false;refreshingPause=false;threadNotice="";pauseIdentityKnown=false;latestThreadStop=nil;threadSnapshot=UUID();frameSnapshot=UUID();evaluations=[:];evaluationNotice="";frameRequest=nil;frameBusy=false;frameVariablesCurrent=false;frameNotice="";stackNotice="";threadPage=0
     }
-    private func retireThreadChoices() {retireSmartStep();adapterSources.retire();
+    private func retireThreadChoices() {retireExceptionRead();retireSmartStep();adapterSources.retire();
         clearVariableTree();threads=[];threadStop=nil;threadRequest=nil;threadBusy=false;refreshingPause=false;threadSnapshot=UUID();frameSnapshot=UUID();evaluations=[:];evaluationNotice="";frameRequest=nil;frameBusy=false;frameVariablesCurrent=false;frameNotice="";stackNotice="";threadPage=0
     }
     private func admitThreadPause(_ pause:NativeDebugThreadPause?) {
@@ -1977,6 +2020,7 @@ private struct NativeDebugFrameVariables:Decodable {
     func selectThread(_ thread:Int64,snapshot:UUID) {
         guard canSelectThreads,let sessionID,let stop=threadStop,snapshot==threadSnapshot,threads.contains(where:{$0.id==thread}) else{threadNotice="Thread choices changed. Read the current stopped threads again.";return}
         guard thread != selectedThread else{return}
+        retireExceptionRead()
         retireSmartStep()
         adapterSources.retire();let id=UUID().uuidString;threadRequest=NativeDebugThreadRequest(id:id,stop:stop,thread:thread);threadBusy=true;threadNotice="Requesting the selected thread’s stopped stack…"
         send(["op":"select_thread","session":sessionID,"thread":thread,"stop":stop,"request_id":id])
@@ -2095,6 +2139,15 @@ private struct NativeDebugFrameVariables:Decodable {
         let request = UUID().uuidString
         pauseRequest = request
         send(["op": "pause", "session": sessionID, "request_id": request])
+    }
+
+    func readExceptionDetails() {
+        guard canReadException, !exceptionPending, let sessionID,
+              let stop = latestThreadStop, let thread = selectedThread else { return }
+        let request = UUID().uuidString
+        retireExceptionRead()
+        exceptionRequest = request
+        send(["op": "exception_info", "session": sessionID, "stop": stop, "thread": thread, "request_id": request])
     }
 
     func readSmartStep() {

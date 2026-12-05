@@ -3021,6 +3021,22 @@ private class ConstructionDisclosure(val line: Int) {
                             }
                             debug.breakpointModel.intents[buffer.debugIdentity]?.let{intent->if(intent.source.text!=buffer.text||intent.source.path!=buffer.file.path){WithDisabledReason(if (debug.active) "Stop the current debugger session first." else null) { available -> TextButton(enabled = available,onClick={debug.discardBreakpointIntentions(buffer)}){Text("Archive earlier intentions")} }}}
                             if (buffer.dirty) Text("Save edited text before launching. Values belong to the source that ran.", fontSize = 12.sp)
+                            if (debug.canReadException) {
+                                TextButton(enabled = !debug.exceptionPending, onClick = { debug.readExceptionDetails() }) {
+                                    Text(if (debug.exceptionPending) "Reading exception…" else "Read exception details")
+                                }
+                                if (debug.exceptionNotice.isNotBlank()) Text(debug.exceptionNotice, fontSize = 12.sp)
+                                debug.exceptionDetails?.let { details ->
+                                    androidx.compose.foundation.text.selection.SelectionContainer {
+                                        Column {
+                                            Text(details.title, fontWeight = FontWeight.Bold)
+                                            details.message?.let { Text(it, fontSize = 12.sp) }
+                                            Text("Break mode ${details.mode}", fontSize = 12.sp)
+                                            details.stack?.let { Text(it, fontFamily = FontFamily.Monospace, fontSize = 12.sp) }
+                                        }
+                                    }
+                                }
+                            }
                             FlowRow(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
                                 if (recorded == null || launchesHere) WithDisabledReason(if (debug.active) "Stop the current debugger session first." else if (buffer.dirty) "Save the current source before launching." else if (buffer.saving) "Wait for this source to finish saving." else null) { available -> TextButton(enabled = available, onClick = { scope.launch { launch(line) } }) { Text("▷ Debug") } }
                                 if (recorded == null) WithDisabledReason(if (debug.active) "Stop the current debugger session first." else if (buffer.dirty) "Save the current source before launching." else if (buffer.saving) "Wait for this source to finish saving." else null) { available -> TextButton(enabled = available,onClick={scope.launch{debug.prepare(buffer,line,chooseProfile=true)}}){Text("Launch profiles…")} }

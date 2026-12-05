@@ -6623,6 +6623,20 @@ struct NativeDebugInspector: View, Identifiable {
             NativeAdapterSourceView(debug:debug,inspection:adapterInspection)
             if showsSession, debug.status == "paused" {
                 threadControls
+                if debug.canReadException {
+                    Button(debug.exceptionPending ? "Reading exception…" : "Read exception details") {
+                        debug.readExceptionDetails()
+                    }.disabled(debug.exceptionPending)
+                    if !debug.exceptionNotice.isEmpty { Text(debug.exceptionNotice).font(.caption).textSelection(.enabled) }
+                    if let details = debug.exceptionDetails {
+                        VStack(alignment: .leading) {
+                            Text(details.type_name ?? details.id).font(.headline)
+                            if let message = details.message ?? details.description { Text(message) }
+                            Text("Break mode \(details.break_mode)").font(.caption)
+                            if let trace = details.stack_trace { Text(trace).font(.system(.caption, design: .monospaced)) }
+                        }.textSelection(.enabled)
+                    }
+                }
                 if debug.capabilities["step_in_targets"] as? Bool == true {
                     Button(debug.smartStepPending ? "Reading calls…" : "Smart Step Into") { debug.readSmartStep() }
                         .disabled(reason: !debug.canSmartStep ? "Select a current stopped frame." :

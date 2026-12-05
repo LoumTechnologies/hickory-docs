@@ -6488,6 +6488,8 @@ Smart Step Into requests the adapter’s calls for the selected stopped frame. E
 
 The debugger popover can replace the current session’s function breakpoint names when the adapter exposes support. It publishes names after a matching receipt and leaves earlier names readable if the adapter refuses the replacement.
 
+Exception details are a separate read from the owning stopped thread. The popover keeps the readable stack while the request is pending, and changing the pause retires its receipt.
+
 <ui:copy id="simple-apple-debug-rail">
 struct InlineCellControl: View {
     var cell: InlineCell
@@ -7149,6 +7151,20 @@ struct NativeDebugInspector: View, Identifiable {
             NativeAdapterSourceView(debug:debug,inspection:adapterInspection)
             if showsSession, debug.status == "paused" {
                 threadControls
+                if debug.canReadException {
+                    Button(debug.exceptionPending ? "Reading exception…" : "Read exception details") {
+                        debug.readExceptionDetails()
+                    }.disabled(debug.exceptionPending)
+                    if !debug.exceptionNotice.isEmpty { Text(debug.exceptionNotice).font(.caption).textSelection(.enabled) }
+                    if let details = debug.exceptionDetails {
+                        VStack(alignment: .leading) {
+                            Text(details.type_name ?? details.id).font(.headline)
+                            if let message = details.message ?? details.description { Text(message) }
+                            Text("Break mode \(details.break_mode)").font(.caption)
+                            if let trace = details.stack_trace { Text(trace).font(.system(.caption, design: .monospaced)) }
+                        }.textSelection(.enabled)
+                    }
+                }
                 if debug.capabilities["step_in_targets"] as? Bool == true {
                     Button(debug.smartStepPending ? "Reading calls…" : "Smart Step Into") { debug.readSmartStep() }
                         .disabled(reason: !debug.canSmartStep ? "Select a current stopped frame." :
