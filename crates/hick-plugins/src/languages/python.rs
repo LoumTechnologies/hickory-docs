@@ -29,6 +29,15 @@ pub static PLUGIN: Plugin = Plugin {
                 "requirements.txt",
             ],
         },
+        Interface::ProjectPackages {
+            extensions: &[],
+            file_names: &["pyproject.toml"],
+            read: pyproject_dependencies,
+            read_restore: |_| None,
+            restore_command: |_, _, _| Ok(None),
+            shared_versions: None,
+            edit: None,
+        },
         Interface::RuntimeObservation {
             provider: "cpython-hooks-v1",
             script: include_str!("python_observer.py"),
@@ -164,4 +173,154 @@ fn test_debug_command(
         framework: "pytest",
         preparation: None,
     })
+}
+fn pyproject_dependencies(_: &Path, source: &str) -> anyhow::Result<Vec<ProjectPackage>> {
+    use anyhow::Context;
+    let manifest: toml::Value = toml::from_str(source.trim_start_matches('\u{feff}'))?;
+    let mut output = PythonDeclarations::default();
+    if let Some(requirements) = manifest.get("project").and_then(|section| section.get("dependencies")) {
+        output.list(requirements, None)?;
+    }
+    if let Some(extras) = manifest.get("project").and_then(|section| section.get("optional-dependencies")) {
+        for (extra, requirements) in extras.as_table().context("Invalid Python optional dependencies")? {
+            output.list(requirements, Some(&format!("Extra: {extra}")))?;
+        }
+    }
+    if let Some(requirements) = manifest.get("build-system").and_then(|section| section.get("requires")) {
+        output.list(requirements, Some("Build"))?;
+    }
+    if let Some(groups) = manifest.get("dependency-groups") {
+        let groups = groups.as_table().context("Invalid Python dependency groups")?;
+        let mut normalized = std::collections::BTreeMap::new();
+        for (name, requirements) in groups {
+            anyhow::ensure!(normalized.insert(python_group_key(name)?, requirements).is_none(),
+                "Duplicate normalized Python dependency group: {name}");
+        }
+        for name in groups.keys() {
+            output.group(&python_group_key(name)?, &format!("Group: {name}"), &normalized, &mut Vec::new())?;
+        }
+    }
+    Ok(output.rows)
+}
+
+fn python_group_key(name: &str) -> anyhow::Result<String> {
+    anyhow::ensure!(name.as_bytes().first().is_some_and(u8::is_ascii_alphanumeric)
+        && name.as_bytes().last().is_some_and(u8::is_ascii_alphanumeric)
+        && name.bytes().all(|byte| byte.is_ascii_alphanumeric() || b"-_.".contains(&byte)),
+        "Invalid Python dependency group name");
+    Ok(name.split(['.', '_', '-']).filter(|part| !part.is_empty())
+        .collect::<Vec<_>>().join("-").to_ascii_lowercase())
+}
+
+#[derive(Default)]
+struct PythonDeclarations {
+    rows: Vec<ProjectPackage>,
+    bytes: usize,
+    group_steps: usize,
+}
+
+impl PythonDeclarations {
+    fn requirement(&mut self, raw: &str, usage: Option<&str>) -> anyhow::Result<()> {
+        let raw = raw.trim();
+        let end = raw.bytes().take_while(|byte| byte.is_ascii_alphanumeric() || b"-_.".contains(byte)).count();
+        let (name, rest) = raw.split_at(end);
+        let requirement = rest.trim_start();
+        anyhow::ensure!(name.as_bytes().first().is_some_and(u8::is_ascii_alphanumeric)
+            && name.as_bytes().last().is_some_and(u8::is_ascii_alphanumeric)
+            && (requirement.is_empty() || requirement.starts_with(['[', '(', '@', ';', '<', '>', '=', '!', '~'])),
+            "Invalid Python requirement declaration");
+        self.bytes += raw.len() + usage.map_or(0, str::len);
+        anyhow::ensure!(self.rows.len() < 4096 && self.bytes <= 2 * 1024 * 1024,
+            "Python declarations exceed the package inspection limit");
+        self.rows.push(ProjectPackage {
+            name: name.to_owned(),
+            requirement: (!requirement.is_empty()).then(|| requirement.to_owned()),
+            conditions: usage.into_iter().map(str::to_owned).collect(),
+        });
+        Ok(())
+    }
+
+    fn list(&mut self, requirements: &toml::Value, usage: Option<&str>) -> anyhow::Result<()> {
+        use anyhow::Context;
+        for item in requirements.as_array().context("Expected a Python requirement list")? {
+            self.requirement(item.as_str().context("Expected a Python requirement string")?, usage)?;
+        }
+        Ok(())
+    }
+
+    fn group(&mut self, name: &str, usage: &str,
+             groups: &std::collections::BTreeMap<String, &toml::Value>, active: &mut Vec<String>)
+        -> anyhow::Result<()>
+    {
+        use anyhow::Context;
+        self.group_steps += 1;
+        anyhow::ensure!(active.len() < 64 && self.group_steps <= 16_384,
+            "Python dependency group expansion exceeds the inspection limit");
+        anyhow::ensure!(!active.iter().any(|group| group == name), "Cyclic Python dependency group include: {name}");
+        let requirements = groups.get(name).with_context(|| format!("Unknown Python dependency group: {name}"))?
+            .as_array().context("Expected a Python dependency group list")?;
+        active.push(name.to_owned());
+        for item in requirements {
+            if let Some(raw) = item.as_str() {
+                self.requirement(raw, Some(usage))?;
+            } else {
+                let include = item.as_table().filter(|table| table.len() == 1)
+                    .and_then(|table| table.get("include-group")).and_then(toml::Value::as_str)
+                    .context("Unsupported Python dependency group item")?;
+                self.group(&python_group_key(include)?, usage, groups, active)?;
+            }
+        }
+        active.pop();
+        Ok(())
+    }
+}
+#[cfg(test)]
+mod pyproject_package_tests {
+    use super::*;
+
+    #[test]
+    fn python_inventory_preserves_authored_scopes_and_group_includes() {
+        let folder = tempfile::tempdir().unwrap();
+        let manifest = Path::new("pyproject.toml");
+        let source = r#"
+[project]
+name = "fixture"
+dependencies = ["httpx[http2]>=0.27; python_version >= '3.11'", "Local_Pkg @ file:///tmp/fixture"]
+[project.optional-dependencies]
+cli = ["rich"]
+[build-system]
+requires = ["hatchling>=1"]
+[dependency-groups]
+Base_Tools = ["ruff>=0.7"]
+dev = ["pytest", {include-group = "base-tools"}, "ruff<1"]
+"#;
+        std::fs::write(folder.path().join(manifest), source).unwrap();
+        let inventory = project_packages(folder.path(), manifest).unwrap();
+        assert_eq!(inventory.packages[0].name, "httpx");
+        assert_eq!(inventory.packages[0].requirement.as_deref(), Some("[http2]>=0.27; python_version >= '3.11'"));
+        assert_eq!(inventory.packages[1].name, "Local_Pkg");
+        assert_eq!(inventory.packages[1].requirement.as_deref(), Some("@ file:///tmp/fixture"));
+        assert_eq!(inventory.packages[2].conditions, ["Extra: cli"]);
+        assert_eq!(inventory.packages[3].conditions, ["Build"]);
+        let dev: Vec<_> = inventory.packages.iter().filter(|row| row.conditions == ["Group: dev"])
+            .map(|row| (row.name.as_str(), row.requirement.as_deref())).collect();
+        assert_eq!(dev, [("pytest", None), ("ruff", Some(">=0.7")), ("ruff", Some("<1"))]);
+        assert_eq!(std::fs::read_to_string(folder.path().join(manifest)).unwrap(), source);
+    }
+
+    #[test]
+    fn python_inventory_refuses_invalid_group_graphs() {
+        for source in [
+            r#"[dependency-groups]
+a = [{include-group = "b"}]
+b = [{include-group = "a"}]"#,
+            r#"[dependency-groups]
+a = [{include-group = "missing"}]"#,
+            r#"[dependency-groups]
+a-b = []
+a_b = []"#,
+        ] {
+            assert!(pyproject_dependencies(Path::new("pyproject.toml"), source).is_err());
+        }
+    }
 }
