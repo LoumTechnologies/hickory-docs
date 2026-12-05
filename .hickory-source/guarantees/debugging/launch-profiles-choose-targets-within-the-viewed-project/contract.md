@@ -1527,7 +1527,9 @@ pub const CONFIG: &str = ".hick-launch.json";
 A saved `.hick-launch.json` program profile can choose debugger behavior with
 `"debug": {"just_my_code": false, "stop_at_entry": true}`. The adapter mapping
 declares supported keys in its language module. Omitted values keep the debugger defaults. The Run
-command and process attachment keep their existing behavior.
+command and process attachment keep their existing behavior. Entry-stop tests
+check a .NET call into another assembly and verify that JavaScript and Python
+stop before writing a file on their first source line.
 
 An attach profile names either a running loopback DAP endpoint or a local
 process already selected by the user. On hosts with a discovery provider, an
@@ -3380,6 +3382,46 @@ public static class Helper {
         let stepped = live.session.wait_for_stop(std::time::Duration::from_secs(10)).await.unwrap().unwrap();
         let stack = live.session.stack(stepped.thread_id).await.unwrap();
         assert_eq!(stack[0].name.contains("Dependency.Helper.GetValue"), expect_dependency, "{profile}: {stack:?}");
+        registry.reap(&id).await;
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+#[ignore = "requires Node with js-debug and Python with debugpy"]
+async fn script_profiles_pause_before_the_first_statement() {
+    let registry = hickory_cli::debug_sessions::Registry::new();
+    for (name, source) in [
+        ("app.js", "require('node:fs').writeFileSync('entered', 'yes');\n"),
+        ("app.py", "with open('entered', 'w') as output: output.write('yes')\n"),
+    ] {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        if let Some(cache) = std::env::var_os("HICKORY_TEST_ADAPTER_CACHE") {
+            std::os::unix::fs::symlink(cache, root.join(".hick-cache")).unwrap();
+        }
+        std::fs::write(root.join(name), source).unwrap();
+        let profile = serde_json::json!({"version": 1, "profiles": [{
+            "id": "entry", "name": "Debug at entry", "program": name, "debug": { "stop_at_entry": true },
+        }]});
+        std::fs::write(root.join(launch_profiles::CONFIG), profile.to_string()).unwrap();
+        let context = registry.launch_context(root, &format!("hick:///{name}"), "new", None).unwrap();
+        let selection = hickory_cli::debug_sessions::ProfileSelection {
+            id: "entry".into(), fingerprint: context.fingerprint(), attach_process: None,
+        };
+        let (id, live, statuses) = registry.start_profile(context, &selection, &[], &[], &[], None, &mut |_| {})
+            .await.unwrap_or_else(|error| panic!("{name}: {error:#}"));
+        assert!(statuses.is_empty(), "{name}");
+        let stopped = live.session.wait_for_stop(std::time::Duration::from_secs(15)).await.unwrap()
+            .unwrap_or_else(|| panic!("{name} did not stop at entry"));
+        let frames = live.session.stack(stopped.thread_id).await.unwrap();
+        assert!(frames.iter().any(|frame| frame.in_document && frame.line == Some(0)), "{name}: {frames:?}");
+        assert!(!root.join("entered").exists(), "{name} ran before the entry stop");
+        live.session.step(hick_dap::Step::Continue, stopped.thread_id, None).await.unwrap();
+        let stopped_again = tokio::time::timeout(std::time::Duration::from_secs(15), live.session.wait_until_stop())
+            .await.unwrap_or_else(|_| panic!("{name} did not finish")).unwrap();
+        assert!(stopped_again.is_none(), "{name}");
+        assert_eq!(std::fs::read_to_string(root.join("entered")).unwrap(), "yes", "{name}");
         registry.reap(&id).await;
     }
 }

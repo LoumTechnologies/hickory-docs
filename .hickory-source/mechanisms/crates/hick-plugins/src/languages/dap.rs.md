@@ -42,7 +42,7 @@ stdio either: it prints "Debug server listening at…" and waits.
 // stdio either: it prints "Debug server listening at…" and waits.
 pub const C_NODE: &[Candidate] = &[Candidate {
     adapter: "js-debug",
-    launch_keys: crate::DebugLaunchKeys::NONE,
+    launch_keys: crate::DebugLaunchKeys { just_my_code: None, stop_at_entry: Some("stopOnEntry") },
     recipe: Recipe::NodeScript {
         package: "js-debug",
         entry: "src/dapDebugServer.js",
