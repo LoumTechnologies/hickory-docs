@@ -91,6 +91,10 @@ Each version and reverse link is resolved within the same framework or runtime
 target. A dependency without a unique package match retains its saved requirement
 where the provider records one. Cargo uses the saved lockfile package ID,
 including the source when needed, and leaves ambiguous links unresolved.
+The popover searches resolved names, versions and sources, and filters by
+restore target when there is more than one. Following a dependency or a
+requiring package keeps that search and filter in place. Back retraces the
+selection inside the popover without moving the editor.
 A rendered Chromium check read real xUnit project assets, displayed a
 transitive Microsoft test-platform package and its net10.0 target, and
 retained the original editor and geometry. The assets bytes and modification

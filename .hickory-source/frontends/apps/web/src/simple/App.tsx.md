@@ -1268,49 +1268,115 @@ type ProjectReading = {
 const resolvedPackageKey = (target: string | null, name: string, version: string, source?: string) =>
   JSON.stringify([target, name, version, source]);
 
-function RestorePackages({ reading }: { reading: RestoreReading }) {
+// Keep navigation in the existing popover so following a dependency leaves
+// the package search and target filter available for the next inspection.
+export function RestorePackages({ reading }: { reading: RestoreReading }) {
   const [shown, setShown] = useState(100);
-  const [selected, setSelected] = useState<string | null>(null);
-  const requiredBy = useMemo(() => {
-    const parents = new Map<string, ResolvedPackage[]>();
-    if (reading.state !== "available") return parents;
-    for (const item of reading.packages) {
+  const [search, setSearch] = useState("");
+  const [target, setTarget] = useState("");
+  const [trail, setTrail] = useState<string[]>([]);
+  const [relationshipsShown, setRelationshipsShown] = useState(100);
+  const details = useRef<HTMLElement>(null);
+  const selectedKey = trail.at(-1);
+  useEffect(() => {
+    const section = details.current;
+    if (!section) return;
+    section.focus({ preventScroll: true });
+    const popover = section.closest<HTMLElement>(".file-project-members");
+    if (!popover) return;
+    const top = section.getBoundingClientRect().top;
+    const bounds = popover.getBoundingClientRect();
+    if (top < bounds.top || top > bounds.bottom) popover.scrollTop += top - bounds.top;
+  }, [selectedKey]);
+  const { packagesById, requiredBy, targets } = useMemo(() => {
+    const packagesById = new Map<string, ResolvedPackage>();
+    const requiredBy = new Map<string, ResolvedPackage[]>();
+    const targets = new Set<string>();
+    if (reading.state === "available") for (const item of reading.packages) {
+      packagesById.set(resolvedPackageKey(item.target, item.name, item.version, item.source), item);
+      if (item.target) targets.add(item.target);
       for (const dependency of item.dependencies ?? []) {
         if (dependency.version === null) continue;
         const key = resolvedPackageKey(item.target, dependency.name, dependency.version, dependency.source);
-        const rows = parents.get(key);
+        const rows = requiredBy.get(key);
         if (rows) rows.push(item);
-        else parents.set(key, [item]);
+        else requiredBy.set(key, [item]);
       }
     }
-    return parents;
+    return { packagesById, requiredBy, targets: [...targets].sort() };
   }, [reading]);
+
   if (reading.state === "missing") return <p>No saved restore output found.</p>;
   if (reading.state === "unavailable") return <p role="status">{reading.reason}</p>;
+
+  const selected = selectedKey === undefined ? undefined : packagesById.get(selectedKey);
+  const requires = selected?.dependencies ?? [];
+  const parents = selectedKey === undefined ? [] : requiredBy.get(selectedKey) ?? [];
+  const term = search.trim().toLowerCase();
+  const matches = reading.packages.filter(item => (!target || item.target === target) &&
+    (!term || [item.name, item.version, item.source].some(value => value?.toLowerCase().includes(term))));
+  const navigate = (key: string) => {
+    setTrail(current => [...current.slice(-99), key]);
+    setRelationshipsShown(100);
+  };
+
   return <details>
     <summary>Resolved packages from saved restore output ({reading.packages.length})</summary>
     {reading.source && <p>{reading.source}</p>}
-    <ul>{reading.packages.slice(0, shown).map(item => {
+    <label>Search resolved packages <input type="search" value={search} onChange={event => {
+      setSearch(event.target.value);
+      setShown(100);
+    }} /></label>
+    {targets.length > 1 && <label>Restore target <select value={target} onChange={event => {
+      setTarget(event.target.value);
+      setShown(100);
+    }}>
+      <option value="">All targets</option>
+      {targets.map(value => <option key={value}>{value}</option>)}
+    </select></label>}
+    {selected && <section ref={details} tabIndex={-1} aria-label="Selected package dependencies">
+      <strong>{selected.name}</strong> {selected.version}{selected.target && <> · {selected.target}</>}
+      {selected.source && <> · {selected.source}</>}
+      {" "}{trail.length > 1 && <button type="button" onClick={() => {
+        setTrail(current => current.slice(0, -1));
+        setRelationshipsShown(100);
+      }}>Back to previous package</button>}
+      <button type="button" onClick={() => setTrail([])}>Close dependencies</button>
+      {!!requires.length && <div><strong>Requires</strong><ul>{requires.slice(0, relationshipsShown).map(dependency => {
+        const key = dependency.version === null ? null :
+          resolvedPackageKey(selected.target, dependency.name, dependency.version, dependency.source);
+        const label = dependency.version ? `${dependency.name} ${dependency.version}` : dependency.name;
+        return <li key={JSON.stringify(dependency)}>
+          {key !== null && packagesById.has(key) ?
+            <button type="button" onClick={() => navigate(key)}>{label}</button> : <>{label} · no matching package in this target</>}
+          {dependency.requirement && <> · requires {dependency.requirement}</>}
+          {dependency.source && <> · {dependency.source}</>}
+        </li>;
+      })}</ul></div>}
+      {!!parents.length && <div><strong>Required by</strong><ul>{parents.slice(0, relationshipsShown).map(parent => {
+        const key = resolvedPackageKey(parent.target, parent.name, parent.version, parent.source);
+        return <li key={key}><button type="button" onClick={() => navigate(key)}>{parent.name} {parent.version}</button>
+          {parent.source && <> · {parent.source}</>}</li>;
+      })}</ul></div>}
+      {Math.max(requires.length, parents.length) > relationshipsShown &&
+        <button type="button" onClick={() => setRelationshipsShown(count => count + 100)}>Show more dependencies</button>}
+    </section>}
+    {matches.length === 0 && <p role="status">No resolved packages match.</p>}
+    <ul>{matches.slice(0, shown).map(item => {
       const key = resolvedPackageKey(item.target, item.name, item.version, item.source);
-      const parents = requiredBy.get(key) ?? [];
-      const expanded = selected === key;
       return <li key={key}>
         <strong>{item.name}</strong> {item.version}{item.target && <> · {item.target}</>}{item.source && <> · {item.source}</>}
-        {(item.dependencies?.length || parents.length) ? <>
-          {" "}<button type="button" aria-expanded={expanded} aria-label={`Dependencies for ${item.name} ${item.version}${item.target ? ` on ${item.target}` : ""}`}
-            onClick={() => setSelected(expanded ? null : key)}>Dependencies</button>
-          {expanded && <>
-            {!!item.dependencies?.length && <div><strong>Requires</strong><ul>{item.dependencies.map(dependency =>
-              <li key={JSON.stringify(dependency)}>{dependency.name}{dependency.requirement && <> {dependency.requirement}</>}
-                {dependency.version ? <> · resolved to {dependency.version}</> : <> · no matching package in this target</>}
-              </li>)}</ul></div>}
-            {!!parents.length && <div><strong>Required by</strong><ul>{parents.map(parent =>
-              <li key={resolvedPackageKey(parent.target, parent.name, parent.version, parent.source)}>{parent.name} {parent.version}{parent.source && <> · {parent.source}</>}</li>)}</ul></div>}
-          </>}
+        {(item.dependencies?.length || requiredBy.has(key)) ? <>
+          {" "}<button type="button" aria-expanded={selectedKey === key}
+            aria-label={`Dependencies for ${item.name} ${item.version}${item.target ? ` on ${item.target}` : ""}${item.source ? ` from ${item.source}` : ""}`}
+            onClick={() => {
+              setTrail(selectedKey === key ? [] : [key]);
+              setRelationshipsShown(100);
+            }}>Dependencies</button>
         </> : null}
       </li>;
     })}</ul>
-    {shown < reading.packages.length && <button type="button" onClick={() => setShown(count => count + 100)}>
+    {shown < matches.length && <button type="button" onClick={() => setShown(count => count + 100)}>
       Show more resolved packages
     </button>}
   </details>;

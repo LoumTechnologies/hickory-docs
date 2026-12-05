@@ -42,7 +42,7 @@ import { IDLE_SESSION } from "../debug/useDebugger";
 import { useFollowingDebugSession } from "../debug/plainDebugHosts";
 vi.mock("../debug/plainDebugHosts", async importOriginal => ({ ...await importOriginal<typeof import("../debug/plainDebugHosts")>(), useFollowingDebugSession: vi.fn(() => null), PlainDebugHosts: () => null }));
 import { Agent, AgentHistory, AgentHistoryPane, AgentSession, agentTranscript, formattedToolJSON } from "./Agent";
-import { WorkspaceApp as App } from "./App";
+import { WorkspaceApp as App, RestorePackages } from "./App";
 import { applyWorkspacePlan } from "./WorkspaceChanges";
 import { validateReferencedTargets, planWorkspaceEdit, invertChangePlan, validateChangePlan } from "./ChangePlan";
 import changeCases from "../../../simple-contract/change-plan-cases.json";
@@ -65,6 +65,32 @@ vi.mock("../api/client", () => ({ request:vi.fn(),api: { find: vi.fn(), formulaL
 beforeAll(async()=>{const name='node:'+'crypto';const {webcrypto}=await import(name);Object.defineProperty(globalThis,'crypto',{value:webcrypto,configurable:true});});
 async function saveReceipt(path:string,body:unknown,hash='confirmed-hash') {const value=body as {request_id:string;source?:string;content?:string};return {version:1,history_protocol:1,path,request_id:value.request_id,source_hash:await historySourceHash(value.source??value.content??''),save_guard:'confirmed-physical',hash,history:{available:true,outcome:'published'}};}
 describe("shared frontend layout contract", () => {
+  it("filters saved packages and follows dependencies within the selected restore target", () => {
+    const screen = render(createElement(RestorePackages, { reading: { state: "available", packages: [
+      { name: "App", version: "1.0", target: "net9.0", dependencies: [{name: "Helper", version: "2.0", requirement: "2.0"}] },
+      { name: "Helper", version: "2.0", target: "net9.0" },
+      { name: "App", version: "1.0", target: "net10.0", dependencies: [{name: "Helper", version: "3.0", requirement: "3.0"}] },
+      { name: "Helper", version: "3.0", target: "net10.0" },
+    ] } }));
+    try {
+      fireEvent.click(screen.getByText("Resolved packages from saved restore output (4)"));
+      fireEvent.change(screen.getByLabelText("Restore target"), { target: { value: "net10.0" } });
+      fireEvent.change(screen.getByLabelText("Search resolved packages"), { target: { value: "app" } });
+      expect(screen.queryByRole("button", { name: /net9.0/ })).toBeNull();
+      expect(screen.queryByRole("button", { name: /Dependencies for Helper/ })).toBeNull();
+      fireEvent.click(screen.getByRole("button", { name: "Dependencies for App 1.0 on net10.0" }));
+      const details = screen.getByRole("region", { name: "Selected package dependencies" });
+      fireEvent.click(within(details).getByRole("button", { name: "Helper 3.0" }));
+      expect(details.textContent).toContain("Helper 3.0 · net10.0");
+      expect(within(details).getByText("Required by")).toBeTruthy();
+      expect(within(details).getByRole("button", { name: "App 1.0" })).toBeTruthy();
+      fireEvent.click(within(details).getByRole("button", { name: "Back to previous package" }));
+      expect(within(details).getByRole("button", { name: "Helper 3.0" })).toBeTruthy();
+      expect((screen.getByLabelText("Search resolved packages") as HTMLInputElement).value).toBe("app");
+      expect((screen.getByLabelText("Restore target") as HTMLSelectElement).value).toBe("net10.0");
+    } finally { screen.unmount(); }
+  });
+
   it("constructs patch fences and offers source-mapped patch debugging in Simple", async () => {
     // Contract: .hickory-source/frontends/contract.md
     const source = "<hick:project/>\n<hick:file id=\"base\" path=\"x.py\">\nprint(1)\n</hick:file>\n```patch id=\"change\" after=\"base\"\n--- a/x.py\n+++ b/x.py\n@@ -1 +1 @@\n-print(1)\n+print(\"café 😀\")\n```\n```python path=\"other.py\"\nprint(3)\n```\n```diff\n--- a/fake.py\n+++ b/fake.py\n@@ -1 +1 @@\n-a\n+b\n```";
