@@ -874,7 +874,7 @@ class NativeDebugger(private val engine: Engine, private val scope: CoroutineSco
         if (socket?.send((byteArrayOf(3) + request.toString().toByteArray(Charsets.UTF_8)).toByteString()) != true) fail("Debugger command was not sent. Reconnect explicitly; it was not retried.")
     }
     private fun retireThreads(forgetStop:Boolean=false){retireSmartStep();adapterSources.retire();variableTree.clear();threadReading=null;threadNotice="";threadBusy=false;threadRequest=null;selectingThread=null;pendingValues.clear();frameRequest=null;frameNotice="";framesCurrent=false;if(forgetStop){stoppedGeneration=null;stoppedThread=null;selectedFrame=null}}
-    private fun retireLaunch(){pauseRequest=null;supportsPause=false;resetBreakpointMute();sourceTestPreparing=false;val id=launchRequest;val doc=launchDocument;if(id!=null&&doc!=null){retiredLaunches[id]=doc;while(retiredLaunches.size>64)retiredLaunches.remove(retiredLaunches.keys.first())};launchRequest=null;launchDocument=null}
+    private fun retireLaunch(){pauseRequest=null;supportsPause=false;resetBreakpointSession();sourceTestPreparing=false;val id=launchRequest;val doc=launchDocument;if(id!=null&&doc!=null){retiredLaunches[id]=doc;while(retiredLaunches.size>64)retiredLaunches.remove(retiredLaunches.keys.first())};launchRequest=null;launchDocument=null}
     private fun cleanupRetiredLaunch(event:JSONObject):Boolean {
         val request=event.optional("request_id") ?: return false
         if(retiredLaunches[request]!=event.optString("doc"))return false
@@ -926,7 +926,7 @@ class NativeDebugger(private val engine: Engine, private val scope: CoroutineSco
                 releaseRecordedContext()
                 pauseRequest = null
                 supportsPause = event.opt("can_pause") == true
-                resetBreakpointMute()
+                resetBreakpointSession()
                 supportsBreakpointMute = !attaching && event.opt("can_mute_breakpoints") == true
                 retireThreads(true);message=""; sessionID = event.getString("session");capabilities = event.optJSONObject("capabilities") ?: JSONObject();status = "running"
                 runSourceHashes=launchSourceBindings.values.associate{it.first.path to it.second};sourceSnapshots=launchSourceBindings.values.associate{it.first.path to it.first.text};breakpointModel.adoptStart(launchRequest!!,sessionID!!);bind(event,owner)
@@ -1008,6 +1008,19 @@ class NativeDebugger(private val engine: Engine, private val scope: CoroutineSco
                 if(pendingValues[expression]==null||debugStop(event.opt("stop"))!=stoppedGeneration||debugInteger(event.opt("thread"))!=stoppedThread||debugInteger(event.opt("frame"))!=selectedFrame||event.optional("request_id")!=pendingValues[expression])return
                 pendingValues.remove(expression);values = values + (expression to event.getString("value"));variableTree.replace(variableScope(),"eval:$expression",listOf(JSONObject().put("name",expression).put("value",event.getString("value")).put("variables_reference",event.opt("reference"))))
             }
+            "function_breakpoints" -> {
+                val held = functionBreakpointRequest ?: return
+                if (event.optional("request_id") != held.first) return
+                functionBreakpointRequest = null
+                functionBreakpointsPending = false
+                val rows = event.optJSONArray("names")
+                if (rows == null || rows.length() != held.second.size ||
+                    held.second.indices.any { rows.opt(it) != held.second[it] }) {
+                    message = "The debugger did not confirm the requested function breakpoints."
+                    return
+                }
+                functionBreakpointNames = held.second
+            }
             "breakpoints_muted" -> {
                 val request = muteRequest ?: return
                 if (event.optional("request_id") != request) return
@@ -1018,7 +1031,7 @@ class NativeDebugger(private val engine: Engine, private val scope: CoroutineSco
             "finished", "ended" -> {
                 val restart = retainedProgramProfile?.takeIf { restartSession != null && restartSession == sessionID }
                 restartSession = null
-                pauseRequest = null; supportsPause = false; resetBreakpointMute()
+                pauseRequest = null; supportsPause = false; resetBreakpointSession()
                 sessionID?.let { sourceTestOutcome?.invoke(it, kind, if (event.isNull("exit_code")) null else event.optInt("exit_code")) }
                 sourceTestOutcome = null; movement = null; retireThreads(true)
                 status = "finished"; sessionID = null; pausedLine = null
@@ -1036,6 +1049,15 @@ class NativeDebugger(private val engine: Engine, private val scope: CoroutineSco
                 }
             }
             "failed" -> {
+                if (event.optString("about") == "function_breakpoints") {
+                    val held = functionBreakpointRequest
+                    if (held != null && event.optional("request_id") == held.first) {
+                        functionBreakpointRequest = null
+                        functionBreakpointsPending = false
+                        message = event.optString("message")
+                    }
+                    return
+                }
                 if (event.optString("about") == "mute_breakpoints") {
                     if (muteRequest != null && event.optional("request_id") == muteRequest) {
                         muteRequest = null
@@ -1102,7 +1124,26 @@ class NativeDebugger(private val engine: Engine, private val scope: CoroutineSco
         adapterSources.retire("Thread selection requested; captured adapter source is historical.");variableTree.clear();val request=UUID.randomUUID().toString();threadRequest=request;selectingThread=thread;threadBusy=true;threadNotice="Reading the selected thread's paused stack…"
         send(JSONObject().put("op","select_thread").put("session",reading.session).put("thread",thread).put("stop",java.math.BigInteger(reading.stop)).put("request_id",request))
     }
-    private fun resetBreakpointMute() {
+    private var functionBreakpointRequest: Pair<String, List<String>>? = null
+    var functionBreakpointNames by mutableStateOf<List<String>>(emptyList()); private set
+    var functionBreakpointsPending by mutableStateOf(false); private set
+    val supportsFunctionBreakpoints get() = sessionID != null && (status == "paused" || status == "running") &&
+        capabilities.optBoolean("function_breakpoints")
+
+    fun replaceFunctionBreakpoints(names: List<String>) {
+        val session = sessionID ?: return
+        if (!supportsFunctionBreakpoints || functionBreakpointsPending) return
+        val request = UUID.randomUUID().toString()
+        functionBreakpointRequest = request to names.toList()
+        functionBreakpointsPending = true
+        send(JSONObject().put("op", "function_breakpoints").put("session", session)
+            .put("request_id", request).put("names", JSONArray(names)))
+    }
+
+    private fun resetBreakpointSession() {
+        functionBreakpointRequest = null
+        functionBreakpointNames = emptyList()
+        functionBreakpointsPending = false
         supportsBreakpointMute = false
         breakpointsMuted = false
         muteRequest = null

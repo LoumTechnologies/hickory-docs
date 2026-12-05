@@ -2897,6 +2897,8 @@ Run to Cursor reads the authored selection when invoked from the existing debugg
 
 Smart Step Into requests the adapter’s calls for the selected stopped frame. Each item in the existing debugger popover carries the identity of its call list. New pauses, thread or frame selections, and execution movement retire that list.
 
+The debugger popover can replace the current session’s function breakpoint names when the adapter exposes support. It publishes names after a matching receipt and leaves earlier names readable if the adapter refuses the replacement.
+
 <ui:copy id="simple-android-debug-rail">
 fun debugLineOffset(source: String, line: Int): Int? {
     if (line < 0) return null
@@ -2977,6 +2979,7 @@ private class ConstructionDisclosure(val line: Int) {
     var construction by remember(buffer, recordedConstruction) { mutableStateOf<ConstructionDisclosure?>(null) }
     var expression by remember(buffer) { mutableStateOf("") }
     var condition by remember(buffer) { mutableStateOf("") }
+    var functionName by remember(buffer, debug.sessionID) { mutableStateOf("") }
     val source = buffer.text
     val starts = buffer.inlineMarkup.takeIf { it.source == source }?.lineStarts
     val debugContext = buffer.inlineMarkup.takeIf { it.source == source }?.debug
@@ -3304,6 +3307,23 @@ private class ConstructionDisclosure(val line: Int) {
                                 if (debug.supportsBreakpointMute && (debug.status == "running" || debug.status == "paused")) {
                                     TextButton(enabled = debug.canMuteBreakpoints, onClick = { debug.toggleBreakpointMute() }) {
                                         Text(if (debug.breakpointsMuted) "Unmute breakpoints" else "Mute breakpoints")
+                                    }
+                                }
+                                if (debug.supportsFunctionBreakpoints) {
+                                    val name = functionName.trim()
+                                    OutlinedTextField(functionName, { functionName = it.take(512) },
+                                        label = { Text("Function name") }, singleLine = true)
+                                    TextButton(enabled = !debug.functionBreakpointsPending && name.isNotEmpty() &&
+                                        name !in debug.functionBreakpointNames && debug.functionBreakpointNames.size < 128,
+                                        onClick = {
+                                            debug.replaceFunctionBreakpoints(debug.functionBreakpointNames + name)
+                                            functionName = ""
+                                        }) { Text("Add function breakpoint") }
+                                    debug.functionBreakpointNames.forEach { held ->
+                                        TextButton(enabled = !debug.functionBreakpointsPending,
+                                            onClick = { debug.replaceFunctionBreakpoints(debug.functionBreakpointNames - held) }) {
+                                            Text("Remove function breakpoint $held")
+                                        }
                                     }
                                 }
                                 if (debug.canRestart) TextButton(onClick = { debug.restart() }) { Text("Restart") }

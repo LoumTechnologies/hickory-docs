@@ -1303,7 +1303,7 @@ private struct NativeDebugFrameVariables:Decodable {
     private func retireLaunches() {
         pauseRequest = nil
         supportsPause = false
-        resetBreakpointMute()
+        resetBreakpointSession()
         clearSourceTestDeadline()
         for value in [pendingLaunch,activeLaunch].compactMap({$0}) where !retiredLaunches.contains(where:{$0.id==value.id}) {retiredLaunches.append(value)}
         retiredLaunches=Array(retiredLaunches.suffix(64));pendingLaunch=nil;activeLaunch=nil
@@ -1779,7 +1779,7 @@ private struct NativeDebugFrameVariables:Decodable {
             }
             pauseRequest = nil
             supportsPause = event["can_pause"] as? Bool == true
-            resetBreakpointMute()
+            resetBreakpointSession()
             supportsBreakpointMute = attachReading == nil && event["can_mute_breakpoints"] as? Bool == true
             sessionID = event["session"] as? String; capabilities = event["capabilities"] as? [String: Any] ?? [:]; status = "running"
             retainedSessionID=sessionID
@@ -1828,6 +1828,15 @@ private struct NativeDebugFrameVariables:Decodable {
             guard status=="paused",let bytes=try? JSONSerialization.data(withJSONObject:event),let value=try? JSONDecoder().decode(NativeDebugValue.self,from:bytes),let request=evaluations[Data(value.expression.utf8)]?.request,value.request_id==request.id,value.stop==request.stop,value.stop==latestThreadStop,value.thread==request.thread,value.thread==selectedThread,value.frame==request.frame,value.frame==selectedFrame else{return}
             evaluations.removeValue(forKey:Data(value.expression.utf8));values[value.expression]=value.value
             if let reference=value.reference,reference>0,reference<=Int64(Int32.max) {let node=variableNode(["name":value.expression,"value":value.value,"variables_reference":reference],depth:0);evaluationRoots[Data(value.expression.utf8)]=node.id;variableNodes[node.id]=node;variableRoots.append(node.id)}
+        case "function_breakpoints":
+            guard let held = functionBreakpointRequest, event["request_id"] as? String == held.id else { return }
+            functionBreakpointRequest = nil
+            guard let names = event["names"] as? [String], names.count == held.names.count,
+                  zip(names, held.names).allSatisfy({ exactUTF8($0.0, $0.1) }) else {
+                message = "The debugger did not confirm the requested function breakpoints."
+                return
+            }
+            functionBreakpointNames = held.names
         case "breakpoints_muted":
             guard let request = muteRequest, event["request_id"] as? String == request,
                   let muted = event["muted"] as? Bool else { return }
@@ -1847,6 +1856,13 @@ private struct NativeDebugFrameVariables:Decodable {
                 launch(restart, restarting: true)
             }
         case "failed":
+            if event["about"] as? String == "function_breakpoints" {
+                if let held = functionBreakpointRequest, event["request_id"] as? String == held.id {
+                    functionBreakpointRequest = nil
+                    message = event["message"] as? String ?? "The debugger refused the function breakpoints."
+                }
+                return
+            }
             if event["about"] as? String == "mute_breakpoints" {
                 if let request = muteRequest, event["request_id"] as? String == request {
                     muteRequest = nil
@@ -2043,7 +2059,24 @@ private struct NativeDebugFrameVariables:Decodable {
         let id=UUID().uuidString;breakpointRequests[key]=NativeDebugBreakpointRequest(id:id,source:text)
         var request:[String:Any]=["op":exactUTF8(path,owner) ? "breakpoints":"source_breakpoints","session":sessionID,"breakpoints":launchBreakpointIntents(path),"source_hash":nativeSourceHash(text),"request_id":id];if !exactUTF8(path,owner){request["source"]=nativeDebugURI(path)};send(request)
     }
-    private func resetBreakpointMute() {
+    private var functionBreakpointRequest: (id: String, names: [String])?
+    private(set) var functionBreakpointNames: [String] = []
+    var functionBreakpointsPending: Bool { functionBreakpointRequest != nil }
+    var supportsFunctionBreakpoints: Bool {
+        sessionID != nil && (status == "paused" || status == "running") &&
+            capabilities["function_breakpoints"] as? Bool == true
+    }
+
+    func replaceFunctionBreakpoints(_ names: [String]) {
+        guard supportsFunctionBreakpoints, !functionBreakpointsPending, let sessionID else { return }
+        let request = UUID().uuidString
+        functionBreakpointRequest = (id: request, names: names)
+        send(["op": "function_breakpoints", "session": sessionID, "request_id": request, "names": names])
+    }
+
+    private func resetBreakpointSession() {
+        functionBreakpointRequest = nil
+        functionBreakpointNames = []
         supportsBreakpointMute = false
         breakpointsMuted = false
         muteRequest = nil

@@ -6486,6 +6486,8 @@ Run to Cursor reads the authored selection when invoked from the existing debugg
 
 Smart Step Into requests the adapter’s calls for the selected stopped frame. Each item in the existing debugger popover carries the identity of its call list. New pauses, thread or frame selections, and execution movement retire that list.
 
+The debugger popover can replace the current session’s function breakpoint names when the adapter exposes support. It publishes names after a matching receipt and leaves earlier names readable if the adapter refuses the replacement.
+
 <ui:copy id="simple-apple-debug-rail">
 struct InlineCellControl: View {
     var cell: InlineCell
@@ -6988,6 +6990,7 @@ struct NativeDebugInspector: View, Identifiable {
     @State private var adapterInspection:UUID?
     @State private var expression = ""
     @State private var condition = ""
+    @State private var functionName = ""
     @State private var breakpointPage = 0
 
     var sourceCurrent: Bool { recordedDebug?.current() ?? true }
@@ -7126,6 +7129,22 @@ struct NativeDebugInspector: View, Identifiable {
             if showsSession, code, debug.capabilities["conditional_breakpoints"] as? Bool == true {
                 TextField("Breakpoint condition", text: $condition)
                 Button("Apply condition", systemImage: "checkmark") { debug.toggle(buffer, line: line, condition: condition) }
+            }
+            if showsSession, debug.supportsFunctionBreakpoints {
+                let name = functionName.trimmingCharacters(in: .whitespacesAndNewlines)
+                TextField("Function name", text: $functionName)
+                Button("Add function breakpoint") {
+                    debug.replaceFunctionBreakpoints(debug.functionBreakpointNames + [name])
+                    functionName = ""
+                }.disabled(reason: debug.functionBreakpointsPending ? "Wait for the current breakpoint request." :
+                    name.isEmpty || name.utf8.count > 512 ? "Enter a function name up to 512 bytes." :
+                    debug.functionBreakpointNames.contains(name) ? "This function already has a breakpoint." :
+                    debug.functionBreakpointNames.count >= 128 ? "Remove a function breakpoint before adding another." : nil)
+                ForEach(debug.functionBreakpointNames, id: \.self) { held in
+                    Button("Remove function breakpoint \(held)") {
+                        debug.replaceFunctionBreakpoints(debug.functionBreakpointNames.filter { !exactUTF8($0, held) })
+                    }.disabled(reason: debug.functionBreakpointsPending ? "Wait for the current breakpoint request." : nil)
+                }
             }
             NativeAdapterSourceView(debug:debug,inspection:adapterInspection)
             if showsSession, debug.status == "paused" {

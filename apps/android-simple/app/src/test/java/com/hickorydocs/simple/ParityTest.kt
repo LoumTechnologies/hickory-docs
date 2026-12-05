@@ -1939,6 +1939,33 @@ class NativeDebugTest {
             model.request(sources[2],"ours","explicit-fresh");assertTrue(model.admit(sources[2],bound(),"ours","explicit-fresh",hash));assertEquals("bound",model.rows(sources[2],"ours",hash).single().getString("state"));assertFalse(model.refuse("ours","failed-update","duplicate failure"))
         }
     }
+    @Test fun functionBreakpointsKeepTheLastAcknowledgedNamesForThisSession() = kotlinx.coroutines.runBlocking {
+        threadDebugger { debug, requests ->
+            debug.capabilities.put("function_breakpoints", true)
+            val names = listOf("Program.LineTotal")
+            debug.replaceFunctionBreakpoints(names)
+            val sent = requests.last()
+            assertEquals("function_breakpoints", sent.getString("op"))
+            assertEquals(names.single(), sent.getJSONArray("names").getString(0))
+            fun reply(id: String, session: String = "ours") = JSONObject().put("event", "function_breakpoints")
+                .put("session", session).put("request_id", id).put("names", org.json.JSONArray(names))
+            val id = sent.getString("request_id")
+            debug.receive(reply("old"))
+            debug.receive(reply(id, "another session"))
+            assertTrue(debug.functionBreakpointsPending)
+            assertTrue(debug.functionBreakpointNames.isEmpty())
+            debug.receive(reply(id))
+            assertEquals(names, debug.functionBreakpointNames)
+            debug.replaceFunctionBreakpoints(emptyList())
+            val remove = requests.last().getString("request_id")
+            debug.receive(JSONObject().put("event", "failed").put("about", "function_breakpoints")
+                .put("session", "ours").put("request_id", remove).put("message", "Refused"))
+            assertFalse(debug.functionBreakpointsPending)
+            assertEquals(names, debug.functionBreakpointNames)
+            debug.receive(JSONObject().put("event", "ended").put("session", "ours"))
+            assertTrue(debug.functionBreakpointNames.isEmpty())
+        }
+    }
     @Test fun smartStepChoosesOnlyTheLatestReportedTarget() = kotlinx.coroutines.runBlocking {
         threadDebugger { debug, requests ->
             debug.capabilities.put("step_in_targets", true)

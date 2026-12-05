@@ -2740,6 +2740,7 @@ private class ConstructionDisclosure(val line: Int) {
     var construction by remember(buffer, recordedConstruction) { mutableStateOf<ConstructionDisclosure?>(null) }
     var expression by remember(buffer) { mutableStateOf("") }
     var condition by remember(buffer) { mutableStateOf("") }
+    var functionName by remember(buffer, debug.sessionID) { mutableStateOf("") }
     val source = buffer.text
     val starts = buffer.inlineMarkup.takeIf { it.source == source }?.lineStarts
     val debugContext = buffer.inlineMarkup.takeIf { it.source == source }?.debug
@@ -3067,6 +3068,23 @@ private class ConstructionDisclosure(val line: Int) {
                                 if (debug.supportsBreakpointMute && (debug.status == "running" || debug.status == "paused")) {
                                     TextButton(enabled = debug.canMuteBreakpoints, onClick = { debug.toggleBreakpointMute() }) {
                                         Text(if (debug.breakpointsMuted) "Unmute breakpoints" else "Mute breakpoints")
+                                    }
+                                }
+                                if (debug.supportsFunctionBreakpoints) {
+                                    val name = functionName.trim()
+                                    OutlinedTextField(functionName, { functionName = it.take(512) },
+                                        label = { Text("Function name") }, singleLine = true)
+                                    TextButton(enabled = !debug.functionBreakpointsPending && name.isNotEmpty() &&
+                                        name !in debug.functionBreakpointNames && debug.functionBreakpointNames.size < 128,
+                                        onClick = {
+                                            debug.replaceFunctionBreakpoints(debug.functionBreakpointNames + name)
+                                            functionName = ""
+                                        }) { Text("Add function breakpoint") }
+                                    debug.functionBreakpointNames.forEach { held ->
+                                        TextButton(enabled = !debug.functionBreakpointsPending,
+                                            onClick = { debug.replaceFunctionBreakpoints(debug.functionBreakpointNames - held) }) {
+                                            Text("Remove function breakpoint $held")
+                                        }
                                     }
                                 }
                                 if (debug.canRestart) TextButton(onClick = { debug.restart() }) { Text("Restart") }
