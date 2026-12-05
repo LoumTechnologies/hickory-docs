@@ -43,7 +43,8 @@ pub static PLUGIN: Plugin = Plugin {
             check_updates: Some(go_check_updates),
             update_report: Some(PackageUpdateReportProvider {
                 command: go_update_report_command,
-                parse: read_go_update_report,
+                parse: |manifest, _, output| read_go_update_report(manifest, output),
+                updates_exit_code: None,
             }),
             shared_versions: None,
             edit: |path| (!is_go_workspace(path)).then_some(edit_go_requirement),

@@ -218,11 +218,12 @@ requirements and CRLF preservation.
 using `cargo update --dry-run`. A workspace member's action previews the
 workspace lockfile. Cargo keeps `Cargo.lock` unchanged.
 
-For an npm package, **Check for package updates** reports the direct
-dependencies' installed, wanted and latest versions in Terminal. In a
-workspace, the selected member uses its owning npm root, and the report
-covers that member's direct dependencies. A check on the root covers the
-root package. npm uses exit status 1 when it finds updates.
+For an npm package, **Check for package updates** shows the installed and
+latest versions of direct dependencies in the Packages popover. In a
+workspace, the selected member uses its owning npm root. Hickory matches
+rows to their declaring manifest, including when npm hoists the installation.
+A single regular dependency can open draft review. **Check in Terminal**
+retains npm's table, including the wanted version.
 
 For a uv-managed Python project, **Check for package updates** shows the
 locked dependency tree with newer index versions in Terminal. A workspace

@@ -165,12 +165,14 @@ pub struct PackageUpdate {
     pub case_sensitive_name: bool,
 }
 
-pub type PackageUpdateParser = fn(&Path, &[u8]) -> anyhow::Result<Vec<PackageUpdate>>;
+pub type PackageUpdateParser = fn(&Path, &Path, &[u8]) -> anyhow::Result<Vec<PackageUpdate>>;
 
 #[derive(Clone, Copy, Debug)]
 pub struct PackageUpdateReportProvider {
     pub command: PackageRestoreCommand,
     pub parse: PackageUpdateParser,
+    /// Some managers use a separate exit code for reports containing updates.
+    pub updates_exit_code: Option<i32>,
 }
 pub type PackageEditPlanner = fn(&Path, &Path, &str, &PackageEdit) -> anyhow::Result<String>;
 
@@ -757,12 +759,12 @@ pub fn project_package_check_updates(
 
 pub fn project_package_update_report(
     root: &Path, manifest: &Path, expected_hash: &str,
-) -> anyhow::Result<(ManifestCommand, PackageUpdateParser)> {
+) -> anyhow::Result<(ManifestCommand, PackageUpdateReportProvider)> {
     let Some(Interface::ProjectPackages { update_report: Some(provider), .. }) = project_package_readers(manifest).next() else {
         anyhow::bail!("This project does not supply a structured package update report");
     };
     let command = project_package_command(root, manifest, expected_hash, |_, _| Some(provider.command))?;
-    Ok((command, provider.parse))
+    Ok((command, *provider))
 }
 
 fn project_package_command(

@@ -68,7 +68,11 @@ pub static PLUGIN: Plugin = Plugin {
             read_restore: |_| Some(npm_locked_packages),
             restore_command: npm_restore_command,
             check_updates: Some(npm_check_updates),
-            update_report: None,
+            update_report: Some(PackageUpdateReportProvider {
+                command: npm_update_report_command,
+                parse: read_npm_update_report,
+                updates_exit_code: Some(1),
+            }),
             shared_versions: None,
             edit: |_| Some(edit_npm_dependency),
         },
@@ -208,6 +212,13 @@ reading exposes direct references with the compiler's directory-to-config
 rule. The build checks transitive references against the open workspace,
 then runs the installed compiler in build mode so TypeScript determines
 order, incremental state and outputs.
+
+The structured check asks npm for the declaring package's tree location.
+Hoisted dependencies can share one installation across several manifests, so
+the installation path cannot identify the owner. npm may return several rows
+under one package name and uses exit status 1 for both updates and failures.
+The provider accepts that status only through its report parser, which rejects
+npm's JSON error envelope.
 
 <storycode:copy id="npm-package-reading">
 const NPM_GROUPS: [(&str, Option<&str>); 4] = [
@@ -368,6 +379,70 @@ fn npm_check_updates(root: &Path, manifest: &Path, source: &str)
         argv.push("--workspaces=false".into());
     }
     Ok(Some((cwd, argv).into()))
+}
+
+fn npm_update_report_command(root: &Path, manifest: &Path, source: &str)
+    -> anyhow::Result<Option<ManifestCommand>>
+{
+    Ok(npm_check_updates(root, manifest, source)?.map(|mut command| {
+        // Some npm versions omit root edges under --workspaces=false.
+        // Read the root and workspace rows together and filter by owner.
+        if command.argv.last().is_some_and(|arg| arg == "--workspaces=false") {
+            command.argv.pop();
+        }
+        command.argv.extend(["--json", "--long", "--all=false"].map(str::to_owned));
+        command
+    }))
+}
+
+fn read_npm_update_report(manifest: &Path, cwd: &Path, bytes: &[u8]) -> anyhow::Result<Vec<PackageUpdate>> {
+    use anyhow::Context;
+    #[derive(serde::Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Row {
+        current: Option<String>,
+        latest: String,
+        #[serde(rename = "type")]
+        dependency_group: String,
+        depended_by_location: String,
+    }
+
+    #[derive(serde::Deserialize)]
+    #[serde(untagged)]
+    enum Entry {
+        One(Row),
+        Several(Vec<Row>),
+    }
+
+    let expected = manifest.parent().context("Missing npm package directory")?.strip_prefix(cwd)?;
+    let wire: std::collections::BTreeMap<String, Entry> = serde_json::from_slice(bytes)
+        .context("npm did not return a package update report. Check in Terminal for details")?;
+    let mut updates = Vec::new();
+    for (name, entry) in wire {
+        // npm uses a composite key for aliases. Replacing that requirement
+        // with the registry version alone would sever the alias.
+        if name.contains(':') { continue; }
+        let rows = match &entry {
+            Entry::One(row) => std::slice::from_ref(row),
+            Entry::Several(rows) => rows.as_slice(),
+        };
+        for row in rows {
+            let location = &row.depended_by_location;
+            if Path::new(location) != expected && !(expected.as_os_str().is_empty() && location == "global") {
+                continue;
+            }
+            anyhow::ensure!(npm_dependency_name(&name) && !name.chars().any(char::is_control)
+                && semver::Version::parse(&row.latest).is_ok(), "npm reported invalid package update metadata");
+            updates.push(PackageUpdate {
+                name: name.clone(),
+                resolved: row.current.clone().unwrap_or_else(|| "Not installed".into()),
+                latest: row.latest.clone(),
+                target: row.dependency_group.clone(),
+                case_sensitive_name: true,
+            });
+        }
+    }
+    Ok(updates)
 }
 
 fn npm_locked_packages(root: &Path, manifest: &Path, source: &str)
@@ -721,7 +796,13 @@ mod npm_package_tests {
         std::fs::write(root.join(manifest), source).unwrap();
         std::fs::write(&member_path, r#"{"name":"member"}"#).unwrap();
         let reading = project_packages(&root, member).unwrap();
-        assert!(reading.can_check_updates);
+        assert!(reading.can_check_updates && reading.can_read_updates);
+        let (report, provider) = project_package_update_report(&root, member, &reading.manifest_hash).unwrap();
+        assert_eq!(report.cwd, root);
+        assert_eq!(provider.updates_exit_code, Some(1));
+        assert_eq!(&report.argv[report.argv.len()-6..], ["--workspace",
+            member_path.parent().unwrap().to_str().unwrap(), "--include-workspace-root=false",
+            "--json", "--long", "--all=false"]);
         let command = project_package_check_updates(&root, member, &reading.manifest_hash).unwrap();
         assert_eq!(command.cwd, root);
         assert_eq!(command.argv, ["npm", "outdated", "--prefix", root.to_str().unwrap(), "--global=false",
@@ -736,6 +817,31 @@ mod npm_package_tests {
         std::fs::remove_file(root.join("pnpm-lock.yaml")).unwrap();
         std::fs::write(member_path, r#"{"name":"changed"}"#).unwrap();
         assert!(project_package_check_updates(&root, member, &reading.manifest_hash).is_err());
+    }
+
+    #[test]
+    fn npm_structured_updates_scope_hoisted_rows_and_reject_error_envelopes() {
+        let cwd = Path::new("repo");
+        let member = cwd.join("packages/member/package.json");
+        let output = br#"{
+            "shared": [
+                {"current":"1.0.0","latest":"2.0.0","type":"dependencies","dependedByLocation":""},
+                {"current":"1.0.0","latest":"3.0.0","type":"dependencies","dependedByLocation":"packages/member"}
+            ],
+            "absent": {"latest":"1.0.0","type":"dependencies","dependedByLocation":"packages/member"},
+            "alias:real@^1": {"latest":"2.0.0","type":"dependencies","dependedByLocation":"packages/member"}
+        }"#;
+        let rows = read_npm_update_report(&member, cwd, output).unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].resolved, "Not installed");
+        assert_eq!(rows[1].name, "shared");
+        assert_eq!(rows[1].latest, "3.0.0");
+        assert!(rows[1].case_sensitive_name);
+        let rows = read_npm_update_report(&cwd.join("package.json"), cwd, output).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].latest, "2.0.0");
+        assert!(read_npm_update_report(&member, cwd, br#"{"error":{"code":"E500"}}"#).is_err());
+        assert!(read_npm_update_report(&member, cwd, b"{}").unwrap().is_empty());
     }
 
     #[test]

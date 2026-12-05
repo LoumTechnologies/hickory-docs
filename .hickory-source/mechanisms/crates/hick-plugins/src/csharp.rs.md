@@ -62,7 +62,8 @@ pub static PLUGIN: Plugin = Plugin {
             check_updates: Some(package_updates_command),
             update_report: Some(PackageUpdateReportProvider {
                 command: package_update_report_command,
-                parse: read_package_update_report,
+                parse: |manifest, _, output| read_package_update_report(manifest, output),
+                updates_exit_code: None,
             }),
             shared_versions: Some(central_package_file),
             edit: |_| Some(edit_package_reference),
