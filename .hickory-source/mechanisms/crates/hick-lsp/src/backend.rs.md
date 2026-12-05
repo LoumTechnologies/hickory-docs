@@ -510,9 +510,10 @@ impl HickBackend {
             .filter(|language| matches!(*language, "typescript" | "typescriptreact" | "javascript" | "javascriptreact"))
             .filter(|language| repair_staged_imports || import_bytes_changed || previous.retry.contains(language))
             .collect();
-        let projected_files: Vec<_> = service_files.iter().map(|(file, (text, _))| {
-            (file.path.as_str(), file.language_id, text.as_str())
-        }).collect();
+        let projected_files: Vec<_> = service_files.iter()
+            .filter(|(file, _)| self.staging.vfile_path(hick_uri, &file.path).is_ok())
+            .map(|(file, (text, _))| (file.path.as_str(), text.as_str()))
+            .collect();
         let evaluated = state.evaluated_project.is_some();
         let leaving_evaluated_project = !evaluated
             && previous.analysis_projects.values().any(|plan| plan.evaluated);
@@ -646,9 +647,9 @@ impl HickBackend {
         }
         for (&language, plan) in &previous.analysis_projects {
             let current = projection.analysis_projects.get(language);
-            for path in plan.files.keys().map(String::as_str).chain(plan.fallback) {
-                let retained = current.is_some_and(|current| current.files.contains_key(path) || current.fallback == Some(path));
-                if !retained && !projected_files.iter().any(|(name, _, _)| *name == path)
+            for path in plan.files.keys().map(String::as_str).chain(plan.fallback.as_ref().map(|(name, _)| *name)) {
+                let retained = current.is_some_and(|current| current.files.contains_key(path) || current.fallback.as_ref().is_some_and(|(name, _)| *name == path));
+                if !retained && !projected_files.iter().any(|(name, _)| *name == path)
                     && state.evaluated_project.is_none()
                     && let Ok(path) = self.staging.vfile_path(hick_uri, path)
                 {
@@ -656,13 +657,11 @@ impl HickBackend {
                 }
             }
         }
-        for project in hick_plugins::lsp_discovery::STANDALONE_PROJECTS {
-            if projection.analysis_projects.get(project.language).is_some_and(|plan| plan.fallback.is_some())
-                && !self.staging.vfile_path(hick_uri, project.file_name).ok()
-                    .and_then(|path| std::fs::read_to_string(path).ok())
-                    .is_some_and(|current| current == project.content)
-                && let Err(error) = self.staging.write_vfile(hick_uri, project.file_name, project.content)
-            {
+        for (name, content) in projection.analysis_projects.values().filter_map(|plan| plan.fallback.as_ref()) {
+            let unchanged = self.staging.vfile_path(hick_uri, name).ok()
+                .and_then(|path| std::fs::read_to_string(path).ok())
+                .is_some_and(|current| current == *content);
+            if !unchanged && let Err(error) = self.staging.write_vfile(hick_uri, name, content) {
                 self.report_staging_failure(hick_uri, &error).await;
             }
         }
@@ -2257,31 +2256,33 @@ struct StagedImport {
 #[derive(Clone, Default, PartialEq, Eq)]
 struct AnalysisProjectPlan {
     files: std::collections::BTreeMap<String, Option<String>>,
-    fallback: Option<&'static str>,
+    fallback: Option<(&'static str, String)>,
     evaluated: bool,
 }
 
 fn plan_analysis_project(
     project: &hick_plugins::lsp_discovery::StandaloneProject,
-    files: &[(&str, Option<&str>, &str)],
+    files: &[(&str, &str)],
     evaluated: bool,
 ) -> AnalysisProjectPlan {
     let mut plan = AnalysisProjectPlan { evaluated, ..Default::default() };
     let mut authored_manifest = false;
-    let mut has_sources = false;
-    for &(name, language, text) in files {
-        if std::path::Path::new(name).extension().and_then(|extension| extension.to_str())
-            .is_some_and(|extension| extension.eq_ignore_ascii_case(project.extension))
-        {
+    let mut sources = Vec::new();
+    for &(name, text) in files {
+        let Some(extension) = std::path::Path::new(name).extension().and_then(|extension| extension.to_str()) else {
+            continue;
+        };
+        if extension.eq_ignore_ascii_case(project.extension) {
             authored_manifest = true;
             plan.files.insert(name.into(), Some(diagnostic_source_digest(text)));
-        } else if language == Some(project.language) {
-            has_sources = true;
-            plan.files.insert(name.into(), None);
+        } else if project.source_extensions.iter().any(|source| extension.eq_ignore_ascii_case(source))
+            && plan.files.insert(name.into(), None).is_none()
+        {
+            sources.push(name);
         }
     }
-    if has_sources && !authored_manifest && !evaluated {
-        plan.fallback = Some(project.file_name);
+    if !sources.is_empty() && !authored_manifest && !evaluated {
+        plan.fallback = Some((project.file_name, (project.render)(&sources)));
     }
     plan
 }
@@ -2291,20 +2292,39 @@ fn plan_analysis_project(
 fn standalone_analysis_project_yields_to_authored_and_evaluated_projects() {
     let project = hick_plugins::lsp_discovery::STANDALONE_PROJECTS.iter()
         .find(|project| project.language == "vb").unwrap();
-    let first = plan_analysis_project(project, &[("Main.vb", Some("vb"), "first")], false);
-    assert_eq!(first.fallback, Some(project.file_name));
-    let edited = plan_analysis_project(project, &[("Main.vb", Some("vb"), "edited")], false);
+    let first = plan_analysis_project(project, &[("Main.vb", "first")], false);
+    assert_eq!(first.fallback.as_ref().map(|(name, _)| *name), Some(project.file_name));
+    let edited = plan_analysis_project(project, &[("Main.vb", "edited")], false);
     assert!(first == edited, "text edits reuse the same analysis project");
-    let renamed = plan_analysis_project(project, &[("Renamed.vb", Some("vb"), "edited")], false);
+    let renamed = plan_analysis_project(project, &[("Renamed.vb", "edited")], false);
     assert!(first != renamed, "membership changes reload the provider");
 
     let explicit = |manifest| plan_analysis_project(project, &[
-        ("Main.vb", Some("vb"), "first"),
-        ("App.vbproj", None, manifest),
+        ("Main.vb", "first"),
+        ("App.vbproj", manifest),
     ], false);
     assert_eq!(explicit("first manifest").fallback, None);
     assert!(explicit("first manifest") != explicit("changed manifest"));
-    assert_eq!(plan_analysis_project(project, &[("Main.vb", Some("vb"), "first")], true).fallback, None);
+    assert_eq!(plan_analysis_project(project, &[("Main.vb", "first")], true).fallback, None);
+}
+
+#[cfg(test)]
+#[test]
+fn standalone_fsharp_compiles_in_document_order_and_leaves_scripts_out() {
+    let project = hick_plugins::lsp_discovery::STANDALONE_PROJECTS.iter()
+        .find(|project| project.language == "fsharp").unwrap();
+    let scripts = [("Test.fsx", "")];
+    assert!(plan_analysis_project(project, &scripts, false).fallback.is_none());
+
+    let sources = [("ZLibrary.fs", ""), ("A&(draft);$(Name).fs", ""), ("Test.fsx", "")];
+    let plan = plan_analysis_project(project, &sources, false);
+    let manifest = &plan.fallback.as_ref().unwrap().1;
+    let first = manifest.find("ZLibrary.fs").unwrap();
+    let second = manifest.find("A&amp;%28draft%29%3B%24%28Name%29.fs").unwrap();
+    assert!(first < second);
+    assert!(!manifest.contains("Test.fsx"));
+    let reordered = plan_analysis_project(project, &[sources[1], sources[0], sources[2]], false);
+    assert!(reordered != plan, "changing block order changes the compile order");
 }
 
 #[derive(Clone, Default)]

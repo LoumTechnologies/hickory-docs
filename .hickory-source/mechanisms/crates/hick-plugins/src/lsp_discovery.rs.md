@@ -520,10 +520,14 @@ pub struct StandaloneProject {
     pub language: &'static str,
     pub extension: &'static str,
     pub file_name: &'static str,
-    pub content: &'static str,
+    pub source_extensions: &'static [&'static str],
+    pub render: fn(&[&str]) -> String,
 }
 
-pub const STANDALONE_PROJECTS: &[StandaloneProject] = &[crate::languages::vb::ANALYSIS_PROJECT];
+pub const STANDALONE_PROJECTS: &[StandaloneProject] = &[
+    crate::languages::fsharp::ANALYSIS_PROJECT,
+    crate::languages::vb::ANALYSIS_PROJECT,
+];
 
 fn is_vbnet_server(path: &Path) -> bool {
     let Some(file_name) = path.file_name().and_then(|name| name.to_str()) else {

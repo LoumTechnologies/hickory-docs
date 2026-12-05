@@ -6,7 +6,7 @@ mod dap_install;
 mod dart;
 mod dockerfile;
 mod elixir;
-mod fsharp;
+pub(crate) mod fsharp;
 mod go;
 mod groovy;
 mod haskell;

@@ -60,7 +60,7 @@ mod elixir;
 ### `fsharp`
 
 <storycode:copy id="f-0786fc45b7c7-fsharp">
-mod fsharp;
+pub(crate) mod fsharp;
 </storycode:copy>
 <a id="f-0786fc45b7c7-go"></a>
 ### `go`

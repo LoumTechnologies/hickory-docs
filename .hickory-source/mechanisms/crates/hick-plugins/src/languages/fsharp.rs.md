@@ -13,6 +13,10 @@ This page owns the output construction and the explained fragments below. Source
 
 The language registers its own `*.fsproj` project discovery and reuses the CoreCLR build and debugger declarations. The launch engine keeps the selected manifest and source path through the session.
 
+When the document supplies no project, FsAutoComplete needs an ordered compile
+list for regular F# files. Use block order and escape literal paths for both XML
+and MSBuild. Script blocks keep their existing script analysis.
+
 <storycode:copy id="f-830b8d6cc605-PLUGIN">
 use crate::*;
 pub static PLUGIN: Plugin = Plugin {
@@ -40,6 +44,52 @@ pub static PLUGIN: Plugin = Plugin {
         crate::csharp::managed_profiler("fsproj"),
     ],
 };
+
+pub(crate) const ANALYSIS_PROJECT: crate::lsp_discovery::StandaloneProject =
+    crate::lsp_discovery::StandaloneProject {
+        language: "fsharp",
+        extension: "fsproj",
+        file_name: "Hickory.Analysis.fsproj",
+        source_extensions: &["fs", "fsi"],
+        render: analysis_project,
+    };
+
+fn analysis_project(sources: &[&str]) -> String {
+    let mut manifest = String::from(
+        "<Project Sdk=\"Microsoft.NET.Sdk\">\n  <PropertyGroup>\n    <TargetFramework>net10.0</TargetFramework>\n  </PropertyGroup>\n  <ItemGroup>\n",
+    );
+    for source in sources {
+        if source.chars().any(char::is_control) {
+            continue;
+        }
+        manifest.push_str("    <Compile Include=\"./");
+        for ch in source.chars() {
+            manifest.push_str(match ch {
+                '%' => "%25",
+                '$' => "%24",
+                '@' => "%40",
+                '\'' => "%27",
+                '(' => "%28",
+                ')' => "%29",
+                ';' => "%3B",
+                '?' => "%3F",
+                '*' => "%2A",
+                '"' => "&quot;",
+                '&' => "&amp;",
+                '<' => "&lt;",
+                '>' => "&gt;",
+                '\\' => "/",
+                other => {
+                    manifest.push(other);
+                    continue;
+                }
+            });
+        }
+        manifest.push_str("\" />\n");
+    }
+    manifest.push_str("  </ItemGroup>\n</Project>\n");
+    manifest
+}
 
 // The .NET tool and writable SDK state use the same project-local layout as C#.
 const LSP_INSTALLER: Installer = Installer {

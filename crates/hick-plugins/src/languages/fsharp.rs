@@ -25,6 +25,52 @@ pub static PLUGIN: Plugin = Plugin {
     ],
 };
 
+pub(crate) const ANALYSIS_PROJECT: crate::lsp_discovery::StandaloneProject =
+    crate::lsp_discovery::StandaloneProject {
+        language: "fsharp",
+        extension: "fsproj",
+        file_name: "Hickory.Analysis.fsproj",
+        source_extensions: &["fs", "fsi"],
+        render: analysis_project,
+    };
+
+fn analysis_project(sources: &[&str]) -> String {
+    let mut manifest = String::from(
+        "<Project Sdk=\"Microsoft.NET.Sdk\">\n  <PropertyGroup>\n    <TargetFramework>net10.0</TargetFramework>\n  </PropertyGroup>\n  <ItemGroup>\n",
+    );
+    for source in sources {
+        if source.chars().any(char::is_control) {
+            continue;
+        }
+        manifest.push_str("    <Compile Include=\"./");
+        for ch in source.chars() {
+            manifest.push_str(match ch {
+                '%' => "%25",
+                '$' => "%24",
+                '@' => "%40",
+                '\'' => "%27",
+                '(' => "%28",
+                ')' => "%29",
+                ';' => "%3B",
+                '?' => "%3F",
+                '*' => "%2A",
+                '"' => "&quot;",
+                '&' => "&amp;",
+                '<' => "&lt;",
+                '>' => "&gt;",
+                '\\' => "/",
+                other => {
+                    manifest.push(other);
+                    continue;
+                }
+            });
+        }
+        manifest.push_str("\" />\n");
+    }
+    manifest.push_str("  </ItemGroup>\n</Project>\n");
+    manifest
+}
+
 // The .NET tool and writable SDK state use the same project-local layout as C#.
 const LSP_INSTALLER: Installer = Installer {
     language: "fsharp",
