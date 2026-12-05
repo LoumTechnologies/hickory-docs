@@ -9,7 +9,7 @@ import { showTerminalRequest } from "../lib/revealLine";
 export interface LaunchSelection { id: string; fingerprint: string; name?: string }
 export interface LaunchQuery { uri: string; project?: string; program?: string; expected_source?: string; expected_document?: string }
 export interface LaunchProfile {
-  attach?: {port:number;arguments:Record<string,unknown>};
+  attach?: {port:number;arguments:Record<string,unknown>} | {pid:number;language:string};
   browser_on_listen?: string;
   declaration?: {path:string; section:string; key:string; identity_field?:string; label:string};
   id: string; name: string; origin: string; program: string | null; command: string[];
@@ -28,6 +28,10 @@ export async function withDebugProtocol(query:LaunchQuery,effect:(catalog:{works
 }
 export type LaunchMode = "run" | "debug";
 type Choice = { profile: LaunchProfile; mode: LaunchMode };
+function attachLabel(attach: NonNullable<LaunchProfile["attach"]>): string {
+  const target = "port" in attach ? `loopback port ${attach.port}` : `local PID ${attach.pid} · ${attach.language}`;
+  return `Attach · ${target} · external source revision unverified`;
+}
 const canRun = (profile: LaunchProfile) => !profile.attach && (profile.can_run ?? profile.id !== "fence-debug");
 const canChoose = (profile: LaunchProfile, mode: LaunchMode, catalog: Catalog) =>
   mode === "run" ? canRun(profile) : profile.can_debug && supportsDebugProtocol(catalog);
@@ -187,7 +191,7 @@ export function LaunchProfiles() {
   useUiReading("launch profile picker", state ? { notice: state.notice ?? null, error: state.error ?? null,
     viewed: state.catalog?.viewed ?? null, context: state.contextLabel ?? "Latest compatible project", configuration: state.catalog?.configuration ?? null,
     profiles: profiles.map(profile => ({ id: profile.id, name: profile.name, origin: profile.origin, default: profile.default,
-      displayed_command: profile.attach ? `Attach · loopback port ${profile.attach.port} · external source revision unverified` : profile.program ?? profile.command.join(" "), can_debug: profile.can_debug, can_run: canRun(profile) })),
+      displayed_command: profile.attach ? attachLabel(profile.attach) : profile.program ?? profile.command.join(" "), can_debug: profile.can_debug, can_run: canRun(profile) })),
     scope: "Displayed picker metadata only. Selecting a profile requests launch; it does not attest process startup or debugging success." } : { open: false });
   useUiCommands(state ? [
     { key: "launch-picker:close", command: { label: "Close launch profiles", parent: "launch-profiles", subject: "launch-profiles:visibility", parameters: {}, prerequisites: [],
@@ -214,7 +218,7 @@ export function LaunchProfiles() {
         {!profiles.length && <p>No launch targets found. Check {state.catalog.origin ?? state.catalog.configuration}.</p>}
         {profiles.map(profile=><section key={profile.id} className="launch-profile-option">
           <strong>{profile.name}</strong><span className="muted">{profile.origin}{profile.default?" · default":""}</span>
-          <code>{profile.attach ? `Attach · loopback port ${profile.attach.port} · external source revision unverified` : profile.program ?? profile.command.join(" ")}</code>
+          <code>{profile.attach ? attachLabel(profile.attach) : profile.program ?? profile.command.join(" ")}</code>
           <span>{modes.filter(mode => mode !== "run" || profile.id !== "fence-debug").map(mode =>
             <button key={mode} type="button" disabled={!canChoose(profile, mode, state.catalog!)}
               onClick={() => state.settle({ profile, mode })}>{mode === "run" ? "Run" : "Debug"} {profile.name}</button>)}</span>

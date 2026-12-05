@@ -8,19 +8,30 @@ use std::collections::{BTreeMap, BTreeSet};
 
 pub const CONFIG: &str = ".hick-launch.json";
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(untagged)]
+pub enum AttachTarget {
+    Endpoint(AttachEndpoint),
+    Process(AttachProcess),
+}
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct AttachEndpoint {
-    /// A user-configured loopback DAP endpoint, not a discovered arbitrary PID.
     pub port: u16,
     #[serde(default = "attach_arguments")]
     pub arguments: serde_json::Value,
+}
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct AttachProcess {
+    pub pid: std::num::NonZeroU32,
+    pub language: String,
 }
 fn attach_arguments() -> serde_json::Value { serde_json::json!({}) }
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct Definition {
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub attach: Option<AttachEndpoint>,
+    pub attach: Option<AttachTarget>,
     pub id: String,
     pub name: String,
     #[serde(default)]
@@ -968,9 +979,18 @@ fn validate(p: &Definition, tree: &dyn SourceInventory, origin: &str) -> Result<
         return Err(fail("specify exactly one of program, command or attach"));
     }
     if let Some(attach) = &p.attach {
-        if attach.port == 0 || !attach.arguments.is_object()
-            || serde_json::to_vec(&attach.arguments).map_or(true, |bytes| bytes.len() > 64 * 1024) {
-            return Err(fail("attach needs a nonzero loopback DAP port and an argument object within 64 KiB"));
+        match attach {
+            AttachTarget::Endpoint(endpoint) => {
+                if endpoint.port == 0 || !endpoint.arguments.is_object()
+                    || serde_json::to_vec(&endpoint.arguments).map_or(true, |bytes| bytes.len() > 64 * 1024) {
+                    return Err(fail("attach needs a nonzero loopback DAP port and an argument object within 64 KiB"));
+                }
+            }
+            AttachTarget::Process(process) => {
+                if hick_plugins::process_attach(&process.language).is_none() {
+                    return Err(fail("the selected language does not support local process attachment"));
+                }
+            }
         }
         if !p.args.is_empty() || !p.env.is_empty() || !p.build.is_empty() || p.artifact.is_some() {
             return Err(fail("attach cannot build, launch arguments, inject an environment or select an artifact"));

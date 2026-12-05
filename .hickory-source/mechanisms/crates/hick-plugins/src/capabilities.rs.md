@@ -74,6 +74,7 @@ impl Interface {
             | Self::Build { .. }
             | Self::TestRunner { .. }
             | Self::Dap { .. }
+            | Self::ProcessAttach { .. }
             | Self::Formula(_)
             | Self::Indexer { .. }
             | Self::RuntimeObservation { .. }

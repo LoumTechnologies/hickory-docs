@@ -74,7 +74,7 @@ fn endpoint_attach_is_explicit_debug_only_and_cannot_launch_or_build() {
     let inventory = tree(&[(launch_profiles::CONFIG, source)]);
     let profile = launch_profiles::select(&inventory, Some("external")).unwrap();
     assert!(profile.can_debug);
-    assert_eq!(profile.definition.attach.as_ref().unwrap().port, 5678);
+    assert!(matches!(profile.definition.attach, Some(launch_profiles::AttachTarget::Endpoint(launch_profiles::AttachEndpoint { port: 5678, .. }))));
     assert!(profile.run_argv(std::path::Path::new("/unused")).unwrap_err().contains("Attach"));
     for extra in [serde_json::json!({"program":"app.py"}), serde_json::json!({"command":["echo","wrong"]}),
         serde_json::json!({"build":["echo","wrong"]}), serde_json::json!({"args":["wrong"]}),
@@ -86,6 +86,28 @@ fn endpoint_attach_is_explicit_debug_only_and_cannot_launch_or_build() {
         let serialized = serde_json::to_string(&config).unwrap();
         let inventory = tree(&[(launch_profiles::CONFIG, &serialized), ("app.py", "print(1)")]);
         assert!(launch_profiles::discover(&inventory).is_err(), "accepted {extra}");
+    }
+}
+
+#[test]
+fn local_process_attach_is_explicit_and_requires_a_registered_adapter() {
+    for (pid, language, accepted) in [
+        (42, "csharp", true),
+        (42, "fsharp", true),
+        (42, "vb", true),
+        (0, "csharp", false),
+        (42, "python", false),
+    ] {
+        let config = serde_json::json!({"version":1,"profiles":[{
+            "id":"local","name":"Attach to local app","attach":{"pid":pid,"language":language}
+        }]}).to_string();
+        let inventory = tree(&[(launch_profiles::CONFIG, &config)]);
+        let selected = launch_profiles::select(&inventory, Some("local"));
+        assert_eq!(selected.is_ok(), accepted, "{language} PID {pid}");
+        if let Ok(profile) = selected {
+            assert!(profile.can_debug);
+            assert!(profile.run_argv(std::path::Path::new("/unused")).unwrap_err().contains("Attach"));
+        }
     }
 }
 // Guarantee: docs/guarantees/debugging/launch-profiles-choose-targets-within-the-viewed-project.md

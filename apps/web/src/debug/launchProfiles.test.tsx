@@ -19,13 +19,16 @@ it("refuses old-daemon direct startup without effects and leaves picker Run usab
  fireEvent.click(screen.getByRole("button",{name:"Close launch profiles"}));await pending;expect(effect).not.toHaveBeenCalled();
 });
 
-it("shows explicit endpoint source limits and makes attach Debug-only",async()=>{
- const endpoint={...profile("external"),program:null,attach:{port:5678,arguments:{}}};
+it.each([
+ [{port:5678,arguments:{}}, "loopback port 5678"],
+ [{pid:12345,language:"csharp"}, "local PID 12345 · csharp"],
+])("shows explicit attach source limits and makes attach Debug-only",async(attach,target)=>{
+ const endpoint={...profile("external"),program:null,attach};
  vi.mocked(request).mockResolvedValue(catalog([endpoint]));
  render(<LaunchProfiles/>);const start=vi.fn();let pending!:Promise<void>;
  act(()=>{pending=launchWithProfiles({uri:"hick:///app.py"},start,{choose:true});});
  const button=await screen.findByRole("button",{name:"Debug external"});
- expect(screen.getByText(/Attach · loopback port 5678 · external source revision unverified/)).toBeTruthy();
+ expect(screen.getByText(`Attach · ${target} · external source revision unverified`)).toBeTruthy();
  expect((screen.getByRole("button",{name:"Run external"}) as HTMLButtonElement).disabled).toBe(true);
  fireEvent.click(button);await pending;
  expect(start).toHaveBeenLastCalledWith({id:"external",fingerprint:"one",name:"external"});

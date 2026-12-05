@@ -158,6 +158,7 @@ pub enum InterfaceKind {
     Structure,
     Lsp,
     Dap,
+    ProcessAttach,
     Build,
     TestRunner,
     CodeModel,
@@ -310,6 +311,10 @@ pub enum Interface {
         project_dirs: &'static [&'static str],
         installer: Option<&'static Installer>,
     },
+    ProcessAttach {
+        adapter: &'static str,
+        pid_argument: &'static str,
+    },
     Dap {
         candidates: &'static [DebugCandidate],
         project_dirs: &'static [&'static str],
@@ -383,6 +388,7 @@ impl Interface {
             Self::Structure { .. } => InterfaceKind::Structure,
             Self::Lsp { .. } => InterfaceKind::Lsp,
             Self::Dap { .. } => InterfaceKind::Dap,
+            Self::ProcessAttach { .. } => InterfaceKind::ProcessAttach,
             Self::Build { .. } => InterfaceKind::Build,
             Self::TestRunner { .. } => InterfaceKind::TestRunner,
             Self::CodeModel { .. } => InterfaceKind::CodeModel,
@@ -996,6 +1002,14 @@ pub fn project_build_diagnostics(manifest: &Path, output: &str) -> anyhow::Resul
     let (_, build) = membership_provider(manifest_extension(manifest))?;
     let build = build.ok_or_else(|| anyhow::anyhow!("The solution does not provide build diagnostics"))?;
     Ok((build.diagnostics)(output))
+}
+
+/// Resolve the adapter protocol for an explicitly selected external process.
+pub fn process_attach(language: &str) -> Option<(&'static str, &'static str)> {
+    match registry().interface(language, InterfaceKind::ProcessAttach)? {
+        Interface::ProcessAttach { adapter, pid_argument } => Some((adapter, pid_argument)),
+        _ => None,
+    }
 }
 
 pub fn registry() -> &'static Registry {

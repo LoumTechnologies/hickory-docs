@@ -1202,16 +1202,31 @@ impl Registry {
             "{} is a Run-only profile. Choose Run, or an application profile with a debug adapter.",
             profile.definition.name
         );
-        if let Some(endpoint) = &profile.definition.attach {
-            // Attach owns no program or scratch directory and grants no source
-            // revision proof. Existing frame/source readers remain read-only.
-            let mapping = context.mapping(&context.root)?;
-            on_build(BuildOutput::Note(format!(
-                "Attach {} · loopback port {} · external source revision unverified",
-                profile.definition.name, endpoint.port
-            )));
-            let session = Session::attach_to_endpoint(endpoint.port,
-                endpoint.arguments.clone(), Arc::new(mapping)).await?;
+        if let Some(attach) = &profile.definition.attach {
+            // External sessions own neither a program nor a captured source revision.
+            let mapping = Arc::new(context.mapping(&context.root)?);
+            let session = match attach {
+                launch_profiles::AttachTarget::Endpoint(endpoint) => {
+                    on_build(BuildOutput::Note(format!(
+                        "Attach {} · loopback port {} · external source revision unverified",
+                        profile.definition.name, endpoint.port
+                    )));
+                    Session::attach_to_endpoint(endpoint.port, endpoint.arguments.clone(), mapping).await?
+                }
+                launch_profiles::AttachTarget::Process(process) => {
+                    let (expected_adapter, pid_argument) = hick_plugins::process_attach(&process.language)
+                        .context("The selected language does not support local process attachment")?;
+                    let install_root = self.host_root.as_deref().unwrap_or(&context.root);
+                    let adapter = hick_dap::adapter_for_language(&process.language, install_root)?;
+                    anyhow::ensure!(adapter.adapter == expected_adapter,
+                        "The discovered adapter does not support this process attachment");
+                    on_build(BuildOutput::Note(format!(
+                        "Attach {} · local PID {} · external source revision unverified",
+                        profile.definition.name, process.pid
+                    )));
+                    Session::attach_to_process(adapter, pid_argument, process.pid, mapping).await?
+                }
+            };
             return self.register(session, None, Vec::new()).await;
         }
         let (root, mut scratch) = context.prepare()?;
@@ -1478,29 +1493,40 @@ pub const CONFIG: &str = ".hick-launch.json";
 <a id="f-01e001976095-Definition"></a>
 ### `Definition`
 
-An explicit attach profile names a loopback DAP endpoint already started by the
-user (for example debugpy.listen). Discovery never enumerates or chooses a PID.
-Attach arguments remain provider-specific; the profile cannot also build or run.
-The existing Debug profile chooser uses the same fingerprinted selection and
-session controls. Disconnect detaches the target and its raw frames remain
-unverified against editor bytes. PID-driven adapters and host acceptance remain
-required work; endpoint configuration alone does not establish those outcomes.
+An attach profile names either a running loopback DAP endpoint or a local
+process already selected by the user. Discovery does not enumerate processes.
+A local process target supplies a nonzero PID and a language with a registered
+adapter protocol. For example, an entry in `.hick-launch.json` can use
+`"attach": {"pid": 12345, "language": "csharp"}`. Both forms use the Debug
+profile chooser and detach on disconnect. Frame locations remain unverified
+against editor bytes, so source-bound breakpoint actions stay unavailable.
 
 <storycode:copy id="f-01e001976095-Definition">
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(untagged)]
+pub enum AttachTarget {
+    Endpoint(AttachEndpoint),
+    Process(AttachProcess),
+}
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct AttachEndpoint {
-    /// A user-configured loopback DAP endpoint, not a discovered arbitrary PID.
     pub port: u16,
     #[serde(default = "attach_arguments")]
     pub arguments: serde_json::Value,
+}
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct AttachProcess {
+    pub pid: std::num::NonZeroU32,
+    pub language: String,
 }
 fn attach_arguments() -> serde_json::Value { serde_json::json!({}) }
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct Definition {
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub attach: Option<AttachEndpoint>,
+    pub attach: Option<AttachTarget>,
     pub id: String,
     pub name: String,
     #[serde(default)]
@@ -2553,9 +2579,18 @@ fn validate(p: &Definition, tree: &dyn SourceInventory, origin: &str) -> Result<
         return Err(fail("specify exactly one of program, command or attach"));
     }
     if let Some(attach) = &p.attach {
-        if attach.port == 0 || !attach.arguments.is_object()
-            || serde_json::to_vec(&attach.arguments).map_or(true, |bytes| bytes.len() > 64 * 1024) {
-            return Err(fail("attach needs a nonzero loopback DAP port and an argument object within 64 KiB"));
+        match attach {
+            AttachTarget::Endpoint(endpoint) => {
+                if endpoint.port == 0 || !endpoint.arguments.is_object()
+                    || serde_json::to_vec(&endpoint.arguments).map_or(true, |bytes| bytes.len() > 64 * 1024) {
+                    return Err(fail("attach needs a nonzero loopback DAP port and an argument object within 64 KiB"));
+                }
+            }
+            AttachTarget::Process(process) => {
+                if hick_plugins::process_attach(&process.language).is_none() {
+                    return Err(fail("the selected language does not support local process attachment"));
+                }
+            }
         }
         if !p.args.is_empty() || !p.env.is_empty() || !p.build.is_empty() || p.artifact.is_some() {
             return Err(fail("attach cannot build, launch arguments, inject an environment or select an artifact"));
@@ -2989,7 +3024,7 @@ fn endpoint_attach_is_explicit_debug_only_and_cannot_launch_or_build() {
     let inventory = tree(&[(launch_profiles::CONFIG, source)]);
     let profile = launch_profiles::select(&inventory, Some("external")).unwrap();
     assert!(profile.can_debug);
-    assert_eq!(profile.definition.attach.as_ref().unwrap().port, 5678);
+    assert!(matches!(profile.definition.attach, Some(launch_profiles::AttachTarget::Endpoint(launch_profiles::AttachEndpoint { port: 5678, .. }))));
     assert!(profile.run_argv(std::path::Path::new("/unused")).unwrap_err().contains("Attach"));
     for extra in [serde_json::json!({"program":"app.py"}), serde_json::json!({"command":["echo","wrong"]}),
         serde_json::json!({"build":["echo","wrong"]}), serde_json::json!({"args":["wrong"]}),
@@ -3001,6 +3036,28 @@ fn endpoint_attach_is_explicit_debug_only_and_cannot_launch_or_build() {
         let serialized = serde_json::to_string(&config).unwrap();
         let inventory = tree(&[(launch_profiles::CONFIG, &serialized), ("app.py", "print(1)")]);
         assert!(launch_profiles::discover(&inventory).is_err(), "accepted {extra}");
+    }
+}
+
+#[test]
+fn local_process_attach_is_explicit_and_requires_a_registered_adapter() {
+    for (pid, language, accepted) in [
+        (42, "csharp", true),
+        (42, "fsharp", true),
+        (42, "vb", true),
+        (0, "csharp", false),
+        (42, "python", false),
+    ] {
+        let config = serde_json::json!({"version":1,"profiles":[{
+            "id":"local","name":"Attach to local app","attach":{"pid":pid,"language":language}
+        }]}).to_string();
+        let inventory = tree(&[(launch_profiles::CONFIG, &config)]);
+        let selected = launch_profiles::select(&inventory, Some("local"));
+        assert_eq!(selected.is_ok(), accepted, "{language} PID {pid}");
+        if let Ok(profile) = selected {
+            assert!(profile.can_debug);
+            assert!(profile.run_argv(std::path::Path::new("/unused")).unwrap_err().contains("Attach"));
+        }
     }
 }
 </storycode:copy>

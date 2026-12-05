@@ -13,6 +13,7 @@ pub static PLUGIN: Plugin = Plugin {
             ],
         },
         crate::csharp::MANAGED_DEBUGGER,
+        crate::csharp::MANAGED_PROCESS_ATTACH,
         crate::csharp::managed_profiler("fsproj"),
     ],
 };

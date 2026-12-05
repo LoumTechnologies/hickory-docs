@@ -350,16 +350,31 @@ impl Registry {
             "{} is a Run-only profile. Choose Run, or an application profile with a debug adapter.",
             profile.definition.name
         );
-        if let Some(endpoint) = &profile.definition.attach {
-            // Attach owns no program or scratch directory and grants no source
-            // revision proof. Existing frame/source readers remain read-only.
-            let mapping = context.mapping(&context.root)?;
-            on_build(BuildOutput::Note(format!(
-                "Attach {} · loopback port {} · external source revision unverified",
-                profile.definition.name, endpoint.port
-            )));
-            let session = Session::attach_to_endpoint(endpoint.port,
-                endpoint.arguments.clone(), Arc::new(mapping)).await?;
+        if let Some(attach) = &profile.definition.attach {
+            // External sessions own neither a program nor a captured source revision.
+            let mapping = Arc::new(context.mapping(&context.root)?);
+            let session = match attach {
+                launch_profiles::AttachTarget::Endpoint(endpoint) => {
+                    on_build(BuildOutput::Note(format!(
+                        "Attach {} · loopback port {} · external source revision unverified",
+                        profile.definition.name, endpoint.port
+                    )));
+                    Session::attach_to_endpoint(endpoint.port, endpoint.arguments.clone(), mapping).await?
+                }
+                launch_profiles::AttachTarget::Process(process) => {
+                    let (expected_adapter, pid_argument) = hick_plugins::process_attach(&process.language)
+                        .context("The selected language does not support local process attachment")?;
+                    let install_root = self.host_root.as_deref().unwrap_or(&context.root);
+                    let adapter = hick_dap::adapter_for_language(&process.language, install_root)?;
+                    anyhow::ensure!(adapter.adapter == expected_adapter,
+                        "The discovered adapter does not support this process attachment");
+                    on_build(BuildOutput::Note(format!(
+                        "Attach {} · local PID {} · external source revision unverified",
+                        profile.definition.name, process.pid
+                    )));
+                    Session::attach_to_process(adapter, pid_argument, process.pid, mapping).await?
+                }
+            };
             return self.register(session, None, Vec::new()).await;
         }
         let (root, mut scratch) = context.prepare()?;

@@ -79,6 +79,7 @@ pub static PLUGIN: Plugin = Plugin {
             installer: Some(&LSP_INSTALLER),
         },
         MANAGED_DEBUGGER,
+        MANAGED_PROCESS_ATTACH,
         managed_profiler("csproj"),
         Interface::CodeModel {
             bin: "hick-model-csharp",
@@ -139,6 +140,11 @@ fn managed_profile_artifact(artifact: &std::path::Path) -> anyhow::Result<String
     artifact.to_str().map(str::to_owned)
         .ok_or_else(|| anyhow::anyhow!("Profiling artifact path must be UTF-8"))
 }
+
+pub(crate) const MANAGED_PROCESS_ATTACH: Interface = Interface::ProcessAttach {
+    adapter: "netcoredbg",
+    pid_argument: "processId",
+};
 
 /// CoreCLR projects in C#, F#, and Visual Basic share the same adapter and installation.
 pub(crate) const MANAGED_DEBUGGER: Interface = Interface::Dap {

@@ -546,7 +546,7 @@ impl Drop for LaunchTerminal {
 enum Startup {
     Launch,
     OwnedProcess(std::num::NonZeroU32),
-    ExternalEndpoint,
+    ExternalAttach,
 }
 
 impl Session {
@@ -647,7 +647,32 @@ impl Session {
             program: PathBuf::new(), cwd: PathBuf::new(), extra: json!({}),
         };
         let (session, _) = Self::start_on(adapter, None, &launch, arguments,
-            mapping, &[], &[], Startup::ExternalEndpoint, None).await?;
+            mapping, &[], &[], Startup::ExternalAttach, None).await?;
+        Ok(session)
+    }
+
+    /// Use a local adapter for a process that Hickory does not own.
+    /// No source-bound breakpoint or termination authority is granted.
+    pub async fn attach_to_process(
+        adapter: crate::Discovered,
+        pid_argument: &str,
+        pid: std::num::NonZeroU32,
+        mapping: Arc<Mapping>,
+    ) -> Result<Self> {
+        anyhow::ensure!(!adapter.hosted && !adapter.multi_session,
+            "Local process attachment requires a standalone, single-session adapter");
+        let launch = Launch {
+            adapter: adapter.command,
+            transport: adapter.transport,
+            adapter_extra: adapter.launch_extra,
+            multi_session: false,
+            program: PathBuf::new(),
+            cwd: PathBuf::new(),
+            extra: json!({pid_argument: pid.get()}),
+        };
+        let (session, _) = Self::start_workspace(
+            launch, mapping, &[], &[], None, Startup::ExternalAttach,
+        ).await?;
         Ok(session)
     }
 
@@ -670,7 +695,7 @@ impl Session {
         startup: Startup,
         terminal: Option<Arc<LaunchTerminal>>,
     ) -> Result<(Self, Vec<BreakpointStatus>)> {
-        let attached = matches!(startup, Startup::ExternalEndpoint);
+        let attached = matches!(startup, Startup::ExternalAttach);
         if let Some(terminal) = &terminal {
             adapter.bind_terminal(&terminal.0, &launch.cwd);
         }
@@ -756,7 +781,7 @@ impl Session {
                 launch_args["processId"] = json!(process_id.get());
                 "attach"
             }
-            Startup::ExternalEndpoint => "attach",
+            Startup::ExternalAttach => "attach",
         };
         adapter
             .notify(request, launch_args)
@@ -1518,20 +1543,55 @@ mod source_admission_tests {
     // matching path text must not confer source authority on an external target.
     #[tokio::test]
     async fn endpoint_attach_detaches_and_keeps_frames_unverified() {
-        assert_endpoint_attach(false, false).await;
+        assert_endpoint_attach(false, false, false).await;
     }
 
     #[tokio::test]
     async fn node_endpoint_attach_follows_the_exact_child_and_detaches_both_connections() {
-        assert_endpoint_attach(true, false).await;
+        assert_endpoint_attach(true, false, false).await;
     }
 
     #[tokio::test]
     async fn owned_process_attach_binds_source_and_terminates_on_stop() {
-        assert_endpoint_attach(false, true).await;
+        assert_endpoint_attach(false, true, false).await;
     }
 
-    async fn assert_endpoint_attach(multi_session: bool, owned: bool) {
+    #[tokio::test]
+    async fn explicit_process_attach_detaches_and_keeps_frames_unverified() {
+        assert_endpoint_attach(false, false, true).await;
+    }
+
+    #[tokio::test]
+    #[ignore = "requires a .NET 10 SDK and netcoredbg on PATH"]
+    async fn managed_process_attach_keeps_external_app_running() {
+        use tokio::io::{AsyncBufReadExt, BufReader};
+        let root = tempfile::tempdir().unwrap();
+        let source = root.path().join("Program.cs");
+        std::fs::write(&source, "System.Console.WriteLine(\"ready\"); System.Threading.Thread.Sleep(60000);").unwrap();
+        std::fs::write(root.path().join("App.csproj"),
+            r#"<Project Sdk="Microsoft.NET.Sdk"><PropertyGroup><OutputType>Exe</OutputType><TargetFramework>net10.0</TargetFramework></PropertyGroup></Project>"#).unwrap();
+        let build = tokio::process::Command::new("dotnet").args(["build", "--nologo"])
+            .current_dir(root.path()).output().await.unwrap();
+        assert!(build.status.success(), "{}", String::from_utf8_lossy(&build.stdout));
+        let mut app = tokio::process::Command::new("dotnet")
+            .arg(root.path().join("bin/Debug/net10.0/App.dll"))
+            .stdout(std::process::Stdio::piped()).kill_on_drop(true).spawn().unwrap();
+        let mut output = BufReader::new(app.stdout.take().unwrap()).lines();
+        let ready = tokio::time::timeout(std::time::Duration::from_secs(10), output.next_line()).await.unwrap().unwrap();
+        assert_eq!(ready.as_deref(), Some("ready"));
+        let adapter = crate::adapter_for_language("csharp", root.path()).unwrap();
+        let (_, pid_argument) = hick_plugins::process_attach("csharp").unwrap();
+        let session = Session::attach_to_process(
+            adapter, pid_argument, app.id().and_then(std::num::NonZeroU32::new).unwrap(),
+            Arc::new(Mapping::identity(&source)),
+        ).await.unwrap();
+        assert!(!session.threads().await.unwrap().is_empty());
+        assert!(session.primary_source_hash().is_none());
+        session.shutdown().await;
+        assert!(app.try_wait().unwrap().is_none(), "Detach must leave the app running");
+    }
+
+    async fn assert_endpoint_attach(multi_session: bool, owned: bool, external_pid: bool) {
         use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
         use tokio::net::TcpStream;
         async fn serve_connection(
@@ -1612,6 +1672,7 @@ mod source_admission_tests {
         let port = listener.local_addr().unwrap().port();
         let process_id = std::num::NonZeroU32::new(12345).unwrap();
         let arguments = if owned { json!({"processId":process_id.get()}) }
+            else if external_pid { json!({"processId":process_id.get()}) }
             else if multi_session { json!({"type":"pwa-node","port":55123}) }
             else { json!({"justMyCode":false}) };
         let parent_arguments = arguments.clone();
@@ -1651,7 +1712,20 @@ mod source_admission_tests {
             assert_eq!(commands, ["initialize", "attach", "setBreakpoints", "configurationDone", "stackTrace", "disconnect"]);
             return;
         }
-        let session = Session::attach_to_endpoint(port, arguments, mapping).await.unwrap();
+        let session = if external_pid {
+            let adapter = crate::Discovered {
+                adapter: "netcoredbg",
+                command: Vec::new(),
+                transport: crate::Transport::Attached(port),
+                hosted: false,
+                multi_session: false,
+                launch_extra: json!({}),
+                origin: "machine",
+            };
+            Session::attach_to_process(adapter, "processId", process_id, mapping).await.unwrap()
+        } else {
+            Session::attach_to_endpoint(port, arguments, mapping).await.unwrap()
+        };
         assert!(session.observation_source.is_none());
         assert!(session.primary_source_hash().is_none());
         assert!(session.set_breakpoints(&[Breakpoint { line:0, condition:None, hit_condition:None, log_message:None }]).await.is_err());

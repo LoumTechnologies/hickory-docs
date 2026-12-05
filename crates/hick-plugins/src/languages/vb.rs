@@ -11,6 +11,7 @@ pub static PLUGIN: Plugin = Plugin {
             extensions: &[("vb", "vb", crate::routing::Highlight::Editor)],
         },
         crate::csharp::MANAGED_DEBUGGER,
+        crate::csharp::MANAGED_PROCESS_ATTACH,
         crate::csharp::managed_profiler("vbproj"),
     ],
 };
