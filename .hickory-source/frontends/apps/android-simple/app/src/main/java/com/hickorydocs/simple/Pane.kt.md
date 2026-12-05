@@ -1871,6 +1871,9 @@ while the focused editor holds a draft. Line inspection uses the existing
 overflow rail and exposes the status as text. A hidden literate owner can be opened through its exact
 indexed document address after the confined source read confirms the mounted
 workspace. The subsequent reveal verifies its passage in the document.
+Large consequence lists have a disclosure. Place the review button before
+the rationale fields so a mobile keyboard leaves the action reachable, and
+dismiss the keyboard after submission.
 
 <ui:copy id="simple-0d1e071614-1">
 @Composable internal fun PaneStatusBar(content: @Composable RowScope.() -> Unit = {}) {
@@ -2377,23 +2380,30 @@ private fun specificationCoverage(raw: org.json.JSONObject): SpecificationCovera
     decision: CoverageDecision, nodes: Map<String, SpecificationCoverageNode>, canRecord: Boolean,
     open: (CoveragePassage) -> Unit, record: (String, String, String) -> Unit,
 ) {
+    val keyboard = androidx.compose.ui.platform.LocalSoftwareKeyboardController.current
     var action by remember { mutableStateOf("request-justification") }
     var reason by remember { mutableStateOf("") }
     var proposal by remember { mutableStateOf("") }
     var choosing by remember { mutableStateOf(false) }
     var showHistory by remember { mutableStateOf(false) }
+    var showAffected by remember { mutableStateOf(decision.impact <= 3) }
     val actions = listOf("approve" to "Approve", "revise" to "Revise", "reject" to "Reject",
         "request-justification" to "Request justification", "defer" to "Defer")
     Text(decision.label + " · " + decision.impact + " affected artifacts",
         modifier = Modifier.semantics { contentDescription = "Decision status " + decision.label })
     Text(if (decision.evidenceRisk) "Some supporting evidence needs review." else "Connected evidence is current and explicit.")
-    Text("Affected artifacts", style = MaterialTheme.typography.titleSmall)
-    for (id in decision.affected.filter { it != decision.id }) {
-        val node = nodes[id] ?: continue
-        Text(node.title + " · " + node.anchorState)
-        val passage = node.passage
-        if (node.anchorState == "current" && passage != null) {
-            TextButton(onClick = { open(passage) }) { Text("Open " + node.title) }
+    TextButton(onClick = { showAffected = !showAffected },
+        modifier = Modifier.semantics { stateDescription = if (showAffected) "Expanded" else "Collapsed" }) {
+        Text("Affected artifacts")
+    }
+    if (showAffected) {
+        for (id in decision.affected.filter { it != decision.id }) {
+            val node = nodes[id] ?: continue
+            Text(node.title + " · " + node.anchorState)
+            val passage = node.passage
+            if (node.anchorState == "current" && passage != null) {
+                TextButton(onClick = { open(passage) }) { Text("Open " + node.title) }
+            }
         }
     }
     if (canRecord) {
@@ -2411,12 +2421,12 @@ private fun specificationCoverage(raw: org.json.JSONObject): SpecificationCovera
                 }
             }
         }
+        TextButton(onClick = { keyboard?.hide(); record(action, reason, proposal) },
+            enabled = reason.isNotBlank() && (action != "revise" || proposal.isNotBlank())) { Text("Record review") }
         OutlinedTextField(reason, { reason = it.take(2_000) }, label = { Text("Review reason") })
         if (action == "revise") {
             OutlinedTextField(proposal, { proposal = it.take(2_000) }, label = { Text("Proposed decision") })
         }
-        TextButton(onClick = { record(action, reason, proposal) },
-            enabled = reason.isNotBlank() && (action != "revise" || proposal.isNotBlank())) { Text("Record review") }
     }
     if (decision.history.isNotEmpty()) {
         TextButton(onClick = { showHistory = !showHistory }) { Text("Decision review history") }
