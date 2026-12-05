@@ -7,6 +7,7 @@ mod csharp;
 pub use csharp::{
     declared_launch_configurations as declared_dotnet_launch_configurations,
     declared_launch_frameworks as declared_dotnet_launch_frameworks,
+    declared_launch_platforms as declared_dotnet_launch_platforms,
     declares_executable as declares_dotnet_executable,
 };
 pub mod dap_discovery;

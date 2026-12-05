@@ -834,9 +834,17 @@ fn literal_managed_properties<'a, 'input: 'a>(
 
 /// Read authored launch configuration names without evaluating MSBuild.
 pub fn declared_launch_configurations(source: &str) -> Vec<String> {
+    declared_launch_names(source, "Configurations")
+}
+
+pub fn declared_launch_platforms(source: &str) -> Vec<String> {
+    declared_launch_names(source, "Platforms")
+}
+
+fn declared_launch_names(source: &str, property: &str) -> Vec<String> {
     let Ok(document) = managed_project_root(source) else { return vec![]; };
     let mut seen = std::collections::BTreeSet::new();
-    literal_managed_properties(document.root_element(), "Configurations", &[])
+    literal_managed_properties(document.root_element(), property, &[])
         .into_iter().filter(|name| valid_managed_configuration_name(name) && seen.insert(name.to_lowercase()))
         .map(str::to_owned).collect()
 }

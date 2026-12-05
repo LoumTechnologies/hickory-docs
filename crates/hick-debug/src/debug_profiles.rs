@@ -419,9 +419,9 @@ impl Registry {
             let (entry, program) = match &target.input {
                 launch_profiles::DebugBuildInput::Manifest(manifest) => {
                     let entry = root.join(manifest);
-                    let program = hick_plugins::build::build_selected_project_with_configuration(
+                    let program = hick_plugins::build::build_selected_project_with_options(
                         target.language, &entry, &root, scratch.as_ref().map(|_| context.root.as_path()),
-                        target.framework.as_deref(), target.configuration.as_deref(), on_build,
+                        target.build_options(), on_build,
                     ).await?;
                     (entry, program)
                 }

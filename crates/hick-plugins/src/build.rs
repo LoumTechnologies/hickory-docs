@@ -263,6 +263,14 @@ pub async fn build(
     build_selected_project(language, &project_file, scratch, Some(cache_root), None, on_output).await
 }
 
+/// The same options drive compilation and both MSBuild property lookups.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct DotnetBuildOptions<'a> {
+    pub framework: Option<&'a str>,
+    pub configuration: Option<&'a str>,
+    pub platform: Option<&'a str>,
+}
+
 /// Build an explicitly selected manifest with its language module's recipe.
 /// Named profiles can own a project even when the viewed file belongs to another.
 pub async fn build_selected_project(
@@ -286,6 +294,18 @@ pub async fn build_selected_project_with_configuration(
     configuration: Option<&str>,
     on_output: &mut (dyn FnMut(BuildOutput) + Send),
 ) -> Result<PathBuf> {
+    let options = DotnetBuildOptions { framework, configuration, platform: None };
+    build_selected_project_with_options(language, project_file, root, cache_root, options, on_output).await
+}
+
+pub async fn build_selected_project_with_options(
+    language: &str,
+    project_file: &Path,
+    root: &Path,
+    cache_root: Option<&Path>,
+    options: DotnetBuildOptions<'_>,
+    on_output: &mut (dyn FnMut(BuildOutput) + Send),
+) -> Result<PathBuf> {
     let Build::Command { argv, artifact, .. } = build_for(language) else {
         bail!("No project build recipe is registered for {language}");
     };
@@ -296,7 +316,7 @@ pub async fn build_selected_project_with_configuration(
     if cache_root.is_none() {
         let out_dir = if language == "rust" { cargo_target_dir(dir).await } else { dir.to_path_buf() };
         on_output(BuildOutput::Cmd(format!("{} ({})", argv.join(" "), display_relative(&project_file, root))));
-        return finish(argv, dir, &BuildEnv::Own, &project_file, root, &out_dir, artifact, framework, configuration, on_output).await;
+        return finish(argv, dir, &BuildEnv::Own, &project_file, root, &out_dir, artifact, options, on_output).await;
     }
     let cache_root = cache_root.expect("checked above");
 
@@ -356,8 +376,7 @@ pub async fn build_selected_project_with_configuration(
         root,
         &out_dir,
         artifact,
-        framework,
-        configuration,
+        options,
         on_output,
     )
     .await
@@ -428,15 +447,14 @@ async fn finish(
     display_root: &Path,
     out_dir: &Path,
     artifact: &str,
-    framework: Option<&str>,
-    configuration: Option<&str>,
+    options: DotnetBuildOptions<'_>,
     on_output: &mut (dyn FnMut(BuildOutput) + Send),
 ) -> Result<PathBuf> {
     let dotnet = argv.first() == Some(&"dotnet");
     let mut build_args = argv.to_vec();
     let configuration_switch = dotnet.then(|| argv.iter().position(|arg| *arg == "--configuration"))
         .flatten().map(|index| index + 1).filter(|index| *index < argv.len());
-    if let Some(configuration) = configuration {
+    if let Some(configuration) = options.configuration {
         let index = configuration_switch.context("The project build recipe has no configuration option")?;
         build_args[index] = configuration;
         on_output(BuildOutput::Note(format!("Build configuration: {configuration}")));
@@ -450,11 +468,17 @@ async fn finish(
         None
     };
     build_args.extend(project_arg.as_deref());
-    if let Some(framework) = framework {
+    if let Some(framework) = options.framework {
         anyhow::ensure!(dotnet, "The selected tool does not support a .NET framework option");
         build_args.extend(["--framework", framework]);
         on_output(BuildOutput::Note(format!("Target framework: {framework}")));
     }
+    let platform_switch = options.platform.map(|platform| format!("-p:Platform={platform}"));
+    if let Some(platform) = options.platform {
+        anyhow::ensure!(dotnet, "The selected tool does not support a .NET platform option");
+        on_output(BuildOutput::Note(format!("Build platform: {platform}")));
+    }
+    build_args.extend(platform_switch.as_deref());
     let code = run(&build_args, dir, env, on_output).await?;
     on_output(BuildOutput::Exit(code));
     if code != 0 {
@@ -470,7 +494,7 @@ async fn finish(
     }
 
     if let Some(project_arg) = project_arg.as_deref()
-        && let Some(assembly) = dotnet_target_path(dir, env, project_arg, framework, resolved_configuration).await?
+        && let Some(assembly) = dotnet_target_path(dir, env, project_arg, DotnetBuildOptions { configuration: Some(resolved_configuration), ..options }).await?
     {
         let assembly = assembly.canonicalize().context("MSBuild's selected assembly was not produced")?;
         anyhow::ensure!(assembly.is_file() && assembly.starts_with(display_root.canonicalize()?),
@@ -478,20 +502,17 @@ async fn finish(
         return Ok(assembly);
     }
     anyhow::ensure!(
-        framework.is_none() && configuration.is_none(),
+        options.framework.is_none() && options.configuration.is_none() && options.platform.is_none(),
         "This SDK could not report the assembly for the selected build options"
     );
     locate_artifact(out_dir, artifact, project_file)
 }
 
 
-async fn dotnet_target_path(dir: &Path, env: &BuildEnv, project: &str, framework: Option<&str>, configuration: &str) -> Result<Option<PathBuf>> {
+async fn dotnet_target_path(dir: &Path, env: &BuildEnv, project: &str, options: DotnetBuildOptions<'_>) -> Result<Option<PathBuf>> {
     let mut command = build_command("dotnet", dir, env);
     command.args(["msbuild", project, "-nologo", "-getProperty:TargetPath,TargetFramework"]);
-    command.arg(format!("-p:Configuration={configuration}"));
-    if let Some(framework) = framework {
-        command.arg(format!("-p:TargetFramework={framework}"));
-    }
+    append_dotnet_selection_properties(&mut command, options);
     let output = command.output().await.context("Could not query MSBuild for the selected assembly")?;
     if !output.status.success() {
         // MSBuild before 17.8 does not recognize -getProperty.
@@ -503,7 +524,17 @@ async fn dotnet_target_path(dir: &Path, env: &BuildEnv, project: &str, framework
         }
         bail!("MSBuild could not report the selected assembly: {}", String::from_utf8_lossy(&output.stderr).trim());
     }
-    dotnet_reported_assembly(&output.stdout, framework).map(Some)
+    dotnet_reported_assembly(&output.stdout, options.framework).map(Some)
+}
+
+fn append_dotnet_selection_properties(command: &mut tokio::process::Command, options: DotnetBuildOptions<'_>) {
+    command.arg(format!("-p:Configuration={}", options.configuration.unwrap_or("Debug")));
+    if let Some(framework) = options.framework {
+        command.arg(format!("-p:TargetFramework={framework}"));
+    }
+    if let Some(platform) = options.platform {
+        command.arg(format!("-p:Platform={platform}"));
+    }
 }
 
 /// Read only properties of the exact project the user chose to debug.
@@ -527,6 +558,18 @@ pub async fn query_dotnet_launch_properties_with_configuration(
     configuration: Option<&str>,
     names: &[&str],
 ) -> Result<std::collections::BTreeMap<String, String>> {
+    let options = DotnetBuildOptions { framework, configuration, platform: None };
+    query_dotnet_launch_properties_with_options(input, root, cache_root, standalone, options, names).await
+}
+
+pub async fn query_dotnet_launch_properties_with_options(
+    input: &Path,
+    root: &Path,
+    cache_root: Option<&Path>,
+    standalone: bool,
+    options: DotnetBuildOptions<'_>,
+    names: &[&str],
+) -> Result<std::collections::BTreeMap<String, String>> {
     let input = input.canonicalize().context("The selected .NET launch source is missing")?;
     anyhow::ensure!(input.is_file() && input.starts_with(root.canonicalize()?),
         "The selected .NET launch source must be a file inside the project");
@@ -540,12 +583,10 @@ pub async fn query_dotnet_launch_properties_with_configuration(
     });
     let mut query = build_command("dotnet", dir, &env);
     query.arg(if standalone { "build" } else { "msbuild" }).arg(&input)
-        .arg("-nologo").arg(format!("-p:Configuration={}", configuration.unwrap_or("Debug")));
+        .arg("-nologo");
+    append_dotnet_selection_properties(&mut query, options);
     if standalone {
         query.arg("-p:PublishAot=false");
-    }
-    if let Some(framework) = framework {
-        query.arg(format!("-p:TargetFramework={framework}"));
     }
     // Two or more properties produce a JSON object. The extra property
     // ensures the output format stays the same for a single reference.
