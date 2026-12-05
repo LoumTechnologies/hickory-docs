@@ -198,6 +198,16 @@ pub enum Request {
         #[serde(default)]
         filters: Vec<String>,
     },
+    /// Assign to an expression in the observed paused frame.
+    SetExpression {
+        session: String,
+        expression: String,
+        value: String,
+        stop: u64,
+        thread: i64,
+        frame: i64,
+        request_id: String,
+    },
     /// Change a value in the running program.
     SetVariable {
         session: String,
@@ -240,6 +250,7 @@ impl Request {
             | Self::FunctionBreakpoints { session, .. }
             | Self::SetExceptionBreakpoints { session, .. }
             | Self::SetVariable { session, .. }
+            | Self::SetExpression { session, .. }
             | Self::Stop { session } => Some(session),
         }
     }

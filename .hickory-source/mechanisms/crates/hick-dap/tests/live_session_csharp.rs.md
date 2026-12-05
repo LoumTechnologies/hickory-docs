@@ -287,6 +287,10 @@ async fn a_breakpoint_on_a_csharp_document_line_stops_inside_the_assembly() {
     let updated = session.set_variable(container, "quantity", "9").await.unwrap();
     assert_eq!(updated.value, "9");
     assert_eq!(session.evaluate("quantity", Some(top.id), "watch").await.unwrap().value, "9");
+    assert!(session.capabilities().set_expression);
+    let assignment = session.set_expression(top.id, "quantity", "quantity + 2").await.unwrap();
+    assert_eq!(assignment.value, "11");
+    assert_eq!(session.evaluate("quantity", Some(top.id), "watch").await.unwrap().value, "11");
 
     // The promotion: netcoredbg sent a `breakpoint` event when the module
     // loaded, and the status the app reads has moved from pending to bound.

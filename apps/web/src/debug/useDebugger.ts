@@ -85,6 +85,7 @@ export interface DebugSession {
   valueHistory?:string[];
   valueNotice?:string|null;
   editVariable?: (id: string, value: string) => void;
+  setExpression?: (expression: string, value: string) => void;
   variableEditPending?: boolean;
   expandValue?:(id:string)=>void;
   collapseValue?:(id:string)=>void;
@@ -776,7 +777,7 @@ export function useDebuggerOver(client: DebugClient | null, docPath: string, ini
           if(event.about==='source'){adapterSource.failed(event.session,event.request_id,event.message);break;}
           if(!event.session&&pendingTest.current?.request===event.request_id)rejectTest(Error(event.message));
           if(event.about==='children'){if(valueTree.fail(event.request_id,event.message))refreshTree();break;}
-          if (event.about === "set_variable") {
+          if (event.about === "set_variable" || event.about === "set_expression") {
             if (variableEdit.current && event.request_id === variableEdit.current.id) {
               retireVariableEdit();
               setMessage(event.message);
@@ -1053,6 +1054,22 @@ export function useDebuggerOver(client: DebugClient | null, docPath: string, ini
   const jumpTo=useCallback((line:number)=>moveDebug('jump',line),[client,uri]);
   const runTo=useCallback((line:number,force?:boolean)=>moveDebug('run_to',line,force),[client,uri]);
   const refreshState=useCallback(()=>{const session=sessionRef.current;if(!client||!session||statusRef.current!=='unconfirmed'||refreshTicket.current)return;const request_id=crypto.randomUUID();refreshTicket.current=request_id;client.state(session,undefined,{request_id});setMessage('Reading an actual queued stop; the previous pause remains historical until confirmed.');},[client]);
+  const setExpression = useCallback((expression: string, value: string) => {
+    const scope = valueScope();
+    const target = expression.trim();
+    if (!client || !scope || !target || variableEdit.current || !capabilitiesRef.current?.set_expression) return;
+    const encoder = new TextEncoder();
+    if (encoder.encode(target).length > 4096 || encoder.encode(value).length > 16_384) {
+      setMessage("Use an expression up to 4 KiB and a value up to 16 KiB.");
+      return;
+    }
+    const request_id = crypto.randomUUID();
+    variableEdit.current = { ...scope, id: request_id, name: target };
+    setVariableEditPending(true);
+    client.setExpression(scope.session, target, value,
+      { stop: scope.stop, thread: scope.thread, frame: scope.frame, request_id });
+  }, [client, threadModel]);
+
   const editVariable = useCallback((id: string, value: string) => {
     const scope = valueScope(), node = valueTree.writable(id);
     if (!client || !scope || !node?.writableContainer || variableEdit.current ||
@@ -1199,7 +1216,7 @@ export function useDebuggerOver(client: DebugClient | null, docPath: string, ini
       launchNotices,breakpointRows:()=>currentRows(),capturedBreakpointIntents:capturedIntents,
       breakpointNotice:breakpointModel.notice(uri,sourceReadings.current.get(uri)??null,sessionRef.current,runHashes.current.get(uri)??null),
       breakpointIntentions:[...breakpointModel.archived.map(intent=>({...intent,historical:true})),...breakpointModel.sources().map(source=>({source,marks:breakpointModel.desired(source),namespace:breakpointModel.captured(source)?.reading.namespace??null,hash:breakpointModel.acceptedProof(source)?.hash??null,historical:false}))],
-      variableRoots:valueTree.roots(),valueNode:(id:string)=>valueTree.node(id),valueHistory:[...valueTree.historical],valueNotice:valueTree.notice,editVariable:capabilities?.set_variable?editVariable:undefined,variableEditPending,expandValue,collapseValue,closeValues,refreshState,positionSourceBound:primaryBound(),
+      variableRoots:valueTree.roots(),valueNode:(id:string)=>valueTree.node(id),valueHistory:[...valueTree.historical],valueNotice:valueTree.notice,setExpression:capabilities?.set_expression?setExpression:undefined,editVariable:capabilities?.set_variable?editVariable:undefined,variableEditPending,expandValue,collapseValue,closeValues,refreshState,positionSourceBound:primaryBound(),
       reading,
       status,
       message,
@@ -1251,7 +1268,7 @@ export function useDebuggerOver(client: DebugClient | null, docPath: string, ini
     [
       exception,readExceptionInfo,functionNames,functionPending,replaceFunctionBreakpoints,
       adapterSourceVersion,adapterSource,readAdapterSource,readSmartStep,chooseSmartStep,smartTargets,smartPending,
-      testEpoch,startSourceTest,cancelSourceTestStart,releaseSourceTest,launchNotices,treeRevision,editVariable,variableEditPending,expandValue,collapseValue,closeValues,refreshState,threadRevision,readThreads,selectThread,frameVariablesPending,frameVariablesMessage,stackMessage,historicalFrames,observationScope,captureFrame,
+      testEpoch,startSourceTest,cancelSourceTestStart,releaseSourceTest,launchNotices,treeRevision,editVariable,setExpression,variableEditPending,expandValue,collapseValue,closeValues,refreshState,threadRevision,readThreads,selectThread,frameVariablesPending,frameVariablesMessage,stackMessage,historicalFrames,observationScope,captureFrame,
       reading,
       status,
       message,

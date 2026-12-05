@@ -2739,6 +2739,7 @@ private class ConstructionDisclosure(val line: Int) {
     var runRequest by remember(buffer) { mutableLongStateOf(0) }
     var construction by remember(buffer, recordedConstruction) { mutableStateOf<ConstructionDisclosure?>(null) }
     var expression by remember(buffer) { mutableStateOf("") }
+    var expressionAssignment by remember(buffer, debug.sessionID) { mutableStateOf<String?>(null) }
     var condition by remember(buffer) { mutableStateOf("") }
     var functionName by remember(buffer, debug.sessionID) { mutableStateOf("") }
     var functionCondition by remember(buffer, debug.sessionID) { mutableStateOf("") }
@@ -3161,6 +3162,21 @@ private class ConstructionDisclosure(val line: Int) {
                                 }
                                 OutlinedTextField(value = expression, onValueChange = { expression = it }, label = { Text("Expression") })
                                 Row { TextButton(onClick = { debug.evaluate(expression) }) { Text("= Evaluate") }; TextButton(onClick = { debug.evaluate(expression, true) }) { Text("◉ Watch") } }
+                                if (debug.canSetExpression) {
+                                    val value = expressionAssignment
+                                    if (value == null) {
+                                        TextButton(enabled = expression.isNotBlank() && !debug.variableEditPending,
+                                            onClick = { expressionAssignment = "" }) { Text("Set expression value…") }
+                                    } else {
+                                        OutlinedTextField(value, { expressionAssignment = it.take(16_384) },
+                                            label = { Text("New value") })
+                                        Row {
+                                            TextButton(enabled = expression.isNotBlank() && !debug.variableEditPending,
+                                                onClick = { debug.setExpression(expression, value) }) { Text("Set expression value") }
+                                            TextButton(onClick = { expressionAssignment = null }) { Text("Cancel") }
+                                        }
+                                    }
+                                }
                                 if(debug.frameNotice.isNotEmpty())Text(debug.frameNotice,fontSize=12.sp)
                                 if(debug.adapterSourceRequired)Text("This frame requires adapter-owned source. Workspace positions and breakpoint mutations are not inferred from its filename.",fontSize=12.sp)
                                 WithDisabledReason(if (!(debug.framesCurrent)) "Pause again or refresh the current debugger stop." else null) { available -> TextButton(enabled = available,onClick={debug.readFrameVariables()}){Text("Read frame locals")} }

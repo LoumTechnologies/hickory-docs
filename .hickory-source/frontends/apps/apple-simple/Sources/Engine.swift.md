@@ -2126,7 +2126,7 @@ Session, launch, stopped generation, thread, selected frame and latest request i
             }
             if let pending=pendingSourceTest,event["request_id"] as? String==pendingLaunch?.id {pendingSourceTest=nil;pending.rejected(event["message"] as? String ?? "Test Debug admission refused.")}
             if ["breakpoints","source_breakpoints"].contains(event["about"] as? String ?? "") {guard let id=event["request_id"] as? String,let key=breakpointRequests.first(where:{$0.value.id==id})?.key else{return};breakpointRequests.removeValue(forKey:key);boundSources=[:];breakpointNotice="Breakpoint binding refused: "+(event["message"] as? String ?? "Provider could not bind current source.");return}
-            if event["about"] as? String == "set_variable" {
+            if ["set_variable", "set_expression"].contains(event["about"] as? String ?? "") {
                 if let held = variableEdit, event["request_id"] as? String == held.scope.id {
                     variableEdit = nil
                     message = event["message"] as? String ?? "The adapter refused the variable edit."
@@ -2191,10 +2191,34 @@ Read-only thread and local-variable requests retain separate tickets. New select
               let node = visibleVariableRows.first(where: { $0.id == id }),
               let container = node.writableContainer else { return }
         guard value.utf8.count <= 16_384 else { message = "Variable edit exceeds 16 KiB."; return }
+        sendValueEdit(sessionID, stop: stop, thread: thread, frame: frame, name: node.name,
+            body: ["op": "set_variable", "container": container, "name": node.name, "value": value])
+    }
+
+    var canSetExpression: Bool { canInspectFrame && selectedFrame != nil && capabilities["set_expression"] as? Bool == true }
+
+    func setExpression(_ expression: String, value: String) {
+        let target = expression.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard canSetExpression, variableEdit == nil, !target.isEmpty,
+              let sessionID, let stop = latestThreadStop, let thread = selectedThread, let frame = selectedFrame else { return }
+        guard target.utf8.count <= 4096, value.utf8.count <= 16_384 else {
+            message = "Use an expression up to 4 KiB and a value up to 16 KiB."
+            return
+        }
+        sendValueEdit(sessionID, stop: stop, thread: thread, frame: frame, name: target,
+            body: ["op": "set_expression", "expression": target, "value": value])
+    }
+
+    private func sendValueEdit(_ session: String, stop: UInt64, thread: Int64, frame: Int, name: String, body: [String: Any]) {
         let request = UUID().uuidString
-        variableEdit = (scope: NativeDebugEvaluation(id: request, stop: stop, thread: thread, frame: frame), name: node.name)
-        send(["op": "set_variable", "session": sessionID, "stop": stop, "thread": thread, "frame": frame,
-              "request_id": request, "container": container, "name": node.name, "value": value])
+        variableEdit = (scope: NativeDebugEvaluation(id: request, stop: stop, thread: thread, frame: frame), name: name)
+        var packet = body
+        packet["session"] = session
+        packet["stop"] = stop
+        packet["thread"] = thread
+        packet["frame"] = frame
+        packet["request_id"] = request
+        send(packet)
     }
     func toggleVariable(_ id:UUID){guard canInspectFrame,var node=variableNodes[id],node.reference>0 else{return};if node.expanded {node.expanded=false;variableNodes[id]=node;return};node.expanded=true;variableNodes[id]=node;if !node.children.isEmpty || node.notice=="No child variables reported."{return};if node.depth>=32 || variableNodes.count>=10000 {node.notice="Expansion display limit reached (32 levels / 10,000 variables).";variableNodes[id]=node;return};readChildren(id)}
     func readChildren(_ id:UUID){guard canInspectFrame,let sessionID,let stop=latestThreadStop,let thread=selectedThread,let frame=selectedFrame,var node=variableNodes[id],node.reference>0,!node.pending,node.depth<32,variableNodes.count<10000 else{return};let ticket=UUID().uuidString;node.pending=true;node.retryable=false;node.notice="";variableNodes[id]=node;expansions[ticket]=NativeDebugExpansion(request:NativeDebugEvaluation(id:ticket,stop:stop,thread:thread,frame:frame),node:id,reference:node.reference);send(["op":"children","session":sessionID,"stop":stop,"thread":thread,"frame":frame,"reference":node.reference,"request_id":ticket])}

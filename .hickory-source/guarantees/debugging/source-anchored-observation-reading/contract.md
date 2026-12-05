@@ -2527,7 +2527,7 @@ while line := sys.stdin.buffer.readline():
         print(json.dumps([command, args]), file=out)
     body = {}
     if command == "initialize":
-        body = {"supportsStepInTargetsRequest": True, "supportsConfigurationDoneRequest": True, "supportsExceptionInfoRequest": True, "supportsSetVariable": True}
+        body = {"supportsStepInTargetsRequest": True, "supportsConfigurationDoneRequest": True, "supportsExceptionInfoRequest": True, "supportsSetVariable": True, "supportsSetExpression": True}
     elif command == "exceptionInfo":
         assert args == {"threadId": 7}, args
         body = {"exceptionId": "FixtureError", "breakMode": "always", "details": {"message": "fixture failure"}}
@@ -2548,6 +2548,9 @@ while line := sys.stdin.buffer.readline():
     elif command == "scopes":
         assert args["frameId"] in (top, 0), args
         body = {"scopes": [{"name": "Locals", "variablesReference": 10}]}
+    elif command == "setExpression":
+        assert args == {"frameId": top, "expression": "marker", "value": "marker + 1"}, args
+        body = {"value": "84"}
     elif command == "setVariable":
         assert args == {"variablesReference": 10, "name": "marker", "value": "83"}, args
         body = {"value": "83"}
@@ -2700,6 +2703,17 @@ while line := sys.stdin.buffer.readline():
     let before = wire();
     event(&registry, root.path(), change(stop, 10, "marker"), "failed").await;
     assert_eq!(wire(), before, "the refreshed pause retires its previous writable values");
+    let observed = event(&registry, root.path(), request("state"), "stopped").await;
+    let assignment = |stop: Value| json!({
+        "op": "set_expression", "session": id, "stop": stop, "thread": 8,
+        "frame": observed["frames"][0]["id"], "request_id": "assign-expression",
+        "expression": "marker", "value": "marker + 1",
+    });
+    let before = wire();
+    event(&registry, root.path(), assignment(json!(stop)), "failed").await;
+    assert_eq!(wire(), before, "expression assignment requires the current observed frame");
+    let assigned = event(&registry, root.path(), assignment(observed["stop"].clone()), "variable_set").await;
+    assert_eq!(assigned["variable"]["value"], "84");
     assert!(registry.reap(&id).await);
 }
 </storycode:copy>

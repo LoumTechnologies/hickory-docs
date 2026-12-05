@@ -136,6 +136,7 @@ export interface DebugCapabilities {
   hit_conditional_breakpoints: boolean;
   log_points: boolean;
   set_variable: boolean;
+  set_expression?: boolean;
   /** Re-enter the current function from its first line. */
   restart_frame: boolean;
   step_in_targets: boolean;
@@ -464,6 +465,11 @@ export class DebugClient {
 
   setExceptionBreakpoints(session: string, filters: string[]) {
     this.send({ op: "exception_breakpoints", session, filters });
+  }
+
+  setExpression(session: string, expression: string, value: string,
+    scope: { stop: number; thread: number; frame: number; request_id: string }) {
+    this.send({ op: "set_expression", session, expression, value, ...scope });
   }
 
   setVariable(session: string, container: number, name: string, value: string,

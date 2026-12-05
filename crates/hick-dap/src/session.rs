@@ -64,6 +64,8 @@ pub struct Capabilities {
     pub hit_conditional_breakpoints: bool,
     pub log_points: bool,
     pub set_variable: bool,
+    #[serde(default)]
+    pub set_expression: bool,
     /// Drop frame — re-enter the current function from its first line. The
     /// honest 80% of "step back": it re-runs rather than rewinds, so side
     /// effects already performed stay performed.
@@ -102,6 +104,7 @@ impl Capabilities {
             hit_conditional_breakpoints: flag("supportsHitConditionalBreakpoints"),
             log_points: flag("supportsLogPoints"),
             set_variable: flag("supportsSetVariable"),
+            set_expression: flag("supportsSetExpression"),
             restart_frame: flag("supportsRestartFrame"),
             step_in_targets: flag("supportsStepInTargetsRequest"),
             goto_targets: flag("supportsGotoTargetsRequest"),
@@ -1546,6 +1549,23 @@ impl Session {
                 .get("variablesReference")
                 .and_then(Value::as_i64)
                 .unwrap_or(0),
+        })
+    }
+
+    /// Ask the adapter to assign to an expression in a reported frame.
+    pub async fn set_expression(&self, frame: i64, expression: &str, value: &str) -> Result<Variable> {
+        anyhow::ensure!(self.capabilities.set_expression, "This adapter does not support setting expression values");
+        anyhow::ensure!(!expression.trim().is_empty() && expression.len() <= 4096 && value.len() <= 16_384,
+            "Use an expression up to 4 KiB and a value up to 16 KiB");
+        let body = self.adapter.request("setExpression", json!({
+            "frameId": frame, "expression": expression, "value": value,
+        })).await?;
+        Ok(Variable {
+            name: expression.to_owned(),
+            value: body.get("value").and_then(Value::as_str).unwrap_or("").to_owned(),
+            type_name: body.get("type").and_then(Value::as_str).map(str::to_owned),
+            variables_reference: body.get("variablesReference").and_then(Value::as_i64).unwrap_or(0),
+            writable_container: None,
         })
     }
 

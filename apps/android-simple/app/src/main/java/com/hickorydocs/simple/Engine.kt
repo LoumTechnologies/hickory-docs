@@ -367,7 +367,8 @@ class NativeDebugger(private val engine: Engine, private val scope: CoroutineSco
     private var frameRequest:String?=null
     data class SmartStepTarget(val id: Long, val label: String)
     private var smartStepRequest: String? = null
-    private var variableEdit: NativeVariableRequest? = null
+    private data class ValueEdit(val scope: NativeDebugScope, val request: String, val name: String)
+    private var variableEdit: ValueEdit? = null
     var variableEditPending by mutableStateOf(false); private set
 
     private fun retireVariableEdit() {
@@ -900,8 +901,8 @@ class NativeDebugger(private val engine: Engine, private val scope: CoroutineSco
             }
             "variable_set" -> {
                 val edit = variableEdit ?: return
-                if (event.optional("request_id") != edit.request || !edit.node.scope.matches(event) ||
-                    event.optJSONObject("variable")?.opt("name") != edit.node.name) return
+                if (event.optional("request_id") != edit.request || !edit.scope.matches(event) ||
+                    event.optJSONObject("variable")?.opt("name") != edit.name) return
                 retireVariableEdit()
             }
             "exception_info" -> {
@@ -1022,7 +1023,7 @@ class NativeDebugger(private val engine: Engine, private val scope: CoroutineSco
                     }
                     return
                 }
-                if (event.optString("about") == "set_variable") {
+                if (event.optString("about") in listOf("set_variable", "set_expression")) {
                     val edit = variableEdit
                     if (edit != null && event.optional("request_id") == edit.request) {
                         retireVariableEdit()
@@ -1274,11 +1275,29 @@ class NativeDebugger(private val engine: Engine, private val scope: CoroutineSco
             message = "Variable edit exceeds 16 KiB."
             return
         }
+        sendValueEdit(node.scope, node.name, JSONObject().put("op", "set_variable")
+            .put("container", container).put("name", node.name).put("value", value))
+    }
+
+    val canSetExpression get() = capabilities.optBoolean("set_expression") && variableScope() != null
+
+    fun setExpression(expression: String, value: String) {
+        val scope = variableScope() ?: return
+        val target = expression.trim()
+        if (!canSetExpression || variableEditPending || target.isEmpty()) return
+        if (target.toByteArray(Charsets.UTF_8).size > 4096 || value.toByteArray(Charsets.UTF_8).size > 16_384) {
+            message = "Use an expression up to 4 KiB and a value up to 16 KiB."
+            return
+        }
+        sendValueEdit(scope, target, JSONObject().put("op", "set_expression")
+            .put("expression", target).put("value", value))
+    }
+
+    private fun sendValueEdit(scope: NativeDebugScope, name: String, body: JSONObject) {
         val id = UUID.randomUUID().toString()
-        variableEdit = NativeVariableRequest(node, id, inspection)
+        variableEdit = ValueEdit(scope, id, name)
         variableEditPending = true
-        send(node.scope.put(JSONObject().put("op", "set_variable").put("request_id", id)
-            .put("container", container).put("name", node.name).put("value", value)))
+        send(scope.put(body.put("request_id", id)))
     }
 
     fun expandVariable(node:NativeVariableNode,inspection:String){

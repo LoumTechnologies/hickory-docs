@@ -242,6 +242,28 @@ describe("the debugger, over the socket", () => {
     expect(hook.result.current.functionBreakpoints?.pending).toBe(false);
   });
 
+  it("assigns an expression only in the currently paused frame", async () => {
+    const { socket, hook } = open();
+    await settle(() => hook.result.current.start());
+    await settle(() => socket.deliver({
+      ...STARTED, capabilities: { ...STARTED.capabilities, set_expression: true },
+    }));
+    const initial = socket.sent.length;
+    await settle(() => hook.result.current.setExpression?.("quantity", "quantity + 1"));
+    expect(socket.sent).toHaveLength(initial);
+    await settle(() => socket.deliver(STOPPED));
+    await settle(() => hook.result.current.setExpression?.(" quantity ", "quantity + 1"));
+    const held = socket.sent.at(-1) as { request_id: string };
+    expect(held).toMatchObject({
+      op: "set_expression", stop: 1, thread: 1, frame: 2, expression: "quantity", value: "quantity + 1",
+    });
+    expect(hook.result.current.variableEditPending).toBe(true);
+    await settle(() => socket.deliver({
+      ...held, event: "variable_set", variable: { name: "quantity", value: "3" },
+    }));
+    expect(hook.result.current.variableEditPending).toBe(false);
+  });
+
   it("sends a variable edit with the reported container and current pause", async () => {
     const { socket, hook } = open();
     await settle(() => hook.result.current.start());

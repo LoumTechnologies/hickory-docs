@@ -2901,7 +2901,7 @@ The debugger popover keeps each function name with its condition and hit conditi
 
 Exception details are a separate read from the owning stopped thread. The popover keeps the readable stack while the request is pending, and changing the pause retires its receipt.
 
-Variable editing uses the writable container carried by a visible value row. The debugger sends the edit for the current paused frame, and the adapter’s subsequent observation supplies the refreshed values.
+Variable editing uses the writable container carried by a visible value row. Expression assignment takes the target and new value directly from the debugger popover and sends them only for the selected paused frame. The debugger sends the edit for the current paused frame, and the adapter’s subsequent observation supplies the refreshed values.
 
 <ui:copy id="simple-android-debug-rail">
 fun debugLineOffset(source: String, line: Int): Int? {
@@ -2982,6 +2982,7 @@ private class ConstructionDisclosure(val line: Int) {
     var runRequest by remember(buffer) { mutableLongStateOf(0) }
     var construction by remember(buffer, recordedConstruction) { mutableStateOf<ConstructionDisclosure?>(null) }
     var expression by remember(buffer) { mutableStateOf("") }
+    var expressionAssignment by remember(buffer, debug.sessionID) { mutableStateOf<String?>(null) }
     var condition by remember(buffer) { mutableStateOf("") }
     var functionName by remember(buffer, debug.sessionID) { mutableStateOf("") }
     var functionCondition by remember(buffer, debug.sessionID) { mutableStateOf("") }
@@ -3404,6 +3405,21 @@ private class ConstructionDisclosure(val line: Int) {
                                 }
                                 OutlinedTextField(value = expression, onValueChange = { expression = it }, label = { Text("Expression") })
                                 Row { TextButton(onClick = { debug.evaluate(expression) }) { Text("= Evaluate") }; TextButton(onClick = { debug.evaluate(expression, true) }) { Text("◉ Watch") } }
+                                if (debug.canSetExpression) {
+                                    val value = expressionAssignment
+                                    if (value == null) {
+                                        TextButton(enabled = expression.isNotBlank() && !debug.variableEditPending,
+                                            onClick = { expressionAssignment = "" }) { Text("Set expression value…") }
+                                    } else {
+                                        OutlinedTextField(value, { expressionAssignment = it.take(16_384) },
+                                            label = { Text("New value") })
+                                        Row {
+                                            TextButton(enabled = expression.isNotBlank() && !debug.variableEditPending,
+                                                onClick = { debug.setExpression(expression, value) }) { Text("Set expression value") }
+                                            TextButton(onClick = { expressionAssignment = null }) { Text("Cancel") }
+                                        }
+                                    }
+                                }
                                 if(debug.frameNotice.isNotEmpty())Text(debug.frameNotice,fontSize=12.sp)
                                 if(debug.adapterSourceRequired)Text("This frame requires adapter-owned source. Workspace positions and breakpoint mutations are not inferred from its filename.",fontSize=12.sp)
                                 WithDisabledReason(if (!(debug.framesCurrent)) "Pause again or refresh the current debugger stop." else null) { available -> TextButton(enabled = available,onClick={debug.readFrameVariables()}){Text("Read frame locals")} }

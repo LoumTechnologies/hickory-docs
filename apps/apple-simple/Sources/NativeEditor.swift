@@ -6469,6 +6469,8 @@ struct NativeDebugInspector: View, Identifiable {
     @State private var functionHit = ""
     @State private var editingVariable: UUID?
     @State private var variableDraft = ""
+    @State private var expressionAssignment = false
+    @State private var expressionValue = ""
     @State private var breakpointPage = 0
 
     var sourceCurrent: Bool { recordedDebug?.current() ?? true }
@@ -6698,6 +6700,19 @@ struct NativeDebugInspector: View, Identifiable {
                 if !debug.frameNotice.isEmpty {Text(debug.frameNotice).font(.caption).textSelection(.enabled)}
                 TextField("Expression", text: $expression)
                 HStack { Button("Evaluate", systemImage: "equal") { debug.evaluate(expression) }.disabled(reason: !debug.canEvaluate ? "Select a frame at the current debugger stop." : expression.isEmpty ? "Enter an expression to evaluate." : nil); Button("Watch", systemImage: "eye") { debug.evaluate(expression, watch: true) }.disabled(reason: !debug.canEvaluate ? "Select a frame at the current debugger stop." : expression.isEmpty ? "Enter an expression to evaluate." : nil) }
+                if debug.canSetExpression {
+                    if expressionAssignment {
+                        TextField("New value", text: $expressionValue)
+                        HStack {
+                            Button("Set expression value") { debug.setExpression(expression, value: expressionValue) }
+                                .disabled(debug.variableEditPending || expression.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                            Button("Cancel") { expressionAssignment = false }
+                        }
+                    } else {
+                        Button("Set expression value…") { expressionAssignment = true; expressionValue = "" }
+                            .disabled(debug.variableEditPending || expression.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    }
+                }
                 if !debug.evaluationNotice.isEmpty {Text(debug.evaluationNotice).font(.caption).textSelection(.enabled)}
                 ScrollView {
                     VStack(alignment: .leading, spacing: 4) {

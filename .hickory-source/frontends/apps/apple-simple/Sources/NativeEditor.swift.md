@@ -6490,7 +6490,7 @@ The debugger popover keeps each function name with its condition and hit conditi
 
 Exception details are a separate read from the owning stopped thread. The popover keeps the readable stack while the request is pending, and changing the pause retires its receipt.
 
-Variable editing uses the writable container carried by a visible value row. The debugger sends the edit for the current paused frame, and the adapter’s subsequent observation supplies the refreshed values.
+Variable editing uses the writable container carried by a visible value row. Expression assignment takes the target and new value directly from the debugger popover and sends them only for the selected paused frame. The debugger sends the edit for the current paused frame, and the adapter’s subsequent observation supplies the refreshed values.
 
 <ui:copy id="simple-apple-debug-rail">
 struct InlineCellControl: View {
@@ -6999,6 +6999,8 @@ struct NativeDebugInspector: View, Identifiable {
     @State private var functionHit = ""
     @State private var editingVariable: UUID?
     @State private var variableDraft = ""
+    @State private var expressionAssignment = false
+    @State private var expressionValue = ""
     @State private var breakpointPage = 0
 
     var sourceCurrent: Bool { recordedDebug?.current() ?? true }
@@ -7228,6 +7230,19 @@ struct NativeDebugInspector: View, Identifiable {
                 if !debug.frameNotice.isEmpty {Text(debug.frameNotice).font(.caption).textSelection(.enabled)}
                 TextField("Expression", text: $expression)
                 HStack { Button("Evaluate", systemImage: "equal") { debug.evaluate(expression) }.disabled(reason: !debug.canEvaluate ? "Select a frame at the current debugger stop." : expression.isEmpty ? "Enter an expression to evaluate." : nil); Button("Watch", systemImage: "eye") { debug.evaluate(expression, watch: true) }.disabled(reason: !debug.canEvaluate ? "Select a frame at the current debugger stop." : expression.isEmpty ? "Enter an expression to evaluate." : nil) }
+                if debug.canSetExpression {
+                    if expressionAssignment {
+                        TextField("New value", text: $expressionValue)
+                        HStack {
+                            Button("Set expression value") { debug.setExpression(expression, value: expressionValue) }
+                                .disabled(debug.variableEditPending || expression.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                            Button("Cancel") { expressionAssignment = false }
+                        }
+                    } else {
+                        Button("Set expression value…") { expressionAssignment = true; expressionValue = "" }
+                            .disabled(debug.variableEditPending || expression.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    }
+                }
                 if !debug.evaluationNotice.isEmpty {Text(debug.evaluationNotice).font(.caption).textSelection(.enabled)}
                 ScrollView {
                     VStack(alignment: .leading, spacing: 4) {

@@ -161,7 +161,7 @@ async fn handle_with(
     let request_id = match &request {
         Request::StartTest(value) => Some(value.request_id.clone()),
         Request::Source(value) => Some(value.request_id.clone()),
-        Request::Pause { request_id, .. } | Request::MuteBreakpoints { request_id, .. } | Request::SmartStep { request_id, .. } | Request::FunctionBreakpoints { request_id, .. } | Request::ExceptionInfo { request_id, .. } => Some(request_id.clone()),
+        Request::Pause { request_id, .. } | Request::MuteBreakpoints { request_id, .. } | Request::SmartStep { request_id, .. } | Request::FunctionBreakpoints { request_id, .. } | Request::ExceptionInfo { request_id, .. } | Request::SetExpression { request_id, .. } => Some(request_id.clone()),
         Request::Start { request_id, .. }
         | Request::Threads { request_id, .. }
         | Request::SelectThread { request_id, .. }
@@ -387,6 +387,7 @@ fn about_of(request: &Request) -> &'static str {
         Request::SetExceptionBreakpoints { .. } => "exception_breakpoints",
         Request::FunctionBreakpoints { .. } => "function_breakpoints",
         Request::SetVariable { .. } => "set_variable",
+        Request::SetExpression { .. } => "set_expression",
         Request::Stop { .. } => "stop",
     }
 }
@@ -1213,6 +1214,19 @@ async fn handle_inner(
                 variables,
             }])
         }
+        Request::SetExpression { session, expression, value, stop, thread, frame, request_id } => {
+            let scoped = |error| (Some(session.clone()), error);
+            let live = registry.get(&session).await.map_err(scoped)?;
+            observed_scope(&live, Some(stop), Some(thread), Some(&request_id)).await.map_err(scoped)?;
+            observed_frame(&live, stop, thread, Some(frame)).await.map_err(scoped)?;
+            let variable = live.session.set_expression(frame, &expression, &value).await.map_err(scoped)?;
+            let mut replies = vec![Response::VariableSet {
+                session: session.clone(), stop, thread, frame, request_id: Some(request_id), variable,
+            }];
+            replies.extend(position(root, &session, &live).await);
+            Ok(replies)
+        }
+
         Request::SetVariable {
             session,
             container,
@@ -1609,7 +1623,7 @@ pub fn describe() -> Value {
         "channel": CHANNEL_DEBUG,
         "requests": [
             "start", "start_test", "breakpoints", "state", "eval", "step", "pause", "mute_breakpoints", "jump", "run_to",
-            "children", "exception_breakpoints", "set_variable", "stop", "located", "threads", "select_thread", "smart_step", "function_breakpoints", "exception_info"
+            "children", "exception_breakpoints", "set_variable", "set_expression", "stop", "located", "threads", "select_thread", "smart_step", "function_breakpoints", "exception_info"
         ],
         "responses": [
             "started", "stopped", "breakpoints", "breakpoints_muted", "value", "children",

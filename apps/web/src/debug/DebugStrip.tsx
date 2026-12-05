@@ -206,6 +206,7 @@ export interface DebugStripProps {
   frames: Frame[];
   variables?:Variable[];
   editVariable?: (id: string, value: string) => void;
+  setExpression?: (expression: string, value: string) => void;
   variableEditPending?: boolean;
   variableRoots?:import('./DebugValueTree').DebugValueNode[];
   valueNode?:(id:string)=>import('./DebugValueTree').DebugValueNode|null;
@@ -315,6 +316,8 @@ export function DebugStrip(props: DebugStripProps) {
   }, [props.status]);
   const [targetLine,setTargetLine]=useState("1");
   const [functionName, setFunctionName] = useState("");
+  const [expressionTarget, setExpressionTarget] = useState("");
+  const [expressionValue, setExpressionValue] = useState("");
   const [functionCondition, setFunctionCondition] = useState("");
   const [functionHitCondition, setFunctionHitCondition] = useState("");
   const name = functionName.trim();
@@ -499,6 +502,17 @@ export function DebugStrip(props: DebugStripProps) {
       <span>{props.launchTarget ?? props.program ?? ""} · {statusWord(props.status, props.exitCode)}</span>
       {testChoice&&<section aria-label="Test debug process"><strong>{testChoice.candidateName} · {testChoice.selection.kind}</strong><p>Process-only debugger state: {props.sourceTest?.phase??props.status}. Collected test verdicts are unavailable.</p>{!['starting','running','paused','unconfirmed','stopping'].includes(props.status)&&<button type="button" onClick={props.releaseSourceTest}>Release retained test selection</button>}<p>Use Source tests to prepare a fresh Debug choice. This session does not restart as an ordinary program.</p></section>}
       {!over && <>
+      {paused && props.setExpression && props.selectedFrame !== null && (
+        <details>
+          <summary>Set expression value</summary>
+          <label>Target expression <input value={expressionTarget} maxLength={4096}
+            onChange={event => setExpressionTarget(event.target.value)} /></label>
+          <label>New value <input value={expressionValue} maxLength={16384}
+            onChange={event => setExpressionValue(event.target.value)} /></label>
+          <button type="button" disabled={props.threadSelecting || props.variableEditPending || !expressionTarget.trim()}
+            onClick={() => props.setExpression?.(expressionTarget, expressionValue)}>Set expression value</button>
+        </details>
+      )}
       {paused && props.exceptionInfo && (
         <section aria-label="Exception details">
           <button type="button" disabled={props.threadSelecting || props.exceptionInfo.pending}

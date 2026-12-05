@@ -1999,6 +1999,15 @@ class NativeDebugTest {
             val current = requests.size
             debug.editVariable(node, inspection, "42")
             assertEquals(current, requests.size)
+            debug.setExpression("value", "value + 1")
+            assertEquals(current, requests.size)
+            debug.capabilities.put("set_expression", true)
+            debug.setExpression("value", "value + 1")
+            val expression = requests.last()
+            assertEquals("set_expression", expression.getString("op"))
+            assertEquals(6, expression.getInt("stop"))
+            assertEquals("value", expression.getString("expression"))
+            assertEquals("value + 1", expression.getString("value"))
         }
     }
     @Test fun exceptionDetailsBelongToTheReportingPause() = kotlinx.coroutines.runBlocking {
