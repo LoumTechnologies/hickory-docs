@@ -1889,6 +1889,9 @@ class ParityTest {
 
 ## Exercise native launch validation and late events
 
+The disassembly witness sends an exact pause and frame identity, ignores a
+reply for a different frame, and rejects a late reply after the next stop.
+
 The module witness covers replies from a different session or request, retains
 the last reading on refresh failure, and clears it when the session ends.
 
@@ -2133,6 +2136,34 @@ class NativeDebugTest {
             assertTrue(debug.functionBreakpoints.isEmpty())
         }
     }
+    @Test fun disassemblyFollowsTheSelectedStoppedFrame() = kotlinx.coroutines.runBlocking {
+        threadDebugger { debug, requests ->
+            debug.capabilities.put("disassemble", true)
+            assertFalse(debug.canReadDisassembly)
+            debug.receive(threadStop(5, 10, 100))
+            debug.readDisassembly()
+            val sent = requests.last()
+            assertEquals("disassemble", sent.getString("op"))
+            assertEquals("ours", sent.getString("session"))
+            assertEquals(5L, sent.getLong("stop"))
+            assertEquals(10L, sent.getLong("thread"))
+            assertEquals(100L, sent.getLong("frame"))
+            val instructions = org.json.JSONArray().put(JSONObject().put("address", "0x42")
+                .put("instruction", "ret").put("bytes", "c3"))
+            fun reply(frame: Long) = JSONObject(sent.toString()).put("event", "disassembly")
+                .put("frame", frame).put("instructions", instructions)
+            debug.receive(reply(90))
+            assertTrue(debug.disassemblyPending)
+            assertNull(debug.disassembly)
+            debug.receive(reply(100))
+            assertEquals(listOf("0x42  c3  ret"), debug.disassembly)
+            debug.receive(threadStop(6, 10, 100))
+            debug.receive(reply(100))
+            assertNull(debug.disassembly)
+            assertFalse(debug.disassemblyPending)
+        }
+    }
+
     @Test fun moduleInventoryBelongsToTheActiveSession() = kotlinx.coroutines.runBlocking {
         threadDebugger { debug, requests ->
             debug.capabilities.put("module_inventory", true)

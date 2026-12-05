@@ -796,7 +796,7 @@ class NativeDebugger(private val engine: Engine, private val scope: CoroutineSco
         emitForTest?.let { it(request); return }
         if (socket?.send((byteArrayOf(3) + request.toString().toByteArray(Charsets.UTF_8)).toByteString()) != true) fail("Debugger command was not sent. Reconnect explicitly; it was not retried.")
     }
-    private fun retireThreads(forgetStop:Boolean=false){retireVariableEdit();retireExceptionRead();retireSmartStep();adapterSources.retire();variableTree.clear();threadReading=null;threadNotice="";threadBusy=false;threadRequest=null;selectingThread=null;pendingValues.clear();frameRequest=null;frameNotice="";framesCurrent=false;if(forgetStop){stoppedGeneration=null;stoppedThread=null;selectedFrame=null}}
+    private fun retireThreads(forgetStop:Boolean=false){retireDisassembly();retireVariableEdit();retireExceptionRead();retireSmartStep();adapterSources.retire();variableTree.clear();threadReading=null;threadNotice="";threadBusy=false;threadRequest=null;selectingThread=null;pendingValues.clear();frameRequest=null;frameNotice="";framesCurrent=false;if(forgetStop){stoppedGeneration=null;stoppedThread=null;selectedFrame=null}}
     private fun retireLaunch(){pauseRequest=null;supportsPause=false;resetSessionControls();sourceTestPreparing=false;val id=launchRequest;val doc=launchDocument;if(id!=null&&doc!=null){retiredLaunches[id]=doc;while(retiredLaunches.size>64)retiredLaunches.remove(retiredLaunches.keys.first())};launchRequest=null;launchDocument=null}
     private fun cleanupRetiredLaunch(event:JSONObject):Boolean {
         val request=event.optional("request_id") ?: return false
@@ -864,6 +864,7 @@ class NativeDebugger(private val engine: Engine, private val scope: CoroutineSco
                 val stop=debugStop(event.opt("stop"));val thread=debugInteger(event.opt("thread"));val previous=stoppedGeneration
                 if(previous!=null&&(stop==null||java.math.BigInteger(stop)<java.math.BigInteger(previous)||(stop==previous&&status!="paused")))return
                 pauseRequest = null
+                retireDisassembly()
                 retireSmartStep()
                 retireExceptionRead()
                 retireVariableEdit()
@@ -904,6 +905,27 @@ class NativeDebugger(private val engine: Engine, private val scope: CoroutineSco
                 if (event.optional("request_id") != edit.request || !edit.scope.matches(event) ||
                     event.optJSONObject("variable")?.opt("name") != edit.name) return
                 retireVariableEdit()
+            }
+            "disassembly" -> {
+                val request = disassemblyRequest ?: return
+                if (event.optional("request_id") != request.id || request.scope != variableScope() ||
+                    !request.scope.matches(event)) return
+                disassemblyRequest = null
+                val rows = runCatching {
+                    val payload = event.getJSONArray("instructions")
+                    require(payload.length() <= 48)
+                    (0 until payload.length()).map { index ->
+                        val row = payload.getJSONObject(index)
+                        val address = row.get("address") as String
+                        val instruction = row.get("instruction") as String
+                        val details = listOf("bytes", "symbol").mapNotNull { key ->
+                            if (row.isNull(key)) null else row.get(key) as String
+                        }
+                        (listOf(address) + details + instruction).joinToString("  ")
+                    }
+                }.getOrNull()
+                disassembly = rows
+                disassemblyNotice = if (rows == null) "The adapter returned invalid instructions." else ""
             }
             "exception_info" -> {
                 val request = exceptionRequest ?: return
@@ -1007,6 +1029,15 @@ class NativeDebugger(private val engine: Engine, private val scope: CoroutineSco
                 }
             }
             "failed" -> {
+                if (event.optString("about") == "disassemble") {
+                    val request = disassemblyRequest
+                    if (request != null && event.optional("request_id") == request.id &&
+                        request.scope == variableScope()) {
+                        disassemblyRequest = null
+                        disassemblyNotice = event.optString("message", "Could not read disassembly.")
+                    }
+                    return
+                }
                 if (event.optString("about") == "modules") {
                     if (modulesRequest != null && event.optional("request_id") == modulesRequest) {
                         modulesRequest = null
@@ -1100,12 +1131,37 @@ class NativeDebugger(private val engine: Engine, private val scope: CoroutineSco
     fun selectThread(reading:NativeThreadReading,thread:Long) {
         if(threadBusy||status!="paused"||threadReading!==reading||reading.session!=sessionID||reading.stop!=stoppedGeneration||reading.selected!=stoppedThread||reading.threads.none{it.id==thread}){threadNotice="Thread selection changed. Read the current thread list and choose again.";return}
         if(thread==reading.selected)return
+        retireDisassembly()
         retireVariableEdit()
         retireExceptionRead()
         retireSmartStep()
         adapterSources.retire("Thread selection requested; captured adapter source is historical.");variableTree.clear();val request=UUID.randomUUID().toString();threadRequest=request;selectingThread=thread;threadBusy=true;threadNotice="Reading the selected thread's paused stack…"
         send(JSONObject().put("op","select_thread").put("session",reading.session).put("thread",thread).put("stop",java.math.BigInteger(reading.stop)).put("request_id",request))
     }
+    private data class DisassemblyRequest(val id: String, val scope: NativeDebugScope)
+    private var disassemblyRequest by mutableStateOf<DisassemblyRequest?>(null)
+    val disassemblyPending get() = disassemblyRequest != null
+    var disassembly by mutableStateOf<List<String>?>(null); private set
+    var disassemblyNotice by mutableStateOf(""); private set
+    val canReadDisassembly get() = capabilities.opt("disassemble") == true && variableScope() != null
+
+    private fun retireDisassembly() {
+        disassemblyRequest = null
+        disassembly = null
+        disassemblyNotice = ""
+    }
+
+    fun readDisassembly() {
+        if (!canReadDisassembly || disassemblyPending) return
+        val scope = variableScope() ?: return
+        retireDisassembly()
+        val request = UUID.randomUUID().toString()
+        disassemblyRequest = DisassemblyRequest(request, scope)
+        send(JSONObject().put("op", "disassemble").put("session", scope.session)
+            .put("stop", java.math.BigInteger(scope.stop)).put("thread", scope.thread)
+            .put("frame", scope.frame).put("request_id", request))
+    }
+
     private var modulesRequest by mutableStateOf<String?>(null)
     val modulesPending get() = modulesRequest != null
     var moduleInventory by mutableStateOf<NativeModuleInventory?>(null); private set
@@ -1279,6 +1335,7 @@ class NativeDebugger(private val engine: Engine, private val scope: CoroutineSco
     fun select(frame: JSONObject) {
         if(selectingThread!=null){message="Wait for the selected thread's paused stack before choosing a frame.";return}
         if(status!="paused"||!framesCurrent||frames.none{it===frame}){message="Frame observation changed. Select a frame from the current paused stack.";return}
+        retireDisassembly()
         retireVariableEdit()
         retireSmartStep()
         adapterSources.retire("Frame selection changed; captured adapter source is historical.")

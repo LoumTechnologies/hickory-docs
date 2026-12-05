@@ -7204,6 +7204,18 @@ struct NativeDebugInspector: View, Identifiable {
             NativeAdapterSourceView(debug:debug,inspection:adapterInspection)
             if showsSession, debug.status == "paused" {
                 threadControls
+                if debug.canReadDisassembly {
+                    Button(debug.disassemblyPending ? "Reading instructions…" : "Read disassembly") {
+                        debug.readDisassembly()
+                    }.disabled(debug.disassemblyPending)
+                    if !debug.disassemblyNotice.isEmpty {
+                        Text(debug.disassemblyNotice).font(.caption).textSelection(.enabled)
+                    }
+                    if let rows = debug.disassembly {
+                        Text(rows.isEmpty ? "No instructions reported." : rows.joined(separator: "\n"))
+                            .font(.system(.caption, design: .monospaced)).textSelection(.enabled)
+                    }
+                }
                 if debug.canReadException {
                     Button(debug.exceptionPending ? "Reading exception…" : "Read exception details") {
                         debug.readExceptionDetails()

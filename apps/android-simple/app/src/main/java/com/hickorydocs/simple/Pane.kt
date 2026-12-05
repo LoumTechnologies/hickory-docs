@@ -3050,6 +3050,19 @@ private class ConstructionDisclosure(val line: Int) {
                                     }
                                 }
                             }
+                            if (debug.canReadDisassembly) {
+                                TextButton(enabled = !debug.disassemblyPending, onClick = { debug.readDisassembly() }) {
+                                    Text(if (debug.disassemblyPending) "Reading instructions…" else "Read disassembly")
+                                }
+                                if (debug.disassemblyNotice.isNotEmpty()) Text(debug.disassemblyNotice, fontSize = 12.sp)
+                                debug.disassembly?.let { rows ->
+                                    if (rows.isEmpty()) Text("No instructions reported.", fontSize = 12.sp)
+                                    else androidx.compose.foundation.text.selection.SelectionContainer {
+                                        Text(rows.joinToString("\n"), fontSize = 12.sp,
+                                            fontFamily = androidx.compose.ui.text.font.FontFamily.Monospace)
+                                    }
+                                }
+                            }
                             if (debug.canReadException) {
                                 TextButton(enabled = !debug.exceptionPending, onClick = { debug.readExceptionDetails() }) {
                                     Text(if (debug.exceptionPending) "Reading exception…" else "Read exception details")

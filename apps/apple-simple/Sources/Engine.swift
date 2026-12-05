@@ -1115,6 +1115,19 @@ struct NativeSmartStepTarget: Identifiable, Equatable {
     let label: String
     let request: String
 }
+private struct NativeDisassembly: Decodable {
+    struct Instruction: Decodable {
+        let address: String
+        let instruction: String
+        let bytes: String?
+        let symbol: String?
+
+        var display: String { [address, bytes, symbol, instruction].compactMap { $0 }.joined(separator: "  ") }
+    }
+
+    let instructions: [Instruction]
+}
+
 struct NativeLoadedModule: Decodable {
     let name: String
     let path: String?
@@ -1865,10 +1878,11 @@ private struct NativeDebugFrameVariables:Decodable {
             receiveBreakpointReceipt(event,path:owner)
             if stopPending { stopPending = false; stop() }
         case "stopped":
-            guard let bytes=try? JSONSerialization.data(withJSONObject:event),let pause=try? JSONDecoder().decode(NativeDebugThreadPause.self,from:bytes) else{adapterSources.retire("Stopped identity is unavailable. Captured adapter text is historical.");clearVariableTree();pauseIdentityKnown=false;stackNotice="Stopped response has no valid integer thread/stop identity. Earlier frames are historical; refresh through a current engine.";threadNotice=stackNotice;values=[:];evaluations=[:];frameRequest=nil;frameBusy=false;frameVariablesCurrent=false;threadRequest=nil;threadBusy=false;return}
+            guard let bytes=try? JSONSerialization.data(withJSONObject:event),let pause=try? JSONDecoder().decode(NativeDebugThreadPause.self,from:bytes) else{retireDisassembly();adapterSources.retire("Stopped identity is unavailable. Captured adapter text is historical.");clearVariableTree();pauseIdentityKnown=false;stackNotice="Stopped response has no valid integer thread/stop identity. Earlier frames are historical; refresh through a current engine.";threadNotice=stackNotice;values=[:];evaluations=[:];frameRequest=nil;frameBusy=false;frameVariablesCurrent=false;threadRequest=nil;threadBusy=false;return}
             guard status != "stopping" else{return}
             if let latestThreadStop {guard pause.stop>=latestThreadStop,!["running","unconfirmed"].contains(status) || pause.stop>latestThreadStop else{return}}
             pauseRequest = nil
+            retireDisassembly()
             retireSmartStep()
             retireExceptionRead()
             exceptionStop = event["exception_stop"] as? Bool == true
@@ -1906,6 +1920,20 @@ private struct NativeDebugFrameVariables:Decodable {
                   let variable = event["variable"] as? [String: Any],
                   exactUTF8(variable["name"] as? String, held.name) else { return }
             variableEdit = nil
+        case "disassembly":
+            guard let request = disassemblyRequest, scopeCurrent(request),
+                  event["request_id"] as? String == request.id,
+                  let bytes = try? JSONSerialization.data(withJSONObject: event),
+                  let pause = try? JSONDecoder().decode(NativeDebugThreadPause.self, from: bytes),
+                  pause.stop == request.stop, pause.thread == request.thread,
+                  nativeDebugID(event["frame"]) == request.frame else { return }
+            disassemblyRequest = nil
+            let rows = try? JSONDecoder().decode(NativeDisassembly.self, from: bytes)
+            guard let rows, rows.instructions.count <= 48 else {
+                disassemblyNotice = "The adapter returned invalid instructions."
+                return
+            }
+            disassembly = rows.instructions.map(\.display)
         case "exception_info":
             guard canReadException, let request = exceptionRequest, event["request_id"] as? String == request,
                   let bytes = try? JSONSerialization.data(withJSONObject: event),
@@ -1970,6 +1998,14 @@ private struct NativeDebugFrameVariables:Decodable {
                 launch(restart, restarting: true, functions: functions)
             }
         case "failed":
+            if event["about"] as? String == "disassemble" {
+                if let request = disassemblyRequest, scopeCurrent(request),
+                   event["request_id"] as? String == request.id {
+                    disassemblyRequest = nil
+                    disassemblyNotice = event["message"] as? String ?? "Could not read disassembly."
+                }
+                return
+            }
             if event["about"] as? String == "modules" {
                 if let request = modulesRequest, event["request_id"] as? String == request {
                     modulesRequest = nil
@@ -2093,10 +2129,10 @@ private struct NativeDebugFrameVariables:Decodable {
         guard let children=event["variables"] as? [[String:Any]],children.count<=10000-variableNodes.count,children.allSatisfy({$0["name"] is String && $0["value"] is String && ($0["variables_reference"]==nil || nativeDebugID($0["variables_reference"]).map{$0>=0}==true)}) else{node.notice="Expansion is malformed or exceeds the 10,000-variable display limit.";variableNodes[node.id]=node;return}
         for value in children {let child=variableNode(value,depth:node.depth+1);variableNodes[child.id]=child;node.children.append(child.id)};node.notice=children.isEmpty ? "No child variables reported.":"";variableNodes[node.id]=node
     }
-    private func resetThreads() {exceptionStop=false;retireExceptionRead();retireSmartStep();adapterSources.retire();
+    private func resetThreads() {retireDisassembly();exceptionStop=false;retireExceptionRead();retireSmartStep();adapterSources.retire();
         pauseUnconfirmed=false;clearVariableTree();threads=[];threadStop=nil;selectedThread=nil;threadRequest=nil;threadBusy=false;refreshingPause=false;threadNotice="";pauseIdentityKnown=false;latestThreadStop=nil;threadSnapshot=UUID();frameSnapshot=UUID();evaluations=[:];evaluationNotice="";frameRequest=nil;frameBusy=false;frameVariablesCurrent=false;frameNotice="";stackNotice="";threadPage=0
     }
-    private func retireThreadChoices() {retireExceptionRead();retireSmartStep();adapterSources.retire();
+    private func retireThreadChoices() {retireDisassembly();retireExceptionRead();retireSmartStep();adapterSources.retire();
         clearVariableTree();threads=[];threadStop=nil;threadRequest=nil;threadBusy=false;refreshingPause=false;threadSnapshot=UUID();frameSnapshot=UUID();evaluations=[:];evaluationNotice="";frameRequest=nil;frameBusy=false;frameVariablesCurrent=false;frameNotice="";stackNotice="";threadPage=0
     }
     private func admitThreadPause(_ pause:NativeDebugThreadPause?) {
@@ -2144,6 +2180,7 @@ private struct NativeDebugFrameVariables:Decodable {
     func selectThread(_ thread:Int64,snapshot:UUID) {
         guard canSelectThreads,let sessionID,let stop=threadStop,snapshot==threadSnapshot,threads.contains(where:{$0.id==thread}) else{threadNotice="Thread choices changed. Read the current stopped threads again.";return}
         guard thread != selectedThread else{return}
+        retireDisassembly()
         variableEdit = nil
         retireExceptionRead()
         retireSmartStep()
@@ -2231,6 +2268,30 @@ private struct NativeDebugFrameVariables:Decodable {
         let id=UUID().uuidString;breakpointRequests[key]=NativeDebugBreakpointRequest(id:id,source:text)
         var request:[String:Any]=["op":exactUTF8(path,owner) ? "breakpoints":"source_breakpoints","session":sessionID,"breakpoints":launchBreakpointIntents(path),"source_hash":nativeSourceHash(text),"request_id":id];if !exactUTF8(path,owner){request["source"]=nativeDebugURI(path)};send(request)
     }
+    private var disassemblyRequest: NativeDebugEvaluation?
+    var disassemblyPending: Bool { disassemblyRequest != nil }
+    private(set) var disassembly: [String]?
+    private(set) var disassemblyNotice = ""
+    var canReadDisassembly: Bool {
+        canInspectFrame && selectedFrame != nil && capabilities["disassemble"] as? Bool == true
+    }
+
+    private func retireDisassembly() {
+        disassemblyRequest = nil
+        disassembly = nil
+        disassemblyNotice = ""
+    }
+
+    func readDisassembly() {
+        guard canReadDisassembly, !disassemblyPending, let sessionID,
+              let stop = latestThreadStop, let thread = selectedThread, let frame = selectedFrame else { return }
+        retireDisassembly()
+        let request = UUID().uuidString
+        disassemblyRequest = NativeDebugEvaluation(id: request, stop: stop, thread: thread, frame: frame)
+        send(["op": "disassemble", "session": sessionID, "stop": stop, "thread": thread,
+              "frame": frame, "request_id": request])
+    }
+
     private var modulesRequest: String?
     var modulesPending: Bool { modulesRequest != nil }
     private(set) var moduleInventory: NativeModuleInventory?
@@ -2381,6 +2442,7 @@ private struct NativeDebugFrameVariables:Decodable {
     }
     func select(_ frame:[String:Any],snapshot:UUID?=nil) {
         guard status=="paused",snapshot==nil || snapshot==frameSnapshot,let id=nativeDebugID(frame["id"]),frames.contains(where:{nativeDebugID($0["id"])==id}),threadRequest?.thread==nil,!refreshingPause,stackNotice.isEmpty else{return}
+        retireDisassembly()
         retireSmartStep()
         adapterSources.retire();clearVariableTree();selectedFrame=id;evaluations=[:];evaluationNotice="";frameRequest=nil;frameBusy=false;frameVariablesCurrent=false
         variables = selectedFrame == nativeDebugID(frames.first?["id"]) ? topVariables : []; values = [:]
