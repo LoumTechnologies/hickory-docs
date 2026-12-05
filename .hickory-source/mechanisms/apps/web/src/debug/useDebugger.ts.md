@@ -179,7 +179,7 @@ export interface DebugSession {
    */
   setBreakpointCondition(
     line: number,
-    patch: { condition?: string; hit_condition?: string; log_message?: string },
+    patch: { condition?: string; hit_condition?: string; log_message?: string; enabled?: boolean },
   ): void;
   selectFrame(id: number): void;
   evaluate(expression: string, context?: "hover" | "watch" | "repl"): void;
@@ -213,6 +213,7 @@ The adapter never reports a condition back, so it cannot come from
  */
 export interface HeldBreakpoint extends BreakpointStatus {
   requested_line?:number;
+  enabled?: boolean;
   /** Stop only when this is true, in the debuggee's own language. */
   condition?: string;
   /** Stop only on the Nth hit — the adapter's own syntax. */
@@ -269,12 +270,12 @@ Keep requested source lines independent of the adapter’s bound display positio
 
 <storycode:copy id="f-597e991b795b-onTheWire">
 /**
- * The wire form: only what was actually set, so an adapter is never handed
- * an empty condition string to parse.
+ * Retain the user's breakpoint options across source and view boundaries.
  */
-function onTheWire(breakpoints: HeldBreakpoint[]): DebugBreakpoint[] {
+function breakpointIntents(breakpoints: HeldBreakpoint[]): DebugBreakpoint[] {
   return breakpoints.map((breakpoint) => ({
     line: breakpoint.requested_line??breakpoint.line,
+    ...(breakpoint.enabled === false ? { enabled: false } : {}),
     ...(breakpoint.condition ? { condition: breakpoint.condition } : {}),
     ...(breakpoint.hit_condition ? { hit_condition: breakpoint.hit_condition } : {}),
     ...(breakpoint.log_message ? { log_message: breakpoint.log_message } : {}),
@@ -837,7 +838,7 @@ export function useDebuggerOver(client: DebugClient | null, docPath: string, ini
     const held=currentRows().find(row=>row.line===line),requested=held?.requested_line??line;
     editIntent(uri,marks=>marks.some(mark=>mark.line===requested)?marks.filter(mark=>mark.line!==requested):[...marks,{line:requested}]);
   },[client,uri]);
-  const setSourceBreakpoints=useCallback((source:string,next:HeldBreakpoint[])=>editIntent(source,()=>onTheWire(next)),[client,uri]);
+  const setSourceBreakpoints=useCallback((source:string,next:HeldBreakpoint[])=>editIntent(source,()=>breakpointIntents(next)),[client,uri]);
 
   const toggleExceptionFilter = useCallback(
     (id: string) => {
@@ -859,13 +860,13 @@ export function useDebuggerOver(client: DebugClient | null, docPath: string, ini
     [client],
   );
 
-  const setBreakpointCondition=useCallback((line:number,patch:{condition?:string;hit_condition?:string;log_message?:string})=>{
+  const setBreakpointCondition=useCallback((line:number,patch:{condition?:string;hit_condition?:string;log_message?:string;enabled?:boolean})=>{
     const held=currentRows().find(row=>row.line===line),requested=held?.requested_line??line;
     editIntent(uri,marks=>marks.map(mark=>mark.line===requested?{...mark,...patch}:mark));
   },[client,uri]);
   const replaceBreakpoints=useCallback((next:HeldBreakpoint[],provenance?:string)=>{
-    breakpointModel.unknown(uri,onTheWire(next));repaintBreakpoints();if(!provenance)return;
-    try{const reading=readSource(uri);void Promise.resolve(reading).then(value=>{if(!ownerMounted.current)return;breakpointModel.preferences(uri,value,onTheWire(next),provenance);repaintBreakpoints();}).catch(error=>setMessage(error instanceof Error?error.message:String(error)));}catch(error){setMessage(error instanceof Error?error.message:String(error));}
+    breakpointModel.unknown(uri,breakpointIntents(next));repaintBreakpoints();if(!provenance)return;
+    try{const reading=readSource(uri);void Promise.resolve(reading).then(value=>{if(!ownerMounted.current)return;breakpointModel.preferences(uri,value,breakpointIntents(next),provenance);repaintBreakpoints();}).catch(error=>setMessage(error instanceof Error?error.message:String(error)));}catch(error){setMessage(error instanceof Error?error.message:String(error));}
   },[uri]);
 
   const launchProfile = useRef<import("./launchProfiles").LaunchSelection>();
@@ -883,7 +884,7 @@ export function useDebuggerOver(client: DebugClient | null, docPath: string, ini
     const previous=sessionRef.current,request_id=launches.begin(),lifetime=ownerLifetime.current;launchContext.current=selection??launchContext.current;launchProfile.current=profile??(selection!==undefined?undefined:launchProfile.current);
     if(test){testContext.current=null;testIntent.current=test.prepared;test.request=request_id;pendingTest.current=test;launchContext.current='new';launchProfile.current=undefined;}
     const context=launchContext.current,chosen=launchProfile.current;threadModel.clear();retireObservationScope();retireFrameRead();retireEvaluations();valueTree.retire();refreshTree();refreshThreads();holdStatus('starting');clearFailure();setProgram(program??null);setLaunchTarget(test?.prepared.plan.name??chosen?.name??null);
-    for(const [source,marks] of Object.entries(sources))if(source!==uri)breakpointModel.unknown(source,onTheWire(marks));
+    for(const [source,marks] of Object.entries(sources))if(source!==uri)breakpointModel.unknown(source,breakpointIntents(marks));
     const candidates=new Set([...breakpointModel.sources(),...Object.keys(origins)]);candidates.delete(uri);
     let primary:DebugSourceReading|Promise<DebugSourceReading>;const additional=new Map<string,DebugSourceReading|Promise<DebugSourceReading>>();
     try{primary=readSource(uri);for(const source of candidates){const known=origins[source]??breakpointModel.captured(source);if(known&&(known.reading.current()||known.reading.provenance))additional.set(source,readSource(source));}}catch(error){launches.retire();holdStatus('failed');setMessage(error instanceof Error?error.message:String(error));rejectTest(error instanceof Error?error:Error(String(error)));return;}
@@ -1384,6 +1385,28 @@ describe("the debugger, over the socket", () => {
     await settle(() => socket.deliver({ event: "ended", session: "dbg-0" }));
     expect(hook.result.current.status).toBe("idle");
     expect(socket.sent.filter(item => (item as { op: string }).op === "start")).toHaveLength(1);
+  });
+
+  it("keeps a disabled breakpoint and restores its options when re-enabled", async () => {
+    const { socket, hook } = open();
+    await settle(() => hook.result.current.toggleBreakpoint(25));
+    await settle(() => hook.result.current.setBreakpointCondition(25, { condition: "x > 1", hit_condition: "> 5", log_message: "value {x}" }));
+    await settle(() => hook.result.current.start());
+    await settle(() => socket.deliver(STARTED));
+
+    await settle(() => hook.result.current.setBreakpointCondition(25, { enabled: false }));
+    expect(socket.sent.at(-1)).toMatchObject({ op: "breakpoints", breakpoints: [] });
+    await settle(() => socket.deliver({ event: "breakpoints", session: "dbg-0", breakpoints: [] }));
+    expect(hook.result.current.breakpoints).toMatchObject([{ line: 25, enabled: false, condition: "x > 1" }]);
+
+    await settle(() => socket.deliver({ event: "finished", session: "dbg-0" }));
+    await settle(() => hook.result.current.start());
+    expect(socket.sent.at(-1)).toMatchObject({ op: "start", breakpoints: [] });
+    await settle(() => socket.deliver({ ...STARTED, session: "dbg-1", breakpoints: [] }));
+    await settle(() => hook.result.current.setBreakpointCondition(25, { enabled: true }));
+    expect(socket.sent.at(-1)).toMatchObject({ op: "breakpoints", breakpoints: [
+      { line: 25, condition: "x > 1", hit_condition: "> 5", log_message: "value {x}" },
+    ] });
   });
 
   it("leaves 'starting' when the engine answers", async () => {

@@ -47,6 +47,7 @@ export interface BreakpointMark {
   state: BindState;
   /** True when anything below is set: drawn as a diamond, not a dot. */
   conditional: boolean;
+  enabled?: boolean;
   /** Why it could not bind, or why it is not confirmed yet, shown on hover. */
   message?: string;
   /** Stop only when this is true, in the debuggee's own language. */
@@ -65,6 +66,7 @@ export interface BreakpointMark {
  * string and answers the question where it is asked.
  */
 export function breakpointTip(mark: BreakpointMark): string {
+  if (mark.enabled === false) return mark.message ? `Disabled in editor · ${mark.message}` : "Disabled breakpoint";
   if (mark.message) return mark.message;
   const parts: string[] = [];
   if (mark.logMessage) parts.push(`Logs ${JSON.stringify(mark.logMessage)} and continues`);
@@ -140,6 +142,7 @@ export function debugStateEffects(session: {
   breakpoints: readonly {
     line: number;
     state: BindState;
+    enabled?: boolean;
     message?: string;
     condition?: string;
     hit_condition?: string;
@@ -163,6 +166,7 @@ export function debugStateEffects(session: {
         ),
         message: breakpoint.message,
         condition: breakpoint.condition,
+        enabled: breakpoint.enabled,
         hitCondition: breakpoint.hit_condition,
         logMessage: breakpoint.log_message,
       })),
@@ -293,6 +297,7 @@ function dotElement(mark: BreakpointMark): HTMLElement {
   // The reason, on the thing it is about. Without this, an unbindable
   // breakpoint is a mystery rather than a message — and with it, the message
   // needs to be nowhere else.
+  if (mark.enabled === false) dot.style.opacity = "0.28";
   dot.dataset.tip = breakpointTip(mark);
   return dot;
 }
@@ -674,7 +679,7 @@ export interface DebugEditorOptions {
    */
   onSetBreakpointCondition?: (
     line: number,
-    patch: { condition?: string; hit_condition?: string; log_message?: string },
+    patch: { condition?: string; hit_condition?: string; log_message?: string; enabled?: boolean },
   ) => void;
 }
 
@@ -691,7 +696,7 @@ export function openBreakpointEditor(
   mark: BreakpointMark,
   onSet: (
     line: number,
-    patch: { condition?: string; hit_condition?: string; log_message?: string },
+    patch: { condition?: string; hit_condition?: string; log_message?: string; enabled?: boolean },
   ) => void,
 ): void {
   showBreakpointForm(view, mark, onSet, () => view.state.field(breakpointField, false)?.find(item => item.line === mark.line));

@@ -38,6 +38,15 @@ it("shares actual drafts and native/agent apply while allowing the new breakpoin
   expect(set).toHaveBeenLastCalledWith(1, { condition: "native condition", hit_condition: "", log_message: "" });
   expect(current.state.doc.toString()).toBe("value = 1\nprint(value)\n");
 });
+it("disables a breakpoint from the gutter without clearing its condition", async () => {
+  const { current, run, set } = await setup();
+  current.dispatch({ effects: setBreakpointMarks.of([{ line: 0, state: "bound", conditional: true, condition: "value > 2" }]) });
+  await run("Open gutter breakpoint condition editor", { line: 1 });
+  const enabled = current.dom.querySelector<HTMLInputElement>(".cm-bp-editor input[type=checkbox]")!;
+  expect(enabled.checked).toBe(true);
+  await act(async () => { fireEvent.click(enabled); fireEvent.keyDown(enabled, { key: "Enter" }); });
+  expect(set).toHaveBeenCalledWith(0, { condition: "value > 2", hit_condition: "", log_message: "", enabled: false });
+});
 it("preserves another focused field and refuses stale native/agent application after source or target replacement", async () => {
   const { current, registry, actions, run, set } = await setup();
   const external = document.body.appendChild(document.createElement("input")); external.focus();

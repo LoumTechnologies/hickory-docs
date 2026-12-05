@@ -142,6 +142,28 @@ describe("the debugger, over the socket", () => {
     expect(socket.sent.filter(item => (item as { op: string }).op === "start")).toHaveLength(1);
   });
 
+  it("keeps a disabled breakpoint and restores its options when re-enabled", async () => {
+    const { socket, hook } = open();
+    await settle(() => hook.result.current.toggleBreakpoint(25));
+    await settle(() => hook.result.current.setBreakpointCondition(25, { condition: "x > 1", hit_condition: "> 5", log_message: "value {x}" }));
+    await settle(() => hook.result.current.start());
+    await settle(() => socket.deliver(STARTED));
+
+    await settle(() => hook.result.current.setBreakpointCondition(25, { enabled: false }));
+    expect(socket.sent.at(-1)).toMatchObject({ op: "breakpoints", breakpoints: [] });
+    await settle(() => socket.deliver({ event: "breakpoints", session: "dbg-0", breakpoints: [] }));
+    expect(hook.result.current.breakpoints).toMatchObject([{ line: 25, enabled: false, condition: "x > 1" }]);
+
+    await settle(() => socket.deliver({ event: "finished", session: "dbg-0" }));
+    await settle(() => hook.result.current.start());
+    expect(socket.sent.at(-1)).toMatchObject({ op: "start", breakpoints: [] });
+    await settle(() => socket.deliver({ ...STARTED, session: "dbg-1", breakpoints: [] }));
+    await settle(() => hook.result.current.setBreakpointCondition(25, { enabled: true }));
+    expect(socket.sent.at(-1)).toMatchObject({ op: "breakpoints", breakpoints: [
+      { line: 25, condition: "x > 1", hit_condition: "> 5", log_message: "value {x}" },
+    ] });
+  });
+
   it("leaves 'starting' when the engine answers", async () => {
     const { socket, hook } = open();
     await settle(() => hook.result.current.start());

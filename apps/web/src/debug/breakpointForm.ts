@@ -3,8 +3,9 @@ import { EditorView, ViewPlugin } from "@codemirror/view";
 import { editorLanguageActions } from "../editor/languageActions";
 import type { UiOutcome } from "../lib/uiActions";
 import type { BreakpointMark, DebugEditorOptions } from "./cmDebug";
-type Patch = { condition?: string; hit_condition?: string; log_message?: string };
-type Form = { panel: HTMLDivElement; line: number; current: () => boolean; state: () => unknown; set: (key: keyof Patch, value: string) => UiOutcome; apply: () => UiOutcome; close: (notify?: boolean) => UiOutcome; focus: () => void };
+type TextPatch = { condition?: string; hit_condition?: string; log_message?: string };
+type Patch = TextPatch & { enabled?: boolean };
+type Form = { panel: HTMLDivElement; line: number; current: () => boolean; state: () => unknown; set: (key: keyof TextPatch, value: string) => UiOutcome; apply: () => UiOutcome; close: (notify?: boolean) => UiOutcome; focus: () => void };
 const forms = new WeakMap<EditorView, Form>();
 const changed = StateEffect.define<null>();
 
@@ -14,12 +15,16 @@ export function showBreakpointForm(view: EditorView, mark: BreakpointMark, onSet
   if (previous?.current() && previous.line === mark.line) { previous.focus(); return; }
   previous?.close(false);
   const source = view.state.doc;
-  const fingerprint = () => { const mark = lookup(); return JSON.stringify([mark?.condition ?? "", mark?.hitCondition ?? "", mark?.logMessage ?? ""]); };
+  const fingerprint = () => { const mark = lookup(); return JSON.stringify([mark?.condition ?? "", mark?.hitCondition ?? "", mark?.logMessage ?? "", mark?.enabled !== false]); };
   const captured = fingerprint();
   let installed = !!lookup();
   const panel = document.createElement("div"); panel.className = "cm-bp-editor"; panel.setAttribute("role", "dialog"); panel.setAttribute("aria-label", `Breakpoint on line ${mark.line + 1}`);
   const title = document.createElement("div"); title.className = "cm-bp-editor-title"; title.textContent = `Line ${mark.line + 1}`; panel.append(title);
-  const fields = new Map<keyof Patch, HTMLInputElement>();
+  const fields = new Map<keyof TextPatch, HTMLInputElement>();
+  const enabled = document.createElement("input");
+  enabled.type = "checkbox";
+  const initiallyEnabled = mark.enabled !== false;
+  enabled.checked = initiallyEnabled;
   let error: string | null = null;
   const errorNode = document.createElement("span"); errorNode.setAttribute("role", "alert");
   const notify = () => { if (view.dom.isConnected) view.dispatch({ effects: changed.of(null) }); };
@@ -34,10 +39,11 @@ export function showBreakpointForm(view: EditorView, mark: BreakpointMark, onSet
   const apply = (): UiOutcome => {
     if (!current()) { close(); return unavailable(); }
     const patch: Patch = {}; for (const [key, input] of fields) patch[key] = input.value.trim();
+    if (enabled.checked !== initiallyEnabled) patch.enabled = enabled.checked;
     try { onSet(mark.line, patch); close(); return { status: "completed", value: { callback_requested: true, line: mark.line + 1, adapter_acceptance_unknown: true } }; }
     catch (cause) { error = cause instanceof Error ? cause.message : String(cause); errorNode.textContent = error; notify(); return { status: "unavailable", reason: error }; }
   };
-  const form: Form = { panel, line: mark.line, current, state: () => ({ line: mark.line + 1, fields: Object.fromEntries([...fields].map(([key, input]) => [key, input.value])), error }),
+  const form: Form = { panel, line: mark.line, current, state: () => ({ line: mark.line + 1, fields: Object.fromEntries([...fields].map(([key, input]) => [key, input.value])), enabled: enabled.checked, error }),
     set: (key, value) => {
       if (!current()) return unavailable();
       const input = fields.get(key);
@@ -52,6 +58,10 @@ export function showBreakpointForm(view: EditorView, mark: BreakpointMark, onSet
     input.addEventListener("input", () => { if (current()) { error = null; errorNode.textContent = ""; notify(); } });
     row.append(name, input); panel.append(row);
   }
+  const switchLabel = document.createElement("label");
+  switchLabel.className = "cm-bp-editor-row";
+  switchLabel.append("Enabled", enabled);
+  panel.append(switchLabel);
   const hint = document.createElement("p"); hint.className = "cm-bp-editor-hint"; hint.textContent = "Empty means no condition. A log message makes this a breakpoint that does not stop."; panel.append(hint, errorNode);
   panel.addEventListener("keydown", event => { event.stopPropagation(); if (event.key === "Escape") { event.preventDefault(); close(); } else if (event.key === "Enter") { event.preventDefault(); apply(); } });
   panel.addEventListener("focusout", () => window.setTimeout(() => { if (current() && !panel.contains(document.activeElement)) apply(); }, 0));
@@ -72,7 +82,7 @@ export function breakpointFormActions(options: DebugEditorOptions, open: (view: 
       if (actor?.kind === "agent" && focused instanceof HTMLElement && focused.closest("input,textarea") && !existing?.panel.contains(focused)) return { status: "requires_input", request: "breakpoint-finish-field", reason: "Finish or cancel the focused field before opening a breakpoint editor" };
       return open(view, Number(args.line) - 1) ? { status: "completed", value: { form_open_requested: true } } : { status: "unavailable", reason: "This line has no current mapped breakpoint target" };
     } }), editorLanguageActions.of({ id: `${id}:set`, label: "Set gutter breakpoint editor field", visible, enabled: () => true, parameters: { field: { type: "string", maxLength: 32, choices: ["condition", "hit_condition", "log_message"] }, text: { type: "string", maxLength: 8192 } }, revision: view => current(view)?.state(),
-      execute: async (view, args) => current(view)?.set(args.field as keyof Patch, String(args.text)) ?? unavailable }),
+      execute: async (view, args) => current(view)?.set(args.field as keyof TextPatch, String(args.text)) ?? unavailable }),
     ...[true, false].map(apply => editorLanguageActions.of({ id: `${id}:${apply ? "apply" : "close"}`, label: apply ? "Apply gutter breakpoint editor" : "Close gutter breakpoint editor", visible, enabled: () => true, parameters: {}, revision: view => current(view)?.state(), execute: async view => (apply ? current(view)?.apply() : current(view)?.close()) ?? unavailable })),
     editorLanguageActions.of({ id: `${id}:read`, label: "Read gutter breakpoint editor bytes", visible, enabled: () => true, parameters: { offset: { type: "number", integer: true, minimum: 0, maximum: 100000000 }, limit: { type: "number", integer: true, minimum: 1, maximum: 8192 } }, revision: view => current(view)?.state(),
       execute: async (view, args) => {

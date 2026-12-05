@@ -62,6 +62,11 @@ export function useDebugActions(path: string, debug: DebugSession, epoch: () => 
     if (!Number.isInteger(args.line)) return { status: "unavailable", reason: "Line must be a zero-based integer in this document" };
     debug.toggleBreakpoint(Number(args.line)); return requested();
   });
+  add("breakpoint-enabled", "Enable or disable document breakpoint", { line, enabled: { type: "boolean" } }, fresh, async args => {
+    if (!debug.breakpoints.some(item => item.line === args.line)) return { status: "unavailable", reason: "Observe an existing breakpoint first" };
+    debug.setBreakpointCondition(Number(args.line), { enabled: args.enabled === true });
+    return requested();
+  });
   add("breakpoint-options", "Set breakpoint condition, hit count and log message", { line, condition: text, hit_condition: text, log_message: text }, () => fresh() && !!debug.capabilities, async args => {
     if (!debug.breakpoints.some(item => item.line === args.line)) return { status: "unavailable", reason: "Observe an existing breakpoint first" };
     if ((args.condition && !debug.capabilities?.conditional_breakpoints) || (args.hit_condition && !debug.capabilities?.hit_conditional_breakpoints) || (args.log_message && !debug.capabilities?.log_points)) return { status: "unavailable", reason: "Adapter does not support the requested breakpoint option" };

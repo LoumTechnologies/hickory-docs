@@ -2290,6 +2290,17 @@ class Program
                 if reason == "breakpoint" && *actual as usize == line
         )), "{launch:?}");
 
+        let disable = serde_json::from_value(json!({
+            "op": "breakpoints", "session": session, "breakpoints": [],
+            "request_id": format!("{ticket}-disable"), "source_hash": hash,
+        })).unwrap();
+        let updated = tokio::time::timeout(Duration::from_secs(15), handle(&registry, root.path(), disable))
+            .await.expect("C# breakpoint removal did not finish");
+        assert!(updated.iter().any(|response| matches!(
+            response, Response::Breakpoints { request_id: Some(id), breakpoints, .. }
+                if id == &format!("{ticket}-disable") && breakpoints.is_empty()
+        )), "{updated:?}");
+
         let stop = serde_json::from_value(json!({"op": "stop", "session": session})).unwrap();
         let stopped = tokio::time::timeout(Duration::from_secs(15), handle(&registry, root.path(), stop))
             .await.expect("C# shutdown did not finish");

@@ -39,6 +39,8 @@ export const CHANNEL_DEBUG = 0x03;
 export interface DebugBreakpoint {
   /** 0-based document line. */
   line: number;
+  /** An editor intention omitted from the adapter payload when false. */
+  enabled?: boolean;
   /** Stop only when this is true, in the debuggee's own language. */
   condition?: string;
   /** Stop only on the Nth hit (`">5"`, `"%3"` — the adapter's own syntax). */
@@ -324,26 +326,34 @@ export class DebugClient {
     this.wire.send(frame);
   }
 
+  private enabledBreakpoints(breakpoints: DebugBreakpoint[]) {
+    return breakpoints.filter(mark => mark.enabled !== false).map(({ enabled: _enabled, ...mark }) => mark);
+  }
+
+  private enabledSourceBreakpoints(sources: Record<string, DebugBreakpoint[]>) {
+    return Object.fromEntries(Object.entries(sources).map(([source, marks]) => [source, this.enabledBreakpoints(marks)]));
+  }
+
   start(doc: string, breakpoints: DebugBreakpoint[], program?: string, project?: string, sources?: Record<string, DebugBreakpoint[]>, profile?: import("./launchProfiles").LaunchSelection,request_id?:string,source_hash?:string,source_hashes?:Record<string,string>) {
     // `program` names which generated file to run. A document with two
     // Python files has two answers, and picking the first is right only by
     // accident.
-    this.send({ op: "start", doc, breakpoints, program,source_hash,source_hashes,...(request_id?{request_id}:{}), ...(profile ? {profile:{id:profile.id,fingerprint:profile.fingerprint,...(profile.attach_process ? {attach_process:profile.attach_process} : {})}} : {}), ...(project && project !== "new" ? {project} : {}), ...(sources && Object.keys(sources).length ? {sources} : {}) });
+    this.send({ op: "start", doc, breakpoints: this.enabledBreakpoints(breakpoints), program,source_hash,source_hashes,...(request_id?{request_id}:{}), ...(profile ? {profile:{id:profile.id,fingerprint:profile.fingerprint,...(profile.attach_process ? {attach_process:profile.attach_process} : {})}} : {}), ...(project && project !== "new" ? {project} : {}), ...(sources && Object.keys(sources).length ? {sources: this.enabledSourceBreakpoints(sources)} : {}) });
   }
 
   /** A distinct verb prevents an older engine from ignoring test selection. */
-  startTest(doc:string,breakpoints:DebugBreakpoint[],sources:Record<string,DebugBreakpoint[]>,request_id:string,source_hash:string,source_hashes:Record<string,string>,source_test:import('../api/testSources').SourceTestRunRequest){this.send({op:'start_test',doc,breakpoints,request_id,source_hash,source_hashes,source_test,...(Object.keys(sources).length?{sources}:{})});}
+  startTest(doc:string,breakpoints:DebugBreakpoint[],sources:Record<string,DebugBreakpoint[]>,request_id:string,source_hash:string,source_hashes:Record<string,string>,source_test:import('../api/testSources').SourceTestRunRequest){this.send({op:'start_test',doc,breakpoints:this.enabledBreakpoints(breakpoints),request_id,source_hash,source_hashes,source_test,...(Object.keys(sources).length?{sources:this.enabledSourceBreakpoints(sources)}:{})});}
 
   located(session: string, location: string, scope: import("./observations").ObservationScope, how: "jump" | "run_to") {
     this.send({ op: "located", session, location, scope, how });
   }
 
   setBreakpoints(session: string, breakpoints: DebugBreakpoint[],source_hash?:string,request_id?:string) {
-    this.send({ op: "breakpoints", session, breakpoints,source_hash,request_id });
+    this.send({ op: "breakpoints", session, breakpoints: this.enabledBreakpoints(breakpoints),source_hash,request_id });
   }
 
   setSourceBreakpoints(session: string, source: string, breakpoints: DebugBreakpoint[],source_hash?:string,request_id?:string) {
-    this.send({ op: "source_breakpoints", session, source, breakpoints,source_hash,request_id });
+    this.send({ op: "source_breakpoints", session, source, breakpoints: this.enabledBreakpoints(breakpoints),source_hash,request_id });
   }
 
   threads(session:string,request_id:string){this.send({op:"threads",session,request_id});}

@@ -777,8 +777,9 @@ describe("editing a breakpoint from the gutter", () => {
       { line: 1, state: "bound", conditional: true, condition: "i > 3", hitCondition: "> 2" },
       () => {},
     );
-    const inputs = [...view.dom.querySelectorAll<HTMLInputElement>(".cm-bp-editor input")];
+    const inputs = [...view.dom.querySelectorAll<HTMLInputElement>('.cm-bp-editor input[type="text"]')];
     expect(inputs).toHaveLength(3);
+    expect(view.dom.querySelector<HTMLInputElement>('.cm-bp-editor input[type="checkbox"]')?.checked).toBe(true);
     expect(inputs.map((input) => input.value)).toEqual(["i > 3", "> 2", ""]);
     expect(view.dom.querySelector(".cm-bp-editor")?.getAttribute("aria-label")).toBe(
       "Breakpoint on line 2",
@@ -786,7 +787,7 @@ describe("editing a breakpoint from the gutter", () => {
   });
 
   it("applies what was typed on Enter, trimmed, and closes", () => {
-    const set: [number, Record<string, string | undefined>][] = [];
+    const set: [number, Record<string, string | boolean | undefined>][] = [];
     const view = withMarks([]);
     openBreakpointEditor(view, { line: 0, state: "bound", conditional: false }, (line, patch) =>
       set.push([line, patch]),

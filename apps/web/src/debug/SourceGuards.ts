@@ -40,10 +40,10 @@ export interface ArchivedDebugIntent {source:string;namespace:string|null;hash:s
 const cleanMarks=(marks:readonly DebugBreakpoint[]):DebugBreakpoint[]=>{
  if(marks.length>4096)throw Error('Too many breakpoint intentions for one source.');const lines=new Set<number>();
  return marks.map(mark=>{if(!Number.isInteger(mark.line)||mark.line<0||mark.line>4294967295||lines.has(mark.line))throw Error('Breakpoint intentions must have unique exact source lines.');lines.add(mark.line);
-  const result:DebugBreakpoint={line:mark.line};for(const field of ['condition','hit_condition','log_message'] as const){const value=mark[field]?.trim();if(value){if(value.length>65536)throw Error('Breakpoint expression is too large.');result[field]=value;}}return result;});
+  const result:DebugBreakpoint={line:mark.line,...(mark.enabled===false?{enabled:false}:{})};for(const field of ['condition','hit_condition','log_message'] as const){const value=mark[field]?.trim();if(value){if(value.length>65536)throw Error('Breakpoint expression is too large.');result[field]=value;}}return result;});
 };
 export class DebugBreakpointModel {
- private intents=new Map<string,Intent>();private pending=new Map<string,ReceiptTicket>();private receipts=new Map<string,{ticket:ReceiptTicket;rows:DebugBreakpointRow[]}>();private revision=0;private refusals=new Map<string,{ticket:ReceiptTicket;rows:DebugBreakpointRow[]}>();
+ private intents=new Map<string,Intent>();private pending=new Map<string,ReceiptTicket>();private receipts=new Map<string,{ticket:ReceiptTicket;rows:DebugBreakpointRow[]}>();private revision=0;private refusals=new Map<string,{ticket:ReceiptTicket;rows:DebugBreakpointRow[];message:string}>();
  private history:ArchivedDebugIntent[]=[];
  get archived():readonly ArchivedDebugIntent[]{return this.history.map(row=>({...row,marks:row.marks.map(mark=>({...mark}))}));}
  sources():string[]{return [...this.intents.keys()];}
@@ -69,7 +69,7 @@ export class DebugBreakpointModel {
  }
  request(source:string,proof:DebugSourceProof,session:string|null,request:string=crypto.randomUUID()):ReceiptTicket|null {
   const intent=this.intents.get(source);if(!intent?.reading||!sameDebugSource(intent.reading,proof)||!proof.saved||!proof.current())return null;
-  intent.proof=proof;const ticket={source,revision:intent.revision,request,session,proof,marks:intent.marks.map(mark=>({...mark}))};this.refusals.delete(source);this.pending.set(source,ticket);this.receipts.delete(source);return ticket;
+  intent.proof=proof;const ticket={source,revision:intent.revision,request,session,proof,marks:intent.marks.filter(mark=>mark.enabled!==false).map(mark=>({...mark}))};this.refusals.delete(source);this.pending.set(source,ticket);this.receipts.delete(source);return ticket;
  }
  bindLaunch(session:string,request:string){for(const [source,ticket] of this.pending)if(ticket.request===request&&ticket.session===null)this.pending.set(source,{...ticket,session});}
  admit(source:string,session:string,request:unknown,hash:unknown,statuses:unknown):DebugBreakpointRow[]|null {
@@ -82,10 +82,17 @@ export class DebugBreakpointModel {
   const previous=this.receipts.get(source);if(previous&&JSON.stringify(previous.rows)===JSON.stringify(rows))return null;this.pending.delete(source);this.receipts.set(source,{ticket,rows});return rows;
  }
  acceptedProof(source:string):DebugSourceProof|null{return this.receipts.get(source)?.ticket.proof??null;}
- failed(source:string,session:string,request:unknown,message="Provider refused the breakpoint request."):boolean {const ticket=this.pending.get(source);if(!ticket||ticket.session!==session||ticket.request!==request)return false;this.pending.delete(source);this.receipts.clear();this.refusals.set(source,{ticket,rows:ticket.marks.map(mark=>({...mark,requested_line:mark.line,state:"refused",message}))});return true;}
+ failed(source:string,session:string,request:unknown,message="Provider refused the breakpoint request."):boolean {const ticket=this.pending.get(source);if(!ticket||ticket.session!==session||ticket.request!==request)return false;this.pending.delete(source);this.receipts.clear();this.refusals.set(source,{ticket,message,rows:ticket.marks.map(mark=>({...mark,requested_line:mark.line,state:"refused",message}))});return true;}
  rows(source:string,reading:DebugSourceReading|null,session:string|null,runHash:string|null):DebugBreakpointRow[] {
   const intent=this.intents.get(source);if(!intent?.reading||!reading||!reading.saved||!reading.current()||!sameDebugSource(intent.reading,reading)||session&&(!intent.proof||intent.proof.hash!==runHash))return [];
-  const receipt=this.receipts.get(source)??this.refusals.get(source);return receipt&&receipt.ticket.session===session&&receipt.ticket.revision===intent.revision&&receipt.ticket.proof.current()?receipt.rows.map(row=>({...row})):intent.marks.map(mark=>({...mark,state:'pending'}));
+  const receipt=this.receipts.get(source)??this.refusals.get(source);
+  const pending=intent.marks.map(mark=>({...mark,state:'pending' as const,
+    ...(mark.enabled===false&&session?{message:"Adapter update unconfirmed"}:{})}));
+  if(!receipt||receipt.ticket.session!==session||receipt.ticket.revision!==intent.revision||!receipt.ticket.proof.current())return pending;
+  const refusal=this.refusals.get(source);
+  const disabled=intent.marks.filter(mark=>mark.enabled===false).map(mark=>({...mark,state:'pending' as const,
+    ...(refusal?{message:refusal.message}:{})}));
+  return [...receipt.rows.map(row=>({...row})),...disabled];
  }
  notice(source:string,reading:DebugSourceReading|null,session:string|null,hash:string|null):string|null {
   const intent=this.intents.get(source);if(!intent?.marks.length)return null;if(!intent.reading)return `${intent.marks.length} legacy breakpoint wishes have no captured namespace/source; place a current-source breakpoint to bind an intention.`;
