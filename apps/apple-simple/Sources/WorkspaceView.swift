@@ -1979,13 +1979,18 @@ struct FileRows: View {
                     }
                     .padding(.vertical, 2)
                 } else {
-                    Button {
-                        Task { await workspace.open(node) }
-                    } label: {
-                        label(node).frame(minHeight: 23)
+                    HStack(spacing: 4) {
+                        Button {
+                            Task { await workspace.open(node) }
+                        } label: {
+                            label(node).frame(minHeight: 23)
+                        }
+                        .help(node.path)
+                        .accessibilityIdentifier(node.path)
+                        if node.project_packages == true {
+                            FilePackagesButton(node: node, workspace: workspace)
+                        }
                     }
-                    .help(node.path)
-                    .accessibilityIdentifier(node.path)
                 }
             }
             .padding(.leading, nested ? 12 : 0)
@@ -2002,6 +2007,123 @@ struct FileRows: View {
                     }.allowsHitTesting(false).accessibilityHidden(true)
                 }
             }
+        }
+    }
+}
+private struct FilePackagesButton: View {
+    let node: FileNode
+    let workspace: Workspace
+    @State private var open = false
+
+    var body: some View {
+        Button { open = true } label: { Image(systemName: "shippingbox") }
+            .buttonStyle(.plain)
+            .help("Packages in \(node.name)")
+            .accessibilityLabel("Packages in \(node.name)")
+            .disabled(workspace.engine == nil || workspace.sourceWorkspaceID == nil)
+            .popover(isPresented: $open) {
+                FilePackageReading(node: node, workspace: workspace)
+                    .id(workspace.sourceNavigationEpoch)
+                    .presentationCompactAdaptation(.popover)
+            }
+    }
+}
+
+private struct FilePackageReading: View {
+    let node: FileNode
+    let workspace: Workspace
+    @State private var reading: NativePackageReading?
+    @State private var failure: String?
+    @State private var query = ""
+    @State private var trail: [NativePackageReading.Identity] = []
+
+    var body: some View {
+        VStack(alignment: .leading) {
+            Text(node.name).font(.headline)
+            if let reading {
+                ScrollView {
+                    LazyVStack(alignment: .leading, spacing: 6) {
+                        DisclosureGroup("Declared packages (\(reading.packages.count))") {
+                            ForEach(reading.packages.indices, id: \.self) { index in
+                                let package = reading.packages[index]
+                                Text(([package.name, package.requirement].compactMap { $0 } + package.conditions)
+                                    .joined(separator: " · "))
+                            }
+                        }
+                        if let restore = reading.restore {
+                            if restore.state == "available", let packages = restore.packages {
+                                if let source = restore.source { Text(source).font(.caption) }
+                                resolvedPackages(packages)
+                            } else {
+                                Text(restore.reason ?? "No saved restore output found.")
+                            }
+                        }
+                    }
+                }
+            } else if let failure {
+                Text(failure)
+            } else {
+                ProgressView("Reading packages…")
+            }
+        }
+        .padding()
+        .frame(idealWidth: 340, minHeight: 180, idealHeight: 360, maxHeight: 460)
+        .task(id: workspace.sourceWorkspaceID) {
+            reading = nil
+            failure = nil
+            trail = []
+            guard let engine = workspace.engine, let identity = workspace.sourceWorkspaceID else { return }
+            let epoch = workspace.sourceNavigationEpoch
+            func isCurrent() -> Bool {
+                !Task.isCancelled && workspace.engine?.session === engine.session
+                    && workspace.sourceNavigationEpoch == epoch && exactUTF8(workspace.sourceWorkspaceID, identity)
+            }
+            do {
+                let result = try await engine.projectPackages(node.path, workspace: identity)
+                if isCurrent() { reading = result }
+            } catch {
+                if isCurrent() { failure = error.localizedDescription }
+            }
+        }
+    }
+
+    @ViewBuilder private func resolvedPackages(_ packages: [NativePackageReading.Package]) -> some View {
+        let tokens = query.split(whereSeparator: \.isWhitespace)
+        let matches = packages.filter { package in
+            tokens.allSatisfy { package.id.label.localizedCaseInsensitiveContains(String($0)) }
+        }
+        TextField("Search packages or targets", text: $query)
+        if let selected = trail.last, let package = packages.first(where: { $0.id == selected }) {
+            Text(selected.label).font(.headline)
+            HStack {
+                if trail.count > 1 { Button("Back to package") { trail.removeLast() } }
+                Button("Close dependencies") { trail = [] }
+            }
+            let identities = Set(packages.map(\.id))
+            if let edges = package.dependencies, !edges.isEmpty {
+                Text("Requires").font(.subheadline)
+                ForEach(edges.indices, id: \.self) { index in
+                    let edge = edges[index]
+                    if let related = edge.identity(target: package.target), identities.contains(related) {
+                        Button(related.label) { trail = Array(trail.suffix(99)) + [related] }
+                    } else {
+                        Text([edge.name, edge.requirement, "unresolved"].compactMap { $0 }.joined(separator: " · "))
+                    }
+                }
+            }
+            let parents = packages.filter { parent in
+                parent.dependencies?.contains { $0.identity(target: parent.target) == selected } == true
+            }
+            if !parents.isEmpty {
+                Text("Required by").font(.subheadline)
+                ForEach(parents) { parent in
+                    Button(parent.id.label) { trail = Array(trail.suffix(99)) + [parent.id] }
+                }
+            }
+        }
+        if matches.isEmpty { Text("No matching resolved packages.") }
+        ForEach(matches) { package in
+            Button(package.id.label) { trail = [package.id] }
         }
     }
 }

@@ -8,6 +8,23 @@ import WebKit
 @testable import HickorySimple
 
 final class ParityTests: XCTestCase {
+    func testSavedPackageEdgesKeepTargetAndSourceIdentity() throws {
+        let wire = Data("""
+        {"workspace_id":"workspace","packages":[{"name":"Root","requirement":"1","conditions":[]}],
+         "restore":{"state":"available","source":"obj/project.assets.json","packages":[
+          {"name":"Root","version":"1","target":"net8.0","dependencies":[{"name":"Shared","version":"2","source":"registry-one"}]},
+          {"name":"Shared","version":"2","target":"net8.0","source":"registry-one"},
+          {"name":"Shared","version":"2","target":"net9.0","source":"registry-one"},
+          {"name":"Shared","version":"2","target":"net8.0","source":"registry-two"}]}}
+        """.utf8)
+        let reading = try JSONDecoder().decode(NativePackageReading.self, from: wire)
+        let packages = try XCTUnwrap(reading.restore?.packages)
+        let parent = try XCTUnwrap(packages.first)
+        let edge = try XCTUnwrap(parent.dependencies?.first)
+        XCTAssertEqual(reading.packages.first?.requirement, "1")
+        XCTAssertEqual(packages.filter { $0.id == edge.identity(target: parent.target) }.map(\.id), [packages[1].id])
+    }
+
     #if os(macOS)
     @MainActor func testElementFormOwnsWheelInsideItsWindow() {
         // Contract: .hickory-source/frontends/contract.md

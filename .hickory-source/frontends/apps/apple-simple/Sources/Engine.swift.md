@@ -40,8 +40,52 @@ struct FileNode: Codable, Identifiable {
     var doc_id: String?
     var generated_by: String?
     var language: String?
+    var project_packages: Bool? = nil
     var id: NativeSourceKey { NativeSourceKey(path) }
 }
+// Saved dependency links inherit the parent's target. A package's source
+// distinguishes otherwise identical Cargo packages in the same lockfile.
+struct NativePackageReading: Decodable {
+    struct Declaration: Decodable {
+        let name: String
+        let requirement: String?
+        let conditions: [String]
+    }
+    struct Identity: Hashable {
+        let name: String
+        let version: String
+        let target: String?
+        let source: String?
+        var label: String { ["\(name) \(version)", target, source].compactMap { $0 }.joined(separator: " · ") }
+    }
+    struct Edge: Decodable {
+        let name: String
+        let requirement: String?
+        let version: String?
+        let source: String?
+        func identity(target: String?) -> Identity? {
+            version.map { Identity(name: name, version: $0, target: target, source: source) }
+        }
+    }
+    struct Package: Decodable, Identifiable {
+        let name: String
+        let version: String
+        let target: String?
+        let source: String?
+        let dependencies: [Edge]?
+        var id: Identity { Identity(name: name, version: version, target: target, source: source) }
+    }
+    struct Restore: Decodable {
+        let state: String
+        let source: String?
+        let reason: String?
+        let packages: [Package]?
+    }
+    let workspace_id: String
+    let packages: [Declaration]
+    let restore: Restore?
+}
+
 struct FileTree: Decodable { var root: String; var root_path: String? = nil; var workspace_id: String? = nil; var tree: [FileNode] }
 struct NativeStartupSource: Decodable {
     var version: Int
@@ -239,6 +283,17 @@ Save requests carry the exact baseline from the original read. Agent sends selec
         }
         return reply
     }
+    func projectPackages(_ path: String, workspace: String) async throws -> NativePackageReading {
+        let reading: NativePackageReading = try await request("GET", "/api/project-packages", query: [
+            URLQueryItem(name: "manifest", value: path),
+            URLQueryItem(name: "workspace_id", value: workspace)
+        ])
+        guard exactUTF8(reading.workspace_id, workspace) else {
+            throw EngineError(message: "The workspace changed. Reopen Packages.")
+        }
+        return reading
+    }
+
     func file(_ file: FileNode) async throws -> FileText {
         let text: FileText
         let route = file.doc_id.map { "/api/docs/" + $0 } ?? "/api/file"
