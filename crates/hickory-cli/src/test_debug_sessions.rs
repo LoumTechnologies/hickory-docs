@@ -229,7 +229,7 @@ async fn prepare_dotnet_runner(
     expected_hash: &str,
     scratch: &Path,
 ) -> Result<PendingRunner> {
-    let cwd = project.parent().context("C# project directory unavailable")?;
+    let cwd = project.parent().context(".NET project directory unavailable")?;
     let artifacts = scratch.join("vstest-project");
     let helper_dir = scratch.join("vstest-helper");
     let helper_output = scratch.join("vstest-helper-output");
@@ -250,7 +250,7 @@ async fn prepare_dotnet_runner(
         .arg("-getProperty:TargetPath,TargetFramework,TargetFrameworks,IsTestProject,MSBuildToolsPath");
     let (properties, _) = test_preparation_output(properties).await?;
     let properties: serde_json::Value = serde_json::from_slice(&properties)
-        .context("Could not read the selected C# project's MSBuild properties")?;
+        .context("Could not read the selected .NET project's MSBuild properties")?;
     let property = |name: &str| -> Result<&str> {
         properties["Properties"][name].as_str().with_context(|| format!("MSBuild did not report {name}"))
     };
@@ -268,9 +268,9 @@ async fn prepare_dotnet_runner(
     build.arg(project).arg("--artifacts-path").arg(&artifacts)
         .args(["--nologo", "--disable-build-servers"]);
     test_preparation_output(build).await?;
-    let assembly = assembly.canonicalize().context("The C# test assembly was not produced")?;
+    let assembly = assembly.canonicalize().context(".NET test assembly was not produced")?;
     anyhow::ensure!(assembly.starts_with(artifacts.canonicalize()?) && assembly.is_file(),
-        "The built C# test assembly escaped its scratch output");
+        "The built .NET test assembly escaped its scratch output");
 
     let mut helper_build = dotnet("build");
     helper_build.arg(helper_project).arg("--output").arg(&helper_output)
@@ -280,15 +280,19 @@ async fn prepare_dotnet_runner(
     let source_bytes = std::fs::read(source)?;
     anyhow::ensure!(
         crate::serve::source_tests::digest(&source_bytes) == expected_hash,
-        "The selected C# test source changed during compilation"
+        "The selected .NET test source changed during compilation"
     );
     let source_text = std::str::from_utf8(&source_bytes)?;
     let index = line.checked_sub(1).context("Invalid C# test line")?;
     let mut lines = source_text.lines().skip(index as usize);
-    let declaration = lines.next().context("The selected C# declaration no longer exists")?;
-    anyhow::ensure!(declaration.contains(method), "The selected C# test declaration no longer matches");
-    let last = line.checked_add(u32::from(lines.next().is_some_and(|text| text.trim() == "{")))
-        .context("Invalid C# test source range")?;
+    let declaration = lines.next().context("The selected .NET declaration no longer exists")?;
+    anyhow::ensure!(declaration.contains(method), "The selected .NET test declaration no longer matches");
+    // F# and VB can report their method's first sequence point on the next line.
+    let next_line_is_in_method = lines.next().is_some_and(|text| {
+        text.trim() == "{" || source.extension().is_some_and(|extension| extension == "fs" || extension == "vb")
+    });
+    let last = line.checked_add(u32::from(next_line_is_in_method))
+        .context("Invalid .NET test source range")?;
     let mut runner = dotnet("exec");
     runner.arg(helper_output.join("Hickory.TestDebug.VSTest.dll"))
         .arg(console).arg(assembly).arg(source)
@@ -497,6 +501,79 @@ mod owned_runner_witness {
         assert_eq!(std::fs::read_to_string(document).unwrap(), text);
         assert!(!root.path().join("app").exists());
     }
+
+    #[tokio::test]
+    #[ignore = "requires .NET SDK, xUnit, and netcoredbg"]
+    async fn live_vstest_debugs_fsharp_and_vb_in_the_authoring_document() {
+        use crate::serve::source_tests::{self, Request, RunInput, RunRequest, Selection};
+        let cases = [
+            ("fs", "fsproj", r#"module Cases
+open Xunit
+[<Fact>]
+let Selected () =
+    Assert.Equal(41, 41)
+[<Fact>]
+let Sibling () = failwith "This test must stay unselected"
+"#),
+            ("vb", "vbproj", r#"Imports Xunit
+Public Class Cases
+    <Fact>
+    Public Sub Selected()
+        Assert.Equal(41, 41)
+    End Sub
+    <Fact>
+    Public Sub Sibling()
+        Throw New System.Exception("This test must stay unselected")
+    End Sub
+End Class
+"#),
+        ];
+        for (source_extension, project_extension, source) in cases {
+            let root = tempfile::tempdir().unwrap();
+            let items = if source_extension == "fs" { r#"<Compile Include="Cases.fs"/>"# } else { "" };
+            let project = format!(r#"<Project Sdk="Microsoft.NET.Sdk">
+<PropertyGroup><TargetFramework>net10.0</TargetFramework><IsTestProject>true</IsTestProject></PropertyGroup>
+<ItemGroup>{items}
+<PackageReference Include="Microsoft.NET.Test.Sdk" Version="17.14.1"/>
+<PackageReference Include="xunit" Version="2.9.3"/>
+<PackageReference Include="xunit.runner.visualstudio" Version="3.1.1"/>
+</ItemGroup>
+</Project>
+"#);
+            let text = format!("<h:doc xmlns:h=\"http://www.hickorydocs.com/1.0\">\n<h:file path=\"app/Cases.{project_extension}\">\n{project}</h:file>\n<h:file path=\"app/Cases.{source_extension}\">\n{source}</h:file>\n</h:doc>\n");
+            let document = root.path().join("Tests.md");
+            std::fs::write(&document, &text).unwrap();
+            let line = text.lines().position(|line| line.contains("Assert.Equal")).unwrap() as u32;
+            let analysis = Request {
+                path: "Tests.md".into(), source: text.clone(), project_entry: None,
+                sources: BTreeMap::new(), capture: false,
+            };
+            let scan = source_tests::scan(root.path(), &analysis).unwrap();
+            let candidate = scan.candidates.iter().find(|case| case.name == "Selected").unwrap();
+            let request = RunRequest {
+                version: 1, input: RunInput::Saved {}, analysis, fingerprint: scan.fingerprint,
+                candidate_id: candidate.id.clone(), selection: Selection::NameFilter {},
+            };
+            let admitted = crate::serve::test_debug::admit(root.path(), &request).unwrap();
+            assert!(admitted.plan.available, "{:?}", admitted.plan.reason);
+            let sources = [hick_dap::SourceBreakpoints {
+                source: String::new(), source_hash: Some(source_tests::digest(text.as_bytes())),
+                document: document.clone(), breakpoints: vec![hick_dap::Breakpoint {
+                    line, condition: None, hit_condition: None, log_message: None,
+                }],
+            }];
+            let registry = Registry::new();
+            let (id, live, _) = start_test_with_sources(&registry, admitted.launch, &sources, &mut |_| {})
+                .await.unwrap_or_else(|error| panic!("{source_extension}: {error:#}"));
+            let stop = live.session.wait_for_stop(std::time::Duration::from_secs(15)).await.unwrap().unwrap();
+            let frames = live.session.stack(stop.thread_id).await.unwrap();
+            assert_eq!(frames[0].line, Some(line));
+            assert!(frames[0].in_document);
+            registry.stop(&id).await.unwrap();
+            assert_eq!(std::fs::read_to_string(document).unwrap(), text);
+        }
+    }
+
 
 }
 

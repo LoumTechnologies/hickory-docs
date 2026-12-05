@@ -525,8 +525,78 @@ fn heuristic(source: &str, csharp: bool) -> Result<CandidateScan, String> {
     }
     finish(source,found,false,vec!["Text-recognized candidates only. Use explicit runner discovery to confirm test identities.".into()])
 }
-pub fn csharp(_language: &str, source: &str) -> Result<CandidateScan, String> {
-    heuristic(source, true)
+pub fn managed(language: &str, source: &str) -> Result<CandidateScan, String> {
+    if language == "csharp" {
+        return heuristic(source, true);
+    }
+    if source.len() > 2 * 1024 * 1024 {
+        return Err("Source test analysis supports up to 2 MiB. Use runner discovery.".into());
+    }
+    let fsharp = language == "fsharp";
+    let attribute = regex_lite::Regex::new(if fsharp {
+        r"^\[<\s*(?:(?:[A-Za-z_][A-Za-z0-9_]*\.)*)(?:Fact|Theory|Test|TestMethod|TestCase)(?:Attribute)?\b[^>]*>\]"
+    } else {
+        r"(?i)^<\s*(?:(?:[A-Za-z_][A-Za-z0-9_]*\.)*)(?:Fact|Theory|Test|TestMethod|TestCase)(?:Attribute)?\b[^>]*>"
+    }).expect("managed test attribute pattern");
+    let declaration = regex_lite::Regex::new(if fsharp {
+        r"^let\s+(?:inline\s+|private\s+|internal\s+)*([A-Za-z_][A-Za-z0-9_]*)\s*\("
+    } else {
+        r"(?i)^(?:(?:Public|Friend|Private|Protected|Shared|Async|Overloads|Overrides)\s+)*(?:Sub|Function)\s+([A-Za-z_][A-Za-z0-9_]*)\s*\("
+    }).expect("managed test declaration pattern");
+
+    let mut found = Vec::new();
+    let mut offset = 0;
+    let mut pending = None;
+    let mut block_depth = 0usize;
+    let mut triple_string = false;
+    let block_token = regex_lite::Regex::new(r"\(\*|\*\)").expect("F# block comment delimiter");
+    for (row, line) in source.split_inclusive('\n').enumerate() {
+        let start = offset;
+        offset += line.len();
+        let trimmed = line.trim_start();
+        if fsharp && trimmed.starts_with("//") || !fsharp && trimmed.starts_with('\'') {
+            continue;
+        }
+        if fsharp {
+            let was_blocked = block_depth != 0 || triple_string;
+            let has_triple = line.contains("\"\"\"");
+            if block_depth == 0 && line.matches("\"\"\"").count() % 2 == 1 {
+                triple_string = !triple_string;
+            }
+            let mut has_comment = false;
+            if !triple_string && !has_triple {
+                for token in block_token.find_iter(line) {
+                    has_comment = true;
+                    if token.as_str() == "(*" { block_depth += 1; }
+                    else { block_depth = block_depth.saturating_sub(1); }
+                }
+            }
+            if was_blocked || has_triple || has_comment {
+                pending = None;
+                continue;
+            }
+        }
+        let body = if let Some(mark) = attribute.find(trimmed) {
+            pending = Some(row);
+            trimmed[mark.end()..].trim_start()
+        } else {
+            trimmed
+        };
+        if let Some(name) = pending.filter(|first| row - first <= 6)
+            .and_then(|_| declaration.captures(body)).and_then(|capture| capture.get(1))
+        {
+            found.push(Found {
+                byte: start + (line.len() - body.len()) + name.start(),
+                name: name.as_str().into(),
+                filter: Some(name.as_str().into()),
+                confidence: Confidence::Heuristic,
+            });
+            pending = None;
+        } else if !body.trim().is_empty() && !body.starts_with(if fsharp { "[<" } else { "<" }) {
+            pending = None;
+        }
+    }
+    finish(source, found, false, vec!["Text-recognized .NET test declarations; use runner discovery to confirm identities.".into()])
 }
 pub fn go(_language: &str, source: &str) -> Result<CandidateScan, String> {
     heuristic(source, false)
@@ -595,6 +665,17 @@ Production code has no runner execution dependency. The test-only module exercis
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn source_test_managed_declaration_discovery_keeps_language_and_excludes_examples() {
+        let fsharp = "(* [<Fact>]\nlet Commented () = ()\n*)\n[<Fact>]\nlet Selected () = ()\n";
+        let vb = "' <Fact>\nPublic Sub Commented()\nEnd Sub\n<Xunit.Fact>\nPublic Sub Selected()\nEnd Sub\n";
+        for (language, source) in [("fsharp", fsharp), ("vb", vb)] {
+            let scan = detect(language, source).unwrap();
+            assert_eq!(scan.candidates.len(), 1, "{language}: {:?}", scan.candidates);
+            assert_eq!(scan.candidates[0].name_filter.as_deref(), Some("Selected"));
+        }
+    }
+
 </ui:copy>
 
 <ui:copy id="test-source-witness-suffix">

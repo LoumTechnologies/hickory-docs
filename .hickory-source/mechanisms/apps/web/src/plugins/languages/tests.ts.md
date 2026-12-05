@@ -29,9 +29,15 @@ export function findTests(language: string, text: string): TestMark[] {
   const lines = text.split("\n"), marks: TestMark[] = [];
   if (shape.attribute) {
     for (let i = 0; i < lines.length; i++) {
-      if (!shape.attribute.test(lines[i])) continue;
+      const attribute = shape.attribute.exec(lines[i]);
+      if (!attribute) continue;
+      const inline = shape.definition.exec(lines[i].slice(attribute.index + attribute[0].length));
+      if (inline) {
+        marks.push({ line: i + 1, name: inline[shape.group] });
+        continue;
+      }
       for (let j = i + 1; j < lines.length && j <= i + 6; j++) {
-        if (lines[j].trim() === "" || /^\s*(#\[|\[)/.test(lines[j])) continue;
+        if (lines[j].trim() === "" || /^\s*(#\[|\[|<)/.test(lines[j])) continue;
         const found = shape.definition.exec(lines[j]);
         if (found) marks.push({ line: j + 1, name: found[shape.group] });
         break;

@@ -832,6 +832,15 @@ pub enum CoverageProvider {
     VstestCoverlet,
 }
 
+pub fn dotnet_project_extension(language: &str) -> Option<&'static str> {
+    match language {
+        "csharp" => Some("csproj"),
+        "fsharp" => Some("fsproj"),
+        "vb" => Some("vbproj"),
+        _ => None,
+    }
+}
+
 pub fn coverage_provider(language: &str) -> Option<CoverageProvider> {
     match registry().interface(language, InterfaceKind::TestCoverage)? {
         Interface::TestCoverage(provider) => Some(*provider),

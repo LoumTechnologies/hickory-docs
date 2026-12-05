@@ -48,12 +48,7 @@ pub static PLUGIN: Plugin = Plugin {
         },
         managed_import_organizer(Some("CS8019")),
         managed_build("*.csproj", "a `hick:file path=\"app/app.csproj\"` block, or `hick ingest` the one `dotnet new` writes"),
-        Interface::TestRunner {
-            debug: Some(test_debug_command),
-            plan: test_command,
-            detect: Some(crate::testing::candidates::csharp),
-            scope: crate::testing::Scope::Project,
-        },
+        MANAGED_TEST_RUNNER,
         Interface::TypedClient {
             languages: &["csharp"],
             target: crate::typed_client::emit::Target::CSharp,
@@ -788,6 +783,20 @@ fn solution_members(extension: &str, source: &str) -> anyhow::Result<Vec<String>
         .collect()
 }
 
+pub(crate) const MANAGED_TEST_RUNNER: Interface = Interface::TestRunner {
+    debug: Some(test_debug_command),
+    plan: test_command,
+    detect: Some(crate::testing::candidates::managed),
+    scope: crate::testing::Scope::Project,
+};
+
+fn test_manifest_extension(file: &std::path::Path) -> Result<&'static str, String> {
+    let source = file.to_str().ok_or("Managed test source must have a UTF-8 path")?;
+    crate::routing::language_id(source)
+        .and_then(crate::dotnet_project_extension)
+        .ok_or_else(|| "Select a C#, F#, or Visual Basic test file".into())
+}
+
 fn test_command(
     root: &std::path::Path,
     file: &std::path::Path,
@@ -828,18 +837,19 @@ fn test_project(
     file: &std::path::Path,
     rel: &str,
 ) -> Result<(std::path::PathBuf, std::path::PathBuf), String> {
-    let dir = crate::testing::nearest_glob(root, file, ".csproj")
-        .ok_or_else(|| format!("{rel} is not inside a project: no .csproj above it"))?;
+    let extension = test_manifest_extension(file)?;
+    let dir = crate::testing::nearest_glob(root, file, &format!(".{extension}"))
+        .ok_or_else(|| format!("{rel} is not inside a project: no .{extension} above it"))?;
     let mut projects = std::fs::read_dir(&dir)
         .map_err(|e| e.to_string())?
         .filter_map(Result::ok)
         .map(|entry| entry.path())
-        .filter(|path| path.is_file() && path.extension().is_some_and(|ext| ext == "csproj"))
+        .filter(|path| path.is_file() && path.extension().is_some_and(|ext| ext == extension))
         .collect::<Vec<_>>();
     projects.sort();
     if projects.len() != 1 {
         return Err(format!(
-            "{rel} has ambiguous project ownership. Keep one .csproj in its owning directory or choose an explicit launch profile."
+            "{rel} has ambiguous project ownership. Keep one .{extension} in its owning directory or choose an explicit launch profile."
         ));
     }
     Ok((dir, projects.remove(0)))
@@ -853,24 +863,25 @@ fn test_debug_command(
 ) -> Result<crate::testing::TestDebugCommand, String> {
     use crate::testing::{TestDebugCommand, TestDebugPreparation};
     if !cfg!(unix) {
-        return Err("C# test debugging is unavailable on this host".into());
+        return Err(".NET test debugging is unavailable on this host".into());
     }
     if name.is_empty() || !name.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'_') {
-        return Err("Select one named C# test declaration to debug".into());
+        return Err("Select one named .NET test declaration to debug".into());
     }
+    let extension = test_manifest_extension(file)?;
     let (cwd, project) = if let Some(project) = manifest {
-        let relative = project.strip_prefix(root).map_err(|_| "Constructed C# project escaped its runtime root")?;
-        if relative.extension().is_none_or(|extension| extension != "csproj")
+        let relative = project.strip_prefix(root).map_err(|_| "Constructed .NET project escaped its runtime root")?;
+        if relative.extension().is_none_or(|candidate| candidate != extension)
             || relative.components().any(|component| !matches!(component, std::path::Component::Normal(_)))
         {
-            return Err("Invalid constructed C# test project descriptor".into());
+            return Err("Invalid constructed .NET test project descriptor".into());
         }
         (project.parent().unwrap().to_owned(), project.to_owned())
     } else {
         let (cwd, project) = test_project(root, file, &file.display().to_string())?;
         let canonical = project.canonicalize().map_err(|error| error.to_string())?;
         if canonical != project || !canonical.starts_with(root) {
-            return Err("C# test project is not an ordinary file inside the workspace".into());
+            return Err(".NET test project is not an ordinary file inside the workspace".into());
         }
         (cwd, project)
     };
@@ -1139,6 +1150,23 @@ EndProject
                 .contains("ambiguous")
         );
     }
+    #[test]
+    fn source_test_managed_runner_uses_its_language_manifest() {
+        for (language, source, manifest) in [
+            ("fsharp", "Cases.fs", "Checks.fsproj"),
+            ("vb", "Cases.vb", "Checks.vbproj"),
+        ] {
+            let temp = tempfile::tempdir().unwrap();
+            let root = temp.path().canonicalize().unwrap();
+            let project = root.join(manifest);
+            std::fs::write(&project, "<Project />").unwrap();
+            std::fs::write(root.join("Neighbor.csproj"), "<Project />").unwrap();
+            let command = crate::testing::test_command(&root, &root.join(source), "Selected", language).unwrap();
+            assert_eq!(command.argv[2], project.to_str().unwrap());
+            assert_eq!(command.argv[4], "FullyQualifiedName~Selected");
+        }
+    }
+
 }
 </storycode:copy>
 

@@ -40,6 +40,8 @@ describe("finding tests by their shape", () => {
     expect(findTests("csharp", "[Fact]\npublic void Adds()\n{\n}\n")).toEqual([
       { line: 2, name: "Adds" },
     ]);
+    expect(findTests("fsharp", "[<Fact>]\nlet Adds () = ()\n")).toEqual([{line:2,name:"Adds"}]);
+    expect(findTests("vb", "<Fact> Public Sub Adds()\nEnd Sub\n")).toEqual([{line:1,name:"Adds"}]);
   });
 
   it("finds nothing in a language it has no shape for, which is not an error", () => {
