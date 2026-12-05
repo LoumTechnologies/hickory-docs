@@ -25,6 +25,8 @@ pub struct AttachEndpoint {
 pub struct AttachProcess {
     pub pid: std::num::NonZeroU32,
     pub language: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start_time: Option<String>,
 }
 
 pub const TRANSIENT_ATTACH_ID: &str = "transient-process-attach";

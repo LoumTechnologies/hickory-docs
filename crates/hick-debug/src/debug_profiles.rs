@@ -379,6 +379,12 @@ impl Registry {
                 launch_profiles::AttachTarget::Process(process) => {
                     let (expected_adapter, pid_argument) = hick_plugins::process_attach(&process.language)
                         .context("The selected language does not support local process attachment")?;
+                    if let Some(start_time) = &process.start_time {
+                        let discover = hick_plugins::process_discovery(&process.language)
+                            .context("This process selection requires a host that supports discovery")?;
+                        anyhow::ensure!(discover(Some(process.pid))?.iter().any(|candidate| &candidate.start_time == start_time),
+                            "This process exited or changed. Refresh the list and choose again.");
+                    }
                     let install_root = self.host_root.as_deref().unwrap_or(&context.root);
                     let adapter = hick_dap::adapter_for_language(&process.language, install_root)?;
                     anyhow::ensure!(adapter.adapter == expected_adapter,

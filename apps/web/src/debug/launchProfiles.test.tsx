@@ -44,13 +44,36 @@ it("attaches a one-off PID through the Debug chooser", async () => {
   expect(attach.disabled).toBe(true);
   fireEvent.change(screen.getByLabelText("Process ID"), {target: {value: "4294967296"}});
   expect(attach.disabled).toBe(true);
-  fireEvent.change(screen.getByLabelText("Process ID"), {target: {value: "12345"}});
   fireEvent.change(screen.getByLabelText("Process language"), {target: {value: "fsharp"}});
+  fireEvent.change(screen.getByLabelText("Process ID"), {target: {value: "12345"}});
   fireEvent.click(attach);
   await pending;
   expect(start).toHaveBeenCalledWith({id: "transient-process-attach", name: "Attach to PID 12345",
     fingerprint: "one", attach_process: {pid: 12345, language: "fsharp"}});
   expect(request).not.toHaveBeenCalledWith("POST", "/api/launch-profiles/run", expect.anything());
+});
+
+it("looks up running processes only on request and retains the selected start identity", async () => {
+  const catalogResponse = {...catalog([]), process_attach_languages: ["csharp"], process_discovery_languages: ["csharp"]};
+  vi.mocked(request).mockImplementation(async (_method, _path, body) => ({
+    ...catalogResponse,
+    processes: (body as {inspect_processes_for?: string}).inspect_processes_for
+      ? [{pid: 4072, name: "orders", start_time: "87654321"}] : null,
+  }) as never);
+  render(<LaunchProfiles />);
+  const start = vi.fn();
+  let pending!: Promise<void>;
+  act(() => { pending = launchWithProfiles({uri: "hick:///App.cs"}, start, {choose: true, mode: "debug"}); });
+  const find = await screen.findByRole("button", {name: "Find running processes"});
+  expect(screen.queryByLabelText("Running process")).toBeNull();
+  fireEvent.click(find);
+  const running = await screen.findByLabelText("Running process");
+  fireEvent.change(running, {target: {value: "4072"}});
+  fireEvent.click(screen.getByRole("button", {name: "Attach to process"}));
+  await pending;
+  expect(start).toHaveBeenCalledWith(expect.objectContaining({
+    attach_process: {pid: 4072, language: "csharp", start_time: "87654321"},
+  }));
 });
 
 // Guarantee: docs/guarantees/debugging/launch-profiles-choose-targets-within-the-viewed-project.md

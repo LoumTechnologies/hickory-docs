@@ -166,6 +166,7 @@ pub enum Interface {
     ProcessAttach {
         adapter: &'static str,
         pid_argument: &'static str,
+        discover: Option<ProcessDiscovery>,
     },
     Dap {
         candidates: &'static [DebugCandidate],
@@ -814,10 +815,26 @@ pub fn project_build_diagnostics(manifest: &Path, output: &str) -> anyhow::Resul
     Ok((build.diagnostics)(output))
 }
 
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct RunningProcess {
+    pub pid: std::num::NonZeroU32,
+    pub name: String,
+    pub start_time: String,
+}
+
+pub type ProcessDiscovery = fn(Option<std::num::NonZeroU32>) -> std::io::Result<Vec<RunningProcess>>;
+
+pub fn process_discovery(language: &str) -> Option<ProcessDiscovery> {
+    match registry().interface(language, InterfaceKind::ProcessAttach)? {
+        Interface::ProcessAttach { discover, .. } => *discover,
+        _ => None,
+    }
+}
+
 /// Resolve the adapter protocol for an explicitly selected external process.
 pub fn process_attach(language: &str) -> Option<(&'static str, &'static str)> {
     match registry().interface(language, InterfaceKind::ProcessAttach)? {
-        Interface::ProcessAttach { adapter, pid_argument } => Some((adapter, pid_argument)),
+        Interface::ProcessAttach { adapter, pid_argument, .. } => Some((adapter, pid_argument)),
         _ => None,
     }
 }

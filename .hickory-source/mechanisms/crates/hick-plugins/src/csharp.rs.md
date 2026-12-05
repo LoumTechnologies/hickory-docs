@@ -144,7 +144,49 @@ fn managed_profile_artifact(artifact: &std::path::Path) -> anyhow::Result<String
 pub(crate) const MANAGED_PROCESS_ATTACH: Interface = Interface::ProcessAttach {
     adapter: "netcoredbg",
     pid_argument: "processId",
+    discover: MANAGED_PROCESS_DISCOVERY,
 };
+
+#[cfg(target_os = "linux")]
+const MANAGED_PROCESS_DISCOVERY: Option<ProcessDiscovery> = Some(managed_processes);
+#[cfg(not(target_os = "linux"))]
+const MANAGED_PROCESS_DISCOVERY: Option<ProcessDiscovery> = None;
+
+/// Inspect the local runtime mappings, without reading process arguments or environment.
+#[cfg(target_os = "linux")]
+fn managed_processes(selected: Option<std::num::NonZeroU32>) -> std::io::Result<Vec<RunningProcess>> {
+    use std::io::BufRead;
+    use std::os::unix::fs::MetadataExt;
+    let procfs = Path::new("/proc");
+    let uid = std::fs::metadata(procfs.join("self"))?.uid();
+    let read_process = |pid: std::num::NonZeroU32| -> Option<RunningProcess> {
+        let directory = procfs.join(pid.to_string());
+        if std::fs::metadata(&directory).ok()?.uid() != uid {
+            return None;
+        }
+        let identity = || -> Option<String> {
+            let stat = std::fs::read_to_string(directory.join("stat")).ok()?;
+            let (_, fields) = stat.rsplit_once(')')?;
+            fields.split_whitespace().nth(19).map(str::to_owned)
+        };
+        let start_time = identity()?;
+        let maps = std::io::BufReader::new(std::fs::File::open(directory.join("maps")).ok()?);
+        let managed = maps.lines().take(32_768).map_while(Result::ok).any(|line| {
+            line.split_ascii_whitespace().last()
+                .is_some_and(|path| path.ends_with("/libcoreclr.so"))
+        });
+        let name = std::fs::read_to_string(directory.join("comm")).ok()?.trim_end().to_owned();
+        (managed && identity()? == start_time).then_some(RunningProcess { pid, name, start_time })
+    };
+    if let Some(pid) = selected {
+        return Ok(read_process(pid).into_iter().collect());
+    }
+    let mut processes: Vec<_> = std::fs::read_dir(procfs)?.filter_map(Result::ok)
+        .filter_map(|entry| entry.file_name().to_str()?.parse().ok())
+        .filter_map(read_process).take(100).collect();
+    processes.sort_by_key(|process| process.pid);
+    Ok(processes)
+}
 
 /// CoreCLR projects in C#, F#, and Visual Basic share the same adapter and installation.
 pub(crate) const MANAGED_DEBUGGER: Interface = Interface::Dap {

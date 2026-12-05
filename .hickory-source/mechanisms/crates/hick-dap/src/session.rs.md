@@ -1872,14 +1872,25 @@ mod source_admission_tests {
         assert_eq!(ready.as_deref(), Some("ready"));
         let adapter = crate::adapter_for_language("csharp", root.path()).unwrap();
         let (_, pid_argument) = hick_plugins::process_attach("csharp").unwrap();
+        let pid = app.id().and_then(std::num::NonZeroU32::new).unwrap();
+        if let Some(discover) = hick_plugins::process_discovery("csharp") {
+            let listed = discover(None).unwrap();
+            let process = listed.iter().find(|process| process.pid == pid).expect("fixture app listed");
+            let confirmed = discover(Some(pid)).unwrap();
+            assert_eq!(confirmed[0].start_time, process.start_time);
+        }
         let session = Session::attach_to_process(
-            adapter, pid_argument, app.id().and_then(std::num::NonZeroU32::new).unwrap(),
+            adapter, pid_argument, pid,
             Arc::new(Mapping::identity(&source)),
         ).await.unwrap();
         assert!(!session.threads().await.unwrap().is_empty());
         assert!(session.primary_source_hash().is_none());
         session.shutdown().await;
         assert!(app.try_wait().unwrap().is_none(), "Detach must leave the app running");
+        app.kill().await.unwrap();
+        if let Some(discover) = hick_plugins::process_discovery("csharp") {
+            assert!(discover(Some(pid)).unwrap().is_empty());
+        }
     }
 
     async fn assert_endpoint_attach(multi_session: bool, owned: bool, external_pid: bool) {

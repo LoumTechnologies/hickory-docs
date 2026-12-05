@@ -1231,6 +1231,12 @@ impl Registry {
                 launch_profiles::AttachTarget::Process(process) => {
                     let (expected_adapter, pid_argument) = hick_plugins::process_attach(&process.language)
                         .context("The selected language does not support local process attachment")?;
+                    if let Some(start_time) = &process.start_time {
+                        let discover = hick_plugins::process_discovery(&process.language)
+                            .context("This process selection requires a host that supports discovery")?;
+                        anyhow::ensure!(discover(Some(process.pid))?.iter().any(|candidate| &candidate.start_time == start_time),
+                            "This process exited or changed. Refresh the list and choose again.");
+                    }
                     let install_root = self.host_root.as_deref().unwrap_or(&context.root);
                     let adapter = hick_dap::adapter_for_language(&process.language, install_root)?;
                     anyhow::ensure!(adapter.adapter == expected_adapter,
@@ -1509,7 +1515,9 @@ pub const CONFIG: &str = ".hick-launch.json";
 ### `Definition`
 
 An attach profile names either a running loopback DAP endpoint or a local
-process already selected by the user. Discovery does not enumerate processes.
+process already selected by the user. On hosts with a discovery provider, an
+explicit refresh lists candidates and records the process start identity so a
+stale selection can be refused. A hand-entered PID does not have this evidence.
 A local process target supplies a nonzero PID and a language with a registered
 adapter protocol. For example, an entry in `.hick-launch.json` can use
 `"attach": {"pid": 12345, "language": "csharp"}`. Both forms use the Debug
@@ -1537,6 +1545,8 @@ pub struct AttachEndpoint {
 pub struct AttachProcess {
     pub pid: std::num::NonZeroU32,
     pub language: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start_time: Option<String>,
 }
 
 pub const TRANSIENT_ATTACH_ID: &str = "transient-process-attach";
@@ -2738,6 +2748,7 @@ pub struct Query {
     pub program: Option<String>,
     pub expected_source: Option<String>,
     pub expected_document: Option<String>,
+    pub inspect_processes_for: Option<String>,
 }
 </storycode:copy>
 <a id="f-97a426cc0869-current"></a>
@@ -2813,8 +2824,20 @@ pub async fn list(
                 && profile.run_argv(&context.root).is_ok());
             value
         }).collect::<Vec<_>>();
+        let languages = context.process_attach_languages();
+        let discovery_languages: Vec<_> = languages.iter().copied()
+            .filter(|language| hick_plugins::process_discovery(language).is_some()).collect();
+        let processes = if let Some(language) = &query.inspect_processes_for {
+            if !discovery_languages.contains(&language.as_str()) {
+                return Err(ApiError::bad_request("Process discovery is unavailable for this language and context"));
+            }
+            let discover = hick_plugins::process_discovery(language).expect("advertised discovery");
+            Some(discover(None).map_err(|e| ApiError::unprocessable(e.to_string()))?)
+        } else {
+            None
+        };
         Ok(Json(json!({"debug_protocol":3,"test_debug_protocol":1,"notices":context.notices(),
-            "profiles":profiles,"process_attach_languages":context.process_attach_languages(),"fingerprint":context.fingerprint(),"viewed":context.viewed,
+            "profiles":profiles,"process_attach_languages":languages,"process_discovery_languages":discovery_languages,"processes":processes,"fingerprint":context.fingerprint(),"viewed":context.viewed,
             "workspace":state.index.root(),"configuration":crate::launch_profiles::CONFIG})))
     })
     .await
@@ -3239,6 +3262,7 @@ fn launch_selection_is_frozen_to_the_listed_project() {
         attach_process: Some(launch_profiles::AttachProcess {
             pid: std::num::NonZeroU32::new(12345).unwrap(),
             language: "csharp".into(),
+            start_time: None,
         }),
     };
     let attach = context.selected(&transient).unwrap();
@@ -3258,6 +3282,28 @@ fn launch_selection_is_frozen_to_the_listed_project() {
             .to_string()
             .contains("project changed")
     );
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn process_attach_refuses_stale_discovery_before_starting_an_adapter() {
+    let temp = tempfile::tempdir().unwrap();
+    std::fs::write(temp.path().join("app.py"), "print(1)\n").unwrap();
+    let registry = hickory_cli::debug_sessions::Registry::new();
+    let context = registry.launch_context(temp.path(), "hick:///app.py", "new", None).unwrap();
+    let selection = hickory_cli::debug_sessions::ProfileSelection {
+        id: launch_profiles::TRANSIENT_ATTACH_ID.into(),
+        fingerprint: context.fingerprint(),
+        attach_process: Some(launch_profiles::AttachProcess {
+            pid: std::num::NonZeroU32::new(std::process::id()).unwrap(),
+            language: "csharp".into(),
+            start_time: Some("expired".into()),
+        }),
+    };
+    let mut output = Vec::new();
+    let result = registry.start_profile(context, &selection, &[], &[], &mut |line| output.push(line)).await;
+    assert!(matches!(result, Err(error) if error.to_string().contains("Refresh the list")));
+    assert!(output.is_empty());
 }
 </storycode:copy>
 

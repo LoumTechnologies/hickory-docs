@@ -228,6 +228,7 @@ fn launch_selection_is_frozen_to_the_listed_project() {
         attach_process: Some(launch_profiles::AttachProcess {
             pid: std::num::NonZeroU32::new(12345).unwrap(),
             language: "csharp".into(),
+            start_time: None,
         }),
     };
     let attach = context.selected(&transient).unwrap();
@@ -247,4 +248,26 @@ fn launch_selection_is_frozen_to_the_listed_project() {
             .to_string()
             .contains("project changed")
     );
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn process_attach_refuses_stale_discovery_before_starting_an_adapter() {
+    let temp = tempfile::tempdir().unwrap();
+    std::fs::write(temp.path().join("app.py"), "print(1)\n").unwrap();
+    let registry = hickory_cli::debug_sessions::Registry::new();
+    let context = registry.launch_context(temp.path(), "hick:///app.py", "new", None).unwrap();
+    let selection = hickory_cli::debug_sessions::ProfileSelection {
+        id: launch_profiles::TRANSIENT_ATTACH_ID.into(),
+        fingerprint: context.fingerprint(),
+        attach_process: Some(launch_profiles::AttachProcess {
+            pid: std::num::NonZeroU32::new(std::process::id()).unwrap(),
+            language: "csharp".into(),
+            start_time: Some("expired".into()),
+        }),
+    };
+    let mut output = Vec::new();
+    let result = registry.start_profile(context, &selection, &[], &[], &mut |line| output.push(line)).await;
+    assert!(matches!(result, Err(error) if error.to_string().contains("Refresh the list")));
+    assert!(output.is_empty());
 }

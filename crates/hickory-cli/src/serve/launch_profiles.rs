@@ -16,6 +16,7 @@ pub struct Query {
     pub program: Option<String>,
     pub expected_source: Option<String>,
     pub expected_document: Option<String>,
+    pub inspect_processes_for: Option<String>,
 }
 fn current() -> String {
     "new".into()
@@ -67,8 +68,20 @@ pub async fn list(
                 && profile.run_argv(&context.root).is_ok());
             value
         }).collect::<Vec<_>>();
+        let languages = context.process_attach_languages();
+        let discovery_languages: Vec<_> = languages.iter().copied()
+            .filter(|language| hick_plugins::process_discovery(language).is_some()).collect();
+        let processes = if let Some(language) = &query.inspect_processes_for {
+            if !discovery_languages.contains(&language.as_str()) {
+                return Err(ApiError::bad_request("Process discovery is unavailable for this language and context"));
+            }
+            let discover = hick_plugins::process_discovery(language).expect("advertised discovery");
+            Some(discover(None).map_err(|e| ApiError::unprocessable(e.to_string()))?)
+        } else {
+            None
+        };
         Ok(Json(json!({"debug_protocol":3,"test_debug_protocol":1,"notices":context.notices(),
-            "profiles":profiles,"process_attach_languages":context.process_attach_languages(),"fingerprint":context.fingerprint(),"viewed":context.viewed,
+            "profiles":profiles,"process_attach_languages":languages,"process_discovery_languages":discovery_languages,"processes":processes,"fingerprint":context.fingerprint(),"viewed":context.viewed,
             "workspace":state.index.root(),"configuration":crate::launch_profiles::CONFIG})))
     })
     .await

@@ -155,6 +155,7 @@ fn profile_query(
         program: Some(viewed.into()),
         expected_source: None,
         expected_document: request.sources.get(&request.entry).cloned(),
+        inspect_processes_for: None,
     })
 }
 // Attaching observes an existing process; it cannot execute a relevant check.
