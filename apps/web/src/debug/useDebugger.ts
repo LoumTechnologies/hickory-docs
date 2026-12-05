@@ -124,6 +124,7 @@ export interface DebugSession {
   replaceBreakpoints(breakpoints: HeldBreakpoint[],provenance?:string): void;
   stop(): void;
   restart?(): void;
+  breakpointMute?: { muted: boolean; pending: boolean; toggle: () => void };
   pause?(): void;
   pausePending?: boolean;
   step(how: Step): void;
@@ -333,6 +334,10 @@ export function useDebuggerOver(client: DebugClient | null, docPath: string, ini
   const [, renderEventEpoch] = useState(0);
   const [reading, setReading] = useState<import("./observations").ObservationReading | null>(null);
   const [observationScope,setObservationScope]=useState<import("./observations").ObservationScope|null>(null),scopeRef=useRef<import("./observations").ObservationScope|null>(null),pendingReadings=useRef(new Map<string,import("./observations").ObservationReading>());
+  const [canMuteBreakpoints, setCanMuteBreakpoints] = useState(false);
+  const [breakpointsMuted, setBreakpointsMuted] = useState(false);
+  const [mutePending, setMutePending] = useState(false);
+  const muteTicket = useRef<string | null>(null);
   const [canPause, setCanPause] = useState(false);
   const [pausePending, setPausePending] = useState(false);
   const pauseTicket = useRef<string | null>(null);
@@ -411,7 +416,12 @@ export function useDebuggerOver(client: DebugClient | null, docPath: string, ini
 
   const [adapterSourceVersion,paintAdapterSource]=useState(0);
   const adapterSource=useMemo(()=>new AdapterSourceReading(()=>paintAdapterSource(value=>value+1)),[]);
-  function holdStatus(next:DebugStatus){if(next!=="running"&&pauseTicket.current){pauseTicket.current=null;setPausePending(false);}statusRef.current=next;setStatus(next);if(sessionRef.current&&testHistory.current.has(sessionRef.current))publishTest(sessionRef.current,next);}
+  function holdStatus(next:DebugStatus){
+    if (["idle", "starting", "failed", "stopping", "finished"].includes(next) && muteTicket.current) {
+      muteTicket.current = null;
+      setMutePending(false);
+    }
+    if(next!=="running"&&pauseTicket.current){pauseTicket.current=null;setPausePending(false);}statusRef.current=next;setStatus(next);if(sessionRef.current&&testHistory.current.has(sessionRef.current))publishTest(sessionRef.current,next);}
   function observationKey(scope:import("./observations").ObservationScope){return JSON.stringify([scope.session??null,scope.run,scope.stop,scope.frame,scope.invocation]);}
   function retireObservationScope(){scopeRef.current=null;setObservationScope(null);pendingReadings.current.clear();}
   function retireFrameRead(){adapterSource.retire();frameRead.current=null;setFrameVariablesPending(false);setFrameVariablesMessage(null);}
@@ -508,6 +518,10 @@ export function useDebuggerOver(client: DebugClient | null, docPath: string, ini
             });
           }
           setCanPause(event.can_pause === true);
+          setCanMuteBreakpoints(event.can_mute_breakpoints === true);
+          setBreakpointsMuted(false);
+          muteTicket.current = null;
+          setMutePending(false);
           capabilitiesRef.current=event.capabilities;setCapabilities(event.capabilities);
           const prepared=preparedStart.current;runProofs.current=prepared&&prepared.request===event.request_id?new Map(prepared.proofs):new Map();runHashes.current.clear();
           if(typeof event.source_hash==='string')runHashes.current.set(uri,event.source_hash);
@@ -553,6 +567,13 @@ export function useDebuggerOver(client: DebugClient | null, docPath: string, ini
           clearFailure();
           break;
         }
+        case "breakpoints_muted":
+          if (event.request_id === muteTicket.current && typeof event.muted === "boolean") {
+            muteTicket.current = null;
+            setMutePending(false);
+            setBreakpointsMuted(event.muted);
+          }
+          break;
         case "breakpoints": {
           if(breakpointModel.admit(uri,event.session,event.request_id,event.source_hash,event.breakpoints)){const proof=breakpointModel.acceptedProof(uri);if(proof)runProofs.current.set(uri,proof);repaintBreakpoints();}break;
         }
@@ -621,6 +642,14 @@ export function useDebuggerOver(client: DebugClient | null, docPath: string, ini
           finishRestart(event.session);
           break;
         case "failed": {
+          if (event.about === "mute_breakpoints") {
+            if (event.request_id === muteTicket.current) {
+              muteTicket.current = null;
+              setMutePending(false);
+              setMessage(event.message);
+            }
+            break;
+          }
           if(event.about==="pause"){
             if(pauseTicket.current&&event.request_id===pauseTicket.current){
               pauseTicket.current=null;setPausePending(false);setMessage(event.message);
@@ -680,7 +709,7 @@ export function useDebuggerOver(client: DebugClient | null, docPath: string, ini
   useEffect(() => {
     ownerMounted.current=true;ownerLifetime.current++;
     return () => {
-      ownerMounted.current=false;ownerLifetime.current++;pendingRestart.current=null;adapterSource.retire();rejectTest(Error("Debugger owner closed before test admission."));movement.current=null;refreshTicket.current=null;valueTree.retire();scopeRef.current=null;pendingReadings.current.clear();launches.retire();const session=sessionRef.current;sessionRef.current=null;statusRef.current="idle";currentFrames.current=[];frameRead.current=null;evaluationRequests.current.clear();latestEvaluation.current.clear();for(const resolve of pendingValues.current.values())resolve(null);pendingValues.current.clear();
+      ownerMounted.current=false;ownerLifetime.current++;pendingRestart.current=null;muteTicket.current=null;adapterSource.retire();rejectTest(Error("Debugger owner closed before test admission."));movement.current=null;refreshTicket.current=null;valueTree.retire();scopeRef.current=null;pendingReadings.current.clear();launches.retire();const session=sessionRef.current;sessionRef.current=null;statusRef.current="idle";currentFrames.current=[];frameRead.current=null;evaluationRequests.current.clear();latestEvaluation.current.clear();for(const resolve of pendingValues.current.values())resolve(null);pendingValues.current.clear();
       if (client && session) client.stop(session);
     };
   }, [client,uri]);
@@ -824,6 +853,15 @@ export function useDebuggerOver(client: DebugClient | null, docPath: string, ini
     setHistoricalFrames(currentFrames.current);currentFrames.current=[];setFrames([]);holdVariables([]);selectedFrameRef.current=null;setSelectedFrame(null);setPausedLine(null);threadModel.clear();retireObservationScope();retireFrameRead();retireEvaluations();valueTree.retire();refreshTree();refreshThreads();holdStatus('running');
     const ticket={stop:scope.stop,thread:scope.thread,request_id:request};if(kind==='jump')client.jump(session,line!,{...ticket,source_hash:hash!});else if(kind==='run_to')client.runTo(session,line!,{...ticket,source_hash:hash!});else client.step(session,kind,frame?.id,ticket);
   }
+  const toggleBreakpointMute = useCallback(() => {
+    const session = sessionRef.current;
+    if (!client || !session || !canMuteBreakpoints || muteTicket.current
+        || !["running", "paused"].includes(statusRef.current)) return;
+    const ticket = crypto.randomUUID();
+    muteTicket.current = ticket;
+    setMutePending(true);
+    client.muteBreakpoints(session, !breakpointsMuted, ticket);
+  }, [client, canMuteBreakpoints, breakpointsMuted]);
   const pause = useCallback(() => {
     const session = sessionRef.current;
     if (!client || !session || !canPause || statusRef.current !== "running" || pauseTicket.current) return;
@@ -996,6 +1034,8 @@ export function useDebuggerOver(client: DebugClient | null, docPath: string, ini
         && (status === "paused" || status === "running") ? restart : undefined,
       pause: canPause ? pause : undefined,
       pausePending,
+      breakpointMute: canMuteBreakpoints && (status === "paused" || status === "running")
+        ? { muted: breakpointsMuted, pending: mutePending, toggle: toggleBreakpointMute } : undefined,
       step,
       jumpTo,
       runTo,
@@ -1032,7 +1072,7 @@ export function useDebuggerOver(client: DebugClient | null, docPath: string, ini
       exceptionFilters,
       start,
       stop, restart,
-      canPause, pause, pausePending,
+      canPause, pause, pausePending, canMuteBreakpoints, breakpointsMuted, mutePending, toggleBreakpointMute,
       step,
       jumpTo,
       runTo,

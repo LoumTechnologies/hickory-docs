@@ -172,6 +172,9 @@ impl<'a> IntentUpdate<'a> {
             authority,
         }
     }
+    pub(super) fn restore(self) {
+        *self.authority.lock().unwrap() = self.previous;
+    }
     pub(super) fn accept(
         mut self,
         source: String,

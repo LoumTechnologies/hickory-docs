@@ -1190,7 +1190,7 @@ export function PlainFilePane({
           debug.jumpTo(view.state.doc.lineAt(view.state.selection.main.head).number - 1);
         }}
         onStart={() => {void launchProfile();}}
-        onStop={debug.stop} onRestart={debug.restart} onPause={debug.pause} pausePending={debug.pausePending}
+        onStop={debug.stop} onRestart={debug.restart} breakpointMute={debug.breakpointMute} onPause={debug.pause} pausePending={debug.pausePending}
         onAddWatch={() => {
           void askTextRef.current?.("Expression to watch:", "", { agent: true }).then((expression) => {
             if (expression) debug.addWatch(expression);

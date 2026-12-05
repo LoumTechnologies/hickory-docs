@@ -161,7 +161,7 @@ async fn handle_with(
     let request_id = match &request {
         Request::StartTest(value) => Some(value.request_id.clone()),
         Request::Source(value) => Some(value.request_id.clone()),
-        Request::Pause { request_id, .. } => Some(request_id.clone()),
+        Request::Pause { request_id, .. } | Request::MuteBreakpoints { request_id, .. } => Some(request_id.clone()),
         Request::Start { request_id, .. }
         | Request::Threads { request_id, .. }
         | Request::SelectThread { request_id, .. }
@@ -200,6 +200,7 @@ async fn handle_with(
                 request,
                 Request::Breakpoints { .. }
                     | Request::SourceBreakpoints { .. }
+                    | Request::MuteBreakpoints { .. }
                     | Request::SetExceptionBreakpoints { .. }
             ) =>
         {
@@ -375,6 +376,7 @@ fn about_of(request: &Request) -> &'static str {
         Request::Located { .. } => "located",
         Request::Eval { .. } => "eval",
         Request::Pause { .. } => "pause",
+        Request::MuteBreakpoints { .. } => "mute_breakpoints",
         Request::Step { .. } => "step",
         Request::Jump { .. } => "jump",
         Request::RunTo { .. } => "run_to",
@@ -743,6 +745,7 @@ async fn handle_inner(
                 doc,
                 capabilities: live.session.capabilities().clone(),
                 can_pause: true,
+                can_mute_breakpoints: live.session.can_mute_breakpoints(),
                 source_hash: live.session.primary_source_hash(),
                 terminal_id: live.session.terminal_id().map(str::to_owned),
                 browser_on_listen: live.browser_on_listen.clone(),
@@ -791,6 +794,17 @@ async fn handle_inner(
             Ok(vec![sources::primary_status(&session, &live)])
         }
 
+        Request::MuteBreakpoints { session, request_id, muted } => {
+            intent_ticket(Some(&request_id)).map_err(|error| (Some(session.clone()), error))?;
+            let live = registry.get(&session).await.map_err(|error| (Some(session.clone()), error))?;
+            let update = sources::IntentUpdate::begin(&live.breakpoint_intents);
+            live.session.set_breakpoints_muted(muted).await.map_err(|error| (Some(session.clone()), error))?;
+            update.restore();
+            let mut out = vec![Response::BreakpointsMuted { session: session.clone(), request_id, muted }];
+            out.push(sources::primary_status(&session, &live));
+            out.extend(sources::statuses(&session, &live));
+            Ok(out)
+        }
         Request::Threads {
             session,
             request_id,
@@ -1510,11 +1524,11 @@ pub fn describe() -> Value {
     json!({
         "channel": CHANNEL_DEBUG,
         "requests": [
-            "start", "start_test", "breakpoints", "state", "eval", "step", "pause", "jump", "run_to",
+            "start", "start_test", "breakpoints", "state", "eval", "step", "pause", "mute_breakpoints", "jump", "run_to",
             "children", "exception_breakpoints", "set_variable", "stop", "located", "threads", "select_thread"
         ],
         "responses": [
-            "started", "stopped", "breakpoints", "value", "children",
+            "started", "stopped", "breakpoints", "breakpoints_muted", "value", "children",
             "finished", "ended", "failed", "build", "test_preparing", "reading", "threads", "frame_variables"
         ],
     })

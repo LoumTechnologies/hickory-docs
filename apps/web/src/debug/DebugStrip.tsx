@@ -251,6 +251,7 @@ export interface DebugStripProps {
   onStart: () => void;
   onStop: () => void;
   onRestart?: () => void;
+  breakpointMute?: { muted: boolean; pending: boolean; toggle: () => void };
   onPause?: () => void;
   pausePending?: boolean;
   /** Ask the person for an expression to watch (the strip's "+ watch"). */
@@ -363,6 +364,12 @@ export function DebugStrip(props: DebugStripProps) {
         <IconButton glyph="↻" label="Restart debugger"
           hint="Stop and relaunch the selected program with its breakpoints"
           onClick={props.onRestart} />
+      )}
+      {props.breakpointMute && (
+        <IconButton glyph={props.breakpointMute.muted ? "○" : "●"}
+          label={props.breakpointMute.muted ? "Unmute breakpoints" : "Mute breakpoints"}
+          hint="Temporarily suspend or restore all enabled breakpoints for this session"
+          disabled={props.breakpointMute.pending} onClick={props.breakpointMute.toggle} />
       )}
       {status === "running" && props.onPause && (
         <IconButton glyph="Ⅱ" label={props.pausePending ? "Pausing" : "Pause"}

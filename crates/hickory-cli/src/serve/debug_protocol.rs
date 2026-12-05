@@ -43,6 +43,12 @@ pub enum Request {
         #[serde(default)]
         request_id: Option<String>,
     },
+    /// Temporarily suspend source breakpoints for the owned session.
+    MuteBreakpoints {
+        session: String,
+        request_id: String,
+        muted: bool,
+    },
     SourceBreakpoints {
         session: String,
         source: String,
@@ -198,6 +204,7 @@ impl Request {
             | Self::SelectThread { session, .. }
             | Self::Eval { session, .. }
             | Self::Pause { session, .. }
+            | Self::MuteBreakpoints { session, .. }
             | Self::Step { session, .. }
             | Self::Jump { session, .. }
             | Self::RunTo { session, .. }
@@ -249,6 +256,11 @@ pub enum Response {
         wait_ms: u32,
         source_test: crate::serve::test_debug::Binding,
     },
+    BreakpointsMuted {
+        session: String,
+        request_id: String,
+        muted: bool,
+    },
     Started {
         session: String,
         #[serde(skip_serializing_if = "Option::is_none")]
@@ -260,6 +272,7 @@ pub enum Response {
         doc: String,
         capabilities: hick_dap::Capabilities,
         can_pause: bool,
+        can_mute_breakpoints: bool,
         breakpoints: Vec<hick_dap::BreakpointStatus>,
         source_hash: Option<String>,
         #[serde(skip_serializing_if = "Option::is_none")]

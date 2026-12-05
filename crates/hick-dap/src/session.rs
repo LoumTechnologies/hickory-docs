@@ -1344,8 +1344,9 @@ impl Session {
         // and they would still be drawn in the gutter, which is worse than
         // losing them outright.
         let mut set = self.desired.lock().await.clone();
-        let already_there = set.iter().any(|b| b.line == line);
-        if !already_there {
+        let present = set.iter().any(|b| b.line == line);
+        let temporary = (!present || self.breakpoints_muted()).then_some(line);
+        if !present {
             set.push(Breakpoint {
                 line,
                 condition: None,
@@ -1355,8 +1356,8 @@ impl Session {
         }
         // Retain cleanup intent before the first await that may change adapter
         // state, including partial delivery failure or task cancellation.
-        if !already_there { *self.running_to.lock().await = Some(line); }
-        let statuses = self.apply_breakpoints(&set).await?;
+        if let Some(line) = temporary { *self.running_to.lock().await = Some(line); }
+        let statuses = self.apply_run_to_breakpoints(&set, temporary).await?;
         if statuses
             .iter()
             .find(|status| status.line == line)

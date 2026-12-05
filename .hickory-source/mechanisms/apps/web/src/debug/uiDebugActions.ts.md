@@ -47,7 +47,7 @@ export function useDebugActions(path: string, debug: DebugSession, epoch: () => 
   const instance = useId();
   const parent = `debug:${path}:${instance}`;
   const renderedEpoch = epoch();
-  const revision = useUiRevision(() => [sourceIdentity, epoch(), debug.status, debug.pausePending, debug.reading?.source.revision, debug.reading?.scope, debug.selectedFrame,debug.threadStop,debug.selectedThread,debug.threads,debug.threadPending,debug.threadSelecting,debug.threadMessage,debug.frameVariablesPending,debug.frameVariablesMessage,debug.stackMessage,debug.observationScope,debug.positionSourceBound,debug.breakpointNotice,debug.breakpointIntentions,debug.variableRoots,debug.valueHistory,debug.valueNotice, debug.breakpoints, debug.watches, debug.exceptionFilters]);
+  const revision = useUiRevision(() => [sourceIdentity, epoch(), debug.status, debug.pausePending, debug.breakpointMute?.muted, debug.breakpointMute?.pending, debug.reading?.source.revision, debug.reading?.scope, debug.selectedFrame,debug.threadStop,debug.selectedThread,debug.threads,debug.threadPending,debug.threadSelecting,debug.threadMessage,debug.frameVariablesPending,debug.frameVariablesMessage,debug.stackMessage,debug.observationScope,debug.positionSourceBound,debug.breakpointNotice,debug.breakpointIntentions,debug.variableRoots,debug.valueHistory,debug.valueNotice, debug.breakpoints, debug.watches, debug.exceptionFilters]);
   const fresh = () => available && epoch() === renderedEpoch;
   const paused = () => fresh() && debug.status === "paused";
   const positionReady=()=>paused()&&!debug.threadSelecting;
@@ -80,6 +80,9 @@ export function useDebugActions(path: string, debug: DebugSession, epoch: () => 
     async () => { debug.pause?.(); return requested(); });
   if (debug.restart) add("restart", "Restart debugger", {}, () => fresh() && ["running", "paused"].includes(debug.status),
     async () => { debug.restart?.(); return requested(); });
+  if (debug.breakpointMute) add("mute-breakpoints", debug.breakpointMute.muted ? "Unmute breakpoints" : "Mute breakpoints", {},
+    () => fresh() && !!debug.breakpointMute && !debug.breakpointMute.pending,
+    async () => { debug.breakpointMute?.toggle(); return requested(); });
   add("stop", "Stop debugger", {}, () => fresh() && debug.status !== "idle", async () => { debug.stop(); return requested(); });
   for (const [how, label] of [["continue", "Continue"], ["over", "Step over"], ["in", "Step into"], ["out", "Step out"], ["back", "Reverse step"], ["drop_frame", "Restart frame"]] as [Step, string][]) {
     add(how, label, {}, () => positionReady() && (how !== "back" || !!debug.capabilities?.step_back) && (how !== "drop_frame" || !!debug.capabilities?.restart_frame), async () => { debug.step(how); return requested(); });

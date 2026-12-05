@@ -142,6 +142,26 @@ describe("the debugger, over the socket", () => {
     expect(socket.sent.filter(item => (item as { op: string }).op === "start")).toHaveLength(1);
   });
 
+  it("changes breakpoint mute only on the owned adapter receipt", async () => {
+    const { socket, hook } = open();
+    await settle(() => hook.result.current.start());
+    await settle(() => socket.deliver({ ...STARTED, can_mute_breakpoints: true }));
+    await settle(() => hook.result.current.breakpointMute?.toggle());
+    const request = socket.sent.at(-1) as { request_id: string };
+    expect(request).toMatchObject({ op: "mute_breakpoints", session: "dbg-0", muted: true });
+    expect(hook.result.current.breakpointMute).toMatchObject({ muted: false, pending: true });
+    await settle(() => socket.deliver({ event: "breakpoints_muted", session: "dbg-0", request_id: "other", muted: true }));
+    expect(hook.result.current.breakpointMute?.pending).toBe(true);
+    await settle(() => socket.deliver({ event: "breakpoints_muted", session: "dbg-0", request_id: request.request_id, muted: true }));
+    expect(hook.result.current.breakpointMute).toMatchObject({ muted: true, pending: false });
+    await settle(() => hook.result.current.breakpointMute?.toggle());
+    const unmute = socket.sent.at(-1) as { request_id: string };
+    expect(unmute).toMatchObject({ op: "mute_breakpoints", muted: false });
+    await settle(() => socket.deliver({ event: "failed", session: "dbg-0", about: "mute_breakpoints", request_id: unmute.request_id, message: "Could not restore breakpoints" }));
+    expect(hook.result.current.breakpointMute).toMatchObject({ muted: true, pending: false });
+    expect(hook.result.current.message).toContain("Could not restore");
+  });
+
   it("keeps a disabled breakpoint and restores its options when re-enabled", async () => {
     const { socket, hook } = open();
     await settle(() => hook.result.current.toggleBreakpoint(25));

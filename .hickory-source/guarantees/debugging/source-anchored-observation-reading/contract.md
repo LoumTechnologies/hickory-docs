@@ -2290,6 +2290,23 @@ class Program
                 if reason == "breakpoint" && *actual as usize == line
         )), "{launch:?}");
 
+        for muted in [true, false] {
+            let request_id = format!("{ticket}-mute-{muted}");
+            let request = serde_json::from_value(json!({
+                "op": "mute_breakpoints", "session": session, "muted": muted, "request_id": request_id,
+            })).unwrap();
+            let reply = tokio::time::timeout(Duration::from_secs(15), handle(&registry, root.path(), request))
+                .await.expect("C# breakpoint mute did not finish");
+            assert!(reply.iter().any(|response| matches!(
+                response, Response::BreakpointsMuted { session: actual, request_id: id, muted: state }
+                    if actual == &session && id == &request_id && *state == muted
+            )), "{reply:?}");
+            assert!(reply.iter().any(|response| matches!(
+                response, Response::Breakpoints { breakpoints, .. } if breakpoints.iter().any(|mark|
+                    mark.line as usize == line && (mark.message.as_deref() == Some("Breakpoints muted for this session")) == muted)
+            )), "{reply:?}");
+        }
+
         let disable = serde_json::from_value(json!({
             "op": "breakpoints", "session": session, "breakpoints": [],
             "request_id": format!("{ticket}-disable"), "source_hash": hash,

@@ -14,6 +14,7 @@ This page owns the output construction and the explained fragments below. Source
 <storycode:copy id="f-41b419af990c-SourceSet">
 use super::*;
 use std::collections::HashSet;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 #[derive(Clone)]
 struct SourceSet {
@@ -33,6 +34,7 @@ updating one contributor cannot erase another contributor in the same file.
 #[derive(Default)]
 pub(super) struct Sources {
     serial: tokio::sync::Mutex<()>,
+    muted: AtomicBool,
     desired: std::sync::Mutex<HashMap<String, SourceSet>>,
     files: std::sync::Mutex<HashSet<PathBuf>>,
     statuses: std::sync::Mutex<HashMap<String, Vec<BreakpointStatus>>>,
@@ -41,6 +43,13 @@ pub(super) struct Sources {
 </storycode:copy>
 <a id="f-41b419af990c-impl-Session"></a>
 ### `impl-Session`
+
+Mute replaces the adapter's active sets with empty sets and retains accepted
+source intentions. Unmute recomposes those sets from the current accepted
+intentions. Run to Cursor can still install a one-shot breakpoint while
+muted. During an active one-shot run, wait for its stop before toggling mute
+so a mode transition cannot disturb the temporary target. A failed multi-file
+replacement attempts to restore the preceding mode.
 
 A failed adapter replacement must not become the accepted desired set and then
 silently retry at a later stop. Build a proposed set, retain all possibly touched
@@ -61,12 +70,13 @@ impl Session {
     ) -> Result<Vec<BreakpointStatus>> {
         let _transition = self.breakpoint_transition.lock().await;
         let mut delivered = breakpoints.to_vec();
-        if let Some(line) = *self.running_to.lock().await {
+        let temporary = *self.running_to.lock().await;
+        if let Some(line) = temporary {
             if !delivered.iter().any(|bp| bp.line == line) {
                 delivered.push(Breakpoint { line, condition: None, hit_condition: None, log_message: None });
             }
         }
-        let statuses = self.apply_for("", None, &delivered, false).await?;
+        let statuses = self.apply_for("", None, &delivered, temporary).await?;
         *self.desired.lock().await = breakpoints.to_vec();
         Ok(statuses.into_iter().filter(|status| breakpoints.iter().any(|bp| bp.line == status.line)).collect())
     }
@@ -75,7 +85,38 @@ impl Session {
         &self,
         breakpoints: &[Breakpoint],
     ) -> Result<Vec<BreakpointStatus>> {
-        self.apply_for("", None, breakpoints, false).await
+        self.apply_for("", None, breakpoints, None).await
+    }
+
+    pub(super) async fn apply_run_to_breakpoints(
+        &self, breakpoints: &[Breakpoint], temporary: Option<u32>,
+    ) -> Result<Vec<BreakpointStatus>> {
+        self.apply_for("", None, breakpoints, temporary).await
+    }
+
+    pub fn can_mute_breakpoints(&self) -> bool {
+        !self.attached
+    }
+
+    pub fn breakpoints_muted(&self) -> bool {
+        self.sources.muted.load(Ordering::Relaxed)
+    }
+
+    pub async fn set_breakpoints_muted(&self, muted: bool) -> Result<()> {
+        anyhow::ensure!(self.can_mute_breakpoints(), "Mapped breakpoints are unavailable for attached processes");
+        let _transition = self.breakpoint_transition.lock().await;
+        anyhow::ensure!(self.running_to.lock().await.is_none(), "Wait for the current Run to Cursor to stop before changing breakpoint mute");
+        let _serial = self.sources.serial.lock().await;
+        let sets = self.sources.desired.lock().unwrap().clone();
+        let before = self.breakpoints_muted();
+        if let Err(error) = self.apply_sets("", sets.clone(), muted, None).await {
+            if let Err(recovery) = self.apply_sets("", sets, before, None).await {
+                bail!("Breakpoint mute could not be confirmed: {error:#}. Restoring the previous set also failed: {recovery:#}");
+            }
+            return Err(error);
+        }
+        self.sources.muted.store(muted, Ordering::Relaxed);
+        Ok(())
     }
 
     pub async fn set_source_breakpoints(
@@ -85,7 +126,8 @@ impl Session {
         breakpoints: &[Breakpoint],
     ) -> Result<Vec<BreakpointStatus>> {
         let _transition = self.breakpoint_transition.lock().await;
-        self.apply_for(source, Some(document.to_path_buf()), breakpoints, false)
+        let temporary = *self.running_to.lock().await;
+        self.apply_for(source, Some(document.to_path_buf()), breakpoints, temporary)
             .await
     }
 
@@ -113,7 +155,7 @@ impl Session {
         key: &str,
         document: Option<PathBuf>,
         breakpoints: &[Breakpoint],
-        commit_root: bool,
+        temporary: Option<u32>,
     ) -> Result<Vec<BreakpointStatus>> {
         if self.attached {
             anyhow::ensure!(breakpoints.is_empty(), "External process source revision is unverified; mapped breakpoints are unavailable");
@@ -132,11 +174,35 @@ impl Session {
             );
             desired
         };
+        self.apply_sets(key, sets, self.breakpoints_muted(), temporary).await
+    }
+
+    async fn apply_sets(
+        &self,
+        key: &str,
+        sets: HashMap<String, SourceSet>,
+        muted: bool,
+        temporary: Option<u32>,
+    ) -> Result<Vec<BreakpointStatus>> {
+        let temporary_breakpoint = temporary.map(|line| Breakpoint {
+            line, condition: None, hit_condition: None, log_message: None,
+        });
         let mut by_file: HashMap<PathBuf, Vec<(&str, &Breakpoint, u32)>> = HashMap::new();
         let mut statuses: HashMap<String, Vec<BreakpointStatus>> = HashMap::new();
         for (source, set) in &sets {
             let held = statuses.entry(source.clone()).or_default();
             for bp in &set.breakpoints {
+                let bp = if !muted {
+                    bp
+                } else if source.is_empty() && temporary == Some(bp.line) {
+                    temporary_breakpoint.as_ref().unwrap()
+                } else {
+                    held.push(BreakpointStatus {
+                        line: bp.line, moved_to: None, state: BindState::Pending,
+                        message: Some("Breakpoints muted for this session".into()),
+                    });
+                    continue;
+                };
                 let location = set.document.as_ref().map_or_else(
                     || self.mapping.to_generated(bp.line),
                     |document| self.mapping.to_generated_in(document, bp.line),
@@ -240,9 +306,6 @@ impl Session {
             held.sort_by_key(|bp| bp.line);
         }
         let result = statuses.get(key).cloned().unwrap_or_default();
-        if commit_root {
-            *self.desired.lock().await = breakpoints.to_vec();
-        }
         *self.sources.desired.lock().unwrap() = sets;
         *self.sources.files.lock().unwrap() = next_files;
         *self.bound_ids.lock().unwrap() = root_ids;
@@ -645,6 +708,40 @@ while True:
         assert!(session.run_to(1, 1).await.unwrap_err().to_string().contains("still pending"));
         assert!(session.sources.desired.lock().unwrap()[""].breakpoints.iter().any(|bp|bp.line == 2));
         session.clear_run_to().await.unwrap();
+        let before_failed_mute = calls(&trace).len();
+        let retained = source_wishes(&session);
+        std::fs::write(&fault, "fail").unwrap();
+        assert!(session.set_breakpoints_muted(true).await.is_err());
+        assert!(!session.breakpoints_muted());
+        assert_eq!(source_wishes(&session), retained);
+        let failed_mute = calls(&trace);
+        assert_eq!(failed_mute.len() - before_failed_mute, 4);
+        assert!(failed_mute[before_failed_mute + 2..].iter().all(|call| !call["breakpoints"].as_array().unwrap().is_empty()));
+
+        let before_mute = calls(&trace).len();
+        session.set_breakpoints_muted(true).await.unwrap();
+        assert!(session.breakpoints_muted());
+        let muted_calls = calls(&trace);
+        assert_eq!(muted_calls.len() - before_mute, 2);
+        assert!(muted_calls[before_mute..].iter().all(|call| call["breakpoints"] == json!([])));
+        session.set_breakpoints(&[breakpoint(1, "edited-while-muted")]).await.unwrap();
+
+        let before_run_to = calls(&trace).len();
+        session.run_to(1, 1).await.unwrap();
+        let temporary_calls = calls(&trace);
+        assert_eq!(temporary_calls[before_run_to]["breakpoints"], json!([{"line":2}]));
+        assert!(session.set_breakpoints_muted(false).await.is_err());
+        session.clear_run_to().await.unwrap();
+
+        let before_restore = calls(&trace).len();
+        session.set_breakpoints_muted(false).await.unwrap();
+        assert!(!session.breakpoints_muted());
+        let restored_calls = calls(&trace);
+        let restored = restored_calls[before_restore..].iter()
+            .map(|call| call["breakpoints"][0]["condition"].as_str().unwrap())
+            .collect::<HashSet<_>>();
+        assert_eq!(restored, HashSet::from(["edited-while-muted", "live-side"]));
+
         let stack = session.stack(1).await.unwrap();
         assert_eq!(stack.len(), 123);
         assert_eq!(stack[122].name, "frame-122");

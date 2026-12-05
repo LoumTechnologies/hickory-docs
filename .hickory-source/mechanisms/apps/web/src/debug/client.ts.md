@@ -174,6 +174,7 @@ export type DebugEvent =
   | import("./AdapterSourceReading").AdapterSourceEvent
   | DebugThreadEvent
   | {event:"frame_variables";session:string;stop:number;thread:number;frame:number;request_id?:string|null;variables:Variable[]}
+  | { event: "breakpoints_muted"; session: string; request_id: string; muted: boolean }
   | { event: "run_output"; session: string; events: { category: string; text: string; source?: string | null; line?: number | null }[] }
   | { event: "reading"; session: string; reading: import("./observations").ObservationReading }
   | { event: "test_preparing"; doc: string; request_id: string; wait_ms: number;
@@ -181,6 +182,7 @@ export type DebugEvent =
   | {
       event: "started";
       can_pause?: boolean;
+      can_mute_breakpoints?: boolean;
       terminal_id?: string;
       browser_on_listen?: string;
       source_test?:import("../simple/TestSources").SourceTestDebugBinding|null;
@@ -350,6 +352,10 @@ export class DebugClient {
 
   setBreakpoints(session: string, breakpoints: DebugBreakpoint[],source_hash?:string,request_id?:string) {
     this.send({ op: "breakpoints", session, breakpoints: this.enabledBreakpoints(breakpoints),source_hash,request_id });
+  }
+
+  muteBreakpoints(session: string, muted: boolean, request_id: string) {
+    this.send({ op: "mute_breakpoints", session, muted, request_id });
   }
 
   setSourceBreakpoints(session: string, source: string, breakpoints: DebugBreakpoint[],source_hash?:string,request_id?:string) {
