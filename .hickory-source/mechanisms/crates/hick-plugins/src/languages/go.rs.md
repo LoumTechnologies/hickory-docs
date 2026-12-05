@@ -25,7 +25,7 @@ pub static PLUGIN: Plugin = Plugin {
             extensions: &[],
             file_names: &["go.mod", "go.work"],
             read: go_packages,
-            read_restore: |_| None,
+            read_restore: |path| (!is_go_workspace(path)).then_some(go_vendored_packages),
             restore_command: go_download,
             shared_versions: None,
             edit: |path| (!is_go_workspace(path)).then_some(edit_go_requirement),
@@ -121,7 +121,7 @@ struct GoRequirement {
 
 #[derive(Default)]
 struct GoManifest {
-    module: bool,
+    module: Option<String>,
     requirements: Vec<GoRequirement>,
     replacements: std::collections::HashMap<(String, Option<String>), String>,
 }
@@ -167,8 +167,8 @@ fn go_manifest(source: &str) -> anyhow::Result<GoManifest> {
         let args = if block.is_some() { &tokens[..] } else { &tokens[1..] };
         match directive {
             "module" if block.is_none() => {
-                anyhow::ensure!(args.len() == 1 && !manifest.module, "Invalid Go module declaration");
-                manifest.module = true;
+                anyhow::ensure!(args.len() == 1 && manifest.module.is_none(), "Invalid Go module declaration");
+                manifest.module = Some(go_module_value(&body[args[0].clone()])?);
             }
             "require" => {
                 anyhow::ensure!(args.len() == 2, "Invalid Go require declaration");
@@ -197,7 +197,7 @@ fn go_manifest(source: &str) -> anyhow::Result<GoManifest> {
             _ => {}
         }
     }
-    anyhow::ensure!(block.is_none() && manifest.module, "Expected a complete Go module manifest");
+    anyhow::ensure!(block.is_none() && manifest.module.is_some(), "Expected a complete Go module manifest");
     Ok(manifest)
 }
 
@@ -296,6 +296,117 @@ fn go_version_matches_path(name: &str, version: &semver::Version, raw: &str) -> 
         return version.major >= 2 && major == version.major.to_string();
     }
     version.major <= 1 || version.build.as_str() == "incompatible"
+}
+</storycode:copy>
+
+### Inspect the saved Go vendor inventory
+
+Read the adjacent vendor/modules.txt and compare its explicit requirement
+and replacement records to the inspected go.mod. Show only modules whose
+package paths were recorded as vendored. The local module links to those
+modules through its declared requirements. The vendor inventory lacks the
+dependency edges between vendored modules, so the reader leaves those
+relationships unreported. This read uses files alone and starts no tool.
+
+<storycode:copy id="go-vendor-package-reading">
+#[derive(Default)]
+struct GoVendorRow {
+    explicit: bool,
+    has_packages: bool,
+    replacement: Option<String>,
+}
+
+fn go_vendored_packages(_: &Path, manifest: &Path, source: &str)
+    -> anyhow::Result<Option<(std::path::PathBuf, Vec<ResolvedPackage>)>>
+{
+    use anyhow::Context;
+    use std::io::Read;
+    let vendor = manifest.parent().context("Missing Go module directory")?.join("vendor/modules.txt");
+    let metadata = match vendor.symlink_metadata() {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.into()),
+    };
+    anyhow::ensure!(metadata.is_file() && vendor.canonicalize()? == vendor,
+        "Go vendor inventory must be an ordinary file inside the module");
+    const LIMIT: u64 = 8 * 1024 * 1024;
+    let mut text = String::new();
+    std::fs::File::open(&vendor)?.take(LIMIT + 1).read_to_string(&mut text)?;
+    anyhow::ensure!(text.len() as u64 <= LIMIT, "Go vendor inventory exceeds the inspection limit");
+    anyhow::ensure!(!text.lines().any(|line| line.trim_end() == "## workspace"),
+        "This vendor inventory belongs to a Go workspace");
+    let saved = go_manifest(source)?;
+    let mut rows: std::collections::BTreeMap<(&str, Option<&str>), GoVendorRow> = std::collections::BTreeMap::new();
+    let mut current = None;
+    for line in text.lines() {
+        if let Some(header) = line.strip_prefix("# ") {
+            let (identity, replacement) = header.split_once(" => ").map_or((header, None), |(identity, target)| {
+                (identity, Some(target.trim()))
+            });
+            let mut fields = identity.split_whitespace();
+            let name = fields.next().context("Missing vendored module name")?;
+            let version = fields.next();
+            anyhow::ensure!(fields.next().is_none() && (version.is_some() || replacement.is_some()),
+                "Invalid Go vendor module header");
+            let id = (name, version);
+            anyhow::ensure!(rows.len() < 20_000, "Too many Go vendor modules");
+            let row = rows.entry(id).or_default();
+            if let Some(replacement) = replacement {
+                anyhow::ensure!(row.replacement.as_deref().is_none_or(|old| old == replacement),
+                    "Conflicting Go vendor replacement");
+                row.replacement = Some(replacement.to_owned());
+            }
+            current = Some(id);
+        } else if let Some(row) = current.and_then(|id| rows.get_mut(&id)) {
+            if let Some(metadata) = line.strip_prefix("## ") {
+                row.explicit |= metadata.split(';').any(|tag| tag.trim() == "explicit");
+            } else if !line.trim().is_empty() && !line.starts_with('#') {
+                row.has_packages = true;
+            }
+        }
+    }
+    let required: std::collections::BTreeSet<_> = saved.requirements.iter()
+        .map(|row| (row.name.as_str(), Some(row.version.as_str()))).collect();
+    let explicit: std::collections::BTreeSet<_> = rows.iter().filter(|(_, row)| row.explicit)
+        .map(|(id, _)| *id).collect();
+    anyhow::ensure!(required == explicit, "Go vendor requirements differ from the saved manifest");
+    for ((name, version), target) in &saved.replacements {
+        anyhow::ensure!(rows.get(&(name.as_str(), version.as_deref()))
+            .and_then(|row| row.replacement.as_ref()) == Some(target),
+            "Go vendor replacements differ from the saved manifest");
+    }
+    for ((name, version), row) in &rows {
+        if let Some(target) = &row.replacement {
+            let exact = saved.replacements.get(&(name.to_string(), version.map(str::to_owned)));
+            anyhow::ensure!(exact.or_else(|| saved.replacements.get(&(name.to_string(), None))) == Some(target),
+                "Go vendor replacements differ from the saved manifest");
+        } else if row.has_packages {
+            anyhow::ensure!(!saved.replacements.contains_key(&(name.to_string(), version.map(str::to_owned)))
+                && !saved.replacements.contains_key(&(name.to_string(), None)),
+                "A vendored module lacks its saved replacement");
+        }
+    }
+    let dependencies = saved.requirements.into_iter().map(|row| {
+        let resolved = rows.get(&(row.name.as_str(), Some(row.version.as_str()))).filter(|row| row.has_packages);
+        let source = resolved.and_then(|row| row.replacement.clone());
+        let version = resolved.is_some().then(|| row.version.clone());
+        ResolvedPackageDependency {
+            name: row.name, requirement: Some(row.version), version, source,
+        }
+    }).collect();
+    let mut packages = vec![ResolvedPackage {
+        name: saved.module.context("Missing Go module name")?, version: "local".into(), target: None,
+        source: Some("go.mod".into()), dependencies: Some(dependencies),
+    }];
+    for ((name, version), row) in rows {
+        if row.has_packages {
+            packages.push(ResolvedPackage {
+                name: name.into(), version: version.context("Vendored module has no version")?.into(), target: None,
+                source: row.replacement, dependencies: None,
+            });
+        }
+    }
+    Ok(Some((vendor, packages)))
 }
 </storycode:copy>
 
@@ -410,6 +521,47 @@ mod go_package_tests {
     use super::*;
 
     #[test]
+    fn go_vendor_inventory_links_known_requirements_and_refuses_stale_metadata() {
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path();
+        let manifest = Path::new("go.mod");
+        let vendor = root.join("vendor");
+        std::fs::create_dir(&vendor).unwrap();
+        let source = concat!(
+            "module example.com/app\n",
+            "require (\n example.com/helper v1.2.3\n example.com/unused v1.0.0\n)\n",
+            "replace example.com/helper => ../helper\n",
+        );
+        let inventory = concat!(
+            "# example.com/helper v1.2.3 => ../helper\n",
+            "## explicit; go 1.24.0\n",
+            "example.com/helper\n",
+            "# example.com/other v1.0.0\n",
+            "example.com/other/useful\n",
+            "# example.com/unused v1.0.0\n",
+            "## explicit\n",
+            "# example.com/helper => ../helper\n",
+        );
+        std::fs::write(root.join(manifest), source).unwrap();
+        std::fs::write(vendor.join("modules.txt"), inventory).unwrap();
+        let reading = project_packages(root, manifest).unwrap();
+        let Some(PackageRestoreReading::Available { source: report, packages }) = reading.restore else {
+            panic!("missing Go vendor inventory")
+        };
+        assert_eq!(report, "vendor/modules.txt");
+        let links = packages[0].dependencies.as_ref().unwrap();
+        assert_eq!(packages[0].name, "example.com/app");
+        assert_eq!(links[0].version.as_deref(), Some("v1.2.3"));
+        assert_eq!(links[0].source, packages[1].source);
+        assert_eq!(links[1].version, None);
+        assert_eq!(packages[2].name, "example.com/other");
+        assert!(packages[2].dependencies.is_none());
+        std::fs::write(root.join(manifest), source.replace("=> ../helper", "=> ../changed")).unwrap();
+        assert!(matches!(project_packages(root, manifest).unwrap().restore, Some(PackageRestoreReading::Unavailable { .. })));
+        assert_eq!(std::fs::read_to_string(vendor.join("modules.txt")).unwrap(), inventory);
+    }
+
+    #[test]
     fn go_download_requires_the_saved_standalone_manifest() {
         let fixture = tempfile::tempdir().unwrap();
         let root = fixture.path().canonicalize().unwrap();
@@ -504,6 +656,6 @@ mod go_package_tests {
 }
 </storycode:copy>
 
-<storycode:file path="crates/hick-plugins/src/languages/go.rs"><storycode:paste select="#f-9b16480d1289-PLUGIN"/><storycode:paste select="#f-9b16480d1289-test_command"/><storycode:paste select="#go-package-reading"/><storycode:paste select="#go-package-edit"/><storycode:paste select="#go-package-download"/><storycode:paste select="#go-workspace-package-download"/><storycode:paste select="#go-package-tests"/></storycode:file>
+<storycode:file path="crates/hick-plugins/src/languages/go.rs"><storycode:paste select="#f-9b16480d1289-PLUGIN"/><storycode:paste select="#f-9b16480d1289-test_command"/><storycode:paste select="#go-package-reading"/><storycode:paste select="#go-package-edit"/><storycode:paste select="#go-vendor-package-reading"/><storycode:paste select="#go-package-download"/><storycode:paste select="#go-workspace-package-download"/><storycode:paste select="#go-package-tests"/></storycode:file>
 
 </storycode:doc>
