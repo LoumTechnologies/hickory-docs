@@ -98,6 +98,48 @@ class ParityTest {
         assertTrue(runCatching { decodeNativePackages(wire, "older") }.isFailure)
     }
 
+    @Test fun packageRestoreSendsTheInspectedManifestGuard() = kotlinx.coroutines.runBlocking {
+        val workspace = "a".repeat(32)
+        val hash = "b".repeat(64)
+        val terminal = "term-" + "c".repeat(32)
+        val manifest = "nested/My App.csproj"
+        val requests = java.util.concurrent.LinkedBlockingQueue<JSONObject>()
+        val server = com.sun.net.httpserver.HttpServer.create(java.net.InetSocketAddress("127.0.0.1", 0), 0)
+        fun respond(exchange: com.sun.net.httpserver.HttpExchange, value: JSONObject) {
+            val bytes = value.toString().toByteArray()
+            exchange.sendResponseHeaders(200, bytes.size.toLong())
+            exchange.responseBody.use { it.write(bytes) }
+        }
+        val inventory = JSONObject().put("workspace_id", workspace).put("manifest_hash", hash)
+            .put("can_restore", true).put("packages", org.json.JSONArray())
+        server.createContext("/api/files") {
+            respond(it, JSONObject().put("root", "fixture").put("workspace_id", workspace).put("tree", org.json.JSONArray()))
+        }
+        server.createContext("/api/project-packages") { respond(it, inventory) }
+        server.createContext("/api/project-packages/restore") {
+            requests.add(JSONObject(it.requestBody.bufferedReader().use { body -> body.readText() }))
+            respond(it, JSONObject().put("id", terminal))
+        }
+        server.start()
+        try {
+            val engine = Engine("http://127.0.0.1:${server.address.port}")
+            engine.files()
+            val reading = engine.projectPackages(manifest, workspace)
+            assertTrue(runCatching { engine.restoreProjectPackages(manifest, "stale", reading) }.isFailure)
+            assertTrue(runCatching {
+                engine.restoreProjectPackages(manifest, workspace, reading.copy(restoreHash = null))
+            }.isFailure)
+            assertTrue(requests.isEmpty())
+            assertEquals(terminal, engine.restoreProjectPackages(manifest, workspace, reading))
+            val post = requests.remove()
+            assertEquals(manifest, post.getString("manifest"))
+            assertEquals(workspace, post.getString("workspace_id"))
+            assertEquals(hash, post.getString("manifest_hash"))
+        } finally {
+            server.stop(0)
+        }
+    }
+
     @Test fun answerReplacementRetainsTheReadingAndDraft() {
         val session = AgentSession()
         session.prompt = "Unsent response"

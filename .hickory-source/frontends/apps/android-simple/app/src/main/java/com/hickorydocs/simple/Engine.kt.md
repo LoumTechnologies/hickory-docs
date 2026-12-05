@@ -106,6 +106,7 @@ data class NativePackageReading(
     val requiredBy: Map<NativePackageID, List<NativePackageID>>,
     val restoreSource: String?,
     val restoreNotice: String?,
+    val restoreHash: String?,
 )
 
 internal fun decodeNativePackages(wire: JSONObject, workspace: String): NativePackageReading {
@@ -138,7 +139,9 @@ internal fun decodeNativePackages(wire: JSONObject, workspace: String): NativePa
         "missing" -> notice = "No saved restore output found."
         "unavailable" -> notice = restore.getString("reason")
     }
-    return NativePackageReading(declared, restored, requiredBy, source, notice)
+    val restoreHash = wire.optional("manifest_hash")
+        ?.takeIf { wire.opt("can_restore") == true && it.matches(Regex("[a-f0-9]{64}")) }
+    return NativePackageReading(declared, restored, requiredBy, source, notice, restoreHash)
 }
 
 class Engine(address: String) {
@@ -298,6 +301,20 @@ class Engine(address: String) {
         val reading = withContext(Dispatchers.Default) { decodeNativePackages(result, workspace) }
         check(sourceWorkspaceID == workspace) { "The workspace changed. Reopen Packages." }
         return reading
+    }
+
+    suspend fun restoreProjectPackages(path: String, workspace: String, reading: NativePackageReading): String {
+        check(sourceWorkspaceID == workspace) { "The workspace changed. Reopen Packages." }
+        val hash = checkNotNull(reading.restoreHash) { "Restore is unavailable for this saved manifest." }
+        val body = JSONObject().put("manifest", path).put("workspace_id", workspace).put("manifest_hash", hash)
+        // Stream the body so the transport cannot replay a buffered POST.
+        val result = exchange("POST", "/api/project-packages/restore", writeBody = { it.write(body.toString()) }) { _, stream ->
+            JSONObject(stream.bufferedReader(Charsets.UTF_8).use { it.readText() })
+        }
+        check(sourceWorkspaceID == workspace) { "The workspace changed after the restore request." }
+        val id = result.getString("id")
+        check(id.matches(Regex("term-[a-f0-9]{32}"))) { "The restore response had no valid terminal." }
+        return id
     }
 
     suspend fun startupSource(path: String): StartupSource {

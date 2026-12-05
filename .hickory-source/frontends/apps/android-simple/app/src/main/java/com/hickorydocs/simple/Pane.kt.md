@@ -2858,14 +2858,20 @@ explicit actions and do not become overflow content.
 Package results belong to the engine and workspace that opened the menu. Group
 resolved packages by their saved target identity so following a dependency stays
 in the correct target. Page long lists within the same floating menu.
+Restore uses the hash from that reading and the ordinary terminal. Each open
+menu accepts one restore request so an uncertain reply does not launch a retry.
 
 <ui:copy id="simple-android-package-reading">
 @Composable private fun PackageReadingMenu(node: FileNode, workspace: Workspace) {
+    val scope = rememberCoroutineScope()
     val engine = workspace.engine
     val identity = engine?.sourceWorkspaceID
     var open by remember(engine, identity, node.path) { mutableStateOf(false) }
     var reading by remember(engine, identity, node.path, open) { mutableStateOf<NativePackageReading?>(null) }
     var failure by remember(engine, identity, node.path, open) { mutableStateOf<String?>(null) }
+    var restorePending by remember(engine, identity, node.path) { mutableStateOf(false) }
+    var restoreAttempted by remember(engine, identity, node.path, open) { mutableStateOf(false) }
+    var restoreError by remember(engine, identity, node.path) { mutableStateOf<String?>(null) }
     LaunchedEffect(engine, identity, node.path, open) {
         if (!open || engine == null || identity == null) return@LaunchedEffect
         try {
@@ -2884,7 +2890,36 @@ in the correct target. Page long lists within the same floating menu.
                 Text(node.name, style = MaterialTheme.typography.titleSmall)
                 val result = reading
                 if (result == null) Text(failure ?: "Reading packages…", fontSize = 12.sp)
-                else PackageReadingContent(result)
+                else {
+                    if (result.restoreHash != null && engine != null && identity != null) {
+                        TextButton(enabled = !restorePending && !restoreAttempted, onClick = {
+                            restorePending = true
+                            restoreAttempted = true
+                            restoreError = null
+                            scope.launch {
+                                try {
+                                    val id = engine.restoreProjectPackages(node.path, identity, result)
+                                    if (workspace.engine === engine && engine.sourceWorkspaceID == identity) {
+                                        workspace.terminal.id = id
+                                        workspace.terminal.error = ""
+                                        workspace.show("terminal")
+                                        open = false
+                                    }
+                                } catch (error: kotlinx.coroutines.CancellationException) {
+                                    throw error
+                                } catch (error: Exception) {
+                                    if (workspace.engine === engine && engine.sourceWorkspaceID == identity) {
+                                        restoreError = error.message ?: "Could not confirm package restore."
+                                    }
+                                } finally {
+                                    restorePending = false
+                                }
+                            }
+                        }) { Text(if (restorePending) "Starting restore…" else "Restore packages") }
+                        restoreError?.let { Text(it, fontSize = 12.sp) }
+                    }
+                    PackageReadingContent(result)
+                }
             }
         }
     }
