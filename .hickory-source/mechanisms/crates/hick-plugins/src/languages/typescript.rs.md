@@ -48,7 +48,7 @@ pub static PLUGIN: Plugin = Plugin {
             file_names: &["package.json"],
             read: npm_declarations,
             read_restore: |_| Some(npm_locked_packages),
-            restore_command: |_| None,
+            restore_command: npm_restore_command,
             shared_versions: None,
             edit: Some(edit_npm_dependency),
         },
@@ -171,7 +171,10 @@ Keep the authored requirement and dependency group. An ancestor lockfile must
 include the selected package and agree with its saved declarations. Use the
 installation path to tell apart nested copies of the same package, and follow
 lookup from the package's own location. The same workspace package reader
-admits this inventory without offering a restore command.
+can admit this inventory independently of whether the selected package has
+an available restore command. Restore requires npm project evidence and
+runs from the selected package root, with installation scripts disabled.
+Workspace members use the action on their owning root manifest.
 
 <storycode:copy id="npm-package-reading">
 const NPM_GROUPS: [(&str, Option<&str>); 4] = [
@@ -198,6 +201,29 @@ fn npm_declarations(_: &Path, source: &str) -> anyhow::Result<Vec<ProjectPackage
         }
     }
     Ok(packages)
+}
+
+fn npm_restore_command(root: &Path, manifest: &Path, source: &str)
+    -> anyhow::Result<Option<(std::path::PathBuf, Vec<String>)>>
+{
+    use anyhow::Context;
+    use hick_project_env::{Provider, providers::node};
+    let cwd = manifest.parent().context("Missing npm package directory")?;
+    let saved: serde_json::Value = serde_json::from_str(source.trim_start_matches('\u{feff}'))?;
+    if !matches!(node::resolve(&saved, |lock| cwd.join(lock).symlink_metadata().is_ok()), Ok(Some("npm"))) {
+        return Ok(None);
+    }
+    if node::Node.detects(cwd).is_some_and(|project| node::is_member(&project, root)) {
+        anyhow::bail!("Restore packages from the npm workspace root package.json");
+    }
+    for entry in ["package-lock.json", "npm-shrinkwrap.json", "node_modules"] {
+        anyhow::ensure!(!cwd.join(entry).symlink_metadata().is_ok_and(|metadata| metadata.is_symlink()),
+            "npm restore cannot use a linked {entry}");
+    }
+    let prefix = cwd.to_str().context("The npm project directory is not UTF-8")?;
+    let argv = ["npm", "install", "--prefix", prefix, "--global=false", "--ignore-scripts", "--no-audit", "--no-fund"]
+        .into_iter().map(str::to_owned).collect();
+    Ok(Some((cwd.to_owned(), argv)))
 }
 
 fn npm_locked_packages(root: &Path, manifest: &Path, source: &str)
@@ -425,6 +451,33 @@ and invalidates the graph from the previous lockfile.
 #[cfg(test)]
 mod npm_package_tests {
     use super::*;
+
+    #[test]
+    fn npm_restore_targets_the_saved_root_and_refuses_other_managers_and_members() {
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path().canonicalize().unwrap();
+        let manifest = Path::new("project with spaces/package.json");
+        let dir = root.join(manifest.parent().unwrap());
+        std::fs::create_dir_all(dir.join("modules/member")).unwrap();
+        let source = r#"{"packageManager":"npm@11.0.0","workspaces":["modules/*"]}"#;
+        std::fs::write(root.join(manifest), source).unwrap();
+        let inventory = project_packages(&root, manifest).unwrap();
+        assert!(inventory.can_restore);
+        let (cwd, argv) = project_package_restore(&root, manifest, &inventory.manifest_hash).unwrap();
+        assert_eq!(cwd, dir);
+        assert_eq!(argv, ["npm", "install", "--prefix", dir.to_str().unwrap(), "--global=false",
+                          "--ignore-scripts", "--no-audit", "--no-fund"]);
+        assert!(!dir.join("package-lock.json").exists());
+        let member = manifest.parent().unwrap().join("modules/member/package.json");
+        std::fs::write(root.join(&member), r#"{"name":"member","packageManager":"npm@11.0.0"}"#).unwrap();
+        assert!(!project_packages(&root, &member).unwrap().can_restore);
+        std::fs::write(dir.join("pnpm-lock.yaml"), "").unwrap();
+        assert!(!project_packages(&root, manifest).unwrap().can_restore);
+        assert!(project_package_restore(&root, manifest, &inventory.manifest_hash).is_err());
+        std::fs::remove_file(dir.join("pnpm-lock.yaml")).unwrap();
+        std::fs::write(root.join(manifest), "{}").unwrap();
+        assert!(project_package_restore(&root, manifest, &inventory.manifest_hash).is_err());
+    }
 
     #[test]
     fn npm_edits_preserve_other_bytes_and_refuse_ambiguous_names() {

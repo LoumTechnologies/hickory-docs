@@ -17,7 +17,7 @@ pub static PLUGIN: Plugin = Plugin {
             file_names: &["Cargo.toml"],
             read: cargo_dependencies,
             read_restore: |_| Some(cargo_locked_packages),
-            restore_command: |_| Some(&["cargo", "fetch", "--manifest-path"]),
+            restore_command: |_, path, _| restore_with_manifest(path, &["cargo", "fetch", "--manifest-path"]).map(Some),
             shared_versions: None,
             edit: Some(edit_cargo_dependency),
         },

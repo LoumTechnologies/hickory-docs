@@ -133,6 +133,9 @@ pub enum PackageEdit {
 pub type PackageRestoreReader =
     fn(&Path, &Path, &str) -> anyhow::Result<Option<(std::path::PathBuf, Vec<ResolvedPackage>)>>;
 
+pub type PackageRestoreCommand =
+    fn(&Path, &Path, &str) -> anyhow::Result<Option<(std::path::PathBuf, Vec<String>)>>;
+
 #[derive(Debug)]
 pub enum Interface {
     SessionWrites {
@@ -157,7 +160,7 @@ pub enum Interface {
         file_names: &'static [&'static str],
         read: fn(&Path, &str) -> anyhow::Result<Vec<ProjectPackage>>,
         read_restore: fn(&Path) -> Option<PackageRestoreReader>,
-        restore_command: fn(&Path) -> Option<&'static [&'static str]>,
+        restore_command: PackageRestoreCommand,
         shared_versions: Option<fn(&Path, &Path) -> Option<std::path::PathBuf>>,
         edit: Option<fn(&Path, &Path, &str, &PackageEdit) -> anyhow::Result<String>>,
     },
@@ -640,7 +643,7 @@ pub fn project_packages(root: &Path, manifest: &Path) -> anyhow::Result<ProjectP
     anyhow::ensure!(readers.next().is_none(), "Several providers claim .{extension} package declarations");
     let path = root.join(&relative);
     let packages = read(&path, &source)?;
-    let can_restore = restore_command(&path).is_some();
+    let can_restore = matches!(restore_command(&root, &path, &source), Ok(Some(_)));
     // Saved output can be inspected independently of command availability.
     let restore = read_restore(&path).map(|read| match read(&root, &path, &source) {
         Ok(Some((path, packages))) => PackageRestoreReading::Available {
@@ -707,10 +710,19 @@ pub fn project_package_restore(
     };
     anyhow::ensure!(readers.next().is_none(), "Several providers claim .{extension} package restore");
     let path = root.join(&relative);
-    let command = restore_command(&path).ok_or_else(|| anyhow::anyhow!("Choose a project file to restore packages"))?;
-    let cwd = path.parent().expect("an ordinary project file has a parent").to_owned();
+    let (cwd, argv) = restore_command(&root, &path, &source)?
+        .ok_or_else(|| anyhow::anyhow!("Choose a project file that supports package restore"))?;
+    anyhow::ensure!(cwd.starts_with(&root) && cwd.is_dir() && cwd.canonicalize()? == cwd && !argv.is_empty(),
+        "Restore must use a command and an ordinary working directory inside the workspace");
+    Ok((cwd, argv))
+}
+
+fn restore_with_manifest(path: &Path, command: &[&str])
+    -> anyhow::Result<(std::path::PathBuf, Vec<String>)>
+{
+    let cwd = path.parent().ok_or_else(|| anyhow::anyhow!("Missing manifest directory"))?.to_owned();
     let mut argv = command.iter().map(|arg| (*arg).to_owned()).collect::<Vec<_>>();
-    argv.push(path.into_os_string().into_string().map_err(|_| anyhow::anyhow!("The project path is not UTF-8"))?);
+    argv.push(path.to_str().ok_or_else(|| anyhow::anyhow!("The project path is not UTF-8"))?.to_owned());
     Ok((cwd, argv))
 }
 

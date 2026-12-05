@@ -445,8 +445,11 @@ fn central_package_file(root: &std::path::Path, project: &std::path::Path) -> Op
         .find(|candidate| std::fs::symlink_metadata(candidate).is_ok())
 }
 
-fn package_restore_command(path: &std::path::Path) -> Option<&'static [&'static str]> {
-    (!is_central_package_file(path)).then_some(&["dotnet", "restore"])
+fn package_restore_command(_: &Path, path: &Path, _: &str)
+    -> anyhow::Result<Option<(std::path::PathBuf, Vec<String>)>>
+{
+    if is_central_package_file(path) { return Ok(None) }
+    restore_with_manifest(path, &["dotnet", "restore"]).map(Some)
 }
 
 fn package_element(path: &std::path::Path) -> &'static str {
