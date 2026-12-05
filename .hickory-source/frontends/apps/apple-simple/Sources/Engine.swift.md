@@ -151,8 +151,18 @@ struct NativeBuildDiagnostic: Decodable, Sendable {
     // The engine only supplies a hash for a completed build with matching saved-source stamps.
     // Check the reread bytes and the UTF-16 boundary before the workspace may reveal the position.
     func matches(_ source: String) -> Bool {
-        guard hasLocationProof, source_hash == nativeSourceHash(source),
-              let offset = languageOffset(source, ["line": line - 1, "character": column - 1]) else { return false }
+        hasLocationProof && source_hash == nativeSourceHash(source) && positionFits(source)
+    }
+
+    static func gutterLines(path: String, source: String, reports: [Self]) -> Set<Int> {
+        let candidates = reports.filter { $0.hasLocationProof && exactUTF8($0.path, path) }
+        guard !candidates.isEmpty else { return [] }
+        let hash = nativeSourceHash(source)
+        return Set(candidates.filter { $0.source_hash == hash && $0.positionFits(source) }.map { $0.line - 1 })
+    }
+
+    private func positionFits(_ source: String) -> Bool {
+        guard let offset = languageOffset(source, ["line": line - 1, "character": column - 1]) else { return false }
         let text = source as NSString
         if offset == text.length { return offset == 0 || text.character(at: offset - 1) != 13 }
         let unit = text.character(at: offset)

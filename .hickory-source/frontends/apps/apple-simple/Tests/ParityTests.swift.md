@@ -91,6 +91,10 @@ final class ParityTests: XCTestCase {
         XCTAssertFalse(row(column: 2).matches(source))
         XCTAssertFalse(row(column: 5).matches(source))
         XCTAssertFalse(row(line: 4, column: 1).matches(source))
+        let reports = [row(column: 3), row(column: 4), row(column: 2), row(line: 2, column: 1, includeProof: false)]
+        XCTAssertEqual(NativeBuildDiagnostic.gutterLines(path: "File.cs", source: source, reports: reports), [0])
+        XCTAssertTrue(NativeBuildDiagnostic.gutterLines(path: "Other.cs", source: source, reports: reports).isEmpty)
+        XCTAssertTrue(NativeBuildDiagnostic.gutterLines(path: "File.cs", source: source + " ", reports: reports).isEmpty)
     }
 
     func testSolutionBuildRequestKeepsTheInspectedConfigurationAndWorkspace() throws {

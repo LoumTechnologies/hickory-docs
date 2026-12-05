@@ -5613,6 +5613,7 @@ struct LanguageEditor: View {
     var recordedPatchReview: ((Int) -> Void)? = nil
     var presentRecordedInspection: ((NativeDebugInspector) -> Void)? = nil
     var submitMessage: (() -> Void)? = nil
+    var buildWorkspace: Workspace? = nil
     #if (os(macOS) || HICKORY_IOS_RUST_EDITOR) && canImport(HickoryRustEditor)
     @State private var displayedRustSource: (file: UUID, revision: UUID, snapshot: RustEditorSnapshot)?
     private var rustSnapshot: RustEditorSnapshot? {
@@ -5849,7 +5850,7 @@ struct LanguageEditor: View {
                     .accessibilityAdjustableAction { direction in
                         railWidth = min(railMaximum, max(24, min(railWidth, railMaximum) + (direction == .increment ? 22 : -22)))
                     }
-                NativeDebugRail(buffer: buffer, debug: debugger, showRunTerminal: showRunTerminal, recordedDebug: recordedDebug, recordedRunEngine: recordedRunEngine, recordedPatchReview: recordedPatchReview, presentRecordedInspection: presentRecordedInspection)
+                NativeDebugRail(buffer: buffer, debug: debugger, showRunTerminal: showRunTerminal, recordedDebug: recordedDebug, recordedRunEngine: recordedRunEngine, recordedPatchReview: recordedPatchReview, presentRecordedInspection: presentRecordedInspection, buildWorkspace: buildWorkspace)
                     .frame(width: min(railWidth, railMaximum))
                     .onPreferenceChange(NativeRailMaximum.self) { railMaximum = $0 }
             } else if buffer.startupObservation != nil {
@@ -6077,6 +6078,8 @@ struct NativeDebugRail: View {
     var recordedRunEngine: Engine? = nil
     var recordedPatchReview: ((Int) -> Void)? = nil
     var presentRecordedInspection: ((NativeDebugInspector) -> Void)? = nil
+    var buildWorkspace: Workspace? = nil
+    @State private var buildProjection: BuildProjection?
     @State private var recordedRun = NativeRecordedFenceRun()
     @State private var recordedConstruction = NativeRecordedConstruction()
     @State private var opened: Int?
@@ -6087,17 +6090,45 @@ struct NativeDebugRail: View {
     @State private var commentLine: Int?
     @State private var pendingLineReading: LineReading?
 
+    private struct BuildInput: Equatable {
+        let owner: UUID
+        let buffer: UUID
+        let revision: UUID
+        let path: NativeSourceKey
+    }
+    private struct BuildProjection {
+        let input: BuildInput
+        let lines: Set<Int>
+    }
+    private var currentBuildInput: BuildInput? {
+        guard let workspace = buildWorkspace, let owner = workspace.buildProblemsIdentity,
+              !workspace.completedBuildProblems.isEmpty, workspace.buffers[buffer.file.path] === buffer,
+              !buffer.dirty, !buffer.saving, !buffer.resourceDeleted, !buffer.isUntitledDraft,
+              buffer.startupObservation == nil else { return nil }
+        return BuildInput(owner: owner, buffer: buffer.id, revision: buffer.sourceEditIdentity,
+                          path: NativeSourceKey(buffer.file.path))
+    }
+    private var currentBuildLines: Set<Int> {
+        guard let buildProjection, buildProjection.input == currentBuildInput else { return [] }
+        return buildProjection.lines
+    }
+
     private struct LineReading {
         let action: String
         let line: Int
         let path: String
         let revision: UUID
+        let build: BuildInput?
     }
 
     private func showLineReading(_ reading: LineReading) {
         guard !buffer.resourceDeleted, reading.revision == buffer.sourceEditIdentity,
               exactUTF8(reading.path, buffer.file.path) else { return }
-        if reading.action == "tests" {
+        if reading.action == "build-problem" {
+            guard let build = reading.build, build == currentBuildInput,
+                  currentBuildLines.contains(reading.line) else { return }
+            buildWorkspace?.showProblems = true
+        } else if reading.action == "tests" {
             buffer.inspectTests?(reading.line)
         } else if reading.action.hasPrefix("specification:") {
             guard let passage = buffer.specificationPassage(startingAt: reading.line),
@@ -6151,12 +6182,13 @@ struct NativeDebugRail: View {
         }
     }
 
-    private func actions(_ line: Int,testLines:Set<Int>,coverageLines:[Int:CoverageProjectedLine],inline:NativeInlineGutterReading) -> [String] {
+    private func actions(_ line: Int,testLines:Set<Int>,coverageLines:[Int:CoverageProjectedLine],buildLines:Set<Int>,inline:NativeInlineGutterReading) -> [String] {
         var result: [String] = []
         if recordedDebug == nil, buffer.canAuthorElements, inline.elements.contains(line) { result.append("edit-element") }
         if let passage = buffer.specificationPassage(startingAt: line) { result.append("specification:" + passage.status) }
         if let row=coverageLines[line]{result.append("coverage:"+row.state)}
         if testLines.contains(line){result.append("tests")}
+        if buildLines.contains(line) { result.append("build-problem") }
         if let comparison = buffer.gitComparison, exactUTF8(comparison.path, buffer.file.path),
            line == 0 || buffer.gitChanges?[line] != nil { result.append("git-change") }
         result += (inline.anchors[line] ?? []).map { "source:\($0)" }
@@ -6182,6 +6214,7 @@ struct NativeDebugRail: View {
         }
         if action.hasPrefix("source:") { return "chevron.left.forwardslash.chevron.right" }
         if action == "edit-element" { return "pencil" }
+        if action == "build-problem" { return "exclamationmark.circle" }
         switch action { case "tests":return "checklist";case "git-change":return "plus.forwardslash.minus";case "patch-comment":return "text.bubble";case "debug", "recorded-debug", "continue": return "play"; case "run", "recorded-run": return "play.fill"; case "recorded-review", "recorded-construction": return "doc.text.magnifyingglass"; case "equation": return "function"; case "output": return "text.alignleft"; case "stop": return "stop.fill"; default: return "eye" }
     }
     private func actionLabel(_ action:String,line:Int)->String {
@@ -6191,6 +6224,7 @@ struct NativeDebugRail: View {
         }
         if action == "git-change" { return "Inspect Git comparison" }
         if action == "edit-element" { return "Edit element" }
+        if action == "build-problem" { return "Inspect build diagnostics" }
         if action == "patch-comment" { return "Comment on patch line" }
         if action == "over" { return "Step over" }
         if action == "in" { return "Step in" }
@@ -6202,20 +6236,23 @@ struct NativeDebugRail: View {
         if action == "recorded-construction" { return "Inspect recorded construction patch" }
         return action == "tests" ? "Inspect source tests" : action.hasPrefix("source:") ? "Toggle source text" : action.capitalized
     }
-    @ViewBuilder private func icon(_ action: String, line: Int, fromOverflow: Bool = false) -> some View {
+    @ViewBuilder private func icon(_ action: String, line: Int, build: BuildInput?, fromOverflow: Bool = false) -> some View {
         let launchesProgram = action == "run" || (action == "debug" && !showsSession)
         let launchDisabled = launchesProgram && (buffer.dirty || buffer.saving)
         Button {
-            if action == "tests" || action.hasPrefix("coverage:") || action.hasPrefix("specification:") {
+            if action == "tests" || action == "build-problem" || action.hasPrefix("coverage:") || action.hasPrefix("specification:") {
                 let reading = LineReading(action: action, line: line, path: buffer.file.path,
-                                          revision: buffer.sourceEditIdentity)
+                                          revision: buffer.sourceEditIdentity, build: build)
 #if os(iOS)
-                if fromOverflow {
+                let dismissOverflowFirst = fromOverflow
+#else
+                let dismissOverflowFirst = fromOverflow && action == "build-problem"
+#endif
+                if dismissOverflowFirst {
                     pendingLineReading = reading
                     opened = nil
                     return
                 }
-#endif
                 opened = nil
                 showLineReading(reading)
                 return
@@ -6366,12 +6403,14 @@ struct NativeDebugRail: View {
     }
 
     var body: some View {
+        let input = currentBuildInput
+        let buildLines = currentBuildLines
         GeometryReader { geometry in
             let coverageLines=Dictionary(uniqueKeysWithValues:buffer.coverageRows().map {($0.line,$0)})
             let testLines=Set(buffer.sourceTestRows().map(\.line))
             let inline = NativeInlineGutterReading(buffer)
             let rows: [(row: DebugLine, items: [String])] = buffer.visibleDebugLines.filter { $0.y >= 0 && $0.y < geometry.size.height }.compactMap { row in
-                let items = actions(row.line, testLines: testLines, coverageLines: coverageLines, inline: inline)
+                let items = actions(row.line, testLines: testLines, coverageLines: coverageLines, buildLines: buildLines, inline: inline)
                 return items.isEmpty ? nil : (row: row, items: items)
             }
             let maximum = min(220, 24 + CGFloat((rows.map { $0.items.count }.max() ?? 1) - 1) * 22)
@@ -6383,7 +6422,7 @@ struct NativeDebugRail: View {
                     let capacity = max(1, Int(room / 20)) * columns
                     let visible = items.count <= capacity ? items.count : max(0, capacity - 1)
                     ForEach(0..<visible, id: \.self) { slot in
-                        icon(items[slot], line: row.line).position(x: CGFloat(slot % columns) * 22 + 11, y: row.y + 9 + CGFloat(slot / columns) * 20)
+                        icon(items[slot], line: row.line, build: input).position(x: CGFloat(slot % columns) * 22 + 11, y: row.y + 9 + CGFloat(slot / columns) * 20)
                     }
                     let overflowSlot = visible < items.count ? visible : 0
                     if visible < items.count {
@@ -6421,7 +6460,7 @@ struct NativeDebugRail: View {
                             } else {
                                 LazyVGrid(columns: Array(repeating: GridItem(.fixed(22), spacing: 2), count: max(1, min(4, items.count - visible))), spacing: 2) {
                                     ForEach(Array(items.dropFirst(visible)), id: \.self) { action in
-                                        icon(action, line: row.line, fromOverflow: true)
+                                        icon(action, line: row.line, build: input, fromOverflow: true)
                                     }
                                 }.padding(6).frame(width: CGFloat(min(4, items.count - visible)) * 24 + 12, height: CGFloat((items.count - visible + 3) / 4) * 20 + 12)
                                     .accessibilityElement(children: .contain).accessibilityLabel("More actions on line \(row.line + 1)")
@@ -6448,6 +6487,15 @@ struct NativeDebugRail: View {
         }
         .onChange(of: buffer.gitComparison?.id) { _, _ in gitLine = nil }
         .onDisappear { recordedRun.close(); recordedConstruction.close() }
+        .task(id: input) {
+            guard let input, input == currentBuildInput, let workspace = buildWorkspace else { return }
+            let source = buffer.text, path = buffer.file.path, reports = workspace.completedBuildProblems
+            let lines = await Task.detached {
+                NativeBuildDiagnostic.gutterLines(path: path, source: source, reports: reports)
+            }.value
+            guard !Task.isCancelled, input == currentBuildInput else { return }
+            buildProjection = BuildProjection(input: input, lines: lines)
+        }
         .task(id: buffer.base) { await buffer.refreshReceipts() }
     }
 }

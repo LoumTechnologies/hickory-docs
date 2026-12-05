@@ -664,6 +664,10 @@ struct StartupSourceObservation {
         return buildReport?.diagnostics ?? []
     }
 
+    var completedBuildProblems: [NativeBuildDiagnostic] {
+        buildReport?.done == true ? buildProblems : []
+    }
+
     var buildProblemsStatus: String? {
         guard let owner = buildProblemsOwner, ownsBuildProblems(owner) else { return nil }
         return buildReadError ?? (buildReport?.done == true ? "Solution build reports" : "Reading solution build reports…")
