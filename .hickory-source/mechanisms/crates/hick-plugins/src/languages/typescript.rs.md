@@ -13,6 +13,11 @@ Related contracts: [Use the adapter’s transport and the current measured langu
 <a id="f-1d2ae9a2e366-PLUGIN"></a>
 ### `PLUGIN`
 
+Offer all three Projects actions on TypeScript and JavaScript config files.
+The actions share the saved-config and project-reference checks and use the
+same installed compiler. Rebuild forces compilation even for up-to-date
+projects. Clean asks TypeScript to remove the selected graph's outputs.
+
 <storycode:copy id="f-1d2ae9a2e366-PLUGIN">
 use super::{dap, dap_install, index_install, lsp, lsp_install};
 use crate::*;
@@ -49,9 +54,9 @@ pub static PLUGIN: Plugin = Plugin {
             read: |_, path, source| typescript_project_members(path, source),
             build: Some(ProjectMembershipBuild {
                 configurations: |_, _| Ok(Vec::new()),
-                command: typescript_project_build,
-                rebuild: None,
-                clean: None,
+                command: |root, path, source, _| typescript_project_command(root, path, source, ProjectBuildOperation::Build),
+                rebuild: Some(|root, path, source, _| typescript_project_command(root, path, source, ProjectBuildOperation::Rebuild)),
+                clean: Some(|root, path, source, _| typescript_project_command(root, path, source, ProjectBuildOperation::Clean)),
                 diagnostics: typescript_build_diagnostics,
                 source_extensions: &["ts", "tsx", "mts", "cts", "js", "jsx", "mjs", "cjs"],
             }),
@@ -237,13 +242,13 @@ fn typescript_project_members(path: &Path, source: &str) -> anyhow::Result<Vec<S
     Ok(references)
 }
 
-fn typescript_project_build(
-    root: &Path, config: &Path, source: &str, _: Option<&ProjectBuildConfiguration>,
+fn typescript_project_command(
+    root: &Path, config: &Path, source: &str, operation: ProjectBuildOperation,
 ) -> anyhow::Result<ManifestCommand> {
     use anyhow::Context;
     let cwd = config.parent().context("Missing TypeScript project directory")?;
     check_project_build_members(root, config, source, |_, _, source| typescript_references(source))?;
-    // Prefer the workspace's installed TypeScript. Build never resolves an npm package or runs a script.
+    // Use the same installed compiler for all project operations.
     let compiler = cwd.ancestors().take_while(|directory| directory.starts_with(root))
         .map(|directory| directory.join("node_modules/typescript/bin/tsc"))
         .find(|candidate| candidate.is_file());
@@ -256,6 +261,11 @@ fn typescript_project_build(
     };
     argv.extend(["--build", config.to_str().context("The TypeScript configuration path is not UTF-8")?, "--pretty", "false"]
         .map(str::to_owned));
+    match operation {
+        ProjectBuildOperation::Build => {}
+        ProjectBuildOperation::Rebuild => argv.push("--force".into()),
+        ProjectBuildOperation::Clean => argv.push("--clean".into()),
+    }
     Ok((cwd.to_owned(), argv).into())
 }
 
@@ -563,6 +573,10 @@ and invalidates the graph from the previous lockfile. The link fixture
 checks that a workspace target contributes its dependencies and that a peer
 uses the consumer's installation level. Invalid link targets stay unresolved.
 
+The project graph fixture also checks that Build, Clean and Rebuild retain the
+same working directory and compiler selection and refuse an obsolete root
+config or a nested reference that leaves the open folder.
+
 <storycode:copy id="npm-package-reading-tests">
 #[cfg(test)]
 mod npm_package_tests {
@@ -595,10 +609,21 @@ mod npm_package_tests {
         assert_eq!(plan.cwd, root);
         assert_eq!(plan.argv, ["node", compiler.to_str().unwrap(), "--build",
             root.join(selected).to_str().unwrap(), "--pretty", "false"]);
+        assert!(reading.can_clean && reading.can_rebuild);
+        let operation = |operation| project_members_build_operation(&root, selected, &reading.manifest_hash, None, operation);
+        for (action, flag) in [(ProjectBuildOperation::Clean, "--clean"), (ProjectBuildOperation::Rebuild, "--force")] {
+            let selected = operation(action).unwrap();
+            assert_eq!(selected.cwd, plan.cwd);
+            assert_eq!(selected.argv.strip_suffix(&[flag.to_owned()]).unwrap(), plan.argv);
+        }
         std::fs::write(root.join("lib/tsconfig.json"), r#"{"references":[{"path":"../../outside"}]}"#).unwrap();
-        assert!(project_members_build(&root, selected, &reading.manifest_hash, None).is_err());
+        for action in [ProjectBuildOperation::Build, ProjectBuildOperation::Clean, ProjectBuildOperation::Rebuild] {
+            assert!(operation(action).is_err());
+        }
         std::fs::write(root.join(selected), "{}").unwrap();
-        assert!(project_members_build(&root, selected, &reading.manifest_hash, None).is_err());
+        for action in [ProjectBuildOperation::Build, ProjectBuildOperation::Clean, ProjectBuildOperation::Rebuild] {
+            assert!(operation(action).is_err());
+        }
         assert_eq!(project_members(&root, selected).unwrap(), ["tsconfig.build.json"]);
     }
 

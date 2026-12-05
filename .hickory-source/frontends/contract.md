@@ -118,10 +118,12 @@ Go uses Projects and Build on `go.work` and `go.mod`. A workfile build
 compiles the declared modules, while a module build uses that module's
 standalone context. Compiler messages use the same Problems view and
 saved-source checks as Cargo and .NET.
-TypeScript and JavaScript configs expose Projects and Build through
-`tsconfig.json`, `jsconfig.json` and their named variants. The build checks
-project references inside the workspace and runs `tsc --build` with the
-installed toolchain. Source diagnostics use the same Problems view.
+TypeScript and JavaScript offer Build, Clean and Rebuild in Projects through
+`tsconfig.json`, `jsconfig.json` and their named variants. The actions check
+project references inside the workspace and use the installed TypeScript
+compiler. Clean uses `tsc --build --clean` to remove generated outputs.
+Rebuild uses `tsc --build --force` to compile the graph again. Source
+diagnostics use the shared Problems view.
 Maven exposes Build, Clean and Rebuild in Projects on `pom.xml`. Projects reads
 declared top-level reactor modules. Build runs Maven's compile phase, Clean
 runs its clean phase, and Rebuild runs clean then compile.
