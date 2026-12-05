@@ -363,20 +363,29 @@ function AttachProcessFields({ languages, discoveryLanguages, load, attach }: {
   </form>;
 }
 
-/** Workspace overlay: it never inserts editor rows or creates a second debugger. */
+/** Workspace overlay: filter the already resolved choices without altering their launch receipts. */
 export function LaunchProfiles() {
   const state = useSyncExternalStore(subscribe,()=>picker,()=>null);
   const panel=useRef<HTMLDivElement>(null);
   const modes: LaunchMode[] = state?.mode ? [state.mode] : ["run", "debug"];
-  const profiles = state?.catalog?.profiles.filter(profile => !state.mode || canChoose(profile, state.mode, state.catalog!)) ?? [];
+  const candidates = state?.catalog?.profiles.filter(profile => !state.mode || canChoose(profile, state.mode, state.catalog!)) ?? [];
+  const [filter, setFilter] = useState<{picker: Picker | null; text: string}>({picker: null, text: ""});
+  const search = useRef<HTMLInputElement>(null);
+  const text = filter.picker === state ? filter.text : "";
+  const tokens = text.toLowerCase().trim().split(/\s+/).filter(Boolean);
+  const profiles = candidates.filter(profile => tokens.every(token => profile.name.toLowerCase().includes(token)));
+  const searchable = candidates.length > 1;
+  const onlyMatch = tokens.length > 0 && profiles.length === 1 ? profiles[0] : undefined;
   const languages = state?.mode !== "run" && state?.catalog && supportsDebugProtocol(state.catalog)
     ? state.catalog.process_attach_languages ?? [] : [];
   const title = state?.mode === "run" ? "Run profiles" : state?.mode === "debug" ? "Debug profiles" : "Launch profiles";
-  useEffect(()=>{ if(state)panel.current?.querySelector<HTMLButtonElement>("button")?.focus(); },[state]);
+  useEffect(() => {
+    if (state) (search.current ?? panel.current?.querySelector("button"))?.focus();
+  }, [state]);
   useEffect(()=>()=>{picker?.settle(null);},[]);
   const capture = useMemo(() => crypto.randomUUID(), [state]);
   const revision = useUiRevision(() => capture);
-  useUiReading("launch profile picker", state ? { notice: state.notice ?? null, error: state.error ?? null,
+  useUiReading("launch profile picker", state ? { filter: text, notice: state.notice ?? null, error: state.error ?? null,
     viewed: state.catalog?.viewed ?? null, context: state.contextLabel ?? "Latest compatible project", configuration: state.catalog?.configuration ?? null,
     profiles: profiles.map(profile => ({ id: profile.id, name: profile.name, origin: profile.origin, default: profile.default,
       displayed_command: profile.attach ? attachLabel(profile.attach) : profile.program ?? profile.command.join(" "), can_debug: profile.can_debug, can_run: canRun(profile) })),
@@ -403,7 +412,16 @@ export function LaunchProfiles() {
         {!!launchCatalogNotices(state.catalog).length&&<section aria-label="Launch source notices"><strong>Source inventory notices</strong>{launchCatalogNotices(state.catalog).map((notice,index)=><p key={index} role="status">{notice}</p>)}</section>}
         {state.mode !== "run" && !supportsDebugProtocol(state.catalog)&&<p role="status">{debugProtocolNotice}</p>}
         <p className="muted">For {state.catalog.viewed} · {state.contextLabel ?? "Latest compatible project"}</p>
-        {!profiles.length && !languages.length && <p>No launch targets found. Check {state.catalog.origin ?? state.catalog.configuration}.</p>}
+        {searchable && <input ref={search} type="search" aria-label="Filter launch profiles"
+          placeholder="Filter launch profiles" value={text} style={{width: "100%"}}
+          onChange={event => setFilter({picker: state, text: event.currentTarget.value})}
+          onKeyDown={event => {
+            if (event.key !== "Enter" || event.nativeEvent.isComposing || !state.mode || !onlyMatch || onlyMatch.attach) return;
+            event.preventDefault();
+            state.settle({profile: onlyMatch, mode: state.mode});
+          }}/>}
+        {candidates.length > 0 && !profiles.length && <p role="status">No matching profiles.</p>}
+        {!candidates.length && !languages.length && <p>No launch targets found. Check {state.catalog.origin ?? state.catalog.configuration}.</p>}
         {profiles.map(profile=><section key={profile.id} className="launch-profile-option">
           <strong>{profile.name}</strong><span className="muted">{profile.origin}{profile.default?" · default":""}</span>
           <code>{profile.attach ? attachLabel(profile.attach) : profile.program ?? profile.command.join(" ")}</code>
@@ -747,6 +765,34 @@ it("uses a saved profile from a fresh catalog on the first Run action", async ()
   expect(request).toHaveBeenLastCalledWith("POST", "/api/launch-profiles/run", {
     ...query, profile: {id: "persisted", fingerprint: "one"},
   });
+});
+it("filters a long launch list by profile name and starts a single match only on Enter", async () => {
+  const checked = {...profile("checked"), name: "Service · net10.0 · Checked · Lab x64"};
+  const release = {...profile("release"), name: "Service · net10.0 · Release · Lab x64"};
+  vi.mocked(request).mockResolvedValue(catalog([checked, release], "current"));
+  render(<LaunchProfiles />);
+  const start = vi.fn();
+  const query = {uri: "hick:///Service.cs"};
+  let pending!: Promise<void>;
+  act(() => { pending = launchWithProfiles(query, start, {choose: true, mode: "debug"}); });
+  const filter = await screen.findByRole("searchbox", {name: "Filter launch profiles"});
+  expect(document.activeElement).toBe(filter);
+  fireEvent.change(filter, {target: {value: "lab wrong"}});
+  expect(screen.getByText("No matching profiles.")).toBeTruthy();
+  fireEvent.keyDown(filter, {key: "Enter"});
+  expect(start).not.toHaveBeenCalled();
+  fireEvent.change(filter, {target: {value: "X64 net10 CHECKED"}});
+  expect(screen.getByRole("button", {name: "Debug " + checked.name})).toBeTruthy();
+  expect(screen.queryByRole("button", {name: "Debug " + release.name})).toBeNull();
+  expect(start).not.toHaveBeenCalled();
+  fireEvent.keyDown(filter, {key: "Enter"});
+  await pending;
+  expect(start).toHaveBeenCalledWith({id: "checked", fingerprint: "current", name: checked.name});
+
+  act(() => { pending = launchWithProfiles(query, start, {choose: true, mode: "debug"}); });
+  expect((await screen.findByRole("searchbox") as HTMLInputElement).value).toBe("");
+  fireEvent.click(screen.getByRole("button", {name: "Close launch profiles"}));
+  await pending;
 });
 it("runs command profiles through the terminal route and does not pretend they support Debug",async()=>{
   vi.mocked(request).mockImplementation(async(_method,path)=>path==="/api/launch-profiles"?catalog([profile("tests",false)]):{id:"term1",title:"Run tests"});

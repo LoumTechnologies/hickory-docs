@@ -6514,6 +6514,7 @@ struct NativeDebugInspector: View, Identifiable {
     @State private var condition = ""
     @State private var functionName = ""
     @State private var functionCondition = ""
+    @State private var launchProfileFilter = ""
     @State private var functionHit = ""
     @State private var editingVariable: UUID?
     @State private var variableDraft = ""
@@ -6535,6 +6536,7 @@ struct NativeDebugInspector: View, Identifiable {
             if runOnly {
                 VStack(alignment: .leading, spacing: 8) {
                     Text("Run profiles").font(.headline)
+                    launchSearch(runProfiles: debug.commandProfiles.count, debugProfiles: 0)
                     runProfiles
                     if !debug.message.isEmpty { Text(debug.message).font(.caption).textSelection(.enabled) }
                     ForEach(Array(debug.catalogNotices.enumerated()), id: \.offset) { _, notice in
@@ -6546,16 +6548,34 @@ struct NativeDebugInspector: View, Identifiable {
             }
         }
             .frame(width: 330).frame(maxHeight: 460)
-            .onAppear { adapterInspection = debug.adapterSources.open() }
+            .onAppear {
+                launchProfileFilter = ""
+                adapterInspection = debug.adapterSources.open()
+            }
             .onDisappear {
                 if let token = adapterInspection { debug.adapterSources.close(token) }
                 adapterInspection = nil
             }
     }
 
+    private func matchesLaunchProfile(_ profile: NativeDebugProfile) -> Bool {
+        launchProfileFilter.split(whereSeparator: \.isWhitespace).allSatisfy {
+            profile.name.localizedCaseInsensitiveContains(String($0))
+        }
+    }
+
+    @ViewBuilder private func launchSearch(runProfiles: Int, debugProfiles: Int) -> some View {
+        if runProfiles > 1 || debugProfiles > 1 {
+            TextField("Filter launch profiles", text: $launchProfileFilter)
+        }
+    }
+
     @ViewBuilder private var runProfiles: some View {
         if let showRunTerminal, exactUTF8(debug.owner, buffer.file.path) {
-            ForEach(debug.commandProfiles, id: \.exactID) { profile in
+            if runOnly, !debug.commandProfiles.isEmpty, !debug.commandProfiles.contains(where: matchesLaunchProfile) {
+                Text("No matching profiles.").font(.caption)
+            }
+            ForEach(debug.commandProfiles.filter(matchesLaunchProfile), id: \.exactID) { profile in
                 Button("Run \(profile.name)") {
                     Task {
                         await debug.runProfile(profile, buffer: buffer) { id in
@@ -6648,7 +6668,13 @@ struct NativeDebugInspector: View, Identifiable {
                 }
             }
             if exactUTF8(debug.owner,buffer.file.path) { ForEach(debug.targets) { target in Button("Debug file \(target.path)") { Task { await debug.prepare(buffer, program: target.path) } } } }
-            ForEach(debug.profiles,id: \.exactID) { profile in
+            let availableRuns = showRunTerminal != nil && exactUTF8(debug.owner, buffer.file.path) ? debug.commandProfiles : []
+            let launchChoices = debug.profiles + availableRuns
+            launchSearch(runProfiles: availableRuns.count, debugProfiles: debug.profiles.count)
+            if !launchChoices.isEmpty, !launchChoices.contains(where: matchesLaunchProfile) {
+                Text("No matching profiles.").font(.caption)
+            }
+            ForEach(debug.profiles.filter(matchesLaunchProfile),id: \.exactID) { profile in
                 Button {debug.launch(profile)} label:{VStack(alignment:.leading){Text(profile.actionLabel);if let notice=profile.attachNotice{Text(notice).font(.caption).fixedSize(horizontal:false,vertical:true)}}}.accessibilityLabel(profile.actionLabel+" · "+(profile.attachNotice ?? ""))
             }
             runProfiles

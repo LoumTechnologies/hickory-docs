@@ -249,6 +249,34 @@ it("uses a saved profile from a fresh catalog on the first Run action", async ()
     ...query, profile: {id: "persisted", fingerprint: "one"},
   });
 });
+it("filters a long launch list by profile name and starts a single match only on Enter", async () => {
+  const checked = {...profile("checked"), name: "Service · net10.0 · Checked · Lab x64"};
+  const release = {...profile("release"), name: "Service · net10.0 · Release · Lab x64"};
+  vi.mocked(request).mockResolvedValue(catalog([checked, release], "current"));
+  render(<LaunchProfiles />);
+  const start = vi.fn();
+  const query = {uri: "hick:///Service.cs"};
+  let pending!: Promise<void>;
+  act(() => { pending = launchWithProfiles(query, start, {choose: true, mode: "debug"}); });
+  const filter = await screen.findByRole("searchbox", {name: "Filter launch profiles"});
+  expect(document.activeElement).toBe(filter);
+  fireEvent.change(filter, {target: {value: "lab wrong"}});
+  expect(screen.getByText("No matching profiles.")).toBeTruthy();
+  fireEvent.keyDown(filter, {key: "Enter"});
+  expect(start).not.toHaveBeenCalled();
+  fireEvent.change(filter, {target: {value: "X64 net10 CHECKED"}});
+  expect(screen.getByRole("button", {name: "Debug " + checked.name})).toBeTruthy();
+  expect(screen.queryByRole("button", {name: "Debug " + release.name})).toBeNull();
+  expect(start).not.toHaveBeenCalled();
+  fireEvent.keyDown(filter, {key: "Enter"});
+  await pending;
+  expect(start).toHaveBeenCalledWith({id: "checked", fingerprint: "current", name: checked.name});
+
+  act(() => { pending = launchWithProfiles(query, start, {choose: true, mode: "debug"}); });
+  expect((await screen.findByRole("searchbox") as HTMLInputElement).value).toBe("");
+  fireEvent.click(screen.getByRole("button", {name: "Close launch profiles"}));
+  await pending;
+});
 it("runs command profiles through the terminal route and does not pretend they support Debug",async()=>{
   vi.mocked(request).mockImplementation(async(_method,path)=>path==="/api/launch-profiles"?catalog([profile("tests",false)]):{id:"term1",title:"Run tests"});
   render(<LaunchProfiles/>);const start=vi.fn();let pending!:Promise<void>;

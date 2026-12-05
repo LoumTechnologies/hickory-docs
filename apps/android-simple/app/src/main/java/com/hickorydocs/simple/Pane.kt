@@ -3310,9 +3310,14 @@ private data class BuildGutterProjection(
                         runProfilesOpened = null
                     }) {
                         Column(Modifier.width(300.dp).heightIn(max = 460.dp).verticalScroll(rememberScrollState()).padding(8.dp)) {
+                            var launchFilter by remember(opened, runProfilesOpened) { mutableStateOf("") }
+                            val runChoices = debug.commandProfiles.takeIf { showRunTerminal != null && debug.owner == buffer.file.path }.orEmpty()
+                            val filteredRuns = runChoices.filter { launchProfileMatches(it, launchFilter) }
                             if (runOnly && showRunTerminal != null) {
                                 Text("Run profiles", style = MaterialTheme.typography.titleSmall)
-                                NativeRunProfiles(buffer, debug) { id -> runProfilesOpened = null; showRunTerminal(id) }
+                                if (runChoices.size > 1) LaunchProfileSearch(launchFilter) { launchFilter = it }
+                                if (runChoices.isNotEmpty() && filteredRuns.isEmpty()) Text("No matching profiles.", fontSize = 12.sp)
+                                NativeRunProfiles(buffer, debug, filteredRuns) { id -> runProfilesOpened = null; showRunTerminal(id) }
                                 if (debug.message.isNotBlank()) Text(debug.message, fontSize = 12.sp)
                                 debug.catalogNotices.forEach { Text(it, fontSize = 12.sp) }
                                 return@Column
@@ -3554,8 +3559,13 @@ private data class BuildGutterProjection(
                                 if (debug.active) TextButton(onClick = { debug.stop() }) { Text(if (debug.attachReading == null) "■ Stop" else "Detach") }
                             }
                             if (debug.owner == buffer.file.path) debug.targets.forEach { target -> TextButton(onClick = { scope.launch { debug.prepare(buffer, program = target.path) } }) { Text("Debug file ${target.path}") } }
-                            debug.profiles.forEach { profile -> TextButton(onClick = { scope.launch{debug.launch(profile); opened = null} }) { Text(nativeDebugProfileLabel(profile)) } }
-                            if (showRunTerminal != null) NativeRunProfiles(buffer, debug, showRunTerminal)
+                            if (debug.profiles.size > 1 || runChoices.size > 1) LaunchProfileSearch(launchFilter) { launchFilter = it }
+                            val filteredDebug = debug.profiles.filter { launchProfileMatches(it, launchFilter) }
+                            if ((debug.profiles.isNotEmpty() || runChoices.isNotEmpty()) && filteredDebug.isEmpty() && filteredRuns.isEmpty()) {
+                                Text("No matching profiles.", fontSize = 12.sp)
+                            }
+                            filteredDebug.forEach { profile -> TextButton(onClick = { scope.launch{debug.launch(profile); opened = null} }) { Text(nativeDebugProfileLabel(profile)) } }
+                            if (showRunTerminal != null) NativeRunProfiles(buffer, debug, filteredRuns, showRunTerminal)
                             if (debug.offer != null) TextButton(onClick = { scope.launch { debug.install() } }) { Text("⇩ Install debugger") }
                             if (debug.message.isNotBlank()) Text(debug.message, fontSize = 12.sp)
                             debug.catalogNotices.forEach{Text(it,fontSize=12.sp)}
@@ -3682,8 +3692,19 @@ private data class BuildGutterProjection(
     }
 }
 
+private fun launchProfileMatches(profile: JSONObject, search: String): Boolean {
+    val name = profile.optString("name")
+    return search.split(Regex("\\s+")).filter(String::isNotEmpty).all { name.contains(it, ignoreCase = true) }
+}
+
 @Composable
-private fun NativeRunProfiles(buffer: DocumentBuffer, debug: NativeDebugger, terminal: (String) -> Unit) {
+private fun LaunchProfileSearch(value: String, onChange: (String) -> Unit) {
+    OutlinedTextField(value, onChange, label = { Text("Filter launch profiles") },
+        singleLine = true, modifier = Modifier.fillMaxWidth())
+}
+
+@Composable
+private fun NativeRunProfiles(buffer: DocumentBuffer, debug: NativeDebugger, profiles: List<JSONObject>, terminal: (String) -> Unit) {
     val scope = rememberCoroutineScope()
     if (debug.owner != buffer.file.path) return
     val disabled = when {
@@ -3693,7 +3714,7 @@ private fun NativeRunProfiles(buffer: DocumentBuffer, debug: NativeDebugger, ter
         buffer.saving -> "Wait for this source to finish saving."
         else -> null
     }
-    debug.commandProfiles.forEach { profile ->
+    profiles.forEach { profile ->
         WithDisabledReason(disabled) { available ->
             TextButton(enabled = available, onClick = { scope.launch { debug.runProfile(profile, buffer, terminal) } }) {
                 Text("Run ${profile.optString("name")}")
