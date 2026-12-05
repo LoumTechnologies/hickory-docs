@@ -136,7 +136,9 @@ requires no package registry and gives both manifests lifecycle scripts whose
 markers would reveal unintended execution. The uv witness exercises the same
 guarded review and Terminal handoff with an offline wheel. It verifies that
 the resulting app is installed and appears in the saved graph under its
-requiring project.
+requiring project. The Go witness serves a complete Go module through a
+local file proxy and confirms the checksum and extracted source after
+the same guarded workflow.
 
 <ui:copy id="simple-0799b7d31b-0">
 # Contract: .hickory-source/frontends/contract.md
@@ -1465,6 +1467,30 @@ def uv_package_fixture(folder):
     )
 
 
+def go_package_fixture(folder):
+    name = "example.invalid/fixture"
+    version = "v1.2.3"
+    source = b"module example.invalid/hickory-fixture\n\ngo 1.24.0\n"
+    (folder / "go.mod").write_bytes(source)
+    releases = folder.parent / "go-proxy" / name / "@v"
+    releases.mkdir(parents=True)
+    (releases / f"{version}.info").write_text(json.dumps({
+        "Version": version, "Time": "2025-01-01T00:00:00Z",
+    }))
+    module_manifest = f"module {name}\n\ngo 1.24.0\n"
+    (releases / f"{version}.mod").write_text(module_manifest)
+    with zipfile.ZipFile(releases / f"{version}.zip", "w") as archive:
+        archive.writestr(f"{name}@{version}/go.mod", module_manifest)
+        archive.writestr(f"{name}@{version}/fixture.go", "package fixture\n")
+    return (
+        {"manifest": "go.mod", "version": version, "packageName": name},
+        source,
+        source + f"require {name} {version}\n".encode(),
+        folder / "go.sum",
+        lambda: (folder.parent / "go-cache" / f"{name}@{version}/fixture.go").is_file(),
+    )
+
+
 def package_acceptance(driver, folder, fixture):
     options, source, expected, lock, installed = fixture
     manifest = folder / options["manifest"]
@@ -1490,7 +1516,9 @@ def package_acceptance(driver, folder, fixture):
     eventually(lock.is_file, True)
     eventually(installed, True)
     assert manifest.read_bytes() == changed
-    if manifest.name == "package.json":
+    if manifest.name == "go.mod":
+        assert "example.invalid/fixture v1.2.3/go.mod h1:" in lock.read_text()
+    elif manifest.name == "package.json":
         assert not (folder / "lifecycle-ran").exists()
         assert not (folder / "node_modules/fixture-dep/lifecycle-ran").exists()
     driver.act("package-open", **options)
@@ -1704,6 +1732,8 @@ if __name__ == "__main__":
             package_fixture = npm_package_fixture(folder)
         elif "--uv-packages-only" in sys.argv:
             package_fixture = uv_package_fixture(folder)
+        elif "--go-packages-only" in sys.argv:
+            package_fixture = go_package_fixture(folder)
         rust_built = "--rust-source-built-only" in sys.argv
         rust_source = rust_built or "--rust-source-only" in sys.argv
         rust_opening = "--rust-opening-markdown-only" in sys.argv
@@ -1919,6 +1949,11 @@ raise RuntimeError('wrong assistant fence')
             environment["PATH"] = str(ROOT / "target/thread-debug-env/bin") + os.pathsep + environment["PATH"]
         if "--uv-packages-only" in sys.argv:
             environment.update(UV_OFFLINE="1", UV_PYTHON_DOWNLOADS="never")
+        if "--go-packages-only" in sys.argv:
+            environment.update(
+                GOPROXY=(folder.parent / "go-proxy").as_uri(), GOMODCACHE=str(folder.parent / "go-cache"),
+                GOTOOLCHAIN="local", GOWORK="off", GOSUMDB="off", GONOPROXY="none", GOFLAGS="",
+            )
         try:
             with socket.socket() as reservation:
                 reservation.bind(("127.0.0.1", 0)); ui_port = reservation.getsockname()[1]

@@ -1560,14 +1560,15 @@ try {
           break;
         }
         case "package-review-add": {
+          const name = request.packageName ?? "fixture-dep";
           const panel = page.getByRole("dialog", { name: `Packages in ${request.manifest}`, exact: true });
           await panel.getByText("Edit package references", { exact: true }).click();
-          await panel.getByRole("textbox", { name: "Package ID", exact: true }).fill("fixture-dep");
+          await panel.getByRole("textbox", { name: "Package ID", exact: true }).fill(name);
           await panel.getByRole("textbox", { name: "Version", exact: true }).fill(request.version);
           await panel.getByRole("button", { name: "Review add or update", exact: true }).click();
           const review = page.getByRole("dialog", { name: "Workspace change preview", exact: true });
           await expect(review.getByRole("button", { name: "Apply to source drafts", exact: true })).toBeVisible();
-          await expect(review).toContainText(`Set fixture-dep to ${request.version}`);
+          await expect(review).toContainText(`Set ${name} to ${request.version}`);
           await expect(panel).toBeHidden();
           break;
         }
@@ -1592,6 +1593,13 @@ try {
         }
         case "package-read-restored": {
           const panel = page.getByRole("dialog", { name: `Packages in ${request.manifest}`, exact: true });
+          if (request.resolvedCount === undefined) {
+            const declaration = panel.getByRole("listitem").filter({
+              has: page.getByText(request.packageName, { exact: true }),
+            });
+            await expect(declaration).toContainText(request.version);
+            break;
+          }
           await panel.getByText(`Resolved packages from saved restore output (${request.resolvedCount})`, { exact: true }).click();
           await panel.getByRole("searchbox", { name: "Search resolved packages" }).fill("fixture-dep");
           await expect(panel).toContainText("fixture-dep 1.2.3");
