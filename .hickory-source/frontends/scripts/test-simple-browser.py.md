@@ -129,9 +129,16 @@ Agent History. An explicit attempt to open the active workspace should show
 the refusal while the original window retains its draft. Closing that window
 lets a retry open the saved source.
 
+The focused npm witness uses a local tarball and verifies the package review,
+draft application, exact saved manifest, stale restore refusal, Terminal
+handoff, and the resolved inventory read from the new lockfile. The fixture
+requires no package registry and gives both manifests lifecycle scripts whose
+markers would reveal unintended execution.
+
 <ui:copy id="simple-0799b7d31b-0">
 # Contract: .hickory-source/frontends/contract.md
 """Focused real-engine browser acceptance for the independent frontend."""
+import io
 import json
 import os
 from pathlib import Path
@@ -142,6 +149,7 @@ import shutil
 import socket
 import subprocess
 import sys
+import tarfile
 import tempfile
 import threading
 import time
@@ -1399,6 +1407,57 @@ def recorded_fence_debug_acceptance(driver, folder, backend):
         assert not (folder / "fence.py").exists()
 
 
+def npm_package_fixture(folder):
+    source = (
+        '{\n  "name": "hickory-package-fixture",\n  "version": "1.0.0",\n'
+        '  "packageManager": "npm@11.0.0",\n  "dependencies": {},\n'
+        '  "scripts": {"postinstall": "node -e \\"require(\'fs\').writeFileSync(\'lifecycle-ran\', \'yes\')\\""}\n}\n'
+    )
+    (folder / "package.json").write_bytes(source.encode())
+    dependency = json.dumps({
+        "name": "fixture-dep", "version": "1.2.3",
+        "scripts": {"postinstall": "node -e \"require('fs').writeFileSync('lifecycle-ran', 'yes')\""},
+    }).encode()
+    with tarfile.open(folder / "fixture-dep.tgz", "w:gz") as archive:
+        manifest = tarfile.TarInfo("package/package.json")
+        manifest.size = len(dependency)
+        archive.addfile(manifest, io.BytesIO(dependency))
+    return source.encode()
+
+
+def npm_package_acceptance(driver, folder, source):
+    manifest = folder / "package.json"
+    lock = folder / "package-lock.json"
+    installed = folder / "node_modules/fixture-dep"
+    driver.act("npm-open-packages")
+    driver.act("npm-review-add")
+    assert manifest.read_bytes() == source
+    driver.act("change-apply")
+    assert manifest.read_bytes() == source
+    assert not lock.exists()
+    driver.act("change-close")
+    driver.act("file-command", command="Save All")
+    expected = source.replace(b'"dependencies": {}', b'"dependencies": {"fixture-dep": "file:./fixture-dep.tgz"}')
+    eventually(manifest.read_bytes, expected)
+
+    driver.act("npm-open-packages")
+    changed = expected + b"\n"
+    manifest.write_bytes(changed)
+    driver.act("npm-restore", stale=True)
+    assert not lock.exists()
+    assert not installed.exists()
+
+    driver.act("npm-open-packages")
+    driver.act("npm-restore", stale=False)
+    eventually(lock.is_file, True)
+    eventually(lambda: (installed / "package.json").is_file(), True)
+    assert manifest.read_bytes() == changed
+    assert not (folder / "lifecycle-ran").exists()
+    assert not (installed / "lifecycle-ran").exists()
+    driver.act("npm-open-packages")
+    driver.act("npm-read-restored")
+
+
 def terminal_acceptance(driver):
     # Contract: .hickory-source/frontends/contract.md. Real PTY and real keys.
     driver.act("terminal")
@@ -1601,6 +1660,7 @@ if __name__ == "__main__":
         table_source = table_source.replace('order = table("Order")', f'from pathlib import Path\nPath({str(folder / "table-producer-ran")!r}).write_text("ran")\norder = table("Order")')
         (folder / "tables.md").write_text(table_source)
         (folder / "notes.txt").write_text("before")
+        npm_source = npm_package_fixture(folder) if "--npm-packages-only" in sys.argv else None
         rust_built = "--rust-source-built-only" in sys.argv
         rust_source = rust_built or "--rust-source-only" in sys.argv
         rust_opening = "--rust-opening-markdown-only" in sys.argv
@@ -1868,6 +1928,9 @@ raise RuntimeError('wrong assistant fence')
             elif "--workspace-welcome-only" in sys.argv:
                 welcome_acceptance(driver)
                 print("Browser: direct workspace opening, explicit server address, directory browsing and cancellation passed")
+            elif npm_source is not None:
+                npm_package_acceptance(driver, folder, npm_source)
+                print("Browser: npm package review, guarded save, stale restore refusal, Terminal and saved inventory passed")
             elif "--new-window-only" in sys.argv:
                 exclusive_new_window_acceptance(driver, folder)
                 print("Browser: disconnected New Window, duplicate workspace refusal, preserved draft and release on close passed")
