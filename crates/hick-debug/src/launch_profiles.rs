@@ -129,6 +129,7 @@ pub(crate) struct ProjectDebug {
     pub input: DebugBuildInput,
     cwd: Option<String>,
     pub framework: Option<String>,
+    pub configuration: Option<String>,
     executable_settings_dir: Option<String>,
     launch_name: String,
     command_line: String,
@@ -424,7 +425,7 @@ fn dotnet_project_debug(language: &'static str, input: DebugBuildInput, launch: 
         }
     }
     Some(ProjectDebug {
-        language, input, cwd, framework: None, executable_settings_dir: None, launch_name: launch.into(),
+        language, input, cwd, framework: None, configuration: None, executable_settings_dir: None, launch_name: launch.into(),
         command_line, application_url, env,
     })
 }
@@ -504,8 +505,8 @@ impl ProjectDebug {
                 DebugBuildInput::Manifest(path) => (path, false),
                 DebugBuildInput::DotnetFile(path) => (path, true),
             };
-            properties.extend(hick_dap::query_dotnet_launch_properties(
-                &root.join(path), root, cache_root, standalone, self.framework.as_deref(),
+            properties.extend(hick_plugins::build::query_dotnet_launch_properties_with_configuration(
+                &root.join(path), root, cache_root, standalone, self.framework.as_deref(), self.configuration.as_deref(),
                 &names.into_values().collect::<Vec<_>>(),
             ).await?);
         }
@@ -549,9 +550,32 @@ impl ProjectDebug {
     }
 }
 
-fn add_dotnet_framework_choices(found: &mut Vec<Profile>, profile: Profile, id: &str, frameworks: &[String]) {
+fn add_dotnet_configuration_choices(found: &mut Vec<Profile>, profile: Profile, configurations: &[String]) {
+    for configuration in configurations {
+        let mut variant = profile.clone();
+        variant.definition.id = format!("dotnet-config:{}:{configuration}", variant.definition.id);
+        variant.definition.name = format!("{} · {configuration}", variant.definition.name);
+        variant.definition.command.extend(["--configuration".into(), configuration.clone()]);
+        if let Some(debug) = &mut variant.project_debug {
+            debug.configuration = Some(configuration.clone());
+        }
+        if let Some(declaration) = &mut variant.declaration {
+            declaration.label = format!("{} · {configuration}", declaration.label);
+        }
+        found.push(variant);
+    }
+    found.push(profile);
+}
+
+fn add_dotnet_project_choices(
+    found: &mut Vec<Profile>,
+    profile: Profile,
+    id: &str,
+    frameworks: &[String],
+    configurations: &[String],
+) {
     if frameworks.is_empty() {
-        found.push(profile);
+        add_dotnet_configuration_choices(found, profile, configurations);
         return;
     }
     for framework in frameworks {
@@ -565,7 +589,7 @@ fn add_dotnet_framework_choices(found: &mut Vec<Profile>, profile: Profile, id: 
         if let Some(declaration) = &mut variant.declaration {
             declaration.label = format!("{} · {framework}", declaration.label);
         }
-        found.push(variant);
+        add_dotnet_configuration_choices(found, variant, configurations);
     }
 }
 
@@ -585,6 +609,9 @@ impl Provider for DotnetProfiles {
             let frameworks = project_language.map_or_else(Vec::new, |_| {
                 hick_plugins::declared_dotnet_launch_frameworks(project_source)
             });
+            let configurations = project_language.map_or_else(Vec::new, |_| {
+                hick_plugins::declared_dotnet_launch_configurations(project_source)
+            });
             if let Some(language) = project_language
                 && hick_plugins::declares_dotnet_executable(project_source)
             {
@@ -598,7 +625,7 @@ impl Provider for DotnetProfiles {
                 );
                 profile.project_debug = dotnet_project_debug(language, DebugBuildInput::Manifest(path.clone()), "", &serde_json::Value::Null);
                 profile.can_debug = profile.project_debug.is_some();
-                add_dotnet_framework_choices(&mut found, profile, &id, &frameworks);
+                add_dotnet_project_choices(&mut found, profile, &id, &frameworks, &configurations);
             }
             let (flag, settings) = match name.rsplit_once('.') {
                 Some((stem, "cs")) => {
@@ -686,7 +713,7 @@ impl Provider for DotnetProfiles {
                         profile.browser_on_listen = Some(route.into());
                     }
                 }
-                add_dotnet_framework_choices(&mut found, profile, &format!("dotnet-framework:{path}:{launch}"), &frameworks);
+                add_dotnet_project_choices(&mut found, profile, &format!("dotnet-framework:{path}:{launch}"), &frameworks, &configurations);
             }
         }
         Ok(found)
@@ -828,6 +855,32 @@ mod package_provider_tests {
             assert!(profile.definition.id.ends_with(framework));
             assert_eq!(profile.project_debug.as_ref().unwrap().framework.as_deref(), Some(framework));
             assert!(profile.definition.command.ends_with(&["--framework".into(), framework.into()]));
+        }
+    }
+
+    #[test]
+    fn dotnet_launch_choices_bind_explicit_configurations_in_run_and_debug() {
+        let mut tree = PhysicalSources::default();
+        for (path, source) in [
+            ("App.csproj", r#"<Project Sdk="Microsoft.NET.Sdk"><PropertyGroup><OutputType>Exe</OutputType><TargetFrameworks>net8.0;net10.0</TargetFrameworks><Configurations>Checked Build;checked build;$(Other);bad,flag</Configurations></PropertyGroup></Project>"#),
+            ("Properties/launchSettings.json", r#"{"profiles":{"Local":{"commandName":"Project"}}}"#),
+        ] {
+            tree.insert(path, hick_lang::ProjectEntry::file(source.as_bytes().to_vec())).unwrap();
+        }
+        let profiles = DotnetProfiles.discover(&tree).unwrap();
+        assert_eq!(profiles.len(), 8);
+        for prefix in ["dotnet-default:App.csproj", "dotnet-framework:App.csproj:Local"] {
+            for framework in ["net8.0", "net10.0"] {
+                let base_id = format!("{prefix}:{framework}");
+                let explicit_id = format!("dotnet-config:{base_id}:Checked Build");
+                assert!(profiles.iter().any(|item| item.definition.id == base_id));
+                let item = profiles.iter().find(|item| item.definition.id == explicit_id).unwrap();
+                let debug = item.project_debug.as_ref().unwrap();
+                assert_eq!(debug.configuration.as_deref(), Some("Checked Build"));
+                assert_eq!(debug.framework.as_deref(), Some(framework));
+                assert!(item.definition.command.ends_with(&["--framework".into(), framework.into(),
+                    "--configuration".into(), "Checked Build".into()]));
+            }
         }
     }
 

@@ -515,6 +515,18 @@ pub async fn query_dotnet_launch_properties(
     framework: Option<&str>,
     names: &[&str],
 ) -> Result<std::collections::BTreeMap<String, String>> {
+    query_dotnet_launch_properties_with_configuration(input, root, cache_root, standalone, framework, None, names).await
+}
+
+pub async fn query_dotnet_launch_properties_with_configuration(
+    input: &Path,
+    root: &Path,
+    cache_root: Option<&Path>,
+    standalone: bool,
+    framework: Option<&str>,
+    configuration: Option<&str>,
+    names: &[&str],
+) -> Result<std::collections::BTreeMap<String, String>> {
     let input = input.canonicalize().context("The selected .NET launch source is missing")?;
     anyhow::ensure!(input.is_file() && input.starts_with(root.canonicalize()?),
         "The selected .NET launch source must be a file inside the project");
@@ -528,7 +540,7 @@ pub async fn query_dotnet_launch_properties(
     });
     let mut query = build_command("dotnet", dir, &env);
     query.arg(if standalone { "build" } else { "msbuild" }).arg(&input)
-        .args(["-nologo", "-p:Configuration=Debug"]);
+        .arg("-nologo").arg(format!("-p:Configuration={}", configuration.unwrap_or("Debug")));
     if standalone {
         query.arg("-p:PublishAot=false");
     }

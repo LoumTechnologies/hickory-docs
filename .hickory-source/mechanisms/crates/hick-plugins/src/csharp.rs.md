@@ -797,13 +797,15 @@ fn solution_configurations(extension: &str, source: &str) -> anyhow::Result<Vec<
     Ok(literal_managed_configurations(rows))
 }
 
+fn valid_managed_configuration_name(name: &str) -> bool {
+    !name.is_empty() && name.len() <= 128
+        && name.chars().all(|character| character.is_alphanumeric() || matches!(character, ' ' | '-' | '_' | '.'))
+}
+
 fn literal_managed_configurations(mut rows: Vec<ProjectBuildConfiguration>) -> Vec<ProjectBuildConfiguration> {
-    // MSBuild interprets delimiters inside property values. Offer literal names
-    // only, even when the solution itself declares additional unusual entries.
-    rows.retain(|row| [&row.configuration, &row.platform].iter().all(|name| {
-        !name.is_empty() && name.len() <= 128
-            && name.chars().all(|character| character.is_alphanumeric() || matches!(character, ' ' | '-' | '_' | '.'))
-    }));
+    // MSBuild interprets delimiters inside property values.
+    rows.retain(|row| valid_managed_configuration_name(&row.configuration)
+        && valid_managed_configuration_name(&row.platform));
     let mut known = std::collections::BTreeSet::new();
     rows.retain(|row| known.insert((row.configuration.clone(), row.platform.clone(), row.framework.clone())));
     rows
@@ -828,6 +830,15 @@ fn literal_managed_properties<'a, 'input: 'a>(
         .filter_map(|node| node.text()).last()
         .map(|text| text.split(';').map(str::trim).collect())
         .unwrap_or_else(|| defaults.to_vec())
+}
+
+/// Read authored launch configuration names without evaluating MSBuild.
+pub fn declared_launch_configurations(source: &str) -> Vec<String> {
+    let Ok(document) = managed_project_root(source) else { return vec![]; };
+    let mut seen = std::collections::BTreeSet::new();
+    literal_managed_properties(document.root_element(), "Configurations", &[])
+        .into_iter().filter(|name| valid_managed_configuration_name(name) && seen.insert(name.to_lowercase()))
+        .map(str::to_owned).collect()
 }
 
 fn managed_project_configurations(_: &str, source: &str) -> anyhow::Result<Vec<ProjectBuildConfiguration>> {
