@@ -53,7 +53,7 @@ pub static PLUGIN: Plugin = Plugin {
             read: pyproject_dependencies,
             read_restore: |_| Some(uv_locked_packages),
             restore_command: uv_restore_command,
-            check_updates: None,
+            check_updates: Some(uv_check_updates),
             shared_versions: None,
             edit: |_| Some(edit_pyproject_dependency),
         },
@@ -485,6 +485,12 @@ so unrelated packages are retained when compatible. Workspace members
 restore from their owning root, and ordinary non-uv manifests keep the
 declaration reading without a restore action.
 
+The update check reads the locked tree. Run uv from the admitted project root
+and select a member by its normalized package name. The check requires the
+existing lock to stay unchanged and uses installed Python. Its terminal output
+pairs the locked version with the latest version available from the configured
+index.
+
 <storycode:copy id="python-uv-package-restore">
 fn uv_restore_command(root: &Path, manifest: &Path, _: &str)
     -> anyhow::Result<Option<ManifestCommand>>
@@ -507,6 +513,47 @@ fn uv_restore_command(root: &Path, manifest: &Path, _: &str)
     let argv = ["uv", "sync", "--inexact", "--no-active", "--project", project]
         .into_iter().map(str::to_owned).collect();
     Ok(Some((folder.to_owned(), argv).into()))
+}
+
+fn uv_check_updates(root: &Path, manifest: &Path, source: &str)
+    -> anyhow::Result<Option<ManifestCommand>>
+{
+    use anyhow::Context;
+    use hick_project_env::providers::uv;
+    let folder = manifest.parent().context("Missing Python project directory")?;
+    let boundary = folder.ancestors().last().context("Missing Python project path")?;
+    let Some(owner) = uv::owner(folder, boundary).filter(|path| path.starts_with(root)) else {
+        return Ok(None);
+    };
+    let saved: toml::Value = toml::from_str(source.trim_start_matches('\u{feff}'))?;
+    if saved.get("tool").and_then(|tool| tool.get("uv")).and_then(|uv| uv.get("managed"))
+        .and_then(toml::Value::as_bool) == Some(false)
+    {
+        return Ok(None);
+    }
+    let member = if folder == owner {
+        None
+    } else {
+        if uv::owner(&owner, boundary).as_ref() != Some(&owner) {
+            return Ok(None);
+        }
+        let relative = owner.strip_prefix(root)?.join("pyproject.toml");
+        crate::read_project_manifest(root, &relative)?;
+        let name = saved.get("project").and_then(|project| project.get("name"))
+            .and_then(toml::Value::as_str).context("The uv workspace member must name its project")?;
+        Some(python_group_key(name)?)
+    };
+    for entry in ["uv.lock", "uv.toml"] {
+        anyhow::ensure!(!owner.join(entry).symlink_metadata().is_ok_and(|metadata| metadata.is_symlink()),
+            "uv update checks cannot use a linked {entry}");
+    }
+    let project = owner.to_str().context("The uv project path is not UTF-8")?;
+    let mut argv = ["uv", "tree", "--locked", "--outdated", "--no-build", "--no-python-downloads",
+        "--project", project].map(str::to_owned).to_vec();
+    if let Some(member) = member {
+        argv.extend(["--package".into(), member]);
+    }
+    Ok(Some((owner, argv).into()))
 }
 </storycode:copy>
 
@@ -724,11 +771,24 @@ package = false
         let ManifestCommand { cwd, argv, .. } = project_package_restore(&root, manifest, hash).unwrap();
         assert_eq!(cwd, folder);
         assert_eq!(argv, ["uv", "sync", "--inexact", "--no-active", "--project", folder.to_str().unwrap()]);
+        assert!(reading.can_check_updates);
+        let updates = project_package_check_updates(&root, manifest, hash).unwrap();
+        assert_eq!(updates.cwd, folder);
+        assert_eq!(updates.argv, ["uv", "tree", "--locked", "--outdated", "--no-build", "--no-python-downloads",
+            "--project", folder.to_str().unwrap()]);
+        let member = manifest.parent().unwrap().join("members/worker/pyproject.toml");
+        let member_reading = project_packages(&root, &member).unwrap();
+        assert!(member_reading.can_check_updates && !member_reading.can_restore);
+        let member_updates = project_package_check_updates(&root, &member, &member_reading.manifest_hash).unwrap();
+        assert_eq!(member_updates.cwd, folder);
+        assert_eq!(&member_updates.argv[8..], ["--package", "worker"]);
+        assert!(!project_packages(&member_dir, Path::new("pyproject.toml")).unwrap().can_check_updates);
         assert!(!folder.join("uv.lock").exists());
         assert!(!folder.join(".venv").exists());
         assert!(!project_packages(&member_dir, Path::new("pyproject.toml")).unwrap().can_restore);
         std::fs::write(root.join(manifest), format!("{source}\n# Changed")).unwrap();
         assert!(project_package_restore(&root, manifest, hash).is_err());
+        assert!(project_package_check_updates(&root, manifest, hash).is_err());
         std::fs::write(root.join(manifest), format!("{source}\n[tool.uv]\nmanaged = false\n")).unwrap();
         assert!(!project_packages(&root, manifest).unwrap().can_restore);
     }

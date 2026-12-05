@@ -215,6 +215,12 @@ workspace, the selected member uses its owning npm root, and the report
 covers that member's direct dependencies. A check on the root covers the
 root package. npm uses exit status 1 when it finds updates.
 
+For a uv-managed Python project, **Check for package updates** shows the
+locked dependency tree with newer index versions in Terminal. A workspace
+member checks its own tree. The action requires the saved lockfile to
+remain valid and does not install a Python environment.
+
+
 
 Development launches expose the running UI's build commit under View, or Panes on macOS.
 The focused source tab shows its one-based line and column. Each Agent pane
