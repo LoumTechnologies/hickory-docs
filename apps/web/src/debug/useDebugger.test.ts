@@ -236,6 +236,30 @@ describe("the debugger, over the socket", () => {
     expect(hook.result.current.functionBreakpoints?.pending).toBe(false);
   });
 
+  it("reads exception details only for the current exception pause", async () => {
+    const { socket, hook } = open();
+    await settle(() => hook.result.current.start());
+    await settle(() => socket.deliver({
+      ...STARTED, capabilities: { ...STARTED.capabilities, exception_info: true },
+    }));
+    await settle(() => socket.deliver(STOPPED));
+    expect(hook.result.current.exceptionInfo).toBeUndefined();
+    await settle(() => socket.deliver({ ...STOPPED, stop: 2, reason: "exception", exception_stop: true }));
+    await settle(() => hook.result.current.exceptionInfo?.read());
+    const held = socket.sent.at(-1) as { request_id: string };
+    expect(held).toMatchObject({ op: "exception_info", stop: 2, thread: 1 });
+    const details = { id: "FixtureError", break_mode: "always", message: "fixture failure" };
+    await settle(() => socket.deliver({ ...held, event: "exception_info", request_id: "old", details }));
+    expect(hook.result.current.exceptionInfo?.pending).toBe(true);
+    await settle(() => socket.deliver({ ...held, event: "exception_info", details }));
+    expect(hook.result.current.exceptionInfo?.details).toEqual(details);
+    await settle(() => hook.result.current.step("continue"));
+    expect(hook.result.current.exceptionInfo).toBeUndefined();
+    await settle(() => socket.deliver({ ...STOPPED, stop: 3, reason: "exception", exception_stop: true }));
+    await settle(() => socket.deliver({ ...held, event: "exception_info", details }));
+    expect(hook.result.current.exceptionInfo?.details).toBeNull();
+  });
+
   it("binds Smart Step Into to the latest call list and retires it on movement", async () => {
     const { socket, hook } = open();
     await settle(() => hook.result.current.start());

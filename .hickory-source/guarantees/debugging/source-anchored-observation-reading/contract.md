@@ -2488,6 +2488,8 @@ single stack that established that it was readable.
 
 Smart Step Into adds a call list to the reported stack. Refreshing the list retires its earlier selection identity, and resuming retires the stack and the call list together. The adapter trace shows that neither a stale list nor an invented target sends a step request.
 
+Exception details are read on demand from the thread that actually reported the exception stop. A later selected thread or older stop cannot issue that read.
+
 <storycode:copy id="debugger-published-stack-churn">
 #[cfg(unix)]
 #[tokio::test]
@@ -2523,7 +2525,10 @@ while line := sys.stdin.buffer.readline():
         print(json.dumps([command, args]), file=out)
     body = {}
     if command == "initialize":
-        body = {"supportsStepInTargetsRequest": True, "supportsConfigurationDoneRequest": True}
+        body = {"supportsStepInTargetsRequest": True, "supportsConfigurationDoneRequest": True, "supportsExceptionInfoRequest": True}
+    elif command == "exceptionInfo":
+        assert args == {"threadId": 7}, args
+        body = {"exceptionId": "FixtureError", "breakMode": "always", "details": {"message": "fixture failure"}}
     elif command == "stepInTargets":
         assert args["frameId"] == top, args
         body = {"targets": [{"id": 22, "label": "chosen()"}, {"id": 23, "label": "other()"}]}
@@ -2557,7 +2562,7 @@ while line := sys.stdin.buffer.readline():
         send(type="event", event="initialized")
     elif command == "configurationDone":
         send(type="event", event="stopped",
-             body={"reason":"breakpoint", "threadId":7, "allThreadsStopped":True})
+             body={"reason":"exception", "threadId":7, "allThreadsStopped":True})
     elif command == "stepIn":
         send(type="event", event="stopped",
              body={"reason":"step", "threadId":8, "allThreadsStopped":True})
@@ -2603,6 +2608,12 @@ while line := sys.stdin.buffer.readline():
     let first = event(&registry, root.path(), request("state"), "stopped").await;
     let first_stop = first["stop"].as_u64().unwrap();
     assert_eq!(first["frames"][0]["id"], 1001);
+    assert_eq!(first["exception_stop"], true);
+    let exception = |stop, thread| json!({
+        "op":"exception_info", "session":id, "stop":stop, "thread":thread, "request_id":"exception",
+    });
+    let detail = event(&registry, root.path(), exception(first_stop, 7), "exception_info").await;
+    assert_eq!(detail["details"]["message"], "fixture failure");
     assert!(first["frames"][0]["source_reference"].is_null());
     assert_eq!(stacks(), 1);
 
@@ -2644,6 +2655,11 @@ while line := sys.stdin.buffer.readline():
     let selection = json!({"op":"select_thread","session":id,"stop":second_stop,"thread":8,"request_id":"select"});
     let selected = event(&registry, root.path(), selection, "stopped").await;
     assert_eq!(selected["thread"], 8);
+    assert_eq!(selected["exception_stop"], false);
+    let before_exception_refusal = wire();
+    event(&registry, root.path(), exception(first_stop, 7), "failed").await;
+    event(&registry, root.path(), exception(selected["stop"].as_u64().unwrap(), 8), "failed").await;
+    assert_eq!(wire(), before_exception_refusal);
     assert!(selected["stop"].as_u64().unwrap() > second_stop);
     assert_eq!(selected["frames"][0]["id"], 1003);
     assert_eq!(stacks(), 3);

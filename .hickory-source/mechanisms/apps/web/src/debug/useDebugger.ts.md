@@ -50,6 +50,7 @@ import type {
   Frame,
   Step,
   StepTarget,
+  ExceptionDetails,
   Variable,
 } from "./client";
 
@@ -87,7 +88,15 @@ export interface FunctionBreakpointControl {
   replace(names: string[]): void;
 }
 
+export interface ExceptionControl {
+  read(): void;
+  pending: boolean;
+  details: ExceptionDetails | null;
+  failure: string | null;
+}
+
 export interface DebugSession {
+  exceptionInfo?: ExceptionControl;
   functionBreakpoints?: FunctionBreakpointControl;
   smartStep?: SmartStepControl;
   adapterSource?:AdapterSourceReading;
@@ -499,6 +508,10 @@ export function useDebuggerOver(client: DebugClient | null, docPath: string, ini
   const [, renderEventEpoch] = useState(0);
   const [reading, setReading] = useState<import("./observations").ObservationReading | null>(null);
   const [observationScope,setObservationScope]=useState<import("./observations").ObservationScope|null>(null),scopeRef=useRef<import("./observations").ObservationScope|null>(null),pendingReadings=useRef(new Map<string,import("./observations").ObservationReading>());
+  const exceptionStop = useRef(false);
+  const exceptionRequest = useRef<{ id: string; stop: number; thread: number } | null>(null);
+  const [exception, setException] = useState<{ pending: boolean; details: ExceptionDetails | null; failure: string | null } | null>(null);
+  function retireExceptionRead() { exceptionRequest.current = null; setException(null); }
   const smartStepRequest = useRef<{ session: string; stop: number; thread: number; frame: number; request_id: string } | null>(null);
   const [smartTargets, setSmartTargets] = useState<{ request: string; targets: StepTarget[] } | null>(null);
   const [smartPending, setSmartPending] = useState(false);
@@ -596,7 +609,7 @@ export function useDebuggerOver(client: DebugClient | null, docPath: string, ini
     if(next!=="running"&&pauseTicket.current){pauseTicket.current=null;setPausePending(false);}statusRef.current=next;setStatus(next);if(sessionRef.current&&testHistory.current.has(sessionRef.current))publishTest(sessionRef.current,next);}
   function observationKey(scope:import("./observations").ObservationScope){return JSON.stringify([scope.session??null,scope.run,scope.stop,scope.frame,scope.invocation]);}
   function retireObservationScope(){scopeRef.current=null;setObservationScope(null);pendingReadings.current.clear();}
-  function retireFrameRead(){retireSmartStep();adapterSource.retire();frameRead.current=null;setFrameVariablesPending(false);setFrameVariablesMessage(null);}
+  function retireFrameRead(){retireExceptionRead();retireSmartStep();adapterSource.retire();frameRead.current=null;setFrameVariablesPending(false);setFrameVariablesMessage(null);}
   function retireEvaluations(){evaluationRequests.current.clear();latestEvaluation.current.clear();for(const resolve of pendingValues.current.values())resolve(null);pendingValues.current.clear();setLastValue(null);}
   const currentRows=(source=uri)=>breakpointModel.rows(source,sourceReadings.current.get(source)??null,sessionRef.current,runHashes.current.get(source)??null) as HeldBreakpoint[];
   function repaintBreakpoints(){setBreakpoints(currentRows());holdSources(Object.fromEntries(breakpointModel.sources().filter(source=>source!==uri).map(source=>[source,currentRows(source)])));paintPolicy(value=>value+1);}
@@ -732,6 +745,8 @@ export function useDebuggerOver(client: DebugClient | null, docPath: string, ini
           const stopped={...event,frames:event.stack_error?[]:event.frames,variables:event.stack_error||event.variables_error?[]:event.variables};
           const previousThreadScope=threadModel.scope;if(!threadModel.stopped(stopped.session,stopped.stop,stopped.thread))break;refreshThreads();
           retireSmartStep();
+          retireExceptionRead();
+          exceptionStop.current = stopped.exception_stop === true;
           const samePause=!!previousThreadScope&&previousThreadScope===threadModel.scope,reportedFrame=stopped.selected_frame??stopped.frames[0]?.id??null;
           const chosenFrame=samePause&&stopped.frames.some(frame=>frame.id===selectedFrameRef.current)?selectedFrameRef.current:reportedFrame;
           if(!samePause||!!frameRead.current&&frameRead.current.frame!==chosenFrame)retireFrameRead();setStackMessage(stopped.stack_error??null);if(!samePause||chosenFrame===reportedFrame)setFrameVariablesMessage(stopped.variables_error??null);
@@ -776,6 +791,23 @@ export function useDebuggerOver(client: DebugClient | null, docPath: string, ini
           const source=event.source||uri;if(breakpointModel.admit(source,event.session,event.request_id,event.source_hash,event.breakpoints)){if(typeof event.source_hash==='string')runHashes.current.set(source,event.source_hash);const proof=breakpointModel.acceptedProof(source);if(proof)runProofs.current.set(source,proof);repaintBreakpoints();}break;
         }
         case "adapter_source": {void adapterSource.accept(event);break;}
+        case "exception_info": {
+          const held = exceptionRequest.current, scope = threadModel.scope;
+          if (!held || statusRef.current !== "paused" || !exceptionStop.current || threadModel.selecting ||
+              event.request_id !== held.id || event.stop !== held.stop || event.thread !== held.thread ||
+              event.stop !== scope?.stop || event.thread !== scope.thread) break;
+          exceptionRequest.current = null;
+          const details = event.details;
+          if (!details || typeof details.id !== "string" || !details.id ||
+              typeof details.break_mode !== "string" ||
+              [details.description, details.message, details.type_name, details.stack_trace]
+                .some(value => value != null && typeof value !== "string")) {
+            setException({ pending: false, details: null, failure: "The adapter returned invalid exception details." });
+            break;
+          }
+          setException({ pending: false, details, failure: null });
+          break;
+        }
         case "step_targets": {
           const held = smartStepRequest.current, scope = threadModel.scope;
           if (!held || statusRef.current !== "paused" || !scope || threadModel.selecting ||
@@ -881,6 +913,13 @@ export function useDebuggerOver(client: DebugClient | null, docPath: string, ini
           if(event.about==='source'){adapterSource.failed(event.session,event.request_id,event.message);break;}
           if(!event.session&&pendingTest.current?.request===event.request_id)rejectTest(Error(event.message));
           if(event.about==='children'){if(valueTree.fail(event.request_id,event.message))refreshTree();break;}
+          if (event.about === "exception_info") {
+            if (exceptionRequest.current && event.request_id === exceptionRequest.current.id) {
+              exceptionRequest.current = null;
+              setException({ pending: false, details: null, failure: event.message });
+            }
+            break;
+          }
           if (event.about === "smart_step" && event.request_id === smartStepRequest.current?.request_id) {
             retireSmartStep();
             setMessage(event.message);
@@ -1084,6 +1123,16 @@ export function useDebuggerOver(client: DebugClient | null, docPath: string, ini
     setHistoricalFrames(currentFrames.current);currentFrames.current=[];setFrames([]);holdVariables([]);selectedFrameRef.current=null;setSelectedFrame(null);setPausedLine(null);threadModel.clear();retireObservationScope();retireFrameRead();retireEvaluations();valueTree.retire();refreshTree();refreshThreads();holdStatus('running');
     const ticket={stop:scope.stop,thread:scope.thread,request_id:request};if(kind==='jump')client.jump(session,line!,{...ticket,source_hash:hash!});else if(kind==='run_to')client.runTo(session,line!,{...ticket,source_hash:hash!},force);else if(kind==='smart_step')client.smartStep(session,frame!.id,ticket,selection);else client.step(session,kind,frame?.id,ticket);
   }
+  const readExceptionInfo = useCallback(() => {
+    const session = sessionRef.current, scope = threadModel.scope;
+    if (!client || !session || !scope || !exceptionStop.current || statusRef.current !== "paused" ||
+        threadModel.selecting || exceptionRequest.current || !capabilitiesRef.current?.exception_info) return;
+    const id = crypto.randomUUID();
+    exceptionRequest.current = { id, stop: scope.stop, thread: scope.thread };
+    setException({ pending: true, details: null, failure: null });
+    client.exceptionInfo(session, { stop: scope.stop, thread: scope.thread, request_id: id });
+  }, [client, threadModel]);
+
   const readSmartStep = useCallback(() => {
     const session = sessionRef.current, scope = threadModel.scope, frame = selectedFrameRef.current;
     if (!client || !session || !scope || frame === null || statusRef.current !== "paused" ||
@@ -1294,6 +1343,9 @@ export function useDebuggerOver(client: DebugClient | null, docPath: string, ini
         && (status === "paused" || status === "running") ? restart : undefined,
       pause: canPause ? pause : undefined,
       pausePending,
+      exceptionInfo: status === "paused" && exceptionStop.current && capabilities?.exception_info
+        ? { read: readExceptionInfo, pending: exception?.pending ?? false,
+            details: exception?.details ?? null, failure: exception?.failure ?? null } : undefined,
       functionBreakpoints: capabilities?.function_breakpoints && (status === "paused" || status === "running")
         ? { names: functionNames, pending: functionPending, replace: replaceFunctionBreakpoints } : undefined,
       smartStep: capabilities?.step_in_targets && selectedFrame !== null
@@ -1314,7 +1366,7 @@ export function useDebuggerOver(client: DebugClient | null, docPath: string, ini
       removeWatch,
     }),
     [
-      functionNames,functionPending,replaceFunctionBreakpoints,
+      exception,readExceptionInfo,functionNames,functionPending,replaceFunctionBreakpoints,
       adapterSourceVersion,adapterSource,readAdapterSource,readSmartStep,chooseSmartStep,smartTargets,smartPending,
       testEpoch,startSourceTest,cancelSourceTestStart,releaseSourceTest,launchNotices,treeRevision,expandValue,collapseValue,closeValues,refreshState,threadRevision,readThreads,selectThread,frameVariablesPending,frameVariablesMessage,stackMessage,historicalFrames,observationScope,captureFrame,
       reading,
@@ -1635,6 +1687,30 @@ describe("the debugger, over the socket", () => {
     await settle(() => socket.deliver({ ...wire, event: "function_breakpoints", names }));
     expect(hook.result.current.functionBreakpoints?.names).toEqual(names);
     expect(hook.result.current.functionBreakpoints?.pending).toBe(false);
+  });
+
+  it("reads exception details only for the current exception pause", async () => {
+    const { socket, hook } = open();
+    await settle(() => hook.result.current.start());
+    await settle(() => socket.deliver({
+      ...STARTED, capabilities: { ...STARTED.capabilities, exception_info: true },
+    }));
+    await settle(() => socket.deliver(STOPPED));
+    expect(hook.result.current.exceptionInfo).toBeUndefined();
+    await settle(() => socket.deliver({ ...STOPPED, stop: 2, reason: "exception", exception_stop: true }));
+    await settle(() => hook.result.current.exceptionInfo?.read());
+    const held = socket.sent.at(-1) as { request_id: string };
+    expect(held).toMatchObject({ op: "exception_info", stop: 2, thread: 1 });
+    const details = { id: "FixtureError", break_mode: "always", message: "fixture failure" };
+    await settle(() => socket.deliver({ ...held, event: "exception_info", request_id: "old", details }));
+    expect(hook.result.current.exceptionInfo?.pending).toBe(true);
+    await settle(() => socket.deliver({ ...held, event: "exception_info", details }));
+    expect(hook.result.current.exceptionInfo?.details).toEqual(details);
+    await settle(() => hook.result.current.step("continue"));
+    expect(hook.result.current.exceptionInfo).toBeUndefined();
+    await settle(() => socket.deliver({ ...STOPPED, stop: 3, reason: "exception", exception_stop: true }));
+    await settle(() => socket.deliver({ ...held, event: "exception_info", details }));
+    expect(hook.result.current.exceptionInfo?.details).toBeNull();
   });
 
   it("binds Smart Step Into to the latest call list and retires it on movement", async () => {

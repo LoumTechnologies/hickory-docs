@@ -125,6 +125,8 @@ pub struct Capabilities {
     /// control rather than offering one that fails.
     pub step_back: bool,
     pub terminate_threads: bool,
+    #[serde(default)]
+    pub exception_info: bool,
     pub exception_filters: Vec<ExceptionFilter>,
 }
 </storycode:copy>
@@ -161,6 +163,7 @@ impl Capabilities {
             goto_targets: flag("supportsGotoTargetsRequest"),
             step_back: flag("supportsStepBack"),
             terminate_threads: flag("supportsTerminateThreadsRequest"),
+            exception_info: flag("supportsExceptionInfoRequest"),
             exception_filters: body
                 .get("exceptionBreakpointFilters")
                 .and_then(Value::as_array)
@@ -477,6 +480,17 @@ pub struct Exit {
 ### `Stopped`
 
 <storycode:copy id="f-3c41c22e0551-Stopped">
+/// Adapter-reported exception details for one stopped thread.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ExceptionInfo {
+    pub id: String,
+    pub break_mode: String,
+    pub description: Option<String>,
+    pub message: Option<String>,
+    pub type_name: Option<String>,
+    pub stack_trace: Option<String>,
+}
+
 /// Why the program stopped.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Stopped {
@@ -1775,6 +1789,24 @@ impl Session {
         anyhow::ensure!(!self.breakpoint_suppression_active(), "Wait for the forced movement to finish");
         self.adapter.request("stepIn", json!({ "threadId": thread_id, "targetId": target_id })).await?;
         Ok(())
+    }
+
+    pub async fn exception_info(&self, thread_id: i64) -> Result<ExceptionInfo> {
+        anyhow::ensure!(self.capabilities.exception_info, "This adapter does not report exception details");
+        let response = self.adapter.request("exceptionInfo", json!({ "threadId": thread_id })).await?;
+        let text = |value: &Value, key: &str, limit| {
+            value.get(key).and_then(Value::as_str).filter(|text| !text.is_empty())
+                .map(|text| text.chars().take(limit).collect::<String>())
+        };
+        let details = response.get("details").unwrap_or(&Value::Null);
+        Ok(ExceptionInfo {
+            id: text(&response, "exceptionId", 1024).context("The adapter omitted the exception identity")?,
+            break_mode: text(&response, "breakMode", 64).context("The adapter omitted the exception break mode")?,
+            description: text(&response, "description", 4096),
+            message: text(details, "message", 4096),
+            type_name: text(details, "fullTypeName", 1024).or_else(|| text(details, "typeName", 1024)),
+            stack_trace: text(details, "stackTrace", 32768),
+        })
     }
 
     /// Which calls on this line could be stepped into.

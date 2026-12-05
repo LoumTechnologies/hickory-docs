@@ -173,6 +173,13 @@ pub enum Request {
         #[serde(default)]
         source_hash: Option<String>,
     },
+    /// Read adapter exception details from the current exception stop.
+    ExceptionInfo {
+        session: String,
+        stop: u64,
+        thread: i64,
+        request_id: String,
+    },
     /// Read or choose a call in the current stopped frame.
     SmartStep {
         session: String,
@@ -253,6 +260,7 @@ impl Request {
             | Self::Jump { session, .. }
             | Self::RunTo { session, .. }
             | Self::SmartStep { session, .. }
+            | Self::ExceptionInfo { session, .. }
             | Self::Children { session, .. }
             | Self::FunctionBreakpoints { session, .. }
             | Self::SetExceptionBreakpoints { session, .. }
@@ -367,6 +375,7 @@ pub enum Response {
         observation_scope: Option<hick_observe::reading::Scope>,
         session: String,
         reason: String,
+        exception_stop: bool,
         frames: Vec<hick_dap::Frame>,
         variables: Vec<hick_dap::Variable>,
         /// The top frame's document line, hoisted so the editor need not
@@ -377,6 +386,13 @@ pub enum Response {
         session: String,
         request_id: String,
         names: Vec<String>,
+    },
+    ExceptionInfo {
+        session: String,
+        stop: u64,
+        thread: i64,
+        request_id: String,
+        details: hick_dap::session::ExceptionInfo,
     },
     StepTargets {
         session: String,

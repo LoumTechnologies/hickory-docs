@@ -78,6 +78,8 @@ class Program
         System.Console.WriteLine(LineTotal(6, 1.25m));
         System.Console.WriteLine(LineTotal(7, 1.25m));
         System.Console.WriteLine(LineTotal(8, 1.25m));
+        try { throw new System.InvalidOperationException("pricing fixture exception"); }
+        catch (System.InvalidOperationException) { System.Console.WriteLine("recovered"); }
     }
 }
 </hick:file>
@@ -158,6 +160,8 @@ The live test also runs toward a conditional breakpoint in the Markdown document
 The launch installs a function breakpoint on the entry method before configuration completes. The first pause witnesses that the program can stop at a named method before a line breakpoint later in the program.
 
 A final resume clears the source breakpoints and stops at a named method through the adapter’s function breakpoint request. Inspecting the argument distinguishes that stop from the earlier calls.
+
+The exception read comes from the real stopped adapter. A caught exception with a known type and message distinguishes it from an ordinary stopped stack or console text.
 
 <storycode:copy id="f-095fece59d06-a_breakpoint_on_a_csharp_document_line_stops_inside_the_assembly">
 #[tokio::test(flavor = "multi_thread")]
@@ -349,6 +353,17 @@ async fn a_breakpoint_on_a_csharp_document_line_stops_inside_the_assembly() {
     let stack = session.stack(stop.thread_id).await.unwrap();
     assert!(stack[0].name.contains("LineTotal"), "{stack:?}");
     assert_eq!(session.evaluate("quantity", Some(stack[0].id), "watch").await.unwrap().value, "8");
+
+    assert!(session.capabilities().exception_info);
+    session.set_function_breakpoints(&[]).await.unwrap();
+    session.set_exception_breakpoints(&["all".into()]).await.unwrap();
+    session.step(hick_dap::Step::Continue, stop.thread_id, None).await.unwrap();
+    let exception = session.wait_for_stop(Duration::from_secs(10)).await.unwrap().unwrap();
+    assert_eq!(exception.reason, "exception");
+    let details = session.exception_info(exception.thread_id).await.unwrap();
+    assert!(details.id.contains("InvalidOperationException"), "{details:?}");
+    assert!(details.message.as_deref().or(details.description.as_deref()).is_some_and(
+        |message| message.contains("pricing fixture exception")), "{details:?}");
 }
 </storycode:copy>
 

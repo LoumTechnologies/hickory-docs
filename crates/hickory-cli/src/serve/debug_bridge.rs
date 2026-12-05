@@ -87,7 +87,7 @@ async fn handle_with(
     let request_id = match &request {
         Request::StartTest(value) => Some(value.request_id.clone()),
         Request::Source(value) => Some(value.request_id.clone()),
-        Request::Pause { request_id, .. } | Request::MuteBreakpoints { request_id, .. } | Request::SmartStep { request_id, .. } | Request::FunctionBreakpoints { request_id, .. } => Some(request_id.clone()),
+        Request::Pause { request_id, .. } | Request::MuteBreakpoints { request_id, .. } | Request::SmartStep { request_id, .. } | Request::FunctionBreakpoints { request_id, .. } | Request::ExceptionInfo { request_id, .. } => Some(request_id.clone()),
         Request::Start { request_id, .. }
         | Request::Threads { request_id, .. }
         | Request::SelectThread { request_id, .. }
@@ -290,6 +290,7 @@ fn about_of(request: &Request) -> &'static str {
         Request::MuteBreakpoints { .. } => "mute_breakpoints",
         Request::Step { .. } => "step",
         Request::SmartStep { .. } => "smart_step",
+        Request::ExceptionInfo { .. } => "exception_info",
         Request::Jump { .. } => "jump",
         Request::RunTo { .. } => "run_to",
         Request::Children { .. } => "children",
@@ -876,6 +877,18 @@ async fn handle_inner(
             Ok(out)
         }
 
+        Request::ExceptionInfo { session, stop, thread, request_id } => {
+            let scoped = |error| (Some(session.clone()), error);
+            let live = registry.get(&session).await.map_err(scoped)?;
+            observed_scope(&live, Some(stop), Some(thread), Some(&request_id)).await.map_err(scoped)?;
+            if !live.stopped.lock().await.as_ref()
+                .is_some_and(|pause| pause.reason == "exception" && pause.thread_id == thread) {
+                return Err(scoped(anyhow::anyhow!("Choose the thread that stopped on an exception before reading its details")));
+            }
+            let details = live.session.exception_info(thread).await.map_err(scoped)?;
+            Ok(vec![Response::ExceptionInfo { session, stop, thread, request_id, details }])
+        }
+
         Request::SmartStep { session, stop, thread, frame, request_id, selection } => {
             let scoped = |error| (Some(session.clone()), error);
             let live = registry.get(&session).await.map_err(scoped)?;
@@ -1322,6 +1335,8 @@ async fn publish_position(
         observation_scope,
         session: session.to_string(),
         reason: reason.to_string(),
+        exception_stop: live.stopped.lock().await.as_ref()
+            .is_some_and(|pause| pause.reason == "exception" && pause.thread_id == thread),
         line: frames.first().and_then(|frame| frame.line),
         frames,
         variables,
@@ -1361,11 +1376,11 @@ pub fn describe() -> Value {
         "channel": CHANNEL_DEBUG,
         "requests": [
             "start", "start_test", "breakpoints", "state", "eval", "step", "pause", "mute_breakpoints", "jump", "run_to",
-            "children", "exception_breakpoints", "set_variable", "stop", "located", "threads", "select_thread", "smart_step", "function_breakpoints"
+            "children", "exception_breakpoints", "set_variable", "stop", "located", "threads", "select_thread", "smart_step", "function_breakpoints", "exception_info"
         ],
         "responses": [
             "started", "stopped", "breakpoints", "breakpoints_muted", "value", "children",
-            "finished", "ended", "failed", "build", "test_preparing", "reading", "threads", "frame_variables", "step_targets", "function_breakpoints"
+            "finished", "ended", "failed", "build", "test_preparing", "reading", "threads", "frame_variables", "step_targets", "function_breakpoints", "exception_info"
         ],
     })
 }

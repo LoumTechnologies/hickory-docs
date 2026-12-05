@@ -51,6 +51,8 @@ class Program
         System.Console.WriteLine(LineTotal(6, 1.25m));
         System.Console.WriteLine(LineTotal(7, 1.25m));
         System.Console.WriteLine(LineTotal(8, 1.25m));
+        try { throw new System.InvalidOperationException("pricing fixture exception"); }
+        catch (System.InvalidOperationException) { System.Console.WriteLine("recovered"); }
     }
 }
 </hick:file>
@@ -280,4 +282,15 @@ async fn a_breakpoint_on_a_csharp_document_line_stops_inside_the_assembly() {
     let stack = session.stack(stop.thread_id).await.unwrap();
     assert!(stack[0].name.contains("LineTotal"), "{stack:?}");
     assert_eq!(session.evaluate("quantity", Some(stack[0].id), "watch").await.unwrap().value, "8");
+
+    assert!(session.capabilities().exception_info);
+    session.set_function_breakpoints(&[]).await.unwrap();
+    session.set_exception_breakpoints(&["all".into()]).await.unwrap();
+    session.step(hick_dap::Step::Continue, stop.thread_id, None).await.unwrap();
+    let exception = session.wait_for_stop(Duration::from_secs(10)).await.unwrap().unwrap();
+    assert_eq!(exception.reason, "exception");
+    let details = session.exception_info(exception.thread_id).await.unwrap();
+    assert!(details.id.contains("InvalidOperationException"), "{details:?}");
+    assert!(details.message.as_deref().or(details.description.as_deref()).is_some_and(
+        |message| message.contains("pricing fixture exception")), "{details:?}");
 }

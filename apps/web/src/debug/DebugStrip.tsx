@@ -217,6 +217,7 @@ export interface DebugStripProps {
   breakpointIntentions?:{source:string;marks:import('./client').DebugBreakpoint[];namespace:string|null;hash?:string|null;historical?:boolean}[];
   functionBreakpoints?: import("./useDebugger").FunctionBreakpointControl;
   smartStep?: import("./useDebugger").SmartStepControl;
+  exceptionInfo?: import("./useDebugger").ExceptionControl;
   onRunTo?:(line:number,force?:boolean)=>void;onJumpTo?:(line:number)=>void;
   threads?:import("./client").DebugThread[];
   selectedThread?:number|null;
@@ -468,6 +469,21 @@ export function DebugStrip(props: DebugStripProps) {
       <span>{props.launchTarget ?? props.program ?? ""} · {statusWord(props.status, props.exitCode)}</span>
       {testChoice&&<section aria-label="Test debug process"><strong>{testChoice.candidateName} · {testChoice.selection.kind}</strong><p>Process-only debugger state: {props.sourceTest?.phase??props.status}. Collected test verdicts are unavailable.</p>{!['starting','running','paused','unconfirmed','stopping'].includes(props.status)&&<button type="button" onClick={props.releaseSourceTest}>Release retained test selection</button>}<p>Use Source tests to prepare a fresh Debug choice. This session does not restart as an ordinary program.</p></section>}
       {!over && <>
+      {paused && props.exceptionInfo && (
+        <section aria-label="Exception details">
+          <button type="button" disabled={props.threadSelecting || props.exceptionInfo.pending}
+            onClick={props.exceptionInfo.read}>{props.exceptionInfo.pending ? "Reading exception…" : "Read exception details"}</button>
+          {props.exceptionInfo.failure && <p role="status">{props.exceptionInfo.failure}</p>}
+          {props.exceptionInfo.details && (
+            <>
+              <strong>{props.exceptionInfo.details.type_name ?? props.exceptionInfo.details.id}</strong>
+              <p>{props.exceptionInfo.details.message ?? props.exceptionInfo.details.description}</p>
+              <p>Break mode {props.exceptionInfo.details.break_mode}</p>
+              {props.exceptionInfo.details.stack_trace && <pre>{props.exceptionInfo.details.stack_trace}</pre>}
+            </>
+          )}
+        </section>
+      )}
       {props.functionBreakpoints && (
         <section aria-label="Function breakpoints">
           <label>Function name <input value={functionName} maxLength={512}

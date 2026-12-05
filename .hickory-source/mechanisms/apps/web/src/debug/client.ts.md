@@ -130,6 +130,7 @@ export interface DebugCapabilities {
   /** Transport can return another frame's locals through state(frame). */
   frame_locals?: boolean;
   function_breakpoints?: boolean;
+  exception_info?: boolean;
   conditional_breakpoints: boolean;
   hit_conditional_breakpoints: boolean;
   log_points: boolean;
@@ -175,7 +176,17 @@ export type BindState = "bound" | "pending" | "refused";
 <storycode:copy id="f-9c2c3f79dace-DebugEvent">
 export interface StepTarget { id: number; label: string }
 
+export interface ExceptionDetails {
+  id: string;
+  break_mode: string;
+  description?: string | null;
+  message?: string | null;
+  type_name?: string | null;
+  stack_trace?: string | null;
+}
+
 export type DebugEvent =
+  | { event: "exception_info"; session: string; stop: number; thread: number; request_id: string; details: ExceptionDetails }
   | { event: "function_breakpoints"; session: string; request_id: string; names: string[] }
   | { event: "step_targets"; session: string; stop: number; thread: number; frame: number; request_id: string; targets: StepTarget[] }
   | import("./AdapterSourceReading").AdapterSourceEvent
@@ -213,6 +224,7 @@ export type DebugEvent =
       observation_scope?: import("./observations").ObservationScope | null;
       session: string;
       reason: string;
+      exception_stop?: boolean;
       frames: Frame[];
       variables: Variable[];
       line: number | null;
@@ -398,6 +410,10 @@ export class DebugClient {
 
   step(session: string, how: Step, frame?: number,scope?:{stop:number;thread:number;request_id:string}) {
     this.send({ op: "step", session, how, frame,...scope });
+  }
+
+  exceptionInfo(session: string, scope: { stop: number; thread: number; request_id: string }) {
+    this.send({ op: "exception_info", session, ...scope });
   }
 
   smartStep(session: string, frame: number, scope: { stop: number; thread: number; request_id: string },
