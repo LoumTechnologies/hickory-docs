@@ -308,6 +308,20 @@ export function DebugStrip(props: DebugStripProps) {
   const over = props.status === "finished" || props.status === "failed" || props.status === "idle"&&!!testChoice;
   const back = backwardsControl(props.capabilities);
   const { onStep, status } = props;
+  const positionalBlock = props.threadSelecting ? "Wait for the thread selection to finish."
+    : !props.positionSourceBound ? "The debugger stop no longer matches the saved source."
+    : !selectedSourceFrame?.in_document ? "Select a stack frame in this document." : undefined;
+  const numericLine = Number(targetLine);
+  const lineBlock = positionalBlock ?? (!Number.isSafeInteger(numericLine) || numericLine < 1
+    ? "Enter a positive whole line number." : undefined);
+  const runBlock = !props.onRunTo ? "Running to a line is unavailable in this session." : undefined;
+  const cursorBlock = runBlock ?? positionalBlock ?? (!props.editorView ? "Open the source editor and place the cursor." : undefined);
+  const runToCursor = () => {
+    const view = props.editorView;
+    if (!view?.dom.isConnected || cursorBlock) return;
+    const line = view.state.doc.lineAt(view.state.selection.main.head);
+    props.onRunTo?.(line.number - 1);
+  };
 
   // The keys the tooltips promise. Bound only while a step can act, so the
   // browser keeps its own F5 the rest of the time.
@@ -460,7 +474,24 @@ export function DebugStrip(props: DebugStripProps) {
       {props.status==='unconfirmed'&&<button type="button" onClick={props.refreshState} disabled={!props.refreshState} title={!props.refreshState ? "The current session cannot refresh its stop." : undefined}>Read current stop</button>}
       {props.breakpointNotice&&<p role="status">{props.breakpointNotice}</p>}
       {retained.total>0&&<details><summary>Retained breakpoint intentions</summary><p>Readonly source wishes; they never authorize coordinates in changed source. Earlier history retains the latest 32 snapshot groups in memory.</p>{retained.total>64&&<div><button type="button" disabled={retained.page===0} title={retained.page===0 ? "You’re on the first page." : undefined} onClick={()=>setBreakpointPage(retained.page-1)}>Previous breakpoint intentions</button><span>{retained.page+1} / {Math.ceil(retained.total/64)}</span><button type="button" disabled={(retained.page+1)*64>=retained.total} title={(retained.page+1)*64>=retained.total ? "You’re on the last page." : undefined} onClick={()=>setBreakpointPage(retained.page+1)}>Next breakpoint intentions</button></div>}<pre aria-label="Retained breakpoint reading">{retained.rows.join('\n')}</pre></details>}
-      {paused&&(props.capabilities?.run_to||props.capabilities?.goto_targets)&&<section aria-label="Positional debugger movement"><label>Target line <input aria-label="Debugger target line" type="number" min="1" value={targetLine} onChange={event=>setTargetLine(event.target.value)}/></label>{props.capabilities?.run_to&&<button type="button" disabled={!props.onRunTo||!props.capabilities?.run_to||props.threadSelecting||!props.positionSourceBound||!selectedSourceFrame?.in_document||!Number.isSafeInteger(Number(targetLine))||Number(targetLine)<1} title={!props.onRunTo ? "Running to a line is unavailable in this session." : !props.capabilities?.run_to ? "This debugger adapter cannot run to a line." : props.threadSelecting ? "Wait for the thread selection to finish." : !props.positionSourceBound ? "The debugger stop no longer matches the saved source." : !selectedSourceFrame?.in_document ? "Select a stack frame in this document." : !Number.isSafeInteger(Number(targetLine)) || Number(targetLine)<1 ? "Enter a positive whole line number." : undefined} onClick={()=>props.onRunTo?.(Number(targetLine)-1)}>Run to line</button>}{props.capabilities?.goto_targets&&<button type="button" disabled={!props.onJumpTo||!props.capabilities?.goto_targets||props.threadSelecting||!props.positionSourceBound||!selectedSourceFrame?.in_document||!Number.isSafeInteger(Number(targetLine))||Number(targetLine)<1} title={!props.onJumpTo ? "Moving the instruction pointer is unavailable in this session." : !props.capabilities?.goto_targets ? "This debugger adapter cannot move the instruction pointer." : props.threadSelecting ? "Wait for the thread selection to finish." : !props.positionSourceBound ? "The debugger stop no longer matches the saved source." : !selectedSourceFrame?.in_document ? "Select a stack frame in this document." : !Number.isSafeInteger(Number(targetLine)) || Number(targetLine)<1 ? "Enter a positive whole line number." : undefined} onClick={()=>props.onJumpTo?.(Number(targetLine)-1)}>Move instruction pointer to line</button>}</section>}
+      {paused && (props.capabilities?.run_to || props.capabilities?.goto_targets) && (
+        <section aria-label="Positional debugger movement">
+          {props.capabilities?.run_to && (
+            <button type="button" disabled={!!cursorBlock} title={cursorBlock} onClick={runToCursor}>Run to cursor</button>
+          )}
+          <label>Target line <input aria-label="Debugger target line" type="number" min="1"
+            value={targetLine} onChange={event => setTargetLine(event.target.value)} /></label>
+          {props.capabilities?.run_to && (
+            <button type="button" disabled={!!(runBlock ?? lineBlock)} title={runBlock ?? lineBlock}
+              onClick={() => props.onRunTo?.(numericLine - 1)}>Run to line</button>
+          )}
+          {props.capabilities?.goto_targets && (
+            <button type="button" disabled={!props.onJumpTo || !!lineBlock}
+              title={!props.onJumpTo ? "Moving the instruction pointer is unavailable in this session." : lineBlock}
+              onClick={() => props.onJumpTo?.(numericLine - 1)}>Move instruction pointer to line</button>
+          )}
+        </section>
+      )}
       {!!props.launchNotices?.length&&<section aria-label="Launch source notices"><strong>Source inventory notices</strong>{props.launchNotices.map((notice,index)=><p key={index} role="status">{notice}</p>)}</section>}
       {props.stackMessage&&<p role="status">Stack read unavailable: {props.stackMessage}</p>}{props.frameVariablesMessage&&<p role="status">Frame locals unavailable: {props.frameVariablesMessage}</p>}{props.frameVariablesPending&&<p role="status">Reading selected-frame locals…</p>}
       {(!paused||!!props.stackMessage)&&!!props.historicalFrames?.length&&<details><summary>Previous reported stack · historical, not navigable</summary><pre>{props.historicalFrames.map(frameLabel).join("\n")}</pre></details>}

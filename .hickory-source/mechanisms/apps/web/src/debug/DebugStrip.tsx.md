@@ -382,6 +382,8 @@ Thread inspection lives inside the existing floating Debug options menu. It adds
 
 The stepping buttons use a down arrow for movement within the current frame and a vertical bar for the call boundary. The arrows toward and away from that boundary distinguish entering a call from leaving it. The debugger’s reported stop still determines where the group appears.
 
+Run to Cursor takes the current authored line from the retained editor at activation. It reuses the guarded Run to Line command, including the saved source proof and current stop. The debugger's floating menu leaves the editor viewport and selection in place.
+
 <storycode:copy id="f-09306f4ec1a5-DebugStrip">
 function DebugValueRow({node,read,expand,collapse}:{node:import('./DebugValueTree').DebugValueNode;read?:DebugStripProps['valueNode'];expand?:DebugStripProps['expandValue'];collapse?:DebugStripProps['collapseValue']}){
  return <div style={{marginLeft:node.depth?8:0}} data-debug-value-node={node.id}><code>{node.name} = {node.value.slice(0,4096)}{node.type?` · ${node.type}`:''}</code>{node.value.length>4096&&<small> Value abbreviated; debugger detail reading retains the reported value.</small>}{node.reference>0&&<button type="button" aria-label={`${node.expanded?'Collapse':'Expand'} value ${node.name}`} disabled={!!node.pending||!(node.expanded?collapse:expand)} title={!!node.pending ? "A read of this value is already in progress." : !(node.expanded?collapse:expand) ? "Refresh the current debugger stop to inspect this value." : undefined} onClick={()=>node.expanded?collapse?.(node.id):expand?.(node.id)}>{node.expanded?'−':'+'}</button>}{node.pending&&<p role="status">Reading children…</p>}{node.error&&<><p role="status">{node.error}</p><button type="button" onClick={()=>expand?.(node.id)}>Retry children of {node.name}</button></>}{node.expanded&&node.children?.length===0&&<p>No children reported.</p>}{node.expanded&&node.children?.map(id=>{const child=read?.(id);return child?<DebugValueRow key={id} node={child} read={read} expand={node.pending?undefined:expand} collapse={collapse}/>:null;})}</div>;
@@ -406,6 +408,20 @@ export function DebugStrip(props: DebugStripProps) {
   const over = props.status === "finished" || props.status === "failed" || props.status === "idle"&&!!testChoice;
   const back = backwardsControl(props.capabilities);
   const { onStep, status } = props;
+  const positionalBlock = props.threadSelecting ? "Wait for the thread selection to finish."
+    : !props.positionSourceBound ? "The debugger stop no longer matches the saved source."
+    : !selectedSourceFrame?.in_document ? "Select a stack frame in this document." : undefined;
+  const numericLine = Number(targetLine);
+  const lineBlock = positionalBlock ?? (!Number.isSafeInteger(numericLine) || numericLine < 1
+    ? "Enter a positive whole line number." : undefined);
+  const runBlock = !props.onRunTo ? "Running to a line is unavailable in this session." : undefined;
+  const cursorBlock = runBlock ?? positionalBlock ?? (!props.editorView ? "Open the source editor and place the cursor." : undefined);
+  const runToCursor = () => {
+    const view = props.editorView;
+    if (!view?.dom.isConnected || cursorBlock) return;
+    const line = view.state.doc.lineAt(view.state.selection.main.head);
+    props.onRunTo?.(line.number - 1);
+  };
 
   // The keys the tooltips promise. Bound only while a step can act, so the
   // browser keeps its own F5 the rest of the time.
@@ -558,7 +574,24 @@ export function DebugStrip(props: DebugStripProps) {
       {props.status==='unconfirmed'&&<button type="button" onClick={props.refreshState} disabled={!props.refreshState} title={!props.refreshState ? "The current session cannot refresh its stop." : undefined}>Read current stop</button>}
       {props.breakpointNotice&&<p role="status">{props.breakpointNotice}</p>}
       {retained.total>0&&<details><summary>Retained breakpoint intentions</summary><p>Readonly source wishes; they never authorize coordinates in changed source. Earlier history retains the latest 32 snapshot groups in memory.</p>{retained.total>64&&<div><button type="button" disabled={retained.page===0} title={retained.page===0 ? "You’re on the first page." : undefined} onClick={()=>setBreakpointPage(retained.page-1)}>Previous breakpoint intentions</button><span>{retained.page+1} / {Math.ceil(retained.total/64)}</span><button type="button" disabled={(retained.page+1)*64>=retained.total} title={(retained.page+1)*64>=retained.total ? "You’re on the last page." : undefined} onClick={()=>setBreakpointPage(retained.page+1)}>Next breakpoint intentions</button></div>}<pre aria-label="Retained breakpoint reading">{retained.rows.join('\n')}</pre></details>}
-      {paused&&(props.capabilities?.run_to||props.capabilities?.goto_targets)&&<section aria-label="Positional debugger movement"><label>Target line <input aria-label="Debugger target line" type="number" min="1" value={targetLine} onChange={event=>setTargetLine(event.target.value)}/></label>{props.capabilities?.run_to&&<button type="button" disabled={!props.onRunTo||!props.capabilities?.run_to||props.threadSelecting||!props.positionSourceBound||!selectedSourceFrame?.in_document||!Number.isSafeInteger(Number(targetLine))||Number(targetLine)<1} title={!props.onRunTo ? "Running to a line is unavailable in this session." : !props.capabilities?.run_to ? "This debugger adapter cannot run to a line." : props.threadSelecting ? "Wait for the thread selection to finish." : !props.positionSourceBound ? "The debugger stop no longer matches the saved source." : !selectedSourceFrame?.in_document ? "Select a stack frame in this document." : !Number.isSafeInteger(Number(targetLine)) || Number(targetLine)<1 ? "Enter a positive whole line number." : undefined} onClick={()=>props.onRunTo?.(Number(targetLine)-1)}>Run to line</button>}{props.capabilities?.goto_targets&&<button type="button" disabled={!props.onJumpTo||!props.capabilities?.goto_targets||props.threadSelecting||!props.positionSourceBound||!selectedSourceFrame?.in_document||!Number.isSafeInteger(Number(targetLine))||Number(targetLine)<1} title={!props.onJumpTo ? "Moving the instruction pointer is unavailable in this session." : !props.capabilities?.goto_targets ? "This debugger adapter cannot move the instruction pointer." : props.threadSelecting ? "Wait for the thread selection to finish." : !props.positionSourceBound ? "The debugger stop no longer matches the saved source." : !selectedSourceFrame?.in_document ? "Select a stack frame in this document." : !Number.isSafeInteger(Number(targetLine)) || Number(targetLine)<1 ? "Enter a positive whole line number." : undefined} onClick={()=>props.onJumpTo?.(Number(targetLine)-1)}>Move instruction pointer to line</button>}</section>}
+      {paused && (props.capabilities?.run_to || props.capabilities?.goto_targets) && (
+        <section aria-label="Positional debugger movement">
+          {props.capabilities?.run_to && (
+            <button type="button" disabled={!!cursorBlock} title={cursorBlock} onClick={runToCursor}>Run to cursor</button>
+          )}
+          <label>Target line <input aria-label="Debugger target line" type="number" min="1"
+            value={targetLine} onChange={event => setTargetLine(event.target.value)} /></label>
+          {props.capabilities?.run_to && (
+            <button type="button" disabled={!!(runBlock ?? lineBlock)} title={runBlock ?? lineBlock}
+              onClick={() => props.onRunTo?.(numericLine - 1)}>Run to line</button>
+          )}
+          {props.capabilities?.goto_targets && (
+            <button type="button" disabled={!props.onJumpTo || !!lineBlock}
+              title={!props.onJumpTo ? "Moving the instruction pointer is unavailable in this session." : lineBlock}
+              onClick={() => props.onJumpTo?.(numericLine - 1)}>Move instruction pointer to line</button>
+          )}
+        </section>
+      )}
       {!!props.launchNotices?.length&&<section aria-label="Launch source notices"><strong>Source inventory notices</strong>{props.launchNotices.map((notice,index)=><p key={index} role="status">{notice}</p>)}</section>}
       {props.stackMessage&&<p role="status">Stack read unavailable: {props.stackMessage}</p>}{props.frameVariablesMessage&&<p role="status">Frame locals unavailable: {props.frameVariablesMessage}</p>}{props.frameVariablesPending&&<p role="status">Reading selected-frame locals…</p>}
       {(!paused||!!props.stackMessage)&&!!props.historicalFrames?.length&&<details><summary>Previous reported stack · historical, not navigable</summary><pre>{props.historicalFrames.map(frameLabel).join("\n")}</pre></details>}
@@ -1151,6 +1184,8 @@ it("shares actual installer retry and refuses to restart a replacement target af
 <a id="f-1063c352c210-expression_statement-7"></a>
 ### `expression_statement`
 
+The cursor test moves the editor selection after opening the options and checks that execution uses the new line. Changing the source proof or leaving the stopped state removes permission to send that line.
+
 <storycode:copy id="f-1063c352c210-expression_statement-7">
 // Guarantee: docs/guarantees/agent/ui-action-dispatch.md
 it("cancels the originating setup request without claiming to undo a shared download", async () => {
@@ -1181,6 +1216,45 @@ it("reads complete selected-frame locals only while current, distinguishing pend
 });
 it('retains test process identity without program restart or automatic tool setup',()=>{const start=vi.fn(),release=vi.fn();const rendered=render(<DebugStrip {...base({status:'failed',message:'Provider unavailable',onStart:start,offerInstall:{kind:'debugger',language:'python'},sourceTestIntent:{choice:{candidateName:'TestChoice.test_selected',selection:{kind:'name_filter'}}} as never,releaseSourceTest:release})}/>);try{fireEvent.click(rendered.container.querySelector('[aria-label="Debug options"]')!);expect(screen.queryByRole('button',{name:'Debug again'})).toBeNull();expect(screen.queryByText(/Install.*debugger/)).toBeNull();expect(rendered.container.querySelector('[aria-label="Test debug process"]')?.textContent).toContain('Collected test verdicts are unavailable');fireEvent.click(screen.getByRole('button',{name:'Release retained test selection'}));expect(release).toHaveBeenCalledOnce();expect(start).not.toHaveBeenCalled();}finally{rendered.unmount();}});
 it('keeps automatic launch inventory notices readable in the existing floating options',()=>{const rendered=render(<DebugStrip {...base({launchNotices:['Unreadable source remains unsupported.']})}/>);try{const options=rendered.container.querySelector('[aria-label="Debug options"]')!;fireEvent.click(options);expect(rendered.container.querySelector('[aria-label="Launch source notices"]')?.textContent).toContain('Unreadable source remains unsupported.');}finally{rendered.unmount();}});
+it("runs to the current editor cursor from a source-bound stop", async () => {
+  const { EditorView } = await import("@codemirror/view");
+  const wrapper = document.body.appendChild(document.createElement("div"));
+  const host = wrapper.appendChild(document.createElement("div"));
+  host.className = "editor-cm-host";
+  wrapper.appendChild(document.createElement("div")).className = "cm-debug-rail";
+  const view = new EditorView({ doc: "first\nsecond\nthird\n", parent: host });
+  const onRunTo = vi.fn();
+  const props = base({
+    editorView: view,
+    onRunTo,
+    positionSourceBound: true,
+    selectedFrame: 1,
+    frames: [{ id: 1, name: "main", in_document: true, line: 0, source: "main.cs" }],
+    capabilities: {
+      run_to: true, conditional_breakpoints: false, hit_conditional_breakpoints: false,
+      log_points: false, set_variable: false, restart_frame: false, step_in_targets: false,
+      goto_targets: false, step_back: false, exception_filters: [],
+    },
+  });
+  const rendered = render(<DebugStrip {...props} />);
+  try {
+    await act(async () => { fireEvent.click(screen.getByLabelText("Debug options")); });
+    view.dispatch({ selection: { anchor: view.state.doc.line(3).from } });
+    const cursor = () => screen.getByRole("button", { name: "Run to cursor" }) as HTMLButtonElement;
+    fireEvent.click(cursor());
+    expect(onRunTo).toHaveBeenCalledExactlyOnceWith(2);
+    rendered.rerender(<DebugStrip {...props} positionSourceBound={false} />);
+    expect(cursor().disabled).toBe(true);
+    fireEvent.click(cursor());
+    expect(onRunTo).toHaveBeenCalledTimes(1);
+    rendered.rerender(<DebugStrip {...props} status="running" />);
+    expect(screen.queryByRole("button", { name: "Run to cursor" })).toBeNull();
+  } finally {
+    rendered.unmount();
+    view.destroy();
+    wrapper.remove();
+  }
+});
 </storycode:copy>
 
 ### Assemble `apps/web/src/debug/DebugStrip.test.tsx`

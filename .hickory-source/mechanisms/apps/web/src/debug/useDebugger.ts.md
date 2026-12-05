@@ -1495,10 +1495,16 @@ describe("the debugger, over the socket", () => {
   });
 
   it("sends the session and exact current scope with every admitted request",async()=>{
-    const {socket,hook}=open();await settle(()=>hook.result.current.start());await settle(()=>socket.deliver(STARTED));await settle(()=>socket.deliver(STOPPED));
+    const {socket,hook}=open();await settle(()=>hook.result.current.start());await settle(()=>socket.deliver({...STARTED, capabilities: {...STARTED.capabilities, run_to: true}}));await settle(()=>socket.deliver(STOPPED));
     await settle(()=>hook.result.current.step('over'));expect(socket.sent.at(-1)).toMatchObject({op:'step',session:'dbg-0',how:'over',frame:2,stop:1,thread:1,request_id:expect.any(String)});
     await settle(()=>socket.deliver({...STOPPED,stop:2}));await settle(()=>hook.result.current.evaluate('quantity * 2'));expect(socket.sent.at(-1)).toMatchObject({op:'eval',session:'dbg-0',expression:'quantity * 2',context:'repl',frame:2,stop:2,thread:1,request_id:expect.any(String)});
     await settle(()=>hook.result.current.jumpTo(12));expect(socket.sent.at(-1)).toMatchObject({op:'jump',session:'dbg-0',line:12,stop:2,thread:1,source_hash:expect.any(String),request_id:expect.any(String)});
+    await settle(() => socket.deliver({ ...STOPPED, stop: 3 }));
+    await settle(() => hook.result.current.runTo(13));
+    expect(socket.sent.at(-1)).toMatchObject({
+      op: "run_to", session: "dbg-0", line: 13, stop: 3, thread: 1,
+      source_hash: expect.any(String), request_id: expect.any(String),
+    });
   });
 
   it("does nothing before a session exists", async() => {

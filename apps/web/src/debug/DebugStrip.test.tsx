@@ -450,3 +450,42 @@ it("reads complete selected-frame locals only while current, distinguishing pend
 });
 it('retains test process identity without program restart or automatic tool setup',()=>{const start=vi.fn(),release=vi.fn();const rendered=render(<DebugStrip {...base({status:'failed',message:'Provider unavailable',onStart:start,offerInstall:{kind:'debugger',language:'python'},sourceTestIntent:{choice:{candidateName:'TestChoice.test_selected',selection:{kind:'name_filter'}}} as never,releaseSourceTest:release})}/>);try{fireEvent.click(rendered.container.querySelector('[aria-label="Debug options"]')!);expect(screen.queryByRole('button',{name:'Debug again'})).toBeNull();expect(screen.queryByText(/Install.*debugger/)).toBeNull();expect(rendered.container.querySelector('[aria-label="Test debug process"]')?.textContent).toContain('Collected test verdicts are unavailable');fireEvent.click(screen.getByRole('button',{name:'Release retained test selection'}));expect(release).toHaveBeenCalledOnce();expect(start).not.toHaveBeenCalled();}finally{rendered.unmount();}});
 it('keeps automatic launch inventory notices readable in the existing floating options',()=>{const rendered=render(<DebugStrip {...base({launchNotices:['Unreadable source remains unsupported.']})}/>);try{const options=rendered.container.querySelector('[aria-label="Debug options"]')!;fireEvent.click(options);expect(rendered.container.querySelector('[aria-label="Launch source notices"]')?.textContent).toContain('Unreadable source remains unsupported.');}finally{rendered.unmount();}});
+it("runs to the current editor cursor from a source-bound stop", async () => {
+  const { EditorView } = await import("@codemirror/view");
+  const wrapper = document.body.appendChild(document.createElement("div"));
+  const host = wrapper.appendChild(document.createElement("div"));
+  host.className = "editor-cm-host";
+  wrapper.appendChild(document.createElement("div")).className = "cm-debug-rail";
+  const view = new EditorView({ doc: "first\nsecond\nthird\n", parent: host });
+  const onRunTo = vi.fn();
+  const props = base({
+    editorView: view,
+    onRunTo,
+    positionSourceBound: true,
+    selectedFrame: 1,
+    frames: [{ id: 1, name: "main", in_document: true, line: 0, source: "main.cs" }],
+    capabilities: {
+      run_to: true, conditional_breakpoints: false, hit_conditional_breakpoints: false,
+      log_points: false, set_variable: false, restart_frame: false, step_in_targets: false,
+      goto_targets: false, step_back: false, exception_filters: [],
+    },
+  });
+  const rendered = render(<DebugStrip {...props} />);
+  try {
+    await act(async () => { fireEvent.click(screen.getByLabelText("Debug options")); });
+    view.dispatch({ selection: { anchor: view.state.doc.line(3).from } });
+    const cursor = () => screen.getByRole("button", { name: "Run to cursor" }) as HTMLButtonElement;
+    fireEvent.click(cursor());
+    expect(onRunTo).toHaveBeenCalledExactlyOnceWith(2);
+    rendered.rerender(<DebugStrip {...props} positionSourceBound={false} />);
+    expect(cursor().disabled).toBe(true);
+    fireEvent.click(cursor());
+    expect(onRunTo).toHaveBeenCalledTimes(1);
+    rendered.rerender(<DebugStrip {...props} status="running" />);
+    expect(screen.queryByRole("button", { name: "Run to cursor" })).toBeNull();
+  } finally {
+    rendered.unmount();
+    view.destroy();
+    wrapper.remove();
+  }
+});
