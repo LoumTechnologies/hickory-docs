@@ -53,6 +53,9 @@ the line in the existing native editor. A background task reads the saved
 baseline even with the popover closed. Drafts withhold positional cues. The
 Files tree can still show the saved graph while a reader types. The metric
 and passage trail belong to the workspace so a navigation can cross files.
+Resolve a hidden literate owner's indexed document through the confined
+source preview, with the same root and workspace identity as the editor.
+Read its registered document before revealing the exact passage.
 
 <ui:copy id="dev-apple-status-view">
 extension Workspace {
@@ -677,8 +680,20 @@ private struct NativeSpecificationCoverageInspection: View {
         let revision = buffer.sourceEditIdentity, owner = self.owner, token = freshnessToken
         guard active(revision, owner), let location = anchor.location else { return }
         do {
-            guard let file = workspace.workspaceFile(location.path), !file.dir else {
-                throw EngineError(message: "The evidence file is no longer listed in Files.")
+            var targetFile = workspace.workspaceFile(location.path)
+            if targetFile == nil, anchor.type == "passage", let engine = workspace.engine,
+               let root = workspace.sourceRootAddress, let id = workspace.sourceWorkspaceID {
+                let observed = try await engine.startupSource(location.path)
+                guard active(revision, owner), freshnessToken == token else { return }
+                if exactUTF8(observed.path, location.path), exactUTF8(observed.root_path, root),
+                   exactUTF8(observed.workspace_id, id), exactUTF8(workspace.sourceRootAddress, root),
+                   exactUTF8(workspace.sourceWorkspaceID, id), let doc = observed.doc_id {
+                    targetFile = FileNode(name: (location.path as NSString).lastPathComponent, path: location.path,
+                                          dir: false, doc_id: doc)
+                }
+            }
+            guard let file = targetFile, !file.dir else {
+                throw EngineError(message: "The evidence file is unavailable in this workspace.")
             }
             let target = try await workspace.loadBuffer(file)
             let source = target.text

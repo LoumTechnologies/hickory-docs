@@ -63,7 +63,7 @@ import java.net.URI
 import java.net.URLEncoder
 
 data class FileNode(val name: String, val path: String, val dir: Boolean, val children: List<FileNode>, val docID: String?, val generatedBy: String?, val language: String? = null)
-data class StartupSource(val path: String, val content: String, val rootPath: String, val workspaceID: String?)
+data class StartupSource(val path: String, val content: String, val rootPath: String, val workspaceID: String?, val docID: String? = null)
 data class FileText(val content: String, val hash: String, val saveGuard:String?=null, val saveGuardReason:String?=null)
 data class AgentTurn(val id: String, val prompt: String, val answer: String?, val error: String?, val status: String, val model: String? = null,
     val parentID: String? = null, val parentIsUser: Boolean = false, val session: String? = null, val backend: String? = null,
@@ -238,7 +238,7 @@ class Engine(address: String) {
         val identity = reply.optional("workspace_id")
         check(reply.opt("version") == 1 && reply.getString("path") == path && root.isNotEmpty() &&
             (identity == null || identity.matches(Regex("[a-f0-9]{32}")))) { "The startup source address could not be confirmed." }
-        return StartupSource(path, text, root, identity)
+        return StartupSource(path, text, root, identity, reply.optional("doc_id"))
     }
     suspend fun file(file: FileNode): FileText {
         if (file.docID != null) {

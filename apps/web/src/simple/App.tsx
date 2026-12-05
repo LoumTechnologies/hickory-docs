@@ -824,8 +824,18 @@ export function WorkspaceApp({ connected = true, sendDecision }: {
       navigateEvidence={async (anchor, originCurrent) => {
         const path = anchor.type === "prompt" ? anchor.prompt.session : anchor.path;
         const line = anchor.type === "prompt" ? anchor.prompt.session_line : anchor.lines[0];
-        const file = buffers.values.get(path)?.file ?? findPath(path);
-        if (!file || file.dir) throw new Error("The evidence file is no longer listed in Files.");
+        let file = buffers.values.get(path)?.file ?? findPath(path);
+        if (!file && anchor.type === "passage") {
+          const workspace = buffers.workspaceId, root = buffers.workspace;
+          const saved = await api.startupSource(path);
+          if (!originCurrent()) return false;
+          const doc = "doc_id" in saved && typeof saved.doc_id === "string" ? saved.doc_id : undefined;
+          if (workspace && workspace === buffers.workspaceId && root === buffers.workspace
+            && saved.workspace_id === workspace && saved.root_path === root && saved.path === path && doc) {
+            file = { path, name: path.split("/").at(-1) ?? path, dir: false, doc_id: doc };
+          }
+        }
+        if (!file || file.dir) throw new Error("The evidence file is unavailable in this workspace.");
         return openLine(file, line, 0, {
           originCurrent,
           verify: async target => {

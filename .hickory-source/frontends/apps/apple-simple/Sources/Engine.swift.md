@@ -40,6 +40,7 @@ struct NativeStartupSource: Decodable {
     var content: String
     var root_path: String
     var workspace_id: String?
+    var doc_id: String? = nil
 }
 struct FileText: Decodable { var path: String; var content: String; var hash: String; var save_guard: String? = nil; var save_guard_reason: String? = nil }
 struct FileSaved: Decodable { var path: String; var hash: String; var save_guard: String? = nil }
@@ -180,6 +181,7 @@ Save requests carry the exact baseline from the original read. Agent sends selec
         let version: Int?
         let root_path: String?
         let workspace_id: String?
+        let doc_id: String?
     }
     private enum SourceReply {
         case raw(SourceMetadata, String)
@@ -218,7 +220,7 @@ Save requests carry the exact baseline from the original read. Agent sends selec
         switch try await readSource("/api/startup-source", query: [URLQueryItem(name: "path", value: path)]) {
         case let .raw(fields, text):
             reply = NativeStartupSource(version: fields.version ?? 0, path: fields.path, content: text,
-                                        root_path: fields.root_path ?? "", workspace_id: fields.workspace_id)
+                                        root_path: fields.root_path ?? "", workspace_id: fields.workspace_id, doc_id: fields.doc_id)
         case let .legacy(data):
             try validateNativeReviewJSON(data, maxBytes: 64 * 1024 * 1024, versionKeys: ["version"], label: "Startup source")
             reply = try JSONDecoder().decode(NativeStartupSource.self, from: data)

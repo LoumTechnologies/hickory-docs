@@ -2027,9 +2027,19 @@ private fun specificationCoverage(raw: org.json.JSONObject): SpecificationCovera
             if (!current()) return@launch
             try {
                 val folder = passage.path.substringBeforeLast('/', "")
-                val file = workspace.workspaceFolder(folder)?.firstOrNull { it.path == passage.path && !it.dir }
-                    ?: error("The evidence file is no longer listed in Files.")
-                val target = workspace.loadBuffer(file)
+                var file = workspace.workspaceFolder(folder)?.firstOrNull { it.path == passage.path && !it.dir }
+                if (file == null && passage.prompt == null && server != null) {
+                    val root = server.sourceRootAddress
+                    val id = server.sourceWorkspaceID
+                    val observed = server.startupSource(passage.path)
+                    if (!current()) return@launch
+                    if (id != null && root != null && observed.workspaceID == id && observed.rootPath == root &&
+                        observed.path == passage.path && server.sourceRootAddress == root && server.sourceWorkspaceID == id &&
+                        observed.docID != null) {
+                        file = FileNode(passage.path.substringAfterLast('/'), passage.path, false, emptyList(), observed.docID, null)
+                    }
+                }
+                val target = workspace.loadBuffer(file ?: error("The evidence file is unavailable in this workspace."))
                 val source = target.text
                 val matches = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default) { passage.matches(source) }
                 if (!current()) return@launch

@@ -1868,7 +1868,9 @@ floating inspector. It keeps the metric and matching-passage position in the
 workspace. The editor checks the path and saved bytes before drawing cues.
 The tree counts distinct entries across a folder and its descendants even
 while the focused editor holds a draft. Line inspection uses the existing
-overflow rail and exposes the status as text.
+overflow rail and exposes the status as text. A hidden literate owner can be opened through its exact
+indexed document address after the confined source read confirms the mounted
+workspace. The subsequent reveal verifies its passage in the document.
 
 <ui:copy id="simple-0d1e071614-1">
 @Composable internal fun PaneStatusBar(content: @Composable RowScope.() -> Unit = {}) {
@@ -2197,9 +2199,19 @@ private fun specificationCoverage(raw: org.json.JSONObject): SpecificationCovera
             if (!current()) return@launch
             try {
                 val folder = passage.path.substringBeforeLast('/', "")
-                val file = workspace.workspaceFolder(folder)?.firstOrNull { it.path == passage.path && !it.dir }
-                    ?: error("The evidence file is no longer listed in Files.")
-                val target = workspace.loadBuffer(file)
+                var file = workspace.workspaceFolder(folder)?.firstOrNull { it.path == passage.path && !it.dir }
+                if (file == null && passage.prompt == null && server != null) {
+                    val root = server.sourceRootAddress
+                    val id = server.sourceWorkspaceID
+                    val observed = server.startupSource(passage.path)
+                    if (!current()) return@launch
+                    if (id != null && root != null && observed.workspaceID == id && observed.rootPath == root &&
+                        observed.path == passage.path && server.sourceRootAddress == root && server.sourceWorkspaceID == id &&
+                        observed.docID != null) {
+                        file = FileNode(passage.path.substringAfterLast('/'), passage.path, false, emptyList(), observed.docID, null)
+                    }
+                }
+                val target = workspace.loadBuffer(file ?: error("The evidence file is unavailable in this workspace."))
                 val source = target.text
                 val matches = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default) { passage.matches(source) }
                 if (!current()) return@launch
