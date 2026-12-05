@@ -2622,7 +2622,7 @@ fn child_request_error(error: crate::child_lsp::ChildLspError) -> tower_lsp::jso
 <a id="f-c936496a03c1-handle_child_diagnostics"></a>
 ### `handle_child_diagnostics`
 
-Reject explicit obsolete child versions before replacing a contribution. A matching bridge-owned child counter allows source evidence: hash directly authored text or borrow the exact compiler contributor bytes. The outer publication deliberately has no fabricated editor version, because different windows have different counters. Unversioned messages stay readable with null source evidence and do not become code-action diagnostic authority. Each diagnostic retains its own hash when contributions merge, so a newer report cannot relabel older reports as current. Preserve the provider rule ID and HTTP or HTTPS documentation link as display metadata, independently of version evidence.
+Reject explicit obsolete child versions before replacing a contribution. A matching bridge-owned child counter allows source evidence: hash directly authored text or borrow the exact compiler contributor bytes. The outer publication deliberately has no fabricated editor version, because different windows have different counters. Unversioned messages stay readable with null source evidence and do not become code-action diagnostic authority. Each diagnostic retains its own hash when contributions merge, so a newer report cannot relabel older reports as current. Preserve the provider rule ID and HTTP or HTTPS documentation link as display metadata, independently of version evidence. Related locations use the same source ranges as primary diagnostics. A location in the private analysis tree needs an installed mapping for the same provider root before it can be shown.
 
 Process a publishDiagnostics notification from a child LSP.
 Instead of publishing each child's diagnostics independently (which would
@@ -2695,15 +2695,63 @@ async fn handle_child_diagnostics(
     } else {
         Vec::new()
     };
-    let translated = translate_child_diagnostics(mapping, &child_diagnostics, current_revision);
+    let translated = translate_child_diagnostics(&index[&vf_uri], &index, &child_diagnostics, current_revision);
     let updates = store_child_diagnostics(accumulated, &vf_uri, translated).await;
     drop(index);
     publish_child_diagnostics(client, updates).await;
     Ok(())
 }
 
+fn map_diagnostic_range(map: &PositionMap, range: Range) -> Option<(Option<String>, Range)> {
+    if range.end < range.start {
+        return None;
+    }
+    let (document, start_line, start_column) =
+        map.source_document(range.start.line, range.start.character)?;
+    let (end_document, end_line, end_column) =
+        map.source_document(range.end.line, range.end.character)?;
+    (document == end_document).then(|| (document, Range::new(
+        Position::new(start_line, start_column),
+        Position::new(end_line, end_column),
+    )))
+}
+
+fn related_diagnostic_location(
+    index: &HashMap<Url, VFileMapping>,
+    producer: &VFileMapping,
+    mut related: DiagnosticRelatedInformation,
+) -> Option<DiagnosticRelatedInformation> {
+    let location = &mut related.location;
+    if location.range.end < location.range.start {
+        return None;
+    }
+    let mapping = index.get(&location.uri).or_else(|| {
+        let key = uri_key(location.uri.as_str());
+        index.iter().find_map(|(uri, mapping)| (uri_key(uri.as_str()) == key).then_some(mapping))
+    });
+    if let Some(mapping) = mapping {
+        if mapping.language_id != producer.language_id || mapping.root_uri != producer.root_uri {
+            return None;
+        }
+        let (document, range) = map_diagnostic_range(&mapping.position_map, location.range)?;
+        let mut uri = match document {
+            Some(document) => crate::project::source_document_uri(&mapping.hick_uri, &document).ok()?,
+            None => mapping.hick_uri.clone(),
+        };
+        uri.set_query(mapping.hick_uri.query());
+        *location = Location::new(uri, range);
+    } else {
+        let path = location.uri.to_file_path().ok()?;
+        if crate::staging::staged_output_path(&path).is_some() {
+            return None;
+        }
+    }
+    Some(related)
+}
+
 fn translate_child_diagnostics(
     mapping: &VFileMapping,
+    index: &HashMap<Url, VFileMapping>,
     child_diagnostics: &[serde_json::Value],
     current_revision: bool,
 ) -> HashMap<Url, Vec<Diagnostic>> {
@@ -2721,25 +2769,9 @@ fn translate_child_diagnostics(
         let Ok(range) = serde_json::from_value::<Range>(range.clone()) else {
             continue;
         };
-        if range.end < range.start {
-            continue;
-        }
-        let (start_line, start_char) = (range.start.line, range.start.character);
-        let (end_line, end_char) = (range.end.line, range.end.character);
-
-        let Some((document, src_start_line, src_start_char)) =
-            position_map.source_document(start_line, start_char)
-        else {
+        let Some((document, range)) = map_diagnostic_range(position_map, range) else {
             continue;
         };
-        let Some((end_document, src_end_line, src_end_char)) =
-            position_map.source_document(end_line, end_char)
-        else {
-            continue;
-        };
-        if document != end_document {
-            continue;
-        }
         let mut target = document
             .as_deref()
             .and_then(|d| crate::project::source_document_uri(&hick_uri,d).ok())
@@ -2792,17 +2824,17 @@ fn translate_child_diagnostics(
             .and_then(|value| <CodeDescription as serde::Deserialize>::deserialize(value).ok())
             .filter(|description| matches!(description.href.scheme(), "https" | "http"));
 
+        let related_information = diag_val.get("relatedInformation")
+            .and_then(|items| items.as_array())
+            .map(|items| items.iter().filter_map(|item| {
+                let related = <DiagnosticRelatedInformation as serde::Deserialize>::deserialize(item).ok()?;
+                related_diagnostic_location(index, mapping, related)
+            }).collect::<Vec<_>>())
+            .filter(|items| !items.is_empty());
+
         let diagnostic = Diagnostic {
-            range: Range {
-                start: Position {
-                    line: src_start_line,
-                    character: src_start_char,
-                },
-                end: Position {
-                    line: src_end_line,
-                    character: src_end_char,
-                },
-            },
+            range,
+            related_information,
             severity,
             code,
             code_description,
@@ -3106,12 +3138,13 @@ mod static_diagnostics {
                 }
                 let documents = self.documents.read().await;
                 let mut index = self.index.write().await;
-                let Some(mapping) = index.get_mut(&target.uri) else { return; };
+                let Some(mapping) = index.get(&target.uri) else { return; };
                 if current_revision(target, documents.get(&target.uri), Some(mapping)) != Some(admitted) {
                     return;
                 }
-                let mut translated = translate_child_diagnostics(mapping, &items, true);
+                let mut translated = translate_child_diagnostics(mapping, &index, &items, true);
                 translated.entry(target.uri.clone()).or_default();
+                let Some(mapping) = index.get_mut(&target.uri) else { return; };
                 mapping.provider_diagnostics = items;
                 mapping.provider_diagnostics_from_pull = true;
                 store_child_diagnostics(&self.diagnostics, &target.uri, translated).await
@@ -3230,7 +3263,7 @@ mod static_diagnostics {
                 provider_version: Some(8),
                 primary_source_hash: diagnostic_source_digest(source),
             };
-            let mut reports = translate_child_diagnostics(&mapping, std::slice::from_ref(&raw), true);
+            let mut reports = translate_child_diagnostics(&mapping, &HashMap::new(), std::slice::from_ref(&raw), true);
             reports.insert(other.clone(), reports[&uri].clone());
             store_child_diagnostics(&backend.child_diagnostics, &uri, reports).await;
             let unrelated = Diagnostic { message: "separate child".into(),..Default::default() };
@@ -3258,7 +3291,7 @@ mod static_diagnostics {
 
             let empty = full_report(json!({"kind":"full","items":[]}),source).unwrap();
             let mapping = backend.vfile_index.read().await[&uri].clone();
-            let mut reports = translate_child_diagnostics(&mapping,&empty,true);
+            let mut reports = translate_child_diagnostics(&mapping,&HashMap::new(),&empty,true);
             reports.entry(uri.clone()).or_default();
             store_child_diagnostics(&backend.child_diagnostics,&uri,reports).await;
             let store = backend.child_diagnostics.read().await;

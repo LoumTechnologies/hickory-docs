@@ -750,6 +750,10 @@ async fn diagnostic_revisions_bind_child_versions_and_preserve_unknown_messages(
             primary_source_hash: hash.clone(),
         },
     );
+    let other_child = Url::parse("file:///tmp/hick-lsp-vfiles-fixture/document/other.py").unwrap();
+    let mut other = backend.vfile_index.read().await[&child].clone();
+    other.position_map = PositionMap::build(&[seg("amount = 10", 12, 0)]);
+    backend.vfile_index.write().await.insert(other_child.clone(), other);
     let range = json!({"start":{"line":0,"character":0},"end":{"line":0,"character":6}});
     let payload = json!({"hickory":{"source_hash":"forged"},"token":42});
     let mut notice = ChildNotification {
@@ -757,6 +761,11 @@ async fn diagnostic_revisions_bind_child_versions_and_preserve_unknown_messages(
         method: "textDocument/publishDiagnostics".into(),
         params: json!({"uri":child,"version":7,"diagnostics":[{"range":range,"message":"current report","code":"BC30451","codeDescription":{"href":"https://learn.microsoft.com/example"},"data":payload}]}),
     };
+    notice.params["diagnostics"][0]["relatedInformation"] = json!([
+        {"message":"previous declaration","location":{"uri":other_child,"range":range}},
+        {"message":"retired output","location":{"uri":"file:///tmp/hick-lsp-vfiles-fixture/document/retired.py","range":range}},
+        {"message":"malformed range","location":{"uri":other_child,"range":{"start":{"line":1,"character":0},"end":{"line":0,"character":0}}}},
+    ]);
     handle_child_diagnostics(
         &backend.client,
         &backend.vfile_index,
@@ -766,6 +775,11 @@ async fn diagnostic_revisions_bind_child_versions_and_preserve_unknown_messages(
     .await
     .unwrap();
     let current = backend.child_diagnostics.read().await[&authored][&child][0].clone();
+    let related = current.related_information.as_ref().unwrap();
+    assert_eq!(related.len(), 1);
+    assert_eq!(related[0].location.uri, authored);
+    assert_eq!(related[0].location.range.start.line, 11);
+    assert_eq!(related[0].message, "previous declaration");
     assert_eq!(current.code, Some(NumberOrString::String("BC30451".into())));
     assert_eq!(current.code_description.unwrap().href.as_str(), "https://learn.microsoft.com/example");
     assert_eq!(

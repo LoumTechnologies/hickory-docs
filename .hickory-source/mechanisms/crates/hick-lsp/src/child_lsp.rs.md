@@ -352,7 +352,7 @@ impl ChildLspHandle {
                 "workspace": { "symbol": {}, "configuration": true, "workspaceEdit": { "documentChanges": true, "resourceOperations": ["create", "rename", "delete"] } },
                 "textDocument": {
                     "publishDiagnostics": {
-                        "relatedInformation": false,
+                        "relatedInformation": true,
                         "versionSupport": true
                     },
                     "completion": {

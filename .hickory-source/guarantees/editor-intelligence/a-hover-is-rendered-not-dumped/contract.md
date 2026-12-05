@@ -132,7 +132,9 @@ export interface CmLspOptions {
 
 The diagnostic hover carries rule IDs and documentation links through the
 existing underline decoration. A link is rendered only for an HTTP or HTTPS
-destination. The rule ID remains readable when the provider supplies no link.
+destination. The rule ID remains readable when the provider supplies no link. Related
+declarations use the editor's existing navigation and require the hover's
+source to remain current when clicked.
 
 --- diagnostics ------------------------------------------------------------
 One diagnostic, in editor offsets, with the text a person needs to read.
@@ -154,6 +156,7 @@ export interface DiagnosticSpan {
   source?: string;
   code?: number | string;
   helpUrl?: string;
+  relatedInformation?: LspDiagnostic["relatedInformation"];
 }
 
 </storycode:copy>
@@ -202,6 +205,7 @@ export const lspDiagnosticField = StateField.define<DecorationSet>({
               severity: d.severity,
               code: d.code,
               helpUrl: d.helpUrl,
+              relatedInformation: d.relatedInformation,
             }),
           );
         }
@@ -240,6 +244,7 @@ export function diagnosticRanges(
       source: d.source,
       code: d.code,
       helpUrl: d.codeDescription?.href,
+      relatedInformation: d.relatedInformation,
     });
   }
   return out;
@@ -256,8 +261,8 @@ The diagnostics under `pos`, outermost first, for the hover.
 export function diagnosticsAt(
   state: { field: (f: typeof lspDiagnosticField) => DecorationSet },
   pos: number,
-): Pick<DiagnosticSpan, "message" | "source" | "severity" | "code" | "helpUrl">[] {
-  const found: Pick<DiagnosticSpan, "message" | "source" | "severity" | "code" | "helpUrl">[] = [];
+): Pick<DiagnosticSpan, "message" | "source" | "severity" | "code" | "helpUrl" | "relatedInformation">[] {
+  const found: Pick<DiagnosticSpan, "message" | "source" | "severity" | "code" | "helpUrl" | "relatedInformation">[] = [];
   state.field(lspDiagnosticField).between(pos, pos, (_from, _to, value) => {
     const spec = value.spec as Partial<DiagnosticSpan>;
     if (spec.message) {
@@ -267,6 +272,7 @@ export function diagnosticsAt(
         severity: spec.severity ?? 1,
         code: spec.code,
         helpUrl: spec.helpUrl,
+        relatedInformation: spec.relatedInformation,
       });
     }
   });
@@ -508,6 +514,20 @@ export function lspSupport(opts: CmLspOptions): Extension[] {
               } else {
                 line.append(String(problem.code));
               }
+            }
+            for (const related of problem.relatedInformation ?? []) {
+              const row = document.createElement("div");
+              const button = document.createElement("button");
+              button.type = "button";
+              button.textContent = related.message || "Go to related location";
+              button.addEventListener("click", () => {
+                if (view.state.doc !== found.snapshot.source || !view.dom.isConnected) return;
+                const { current } = captureIntent(view);
+                if (opts.navigationIntent) onNavigate(related.location, current, view);
+                else onNavigate(related.location);
+              });
+              row.appendChild(button);
+              line.appendChild(row);
             }
             dom.appendChild(line);
           }

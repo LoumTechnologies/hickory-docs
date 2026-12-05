@@ -105,6 +105,7 @@ export interface LspDiagnostic {
   data?: unknown;
   code?: number | string;
   codeDescription?: { href: string };
+  relatedInformation?: { location: LspLocation; message: string }[];
   range: LspRange;
   severity?: number;
   source?: string;
@@ -768,13 +769,15 @@ describe("diagnostics", () => {
     // An insertion-point diagnostic has start == end; left alone it would be
     // an underline with no width, which is a squiggle nobody can point at.
     const spans = diagnosticRanges(
-      [{ range: r(0, 3, 0, 3), severity: 1, message: "expected `;`", code: 1002, codeDescription: { href: "https://example.com/1002" } }],
+      [{ range: r(0, 3, 0, 3), severity: 1, message: "expected `;`", code: 1002, codeDescription: { href: "https://example.com/1002" },
+        relatedInformation: [{ location: { uri: "hick:///other.md", range: r(2, 0, 2, 1) }, message: "previous declaration" }] }],
       (position) => position.character,
     );
     expect(spans[0].to).toBeGreaterThan(spans[0].from);
     expect(spans[0].message).toBe("expected `;`");
     expect(spans[0].code).toBe(1002);
     expect(spans[0].helpUrl).toBe("https://example.com/1002");
+    expect(spans[0].relatedInformation?.[0].location.uri).toBe("hick:///other.md");
   });
 });
 
