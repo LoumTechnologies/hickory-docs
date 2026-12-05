@@ -215,36 +215,39 @@ fn npm_locked_packages(root: &Path, manifest: &Path, source: &str)
     }
     let mut pending = std::collections::VecDeque::new();
     for declaration in npm_declarations(manifest, source)? {
-        if let Some((path, _)) = npm_installation(entries, &member, &declaration.name) {
-            pending.push_back(path);
+        if let Some(package) = npm_installation(entries, &member, &declaration.name) {
+            pending.push_back(package);
         }
     }
     let mut visited = std::collections::HashSet::new();
     let mut packages = Vec::new();
     let (mut output_bytes, mut edge_count) = (0, 0);
-    while let Some(path) = pending.pop_front() {
+    while let Some(package) = pending.pop_front() {
+        let NpmInstallation { path, folder, version } = package;
         if !visited.insert(path) { continue }
-        let entry = &entries[path];
-        let name = path.rsplit_once("/node_modules/").map(|(_, name)| name)
-            .or_else(|| path.strip_prefix("node_modules/")).context("Invalid npm installation path")?;
-        let version = entry["version"].as_str().context("Missing npm package version")?;
+        let entry = &entries[folder];
+        let (container, name) = path.rsplit_once("/node_modules/")
+            .or_else(|| path.strip_prefix("node_modules/").map(|name| ("", name)))
+            .context("Invalid npm installation path")?;
         output_bytes += path.len() + name.len() + version.len();
         let mut dependencies = Vec::new();
-        for key in ["dependencies", "optionalDependencies"] {
+        let mut seen = std::collections::HashSet::new();
+        for key in ["optionalDependencies", "dependencies", "peerDependencies"] {
             let Some(group) = entry.get(key) else { continue };
             for (dependency, value) in group.as_object().context("Invalid npm locked dependency group")? {
-                if key == "dependencies" && entry["optionalDependencies"].get(dependency).is_some() { continue }
+                if !seen.insert(dependency) { continue }
                 let requirement = value.as_str().context("Invalid npm locked requirement")?;
-                let child = npm_installation(entries, path, dependency);
-                if let Some((location, _)) = child { pending.push_back(location); }
+                let lookup = if key == "peerDependencies" && folder == path { container } else { folder };
+                let child = npm_installation(entries, lookup, dependency);
+                if let Some(child) = child { pending.push_back(child); }
                 edge_count += 1;
                 output_bytes += dependency.len() + requirement.len()
-                    + child.map_or(0, |(path, version)| path.len() + version.len());
+                    + child.map_or(0, |child| child.path.len() + child.version.len());
                 anyhow::ensure!(edge_count <= 40_000 && output_bytes <= LIMIT as usize, "npm graph exceeds the inspection limit");
                 dependencies.push(ResolvedPackageDependency {
                     name: dependency.clone(), requirement: Some(requirement.to_owned()),
-                    version: child.map(|(_, version)| version.to_owned()),
-                    source: child.map(|(path, _)| path.to_owned()),
+                    version: child.map(|child| child.version.to_owned()),
+                    source: child.map(|child| child.path.to_owned()),
                 });
             }
         }
@@ -264,20 +267,40 @@ fn npm_dependency_name(name: &str) -> bool {
     } else { plain(name) }
 }
 
+#[derive(Clone, Copy)]
+struct NpmInstallation<'a> {
+    path: &'a str,
+    folder: &'a str,
+    version: &'a str,
+}
+
 fn npm_installation<'a>(entries: &'a serde_json::Map<String, serde_json::Value>, folder: &str, name: &str)
-    -> Option<(&'a str, &'a str)>
+    -> Option<NpmInstallation<'a>>
 {
     if !npm_dependency_name(name) { return None }
     for directory in Path::new(folder).ancestors() {
         if directory.file_name().is_some_and(|name| name == "node_modules") { continue }
         let candidate = directory.join("node_modules").join(name);
-        if let Some((key, entry)) = entries.get_key_value(candidate.to_str()?.replace('\\', "/").as_str()) {
-            // A workspace or local link shadows outer installations.
-            if entry["link"].as_bool() == Some(true) { return None }
-            return Some((key, entry["version"].as_str()?));
+        if let Some((path, entry)) = entries.get_key_value(candidate.to_str()?.replace('\\', "/").as_str()) {
+            // A link shadows outer installations even when its target cannot
+            // be identified from this lockfile. Never follow filesystem links.
+            let (folder, details) = if entry["link"].as_bool() == Some(true) {
+                let target = entry["resolved"].as_str()?;
+                if !npm_link_path(target) { return None }
+                let details = entries.get(target)?;
+                if details["link"].as_bool() == Some(true) { return None }
+                (target, details)
+            } else {
+                (path.as_str(), entry)
+            };
+            return Some(NpmInstallation { path, folder, version: details["version"].as_str()? });
         }
     }
     None
+}
+
+fn npm_link_path(path: &str) -> bool {
+    !path.contains(['\\', ':']) && path.split('/').all(|part| !matches!(part, "" | "." | ".."))
 }
 fn edit_npm_dependency(_: &Path, _: &Path, source: &str, change: &PackageEdit) -> anyhow::Result<String> {
     use anyhow::Context;
@@ -432,6 +455,36 @@ mod npm_package_tests {
         assert!(edit_npm_dependency(root, manifest, ambiguous, &set("same", "3")).is_err());
         let duplicate = r#"{"dependencies":{"a":"1","\u0061":"2"}}"#;
         assert!(edit_npm_dependency(root, manifest, duplicate, &set("a", "3")).is_err());
+    }
+
+    #[test]
+    fn npm_graph_follows_saved_workspace_links_and_peer_placement() {
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path();
+        let manifest = Path::new("package.json");
+        std::fs::write(root.join(manifest), r#"{"dependencies":{"library":"*","consumer":"*"}}"#).unwrap();
+        std::fs::write(root.join("package-lock.json"), r#"{"lockfileVersion":3,"packages":{
+            "":{"dependencies":{"library":"*","consumer":"*"}},
+            "node_modules/library":{"link":true,"resolved":"packages/library"},
+            "packages/library":{"version":"1","dependencies":{"helper":"*","outside":"*"}},
+            "packages/library/node_modules/helper":{"version":"2"},
+            "packages/library/node_modules/outside":{"link":true,"resolved":"../private"},
+            "../private":{"version":"9"},
+            "node_modules/helper":{"version":"3"},
+            "node_modules/consumer":{"version":"1","peerDependencies":{"helper":"3","missing":"*"}},
+            "node_modules/consumer/node_modules/helper":{"version":"4"}
+        }}"#).unwrap();
+        let reading = project_packages(root, manifest).unwrap();
+        let Some(PackageRestoreReading::Available { packages, .. }) = reading.restore else { panic!("missing graph") };
+        let rows: std::collections::HashMap<_, _> = packages.iter().map(|row| (row.source.as_deref().unwrap(), row)).collect();
+        let library = rows["node_modules/library"].dependencies.as_ref().unwrap();
+        assert_eq!(library[0].source.as_deref(), Some("packages/library/node_modules/helper"));
+        assert_eq!(library[1].version, None);
+        let consumer = rows["node_modules/consumer"].dependencies.as_ref().unwrap();
+        assert_eq!(consumer[0].source.as_deref(), Some("node_modules/helper"));
+        assert_eq!(consumer[0].requirement.as_deref(), Some("3"));
+        assert_eq!(consumer[1].version, None);
+        assert_eq!(rows.len(), 4);
     }
 
     #[test]
