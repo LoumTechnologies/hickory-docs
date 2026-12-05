@@ -653,6 +653,11 @@ class NativeDebugger(private val engine: Engine, private val scope: CoroutineSco
     private var launchAnchor: Int? = null
     private var terminalOutputJob: kotlinx.coroutines.Job? = null
     private var catalog: JSONObject? by mutableStateOf(null)
+    private data class LaunchPreferenceKey(val workspace: String, val owner: String, val program: String?, val run: Boolean)
+    private val launchPreferences = mutableMapOf<LaunchPreferenceKey, String>()
+
+    private fun launchPreferenceKey(catalog: JSONObject, run: Boolean): LaunchPreferenceKey? =
+        (catalog.opt("workspace") as? String)?.let { LaunchPreferenceKey(it, owner, launchProgram, run) }
     private var commandProfileRevision: Long? by mutableStateOf(null)
     var runningProfile by mutableStateOf(false); private set
     private var preparingRun by mutableStateOf(false)
@@ -765,7 +770,13 @@ class NativeDebugger(private val engine: Engine, private val scope: CoroutineSco
             catalog = result
             if (run != null) {
                 val candidates = commandProfiles
-                val automatic = candidates.firstOrNull {
+                val previous = launchPreferenceKey(result, run = true)?.let(launchPreferences::get)
+                val remembered = candidates.firstOrNull { it.optString("id") == previous }
+                if (!chooseProfile && previous != null && remembered == null) {
+                    message = "The previous Run profile is unavailable. Choose another target."
+                    return
+                }
+                val automatic = remembered ?: candidates.firstOrNull {
                     it.optString("program") == (target ?: result.optString("viewed", owner)) ||
                         (it.optString("id") == "fence-run" && target?.startsWith("fence:") == true)
                 } ?: candidates.firstOrNull { it.opt("default") == true }
@@ -781,7 +792,13 @@ class NativeDebugger(private val engine: Engine, private val scope: CoroutineSco
             val protocol=(result.opt("debug_protocol") as? Number)?.toString()?.toIntOrNull()
             if(protocol==null||protocol<3){catalog=null;profiles=emptyList();offer=null;message="Debug unavailable: this engine does not support source-bound debugger protocol 3. Reconnect with the updated engine before launching; the source editor remains unchanged.";return}
             profiles = result.getJSONArray("profiles").objects().filter { it.opt("can_debug")==true }.onEach{nativeAttachProfile(it)}
-            val automatic = profiles.firstOrNull { it.optString("program") == (target ?: result.optString("viewed", owner)) } ?: profiles.firstOrNull{it.opt("default")==true&&nativeAttachProfile(it)!=null} ?: profiles.singleOrNull()
+            val previous = launchPreferenceKey(result, run = false)?.let(launchPreferences::get)
+            val remembered = profiles.firstOrNull { it.optString("id") == previous && nativeAttachProfile(it) == null }
+            if (!chooseProfile && previous != null && remembered == null) {
+                message = "The previous Debug profile is unavailable. Choose another target."
+                return
+            }
+            val automatic = remembered ?: profiles.firstOrNull { it.optString("program") == (target ?: result.optString("viewed", owner)) } ?: profiles.firstOrNull{it.opt("default")==true&&nativeAttachProfile(it)!=null} ?: profiles.singleOrNull()
             if (!chooseProfile&&automatic != null) { launch(automatic); return }
             message = when {
                 chooseProfile && commandProfiles.isNotEmpty() -> "Choose a launch target."
@@ -888,6 +905,7 @@ class NativeDebugger(private val engine: Engine, private val scope: CoroutineSco
             val anchor = launchAnchor
             val id = engine.request("POST", "/api/launch-profiles/run", body).getString("id")
             if (request != epoch || revision != buffer.sourceRevision || buffer.resourceDeleted) return
+            launchPreferenceKey(reading, run = true)?.let { launchPreferences[it] = profile.getString("id") }
             message = ""
             terminal(id)
             if (literate && anchor != null) readInlineTerminal(id, buffer, inlineLaunchEnd(buffer.text, anchor))
@@ -947,6 +965,9 @@ class NativeDebugger(private val engine: Engine, private val scope: CoroutineSco
         launchSourceBindings=candidates.associate{it.source.identity to (it.source to hashes.first.getValue(it.source.identity))}+(buffer.debugIdentity to (sourceSnapshot(buffer) to hashes.second))
         if(attaching){launchSourceBindings=emptyMap();sourceLineage.clear()}else sourceLineage.begin(launchSourceBindings.values.toList())
         retainedProgramProfile = profile.takeIf { test == null && !attaching && !recordedMessages }
+        if (retainedProgramProfile != null) {
+            launchPreferenceKey(catalog, run = false)?.let { launchPreferences[it] = profile.getString("id") }
+        }
         val address = test?.plan?.sourceURI ?: debugURI(owner)
         startWire(address) { requestID ->
             val request = JSONObject().put("op", "start").put("request_id",requestID).put("source_hash",launchHash).put("doc", address)

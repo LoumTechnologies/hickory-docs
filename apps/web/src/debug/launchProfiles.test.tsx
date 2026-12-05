@@ -208,6 +208,35 @@ it("shows an overlay choice for ambiguous targets and remembers the profile with
   await launchWithProfiles({uri:"hick-project:///new/library.py"},start);
   expect(start).toHaveBeenLastCalledWith({id:"b",fingerprint:"new-project",name:"b"});
 });
+it("reuses a chosen Run profile before an inferred application and requires a choice if it disappears", async () => {
+  const query = {uri: "hick:///app.py", program: "app.py"};
+  const inferred = profile("inferred");
+  const explicit = {...profile("custom"), program: null, command: ["runner"]};
+  let reading = catalog([inferred, explicit]);
+  vi.mocked(request).mockImplementation(async (_method, path) => path === "/api/launch-profiles"
+    ? reading : {id: "term1", title: "Run custom"});
+  render(<LaunchProfiles />);
+  const debug = vi.fn();
+  let pending!: Promise<void>;
+  act(() => { pending = launchWithProfiles(query, debug, {choose: true, mode: "run"}); });
+  fireEvent.click(await screen.findByRole("button", {name: "Run custom"}));
+  await pending;
+  reading = catalog([inferred, explicit], "latest");
+  await launchWithProfiles(query, debug, {mode: "run"});
+  expect(request).toHaveBeenLastCalledWith("POST", "/api/launch-profiles/run", {
+    ...query, profile: {id: "custom", fingerprint: "latest"},
+  });
+  await launchWithProfiles(query, debug, {mode: "debug"});
+  expect(debug).toHaveBeenLastCalledWith({id: "inferred", fingerprint: "latest", name: "inferred"});
+  reading = catalog([inferred], "removed");
+  act(() => { pending = launchWithProfiles(query, debug, {mode: "run"}); });
+  expect(await screen.findByText(/previous profile is unavailable/)).toBeTruthy();
+  expect(request).not.toHaveBeenCalledWith("POST", "/api/launch-profiles/run", expect.objectContaining({
+    profile: expect.objectContaining({fingerprint: "removed"}),
+  }));
+  fireEvent.click(screen.getByRole("button", {name: "Close launch profiles"}));
+  await pending;
+});
 it("runs command profiles through the terminal route and does not pretend they support Debug",async()=>{
   vi.mocked(request).mockImplementation(async(_method,path)=>path==="/api/launch-profiles"?catalog([profile("tests",false)]):{id:"term1",title:"Run tests"});
   render(<LaunchProfiles/>);const start=vi.fn();let pending!:Promise<void>;

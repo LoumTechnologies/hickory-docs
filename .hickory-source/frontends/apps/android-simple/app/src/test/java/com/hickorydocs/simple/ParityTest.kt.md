@@ -2234,7 +2234,9 @@ class NativeDebugTest {
             {"id":"main","name":"Main","program":"main.py","can_run":true},
             {"id":"attach","name":"Attach","can_run":false,"can_debug":true}
         ]""")
-        route("/api/launch-profiles", JSONObject().put("viewed", "main.py").put("profiles", profiles).put("fingerprint", "current"))
+        val catalog = JSONObject().put("viewed", "main.py").put("workspace", "/fixture")
+            .put("profiles", profiles).put("fingerprint", "current")
+        route("/api/launch-profiles", catalog)
         route("/api/launch-profiles/run", JSONObject().put("id", "run-terminal"))
         listener.start()
         val debug = NativeDebugger(Engine("http://127.0.0.1:${listener.address.port}"), this)
@@ -2252,6 +2254,22 @@ class NativeDebugTest {
             assertEquals("current", run.getJSONObject("profile").getString("fingerprint"))
             assertTrue(sent.isEmpty())
             assertEquals("idle", debug.status)
+
+            debug.prepare(buffer, chooseProfile = true, run = { terminal = it })
+            requests.remove()
+            debug.runProfile(debug.commandProfiles.first { it.getString("id") == "other" }, buffer) { terminal = it }
+            assertEquals("other", requests.remove().getJSONObject("profile").getString("id"))
+            catalog.put("fingerprint", "fresh")
+            debug.prepare(buffer, run = { terminal = it })
+            requests.remove()
+            val repeated = requests.remove().getJSONObject("profile")
+            assertEquals("other", repeated.getString("id"))
+            assertEquals("fresh", repeated.getString("fingerprint"))
+            profiles.remove(0)
+            debug.prepare(buffer, run = { terminal = it })
+            requests.remove()
+            assertTrue(requests.isEmpty())
+            assertTrue(debug.message.contains("previous Run profile is unavailable"))
         } finally {
             debug.close()
             listener.stop(0)

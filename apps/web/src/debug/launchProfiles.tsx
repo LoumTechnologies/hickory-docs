@@ -144,23 +144,26 @@ export async function launchWithProfiles(query: LaunchQuery, onDebug: (selection
       process_attach_languages: [],
       profiles: response.profiles.filter(profile => (profile.declaration?.path ?? profile.origin) === options.origin),
     };
-    const memory = `${catalog.workspace}:${query.uri.replace(/hick-project:\/\/\/[^/]+\//,"captured/")}:${catalog.viewed}:`;
+    const memory = (mode: LaunchMode) => JSON.stringify([
+      catalog.workspace, query.uri.replace(/hick-project:\/\/\/[^/]+\//, "captured/"),
+      catalog.viewed, query.program ?? null, options.origin ?? null, mode,
+    ]);
     const candidates = catalog.profiles.filter(profile => canChoose(profile, mode, catalog));
-    const last = remembered.get(memory + mode);
-    const known = candidates.find(profile => profile.id === last);
+    const last = remembered.get(memory(mode));
+    const known = candidates.find(profile => profile.id === last && !profile.attach);
     const unavailable = !!last && !known;
     const target = query.program?.startsWith("fence:") ? catalog.viewed : query.program ?? catalog.viewed;
     const clicked = options.preferProgram || options.mode ? candidates.find(profile =>
       profile.program === target || (query.program?.startsWith("fence:") && profile.id === "fence-run")) : undefined;
     const applications = candidates.filter(profile => profile.program);
     const configured = (options.mode ? candidates : catalog.profiles).find(profile => profile.default);
-    const preferred = clicked ?? known ?? configured
+    const preferred = known ?? clicked ?? configured
       ?? (mode === "run" && applications.length === 1 ? applications[0] : undefined)
       ?? (candidates.length === 1 ? candidates[0] : undefined);
     const automatic = preferred && canChoose(preferred, mode, catalog) ? preferred : undefined;
     const exact = options.profileId === undefined ? undefined : candidates.find(profile => profile.id === options.profileId);
     if (options.profileId !== undefined && !exact) throw new Error("This profile is no longer available for this action. Reopen Launch profiles.");
-    const choice = exact ? {profile: exact, mode} : !options.choose && (!unavailable || clicked) && automatic ? { profile: automatic, mode }
+    const choice = exact ? {profile: exact, mode} : !options.choose && !unavailable && automatic ? { profile: automatic, mode }
       : await choose(anchor, catalog, undefined, options.contextLabel,
         unavailable ? "The previous profile is unavailable in this project version. Choose another target." : undefined,
         options.mode, query);
@@ -172,12 +175,16 @@ export async function launchWithProfiles(query: LaunchQuery, onDebug: (selection
         name: `Attach to PID ${choice.process.pid}`, attach_process: choice.process });
       return;
     }
-    remembered.set(memory + choice.mode, choice.profile.id);
     const selection = {id:choice.profile.id,fingerprint:catalog.fingerprint};
-    if(choice.mode==="debug"){if(!supportsDebugProtocol(catalog))throw new Error(debugProtocolNotice);onDebug({...selection,name:choice.profile.name});}
+    if (choice.mode === "debug") {
+      if (!supportsDebugProtocol(catalog)) throw new Error(debugProtocolNotice);
+      if (!choice.profile.attach) remembered.set(memory(choice.mode), choice.profile.id);
+      onDebug({...selection,name:choice.profile.name});
+    }
     else {
       const session=await request<{id:string;title:string}>("POST","/api/launch-profiles/run",{...query,profile:selection});
       if (options.isCurrent?.() === false) return;
+      remembered.set(memory(choice.mode), choice.profile.id);
       options.onRun?.(session.id);
       const route = choice.profile.browser_on_listen;
       if (typeof route === "string") showTerminalRequest(session.id,session.title,{browserOnListen:route});

@@ -1453,7 +1453,7 @@ struct NativeDebugRender: Decodable {
     struct Block: Decodable { var kind: String; var path: String?; var span: [Int]? }
     var blocks: [Block]
 }
-struct NativeDebugCatalog: Decodable {var profiles:[NativeDebugProfile];var fingerprint:String;var viewed:String?;var debug_protocol:Int?;var notices:[String]?}
+struct NativeDebugCatalog: Decodable {var profiles:[NativeDebugProfile];var fingerprint:String;var viewed:String?;var workspace:String?;var debug_protocol:Int?;var notices:[String]?}
 enum RecordedMessageSide: String {
     case user, assistant
     var bufferSuffix: String { self == .user ? "user" : "agent" }
@@ -1751,6 +1751,19 @@ Keep renderer handles out of the runtime model. It retains exact source relation
     private var launchProgramKey:NativeSourceKey?
     private var launchProgram:String? {get{launchProgramKey?.string}set{launchProgramKey=newValue.map(NativeSourceKey.init)}}
     var catalog: NativeDebugCatalog?
+    private struct LaunchPreferenceKey: Hashable {
+        let workspace: NativeSourceKey
+        let owner: NativeSourceKey
+        let program: NativeSourceKey?
+        let run: Bool
+    }
+    private var launchPreferences: [LaunchPreferenceKey: String] = [:]
+
+    private func launchPreferenceKey(_ catalog: NativeDebugCatalog, run: Bool) -> LaunchPreferenceKey? {
+        guard let workspace = catalog.workspace else { return nil }
+        return LaunchPreferenceKey(workspace: NativeSourceKey(workspace), owner: NativeSourceKey(owner),
+                                   program: launchProgramKey, run: run)
+    }
     var commandProfiles: [NativeDebugProfile] {
         commandProfileRevision == nil ? [] : catalog?.profiles.filter {
             $0.can_run ?? ($0.attach == nil && (!$0.can_debug || ($0.program?.hasSuffix(".py") == true && $0.id != "fence-debug")))
@@ -2035,7 +2048,13 @@ Keep renderer handles out of the runtime model. It retains exact source relation
             if let run {
                 let candidates = commandProfiles
                 let applications = candidates.filter { $0.program != nil }
-                let automatic = candidates.first {
+                let previous = launchPreferenceKey(result, run: true).flatMap { launchPreferences[$0] }
+                let remembered = previous.flatMap { id in candidates.first { exactUTF8($0.id, id) } }
+                if !chooseProfile, previous != nil, remembered == nil {
+                    message = "The previous Run profile is unavailable. Choose another target."
+                    return
+                }
+                let automatic = remembered ?? candidates.first {
                     exactUTF8($0.program, target ?? result.viewed ?? owner)
                         || ($0.id == "fence-run" && target?.hasPrefix("fence:") == true)
                 } ?? candidates.first { $0.default_profile == true }
@@ -2050,7 +2069,13 @@ Keep renderer handles out of the runtime model. It retains exact source relation
             }
             guard compatibleDebugger(result) else { return }
             profiles = result.profiles.filter(\.can_debug)
-            if !chooseProfile,let automatic = profiles.first(where: { exactUTF8($0.program,target ?? result.viewed ?? owner) }) ?? profiles.first(where:{$0.default_profile==true && $0.attach != nil}) ?? (profiles.count == 1 ? profiles.first : nil) { launch(automatic); return }
+            let previous = launchPreferenceKey(result, run: false).flatMap { launchPreferences[$0] }
+            let remembered = previous.flatMap { id in profiles.first { exactUTF8($0.id, id) && $0.attach == nil } }
+            if !chooseProfile, previous != nil, remembered == nil {
+                message = "The previous Debug profile is unavailable. Choose another target."
+                return
+            }
+            if !chooseProfile,let automatic = remembered ?? profiles.first(where: { exactUTF8($0.program,target ?? result.viewed ?? owner) }) ?? profiles.first(where:{$0.default_profile==true && $0.attach != nil}) ?? (profiles.count == 1 ? profiles.first : nil) { launch(automatic); return }
             if chooseProfile, !commandProfiles.isEmpty { message = "Choose a launch target." }
             else { message = profiles.isEmpty ? "No debug launch targets. Configure a debug profile in this project and try again." : "Choose a debug target." }
         } catch { if epoch == current { message = "\(error.localizedDescription) Save or refresh this file and try launching again." } }
@@ -2077,6 +2102,7 @@ Keep renderer handles out of the runtime model. It retains exact source relation
         do {
             let reply: TerminalOpened = try await engine.request("POST", "/api/launch-profiles/run", body: body)
             guard epoch == request, buffer.sourceEditIdentity == revision, !buffer.resourceDeleted else { return }
+            if let key = launchPreferenceKey(catalog, run: true) { launchPreferences[key] = profile.id }
             message = ""
             terminal(reply.id)
             if literate, let header { readInlineTerminal(reply.id, buffer: buffer, line: inlineLaunchEnd(buffer.text, header: header)) }
@@ -2134,6 +2160,9 @@ Keep renderer handles out of the runtime model. It retains exact source relation
         if !functions.isEmpty { request["function_breakpoints"] = functions.map(\.wire) }
         appendLaunchBreakpoints(launch,to:&request)
         send(request)
+        if selected.attach == nil, let key = launchPreferenceKey(catalog, run: false) {
+            launchPreferences[key] = selected.id
+        }
     }
     private func appendLaunchBreakpoints(_ launch:String,to request:inout [String:Any]) {
         let primaryKey=Data(owner.utf8)
