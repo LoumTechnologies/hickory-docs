@@ -101,6 +101,36 @@ struct NativePackageEdit: Decodable {
     }
 }
 
+struct NativeBuildDiagnostic: Decodable, Sendable {
+    let path: String
+    let line: Int
+    let column: Int
+    let severity: String
+    let code: String
+    let message: String
+    let source_hash: String?
+
+    var hasLocationProof: Bool { source_hash != nil && line > 0 && column > 0 }
+    var title: String { "\(path):\(line):\(column) · \(severity) \(code) · \(message)" }
+
+    // The engine only supplies a hash for a completed build with matching saved-source stamps.
+    // Check the reread bytes and the UTF-16 boundary before the workspace may reveal the position.
+    func matches(_ source: String) -> Bool {
+        guard hasLocationProof, source_hash == nativeSourceHash(source),
+              let offset = languageOffset(source, ["line": line - 1, "character": column - 1]) else { return false }
+        let text = source as NSString
+        if offset == text.length { return offset == 0 || text.character(at: offset - 1) != 13 }
+        let unit = text.character(at: offset)
+        if (0xDC00...0xDFFF).contains(unit) { return false }
+        return unit != 10 || offset == 0 || text.character(at: offset - 1) != 13
+    }
+}
+
+struct NativeBuildReport: Decodable {
+    let diagnostics: [NativeBuildDiagnostic]
+    let done: Bool
+}
+
 struct NativeProjectMembership: Decodable {
     struct Configuration: Codable, Hashable {
         let configuration: String
@@ -347,6 +377,14 @@ struct Engine {
             throw EngineError(message: "The build response had no valid terminal.")
         }
         return terminal.id
+    }
+
+    func projectBuildReport(_ path: String, workspace: String, terminal: String) async throws -> NativeBuildReport {
+        try await request("GET", "/api/project-members/build-diagnostics", query: [
+            URLQueryItem(name: "manifest", value: path),
+            URLQueryItem(name: "workspace_id", value: workspace),
+            URLQueryItem(name: "terminal", value: terminal),
+        ])
     }
 
     func projectPackages(_ path: String, workspace: String) async throws -> NativePackageReading {

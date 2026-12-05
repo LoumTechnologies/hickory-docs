@@ -8,6 +8,23 @@ import WebKit
 @testable import HickorySimple
 
 final class ParityTests: XCTestCase {
+    func testSolutionBuildDiagnosticRequiresSavedBytesAndValidPosition() throws {
+        let source = "😀x\r\nsecond\n"
+        let hash = nativeSourceHash(source)
+        func row(line: Int = 1, column: Int, includeProof: Bool = true) -> NativeBuildDiagnostic {
+            NativeBuildDiagnostic(path: "File.cs", line: line, column: column,
+                                  severity: "error", code: "CS1001", message: "Expected identifier", source_hash: includeProof ? hash : nil)
+        }
+        XCTAssertTrue(row(column: 3).matches(source))
+        XCTAssertTrue(row(column: 4).matches(source))
+        XCTAssertTrue(row(line: 2, column: 1).matches(source))
+        XCTAssertFalse(row(column: 3).matches(source + " "))
+        XCTAssertFalse(row(column: 3, includeProof: false).matches(source))
+        XCTAssertFalse(row(column: 2).matches(source))
+        XCTAssertFalse(row(column: 5).matches(source))
+        XCTAssertFalse(row(line: 4, column: 1).matches(source))
+    }
+
     func testSolutionBuildRequestKeepsTheInspectedConfigurationAndWorkspace() throws {
         let hash = String(repeating: "a", count: 64)
         let wire = Data("""

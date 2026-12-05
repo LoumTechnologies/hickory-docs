@@ -586,6 +586,95 @@ struct StartupSourceObservation {
         }) }
     }
     var showProblems = false
+    private struct BuildProblemsOwner {
+        let ticket: UUID
+        let epoch: UUID
+        let workspace: String
+        let engine: Engine
+    }
+    private var buildProblemsOwner: BuildProblemsOwner?
+    private var buildReport: NativeBuildReport?
+    private var buildReadError: String?
+    @ObservationIgnored private var buildReportTask: Task<Void, Never>?
+    @ObservationIgnored private var buildReveal = UUID()
+
+    private func ownsBuildProblems(_ owner: BuildProblemsOwner) -> Bool {
+        buildProblemsOwner?.ticket == owner.ticket && generation == owner.epoch
+            && engine?.session === owner.engine.session && exactUTF8(sourceWorkspaceID, owner.workspace)
+            && !windowConnectionLost
+    }
+
+    var buildProblemsIdentity: UUID? { buildProblemsOwner?.ticket }
+
+    var buildProblems: [NativeBuildDiagnostic] {
+        guard let owner = buildProblemsOwner, ownsBuildProblems(owner) else { return [] }
+        return buildReport?.diagnostics ?? []
+    }
+
+    var buildProblemsStatus: String? {
+        guard let owner = buildProblemsOwner, ownsBuildProblems(owner) else { return nil }
+        return buildReadError ?? (buildReport?.done == true ? "Solution build reports" : "Reading solution build reports…")
+    }
+
+    func readBuildProblems(manifest: String, terminal: String, engine: Engine, workspace: String) {
+        buildReportTask?.cancel()
+        let owner = BuildProblemsOwner(ticket: UUID(), epoch: generation, workspace: workspace, engine: engine)
+        buildProblemsOwner = owner
+        buildReport = nil
+        buildReadError = nil
+        buildReportTask = Task { [weak self] in
+            while !Task.isCancelled, self?.ownsBuildProblems(owner) == true {
+                do {
+                    let report = try await engine.projectBuildReport(manifest, workspace: workspace, terminal: terminal)
+                    guard !Task.isCancelled, self?.ownsBuildProblems(owner) == true else { return }
+                    self?.buildReport = report
+                    if report.done { return }
+                    try await Task.sleep(for: .milliseconds(750))
+                } catch {
+                    guard !Task.isCancelled, self?.ownsBuildProblems(owner) == true else { return }
+                    self?.buildReadError = "Solution build reports unavailable. Read the build terminal for details."
+                    return
+                }
+            }
+        }
+    }
+
+    func openBuildProblem(_ problem: NativeBuildDiagnostic, build: UUID?) async {
+        guard let owner = buildProblemsOwner, owner.ticket == build, ownsBuildProblems(owner), buildReport?.done == true,
+              problem.hasLocationProof else { return }
+        guard var file = workspaceFile(problem.path), !file.dir, exactUTF8(file.path, problem.path) else {
+            buildReadError = "Build source is unavailable. Refresh Files and try again."
+            return
+        }
+        let interaction = paneInteraction, ticket = UUID()
+        buildReveal = ticket
+        buildReadError = nil
+        file.doc_id = nil
+        let location = SemanticLocation(uri: languageURI(problem.path), line: problem.line - 1, character: problem.column - 1)
+        func current() -> Bool {
+            ownsBuildProblems(owner) && buildReveal == ticket && showProblems && !Task.isCancelled
+        }
+        do {
+            let saved = try await owner.engine.file(file)
+            let source = saved.content
+            let matches = await Task.detached { problem.matches(source) }.value
+            guard current(), paneInteraction == interaction else { return }
+            func bufferMatches() -> Bool {
+                buffers[problem.path].map {
+                    !$0.dirty && !$0.saving && !$0.resourceDeleted && exactUTF8($0.text, source)
+                } ?? true
+            }
+            guard matches, bufferMatches(), exactUTF8(saved.path, problem.path), exactUTF8(location.path, problem.path) else {
+                buildReadError = "Build source changed. Run the build again for a current location."
+                return
+            }
+            await openSemanticLocation(location, expectedSource: source, isCurrent: { current() && bufferMatches() },
+                                       onRevealed: { showProblems = false })
+        } catch {
+            if current(), paneInteraction == interaction { buildReadError = "Couldn’t read saved build source. Refresh Files and try again." }
+        }
+    }
+
     var problems: [WorkspaceProblem] {
         buffers.values.sorted { $0.file.path < $1.file.path }.flatMap { buffer -> [WorkspaceProblem] in
             guard let language = buffer.language else { return [] }

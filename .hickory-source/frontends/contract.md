@@ -74,6 +74,11 @@ the same location after a saved source edit.
 A matching build report also adds a right-gutter marker. A Chromium check
 opened Problems from the marker without resizing the editor. An unsaved
 source edit removed the marker while the saved source stayed exact.
+Apple reads the latest solution build within the workspace in its existing
+Problems popover. Messages appear as the terminal runs. A precise jump requires
+a completed report, a fresh read of the matching saved bytes and a clean
+destination buffer. Apple shares the Problems filter and result pages across
+language and build reports.
 
 The same Files popover also shows direct package declarations for C#, F# and
 Visual Basic project files. The .NET reader preserves authored version ranges,

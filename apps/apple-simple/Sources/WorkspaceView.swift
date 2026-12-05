@@ -818,7 +818,7 @@ extension Workspace {
         var item = command
         switch command.id {
         case "workspace.problems":
-            item.label = "Problems (\(problems.count))"
+            item.label = "Problems (\(problems.count + buildProblems.count))"
         case "workspace.analysis" where analysis.running:
             item.label = "Workspace analysis · \(analysis.completed)/\(analysis.scope.files.count)"
         default: break
@@ -2064,6 +2064,7 @@ private struct FileProjectsButton: View {
                 guard current() else { return }
                 workspace.terminal.id = id
                 workspace.terminal.error = ""
+                workspace.readBuildProblems(manifest: node.path, terminal: id, engine: engine, workspace: identity)
                 workspace.showUtility(.terminal)
                 open = false
             } catch {
@@ -2550,7 +2551,12 @@ struct WorkspaceProblemsView: View {
     var body: some View {
         let received = workspace.problems
         let reports = received.filter { query.isEmpty || ($0.path + " " + $0.message).localizedCaseInsensitiveContains(query) }
-        let last = max(0, (reports.count + 99) / 100 - 1), selected = min(page, last)
+        let buildIdentity = workspace.buildProblemsIdentity
+        let build = workspace.buildProblems.filter { query.isEmpty || $0.title.localizedCaseInsensitiveContains(query) }
+        let count = reports.count + build.count
+        let last = max(0, (count + 99) / 100 - 1), selected = min(page, last)
+        let start = selected * 100, end = min(start + 100, count)
+        let buildStart = max(0, start - reports.count), buildEnd = max(0, end - reports.count)
         VStack(alignment: .leading, spacing: 8) {
             HStack { Text("Problems").font(.headline); Spacer(); Button("Close") { workspace.showProblems = false } }
             Text("Language-provider reports · \(received.filter { $0.current }.count) current locations").font(.caption)
@@ -2571,12 +2577,24 @@ struct WorkspaceProblemsView: View {
             } else { Text("Open a source file to see its diagnostic status.").font(.caption) }
             TextField("Filter problems", text: $query).textFieldStyle(.roundedBorder).onChange(of: query) { _, _ in page = 0 }
             ScrollView { LazyVStack(alignment: .leading, spacing: 8) {
-                if reports.isEmpty { Text(query.isEmpty ? "No workspace problems have been reported." : "No received reports match the filter.").font(.caption) }
-                ForEach(Array(reports.dropFirst(selected * 100).prefix(100))) { problem in
+                if count == 0 { Text(query.isEmpty ? "No workspace problems have been reported." : "No received reports match the filter.").font(.caption) }
+                ForEach(Array(reports.dropFirst(start).prefix(100))) { problem in
                     Button(problem.path + " · " + problem.message) { Task { await workspace.openProblem(problem) } }.disabled(reason: !problem.current ? "Refresh workspace problems before opening this stale diagnostic." : nil)
                     if !problem.current {
                         Text("Source location stale or unversioned.").font(.caption)
                         Button("Open file") { Task { await workspace.openProblem(problem, precise: false) } }
+                    }
+                }
+                if let status = workspace.buildProblemsStatus, (start == 0 || buildEnd > buildStart) {
+                    Text(status).font(.caption.bold())
+                }
+                ForEach(buildStart..<buildEnd, id: \.self) { index in
+                    let problem = build[index]
+                    if problem.hasLocationProof {
+                        Button(problem.title) { Task { await workspace.openBuildProblem(problem, build: buildIdentity) } }
+                    } else {
+                        Text(problem.title)
+                        Text("Saved source location unavailable.").font(.caption)
                     }
                 }
             } }
