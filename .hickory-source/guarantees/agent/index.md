@@ -28,6 +28,7 @@ Follow a proposed change from context selection through review, application and 
 - [Finish an agent turn against its captured project boundary](changeset-completion-is-negotiated-and-checked/contract.md) — reconciled-requirement.
 - [Distinguish an accepted change from a verified runtime result](completion-does-not-certify-verification/contract.md) — reconciled-requirement.
 - [Context Provenance Is Derived From The Session, Never From The Model](context-provenance-is-derived-from-the-session/contract.md) — retained-requirement.
+- [Trace specification coverage while reading and reviewing](specification-coverage/contract.md).
 - [Context protocol validates declared byte lineage before integration](context-protocol-validates-lineage/contract.md) — retained-requirement.
 - [Conversation edits use the client's review policy](conversation-edits-use-the-client-review-policy/contract.md) — retained-requirement.
 - [Explicit UI action dispatch checks scope, state, policy and retries](ui-action-dispatch/contract.md) — retained-requirement.
@@ -79,6 +80,7 @@ Follow a proposed change from context selection through review, application and 
 <book:include file="completion-does-not-certify-verification/contract.md" />
 <book:include file="context-protocol-validates-lineage/contract.md" />
 <book:include file="context-provenance-is-derived-from-the-session/contract.md" />
+<book:include file="specification-coverage/contract.md" />
 <book:include file="conversation-edits-use-the-client-review-policy/contract.md" />
 <book:include file="edit-session-staleness-impossible/contract.md" />
 <book:include file="expanded-reading-projection/contract.md" />

@@ -49,9 +49,23 @@ pub enum ContextInput {
     },
 }
 
+/// A user element in the write's session, independent of provider context.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct PromptRef {
+    pub session: String,
+    pub turn: Option<String>,
+    pub session_line: usize,
+    pub start_byte: usize,
+    pub end_byte: usize,
+    pub element_sha256: String,
+    pub sha256: String,
+}
+
 /// One write and everything that was in front of the model when it happened.
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 pub struct WriteContext {
+    pub immediate_prompt: Option<PromptRef>,
+    pub branch_prompt: Option<PromptRef>,
     /// The session file, as given to the deriver.
     pub session: String,
     /// Line of the `<hick:wrote>` element in the session file.
@@ -82,31 +96,115 @@ pub struct ResolvedWrite {
     pub current_lines: Option<(usize, usize)>,
 }
 
+fn session_events(doc: &hick_lang::HickDocument) -> Vec<&hick_lang::HickTag> {
+    match doc.tags().find(|tag| tag.name == "session") {
+        Some(root) => root.child_tags().collect(),
+        None => doc.tags().collect(),
+    }
+}
+
+impl PromptRef {
+    fn from_event(tag: &hick_lang::HickTag, source: &str, session: &str) -> Option<Self> {
+        let open = tag.source_span?;
+        let close = tag.close_span?;
+        let text = source.get(open.end..close.start)?;
+        if text.trim().is_empty() {
+            return None;
+        }
+        let start_byte = open.start;
+        let end_byte = close.end;
+        let element = source.get(start_byte..end_byte)?;
+        Some(Self {
+            session: session.to_owned(),
+            turn: tag.get_attribute("turn").filter(|id| !id.trim().is_empty()).map(str::to_owned),
+            session_line: tag.source_line,
+            start_byte,
+            end_byte,
+            element_sha256: sha256_hex(element.as_bytes()),
+            sha256: sha256_hex(text.as_bytes()),
+        })
+    }
+
+    /// Confirm this reference against the source of its containing session.
+    pub fn resolve(&self, source: &str) -> Option<String> {
+        let doc = hick_lang::parse(source).ok()?;
+        session_events(&doc).into_iter().find_map(|tag| {
+            if tag.name != "user" || tag.source_span?.start != self.start_byte {
+                return None;
+            }
+            if Self::from_event(tag, &doc.source, &self.session).as_ref() != Some(self) {
+                return None;
+            }
+            doc.source.get(tag.source_span?.end..tag.close_span?.start).map(str::to_owned)
+        })
+    }
+}
+
+struct RecordedTurn {
+    session: String,
+    offset: usize,
+    parent: Option<String>,
+    prompt: Option<PromptRef>,
+}
+
+type TurnIndex = std::collections::HashMap<String, Option<RecordedTurn>>;
+
+fn branch_opening(turns: &TurnIndex, prompt: &PromptRef) -> Option<PromptRef> {
+    let mut id = prompt.turn.as_deref()?;
+    let mut turn = turns.get(id)?.as_ref()?;
+    if turn.prompt.as_ref() != Some(prompt) {
+        return None;
+    }
+    let mut visited = std::collections::HashSet::new();
+    while let Some(parent) = turn.parent.as_deref() {
+        if !visited.insert(id) {
+            return None;
+        }
+        let earlier = turns.get(parent)?.as_ref()?;
+        if earlier.session == turn.session && earlier.offset >= turn.offset {
+            return None;
+        }
+        id = parent;
+        turn = earlier;
+    }
+    turn.prompt.clone()
+}
+
 /// Derive every write's context from one session source.
 pub fn derive_from_session(session_path: &str, source: &str) -> Vec<WriteContext> {
+    let mut turns = TurnIndex::new();
+    let mut writes = collect_session_writes(session_path, source, &mut turns);
+    for write in &mut writes {
+        write.branch_prompt = write.immediate_prompt.as_ref().and_then(|prompt| branch_opening(&turns, prompt));
+    }
+    writes
+}
+
+fn collect_session_writes(session_path: &str, source: &str, turns: &mut TurnIndex) -> Vec<WriteContext> {
     let Ok(doc) = hick_lang::parse(source) else {
         return Vec::new();
-    };
-    // The root is the session element; its children are the turns. A file
-    // that is not a session (or a partial one with no root yet) is walked at
-    // the top level, which is the same thing for our purposes.
-    let nodes: Vec<&hick_lang::HickTag> = match doc.tags().find(|t| t.name == "session") {
-        Some(root) => root
-            .children
-            .iter()
-            .filter_map(|n| match n {
-                hick_lang::HickNode::Tag(t) => Some(t),
-                _ => None,
-            })
-            .collect(),
-        None => doc.tags().collect(),
     };
     let mut inputs: Vec<ContextInput> = Vec::new();
     let mut out = Vec::new();
     let mut reads = Vec::new();
     let mut scope = "recorded-this-turn".to_string();
-    for tag in nodes {
+    let mut immediate_prompt = None;
+    for tag in session_events(&doc) {
         if tag.name == "user" {
+            immediate_prompt = PromptRef::from_event(tag, &doc.source, session_path);
+            if let Some(id) = tag.get_attribute("turn")
+                && !id.trim().is_empty()
+                && let Some(span) = tag.source_span
+            {
+                turns.entry(id.to_owned()).and_modify(|old| *old = None).or_insert_with(|| {
+                    Some(RecordedTurn {
+                        session: session_path.to_owned(),
+                        offset: span.start,
+                        parent: tag.get_attribute("parent").map(str::to_owned),
+                        prompt: immediate_prompt.clone(),
+                    })
+                });
+            }
             inputs.clear();
             reads.clear();
             scope = "recorded-this-turn".into();
@@ -195,6 +293,8 @@ pub fn derive_from_session(session_path: &str, source: &str) -> Vec<WriteContext
                     .map(str::to_string)
                     .collect();
                 out.push(WriteContext {
+                    immediate_prompt: immediate_prompt.clone(),
+                    branch_prompt: None,
                     session: session_path.to_string(),
                     session_line: tag.source_line,
                     file: file.to_string(),
@@ -294,9 +394,41 @@ fn names_document(file: &str, session_dir: &Path, doc_path: &Path) -> bool {
 /// Every write to `doc_path` found in the sessions near it, resolved against
 /// `doc_source` (its current text), oldest session first.
 pub fn context_for_document(doc_path: &Path, doc_source: &str) -> Vec<ResolvedWrite> {
+    context_for_document_in_scope(doc_path, doc_source, None)
+}
+
+/// Mounted workspaces may use only recordings inside their authorized root.
+pub fn workspace_context_for_document(
+    root: &Path,
+    doc_path: &Path,
+    doc_source: &str,
+) -> Vec<ResolvedWrite> {
+    let Ok(root) = root.canonicalize() else {
+        return Vec::new();
+    };
+    let Ok(doc_path) = doc_path.canonicalize() else {
+        return Vec::new();
+    };
+    if !doc_path.starts_with(&root) {
+        return Vec::new();
+    }
+    context_for_document_in_scope(&doc_path, doc_source, Some(&root))
+}
+
+fn context_for_document_in_scope(
+    doc_path: &Path,
+    doc_source: &str,
+    root: Option<&Path>,
+) -> Vec<ResolvedWrite> {
     let index = LineIndex::new(doc_source);
+    let mut turns = TurnIndex::new();
     let mut out = Vec::new();
     for dir in session_dirs_for(doc_path) {
+        if let Some(root) = root
+            && (!dir.starts_with(root) || !dir.canonicalize().is_ok_and(|actual| actual == dir))
+        {
+            continue;
+        }
         let Ok(entries) = std::fs::read_dir(&dir) else {
             continue;
         };
@@ -307,14 +439,28 @@ pub fn context_for_document(doc_path: &Path, doc_source: &str) -> Vec<ResolvedWr
             .collect();
         files.sort();
         for session in files {
+            // Recorded references use a project path the client can navigate.
+            // Alias entries can point outside the mounted workspace.
+            if root.is_some() && !session.symlink_metadata().is_ok_and(|metadata| metadata.is_file()) {
+                continue;
+            }
             let Ok(source) = std::fs::read_to_string(&session) else {
                 continue;
             };
             if !hick_lang::is_session_source(&source) {
                 continue;
             }
-            for write in derive_from_session(&session.display().to_string(), &source) {
-                if !names_document(&write.file, &dir, doc_path) {
+            for write in collect_session_writes(&session.display().to_string(), &source, &mut turns) {
+                let matches = if let Some(root) = root {
+                    let recorded = Path::new(&write.file);
+                    let mut candidates = [dir.parent().unwrap_or(root), root].into_iter()
+                        .filter_map(|base| base.join(recorded).canonicalize().ok());
+                    candidates.next().is_some_and(|actual| actual == doc_path)
+                        && candidates.all(|actual| actual == doc_path)
+                } else {
+                    names_document(&write.file, &dir, doc_path)
+                };
+                if !matches {
                     continue;
                 }
                 let current_lines = locate(&index, &write.fingerprints);
@@ -324,6 +470,10 @@ pub fn context_for_document(doc_path: &Path, doc_source: &str) -> Vec<ResolvedWr
                 });
             }
         }
+    }
+    for resolved in &mut out {
+        let write = &mut resolved.write;
+        write.branch_prompt = write.immediate_prompt.as_ref().and_then(|prompt| branch_opening(&turns, prompt));
     }
     out
 }
@@ -337,12 +487,7 @@ fn locate(index: &LineIndex, hashes: &[String]) -> Option<(usize, usize)> {
     if hashes.iter().any(|hash| hash.len() != 64) {
         return None;
     }
-    let strong: Vec<_> = index
-        .lines
-        .iter()
-        .map(|line| crate::hashline::line_fingerprint(line))
-        .collect();
-    let mut matches = strong
+    let mut matches = index.hashes
         .windows(hashes.len())
         .enumerate()
         .filter(|(_, w)| *w == hashes);
@@ -356,6 +501,49 @@ fn locate(index: &LineIndex, hashes: &[String]) -> Option<(usize, usize)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn prompt_trace_follows_explicit_branches_across_request_replay() {
+        let session = r#"<hick:session>
+<hick:wrote file="before"/>
+<hick:user turn="a" provider="anthropic">Start</hick:user>
+<hick:user turn="b">Other task</hick:user>
+<hick:user turn="c" parent="a" provider="codex">Continue</hick:user>
+<hick:context kind="model-request">{"messages":[{"role":"user","content":"Replay"}]}</hick:context>
+<hick:wrote file="after"/>
+<hick:user turn="d" parent="c">Again</hick:user>
+<hick:wrote file="nested"/>
+<hick:user turn="f" parent="missing">Orphan</hick:user>
+<hick:wrote file="orphan"/>
+<hick:user>Legacy</hick:user>
+<hick:wrote file="legacy"/>
+</hick:session>"#;
+        let writes = derive_from_session("s.md", session);
+        assert_eq!(writes.len(), 5);
+        assert!(writes[0].immediate_prompt.is_none());
+        assert_eq!(writes[1].scope, "native-message-envelope");
+        let prompt = writes[1].immediate_prompt.as_ref().unwrap();
+        assert_eq!(prompt.sha256, sha256_hex(b"Continue"));
+        assert_eq!(prompt.resolve(session).as_deref(), Some("Continue"));
+        assert!(prompt.resolve(&session.replace("Continue", "Do something else")).is_none());
+        assert!(prompt.resolve(&session.replace("codex", "other")).is_none());
+        assert_eq!(prompt.resolve(&format!("{session}\n")).as_deref(), Some("Continue"));
+        for write in &writes[1..3] {
+            assert_eq!(write.branch_prompt.as_ref().unwrap().session_line, 3);
+        }
+        for write in &writes[3..] {
+            assert!(write.immediate_prompt.is_some());
+            assert!(write.branch_prompt.is_none());
+        }
+        let duplicate = session.replace(
+            "</hick:session>",
+            "<hick:user turn=\"a\">Duplicate</hick:user>\n</hick:session>",
+        );
+        let writes = derive_from_session("s.md", &duplicate);
+        assert!(writes[1].branch_prompt.is_none());
+        assert!(writes[2].branch_prompt.is_none());
+        assert_eq!(writes[1].immediate_prompt.as_ref(), Some(prompt));
+    }
 
     // Guarantee: docs/guarantees/agent/evidence-identifies-the-input-and-written-bytes.md
     #[test]

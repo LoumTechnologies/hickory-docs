@@ -165,6 +165,60 @@ async fn a_path_outside_the_folder_is_refused() {
     }
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn instruction_trace_binds_to_saved_text_and_mount() {
+    use sha2::{Digest, Sha256};
+    let outer = tempfile::tempdir().unwrap();
+    let workspace = tempfile::tempdir_in(outer.path()).unwrap();
+    let path = workspace.path().join("notes.txt");
+    let source = "Retained decision\n";
+    std::fs::write(&path, source).unwrap();
+    let session_root = workspace.path().join("sessions");
+    std::fs::create_dir(&session_root).unwrap();
+    let receipt = |file: &str| {
+        let hash = hickory_agent::hashline::line_fingerprint(source.trim_end());
+        format!(
+            "<hick:session>\n<hick:user turn=\"b\" parent=\"a\">Continue</hick:user>\n<hick:wrote file=\"{file}\" lines=\"1\" sha256-lines=\"{hash}\"/>\n</hick:session>\n"
+        )
+    };
+    std::fs::write(session_root.join("owned.md"), receipt("notes.txt")).unwrap();
+    std::fs::write(session_root.join("origin.md"), "<hick:session>\n<hick:user turn=\"a\">Start</hick:user>\n</hick:session>\n").unwrap();
+    let foreign_dir = outer.path().join("sessions");
+    std::fs::create_dir(&foreign_dir).unwrap();
+    let foreign = foreign_dir.join("foreign.md");
+    std::fs::write(&foreign, receipt(path.to_str().unwrap())).unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&foreign, session_root.join("foreign.md")).unwrap();
+    let session = start(workspace).await;
+    let route = "/api/blame?recorded_only=true&instruction_trace=true&path=notes.txt";
+    let (status, body) = get(&session, route).await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["authorship"]["source_hash"], format!("{:x}", Sha256::digest(source)));
+    let traces = body["authorship"]["instruction_trace"].as_array().unwrap();
+    assert_eq!(traces.len(), 1);
+    assert_eq!(traces[0]["session"], "sessions/owned.md");
+    assert_eq!(traces[0]["immediate_prompt"]["turn"], "b");
+    assert_eq!(traces[0]["immediate_prompt"]["session"], "sessions/owned.md");
+    assert_eq!(traces[0]["branch_prompt"]["turn"], "a");
+    assert_eq!(traces[0]["branch_prompt"]["session"], "sessions/origin.md");
+    assert!(traces[0]["originating_goal"].is_null());
+    assert_eq!(traces[0]["ambiguous"], false);
+
+    std::fs::write(session_root.join("origin.md"), "<hick:session>\n<hick:user turn=\"a\" parent=\"b\">Cycle</hick:user>\n</hick:session>\n").unwrap();
+    let (_, body) = get(&session, route).await;
+    assert!(body["authorship"]["instruction_trace"][0]["branch_prompt"].is_null());
+
+    std::fs::write(session_root.join("also-owned.md"), receipt("notes.txt")).unwrap();
+    let (_, body) = get(&session, route).await;
+    let traces = body["authorship"]["instruction_trace"].as_array().unwrap();
+    assert_eq!(traces.len(), 2);
+    assert!(traces.iter().all(|trace| trace["ambiguous"] == true));
+
+    std::fs::write(path, "Changed decision\n").unwrap();
+    let (_, body) = get(&session, route).await;
+    assert_eq!(body["authorship"]["instruction_trace"], serde_json::json!([]));
+}
+
 fn urlencoding(s: &str) -> String {
     s.chars()
         .map(|c| match c {

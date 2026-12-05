@@ -1853,6 +1853,95 @@ private inline fun List<IntRange>.partitionPoint(before: (IntRange) -> Boolean):
     }
 }
 
+// A floating status action keeps the existing editor mounted while the
+// workspace reads evidence for the selected saved revision.
+@Composable private fun RecordedInstructionInspection(workspace: Workspace, buffer: DocumentBuffer, tab: String) {
+    val server = workspace.engine
+    val path = buffer.file.path
+    val revision = buffer.sourceRevision
+    val mount = workspace.sourceNavigationEpoch
+    val ready = server != null && !buffer.dirty && !buffer.startupObservation && !buffer.isUntitledDraft && !buffer.resourceDeleted
+    var showing by remember(buffer, server, path, revision, mount) { mutableStateOf(false) }
+    var traces by remember { mutableStateOf<List<RecordedInstructionTrace>>(emptyList()) }
+    var notice by remember { mutableStateOf("") }
+    var page by remember { mutableIntStateOf(0) }
+    fun active() = showing && workspace.engine === server && workspace.sourceNavigationEpoch == mount &&
+        workspace.bufferForTab(tab) === buffer && buffer.sourceRevision == revision && buffer.file.path == path && !buffer.dirty
+
+    LaunchedEffect(showing, buffer, server, path, revision, mount) {
+        if (!ready || !active() || server == null) return@LaunchedEffect
+        notice = "Reading the saved instruction trace…"
+        val source = buffer.text
+        try {
+            val reply = server.request("GET", "/api/blame?recorded_only=true&instruction_trace=true&path=" +
+                java.net.URLEncoder.encode(path, "UTF-8"))
+            val currentTraces = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default) {
+                recordedAuthorship(reply, path, source)?.instructionTrace
+            }
+            if (!active()) return@LaunchedEffect
+            traces = currentTraces ?: emptyList()
+            notice = when {
+                currentTraces == null -> "Instruction trace unavailable for this revision."
+                currentTraces.isEmpty() -> "No matching recorded instruction is available."
+                else -> ""
+            }
+        } catch (error: kotlinx.coroutines.CancellationException) {
+            throw error
+        } catch (error: Exception) {
+            if (active()) notice = error.message ?: "Instruction trace unavailable."
+        }
+    }
+
+    fun open(prompt: RecordedPrompt) {
+        workspace.viewModelScope.launch {
+            if (!active()) return@launch
+            try {
+                val folder = prompt.session.substringBeforeLast('/', "")
+                val file = workspace.workspaceFolder(folder)?.firstOrNull { it.path == prompt.session && !it.dir }
+                    ?: error("The recorded session is no longer listed in Files.")
+                val target = workspace.loadBuffer(file)
+                val source = target.text
+                val matches = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default) { prompt.matches(source) }
+                if (!active()) return@launch
+                check(matches && target.text == source) { "The recorded instruction changed. Reopen the inspection to refresh it." }
+                workspace.openSemanticLocation(SemanticLocation(languageURI(prompt.session), prompt.line - 1, 0),
+                    expectedSource = source, isCurrent = ::active, onRevealed = { showing = false })
+            } catch (error: kotlinx.coroutines.CancellationException) {
+                throw error
+            } catch (error: Exception) {
+                if (active()) notice = error.message ?: "The recorded instruction is unavailable."
+            }
+        }
+    }
+
+    Box {
+        if (ready) PaneStatusAction("Instructions", "Inspect instructions") {
+            traces = emptyList()
+            notice = "Reading the saved instruction trace…"
+            page = 0
+            showing = true
+        }
+        DropdownMenu(expanded = showing && ready, onDismissRequest = { showing = false }) {
+            Column(Modifier.widthIn(max = 320.dp).padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                Text("Recorded instructions", style = MaterialTheme.typography.titleSmall)
+                if (notice.isNotEmpty()) Text(notice)
+                for (trace in traces.drop(page * 10).take(10)) {
+                    Text(if (trace.first == trace.last) "Line ${trace.first}" else "Lines ${trace.first}–${trace.last}")
+                    if (trace.ambiguous) Text("Overlapping write receipts. Instruction attribution is unknown.")
+                    if (trace.immediate != null) TextButton(onClick = { open(trace.immediate) }) { Text("Open recorded instruction") }
+                    else Text("Immediate instruction unknown.")
+                    if (trace.branch != null) TextButton(onClick = { open(trace.branch) }) { Text("Open branch opening prompt") }
+                    Text("Originating goal unknown.")
+                }
+                if (traces.size > 10) Row {
+                    TextButton(onClick = { page-- }, enabled = page > 0) { Text("Previous") }
+                    TextButton(onClick = { page++ }, enabled = (page + 1) * 10 < traces.size) { Text("Next") }
+                }
+            }
+        }
+    }
+}
+
 @Composable private fun PaneContent(workspace: Workspace, tab: String?, group: String) {
     val conversation = workspace.agentSession(tab)
     if (conversation != null) { key(conversation) { AgentPane(workspace.engine, conversation, workspace) }; return }
@@ -1927,6 +2016,7 @@ private inline fun List<IntRange>.partitionPoint(before: (IntRange) -> Boolean):
                 PaneStatusBar {
                     PaneStatusText(editorPosition(buffer), Modifier.weight(1f))
                     RecordedAuthorshipLegend(buffer)
+                    RecordedInstructionInspection(workspace, buffer, tab)
                     PaneStatusText(editorSaveState(buffer))
                 }
             }

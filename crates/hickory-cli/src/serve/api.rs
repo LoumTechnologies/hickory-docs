@@ -1023,31 +1023,33 @@ pub async fn get_context(
         .ok_or_else(|| ApiError::not_found(format!("no document with id {id}")))?;
     let source = std::fs::read_to_string(&path)
         .map_err(|e| ApiError::not_found(format!("cannot read {}: {e}", path.display())))?;
-    let root = state.index.root().to_path_buf();
+    let root = state.index.root().canonicalize()
+        .map_err(|e| ApiError::internal(format!("cannot read workspace root: {e}")))?;
     let writes = tokio::task::spawn_blocking(move || {
-        hickory_agent::context::context_for_document(&path, &source)
+        use hickory_agent::context::workspace_context_for_document;
+        workspace_context_for_document(&root, &path, &source)
+            .into_iter()
+            .filter_map(|mut entry| {
+                let write = &mut entry.write;
+                write.session = std::path::Path::new(&write.session).strip_prefix(&root).ok()?.to_str()?.to_owned();
+                write.immediate_prompt = mounted_prompt(&root, write.immediate_prompt.take());
+                write.branch_prompt = mounted_prompt(&root, write.branch_prompt.take());
+                Some(entry)
+            })
+            .collect::<Vec<_>>()
     })
     .await
     .map_err(|e| ApiError::internal(format!("context derivation failed: {e}")))?;
-    // Session paths relative to the project root, which is how the app
-    // names files — the tree, the tabs, the ports.
-    let writes: Vec<Value> = writes
-        .into_iter()
-        .map(|w| {
-            let mut v = serde_json::to_value(&w).unwrap_or(Value::Null);
-            if let Some(obj) = v.as_object_mut()
-                && let Some(Value::String(s)) = obj.get("session")
-            {
-                let rel = std::path::Path::new(s)
-                    .strip_prefix(&root)
-                    .map(|p| p.display().to_string())
-                    .unwrap_or_else(|_| s.clone());
-                obj.insert("session".into(), Value::String(rel));
-            }
-            v
-        })
-        .collect();
     Ok(Json(json!({ "writes": writes })))
+}
+
+fn mounted_prompt(
+    root: &std::path::Path,
+    prompt: Option<hickory_agent::context::PromptRef>,
+) -> Option<hickory_agent::context::PromptRef> {
+    let mut prompt = prompt?;
+    prompt.session = std::path::Path::new(&prompt.session).strip_prefix(root).ok()?.to_str()?.to_owned();
+    Some(prompt)
 }
 
 /// `GET /api/docs/:id/cites` — declared provenance: every `cites=` in the
@@ -1445,6 +1447,8 @@ pub struct BlameParams {
     pub path: String,
     #[serde(default)]
     pub recorded_only: bool,
+    #[serde(default)]
+    pub instruction_trace: bool,
 }
 
 /// `GET /api/blame?path=…` — who last touched each line.
@@ -1476,12 +1480,13 @@ pub async fn blame(
     let rel = std::path::PathBuf::from(&params.path);
     if params.recorded_only {
         let authorship = tokio::task::spawn_blocking(move || {
+            let root = root.canonicalize().ok()?;
             let path = root.join(rel).canonicalize().ok()?;
-            if !path.starts_with(root.canonicalize().ok()?) || !path.is_file() {
+            if !path.starts_with(&root) || !path.is_file() {
                 return None;
             }
             let source = std::fs::read_to_string(&path).ok()?;
-            Some(recorded_authorship(&path, &source))
+            Some(recorded_authorship(&root, &path, &source, params.instruction_trace))
         })
         .await
         .map_err(|e| ApiError::internal(format!("the authorship task failed: {e}")))?;
@@ -1562,7 +1567,7 @@ fn recorded_conversation_spans(source: &str) -> Vec<(usize, usize, &'static str)
     spans
 }
 
-fn recorded_authorship(path: &std::path::Path, source: &str) -> Value {
+fn recorded_authorship(root: &std::path::Path, path: &std::path::Path, source: &str, trace: bool) -> Value {
     let mut starts = vec![0];
     starts.extend(source.match_indices('\n').map(|(index, _)| index + 1));
     let mut spans: Vec<_> = recorded_conversation_spans(source)
@@ -1575,17 +1580,46 @@ fn recorded_authorship(path: &std::path::Path, source: &str) -> Value {
             (!content.is_empty()).then_some((begin, begin + content.len(), origin))
         })
         .collect();
-    for write in hickory_agent::context::context_for_document(path, source) {
+    let mut candidates = Vec::new();
+    for write in hickory_agent::context::workspace_context_for_document(root, path, source) {
         if let Some((first, last)) = write.current_lines
             && let Some(&from) = first.checked_sub(1).and_then(|first| starts.get(first))
         {
             let to = starts.get(last).copied().unwrap_or(source.len());
             if from < to {
                 spans.push((from, to, "agent"));
+                if trace
+                    && let Ok(session) = std::path::Path::new(&write.write.session).strip_prefix(root)
+                    && let Some(session) = session.to_str()
+                {
+                    candidates.push((first, last, json!({
+                        "session": session,
+                        "write_line": write.write.session_line,
+                        "lines": [first, last],
+                        "immediate_prompt": mounted_prompt(root, write.write.immediate_prompt),
+                        "branch_prompt": mounted_prompt(root, write.write.branch_prompt),
+                        "originating_goal": null,
+                    })));
+                }
             }
         }
     }
-    authorship_reading(source, &starts, spans)
+    let mut result = authorship_reading(source, &starts, spans);
+    if trace {
+        candidates.sort_by_key(|(first, last, _)| (*first, *last));
+        let mut previous_end = 0;
+        for index in 0..candidates.len() {
+            let next = candidates.get(index + 1).map(|(first, _, _)| *first);
+            let (first, last, record) = &mut candidates[index];
+            let ambiguous = previous_end >= *first || next.is_some_and(|next| next <= *last);
+            previous_end = previous_end.max(*last);
+            record["ambiguous"] = json!(ambiguous);
+        }
+        result["instruction_trace"] = Value::Array(
+            candidates.into_iter().map(|(_, _, record)| record).collect(),
+        );
+    }
+    result
 }
 
 fn authorship_reading(source: &str, starts: &[usize], spans: Vec<(usize, usize, &str)>) -> Value {

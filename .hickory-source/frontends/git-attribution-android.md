@@ -7,6 +7,8 @@ Saved-file attribution is a captured reading, not a claim that line positions ma
 
 The editor's recorded-only response binds UTF-16 ranges and both line counts
 to the saved bytes. The Git inspection panel continues to use its own reading.
+Instruction inspection first validates that same source revision and then
+checks the recorded UTF-8 prompt element before revealing a session location.
 
 <ui:copy id="simple-git-attribution-android">
 package com.hickorydocs.simple
@@ -38,7 +40,36 @@ class GitAttributionModel(val path:String){
 
 internal const val recordedAgentOpacity = .76f
 
-internal data class RecordedAuthorship(val total: Int, val human: Int, val agent: Int, val ranges: List<IntRange>)
+internal data class RecordedAuthorship(
+    val total: Int, val human: Int, val agent: Int, val ranges: List<IntRange>,
+    val instructionTrace: List<RecordedInstructionTrace>? = null,
+)
+
+internal data class RecordedPrompt(val session: String, val line: Int, val start: Int, val end: Int, val digest: String) {
+    fun matches(source: String): Boolean {
+        val bytes = source.toByteArray(Charsets.UTF_8)
+        if (line <= 0 || start < 0 || end <= start || end > bytes.size) return false
+        if (1 + (0 until start).count { bytes[it] == 10.toByte() } != line) return false
+        val sha = java.security.MessageDigest.getInstance("SHA-256")
+        sha.update(bytes, start, end - start)
+        return sha.digest().joinToString("") { "%02x".format(it) } == digest
+    }
+}
+
+internal data class RecordedInstructionTrace(
+    val session: String, val first: Int, val last: Int, val immediate: RecordedPrompt?,
+    val branch: RecordedPrompt?, val ambiguous: Boolean,
+)
+
+private fun promptRef(raw: JSONObject, key: String): RecordedPrompt? {
+    if (!raw.has(key)) throw IllegalArgumentException("Missing recorded prompt field")
+    if (raw.isNull(key)) return null
+    val value = raw.getJSONObject(key)
+    val session = value.getString("session")
+    require(SemanticLocation(languageURI(session), 0, 0).path == session) { "Invalid recorded session path." }
+    return RecordedPrompt(session, value.getInt("session_line"), value.getInt("start_byte"),
+        value.getInt("end_byte"), value.getString("element_sha256"))
+}
 
 internal fun recordedAuthorship(raw: JSONObject, path: String, source: String): RecordedAuthorship? {
     val reading = raw.optJSONObject("authorship") ?: return null
@@ -57,7 +88,20 @@ internal fun recordedAuthorship(raw: JSONObject, path: String, source: String): 
         previous = end
         start until end
     }
-    return RecordedAuthorship(total, human, agent, ranges)
+    val trace = reading.optJSONArray("instruction_trace")?.let { entries ->
+        (0 until entries.length()).map { index ->
+            val item = entries.optJSONObject(index) ?: return null
+            val session = item.optString("session")
+            if (SemanticLocation(languageURI(session), 0, 0).path != session) return null
+            val lines = item.optJSONArray("lines") ?: return null
+            val first = lines.optInt(0, -1)
+            val last = lines.optInt(1, -1)
+            if (lines.length() != 2 || first !in 1..total || last !in first..total) return null
+            RecordedInstructionTrace(session, first, last, promptRef(item, "immediate_prompt"),
+                promptRef(item, "branch_prompt"), item.getBoolean("ambiguous"))
+        }
+    }
+    return RecordedAuthorship(total, human, agent, ranges, trace)
 }
 </ui:copy>
 

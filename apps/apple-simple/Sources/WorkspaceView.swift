@@ -792,6 +792,9 @@ struct PaneView: View {
                     Text(editorPosition(buffer))
                     Spacer(minLength: 0)
                     NativeAuthorshipLegend(buffer: buffer)
+                    NativeInstructionInspection(buffer: buffer, workspace: workspace, current: {
+                        workspace.engine?.session === session && workspace.engine?.origin == origin && workspace.bufferForTab(tab) === buffer
+                    })
                     Text(editorSaveState(buffer)).layoutPriority(1)
                 }
             }
@@ -853,6 +856,121 @@ private struct NativeAuthorshipLegend: View {
         .accessibilityLabel(human + " lines human authored, " + agent + " lines AI authored")
         .help("Mixed lines count toward both totals. Lines without recorded authorship count toward neither.")
         .layoutPriority(1)
+    }
+}
+
+private struct NativeInstructionInspection: View {
+    var buffer: DocumentBuffer
+    var workspace: Workspace
+    var current: () -> Bool
+    @State private var showing = false
+    @State private var traces: [NativeInstructionTrace] = []
+    @State private var notice = ""
+    @State private var readingRevision: UUID?
+
+    private var ready: Bool {
+        !buffer.dirty && !buffer.isUntitledDraft && !buffer.resourceDeleted
+            && buffer.startupObservation == nil && workspace.engine != nil
+    }
+
+    var body: some View {
+        Button { showing = true } label: {
+            Image(systemName: "text.magnifyingglass")
+        }
+        .accessibilityLabel("Inspect instructions")
+        .help("Inspect instructions")
+        .disabled(!ready)
+        .popover(isPresented: $showing) {
+            VStack(alignment: .leading, spacing: 8) {
+                HStack {
+                    Text("Recorded instructions").font(.headline)
+                    Spacer()
+                    Button("Close") { showing = false; buffer.focusSource?() }
+                }
+                if readingRevision != buffer.sourceEditIdentity || !ready {
+                    Text("Source changed. Reopen inspection on the saved revision.")
+                } else {
+                    if !notice.isEmpty { Text(notice) }
+                    ScrollView {
+                        LazyVStack(alignment: .leading, spacing: 12) {
+                            ForEach(traces.indices, id: \.self) { index in
+                                let trace = traces[index]
+                                VStack(alignment: .leading, spacing: 4) {
+                                    Text(trace.lines[0] == trace.lines[1] ? "Line \(trace.lines[0])" : "Lines \(trace.lines[0])–\(trace.lines[1])").font(.headline)
+                                    if trace.ambiguous { Text("Overlapping write receipts. Instruction attribution is unknown.") }
+                                    if let prompt = trace.immediate_prompt {
+                                        Button("Open recorded instruction") { Task { await open(prompt) } }
+                                    } else {
+                                        Text("Immediate instruction unknown.")
+                                    }
+                                    if let prompt = trace.branch_prompt {
+                                        Button("Open branch opening prompt") { Task { await open(prompt) } }
+                                    }
+                                    Text("Originating goal unknown.")
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            .padding()
+            .frame(idealWidth: 340, idealHeight: 310)
+            #if os(iOS)
+            .presentationCompactAdaptation(.popover)
+            #endif
+            .task { await inspect() }
+        }
+    }
+
+    private func inspect() async {
+        guard ready, current(), let engine = workspace.engine else { return }
+        let revision = buffer.sourceEditIdentity, path = buffer.file.path, source = buffer.text
+        readingRevision = revision
+        traces = []
+        notice = "Reading the saved instruction trace…"
+        do {
+            let result: NativeRecordedAuthorshipResponse = try await engine.request("GET", "/api/blame", query: [
+                URLQueryItem(name: "recorded_only", value: "true"),
+                URLQueryItem(name: "instruction_trace", value: "true"),
+                URLQueryItem(name: "path", value: path),
+            ])
+            let hash = await Task.detached { nativeSourceHash(source) }.value
+            guard active(revision) else { return }
+            guard exactUTF8(result.path, path), let reading = result.authorship, reading.matches(source, hash: hash),
+                  let traces = reading.instruction_trace, traces.allSatisfy({ $0.valid(lineCount: reading.total) }) else {
+                throw EngineError(message: "Instruction trace unavailable for this revision.")
+            }
+            self.traces = traces
+            notice = traces.isEmpty ? "No matching recorded instruction is available." : ""
+        } catch {
+            if active(revision) { notice = error.localizedDescription }
+        }
+    }
+
+    private func active(_ revision: UUID) -> Bool {
+        !Task.isCancelled && showing && ready && current() && buffer.sourceEditIdentity == revision
+    }
+
+    private func open(_ prompt: NativeRecordedPrompt) async {
+        guard let revision = readingRevision, active(revision) else { return }
+        do {
+            guard let file = workspace.workspaceFile(prompt.session), !file.dir else {
+                throw EngineError(message: "The recorded session is no longer listed in Files.")
+            }
+            let target = try await workspace.loadBuffer(file)
+            let source = target.text
+            let matches = await Task.detached { prompt.matches(source) }.value
+            guard active(revision) else { return }
+            guard matches, exactUTF8(target.text, source) else {
+                throw EngineError(message: "The recorded instruction changed. Reopen the inspection to refresh it.")
+            }
+            await workspace.openSemanticLocation(
+                SemanticLocation(uri: languageURI(prompt.session), line: prompt.session_line - 1, character: 0),
+                expectedSource: source, isCurrent: { active(revision) }, onRevealed: { showing = false }
+            )
+        } catch {
+            if active(revision) { notice = error.localizedDescription }
+        }
     }
 }
 

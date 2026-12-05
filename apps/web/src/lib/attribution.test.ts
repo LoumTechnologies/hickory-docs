@@ -1,9 +1,9 @@
-import { afterEach, expect, it } from "vitest";
+import { afterEach, expect, it, vi } from "vitest";
 import { EditorState } from "@codemirror/state";
 import { EditorView } from "@codemirror/view";
 import { act, renderHook, render, screen } from "@testing-library/react";
 import { createElement } from "react";
-import { AuthorshipLegend, authorColor, attributionProvider, installAttributionProvider, useAuthorshipPaint } from "./attribution";
+import { AuthorshipLegend, authorColor, attributionProvider, installAttributionProvider, matchesRecordedPrompt, useAuthorshipPaint } from "./attribution";
 import { blameGutter, authorshipField, setBlame, setAuthorshipShown } from "../editor/blameGutter";
 afterEach(() => localStorage.clear());
 // Guarantee: docs/guarantees/lineage/authorship-display-accepts-non-git-providers.md
@@ -23,6 +23,33 @@ it("clears attribution when the attributed text changes", () => {
 it("keeps credited-author colors stable", () => {
   expect(authorColor("sam@example.com")).toBe(authorColor("sam@example.com"));
   expect(authorColor("sam@example.com")).toBeGreaterThanOrEqual(0);
+});
+
+it("matches only the exact recorded prompt at its UTF-8 anchor", async () => {
+  const cryptoModule = "node:crypto";
+  const { webcrypto } = await import(cryptoModule);
+  vi.stubGlobal("crypto", webcrypto);
+  try {
+    const prefix = "<hick:session>\n<hick:observation>🤖</hick:observation>\n";
+    const element = '<hick:user turn="first" provider="local">Écrire</hick:user>';
+    const source = prefix + element + "\n</hick:session>";
+    const encode = (text: string) => new TextEncoder().encode(text);
+    const hash = new Uint8Array(await crypto.subtle.digest("SHA-256", encode(element)));
+    const anchor = {
+      session: "sessions/example.md",
+      turn: "first",
+      session_line: 3,
+      start_byte: encode(prefix).length,
+      end_byte: encode(prefix + element).length,
+      element_sha256: Array.from(hash, byte => byte.toString(16).padStart(2, "0")).join(""),
+    };
+    expect(await matchesRecordedPrompt(source, anchor)).toBe(true);
+    expect(await matchesRecordedPrompt(source + "\n", anchor)).toBe(true);
+    expect(await matchesRecordedPrompt(source.replace("local", "other"), anchor)).toBe(false);
+    expect(await matchesRecordedPrompt("\n" + source, anchor)).toBe(false);
+  } finally {
+    vi.unstubAllGlobals();
+  }
 });
 
 it("shows overlapping recorded totals and fades only the agent span of a mixed line", () => {

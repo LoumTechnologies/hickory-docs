@@ -8,9 +8,14 @@ Saved-file attribution is a captured reading, not a claim that line positions ma
 The pane uses the recorded-only reading independently of the Git inspection
 panel. Its counts and paint ranges belong to the same exact source revision.
 
+Instruction references point into UTF-8 session bytes. Validate the selected
+element with its digest before converting the recorded line to a native
+editor destination.
+
 <ui:copy id="simple-git-attribution-apple">
 import SwiftUI
 import Observation
+import CryptoKit
 struct AttributionLine:Decodable,Identifiable {
  var line:Int;var commit:String;var full_commit:String?;var author:String;var summary:String;var uncommitted:Bool;var provider:String?;var text:String?;var id:Int{line}
  var immutableCommit:String?{guard !uncommitted,let full_commit,full_commit.range(of:"^([0-9a-f]{40}|[0-9a-f]{64})$",options:.regularExpression) != nil else{return nil};return full_commit}
@@ -32,6 +37,7 @@ struct NativeRecordedAuthorship: Decodable {
     let human: Int
     let agent: Int
     let agent_ranges: [[Int]]
+    let instruction_trace: [NativeInstructionTrace]?
 
     static let agentOpacity = 0.76
 
@@ -52,6 +58,40 @@ struct NativeRecordedAuthorship: Decodable {
     }
 
     var ranges: [Range<Int>] { agent_ranges.map { $0[0]..<$0[1] } }
+}
+
+struct NativeRecordedPrompt: Decodable {
+    let session: String
+    let session_line: Int
+    let start_byte: Int
+    let end_byte: Int
+    let element_sha256: String
+
+    var validSession: Bool {
+        SemanticLocation(uri: languageURI(session), line: 0, character: 0).path.map { exactUTF8($0, session) } == true
+    }
+
+    func matches(_ source: String) -> Bool {
+        let bytes = Data(source.utf8)
+        guard session_line > 0, start_byte >= 0, end_byte > start_byte, end_byte <= bytes.count,
+              bytes[..<start_byte].reduce(1, { $1 == 10 ? $0 + 1 : $0 }) == session_line else { return false }
+        return SHA256.hash(data: bytes[start_byte..<end_byte])
+            .map { String(format: "%02x", $0) }.joined() == element_sha256
+    }
+}
+
+struct NativeInstructionTrace: Decodable {
+    let session: String
+    let lines: [Int]
+    let immediate_prompt: NativeRecordedPrompt?
+    let branch_prompt: NativeRecordedPrompt?
+    let ambiguous: Bool
+
+    func valid(lineCount: Int) -> Bool {
+        SemanticLocation(uri: languageURI(session), line: 0, character: 0).path.map { exactUTF8($0, session) } == true
+            && lines.count == 2 && lines[0] >= 1 && lines[0] <= lines[1] && lines[1] <= lineCount
+            && immediate_prompt?.validSession != false && branch_prompt?.validSession != false
+    }
 }
 
 struct NativeRecordedAuthorshipResponse: Decodable {

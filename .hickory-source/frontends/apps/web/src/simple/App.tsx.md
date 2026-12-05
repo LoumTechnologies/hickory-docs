@@ -129,7 +129,7 @@ import {EditorRecoveryModel} from "./EditorRecovery";
 import {captureEditorRecovery,editorRecoveryLease,restoreEditorRecovery} from "./EditorRecoveryAdapter";
 import {EditorRecoveryView,editorRecoveryTransport} from "./EditorRecoveryView";
 import { api,request } from "../api/client";
-import { AuthorshipLegend, useRecordedAuthorship } from "../lib/attribution";
+import { AuthorshipLegend, matchesRecordedPrompt, readRecordedAuthorship, useRecordedAuthorship, type RecordedInstructionTrace, type RecordedPrompt } from "../lib/attribution";
 import { PlainDebugHosts,hasActivePlainDebugSession,retirePlainDebugIdentity } from "../debug/plainDebugHosts";
 import { onOpenLocation, onShowTerminal, openLocation, revealLine } from "../lib/revealLine";
 import type { OpenLocation } from "../lib/revealLine";
@@ -910,7 +910,19 @@ its cursor position or save state.
     }
     const document = bufferForTab(tab);
     return document ? <AuthoredDocumentPane key={document.sourceId} buffer={document}
-      current={() => !document.resourceDeleted && document.namespace === buffers.workspace && buffers.values.get(document.file.path) === document} /> : null;
+      current={() => !document.resourceDeleted && document.namespace === buffers.workspace && buffers.values.get(document.file.path) === document}
+      navigatePrompt={async (session, prompt, originCurrent) => {
+        const file = buffers.values.get(session)?.file ?? findPath(session);
+        if (!file || file.dir) throw new Error("The recorded session is no longer listed in Files.");
+        return openLine(file, prompt.session_line, 0, {
+          originCurrent,
+          verify: async target => {
+            if (!await matchesRecordedPrompt(target.text, prompt)) {
+              throw new Error("The recorded instruction changed. Reopen the inspection to refresh it.");
+            }
+          },
+        });
+      }} /> : null;
   }
   // Keep the scroll recipient while the pointer rests. Scrolling content under
   // a stationary cursor must not silently transfer the next wheel to a grid.
@@ -1300,11 +1312,20 @@ the editor lifecycle and abort on unmount. A failed read replaces a previous
 verdict so a disconnected browser cannot keep claiming Latest. Read the details
 in View, including in the Linux and Windows webviews.
 
+Recorded instruction inspection opens from the document status bar and loads
+only on demand. The current editor revision owns the request, and a guarded
+session reveal checks the exact prompt element before navigating. Neither
+operation remounts the editor to insert analysis.
+
 <ui:copy id="dev-browser-status-view">
 
 type DevBuildReading = { backend: string; checkout: string; verdict: string };
 
-function AuthoredDocumentPane({ buffer, current }: { buffer: Buffer; current: () => boolean }) {
+function AuthoredDocumentPane({ buffer, current, navigatePrompt }: {
+  buffer: Buffer;
+  current: () => boolean;
+  navigatePrompt: (session: string, prompt: RecordedPrompt, current: () => boolean) => Promise<boolean>;
+}) {
   useSyncExternalStore(buffer.subscribe, buffer.snapshot);
   const path = current() && !buffer.dirty && !buffer.transient && !buffer.isUntitledDraft && buffer.startupWorkspace === undefined
     ? buffer.file.path : null;
@@ -1314,8 +1335,87 @@ function AuthoredDocumentPane({ buffer, current }: { buffer: Buffer; current: ()
     <footer className="pane-status document-pane-status" aria-label="Document status">
       <EditorStatus buffer={buffer} />
       <AuthorshipLegend source={buffer.text} reading={reading} />
+      <RecordedInstructionInspection buffer={buffer} path={path} current={current} navigate={navigatePrompt} />
     </footer>
   </div>;
+}
+
+// The status action loads evidence on demand. It never owns the editor or
+// attaches a stale result to a new draft, even if the path is unchanged.
+function RecordedInstructionInspection({ buffer, path, current, navigate }: {
+  buffer: Buffer;
+  path: string | null;
+  current: () => boolean;
+  navigate: (session: string, prompt: RecordedPrompt, current: () => boolean) => Promise<boolean>;
+}) {
+  const trigger = useRef<HTMLButtonElement>(null);
+  const panel = useRef<HTMLElement>(null);
+  const ticket = useRef(0);
+  const revision = buffer.sourceRevision;
+  const [result, setResult] = useState<{ revision: typeof revision; traces: RecordedInstructionTrace[] }>();
+  const [notice, setNotice] = useState("");
+  const [page, setPage] = useState(0);
+  const active = (request: number, sourceRevision: typeof revision) => ticket.current === request
+    && panel.current?.matches(":popover-open") === true && current()
+    && buffer.sourceRevision === sourceRevision && !buffer.dirty;
+  function close() {
+    ticket.current++;
+    panel.current?.hidePopover();
+    trigger.current?.focus();
+  }
+  async function inspect() {
+    const anchor = trigger.current, surface = panel.current;
+    if (!anchor || !surface || path === null || !current()) return;
+    const bounds = anchor.getBoundingClientRect();
+    surface.style.bottom = `${window.innerHeight - bounds.top + 4}px`;
+    surface.style.right = `${Math.max(8, window.innerWidth - bounds.right)}px`;
+    surface.showPopover();
+    surface.focus();
+    const request = ++ticket.current;
+    setResult(undefined);
+    setPage(0);
+    setNotice("Reading the saved instruction trace…");
+    try {
+      const reading = await readRecordedAuthorship(path, buffer.text, true);
+      if (!active(request, revision)) return;
+      if (!reading?.instruction_trace) throw new Error("Instruction trace unavailable for this revision.");
+      setResult({ revision, traces: reading.instruction_trace });
+      setNotice(reading.instruction_trace.length ? "" : "No matching recorded instruction is available.");
+    } catch (error) {
+      if (active(request, revision)) setNotice(error instanceof Error ? error.message : "Instruction trace unavailable.");
+    }
+  }
+  async function openPrompt(prompt: RecordedPrompt) {
+    const request = ticket.current;
+    const originCurrent = () => active(request, revision);
+    try {
+      if (await navigate(prompt.session, prompt, originCurrent)) panel.current?.hidePopover();
+    } catch (error) {
+      if (originCurrent()) setNotice(error instanceof Error ? error.message : "The recorded instruction is unavailable.");
+    }
+  }
+  const traces = path !== null && result?.revision === revision ? result.traces : [];
+  return <>
+    <button ref={trigger} type="button" disabled={path === null} aria-haspopup="dialog" onClick={() => void inspect()}>Inspect instructions</button>
+    <section ref={panel} {...{ popover: "auto" }} role="dialog" aria-label="Recorded instructions" tabIndex={-1}
+      className="simple-workspace-problems simple-source-tests" style={{ top: "auto", left: "auto", margin: 0, whiteSpace: "normal", overflow: "auto" }}
+      onKeyDown={event => { if (event.key === "Escape") { event.preventDefault(); close(); } }}>
+      <header><strong>Recorded instructions</strong><button type="button" onClick={close}>Close</button></header>
+      <p role="status">{path === null || result && result.revision !== revision ? "Source changed. Reopen inspection on the saved revision." : notice}</p>
+      {traces.slice(page * 10, page * 10 + 10).map((trace, index) => <div key={index}>
+        <strong>{trace.lines[0] === trace.lines[1] ? `Line ${trace.lines[0]}` : `Lines ${trace.lines.join("–")}`}</strong>
+        {trace.ambiguous && <p>Overlapping write receipts. Instruction attribution is unknown.</p>}
+        {trace.immediate_prompt ? <button type="button" onClick={() => void openPrompt(trace.immediate_prompt!)}>Open recorded instruction</button>
+          : <p>Immediate instruction unknown.</p>}
+        {trace.branch_prompt && <button type="button" onClick={() => void openPrompt(trace.branch_prompt!)}>Open branch opening prompt</button>}
+        <p>Originating goal unknown.</p>
+      </div>)}
+      {traces.length > 10 && <nav aria-label="Recorded instruction pages">
+        <button type="button" disabled={page === 0} onClick={() => setPage(page - 1)}>Previous</button>
+        <button type="button" disabled={(page + 1) * 10 >= traces.length} onClick={() => setPage(page + 1)}>Next</button>
+      </nav>}
+    </section>
+  </>;
 }
 
 function EditorStatus({ buffer, notice }: { buffer: Buffer; notice?: string }) {

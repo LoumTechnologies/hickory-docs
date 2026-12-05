@@ -45,6 +45,63 @@ export interface RecordedAuthorship {
   human: number;
   agent: number;
   agent_ranges: [number, number][];
+  instruction_trace?: RecordedInstructionTrace[];
+}
+
+export interface RecordedPrompt {
+  session: string;
+  turn: string | null;
+  session_line: number;
+  start_byte: number;
+  end_byte: number;
+  element_sha256: string;
+}
+
+export interface RecordedInstructionTrace {
+  session: string;
+  write_line: number;
+  lines: [number, number];
+  immediate_prompt: RecordedPrompt | null;
+  branch_prompt: RecordedPrompt | null;
+  originating_goal: null;
+  ambiguous: boolean;
+}
+
+async function digestBytes(bytes: Uint8Array<ArrayBuffer>): Promise<string> {
+  const hash = new Uint8Array(await crypto.subtle.digest("SHA-256", bytes));
+  return Array.from(hash, byte => byte.toString(16).padStart(2, "0")).join("");
+}
+
+export async function matchesRecordedPrompt(source: string, prompt: RecordedPrompt): Promise<boolean> {
+  const bytes = new TextEncoder().encode(source);
+  if (!validPrompt(prompt) || prompt.end_byte > bytes.length) return false;
+  const before = new TextDecoder().decode(bytes.subarray(0, prompt.start_byte));
+  return sourceLineCount(before) === prompt.session_line
+    && await digestBytes(bytes.slice(prompt.start_byte, prompt.end_byte)) === prompt.element_sha256;
+}
+
+function validPrompt(prompt: RecordedPrompt): boolean {
+  return !!prompt && validSessionPath(prompt.session)
+    && Number.isSafeInteger(prompt.session_line) && prompt.session_line >= 1
+    && Number.isSafeInteger(prompt.start_byte) && prompt.start_byte >= 0
+    && Number.isSafeInteger(prompt.end_byte) && prompt.end_byte > prompt.start_byte
+    && typeof prompt.element_sha256 === "string" && /^[0-9a-f]{64}$/.test(prompt.element_sha256);
+}
+
+function validSessionPath(path: string): boolean {
+  return typeof path === "string" && !/[\\\\:\u0000-\u001f]/.test(path)
+    && path.split("/").every(part => part !== "" && part !== "." && part !== "..");
+}
+
+function validTrace(trace: RecordedInstructionTrace, total: number): boolean {
+  return !!trace && validSessionPath(trace.session)
+    && Number.isSafeInteger(trace.write_line) && trace.write_line >= 1
+    && Array.isArray(trace.lines) && trace.lines.length === 2
+    && trace.lines.every(line => Number.isSafeInteger(line) && line >= 1 && line <= total)
+    && trace.lines[0] <= trace.lines[1]
+    && (trace.immediate_prompt === null || validPrompt(trace.immediate_prompt))
+    && (trace.branch_prompt === null || validPrompt(trace.branch_prompt))
+    && typeof trace.ambiguous === "boolean" && trace.originating_goal === null;
 }
 
 export function sourceLineCount(source: string): number {
@@ -53,14 +110,13 @@ export function sourceLineCount(source: string): number {
   return count;
 }
 
-export async function readRecordedAuthorship(path: string, source: string): Promise<RecordedAuthorship | undefined> {
+export async function readRecordedAuthorship(path: string, source: string, instructionTrace = false): Promise<RecordedAuthorship | undefined> {
   const result = await request<{ path: string; authorship?: RecordedAuthorship }>(
-    "GET", "/api/blame?recorded_only=true&path=" + encodeURIComponent(path),
+    "GET", "/api/blame?recorded_only=true&path=" + encodeURIComponent(path) + (instructionTrace ? "&instruction_trace=true" : ""),
   );
   const reading = result?.authorship;
   if (result?.path !== path || !reading || reading.total !== sourceLineCount(source)) return undefined;
-  const bytes = new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(source)));
-  const hash = Array.from(bytes, byte => byte.toString(16).padStart(2, "0")).join("");
+  const hash = await digestBytes(new TextEncoder().encode(source));
   if (reading.source_hash !== hash || ![reading.human, reading.agent].every(n => Number.isInteger(n) && n >= 0 && n <= reading.total)) return undefined;
   let previous = 0;
   if (!Array.isArray(reading.agent_ranges) || reading.agent_ranges.some(pair => {
@@ -70,6 +126,8 @@ export async function readRecordedAuthorship(path: string, source: string): Prom
     previous = to;
     return !valid;
   })) return undefined;
+  if (instructionTrace && (!Array.isArray(reading.instruction_trace)
+    || !reading.instruction_trace.every(trace => validTrace(trace, reading.total)))) return undefined;
   return reading;
 }
 
