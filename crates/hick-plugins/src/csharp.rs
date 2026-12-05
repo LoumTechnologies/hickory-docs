@@ -285,6 +285,20 @@ record OrganizerConfig([property: JsonPropertyName("path")] string Path,
     [property: JsonPropertyName("text")] string Text);
 "#;
 
+pub(crate) const ANALYSIS_PROJECT: crate::lsp_discovery::StandaloneProject =
+    crate::lsp_discovery::StandaloneProject {
+        language: "csharp",
+        extension: "csproj",
+        file_name: "Hickory.Analysis.csproj",
+        source_extensions: &["cs"],
+        render: |_| r#"<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+  </PropertyGroup>
+</Project>
+"#.into(),
+    };
+
 const LSP_INSTALLER: Installer = Installer {
     language: "csharp",
     tool: "dotnet",
@@ -300,7 +314,7 @@ const LSP_INSTALLER: Installer = Installer {
     // nothing to anyone; a tool it spawns on the user's behalf must not
     // be the exception, and the .NET CLI phones home on first run unless
     // told not to.
-    command: "DOTNET_CLI_HOME={prefix}/dotnet DOTNET_CLI_TELEMETRY_OPTOUT=1                   NUGET_PACKAGES={prefix}/dotnet/nuget                   dotnet tool install --tool-path {prefix}/dotnet csharp-ls",
+    command: "DOTNET_CLI_HOME={prefix}/dotnet DOTNET_CLI_TELEMETRY_OPTOUT=1                   NUGET_PACKAGES={prefix}/dotnet/nuget                   dotnet tool install --tool-path {prefix}/dotnet --version 0.28.0 csharp-ls",
     // Why this and not OmniSharp, which discovery has always looked for:
     // OmniSharp ships as a per-platform release archive, so installing it
     // means picking a URL and a checksum, while csharp-ls is a `dotnet
@@ -312,7 +326,7 @@ const LSP_INSTALLER: Installer = Installer {
     // extension under a licence that permits use only with Microsoft's
     // editors, which is not something to install on someone's behalf.
     assets: &[],
-    reason: "a Roslyn-based C# server that installs as a dotnet tool",
+    reason: "a Roslyn-based C# server that installs as a dotnet tool and requires the .NET 10 SDK",
 };
 static DAP_INSTALLER: Installer = Installer {
     language: "csharp",

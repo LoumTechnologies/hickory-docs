@@ -525,6 +525,7 @@ pub struct StandaloneProject {
 }
 
 pub const STANDALONE_PROJECTS: &[StandaloneProject] = &[
+    crate::csharp::ANALYSIS_PROJECT,
     crate::languages::fsharp::ANALYSIS_PROJECT,
     crate::languages::vb::ANALYSIS_PROJECT,
 ];
