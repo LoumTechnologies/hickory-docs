@@ -355,6 +355,11 @@ fn fsautocomplete_options() -> serde_json::Value {
 }
 
 fn init_options(bin: &str, discovered: &Path, root: &Path) -> Option<serde_json::Value> {
+    // The default scans ancestors recursively for projects. Keep that work
+    // inside the analysis workspace, including one populated by literate files.
+    if matches!(bin, "VbNet.LanguageServer" | "vbnet-ls") {
+        return Some(serde_json::json!({"workspace": {"projectSearchPaths": ["."]}}));
+    }
     if bin == "fsautocomplete" {
         return Some(fsautocomplete_options());
     }
@@ -527,13 +532,14 @@ mod tests {
         // the directory it is given — no `bin/` beneath it, unlike every other
         // layout here. A discovery that assumed one would find nothing, and
         // `hick lsp install csharp` would silently do nothing.
-        for (language, executable) in [("csharp", "csharp-ls"), ("fsharp", "fsautocomplete")] {
+        for (language, executable) in [("csharp", "csharp-ls"), ("fsharp", "fsautocomplete"), ("vb", "VbNet.LanguageServer")] {
             let dir = tempfile::tempdir().unwrap();
-            fake_executable(&dir.path().join(".hick-cache/servers/dotnet"), executable);
+            let install_dir = if language == "vb" { ".hick-cache/servers/vbnet" } else { ".hick-cache/servers/dotnet" };
+            fake_executable(&dir.path().join(install_dir), executable);
             let mut found = discover(language, dir.path()).expect("the installed server is found");
             assert_eq!(found.origin, "project");
             assert!(
-                found.command[0].contains(".hick-cache/servers/dotnet"),
+                found.command[0].contains(install_dir),
                 "{:?}",
                 found.command
             );
@@ -553,6 +559,9 @@ mod tests {
                 assert_eq!(Path::new(&found.command[2]), state);
                 assert_eq!(found.init_options, Some(serde_json::json!({"AutomaticWorkspaceInit":true})));
                 assert!(!dir.path().join(".hick-cache/servers/fsharp-state").exists());
+            } else if language == "vb" {
+                assert_eq!(&found.command[1..], &["--stdio"]);
+                assert_eq!(found.init_options, Some(serde_json::json!({"workspace": {"projectSearchPaths": ["."]}})));
             } else {
                 assert_eq!(found.command.len(), 1, "{:?}", found.command);
             }

@@ -249,7 +249,7 @@ export const LANGUAGE_CAPABILITIES: Readonly<Record<string, readonly string[]>> 
   "toml": ["Syntax", "Lsp"],
   "typescript": ["Structure", "ProjectEnvironment", "Project", "TypedClient", "TestRunner", "Formula", "Syntax", "Lsp", "CodeModel", "Indexer", "Dap"],
   "typescriptreact": ["Structure", "TestRunner", "Syntax", "Lsp", "CodeModel", "Indexer"],
-  "vb": ["Project", "ImportOrganizer", "Build", "Syntax", "Dap", "ProcessAttach", "TestCoverage", "TestRunner", "Profiling"],
+  "vb": ["Project", "ImportOrganizer", "Build", "Syntax", "Lsp", "Dap", "ProcessAttach", "TestCoverage", "TestRunner", "Profiling"],
   "xml": ["Syntax"],
   "yaml": ["Syntax", "Lsp"],
   "zig": ["Project", "Syntax", "Lsp"],
