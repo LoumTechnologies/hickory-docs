@@ -307,6 +307,8 @@ Save requests carry the exact baseline from the original read. Agent sends selec
 
 Each document owns a read-only language channel over the existing backend WebSocket framing. Channel 2 carries JSON-RPC; the backend owns initialize and child-server discovery. Serialize outgoing notifications and requests so a completion cannot overtake its full-text synchronization. Source snapshots and selection positions guard every response and insertion. A failed or missing server reports its state without blocking text, saving or pane movement.
 
+Dependency definitions use a second, position-bound read through the same provider. The preview belongs to the original source revision and cursor. It uses display state so it cannot become an editable workspace document.
+
 Semantic-token ranges use UTF-16, including surrogate pairs. Walk the referenced lines in wire order on a worker. Start no source scan
 for an empty token list and stop at the last referenced line. Publish only
 if the document, provider legend and connection still match the request. Decode against the server's advertised legend and reject ranges outside the actual line rather than painting unrelated text. Completion items requiring snippets or additional edits are excluded from this first native slice; accepting a simple item still goes through the native editor's permission, source and selection checks.
@@ -466,6 +468,11 @@ func validateNativeSourcePreparation(_ raw:Any,source:String,requireParsed:Bool=
     private var symbolQueryRevision=ExactSourceText("")
     var symbolQuery:String {get {symbolQueryRevision.text} set {symbolQueryRevision=ExactSourceText(newValue)}}
     var locations: [SemanticLocation] = []
+    private var dependencyReading: (title: String, source: String)?
+    var currentDependencyReading: (title: String, source: String)? {
+        guard let buffer, exactUTF8(buffer.text, locationSource), buffer.selection == locationSelection else { return nil }
+        return dependencyReading
+    }
     var locationStatus = ""
     var locationSymbolQuery: String?
     private var locationSourceRevision=ExactSourceText("")
@@ -514,6 +521,7 @@ func validateNativeSourcePreparation(_ raw:Any,source:String,requireParsed:Bool=
     }
     func close() {
         cancelCompletion();completionNotice=""
+        dependencyReading = nil
         navigationID = UUID(); locations = []; locationStatus = ""
         diagnostics = []; diagnosticSource = ""; versionedEmptyDiagnostics = nil; hover = ""; signature = ""; inlayHints = []; inspectionID = UUID()
         epoch = UUID(); refreshTask?.cancel()
@@ -524,6 +532,7 @@ func validateNativeSourcePreparation(_ raw:Any,source:String,requireParsed:Bool=
         epoch=UUID();inspectionID=UUID();completionID=UUID();navigationID=UUID();diagnosticID=UUID()
         versionedEmptyDiagnostics = nil
         status = "Language services unavailable: \(error.localizedDescription). Reconnect or retry."
+        dependencyReading = nil
         if !locations.isEmpty {locationStatus="Provider connection changed. Run the query again."}
     }
     private func receive(_ object: [String: Any]) {
@@ -581,6 +590,7 @@ A source edit schedules a background refresh of an open completion list. If the 
     }
     func changed() {
         refreshTask?.cancel(); inspectionID = UUID(); completionID = UUID(); navigationID = UUID()
+        dependencyReading = nil
         if locationStatus == "Searching…" { locationStatus = "Source or provider changed. Run the query again." }
         if let buffer {
             if buffer.sourceRevision.isRetained {
@@ -658,6 +668,12 @@ A source edit schedules a background refresh of an open completion list. If the 
         showingSuggestions = true
         guard let buffer else { return }
         sync(); let source = buffer.text, selection = buffer.selection, current = epoch, id = UUID()
+        let revision = buffer.sourceEditIdentity
+        func currentReadingRequest() -> Bool {
+            navigationID == id && epoch == current && buffer.sourceEditIdentity == revision &&
+                exactUTF8(buffer.text, source) && buffer.selection == selection
+        }
+        dependencyReading = nil
         navigationID = id; locations = []; locationStatus = "Searching…"
         locationSymbolQuery = query == .symbols ? symbolQuery : nil
         locationSource = source; locationSelection = selection
@@ -682,7 +698,24 @@ A source edit schedules a background refresh of an open completion list. If the 
             guard navigationID == id, epoch == current, exactUTF8(buffer.text,source), buffer.selection == selection else {
                 if navigationID == id, epoch == current { locationStatus = "Source or cursor changed. Run the query again." }; return
             }
-            locations = semanticLocations(result, defaultURI: query == .outline ? uri : nil)
+            let targets = semanticLocations(result, defaultURI: query == .outline ? uri : nil)
+            if query == .definition, let target = targets.first?.uri, let separator = target.firstIndex(of: ":"),
+               !["file", "hick", "hick-output", "hick-project"].contains(String(target[..<separator])),
+               currentReadingRequest() {
+                params["targetUri"] = target
+                let reading = (try? await request("hick/definitionReading", params)) as? [String: Any]
+                guard currentReadingRequest() else {
+                    if navigationID == id, epoch == current { locationStatus = "Source or cursor changed. Run the query again." }
+                    return
+                }
+                if let title = reading?["title"] as? String, let content = reading?["source"] as? String {
+                    dependencyReading = (title: title, source: content)
+                    locations = Array(targets.dropFirst())
+                    locationStatus = ""
+                    return
+                }
+            }
+            locations = targets
             locationStatus = locations.isEmpty ? "No results. The provider may still be indexing or may not support this query. Retry or choose another symbol." : "\(locations.count) locations\(locations.count >= 10000 ? "; narrow the query for more" : "")"
         } catch {
             if navigationID == id, epoch == current, exactUTF8(buffer.text,source), buffer.selection == selection {

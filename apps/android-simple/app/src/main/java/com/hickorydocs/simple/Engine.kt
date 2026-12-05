@@ -1167,6 +1167,10 @@ class NativeLanguage(private val engine: Engine, private val buffer: DocumentBuf
     private var subscription: UUID? = null
     var symbolQuery by mutableStateOf("")
     var locations by mutableStateOf<List<SemanticLocation>>(emptyList())
+    private var dependencyReading by mutableStateOf<Pair<String, String>?>(null)
+    val currentDependencyReading get() = dependencyReading?.takeIf {
+        buffer.text == locationSource && buffer.state.selection == locationSelection
+    }
     var locationStatus by mutableStateOf("")
     private var locationSymbolQuery: String? = null
     var locationSource by mutableStateOf("")
@@ -1203,6 +1207,7 @@ class NativeLanguage(private val engine: Engine, private val buffer: DocumentBuf
             epoch++;inspection++;completion++;navigation++;diagnosticTicket++
             versionedEmptyDiagnostics = null
             status="Language services unavailable: ${failure.message}. Retry language services."
+            dependencyReading = null
             if(locations.isNotEmpty()) locationStatus="Provider connection changed. Run the query again."
         })
         changed()
@@ -1210,6 +1215,7 @@ class NativeLanguage(private val engine: Engine, private val buffer: DocumentBuf
     }
     fun close() {
         cancelCompletion();completionNotice=""
+        dependencyReading = null
         navigation++;locations=emptyList();locationStatus=""
         epoch++;inspection++;completion++;refresh?.cancel();watcher?.cancel()
         val token=subscription;subscription=null;if(token!=null) connection.detach(token)
@@ -1253,6 +1259,7 @@ class NativeLanguage(private val engine: Engine, private val buffer: DocumentBuf
     }
     fun changed() {
         refresh?.cancel(); inspection++; completion++; navigation++
+        dependencyReading = null
         if (locationStatus == "Searching…") locationStatus = "Source or provider changed. Run the query again."
         tokens = rebaseNativeTokens(tokens, tokenSource, buffer.text); tokenSource = buffer.text
         if (!opened) return
@@ -1301,6 +1308,10 @@ class NativeLanguage(private val engine: Engine, private val buffer: DocumentBuf
     }
     suspend fun navigate(query: SemanticQuery) {
         val source = buffer.text; val selection = buffer.state.selection; val current = epoch; val id = ++navigation
+        val revision = buffer.sourceRevision
+        fun currentReadingRequest() = navigation == id && epoch == current &&
+            buffer.sourceRevision == revision && buffer.text == source && buffer.state.selection == selection
+        dependencyReading = null
         locationSource = source; locationSelection = selection; locations = emptyList(); locationStatus = "Searching…"
         locationSymbolQuery = if (query == SemanticQuery.Symbols) symbolQuery else null
         try {
@@ -1328,7 +1339,32 @@ class NativeLanguage(private val engine: Engine, private val buffer: DocumentBuf
                 if (navigation == id && epoch == current) locationStatus = "Source or cursor changed. Run the query again."
                 return
             }
-            locations = semanticLocations(result, if (query == SemanticQuery.Outline) uri else null)
+            val targets = semanticLocations(result, if (query == SemanticQuery.Outline) uri else null)
+            val target = targets.firstOrNull()?.uri
+            if (query == SemanticQuery.Definition && target != null &&
+                target.substringBefore(':') !in setOf("file", "hick", "hick-output", "hick-project") && ':' in target &&
+                currentReadingRequest()) {
+                val reading = try {
+                    request("hick/definitionReading", params.put("targetUri", target)) as? JSONObject
+                } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                    throw cancelled
+                } catch (_: Exception) {
+                    null
+                }
+                if (!currentReadingRequest()) {
+                    if (navigation == id && epoch == current) locationStatus = "Source or cursor changed. Run the query again."
+                    return
+                }
+                val title = reading?.opt("title") as? String
+                val content = reading?.opt("source") as? String
+                if (title != null && content != null) {
+                    dependencyReading = title to content
+                    locations = targets.drop(1)
+                    locationStatus = ""
+                    return
+                }
+            }
+            locations = targets
             locationStatus = if (locations.isEmpty()) "No results. The provider may still be indexing or may not support this query. Retry or choose another symbol." else "${locations.size} locations" + if (locations.size >= 10000) "; narrow the query for more" else ""
         } catch (cancelled: kotlinx.coroutines.CancellationException) { throw cancelled }
         catch (failure: Exception) {

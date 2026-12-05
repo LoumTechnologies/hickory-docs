@@ -21,16 +21,59 @@ class LanguageConnectionConcurrencyTest {
   override fun send(bytes:ByteString):Boolean {if(!accepting.get())return false;val raw=bytes.toByteArray();val message=JSONObject(raw.copyOfRange(1,raw.size).toString(Charsets.UTF_8));messages.add(message);if(auto&&message.has("id"))reply(message.getInt("id"));return true}
   override fun close(code:Int,reason:String?):Boolean{closed.incrementAndGet();return true}
   override fun cancel(){cancelled.incrementAndGet()}
-  fun reply(id:Int){listener.onMessage(this,(byteArrayOf(2)+JSONObject().put("jsonrpc","2.0").put("id",id).put("result",JSONObject().put("ok",true)).toString().toByteArray()).toByteString())}
+  fun reply(id:Int,result:Any=JSONObject().put("ok",true)){listener.onMessage(this,(byteArrayOf(2)+JSONObject().put("jsonrpc","2.0").put("id",id).put("result",result).toString().toByteArray()).toByteString())}
   fun diagnostics(uri:String){listener.onMessage(this,(byteArrayOf(2)+JSONObject().put("jsonrpc","2.0").put("method","textDocument/publishDiagnostics").put("params",JSONObject().put("uri",uri)).toString().toByteArray()).toByteString())}
  }
  private fun params(uri:String)=JSONObject().put("textDocument",JSONObject().put("uri",uri))
  private suspend fun until(message:String,test:()->Boolean){withTimeout(5000){while(!test())delay(2)};assertTrue(message,test())}
+ @Test(timeout=15000) fun dependencyDefinitionReadingKeepsTheOriginAndRejectsALateReply()=runBlocking {
+  val engine = Engine("http://127.0.0.1:1")
+  lateinit var wire: Wire
+  val connection = NativeLanguageConnection(engine, this) { _, listener -> Wire(listener).also { wire = it } }
+  val buffer = DocumentBuffer(FileNode("a.md", "a.md", false, emptyList(), null, null), FileText("Console", "base"))
+  val language = NativeLanguage(engine, buffer, this, connection)
+  val target = "provider:/library/Console"
+  val position = JSONObject().put("line", 0).put("character", 0)
+  val range = JSONObject().put("start", position).put("end", position)
+  val definition = JSONObject().put("uri", target).put("range", range)
+  val reading = JSONObject().put("title", "Console").put("source", "public class Console {}").put("range", range)
+  suspend fun next(method: String): JSONObject {
+   until("Expected " + method) { wire.messages.any { it.optString("method") == method } }
+   return wire.messages.first { it.optString("method") == method }.also { wire.messages.remove(it) }
+  }
+  try {
+   language.start()
+   buffer.state.edit { selection = androidx.compose.ui.text.TextRange.Zero }
+   val query = async { language.navigate(SemanticQuery.Definition) }
+   val lookup = next("textDocument/definition")
+   wire.reply(lookup.getInt("id"), definition)
+   val read = next("hick/definitionReading")
+   assertEquals(target, read.getJSONObject("params").getString("targetUri"))
+   assertEquals(lookup.getJSONObject("params").getJSONObject("textDocument").toString(),
+    read.getJSONObject("params").getJSONObject("textDocument").toString())
+   assertEquals(lookup.getJSONObject("params").getJSONObject("position").toString(),
+    read.getJSONObject("params").getJSONObject("position").toString())
+   wire.reply(read.getInt("id"), reading)
+   query.await()
+   assertEquals("Console" to "public class Console {}", language.currentDependencyReading)
+   val lateQuery = async { language.navigate(SemanticQuery.Definition) }
+   wire.reply(next("textDocument/definition").getInt("id"), definition)
+   val lateRead = next("hick/definitionReading")
+   buffer.state.edit { selection = androidx.compose.ui.text.TextRange(1) }
+   wire.reply(lateRead.getInt("id"), reading)
+   lateQuery.await()
+   assertNull(language.currentDependencyReading)
+   assertEquals("Console", buffer.text)
+  } finally {
+   language.close()
+   connection.close()
+  }
+ }
  @Test(timeout=60000) fun closeResponseCancellationAndFinallyCleanupShareOneStateAdmission()=runBlocking {
   repeat(24){
    val errors=CopyOnWriteArrayList<Throwable>();val scope=CoroutineScope(SupervisorJob()+Dispatchers.Default+CoroutineExceptionHandler{_,error->errors.add(error)});val wires=CopyOnWriteArrayList<Wire>();val failed=AtomicInteger();val connection=NativeLanguageConnection(Engine("http://127.0.0.1:1"),scope){_,listener->Wire(listener).also{wires.add(it)}}
    try{val uri="hick:///a.py";val owner=connection.attach(uri,"original",1,{},{failed.incrementAndGet()});val wire=wires.single();val jobs=(0 until 64).map{scope.async{runCatching{connection.request("fixture/block",params(uri),owner)}}};until("Every request must be admitted before teardown"){wire.messages.count{it.has("id")}==64};val ids=wire.messages.filter{it.has("id")}.map{it.getInt("id")};assertEquals(64,ids.toSet().size)
-    val start=CompletableDeferred<Unit>();val close=scope.async{start.await();connection.close()};val replies=scope.async{start.await();ids.forEach(wire::reply)};val cancellations=scope.async{start.await();jobs.filterIndexed{index,_->index%2==0}.forEach{it.cancel()}};start.complete(Unit);awaitAll(close,replies,cancellations);jobs.forEach{runCatching{it.await()}};assertTrue(jobs.all{it.isCompleted});assertFalse(connection.active);assertEquals(1,failed.get());assertTrue(errors.toString(),errors.isEmpty());assertTrue(runCatching{connection.request("fixture/late",params(uri),owner)}.isFailure)
+    val start=CompletableDeferred<Unit>();val close=scope.async{start.await();connection.close()};val replies=scope.async{start.await();ids.forEach { wire.reply(it) }};val cancellations=scope.async{start.await();jobs.filterIndexed{index,_->index%2==0}.forEach{it.cancel()}};start.complete(Unit);awaitAll(close,replies,cancellations);jobs.forEach{runCatching{it.await()}};assertTrue(jobs.all{it.isCompleted});assertFalse(connection.active);assertEquals(1,failed.get());assertTrue(errors.toString(),errors.isEmpty());assertTrue(runCatching{connection.request("fixture/late",params(uri),owner)}.isFailure)
    }finally{connection.close();scope.cancel()}
   }
  }

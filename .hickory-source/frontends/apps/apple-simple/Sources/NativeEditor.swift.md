@@ -6377,6 +6377,10 @@ struct LanguageEditor: View {
                                 Button(query.label) { Task { await language.navigate(query) } }
                             }
                             if !language.locationStatus.isEmpty { Text(language.locationStatus).font(.caption).textSelection(.enabled) }
+                            if let reading = language.currentDependencyReading {
+                                Text(reading.title).font(.headline)
+                                Text(reading.source).font(.system(.caption, design: .monospaced)).textSelection(.enabled)
+                            }
                             ForEach(language.locations) { location in
                                 Button(location.label) { language.open(location) }
                                     .disabled(reason: location.path == nil ? "The provider gave no path for this location." : !exactUTF8(buffer.text,language.locationSource) ? "Refresh the location against the current source." : buffer.selection != language.locationSelection ? "Request a new location from the current selection." : nil)

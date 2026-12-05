@@ -1681,6 +1681,12 @@ private fun TextLayoutResult.previewBounds(at: Int, length: Int): Pair<Float, Fl
                         else Text(item.message + " (server message; source version unavailable)", fontSize = 12.sp)
                     }
                     if (!service?.locationStatus.isNullOrEmpty()) Text(service?.locationStatus.orEmpty(), fontSize = 12.sp)
+                    service?.currentDependencyReading?.let { (title, content) ->
+                        Text(title, fontSize = 14.sp)
+                        androidx.compose.foundation.text.selection.SelectionContainer {
+                            Text(content, fontFamily = FontFamily.Monospace, fontSize = 12.sp)
+                        }
+                    }
                     service?.locations?.forEach { location ->
                         WithDisabledReason(if (location.path == null) "The provider gave no path for this location." else if (source != service.locationSource) "Refresh the location against the current source." else if (buffer.state.selection != service.locationSelection) "Request a new location from the current selection." else null) { available -> TextButton(enabled = available, onClick = { if (service.open(location)) menu = false }) { Text(location.label) } }
                     }
