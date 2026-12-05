@@ -627,6 +627,15 @@ class Workspace(private val backgroundScope: kotlinx.coroutines.CoroutineScope? 
     var exclusiveWindow = false
     private var windowClaim by mutableStateOf<SimpleWindowClaim?>(null)
     val windowConnectionLost get() = windowClaim?.active == false
+    val canRecordCoverageDecision get() = windowClaim?.active == true
+
+    suspend fun recordCoverageDecision(command: org.json.JSONObject, id: String) {
+        val claim = windowClaim
+        check(claim != null && claim.active && claim.origin == engine?.origin) {
+            "Reconnect this workspace before recording a decision."
+        }
+        claim.recordDecision(command, id)
+    }
     var connecting by mutableStateOf(false)
     private var launchFile: Pair<String, String>? = null
     private data class StartupPreview(val engine: Engine, val source: StartupSource, val editor: DocumentBuffer)

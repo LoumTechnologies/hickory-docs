@@ -286,7 +286,7 @@ export function App() {
       let admitted = false;
       const timer = window.setTimeout(() => socket.close(), 5000);
       socket.addEventListener("message", event => {
-        if (claim.current !== socket) return;
+        if (claim.current !== socket || admitted) return;
         const epoch = typeof event.data === "string" && event.data.startsWith("opened:")
           ? event.data.slice("opened:".length) : "";
         if (epoch && (!workspaceEpoch.current || workspaceEpoch.current === epoch)) {
@@ -335,14 +335,18 @@ export function App() {
 
   return <>
     {mounted && <div hidden={connection !== "opened"} ref={element => { if (element) element.inert = connection !== "opened"; }}>
-      <WorkspaceApp connected={connection === "opened"} />
+      <WorkspaceApp connected={connection === "opened"}
+        sendDecision={change => reviewOnWorkspaceWindow(claim.current, change)} />
     </div>}
     {connection === "opening" && <main className="workspace-welcome"><p role="status">Opening workspace…</p></main>}
     {connection === "welcome" && <WorkspaceWelcome initialError={failure} retry={connect} />}
   </>;
 }
 
-export function WorkspaceApp({ connected = true }: { connected?: boolean }) {
+export function WorkspaceApp({ connected = true, sendDecision }: {
+  connected?: boolean;
+  sendDecision?: (change: DecisionCommand) => Promise<void>;
+}) {
   const connectedNow = useRef(connected);
   connectedNow.current = connected;
   const [layout, setLayout] = useState<Layout>(() => initialLayout(true));
@@ -909,7 +913,7 @@ its cursor position or save state.
       return <Agent key={tab} session={session} newConversation={(id = null, fork) => openConversation(id, fork, session)} reviewProposals={() => openAgentProposals()} reviewRecordedPatch={reviewRecordedPatch} />;
     }
     const document = bufferForTab(tab);
-    return document ? <AuthoredDocumentPane key={document.sourceId} buffer={document}
+    return document ? <AuthoredDocumentPane key={document.sourceId} buffer={document} sendDecision={sendDecision}
       current={() => !document.resourceDeleted && document.namespace === buffers.workspace && buffers.values.get(document.file.path) === document}
       navigateEvidence={async (anchor, originCurrent) => {
         const path = anchor.type === "prompt" ? anchor.prompt.session : anchor.path;
@@ -1340,11 +1344,12 @@ the view after the reader switches prompts or changes the source.
 
 type DevBuildReading = { backend: string; checkout: string; verdict: string };
 
-function AuthoredDocumentPane({ buffer, current, navigatePrompt, navigateEvidence }: {
+function AuthoredDocumentPane({ buffer, current, navigatePrompt, navigateEvidence, sendDecision }: {
   buffer: Buffer;
   current: () => boolean;
   navigatePrompt: (session: string, prompt: RecordedPrompt, current: () => boolean) => Promise<boolean>;
   navigateEvidence: (anchor: CoverageAnchor, current: () => boolean) => Promise<boolean>;
+  sendDecision?: (change: DecisionCommand) => Promise<void>;
 }) {
   useSyncExternalStore(buffer.subscribe, buffer.snapshot);
   const path = current() && !buffer.dirty && !buffer.transient && !buffer.isUntitledDraft && buffer.startupWorkspace === undefined
@@ -1356,7 +1361,7 @@ function AuthoredDocumentPane({ buffer, current, navigatePrompt, navigateEvidenc
       <EditorStatus buffer={buffer} />
       <AuthorshipLegend source={buffer.text} reading={reading} />
       <RecordedInstructionInspection buffer={buffer} path={path} current={current} navigate={navigatePrompt} />
-      <SpecificationCoverageInspection buffer={buffer} path={path} current={current} navigate={navigateEvidence} />
+      <SpecificationCoverageInspection buffer={buffer} path={path} current={current} navigate={navigateEvidence} sendDecision={sendDecision} />
     </footer>
   </div>;
 }
@@ -1366,7 +1371,9 @@ function AuthoredDocumentPane({ buffer, current, navigatePrompt, navigateEvidenc
 ### Open saved coverage from document status
 
 Use the metric to select an entry, then follow incoming and outgoing graph
-links beside the text. Validate both the editor revision and the target
+links beside the text. For decision actions, show the affected artifacts
+before the reviewer records a choice over the existing exclusive workspace
+connection. Validate both the editor revision and the target
 passage when navigating. The status action and floating surface borrow the
 existing document buffer. Slow responses never own the editor.
 
@@ -1383,8 +1390,120 @@ type CoverageReading = { path: string; source_sha256: string } & (
     edges: { edge: { from: string; to: string; relationship: string; claim: string; reason: string }; anchor_state: string }[];
     requirements: CoverageMetric;
     specification: CoverageMetric;
+    human_review: CoverageMetric;
+    decisions: CoverageDecision[];
   }
 );
+
+
+const decisionActions = [
+  ["approve", "Approve"], ["revise", "Revise"], ["reject", "Reject"],
+  ["request-justification", "Request justification"], ["defer", "Defer"],
+] as const;
+type DecisionAction = typeof decisionActions[number][0];
+type DecisionChange = {
+  request_id: string; decision: string; fingerprint: string; action: DecisionAction;
+  rationale: string; revision: string | null;
+};
+type DecisionCommand = { change: DecisionChange; expected_head: string | null };
+type CoverageDecision = {
+  id: string; title: string; status: string; fingerprint: string; head: string | null;
+  eligible: boolean; anchor_current: boolean; affected: string[]; impact: number;
+  delegation: number; evidence_risk: boolean;
+  history: { id: string; review: DecisionChange }[];
+};
+
+function reviewOnWorkspaceWindow(socket: WebSocket | null, decision: DecisionCommand): Promise<void> {
+  if (!socket || socket.readyState !== WebSocket.OPEN) {
+    return Promise.reject(new Error("Reconnect this workspace before recording a decision."));
+  }
+  const kind = "specification-decision", id = decision.change.request_id;
+  return new Promise<void>((resolve, reject) => {
+    function cleanup() {
+      clearTimeout(timer);
+      socket!.removeEventListener("message", receive);
+      socket!.removeEventListener("close", closed);
+    }
+    function closed() {
+      cleanup();
+      reject(new Error("The workspace connection ended. Reopen review history before retrying."));
+    }
+    function receive(event: MessageEvent) {
+      if (typeof event.data !== "string" || !event.data.startsWith("{")) return;
+      let reply: { kind?: string; id?: string; error?: string; result?: { event?: string } };
+      try { reply = JSON.parse(event.data); } catch { return; }
+      if (reply.kind !== kind || reply.id !== id) return;
+      cleanup();
+      if (reply.result?.event) resolve();
+      else reject(new Error(reply.error ?? "The review receipt is unavailable. Reopen review history."));
+    }
+    const timer = window.setTimeout(closed, 15000);
+    socket.addEventListener("message", receive);
+    socket.addEventListener("close", closed);
+    try { socket.send(JSON.stringify({ kind, id, decision })); }
+    catch { closed(); }
+  });
+}
+
+function DecisionInspector({ decision, nodes, open, submit }: {
+  decision: CoverageDecision;
+  nodes: Map<string, CoverageNode>;
+  open: (node: CoverageNode) => Promise<void>;
+  submit?: (command: DecisionCommand) => Promise<void>;
+}) {
+  const [action, setAction] = useState<DecisionAction>("request-justification");
+  const [rationale, setRationale] = useState("");
+  const [revision, setRevision] = useState("");
+  const [busy, setBusy] = useState(false);
+  const unavailable = (choice: DecisionAction) => (choice === "approve" && !decision.eligible)
+    || (["revise", "reject"].includes(choice) && !decision.anchor_current);
+
+  async function save() {
+    if (!submit || busy || unavailable(action) || !rationale.trim() || (action === "revise" && !revision.trim())) return;
+    setBusy(true);
+    try {
+      await submit({ expected_head: decision.head, change: {
+        request_id: crypto.randomUUID(), decision: decision.id, fingerprint: decision.fingerprint,
+        action, rationale, revision: action === "revise" ? revision : null,
+      } });
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return <section aria-label="Decision review">
+    <p>{decision.status.replaceAll("-", " ")} · {decision.impact} affected {decision.impact === 1 ? "artifact" : "artifacts"}.</p>
+    <p>{decision.delegation ? `Recorded delegation: ${["", "Exact", "Constrained", "Directed", "Open-ended", "Exploratory"][decision.delegation]}.` : "Delegation is unknown."}{" "}
+      {decision.evidence_risk ? "Some supporting evidence needs review." : "Connected evidence is current and explicit."}</p>
+    <details open>
+      <summary>Affected artifacts</summary>
+      <ul>{decision.affected.filter(id => id !== decision.id).map(id => {
+        const node = nodes.get(id);
+        if (!node) return null;
+        return <li key={id}>{node.node.kind} · {node.node.title} · {node.anchor_state}
+          {node.anchor_state === "current" && <button type="button" onClick={() => void open(node)}>Open {node.node.title}</button>}
+        </li>;
+      })}</ul>
+    </details>
+    {submit && <fieldset aria-busy={busy}>
+      <legend>Record a decision review</legend>
+      <label>Review action <select value={action} onChange={event => setAction(event.target.value as DecisionAction)}>
+        {decisionActions.map(([key, label]) => <option key={key} value={key} disabled={unavailable(key)}>{label}</option>)}
+      </select></label>
+      <label>Review reason <textarea value={rationale} maxLength={2000} onChange={event => setRationale(event.target.value)} /></label>
+      {action === "revise" && <label>Proposed decision <textarea value={revision} maxLength={2000} onChange={event => setRevision(event.target.value)} /></label>}
+      <button type="button" onClick={event => { if (event.nativeEvent.isTrusted) void save(); }}
+        aria-disabled={busy || !rationale.trim() || (action === "revise" && !revision.trim()) || unavailable(action)}>Record review</button>
+    </fieldset>}
+    {decision.history.length > 0 && <details>
+      <summary>Decision review history</summary>
+      <ol>{decision.history.map(({ id, review }) => <li key={id}>
+        <strong>{decisionActions.find(([key]) => key === review.action)?.[1]}</strong>
+        <p>{review.rationale}</p>{review.revision && <p>{review.revision}</p>}
+      </li>)}</ol>
+    </details>}
+  </section>;
+}
 
 async function coverageDigest(source: string): Promise<string> {
   const bytes = new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(source)));
@@ -1399,9 +1518,10 @@ async function matchesCoverageAnchor(source: string, anchor: CoverageAnchor): Pr
     && await coverageDigest(lines.slice(first - 1, last).join("")) === anchor.sha256;
 }
 
-function SpecificationCoverageInspection({ buffer, path, current, navigate }: {
+function SpecificationCoverageInspection({ buffer, path, current, navigate, sendDecision }: {
   buffer: Buffer; path: string | null; current: () => boolean;
   navigate: (anchor: CoverageAnchor, current: () => boolean) => Promise<boolean>;
+  sendDecision?: (change: DecisionCommand) => Promise<void>;
 }) {
   const trigger = useRef<HTMLButtonElement>(null);
   const popover = useRef<HTMLElement>(null);
@@ -1409,16 +1529,31 @@ function SpecificationCoverageInspection({ buffer, path, current, navigate }: {
   const revision = buffer.sourceRevision;
   const [reading, setReading] = useState<{ revision: typeof revision; value: CoverageReading }>();
   const [notice, setNotice] = useState("");
-  const [metric, setMetric] = useState<"requirements" | "specification">("requirements");
+  const [metric, setMetric] = useState<"requirements" | "specification" | "human_review">("requirements");
   const [selection, setSelection] = useState("");
   const [page, setPage] = useState(0);
   const active = (request: number) => ticket.current === request && current() && !buffer.dirty
     && buffer.sourceRevision === revision && popover.current?.matches(":popover-open") === true;
 
+  useEffect(() => {
+    const surface = popover.current;
+    if (!surface) return;
+    function restoreFocus() {
+      if (!surface?.matches(":popover-open") && document.activeElement === document.body && current()) {
+        trigger.current?.focus();
+      }
+    }
+    surface.addEventListener("toggle", restoreFocus);
+    return () => surface.removeEventListener("toggle", restoreFocus);
+  }, [current]);
+
   function close() {
     ticket.current++;
     popover.current?.hidePopover();
     trigger.current?.focus();
+    requestAnimationFrame(() => {
+      if (current() && !popover.current?.matches(":popover-open")) trigger.current?.focus();
+    });
   }
   async function inspect() {
     const anchor = trigger.current, surface = popover.current;
@@ -1428,11 +1563,15 @@ function SpecificationCoverageInspection({ buffer, path, current, navigate }: {
     surface.style.right = `${Math.max(8, window.innerWidth - bounds.right)}px`;
     surface.showPopover();
     surface.focus();
-    const requestId = ++ticket.current;
-    const source = buffer.text;
-    setReading(undefined);
     setSelection("");
     setPage(0);
+    await refresh();
+  }
+  async function refresh(keepReading = false) {
+    if (path === null) return;
+    const requestId = ++ticket.current;
+    const source = buffer.text;
+    if (!keepReading) setReading(undefined);
     setNotice("Reading coverage…");
     try {
       const [value, hash] = await Promise.all([
@@ -1459,33 +1598,51 @@ function SpecificationCoverageInspection({ buffer, path, current, navigate }: {
     }
   }
 
+  async function submit(command: DecisionCommand) {
+    const id = ticket.current;
+    if (!sendDecision || !active(id)) return;
+    try {
+      await sendDecision(command);
+      if (active(id)) await refresh(true);
+    } catch (error) {
+      if (active(id)) setNotice(error instanceof Error ? error.message : "The decision review is unavailable.");
+    }
+  }
+
   const graph = path !== null && reading?.revision === revision && reading.value.state === "declared" ? reading.value : undefined;
   const nodes = new Map(graph?.nodes.map(item => [item.node.id, item]));
   const selected = nodes.get(selection);
+  const reviewedDecision = graph?.decisions?.find(row => row.id === selection);
   const value = graph?.[metric];
-  const entries = value ? (["uncovered", "unknown", "covered"] as const).flatMap(status =>
+  const entries = metric === "human_review"
+    ? graph?.decisions?.map(row => ({ id: row.id, status: row.status.replaceAll("-", " ") })) ?? []
+    : value ? (["uncovered", "unknown", "covered"] as const).flatMap(status =>
     value[status].map(id => ({ id, status }))) : [];
   return <>
     <button ref={trigger} type="button" aria-haspopup="dialog" disabled={path === null} onClick={() => void inspect()}>Coverage</button>
     <section ref={popover} {...{ popover: "auto" }} role="dialog" aria-label="Specification coverage" tabIndex={-1}
       className="simple-workspace-problems simple-source-tests"
       style={{ top: "auto", left: "auto", margin: 0, whiteSpace: "normal", overflow: "auto" }}
-      onKeyDown={event => { if (event.key === "Escape") { event.preventDefault(); close(); } }}>
+      onKeyDownCapture={event => { if (event.key === "Escape") { event.preventDefault(); event.stopPropagation(); close(); } }}>
       <header><strong>Specification coverage</strong><button type="button" onClick={close}>Close</button></header>
       <p role="status">{path === null || reading && reading.revision !== revision ? "Source changed. Reopen coverage on the saved revision." : notice}</p>
       {graph && value && <>
-        {(["requirements", "specification"] as const).map(key => {
-          const { covered, uncovered, unknown } = graph[key];
+        {(["requirements", "specification", "human_review"] as const).map(key => {
+          const entry = graph[key];
+          if (!entry) return null;
+          const { covered, uncovered, unknown } = entry;
           return <button key={key} type="button" aria-pressed={metric === key} onClick={() => {
             setMetric(key); setSelection(""); setPage(0);
           }}>
-            {key === "requirements" ? "Requirements" : "Specification"} {covered.length}/{covered.length + uncovered.length}
+            {key === "requirements" ? "Requirements" : key === "specification" ? "Specification" : "Human review"} {covered.length}/{covered.length + uncovered.length}
             {unknown.length ? ` · ${unknown.length} unknown` : ""}
           </button>;
         })}
         <p>{metric === "requirements"
           ? "Implemented requests out of declared requirements with resolved status. Unknown evidence is shown separately."
-          : "Justified behaviors out of declared implementations with resolved status. Unknown evidence is shown separately."}</p>
+          : metric === "specification"
+            ? "Justified behaviors out of declared implementations with resolved status. Unknown evidence is shown separately."
+            : "Current approvals out of decisions with resolved evidence. Stale or missing evidence is counted separately."}</p>
         {entries.slice(page * 8, (page + 1) * 8).map(({ id, status }) =>
           <div key={id}><button type="button" aria-pressed={selection === id} onClick={() => setSelection(id)}>
             {nodes.get(id)?.node.title ?? id} · {status}
@@ -1496,6 +1653,8 @@ function SpecificationCoverageInspection({ buffer, path, current, navigate }: {
         </nav>}
         {selected && <section aria-label="Relationship evidence">
           <h3>{selected.node.title}</h3>
+          {reviewedDecision && <DecisionInspector key={reviewedDecision.id + ":" + reviewedDecision.head + ":" + reviewedDecision.fingerprint}
+            decision={reviewedDecision} nodes={nodes} open={open} submit={sendDecision ? submit : undefined} />}
           {selected.anchor_state === "current" && <button type="button" onClick={() => void open(selected)}>Open passage</button>}
           <ul>{graph.edges.filter(({ edge }) => edge.from === selection || edge.to === selection).map(({ edge, anchor_state }) => {
             const outgoing = edge.from === selection;

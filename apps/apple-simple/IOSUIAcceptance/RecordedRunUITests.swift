@@ -47,6 +47,40 @@ final class RecordedRunUITests: XCTestCase {
         NSLog("HickoryUIKitParity specification-coverage-anchored-implementation")
     }
 
+    @MainActor func testSpecificationDecisionRecordsReviewFromTouch() throws {
+        let environment = ProcessInfo.processInfo.environment
+        try XCTSkipUnless(environment["HICKORY_IOS_COVERAGE_WITNESS"] == "1",
+                          "Use the owned mounted workspace with the specification coverage fixture.")
+        continueAfterFailure = false
+        let origin = try XCTUnwrap(environment["HICKORY_IOS_PARITY_ORIGIN"])
+        let app = XCUIApplication()
+        app.launchEnvironment["HICKORY_API_ORIGIN"] = origin
+        app.launchEnvironment["HICKORY_OPEN_FILE"] = "program.txt"
+        app.launch()
+
+        let coverage = app.buttons["Specification coverage"].firstMatch
+        XCTAssertTrue(coverage.waitForExistence(timeout: 25), app.debugDescription)
+        coverage.tap()
+        let metric = app.buttons["Human review 0/1"]
+        XCTAssertTrue(metric.waitForExistence(timeout: 15), app.debugDescription)
+        metric.tap()
+        app.buttons["Use one deadline · unreviewed"].tap()
+        app.buttons["Review decision"].tap()
+        let action = app.buttons["Review action · Request justification"].firstMatch
+        XCTAssertTrue(action.waitForExistence(timeout: 8), app.debugDescription)
+        action.tap()
+        app.buttons["Approve"].firstMatch.tap()
+        let reason = app.textViews["Review reason"].exists ? app.textViews["Review reason"] : app.textFields["Review reason"]
+        XCTAssertTrue(reason.waitForExistence(timeout: 8), app.debugDescription)
+        reason.tap()
+        reason.typeText("Keep one total deadline across retries.")
+        let record = app.buttons["Record review"]
+        XCTAssertTrue(record.waitForExistence(timeout: 8), app.debugDescription)
+        record.tap()
+        XCTAssertTrue(app.buttons["Human review 1/1"].waitForExistence(timeout: 15), app.debugDescription)
+        NSLog("HickoryUIKitParity specification-decision-retained-review")
+    }
+
     @MainActor func testViewTogglePreservesEditorAndItsDraft() throws {
         continueAfterFailure = false
         let environment = ProcessInfo.processInfo.environment

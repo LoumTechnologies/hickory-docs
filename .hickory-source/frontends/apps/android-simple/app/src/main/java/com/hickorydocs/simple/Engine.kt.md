@@ -97,14 +97,16 @@ class Engine(address: String) {
         val reply = CompletableDeferred<String>()
         val claim = SimpleWindowClaim(origin)
         claim.socket = debugHTTP.newWebSocket(Request.Builder().url(endpoint).build(), object : WebSocketListener() {
-            override fun onMessage(webSocket: WebSocket, text: String) { reply.complete(text) }
+            override fun onMessage(webSocket: WebSocket, text: String) {
+                if (!reply.complete(text)) claim.receiveReview(text)
+            }
             override fun onClosing(webSocket: WebSocket, code: Int, reason: String) { closeClaim() }
             override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
                 reply.completeExceptionally(t)
                 closeClaim()
             }
             private fun closeClaim() {
-                claim.active = false
+                claim.ended()
                 reply.completeExceptionally(IllegalStateException("Workspace connection ended. Reconnect to continue."))
             }
         })
@@ -389,7 +391,41 @@ class SimpleWindowClaim(val origin: URI) {
     lateinit var epoch: String
     var active by mutableStateOf(true)
     lateinit var socket: WebSocket
-    fun close() { socket.close(1001, null) }
+    private val decisionReplies = java.util.concurrent.ConcurrentHashMap<String, CompletableDeferred<JSONObject>>()
+
+    fun receiveReview(text: String) {
+        val value = runCatching { JSONObject(text) }.getOrNull() ?: return
+        if (value.optString("kind") == "specification-decision") {
+            decisionReplies.remove(value.optString("id"))?.complete(value)
+        }
+    }
+
+    suspend fun recordDecision(command: JSONObject, id: String) {
+        val reply = CompletableDeferred<JSONObject>()
+        check(active && decisionReplies.putIfAbsent(id, reply) == null) {
+            "Reconnect this workspace before recording a decision."
+        }
+        try {
+            val payload = JSONObject().put("kind", "specification-decision").put("id", id).put("decision", command)
+            check(socket.send(payload.toString())) { "The workspace connection ended. Reopen review history." }
+            val value = kotlinx.coroutines.withTimeoutOrNull(15_000) { reply.await() }
+                ?: error("The review receipt did not arrive. Reopen review history before retrying.")
+            check(value.optJSONObject("result")?.optString("event")?.isNotEmpty() == true) {
+                value.optString("error", "The review receipt is unavailable. Reopen review history.")
+            }
+        } finally {
+            decisionReplies.remove(id, reply)
+        }
+    }
+
+    fun ended() {
+        active = false
+        val error = IllegalStateException("The workspace connection ended. Reopen review history before retrying.")
+        for ((id, reply) in decisionReplies) {
+            if (decisionReplies.remove(id, reply)) reply.completeExceptionally(error)
+        }
+    }
+    fun close() { ended(); socket.close(1001, null) }
 }
 
 private val debugHTTP = OkHttpClient.Builder().retryOnConnectionFailure(false).build()

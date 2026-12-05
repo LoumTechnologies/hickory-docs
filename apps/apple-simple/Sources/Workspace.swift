@@ -393,15 +393,62 @@ struct StartupSourceObservation {
     private let socket: URLSessionWebSocketTask
     let epoch: String
     private(set) var active = true
+    private var decisionReplies: [String: CheckedContinuation<Void, Error>] = [:]
 
     private init(origin: URL, socket: URLSessionWebSocketTask, epoch: String) {
         self.origin = origin
         self.socket = socket
         self.epoch = epoch
         Task { [weak self, socket] in
-            _ = try? await socket.receive()
-            self?.active = false
+            while let message = try? await socket.receive() {
+                self?.receiveReview(message)
+            }
+            self?.ended()
             socket.cancel(with: .goingAway, reason: nil)
+        }
+    }
+
+    private func receiveReview(_ message: URLSessionWebSocketTask.Message) {
+        guard case .string(let text) = message,
+              let value = try? JSONSerialization.jsonObject(with: Data(text.utf8)) as? [String: Any],
+              value["kind"] as? String == "specification-decision",
+              let id = value["id"] as? String,
+              let response = decisionReplies.removeValue(forKey: id) else { return }
+        if let result = value["result"] as? [String: Any], result["event"] is String {
+            response.resume()
+        } else {
+            response.resume(throwing: EngineError(message: value["error"] as? String ?? "The review receipt is unavailable. Reopen review history."))
+        }
+    }
+
+    private func ended() {
+        active = false
+        let waiting = decisionReplies.values
+        decisionReplies.removeAll()
+        for response in waiting {
+            response.resume(throwing: EngineError(message: "The workspace connection ended. Reopen review history before retrying."))
+        }
+    }
+
+    func recordDecision(_ command: [String: Any], request: String) async throws {
+        guard active, decisionReplies[request] == nil else {
+            throw EngineError(message: "Reconnect this workspace before recording a decision.")
+        }
+        let payload = try JSONSerialization.data(withJSONObject: [
+            "kind": "specification-decision", "id": request, "decision": command,
+        ])
+        let text = String(decoding: payload, as: UTF8.self)
+        try await withCheckedThrowingContinuation { (response: CheckedContinuation<Void, Error>) in
+            decisionReplies[request] = response
+            Task { [weak self, socket] in
+                do { try await socket.send(.string(text)) }
+                catch { self?.decisionReplies.removeValue(forKey: request)?.resume(throwing: error) }
+            }
+            Task { [weak self] in
+                try? await Task.sleep(for: .seconds(15))
+                self?.decisionReplies.removeValue(forKey: request)?.resume(
+                    throwing: EngineError(message: "The review receipt did not arrive. Reopen review history before retrying."))
+            }
         }
     }
 
@@ -438,6 +485,14 @@ struct StartupSourceObservation {
     private let exclusiveWindow: Bool
     private var windowClaim: SimpleWindowClaim?
     var windowConnectionLost: Bool { windowClaim?.active == false }
+    var canRecordCoverageDecision: Bool { windowClaim?.active == true }
+
+    func recordCoverageDecision(_ command: [String: Any], request: String) async throws {
+        guard let windowClaim, windowClaim.active, windowClaim.origin == engine?.origin else {
+            throw EngineError(message: "Reconnect this workspace before recording a decision.")
+        }
+        try await windowClaim.recordDecision(command, request: request)
+    }
 
     init(exclusiveWindow: Bool = false) {
         self.exclusiveWindow = exclusiveWindow

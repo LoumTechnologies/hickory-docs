@@ -204,6 +204,11 @@ fn events(dir: &Path) -> anyhow::Result<Vec<ReviewEvent>> {
 
 <storycode:copy id="f-d6fdd4358dcb-append">
 fn append(dir: &Path, body: NewEvent) -> anyhow::Result<ReviewEvent> {
+    let actor = if body.agent { "agent-declared" } else { "user-declared" };
+    append_with_actor(dir, body, actor)
+}
+
+fn append_with_actor(dir: &Path, body: NewEvent, actor: &str) -> anyhow::Result<ReviewEvent> {
     anyhow::ensure!(
         !body.agent || !matches!(body.action.as_str(), "resolve" | "reopen"),
         "Agent-originated events cannot declare human resolution"
@@ -265,12 +270,7 @@ fn append(dir: &Path, body: NewEvent) -> anyhow::Result<ReviewEvent> {
         target: body.target,
         action: body.action,
         body: body.body,
-        actor: if body.agent {
-            "agent-declared"
-        } else {
-            "user-declared"
-        }
-        .into(),
+        actor: actor.into(),
         recorded_at: std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)?
             .as_nanos()
@@ -402,8 +402,73 @@ pub async fn create(
     if body.target.as_ref().is_some_and(|target| target.kind == "goal-specificity") {
         return Err(ApiError::bad_request("Open the recorded instruction inspector to review goal specificity."));
     }
+    if body.target.as_ref().is_some_and(|target| target.kind == DECISION_REVIEW) {
+        return Err(ApiError::bad_request("Use the exclusive workspace coverage inspector to review a decision."));
+    }
     let event = append(&dir, body).map_err(|e| ApiError::unprocessable(e.to_string()))?;
     Ok(Json(event))
+}
+
+// The general review API cannot manufacture a workspace-window decision receipt.
+const DECISION_REVIEW: &str = "specification-decision";
+const WINDOW_REVIEWER: &str = "workspace-reviewer";
+
+pub(super) fn decision_events(root: &Path) -> Result<Vec<ReviewEvent>, String> {
+    let dir = hickory_workspace::WorkspaceStore::project_directory(root)
+        .map_err(|error| error.to_string())?.join("reviews");
+    match events(&dir) {
+        Err(error) if error.downcast_ref::<std::io::Error>().is_some_and(|error|
+            error.kind() == std::io::ErrorKind::NotFound) => Ok(Vec::new()),
+        result => result.map_err(|error| format!("Cannot read decision review history: {error}")),
+    }
+}
+
+pub(super) fn lock_decisions(root: &Path) -> Result<(std::path::PathBuf, std::fs::File), String> {
+    let dir = directory(root).map_err(|error| format!("Cannot open the private review journal: {error}"))?;
+    let lock = std::fs::OpenOptions::new().create(true).truncate(false).read(true).write(true)
+        .open(dir.join(".decision-review-lock")).map_err(|error| format!("Cannot open the review lock: {error}"))?;
+    lock.lock().map_err(|error| format!("Cannot lock decision review history: {error}"))?;
+    Ok((dir, lock))
+}
+
+pub(super) fn window_decision_payload(event: &ReviewEvent) -> Option<&Value> {
+    let target = event.target.as_ref()?;
+    if target.kind != DECISION_REVIEW || event.actor != WINDOW_REVIEWER { return None; }
+    target.relationship.as_ref()
+}
+
+pub(super) fn append_window_decision(
+    journal: &Path, path: &str, hash: &str, title: &str, change: Value,
+) -> Result<String, String> {
+    let description = change["rationale"].as_str().ok_or("The review rationale is missing.")?.to_owned();
+    let event = append_with_actor(journal, NewEvent {
+        agent: false, scope: None, thread: None,
+        target: Some(ReviewTarget {
+            kind: DECISION_REVIEW.into(), path: path.into(), quote: title.into(),
+            source_hash: hash.into(), lines: [1, 1], relationship: Some(change),
+        }),
+        action: "comment".into(), body: description,
+    }, WINDOW_REVIEWER).map_err(|error| format!("Cannot retain the decision review: {error}"))?;
+    Ok(event.id)
+}
+
+pub(super) fn prompt_delegation_rank(events: &[ReviewEvent], prompt: &PromptRef) -> u8 {
+    let anchor = json!(prompt);
+    for event in events.iter().rev() {
+        let Some(target) = event.target.as_ref() else { continue };
+        let Some(record) = target.relationship.as_ref() else { continue };
+        if target.kind != GOAL_REVIEW || event.actor != "user-declared" || record["prompt"] != anchor {
+            continue;
+        }
+        let Ok(SpecificityChange::Assess { evidence }) = serde_json::from_value(record["change"].clone()) else {
+            return 0;
+        };
+        return match evidence.finding().0 {
+            "Exploratory" => 5, "Open-ended" => 4, "Directed" => 3,
+            "Constrained" => 2, "Exact" => 1, _ => 0,
+        };
+    }
+    0
 }
 
 const GOAL_REVIEW: &str = "goal-specificity";

@@ -2983,6 +2983,40 @@ final class RecordedRunUITests: XCTestCase {
         NSLog("HickoryUIKitParity specification-coverage-anchored-implementation")
     }
 
+    @MainActor func testSpecificationDecisionRecordsReviewFromTouch() throws {
+        let environment = ProcessInfo.processInfo.environment
+        try XCTSkipUnless(environment["HICKORY_IOS_COVERAGE_WITNESS"] == "1",
+                          "Use the owned mounted workspace with the specification coverage fixture.")
+        continueAfterFailure = false
+        let origin = try XCTUnwrap(environment["HICKORY_IOS_PARITY_ORIGIN"])
+        let app = XCUIApplication()
+        app.launchEnvironment["HICKORY_API_ORIGIN"] = origin
+        app.launchEnvironment["HICKORY_OPEN_FILE"] = "program.txt"
+        app.launch()
+
+        let coverage = app.buttons["Specification coverage"].firstMatch
+        XCTAssertTrue(coverage.waitForExistence(timeout: 25), app.debugDescription)
+        coverage.tap()
+        let metric = app.buttons["Human review 0/1"]
+        XCTAssertTrue(metric.waitForExistence(timeout: 15), app.debugDescription)
+        metric.tap()
+        app.buttons["Use one deadline · unreviewed"].tap()
+        app.buttons["Review decision"].tap()
+        let action = app.buttons["Review action · Request justification"].firstMatch
+        XCTAssertTrue(action.waitForExistence(timeout: 8), app.debugDescription)
+        action.tap()
+        app.buttons["Approve"].firstMatch.tap()
+        let reason = app.textViews["Review reason"].exists ? app.textViews["Review reason"] : app.textFields["Review reason"]
+        XCTAssertTrue(reason.waitForExistence(timeout: 8), app.debugDescription)
+        reason.tap()
+        reason.typeText("Keep one total deadline across retries.")
+        let record = app.buttons["Record review"]
+        XCTAssertTrue(record.waitForExistence(timeout: 8), app.debugDescription)
+        record.tap()
+        XCTAssertTrue(app.buttons["Human review 1/1"].waitForExistence(timeout: 15), app.debugDescription)
+        NSLog("HickoryUIKitParity specification-decision-retained-review")
+    }
+
     @MainActor func testViewTogglePreservesEditorAndItsDraft() throws {
         continueAfterFailure = false
         let environment = ProcessInfo.processInfo.environment
@@ -3906,7 +3940,10 @@ Use `--workflow specification-coverage` for the native touch replay of
 directional coverage. The runner prepares a recorded request, a requested
 display, and an added ranking, with exact evidence digests. The replay checks
 both counts and opens the added code while retaining the original editor
-frame and text.
+frame and text. Use `--workflow specification-decision` to review the
+fixture's deadline decision from the native popup. This replay submits the
+entered reason through the workspace window and observes an approval receipt
+in the human review count.
 
 <ui:copy id="ios-mounted-parity-runner">
 """Owned mounted UIKit parity witness. Requires an explicitly selected simulator."""
@@ -3948,6 +3985,7 @@ RECORDED_CONSTRUCTION_SIDES = {'recorded-construction': 'assistant', 'recorded-c
 RECORDED_DEBUG_UI_SIDES = {'recorded-debug-ui-user': 'user', 'recorded-debug-ui-assistant': 'assistant'}
 WORKFLOWS = {
     'specification-coverage': ('testSpecificationCoverageOpensAnchoredImplementation', ['specification-coverage-anchored-implementation']),
+    'specification-decision': ('testSpecificationDecisionRecordsReviewFromTouch', ['specification-decision-retained-review']),
     'editing': ('testMountedUIKitEditingAndSelectedRustDebug', ['native-paste-history-passed', 'coordinated-cleanup-history-passed', 'debug-paused', 'completed']),
     'workspace': ('testMountedSearchProblemsAndCollectedTests', ['workspace-navigation-problems-passed', 'workspace-tests-coverage-passed']),
     'quickfix': ('testMountedClangdQuickFixReviewsAndReplaysDraft', ['clangd-quickfix-preview-passed', 'clangd-quickfix-history-passed']),
@@ -4008,7 +4046,7 @@ def recorded_fixture_path(folder, workflow, path):
     return folder/fixture/path
 
 def workflow_target(workflow):
-    ui_workflows = {'recorded-run', 'proposal-native-send', 'python-definition', 'dirty-tab-close', 'specification-coverage'} | RECORDED_CONSTRUCTION_SIDES.keys() | RECORDED_DEBUG_UI_SIDES.keys() | GIT_WORKFLOWS
+    ui_workflows = {'recorded-run', 'proposal-native-send', 'python-definition', 'dirty-tab-close', 'specification-coverage', 'specification-decision'} | RECORDED_CONSTRUCTION_SIDES.keys() | RECORDED_DEBUG_UI_SIDES.keys() | GIT_WORKFLOWS
     return RECORDED_RUN_TARGET if workflow in ui_workflows else TARGET
 
 DEFINITION_TRACE = r'''
@@ -4309,6 +4347,8 @@ def coverage_files():
                   end_byte=len((prefix + element).encode()), element_sha256=digest(element), sha256=digest(quote))
     requirements = 'requirements.md'
     program = 'program.txt'
+    decision = 'decision.md'
+    choice = 'Use one deadline across retries.\n'
     nodes = [
         dict(id='goal', kind='instruction', title='Human request', anchor=dict(type='prompt', prompt=prompt)),
         passage('requirement', 'requirement', 'Read temperature', requirements, 1, 'Read temperature\n'),
@@ -4316,23 +4356,26 @@ def coverage_files():
         passage('ranking', 'behavior', 'Rank readings', requirements, 3, 'Compute a ranking\n'),
         passage('display-code', 'implementation', 'Display code', program, 1, 'show reading\n'),
         passage('ranking-code', 'implementation', 'Ranking code', program, 2, 'rank readings\n'),
+        passage('deadline', 'decision', 'Use one deadline', decision, 1, choice),
     ]
     edges = [
         edge('goal', 'requirement', 'specifies', 'The recorded request asks for a reading.'),
         edge('requirement', 'display', 'specifies', 'Show the measured value.'),
         edge('display-code', 'display', 'implements', 'Displays the current value.'),
         edge('ranking-code', 'ranking', 'implements', 'Adds a leaderboard of measured values.'),
+        edge('deadline', 'display', 'specifies', 'One deadline determines when the display updates.'),
     ]
     return {
         session: prefix + element + '\n</hick:session>\n',
         requirements: 'Read temperature\nShow the reading\nCompute a ranking\n',
         program: 'show reading\nrank readings\n',
+        decision: choice,
         'specification-coverage.json': json.dumps(dict(version=1, nodes=nodes, edges=edges)),
     }
 
 def prepare_workflow(workflow, workspace, python_env, slow_debug, recorded_fixtures=None):
     workspace.mkdir()
-    if workflow == 'specification-coverage':
+    if workflow in {'specification-coverage', 'specification-decision'}:
         files = coverage_files()
         for relative, source in files.items():
             path = workspace / relative
@@ -4513,7 +4556,7 @@ def run_workflow(workflow, device, seed, temporary_device, candidate, derived, d
         command = engine_command(workspace)
         archive = load_script('test-agent-proposal-persistence') if workflow == 'proposal' else None
         metadata = {}
-        if workflow == 'specification-coverage':
+        if workflow in {'specification-coverage', 'specification-decision'}:
             metadata['HICKORY_IOS_COVERAGE_WITNESS'] = '1'
         if recorded:
             metadata['HICKORY_IOS_RECORDED_ROOT'] = str(workspace.resolve())

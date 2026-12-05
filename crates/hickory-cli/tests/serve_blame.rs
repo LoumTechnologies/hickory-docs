@@ -166,6 +166,128 @@ async fn a_path_outside_the_folder_is_refused() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn decision_review_records_human_actions_and_invalidates_changed_consequences() {
+    use futures::{SinkExt, StreamExt};
+    use serde_json::json;
+    use sha2::{Digest, Sha256};
+    use tokio_tungstenite::tungstenite::Message;
+
+    let workspace = tempfile::tempdir().unwrap();
+    let notes = "Keep one retry deadline\nTell the reader when retries end\nShow time remaining\nUnrelated row\n";
+    let path = workspace.path().join("notes.txt");
+    std::fs::write(&path, notes).unwrap();
+    let node = |id: &str, kind: &str, line: u32, text: &str| json!({
+        "id":id, "kind":kind, "title":id,
+        "anchor":{"type":"passage", "path":"notes.txt", "lines":[line,line], "sha256":format!("{:x}", Sha256::digest(text))},
+    });
+    let link = |from: &str, to: &str, relationship: &str| json!({
+        "from":from, "to":to, "relationship":relationship, "claim":"explicit", "reason":"Fixture connection",
+    });
+    let manifest = json!({"version":1,"nodes":[
+        node("deadline","decision",1,"Keep one retry deadline\n"),
+        node("requirement","requirement",2,"Tell the reader when retries end\n"),
+        node("status","behavior",3,"Show time remaining\n"),
+        node("unrelated","decision",4,"Unrelated row\n"),
+    ],"edges":[
+        link("deadline","status","specifies"),
+        link("requirement","status","specifies"),
+    ]});
+    let manifest_path = workspace.path().join("specification-coverage.json");
+    std::fs::write(&manifest_path, manifest.to_string()).unwrap();
+    let session = start(workspace).await;
+    let route = "/api/specification-coverage?path=notes.txt";
+    let (status, graph) = get(&session, route).await;
+    assert_eq!(status, 200, "{graph}");
+    let first = &graph["decisions"][0];
+    assert_eq!(first["id"], "deadline");
+    assert_eq!(first["affected"], json!(["deadline", "requirement", "status"]));
+    let command = |current: &Value, action, request_id, revision: Option<&str>| json!({
+        "expected_head":current["head"],
+        "change":{
+            "request_id":request_id,"decision":current["id"],"fingerprint":current["fingerprint"],
+            "action":action,"rationale":"Reviewed the documented consequences.","revision":revision,
+        }
+    });
+    let ws_url = format!("{}/api/simple-window", session.base.replacen("http", "ws", 1));
+    let (mut window,_) = tokio_tungstenite::connect_async(&ws_url).await.unwrap();
+    assert!(window.next().await.unwrap().unwrap().to_text().unwrap().starts_with("opened:"));
+    let (mut other,_) = tokio_tungstenite::connect_async(&ws_url).await.unwrap();
+    assert_eq!(other.next().await.unwrap().unwrap().to_text().unwrap(), "already-open");
+
+    let (_, thread_list) = get(&session, "/api/reviews").await;
+    let forged = reqwest::Client::new().post(format!("{}/api/reviews",session.base)).json(&json!({
+        "scope":thread_list["scope"], "thread":null, "action":"comment", "body":"Self approved",
+        "target":{"kind":"specification-decision", "path":"notes.txt", "quote":"Keep one retry deadline",
+            "source_hash":format!("{:x}",Sha256::digest(notes)),"lines":[1,1],
+            "relationship":command(first,"approve","agent-forgery-0001",None)["change"]},
+    })).send().await.unwrap();
+    assert_eq!(forged.status(), 400, "the legacy review route must not admit the reserved receipt kind");
+
+    macro_rules! review {
+        ($command:expr) => {{
+            window.send(Message::Text(json!({"kind":"specification-decision","id":"fixture","decision":$command}).to_string().into())).await.unwrap();
+            let reply = window.next().await.unwrap().unwrap();
+            serde_json::from_str::<Value>(reply.to_text().unwrap()).unwrap()
+        }};
+    }
+    let unrelated = command(&graph["decisions"][1],"approve","review-unrelated-0001",None);
+    assert!(review!(unrelated)["result"]["event"].is_string());
+    let approval = command(first, "approve", "review-deadline-0001", None);
+    let receipt = review!(&approval);
+    assert!(receipt["result"]["event"].is_string(), "{receipt}");
+    assert_eq!(review!(&approval)["result"]["replayed"], true);
+    let stale_head = command(first, "defer", "review-deadline-0002", None);
+    assert!(review!(stale_head)["error"].is_string());
+
+    let (_, approved) = get(&session, route).await;
+    assert_eq!(approved["human_review"]["covered"], json!(["deadline","unrelated"]));
+    let current = approved["decisions"].as_array().unwrap().iter().find(|row| row["id"] == "deadline").unwrap();
+    assert_eq!(current["history"].as_array().unwrap().len(), 1);
+    let next = command(current, "revise", "review-deadline-0003", Some("Use two separately visible limits."));
+    assert!(review!(&next)["result"]["event"].is_string());
+    let (_, revised) = get(&session, route).await;
+    let current = &revised["decisions"][0];
+    assert_eq!(current["status"], "revision-requested");
+    assert_eq!(current["history"][0]["review"]["revision"], "Use two separately visible limits.");
+    assert!(review!(command(current,"approve","review-deadline-0004",None))["result"]["event"].is_string());
+
+    let (_, after) = get(&session, route).await;
+    let viewed = after["decisions"].as_array().unwrap().iter().find(|row| row["id"] == "deadline").unwrap();
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), notes);
+    #[cfg(unix)]
+    {
+        let original = std::fs::metadata(&path).unwrap().permissions();
+        let mut protected = original.clone();
+        protected.set_readonly(true);
+        std::fs::set_permissions(&path, protected).unwrap();
+        assert!(review!(command(viewed,"approve","review-deadline-0005",None))["error"].is_string());
+        std::fs::set_permissions(&path, original).unwrap();
+    }
+    std::fs::write(&path, notes.replace("when retries end", "when each retry begins")).unwrap();
+    assert!(review!(command(viewed,"approve","review-deadline-0006",None))["error"].is_string());
+    let (_, changed) = get(&session, route).await;
+    assert_eq!(changed["human_review"]["covered"], json!(["unrelated"]));
+    assert_eq!(changed["human_review"]["unknown"], json!(["deadline"]));
+    let decision = &changed["decisions"][0];
+    assert_eq!(decision["status"], "stale");
+    assert_eq!(decision["history"].as_array().unwrap().len(), 3);
+    assert!(review!(command(decision,"approve","review-deadline-0007",None))["error"].is_string());
+    assert!(review!(command(decision,"request-justification","review-deadline-0008",None))["result"]["event"].is_string());
+    let unrelated = changed["decisions"].as_array().unwrap().iter().find(|row| row["id"] == "unrelated").unwrap();
+    assert!(review!(command(unrelated,"defer","review-unrelated-0002",None))["result"]["event"].is_string());
+    let (_, deferred) = get(&session, route).await;
+    let unrelated = deferred["decisions"].as_array().unwrap().iter().find(|row| row["id"] == "unrelated").unwrap();
+    assert_eq!(unrelated["status"], "deferred");
+    assert!(review!(command(unrelated,"reject","review-unrelated-0003",None))["result"]["event"].is_string());
+    let (_, rejected) = get(&session, route).await;
+    let unrelated = rejected["decisions"].as_array().unwrap().iter().find(|row| row["id"] == "unrelated").unwrap();
+    assert_eq!(unrelated["status"], "rejected");
+    assert_eq!(rejected["human_review"]["covered"], json!([]));
+    assert_eq!(rejected["human_review"]["uncovered"], json!(["unrelated"]));
+    assert_eq!(std::fs::read_to_string(&manifest_path).unwrap(), manifest.to_string());
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn coverage_distinguishes_requested_and_unsolicited_behavior_after_passage_edits() {
     use serde_json::json;
     use sha2::{Digest, Sha256};

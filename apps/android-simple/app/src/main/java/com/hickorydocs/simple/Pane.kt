@@ -1727,8 +1727,19 @@ private data class SpecificationCoverageMetric(
     }
 }
 
+private data class CoverageDecision(
+    val id: String, val status: String, val fingerprint: String, val head: String?,
+    val eligible: Boolean, val anchorCurrent: Boolean, val affected: List<String>,
+    val impact: Int, val evidenceRisk: Boolean, val history: List<org.json.JSONObject>,
+) {
+    val label get() = status.replace('-', ' ')
+}
+
+private enum class CoverageMetricChoice { Requirements, Specification, Review }
+
 private data class SpecificationCoverageReading(
     val requirements: SpecificationCoverageMetric, val specification: SpecificationCoverageMetric,
+    val humanReview: SpecificationCoverageMetric?, val decisions: List<CoverageDecision>,
     val nodes: Map<String, SpecificationCoverageNode>, val edges: List<SpecificationCoverageEdge>,
 )
 
@@ -1768,7 +1779,20 @@ private fun specificationCoverage(raw: org.json.JSONObject): SpecificationCovera
         SpecificationCoverageEdge(edge.getString("from"), edge.getString("to"), edge.getString("relationship"),
             edge.getString("claim"), edge.getString("reason"), item.getString("anchor_state"))
     }
-    return SpecificationCoverageReading(metric("requirements"), metric("specification"), nodes, edges)
+    val decisions = raw.optJSONArray("decisions")?.let { rows ->
+        List(rows.length()) { index ->
+            val decision = rows.getJSONObject(index)
+            val artifacts = decision.getJSONArray("affected")
+            val history = decision.getJSONArray("history")
+            CoverageDecision(decision.getString("id"), decision.getString("status"), decision.getString("fingerprint"),
+                if (decision.isNull("head")) null else decision.getString("head"),
+                decision.getBoolean("eligible"), decision.getBoolean("anchor_current"),
+                List(artifacts.length(), artifacts::getString), decision.getInt("impact"),
+                decision.getBoolean("evidence_risk"), List(history.length(), history::getJSONObject))
+        }
+    }.orEmpty()
+    return SpecificationCoverageReading(metric("requirements"), metric("specification"),
+        if (raw.has("human_review")) metric("human_review") else null, decisions, nodes, edges)
 }
 
 // The optional popup can outlive a network reply. Admit attachment and
@@ -1783,7 +1807,7 @@ private fun specificationCoverage(raw: org.json.JSONObject): SpecificationCovera
     var owner by remember { mutableIntStateOf(0) }
     var reading by remember { mutableStateOf<SpecificationCoverageReading?>(null) }
     var notice by remember { mutableStateOf("") }
-    var specification by remember { mutableStateOf(false) }
+    var metricChoice by remember { mutableStateOf(CoverageMetricChoice.Requirements) }
     var selected by remember { mutableStateOf<String?>(null) }
     var page by remember { mutableIntStateOf(0) }
 
@@ -1836,6 +1860,28 @@ private fun specificationCoverage(raw: org.json.JSONObject): SpecificationCovera
         }
     }
 
+    fun record(decision: CoverageDecision, action: String, reason: String, proposal: String) {
+        val intent = owner
+        workspace.viewModelScope.launch {
+            if (!active(intent)) return@launch
+            val id = java.util.UUID.randomUUID().toString()
+            val change = org.json.JSONObject()
+                .put("request_id", id).put("decision", decision.id).put("fingerprint", decision.fingerprint)
+                .put("action", action).put("rationale", reason)
+                .put("revision", if (action == "revise") proposal else org.json.JSONObject.NULL)
+            val command = org.json.JSONObject().put("change", change)
+                .put("expected_head", decision.head ?: org.json.JSONObject.NULL)
+            try {
+                workspace.recordCoverageDecision(command, id)
+                if (active(intent)) owner++
+            } catch (error: kotlinx.coroutines.CancellationException) {
+                throw error
+            } catch (error: Exception) {
+                if (active(intent)) notice = error.message ?: "The decision review is unavailable."
+            }
+        }
+    }
+
     Box {
         if (ready) PaneStatusAction("Coverage", "Specification coverage") {
             owner++
@@ -1850,16 +1896,24 @@ private fun specificationCoverage(raw: org.json.JSONObject): SpecificationCovera
                 Text("Specification coverage", style = MaterialTheme.typography.titleSmall)
                 if (notice.isNotEmpty()) Text(notice)
                 reading?.let { graph ->
-                    FilterChip(selected = !specification,
-                        onClick = { specification = false; selected = null; page = 0 },
+                    FilterChip(selected = metricChoice == CoverageMetricChoice.Requirements,
+                        onClick = { metricChoice = CoverageMetricChoice.Requirements; selected = null; page = 0 },
                         label = { Text(graph.requirements.title("Requirements")) })
-                    FilterChip(selected = specification,
-                        onClick = { specification = true; selected = null; page = 0 },
+                    FilterChip(selected = metricChoice == CoverageMetricChoice.Specification,
+                        onClick = { metricChoice = CoverageMetricChoice.Specification; selected = null; page = 0 },
                         label = { Text(graph.specification.title("Specification")) })
+                    graph.humanReview?.let { review ->
+                        FilterChip(selected = metricChoice == CoverageMetricChoice.Review,
+                            onClick = { metricChoice = CoverageMetricChoice.Review; selected = null; page = 0 },
+                            label = { Text(review.title("Human review")) })
+                    }
                     val node = selected?.let(graph.nodes::get)
                     if (node == null) {
-                        val metric = if (specification) graph.specification else graph.requirements
-                        val rows = metric.rows
+                        val rows = when (metricChoice) {
+                            CoverageMetricChoice.Requirements -> graph.requirements.rows
+                            CoverageMetricChoice.Specification -> graph.specification.rows
+                            CoverageMetricChoice.Review -> graph.decisions.map { it.id to it.label }
+                        }
                         val start = page * 8
                         for ((id, state) in rows.drop(start).take(8)) {
                             TextButton(onClick = { selected = id }) { Text((graph.nodes[id]?.title ?: id) + " · " + state) }
@@ -1871,6 +1925,12 @@ private fun specificationCoverage(raw: org.json.JSONObject): SpecificationCovera
                     } else {
                         TextButton(onClick = { selected = null }) { Text("Back to coverage results") }
                         Text(node.title, style = MaterialTheme.typography.titleSmall)
+                        graph.decisions.firstOrNull { it.id == node.id }?.let { decision ->
+                            key(decision.id, decision.head, decision.fingerprint, owner) {
+                                CoverageDecisionReview(decision, graph.nodes, workspace.canRecordCoverageDecision,
+                                    open = ::open, record = { action, reason, proposal -> record(decision, action, reason, proposal) })
+                            }
+                        }
                         node.passage?.takeIf { node.anchorState == "current" }?.let { passage ->
                             TextButton(onClick = { open(passage) }) { Text("Open passage") }
                         }
@@ -1890,6 +1950,64 @@ private fun specificationCoverage(raw: org.json.JSONObject): SpecificationCovera
                     }
                 }
             }
+        }
+    }
+}
+
+
+@Composable private fun CoverageDecisionReview(
+    decision: CoverageDecision, nodes: Map<String, SpecificationCoverageNode>, canRecord: Boolean,
+    open: (CoveragePassage) -> Unit, record: (String, String, String) -> Unit,
+) {
+    var action by remember { mutableStateOf("request-justification") }
+    var reason by remember { mutableStateOf("") }
+    var proposal by remember { mutableStateOf("") }
+    var choosing by remember { mutableStateOf(false) }
+    var showHistory by remember { mutableStateOf(false) }
+    val actions = listOf("approve" to "Approve", "revise" to "Revise", "reject" to "Reject",
+        "request-justification" to "Request justification", "defer" to "Defer")
+    Text(decision.label + " · " + decision.impact + " affected artifacts",
+        modifier = Modifier.semantics { contentDescription = "Decision status " + decision.label })
+    Text(if (decision.evidenceRisk) "Some supporting evidence needs review." else "Connected evidence is current and explicit.")
+    Text("Affected artifacts", style = MaterialTheme.typography.titleSmall)
+    for (id in decision.affected.filter { it != decision.id }) {
+        val node = nodes[id] ?: continue
+        Text(node.title + " · " + node.anchorState)
+        val passage = node.passage
+        if (node.anchorState == "current" && passage != null) {
+            TextButton(onClick = { open(passage) }) { Text("Open " + node.title) }
+        }
+    }
+    if (canRecord) {
+        Box {
+            TextButton(onClick = { choosing = true }) { Text("Review action · " + actions.first { it.first == action }.second) }
+            DropdownMenu(expanded = choosing, onDismissRequest = { choosing = false }) {
+                for ((key, label) in actions) {
+                    val enabled = when (key) {
+                        "approve" -> decision.eligible
+                        "revise", "reject" -> decision.anchorCurrent
+                        else -> true
+                    }
+                    DropdownMenuItem(text = { Text(label) }, enabled = enabled,
+                        onClick = { action = key; choosing = false })
+                }
+            }
+        }
+        OutlinedTextField(reason, { reason = it.take(2_000) }, label = { Text("Review reason") })
+        if (action == "revise") {
+            OutlinedTextField(proposal, { proposal = it.take(2_000) }, label = { Text("Proposed decision") })
+        }
+        TextButton(onClick = { record(action, reason, proposal) },
+            enabled = reason.isNotBlank() && (action != "revise" || proposal.isNotBlank())) { Text("Record review") }
+    }
+    if (decision.history.isNotEmpty()) {
+        TextButton(onClick = { showHistory = !showHistory }) { Text("Decision review history") }
+        if (showHistory) for (item in decision.history) {
+            val review = item.getJSONObject("review")
+            val kind = review.getString("action")
+            Text(actions.find { it.first == kind }?.second ?: kind)
+            Text(review.getString("rationale"))
+            if (!review.isNull("revision")) Text(review.getString("revision"))
         }
     }
 }

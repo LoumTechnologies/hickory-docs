@@ -175,6 +175,30 @@ private struct NativeSpecificationCoverage: Decodable {
         }
     }
 
+    struct Decision: Decodable, Identifiable {
+        struct History: Decodable, Identifiable {
+            struct Entry: Decodable {
+                let action: String
+                let rationale: String
+                let revision: String?
+            }
+            let id: String
+            let review: Entry
+        }
+        let id: String
+        let status: String
+        let fingerprint: String
+        let head: String?
+        let eligible: Bool
+        let anchor_current: Bool
+        let affected: [String]
+        let impact: Int
+        let delegation: Int
+        let evidence_risk: Bool
+        let history: [History]
+        var label: String { status.replacingOccurrences(of: "-", with: " ") }
+    }
+
     let path: String
     let source_sha256: String
     let state: String
@@ -182,6 +206,8 @@ private struct NativeSpecificationCoverage: Decodable {
     let edges: [Edge]?
     let requirements: Metric?
     let specification: Metric?
+    let human_review: Metric?
+    let decisions: [Decision]?
 }
 
 private struct NativeSpecificationCoverageInspection: View {
@@ -194,7 +220,8 @@ private struct NativeSpecificationCoverageInspection: View {
     @State private var revision: UUID?
     @State private var owner: UUID?
     @State private var notice = ""
-    @State private var specification = false
+    private enum MetricChoice { case requirements, specification, review }
+    @State private var metricChoice = MetricChoice.requirements
     @State private var selected: String?
 
     private var ready: Bool {
@@ -221,12 +248,18 @@ private struct NativeSpecificationCoverageInspection: View {
                 } else {
                     if !notice.isEmpty { Text(notice) }
                     if let graph = reading, let requirements = graph.requirements, let implemented = graph.specification {
-                        metricPicker(requirements, implemented)
-                        let metric = specification ? implemented : requirements
+                        metricPicker(requirements, implemented, graph.human_review)
+                        let metric = metricChoice == .specification ? implemented : requirements
                         ScrollView {
                             LazyVStack(alignment: .leading, spacing: 8) {
                                 if let selected, let node = nodes[selected] {
                                     relationshipReading(node, graph: graph)
+                                } else if metricChoice == .review {
+                                    ForEach(graph.decisions ?? []) { decision in
+                                        Button((nodes[decision.id]?.node.title ?? decision.id) + " · " + decision.label) {
+                                            selected = decision.id
+                                        }
+                                    }
                                 } else {
                                     ForEach(metric.ids, id: \.self) { id in
                                         Button((nodes[id]?.node.title ?? id) + " · " + metric.state(id)) { selected = id }
@@ -247,14 +280,19 @@ private struct NativeSpecificationCoverageInspection: View {
     }
 
     private func metricPicker(
-        _ requirements: NativeSpecificationCoverage.Metric, _ implemented: NativeSpecificationCoverage.Metric
+        _ requirements: NativeSpecificationCoverage.Metric, _ implemented: NativeSpecificationCoverage.Metric,
+        _ reviewed: NativeSpecificationCoverage.Metric?
     ) -> some View {
         VStack(alignment: .leading, spacing: 4) {
-            Button(requirements.label("Requirements")) { specification = false; selected = nil }
-                .accessibilityAddTraits(specification ? [] : .isSelected)
-            Button(implemented.label("Specification")) { specification = true; selected = nil }
-                .accessibilityAddTraits(specification ? .isSelected : [])
+            metricButton(requirements.label("Requirements"), choice: .requirements)
+            metricButton(implemented.label("Specification"), choice: .specification)
+            if let reviewed { metricButton(reviewed.label("Human review"), choice: .review) }
         }
+    }
+
+    private func metricButton(_ label: String, choice: MetricChoice) -> some View {
+        Button(label) { metricChoice = choice; selected = nil }
+            .accessibilityAddTraits(metricChoice == choice ? .isSelected : [])
     }
 
     private func relationshipReading(
@@ -264,6 +302,12 @@ private struct NativeSpecificationCoverageInspection: View {
         return VStack(alignment: .leading, spacing: 8) {
             Button("Back to coverage results") { selected = nil }
             Text(node.node.title).font(.headline)
+            if let decision = graph.decisions?.first(where: { $0.id == node.id }) {
+                NativeCoverageDecisionReview(decision: decision, nodes: nodes, canRecord: workspace.canRecordCoverageDecision,
+                    onOpen: { anchor in Task { await open(anchor) } },
+                    onRecord: { action, reason, proposal in await record(decision, action, reason, proposal) })
+                    .id(decision.id + ":" + (decision.head ?? "") + ":" + decision.fingerprint)
+            }
             if node.anchor_state == "current", let anchor = node.node.anchor {
                 Button("Open passage") { Task { await open(anchor) } }
             }
@@ -288,15 +332,17 @@ private struct NativeSpecificationCoverageInspection: View {
             && buffer.sourceEditIdentity == revision && self.owner == owner
     }
 
-    private func inspect() async {
+    private func inspect(keepReading: Bool = false) async {
         guard ready, current(), let engine = workspace.engine else { return }
         let revision = buffer.sourceEditIdentity, owner = UUID()
         let path = buffer.file.path, source = buffer.text
         self.revision = revision
         self.owner = owner
-        reading = nil
-        nodes = [:]
-        selected = nil
+        if !keepReading {
+            reading = nil
+            nodes = [:]
+            selected = nil
+        }
         notice = "Reading coverage…"
         do {
             let result: NativeSpecificationCoverage = try await engine.request(
@@ -307,9 +353,31 @@ private struct NativeSpecificationCoverageInspection: View {
             guard exactUTF8(path, result.path), result.source_sha256 == hash else {
                 throw EngineError(message: "Coverage is unavailable for this source revision.")
             }
-            for node in result.nodes ?? [] { nodes[node.id] = node }
+            var currentNodes: [String: NativeSpecificationCoverage.Node] = [:]
+            for node in result.nodes ?? [] { currentNodes[node.id] = node }
+            nodes = currentNodes
             reading = result
             notice = result.state == "undeclared" ? "This workspace has no coverage declaration." : ""
+        } catch {
+            if active(revision, owner) { notice = error.localizedDescription }
+        }
+    }
+
+    private func record(_ decision: NativeSpecificationCoverage.Decision, _ action: NativeDecisionAction,
+                        _ reason: String, _ proposal: String) async {
+        guard let revision, let owner, active(revision, owner) else { return }
+        let request = UUID().uuidString
+        let command: [String: Any] = [
+            "expected_head": decision.head as Any? ?? NSNull(),
+            "change": [
+                "request_id": request, "decision": decision.id, "fingerprint": decision.fingerprint,
+                "action": action.rawValue, "rationale": reason,
+                "revision": action == .revise ? proposal as Any : NSNull(),
+            ],
+        ]
+        do {
+            try await workspace.recordCoverageDecision(command, request: request)
+            if active(revision, owner) { await inspect(keepReading: true) }
         } catch {
             if active(revision, owner) { notice = error.localizedDescription }
         }
@@ -334,6 +402,89 @@ private struct NativeSpecificationCoverageInspection: View {
             )
         } catch {
             if active(revision, owner) { notice = error.localizedDescription }
+        }
+    }
+}
+
+private enum NativeDecisionAction: String, CaseIterable, Identifiable {
+    case approve, revise, reject, requestJustification = "request-justification", deferReview = "defer"
+    var id: String { rawValue }
+    var label: String {
+        switch self {
+        case .approve: "Approve"
+        case .revise: "Revise"
+        case .reject: "Reject"
+        case .requestJustification: "Request justification"
+        case .deferReview: "Defer"
+        }
+    }
+}
+
+private struct NativeCoverageDecisionReview: View {
+    let decision: NativeSpecificationCoverage.Decision
+    let nodes: [String: NativeSpecificationCoverage.Node]
+    let canRecord: Bool
+    let onOpen: (NativeSpecificationCoverage.Anchor) -> Void
+    let onRecord: (NativeDecisionAction, String, String) async -> Void
+    @State private var action = NativeDecisionAction.requestJustification
+    @State private var reason = ""
+    @State private var proposal = ""
+    @State private var busy = false
+    @State private var reviewing = false
+
+    private func canChoose(_ choice: NativeDecisionAction) -> Bool {
+        if choice == .approve { return decision.eligible }
+        if choice == .revise || choice == .reject { return decision.anchor_current }
+        return true
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text(decision.label + " · " + String(decision.impact) + " affected artifacts")
+                .accessibilityLabel("Decision status " + decision.label)
+            Text(decision.evidence_risk ? "Some supporting evidence needs review." : "Connected evidence is current and explicit.")
+            if !reviewing {
+                if canRecord {
+                    Button("Review decision") { reviewing = true }
+                }
+                Text("Affected artifacts").font(.subheadline)
+                ForEach(decision.affected.filter { $0 != decision.id }, id: \.self) { id in
+                    if let item = nodes[id] {
+                        Text(item.node.title + " · " + item.anchor_state)
+                        if item.anchor_state == "current", let anchor = item.node.anchor {
+                            Button("Open " + item.node.title) { onOpen(anchor) }
+                        }
+                    }
+                }
+            } else {
+                Button("Back to affected artifacts") { reviewing = false }
+                Menu("Review action · " + action.label) {
+                    ForEach(NativeDecisionAction.allCases.filter(canChoose)) { choice in
+                        Button(choice.label) { action = choice }
+                    }
+                }
+                TextField("Review reason", text: $reason, axis: .vertical).textFieldStyle(.roundedBorder)
+                    .accessibilityLabel("Review reason")
+                if action == .revise {
+                    TextField("Proposed decision", text: $proposal, axis: .vertical).textFieldStyle(.roundedBorder)
+                        .accessibilityLabel("Proposed decision")
+                }
+                Button("Record review") {
+                    busy = true
+                    Task { await onRecord(action, reason, proposal); busy = false }
+                }
+                .disabled(busy || !canChoose(action) || reason.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                          || (action == .revise && proposal.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty))
+            }
+            if !decision.history.isEmpty {
+                DisclosureGroup("Decision review history") {
+                    ForEach(decision.history) { item in
+                        Text(NativeDecisionAction(rawValue: item.review.action)?.label ?? item.review.action).font(.subheadline)
+                        Text(item.review.rationale)
+                        if let revision = item.review.revision { Text(revision) }
+                    }
+                }
+            }
         }
     }
 }

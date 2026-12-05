@@ -92,23 +92,55 @@ alone.
 <storycode:copy id="f-ce0f0e119d3c-ws_handler">
 /// Only one Simple UI window can attach to this workspace. All host shells
 /// forwarding to this engine share the same semaphore. The socket owns its
-/// permit, so closing a tab, shell or connection releases it.
+/// permit, so closing a tab, shell or connection releases it. The existing
+/// exclusive connection also carries explicit decision review actions.
+/// Agent UI RPC and the general review HTTP route have no write authority here.
 pub async fn simple_window(State(state): State<LocalState>, upgrade: WebSocketUpgrade) -> Response {
-    upgrade.max_message_size(1024).on_upgrade(move |mut socket| async move {
-        let Ok(permit) = state.simple_window.try_acquire_owned() else {
+    upgrade.max_message_size(16 * 1024).on_upgrade(move |mut socket| async move {
+        let Ok(permit) = state.simple_window.clone().try_acquire_owned() else {
             let _ = socket.send(WsMessage::Text("already-open".into())).await;
             return;
         };
         let admission = format!("opened:{}", state.simple_window_epoch);
         if socket.send(WsMessage::Text(admission.into())).await.is_ok() {
             while let Some(Ok(message)) = socket.recv().await {
-                if matches!(message, WsMessage::Close(_)) {
-                    break;
+                match message {
+                    WsMessage::Close(_) => break,
+                    WsMessage::Text(text) => {
+                        if let Some(reply) = window_decision_reply(state.clone(), &text).await
+                            && socket.send(WsMessage::Text(reply.into())).await.is_err()
+                        {
+                            break;
+                        }
+                    }
+                    _ => {}
                 }
             }
         }
         drop(permit);
     })
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WindowDecisionEnvelope {
+    kind: String,
+    id: String,
+    decision: serde_json::Value,
+}
+
+async fn window_decision_reply(state: LocalState, text: &str) -> Option<String> {
+    let envelope: WindowDecisionEnvelope = serde_json::from_str(text).ok()?;
+    if envelope.kind != "specification-decision" || envelope.id.len() > 64 { return None; }
+    let result = match serde_json::from_value(envelope.decision) {
+        Ok(request) => super::specification_coverage::decision_command(state, request).await,
+        Err(_) => Err("The decision review request is malformed.".into()),
+    };
+    let reply = match result {
+        Ok(result) => serde_json::json!({"kind":envelope.kind,"id":envelope.id,"result":result}),
+        Err(error) => serde_json::json!({"kind":envelope.kind,"id":envelope.id,"error":error}),
+    };
+    Some(reply.to_string())
 }
 
 /// `WS /api/ws?doc=doc:<id>`, or `?doc=workspace` for the language channel
