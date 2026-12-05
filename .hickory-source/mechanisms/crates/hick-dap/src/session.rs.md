@@ -915,6 +915,10 @@ impl Session {
 <a id="f-3c41c22e0551-impl-Session"></a>
 ### `impl-Session`
 
+Install adapter-default exception filters before completing configuration.
+An explicit launch selection replaces those defaults, including an empty
+selection. Report active filters only after the adapter accepts them.
+
 A temporary run-to breakpoint and a live user replacement both replace complete
 adapter file sets. Hold one transition lock across reading the user's wishes,
 delivery, temporary-state installation and resume; stop cleanup uses the same
@@ -1161,12 +1165,13 @@ impl Session {
         let mut capabilities = Capabilities::from_initialize(&body);
         capabilities.force_step_over = !attached;
         capabilities.force_run_to = !attached;
-        let exception_filters = body.get("exceptionBreakpointFilters").and_then(Value::as_array)
+        let default_exception_filters = body.get("exceptionBreakpointFilters").and_then(Value::as_array)
             .filter(|filters| !filters.is_empty())
             .map(|filters| filters.iter()
                 .filter(|filter| filter.get("default").and_then(Value::as_bool) == Some(true))
                 .filter_map(|filter| filter.get("filter").and_then(Value::as_str).map(str::to_owned))
-                .collect());
+                .collect::<Vec<_>>())
+            .filter(|filters| !filters.is_empty());
 
         let mut launch_args = json!({
             "program": launch.program.to_string_lossy(),
@@ -1378,7 +1383,7 @@ impl Session {
             desired: tokio::sync::Mutex::new(Vec::new()),
             running_to: tokio::sync::Mutex::new(None),
             breakpoint_transition: tokio::sync::Mutex::new(()),
-            exception_filters: tokio::sync::Mutex::new(exception_filters),
+            exception_filters: tokio::sync::Mutex::new(None),
             stops: tokio::sync::Mutex::new(stops),
             exit,
         };
@@ -1392,9 +1397,9 @@ impl Session {
                     .await?;
             }
         }
-        // Restore the confirmed selection before configurationDone can release execution.
-        // Some([]) explicitly clears the adapter defaults.
-        if let Some(filters) = &launch.exception_filters {
+        // Confirm the requested selection or adapter defaults before releasing execution.
+        // Some([]) explicitly clears the defaults.
+        if let Some(filters) = launch.exception_filters.as_ref().or(default_exception_filters.as_ref()) {
             session.set_exception_breakpoints(filters).await?;
         }
         if !launch.function_breakpoints.is_empty() {
@@ -2114,6 +2119,9 @@ fn merge(base: &mut Value, extra: &Value) {
 <a id="debug-source-admission-tests"></a>
 ### Exercise source admission without starting a provider
 
+The opt-in .NET launch witness runs the same caught exception with an active
+filter and with the selection cleared, then checks for a stop or clean exit.
+
 The disassembly decoder checks required display fields and rejects responses
 that exceed the requested window. The owned-process witness also verifies the
 DAP request and confirms the opaque handle comes from the stopped stack.
@@ -2213,6 +2221,53 @@ mod source_admission_tests {
         app.kill().await.unwrap();
         if let Some(discover) = hick_plugins::process_discovery("csharp") {
             assert!(discover(Some(pid)).unwrap().is_empty());
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "requires a .NET 10 SDK and netcoredbg on PATH"]
+    async fn managed_launch_applies_exception_filters_before_user_code() {
+        let root = tempfile::tempdir().unwrap();
+        let source = root.path().join("Program.cs");
+        std::fs::write(&source, r#"
+try {
+    throw new System.InvalidOperationException("launch filter witness");
+} catch (System.InvalidOperationException) {
+    System.Console.WriteLine("caught");
+}
+"#).unwrap();
+        std::fs::write(root.path().join("App.csproj"),
+            r#"<Project Sdk="Microsoft.NET.Sdk"><PropertyGroup><OutputType>Exe</OutputType><TargetFramework>net10.0</TargetFramework></PropertyGroup></Project>"#).unwrap();
+        let build = tokio::process::Command::new("dotnet").args(["build", "--nologo"])
+            .current_dir(root.path()).output().await.unwrap();
+        assert!(build.status.success(), "{}", String::from_utf8_lossy(&build.stdout));
+        let adapter = crate::adapter_for_language("csharp", root.path()).unwrap();
+        for filters in [vec!["all".to_owned()], vec![]] {
+            let expect_exception = !filters.is_empty();
+            let launch = Launch {
+                adapter: adapter.command.clone(),
+                transport: adapter.transport.clone(),
+                adapter_extra: adapter.launch_extra.clone(),
+                multi_session: adapter.multi_session,
+                program: root.path().join("bin/Debug/net10.0/App.dll"),
+                cwd: root.path().to_owned(),
+                extra: json!({}),
+                function_breakpoints: Vec::new(),
+                exception_filters: Some(filters.clone()),
+            };
+            let (session, _) = Session::start_with_sources(
+                launch, Arc::new(Mapping::identity(&source)), &[], &[],
+            ).await.unwrap();
+            assert_eq!(session.active_exception_filters().await, filters);
+            let stopped = tokio::time::timeout(std::time::Duration::from_secs(10), session.wait_until_stop())
+                .await.expect("adapter reports a stop or clean exit").unwrap();
+            if expect_exception {
+                assert_eq!(stopped.unwrap().reason, "exception");
+            } else {
+                assert!(stopped.is_none(), "cleared filters should let the caught exception run");
+                assert_eq!(session.exit().and_then(|exit| exit.code), Some(0));
+            }
+            session.shutdown().await;
         }
     }
 

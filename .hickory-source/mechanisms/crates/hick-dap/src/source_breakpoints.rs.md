@@ -576,7 +576,7 @@ while True:
             output.write(json.dumps(request['arguments']['breakpoints'], separators=(',', ':')) + '\n')
         respond(request)
     elif command == 'configurationDone':
-        assert trace.with_suffix('.exceptions').read_text().splitlines() == ['[]']
+        assert trace.with_suffix('.exceptions').read_text().splitlines() in (['[]'], ['["raised"]'])
         respond(request)
     elif command == 'setExceptionBreakpoints':
         with trace.with_suffix('.exceptions').open('a') as output:
@@ -681,7 +681,7 @@ while True:
             Session::start(
                 Launch {
                     function_breakpoints: Vec::new(),
-                    exception_filters: Some(Vec::new()),
+                    exception_filters: (!replace_root).then(Vec::new),
                     transport: crate::Transport::Stdio,
                     multi_session: false,
                     adapter_extra: json!({}),
@@ -884,7 +884,8 @@ while True:
         session.set_function_breakpoints(&["Module.First".into()]).await.unwrap();
         assert_eq!(function_trace().lines().last(), Some(r#"[{"name":"Module.First"}]"#));
         assert!(session.set_function_breakpoints(&["Module.First".into(), "Module.First".into()]).await.is_err());
-        assert!(session.active_exception_filters().await.is_empty());
+        let initial = if replace_root { vec!["raised"] } else { Vec::new() };
+        assert_eq!(session.active_exception_filters().await, initial);
         assert!(session.set_exception_breakpoints(&["unknown".into()]).await.is_err());
         session.set_exception_breakpoints(&["raised".into()]).await.unwrap();
         assert_eq!(session.active_exception_filters().await, ["raised"]);
@@ -903,7 +904,7 @@ while True:
         assert!(!session.breakpoint_suppression_active());
         assert_eq!(
             std::fs::read_to_string(trace.with_extension("exceptions")).unwrap().lines().collect::<Vec<_>>(),
-            vec!["[]", r#"["raised"]"#, "[]", r#"["uncaught"]"#]
+            vec![if replace_root { r#"["raised"]"# } else { "[]" }, r#"["raised"]"#, "[]", r#"["uncaught"]"#]
         );
 
         let stack = session.stack(1).await.unwrap();
