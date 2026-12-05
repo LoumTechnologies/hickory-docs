@@ -41,6 +41,7 @@ pub static PLUGIN: Plugin = Plugin {
             read_restore: |_| Some(go_vendored_packages),
             restore_command: go_download,
             check_updates: Some(go_check_updates),
+            update_report: None,
             shared_versions: None,
             edit: |path| (!is_go_workspace(path)).then_some(edit_go_requirement),
         },

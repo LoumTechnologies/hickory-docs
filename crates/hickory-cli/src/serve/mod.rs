@@ -711,6 +711,7 @@ pub(crate) fn router(state: LocalState) -> Router {
         .route("/project-packages", get(api::project_packages))
         .route("/project-packages/restore", post(api::restore_project_packages))
         .route("/project-packages/check-updates", post(api::check_project_package_updates))
+        .route("/project-packages/update-report", post(api::read_project_package_updates))
         .route("/project-packages/plan", post(api::plan_project_packages))
         .route("/files/op", post(files_ops::file_op))
         .route("/pick-folder", post(shell::pick_folder))

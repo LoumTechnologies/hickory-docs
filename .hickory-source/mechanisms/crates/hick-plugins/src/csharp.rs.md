@@ -60,6 +60,10 @@ pub static PLUGIN: Plugin = Plugin {
             read_restore: |path| (!is_central_package_file(path)).then_some(restored_packages),
             restore_command: package_restore_command,
             check_updates: Some(package_updates_command),
+            update_report: Some(PackageUpdateReportProvider {
+                command: package_update_report_command,
+                parse: read_package_update_report,
+            }),
             shared_versions: Some(central_package_file),
             edit: |_| Some(edit_package_reference),
         },
@@ -581,6 +585,58 @@ fn package_updates_command(_: &Path, path: &Path, _: &str)
 {
     if is_central_package_file(path) { return Ok(None); }
     restore_with_manifest(path, &["dotnet", "package", "list", "--outdated", "--no-restore", "--project"]).map(Some)
+}
+
+fn package_update_report_command(root: &Path, path: &Path, source: &str)
+    -> anyhow::Result<Option<ManifestCommand>>
+{
+    Ok(package_updates_command(root, path, source)?.map(|mut command| {
+        command.argv.extend(["--format", "json", "--output-version", "1"].map(str::to_owned));
+        command.env.push(("DOTNET_NOLOGO".into(), "1".into()));
+        command
+    }))
+}
+
+fn read_package_update_report(project: &Path, bytes: &[u8]) -> anyhow::Result<Vec<PackageUpdate>> {
+    #[derive(serde::Deserialize)]
+    struct Report {
+        version: u32,
+        projects: Vec<Project>,
+    }
+    #[derive(serde::Deserialize)]
+    struct Project {
+        path: std::path::PathBuf,
+        #[serde(default)]
+        frameworks: Vec<Framework>,
+    }
+    #[derive(serde::Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Framework {
+        framework: String,
+        #[serde(default)]
+        top_level_packages: Vec<Package>,
+    }
+    #[derive(serde::Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Package {
+        id: String,
+        resolved_version: String,
+        latest_version: String,
+    }
+    let report: Report = serde_json::from_slice(bytes)?;
+    anyhow::ensure!(report.version == 1, "Unsupported NuGet update report version");
+    let [listed] = report.projects.as_slice() else {
+        anyhow::bail!("Expected a NuGet update report for exactly one project");
+    };
+    anyhow::ensure!(listed.path == project || listed.path.is_absolute()
+        && listed.path.canonicalize().is_ok_and(|reported| reported == project),
+        "NuGet reported a different project");
+    Ok(listed.frameworks.iter().flat_map(|framework| framework.top_level_packages.iter().map(|package| PackageUpdate {
+        name: package.id.clone(),
+        resolved: package.resolved_version.clone(),
+        latest: package.latest_version.clone(),
+        target: framework.framework.clone(),
+    })).collect())
 }
 
 fn package_element(path: &std::path::Path) -> &'static str {
@@ -1234,6 +1290,23 @@ mod source_scope_tests {
         std::fs::write(project, "<Project> </Project>").unwrap();
         assert!(crate::project_package_restore(&root, manifest, &reading.manifest_hash).is_err());
         assert!(crate::project_package_check_updates(&root, manifest, &reading.manifest_hash).is_err());
+    }
+
+    #[test]
+    fn nuget_update_report_keeps_frameworks_and_requires_the_selected_project() {
+        let project = std::path::Path::new("My App.csproj");
+        let rows = super::read_package_update_report(project, br#"{
+          "version":1, "projects":[{"path":"My App.csproj","frameworks":[
+            {"framework":"net10.0","topLevelPackages":[{"id":"Fixture","resolvedVersion":"1.0","latestVersion":"2.0"}]},
+            {"framework":"net9.0","topLevelPackages":[{"id":"Fixture","resolvedVersion":"1.1","latestVersion":"2.0"}]}
+          ]}]
+        }"#).unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!((&*rows[0].name, &*rows[0].target, &*rows[0].resolved, &*rows[0].latest),
+            ("Fixture", "net10.0", "1.0", "2.0"));
+        assert_eq!(rows[1].target, "net9.0");
+        assert!(super::read_package_update_report(project, br#"{"version":1,"projects":[{"path":"My App.csproj"}]}"#).unwrap().is_empty());
+        assert!(super::read_package_update_report(project, br#"{"version":1,"projects":[{"path":"Other.csproj"}]}"#).is_err());
     }
 
     #[test]

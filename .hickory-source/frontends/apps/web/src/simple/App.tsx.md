@@ -1280,6 +1280,7 @@ type ProjectReading = {
   manifest_hash?: string;
   can_restore?: boolean;
   can_check_updates?: boolean;
+  can_read_updates?: boolean;
   can_build?: boolean;
   can_rebuild?: boolean;
   can_clean?: boolean;
@@ -1405,6 +1406,8 @@ export function RestorePackages({ reading }: { reading: RestoreReading }) {
   </details>;
 }
 
+type PackageUpdate = {name: string; resolved: string; latest: string; target: string};
+
 function ProjectFileReading({ file, kind, actions, open }: {
   file: FileNode;
   kind: "projects" | "packages";
@@ -1418,6 +1421,8 @@ function ProjectFileReading({ file, kind, actions, open }: {
   const restorePending = useRef(false);
   const [restoring, setRestoring] = useState(false);
   const [restoreError, setRestoreError] = useState("");
+  const [packageUpdates, setPackageUpdates] = useState<PackageUpdate[] | null>(null);
+  const [checkingUpdates, setCheckingUpdates] = useState(false);
   const [packageName, setPackageName] = useState("");
   const [packageVersion, setPackageVersion] = useState("");
   const [planning, setPlanning] = useState(false);
@@ -1438,6 +1443,7 @@ function ProjectFileReading({ file, kind, actions, open }: {
     setReading(null);
     setError("");
     setRestoreError("");
+    setPackageUpdates(null);
     setPackageName("");
     setPackageVersion("");
     setBuildChoice("");
@@ -1455,19 +1461,31 @@ function ProjectFileReading({ file, kind, actions, open }: {
     }
   }
 
-  async function startManifestCommand(result: ProjectReading, action: "build" | "rebuild" | "clean" | "restore" | "check-updates") {
+  async function startManifestCommand(result: ProjectReading, action: "build" | "rebuild" | "clean" | "restore" | "check-updates" | "update-report") {
     const popover = panel.current;
     const choice = sequence.current;
     if (!popover?.matches(":popover-open") || !actions.current() || !actions.saved(file.path)
       || !result.manifest_hash || restorePending.current || (action === "rebuild" && !result.can_rebuild)
       || (action === "clean" && !result.can_clean)
-      || (action === "check-updates" && !result.can_check_updates)) return;
+      || (action === "check-updates" && !result.can_check_updates)
+      || (action === "update-report" && !result.can_read_updates)) return;
     restorePending.current = true;
     setRestoring(true);
     setRestoreError("");
     const current = () => panel.current === popover && popover.matches(":popover-open")
       && choice === sequence.current && actions.current();
     try {
+      if (action === "update-report") {
+        setCheckingUpdates(true);
+        setPackageUpdates(null);
+        const report = await request<{workspace_id: string; updates: PackageUpdate[]}>("POST", "/api/project-packages/update-report", {
+          manifest: file.path, workspace_id: actions.workspace, manifest_hash: result.manifest_hash,
+        });
+        if (current() && actions.saved(file.path) && report.workspace_id === actions.workspace) {
+          setPackageUpdates(report.updates);
+        }
+        return;
+      }
       const projectCommand = action !== "restore" && action !== "check-updates";
       const route = projectCommand ? "/api/project-members/build" : `/api/project-packages/${action}`;
       const terminal = await request<{ id: string; title: string }>("POST", route, {
@@ -1487,14 +1505,15 @@ function ProjectFileReading({ file, kind, actions, open }: {
     } finally {
       restorePending.current = false;
       setRestoring(false);
+      setCheckingUpdates(false);
     }
   }
 
-  async function reviewPackage(result: ProjectReading, kind: "set" | "remove") {
+  async function reviewPackage(result: ProjectReading, kind: "set" | "remove", update?: {name: string; version: string}) {
     const popover = panel.current;
     const choice = sequence.current;
-    const name = packageName.trim();
-    const version = packageVersion.trim();
+    const name = (update?.name ?? packageName).trim();
+    const version = (update?.version ?? packageVersion).trim();
     if (!popover?.matches(":popover-open") || !actions.current() || !actions.saved(file.path)
       || !result.manifest_hash || !name || (kind === "set" && !version) || restorePending.current) return;
     restorePending.current = true;
@@ -1553,7 +1572,24 @@ function ProjectFileReading({ file, kind, actions, open }: {
           onClick={() => void startManifestCommand(result, "restore")}>Restore packages</button>}
         {result.can_check_updates && <button type="button" disabled={restoring || planning || !actions.saved(file.path)}
           title={actions.saved(file.path) ? undefined : "Save the project before checking for updates"}
-          onClick={() => void startManifestCommand(result, "check-updates")}>Check for package updates</button>}
+          onClick={() => void startManifestCommand(result, "check-updates")}>{result.can_read_updates ? "Check in Terminal" : "Check for package updates"}</button>}
+        {result.can_read_updates && <button type="button" disabled={restoring || planning || !actions.saved(file.path)}
+          onClick={() => void startManifestCommand(result, "update-report")}>Check for package updates</button>}
+        {checkingUpdates && <p role="status">Checking package updates…</p>}
+        {packageUpdates && actions.saved(file.path) && <section aria-label="Package updates">
+          {packageUpdates.length === 0 ? <p>No package updates reported.</p> : <ul>{packageUpdates.map((update, index) => {
+            const declarations = packages.filter(item => item.name.toLowerCase() === update.name.toLowerCase());
+            const declaration = declarations.length === 1 && declarations[0].conditions.length === 0 ? declarations[0] : undefined;
+            return <li key={index}>
+              <strong>{update.name}</strong> {update.resolved} → {update.latest} · {update.target}
+              {result.can_edit && !result.shared_versions && declaration && <button type="button"
+                disabled={restoring || planning}
+                onClick={() => void reviewPackage(result, "set", {name: declaration.name, version: update.latest})}>
+                Review {update.name} {update.latest}
+              </button>}
+            </li>;
+          })}</ul>}
+        </section>}
         {result.can_edit && <details>
           <summary>Edit package references</summary>
           <label>Package ID <input value={packageName} onChange={event => setPackageName(event.target.value)} disabled={planning} /></label>

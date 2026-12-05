@@ -68,6 +68,7 @@ pub static PLUGIN: Plugin = Plugin {
             read_restore: |_| Some(npm_locked_packages),
             restore_command: npm_restore_command,
             check_updates: Some(npm_check_updates),
+            update_report: None,
             shared_versions: None,
             edit: |_| Some(edit_npm_dependency),
         },

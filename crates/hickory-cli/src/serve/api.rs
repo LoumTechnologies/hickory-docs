@@ -610,7 +610,7 @@ pub async fn project_packages(
     let (workspace, inventory) = inspect_project_manifest(state, query, hick_plugins::project_packages).await?;
     Ok(Json(json!({
         "workspace_id": workspace, "packages": inventory.packages, "restore": inventory.restore,
-        "manifest_hash": inventory.manifest_hash, "can_restore": inventory.can_restore, "can_check_updates": inventory.can_check_updates, "can_edit": inventory.can_edit,
+        "manifest_hash": inventory.manifest_hash, "can_restore": inventory.can_restore, "can_check_updates": inventory.can_check_updates, "can_read_updates": inventory.can_read_updates, "can_edit": inventory.can_edit,
         "shared_versions": inventory.shared_versions,
     })))
 }
@@ -666,6 +666,61 @@ pub async fn check_project_package_updates(
     Json(request): Json<GuardedManifestCommand>,
 ) -> ApiResult<Json<Value>> {
     start_manifest_command(state, request, "Check for package updates", hick_plugins::project_package_check_updates)
+}
+
+pub async fn read_project_package_updates(
+    State(state): State<LocalState>,
+    Json(request): Json<GuardedManifestCommand>,
+) -> ApiResult<Json<Value>> {
+    let root = state.index.root().to_path_buf();
+    let workspace = state.resource_root.check(&root).map_err(ApiError::conflict)?;
+    if !state.folder_open || workspace != request.workspace_id {
+        return Err(ApiError::conflict("The workspace changed. Reopen Packages."));
+    }
+    hick_lang::validate_project_path(&request.manifest).map_err(ApiError::bad_request)?;
+    let manifest = std::path::Path::new(&request.manifest);
+    let plan = || hick_plugins::project_package_update_report(&root, manifest, &request.manifest_hash)
+        .map_err(|error| ApiError::conflict(format!("{error:#}")));
+    let (command, parse) = plan()?;
+    if state.resource_root.check(&root).map_err(ApiError::conflict)? != workspace {
+        return Err(ApiError::conflict("The workspace changed before checking package updates."));
+    }
+    let output = tokio::time::timeout(std::time::Duration::from_secs(90), run_package_update_report(command))
+        .await.map_err(|_| ApiError::unprocessable("The update check timed out. Check the package feed and retry."))?
+        .map_err(|error| ApiError::unprocessable(format!("{error:#}")))?;
+    if state.resource_root.check(&root).map_err(ApiError::conflict)? != workspace {
+        return Err(ApiError::conflict("The workspace changed during the update check."));
+    }
+    plan()?;
+    let project = root.canonicalize().map_err(|error| ApiError::conflict(error.to_string()))?.join(manifest);
+    let updates = parse(&project, &output).map_err(|error| ApiError::unprocessable(format!("{error:#}")))?;
+    Ok(Json(json!({ "workspace_id": workspace, "updates": updates })))
+}
+
+async fn run_package_update_report(plan: hick_plugins::ManifestCommand) -> anyhow::Result<Vec<u8>> {
+    use anyhow::Context;
+    use std::process::Stdio;
+    use tokio::io::AsyncReadExt;
+    async fn read_pipe(pipe: impl tokio::io::AsyncRead + Unpin, limit: u64) -> anyhow::Result<Vec<u8>> {
+        let mut bytes = Vec::new();
+        pipe.take(limit + 1).read_to_end(&mut bytes).await?;
+        anyhow::ensure!(bytes.len() as u64 <= limit, "Package update report exceeded the output limit");
+        Ok(bytes)
+    }
+    let (program, arguments) = plan.argv.split_first().context("Missing package update command")?;
+    let mut child = tokio::process::Command::new(program).args(arguments).current_dir(plan.cwd).envs(plan.env)
+        .stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true).spawn()
+        .context("Could not start the package manager")?;
+    let stdout = child.stdout.take().context("Missing package report output")?;
+    let stderr = child.stderr.take().context("Missing package report errors")?;
+    let (output, errors, status) = tokio::try_join!(
+        read_pipe(stdout, 2 * 1024 * 1024),
+        read_pipe(stderr, 64 * 1024),
+        async { Ok::<_, anyhow::Error>(child.wait().await?) },
+    )?;
+    anyhow::ensure!(status.success(), "Package update check failed: {}",
+        String::from_utf8_lossy(&errors).trim().chars().take(1000).collect::<String>());
+    Ok(output)
 }
 
 #[derive(serde::Deserialize)]
