@@ -313,6 +313,37 @@ end)
 
 #[tokio::test]
 #[ignore = "requires Go on PATH"]
+async fn go_workspace_coverage_reuses_saved_member_patterns_outside_workfile_directory() {
+    let fixture = tempfile::tempdir().unwrap();
+    let root = fixture.path().canonicalize().unwrap();
+    std::fs::create_dir(root.join("work")).unwrap();
+    std::fs::write(root.join("work/go.work"), "go 1.22\nuse (\n ../first\n \"../second space\"\n)\n").unwrap();
+    for (directory, package) in [("first", "first"), ("second space", "second"), ("outside", "outside")] {
+        let dir = root.join(directory);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("go.mod"), format!("module example.org/{package}\n\ngo 1.22\n")).unwrap();
+        std::fs::write(dir.join("app.go"), "package app\nfunc value() int { return 42 }\n").unwrap();
+        std::fs::write(dir.join("app_test.go"),
+            "package app\nimport \"testing\"\nfunc TestValue(t *testing.T) { if value() != 42 { t.Fail() } }\n").unwrap();
+    }
+    let invoke = |action| dispatch(&root, req(json!({"action":action,"path":"work/go.work","language":"go"})));
+    let listing = invoke("discover").await.unwrap();
+    let cases = listing["tests"].as_array().unwrap();
+    assert_eq!(cases.len(), 2, "{listing}");
+    assert!(cases.iter().any(|case| case["path"] == "first/app_test.go"), "{listing}");
+    assert!(cases.iter().any(|case| case["path"] == "second space/app_test.go"), "{listing}");
+    let started = invoke("run").await.unwrap();
+    let run = finished(&root, started["id"].as_str().unwrap()).await;
+    assert_eq!(run["status"], "completed", "{run}");
+    assert_eq!(run["identity"]["scope"], "work/go.work");
+    assert_eq!(run["identity"]["configuration"], "go-coverprofile:workspace:set:block-starts");
+    assert_eq!(run["tests"].as_array().unwrap().len(), 2, "{run}");
+    let files = run["evidence"]["report"]["files"].as_object().unwrap();
+    assert_eq!(files.keys().map(String::as_str).collect::<Vec<_>>(), ["first/app.go", "second space/app.go"]);
+}
+
+#[tokio::test]
+#[ignore = "requires Go on PATH"]
 async fn go_module_coverage_binds_same_name_cases_and_reports_to_each_package() {
     let fixture = tempfile::tempdir().unwrap();
     let root = fixture.path().canonicalize().unwrap();

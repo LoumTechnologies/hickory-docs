@@ -450,12 +450,12 @@ pub(super) struct GoPackageFiles {
 
 impl GoPackageFiles {
     // go list emits consecutive JSON objects for a package pattern.
-    pub(super) fn module(metadata: &str, project: &Path) -> Result<BTreeMap<String, Self>> {
+    pub(super) fn selected(metadata: &str, module_dirs: &[PathBuf]) -> Result<BTreeMap<String, Self>> {
         let mut packages = BTreeMap::new();
         for row in serde_json::Deserializer::from_str(metadata).into_iter::<Self>() {
             let row = row?;
-            ensure!(row.dir.starts_with(project) && row.dir.canonicalize()? == row.dir
-                && !row.import_path.is_empty(), "Go package inventory escaped the selected module");
+            ensure!(module_dirs.iter().any(|dir| row.dir.starts_with(dir)) && row.dir.canonicalize()? == row.dir
+                && !row.import_path.is_empty(), "Go package inventory escaped the selected modules");
             ensure!(packages.len() < 4096, "Go module coverage exceeded 4096 packages");
             ensure!(packages.insert(row.import_path.clone(), row).is_none(), "Duplicate Go package import path");
         }
@@ -497,16 +497,16 @@ impl GoPackageFiles {
 /// declaration among the ordinary files selected for that package build.
 pub(super) fn bind_go_declarations(
     root: &Path, project: &Path, hashes: &BTreeMap<String, String>,
-    output: &str, metadata: &str, module: bool, tests: &mut [TestResult],
+    output: &str, metadata: &str, scope: Option<&commands::GoCoverageScope<'_>>, tests: &mut [TestResult],
 ) -> Result<()> {
-    let packages = if module {
-        GoPackageFiles::module(metadata, project)?
+    let packages = if let Some(scope) = scope {
+        GoPackageFiles::selected(metadata, &scope.module_dirs)?
     } else {
         let name = go_package(output)?;
         BTreeMap::from([(name.clone(), GoPackageFiles::checked(metadata, project, &name)?)])
     };
     for (package, files) in packages {
-        let prefix = if module { format!("{package}::") } else { String::new() };
+        let prefix = if scope.is_some() { format!("{package}::") } else { String::new() };
         let declarations = files.declarations(root, hashes)?;
         bind_go_package_tests(&prefix, &declarations, tests);
     }

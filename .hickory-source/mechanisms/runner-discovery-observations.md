@@ -195,18 +195,19 @@ async fn observe(root:&Path,project:&Path,language:&str,manifest:Option<&str>,sc
     ensure!(same_file::Handle::from_file(held.try_clone()?)?==same_file::Handle::from_path(project)?,"Discovery directory changed");
     let metadata = config(project)?;
     let before = snapshot(root)?;
-    let native = manifest.map(|path| validate_coverage_manifest(root, path, &before)).transpose()?
-        .map(|(_, command)| command);
-    let mtp = uses_vstest_coverlet(language) && native.as_ref().is_some_and(|plan| uses_mtp_runner(&plan.argv));
+    let native = manifest.map(|path| validate_coverage_manifest(root, path, &before)).transpose()?;
+    let mtp = uses_vstest_coverlet(language) && native.as_ref().is_some_and(|(_, plan)| uses_mtp_runner(&plan.argv));
     scope.check(root).map_err(anyhow::Error::msg)?;
-    let go_module = language == "go" && manifest.is_some();
+    let go_scope = native.as_ref().filter(|_| language == "go")
+        .map(|(inventory, plan)| commands::GoCoverageScope::checked(root, project, inventory, plan, &before))
+        .transpose()?;
     let mut go_files = None;
     let (mut tests, output, kind) = if mtp {
         if vstest_locations == VstestLocations::Only {
             (Vec::new(), String::new(), "runner")
         } else {
             let artifacts = commands::PrivateArtifacts::new()?;
-            let mut command = native.context("Missing Microsoft Testing Platform command")?.argv;
+            let mut command = native.as_ref().context("Missing Microsoft Testing Platform command")?.1.argv.clone();
             command.extend(["--list-tests".into(), "--max-parallel-test-modules".into(), "1".into()]);
             if let Some(selectors) = selectors {
                 command.extend(["--filter".into(), commands::vstest_filter(selectors),
@@ -258,18 +259,16 @@ async fn observe(root:&Path,project:&Path,language:&str,manifest:Option<&str>,sc
         (results::discover_bats(root, project, &before, &metadata)?, String::new(), "source")
     } else {
         let mut command = commands::discovery(root, project, language)?;
-        if let Some(native) = native {
+        if let Some((_, native)) = &native {
             if language == "python" {
                 // Keep the configured interpreter and -c selection from Projects Test.
-                command.splice(..3, native.argv);
+                command.splice(..3, native.argv.iter().cloned());
             } else if language == "rust" {
                 ensure!(native.cwd == project, "The saved Cargo workspace directory changed");
-                command = native.argv;
+                command = native.argv.clone();
                 command.extend(["--".into(), "--list".into()]);
-            } else if go_module {
-                ensure!(native.cwd == project && native.argv.last().is_some_and(|arg| arg == "./..."),
-                    "The saved Go module selection changed");
-                *command.last_mut().context("Missing Go package selector")? = "./...".into();
+            } else if let Some(scope) = &go_scope {
+                scope.apply(&mut command);
             } else if uses_vstest_coverlet(language) {
                 let path = root.join(manifest.context("Missing .NET manifest")?);
                 command.insert(2, path.to_str().context(".NET manifest path must be UTF-8")?.into());
@@ -282,14 +281,14 @@ async fn observe(root:&Path,project:&Path,language:&str,manifest:Option<&str>,sc
         let mut artifacts=commands::PrivateArtifacts::new()?;
         if language=="python" {command.extend(["-o".into(),format!("cache_dir={}",artifacts.path().join("pytest-cache").display())]);}
         if language == "go" {
-            go_files = runner::go_test_metadata(project, &held, Some(artifacts.path()), go_module).await;
+            go_files = runner::go_test_metadata(project, &held, Some(artifacts.path()), go_scope.as_ref()).await;
             scope.check(root).map_err(anyhow::Error::msg)?;
             artifacts.check()?;
         }
-        let output = runner::execute_held_with_go_scope(&command, project, None, &held, Some(artifacts.path()), go_module).await?;
+        let output = runner::execute_held_with_go_scope(&command, project, None, &held, Some(artifacts.path()), go_scope.as_ref()).await?;
         ensure!(output.code == Some(0), "Discovery failed: {}", output.text);
         artifacts.check()?;
-        let mut tests = if go_module {
+        let mut tests = if go_scope.is_some() {
             results::discover_go(&output.text, &metadata, true)
         } else {
             results::discover(language, &output.text, &metadata)
@@ -323,7 +322,7 @@ async fn observe(root:&Path,project:&Path,language:&str,manifest:Option<&str>,sc
             results::bind_pytest_declarations(root, &before, &mut tests);
         }
         if let Some(metadata) = &go_files
-            && let Err(error) = results::bind_go_declarations(root, project, &before, &output, metadata, go_module, &mut tests)
+            && let Err(error) = results::bind_go_declarations(root, project, &before, &output, metadata, go_scope.as_ref(), &mut tests)
         {
             tracing::debug!(%error, "Go discovery declaration links unavailable");
         }

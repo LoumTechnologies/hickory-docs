@@ -194,7 +194,7 @@ async fn prepare_go(
             Ok::<_, anyhow::Error>(observed.text)
         }
     };
-    let listing = execute(commands::go_test_files(false)).await?;
+    let listing = execute(commands::go_test_files(None)).await?;
     let current_package = results::GoPackageFiles::checked(&listing, project, &package)?;
     if sources_changed {
         let declarations = current_package.declarations(root, &current.identity.source_hashes)?;

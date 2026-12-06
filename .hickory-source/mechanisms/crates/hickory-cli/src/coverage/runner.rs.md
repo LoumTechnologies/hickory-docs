@@ -144,32 +144,32 @@ pub(crate) async fn execute(
 pub(crate) async fn execute_collector_first(
     argv: &[String], cwd: &Path, stop: oneshot::Receiver<()>,
 ) -> Result<Output> {
-    execute_process(argv, cwd, Some(stop), None, None, true, false, false).await
+    execute_process(argv, cwd, Some(stop), None, None, true, false, None).await
 }
 
 pub(super) async fn execute_held(argv:&[String],cwd:&Path,stop:Option<oneshot::Receiver<()>>,held:Option<&std::fs::File>,artifacts:Option<&Path>)->Result<Output>{
-    execute_process(argv, cwd, stop, held, artifacts, false, false, false).await
+    execute_process(argv, cwd, stop, held, artifacts, false, false, None).await
 }
 
 pub(crate) async fn execute_report_export(argv: &[String], cwd: &Path) -> Result<Output> {
-    execute_process(argv, cwd, None, None, None, false, true, false).await
+    execute_process(argv, cwd, None, None, None, false, true, None).await
 }
 
 pub(super) async fn execute_held_with_go_scope(
     argv: &[String], cwd: &Path, stop: Option<oneshot::Receiver<()>>,
-    held: &std::fs::File, artifacts: Option<&Path>, module: bool,
+    held: &std::fs::File, artifacts: Option<&Path>, scope: Option<&commands::GoCoverageScope<'_>>,
 ) -> Result<Output> {
-    execute_process(argv, cwd, stop, Some(held), artifacts, false, false, module).await
+    execute_process(argv, cwd, stop, Some(held), artifacts, false, false, scope.map(|scope| scope.workfile)).await
 }
 
 async fn execute_process(
     argv: &[String], cwd: &Path, stop: Option<oneshot::Receiver<()>>,
     held: Option<&std::fs::File>, artifacts: Option<&Path>, interrupt_collector_first: bool, report_stdout: bool,
-    isolated_go_module: bool,
+    go_workfile: Option<&str>,
 ) -> Result<Output> {
     ensure!(!argv.is_empty(), "Empty collector command");
     let mut cmd = tokio::process::Command::new(&argv[0]);
-    if isolated_go_module { cmd.env("GOWORK", "off"); }
+    if let Some(workfile) = go_workfile { cmd.env("GOWORK", workfile); }
     if artifacts.is_some()&&Path::new(&argv[0]).file_name().is_some_and(|name|name=="dotnet"){cmd.env("DOTNET_CLI_UI_LANGUAGE","en-US");}
     cmd.args(&argv[1..])
         .current_dir(cwd)
@@ -303,9 +303,9 @@ was captured by the run. External or uncaptured frames remain in the
 diagnostic output. The same mapping pass handles test and coverage locations.
 
 <storycode:copy id="f-6da46651825b-collect">
-pub(super) async fn go_test_metadata(project: &Path, held: &std::fs::File, artifacts: Option<&Path>, module: bool) -> Option<String> {
-    let argv = commands::go_test_files(module);
-    tokio::time::timeout(Duration::from_secs(5), execute_held_with_go_scope(&argv, project, None, held, artifacts, module))
+pub(super) async fn go_test_metadata(project: &Path, held: &std::fs::File, artifacts: Option<&Path>, scope: Option<&commands::GoCoverageScope<'_>>) -> Option<String> {
+    let argv = commands::go_test_files(scope);
+    tokio::time::timeout(Duration::from_secs(5), execute_held_with_go_scope(&argv, project, None, held, artifacts, scope))
         .await.ok().and_then(Result::ok).filter(|output| output.code == Some(0)).map(|output| output.text)
 }
 
@@ -335,16 +335,20 @@ async fn collect(
     scope.check(root).map_err(anyhow::Error::msg)?;
     // File links are optional evidence. Metadata lookup must not hold up
     // the test runner if the package listing is unavailable.
-    let go_module = record.language == "go" && record.manifest.is_some();
+    let go_native = record.manifest.as_deref().filter(|_| record.language == "go")
+        .map(|manifest| validate_coverage_manifest(root, manifest, &record.identity.source_hashes)).transpose()?;
+    let go_scope = go_native.as_ref().map(|(inventory, native)| {
+        commands::GoCoverageScope::checked(root, project, inventory, native, &record.identity.source_hashes)
+    }).transpose()?;
     let go_files = if record.mode == "automated" && record.language == "go" {
-        go_test_metadata(project, held, artifact_path, go_module).await
+        go_test_metadata(project, held, artifact_path, go_scope.as_ref()).await
     } else {
         None
     };
     scope.check(root).map_err(anyhow::Error::msg)?;
     if record.mode=="automated"{ensure!(snapshot(root)?==record.identity.source_hashes,"Saved source changed before collector execution; refresh and retry");}
     if let Some(artifacts) = &plan.artifacts { artifacts.check()?; }
-    let output = execute_held_with_go_scope(&plan.argv, project, Some(stop), held, artifact_path, go_module).await?;
+    let output = execute_held_with_go_scope(&plan.argv, project, Some(stop), held, artifact_path, go_scope.as_ref()).await?;
     record.output = output.text;
     record.exit_code = output.code;
     if !plan.finish.is_empty() {
@@ -395,7 +399,7 @@ async fn collect(
         }
         if let Some(metadata) = &go_files
             && scope.check(root).is_ok()
-            && let Err(error) = results::bind_go_declarations(root, project, &record.identity.source_hashes, &record.output, metadata, go_module, &mut tests)
+            && let Err(error) = results::bind_go_declarations(root, project, &record.identity.source_hashes, &record.output, metadata, go_scope.as_ref(), &mut tests)
         {
             tracing::debug!(%error, "Go test declaration links unavailable");
         }
@@ -417,9 +421,9 @@ async fn collect(
                 attribution: "group".into(),
             })
         } else {
-            let packages = if go_module {
-                let listing = go_files.as_deref().context("Go module package inventory unavailable")?;
-                Some(results::GoPackageFiles::module(listing, project)?)
+            let packages = if let Some(scope) = &go_scope {
+                let listing = go_files.as_deref().context("Go package inventory unavailable")?;
+                Some(results::GoPackageFiles::selected(listing, &scope.module_dirs)?)
             } else {
                 None
             };

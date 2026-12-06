@@ -112,9 +112,40 @@ fn python(root: &Path, project: &Path) -> String {
 ### `discovery`
 
 <storycode:copy id="f-024ef726fd84-discovery">
-pub(super) fn go_test_files(module: bool) -> Vec<String> {
-    let packages = if module { "./..." } else { "." };
-    strings(&["go", "list", "-find", "-overlay=", "-json=Dir,ImportPath,GoFiles,CgoFiles,TestGoFiles,XTestGoFiles", packages])
+pub(super) struct GoCoverageScope<'a> {
+    pub workfile: &'a str,
+    pub patterns: &'a [String],
+    pub module_dirs: Vec<PathBuf>,
+}
+
+impl<'a> GoCoverageScope<'a> {
+    pub(super) fn checked(
+        root: &Path, project: &Path, inventory: &hick_plugins::ProjectMembership,
+        native: &'a hick_plugins::ManifestCommand, hashes: &BTreeMap<String, String>,
+    ) -> Result<Self> {
+        ensure!(native.cwd == project, "The saved Go coverage directory changed");
+        let prefix = ["go", "test", "-count=1"].map(str::to_owned);
+        let patterns = native.argv.strip_prefix(prefix.as_slice())
+            .filter(|patterns| !patterns.is_empty()).context("Missing saved Go package patterns")?;
+        let workfile = native.env.iter().find(|(key, _)| key == "GOWORK")
+            .map(|(_, value)| value.as_str()).context("Missing saved Go workspace selection")?;
+        let module_dirs = inventory.members.iter().map(|member| {
+            ensure!(hashes.contains_key(member), "Go module manifest is outside the saved coverage snapshot: {member}");
+            Ok(root.join(member).parent().context("Missing Go module directory")?.to_owned())
+        }).collect::<Result<Vec<_>>>()?;
+        Ok(Self { workfile, patterns, module_dirs })
+    }
+
+    pub(super) fn apply(&self, argv: &mut Vec<String>) {
+        argv.pop();
+        argv.extend_from_slice(self.patterns);
+    }
+}
+
+pub(super) fn go_test_files(scope: Option<&GoCoverageScope<'_>>) -> Vec<String> {
+    let mut argv = strings(&["go", "list", "-find", "-overlay=", "-json=Dir,ImportPath,GoFiles,CgoFiles,TestGoFiles,XTestGoFiles", "."]);
+    if let Some(scope) = scope { scope.apply(&mut argv); }
+    argv
 }
 pub(super) fn discovery(root: &Path, project: &Path, language: &str) -> Result<Vec<String>> {
     Ok(match language {
@@ -401,7 +432,7 @@ pub(super) fn automated(
         }
     }
     if let Some(manifest) = record.manifest.as_deref() {
-        let (_, native) = validate_coverage_manifest(root, manifest, &record.identity.source_hashes)?;
+        let (inventory, native) = validate_coverage_manifest(root, manifest, &record.identity.source_hashes)?;
         if record.language == "python" {
             // Reuse the project's interpreter and explicit config before adding coverage flags.
             version[0] = native.argv[0].clone();
@@ -417,9 +448,8 @@ pub(super) fn automated(
             }
             argv.splice(3..3, flags);
         } else if record.language == "go" {
-            ensure!(native.cwd == project && native.argv.last().is_some_and(|arg| arg == "./..."),
-                "The saved Go module selection changed");
-            *argv.last_mut().context("Missing Go package selector")? = "./...".into();
+            GoCoverageScope::checked(root, project, &inventory, &native, &record.identity.source_hashes)?
+                .apply(&mut argv);
         } else if uses_vstest_coverlet(&record.language) {
             let path = root.join(manifest);
             let path = path.to_str().context(".NET manifest path must be UTF-8")?;
@@ -443,10 +473,10 @@ pub(super) fn automated(
     record.identity.collector = collector.into();
     // Exclude selectors and output paths: these change the contributing group, not instrumentation.
     record.identity.configuration = if collector == "go-coverprofile" {
-        if record.manifest.is_some() {
-            "go-coverprofile:module:set:block-starts".into()
-        } else {
-            "go-coverprofile:package:set:block-starts".into()
+        match record.manifest.as_deref().and_then(|path| Path::new(path).file_name().and_then(|name| name.to_str())) {
+            Some("go.work") => "go-coverprofile:workspace:set:block-starts".into(),
+            Some("go.mod") => "go-coverprofile:module:set:block-starts".into(),
+            _ => "go-coverprofile:package:set:block-starts".into(),
         }
     } else {
         format!("{collector}:default-project-config:branch-requested")

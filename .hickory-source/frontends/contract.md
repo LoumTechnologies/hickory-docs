@@ -170,8 +170,10 @@ hooks keep their configured Test action. Lua `.busted` Projects Test and
 coverage run in the configuration’s directory. Go `go.mod` coverage discovers
 and measures packages in the selected module, with Go workspace mode disabled
 as in Projects Test. It uses Go’s package inventory to resolve report paths
-and keeps same-name cases in different packages distinct. Failed-only Go
-replay is available from package runs.
+and keeps same-name cases in different packages distinct. Go `go.work`
+coverage runs the saved workspace member patterns with that workfile.
+Members can sit beside the workfile directory within the open folder.
+Failed-only Go replay is available from package runs.
 Opening from a .NET manifest keeps the requested test scope even in a folder
 with multiple projects. A retained run records the manifest
 separately from its working directory. Failed-only replay uses the same

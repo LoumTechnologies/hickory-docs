@@ -26,9 +26,11 @@ Projects Test uses the same checked package patterns as Build. A workfile
 sets `GOWORK` to the selected saved file and passes each member as its own
 pattern. Selecting a module uses its standalone context. Passing `-count=1`
 runs the tests again even when Go has cached a previous successful result. The
-coverage action for `go.mod` preserves this standalone module scope. Go lists
-the packages and files selected for the build so duplicate test names and
-profile filenames can be bound to the right saved sources.
+coverage action for `go.mod` preserves that standalone module scope. For
+`go.work`, coverage reuses Projects Test's explicit workfile and package
+patterns. Go lists the files selected for the build so profile filenames can
+be bound to the right saved sources, including members outside the workfile
+directory but inside the open folder.
 Default Analyze sends the same package patterns to Go vet. Formatting
 runs gofmt in diff mode on saved workspace or module files. For each hunk,
 Problems points to the first changed line in the original source. The existing parser
@@ -73,7 +75,7 @@ pub static PLUGIN: Plugin = Plugin {
     interfaces: &[
         Interface::TestCoverage(CoverageProvider::GoCoverprofile),
         Interface::ProjectCoverage {
-            language: |path, _| (path.file_name()?.to_str()? == "go.mod").then_some("go"),
+            language: |path, _| matches!(path.file_name()?.to_str()?, "go.mod" | "go.work").then_some("go"),
             scope: ProjectCoverageScope::Manifest,
             requires_test: true,
         },
