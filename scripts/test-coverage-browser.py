@@ -481,6 +481,50 @@ def check_pytest_discovery(driver, fixture, root, path, source, size):
     print("PASS: pytest outcomes and timing differences link to authored test source")
 
 
+def prepare_dotnet_profile(root):
+    path = "Workload.md"
+    code = """using System;
+class App {
+    [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]
+    static double Hot() {
+        double result = 0;
+        for (int i = 0; i < 10000; i++) result += Math.Sqrt(i);
+        return result;
+    }
+    static void Main(string[] args) {
+        if (args.Length != 2 || args[0] != "--scenario" || args[1] != "heavy {run}") Environment.Exit(42);
+        var watch = System.Diagnostics.Stopwatch.StartNew();
+        double result = 0;
+        while (watch.ElapsedMilliseconds < 700) result += Hot();
+        Console.WriteLine(result);
+    }
+}
+"""
+    source = f'# Managed workload\n<hick:file path="Program.cs">\n{code}</hick:file>\n'
+    (root/path).write_text(source)
+    (root/"Program.cs").write_text(code)
+    (root/"App.csproj").write_text(
+        '<Project Sdk="Microsoft.NET.Sdk"><PropertyGroup>'
+        '<OutputType>Exe</OutputType><TargetFramework>net10.0</TargetFramework>'
+        '</PropertyGroup></Project>'
+    )
+    return path, source
+
+
+def check_dotnet_profile(driver, root, path, source, size):
+    arguments = ["--scenario", "heavy {run}"]
+    driver.act("performance-open", project="App.csproj")
+    report = driver.act("performance-capture-dotnet", project="App.csproj", arguments=arguments)
+    argv = report["environment"]["launch"]["argv"]
+    assert argv[-2:] == arguments, argv
+    assert argv[-3].endswith("/bin/Release/net10.0/App.dll"), argv
+    assert driver.act("editor-is-retained", path=path)
+    assert driver.act("editor-size", path=path) == size
+    assert driver.act("construction-source", path=path) == source
+    assert (root/path).read_text() == source
+    print("PASS: C# project profiling preserves argument boundaries, Release selection, and editor state")
+
+
 def prepare_profile_source(root, live):
     path = "Workload.md"
     code = "def hot():\n    return 1\nfor _ in range(3):\n    hot()\n"
@@ -544,9 +588,12 @@ def main():
         dotnet_solution = "--dotnet-solution" in sys.argv
         dotnet_mixed = "--dotnet-mixed" in sys.argv
         pytest = "--pytest" in sys.argv
+        dotnet_profile = "--profile-dotnet" in sys.argv
         live_profile = "--profile-python" in sys.argv
         profile_source = live_profile or "--profile-source" in sys.argv
-        if profile_source:
+        if dotnet_profile:
+            path, source = prepare_dotnet_profile(root)
+        elif profile_source:
             path, source = prepare_profile_source(root, live_profile)
         elif pytest:
             path, source = prepare_pytest_coverage(root)
@@ -577,6 +624,9 @@ def main():
             engine=fixture.start([os.environ.get("HICKORY_SIMPLE_TEST_ENGINE",str(ROOT/"target/source-edit-focus/debug/examples/engine_client")),str(root),"window",ui],env=environment);processes.append(engine);backend=fixture.origin(engine)
             vite=fixture.start(["node","node_modules/vite/bin/vite.js","--config","vite.simple.config.ts","--host","127.0.0.1","--port",str(port),"--strictPort"],cwd=ROOT/"apps/web",env={**environment,"HICKORY_API_ORIGIN":backend});processes.append(vite)
             driver=fixture.BrowserDriver(fixture.origin(vite)+"/simple.html");driver.act("open",path=path);driver.act("remember-editor",path=path);size=driver.act("editor-size",path=path)
+            if dotnet_profile:
+                check_dotnet_profile(driver, root, path, source, size)
+                return
             if profile_source:
                 check_profile_source(driver, fixture, root, path, source, size, live_profile)
                 return

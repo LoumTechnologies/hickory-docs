@@ -1539,7 +1539,9 @@ try {
           break;
         }
         case "performance-open": {
-          if (request.via === "search") {
+          if (request.project) {
+            await page.getByRole("button", { name: `Profile ${request.project}`, exact: true }).click();
+          } else if (request.via === "search") {
             await menu("Edit", "Search Everywhere");
             const search = page.getByRole("dialog", { name: "Search Everywhere", exact: true });
             await search.getByRole("combobox", { name: "Search scope", exact: true }).selectOption("action");
@@ -1565,6 +1567,36 @@ try {
           await panel.getByLabel("Original identity JSON (optional)", {exact:true}).fill(JSON.stringify(request.identity));
           await panel.getByRole("button", {name:"Import profile",exact:true}).click();
           await panel.getByRole("heading", {name:"recorded-fixture · completed · current source",exact:true}).waitFor();
+          break;
+        }
+        case "performance-capture-dotnet": {
+          const panel = page.getByRole("dialog", { name: "Performance profiles", exact: true });
+          await panel.locator("summary").filter({ hasText: "Saved Python and native apps or test workloads" }).click();
+          await expect(panel.getByLabel("Native collector profile", { exact: true }))
+            .toHaveValue(`.NET sampling: ${request.project}`);
+          await panel.getByRole("combobox", { name: /Profiling build configuration/ }).selectOption("Release");
+          await panel.getByLabel("Application arguments (one per line)", { exact: true }).fill(request.arguments.join("\n"));
+          await panel.getByRole("button", { name: "Run profiler profile", exact: true }).click();
+          const terminal = panel.getByRole("heading", { name: /dotnet-trace · (completed|partial|unavailable|interrupted) ·/ })
+            .or(panel.getByRole("alert")).first();
+          await terminal.waitFor({ timeout: 60_000 });
+          await expect(terminal).toHaveText("dotnet-trace · completed · current source");
+          const scope = panel.getByRole("combobox", { name: /Measured thread \/ profile scope/ });
+          await panel.getByLabel("Filter functions or source", { exact: true }).fill("App.Hot");
+          const row = panel.getByRole("row").filter({ has: page.getByRole("button", { name: /App\.Hot/ }) });
+          for (let index = 0; index < await scope.locator("option").count(); index++) {
+            await scope.selectOption(String(index));
+            if (await row.count()) break;
+          }
+          await expect(row.first().getByRole("cell", { name: "unavailable / unavailable", exact: true })).toBeVisible();
+          await expect(row.first().getByRole("button")).toBeDisabled();
+          const inclusiveWeight = Number(await row.first().getByRole("cell").nth(2).innerText());
+          expect(inclusiveWeight).toBeGreaterThan(0);
+
+          const evidence = panel.locator("details").filter({ has: page.getByText("Environment, source identity and original evidence", { exact: true }) });
+          await evidence.locator("summary").click();
+          value = JSON.parse(await evidence.locator("pre").first().innerText());
+          await panel.getByRole("button", { name: "Close", exact: true }).click();
           break;
         }
         case "performance-capture-python": {
