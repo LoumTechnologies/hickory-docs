@@ -64,7 +64,7 @@ pub(crate) struct Admission {
 
 A previous plan grants no execution. Reuse saved-run selection and saved-source checks, then ask the language provider for a read-only launch plan. Missing providers remain unavailable instead of falling back to ordinary file Debug.
 
-For Rust and .NET, find the nearest manifest in the captured compiler tree.
+For Rust, Go and .NET, find the nearest manifest in the captured compiler tree.
 Require one ordinary file in the owning directory and remember its digest
 without materializing anything. The runtime checks the scratch copy before and
 after compilation. A saved physical project continues to use its source-side
@@ -85,8 +85,10 @@ fn constructed_test_manifest(
         .map_err(|_| "Constructed test target escaped its compiler root")?;
     let mut dir = relative.parent().ok_or("Constructed test target has no parent")?;
     let extension = hick_plugins::dotnet_project_extension(language);
-    let name = if language == "rust" { "Cargo.toml".into() } else {
-        format!("*.{}", extension.ok_or("No constructed test manifest rule for this language")?)
+    let name = match language {
+        "rust" => "Cargo.toml".into(),
+        "go" => "go.mod".into(),
+        _ => format!("*.{}", extension.ok_or("No constructed test manifest rule for this language")?),
     };
     let paths: Vec<&str> = if let Some(tree) = &state.selected_project {
         tree.entries().keys().map(String::as_str).collect()
@@ -97,7 +99,7 @@ fn constructed_test_manifest(
         let mut matches = paths.iter().copied().filter(|text| {
             let path = Path::new(text);
             path.parent() == Some(dir) && match language {
-                "rust" => path.file_name().is_some_and(|candidate| candidate == name.as_str()),
+                "rust" | "go" => path.file_name().is_some_and(|candidate| candidate == name.as_str()),
                 _ => path.extension().and_then(|value| value.to_str()) == extension,
             }
         });
@@ -164,7 +166,9 @@ pub(crate) fn admit(root: &Path, request: &RunRequest) -> ApiResult<Admission> {
     let mut runtime_sources = checked_sources.clone();
     let source_uri = crate::launch_profiles::inventory::workspace_source_uri(&scan.input_path)
         .map_err(ApiError::bad_request)?;
-    let constructed_manifest = if candidate.language == "rust" || hick_plugins::dotnet_project_extension(&candidate.language).is_some() {
+    let constructed_manifest = if matches!(candidate.language.as_str(), "rust" | "go")
+        || hick_plugins::dotnet_project_extension(&candidate.language).is_some()
+    {
         scan.debug_state.as_ref().map(|(state, entry)| {
             constructed_test_manifest(&root, &candidate.target.path, state, entry, &candidate.language)
         })
@@ -190,6 +194,7 @@ pub(crate) fn admit(root: &Path, request: &RunRequest) -> ApiResult<Admission> {
         use hick_plugins::testing::{JvmTestDriver, TestDebugPreparation};
         let manifest = match &plan.preparation {
             Some(TestDebugPreparation::RustCargo { .. }) => Some((plan.cwd.join("Cargo.toml"), true)),
+            Some(TestDebugPreparation::GoPackage { manifest, .. }) => Some((manifest.clone(), true)),
             Some(TestDebugPreparation::DotnetVSTest { project }) => Some((project.clone(), false)),
             Some(TestDebugPreparation::Jvm { driver: JvmTestDriver::Maven { pom, wrapper_inputs }, .. }) => {
                 for path in wrapper_inputs.iter().flatten() {

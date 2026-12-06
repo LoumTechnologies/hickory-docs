@@ -151,6 +151,7 @@ pub type DebugPlanner = fn(&Path, &Path, &str,Option<&Path>) -> Result<TestDebug
 #[derive(Debug)]
 pub enum TestDebugPreparation {
     RustCargo { filter: String },
+    GoPackage { manifest: PathBuf, name: String },
     DotnetVSTest { project: PathBuf },
     Jvm { driver: JvmTestDriver, command: TestCommand, source_root: PathBuf },
 }

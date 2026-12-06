@@ -63,7 +63,7 @@ pub static PLUGIN: Plugin = Plugin {
             target: crate::typed_client::emit::Target::Go,
         },
         Interface::TestRunner {
-            debug: None,
+            debug: Some(test_debug_command),
             plan: test_command,
             detect: Some(crate::testing::candidates::go),
             scope: crate::testing::Scope::Package,
@@ -90,6 +90,11 @@ pub static PLUGIN: Plugin = Plugin {
 </storycode:copy>
 <a id="f-9b16480d1289-test_command"></a>
 ### `test_command`
+
+Run and Debug both use the test package directory. Debug also returns the
+owning module and the exact name for compiler verification. In a literate
+workspace the manifest comes from the captured construction, where the Go
+file and its module can be inspected before materialization.
 
 <storycode:copy id="f-9b16480d1289-test_command">
 fn test_command(
@@ -123,6 +128,44 @@ fn test_command(
         title,
         cwd: dir,
         argv,
+    })
+}
+
+fn test_debug_command(
+    root: &std::path::Path,
+    file: &std::path::Path,
+    name: &str,
+    manifest: Option<&std::path::Path>,
+) -> Result<crate::testing::TestDebugCommand, String> {
+    use crate::testing::{TestDebugCommand, TestDebugPreparation, nearest};
+    let cwd = file.parent().filter(|directory| directory.starts_with(root))
+        .ok_or("Choose a Go test source inside the workspace")?;
+    let suffix = name.strip_prefix("Test").ok_or("Choose a named Go test declaration")?;
+    if !file.file_name().and_then(|file| file.to_str()).is_some_and(|file| file.ends_with("_test.go"))
+        || !suffix.bytes().next().is_some_and(|first| !first.is_ascii_lowercase())
+        || !suffix.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+    {
+        return Err("Choose a nameable Go test in a _test.go file".into());
+    }
+    let manifest = match manifest {
+        Some(manifest) if manifest.file_name().is_some_and(|file| file == "go.mod")
+            && manifest.parent().is_some_and(|directory| directory.starts_with(root) && cwd.starts_with(directory)) =>
+            manifest.to_owned(),
+        Some(_) => return Err("The admitted go.mod does not own this test package".into()),
+        None => {
+            let directory = nearest(root, file, "go.mod").ok_or("No go.mod owns this test package")?;
+            let manifest = directory.join("go.mod");
+            crate::read_project_manifest(root, &manifest).map_err(|error| format!("{error:#}"))?;
+            manifest
+        }
+    };
+    Ok(TestDebugCommand {
+        title: format!("Debug Go test: {name}"),
+        cwd: cwd.to_owned(),
+        program: file.to_owned(),
+        launch: serde_json::json!({"mode": "exec", "args": ["-test.run", format!("^{name}$"), "-test.count=1"]}),
+        framework: "go-test",
+        preparation: Some(TestDebugPreparation::GoPackage { manifest, name: name.to_owned() }),
     })
 }
 </storycode:copy>

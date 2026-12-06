@@ -70,6 +70,12 @@ The live Maven and Gradle witnesses continue from passing and failing
 methods and check the build summary and runner's process exit. A worker
 can exit cleanly while the build tool reports a failed assertion.
 
+For Go, compile the package into a private test binary without executing it.
+Resolve the package with Go's build configuration, then inspect the compiled
+symbols so an external test with the same name cannot widen the selection.
+Delve launches only the verified binary and receives the existing source
+mapping, including when the package came from a literate construction.
+
 <ui:copy id="test-debug-session-launch">
 pub(crate) async fn start_test_with_sources(
     registry: &Registry,
@@ -141,6 +147,17 @@ pub(crate) async fn start_test_with_sources(
     } else {
         None
     };
+    if let Some(hick_plugins::testing::TestDebugPreparation::GoPackage { manifest, name }) = &plan.preparation {
+        let (admitted, _) = launch.runtime_manifest.as_ref().context("Missing admitted go.mod")?;
+        anyhow::ensure!(root.join(admitted) == *manifest, "The owning go.mod changed after admission");
+        if scratch.is_none() {
+            scratch = Some(tempfile::tempdir()?);
+        }
+        plan.program = prepare_go_test_binary(
+            &plan.cwd, &program, manifest, name, &launch.target_hash,
+            scratch.as_ref().unwrap().path(), on_build,
+        ).await?;
+    }
     let prepared_artifact =
         if let Some(hick_plugins::testing::TestDebugPreparation::RustCargo { filter }) =
             plan.preparation.take()
@@ -225,6 +242,58 @@ pub(crate) async fn start_test_with_sources(
     }
     let (session, statuses) = registry.start_runtime(runtime, mapping, &[], sources).await?;
     registry.register(session, scratch, statuses).await
+}
+
+async fn prepare_go_test_binary(
+    cwd: &Path,
+    source: &Path,
+    manifest: &Path,
+    name: &str,
+    expected_hash: &str,
+    scratch: &Path,
+    on_build: &mut (dyn FnMut(BuildOutput) + Send),
+) -> Result<PathBuf> {
+    let source_current = || -> Result<()> {
+        anyhow::ensure!(crate::serve::source_tests::digest(&std::fs::read(source)?) == expected_hash,
+            "The Go test source changed during preparation");
+        Ok(())
+    };
+    source_current()?;
+    let mut list = tokio::process::Command::new("go");
+    list.current_dir(cwd).args(["list", "-overlay=", "-json", "."]);
+    let (metadata, _) = test_preparation_output(list).await.context("Resolving the Go test package")?;
+    let package: serde_json::Value = serde_json::from_slice(&metadata)?;
+    anyhow::ensure!(
+        package.pointer("/Module/GoMod").and_then(serde_json::Value::as_str).map(Path::new) == Some(manifest),
+        "Go resolved the test package to a different module"
+    );
+    let import_path = package["ImportPath"].as_str().context("Missing Go test package import path")?;
+    let filename = source.file_name().and_then(|file| file.to_str()).context("Non-UTF-8 Go test filename")?;
+    anyhow::ensure!(["TestGoFiles", "XTestGoFiles"].iter().any(|key| {
+        package[*key].as_array().is_some_and(|files| files.iter().any(|file| file == filename))
+    }), "Go excluded the selected file from this test build");
+
+    let binary = scratch.join(if cfg!(windows) { "hick-go-test.exe" } else { "hick-go-test" });
+    on_build(BuildOutput::Note("Compiling the selected Go test package".into()));
+    let mut build = tokio::process::Command::new("go");
+    build.current_dir(cwd).args(["test", "-c", "-overlay=", "-trimpath=false", "-gcflags=all=-N -l", "-o"])
+        .arg(&binary).arg(".");
+    let (_, stderr) = test_preparation_output(build).await.context("Compiling the selected Go test package")?;
+    for line in String::from_utf8_lossy(&stderr).lines() {
+        on_build(BuildOutput::Err(line.to_owned()));
+    }
+    source_current()?;
+    let symbol = format!(r"^(?:{}|{}_test)\.{}$", regex::escape(import_path), regex::escape(import_path), name);
+    let mut objdump = tokio::process::Command::new("go");
+    objdump.current_dir(cwd).args(["tool", "objdump", "-s", &symbol]).arg(&binary);
+    let (listing, _) = test_preparation_output(objdump).await.context("Checking the compiled Go test identity")?;
+    let listing = std::str::from_utf8(&listing)?;
+    let mut declarations = listing.lines().filter_map(|line| {
+        line.strip_prefix("TEXT ")?.split_once("(SB) ").map(|(_, path)| Path::new(path))
+    });
+    anyhow::ensure!(declarations.next() == Some(source) && declarations.next().is_none(),
+        "The Go binary does not contain one unambiguous test at the selected source");
+    Ok(binary)
 }
 #[cfg(unix)]
 async fn start_jvm_test(
@@ -819,6 +888,67 @@ Cargo JSON identifies each emitted test executable under a retained owned target
 #[cfg(all(test, unix))]
 mod owned_runner_witness {
     use super::*;
+
+    #[tokio::test]
+    #[ignore = "requires Go and Delve on PATH"]
+    async fn live_go_debug_maps_the_selected_test_and_refuses_duplicate_symbols() {
+        use crate::serve::source_tests::{self, Request, RunInput, RunRequest, Selection};
+        let module = "module example.org/hickory/witness\n\ngo 1.22\n";
+        let source = concat!(
+            "package witness\nimport (\"os\"; \"testing\")\n",
+            "func TestChosen(t *testing.T) {\n\tmarker := 42\n\tif marker != 42 { t.Fail() }\n}\n",
+            "func TestChosenOther(t *testing.T) { os.WriteFile(\"sibling-ran\", nil, 0600) }\n",
+        );
+        for constructed in [false, true] {
+            let temp = tempfile::tempdir().unwrap();
+            let workspace = temp.path().canonicalize().unwrap();
+            let (path, text) = if constructed {
+                ("Tests.md", format!(
+                    "<h:doc xmlns:h=\"http://www.hickorydocs.com/1.0\">\n<h:file path=\"go.mod\">\n{module}</h:file>\n<h:file path=\"probe_test.go\">\n{source}</h:file>\n</h:doc>\n"
+                ))
+            } else {
+                std::fs::write(workspace.join("go.mod"), module).unwrap();
+                ("probe_test.go", source.to_owned())
+            };
+            let document = workspace.join(path);
+            std::fs::write(&document, &text).unwrap();
+            let line = text.lines().position(|line| line.contains("marker :=")).unwrap() as u32 + 1;
+            let analysis = Request { path: path.into(), source: text, project_entry: None, sources: BTreeMap::new(), capture: false };
+            let scan = source_tests::scan(&workspace, &analysis).unwrap();
+            let candidate = scan.candidates.iter().find(|case| case.name == "TestChosen").unwrap();
+            let request = RunRequest {
+                version: 1, input: RunInput::Saved {}, analysis, fingerprint: scan.fingerprint,
+                candidate_id: candidate.id.clone(), selection: Selection::NameFilter {},
+            };
+            let admission = crate::serve::test_debug::admit(&workspace, &request).unwrap();
+            assert!(admission.plan.available, "{:?}", admission.plan.reason);
+            let sources = [hick_dap::SourceBreakpoints {
+                source: String::new(), source_hash: None, document,
+                breakpoints: vec![hick_dap::Breakpoint { line, condition: None, hit_condition: None, log_message: None }],
+            }];
+            let registry = Arc::new(Registry::new());
+            let (id, live, _) = start_test_with_sources(&registry, admission.launch, &sources, &mut |_| {}).await.unwrap();
+            let stop = live.session.wait_for_stop(std::time::Duration::from_secs(15)).await.unwrap().unwrap();
+            let frames = live.session.stack(stop.thread_id).await.unwrap();
+            assert_eq!(frames[0].line, Some(line), "{frames:?}");
+            assert!(frames[0].in_document, "{frames:?}");
+            let result = continue_selected_test(&registry, &workspace, &id, &live, stop).await;
+            assert!(result.iter().any(|event| matches!(event, crate::serve::debug_bridge::Response::Finished { .. })));
+            assert!(registry.is_empty().await);
+            assert!(!workspace.join("sibling-ran").exists());
+            assert!(!workspace.join("hick-go-test").exists());
+            if constructed {
+                assert_eq!(std::fs::read_dir(&workspace).unwrap().count(), 1);
+            } else {
+                std::fs::write(workspace.join("external_test.go"),
+                    "package witness_test\nimport \"testing\"\nfunc TestChosen(t *testing.T) { t.Fail() }\n").unwrap();
+                let admission = crate::serve::test_debug::admit(&workspace, &request).unwrap();
+                let result = start_test_with_sources(&registry, admission.launch, &sources, &mut |_| {}).await;
+                assert!(result.err().unwrap().to_string().contains("one unambiguous test"));
+                assert!(registry.is_empty().await);
+            }
+        }
+    }
 
     #[test]
     fn maven_jdwp_handoff_requires_exact_worker_coordinates() {

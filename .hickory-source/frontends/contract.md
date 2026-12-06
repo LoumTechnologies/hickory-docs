@@ -1853,8 +1853,11 @@ until its complete source effects and original target versions can be reviewed.
 [Language-server candidates](../mechanisms/crates/hick-plugins/src/languages/lsp.rs.md)
 [C# provider declarations](../mechanisms/crates/hick-plugins/src/csharp.rs.md)
 
-The saved test Debug providers include pytest with debugpy and Cargo with
-LLDB. An earlier C# attempt correctly refused a recognized xUnit candidate
+The saved test Debug providers include pytest with debugpy, Cargo with
+LLDB, and Go with Delve. Go compiles a private test binary, verifies there
+is exactly one compiled target at the selected declaration's source, and
+uses the same debugger actions for saved files and literate constructions.
+An earlier C# attempt correctly refused a recognized xUnit candidate
 because its runner supplied no Debug recipe. The C# provider now supplies a
 typed VSTest preparation plan for a saved named declaration in a single-target
 project on Unix. It uses the shared engine and debugger session through the
