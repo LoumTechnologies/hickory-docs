@@ -283,7 +283,8 @@ class ParityTest {
         val generated = NativeBuildOutput("Generated.cs", 1, 2, debugHash("code"))
         val mapped = report.copy(generatedLocation = generated)
         val gutter = buildDiagnosticGutterRows("Generated.cs", "code", listOf(mapped))
-        assertEquals(generated.column, gutter.getValue(0).single().column)
+        assertEquals(listOf(mapped), gutter.getValue(0))
+        assertEquals(generated.column, mapped.compilerDiagnostic()?.column)
         assertTrue(buildDiagnosticGutterRows("Generated.cs", "changed", listOf(mapped)).isEmpty())
         assertEquals(mapOf(1 to listOf(mapped)), buildDiagnosticGutterRows("Source.cs", source, listOf(mapped)))
     }

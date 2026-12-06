@@ -535,7 +535,9 @@ verified the authored jump, an ordinary PHP jump in the same report, and that
 changing the generated file makes the authored jump unavailable.
 Both the authored and generated editors show the diagnostic in the gutter
 when their own buffer text matches the corresponding report location.
-Chromium verified the markers on both sides of the PHP mapping.
+Chromium verified the markers on both sides of the PHP mapping. The
+**Generated at** action in Problems opens the compiler's exact location
+after checking the generated file, independently of the authored jump.
 
 For an npm package, **Check for package updates** shows the installed and
 latest versions of direct dependencies in the Packages popover. In a

@@ -2940,7 +2940,8 @@ struct WorkspaceProblemsView: View {
         let received = workspace.problems
         let reports = received.filter { query.isEmpty || ($0.path + " " + $0.message).localizedCaseInsensitiveContains(query) }
         let buildIdentity = workspace.buildProblemsIdentity
-        let build = workspace.buildProblems.filter { query.isEmpty || $0.title.localizedCaseInsensitiveContains(query) }
+        let build = workspace.buildProblems.filter { query.isEmpty || $0.title.localizedCaseInsensitiveContains(query) ||
+            $0.generated_location?.path.localizedCaseInsensitiveContains(query) == true }
         let count = reports.count + build.count
         let last = max(0, (count + 99) / 100 - 1), selected = min(page, last)
         let start = selected * 100, end = min(start + 100, count)
@@ -2983,6 +2984,11 @@ struct WorkspaceProblemsView: View {
                     } else {
                         Text(problem.title)
                         Text("Saved source location unavailable.").font(.caption)
+                    }
+                    if let output = problem.generated_location {
+                        Button("Generated at \(output.path):\(output.line):\(output.column)") {
+                            Task { await workspace.openBuildProblem(problem, build: buildIdentity, generated: true) }
+                        }.disabled(reason: output.source_hash == nil ? "Saved source location unavailable." : nil)
                     }
                 }
             } }

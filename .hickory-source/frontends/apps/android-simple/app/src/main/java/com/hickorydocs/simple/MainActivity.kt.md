@@ -492,7 +492,8 @@ private fun multipleSelectionCommands(workspace: Workspace): List<WorkspaceComma
     val received = workspace.problems
     val reports = received.filter { (it.path + " " + it.message).contains(query, ignoreCase = true) }
     val buildReports = workspace.buildProblems.filter {
-        (it.path + " " + it.code + " " + it.message).contains(query, ignoreCase = true)
+        (it.path + " " + it.code + " " + it.message).contains(query, ignoreCase = true) ||
+            it.generatedLocation?.path?.contains(query, ignoreCase = true) == true
     }
     var buildLimit by remember(query) { mutableStateOf(100) }
     val last = maxOf(0, (reports.size + 99) / 100 - 1); val selected = minOf(page, last)
@@ -522,6 +523,12 @@ private fun multipleSelectionCommands(workspace: Workspace): List<WorkspaceComma
                 if (report.sourceHash == null) Text(label, fontSize = 12.sp)
                 else TextButton(onClick = { scope.launch { workspace.openBuildProblem(report) } }) {
                     Text(label, fontSize = 12.sp)
+                }
+                report.generatedLocation?.let { output ->
+                    TextButton(enabled = output.sourceHash != null,
+                        onClick = { scope.launch { workspace.openBuildProblem(report, generated = true) } }) {
+                        Text("Generated at ${output.path}:${output.line}:${output.column}", fontSize = 12.sp)
+                    }
                 }
             }
             if (buildReports.size > buildLimit) TextButton(onClick = { buildLimit += 100 }) { Text("Show more build reports") }

@@ -19,6 +19,8 @@ against the destination. Each row also offers file navigation when the
 coordinate cannot be applied. A mapped jump requires the generated file and
 its Markdown source to match the report. The browser also displays the
 compiler’s generated location so readers can identify the file it checked.
+An explicit generated jump checks only the compiler destination’s own proof.
+The usual jump and Next or Previous still favor the authored location.
 Next and Previous use one file-and-position order for provider and compiler
 reports. A keyboard or menu request verifies saved compiler source as needed
 and skips unusable locations. Each request yields when a newer navigation or
@@ -235,6 +237,7 @@ export function WorkspaceProblems({ buffers, source, visible, setVisible, curren
 
   async function openBuildFromList(row: BuildDiagnostic) {
     const navigation = beginNavigation(true);
+    setNotice("");
     try {
       if (!await openBuild(row, navigation) && navigation.current() && navigation.origin()) {
         setNotice("Build source changed. Run the build again for a current location.");
@@ -321,7 +324,10 @@ export function WorkspaceProblems({ buffers, source, visible, setVisible, curren
           <button type="button" onClick={() => { openLocation(row.path, 1); setVisible(false); }}>
             Open {row.path}
           </button>
-          {row.generated_location && <div>Generated at {row.generated_location.path}:{row.generated_location.line}:{row.generated_location.column}</div>}
+          {row.generated_location && <button type="button" disabled={!row.generated_location.source_hash}
+            onClick={() => void openBuildFromList({...row, ...row.generated_location, generated_location: undefined})}>
+            Generated at {row.generated_location.path}:{row.generated_location.line}:{row.generated_location.column}
+          </button>}
           <div>{row.line}:{row.column} · {row.severity} {row.code} · {row.message}</div>
         </div>)}
       </details>}

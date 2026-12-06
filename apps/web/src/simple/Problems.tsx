@@ -195,6 +195,7 @@ export function WorkspaceProblems({ buffers, source, visible, setVisible, curren
 
   async function openBuildFromList(row: BuildDiagnostic) {
     const navigation = beginNavigation(true);
+    setNotice("");
     try {
       if (!await openBuild(row, navigation) && navigation.current() && navigation.origin()) {
         setNotice("Build source changed. Run the build again for a current location.");
@@ -281,7 +282,10 @@ export function WorkspaceProblems({ buffers, source, visible, setVisible, curren
           <button type="button" onClick={() => { openLocation(row.path, 1); setVisible(false); }}>
             Open {row.path}
           </button>
-          {row.generated_location && <div>Generated at {row.generated_location.path}:{row.generated_location.line}:{row.generated_location.column}</div>}
+          {row.generated_location && <button type="button" disabled={!row.generated_location.source_hash}
+            onClick={() => void openBuildFromList({...row, ...row.generated_location, generated_location: undefined})}>
+            Generated at {row.generated_location.path}:{row.generated_location.line}:{row.generated_location.column}
+          </button>}
           <div>{row.line}:{row.column} · {row.severity} {row.code} · {row.message}</div>
         </div>)}
       </details>}

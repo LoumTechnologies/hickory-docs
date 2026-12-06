@@ -213,7 +213,12 @@ data class NativeBuildDiagnostic(
     val path: String, val line: Int, val column: Int, val severity: String,
     val code: String, val message: String, val sourceHash: String?,
     val generatedLocation: NativeBuildOutput? = null,
-)
+) {
+    fun compilerDiagnostic(): NativeBuildDiagnostic? = generatedLocation?.let { output ->
+        copy(path = output.path, line = output.line, column = output.column,
+            sourceHash = output.sourceHash, generatedLocation = null)
+    }
+}
 
 data class NativeBuildReport(val diagnostics: List<NativeBuildDiagnostic>, val done: Boolean)
 
@@ -226,16 +231,14 @@ internal fun buildDiagnosticGutterRows(
     path: String, source: String, reports: List<NativeBuildDiagnostic>,
 ): Map<Int, List<NativeBuildDiagnostic>> {
     val candidates = reports.mapNotNull { report ->
-        if (report.path == path) return@mapNotNull report.takeIf { it.sourceHash != null }
-        val output = report.generatedLocation?.takeIf { it.path == path && it.sourceHash != null }
-            ?: return@mapNotNull null
-        report.copy(path = output.path, line = output.line, column = output.column,
-            sourceHash = output.sourceHash, generatedLocation = null)
+        val location = if (report.path == path) report else report.compilerDiagnostic()
+        if (location?.path == path && location.sourceHash != null) location to report else null
     }
     if (candidates.isEmpty()) return emptyMap()
     val hash = debugHash(source)
-    return candidates.filter { it.sourceHash == hash && buildDiagnosticPosition(it, source) != null }
-        .groupBy { it.line - 1 }
+    // Keep the original report so the marker can open its owning Problems view.
+    return candidates.filter { (location, _) -> buildDiagnosticLocation(location, source, hash) != null }
+        .groupBy({ (location, _) -> location.line - 1 }, { (_, report) -> report })
 }
 
 private fun buildDiagnosticPosition(report: NativeBuildDiagnostic, source: String): SemanticLocation? {

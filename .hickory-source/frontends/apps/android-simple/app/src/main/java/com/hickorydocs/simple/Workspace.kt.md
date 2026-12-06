@@ -592,15 +592,17 @@ class Workspace(private val backgroundScope: kotlinx.coroutines.CoroutineScope? 
         return revealed
     }
 
-    suspend fun openBuildProblem(report: NativeBuildDiagnostic) {
+    suspend fun openBuildProblem(report: NativeBuildDiagnostic, generated: Boolean = false) {
         val owner = buildOwner ?: return
-        if (!ownsBuild(owner) || report.sourceHash == null || report !in completedBuildProblems) return
+        if (!ownsBuild(owner) || report !in completedBuildProblems) return
+        val location = (if (generated) report.compilerDiagnostic() else report) ?: return
+        if (location.sourceHash == null) return
         val request = ++problemNavigation
         val foreground = captureForegroundNavigation()
         val editorCurrent = captureProblemEditor()
         fun current() = request == problemNavigation && ownsBuild(owner) && showProblems
         try {
-            val revealed = revealBuildProblem(owner, report, ::current, foreground, editorCurrent, mutableMapOf())
+            val revealed = revealBuildProblem(owner, location, ::current, foreground, editorCurrent, mutableMapOf())
             if (!revealed && current() && foreground() && editorCurrent()) {
                 buildFailure = "Build source changed. Build again for a current location."
             }

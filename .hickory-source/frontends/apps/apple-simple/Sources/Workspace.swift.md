@@ -765,9 +765,9 @@ struct StartupSourceObservation {
         return revealed
     }
 
-    func openBuildProblem(_ problem: NativeBuildDiagnostic, build: UUID?) async {
+    func openBuildProblem(_ report: NativeBuildDiagnostic, build: UUID?, generated: Bool = false) async {
         guard let owner = buildProblemsOwner, owner.ticket == build, ownsBuildProblems(owner), buildReport?.done == true,
-              problem.hasLocationProof else { return }
+              let problem = generated ? report.compilerDiagnostic : report, problem.hasLocationProof else { return }
         let interaction = paneInteraction, ticket = UUID()
         problemNavigation = ticket
         buildReadError = nil

@@ -204,6 +204,12 @@ struct NativeBuildDiagnostic: Decodable, Sendable {
 
     var generated_location: NativeBuildOutput? = nil
 
+    var compilerDiagnostic: Self? {
+        guard let output = generated_location else { return nil }
+        return Self(path: output.path, line: output.line, column: output.column,
+                    severity: severity, code: code, message: message, source_hash: output.source_hash)
+    }
+
     var hasLocationProof: Bool { source_hash != nil && line > 0 && column > 0 }
     var title: String { "\(path):\(line):\(column) · \(severity) \(code) · \(message)" }
 
@@ -216,9 +222,8 @@ struct NativeBuildDiagnostic: Decodable, Sendable {
     static func gutterLines(path: String, source: String, reports: [Self]) -> Set<Int> {
         let candidates = reports.compactMap { report -> Self? in
             if exactUTF8(report.path, path) { return report.hasLocationProof ? report : nil }
-            guard let output = report.generated_location, exactUTF8(output.path, path) else { return nil }
-            return Self(path: output.path, line: output.line, column: output.column,
-                        severity: report.severity, code: report.code, message: report.message, source_hash: output.source_hash)
+            guard let compiler = report.compilerDiagnostic, exactUTF8(compiler.path, path) else { return nil }
+            return compiler
         }
         guard !candidates.isEmpty else { return [] }
         let hash = nativeSourceHash(source)
