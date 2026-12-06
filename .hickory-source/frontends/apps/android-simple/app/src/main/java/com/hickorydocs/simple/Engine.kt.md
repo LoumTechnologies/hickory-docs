@@ -282,6 +282,16 @@ class Engine(address: String) {
             } else JSONObject(text)
         }
 
+    internal suspend fun startPerformanceCapture(spec: JSONObject): String {
+        // A transport retry of a buffered request could launch a second collector.
+        val result = exchange("POST", "/api/performance", writeBody = { it.write(spec.toString()) }) { _, stream ->
+            JSONObject(stream.bufferedReader(Charsets.UTF_8).use { it.readText() })
+        }
+        return result.getString("id").also { id ->
+            check(id.isNotBlank()) { "The server did not return a profile run." }
+        }
+    }
+
     internal suspend fun startProjectScaffold(spec: JSONObject): String {
         // Stream the accepted preview parameters so a buffered POST cannot be replayed.
         val result = exchange("POST", "/api/scaffold", writeBody = { it.write(spec.toString()) }) { _, stream ->

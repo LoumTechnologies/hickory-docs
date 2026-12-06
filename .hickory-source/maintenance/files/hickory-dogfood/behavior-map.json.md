@@ -64119,7 +64119,7 @@ The entry below owns this output. Its metadata is separate from semantic verific
       "owner": "simple-frontends",
       "used_by": [],
       "role": "implementation",
-      "sha256": "b90190ffbcc0a422723ac46c76a17cc5cb7fc17d3258238ca7bf5ab521091b05",
+      "sha256": "e56df869b860683c823321534e4540d6aefa5bec20cb7d7e6784265e8a5e8a51",
       "construction": "fragments",
       "fragments": [
         "android-performance-reader"
@@ -64130,7 +64130,7 @@ The entry below owns this output. Its metadata is separate from semantic verific
       "owner": "simple-frontends",
       "used_by": [],
       "role": "test",
-      "sha256": "5b35b55b2bbb18fa43360d327b078e64df9000a07e57bd6e271180db2ef745a9",
+      "sha256": "af2a8e63a1f225a4665dc62b7e2da32edd32460f6bfad4357edde088ceb7d26c",
       "construction": "fragments",
       "fragments": [
         "android-performance-reader-witness"

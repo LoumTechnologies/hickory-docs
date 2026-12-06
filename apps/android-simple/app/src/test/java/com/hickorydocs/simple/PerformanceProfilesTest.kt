@@ -6,6 +6,42 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class PerformanceProfilesTest {
+    @Test fun runsDiscoveredCSharpProfileThroughRealEngine() = runBlocking {
+        val origin = System.getenv("HICKORY_ANDROID_PROFILE_ORIGIN")
+        org.junit.Assume.assumeNotNull(origin)
+        val engine = Engine(origin!!)
+        val option = engine.nativeProfilerOptions("App.csproj").single()
+        assertEquals(".NET sampling: App.csproj", option.label)
+        assertTrue(option.acceptsArguments)
+        assertTrue("Release" in option.configurations)
+        val id = engine.startPerformanceCapture(option.request("App.csproj", "Release", "--scenario\nheavy {run}"))
+        val request = JSONObject().put("action", "get").put("id", id)
+        val result = kotlinx.coroutines.withTimeout(60000) {
+            var report = engine.request("POST", "/api/performance", request)
+            while (report.getString("status") == "running") {
+                kotlinx.coroutines.delay(100)
+                report = engine.request("POST", "/api/performance", request)
+            }
+            report
+        }
+        assertEquals(result.toString(), "completed", result.getString("status"))
+        assertEquals("current", result.getString("source_state"))
+        val argv = result.getJSONObject("environment").getJSONObject("launch").getJSONArray("argv")
+        assertEquals("--scenario", argv.getString(argv.length() - 2))
+        assertEquals("heavy {run}", argv.getString(argv.length() - 1))
+        assertTrue(argv.getString(argv.length() - 3).endsWith("/bin/Release/net10.0/App.dll"))
+        val scopes = result.getJSONObject("report").getJSONArray("threads")
+        assertTrue((0 until scopes.length()).any { index ->
+            val rows = scopes.getJSONObject(index).getJSONArray("rows")
+            (0 until rows.length()).any { row ->
+                rows.getJSONObject(row).getJSONObject("frame").getString("name").contains("App.Hot")
+            }
+        })
+        val history = engine.request("POST", "/api/performance", JSONObject().put("action", "list"))
+            .getJSONArray("runs")
+        assertTrue((0 until history.length()).any { history.getJSONObject(it).getString("id") == id })
+    }
+
     @Test fun mappedProfileRevealsOnlyMatchingAuthorText() = runBlocking {
         val workspace = Workspace(this)
         val text = "# Workload\nfun hot() = 1\n"
