@@ -555,7 +555,7 @@ using System.Runtime.Loader;
 using System.Text.Json;
 
 const int maxNodes = 1_000_000, maxEdges = 8_000_000, maxDepth = 128, maxPaths = 8;
-if (args.Length != 3) return 2;
+if (args.Length != 4) return 2;
 
 try
 {
@@ -596,6 +596,61 @@ try
         if (!string.IsNullOrEmpty(module)) name += "  [" + Path.GetFileName(module) + "]";
         if (name.Length > 4096) throw new InvalidDataException("Heap type name exceeds 4096 characters");
         return name;
+    }
+
+    // Reachability without the entire selected set accounts for shared
+    // children once and preserves anything with another route from a root.
+    (long bytes, long shallow, int instances) Reachable(bool exclude)
+    {
+        var visited = new bool[nodeCount];
+        var pending = new Queue<int>();
+        var matchesByType = new Dictionary<int, bool>();
+        visited[root] = true;
+        pending.Enqueue(root);
+        long bytes = 0, shallow = 0;
+        int instances = 0, scannedEdges = 0;
+        while (pending.TryDequeue(out int current))
+        {
+            graph.GetNode((dynamic)Enum.ToObject(indexType, current), node);
+            int typeIndex = (int)node.TypeIndex;
+            if (!matchesByType.TryGetValue(typeIndex, out bool selected))
+            {
+                selected = Name(type, node) == args[2];
+                matchesByType.Add(typeIndex, selected);
+            }
+            if (exclude && selected) continue;
+
+            int size = node.Size;
+            if (size < 0) throw new InvalidDataException("Invalid object size in the heap graph");
+            bytes += size;
+            if (selected)
+            {
+                shallow += size;
+                instances++;
+            }
+            for (int child = (int)node.GetFirstChildIndex(); child != -1; child = (int)node.GetNextChildIndex())
+            {
+                if (++scannedEdges > maxEdges) throw new InvalidDataException("Retained-size search exceeded the graph limit");
+                if (child < 0 || child >= nodeCount) throw new InvalidDataException("Invalid heap reference");
+                if (visited[child]) continue;
+                visited[child] = true;
+                pending.Enqueue(child);
+            }
+        }
+        return (bytes, shallow, instances);
+    }
+
+    if (args[3] == "retained-size")
+    {
+        var before = Reachable(false);
+        if (before.instances == 0) throw new InvalidDataException("No instances of this type are reachable in the recorded graph");
+        var after = Reachable(true);
+        Console.WriteLine(JsonSerializer.Serialize(new {
+            instances = before.instances,
+            shallow_bytes = before.shallow,
+            retained_bytes = before.bytes - after.bytes
+        }));
+        return 0;
     }
 
     while (queue.TryDequeue(out int current))
@@ -640,7 +695,12 @@ catch (Exception error)
 }
 "#;
 
-pub(super) async fn heap_paths(root: &Path, id: &str, object_type: &str) -> Result<Value> {
+pub(super) enum HeapAnalysis {
+    Paths,
+    RetainedSize,
+}
+
+pub(super) async fn heap_analysis(root: &Path, id: &str, object_type: &str, analysis: HeapAnalysis) -> Result<Value> {
     use std::time::Duration;
     ensure!(!object_type.is_empty() && object_type.len() <= 4096
         && !object_type.chars().any(char::is_control), "Invalid heap object type");
@@ -686,18 +746,32 @@ pub(super) async fn heap_paths(root: &Path, id: &str, object_type: &str) -> Resu
         "run".into(), "--disable-build-servers".into(), "--file".into(), "HeapPaths.cs".into(), "--".into(),
         assembly.to_str().context("Heap reader path must be UTF-8")?.into(),
         "heap.gcdump".into(), object_type.into(),
+        match analysis {
+            HeapAnalysis::Paths => "paths",
+            HeapAnalysis::RetainedSize => "retained-size",
+        }.into(),
     ];
     let result = tokio::time::timeout(Duration::from_secs(45),
-        crate::coverage::execute_report_export(&argv, stage.path())).await.context("Heap path search timed out")??;
-    ensure!(result.code == Some(0), "Could not read heap paths: {}", result.text.trim());
-    let raw = result.report_stdout.context("Heap reader did not return paths")?;
-    #[derive(Deserialize)]
-    struct SearchResult {
-        paths: Vec<Vec<String>>,
-        truncated: bool,
+        crate::coverage::execute_report_export(&argv, stage.path())).await.context("Heap analysis timed out")??;
+    ensure!(result.code == Some(0), "Could not analyze the recorded heap: {}", result.text.trim());
+    let raw = result.report_stdout.context("Heap reader did not return an analysis")?;
+    match analysis {
+        HeapAnalysis::Paths => {
+            #[derive(Deserialize)]
+            struct SearchResult { paths: Vec<Vec<String>>, truncated: bool }
+            let report: SearchResult = serde_json::from_str(&raw).context("Invalid heap path report")?;
+            Ok(json!({"run":id,"type":object_type,"paths":report.paths,"truncated":report.truncated}))
+        }
+        HeapAnalysis::RetainedSize => {
+            #[derive(Deserialize)]
+            struct RetainedSize { instances: u64, shallow_bytes: u64, retained_bytes: u64 }
+            let report: RetainedSize = serde_json::from_str(&raw).context("Invalid retained-size report")?;
+            ensure!(report.instances > 0 && report.retained_bytes >= report.shallow_bytes,
+                "Invalid retained size for the selected type");
+            Ok(json!({"run":id,"type":object_type,"instances":report.instances,
+                "shallow_bytes":report.shallow_bytes,"retained_bytes":report.retained_bytes}))
+        }
     }
-    let report: SearchResult = serde_json::from_str(&raw).context("Invalid heap path report")?;
-    Ok(json!({"run":id,"type":object_type,"paths":report.paths,"truncated":report.truncated}))
 }
 
 pub(super) fn endpoint_providers() -> Value {

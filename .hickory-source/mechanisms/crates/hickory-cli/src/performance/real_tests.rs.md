@@ -1080,16 +1080,34 @@ async fn dotnet_heap_snapshot_keeps_type_sizes_and_process_alive() {
     std::fs::write(external.path().join("Program.cs"), r#"
 using System;
 class RetainedPayload { public readonly byte[] Value = new byte[4096]; }
+class RetentionProbe {
+    public readonly byte[] Private = new byte[1024];
+    public readonly byte[] Shared;
+    public readonly byte[] Independent;
+    public RetentionProbe(byte[] shared, byte[] independent) {
+        Shared = shared;
+        Independent = independent;
+    }
+}
 class Program {
+    static readonly byte[] Independent = new byte[131072];
+    static readonly RetentionProbe[] Probes = MakeProbes();
+    static RetentionProbe[] MakeProbes() {
+        var shared = new byte[2048];
+        return new[] { new RetentionProbe(shared, Independent), new RetentionProbe(shared, Independent) };
+    }
     static readonly RetainedPayload[] Retained = new RetainedPayload[256];
     static readonly RetainedPayload[] Added = new RetainedPayload[128];
     static void Main() {
         for (int i = 0; i < Retained.Length; i++) Retained[i] = new RetainedPayload();
+        if (Probes.Length != 2) throw new InvalidOperationException();
         Console.WriteLine("ready");
         Console.ReadLine();
         for (int i = 0; i < Added.Length; i++) Added[i] = new RetainedPayload();
         Console.WriteLine("grown");
         Console.ReadLine();
+        GC.KeepAlive(Independent);
+        GC.KeepAlive(Probes);
     }
 }
 "#).unwrap();
@@ -1165,6 +1183,17 @@ class Program {
     assert!(dispatch(&root, req(json!({
         "action":"heap-paths","id":run["id"],"object_type":"A type absent from the snapshot"
     }))).await.is_err());
+    let retention = dispatch(&root, req(json!({
+        "action":"heap-retained-size","id":run["id"],"object_type":"RetentionProbe  [Heap.dll]"
+    }))).await.unwrap();
+    assert_eq!(retention["run"], run["id"]);
+    assert_eq!(retention["instances"], 2);
+    let shallow = retention["shallow_bytes"].as_u64().unwrap();
+    let retained = retention["retained_bytes"].as_u64().unwrap();
+    assert!(shallow > 0);
+    // Two private arrays and the one shared array are retained. The much larger
+    // array with an independent static root stays reachable in the second walk.
+    assert!((4096..4352).contains(&(retained - shallow)), "{retention}");
     let mut input = app.stdin.take().unwrap();
     input.write_all(b"grow\n").await.unwrap();
     assert_eq!(tokio::time::timeout(Duration::from_secs(15), lines.next_line())

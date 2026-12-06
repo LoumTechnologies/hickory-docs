@@ -257,6 +257,9 @@ it("shows managed heap rows as object types and switches between bytes and count
     if (action === "heap-paths") return {
       run: heap.id, type: typeRow.frame.name, paths: [["[.NET Roots]", "Sample.Buffer [App.dll]"]], truncated: false,
     } as never;
+    if (action === "heap-retained-size") return {
+      run: heap.id, type: typeRow.frame.name, instances: 16, shallow_bytes: 4096, retained_bytes: 8192,
+    } as never;
     if (action === "compare-heap") return {
       left: heap.id, right: after.id, left_scope: "Objects by type", right_scope: "Objects by type",
       left_source_state: "unknown", right_source_state: "unknown", same_sources: null,
@@ -273,6 +276,9 @@ it("shows managed heap rows as object types and switches between bytes and count
   fireEvent.click(screen.getByRole("button", { name: "Paths to GC roots for Sample.Buffer [App.dll]" }));
   expect(await screen.findByText("[.NET Roots] → Sample.Buffer [App.dll]")).toBeTruthy();
   fireEvent.click(screen.getByRole("button", { name: "Hide root paths" }));
+  fireEvent.click(screen.getByRole("button", { name: "Retained size for Sample.Buffer [App.dll]" }));
+  expect(await screen.findByText(/8,192 retained bytes in the recorded graph/)).toBeTruthy();
+  fireEvent.click(screen.getByRole("button", { name: "Hide retained size" }));
   fireEvent.change(screen.getByLabelText("Measured thread / profile scope"), { target: { value: "1" } });
   expect(screen.getByRole("cell", { name: "16" })).toBeTruthy();
   fireEvent.change(screen.getByLabelText("Compare heap snapshots"), { target: { value: after.id } });

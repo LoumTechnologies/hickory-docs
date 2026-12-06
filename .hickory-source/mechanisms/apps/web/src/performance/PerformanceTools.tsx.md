@@ -495,6 +495,9 @@ export function PerformancePanel({ initialPath = ".", close, searchMember, sourc
   const [heapPaths, setHeapPaths] = useState<{
     run: string; type: string; paths: string[][]; truncated: boolean;
   } | null>(null);
+  const [heapRetained, setHeapRetained] = useState<{
+    run: string; type: string; instances: number; shallow_bytes: number; retained_bytes: number;
+  } | null>(null);
   const otherScopes = runs.find(run => run.id === other)?.report?.threads ?? [];
   const [configuration, setConfiguration] = useState("");
   const [argumentsText, setArgumentsText] = useState("");
@@ -552,7 +555,7 @@ export function PerformancePanel({ initialPath = ".", close, searchMember, sourc
     const run = await profileCall<PerformanceRun>({ action:"get", id, include_raw: false });
     if (!current()) return;
     const scope = preferredScope(run);
-    setSelected(run);setThread(scope);setCallTree(null);setHeapPaths(null);setOther("");setOtherThread("");setComparison(null);
+    setSelected(run);setThread(scope);setCallTree(null);setHeapPaths(null);setHeapRetained(null);setOther("");setOtherThread("");setComparison(null);
     wanted.current = run.id;
     if (inlineEnabled.current) selectPerformance(run, scope);
   };
@@ -587,8 +590,15 @@ export function PerformancePanel({ initialPath = ".", close, searchMember, sourc
   });
   const showHeapPaths = (id: string, objectType: string) => perform(async current => {
     setHeapPaths(null);
+    setHeapRetained(null);
     const result = await profileCall<NonNullable<typeof heapPaths>>({ action: "heap-paths", id, object_type: objectType });
     if (current() && result.run === id && result.type === objectType) setHeapPaths(result);
+  });
+  const showRetainedSize = (id: string, objectType: string) => perform(async current => {
+    setHeapPaths(null);
+    setHeapRetained(null);
+    const result = await profileCall<NonNullable<typeof heapRetained>>({ action: "heap-retained-size", id, object_type: objectType });
+    if (current() && result.run === id && result.type === objectType) setHeapRetained(result);
   });
   const compare = (id: string) => perform(async current => {
     const result = await profileCall<ProfileComparison>({action: selected?.report?.format === "dotnet-heapstat" ? "compare-heap" : "compare", id, other, thread, right_thread:Number(otherThread)});
@@ -675,9 +685,14 @@ export function PerformancePanel({ initialPath = ".", close, searchMember, sourc
             : <><th>Function / source anchor</th><th>Self ({scope?.unit})</th><th>Inclusive (overlap)</th><th>Stack observations</th><th>Total / primitive calls</th></>}</tr></thead><tbody>{rows.slice(0, limit).map((row, index) => {
             if (heapTable) return <tr key={index}>
               <td>{row.frame.name}
-                {selected.recording?.name.endsWith(".gcdump") && <button type="button" className="coverage-link" disabled={pending}
-                  aria-label={`Paths to GC roots for ${row.frame.name}`}
-                  onClick={() => { void showHeapPaths(selected.id, row.frame.name); }}>Paths to GC roots</button>}
+                {selected.recording?.name.endsWith(".gcdump") && <>
+                  <button type="button" className="coverage-link" disabled={pending}
+                    aria-label={`Paths to GC roots for ${row.frame.name}`}
+                    onClick={() => { void showHeapPaths(selected.id, row.frame.name); }}>Paths to GC roots</button>
+                  <button type="button" className="coverage-link" disabled={pending}
+                    aria-label={`Retained size for ${row.frame.name}`}
+                    onClick={() => { void showRetainedSize(selected.id, row.frame.name); }}>Retained size</button>
+                </>}
               </td><td>{row.self_weight.toLocaleString()}</td>
             </tr>;
             const target = profileTarget(selected, row.frame);
@@ -704,6 +719,11 @@ export function PerformancePanel({ initialPath = ".", close, searchMember, sourc
               ? <ol>{heapPaths.paths.map((path, index) => <li key={index} style={{ overflowWrap: "anywhere" }}>{path.join(" → ")}</li>)}</ol>
               : <p>No path to this type was found in the recorded graph.</p>}
             {heapPaths.truncated && <p>The search reached its path or traversal limit.</p>}
+          </section>}
+          {heapRetained?.run === selected.id && <section aria-label="Retained size">
+            <h4>{heapRetained.type}</h4>
+            <button type="button" className="btn" onClick={() => setHeapRetained(null)}>Hide retained size</button>
+            <p>{heapRetained.instances.toLocaleString()} reachable instances · {heapRetained.shallow_bytes.toLocaleString()} shallow bytes · {heapRetained.retained_bytes.toLocaleString()} retained bytes in the recorded graph</p>
           </section>}
           <p>{selected.report.limitations.join(" · ")}</p>
         </> : <p>Profile unavailable. Missing measurement is not zero cost.</p>}

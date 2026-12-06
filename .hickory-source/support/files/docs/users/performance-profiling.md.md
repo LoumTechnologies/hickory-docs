@@ -56,6 +56,12 @@ searches the recorded object graph and shows up to eight distinct example
 paths. This requires the .NET 10 SDK and a global or tool-path installation of
 `dotnet-gcdump` on the engine host's PATH.
 
+Choose **Retained size** beside a type to measure it as a group. Shallow bytes
+are the recorded sizes of those instances. Retained bytes also include
+objects that become unreachable in the recorded graph when all those instances
+are removed. A shared child contributes once, and an object with another
+path from a root stays reachable.
+
 For a before-and-after heap comparison, take two snapshots of the same
 running process. Select the first snapshot, choose **Compare snapshots** in
 the browser or **Compare with another run** in the native panel, then select
